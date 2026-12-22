@@ -19,6 +19,8 @@ mod cast_geometry;
 mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
+#[path = "data_transfer.rs"]
+mod data_transfer;
 #[path = "deform.rs"]
 mod deform;
 #[path = "displace_image.rs"]
@@ -1406,6 +1408,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
                 | "CURVE"
                 | "CORRECTIVE_SMOOTH"
                 | "SHRINKWRAP"
+                | "DATA_TRANSFER"
                 | "VERTEX_WEIGHT_MIX"
                 | "WEIGHT_VG_MIX"
         ) || cache_geometry::is_cache_modifier(kind)
@@ -1822,7 +1825,12 @@ fn run_stack<'a>(
         if stack.is_empty()
             && !matches!(
                 m.kind.as_str(),
-                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES" | "BOOLEAN"
+                "EDGE_SPLIT"
+                    | "WEIGHTED_NORMAL"
+                    | "DATA_TRANSFER"
+                    | "SUBSURF"
+                    | "MULTIRES"
+                    | "BOOLEAN"
             )
         {
             let unsupported_custom = current
@@ -1866,6 +1874,7 @@ fn run_stack<'a>(
                 | "MASK"
                 | "WEIGHTED_NORMAL"
                 | "SHRINKWRAP"
+                | "DATA_TRANSFER"
                 | "MESH_DEFORM"
                 | "CAST"
                 | "WARP"
@@ -1951,6 +1960,7 @@ fn run_stack<'a>(
                                     | "CORRECTIVE_SMOOTH"
                                     | "MESH_DEFORM"
                                     | "SHRINKWRAP"
+                                    | "DATA_TRANSFER"
                                     | "CAST"
                                     | "WARP"
                                     | "CURVE"
@@ -1976,6 +1986,9 @@ fn run_stack<'a>(
                     "LATTICE" => lattice_geometry::apply_in_stack(file, object, m.old, mesh, nodes),
                     "SHRINKWRAP" => {
                         shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining, nodes)
+                    }
+                    "DATA_TRANSFER" => {
+                        data_transfer::apply(file, object, m.old, mesh, remaining, nodes)
                     }
                     "MESH_DEFORM" => {
                         let saved_prev = mesh.positions.clone();
@@ -2009,7 +2022,7 @@ fn run_stack<'a>(
             );
             if m.kind != "EDGE_SPLIT" {
                 ordered_current = after_ordered || masked_current || index == 0;
-                if m.kind != "MASK"
+                if !matches!(m.kind.as_str(), "MASK" | "DATA_TRANSFER")
                     && let (Some(mut g), Some(cur)) = (carried, current.as_ref())
                     && g.positions.len() == cur.positions.len()
                 {
