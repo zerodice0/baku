@@ -1,5 +1,7 @@
 //! The channel document locates the release. Only the pinned Ed25519 key
 //! authenticates the exact archive name and SHA-256 used for installation.
+//! Releases are this fork's GitHub releases (tools/publish-release.sh), signed
+//! with its own key, so a build published upstream is never installed.
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey, pkcs8::DecodePublicKey};
 use serde::Deserialize;
@@ -10,7 +12,9 @@ use std::{
 };
 
 pub(super) type Fetch<'a> = dyn Fn(&str) -> Result<Box<dyn Read>> + 'a;
-const KEY: &str = include_str!("../../../../.github/release/signing.pub");
+const KEY: &str = include_str!("../../../../.github/release/fork-signing.pub");
+pub(super) const ORIGIN: &str = "https://github.com";
+const RELEASES: &str = "/zerodice0/baku/releases";
 const MAX_METADATA: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -34,7 +38,7 @@ struct Target {
 }
 
 impl Target {
-    fn validate(&self, filename: &str, limit: u64) -> Result<()> {
+    fn validate(&self, version: &str, filename: &str, limit: u64) -> Result<()> {
         ensure!(
             (1..=limit).contains(&self.size)
                 && self.sha256.len() == 64
@@ -42,7 +46,7 @@ impl Target {
             "Invalid target metadata for {filename}"
         );
         ensure!(
-            self.url == format!("/release/baku/files/{}/{filename}", self.sha256),
+            self.url == format!("{RELEASES}/download/v{version}/{filename}"),
             "Unexpected release path for {filename}"
         );
         Ok(())
@@ -92,10 +96,17 @@ fn platform() -> Result<(&'static str, &'static str)> {
     }
 }
 
+fn manifest_path(channel: &str) -> String {
+    match channel {
+        "stable" => format!("{RELEASES}/latest/download/stable.json"),
+        _ => format!("{RELEASES}/download/{channel}/{channel}.json"),
+    }
+}
+
 pub(super) fn resolve(channel: &str, fetch: &Fetch<'_>) -> Result<Verified> {
     let (platform, ext) = platform()?;
     let mut bytes = Vec::new();
-    fetch(&format!("/release/baku/cli/{channel}.json"))?
+    fetch(&manifest_path(channel))?
         .take(MAX_METADATA + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
@@ -126,7 +137,7 @@ pub(super) fn resolve(channel: &str, fetch: &Fetch<'_>) -> Result<Verified> {
     );
     let metadata = |id: &str, name: &str| -> Result<Vec<u8>> {
         let entry = targets.get(id).with_context(|| format!("Missing {name}"))?;
-        entry.validate(name, MAX_METADATA)?;
+        entry.validate(&version, name, MAX_METADATA)?;
         let mut data = Vec::new();
         entry.copy(fetch, &mut data)?;
         Ok(data)
@@ -141,7 +152,7 @@ pub(super) fn resolve(channel: &str, fetch: &Fetch<'_>) -> Result<Verified> {
     let archive = targets
         .remove(platform)
         .with_context(|| format!("No {platform} build"))?;
-    archive.validate(&name, 4 << 30)?;
+    archive.validate(&version, &name, 4 << 30)?;
     let mut entries = std::str::from_utf8(&sums)?
         .lines()
         .filter_map(|line| line.split_once("  "))

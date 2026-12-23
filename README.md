@@ -25,6 +25,9 @@ Windows x64 (PowerShell):
 irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex
 ```
 
+These install the upstream build. Builds of this fork are on its
+[releases page](https://github.com/zerodice0/baku/releases), and their `ba update` installs only from there.
+
 In a sandbox where `~/.baku` isn't writable, run `ba` with `BAKU_RUNTIME_DIR=/tmp/baku`.
 
 ## Set up your agent

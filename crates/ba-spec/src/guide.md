@@ -520,7 +520,7 @@ CLI
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   Macros: ba macro run qa_audit <dir_or_glob>; ba macro run <preset_or_path> <inputs...> --out <dir> (zero-token parallel batch replay; ba macro list|show|save|record).
   ba update --check verifies signed checksums and compares versions without installing.
-  ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
+  ba update installs the latest zerodice0/baku release on BAKU_CHANNEL or the installed channel (otherwise stable).
   After updating, run ba changelog --since <prev> for release notes, or use ba update --notes.
   Use --channel stable|dev to switch, --force to reinstall. --prefix DIR and --install-dir DIR
   override BAKU_PREFIX (version tree) and BAKU_INSTALL (command links). See ba update --help.

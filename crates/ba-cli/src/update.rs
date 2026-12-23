@@ -263,7 +263,8 @@ fn client(options: &Options) -> ureq::config::ConfigBuilder<ureq::typestate::Age
     ureq::Agent::config_builder()
         .user_agent(format!("baku/{channel}/{}/cli", env!("BA_BUILD_VERSION")))
         .https_only(true)
-        .max_redirects(0)
+        // GitHub redirects latest to a tag, and an asset to its storage host.
+        .max_redirects(5)
         .timeout_global(Some(Duration::from_secs(900)))
 }
 
@@ -275,7 +276,11 @@ fn check_sends_release_identity() -> Result<()> {
     let version = env!("BA_BUILD_VERSION");
     assert!(valid.is_match(version));
     let dir = tempfile::tempdir()?;
-    for (channel, running) in [("dev", "dev"), ("stable", "stable"), ("stable", "dev")] {
+    for (channel, running, path) in [
+        ("dev", "dev", "download/dev/dev.json"),
+        ("stable", "stable", "latest/download/stable.json"),
+        ("stable", "dev", "latest/download/stable.json"),
+    ] {
         if running != channel {
             fs::write(
                 dir.path().join("install.json"),
@@ -329,7 +334,7 @@ fn check_sends_release_identity() -> Result<()> {
             "{error:#}"
         );
         let headers = request.join().unwrap();
-        assert!(headers[0].contains(&format!("/release/baku/cli/{channel}.json")));
+        assert!(headers[0].contains(&format!("/zerodice0/baku/releases/{path}")));
         assert!(headers.iter().any(|line| {
             line.split_once(": ").is_some_and(|(key, value)| {
                 key.eq_ignore_ascii_case("user-agent")
@@ -352,7 +357,7 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let client = client(&options).build().new_agent();
     let fetch = move |path: &str| -> Result<Box<dyn Read>> {
         let response = client
-            .get(format!("https://anoma.ly{path}"))
+            .get(format!("{}{path}", release::ORIGIN))
             .call()
             .with_context(|| format!("Downloading {path}"))?;
         ensure!(

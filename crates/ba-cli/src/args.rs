@@ -654,7 +654,8 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         ),
         "update" => concat!(
             "Usage: ba update [--channel stable|dev] [--check | --force] [--notes] [--prefix DIR] [--install-dir DIR]\n",
-            "Verify the signed release checksums and install the latest build for this platform.\n",
+            "Verify the signed release checksums and install the latest build for this platform from\n",
+            "https://github.com/zerodice0/baku/releases. Builds published upstream are refused.\n",
             "--check verifies metadata and reports versions without writing files. --force reinstalls the same version.\n",
             "--notes includes the new changelog entries in the JSON receipt. --json is optional.\n",
             "Channel: --channel, BAKU_CHANNEL, install.json, then stable. Paths override BAKU_PREFIX and BAKU_INSTALL.\n",

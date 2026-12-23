@@ -47,10 +47,11 @@ fn canonical_prefix_and_plain_receipt_bin_keep_installer_shim() {
     assert!(err.to_string().starts_with("Unrelated command:"));
 }
 
-// Public checksums and signature from dev-39. Use the installed trust anchor
-// in tests too: a forged manifest can change *every* unsigned hash.
-const SUMS: &str = include_str!("dev39.sums");
-const SIGNATURE: &str = "5850a53fb436e58c1a95f8cf7ab159c2afcf6404bb2d3c89a00a0b00cd26f6128c9a6eae1551949f581eed031f31056c49e3ad3627e0922b90358f571949f60c";
+// Checksums of archives that were never published, signed with the release
+// key. Use the installed trust anchor in tests too: a forged manifest can
+// change *every* unsigned hash.
+const SUMS: &str = include_str!("fixture.sums");
+const SIGNATURE: &str = "3942dcdf16248a6c137fa8be1bf4ccff7f427de03ebd5a26a63b1c7755d12d57e7794f483d9f517dfeace76859c720c2734e2fe4bcd897e6829bbd058a583d04";
 
 fn source(bad_signature: bool) -> impl Fn(&str) -> Result<Box<dyn Read>> {
     let mut sig: Vec<_> = (0..SIGNATURE.len())
@@ -60,7 +61,7 @@ fn source(bad_signature: bool) -> impl Fn(&str) -> Result<Box<dyn Read>> {
     if bad_signature {
         sig[0] ^= 1;
     }
-    let entry = |name: &str, hash: String, size: usize| json!({"size":size,"sha256":hash,"url":format!("/release/baku/files/{hash}/{name}")});
+    let entry = |name: &str, hash: String, size: usize| json!({"size":size,"sha256":hash,"url":format!("/zerodice0/baku/releases/download/v0.0.0-dev-39/{name}")});
     let mut targets = json!({
         "sha256sums":entry("SHA256SUMS",format!("{:x}",Sha256::digest(SUMS)),SUMS.len()),
         "sha256sums-sig":entry("SHA256SUMS.sig",format!("{:x}",Sha256::digest(&sig)),sig.len())
@@ -124,6 +125,38 @@ fn signature_and_archive_tampering_leave_the_install_untouched() {
         assert_eq!(versions.read_dir().unwrap().count(), 1);
         assert!(!bin.exists());
     }
+}
+
+#[test]
+fn upstream_releases_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        prefix: dir.path().join("prefix"),
+        bin: dir.path().join("bin"),
+        channel: "dev".into(),
+        check: false,
+        force: true,
+        notes: false,
+    };
+    let fetch = source(false);
+    let error = options
+        .execute(&|url| {
+            assert!(url.starts_with("/zerodice0/baku/releases/"), "{url}");
+            let mut body = String::new();
+            let mut reader = fetch(url)?;
+            if !url.ends_with("dev.json") {
+                return Ok(reader);
+            }
+            reader.read_to_string(&mut body)?;
+            let body = body.replace("/zerodice0/baku/", "/anomalyco/baku/");
+            Ok(Box::new(Cursor::new(body.into_bytes())))
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Unexpected release path"),
+        "{error:#}"
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
 #[test]

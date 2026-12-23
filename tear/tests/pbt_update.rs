@@ -1,16 +1,16 @@
-//! Offline update model. Authenticate the published dev-39 fixture with the
-//! shipping key. Only the transport and the tiny installed files are fixtures.
+//! Offline update model. Authenticate the signed fixture with the shipping
+//! key. The transport, checksums and tiny installed files are fixtures.
 use ba_cli::update::{Options, install::point};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, fs, io::Cursor, path::Path};
 use tear_pbt::prelude::*;
 
-const SUMS: &str = include_str!("../../crates/ba-cli/src/update/dev39.sums");
-const SIG: &str = "5850a53fb436e58c1a95f8cf7ab159c2afcf6404bb2d3c89a00a0b00cd26f6128c9a6eae1551949f581eed031f31056c49e3ad3627e0922b90358f571949f60c";
+const SUMS: &str = include_str!("../../crates/ba-cli/src/update/fixture.sums");
+const SIG: &str = "3942dcdf16248a6c137fa8be1bf4ccff7f427de03ebd5a26a63b1c7755d12d57e7794f483d9f517dfeace76859c720c2734e2fe4bcd897e6829bbd058a583d04";
 
 fn fixture(channel: &str, sig: &[u8], size: usize) -> Value {
-    let entry = |name: &str, hash: &str, size: usize| json!({"size":size,"sha256":hash,"url":format!("/release/baku/files/{hash}/{name}")});
+    let entry = |name: &str, hash: &str, size: usize| json!({"size":size,"sha256":hash,"url":format!("/zerodice0/baku/releases/download/v0.0.0-dev-39/{name}")});
     let mut targets = json!({
         "sha256sums":entry("SHA256SUMS",&format!("{:x}",Sha256::digest(SUMS)),SUMS.len()),
         "sha256sums-sig":entry("SHA256SUMS.sig",&format!("{:x}",Sha256::digest(sig)),sig.len())
@@ -77,7 +77,7 @@ fn signed_update() {
             let downloads = Cell::new(0);
             let run = |options: &Options, manifest: &Value, signature: &[u8]| {
                 options.execute(&|path| {
-                    let bytes = if path == format!("/release/baku/cli/{channel}.json") {
+                    let bytes = if path.ends_with(&format!("/{channel}.json")) {
                         serde_json::to_vec(manifest)?
                     } else if path.ends_with("/SHA256SUMS") {
                         SUMS.as_bytes().to_vec()
