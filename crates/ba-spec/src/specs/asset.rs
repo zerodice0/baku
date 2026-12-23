@@ -348,7 +348,7 @@ Like asset.export this may be submitted as a background job: background: true re
             name: "asset.export".into(),
             category: "asset".into(),
             summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
-            description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nasset.import reads glTF and GLB. asset.load also reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
+            description: "The path's extension sets the format; an explicit format must match it.\nThe native GLB, GLTF and FBX writers carry supported armature skins and shape keys. They write the current pose unless export_animations is true or a frame range is given. OBJ and STL write the current geometry without a skin.\nExporter warnings are surfaced, not dropped.\nasset.import reads glTF and GLB. asset.load also reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
@@ -364,7 +364,7 @@ Like asset.export this may be submitted as a background job: background: true re
                         "type": "string",
                         "enum": ["none", "meshopt", "draco"],
                         "default": "none",
-                        "description": "Mesh compression for .glb and .gltf: EXT_meshopt_compression or KHR_draco_mesh_compression. The reader must support the chosen extension."
+                        "description": "Mesh compression for .glb and .gltf: EXT_meshopt_compression or KHR_draco_mesh_compression. The reader must support the chosen extension. Native exports with skins or shape keys require none."
                     },
                     "objects": {
                         "type": "array",
@@ -379,11 +379,11 @@ Like asset.export this may be submitted as a background job: background: true re
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF and FBX shape keys; USD and Alembic always write them and reject false."
+                        "description": "Write modifier results instead of base meshes. Native GLB and GLTF keep supported skins and shape keys either way, and reject false when other modifiers are present. USD and Alembic reject false."
                     },
                     "export_animations": {
                         "type": "boolean",
-                        "description": "Include animation; omitted uses the exporter default. Rejected for STL."
+                        "description": "Include animation. Native GLB, GLTF and FBX default to the current pose; a frame range turns animation on. Rejected for STL."
                     },
                     "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
                     "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
@@ -460,7 +460,7 @@ pub fn glb() -> CommandSpec {
         name: "export.glb".into(),
         category: "export".into(),
         summary: "Atomically export a native GLB and measure its triangle meshes.".into(),
-        description: "Current frame, Y-up. Counts triangle mesh nodes, emitted POSITION vertices (including seam splits), zero-area triangles and geometric edges with incidence other than two (including boundaries, welded by exact deformed position per node). Bounds use world transforms in the exported scene. In script.run set root; MCP: ba_exec with command and params.".into(),
+        description: "Current frame, Y-up, without animation. Keeps supported armature skins and shape keys. Counts triangle mesh nodes, emitted POSITION vertices (including seam splits), zero-area triangles and geometric edges with incidence other than two (including boundaries, welded by exact position per node). In script.run set root; MCP: ba_exec with command and params.".into(),
         side_effects: "Publishes one .glb after successful QA. Participates in script rollback and snapshot restore.".into(),
         cost_hint: "Linear in exported geometry and embedded assets.".into(),
         params_schema: json!({"type":"object","properties":{

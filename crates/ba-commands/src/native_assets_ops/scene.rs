@@ -1,4 +1,5 @@
 //! The document's objects as a [`Model`], and a [`Model`] as new objects.
+use super::{animation::Affine, deform::Deformations};
 use super::model::{
     Camera, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target, Texture,
     matrix,
@@ -457,20 +458,39 @@ pub fn collect(
     selection: &Selection,
 ) -> Result<(Model, Vec<String>), CommandError> {
     let wanted = wanted(engine, selection)?;
+    collect_deformed(engine, selection, wanted.as_ref(), &mut Deformations::default())
+}
+
+pub(super) fn collect_deformed(
+    engine: &NativeEngine,
+    selection: &Selection,
+    wanted: Option<&HashSet<String>>,
+    deform: &mut Deformations,
+) -> Result<(Model, Vec<String>), CommandError> {
     let mut model = Model::default();
     let mut names = Vec::new();
     let mut materials: HashMap<u64, usize> = HashMap::new();
-    for em in engine.evaluated_meshes()? {
+    for mut em in engine.evaluated_meshes()? {
         let exportable = em.visibility != 0 || em.flags & AUTHORED_HIDDEN != 0;
-        if !exportable || wanted.as_ref().is_some_and(|w| !w.contains(&em.name)) {
+        if !exportable || wanted.is_some_and(|w| !w.contains(&em.name)) {
             continue;
         }
         let object = engine.find(Kind::Object, &em.name).ok();
-        let authored =
-            object.and_then(|object| polygons(engine, object, &em, selection.apply_modifiers));
+        let mut deformation = deform.meshes.get_mut(&em.entity);
+        if let Some(bind) = deformation.as_mut().and_then(|d| d.bind.take()) {
+            em.positions = bind.positions;
+            em.triangles = bind.indices;
+            em.normals = bind.normals;
+            em.corner_normals = bind.corner_normals;
+            em.uvs = bind.uv;
+            em.tri_material = bind.tri_material;
+        }
+        let authored = deformation.is_none().then(|| {
+            object.and_then(|object| polygons(engine, object, &em, selection.apply_modifiers))
+        }).flatten();
         // Unapplied, a mesh object is its base mesh: exported even when its
         // modifiers leave nothing, and absent when the base has no faces.
-        let base = !selection.apply_modifiers
+        let base = deformation.is_none() && !selection.apply_modifiers
             && object.is_some_and(|object| engine.mesh_geometry(object).is_ok());
         let mut mesh = match authored {
             Some(mesh) => mesh,
@@ -478,6 +498,11 @@ pub fn collect(
             None => triangles(&em),
         };
         mesh.transform = em.transform;
+        if let Some(deformation) = deformation {
+            mesh.rig = deformation.rig;
+            mesh.weights = std::mem::take(&mut deformation.weights);
+            mesh.morphs = std::mem::take(&mut deformation.morphs);
+        }
         let slots = match object {
             Some(object) => engine.material_slots(object)?,
             None => Vec::new(),
@@ -500,6 +525,8 @@ pub fn collect(
         names.push(em.name.clone());
         model.meshes.push(mesh);
     }
+    model.rigs = std::mem::take(&mut deform.rigs);
+    model.rig_frames = deform.frames;
     Ok((model, names))
 }
 
@@ -622,22 +649,16 @@ pub fn collect_optics(
 
 /// The motion of the model's objects over a frame range, as one animation.
 /// `mesh_names` names the object of each mesh. Returns whether anything moves.
-pub fn collect_motions(
-    engine: &mut NativeEngine,
+pub(super) fn collect_motions(
     model: &mut Model,
     mesh_names: &[String],
-    span: (i64, i64),
-) -> Result<bool, CommandError> {
-    let samples = super::animation::sample(engine, span)?;
-    let first_frame = i32::try_from(span.0).map_err(|_| {
-        CommandError::new(
-            ErrorCode::ValidationError,
-            "frame_start is outside the frame range",
-        )
-    })?;
+    samples: &[HashMap<String, Affine>],
+    first_frame: i32,
+) -> bool {
     let targets = (mesh_names
         .iter()
         .enumerate()
+        .filter(|(i, _)| model.meshes[*i].rig.is_none())
         .map(|(i, name)| (Target::Mesh(i), name)))
     .chain(
         model
@@ -682,7 +703,7 @@ pub fn collect_motions(
         model.animations = vec!["Animation".to_owned()];
         model.motions = motions;
     }
-    Ok(moving)
+    moving
 }
 pub struct BuildOptions {
     pub merge_vertices: bool,

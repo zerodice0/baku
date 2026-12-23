@@ -1,4 +1,4 @@
-use super::{CustomAttributeNote, ExportOptions, MaterialNotes, MeshNote, compute_tangents, stats};
+use super::{CustomAttributeNote, ExportOptions, MaterialNotes, MeshDeformationNote, MeshNote, compute_tangents, stats};
 use anyhow::{Context, Result, ensure};
 use ba_scene_graph::{Entity, Id, Mesh};
 use glam::{DMat3, DVec3, Vec3};
@@ -8,6 +8,7 @@ use std::{collections::{BTreeMap, hash_map::Entry}, hash::Hasher, ops::Range};
 
 pub(super) struct Accessor {
     pub name: Option<String>,
+    pub morph: bool,
     pub len: usize,
     pub json: Value,
 }
@@ -92,7 +93,7 @@ struct Transform {
 }
 
 fn attribute(
-    bin: &mut Vec<u8>, name: String, values: impl IntoIterator<Item = f32>,
+    bin: &mut Vec<u8>, name: Option<String>, values: impl IntoIterator<Item = f32>,
     count: usize, kind: &str, bounds: bool,
 ) -> Result<Accessor> {
     let start = bin.len();
@@ -112,7 +113,7 @@ fn attribute(
         accessor["min"] = json!(min);
         accessor["max"] = json!(max);
     }
-    Ok(Accessor { name: Some(name), len: bin.len() - start, json: accessor })
+    Ok(Accessor { morph: name.is_none(), name, len: bin.len() - start, json: accessor })
 }
 
 struct Input<'a> {
@@ -121,6 +122,9 @@ struct Input<'a> {
     transform: Transform,
     normals: bool,
     tangents: bool,
+    deformation: Option<&'a MeshDeformationNote>,
+    joint_sets: usize,
+    joint_short: bool,
 }
 
 impl Input<'_> {
@@ -128,7 +132,7 @@ impl Input<'_> {
         &self, out: &mut Prepared, weld: Option<&mut stats::Weld>, slot: usize,
         faces: impl ExactSizeIterator<Item = usize>, has_normal_texture: bool, tangent_uv: usize,
     ) -> Result<Primitive> {
-        let Self { mesh, layers, transform, normals: push_normals, tangents } = self;
+        let Self { mesh, layers, transform, normals: push_normals, tangents, .. } = self;
         let corners = faces.len() * 3;
         let capacity = corners.min(mesh.positions.len());
         let mut positions = Vec::with_capacity(capacity);
@@ -137,6 +141,7 @@ impl Input<'_> {
         let mut colors_out: Vec<Vec<[f32; 4]>> = layers.colors.iter().map(|_| Vec::with_capacity(capacity)).collect();
         let mut custom_out: Vec<Vec<f32>> = layers.custom.iter().map(|a| Vec::with_capacity(capacity * a.width)).collect();
         let mut indices = Vec::with_capacity(corners);
+        let mut sources = Vec::with_capacity(if self.deformation.is_some() { capacity } else { 0 });
         let corner_normals = *push_normals && mesh.corner_normals;
         let seams = corner_normals || !layers.uv.is_empty() || !layers.colors.is_empty() || !layers.custom.is_empty();
         let mut seen = FxHashMap::<(u32, u64), u32>::default();
@@ -157,6 +162,9 @@ impl Input<'_> {
                     let index = u32::try_from(positions.len())?;
                     let world = transform.linear * DVec3::from_array(p.map(f64::from)) + transform.translation;
                     positions.push(world.as_vec3().to_array());
+                    if self.deformation.is_some() {
+                        sources.push(v as usize);
+                    }
                     if *push_normals {
                         let n = mesh.normals[if mesh.corner_normals { c } else { v as usize }];
                         let n = transform.normal_matrix * DVec3::from_array(n.map(f64::from));
@@ -214,36 +222,81 @@ impl Input<'_> {
         }
         drop((seen, representatives, vertices));
         if let Some(weld) = weld {
-            out.stats.primitive(weld, &positions, &indices);
+            let posed = self.deformation
+                .filter(|d| d.posed.len() == mesh.positions.len())
+                .map(|d| sources.iter().map(|&v| {
+                    (transform.linear * DVec3::from_array(d.posed[v].map(f64::from)) + transform.translation)
+                        .as_vec3().to_array()
+                }).collect::<Vec<_>>());
+            out.stats.primitive(weld, posed.as_deref().unwrap_or(&positions), &indices);
         }
         let start = out.bytes.len();
         let mut accessors = Vec::with_capacity(4 + uvs_out.len() + colors_out.len() + custom_out.len());
         let tan = (*tangents || has_normal_texture) && !normals.is_empty() && !uvs_out.is_empty();
         let mut floats = |name, values: &[[f32; 3]], bounds| {
-            attribute(&mut out.bytes, name, values.iter().flatten().copied(), values.len(), "VEC3", bounds)
+            attribute(&mut out.bytes, Some(name), values.iter().flatten().copied(), values.len(), "VEC3", bounds)
         };
         accessors.push(floats("POSITION".into(), &positions, true)?);
         if !normals.is_empty() {
             accessors.push(floats("NORMAL".into(), &normals, false)?);
         }
         for (i, layer) in uvs_out.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
-            accessors.push(attribute(&mut out.bytes, format!("TEXCOORD_{i}"), layer.iter().flatten().copied(), layer.len(), "VEC2", false)?);
+            accessors.push(attribute(&mut out.bytes, Some(format!("TEXCOORD_{i}")), layer.iter().flatten().copied(), layer.len(), "VEC2", false)?);
         }
         for (i, layer) in colors_out.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
-            accessors.push(attribute(&mut out.bytes, format!("COLOR_{i}"), layer.iter().flatten().copied(), layer.len(), "VEC4", false)?);
+            accessors.push(attribute(&mut out.bytes, Some(format!("COLOR_{i}")), layer.iter().flatten().copied(), layer.len(), "VEC4", false)?);
         }
         for (attr, values) in layers.custom.iter().zip(&custom_out).filter(|(_, v)| !v.is_empty()) {
             let kind = ["SCALAR", "VEC2", "VEC3", "VEC4"][attr.width - 1];
-            accessors.push(attribute(&mut out.bytes, attr.name.clone(), values.iter().copied(), values.len() / attr.width, kind, false)?);
+            accessors.push(attribute(&mut out.bytes, Some(attr.name.clone()), values.iter().copied(), values.len() / attr.width, kind, false)?);
         }
         if tan && let Some(uvs) = uvs_out.get(tangent_uv) && uvs.len() == positions.len() {
             let tangents = compute_tangents(&positions, &normals, uvs, &indices);
-            accessors.push(attribute(&mut out.bytes, "TANGENT".into(), tangents.iter().flatten().copied(), tangents.len(), "VEC4", false)?);
+            accessors.push(attribute(&mut out.bytes, Some("TANGENT".into()), tangents.iter().flatten().copied(), tangents.len(), "VEC4", false)?);
+        }
+        if let Some(deformation) = self.deformation {
+            for set in 0..self.joint_sets {
+                let start = out.bytes.len();
+                let pairs = |v: usize| {
+                    (set * 4..set * 4 + 4)
+                        .map(move |i| deformation.influences[v].get(i).copied().unwrap_or_default())
+                };
+                for (joint, _) in sources.iter().flat_map(|&v| pairs(v)) {
+                    if self.joint_short {
+                        out.bytes.extend_from_slice(&(joint as u16).to_le_bytes());
+                    } else {
+                        out.bytes.push(joint as u8);
+                    }
+                }
+                let component = if self.joint_short { 5123 } else { 5121 };
+                accessors.push(Accessor {
+                    name: Some(format!("JOINTS_{set}")),
+                    morph: false,
+                    len: out.bytes.len() - start,
+                    json: json!({"bufferView":0,"componentType":component,"count":sources.len(),"type":"VEC4"}),
+                });
+                accessors.push(attribute(
+                    &mut out.bytes, Some(format!("WEIGHTS_{set}")),
+                    sources.iter().flat_map(|&v| pairs(v).map(|(_, weight)| weight)),
+                    sources.len(), "VEC4", false,
+                )?);
+            }
+            // Vertices only weld with the same source position index, so every
+            // split corner inherits that position's weights and key offsets.
+            for offsets in &deformation.morphs {
+                accessors.push(attribute(
+                    &mut out.bytes, None,
+                    sources.iter().flat_map(|&v| {
+                        (transform.linear * DVec3::from_array(offsets[v].map(f64::from))).as_vec3().to_array()
+                    }),
+                    sources.len(), "VEC3", true,
+                )?);
+            }
         }
         for i in &indices {
             out.bytes.extend_from_slice(&i.to_le_bytes());
         }
-        accessors.push(Accessor { name: None, len: size_of_val(indices.as_slice()), json: json!({"bufferView":0,"componentType":5125,"count":indices.len(),"type":"SCALAR"}) });
+        accessors.push(Accessor { name: None, morph: false, len: size_of_val(indices.as_slice()), json: json!({"bufferView":0,"componentType":5125,"count":indices.len(),"type":"SCALAR"}) });
         Ok(Primitive { slot, uv: !uvs_out.is_empty(), bytes: start..out.bytes.len(), accessors })
     }
 }
@@ -267,6 +320,20 @@ pub(super) fn prepare(
             (1..=4).contains(&a.width) && a.values.len() == corners.saturating_mul(a.width) && !a.name.is_empty()
         }).collect(),
     };
+    let deformation = note.map(|note| &note.deformation)
+        .filter(|d| !d.influences.is_empty() || !d.morphs.is_empty());
+    let (mut joint_sets, mut joint_short) = (0, false);
+    if let Some(d) = deformation {
+        ensure!(d.influences.is_empty() || d.influences.len() == mesh.positions.len(), "invalid skin weight count");
+        ensure!(d.morphs.iter().all(|morph| morph.len() == mesh.positions.len()), "invalid morph vertex count");
+        for weights in &d.influences {
+            joint_sets = joint_sets.max(weights.len().div_ceil(4));
+            for &(joint, _) in weights {
+                ensure!(joint <= u32::from(u16::MAX), "glTF skin exceeds 65,536 joints");
+                joint_short |= joint > u32::from(u8::MAX);
+            }
+        }
+    }
     let single = mesh.tri_material.is_empty() || mesh.tri_material.iter().all(|&s| s == mesh.tri_material[0]);
     let mut groups = BTreeMap::<u32, Vec<usize>>::new();
     let single_slot = mesh.tri_material.first().copied().unwrap_or_default();
@@ -288,7 +355,7 @@ pub(super) fn prepare(
     let capacity = corners.saturating_mul(4).saturating_add(mesh.positions.len().min(corners).saturating_mul(vertex_stride));
     let mut out = Prepared { bytes: Vec::with_capacity(capacity), primitives: Vec::with_capacity(groups.len().max(1)), stats: stats::Stats::default() };
     let input = Input {
-        mesh, layers, normals: push_normals, tangents: options.tangents,
+        mesh, layers, normals: push_normals, tangents: options.tangents, deformation, joint_sets, joint_short,
         transform: Transform { linear, normal_matrix: linear.inverse().transpose(), translation: col(3), order: if det < 0. { [0, 2, 1] } else { [0, 1, 2] } },
     };
     let mut weld = with_stats.then(|| stats::Weld::new(mesh.positions.len().min(corners), corners));

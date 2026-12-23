@@ -234,6 +234,15 @@ impl NativeEngine {
     /// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
     /// or space it does not know, a missing target, or a transform that is no number.
     pub fn evaluated_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
+        self.evaluated_bones(armature, false)
+    }
+
+    /// The same evaluated armature space, with the bones in their rest pose.
+    pub fn evaluated_rest_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
+        self.evaluated_bones(armature, true)
+    }
+
+    fn evaluated_bones(&self, armature: Handle, at_rest: bool) -> Result<EvaluatedPose> {
         let object = self.value(armature)?;
         let data = object
             .follow("data")
@@ -273,7 +282,7 @@ impl NativeEngine {
         if bones.len() != frame.bones.len() {
             return Err(unsolved(name, "the evaluator returned another bone count"));
         }
-        let rest = data.int("flag") & ARM_RESTPOS != 0;
+        let rest = at_rest || data.int("flag") & ARM_RESTPOS != 0;
         Ok(EvaluatedPose {
             world: frame.world,
             bones: bones

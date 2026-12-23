@@ -3054,25 +3054,231 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
     let geometry = engine.mesh_geometry(strip).unwrap();
     let heights: Vec<f32> = geometry.positions.iter().map(|p| p[2]).collect();
     assert_eq!(heights, [0., 0., 2., 2.]);
-    // Exported, the mesh is written in its pose and the result says the skin is not.
     let out = dir.path().join("out.glb");
     let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
-    let warnings = exported["warnings"].as_array().unwrap();
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("skin")),
-        "{warnings:?}"
-    );
-    let read = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
-    assert_eq!(read.triangle_count(), 2);
-    assert!(read.skins.is_empty());
-    let top = read.meshes[0]
-        .positions
-        .iter()
-        .map(|p| p[2])
-        .fold(0f32, f32::max);
-    assert!((top - 2.).abs() < 1e-5, "{top}");
+    assert!(exported.get("warnings").is_none(), "{exported}");
+    let read = ::gltf::Gltf::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    assert_eq!(read.skins().next().unwrap().joints().count(), 2);
+}
+
+fn check_skin_frame(
+    gltf: &::gltf::Gltf,
+    sample: Option<usize>,
+    expected: &[[f32; 3]],
+    y_up: bool,
+) {
+    use ::gltf::animation::util::ReadOutputs::*;
+    use glam::{Mat4, Quat, Vec3};
+    let blob = |_: ::gltf::Buffer<'_>| gltf.blob.as_deref();
+    let mesh = gltf.nodes().find(|n| n.name() == Some("Strip") && n.mesh().is_some()).unwrap();
+    assert_eq!(mesh.transform().matrix(), Mat4::IDENTITY.to_cols_array_2d());
+    let skin = mesh.skin().unwrap();
+    let mut trs: Vec<_> = gltf.nodes().map(|node| node.transform().decomposed()).collect();
+    let mut morph: Vec<_> = mesh.mesh().unwrap().weights().unwrap_or_default().to_vec();
+    if let Some(sample) = sample {
+        let anim = gltf.animations().next().expect("sampled animation");
+        let mut shared = None;
+        for channel in anim.channels() {
+            let node = channel.target().node().index();
+            let input = channel.sampler().input().index();
+            assert_eq!(*shared.get_or_insert(input), input);
+            match channel.reader(blob).read_outputs().unwrap() {
+                Translations(values) => trs[node].0 = values.into_iter().nth(sample).unwrap(),
+                Rotations(values) => trs[node].1 = values.into_f32().nth(sample).unwrap(),
+                Scales(values) => trs[node].2 = values.into_iter().nth(sample).unwrap(),
+                MorphTargetWeights(values) => {
+                    let count = morph.len();
+                    assert_eq!(node, mesh.index());
+                    morph = values.into_f32().skip(sample * count).take(count).collect();
+                }
+            }
+        }
+    }
+    let mut parents = vec![None; trs.len()];
+    for node in gltf.nodes() {
+        for child in node.children() { parents[child.index()] = Some(node.index()); }
+    }
+    let world = |mut node: usize| {
+        let local = |i: usize| {
+            let (t, r, s) = trs[i];
+            Mat4::from_scale_rotation_translation(Vec3::from(s), Quat::from_array(r), Vec3::from(t))
+        };
+        let mut matrix = local(node);
+        while let Some(parent) = parents[node] { matrix = local(parent) * matrix; node = parent; }
+        matrix
+    };
+    let matrices: Vec<_> = skin.joints().zip(skin.reader(blob).read_inverse_bind_matrices().unwrap())
+        .map(|(joint, ibm)| world(joint.index()) * Mat4::from_cols_array_2d(&ibm)).collect();
+    let mut actual = Vec::new();
+    for primitive in mesh.mesh().unwrap().primitives() {
+        let read = primitive.reader(blob);
+        let offsets: Vec<_> = read.read_morph_targets().map(|(positions, _, _)| positions.unwrap().collect::<Vec<_>>()).collect();
+        let points = read.read_positions().unwrap();
+        let joints = read.read_joints(0).unwrap().into_u16();
+        let weights = read.read_weights(0).unwrap().into_f32();
+        for (i, ((p, joints), weights)) in points.zip(joints).zip(weights).enumerate() {
+            assert!((weights.into_iter().sum::<f32>() - 1.).abs() < 1e-6);
+            let mut p = Vec3::from(p);
+            for (offsets, weight) in offsets.iter().zip(&morph) { p += Vec3::from(offsets[i]) * *weight; }
+            actual.push(joints.into_iter().zip(weights).map(|(joint, weight)| matrices[joint as usize].transform_point3(p) * weight).sum::<Vec3>());
+        }
+    }
+    let expected: Vec<_> = expected.iter().map(|&[x,y,z]| if y_up { Vec3::new(x,z,-y) } else { Vec3::new(x,y,z) }).collect();
+    assert!(actual.iter().all(|a| expected.iter().any(|e| a.distance(*e) < 1e-4)), "{actual:?} != {expected:?}");
+    assert!(expected.iter().all(|e| actual.iter().any(|a| a.distance(*e) < 1e-4)), "{actual:?} != {expected:?}");
+}
+
+fn world_strip(engine: &NativeEngine) -> Vec<[f32; 3]> {
+    let mesh = engine.evaluated_mesh_named("Strip").unwrap();
+    let world = model::matrix(&mesh.transform);
+    mesh.positions.into_iter().map(|p| world.transform_point3(glam::Vec3::from(p)).to_array()).collect()
+}
+
+fn add_test_skin(engine: &mut NativeEngine, dir: &Path) -> (Handle, Handle) {
+    let path = dir.join("source.gltf");
+    std::fs::write(&path, skinned_gltf()).unwrap();
+    run(engine, "asset.import", json!({"path":text(&path)})).unwrap();
+    (engine.find(Kind::Object, "Strip").unwrap(), engine.find(Kind::Object, "Rig").unwrap())
+}
+
+fn pose_channel(engine: &mut NativeEngine, rig: Handle, name: &str) -> Handle {
+    let pose = engine.ensure_object_pose(rig).unwrap().unwrap();
+    engine.collection_items(pose, "bones").unwrap().into_iter()
+        .find(|&handle| engine.value(handle).unwrap().string("name") == name)
+        .unwrap()
+}
+
+#[test]
+fn gltf_export_preserves_animated_skin_and_shape_key_in_world_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    engine.set_json(cube, "name", json!("Tip")).unwrap();
+    let (strip, rig) = add_test_skin(&mut engine, dir.path());
+    engine.set_vec(rig, "location", &[1.3,-0.7, 2.]).unwrap();
+    engine.set_json(rig, "rotation_mode", json!("XYZ")).unwrap();
+    engine.set_vec(rig, "rotation_euler", &[0.37, 0.48, 0.25]).unwrap();
+    engine.vertex_group_assign(strip, "Root", &[1], &[0.], 0).unwrap();
+    engine.shape_key_add(strip, "Basis", false).unwrap();
+    let shape = engine.shape_key_add(strip, "Lift", false).unwrap();
+    engine.set_json(shape, "slider_max", json!(0.65)).unwrap();
+    let p = engine.key_block_points(shape).unwrap()[3];
+    engine.key_block_set_point(shape, 3, [p[0] + 0.15, p[1] - 0.2, p[2] + 0.75]).unwrap();
+    let muted = engine.shape_key_add(strip, "Muted", false).unwrap();
+    engine.key_block_set_point(muted, 3, [10., 10., 10.]).unwrap();
+    engine.set_json(muted, "value", json!(0.7)).unwrap();
+    engine.set_json(muted, "mute", json!(true)).unwrap();
+    let root = pose_channel(&mut engine, rig, "Root");
+    let tip = pose_channel(&mut engine, rig, "Tip");
+    engine.set_json(root, "rotation_mode", json!("XYZ")).unwrap();
+    for (frame, lift) in [(1., 0.), (5., 1.)] {
+        engine.set_vec(root, "rotation_euler", &[lift * 0.15, -lift * 0.3, lift * 0.2]).unwrap();
+        engine.keyframe_insert(root, "rotation_euler", -1, Some(frame)).unwrap();
+        engine.set_vec(tip, "location", &[lift, -lift * 0.2, lift * 0.3]).unwrap();
+        engine.keyframe_insert(tip, "location", -1, Some(frame)).unwrap();
+        engine.set_json(shape, "value", json!(lift * 0.8)).unwrap();
+        engine.keyframe_insert(shape, "value", -1, Some(frame)).unwrap();
+    }
+    engine.frame_set(3).unwrap();
+    let before = engine.exact_save().to_vec();
+    let qa = dir.path().join("qa.glb");
+    let report = run(&mut engine, "export.glb", json!({"path":text(&qa),"objects":["Strip"],"apply_modifiers":false})).unwrap();
+    let qa_bytes = std::fs::read(qa).unwrap();
+    let qa = ::gltf::Gltf::from_slice(&qa_bytes).unwrap();
+    assert_eq!(qa.animations().count(), 0);
+    assert_eq!(report["bytes"], qa_bytes.len());
+    let container = gltf::container(&qa_bytes).unwrap();
+    assert_eq!(container.json["meshes"][0]["extras"]["targetNames"], json!(["Lift", "Muted"]));
+    check_skin_frame(&qa, None, &world_strip(&engine), true);
+    let path = dir.path().join("skin.glb");
+    let exported = run(&mut engine, "asset.export", json!({"path":text(&path),"objects":["Strip","Tip"],"frame_start":1,"frame_end":5,"export_yup":false})).unwrap();
+    assert!(exported.get("warnings").is_none(), "{exported}");
+    assert_eq!(engine.exact_save(), before);
+    assert_eq!(engine.frame(), 3);
+    let bytes = std::fs::read(path).unwrap();
+    let doc = ::gltf::Gltf::from_slice(&bytes).unwrap();
+    assert_eq!(doc.nodes().filter(|n| n.name() == Some("Tip")).count(), 2);
+    assert_eq!(doc.animations().count(), 1);
+    assert!(doc.animations().next().unwrap().channels().any(|channel| {
+        channel.target().property() == ::gltf::animation::Property::MorphTargetWeights
+    }));
+    for (i, frame) in [(0, 1), (2, 3), (4, 5)] {
+        engine.frame_set(frame).unwrap();
+        check_skin_frame(&doc, Some(i), &world_strip(&engine), false);
+    }
+
+    let data = engine.ptr(strip, "data").unwrap().unwrap();
+    let keys = engine.ptr(data, "key").unwrap().unwrap();
+    engine.set_json(keys, "use_relative", json!(false)).unwrap();
+    engine.set_json(keys, "eval_time", json!(15.)).unwrap();
+    let path = dir.path().join("absolute.glb");
+    run(&mut engine, "export.glb", json!({"path":text(&path),"objects":["Strip"]})).unwrap();
+    let read = ::gltf::Gltf::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    check_skin_frame(&read, None, &world_strip(&engine), true);
+}
+
+#[test]
+fn gltf_export_carries_mirrored_weights_without_changing_static_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let (strip, rig) = add_test_skin(&mut engine, dir.path());
+    let modifier = engine.find_modifier(strip, "Armature").unwrap();
+    engine.remove_modifier(strip, modifier).unwrap();
+    engine.create_modifier(strip, "MIRROR", "Mirror weights").unwrap();
+    let modifier = engine.create_modifier(strip, "ARMATURE", "Armature").unwrap();
+    engine.set_ptr(modifier, "object", Some(rig)).unwrap();
+    let tip = pose_channel(&mut engine, rig, "Tip");
+    engine.set_vec(tip, "location", &[0.1, 0.3, 0.2]).unwrap();
+    let baseline = dir.path().join("static.glb");
+    run(&mut engine, "asset.export", json!({"path":text(&baseline),"objects":["Cube"]})).unwrap();
+    let path = dir.path().join("mirror.glb");
+    let result = run(&mut engine, "asset.export", json!({"path":text(&path),"objects":["Cube","Strip"]})).unwrap();
+    assert!(result.get("warnings").is_none(), "{result}");
+    let bytes = std::fs::read(path).unwrap();
+    let doc = ::gltf::Gltf::from_slice(&bytes).unwrap();
+    let expected = world_strip(&engine);
+    assert!(expected.len() > 4, "{expected:?}");
+    check_skin_frame(&doc, None, &expected, true);
+    let static_data = |doc: &::gltf::Gltf| {
+        let primitive = doc.nodes().find(|n| n.name() == Some("Cube")).unwrap().mesh().unwrap().primitives().next().unwrap();
+        let contents = |a: ::gltf::Accessor<'_>| {
+            let view = a.view().unwrap();
+            let offset = view.offset();
+            doc.blob.as_ref().unwrap()[offset..offset + view.length()].to_vec()
+        };
+        primitive.attributes().map(|(_, a)| a).chain(primitive.indices()).map(contents).collect::<Vec<_>>()
+    };
+    let baseline = ::gltf::Gltf::from_slice(&std::fs::read(baseline).unwrap()).unwrap();
+    assert_eq!(static_data(&doc), static_data(&baseline));
+    let path = dir.path().join("compressed.glb");
+    for compression in ["draco", "meshopt"] {
+        let error = run(&mut engine, "asset.export", json!({"path":text(&path),"gltf_compression":compression})).unwrap_err();
+        assert!(error.message.contains("does not support skins or morph targets"));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn gltf_export_keeps_the_skin_and_shape_key_of_a_mesh_subdivided_after_its_armature() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = factory();
+    let (strip, _) = add_test_skin(&mut engine, dir.path());
+    engine.create_modifier(strip, "SUBSURF", "Smooth").unwrap();
+    engine.shape_key_add(strip, "Basis", false).unwrap();
+    let shape = engine.shape_key_add(strip, "Lean", false).unwrap();
+    let p = engine.key_block_points(shape).unwrap()[3];
+    engine.key_block_set_point(shape, 3, [p[0] + 0.6, p[1], p[2] + 0.4]).unwrap();
+    engine.set_json(shape, "value", json!(1.)).unwrap();
+    let path = dir.path().join("smooth.glb");
+    let result = run(&mut engine, "asset.export", json!({"path":text(&path),"objects":["Strip"]})).unwrap();
+    assert_eq!(result["warnings"], json!([
+        "'Strip': modifier 'Smooth' (SUBSURF) follows the Armature and was applied before skinning; bent areas are approximate"
+    ]));
+    let doc = ::gltf::Gltf::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    // The rig was never posed. It deforms nothing, so the subdivided surface is exact.
+    let expected = world_strip(&engine);
+    assert!(expected.len() > 4, "{expected:?}");
+    check_skin_frame(&doc, None, &expected, true);
 }
 
 /// A strip one metre wide and high, in centimetres with Y up, bound to a root

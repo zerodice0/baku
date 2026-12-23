@@ -384,7 +384,7 @@ pub fn run_export(dir: &Path, cmd: &str, path: &Path) -> Result<Value> {
     if cmd == "session.save" {
         document::save(dir, &json!({ "path": path }))
     } else {
-        ba_native_script::execute(dir, "export.glb", &json!({ "path": path }))
+        document::export_glb(dir, &json!({ "path": path }))
     }
 }
 
@@ -489,6 +489,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         }
         "session.open" => document::open(dir, p),
         "session.save" => document::save(dir, p),
+        "export.glb" => document::export_glb(dir, p),
         "session.reset" => document::reset(dir, p),
         "session.shutdown" => {
             warm::stop(dir);
@@ -883,6 +884,7 @@ fn move_to_daemon(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
     // Use the original clean save only when it is byte-for-byte the
     // checkpoint. Otherwise the checkpoint is the store's document for the
     // life of the daemon's session; never overwrite an edited project file.
+    let objects = document::object_count(&checkpoint, &state)?;
     let source = state["settings"]["filepath"].as_str().map(Path::new);
     let clean = state["settings"]["clean_revision"] == state["revision"];
     let stored = dir.join(store::DOCUMENT);
@@ -928,10 +930,7 @@ fn move_to_daemon(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
                 "script.run",
                 json!({"code":document::RESTORE_SELECTION,"params":state}),
             )?;
-            ensure!(
-                restored["result"] == state["entities"],
-                "checkpoint object count changed"
-            );
+            ensure!(restored["result"] == objects, "checkpoint object count changed");
             store::assign(
                 dir,
                 &store::Daemon {

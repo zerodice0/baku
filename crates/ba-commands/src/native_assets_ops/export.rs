@@ -7,7 +7,7 @@
 //! polygon model, FBX with its images embedded. USD and Alembic have no native writer and are refused
 //! by name, as is anything else this writer would silently drop.
 use super::{
-    NativeContext, animation, draco, elapsed_ms, failed, fbx,
+    NativeContext, animation, deform, draco, elapsed_ms, failed, fbx,
     files::{Output, Payload, same_file, stage_beside},
     flag, gltf, invalid, meshopt,
     names, obj, required_text,
@@ -2463,8 +2463,9 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
     }
 }
 
-/// Write the evaluated frame as a GLB beside `destination`; returns the staged
-/// file, `ba_core::glb`'s measurements and the names of the entities written.
+type StagedGlb = (tempfile::TempPath, Value, Vec<String>, Vec<(usize, ba_scene_graph::Id)>);
+
+/// Write geometry beside `destination`, retaining the chosen glTF mesh-node indices.
 fn stage_glb(
     engine: &NativeEngine,
     files: &dyn super::files::FileHost,
@@ -2472,7 +2473,8 @@ fn stage_glb(
     destination: &Path,
     warnings: &mut Vec<String>,
     params: &GltfParams,
-) -> Result<(tempfile::TempPath, Value, Vec<String>), CommandError> {
+    deform: &mut deform::Deformations,
+) -> Result<StagedGlb, CommandError> {
     let error = |e: anyhow::Error| failed(format!("glTF export failed: {e:#}"));
     let snapshot = engine.snapshot();
     let name_of = |name| {
@@ -2494,6 +2496,27 @@ fn stage_glb(
         scene
             .lights
             .retain(|_, light| kept.contains_key(&light.entity));
+    }
+    let mut posed = HashMap::new();
+    // Use the current frame's visibility, identity and transform, replacing
+    // only the chosen mesh's geometry with its private bind evaluation.
+    for (&id, d) in &mut deform.meshes {
+        if let Some(entity) = scene.entities.get_mut(&id)
+            && let Some(mesh) = d.bind.take()
+        {
+            if let Some(current) = scene.meshes.get(&entity.geometry)
+                && current.indices == mesh.indices
+                && current.positions.len() == mesh.positions.len()
+            {
+                posed.insert(id, current.positions.clone());
+            }
+            let mut geom = u128::from_le_bytes(id);
+            while scene.meshes.contains_key(&geom.to_le_bytes()) {
+                geom = geom.wrapping_add(1);
+            }
+            entity.geometry = geom.to_le_bytes();
+            scene.meshes.insert(entity.geometry, mesh);
+        }
     }
     // The evaluated frame carries a mesh's material slot table; a script that
     // appends a material to the mesh data leaves the object's slot table alone,
@@ -2533,6 +2556,8 @@ fn stage_glb(
     }
     // What the writer makes a node of: a triangle mesh, a camera or a light.
     let mut written = Vec::new();
+    let mut mesh_nodes = Vec::new();
+    let mut index = 0;
     for entity in scene.entities.values() {
         let drawn = entity.geometry != [0; 16]
             && scene
@@ -2542,8 +2567,14 @@ fn stage_glb(
         let camera = params.cameras && scene.cameras.values().any(|c| c.entity == entity.id);
         let light = params.lights && scene.lights.values().any(|l| l.entity == entity.id);
         let name = name_of(entity.name);
-        if (entity.visibility != 0 || entity.flags & 1 != 0)
-            && (drawn || camera || light)
+        let visible = entity.visibility != 0 || entity.flags & 1 != 0;
+        if drawn && visible {
+            if deform.meshes.contains_key(&entity.id) {
+                mesh_nodes.push((index, entity.id));
+            }
+            index += 1;
+        }
+        if visible && (drawn || camera || light)
             && !name.is_empty()
         {
             written.push(name);
@@ -2562,8 +2593,15 @@ fn stage_glb(
             }
         }
     }
-    let (entities, uv_names, active_uv) =
+    let (mut entities, uv_names, active_uv) =
         build_entity_notes(engine, &scene, &name_of, params, warnings)?;
+    for &(_, id) in &mesh_nodes {
+        let Some(d) = deform.meshes.get_mut(&id) else { continue; };
+        let note = &mut entities.entry(id).or_default().mesh.get_or_insert_with(MeshNote::default).deformation;
+        note.posed = posed.remove(&id).unwrap_or_default();
+        note.influences = std::mem::take(&mut d.weights);
+        note.morphs = d.morphs.iter_mut().map(|m| std::mem::take(&mut m.offsets)).collect();
+    }
     let notes = if params.materials {
         material_notes(
             engine,
@@ -2597,7 +2635,7 @@ fn stage_glb(
     let staged = stage_beside(destination)?;
     let report = ba_core::glb::export_with(&scene, &staged, true, notes, entities, options)
         .map_err(error)?;
-    Ok((staged, report, written))
+    Ok((staged, report, written, mesh_nodes))
 }
 
 fn violations(receipt: &Value, budget: &Map<String, Value>) -> Vec<Value> {
@@ -2770,28 +2808,32 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         ));
     }
     let mut warnings = Vec::new();
-    // No native writer carries a skin: what an armature deforms is written as it stands.
-    for name in scene::object_names(ctx.engine) {
-        let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(&name));
-        let rigged = chosen
-            && ctx.engine.find(Kind::Object, &name).is_ok_and(|object| {
-                ctx.engine.modifiers(object).is_ok_and(|modifiers| {
-                    modifiers.iter().any(|&modifier| {
-                        ctx.engine
-                            .modifier_kind(modifier)
-                            .is_ok_and(|kind| kind == "ARMATURE")
+    // OBJ and STL still write the current geometry, not its skin.
+    if matches!(format, Format::Obj | Format::Stl) {
+        for name in scene::object_names(ctx.engine) {
+            let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(&name));
+            let rigged = chosen
+                && ctx.engine.find(Kind::Object, &name).is_ok_and(|object| {
+                    ctx.engine.modifiers(object).is_ok_and(|modifiers| {
+                        modifiers.iter().any(|&modifier| {
+                            ctx.engine.modifier_kind(modifier).is_ok_and(|kind| kind == "ARMATURE")
+                        })
                     })
-                })
-            });
-        if rigged {
-            warnings.push(format!(
-                "'{name}': its skin is not exported; the mesh is written in its current pose"
-            ));
+                });
+            if rigged {
+                warnings.push(format!(
+                    "'{name}': its skin is not exported; the mesh is written in its current pose"
+                ));
+            }
         }
     }
     if !qa && animations.is_none() && !animate && !ctx.engine.items(Kind::Action).is_empty() {
         warnings.push(
-            "animation is not exported: the native writers write the current frame".to_owned(),
+            if is_gltf || format == Format::Fbx {
+                "animation is not exported: use export_animations: true or pass a frame range to include it".to_owned()
+            } else {
+                "animation is not exported: the native writers write the current frame".to_owned()
+            },
         );
     }
 
@@ -2808,37 +2850,49 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(*name));
                 chosen
                     && ctx.engine.find(Kind::Object, name).is_ok_and(|object| {
-                        let keyed = ctx.engine.value(object).is_ok_and(|v| {
-                            v.follow("data")
-                                .is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") != 0)
-                        });
-                        keyed || ctx.engine.modifiers(object).is_ok_and(|m| !m.is_empty())
+                        ctx.engine.modifiers(object).is_ok_and(|modifiers| {
+                            modifiers.iter().any(|&m| {
+                                ctx.engine.modifier_kind(m).is_ok_and(|kind| kind != "ARMATURE")
+                            })
+                        })
                     })
             });
             if let Some(name) = evaluated {
                 return Err(unsupported(
                     format!(
-                        "The native glTF writer exports evaluated geometry: it cannot leave the modifiers and shape keys of '{name}' unapplied"
+                        "The native glTF writer exports evaluated geometry: it cannot leave the modifiers of '{name}' unapplied"
                     ),
                     "Omit apply_modifiers, or export to .fbx, .obj or .stl to keep the base meshes.",
                 ));
             }
         }
         let gltf_params = parse_gltf_params(params)?;
-        let (staged, report, written) = stage_glb(
+        let mut deformation = deform::collect(ctx.engine, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
+        if compression != "none" && !deformation.meshes.is_empty() {
+            return Err(unsupported(
+                format!("glTF {compression} compression does not support skins or morph targets"),
+                "Use gltf_compression: 'none' to export the deformation.",
+            ));
+        }
+        let samples = if animate {
+            deformation.sample(ctx.engine, span, &mut warnings)?
+        } else {
+            Vec::new()
+        };
+        let (staged, mut report, written, mesh_nodes) = stage_glb(
             ctx.engine,
             &*ctx.files,
             wanted.as_ref(),
             &path,
             &mut warnings,
             &gltf_params,
+            &mut deformation,
         )?;
         objects = written;
-        if qa {
+        if qa && mesh_nodes.is_empty() {
             if report["triangles"].as_u64() == Some(0) {
                 return Err(failed("GLB export: no triangles in exported scene"));
             }
-            let mut report = report;
             report["path"] = json!(path);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
@@ -2856,18 +2910,29 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let mut bin = container.bin.take().unwrap_or_default();
         // Textures are resized before the geometry is compressed: a
         // compressed file's views cannot be moved.
-        let mut rewritten = false;
-        if animate {
-            match animation::write(ctx.engine, &mut container.json, &mut bin, span)? {
-                Some(notes) => {
-                    warnings.extend(notes);
-                    rewritten = true;
-                }
-                None => warnings.push(format!(
-                    "no object moves between frames {} and {}: no animation was written",
+        let mut rewritten = !mesh_nodes.is_empty();
+        if animate || rewritten {
+            let animated = animation::write(
+                ctx.engine, &mut container.json, &mut bin, &deformation, &mesh_nodes,
+                &samples, gltf_params.y_up, &mut warnings,
+            )?;
+            rewritten |= animated;
+            if animate && !animated {
+                warnings.push(format!(
+                    "no object moves or deforms between frames {} and {}: no animation was written",
                     span.0, span.1
-                )),
+                ));
             }
+        }
+        if qa {
+            let data = gltf::pack(&container.json, &bin).map_err(read_back)?;
+            report["bytes"] = json!(data.len());
+            report["path"] = json!(path);
+            if !warnings.is_empty() {
+                report["warnings"] = json!(warnings);
+            }
+            ctx.files.publish(vec![Output::bytes(path, data)])?;
+            return Ok(report);
         }
         if let Some(edge) = policy.max_texture_edge {
             let resized =
@@ -2937,7 +3002,20 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         bytes = file_bytes;
         result.insert("gltf".into(), receipt);
     } else {
-        let (mut model, mut written) = scene::collect(ctx.engine, &selection)?;
+        let mut deform = if format == Format::Fbx {
+            deform::collect(ctx.engine, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?
+        } else {
+            deform::Deformations::default()
+        };
+        let samples = if animate {
+            deform.sample(ctx.engine, span, &mut warnings)?
+        } else {
+            Vec::new()
+        };
+        let deformation_moves = deform.moves();
+        let (mut model, mut written) = scene::collect_deformed(
+            ctx.engine, &selection, wanted.as_ref(), &mut deform,
+        )?;
         let mesh_names = written.clone();
         if format == Format::Fbx {
             scene::collect_optics(ctx.engine, &selection, &mut model, &mut written)?;
@@ -2973,20 +3051,16 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 outputs.push(Output::bytes(path.clone(), data));
             }
             _ => {
-                if animate && !scene::collect_motions(ctx.engine, &mut model, &mesh_names, span)? {
-                    warnings.push(format!(
-                        "no object moves between frames {} and {}: no animation was written",
-                        span.0, span.1
-                    ));
+                if let Some((first, _)) = model.rig_frames {
+                    let objects_move = scene::collect_motions(&mut model, &mesh_names, &samples, first);
+                    if !objects_move && !deformation_moves {
+                        warnings.push(format!(
+                            "no object moves or deforms between frames {} and {}: no animation was written",
+                            span.0, span.1
+                        ));
+                    }
                 }
-                let fps = {
-                    let scene = ctx.engine.active_scene()?;
-                    let number = |key: &str, fallback: f64| {
-                        let stored = ctx.engine.get_json(scene, key).ok();
-                        stored.and_then(|v| v.as_f64()).unwrap_or(fallback)
-                    };
-                    number("render.fps", 24.) / number("render.fps_base", 1.)
-                };
+                let fps = animation::fps(ctx.engine)?;
                 let staged = stage_beside(&path)?;
                 bytes = fbx::write_at(&model, &staged, fps)
                     .map_err(|e| failed(format!("FBX export failed: {e}")))?;

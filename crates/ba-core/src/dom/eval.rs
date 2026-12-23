@@ -1,12 +1,12 @@
 //! Use the production blend bridge for evaluated transforms, rigs, constraints,
 //! shape keys, polygon modifiers, geometry nodes and material graphs. The
 //! sidecar owns the parsed document; the store receives the same evaluation.
-use super::{NativeEngine, Result, ShimError};
+use super::{Handle, NativeEngine, Result, ShimError, edit::{Edit, Key}};
 use crate::blend_bridge::{self, BlendSidecar};
 use anyhow::{anyhow, bail, ensure};
 use ba_geonodes_gpu::{Engine, Modifier, NodeGraph};
 use ba_scene_graph::{Id, Mesh as BsgMesh, NULL, Scene, Snapshot};
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::{BTreeSet, HashMap, HashSet}, path::Path, sync::Arc};
 
 /// The bridge accepts paths. Relative assets resolve against the document
 /// directory, as authored; the stream is parsed in memory without a
@@ -537,7 +537,75 @@ fn derived_id(
     bail!("unable to allocate a unique derived mesh identifier")
 }
 
+/// A private bind-frame evaluation and the vertex groups its stack retained.
+pub struct ExportBindGeometry {
+    pub scene: Scene,
+    pub groups: HashMap<Id, (Vec<String>, Vec<Vec<(u32, f32)>>)>,
+}
+
 impl NativeEngine {
+    /// Evaluate a private SDNA edit without changing the engine. An armature
+    /// modifier is disabled to guarantee its identity deformation at bind.
+    /// Keys are set after disconnecting their actions and drivers in the copy.
+    pub fn evaluate_export_bind(
+        &self,
+        disabled_modifiers: &[Handle],
+        keys: &[(Handle, Option<usize>)],
+        weighted_objects: &[Handle],
+    ) -> Result<ExportBindGeometry> {
+        let authored = self.document();
+        let mut edit = Edit::new(authored);
+        for &modifier in disabled_modifiers {
+            let mode = self.value(modifier)?.int("modifier.mode");
+            // eModifierMode: realtime and render.
+            edit.int(modifier.key, "modifier.mode", mode & !3)?;
+        }
+        for &(key, selected) in keys {
+            let value = self.value(key)?;
+            edit.ptr(key.key, "adt", 0)?;
+            // Absolute keys have no individual values. Stage their position
+            // deltas as relative to the basis, without vertex-group masks.
+            let absolute_basis = (value.int("type") != 1).then(|| {
+                let reference = value.ptr("refkey");
+                value.list("block").position(|block| block.old() == reference).unwrap_or(0)
+            });
+            if absolute_basis.is_some() {
+                edit.int(key.key, "type", 1)?;
+            }
+            for (index, block) in value.list("block").enumerate() {
+                let record = Key::data(key.old(), block.old());
+                let active = selected == Some(index);
+                if let Some(basis) = absolute_basis {
+                    edit.int(record, "relative", basis as i64)?;
+                    edit.string(record, "vgroup", "")?;
+                }
+                edit.floats(record, "slidermin", &[0.])?;
+                edit.floats(record, "slidermax", &[1.])?;
+                edit.floats(record, "curval", &[if active { 1. } else { 0. }])?;
+                if active {
+                    edit.int(record, "flag", block.int("flag") & !1)?;
+                }
+            }
+        }
+        let bytes = edit.finish()?;
+        let staged = ba_blend::Blend::parse(&bytes)?.with_evaluation(authored.evaluation());
+        let dir = self.doc.path.parent()
+            .filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let objects: HashSet<_> = weighted_objects.iter().map(|object| object.old()).collect();
+        let (scene, groups) = blend_bridge::lower_for_export(
+            &staged, dir, self.doc.file.namespace(), self.doc.file.document_id(), &objects,
+        )?;
+        Ok(ExportBindGeometry { scene, groups })
+    }
+
+    /// The authored-key coefficients the evaluator uses at the current frame.
+    pub fn evaluated_shape_weights(&self, keys: &ba_blend::shape::ShapeKeys) -> Result<Vec<f32>> {
+        let file = self.document();
+        let key = file.get(keys.old).ok_or_else(|| ShimError::missing("shape key"))?;
+        let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
+        blend_bridge::shapes::coefficients(file, key, keys, frame).map_err(ShimError::from)
+    }
+
     /// Evaluate the current document at the current frame without publishing
     /// it into the engine's store.
     pub fn evaluate_current(&self) -> Result<Snapshot> {

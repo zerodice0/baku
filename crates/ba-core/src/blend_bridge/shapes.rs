@@ -20,6 +20,22 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
         .context("missing shape key owner")?;
 
     let prepared = shape::prepare(&keys, mesh)?;
+    let coefficients = coefficients(blend, key, &keys, frame)?;
+    let blended = shape::blend(&prepared, &coefficients)?;
+    ensure!(
+        blended.len() == mesh.positions.len(),
+        "shape key result vertex count mismatch"
+    );
+    ensure!(
+        blended.iter().all(|position| position.is_finite()),
+        "invalid shape key result position"
+    );
+    Ok(blended.iter().map(|position| position.to_array()).collect())
+}
+
+pub(crate) fn coefficients(
+    blend: &Blend<'_>, key: ba_blend::Value<'_>, keys: &ba_blend::shape::ShapeKeys, frame: f32,
+) -> Result<Vec<f32>> {
     let mut weights: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
     let mut time = keys.time;
     if let Some(data) = action::anim_data(key) {
@@ -35,17 +51,7 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
                 values = driven;
             }
         }
-        binding::apply_shapes(&values, &keys, &mut weights, &mut time)?;
+        binding::apply_shapes(&values, keys, &mut weights, &mut time)?;
     }
-    let coefficients = shape::coefficients(&keys, &weights, time)?;
-    let blended = shape::blend(&prepared, &coefficients)?;
-    ensure!(
-        blended.len() == mesh.positions.len(),
-        "shape key result vertex count mismatch"
-    );
-    ensure!(
-        blended.iter().all(|position| position.is_finite()),
-        "invalid shape key result position"
-    );
-    Ok(blended.iter().map(|position| position.to_array()).collect())
+    shape::coefficients(keys, &weights, time)
 }

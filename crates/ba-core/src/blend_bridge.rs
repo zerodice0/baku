@@ -16,7 +16,7 @@ mod modifiers;
 mod operations;
 mod ramp;
 mod rigs;
-mod shapes;
+pub(crate) mod shapes;
 mod smooth;
 mod surface;
 mod textures;
@@ -198,6 +198,7 @@ pub(crate) fn install_blend(
         None,
         false,
         false,
+        None,
     )?;
     let warnings = lowered.warnings;
     let snapshot = lowered.scene.build()?;
@@ -1899,7 +1900,27 @@ fn attach_object_attributes(
 }
 
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
-    Ok(lower_impl(blend, document_id, namespace, dir, None, None, false, false)?.scene)
+    Ok(lower_impl(blend, document_id, namespace, dir, None, None, false, false, None)?.scene)
+}
+
+pub(crate) type VertexGroups = (Vec<String>, Vec<Vec<(u32, f32)>>);
+type GroupCapture<'a> = (&'a HashSet<u64>, &'a mut HashMap<Id, VertexGroups>);
+
+/// The export-only evaluation can retain the final vertex-group domain for
+/// selected meshes. Normal render and snapshot evaluation never retain it.
+pub(crate) fn lower_for_export(
+    blend: &Blend<'_>,
+    dir: &Path,
+    namespace: Id,
+    document_id: Id,
+    objects: &HashSet<u64>,
+) -> Result<(Scene, HashMap<Id, VertexGroups>)> {
+    let mut weights = HashMap::new();
+    let lowered = lower_impl(
+        blend, document_id, namespace, dir, None, None, false, false,
+        Some((objects, &mut weights)),
+    )?;
+    Ok((lowered.scene, weights))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1912,6 +1933,7 @@ fn lower_impl(
     seed: Option<Scene>,
     preserve_materials: bool,
     collect_cache: bool,
+    mut capture_groups: Option<GroupCapture<'_>>,
 ) -> Result<LoweredScene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
@@ -2389,6 +2411,18 @@ fn lower_impl(
             {
                 lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
             }
+            if let Some((objects, weights)) = &mut capture_groups
+                && let Some(owner) = owner
+                && objects.contains(&owner.old)
+                && let Some(cage) = eval_cage.as_mut()
+                && cage.positions == lowered.positions
+                && cage.weights.len() == lowered.positions.len()
+            {
+                weights.insert(
+                    key(b"OB", owner.old),
+                    (std::mem::take(&mut cage.vertex_groups), std::mem::take(&mut cage.weights)),
+                );
+            }
             generated::project(&mut lowered, &axes);
             let color_source = eval_cage.as_ref().unwrap_or(&mesh);
             if !color_source.colors.is_empty() {
@@ -2592,7 +2626,7 @@ fn lower_cached(
     cache: Option<&EvalCache>,
 ) -> Result<(Scene, Vec<String>)> {
     let Some(cache) = cache else {
-        let lowered = lower_impl(blend, document_id, namespace, dir, None, None, false, false)?;
+        let lowered = lower_impl(blend, document_id, namespace, dir, None, None, false, false, None)?;
         return Ok((lowered.scene, lowered.warnings));
     };
     let evaluation = blend.evaluation();
@@ -2644,9 +2678,10 @@ fn lower_cached(
                     None,
                     false,
                     true,
+                    None,
                 )?
             }
-            _ => lower_impl(blend, document_id, namespace, dir, None, None, false, true)?,
+            _ => lower_impl(blend, document_id, namespace, dir, None, None, false, true, None)?,
         };
         drop(previous);
         guard.last = None;
@@ -2763,6 +2798,7 @@ fn lower_cached(
             Some(seed),
             preserve_materials,
             true,
+            None,
         )
     };
     let mut lowered = match result {

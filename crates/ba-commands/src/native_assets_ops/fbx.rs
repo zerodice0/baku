@@ -4,17 +4,21 @@
 //! lights are nodes of their own; motion is one animation stack per
 //! animation, keyed or baked once a frame.
 use super::model::{
-    Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin,
-    Target, Texture, Weights, matrix, z_up_to_y_up,
+    Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model, Morph, Motion, Projection,
+    Rig, Skin, Target, Texture, Weights, matrix, z_up_to_y_up,
 };
 use glam::{DMat4, Mat4};
 use std::collections::HashMap;
 use std::path::Path;
 use ufbx_write::{
-    AttributeMapping, BLENDER_COMPAT_CREATOR, CoordinateAxes, CoordinateAxis, FBX_VERSION_7400,
-    KEYFRAME_LINEAR, KTIME_SECOND, LightDecay, LightType, MaterialType, Node, PropType, Scene,
-    Vec2, Vec3,
+    AnimLayer, AnimStack, AttributeMapping, BLENDER_COMPAT_CREATOR, BlendChannel, BoneType,
+    CoordinateAxes, CoordinateAxis, FBX_VERSION_7400, KEYFRAME_LINEAR, KTIME_SECOND, LightDecay,
+    LightType, MaterialType, Matrix, Node, PropType, Scene, SkinningType, Vec2, Vec3,
 };
+
+#[cfg(test)]
+#[path = "fbx_rig_tests.rs"]
+mod rig_tests;
 
 fn phong(fbx: &mut Scene, material: &Material) -> Result<ufbx_write::Material, String> {
     let handle = fbx.create_material(MaterialType::FbxPhong, &material.name);
@@ -76,11 +80,18 @@ fn pose(m: DMat4) -> Option<[Vec3; 3]> {
 }
 
 fn place(fbx: &mut Scene, node: Node, m: DMat4) -> Result<(), String> {
-    let [translation, rotation, scale] = pose(m).ok_or("an object has a non-finite transform")?;
+    place_pose(
+        fbx,
+        node,
+        pose(m).ok_or("an object has a non-finite transform")?,
+    );
+    Ok(())
+}
+
+fn place_pose(fbx: &mut Scene, node: Node, [translation, rotation, scale]: [Vec3; 3]) {
     fbx.node_set_translation(node, translation);
     fbx.node_set_rotation(node, rotation);
     fbx.node_set_scaling(node, scale);
-    Ok(())
 }
 
 /// An FBX camera looks down its +X and a light down its -Y, where Blender's
@@ -166,31 +177,367 @@ fn write_light(fbx: &mut Scene, light: &Light) -> Result<Node, String> {
     Ok(node)
 }
 
+struct JointNode {
+    node: Node,
+    bind: Matrix,
+    inverse_bind: Matrix,
+}
+
+struct RigNodes {
+    armature: Node,
+    joints: Vec<JointNode>,
+}
+
+/// Change the world axes and the translation units, not the node's scale.
+fn file_bind(m: Mat4) -> DMat4 {
+    let mut m = y_up(m);
+    m.w_axis = (m.w_axis.truncate() * 100.).extend(1.);
+    m
+}
+
+fn rig_pose(m: DMat4) -> Result<[Vec3; 3], String> {
+    let [x, y, z] = [m.x_axis, m.y_axis, m.z_axis].map(|v| v.truncate().normalize_or_zero());
+    if x == glam::DVec3::ZERO
+        || y == glam::DVec3::ZERO
+        || z == glam::DVec3::ZERO
+        || x.dot(y).abs().max(y.dot(z).abs()).max(z.dot(x).abs()) > 1e-5
+    {
+        return Err("an FBX rig node has a singular or sheared local transform".into());
+    }
+    pose(m).ok_or_else(|| "an FBX rig node has a non-finite transform".into())
+}
+
+fn joint_local(parent: Mat4, world: Mat4) -> DMat4 {
+    parent.as_dmat4().inverse() * world.as_dmat4()
+}
+
+fn write_rig(fbx: &mut Scene, rig: &Rig) -> Result<RigNodes, String> {
+    let armature = fbx.create_node(&rig.name);
+    place_pose(fbx, armature, rig_pose(y_up(rig.world))?);
+    let mut joints: Vec<JointNode> = Vec::with_capacity(rig.joints.len());
+    for joint in &rig.joints {
+        let (parent, parent_world) = if let Some(index) = joint.parent {
+            let parent = joints
+                .get(index)
+                .ok_or("an FBX joint precedes its parent")?;
+            (parent.node, rig.joints[index].pose)
+        } else {
+            (armature, rig.world)
+        };
+        let node = fbx.create_node(&joint.name);
+        fbx.node_set_parent(node, parent);
+        // Blender's default FBX basis is +Y along the bone and +X secondary.
+        fbx.create_bone(BoneType::LimbNode, node, &joint.name);
+        place_pose(fbx, node, rig_pose(joint_local(parent_world, joint.pose))?);
+        let bind = file_bind(joint.rest);
+        if !bind.is_finite() || bind.determinant() == 0. {
+            return Err(format!(
+                "the FBX bind transform of '{}' is not invertible",
+                joint.name
+            ));
+        }
+        joints.push(JointNode {
+            node,
+            bind: Matrix {
+                m: bind.to_cols_array(),
+            },
+            inverse_bind: Matrix {
+                m: bind.inverse().to_cols_array(),
+            },
+        });
+    }
+    Ok(RigNodes { armature, joints })
+}
+
+fn write_skin(
+    fbx: &mut Scene,
+    mesh: &Mesh,
+    data: ufbx_write::Mesh,
+    node: Node,
+    rig: &Rig,
+    nodes: &RigNodes,
+) -> Result<(), String> {
+    let mut held = vec![(Vec::new(), Vec::new()); nodes.joints.len()];
+    for (vertex, weights) in mesh.weights.iter().enumerate() {
+        for &(joint, weight) in weights {
+            if weight <= 0. {
+                continue;
+            }
+            let (indices, values) = held
+                .get_mut(joint as usize)
+                .ok_or_else(|| format!("the skin of '{}' weights an unknown joint", mesh.name))?;
+            indices.push(vertex as i32);
+            values.push(f64::from(weight));
+        }
+    }
+    let skin = fbx.create_skin_deformer(data, "");
+    fbx.skin_deformer_set_skinning_type(skin, SkinningType::Linear);
+    // Geometry is baked in world space, so its node has an identity bind.
+    let mesh_bind = Matrix::IDENTITY;
+    fbx.skin_deformer_set_mesh_bind_transform(skin, mesh_bind);
+    let bind_pose = fbx.create_bind_pose("BindPose");
+    fbx.bind_pose_add_node(bind_pose, node, mesh_bind);
+    fbx.bind_pose_add_node(
+        bind_pose,
+        nodes.armature,
+        Matrix {
+            m: file_bind(rig.world).to_cols_array(),
+        },
+    );
+    for ((joint, bone), (indices, weights)) in rig.joints.iter().zip(&nodes.joints).zip(held) {
+        fbx.bind_pose_add_node(bind_pose, bone.node, bone.bind);
+        if indices.is_empty() {
+            continue;
+        }
+        let cluster = fbx.create_skin_cluster(skin, bone.node, &joint.name);
+        fbx.skin_cluster_set_weights(cluster, &indices, &weights)?;
+        // FBX stores Transform as inverse(TransformLink) * mesh bind.
+        fbx.skin_cluster_set_transform(cluster, bone.inverse_bind);
+        fbx.skin_cluster_set_link_transform(cluster, bone.bind);
+    }
+    fbx.skin_deformer_set_bind_pose(skin, bind_pose);
+    Ok(())
+}
+
+fn write_morphs<'a>(
+    fbx: &mut Scene,
+    mesh: &'a Mesh,
+    data: ufbx_write::Mesh,
+    to_centimetres: Mat4,
+    animated: &mut Vec<(BlendChannel, &'a Morph)>,
+) -> Result<(), String> {
+    if mesh.morphs.is_empty() {
+        return Ok(());
+    }
+    let deformer = fbx.create_blend_deformer(data, "");
+    let transform = to_centimetres * mesh.matrix();
+    let (mut indices, mut offsets) = (Vec::new(), Vec::new());
+    for morph in &mesh.morphs {
+        indices.clear();
+        offsets.clear();
+        for (vertex, &offset) in morph.offsets.iter().enumerate() {
+            if offset == [0.; 3] {
+                continue;
+            }
+            let [x, y, z] = transform
+                .transform_vector3(glam::Vec3::from_array(offset))
+                .to_array()
+                .map(f64::from);
+            indices.push(vertex as i32);
+            offsets.push(Vec3 { x, y, z });
+        }
+        // An empty shape cannot be read by some FBX importers.
+        if indices.is_empty() {
+            indices.push(0);
+            offsets.push(Vec3::default());
+        }
+        let channel = fbx.create_blend_channel(deformer, &morph.name);
+        let shape = fbx.create_blend_shape(&morph.name);
+        fbx.blend_shape_set_offsets(shape, &indices, &offsets)?;
+        fbx.blend_channel_set_shape(channel, shape);
+        fbx.blend_channel_set_weight(channel, f64::from(morph.weight) * 100.);
+        if !morph.weights.is_empty() {
+            animated.push((channel, morph));
+        }
+    }
+    Ok(())
+}
+
+struct Timeline<'a> {
+    name: &'a str,
+    fps: f64,
+    begin: f64,
+    end: f64,
+    stack: Option<(AnimStack, AnimLayer)>,
+}
+
+impl Timeline<'_> {
+    fn ticks(&self, frame: f64) -> i64 {
+        (frame / self.fps * KTIME_SECOND as f64).round() as i64
+    }
+
+    fn layer(&mut self, fbx: &mut Scene, first: i32, count: usize) -> AnimLayer {
+        let first = f64::from(first);
+        self.begin = self.begin.min(first);
+        self.end = self.end.max(first + count.saturating_sub(1) as f64);
+        self.stack
+            .get_or_insert_with(|| {
+                let stack = fbx.create_anim_stack(self.name);
+                (stack, fbx.create_anim_layer(stack, "Layer"))
+            })
+            .1
+    }
+}
+
+fn unroll(before: Vec3, angle: Vec3) -> Vec3 {
+    let near = |angle: f64, before: f64| angle - ((angle - before) / 360.).round() * 360.;
+    Vec3 {
+        x: near(angle.x, before.x),
+        y: near(angle.y, before.y),
+        z: near(angle.z, before.z),
+    }
+}
+
+fn write_node_motion(
+    fbx: &mut Scene,
+    timeline: &mut Timeline<'_>,
+    node: Node,
+    first: i32,
+    mut poses: Vec<[Vec3; 3]>,
+    current: Option<[Vec3; 3]>,
+) -> Result<(), String> {
+    let mut previous = None;
+    for [_, rotation, _] in &mut poses {
+        if let Some(before) = previous {
+            *rotation = unroll(before, *rotation);
+        }
+        previous = Some(*rotation);
+    }
+    let mut layer = None;
+    for (channel, epsilon) in [1e-4, 1e-4, 1e-6].into_iter().enumerate() {
+        if let Some(current) = current {
+            let differs = |a: Vec3, b: Vec3| {
+                (a.x - b.x)
+                    .abs()
+                    .max((a.y - b.y).abs())
+                    .max((a.z - b.z).abs())
+                    > epsilon
+            };
+            let Some(start) = poses.first() else { break };
+            let mut fallback = current[channel];
+            if channel == 1 {
+                fallback = unroll(start[channel], fallback);
+            }
+            if !differs(start[channel], fallback)
+                && !poses
+                    .iter()
+                    .any(|pose| differs(pose[channel], start[channel]))
+            {
+                continue;
+            }
+        }
+        let layer = *layer.get_or_insert_with(|| timeline.layer(fbx, first, poses.len()));
+        let prop = match channel {
+            0 => fbx.node_animate_translation(node, layer)?,
+            1 => fbx.node_animate_rotation(node, layer)?,
+            _ => fbx.node_animate_scaling(node, layer)?,
+        };
+        for (offset, pose) in poses.iter().enumerate() {
+            let time = timeline.ticks(f64::from(first) + offset as f64);
+            fbx.anim_add_keyframe_vec3(prop, time, pose[channel], KEYFRAME_LINEAR);
+        }
+        fbx.anim_finish_keyframes(prop);
+    }
+    Ok(())
+}
+
+fn write_rig_motions(
+    fbx: &mut Scene,
+    timeline: &mut Timeline<'_>,
+    rigs: &[Rig],
+    nodes: &[RigNodes],
+    morphs: &[(BlendChannel, &Morph)],
+    (first, last): (i32, i32),
+) -> Result<(), String> {
+    if last < first {
+        return Err("the FBX rig frame range is reversed".into());
+    }
+    let count = (i64::from(last) - i64::from(first) + 1) as usize;
+    let check_count = |len| {
+        if len != 0 && len != count {
+            return Err("the FBX rig animation sample count does not match its frame range");
+        }
+        Ok(())
+    };
+    for (rig, nodes) in rigs.iter().zip(nodes) {
+        check_count(rig.frames.len())?;
+        if !rig.frames.is_empty() {
+            let poses = rig
+                .frames
+                .iter()
+                .map(|&m| rig_pose(y_up(m)))
+                .collect::<Result<_, _>>()?;
+            write_node_motion(
+                fbx,
+                timeline,
+                nodes.armature,
+                first,
+                poses,
+                Some(rig_pose(y_up(rig.world))?),
+            )?;
+        }
+        for (joint, node) in rig.joints.iter().zip(&nodes.joints) {
+            check_count(joint.frames.len())?;
+            if joint.frames.is_empty() {
+                continue;
+            }
+            let (parent_pose, parent_frames) =
+                joint.parent.map_or((rig.world, &rig.frames), |index| {
+                    let parent = &rig.joints[index];
+                    (parent.pose, &parent.frames)
+                });
+            let poses = joint
+                .frames
+                .iter()
+                .enumerate()
+                .map(|(offset, &world)| {
+                    let parent = parent_frames.get(offset).copied().unwrap_or(parent_pose);
+                    rig_pose(joint_local(parent, world))
+                })
+                .collect::<Result<_, _>>()?;
+            let current = rig_pose(joint_local(parent_pose, joint.pose))?;
+            write_node_motion(fbx, timeline, node.node, first, poses, Some(current))?;
+        }
+    }
+    for &(channel, morph) in morphs {
+        check_count(morph.weights.len())?;
+        if morph.weights.iter().all(|&weight| weight == morph.weight) {
+            continue;
+        }
+        let layer = timeline.layer(fbx, first, count);
+        let prop = fbx.animate_prop(channel.0, "DeformPercent", layer)?;
+        for (offset, &weight) in morph.weights.iter().enumerate() {
+            let time = timeline.ticks(f64::from(first) + offset as f64);
+            fbx.anim_add_keyframe_real(prop, time, f64::from(weight) * 100., KEYFRAME_LINEAR);
+        }
+        fbx.anim_finish_keyframes(prop);
+    }
+    Ok(())
+}
+
 /// Key each moved node once a frame, one animation stack per animation.
 fn write_motions(
     fbx: &mut Scene,
     model: &Model,
     nodes: &HashMap<Target, Node>,
+    rig_nodes: &[RigNodes],
+    morphs: &[(BlendChannel, &Morph)],
     fps: f64,
 ) -> Result<(), String> {
-    let ticks = |frame: f64| (frame / fps * KTIME_SECOND as f64).round() as i64;
-    for (index, name) in model.animations.iter().enumerate() {
-        let motions: Vec<&Motion> = model
+    let animation_count = model
+        .animations
+        .len()
+        .max(usize::from(model.rig_frames.is_some()));
+    for index in 0..animation_count {
+        let mut timeline = Timeline {
+            name: model
+                .animations
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or("Scene"),
+            fps,
+            begin: f64::INFINITY,
+            end: f64::NEG_INFINITY,
+            stack: None,
+        };
+        for motion in model
             .motions
             .iter()
-            .filter(|motion| motion.animation == index && nodes.contains_key(&motion.target))
-            .collect();
-        if motions.is_empty() {
-            continue;
-        }
-        let stack = fbx.create_anim_stack(name);
-        let layer = fbx.create_anim_layer(stack, "Layer");
-        let (mut begin, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
-        for motion in motions {
-            let node = nodes[&motion.target];
-            let first = f64::from(motion.first_frame);
-            begin = begin.min(first);
-            end = end.max(first + motion.transforms.len().saturating_sub(1) as f64);
+            .filter(|motion| motion.animation == index)
+        {
+            let Some(&node) = nodes.get(&motion.target) else {
+                continue;
+            };
             // A mesh's vertices are already where its rest transform puts
             // them: its node carries only the motion away from there.
             let frame_matrix = |transform: &[f32; 12]| match motion.target {
@@ -201,46 +548,36 @@ fn write_motions(
                 Target::Camera(_) => y_up(matrix(transform)) * camera_axes(),
                 Target::Light(_) => y_up(matrix(transform)) * light_axes(),
             };
-            let mut poses = Vec::with_capacity(motion.transforms.len());
-            let mut previous: Option<Vec3> = None;
-            for transform in &motion.transforms {
-                let [translation, mut rotation, scale] = pose(frame_matrix(transform))
-                    .ok_or("an animated object has a non-finite transform")?;
-                // An angle stays within half a turn of the frame before it.
-                if let Some(before) = previous {
-                    let near =
-                        |angle: f64, before: f64| angle - ((angle - before) / 360.).round() * 360.;
-                    rotation = Vec3 {
-                        x: near(rotation.x, before.x),
-                        y: near(rotation.y, before.y),
-                        z: near(rotation.z, before.z),
-                    };
-                }
-                previous = Some(rotation);
-                poses.push([translation, rotation, scale]);
-            }
-            let props = [
-                fbx.node_animate_translation(node, layer)?,
-                fbx.node_animate_rotation(node, layer)?,
-                fbx.node_animate_scaling(node, layer)?,
-            ];
-            for (channel, prop) in props.into_iter().enumerate() {
-                for (offset, pose) in poses.iter().enumerate() {
-                    let time = ticks(first + offset as f64);
-                    fbx.anim_add_keyframe_vec3(prop, time, pose[channel], KEYFRAME_LINEAR);
-                }
-                fbx.anim_finish_keyframes(prop);
+            let poses = motion
+                .transforms
+                .iter()
+                .map(|transform| {
+                    pose(frame_matrix(transform))
+                        .ok_or("an animated object has a non-finite transform")
+                })
+                .collect::<Result<_, _>>()?;
+            write_node_motion(fbx, &mut timeline, node, motion.first_frame, poses, None)?;
+        }
+        if index == 0 {
+            if let Some(frames) = model.rig_frames {
+                write_rig_motions(fbx, &mut timeline, &model.rigs, rig_nodes, morphs, frames)?;
             }
         }
-        fbx.anim_stack_set_time_range(stack, ticks(begin), ticks(end));
-        if index == 0 {
-            fbx.set_active_anim_stack(stack);
+        if let Some((stack, _)) = timeline.stack {
+            fbx.anim_stack_set_time_range(
+                stack,
+                timeline.ticks(timeline.begin),
+                timeline.ticks(timeline.end),
+            );
+            if index == 0 {
+                fbx.set_active_anim_stack(stack);
+            }
         }
     }
     Ok(())
 }
-/// Write every mesh, camera and light as one node each to `path`, with the
-/// model's motions; returns the file's bytes.
+/// Write the model's meshes, cameras, lights, rigs and motions.
+/// Returns the file's size in bytes.
 pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
     write_at(model, path, 24.)
 }
@@ -300,15 +637,29 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
     let mut neutral = None;
     let to_centimetres = Mat4::from_scale(glam::Vec3::splat(100.0)) * z_up_to_y_up();
     let mut nodes: HashMap<Target, Node> = HashMap::new();
+    let rig_nodes = model
+        .rigs
+        .iter()
+        .map(|rig| write_rig(&mut fbx, rig))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut morphs = Vec::new();
     for (index, source) in model.meshes.iter().enumerate() {
-        let mut mesh = source.clone();
-        mesh.bake();
-        mesh.apply(to_centimetres);
-        if mesh.face_count() == 0 {
+        if source.face_count() == 0 {
             continue;
         }
-        let node = fbx.create_node(&mesh.name);
-        let data = fbx.create_mesh(&mesh.name);
+        let mut mesh = Mesh {
+            transform: source.transform,
+            positions: source.positions.clone(),
+            face_offsets: source.face_offsets.clone(),
+            corners: source.corners.clone(),
+            normals: source.normals.clone(),
+            uvs: source.uvs.clone(),
+            ..Mesh::named("")
+        };
+        mesh.bake();
+        mesh.apply(to_centimetres);
+        let node = fbx.create_node(&source.name);
+        let data = fbx.create_mesh(&source.name);
         let vec3 = |p: &[f32; 3]| Vec3 {
             x: f64::from(p[0]),
             y: f64::from(p[1]),
@@ -335,13 +686,13 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
             fbx.mesh_set_uvs(data, 0, "UVMap", &uvs, AttributeMapping::PolygonVertex);
         }
         // A node lists each material once, in the order faces first use it.
-        if mesh.slots.iter().any(Option::is_some) {
+        if source.slots.iter().any(Option::is_some) {
             let mut on_node: HashMap<Option<usize>, i32> = HashMap::new();
-            let mut per_face = Vec::with_capacity(mesh.face_count());
-            for face in 0..mesh.face_count() {
-                let material = mesh
+            let mut per_face = Vec::with_capacity(source.face_count());
+            for face in 0..source.face_count() {
+                let material = source
                     .slots
-                    .get(mesh.slot_of(face) as usize)
+                    .get(source.slot_of(face) as usize)
                     .copied()
                     .flatten();
                 let next = on_node.len() as i32;
@@ -369,7 +720,15 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
             fbx.mesh_set_face_material(data, &per_face);
         }
         fbx.mesh_add_instance(data, node);
-        nodes.insert(Target::Mesh(index), node);
+        if let Some(rig) = source.rig {
+            let handles = rig_nodes
+                .get(rig)
+                .ok_or_else(|| format!("the skin of '{}' names an unknown rig", source.name))?;
+            write_skin(&mut fbx, source, data, node, &model.rigs[rig], handles)?;
+        } else {
+            nodes.insert(Target::Mesh(index), node);
+        }
+        write_morphs(&mut fbx, source, data, to_centimetres, &mut morphs)?;
     }
     for (index, camera) in model.cameras.iter().enumerate() {
         nodes.insert(Target::Camera(index), write_camera(&mut fbx, camera)?);
@@ -380,7 +739,7 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
     if !(fps.is_finite() && fps > 0.) {
         return Err("the frame rate is not positive".into());
     }
-    write_motions(&mut fbx, model, &nodes, fps)?;
+    write_motions(&mut fbx, model, &nodes, &rig_nodes, &morphs, fps)?;
     fbx.prepare(false);
     let errors = fbx.take_errors();
     if let Some(error) = fbx.fatal_error().or_else(|| errors.into_iter().next()) {

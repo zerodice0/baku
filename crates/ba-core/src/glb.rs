@@ -41,6 +41,16 @@ pub struct MeshNote {
     pub colors: Vec<Vec<[f32; 4]>>,
     pub custom: Vec<CustomAttributeNote>,
     pub extras: Option<Value>,
+    pub deformation: MeshDeformationNote,
+}
+
+/// Skin weights and relative position deltas, indexed by source position.
+#[derive(Clone, Debug, Default)]
+pub struct MeshDeformationNote {
+    pub influences: Vec<Vec<(u32, f32)>>,
+    pub morphs: Vec<Vec<[f32; 3]>>,
+    /// Current evaluated positions, when they match the bind vertex domain.
+    pub posed: Vec<[f32; 3]>,
 }
 
 /// Per-entity metadata from the authored document.
@@ -289,14 +299,17 @@ impl Document {
         for primitive in &geometry.primitives {
             let mut attributes = json!({});
             let mut indices = 0;
+            let mut targets = Vec::new();
             for accessor in &primitive.accessors {
-                let target = if accessor.name.is_some() { 34962 } else { 34963 };
+                let target = if accessor.name.is_some() || accessor.morph { 34962 } else { 34963 };
                 let view = self.view(accessor.len, Some(target))?;
                 let mut value = accessor.json.clone();
                 value["bufferView"] = json!(view);
                 let index = self.accessors.len();
                 self.accessors.push(value);
-                if let Some(name) = &accessor.name {
+                if accessor.morph {
+                    targets.push(json!({"POSITION":index}));
+                } else if let Some(name) = &accessor.name {
                     attributes[name] = json!(index);
                 } else {
                     indices = index;
@@ -304,6 +317,9 @@ impl Document {
             }
             self.bin.mesh(&geometry, primitive.bytes.clone())?;
             let mut value = json!({"attributes":attributes,"indices":indices});
+            if !targets.is_empty() {
+                value["targets"] = json!(targets);
+            }
             if self.options.materials && let Some(&id) = slots.get(primitive.slot) {
                 value["material"] = json!(self.material(scene, id, primitive.uv)?);
             }

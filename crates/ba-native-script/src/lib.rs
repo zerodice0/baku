@@ -275,6 +275,19 @@ pub fn open(directory: &Path) -> Result<Staged> {
     Ok(staged)
 }
 
+/// [`open`] when the document has an armature, which only its `.blend` form
+/// holds. A read-only snapshot has none: it is one evaluated frame.
+pub fn open_rigged(directory: &Path) -> Result<Option<Staged>> {
+    let staged = Staged::load(directory, None, false)?;
+    let rigged = match &staged.head {
+        storage::Head::Editable(editable) => {
+            editable.doc.studio["armatures"].as_array().is_some_and(|list| !list.is_empty())
+        }
+        storage::Head::Header(..) | storage::Head::Pinned(_) => false,
+    };
+    Ok(rigged.then_some(staged))
+}
+
 /// A private session draft that owns the writer lock.
 pub struct Staged {
     directory: PathBuf,

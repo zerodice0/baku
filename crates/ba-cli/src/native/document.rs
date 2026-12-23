@@ -2,8 +2,13 @@
 //! re-encoded SDNA matches the source: lowering alone may omit modifiers,
 //! animation, unsupported shader inputs or data blocks this host does not model.
 use super::{fallback, write_atomic};
-use anyhow::{Context, Result};
-use ba_core::{blend_bridge, studio};
+use anyhow::{Context, Result, anyhow};
+use ba_commands::native_assets_ops::{self, NativeContext, files::DirectFiles};
+use ba_core::{
+    blend_bridge,
+    dom::{Kind, NativeEngine},
+    studio,
+};
 use ba_native_script::{RawBlendDocument, Staged, execute};
 use ba_spec::ResetSpec;
 use serde_json::{Value, json};
@@ -255,6 +260,46 @@ pub(super) fn save(dir: &Path, p: &Value) -> Result<Value> {
     result["path"] = json!(path);
     result["bytes"] = json!(bytes.len());
     Ok(result)
+}
+
+/// The objects a checkpoint restores to: what its file holds, less the
+/// placeholders [`RESTORE_SELECTION`] removes. The evaluated scene does not
+/// count an armature, so its entity count will not do.
+pub(super) fn object_count(checkpoint: &Path, state: &Value) -> Result<usize> {
+    let engine = NativeEngine::open(checkpoint).map_err(|e| anyhow!("{}", e.message))?;
+    let placeholders = state["placeholders"].as_array().map_or(0, Vec::len);
+    Ok(engine.items(Kind::Object).len().saturating_sub(placeholders))
+}
+
+/// `export.glb`. An armature lives only in the document's `.blend` form, so a
+/// rigged scene is exported from that form by the writer that carries skins.
+pub(super) fn export_glb(dir: &Path, p: &Value) -> Result<Value> {
+    let Some(mut staged) = ba_native_script::open_rigged(dir)? else {
+        return execute(dir, "export.glb", p);
+    };
+    let (raw, _) = staged.blend_document_raw()?;
+    let mut state = select_staged(&mut staged, dir)?;
+    let mut settings = state["settings"].take();
+    settings["placeholders"] = state["placeholders"].take();
+    let bytes = blend_bridge::studio_export(raw, &settings, false)?;
+    let mut engine = NativeEngine::from_bytes(&bytes).map_err(|e| anyhow!("{}", e.message))?;
+    let mut params = p.clone();
+    for (placeholder, option) in [("Camera", "export_cameras"), ("Light", "export_lights")] {
+        let stands_in = settings["placeholders"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == placeholder));
+        if stands_in {
+            params[option] = json!(false);
+        }
+    }
+    let handler = native_assets_ops::handler("export.glb").context("export.glb has no handler")?;
+    Ok(handler(
+        &mut NativeContext {
+            engine: &mut engine,
+            files: &mut DirectFiles,
+        },
+        &params,
+    )?)
 }
 
 pub(super) fn reset(dir: &Path, p: &Value) -> Result<Value> {

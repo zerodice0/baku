@@ -94,6 +94,33 @@ fn evaluated_read_only_export_is_pinned_and_stays_in_process() {
 }
 
 #[test]
+fn native_export_of_a_rigged_scene_carries_its_skin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let glb = dir.join("rig.glb");
+    let run = |command: &str, params: Value| {
+        ok(cli(dir)
+            .args(["--native-strict", command, "--json", &params.to_string()])
+            .output()
+            .unwrap())
+    };
+    run(
+        "script.run",
+        json!({"code":"const {rig,box}=ba.shape; const b=box(0.3,0.2,1.2).at([0,0,0.6]).put('Body'); \
+            b.skin(rig('Hero',{root:{head:[0,0,0],tail:[0,0,0.6]},tip:{parent:'root',tail:[0,0,1.2]}}),'auto');"}),
+    );
+    let before = status(dir)["revision"].clone();
+    run("export.glb", json!({"path":glb}));
+    assert_eq!(status(dir)["revision"], before);
+    let bytes = std::fs::read(glb).unwrap();
+    let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let root: Value = serde_json::from_slice(&bytes[20..20 + n]).unwrap();
+    assert_eq!(root["skins"][0]["joints"].as_array().unwrap().len(), 2);
+    let attributes = &root["meshes"][0]["primitives"][0]["attributes"];
+    assert!(attributes["JOINTS_0"].is_number() && attributes["WEIGHTS_0"].is_number());
+}
+
+#[test]
 fn native_commit_and_fail_closed_replay() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

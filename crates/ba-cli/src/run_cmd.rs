@@ -447,9 +447,13 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
 
     let t_export = Instant::now();
     if let Some(ref glb) = opts.out_glb {
-        native::run_export(&dir, "export.glb", glb)?;
+        let report = native::run_export(&dir, "export.glb", glb)?;
         let bytes = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
-        artifacts.insert("glb".into(), json!({ "path": glb, "bytes": bytes }));
+        let mut artifact = json!({ "path": glb, "bytes": bytes });
+        if let Some(warnings) = report.get("warnings") {
+            artifact["warnings"] = warnings.clone();
+        }
+        artifacts.insert("glb".into(), artifact);
     }
     if let Some(ref blend) = opts.save_blend {
         native::run_export(&dir, "session.save", blend)?;

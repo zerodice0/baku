@@ -84,6 +84,12 @@ pub struct Mesh {
     /// Per position, the joints that hold it and by how much; empty for a
     /// mesh without a skin.
     pub weights: Weights,
+    /// Written meshes only: index into [`Model::rigs`] of the armature that
+    /// deforms the mesh; `weights` then name that rig's joints. The mesh's
+    /// positions and normals are the ones it has with the rig at rest.
+    pub rig: Option<usize>,
+    /// Written meshes only: the shape keys, over positions with every key at 0.
+    pub morphs: Vec<Morph>,
 }
 
 impl Mesh {
@@ -100,6 +106,8 @@ impl Mesh {
             slots: Vec::new(),
             skin: None,
             weights: Vec::new(),
+            rig: None,
+            morphs: Vec::new(),
         }
     }
 
@@ -311,6 +319,8 @@ impl Mesh {
         kept.slots = std::mem::take(&mut self.slots);
         kept.skin = self.skin;
         kept.weights = std::mem::take(&mut self.weights);
+        kept.rig = self.rig;
+        kept.morphs = std::mem::take(&mut self.morphs);
         *self = kept;
         Ok(dropped)
     }
@@ -381,6 +391,47 @@ pub struct Skin {
     pub joints: Vec<Joint>,
 }
 
+/// A shape key of a written mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Morph {
+    pub name: String,
+    /// Per position, where the key at 1 moves it, in the mesh's own space.
+    pub offsets: Vec<[f32; 3]>,
+    /// The key's value at the current frame.
+    pub weight: f32,
+    /// The key's value at each frame of [`Model::rig_frames`]; empty when it
+    /// does not change.
+    pub weights: Vec<f32>,
+}
+
+/// A bone of a [`Rig`]. Its matrices are world space, Z up, bone +Y along the
+/// bone, as Blender's `object.matrix_world @ bone.matrix`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigJoint {
+    pub name: String,
+    /// Index of the parent joint in the rig; a parent comes before its children.
+    pub parent: Option<usize>,
+    pub length: f32,
+    /// At rest, with the armature object where the current frame puts it.
+    pub rest: Mat4,
+    /// At the current frame.
+    pub pose: Mat4,
+    /// At each frame of [`Model::rig_frames`]; empty when no animation is written.
+    pub frames: Vec<Mat4>,
+}
+
+/// An armature object as it is written: every bone, posed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rig {
+    /// The armature object's name.
+    pub name: String,
+    /// The armature object's world transform at the current frame.
+    pub world: Mat4,
+    /// Its world transform at each frame; empty when no animation is written.
+    pub frames: Vec<Mat4>,
+    pub joints: Vec<RigJoint>,
+}
+
 /// The object a motion moves, by its index in the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -421,6 +472,10 @@ pub struct Model {
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
     pub skins: Vec<Skin>,
+    /// Written models only: the armatures that deform the meshes.
+    pub rigs: Vec<Rig>,
+    /// The first and last whole frame the rigs and shape keys are sampled at.
+    pub rig_frames: Option<(i32, i32)>,
     /// The name of each animation the motions belong to; the first is the
     /// one the objects play.
     pub animations: Vec<String>,
