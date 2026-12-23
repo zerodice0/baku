@@ -174,7 +174,7 @@ fn surgical_edits_groups_and_turntable_preserve_unrelated_parts() -> Result<()> 
         return { p: panel.stats().watertight, t: tray.stats().watertight, s: star.stats().tris > 0, count: ba.shape.doc.list("F").length };
     "##)?;
     assert_eq!(extra["result"], json!({ "p": true, "t": true, "s": true, "count": 2 }));
-    let blend = crate::export::blend(&draft.doc)?;
+    let blend = crate::export::blend(&draft.doc, ba_blend::Compression::Zstd)?;
     assert!(!blend.is_empty());
     Ok(())
 }
@@ -214,7 +214,7 @@ fn preset_count_is_exact_36_and_blend_roundtrips_all_patterns() -> Result<()> {
         return { count: mat.presets.length };
     "##)?;
     assert_eq!(out["result"]["count"], 36);
-    let blend = crate::export::blend(&draft.doc)?;
+    let blend = crate::export::blend(&draft.doc, ba_blend::Compression::Zstd)?;
     let tmp = tempfile::Builder::new().suffix(".blend").tempfile()?;
     std::fs::write(tmp.path(), &blend)?;
     let mut store = ba_core::SceneStore::new(ba_scene_graph::Scene::default().build()?);
@@ -253,7 +253,7 @@ fn sky_nishita_roundtrips_to_blend_and_dof_sets_camera() -> Result<()> {
     assert_eq!(out["result"]["world"], "ShapeWorld");
     let bsg_scene = crate::graph::model(&draft.doc)?;
     let _ = bsg_scene.build()?;
-    let blend = crate::export::blend(&draft.doc)?;
+    let blend = crate::export::blend(&draft.doc, ba_blend::Compression::Zstd)?;
     let tmp = tempfile::Builder::new().suffix(".blend").tempfile()?;
     std::fs::write(tmp.path(), &blend)?;
     let mut store = ba_core::SceneStore::new(ba_scene_graph::Scene::default().build()?);
@@ -279,7 +279,7 @@ fn import_blend_glb_obj_stl_and_confines_root() -> Result<()> {
     run_session(&mut src, r##"ba.shape.box(0.2).z0(0).mat("brass").put("Fixture");"##)?;
     let blend_path = dir.path().join("f.blend");
     let glb_path = dir.path().join("f.glb");
-    std::fs::write(&blend_path, crate::export::blend(&src.doc)?)?;
+    std::fs::write(&blend_path, crate::export::blend(&src.doc, ba_blend::Compression::Zstd)?)?;
     std::fs::write(&glb_path, crate::export::glb(&src.doc)?)?;
     std::fs::write(dir.path().join("f.obj"), "o Tri\nv 0 0 0\nv 0.2 0 0\nv 0 0.2 0\nf 1 2 3\n")?;
     std::fs::write(dir.path().join("f.stl"), "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.1 0 0\nvertex 0 0.1 0\nendloop\nendfacet\nendsolid s\n")?;
@@ -354,10 +354,10 @@ fn open_cloth_is_neither_open_nor_non_watertight() -> Result<()> {
             geometry: crate::Geometry {
                 positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
                 indices: vec![[0, 1, 2], [0, 2, 3]],
-            },
+            }.into(),
             ..Default::default()
         });
-        draft.doc.studio = json!({"objects": [{"name": "Sheet", "type": "MESH", "isCloth": cloth}]});
+        draft.doc.studio = json!({"objects": [{"name": "Sheet", "type": "MESH", "isCloth": cloth}]}).into();
         super::qa::inspect_scene(&draft, &json!({}))
     };
     let cloth = sheet(true)?;
@@ -408,7 +408,7 @@ fn mat_graph_roundtrips_blend_and_bsg1_with_full_cycles_nodes() -> Result<()> {
     assert_eq!(out["result"]["b"], "Bronze");
     let bsg_scene = crate::graph::model(&draft.doc)?;
     let _ = bsg_scene.build()?;
-    let blend = crate::export::blend(&draft.doc)?;
+    let blend = crate::export::blend(&draft.doc, ba_blend::Compression::Zstd)?;
     let parsed = ba_blend::Blend::parse(&blend)?;
     let ma = parsed.ids("MA").find(|m| m.id_name() == "Bronze").context("Bronze MA missing")?;
     assert_eq!(ma.int("displacement_method"), 2, "expected displacement_method=BOTH(2)");
@@ -453,7 +453,7 @@ fn rig_skin_ik_constraints_and_pose_roundtrip_blend() -> Result<()> {
     assert_eq!(out["result"]["bones"], 4);
     let ev2 = run_session(&mut draft, "return ba.shape._evalFrame(2);")?;
     assert_eq!(ev2["result"], true, "pose F-curve should animate on frame 2");
-    let blend = crate::export::blend(&draft.doc)?;
+    let blend = crate::export::blend(&draft.doc, ba_blend::Compression::Zstd)?;
     let parsed = ba_blend::Blend::parse(&blend)?;
     let arms: Vec<_> = parsed.armatures().collect();
     assert_eq!(arms.len(), 1, "expected 1 bArmature datablock");

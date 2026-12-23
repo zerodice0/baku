@@ -24,6 +24,7 @@ mod shape_guide;
 mod observe;
 mod output;
 mod registry_cmds;
+mod resident;
 mod session;
 mod tasks_cmd;
 mod texture;
@@ -40,6 +41,8 @@ use output as out;
 use serde_json::Value;
 
 fn main() {
+    #[cfg(unix)]
+    ba_protocol::resident::init(output::cli_build());
     #[cfg(feature = "farm")]
     cloud::capture_keys();
     std::process::exit(run());
@@ -47,6 +50,21 @@ fn main() {
 
 fn run() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    {
+        if let [cmd, socket, name, generation] = argv.as_slice()
+            && cmd == ba_protocol::resident::SERVE
+        {
+            return generation.parse().map_or(1, |generation| {
+                i32::from(resident::serve(std::path::Path::new(socket), name, generation).is_err())
+            });
+        }
+        if let [cmd, rest @ ..] = argv.as_slice()
+            && cmd == ba_protocol::resident::LOCAL
+        {
+            return dispatch(rest);
+        }
+    }
     if let [cmd, binary] = argv.as_slice()
         && cmd == "__cycles_serve"
     {
@@ -55,6 +73,10 @@ fn run() -> i32 {
     // A bare version probe needs only the compiled-in release string.
     if matches!(argv.as_slice(), [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
         return version();
+    }
+    #[cfg(unix)]
+    if let Some(code) = resident::client(&argv) {
+        return code;
     }
     dispatch(&argv)
 }
@@ -73,7 +95,7 @@ fn version() -> i32 {
 }
 
 fn dispatch(argv: &[String]) -> i32 {
-    let parsed = match args::parse(argv) {
+    let parsed = match args::parse_with_stdin(argv, &mut resident::stdin()) {
         Ok(parsed) => parsed,
         Err(error) => {
             out::print_error(&error, false);
@@ -84,7 +106,8 @@ fn dispatch(argv: &[String]) -> i32 {
     globals.extensions.clone().set_process();
     // Remove scratch dirs left by dead daemons in this runtime; live owners and the current
     // process are never touched.
-    ba_supervisor::liveness::prune_stale_scratch_dirs(&session::runtime_root(&globals));
+    let runtime = session::runtime_root(&globals);
+    resident::after_reply(move || ba_supervisor::liveness::prune_stale_scratch_dirs(&runtime));
     // Physics solved in this process queues for the machine's GPU like a daemon render.
     let gate = globals.clone();
     ba_core::dom::gpu_gate::install(move |workload| {
@@ -169,6 +192,9 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args }
             if !globals.native_strict && cmd == "render.sequence" && cloud::selected(&args) =>
         {
+            if resident::reroute().is_err() {
+                return resident::REROUTE_EXIT;
+            }
             cloud::sequence(&globals, &args)
         }
         Invocation::Mcp(args) => run_mcp(&globals, args),
@@ -225,10 +251,12 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return registry_cmds::describe(globals, &[command.to_string()]);
     }
 
+    let bake;
     let spec = if command == "bake" {
-        Some(native::bake_spec())
+        bake = native::bake_spec();
+        Some(&bake)
     } else {
-        ba_spec::SpecRegistry::find_command(command)
+        ba_spec::SpecRegistry::command(command)
     };
     let Some(spec) = spec else {
         let error = registry_cmds::unknown_command(command);
@@ -257,7 +285,16 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     } else {
         tokens
     };
-    let mut params = match params::coerce_params(&spec, tokens) {
+    // A deprecated --params alias prints during coercion, before native
+    // routing can decide to replay the command.
+    if spec.params_schema["properties"].get("params").is_none()
+        && tokens.iter().take_while(|token| *token != "--")
+            .any(|token| token == "--params" || token.starts_with("--params="))
+        && resident::reroute().is_err()
+    {
+        return resident::REROUTE_EXIT;
+    }
+    let mut params = match params::coerce_params_with_stdin(spec, tokens, &mut resident::stdin()) {
         Ok(params) => params,
         Err(error) => {
             out::print_error(&error, globals.pretty);
@@ -329,15 +366,20 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     {
         params["path"] = serde_json::json!(path);
     }
-    native::dispatch(globals, command, &params, status, || {
+    let exit = native::dispatch(globals, command, &params, status, || {
         if command == "bake" {
-            let script = ba_spec::SpecRegistry::find_command("script.run").unwrap();
+            let script = ba_spec::SpecRegistry::command("script.run").unwrap();
             let request =
                 serde_json::json!({"code":include_str!("native/daemon_bake.js"),"params":params});
-            return daemon_command(globals, "script.run", request, &script, false);
+            return daemon_command(globals, "script.run", request, script, false);
         }
-        daemon_command(globals, command, params.clone(), &spec, status)
-    })
+        daemon_command(globals, command, params.clone(), spec, status)
+    });
+    #[cfg(unix)]
+    if exit == 0 && command == "session.shutdown" && globals.socket.is_none() {
+        ba_protocol::resident::close(&session::runtime_root(globals), Some(&globals.session_name()));
+    }
+    exit
 }
 
 fn daemon_command(
@@ -940,6 +982,13 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
             {
                 out::print_error(&e, globals.pretty);
                 return e.exit;
+            }
+            #[cfg(unix)]
+            if operation == "stop" && globals.socket.is_none() {
+                ba_protocol::resident::close(
+                    &session::runtime_root(globals),
+                    (!all).then_some(name.as_str()),
+                );
             }
             if !local.is_empty() {
                 if all {

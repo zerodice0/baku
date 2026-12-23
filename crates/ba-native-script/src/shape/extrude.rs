@@ -215,7 +215,7 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
     // Reconstructing a prism necessarily adds two caps. Only do that
     // when the input was already a closed, consistently wound surface.
     let input = crate::Object {
-        geometry: g.clone(),
+        geometry: g.clone().into(),
         ..Default::default()
     };
     ensure!(

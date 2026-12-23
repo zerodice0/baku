@@ -12,8 +12,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+rustix = { version = "1", features = ["fs", "net"] }
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"

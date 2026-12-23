@@ -1,8 +1,12 @@
 //! Pure-Rust mesh topology inspection and inline buffer decoding.
 
-use crate::{Geometry, Object};
+use crate::{Geometry, Object, mesh::Lru};
 use glam::{DVec3, Vec3};
+use rayon::prelude::*;
 use serde_json::Value;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+pub(crate) const PARALLEL_MESH: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
 struct EdgeRef {
@@ -56,35 +60,153 @@ fn degenerate_triangle(points: &[DVec3], [a, b, c]: [usize; 3]) -> bool {
     !normal.is_finite() || normal.length() <= 64. * f64::EPSILON * scale
 }
 
-/// World-space topology and measurements matching the mesh.inspect schema.
-///
+#[derive(Debug)]
+pub(crate) struct Connectivity {
+    pub closed: bool,
+    pub boundary_edges: usize,
+    pub non_manifold_edges: usize,
+    components: usize,
+    edges: usize,
+    pub smooth_pairs: Vec<[u32; 2]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TriangleMetrics {
+    shortest_extent: f64,
+    min_area_per_extent: f64,
+    min_relative_area: f64,
+    pub degenerate: usize,
+}
+
+impl Default for TriangleMetrics {
+    fn default() -> Self {
+        Self {
+            shortest_extent: f64::INFINITY,
+            min_area_per_extent: f64::INFINITY,
+            min_relative_area: f64::INFINITY,
+            degenerate: 0,
+        }
+    }
+}
+
+impl TriangleMetrics {
+    fn add(mut self, positions: &[[f32; 3]], face: [u32; 3]) -> Self {
+        if face.iter().any(|&i| i as usize >= positions.len()) {
+            self.degenerate += 1;
+            return self;
+        }
+        let [a, b, c] = face.map(|i| Vec3::from_array(positions[i as usize]).as_dvec3());
+        let (ab, ac, bc) = (b - a, c - a, c - b);
+        let extent_sq = ab.length_squared().max(ac.length_squared()).max(bc.length_squared());
+        let extent = extent_sq.sqrt();
+        let normal = ab.cross(ac);
+        let area = normal.length();
+        if extent > 0. && area.is_finite() && extent.is_finite() {
+            self.shortest_extent = self.shortest_extent.min(extent);
+            self.min_area_per_extent = self.min_area_per_extent.min(area / extent);
+            self.min_relative_area = self.min_relative_area.min(area / extent_sq);
+        } else {
+            self.min_relative_area = 0.;
+        }
+        if !normal.is_finite() || area <= 64. * f64::EPSILON * extent_sq {
+            self.degenerate += 1;
+        }
+        self
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            shortest_extent: self.shortest_extent.min(other.shortest_extent),
+            min_area_per_extent: self.min_area_per_extent.min(other.min_area_per_extent),
+            min_relative_area: self.min_relative_area.min(other.min_relative_area),
+            degenerate: self.degenerate + other.degenerate,
+        }
+    }
+}
+
+pub(crate) fn triangle_metrics(g: &Geometry) -> TriangleMetrics {
+    let add = |stats: TriangleMetrics, &face: &[u32; 3]| stats.add(&g.positions, face);
+    if g.indices.len() >= PARALLEL_MESH {
+        g.indices.par_iter().with_min_len(4096)
+            .fold(TriangleMetrics::default, add)
+            .reduce(TriangleMetrics::default, TriangleMetrics::merge)
+    } else {
+        g.indices.iter().fold(TriangleMetrics::default(), add)
+    }
+}
+
+type TopologyCache = Lru<[u8; 32], Arc<OnceLock<Arc<Connectivity>>>>;
+static INDEX_TOPOLOGY: LazyLock<Mutex<TopologyCache>> =
+    LazyLock::new(|| Mutex::new(Lru::new(512, 96 * 1024 * 1024)));
+
+pub(crate) fn index_topology(geometry: &Geometry) -> Arc<Connectivity> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(geometry.positions.len() as u64).to_ne_bytes());
+    hash.update(bytemuck::cast_slice(&geometry.indices));
+    let key = *hash.finalize().as_bytes();
+    let slot = {
+        let mut cache = INDEX_TOPOLOGY.lock().unwrap();
+        cache.get(&key).unwrap_or_else(|| {
+            let slot = Arc::new(OnceLock::new());
+            // At most one smoothing pair per two corners.
+            let bytes = 256usize.saturating_add(geometry.indices.len().saturating_mul(12));
+            cache.insert(key, Arc::clone(&slot), bytes);
+            slot
+        })
+    };
+    Arc::clone(slot.get_or_init(|| Arc::new(connectivity(geometry))))
+}
+
+// Stable processing of the nonconstant bytes preserves corner order inside
+// each edge, equivalent to the lexicographic (min, max, corner) order.
+fn sort_edges(edges: &mut Vec<EdgeRef>) {
+    if edges.len() < 2 {
+        return;
+    }
+    let first = edges[0];
+    let varying = edges.iter().fold(0, |bits, edge| bits | (first.key ^ edge.key));
+    if varying == 0 {
+        return;
+    }
+    let mut scratch = vec![first; edges.len()];
+    for shift in (0..64).step_by(8) {
+        if (varying >> shift) & 255 == 0 {
+            continue;
+        }
+        let bucket = |e: &EdgeRef| ((e.key >> shift) & 255) as usize;
+        let mut offsets = [0usize; 256];
+        for edge in edges.iter() {
+            offsets[bucket(edge)] += 1;
+        }
+        let mut next = 0;
+        for count in &mut offsets {
+            next += std::mem::replace(count, next);
+        }
+        for &edge in edges.iter() {
+            let offset = &mut offsets[bucket(&edge)];
+            scratch[*offset] = edge;
+            *offset += 1;
+        }
+        std::mem::swap(edges, &mut scratch);
+    }
+}
+
 /// Edge incidence is sorted in a flat vector instead of a per-edge hash map,
 /// keeping memory bounded for meshes with hundreds of thousands of triangles.
-pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
-    let matrix = obj.transform.matrix();
-    let points: Vec<DVec3> = obj
-        .geometry
-        .positions
-        .iter()
-        .map(|&[x, y, z]| {
-            let p = matrix.transform_point3(Vec3::new(x, y, z));
-            DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
-        })
-        .collect();
-    let faces = &obj.geometry.indices;
-    let vertex_count = points.len();
+fn connectivity(geometry: &Geometry) -> Connectivity {
+    let faces = &geometry.indices;
+    let vertex_count = geometry.positions.len();
     let mut degenerate = faces.is_empty();
     let mut used = vec![false; vertex_count];
     let mut sets = DisjointSet::new(vertex_count);
-    let mut edges = Vec::with_capacity(faces.len().saturating_mul(3) / 2 + 1);
+    let mut edges = Vec::with_capacity(faces.len().saturating_mul(3));
 
     for (face_index, &face) in faces.iter().enumerate() {
         if face.iter().any(|&i| i as usize >= vertex_count) {
             degenerate = true;
             continue;
         }
-        let repeated = face[0] == face[1] || face[1] == face[2] || face[2] == face[0];
-        if repeated || degenerate_triangle(&points, face.map(|i| i as usize)) {
+        if face[0] == face[1] || face[1] == face[2] || face[2] == face[0] {
             degenerate = true;
         }
         for &i in &face {
@@ -93,21 +215,13 @@ pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
         sets.union(face[0] as usize, face[1] as usize);
         sets.union(face[1] as usize, face[2] as usize);
 
-        let mut local = [(0u32, 0u32); 3];
-        let mut local_count = 0usize;
         for k in 0..3 {
             let u = face[k];
             let v = face[(k + 1) % 3];
             if u == v {
                 continue;
             }
-            let pair = if u < v { (u, v) } else { (v, u) };
-            if local[..local_count].contains(&pair) {
-                continue;
-            }
-            local[local_count] = pair;
-            local_count += 1;
-            let key = (u64::from(pair.0) << 32) | u64::from(pair.1);
+            let key = (u64::from(u.min(v)) << 32) | u64::from(u.max(v));
             edges.push(EdgeRef {
                 key,
                 corner: face_index * 3 + k,
@@ -115,7 +229,7 @@ pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
         }
     }
 
-    edges.sort_unstable_by_key(|edge| edge.key);
+    sort_edges(&mut edges);
     let forward = |corner: usize| -> bool {
         let face = faces[corner / 3];
         let k = corner % 3;
@@ -125,24 +239,24 @@ pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
     let mut non_manifold_edges = 0usize;
     let mut bad_winding = false;
     let mut edge_count = 0usize;
-    let mut i = 0;
-    while i < edges.len() {
-        let key = edges[i].key;
-        let mut j = i + 1;
-        while j < edges.len() && edges[j].key == key {
-            j += 1;
-        }
+    let mut mates = vec![u32::MAX; faces.len() * 3];
+    for group in edges.chunk_by(|a, b| a.key == b.key) {
         edge_count += 1;
-        match j - i {
-            1 => boundary_edges += 1,
-            2 => {
-                if forward(edges[i].corner) == forward(edges[i + 1].corner) {
-                    bad_winding = true;
-                }
-            }
+        if let [a, b] = group
+            && forward(a.corner) != forward(b.corner)
+            && let (Ok(a), Ok(b)) = (u32::try_from(a.corner), u32::try_from(b.corner))
+        {
+            mates[b as usize] = a;
+        }
+        // Inspection treats repeated edges within one face as one incidence,
+        // while smoothing uses both corners (including on a collapsed face).
+        let mut incidents = group.chunk_by(|a, b| a.corner / 3 == b.corner / 3);
+        let a = incidents.next().unwrap()[0].corner;
+        match (incidents.next(), incidents.next()) {
+            (None, _) => boundary_edges += 1,
+            (Some(b), None) => bad_winding |= forward(a) == forward(b[0].corner),
             _ => non_manifold_edges += 1,
         }
-        i = j;
     }
 
     let mut connected_components = 0usize;
@@ -200,15 +314,168 @@ pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
     }
 
     let all_used = used.iter().all(|&used| used);
-    let watertight = !degenerate
-        && !bad_winding
-        && !pinched
-        && boundary_edges == 0
-        && non_manifold_edges == 0
-        && all_used;
+    // Order by the later corner, which is when bevel's single forward
+    // traversal first has both faces. Smoothing only uses the fan membership.
+    let mut smooth_pairs = Vec::with_capacity(edges.len() / 2);
+    smooth_pairs.extend(mates.into_iter().enumerate().filter_map(|(i, mate)| {
+        (mate != u32::MAX).then_some([mate, i as u32])
+    }));
+    Connectivity {
+        closed: consistent && !pinched && all_used,
+        boundary_edges,
+        non_manifold_edges,
+        components: connected_components,
+        edges: edge_count,
+        smooth_pairs,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct World {
+    bbox: Option<(Vec3, Vec3)>,
+    degenerate: Option<bool>,
+    measure: Option<(DVec3, DVec3, f64)>,
+}
+
+impl Object {
+    fn with_world<T>(&self, f: impl FnOnce(&mut World) -> T) -> T {
+        let key = self.transform.key();
+        let mut cache = self.geometry.derived().world.lock().unwrap();
+        if let Some(entry) = cache.iter_mut().find(|(k, _)| k == &key) {
+            return f(&mut entry.1);
+        }
+        // A prototype can have many instances. Bound old transforms while
+        // retaining enough entries for repeated instance queries.
+        if cache.len() == 64 {
+            cache.remove(0);
+        }
+        let mut world = World::default();
+        let result = f(&mut world);
+        cache.push((key, world));
+        result
+    }
+
+    pub(crate) fn world_bounds(&self) -> (Vec3, Vec3) {
+        self.with_world(|world| {
+            *world.bbox.get_or_insert_with(|| {
+                if self.identity_geometry() {
+                    return self.geometry.local_bounds();
+                }
+                let matrix = self.transform.matrix();
+                self.geometry.positions.iter().fold(
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                    |(lo, hi), &p| {
+                        let p = matrix.transform_point3(p.into());
+                        (lo.min(p), hi.max(p))
+                    },
+                )
+            })
+        })
+    }
+
+    pub(crate) fn world_aabb(&self) -> Option<(Vec3, Vec3)> {
+        let (lo, hi) = self.world_bounds();
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    fn transformed_points(&self) -> Vec<DVec3> {
+        let matrix = self.transform.matrix();
+        self.geometry.positions.iter().map(|&p| matrix.transform_point3(p.into()).as_dvec3()).collect()
+    }
+
+    pub(crate) fn connectivity(&self) -> &Connectivity {
+        self.geometry.index_topology()
+    }
+
+    fn identity_geometry(&self) -> bool {
+        self.geometry.derived().shape_valid.get() == Some(&true)
+            && self.transform.key() == crate::Transform::default().key()
+    }
+
+    pub(crate) fn watertight(&self) -> bool {
+        self.connectivity().closed && self.with_world(|world| {
+            !*world.degenerate.get_or_insert_with(|| {
+                if self.identity_geometry() {
+                    return false;
+                }
+                if self.geometry.triangle_metrics().certifies_transform(self) {
+                    return false;
+                }
+                let points = self.transformed_points();
+                self.geometry.indices.iter().any(|f| degenerate_triangle(&points, f.map(|i| i as usize)))
+            })
+        })
+    }
+}
+
+impl TriangleMetrics {
+    fn certifies_transform(&self, object: &Object) -> bool {
+        if self.min_relative_area <= 0. {
+            return false;
+        }
+        let [x, y, z, t] = object.transform.matrix().to_cols_array_2d().map(|v| {
+            DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
+        });
+        let (lo, hi) = object.geometry.local_bounds();
+        let p = lo.abs().max(hi.abs()).as_dvec3();
+        let magnitude = x.abs() * p.x + y.abs() * p.y + z.abs() * p.z + t.abs();
+        // Bound evaluation in f32, including rounding in the component sums.
+        // A translated thin/sliver mesh may become degenerate after rounding;
+        // an inconclusive bound always takes the exact old test.
+        if !magnitude.is_finite() || magnitude.max_element() > f64::from(f32::MAX) * 0.5 {
+            return false;
+        }
+        let error = 16. * (magnitude.length() * f64::from(f32::EPSILON) + f64::from(f32::MIN_POSITIVE));
+        let upper = (x.length_squared() + y.length_squared() + z.length_squared()).sqrt();
+        let (a, b, c) = (y.cross(z), z.cross(x), x.cross(y));
+        let det = x.dot(a).abs() - 32. * f64::EPSILON * upper.powi(3);
+        let adjugate = (a.length_squared() + b.length_squared() + c.length_squared()).sqrt();
+        if det <= 0. || adjugate <= 0. {
+            return false;
+        }
+        let lower = 0.9 * det / adjugate;
+        let edge_error = 2. * error;
+        // ||(Au) × (Av)|| >= sigma_min² * ||u × v||.
+        // Perturbing either edge by <= 2*error changes the cross by at most
+        // two edge/error terms and one error² term. Compare the remaining
+        // area to the same relative degeneracy tolerance as the exact test.
+        let cross_error = (2. * edge_error * upper + edge_error * edge_error / self.shortest_extent)
+            / self.min_area_per_extent;
+        let relative_tolerance = 128. * f64::EPSILON * (upper + edge_error / self.shortest_extent).powi(2)
+            / self.min_relative_area;
+        lower * lower > cross_error + relative_tolerance
+    }
+}
+
+/// World-space topology and measurements matching the mesh.inspect schema.
+pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
+    let faces = &obj.geometry.indices;
+    let vertex_count = obj.geometry.positions.len();
+    let c = obj.connectivity();
+    let (min, max, volume, watertight) = obj.with_world(|world| {
+        if obj.identity_geometry() {
+            world.degenerate = Some(false);
+            world.measure.get_or_insert_with(|| {
+                let (lo, hi) = obj.geometry.local_bounds();
+                let (min, max) = (lo.as_dvec3(), hi.as_dvec3());
+                let volume = signed_volume(faces, vertex_count, (min + max) * 0.5, |i| {
+                    Vec3::from_array(obj.geometry.positions[i]).as_dvec3()
+                });
+                (min, max, volume)
+            });
+        } else if world.measure.is_none() || c.closed && world.degenerate.is_none() {
+            let points = obj.transformed_points();
+            if c.closed && world.degenerate.is_none() {
+                world.degenerate = Some(faces.iter().any(|f| degenerate_triangle(&points, f.map(|i| i as usize))));
+            }
+            world.measure = Some(measure(&points, faces));
+        }
+        let (min, max, volume) = world.measure.unwrap();
+        (min, max, volume, c.closed && world.degenerate == Some(false))
+    });
     let genus = if watertight {
-        let chi = vertex_count as i64 - edge_count as i64 + faces.len() as i64;
-        let numerator = 2 * connected_components as i64 - chi;
+        let chi = vertex_count as i64 - c.edges as i64 + faces.len() as i64;
+        let numerator = 2 * c.components as i64 - chi;
         if numerator >= 0 && numerator % 2 == 0 {
             serde_json::json!(numerator / 2)
         } else {
@@ -218,6 +485,24 @@ pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
         Value::Null
     };
 
+    Ok(serde_json::json!({
+        "object": obj.name,
+        "vertices": vertex_count,
+        "triangles": faces.len(),
+        "watertight": watertight,
+        "non_manifold_edges": c.non_manifold_edges,
+        "boundary_edges": c.boundary_edges,
+        "connected_components": c.components,
+        "genus": genus,
+        "signed_volume": volume,
+        "bbox": {
+            "min": min.to_array(),
+            "max": max.to_array(),
+        },
+    }))
+}
+
+fn measure(points: &[DVec3], faces: &[[u32; 3]]) -> (DVec3, DVec3, f64) {
     let (mut min, mut max) = points.iter().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
         |(lo, hi), &p| (lo.min(p), hi.max(p)),
@@ -226,32 +511,23 @@ pub(crate) fn inspect(obj: &Object) -> anyhow::Result<Value> {
         min = DVec3::ZERO;
         max = DVec3::ZERO;
     }
-    let origin = (min + max) * 0.5;
+    (min, max, signed_volume(faces, points.len(), (min + max) * 0.5, |i| points[i]))
+}
+
+fn signed_volume(
+    faces: &[[u32; 3]],
+    vertex_count: usize,
+    origin: DVec3,
+    point: impl Fn(usize) -> DVec3,
+) -> f64 {
     let mut six_volume = 0.0;
     for &face in faces {
         if face.iter().all(|&i| (i as usize) < vertex_count) {
-            let a = points[face[0] as usize] - origin;
-            let b = points[face[1] as usize] - origin;
-            let c = points[face[2] as usize] - origin;
+            let [a, b, c] = face.map(|i| point(i as usize) - origin);
             six_volume += a.dot(b.cross(c));
         }
     }
-
-    Ok(serde_json::json!({
-        "object": obj.name,
-        "vertices": vertex_count,
-        "triangles": faces.len(),
-        "watertight": watertight,
-        "non_manifold_edges": non_manifold_edges,
-        "boundary_edges": boundary_edges,
-        "connected_components": connected_components,
-        "genus": genus,
-        "signed_volume": six_volume / 6.,
-        "bbox": {
-            "min": min.to_array(),
-            "max": max.to_array(),
-        },
-    }))
+    six_volume / 6.
 }
 
 fn float(value: &Value, key: &str) -> anyhow::Result<f32> {
@@ -520,15 +796,25 @@ mod tests {
         ];
         Object {
             name: "Cube".into(),
-            geometry: Geometry { positions, indices },
+            geometry: Geometry { positions, indices }.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn qa_detects_world_degeneracy_after_large_translation() {
+        let mut object = cube();
+        assert!(object.watertight());
+        assert!(object.geometry.triangle_metrics().certifies_transform(&object));
+        object.transform.location = [1e9; 3];
+        assert!(!object.watertight());
+        assert_eq!(inspect(&object).unwrap()["watertight"], false);
     }
 
     fn object(positions: Vec<[f32; 3]>, indices: Vec<[u32; 3]>) -> Object {
         Object {
             name: "Test".into(),
-            geometry: Geometry { positions, indices },
+            geometry: Geometry { positions, indices }.into(),
             ..Default::default()
         }
     }

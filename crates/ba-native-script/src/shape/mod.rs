@@ -15,11 +15,12 @@ mod sdf;
 mod solids;
 mod sweep;
 
-use crate::{Draft, Geometry, Object};
+use crate::{Draft, Geometry, Object, mesh::{Lru, Mesh}, topology::PARALLEL_MESH};
 use anyhow::{Context, Result, ensure};
 use glam::{DVec3, Vec3};
+use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::{collections::HashMap, io::Read, sync::{LazyLock, Mutex}};
 
 pub(crate) fn num(v: &Value, label: &str) -> Result<f32> {
     v.as_f64()
@@ -96,8 +97,11 @@ pub(crate) fn orient(g: &mut Geometry) {
         })
         .sum();
     if volume < 0. {
-        for face in &mut g.indices {
-            face.swap(1, 2);
+        let flip = |face: &mut [u32; 3]| face.swap(1, 2);
+        if g.indices.len() >= PARALLEL_MESH {
+            g.indices.par_iter_mut().with_min_len(4096).for_each(flip);
+        } else {
+            g.indices.iter_mut().for_each(flip);
         }
     }
 }
@@ -115,32 +119,40 @@ pub(crate) fn check_size(verts: usize, tris: usize) -> Result<()> {
 }
 
 /// Box UV projection per triangle with independent seams on the dominant normal axis.
-pub(crate) fn uv(g: &Geometry) -> Vec<[f32; 2]> {
-    let (lo, hi) = bounds(g);
+pub(crate) fn uv(g: &crate::mesh::Mesh) -> Vec<[f32; 2]> {
+    let (lo, hi) = g.local_bounds();
     let size = (hi - lo).max(Vec3::splat(f32::MIN_POSITIVE));
-    let mut uv = Vec::with_capacity(3 * g.indices.len());
-    for face in &g.indices {
+    let project = |face: &[u32; 3]| {
         let xyz = face.map(|i| Vec3::from_array(g.positions[i as usize]));
         let [a, b, c] = xyz;
         let n = (b.as_dvec3() - a.as_dvec3()).cross(c.as_dvec3() - a.as_dvec3());
         let axis = n.abs().max_position();
-        uv.extend(xyz.map(|v| {
+        xyz.map(|v| {
             let p = (v - lo) / size;
             let u = p[(axis + 1) % 3];
             [if n[axis] < 0. { 1. - u } else { u }, p[(axis + 2) % 3]]
-        }));
+        })
+    };
+    if g.indices.len() >= PARALLEL_MESH {
+        let mut uv = vec![[0.; 2]; 3 * g.indices.len()];
+        uv.par_chunks_exact_mut(3).zip(&g.indices).with_min_len(4096)
+            .for_each(|(dst, face)| dst.copy_from_slice(&project(face)));
+        uv
+    } else {
+        let mut uv = Vec::with_capacity(3 * g.indices.len());
+        uv.extend(g.indices.iter().flat_map(project));
+        uv
     }
-    uv
 }
 
 pub(crate) fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
     check_size(geometry.positions.len(), geometry.indices.len())?;
-    let obj = Object { geometry, ..Default::default() };
+    let obj = Object { geometry: geometry.into(), ..Default::default() };
     let report = crate::topology::inspect(&obj)?;
     if report["watertight"] != true || !report["signed_volume"].as_f64().is_some_and(|v| v > 0.) {
         return Err(diag::err("BA305", "not a closed positive-volume solid at mesh precision", None, fix, None));
     }
-    Ok(obj.geometry)
+    Ok(obj.geometry.into_geometry())
 }
 
 fn png_size(root: Option<&std::path::Path>, rel: &str) -> Result<Value> {
@@ -201,16 +213,93 @@ fn make_decal_quad(g: &Geometry, opts: &Value) -> Result<Geometry> {
 }
 
 fn user_part_names(draft: &Draft) -> Vec<&str> {
+    let objects = crate::studio::index(&draft.doc.studio["objects"]);
     draft
         .doc
         .meshes
         .iter()
         .filter(|o| {
-            crate::studio::named(&draft.doc.studio["objects"], &o.name)
+            objects.get(o.name.as_str())
                 .is_none_or(|r| r["studioRig"] != true && r["isDecal"] != true && r["linked"] != false)
         })
         .map(|o| o.name.as_str())
         .collect()
+}
+
+fn object_bounds(draft: &Draft, name: &Value, obj: Option<&Object>) -> Result<Value> {
+    let name = name.as_str().context("missing name")?;
+    let obj = obj.ok_or_else(|| {
+        let names = user_part_names(draft);
+        diag::unknown("BA202", "part", name, &names, |h| format!("doc.get(\"{h}\")"))
+    })?;
+    let (lo, hi) = obj.world_bounds();
+    Ok(if lo.is_finite() {
+        json!({"min": lo.to_array(), "max": hi.to_array(), "size": (hi - lo).to_array(), "center": ((lo + hi) * 0.5).to_array()})
+    } else {
+        Value::Null
+    })
+}
+
+#[derive(Clone)]
+struct MemoMesh {
+    mesh: Mesh,
+    disjoint_cut: bool,
+}
+
+type OpCache = Lru<[u8; 32], MemoMesh>;
+static SHAPE_OPS: LazyLock<Mutex<OpCache>> =
+    LazyLock::new(|| Mutex::new(Lru::new(4096, 64 * 1024 * 1024)));
+
+fn disjoint_cut_warning() -> Value {
+    json!({
+        "code": "BA308",
+        "message": "disjoint cut() left target unchanged",
+        "fix": "move cutter to intersect target bounds"
+    })
+}
+
+// JSON values use length-delimited structural hashing, including number
+// variants and signed zero. Ignore insertion order of object keys.
+fn hash_json(hash: &mut blake3::Hasher, value: &Value) {
+    let len = |n: usize| (n as u64).to_le_bytes();
+    match value {
+        Value::Null => { hash.update(b"n"); }
+        Value::Bool(value) => { hash.update(if *value { b"t" } else { b"f" }); }
+        Value::Number(value) => {
+            if let Some(n) = value.as_u64() {
+                hash.update(b"u").update(&n.to_le_bytes());
+            } else if let Some(n) = value.as_i64() {
+                hash.update(b"i").update(&n.to_le_bytes());
+            } else {
+                hash.update(b"d").update(&value.as_f64().unwrap().to_bits().to_le_bytes());
+            }
+        }
+        Value::String(value) => { hash.update(b"s").update(&len(value.len())).update(value.as_bytes()); }
+        Value::Array(list) => {
+            hash.update(b"a").update(&len(list.len()));
+            for value in list {
+                hash_json(hash, value);
+            }
+        }
+        Value::Object(map) => {
+            hash.update(b"m").update(&len(map.len()));
+            let mut add = |key: &String, value: &Value| {
+                hash.update(&len(key.len())).update(key.as_bytes());
+                hash_json(hash, value);
+            };
+            if map.keys().is_sorted() {
+                for (key, value) in map {
+                    add(key, value);
+                }
+            } else {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (key, value) in entries {
+                    add(key, value);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -227,10 +316,19 @@ impl Arena {
             .context("error[BA301]: pass a Shape created in this script")
     }
 
-    fn store(&mut self, mut g: Geometry) -> Result<Value> {
+    fn push(&mut self, geometry: Mesh) -> Value {
+        let id = self.meshes.len();
+        self.meshes.push(Object { geometry, ..Default::default() });
+        json!(id)
+    }
+
+    fn validate(mut g: Mesh) -> Result<Mesh> {
+        if g.derived().shape_valid.get().is_some() {
+            return Ok(g);
+        }
         check_size(g.positions.len(), g.indices.len())?;
-        let has_degen = |g: &Geometry| {
-            g.indices.iter().any(|t| {
+        let has_degen = |g: &Mesh| {
+            let bad = |t: &[u32; 3]| {
                 let [a, b, c] = t.map(|i| Vec3::from_array(g.positions[i as usize]).as_dvec3());
                 let ab = b - a;
                 let ac = c - a;
@@ -238,29 +336,118 @@ impl Arena {
                 let scale = ab.length_squared().max(ac.length_squared()).max(bc.length_squared());
                 let n = ab.cross(ac);
                 !n.is_finite() || n.length() <= 64. * f64::EPSILON * scale
-            })
+            };
+            if g.indices.len() >= PARALLEL_MESH {
+                g.indices.par_iter().with_min_len(4096).any(bad)
+            } else {
+                g.indices.iter().any(bad)
+            }
         };
-        if has_degen(&g)
+        let degenerate = has_degen(&g);
+        if degenerate
             && let Some(repaired) = crate::boolean::repair_degenerates(&g)
             && !repaired.indices.is_empty()
         {
-            g = repaired;
+            g = repaired.into();
         }
         ensure!(!g.indices.is_empty() && !g.positions.is_empty(), "error[BA303]: empty mesh; check dimensions and overlap");
         // IEEE-754 f32 precision check: ensure coordinates can be squared in f32 without overflow.
-        ensure!(
-            g.positions.iter().flatten().all(|&v| v.is_finite() && (v * v).is_finite()),
-            "error[BA302]: coordinates exceed f32 finite squared precision"
-        );
-        let (lo, hi) = bounds(&g);
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut exact_identity = true;
+        for &p in &g.positions {
+            let p = Vec3::from_array(p);
+            ensure!(
+                p.is_finite() && (p * p).is_finite(),
+                "error[BA302]: coordinates exceed f32 finite squared precision"
+            );
+            exact_identity &= p.to_array().into_iter().all(|v| {
+                let bits = v.to_bits();
+                bits == 0 || (bits & 0x7fff_ffff) >= f32::MIN_POSITIVE.to_bits()
+            });
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
         let max_dim = (hi - lo).max_element();
         ensure!(
             max_dim > 0. && (max_dim * max_dim) >= f32::MIN_POSITIVE,
             "error[BA302]: part size underflows normal f32 area precision"
         );
-        let id = self.meshes.len();
-        self.meshes.push(Object { geometry: g, ..Default::default() });
-        Ok(json!(id))
+        let _ = g.derived().bounds.set((lo, hi));
+        // Leave negative zero and subnormals to the original matrix path.
+        // An unrepaired input must also be free of degenerates.
+        if !degenerate {
+            let _ = g.derived().shape_valid.set(exact_identity);
+        }
+        Ok(g)
+    }
+
+    fn memo_key(&self, kind: &str, args: &[Value], opts: &Value, base: Option<&Mesh>, target: Option<&Mesh>) -> Option<[u8; 32]> {
+        // These dispatch branches only consume geometry and JSON. Materials,
+        // anchors, smooth angles and decals are handled by the JS wrapper.
+        let pure = if base.is_none() {
+            matches!(kind,
+                "box" | "rbox" | "wedge" | "dome" | "capsule" | "cushion" | "gear" | "strut"
+                | "sheet" | "icosphere" | "sphere" | "torus" | "pipe" | "polygon" | "cyl"
+                | "cone" | "plane" | "revolve" | "text3d" | "extrude2d" | "tube" | "arcTube"
+                | "sweep" | "loft" | "sdf" | "ortho_ruler_axes" | "ortho_ruler_grid")
+        } else {
+            matches!(kind,
+                "add" | "cut" | "intersect" | "join" | "bevel" | "fillet" | "shell" | "solidify"
+                | "subsurf" | "deform" | "cleave" | "flip" | "mirror" | "grid" | "recess" | "hole"
+                | "louver" | "move" | "rot" | "scale" | "z0" | "on" | "align" | "array" | "radial"
+                | "decal_quad")
+        };
+        if !pure {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"BA shape operation\0").update(kind.as_bytes()).update(b"\0");
+        for input in [base, target] {
+            match input {
+                Some(mesh) => { hash.update(b"\x01").update(&mesh.op_id()); }
+                None => { hash.update(b"\x00"); }
+            }
+        }
+        hash_json(&mut hash, opts);
+        if kind == "join" {
+            let others = args.first()?.as_array().filter(|list| !list.is_empty())?;
+            hash.update(&(others.len() as u64).to_le_bytes());
+            for other in others {
+                hash.update(&self.get(other).ok()?.geometry.op_id());
+            }
+        } else if !matches!(kind, "add" | "cut" | "intersect") {
+            // The boolean argument is only an arena-local copy of `target`.
+            hash.update(&(args.len() as u64).to_le_bytes());
+            for arg in args {
+                hash_json(&mut hash, arg);
+            }
+        }
+        Some(*hash.finalize().as_bytes())
+    }
+
+    fn memo_hit(&mut self, key: Option<[u8; 32]>) -> Option<Value> {
+        let key = key?;
+        let cached = SHAPE_OPS.lock().unwrap().get(&key)?;
+        if cached.disjoint_cut {
+            self.warnings.push(disjoint_cut_warning());
+        }
+        Some(self.push(cached.mesh))
+    }
+
+    fn memo_store(&mut self, mesh: Mesh, key: Option<[u8; 32]>, disjoint_cut: bool) -> Result<Value> {
+        let mesh = Self::validate(mesh)?;
+        if let Some(key) = key {
+            // Most results are intermediates that never get UVs or projection
+            // slabs. Those can add about ten times this on committed parts.
+            let bytes = 1024usize.saturating_add(mesh.positions.capacity().saturating_mul(12))
+                .saturating_add(mesh.indices.capacity().saturating_mul(12));
+            if !disjoint_cut {
+                let _ = mesh.derived().op_identity.set(key);
+            }
+            SHAPE_OPS.lock().unwrap().insert(key, MemoMesh { mesh: mesh.clone(), disjoint_cut }, bytes);
+        }
+        Ok(self.push(mesh))
     }
 
     pub(crate) fn qa(&self, draft: &Draft, opts: &Value) -> Result<Value> {
@@ -280,17 +467,15 @@ impl Arena {
             "bounds" => {
                 let mut lo = Vec3::splat(f32::INFINITY);
                 let mut hi = -lo;
+                let objects = crate::studio::index(&draft.doc.studio["objects"]);
                 for obj in &draft.doc.meshes {
-                    let rec = crate::studio::named(&draft.doc.studio["objects"], &obj.name);
+                    let rec = objects.get(obj.name.as_str());
                     if !rec.is_some_and(|r| r["studioRig"] != true && r["isDecal"] != true && r["linked"] != false) {
                         continue;
                     }
-                    let world = obj.transform.matrix();
-                    for &pos in &obj.geometry.positions {
-                        let v = world.transform_point3(Vec3::from_array(pos));
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
+                    let (min, max) = obj.world_bounds();
+                    lo = lo.min(min);
+                    hi = hi.max(max);
                 }
                 return Ok(if lo.is_finite() {
                     json!({"min": lo.to_array(), "max": hi.to_array(), "size": (hi - lo).to_array(), "center": ((lo + hi) * 0.5).to_array()})
@@ -299,24 +484,18 @@ impl Arena {
                 });
             }
             "obj_bounds" => {
-                let name = p["name"].as_str().context("missing name")?;
-                let obj = draft.doc.meshes.iter().find(|o| o.name == name).ok_or_else(|| {
-                    let names = user_part_names(draft);
-                    diag::unknown("BA202", "part", name, &names, |h| format!("doc.get(\"{h}\")"))
-                })?;
-                let m = obj.transform.matrix();
-                let mut lo = Vec3::splat(f32::INFINITY);
-                let mut hi = -lo;
-                for &pos in &obj.geometry.positions {
-                    let v = m.transform_point3(Vec3::from_array(pos));
-                    lo = lo.min(v);
-                    hi = hi.max(v);
+                let obj = p["name"].as_str().and_then(|name| draft.doc.meshes.iter().find(|o| o.name == name));
+                return object_bounds(draft, &p["name"], obj);
+            }
+            "obj_bounds_many" => {
+                let names = p["names"].as_array().context("missing names")?;
+                let mut objects = HashMap::with_capacity(draft.doc.meshes.len());
+                for obj in &draft.doc.meshes {
+                    objects.entry(obj.name.as_str()).or_insert(obj);
                 }
-                return Ok(if lo.is_finite() {
-                    json!({"min": lo.to_array(), "max": hi.to_array(), "size": (hi - lo).to_array(), "center": ((lo + hi) * 0.5).to_array()})
-                } else {
-                    Value::Null
-                });
+                return names.iter().map(|name| {
+                    object_bounds(draft, name, name.as_str().and_then(|n| objects.get(n).copied()))
+                }).collect::<Result<Vec<_>>>().map(Value::Array);
             }
             "from_object" => {
                 let name = p["name"].as_str().context("missing name")?;
@@ -324,36 +503,26 @@ impl Arena {
                     let names = user_part_names(draft);
                     diag::unknown("BA202", "part", name, &names, |h| format!("doc.toShape(\"{h}\")"))
                 })?;
+                if obj.transform.key() == crate::Transform::default().key()
+                    && obj.geometry.derived().shape_valid.get() == Some(&true)
+                {
+                    return Ok(self.push(obj.geometry.clone()));
+                }
                 let m = obj.transform.matrix();
-                let mut g = obj.geometry.clone();
-                for pos in &mut g.positions {
-                    *pos = m.transform_point3(Vec3::from_array(*pos)).to_array();
-                }
-                if m.determinant() < 0. {
-                    for t in &mut g.indices {
-                        t.swap(1, 2);
-                    }
-                }
-                return self.store(g);
+                let points = placement::positions(&obj.geometry, |pos| m.transform_point3(pos));
+                let mesh = obj.geometry.with_positions(points, m.determinant() < 0.);
+                return Ok(self.push(Self::validate(mesh)?));
             }
             "stats" => {
                 let obj = self.get(&p["id"])?;
                 let stats = crate::topology::inspect(obj)?;
                 let g = &obj.geometry;
-                let (lo, hi) = bounds(g);
-                let degenerate = g
-                    .indices
-                    .iter()
-                    .filter(|t| {
-                        let [a, b, c] = t.map(|i| Vec3::from_array(g.positions[i as usize]).as_dvec3());
-                        let ab = b - a;
-                        let ac = c - a;
-                        let bc = c - b;
-                        let scale = ab.length_squared().max(ac.length_squared()).max(bc.length_squared());
-                        let n = ab.cross(ac);
-                        !n.is_finite() || n.length() <= 64. * f64::EPSILON * scale
-                    })
-                    .count();
+                let (lo, hi) = g.local_bounds();
+                let degenerate = if g.derived().shape_valid.get().is_some() {
+                    0
+                } else {
+                    g.triangle_metrics().degenerate
+                };
                 return Ok(json!({
                     "verts": g.positions.len(),
                     "tris": g.indices.len(),
@@ -378,9 +547,13 @@ impl Arena {
                 return png_size(draft.root.as_deref(), rel);
             }
             "decal_quad" => {
-                let g = &self.get(&p["id"])?.geometry.clone();
-                let quad = make_decal_quad(g, &p["opts"])?;
-                return self.store(quad);
+                let mesh = self.get(&p["id"])?.geometry.clone();
+                let key = self.memo_key(kind, &[], &p["opts"], Some(&mesh), None);
+                if let Some(hit) = self.memo_hit(key) {
+                    return Ok(hit);
+                }
+                let quad = make_decal_quad(&mesh, &p["opts"])?;
+                return self.memo_store(quad.into(), key, false);
             }
             "commit" => {
                 let g = self.get(&p["id"])?.geometry.clone();
@@ -434,9 +607,22 @@ impl Arena {
                 return Ok(qa::exact_overlaps(draft, tol));
             }
             "ortho_rulers" => {
-                let (axes, grid) = rulers::build_ortho_rulers(&p["opts"])?;
-                let axes_id = self.store(axes)?;
-                let grid_id = self.store(grid)?;
+                let opts = &p["opts"];
+                let axes_key = self.memo_key("ortho_ruler_axes", &[], opts, None, None).unwrap();
+                let grid_key = self.memo_key("ortho_ruler_grid", &[], opts, None, None).unwrap();
+                let cached = {
+                    let mut cache = SHAPE_OPS.lock().unwrap();
+                    cache.get(&axes_key).zip(cache.get(&grid_key))
+                };
+                let (axes_id, grid_id) = if let Some((axes, grid)) = cached {
+                    (self.push(axes.mesh), self.push(grid.mesh))
+                } else {
+                    let (axes, grid) = rulers::build_ortho_rulers(opts)?;
+                    (
+                        self.memo_store(axes.into(), Some(axes_key), false)?,
+                        self.memo_store(grid.into(), Some(grid_key), false)?,
+                    )
+                };
                 return Ok(json!({ "axes": axes_id, "grid": grid_id }));
             }
             _ => {}
@@ -447,6 +633,10 @@ impl Arena {
         let id = &p["id"];
 
         if id.is_null() {
+            let key = self.memo_key(kind, a, o, None, None);
+            if let Some(hit) = self.memo_hit(key) {
+                return Ok(hit);
+            }
             let g = match kind {
                 "box" | "rbox" | "wedge" | "dome" | "capsule" | "cushion" | "gear" | "strut"
                 | "sheet" | "icosphere" | "sphere" | "torus" | "pipe" | "polygon" | "cyl"
@@ -464,7 +654,7 @@ impl Arena {
                     ));
                 }
             };
-            return self.store(placement::place(g, o)?);
+            return self.memo_store(placement::place(g, o)?.into(), key, false);
         }
 
         let base = self.get(id)?.geometry.clone();
@@ -473,30 +663,32 @@ impl Arena {
         } else {
             Some(self.get(&p["target"])?.geometry.clone())
         };
+        let key = self.memo_key(kind, a, o, Some(&base), target.as_ref());
+        if let Some(hit) = self.memo_hit(key) {
+            return Ok(hit);
+        }
         let result = match kind {
             "add" | "cut" | "intersect" => {
                 let other = target.as_ref().context("error[BA301]: pass another Shape as operand")?;
+                let placed;
                 let b = if o.as_object().is_some_and(|m| m.is_empty()) {
-                    other.clone()
+                    other
                 } else {
-                    placement::place(other.clone(), o)?
+                    placed = Mesh::from(placement::place((**other).clone(), o)?);
+                    &placed
                 };
                 if kind == "cut" {
-                    let (a0, a1) = bounds(&base);
-                    let (b0, b1) = bounds(&b);
+                    let (a0, a1) = base.local_bounds();
+                    let (b0, b1) = b.local_bounds();
                     let overlap = a0.x <= b1.x + 1e-5 && b0.x <= a1.x + 1e-5
                         && a0.y <= b1.y + 1e-5 && b0.y <= a1.y + 1e-5
                         && a0.z <= b1.z + 1e-5 && b0.z <= a1.z + 1e-5;
                     if !overlap {
-                        self.warnings.push(json!({
-                            "code": "BA308",
-                            "message": "disjoint cut() left target unchanged",
-                            "fix": "move cutter to intersect target bounds"
-                        }));
-                        return self.store(base);
+                        self.warnings.push(disjoint_cut_warning());
+                        return self.memo_store(base, key, true);
                     }
                 }
-                crate::boolean::combine(&base, &b, kind)?
+                crate::boolean::combine(&base, b, kind)?
             }
             "join" => {
                 let others = a.first().and_then(Value::as_array).filter(|l| !l.is_empty()).context("error[BA301]: pass a nonempty array of shapes")?;
@@ -505,7 +697,7 @@ impl Arena {
                     owned.push(self.get(other)?.geometry.clone());
                 }
                 let mut parts: Vec<&Geometry> = vec![&base];
-                parts.extend(owned.iter());
+                parts.extend(owned.iter().map(|m| &**m));
                 placement::join(&parts)?
             }
             "bevel" | "fillet" => {
@@ -553,9 +745,85 @@ impl Arena {
             "mirror" => modify::mirror_pair(&base, a, o)?,
             "grid" => modify::grid(&base, a)?,
             "recess" | "hole" | "louver" => modify::detail(&base, kind, a, o)?,
-            _ => placement::apply(&base, kind, a, target.as_ref(), o)?,
+            _ => {
+                let mesh = placement::apply(&base, kind, a, target.as_ref(), o)?;
+                return self.memo_store(mesh, key, false);
+            }
         };
-        self.store(result)
+        self.memo_store(result.into(), key, false)
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+
+    fn box_at(arena: &mut Arena, draft: &mut Draft, width: f32, at: f32) -> Value {
+        arena.call(draft, &json!({
+            "kind": "box", "args": [width, 1.17, 1.23], "opts": {"at": [at, 0, 0]}
+        })).unwrap()
+    }
+
+    fn move_z(arena: &mut Arena, draft: &mut Draft, id: &Value) -> Value {
+        arena.call(draft, &json!({
+            "kind": "move", "id": id, "args": [0, 0, 0.17], "opts": {}
+        })).unwrap()
+    }
+
+    fn place(arena: &mut Arena, draft: &mut Draft, id: &Value, name: &str, replace: bool) {
+        arena.call(draft, &json!({"kind": "commit", "id": id, "name": name, "replace": replace})).unwrap();
+    }
+
+    #[test]
+    fn memo_reuses_meshes_and_qa_across_distinct_arena_handles() {
+        let run = |filler: bool| {
+            let mut arena = Arena::default();
+            let mut draft = Draft::default();
+            if filler {
+                box_at(&mut arena, &mut draft, 5.11, -1.0);
+            }
+            let a = box_at(&mut arena, &mut draft, 1.37, 0.);
+            let b = box_at(&mut arena, &mut draft, 1.37, 2.91);
+            let shifted = move_z(&mut arena, &mut draft, &a);
+            let cut = arena.call(&mut draft, &json!({
+                "kind": "cut", "id": shifted, "target": b, "args": [b], "opts": {}
+            })).unwrap();
+            let expected = arena.get(&shifted).unwrap().geometry.hash();
+            assert_eq!(arena.get(&cut).unwrap().geometry.hash(), expected);
+            place(&mut arena, &mut draft, &cut, "MemoA", false);
+            place(&mut arena, &mut draft, &b, "MemoB", false);
+            draft.dirty = false;
+            place(&mut arena, &mut draft, &cut, "MemoA", true);
+            assert!(draft.dirty, "a content-equal replacement must mark the draft dirty");
+            let qa = arena.qa(&draft, &json!({"pairs": [["MemoA", "MemoB"]]})).unwrap();
+            assert!(qa["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "BA308"));
+            let exact = qa::exact_pair_clearance(&draft, "MemoA", "MemoB").unwrap();
+            draft.doc.meshes[1].transform.location[0] = 4.;
+            let moved_pair = qa::exact_pair_clearance(&draft, "MemoA", "MemoB").unwrap();
+            assert!(moved_pair["gap_m"].as_f64().unwrap() > exact["gap_m"].as_f64().unwrap());
+            (draft.doc.meshes.remove(0).geometry, qa, exact)
+        };
+        let (first, qa, exact) = run(false);
+        let (second, repeated_qa, repeated_exact) = run(true);
+        assert!(first.same_storage(&second));
+        assert_eq!(qa, repeated_qa);
+        assert_eq!(exact, repeated_exact);
+    }
+
+    #[test]
+    fn operation_options_and_input_geometry_do_not_alias() {
+        let mut arena = Arena::default();
+        let mut draft = Draft::default();
+        let a = box_at(&mut arena, &mut draft, 1.49, 0.);
+        let b = box_at(&mut arena, &mut draft, 1.49, 5.03);
+        let c = box_at(&mut arena, &mut draft, 3.17, 0.);
+        let ma = move_z(&mut arena, &mut draft, &a);
+        let mb = move_z(&mut arena, &mut draft, &b);
+        let mc = move_z(&mut arena, &mut draft, &c);
+        let bounds = |id| arena.get(id).unwrap().geometry.local_bounds();
+        assert!(bounds(&mb).0.x > bounds(&ma).1.x);
+        assert!(bounds(&mc).0.x < bounds(&ma).0.x);
+        assert_eq!(bounds(&ma).0.z.to_bits(), bounds(&mb).0.z.to_bits());
     }
 }
 

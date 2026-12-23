@@ -1,28 +1,47 @@
 use crate::schema::CommandSpec;
 use crate::specs;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
-pub struct SpecRegistry {
+struct Index {
     specs: BTreeMap<String, CommandSpec>,
     functions: BTreeMap<String, CommandSpec>,
 }
 
+static INDEX: LazyLock<Index> = LazyLock::new(|| Index {
+    specs: specs::all_specs().into_iter().map(|s| (s.name.clone(), s)).collect(),
+    functions: specs::script_functions().into_iter().map(|s| (s.name.clone(), s)).collect(),
+});
+
+pub struct SpecRegistry {
+    index: &'static Index,
+}
+
 impl SpecRegistry {
     pub fn load_all() -> Self {
-        let mut specs = BTreeMap::new();
-        for s in specs::all_specs() {
-            specs.insert(s.name.clone(), s);
-        }
-        let functions = specs::script_functions()
-            .into_iter()
-            .map(|s| (s.name.clone(), s))
-            .collect();
-        Self { specs, functions }
+        Self { index: &INDEX }
+    }
+
+    /// Borrow the command spec without building the complete index.
+    pub fn command(name: &str) -> Option<&'static CommandSpec> {
+        specs::command(name)
+    }
+
+    /// Resolve the same names as `describable`, without loading unrelated families.
+    pub fn lookup_describable(name: &str) -> Option<&'static CommandSpec> {
+        Self::command(name)
+            .or_else(|| {
+                let (family, command) = name.split_once('_')?;
+                if name.contains('.') {
+                    return None;
+                }
+                Self::command(&format!("{family}.{command}"))
+            })
+            .or_else(|| specs::script_function(name))
     }
 
     /// A script function's spec (bulk.*), which describe shows like a command's.
     pub fn script_function(&self, name: &str) -> Option<&CommandSpec> {
-        self.functions.get(name)
+        self.index.functions.get(name)
     }
 
     /// What describe resolves: a command by name or MCP tool name, else a script function.
@@ -38,15 +57,15 @@ impl SpecRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&CommandSpec> {
-        self.specs.get(name)
+        self.index.specs.get(name)
     }
 
     pub fn get_by_mcp_name(&self, mcp_name: &str) -> Option<&CommandSpec> {
-        self.specs.values().find(|s| s.mcp_tool_name() == mcp_name)
+        self.index.specs.values().find(|s| s.mcp_tool_name() == mcp_name)
     }
 
     pub fn all(&self) -> Vec<&CommandSpec> {
-        self.specs.values().collect()
+        self.index.specs.values().collect()
     }
 
     /// Commands routed through ba_exec instead of dedicated MCP tools.
@@ -90,26 +109,26 @@ impl SpecRegistry {
 
     /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
-        self.specs
+        self.index.specs
             .values()
             .filter(|s| !Self::via_exec(&s.name))
             .collect()
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.specs.keys().cloned().collect()
+        self.index.specs.keys().cloned().collect()
     }
 
     /// CLI aliases backed by script functions, not additional wire commands.
     pub fn cli_aliases(&self) -> impl Iterator<Item = &CommandSpec> {
-        self.functions
+        self.index.functions
             .values()
             .filter(|s| matches!(s.category.as_str(), "cloth" | "softbody"))
     }
 
     pub fn by_category(&self) -> BTreeMap<String, Vec<&CommandSpec>> {
         let mut grouped: BTreeMap<String, Vec<&CommandSpec>> = BTreeMap::new();
-        for s in self.specs.values() {
+        for s in self.index.specs.values() {
             grouped.entry(s.category.clone()).or_default().push(s);
         }
         grouped
@@ -117,7 +136,7 @@ impl SpecRegistry {
 
     pub fn search(&self, query: &str) -> Vec<&CommandSpec> {
         let q = query.to_lowercase();
-        self.specs
+        self.index.specs
             .values()
             .filter(|s| {
                 s.name.to_lowercase().contains(&q)
@@ -126,5 +145,26 @@ impl SpecRegistry {
                     || s.category.to_lowercase().contains(&q)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn individual_lookup_agrees_with_the_index() {
+        let registry = SpecRegistry::load_all();
+        for spec in registry.index.specs.values().chain(registry.index.functions.values()) {
+            let expected = serde_json::to_value(spec).unwrap();
+            let lookup = |name: &str| {
+                serde_json::to_value(SpecRegistry::lookup_describable(name).unwrap()).unwrap()
+            };
+            assert_eq!(lookup(&spec.name), expected, "{}", spec.name);
+            if registry.get(&spec.name).is_some() {
+                assert_eq!(lookup(&spec.mcp_tool_name()), expected, "{}", spec.name);
+            }
+        }
+        assert!(SpecRegistry::lookup_describable("bulk_mesh_upload").is_none());
     }
 }

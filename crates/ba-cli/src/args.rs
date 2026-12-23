@@ -262,6 +262,11 @@ fn check_backend_conflict(globals: &Globals) -> Result<(), CliError> {
 }
 
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
+    parse_with_stdin(argv, &mut std::io::stdin())
+}
+
+/// Like [`parse`], with an invocation-local stream for the `script -` alias.
+pub fn parse_with_stdin(argv: &[String], stdin: &mut dyn std::io::Read) -> Result<Parsed, CliError> {
     let mut globals = Globals {
         native: env_enabled("BA_NATIVE"),
         // BA_LEGACY_BLENDER and --legacy-blender are the deprecated spellings.
@@ -547,7 +552,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
         "run" => Invocation::RunScript(rest),
-        "script" => script_invocation(rest)?,
+        "script" => script_invocation(rest, stdin)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
         "mesh"
@@ -602,25 +607,23 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
     let name = name.split_once('=').map_or(name, |(name, _)| name);
     // The command: the first word that names one (flag values, the misplaced one's included,
     // are skipped).
-    let command_of = |word: &str| match word {
-        "script" => Some("script.run".to_string()),
-        other => ba_spec::SpecRegistry::find_command(other).map(|_| other.to_string()),
-    };
     let found = after
         .iter()
         .take_while(|word| *word != "--")
-        .find_map(|word| command_of(word).map(|cmd| (word.as_str(), cmd)));
+        .find_map(|word| {
+            let cmd = if word == "script" { "script.run" } else { word };
+            ba_spec::SpecRegistry::command(cmd).map(|spec| (word.as_str(), spec))
+        });
     let unknown = CliError::parse(format!("unknown global flag '{flag}'")).with_hint(
         "See ba --help for the global flags; a command's parameters go after the command name.",
     );
-    let Some((word, cmd)) = found else {
+    let Some((word, spec)) = found else {
         return unknown;
     };
-    let is_param = ba_spec::SpecRegistry::find_command(&cmd)
-        .is_some_and(|spec| spec.params_schema["properties"].get(name).is_some());
-    if !is_param {
+    if spec.params_schema["properties"].get(name).is_none() {
         return unknown;
     }
+    let cmd = &spec.name;
     CliError::parse(format!(
         "'--{name}' is a parameter of {cmd}, not a global flag: it goes after the command name"
     ))
@@ -878,7 +881,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
 
 /// "ba script FILE|-": script.run with the program read from FILE or stdin; other flags
 /// pass through (--params, --timeout_ms, ...). Without a positional it is plain script.run.
-fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
+fn script_invocation(rest: Vec<String>, stdin: &mut dyn std::io::Read) -> Result<Invocation, CliError> {
     let mut args = Vec::with_capacity(rest.len() + 1);
     let mut source = None;
     let mut tokens = rest.into_iter().peekable();
@@ -913,7 +916,7 @@ fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
         // no file, so its program goes as code.
         if source == "-" {
             let mut code = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut code).map_err(|error| {
+            stdin.read_to_string(&mut code).map_err(|error| {
                 CliError::validation(format!("failed to read the script from stdin: {error}"))
             })?;
             args.insert(0, format!("--code={code}"));

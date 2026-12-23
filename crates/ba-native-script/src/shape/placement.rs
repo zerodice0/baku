@@ -1,9 +1,10 @@
 //! All placement happens in scene coordinates; we bake the transform once
 //! so subsequent booleans, alignment, and inspection agree on the bounds.
 use super::{bounds, check_size, count, num, point, positive};
-use crate::{Geometry, Object, boolean};
+use crate::{Geometry, Object, boolean, mesh::Mesh, topology::PARALLEL_MESH};
 use anyhow::{Context, Result, bail, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use rayon::prelude::*;
 use serde_json::Value;
 
 fn axis(v: &Value) -> Result<usize> {
@@ -15,9 +16,21 @@ fn axis(v: &Value) -> Result<usize> {
     }
 }
 
-fn map(g: &mut Geometry, f: impl Fn(Vec3) -> Vec3) {
-    for p in &mut g.positions {
-        *p = f(Vec3::from_array(*p)).to_array();
+fn map(g: &mut Geometry, f: impl Fn(Vec3) -> Vec3 + Sync) {
+    let update = |p: &mut [f32; 3]| *p = f(Vec3::from_array(*p)).to_array();
+    if g.positions.len() >= PARALLEL_MESH {
+        g.positions.par_iter_mut().with_min_len(4096).for_each(update);
+    } else {
+        g.positions.iter_mut().for_each(update);
+    }
+}
+
+pub(super) fn positions(g: &Mesh, f: impl Fn(Vec3) -> Vec3 + Sync) -> Vec<[f32; 3]> {
+    let update = |&p: &[f32; 3]| f(Vec3::from_array(p)).to_array();
+    if g.positions.len() >= PARALLEL_MESH {
+        g.positions.par_iter().with_min_len(4096).map(update).collect()
+    } else {
+        g.positions.iter().map(update).collect()
     }
 }
 
@@ -62,7 +75,7 @@ pub(super) fn join(parts: &[&Geometry]) -> Result<Geometry> {
 
 fn is_closed(g: &Geometry) -> Result<bool> {
     let obj = Object {
-        geometry: g.clone(),
+        geometry: g.clone().into(),
         ..Default::default()
     };
     Ok(crate::topology::inspect(&obj)?["watertight"] == true)
@@ -127,12 +140,12 @@ pub(super) fn place(mut g: Geometry, o: &Value) -> Result<Geometry> {
 }
 
 pub(super) fn apply(
-    g: &Geometry,
+    g: &Mesh,
     kind: &str,
     a: &[Value],
-    target: Option<&Geometry>,
+    target: Option<&Mesh>,
     o: &Value,
-) -> Result<Geometry> {
+) -> Result<Mesh> {
     if matches!(kind, "array" | "radial") {
         let n = count(&a[0], 0, 1, usize::MAX, "copies")?;
         ensure!(n > 0, "use a positive copy count");
@@ -142,7 +155,7 @@ pub(super) fn apply(
                 n == 1 || step != Vec3::ZERO,
                 "use a nonzero step for multiple copies"
             );
-            return copies(g, n, |i| Ok(Mat4::from_translation(step * i as f32)));
+            return copies(g, n, |i| Ok(Mat4::from_translation(step * i as f32))).map(Mesh::from);
         }
         let r = a
             .get(1)
@@ -170,21 +183,22 @@ pub(super) fn apply(
             m.col_mut(v)[v] = c as f32;
             m.w_axis += m.col(u) * r;
             Ok(m)
-        });
+        }).map(Mesh::from);
     }
-    let mut out = g.clone();
-    match kind {
+    let positions = match kind {
         "move" | "rot" => {
             let xyz = Vec3::new(num(&a[0], "x")?, num(&a[1], "y")?, num(&a[2], "z")?);
             if kind == "move" {
-                translate(&mut out, xyz);
+                positions(g, |v| v + xyz)
             } else {
                 let origin = a
                     .get(3)
                     .map(|v| point(v, "origin"))
                     .transpose()?
                     .unwrap_or_default();
-                rotate(&mut out, xyz, origin);
+                let [x, y, z] = xyz.to_array().map(f32::to_radians);
+                let q = Quat::from_euler(EulerRot::ZYX, z, y, x);
+                positions(g, |v| origin + q * (v - origin))
             }
         }
         "scale" => {
@@ -199,31 +213,28 @@ pub(super) fn apply(
                 .map(|v| positive(v, "sz"))
                 .transpose()?
                 .unwrap_or(y);
-            map(&mut out, |v| v * Vec3::new(x, y, z));
+            positions(g, |v| v * Vec3::new(x, y, z))
         }
-        "mirror" => {
-            let i = axis(&a[0])?;
-            for v in &mut out.positions {
-                v[i] = -v[i];
-            }
-            for t in &mut out.indices {
-                t.swap(1, 2);
-            }
+        "z0" => {
+            let z = num(&a[0], "z0")?;
+            let bottom = g.local_bounds().0.z;
+            positions(g, |v| Vec3::new(v.x, v.y, (v.z - bottom) + z))
         }
-        "z0" => ground(&mut out, num(&a[0], "z0")?),
         "on" => {
             let gap = o
                 .get("gap")
                 .map(|v| num(v, "gap"))
                 .transpose()?
                 .unwrap_or_default();
-            let top = bounds(target.context("supply a base shape")?).1.z;
-            ground(&mut out, top + gap);
+            let top = target.context("supply a base shape")?.local_bounds().1.z;
+            let bottom = g.local_bounds().0.z;
+            let z = top + gap;
+            positions(g, |v| Vec3::new(v.x, v.y, (v.z - bottom) + z))
         }
         "align" => {
             let i = axis(&a[0])?;
-            let anchor = |mesh: &Geometry| -> Result<f32> {
-                let (lo, hi) = bounds(mesh);
+            let anchor = |mesh: &Mesh| -> Result<f32> {
+                let (lo, hi) = mesh.local_bounds();
                 match a[1].as_str() {
                     Some("min") => Ok(lo[i]),
                     Some("max") => Ok(hi[i]),
@@ -236,13 +247,14 @@ pub(super) fn apply(
                 None => num(&a[2], "target")?,
             };
             let src = anchor(g)?;
-            for v in &mut out.positions {
+            positions(g, |mut v| {
                 v[i] = (v[i] - src) + dst;
-            }
+                v
+            })
         }
         _ => bail!("use a transform from ba guide shape"),
-    }
-    Ok(out)
+    };
+    Ok(g.with_positions(positions, false))
 }
 
 #[cfg(test)]
@@ -317,7 +329,7 @@ mod tests {
         let g = super::super::solids::build("box", &[json!(1)], &json!({}))?;
         let geometry = super::place(g, &json!({"at":[[0,0,0],[1,0,0],[4,0,0]]}))?;
         let t = crate::topology::inspect(&crate::Object {
-            geometry,
+            geometry: geometry.into(),
             ..Default::default()
         })?;
         assert_eq!(t["connected_components"], 2);

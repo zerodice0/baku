@@ -19,45 +19,62 @@ pub mod texture;
 
 use crate::job_options;
 use crate::schema::CommandSpec;
+use std::sync::LazyLock;
 
-/// Fast single-command lookup that constructs only the matching module's specs
-/// instead of allocating all 35 command schemas on every CLI invocation.
-pub fn find_spec(name: &str) -> Option<CommandSpec> {
-    let prefix = name.split('.').next()?;
-    let candidates: Vec<CommandSpec> = match prefix {
-        "session" => session::specs(),
-        "snapshot" => snapshot::specs(),
-        // Avoid building unrelated camera and scene schemas for
-        // diagnostics, but apply the common job envelope below.
-        "scene" if name == "scene.lint" => vec![spatial::lint_spec()],
-        "spatial" => vec![spatial::clearance_spec(), spatial::section_spec()],
-        "scene" => {
-            let mut all = scene::specs();
-            all.extend(spatial::specs());
-            all
+/// The lookup tables are fixed data; requests cannot insert cache entries.
+macro_rules! family {
+    ($build:expr) => {{
+        static SPECS: LazyLock<Vec<CommandSpec>> = LazyLock::new($build);
+        SPECS.as_slice()
+    }};
+}
+
+fn normalize(specs: Vec<CommandSpec>) -> Vec<CommandSpec> {
+    specs.into_iter().map(with_render_status).map(job_options::merge_into).collect()
+}
+
+pub(crate) fn command(name: &str) -> Option<&'static CommandSpec> {
+    let prefix = name.split_once('.')?.0;
+    let candidates = match prefix {
+        "session" => family!(|| normalize(session::specs())),
+        "snapshot" => family!(|| normalize(snapshot::specs())),
+        "scene" if name == "scene.lint" => family!(|| normalize(vec![spatial::lint_spec()])),
+        "spatial" => family!(|| normalize(vec![spatial::clearance_spec(), spatial::section_spec()])),
+        _ if prefix == "camera" || name == "scene.overlaps" => {
+            family!(|| normalize(spatial::specs()))
         }
-        "camera" => spatial::specs(),
-        "config" => config::specs(),
-        "job" => jobs::specs(),
-        "macro" => macros::specs(),
-        "mesh" => mesh::specs(),
-        "mocap" => mocap::specs(),
-        "render" => render::specs(),
-        "bake" => bake::specs(),
-        "rigid" => rigid::specs(),
-        "asset" => asset::specs(),
-        "export" => vec![asset::glb()],
-        "image" => image::specs(),
-        "texture" => texture::specs(),
-        "schema" => schema::specs(),
-        "script" => script::specs(),
+        "scene" => family!(|| normalize(scene::specs())),
+        "config" => family!(|| normalize(config::specs())),
+        "job" => family!(|| normalize(jobs::specs())),
+        "macro" => family!(|| normalize(macros::specs())),
+        "mesh" => family!(|| normalize(mesh::specs())),
+        "mocap" => family!(|| normalize(mocap::specs())),
+        "render" => family!(|| normalize(render::specs())),
+        "bake" => family!(|| normalize(bake::specs())),
+        "rigid" => family!(|| normalize(rigid::specs())),
+        "asset" => family!(|| normalize(asset::specs())),
+        "export" => family!(|| normalize(vec![asset::glb()])),
+        "image" => family!(|| normalize(image::specs())),
+        "texture" => family!(|| normalize(texture::specs())),
+        "schema" => family!(|| normalize(schema::specs())),
+        "script" => family!(|| normalize(script::specs())),
         _ => return None,
     };
-    candidates
-        .into_iter()
-        .find(|s| s.name == name)
-        .map(with_render_status)
-        .map(job_options::merge_into)
+    candidates.iter().find(|s| s.name == name)
+}
+
+pub fn find_spec(name: &str) -> Option<CommandSpec> {
+    command(name).cloned()
+}
+
+pub(crate) fn script_function(name: &str) -> Option<&'static CommandSpec> {
+    let candidates = match name.split_once('.')?.0 {
+        "bulk" => family!(bulk::specs),
+        "cloth" => family!(bake::cloth_functions),
+        "softbody" => family!(bake::softbody_functions),
+        _ => return None,
+    };
+    candidates.iter().find(|s| s.name == name)
 }
 
 /// script.run's functions with an argument schema (bulk.*): described like commands, never
@@ -89,10 +106,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(script::specs());
     out.extend(spatial::specs());
     out.extend(texture::specs());
-    out.into_iter()
-        .map(with_render_status)
-        .map(job_options::merge_into)
-        .collect()
+    normalize(out)
 }
 
 /// Commands that can take a GPU slot for rendering or a fluid solve (see

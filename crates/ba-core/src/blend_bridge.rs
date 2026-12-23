@@ -91,6 +91,9 @@ impl BlendSidecar {
     pub fn blend(&self) -> &Blend<'static> {
         &self.blend
     }
+    pub(crate) fn into_blend(self) -> Arc<Blend<'static>> {
+        self.blend
+    }
     pub fn namespace(&self) -> Id {
         self.namespace
     }
@@ -165,9 +168,17 @@ pub fn load_blend_to_store(
     path: impl AsRef<Path>,
     store: &mut impl BlendStore,
 ) -> Result<LoadedBlend> {
-    let base = store.base_revision();
     let path = path.as_ref();
     let blend = Blend::from_reader(File::open(path)?, usize::MAX)?;
+    install_blend(path, store, blend)
+}
+
+pub(crate) fn install_blend(
+    path: &Path,
+    store: &mut impl BlendStore,
+    blend: Blend<'static>,
+) -> Result<LoadedBlend> {
+    let base = store.base_revision();
     // BHead addresses are local to a particular import. Reloading the same
     // file after deleting an object must not resurrect its tombstoned ID.
     let document_id = blake3::hash(blend.as_bytes()).as_bytes()[..16]
@@ -3261,70 +3272,112 @@ pub fn studio_bytes(
     settings: &serde_json::Value,
     compressed: bool,
 ) -> Result<Vec<u8>> {
-    let mut file = Blend::from_reader(File::open(path)?, usize::MAX)?;
-    for (key, field) in [
-        ("width", "r.xsch"),
-        ("height", "r.ysch"),
-        ("fps", "r.frs_sec"),
-        ("samples", "eevee.taa_render_samples"),
-    ] {
-        let Some(number) = settings[key].as_u64() else {
-            continue;
-        };
-        let (id, start, len) = {
-            let scene = file.ids("SC").next().context("missing studio scene")?;
-            let value = scene
-                .field(field)
-                .context("missing studio render setting")?;
-            (scene.old(), value.offset(), value.bytes().len())
-        };
-        ensure!(
-            matches!(len, 2 | 4) && number < (1u64 << (len * 8 - 1)),
-            "invalid {key}"
-        );
-        file.data_mut(id)?[start..start + len].copy_from_slice(&number.to_le_bytes()[..len]);
+    let file = Blend::from_reader(File::open(path)?, usize::MAX)?;
+    patch_studio(file, settings, compressed)
+}
+
+/// Patch a fresh indexed studio export without parsing its raw bytes again.
+pub fn studio_export(
+    file: Blend<'static>,
+    settings: &serde_json::Value,
+    compressed: bool,
+) -> Result<Vec<u8>> {
+    patch_studio(file, settings, compressed)
+}
+
+fn patch_studio(
+    mut file: Blend<'_>,
+    settings: &serde_json::Value,
+    compressed: bool,
+) -> Result<Vec<u8>> {
+    for patch in studio_patches(&file, settings)? {
+        file.data_mut(patch.id)?[patch.start..patch.start + patch.len]
+            .copy_from_slice(&patch.bytes[..patch.len]);
     }
-    // The schema template requires camera and light IDs. Keep absent
-    // devices hidden and unselectable; importing this exact template
-    // restores their absence instead of fabricating two authored objects.
-    for name in settings["placeholders"].as_array().into_iter().flatten() {
-        let id = file
-            .objects()
-            .find(|o| name == &o.name)
-            .context("missing studio device")?
-            .old;
-        let (offset, len) = {
-            let field = file
-                .get(id)
-                .and_then(|v| {
-                    v.field("visibility_flag")
-                        .or_else(|| v.field("restrictflag"))
-                })
-                .context("missing visibility")?;
-            (field.offset(), field.bytes().len())
-        };
-        ensure!(matches!(len, 1 | 2 | 4), "unexpected visibility size");
-        file.data_mut(id)?[offset..offset + len].copy_from_slice(&7u32.to_le_bytes()[..len]);
-    }
-    Ok(file.to_bytes(if compressed {
+    Ok(file.into_bytes(if compressed {
         Compression::Zstd
     } else {
         Compression::Raw
     })?)
 }
 
-pub fn studio_settings(path: &Path) -> Result<serde_json::Value> {
-    let file = Blend::from_reader(File::open(path)?, usize::MAX)?;
+struct StudioPatch {
+    id: u64,
+    start: usize,
+    len: usize,
+    bytes: [u8; 8],
+}
+
+const STUDIO_FIELDS: [(&str, &str); 4] = [
+    ("width", "r.xsch"),
+    ("height", "r.ysch"),
+    ("fps", "r.frs_sec"),
+    ("samples", "eevee.taa_render_samples"),
+];
+
+fn studio_patches(file: &Blend<'_>, settings: &serde_json::Value) -> Result<Vec<StudioPatch>> {
+    let mut patches = Vec::new();
+    let mut scene = None;
+    for (key, field) in STUDIO_FIELDS {
+        let Some(number) = settings[key].as_u64() else {
+            continue;
+        };
+        let scene = *scene.get_or_insert_with(|| file.ids("SC").next())
+            .as_ref()
+            .context("missing studio scene")?;
+        let value = scene.field(field).context("missing studio render setting")?;
+        let len = value.bytes().len();
+        ensure!(
+            matches!(len, 2 | 4) && number < (1u64 << (len * 8 - 1)),
+            "invalid {key}"
+        );
+        patches.push(StudioPatch {
+            id: scene.old(),
+            start: value.offset(),
+            len,
+            bytes: number.to_le_bytes(),
+        });
+    }
+    // The schema template requires camera and light IDs. Keep absent
+    // devices hidden and unselectable; importing this exact template
+    // restores their absence instead of fabricating two authored objects.
+    for name in settings["placeholders"].as_array().into_iter().flatten() {
+        let object = file
+            .ids("OB")
+            .find(|o| name.as_str() == Some(o.id_name()))
+            .context("missing studio device")?;
+        let field = object
+            .field("visibility_flag")
+            .or_else(|| object.field("restrictflag"))
+            .context("missing visibility")?;
+        let len = field.bytes().len();
+        ensure!(matches!(len, 1 | 2 | 4), "unexpected visibility size");
+        patches.push(StudioPatch {
+            id: object.old(),
+            start: field.offset(),
+            len,
+            bytes: 7u64.to_le_bytes(),
+        });
+    }
+    Ok(patches)
+}
+
+pub(crate) fn studio_settings(file: &Blend<'_>) -> Result<serde_json::Value> {
     let sc = file.ids("SC").next().context("no scene")?;
     let placeholders: Vec<_> = file
-        .objects()
-        .filter(|o| {
-            matches!(o.name.as_str(), "Camera" | "Light")
-                && o.hide_render
-                && o.hide_viewport
-                && o.hide_select
+        .ids("OB")
+        .filter_map(|o| {
+            let name = o.id_name();
+            if !matches!(name, "Camera" | "Light") {
+                return None;
+            }
+            let flags = if o.field("visibility_flag").is_some() {
+                o.int("visibility_flag")
+            } else {
+                o.int("restrictflag")
+            };
+            (flags & 7 == 7).then_some(name)
         })
-        .map(|o| o.name)
         .collect();
     Ok(
         serde_json::json!({"placeholders":placeholders,"width":sc.int("r.xsch"),"height":sc.int("r.ysch"),"fps":sc.int("r.frs_sec"),"samples":sc.int("eevee.taa_render_samples")}),

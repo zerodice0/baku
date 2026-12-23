@@ -330,8 +330,7 @@ fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
         return 0;
     }
 
-    let registry = SpecRegistry::load_all();
-    let Some(spec) = registry.describable(&name) else {
+    let Some(spec) = SpecRegistry::lookup_describable(&name) else {
         let result = if allow_topics {
             topic(&name)
         } else {
@@ -518,7 +517,7 @@ fn usage(message: &str) -> i32 {
 /// The spec as JSON, with the MCP tool name of a command (a script function has none).
 pub fn spec_value(spec: &CommandSpec) -> Value {
     let mut value = serde_json::to_value(spec).unwrap_or(Value::Null);
-    if SpecRegistry::find_command(&spec.name).is_none() {
+    if SpecRegistry::command(&spec.name).is_none() {
         return value;
     }
     if let Value::Object(object) = &mut value {

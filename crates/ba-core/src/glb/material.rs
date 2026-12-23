@@ -7,7 +7,7 @@ use ba_scene_graph::{
     shader::{Node, Value},
 };
 use serde_json::{Map, Value as Json, json};
-use std::{collections::BTreeMap, io::Write, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// A KHR_texture_transform payload: only fields differing from identity are set.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,9 +178,7 @@ impl Document {
 
     fn embed(&mut self, bytes: &[u8], mime: &str) -> Result<usize> {
         let view = self.view(bytes.len(), None)?;
-        self.bin.write_all(bytes)?;
-        self.bin
-            .write_all(&[0; 3][..bytes.len().next_multiple_of(4) - bytes.len()])?;
+        self.bin.image(bytes)?;
         self.images.push(json!({"bufferView":view,"mimeType":mime}));
         Ok(self.images.len() - 1)
     }

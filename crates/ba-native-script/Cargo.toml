@@ -15,6 +15,9 @@ ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 base64.workspace = true
+blake3.workspace = true
+bytemuck = "1"
+getrandom.workspace = true
 glam = "0.30"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 # Psychoscript's own parser; use its module record before executing imports.
@@ -23,10 +26,14 @@ oxc_parser = { version = "0.159", default-features = false }
 oxc_span = "0.159"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 psychoscript = { version = "=0.10.1", default-features = false, features = ["compiler"] }
+rayon = "1.12"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
+
+[build-dependencies]
+psychoscript = { version = "=0.10.1", default-features = false, features = ["compiler"] }
 
 [features]
 default = ["native-bpy-mbt"]

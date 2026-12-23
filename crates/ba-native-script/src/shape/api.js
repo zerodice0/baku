@@ -205,7 +205,7 @@ function __shapeLoadImage(relPath) {
     if (existing) return existing.name;
     const loaded = __call("studio.image", { path: relPath });
     const name = unique(state.images, relPath.split("/").pop() || "img.png");
-    state.images.push({ ...loaded, name, packed: true, shapePath: relPath, colorspace_settings: { name: "sRGB" } });
+    append(state.images, { ...loaded, name, packed: true, shapePath: relPath, colorspace_settings: { name: "sRGB" } });
     changed();
     return name;
 }
@@ -457,7 +457,7 @@ function __shapeCompileMat(spec) {
     }
     if (normalSrc) link(normalSrc[0], normalSrc[1], bsdf, "Normal");
 
-    state.materials.push({
+    append(state.materials, {
         ...materialDefaults(), name, use_nodes: true, tree,
         diffuse_color: [...color, alpha], metallic, roughness,
         noise_scale: scale, bump_strength: bump,
@@ -501,7 +501,7 @@ function __shapeCompileDecalMat(path, alpha, roughness, coat) {
     link(img, "Color", bsdf, "Base Color");
     link(img, "Alpha", bsdf, "Alpha");
     link(bsdf, "BSDF", add("OutputMaterial", {}, 300, 100), "Surface");
-    state.materials.push({
+    append(state.materials, {
         ...materialDefaults(), name, use_nodes: true, tree,
         diffuse_color: [1, 1, 1, alpha], metallic: 0, roughness, clearcoat: coat, shape_sig: sig,
     });
@@ -634,9 +634,13 @@ function __faceBasis(side) {
 }
 
 // Tracked world-space metadata for parts & groups
-let __shapeRig = null, __shapeView = null, __shapeWorldSet = false, __shapeTargetRes = null;
-const __shapeCommitted = new WeakMap();
+let __shapeRig, __shapeView, __shapeWorldSet, __shapeTargetRes, __shapeCommitted;
 function __shapeReset() { __shapeRig = null; __shapeView = null; __shapeWorldSet = false; }
+function __shapeInit() {
+    __shapeReset();
+    __shapeTargetRes = null;
+    __shapeCommitted = new WeakMap();
+}
 
 function __shapeCall(kind, args, opts = {}, id = null, target = null) {
     return __call("shape", { kind, args, opts, id, target });
@@ -824,12 +828,12 @@ class __Shape {
         if (!name || typeof name !== "string" || name.length >= 64)
             throw __shapeErr("BA201", "put() requires a short string name (1..63 chars)", JSON.stringify(name));
         const replace = !!opts.replace;
-        if (opts.unique && state.objects.some(o => o.name === name)) {
+        if (opts.unique && findObject(name)) {
             let k = 1;
-            while (state.objects.some(o => o.name === `${name}_${k}`)) k++;
+            while (findObject(`${name}_${k}`)) k++;
             name = `${name}_${k}`;
         }
-        const existing = state.objects.find(o => o.name === name);
+        const existing = findObject(name);
         if (existing && !replace) {
             throw __shapeErr("BA201", `part '${name}' already exists in scene`, `put("${name}")`, "use a unique name, pass { unique: true } in loops, { replace: true }, or call .set(name)", `.put("${name}", { unique: true })`);
         }
@@ -861,7 +865,7 @@ class __Shape {
                 const dc = this.decals[i];
                 const dName = `${name}__decal_${i}`.slice(0, 63);
                 const qid = __call("shape", { kind: "decal_quad", id: this.id, opts: dc });
-                const oldD = state.objects.find(o => o.name === dName);
+                const oldD = findObject(dName);
                 const dRes = __call("shape", { kind: "commit", id: qid, name: dName, replace: !!oldD });
                 const dRec = oldD || registerMesh(dRes.object);
                 dRec.isDecal = true;
@@ -892,7 +896,7 @@ function __targetBbox(v) {
 
 function __makePart(name) {
     const rec = () => {
-        const r = state.objects.find(o => o.name === name);
+        const r = findObject(name);
         if (!r) {
             const names = state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name);
             throw __shapeUnknown("BA202", "part", name, names, h => `doc.get("${h}")`);
@@ -1058,8 +1062,8 @@ function __shapeWorld(opts = {}) {
     __shapeWorldSet = true;
     const strength = opts.strength ?? 1.0;
     const name = "ShapeWorld";
-    let w = state.worlds.find(x => x.name === name);
-    if (!w) { w = { name, use_nodes: true, color: [0.05, 0.05, 0.05, 1] }; state.worlds.push(w); }
+    let w = find(state.worlds, name);
+    if (!w) { w = { name, use_nodes: true, color: [0.05, 0.05, 0.05, 1] }; append(state.worlds, w); }
     const tree = { nodes: [], links: [], next: 1 };
     const add = (type, values = {}, x = 0, y = 0) => {
         const [nname, inputs, outputs, defProps] = catalog[type];
@@ -1179,7 +1183,7 @@ function __shapeLight(kind, opts = {}) {
     if (opts.name) { const ex = state.objects.find(o => o.name === opts.name && o.type === "LIGHT"); if (ex) remove(ex); }
     const name = opts.name ?? unique(state.objects, t === "SUN" ? "Sun" : "Light");
     const light = addSpecial("LIGHT", { name, type: t, location: at, rotation, color, energy, size });
-    const lRec = find(state.objects, light.object);
+    const lRec = findObject(light.object);
     if (!opts.visibleCamera) lRec.hide_camera = true;
     if (opts.angle !== undefined) find(state.lights, lRec.data).angle = opts.angle * Math.PI / 180;
     changed();
@@ -1205,14 +1209,14 @@ function __shapeRulers(enabled = true) {
 }
 
 function __compileRulerMats() {
-    let axMat = state.materials.find(m => m.name === "__StudioRulerAxesMat")?.name;
+    let axMat = find(state.materials, "__StudioRulerAxesMat")?.name;
     if (!axMat) {
         axMat = __shapeMat.graph(n =>
             n.mixShader(n.transparent("#ffffff"), n.emission("#ffd166", 1.8), n.lightPath().isCameraRay),
             { name: "__StudioRulerAxesMat" }
         ).name;
     }
-    let grMat = state.materials.find(m => m.name === "__StudioRulerGridMat")?.name;
+    let grMat = find(state.materials, "__StudioRulerGridMat")?.name;
     if (!grMat) {
         grMat = __shapeMat.graph(n =>
             n.mixShader(n.transparent("#ffffff"), n.emission("#7dd3fc", 1.1), n.math("MULTIPLY", n.lightPath().isCameraRay, 0.30)),
@@ -1277,11 +1281,11 @@ function __shapeCamera(opts = {}) {
     const lens = opts.lens ?? (18 / Math.tan(__numRange(opts.fov ?? 36, "fov", 5, 160, "BA205") * Math.PI / 360));
     const name = opts.name ?? "Studio Camera";
     if (!opts.name) for (const item of state.objects.filter(o => o.studioView || o.isRuler)) remove(item);
-    else { const ex = state.objects.find(o => o.name === name); if (ex) remove(ex); }
+    else { const ex = findObject(name); if (ex) remove(ex); }
     const cam = addSpecial("CAMERA", { name, location: at, rotation, lens });
     if (opts.active !== false) state.scene.camera = cam.object;
-    if (!opts.name) find(state.objects, cam.object).studioView = true;
-    const cData = find(state.cameras, find(state.objects, cam.object).data);
+    if (!opts.name) findObject(cam.object).studioView = true;
+    const cData = find(state.cameras, findObject(cam.object).data);
     __applyDof(cData, opts.dof, at, Math.hypot(lp[0] - at[0], lp[1] - at[1], lp[2] - at[2]));
     __shapeView = null;
     changed();
@@ -1289,7 +1293,8 @@ function __shapeCamera(opts = {}) {
 }
 
 function __shapeFinish() {
-    if (state.shapePhysics && Object.values(state.shapePhysics).some(e => !e.solved && (e.kind === "cloth" || e.kind === "rigid"))) {
+    const physics = state !== lazyState || studioPhysics || "shapePhysics" in objectPrototype ? state.shapePhysics : null;
+    if (physics && Object.values(physics).some(e => !e.solved && (e.kind === "cloth" || e.kind === "rigid"))) {
         __solvePhysics();
     }
     if (!__shapeRig && !__shapeView) return;
@@ -1310,8 +1315,8 @@ function __shapeFinish() {
         const fillRatio = opts.fillRatio ?? (dark ? 0.14 : 0.42);
         for (const item of state.objects.filter(o => o.studioRig && !o.isRuler)) remove(item);
         if (opts.floor !== false) {
-            const floor = mesh.cube({ name: "Studio Ground", size: 1, scale: [size * 80, size * 80, size * 0.01], location: [mid[0], mid[1], all.min[2] - size * 0.00505] });
-            const fRec = find(state.objects, floor.object);
+            const floor = meshFields.cube({ name: "Studio Ground", size: 1, scale: [size * 80, size * 80, size * 0.01], location: [mid[0], mid[1], all.min[2] - size * 0.00505] });
+            const fRec = findObject(floor.object);
             fRec.studioRig = true;
             const fHex = typeof opts.floor === "string" ? opts.floor : (dark ? "#1e2026" : warm ? "#d6cec2" : "#cfd3d8");
             fRec.material = opts.floor && opts.floor.__shapeMat
@@ -1322,7 +1327,7 @@ function __shapeFinish() {
             const loc = [mid[0] + dx * size, mid[1] + dy * size, mid[2] + dz * size];
             const rot = __aimRot(loc, mid);
             const l = addSpecial("LIGHT", { name, type: "AREA", location: loc, rotation: rot, color: __parseColor(hex), energy: power * size * size, size: width * size });
-            const lRec = find(state.objects, l.object);
+            const lRec = findObject(l.object);
             lRec.studioRig = true;
             lRec.hide_camera = true;
         };
@@ -1370,10 +1375,10 @@ function __shapeFinish() {
                 const { axMat, grMat } = __compileRulerMats();
                 const built = __call("shape", { kind: "ortho_rulers", opts: { min: b.min, max: b.max, view: rView } });
                 const rAx = __call("shape", { kind: "commit", id: built.axes, name: "__StudioRulerAxes", replace: true });
-                let recAx = state.objects.find(o => o.name === "__StudioRulerAxes") || registerMesh(rAx.object);
+                let recAx = findObject("__StudioRulerAxes") || registerMesh(rAx.object);
                 recAx.studioRig = true; recAx.isRuler = true; recAx.smooth = false; recAx.material = axMat;
                 const rGr = __call("shape", { kind: "commit", id: built.grid, name: "__StudioRulerGrid", replace: true });
-                let recGr = state.objects.find(o => o.name === "__StudioRulerGrid") || registerMesh(rGr.object);
+                let recGr = findObject("__StudioRulerGrid") || registerMesh(rGr.object);
                 recGr.studioRig = true; recGr.isRuler = true; recGr.smooth = false; recGr.material = grMat;
                 const rb = __call("shape", { kind: "obj_bounds", name: "__StudioRulerAxes" });
                 if (rb) {
@@ -1399,8 +1404,8 @@ function __shapeFinish() {
         for (const item of state.objects.filter(o => o.studioView)) remove(item);
         const cam = addSpecial("CAMERA", { name: "Studio Camera", location: loc, rotation: [Math.PI / 2 - pitch, 0, yaw], lens: 18 / slope });
         state.scene.camera = cam.object;
-        find(state.objects, cam.object).studioView = true;
-        const data = find(state.cameras, find(state.objects, cam.object).data);
+        findObject(cam.object).studioView = true;
+        const data = find(state.cameras, findObject(cam.object).data);
         data.clip_start = Math.max(1e-4, dist * 0.0005);
         data.clip_end = dist * 100;
         __applyDof(data, dof, loc, dist);
@@ -1417,7 +1422,7 @@ function __shapeGroup(name, children, opts = {}) {
     if (groups[name] && !opts.replace)
         throw __shapeErr("BA201", `group '${name}' already exists`, `group("${name}", ...)`, "pass { replace: true } or call doc.ungroup(name)");
     const names = children.map(c => typeof c === "string" ? c : c.name);
-    for (const cn of names) if (!state.objects.some(o => o.name === cn))
+    for (const cn of names) if (!findObject(cn))
         throw __shapeUnknown("BA202", "part", cn, state.objects.filter(o => o.type === "MESH" && !o.studioRig).map(o => o.name));
     const bb = __doc.bounds(names);
     const pivot = opts.pivot === "bottom" ? [bb.center[0], bb.center[1], bb.min[2]]
@@ -1439,7 +1444,7 @@ function __applyGroupDelta(name, at, rot) {
         let next = sh;
         if (drot[0] || drot[1] || drot[2]) next = next.rot(drot[0], drot[1], drot[2], g.pivot);
         if (dat[0] || dat[1] || dat[2]) next = next.move(dat[0], dat[1], dat[2]);
-        const r = state.objects.find(o => o.name === cn);
+        const r = findObject(cn);
         __call("shape", { kind: "commit", id: next.id, name: cn, replace: true });
         if (r) { r.location = [0, 0, 0]; r.rotation = [0, 0, 0]; delete r.rotation_euler; r.scale = [1, 1, 1]; }
     }
@@ -1457,7 +1462,7 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
             protoName = known;
         } else {
             const desired = opts.mesh ?? opts.prototype ?? `${prefix}_Proto`;
-            const candidate = state.objects.some(o => o.name === desired) ? unique(state.objects, desired) : desired;
+            const candidate = findObject(desired) ? unique(state.objects, desired) : desired;
             shapeOrName.put(candidate, { replace: false });
             __shapeCommitted.set(shapeOrName, candidate);
             protoName = candidate;
@@ -1469,7 +1474,7 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
     const protoRec = state.objects.find(o => o.name === protoName && o.type === "MESH");
     if (!protoRec) throw __shapeUnknown("BA202", "part", protoName, state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name));
     const protoData = protoRec.data || protoName;
-    if (!state.meshes.some(m => m.name === protoData)) state.meshes.push({ name: protoData });
+    if (!find(state.meshes, protoData)) append(state.meshes, { name: protoData });
     const activeCollection = state.collections?.[0]?.name ?? "Collection";
     const out = [];
     for (let i = 0; i < transforms.length; i++) {
@@ -1493,7 +1498,7 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
             ? __shapeCompileMat(__shapeMat(chosenMat))
             : (protoRec.material ?? null);
         const instName = `${prefix}_${i}`;
-        let rec = state.objects.find(o => o.name === instName);
+        let rec = findObject(instName);
         if (rec) {
             if (rec.type !== "MESH") throw __shapeErr("BA201", `object '${instName}' is not a mesh`, rec.type, "choose another prefix");
             rec.data = protoData;
@@ -1517,7 +1522,7 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
                 ...(protoRec.shape === true ? { shape: true } : {}),
                 shapeAnchors: protoRec.shapeAnchors ?? {},
             };
-            state.objects.push(rec);
+            append(state.objects, rec);
         }
         if (opts.parent) rec.shapeParent = opts.parent;
         out.push(__makePart(instName));
@@ -1579,7 +1584,7 @@ function __key(target, frame, pose = {}, opts = {}) {
         changed();
         return;
     }
-    const obj = state.objects.find(o => o.name === tName);
+    const obj = findObject(tName);
     if (!obj) throw __shapeUnknown("BA202", "target", tName, state.objects.map(o => o.name));
     if (pose.at) { const p = __toPt(pose.at); for (let i = 0; i < 3; i++) setCurve(tName, "location", i, p[i]); }
     if (pose.rot) { const r = pose.rot.map(v => v * Math.PI / 180); for (let i = 0; i < 3; i++) setCurve(tName, "rotation_euler", i, r[i]); }
@@ -1617,7 +1622,7 @@ function __cloth(target, opts = {}) {
     const o = { ...(typeof target === "object" && !target?.__shapePart && !(target instanceof __Shape) ? target : opts), target: name };
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
     const res = __call("shape", { kind: "cloth", opts: o });
-    const rec = state.objects.find(x => x.name === name);
+    const rec = findObject(name);
     if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; rec.smooth = true; rec.isCloth = true; changed(); }
     return res;
 }
@@ -1628,7 +1633,7 @@ function __fluid(opts = {}) {
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
     const res = __call("shape", { kind: "fluid", opts: o });
     const name = res.object;
-    let rec = state.objects.find(x => x.name === name);
+    let rec = findObject(name);
     if (!rec) rec = registerMesh(name);
     rec.shape = true;
     rec.smooth = true;
@@ -1646,7 +1651,7 @@ function __rigid(bodies, opts = {}) {
     const res = __call("shape", { kind: "rigid", opts: { ...opts, bodies: list } });
     if (opts.apply !== false) {
         for (const b of list) {
-            const rec = state.objects.find(x => x.name === b.name);
+            const rec = findObject(b.name);
             if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; }
         }
         changed();
@@ -1659,7 +1664,7 @@ function __physics(target, opts = {}) {
     if (!["rigid", "cloth", "fluid", "collider"].includes(kind))
         throw __shapeUnknown("BA301", "physics kind", String(kind), ["rigid", "cloth", "fluid", "collider"]);
     const name = typeof target === "string" ? target : target.name;
-    const r = state.objects.find(o => o.name === name);
+    const r = findObject(name);
     if (!r) throw __shapeUnknown("BA202", "part", name, state.objects.map(o => o.name));
     if (!state.shapePhysics) state.shapePhysics = {};
     state.shapePhysics[name] = { ...opts, target: name, solved: false };
@@ -1699,7 +1704,7 @@ function __import(path, opts = {}) {
     const res = __call("shape", { kind: "import", opts: { ...opts, path: String(path) } });
     const names = [];
     for (const item of res.parts) {
-        let rec = state.objects.find(x => x.name === item.name);
+        let rec = findObject(item.name);
         if (!rec) rec = registerMesh(item.name);
         rec.shape = true;
         if (!opts.keepStudioGround && /^Studio Ground(\.\d+)?$/.test(item.name)) rec.studioRig = true;
@@ -1730,15 +1735,17 @@ function __compare(a, b) {
 
 const __doc = {
     list(prefix = "") {
-        return state.objects
-            .filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal && o.name.startsWith(prefix))
-            .map(o => ({ name: o.name, kind: "part", mat: o.material, visible: o.linked !== false, bbox: __call("shape", { kind: "obj_bounds", name: o.name }) }));
+        const parts = state.objects
+            .filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal && o.name.startsWith(prefix));
+        if (!parts.length) return [];
+        const boxes = __call("shape", { kind: "obj_bounds_many", names: parts.map(o => o.name) });
+        return parts.map((o, i) => ({ name: o.name, kind: "part", mat: o.material, visible: o.linked !== false, bbox: boxes[i] }));
     },
-    has: name => state.objects.some(o => o.name === name) || !!__ensureGroups()[name],
+    has: name => !!findObject(name) || !!__ensureGroups()[name],
     import: __import,
     skin: (part, rigObj, mode = "auto", opts = {}) => __skinPart(typeof part === "string" ? part : part.name, rigObj, mode, opts),
     get(name) {
-        if (!state.objects.some(o => o.name === name)) {
+        if (!findObject(name)) {
             const names = state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name);
             throw __shapeUnknown("BA202", "part", name, names, h => `doc.get("${h}")`);
         }
@@ -1753,7 +1760,7 @@ const __doc = {
             __applyGroupDelta(name, at, rot);
             return groups[name];
         }
-        const r = state.objects.find(o => o.name === name);
+        const r = findObject(name);
         if (!r) {
             const names = state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name);
             throw __shapeUnknown("BA202", "part", name, names, h => `doc.update("${h}", ${JSON.stringify(patch)})`);
@@ -1780,7 +1787,7 @@ const __doc = {
     },
     toShape(name) {
         const id = __call("shape", { kind: "from_object", name });
-        const r = state.objects.find(o => o.name === name);
+        const r = findObject(name);
         return new __Shape(id, null, r?.smooth === false ? null : 35, r?.shapeAnchors ?? {});
     },
     cut(name, cutter) { return __doc.replace(name, __doc.toShape(name).cut(cutter)); },
@@ -1788,15 +1795,15 @@ const __doc = {
     remove(name) {
         const groups = __ensureGroups();
         if (groups[name]) { delete groups[name]; changed(); return true; }
-        const r = state.objects.find(o => o.name === name);
+        const r = findObject(name);
         if (!r) return false;
         remove(r);
         return true;
     },
     rename(oldName, newName) {
-        const r = state.objects.find(o => o.name === oldName);
+        const r = findObject(oldName);
         if (!r) throw __shapeErr("BA202", `part '${oldName}' not found`);
-        if (state.objects.some(o => o.name === newName)) throw __shapeErr("BA201", `part '${newName}' already exists`);
+        if (findObject(newName)) throw __shapeErr("BA201", `part '${newName}' already exists`);
         const sh = __doc.toShape(oldName);
         const matName = r.material;
         remove(r);
@@ -1814,7 +1821,7 @@ const __doc = {
     },
     clear() {
         const res = call("session.reset", {});
-        state = initial(); wrappers.clear(); dirty = false; __shapeReset();
+        resetStudio(); __shapeReset();
         return res;
     },
     bounds(names) {
@@ -2074,7 +2081,7 @@ __shapeMat.graph = function(fn, opts = {}) {
     const name = unique(state.materials, baseName);
     const rec = { ...materialDefaults(), name, use_nodes: true, tree, diffuse_color: [0.8, 0.8, 0.8, 1] };
     if (opts.displacement) rec.displacement_method = String(opts.displacement).toLowerCase();
-    state.materials.push(rec);
+    append(state.materials, rec);
     changed();
     return Object.freeze({ __shapeMat: true, __graphName: name, name, preset: "matte_plastic", raw: {} });
 };
@@ -2091,8 +2098,8 @@ __shapeWorld.graph = function(fn, opts = {}) {
         if (res.volume) n._wire(res.volume, out, 1);
     }
     const name = opts.name ?? "ShapeWorld";
-    let w = state.worlds.find(x => x.name === name);
-    if (!w) { w = { name, use_nodes: true, color: [0.05, 0.05, 0.05, 1] }; state.worlds.push(w); }
+    let w = find(state.worlds, name);
+    if (!w) { w = { name, use_nodes: true, color: [0.05, 0.05, 0.05, 1] }; append(state.worlds, w); }
     w.use_nodes = true;
     w.tree = tree;
     state.scene.world = name;
@@ -2103,7 +2110,7 @@ __shapeWorld.graph = function(fn, opts = {}) {
 
 // --- Declarative Skeletal Rig, Skinning & Pose Builder (`rig(name, bones, opts)`) ---
 function __ensureEmpty(name, loc) {
-    let r = state.objects.find(o => o.name === name);
+    let r = findObject(name);
     if (!r) r = recordFor(name, "EMPTY", name, { location: loc, rotation: [0, 0, 0], scale: [1, 1, 1] });
     else r.location = loc.slice();
     r.hide_render = true;
@@ -2120,7 +2127,7 @@ function __skinPart(partName, rigObj, mode = "auto", opts = {}) {
     const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts } });
     if (!state.skins) state.skins = {};
     state.skins[partName] = { armature: rigName, groups: res.groups, weights: res.weights };
-    const rec = state.objects.find(o => o.name === partName);
+    const rec = findObject(partName);
     if (rec) rec.skinnedTo = rigName;
     changed();
     return res;
@@ -2157,7 +2164,7 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
     const exIdx = state.armatures.findIndex(a => a.name === name);
     const arm = { name, bones: validated.bones, pose: {}, constraints: [] };
     if (exIdx >= 0) state.armatures[exIdx] = arm; else state.armatures.push(arm);
-    let ob = state.objects.find(o => o.name === name);
+    let ob = findObject(name);
     const at = __toPt(opts.at ?? [0, 0, 0]);
     if (!ob) ob = recordFor(name, "ARMATURE", name, { location: at, rotation: [0, 0, 0], scale: [1, 1, 1] });
     else { ob.type = "ARMATURE"; ob.location = at; }
@@ -2263,7 +2270,7 @@ const __shapeApi = Object.freeze({
         };
         let touched = false;
         for (const c of state.curves) {
-            const obj = state.objects.find(o => o.name === c.owner);
+            const obj = findObject(c.owner);
             if (!obj) continue;
             const v = evalCurve(c, f);
             if (v === null) continue;

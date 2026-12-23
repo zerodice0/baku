@@ -630,13 +630,16 @@ fn native_session_dir(globals: &Globals) -> PathBuf {
         .join(format!("session-{}", globals.session_name()))
 }
 
-fn load_surfaces_from_session_bin(scene_bin: &Path) -> Result<Vec<WorldSurface>> {
+fn load_surfaces_from_session(dir: &Path, snapshot: Option<&Path>) -> Result<Vec<WorldSurface>> {
     let tmp = tempfile::Builder::new()
         .prefix("baku-diff-snap-")
         .tempdir()?;
     let sdir = tmp.path().join("sess");
-    fs::create_dir_all(&sdir)?;
-    fs::copy(scene_bin, sdir.join("scene.bin"))?;
+    if let Some(file) = snapshot {
+        ba_native_script::fork_snapshot(file, &sdir)?;
+    } else {
+        ba_native_script::fork(dir, &sdir)?;
+    }
     let blend_path = tmp.path().join("eval.blend");
     native::run_export(&sdir, "session.save", &blend_path)?;
     let engine = NativeEngine::open(&blend_path).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -652,13 +655,13 @@ fn load_source_surfaces(globals: &Globals, source: Option<&str>) -> Result<Vec<W
             "active session '{}' has no open scene; pass --after <file> or open/run a scene first",
             globals.session_name()
         );
-        return load_surfaces_from_session_bin(&live_bin);
+        return load_surfaces_from_session(&sdir, None);
     };
 
     if !raw.contains(['/', '\\']) {
         let snap_bin = sdir.join("snapshots").join(format!("{raw}.bin"));
         if snap_bin.is_file() {
-            return load_surfaces_from_session_bin(&snap_bin);
+            return load_surfaces_from_session(&sdir, Some(&snap_bin));
         }
     }
 

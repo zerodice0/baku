@@ -10,7 +10,7 @@ const closed = (path,fields,read,write) => {
 };
 // A write to an existing, frozen JS field may be silently ignored. Use
 // setters so replacing a read-only bpy namespace poisons even caught writes.
-const group = (path,fields) => {
+const groupFields = (path,fields) => {
     for(const key of Object.keys(fields)){
         const d=Object.getOwnPropertyDescriptor(fields,key);
         if(!d.set)Object.defineProperty(fields,key,{
@@ -19,17 +19,18 @@ const group = (path,fields) => {
             enumerable:true
         });
     }
-    return closed(path,Object.freeze(fields));
+    return Object.freeze(fields);
 };
+const group = (path,fields) => closed(path,groupFields(path,fields));
 const check = (path,opts,keys) => {
     for(const k of Object.keys(opts)) if(!keys.includes(k)) unsupported(path+"."+k);
 };
-const list = (path,items,wrap,methods={}) => {
+const list = (path,items,wrap,methods={},named=false) => {
     const get = key => {
         const a=items();
         const r = typeof key==="number" || /^-?\d+$/.test(key)
             ? a[Number(key)<0 ? a.length+Number(key) : Number(key)]
-            : a.find(x=>x.name===key);
+            : named ? find(a,key) : a.find(x=>x.name===key);
         return r==null ? null : wrap(r);
     };
     const all = () => items().map(x=>wrap(x));
@@ -39,10 +40,10 @@ const list = (path,items,wrap,methods={}) => {
         ...methods
     },key=>get(key) ?? unsupported(path+"."+key));
 };
-const unique = (items,name) => {
+const unique = (items,name,indexed=true) => {
     if(!name || typeof name!=="string" || name.length>=64 || name.includes("\0")) throw new TypeError("name required");
     let n=name;
-    const used=new Set(items.map(o=>o.name));
+    const used=indexed ? namesOf(items) : new Set(items.map(o=>o.name));
     for(let i=1;used.has(n);i++) n=name+"."+String(i).padStart(3,"0");
     return n;
 };
@@ -55,13 +56,23 @@ const initial = () => ({
         cycles:{samples:4096,device:"CPU",use_denoising:true,max_bounces:12,use_adaptive_sampling:true,adaptive_threshold:0.01,adaptive_min_samples:0},
         view_settings:{view_transform:"Standard",look:"None",exposure:0,gamma:1}}
 });
-const snapshot=__call("studio.read",{});
-let state=snapshot.state || initial(), dirty=false;
+let state, D, wrappers, indexes, dirty, pending, lazyState, studioSections, studioPhysics;
+let loadStudioState, studioRecords, touchedObjects;
+const openSnapshot = JSON.parse;
+const describeField = Object.getOwnPropertyDescriptor;
+const defineField = Object.defineProperty;
+const createObject = Object.create;
+const objectPrototype = Object.prototype;
+const keysOf = Object.keys;
+const assignFields = Object.assign;
+
+function resetStudio() {
+    state=initial();studioSections=false;wrappers.clear();indexes=new WeakMap();dirty=false;
+}
 const changed=()=>{dirty=true;};
 // Consecutive differences on the same unchanged mesh are equivalent to one
 // difference by their union. Keep the intermediate in manifold precision,
 // bounded by the same triangle and cutter limits as mesh.boolean.
-let pending=null;
 function drain() {
     if(!pending)return;
     const p=pending;
@@ -86,7 +97,27 @@ function booleanApply(name,m) {
 }
 const __flush=()=>{
     if(dirty) {
-        __call("studio.sync",state);
+        if(studioSections) {
+            const fields=createObject(null), replaced=[];
+            let recordNames=null;
+            for(const key of keysOf(state)) {
+                const field=describeField(state,key);
+                if(field.get) {
+                    if(key==="objects" && touchedObjects?.size) {
+                        recordNames=[];
+                        fields.objects=[];
+                        for(const [name,record] of namesOf(studioRecords))if(touchedObjects.has(name)){
+                            recordNames.push(name);
+                            fields.objects.push(record);
+                        }
+                    }
+                    continue;
+                }
+                fields[key]=field.value;
+                replaced.push(key);
+            }
+            __call("studio.sync_sections",fields,replaced,recordNames);
+        } else __call("studio.sync",state);
         dirty=false;
     }
     drain();
@@ -99,7 +130,33 @@ const call=(cmd,p)=>{
        cmd==="studio.stats" || cmd==="studio.triangles" || cmd==="studio.vertex" || cmd==="session.save" || cmd==="export.glb") __flush();
     return __call(cmd,p);
 };
-const find=(array,name)=>array.find(r=>r.name===name);
+// The arrays remain in insertion order. Only the independent lookup index
+// changes on append, rename or remove; duplicates still resolve to the first.
+function namesOf(array) {
+    let index=indexes.get(array);
+    if(!index) {
+        index=new Map();
+        for(const r of array)if(!index.has(r.name))index.set(r.name,r);
+        indexes.set(array,index);
+    }
+    return index;
+}
+const find=(array,name)=>namesOf(array).get(name);
+// A named lookup only exposes one record. Iterating the object collection
+// or editing membership uses the regular section accessor instead.
+function findObject(name) {
+    if(state===lazyState)loadStudioState();
+    if(!studioSections || !studioRecords || !describeField(state,"objects").get)
+        return find(state.objects,name);
+    const record=find(studioRecords,name);
+    if(record)touchedObjects.add(name);
+    return record;
+}
+function append(array,record) {
+    array.push(record);
+    const index=indexes.get(array);
+    if(index && !index.has(record.name))index.set(record.name,record);
+}
 const arrayOf=value=>Array.from(value);
 const bag=(path,record,extra={})=>closed(path,extra,key=>{
     if(!Object.hasOwn(record,key)) return unsupported(path+"."+key);
@@ -114,13 +171,13 @@ const identity=()=>({location:[0,0,0],rotation:[0,0,0],scale:[1,1,1]});
 function recordFor(name,type,data,transform={},linked=true) {
     const rec={name,type,data,linked,selected:false,material:null,modifiers:[],
         collections:linked ? ["Collection"] : [],smooth:false,...identity(),...transform};
-    state.objects.push(rec);
+    append(state.objects,rec);
     return rec;
 }
 function registerMesh(name) {
     const info=call("object.get",{object:name});
     const data=unique(state.meshes,name);
-    state.meshes.push({name:data});
+    append(state.meshes,{name:data});
     const o=recordFor(name,"MESH",data,info.transform);
     o.material=info.material;
     return o;
@@ -156,13 +213,12 @@ function live(o,key,T) {
     }
     return v;
 }
-const wrappers=new Map();
 function wrap(record,make) {
     if (!record) return null;
     if(!wrappers.has(record)) wrappers.set(record,make(record));
     return wrappers.get(record);
 }
-const byName=name=>object(find(state.objects,name));
+const byName=name=>object(findObject(name));
 const active=()=>byName(state.active);
 const selected=()=>state.objects.filter(r=>r.linked && r.selected).map(object);
 function materialSlots(o) {
@@ -187,6 +243,7 @@ function meshData(data,initialOwner) {
             const old=data.name;
             if(old===v)return;
             data.name=unique(state.meshes,v);
+            indexes.delete(state.meshes);
             for(const r of state.objects)if(r.type==="MESH" && r.data===old)r.data=data.name;
             changed();
         },
@@ -335,7 +392,7 @@ function cameraDof(r){
         get:()=>{const name=ensure().focus_object;return name?D.objects.get(name):null;},
         set:v=>{
             const name=v==null?null:(typeof v==="string"?v:(v.name??null));
-            if(name!==null && !state.objects.some(o=>o.name===name))throw new TypeError("Camera.dof.focus_object: unknown object '"+name+"'");
+            if(name!==null && !findObject(name))throw new TypeError("Camera.dof.focus_object: unknown object '"+name+"'");
             ensure().focus_object=name;changed();
         }
     });
@@ -391,6 +448,7 @@ function rename(o,value) {
     const name=unique(state.objects,value);
     o.name=(o.type==="MESH" || o.type==="FONT")
         ? call("object.transform",{object:old,name}).object : name;
+    indexes.delete(state.objects);
     if(state.active===old)state.active=o.name;
     if(state.scene.camera===old)state.scene.camera=o.name;
     remap(old,o.name);
@@ -458,10 +516,11 @@ function object(r) {
 }
 function remove(o,opts={}) {
     check("objects.remove",opts,["do_unlink"]);
-    const r=find(state.objects,o.name);
+    const r=findObject(o.name);
     if(!r)throw new Error("missing object");
     if(["MESH","FONT"].includes(r.type))call("object.remove",{object:r.name});
     state.objects.splice(state.objects.indexOf(r),1);
+    indexes.delete(state.objects);
     remap(r.name,null);
     state.curves=state.curves.filter(c=>c.kind!=="OBJECT" || c.owner!==r.name);
     if(state.active===r.name)state.active=null;
@@ -497,12 +556,12 @@ function collection(raw) {
         get hide_viewport(){return !!r.hide_viewport;},set hide_viewport(v){r.hide_viewport=!!v;changed();},
         objects:list("Collection.objects",()=>state.objects.filter(o=>o.collections.includes(r.name)),object,{
             link:ob=>{
-                const o=find(state.objects,ob.name);
+                const o=findObject(ob.name);
                 if(!o.collections.includes(r.name))o.collections.push(r.name);
                 o.linked=true;changed();
             },
             unlink:ob=>{
-                const o=find(state.objects,ob.name);
+                const o=findObject(ob.name);
                 o.collections=o.collections.filter(x=>x!==r.name);
                 o.linked=o.collections.length!==0;changed();
             }
@@ -519,6 +578,7 @@ function image(r) {
             const old=raw.name;
             if(v===old)return;
             raw.name=unique(state.images,v);
+            indexes.delete(state.images);
             for(const owner of [...state.materials,...state.worlds]){
                 for(const n of owner.tree.nodes??[])if(n.image===old)n.image=raw.name;
             }
@@ -533,12 +593,12 @@ function blocks(key,make,defaults) {
     return list("bpy.data."+key,()=>state[key],make,{
         new:(name,...args)=>{
             const raw={name:unique(state[key],name),...defaults(...args)};
-            state[key].push(raw);changed();return make(raw);
+            append(state[key],raw);changed();return make(raw);
         }
-    });
+    },true);
 }
-const D=group("bpy.data",{
-    objects:list("bpy.data.objects",()=>state.objects,object,{new:addObject,remove}),
+const createData=()=>group("bpy.data",{
+    objects:list("bpy.data.objects",()=>state.objects,object,{new:addObject,remove},true),
     meshes:blocks("meshes",r=>wrap(r,raw=>meshData(raw,state.objects.find(o=>o.type==="MESH" && o.data===raw.name))),()=>({})),
     collections:blocks("collections",collection,()=>({children:[]})),
     curves:blocks("fonts",r=>wrap(r,raw=>bag("bpy.types.TextCurve",raw)),type=>{
@@ -559,9 +619,9 @@ const D=group("bpy.data",{
             if(opts.check_existing && found)return image(found);
             const data=call("studio.image",{path});
             data.name=unique(state.images,data.name);
-            state.images.push(data);changed();return image(data);
+            append(state.images,data);changed();return image(data);
         }
-    }),
+    },true),
     get actions(){return actions();}
 });
 function scene() {
@@ -575,7 +635,7 @@ function scene() {
         frame_set:f=>evaluateFrame(f)
     });
 }
-const C=group("bpy.context",{
+const createContext=()=>group("bpy.context",{
     get active_object(){return active();},get object(){return active();},
     get selected_objects(){return selected();},get scene(){return scene();},
     get collection(){return collection(state.collections[0]);},
@@ -616,15 +676,17 @@ function meshAdd(cmd) {
         return result;
     };
 }
-const mesh={
+const meshFields={
     boolean:meshAdd("mesh.boolean"),from_buffers:meshAdd("mesh.from_buffers"),
     inspect:p=>call("mesh.inspect",p)
 };
-const meshOps={};
+const meshOpFields={};
 for(const shape of ["cube","uv_sphere","ico_sphere","cylinder","cone","torus","plane","grid"]) {
     const key="primitive_"+shape+"_add";
-    meshOps[key]=mesh[key]=mesh[shape]=meshAdd("mesh."+key);
+    meshOpFields[key]=meshFields[key]=meshFields[shape]=meshAdd("mesh."+key);
 }
+groupFields("ba.mesh",meshFields);
+groupFields("bpy.ops.mesh",meshOpFields);
 function join(opts={},ctx,...extra) {
     const a=ctx?.active_object ?? ctx?.object ?? active();
     const items=ctx?.selected_objects ?? selected();
@@ -658,7 +720,7 @@ function addSpecial(type,opts) {
         if(opts.size!=null)data[data.type==="SUN"?"angle":data.type==="POINT"?"shadow_soft_size":"size_y"]=opts.size;
     } else if(type==="FONT") {
         data={name:unique(state.fonts,name),...fontDefaults()};
-        state.fonts.push(data);
+        append(state.fonts,data);
     }
     name=unique(state.objects,name);
     if(type==="FONT")name=call("studio.empty_mesh",{name}).object;
@@ -693,7 +755,7 @@ function duplicate(opts={},ctx) {
     if(opts.linked)return unsupported("duplicate.linked");
     const copies=[];
     for(const ob of targets(ctx)) {
-        const src=find(state.objects,ob.name);
+        const src=findObject(ob.name);
         if(src.type!=="MESH")return unsupported("duplicate: "+src.type);
         const name=unique(state.objects,src.name);
         call("studio.duplicate",{object:src.name,name});
@@ -711,7 +773,7 @@ function transformApply(opts={},ctx) {
         if(ob.type!=="MESH")return unsupported("transform_apply: "+ob.type);
         const p={object:ob.name,location:true,rotation:true,scale:true,...opts};
         call("studio.transform_apply",p);
-        const r=find(state.objects,ob.name);
+        const r=findObject(ob.name);
         if(p.scale && r.faces && r.scale[0]*r.scale[1]*r.scale[2]<0)r.faces=r.faces.map(f=>f.slice().reverse());
         Object.assign(r,call("object.get",{object:ob.name}).transform);
         changed();
@@ -726,7 +788,7 @@ const shade=(smooth,opts={},ctx)=>{
         changed();
     }
 };
-const objectOps={
+const objectOpFields=groupFields("bpy.ops.object",{
     camera_add:(opts={})=>addSpecial("CAMERA",opts),
     light_add:(opts={})=>addSpecial("LIGHT",opts),
     text_add:(opts={})=>addSpecial("FONT",opts),
@@ -741,10 +803,10 @@ const objectOps={
     join,duplicate,transform_apply:transformApply,modifier_apply:applyModifier,
     shade_smooth:(opts,ctx)=>shade(true,opts,ctx),shade_flat:(opts,ctx)=>shade(false,opts,ctx),
     shade_smooth_by_angle:(opts={},ctx)=>shade(true,{angle:Math.PI/6,...opts},ctx)
-};
+});
 const save=p=>{shapeFinish();return call("session.save",p);};
-const bpy=group("bpy",{context:C,data:D,ops:group("bpy.ops",{
-    mesh:group("bpy.ops.mesh",meshOps),object:group("bpy.ops.object",objectOps),
+const createBpy=C=>group("bpy",{context:C,data:D,ops:group("bpy.ops",{
+    mesh:closed("bpy.ops.mesh",meshOpFields),object:closed("bpy.ops.object",objectOpFields),
     wm:group("bpy.ops.wm",{save_as_mainfile:opts=>{
         check("wm.save_as_mainfile",opts,["filepath","check_existing"]);
         return save({path:opts.filepath});
@@ -755,8 +817,8 @@ const bulk=Object.freeze((()=>{
         const name=String(res?.object ?? opts?.object ?? "");
         if(!name)return;
         let meshRec=find(state.meshes,name);
-        if(!meshRec){meshRec={name};state.meshes.push(meshRec);}
-        let rec=find(state.objects,name);
+        if(!meshRec){meshRec={name};append(state.meshes,meshRec);}
+        let rec=findObject(name);
         if(!rec){
             rec=recordFor(name,"MESH",meshRec.name,{},true);
             rec.collections=[state.collections?.[0]?.name ?? "Collection"];
@@ -787,24 +849,24 @@ const bulk=Object.freeze((()=>{
 })());
 const rawMaterial=m=>({...materialDefaults(),name:m.name,diffuse_color:m.base_color,
     metallic:m.metallic,roughness:m.roughness,noise_scale:m.noise_scale,bump_strength:m.bump_strength});
-const ba=group("ba",{
+const createBa=()=>group("ba",{
     shape:__shapeApi,mat:shapeMat,studio:shapeStudio,bulk,
-    mesh:group("ba.mesh",mesh),
+    mesh:closed("ba.mesh",meshFields),
     object:group("ba.object",{transform,remove:p=>{check("object.remove",p,["object"]);remove(byName(p.object));return {};}}),
     material:group("ba.material",{create:p=>{
         __flush();
         // Optical sockets live in the studio record, outside the fixed BANS material layout.
         const {emission_color,emission_strength,transmission,...base}=p;
         const result=call("material.create",base);
-        state.materials.push({...materialDefaults(),...p,name:result.name,diffuse_color:p.base_color??[0.8,0.8,0.8,1]});
+        append(state.materials,{...materialDefaults(),...p,name:result.name,diffuse_color:p.base_color??[0.8,0.8,0.8,1]});
         changed();return result;
     }}),
-    camera:group("ba.camera",{add:objectOps.camera_add,frame:shapeFrame}),
-    light:group("ba.light",{add:(opts={})=>objectOps.light_add({energy:1000,...opts})}),
+    camera:group("ba.camera",{add:objectOpFields.camera_add,frame:shapeFrame}),
+    light:group("ba.light",{add:(opts={})=>objectOpFields.light_add({energy:1000,...opts})}),
     session:group("ba.session",{save,reset:(opts={})=>{
         check("session.reset",opts,["width","height","fps"]);
         const result=call("session.reset",{});
-        state=initial();wrappers.clear();dirty=false;shapeReset();
+        resetStudio();shapeReset();
         for(const cache of [__timeline_pose_cache,__timeline_bone_cache])for(const k of Object.keys(cache))delete cache[k];
         for(const [k,key] of [["width","resolution_x"],["height","resolution_y"],["fps","fps"]])
             if(opts[k]!=null){state.scene.render[key]=opts[k];changed();}
@@ -816,31 +878,81 @@ const ba=group("ba",{
     asset:group("ba.asset",{import:(p={})=>__shapeApi.import(typeof p==="string"?p:p.path,typeof p==="object"?p:{})}),
     export:group("ba.export",{glb:p=>{shapeFinish();return call("export.glb",p);}})
 });
-__facets.set(ba.mesh,{shape:ba.shape,mat:ba.mat,studio:ba.studio});
-// Include objects created through the direct command API, and migrate BANS2
-// documents lazily on their first edit. A read alone never bumps revision.
-for(const item of snapshot.meshes) {
-    const meshName=item.data??item.name;
-    if(!find(state.meshes,meshName))state.meshes.push({name:meshName});
-    let r=find(state.objects,item.name);
-    if(!r)r=recordFor(item.name,"MESH",meshName,item.transform);
-    else if(!r.data)r.data=meshName;
-    Object.assign(r,item.transform);
-    r.material=item.material;
-}
-for(const m of snapshot.materials)if(!find(state.materials,m.name))state.materials.push(rawMaterial(m));
-if(!snapshot.state) {
-    if(snapshot.camera){
-        state.cameras.push({...cameraDefaults(),name:"Camera",lens:snapshot.camera.lens});
-        recordFor("Camera","CAMERA","Camera",snapshot.camera.transform);
-        state.scene.camera="Camera";
+function finish(){shapeFinish();__flush();}
+
+function loadStudio(snapshot, sections) {
+    state=snapshot.state || initial();
+    studioSections=sections && !!snapshot.state;
+    studioRecords=studioSections && snapshot.meshes.length===0 ? state.objects : null;
+    touchedObjects=studioRecords ? new Set() : null;
+    const unreconciled=studioSections ? keysOf(state) : [];
+    // Include objects created through the direct command API, and migrate BANS2
+    // documents lazily on their first edit. A read alone never bumps revision.
+    let reconciledMeshes=false, reconciledMaterials=false;
+    for(const item of snapshot.meshes) {
+        const meshName=item.data??item.name;
+        if(!find(state.meshes,meshName)) {
+            append(state.meshes,{name:meshName});
+            reconciledMeshes=true;
+        }
+        let r=find(state.objects,item.name);
+        if(!r)r=recordFor(item.name,"MESH",meshName,item.transform);
+        else if(!r.data)r.data=meshName;
+        assignFields(r,item.transform);
+        r.material=item.material;
     }
-    if(snapshot.light){
-        const l=snapshot.light;
-        state.lights.push({...lightDefaults(l.kind),name:"Light",energy:l.energy,color:l.color,size:l.size,angle:l.size,shadow_soft_size:l.size});
-        recordFor("Light","LIGHT","Light",l.transform);
+    for(const m of snapshot.materials)if(!find(state.materials,m.name)){
+        append(state.materials,rawMaterial(m));
+        reconciledMaterials=true;
     }
-    for(const r of state.objects)r.selected=r.name===snapshot.active;
+    if(!snapshot.state) {
+        if(snapshot.camera){
+            append(state.cameras,{...cameraDefaults(),name:"Camera",lens:snapshot.camera.lens});
+            recordFor("Camera","CAMERA","Camera",snapshot.camera.transform);
+            state.scene.camera="Camera";
+        }
+        if(snapshot.light){
+            const l=snapshot.light;
+            append(state.lights,{...lightDefaults(l.kind),name:"Light",energy:l.energy,color:l.color,size:l.size,angle:l.size,shadow_soft_size:l.size});
+            recordFor("Light","LIGHT","Light",l.transform);
+        }
+        for(const r of state.objects)r.selected=r.name===snapshot.active;
+    }
+    state.active=snapshot.active;
+    // Reading a whole section exposes its nested mutable records to JS. Send
+    // any such section at sync, even if it wasn't edited by an explicit setter.
+    for(const key of unreconciled) {
+        if(key==="objects" && snapshot.meshes.length || key==="active" || key==="meshes" && reconciledMeshes ||
+           key==="materials" && reconciledMaterials)continue;
+        const value=state[key], target=state;
+        const set=v=>defineField(target,key,{value:v,writable:true,enumerable:true,configurable:true});
+        defineField(target,key,{enumerable:true,configurable:true,get:()=>{set(value);return value;},set});
+    }
 }
-state.active=snapshot.active;
-return {ba,bpy,D,C,shape:__shapeApi,bulk,__flush:()=>{shapeFinish();__flush();}};
+
+return function __bakuInit(){
+    dirty=false;
+    pending=null;
+    wrappers=new Map();
+    indexes=new WeakMap();
+    __facets=new Map();
+    __timelineInit();
+    __shapeInit();
+
+    const host=__call, mode=host("studio.boot");
+    studioPhysics=(mode & 2)!==0;
+    lazyState=null;
+    if(mode & 1) {
+        loadStudioState=()=>loadStudio(openSnapshot(host("studio.read_text")),true);
+        lazyState=__items(createObject(null), key=>{loadStudioState();return state[key];},
+            (key,v)=>{loadStudioState();state[key]=v;});
+        state=lazyState;
+    } else loadStudio(__call("studio.read",{}),false);
+
+    D=createData();
+    const C=createContext(), bpy=createBpy(C), ba=createBa();
+    __facets.set(ba.mesh,{shape:ba.shape,mat:ba.mat,studio:ba.studio});
+    const shape=__shapeApi;
+    return {ba,bpy,D,C,shape,bulk,mathutils,Vector,Matrix,Euler,Quaternion,Color,__items,__facets,
+        __builtin:{bpy,mathutils,shape,bulk},__flush:finish};
+};

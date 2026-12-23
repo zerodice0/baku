@@ -233,11 +233,10 @@ impl<'a> Blocks<'a> {
     }
 }
 
-pub(crate) fn write(raw: Vec<u8>, curves: &Value) -> Result<Vec<u8>> {
+pub(crate) fn write(file: Blend<'static>, curves: &Value) -> Result<Blend<'static>> {
     let Some(curves) = curves.as_array().filter(|v| !v.is_empty()) else {
-        return Ok(raw);
+        return Ok(file);
     };
-    let file = Blend::parse(&raw)?;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for c in curves {
         let code = match c["kind"].as_str() {
@@ -307,6 +306,8 @@ pub(crate) fn write(raw: Vec<u8>, curves: &Value) -> Result<Vec<u8>> {
         actions.extend(blocks.action(action, slot_code, &action_label, &curves)?);
     }
     let mut out = h.encode()?;
+    out.reserve_exact(file.as_bytes().len() - out.len() + actions.len()
+        + owners.values().map(|(_, _, data)| data.len()).sum::<usize>());
     for b in file.blocks() {
         if b.code == *b"DNA1" {
             out.append(&mut actions);
@@ -320,5 +321,5 @@ pub(crate) fn write(raw: Vec<u8>, curves: &Value) -> Result<Vec<u8>> {
         }
     }
     ensure!(owners.is_empty(), "missing animated blocks");
-    Ok(out)
+    Ok(Blend::from_raw(out)?)
 }

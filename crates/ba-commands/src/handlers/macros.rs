@@ -1137,51 +1137,72 @@ pub fn record_journal_entry(runtime_dir: &Path, session_id: &str, cmd: &str, par
     let Some(file_path) = journal_file(runtime_dir, session_id) else {
         return;
     };
-    let row = if matches!(cmd, "session.open" | "session.reset") {
-        JournalRow {
-            kind: "boundary".into(),
-            cmd: cmd.to_owned(),
-            code: None,
-            params: Value::Null,
-        }
-    } else if cmd == "script.run" {
-        let code = if let Some(c) = params.get("code").and_then(Value::as_str) {
-            Some(c.to_owned())
-        } else if let Some(p) = params.get("path").and_then(Value::as_str) {
-            fs::read_to_string(p).ok()
-        } else {
-            None
-        };
-        let Some(code) = code.filter(|c| !c.trim().is_empty()) else {
-            return;
-        };
-        JournalRow {
-            kind: "script".into(),
-            cmd: "script.run".into(),
-            code: Some(code),
-            params: params.get("params").cloned().unwrap_or_else(|| json!({})),
-        }
-    } else {
-        if cmd == "asset.import" {
-            return;
-        }
-        JournalRow {
-            kind: "command".into(),
-            cmd: cmd.to_owned(),
-            code: None,
-            params: params.clone(),
-        }
-    };
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        kind: &'a str,
+        cmd: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'a str>,
+        params: &'a Value,
+    }
 
+    let from_file;
+    let empty = json!({});
+    let boundary = Value::Null;
+    let row = match cmd {
+        "session.open" | "session.reset" => Entry {
+            kind: "boundary",
+            cmd,
+            code: None,
+            params: &boundary,
+        },
+        "script.run" => {
+            let code = if let Some(code) = params.get("code").and_then(Value::as_str) {
+                code
+            } else if let Some(path) = params.get("path").and_then(Value::as_str) {
+                let Ok(code) = fs::read_to_string(path) else { return };
+                from_file = code;
+                &from_file
+            } else {
+                return;
+            };
+            if code.trim().is_empty() {
+                return;
+            }
+            Entry {
+                kind: "script",
+                cmd,
+                code: Some(code),
+                params: params.get("params").unwrap_or(&empty),
+            }
+        }
+        "asset.import" => return,
+        _ => Entry {
+            kind: "command",
+            cmd,
+            code: None,
+            params,
+        },
+    };
     let Ok(mut line) = serde_json::to_vec(&row) else {
         return;
     };
     line.push(b'\n');
-    if let Some(parent) = file_path.parent()
-        && fs::create_dir_all(parent).is_ok()
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&file_path)
-    {
-        let _ = f.write_all(&line);
+    let open = || OpenOptions::new().create(true).append(true).open(&file_path);
+    let file = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = file_path.parent()
+                && fs::create_dir_all(parent).is_ok()
+            {
+                open()
+            } else {
+                return;
+            }
+        }
+        result => result,
+    };
+    if let Ok(mut file) = file {
+        let _ = file.write_all(&line);
     }
 }
 
@@ -2010,7 +2031,7 @@ fn run_on_shape_kernel(
 }}, ba);"#
     );
 
-    let reply = ba_native_script::execute_staged(
+    let mut staged = ba_native_script::stage(
         &draft_dir,
         Some(&stage_out),
         "script.run",
@@ -2020,6 +2041,8 @@ fn run_on_shape_kernel(
         }),
     )
     .map_err(|e| format!("{e:#}"))?;
+    let reply = staged.take_reply();
+    staged.commit().map_err(|e| format!("{e:#}"))?;
 
     let effects = &reply["result"];
     let user_result = effects["result"].clone();

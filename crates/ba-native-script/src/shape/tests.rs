@@ -27,8 +27,7 @@ fn cli_preserves_modeling_facets_and_publishes_shading() -> Result<()> {
     assert_eq!(stats["watertight"], true);
     assert_eq!(stats["bbox"]["min"][0], -1.);
     assert_eq!(draft.doc.meshes[0].material, draft.doc.meshes[1].material);
-    let session = graph::session(&draft.doc)?;
-    let head = session.head();
+    let head = graph::session(&draft.doc)?;
     let mesh = head.mesh_view(graph::stable_id(0x40, 0)).unwrap();
     assert_eq!(
         mesh.uv.unwrap().len(),
@@ -110,7 +109,7 @@ fn rounded_box_preserves_bounds_and_converges_to_exact_volume() -> Result<()> {
         let geometry = super::round::rounded(&cube, r as f32, n)?;
         assert_eq!(super::bounds(&geometry), super::bounds(&cube));
         let stats = crate::topology::inspect(&crate::Object {
-            geometry,
+            geometry: geometry.into(),
             ..Default::default()
         })?;
         assert_eq!(stats["watertight"], true);

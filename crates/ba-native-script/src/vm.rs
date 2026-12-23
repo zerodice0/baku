@@ -1,49 +1,43 @@
 //! Same confined VM as the daemon. Only caller-provided JS is admitted.
-use crate::{Draft, FallbackRequired, commands::only, fallback, fs_api};
+use crate::{Document, Draft, FallbackRequired, commands::only, fallback, fs_api, prelude};
 use anyhow::{Result, ensure};
-use psychoscript::{Failure, HostError, HostFunction, HostValue, Limits, Runtime};
+use psychoscript::{
+    CompileOptions, CompiledModule, Failure, HostError, HostFunction, HostValue, Limits, Runtime,
+};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     io::Read,
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
 
-// Reuse the daemon's pure JS math implementation, including its Blender
-// pole conventions. Its only host hook is the fast Vector constructor.
-static PRELUDE: LazyLock<String> = LazyLock::new(|| {
-    let math = include_str!("../../ba-commands/src/handlers/mathutils.js");
-    let (body, _) = math
-        .split_once("export const Vector")
-        .expect("mathutils exports");
-    [
-        "const __rna = {Vector: function(...args){ return __makeVector(...args); }};",
-        body,
-        "const mathutils = __MU, {Vector,Matrix,Euler,Quaternion,Color} = __MU;",
-        "Matrix.prototype.mul = Matrix.prototype.matmul;",
-        // A homogeneous 4x4 scale must not scale the implicit w coordinate.
-        "const __scale = Matrix.Scale; Matrix.Scale = (...args) => { const m=__scale(...args); if(m.n===4)m.m[15]=1; return m; };",
-        // The CLI wraps session and export to intercept file effects. Retain
-        // the pure modeling facets when it re-groups the native mesh API.
-        "const __facets = new Map();",
-        "function __items(fields,...hooks){",
-        "  const extra=Object.hasOwn(fields,'mesh') && __facets.get(fields.mesh);",
-        "  return __hostItems(extra?Object.freeze({...extra,...fields}):fields,...hooks);",
-        "}",
-        "const {ba,bpy,D,C,shape,bulk,__flush} = (() => {",
-        include_str!("node_api.js"),
-        include_str!("timeline.js"),
-        include_str!("modifier_api.js"),
-        include_str!("shape/api.js"),
-        include_str!("api.js"),
-        "})(); const __builtin = {bpy,mathutils,shape,bulk};",
-    ].join("\n")
+// Cloning the runtime for per-script globals and limits preserves its boot cache.
+static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    let runtime = Runtime::make().offload(false);
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.psbc"));
+    let module = CompiledModule::from_bytes(bytes).unwrap_or_else(|_| {
+        prelude::compile(&runtime).unwrap_or_else(|e| {
+            panic!("could not compile the Baku script prelude: {}", e.message_lossy())
+        })
+    });
+    runtime.boot_modules([module])
 });
-const START: &str = "\nconst __value = await (async () => {\n";
+const START: &str = "const {ba,bpy,D,C,shape,bulk,mathutils,Vector,Matrix,Euler,Quaternion,Color,__items,__facets,__builtin,__flush} = __bakuInit(); const __value = await (async () => {\n";
 const END: &str = "\n})(); __flush(); return __value;";
 
+#[cfg(test)]
 pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
+    let base = Arc::new(draft.doc.clone());
+    let (reply, materialized) = run_on(draft, &base, p)?;
+    if !materialized {
+        draft.doc = Arc::unwrap_or_clone(base);
+    }
+    Ok(reply)
+}
+
+pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Result<(Value, bool)> {
     only(
         p,
         &[
@@ -118,9 +112,8 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             );
         }
     }
-    let mut source = String::new();
-    match (p["code"].as_str(), p["path"].as_str()) {
-        (Some(code), None) => source.push_str(code),
+    let raw = match (p["code"].as_str(), p["path"].as_str()) {
+        (Some(code), None) => Cow::Borrowed(code),
         (None, Some(path)) => {
             let path = PathBuf::from(path);
             if path.extension().is_some_and(|x| x == "ts" || x == "mts") {
@@ -140,12 +133,14 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             };
             let mut file = std::fs::File::open(path)?;
             ensure!(file.metadata()?.is_file(), "expected regular script file");
-            file.read_to_string(&mut source)?;
+            let mut code = String::new();
+            file.read_to_string(&mut code)?;
+            Cow::Owned(code)
         }
         _ => anyhow::bail!("expected exactly one of code or path"),
-    }
-    let body = crate::imports::lower(&source)?;
-    let source = format!("{}{START}{body}{END}", PRELUDE.as_str());
+    };
+    let body = crate::imports::lower(&raw)?;
+    let source = format!("{START}{body}{END}");
     let cap = |k: &str, default: u64| p[k].as_u64().unwrap_or(default).clamp(1, u32::MAX as u64);
     let timeout = cap("timeout_ms", 300_000);
     let limits = Limits {
@@ -161,18 +156,37 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         ..Default::default()
     };
     let fs_root = draft.root.clone();
+    let fast_studio = (base.studio.is_null()
+        || ["objects", "meshes", "materials"].iter().all(|key| base.studio[*key].is_array()))
+        && !p.as_object().is_some_and(|options|
+            options.iter().any(|(k, v)| k.starts_with("max_") && !v.is_null()));
+    let studio_boot = u8::from(fast_studio) | (u8::from(base.studio.get("shapePhysics").is_some()) << 1);
     let state = Arc::new(Mutex::new((
         std::mem::take(draft),
         None::<String>,
         crate::shape::Arena::default(),
+        false,
     )));
     let host = state.clone();
+    let base = Arc::clone(base);
     let call = HostFunction::new(move |args, _| {
         let mut state = host.lock().unwrap();
         if let Some(reason) = &state.1 {
             return Err(Failure::new("FallbackRequired", reason.clone()).into());
         }
         let cmd = args.first().and_then(HostValue::as_str).unwrap_or("");
+        if cmd == "studio.boot" {
+            return Ok(HostValue::Number(f64::from(studio_boot)));
+        }
+        if cmd == "studio.read_text" {
+            return base.studio_snapshot_text()
+                .map(|text| HostValue::String(text.into()))
+                .map_err(|e| Failure::new("ScriptError", e.to_string()).into());
+        }
+        if !state.3 {
+            state.0.doc = base.as_ref().clone();
+            state.3 = true;
+        }
         let bulk = cmd.starts_with("bulk.");
         let options = if bulk {
             Value::Null
@@ -185,8 +199,15 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             Err(fallback(
                 options["path"].as_str().unwrap_or("unsupported API"),
             ))
+        } else if cmd == "studio.sync" {
+            state.0.studio_sync(options).map(|_| HostValue::Null)
+        } else if cmd == "studio.sync_sections" {
+            let replaced = args.get(2).and_then(HostValue::to_json).unwrap_or_default();
+            let record_names = args.get(3).and_then(HostValue::to_json).unwrap_or_default();
+            state.0.studio_sync_sections(&base, options, &replaced, &record_names)
+                .map(|_| HostValue::Null)
         } else if cmd == "shape" {
-            let (draft, _, shapes) = &mut *state;
+            let (draft, _, shapes, _) = &mut *state;
             shapes
                 .call(draft, &options)
                 .map(|v| HostValue::from_json(&v))
@@ -229,8 +250,8 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         fs_api::MAX_TRANSFER,
     )));
     let fs = fs_api::object(fs_state.clone());
-    let runtime = Runtime::make()
-        .offload(false)
+    let runtime = RUNTIME
+        .clone()
         .limits(limits)
         .globals(move |_| {
             [
@@ -241,8 +262,15 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             ]
         });
     let program = runtime
-        .compile(&source)
-        .map_err(|e| anyhow::anyhow!("{:?}: {}", e.kind, e.message_lossy()))?;
+        .compile_with(&source, &CompileOptions::new().line_offset(1))
+        .map_err(|e| {
+            if matches!(body, Cow::Borrowed(_))
+                && let Err(e) = crate::imports::lower_checked(&raw)
+            {
+                return e;
+            }
+            anyhow::anyhow!("{:?}: {}", e.kind, e.message_lossy())
+        })?;
     let outcome = runtime.execute(&program);
     let mut state = state.lock().unwrap();
     if let Some(reason) = state.1.take() {
@@ -278,5 +306,73 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
     {
         out["qa"] = qa;
     }
-    Ok(out)
+    Ok((out, state.3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_runs_isolate_boot_objects_and_rebind_the_draft() -> Result<()> {
+        let mut first = Draft::default();
+        run(
+            &mut first,
+            &json!({"code": r#"
+                Vector.prototype.warmProbe = "stale";
+                bpy.ops.mesh.primitive_cube_add({name:"First"});
+                return C.object.name;
+            "#}),
+        )?;
+
+        let mut second = Draft::default();
+        let reply = run(
+            &mut second,
+            &json!({"params": {"value": 42}, "code": r#"
+                const {Vector} = mathutils;
+                const {shape} = __items(Object.freeze({mesh:ba.mesh}), () => undefined);
+                return [typeof Vector.prototype.warmProbe, D.objects.keys(),
+                        params.value, shape === ba.shape];
+            "#}),
+        )?;
+        assert_eq!(reply["result"], json!(["undefined", [], 42, true]));
+        Ok(())
+    }
+    #[test]
+    fn partial_studio_sync_matches_the_full_bridge() -> Result<()> {
+        let mut initial = Draft::default();
+        run(&mut initial, &json!({"code": r#"
+            ba.shape.box(1).put("Part");
+            ba.shape.box(2).put("Neighbor");
+            const mat = D.materials.new("Surface");
+            mat.diffuse_color = [0.1, 0.25, 0.75, 1];
+            const part = D.objects.get("Part");
+            part.active_material = mat;
+            C.view_layer.objects.active = part;
+        "#}))?;
+        let code = r#"
+            const part = C.object;
+            part.active_material.diffuse_color[0] = 0.2;
+            C.scene.render.fps = 12;
+            ba.shape.doc.update("Part", {at:[1,2,3]});
+            C.view_layer.update();
+            return [part.name, D.objects.keys(), C.scene.render.fps];
+        "#;
+        let mut fast = Draft { doc: initial.doc.clone(), ..Default::default() };
+        let mut full = Draft { doc: initial.doc, ..Default::default() };
+        let fast_reply = run(&mut fast, &json!({"code":code}))?;
+        let full_reply = run(&mut full, &json!({"code":code, "max_heap_mb":4096}))?;
+        assert_eq!(fast_reply["result"], full_reply["result"]);
+        assert_eq!(serde_json::to_vec(fast.doc.studio.as_ref())?, serde_json::to_vec(full.doc.studio.as_ref())?);
+        assert_eq!(crate::graph::session(&fast.doc)?.root(), crate::graph::session(&full.doc)?.root());
+        Ok(())
+    }
+
+    #[test]
+    fn plain_script_parse_error_uses_original_diagnostic() {
+        let code = "const broken = ;";
+        let expected = crate::imports::lower_checked(code).unwrap_err();
+        let actual = run(&mut Draft::default(), &json!({"code":code})).unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
 }

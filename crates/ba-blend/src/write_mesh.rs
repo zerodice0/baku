@@ -4,7 +4,8 @@ use crate::{
     Error, Result,
     writer::{Record, Writer},
 };
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 /// Indexed polygon mesh data in Blender's face-offset (CSR) form.
 ///
@@ -54,13 +55,13 @@ fn push_f32(bytes: &mut Vec<u8>, value: f32) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
-fn validate(geo: &Geometry, materials: &[u64]) -> Result<Topology> {
+fn validate(geo: &Geometry, material_count: usize) -> Result<Topology> {
     let nverts = geo.positions.len();
     let _ = to_i32(nverts)?;
     let _ = to_i32(geo.corner_verts.len())?;
     let _ = to_i32(geo.edges.len())?;
 
-    if materials.len() > i16::MAX as usize {
+    if material_count > i16::MAX as usize {
         return Err(Error::Invalid("too many material slots"));
     }
     if geo
@@ -113,17 +114,19 @@ fn validate(geo: &Geometry, materials: &[u64]) -> Result<Topology> {
             return Err(Error::Invalid("material index count does not match faces"));
         }
         for &index in &geo.material_indices {
-            if index < 0 || index as usize >= materials.len() {
+            if index < 0 || index as usize >= material_count {
                 return Err(Error::Invalid("material slot index out of range"));
             }
         }
     }
 
-    let mut edge_lookup: HashMap<(i32, i32), i32> = HashMap::new();
+    let edge_capacity = geo.edges.len().checked_add(corner_count)
+        .ok_or(Error::Invalid("mesh too large"))?;
+    let mut edge_lookup = FxHashMap::default();
+    edge_lookup.try_reserve(edge_capacity).map_err(|_| Error::Invalid("mesh too large"))?;
     let mut edges: Vec<[i32; 2]> = Vec::new();
-    edges
-        .try_reserve_exact(geo.edges.len())
-        .map_err(|_| Error::Invalid("mesh too large"))?;
+    edges.try_reserve_exact(edge_capacity).map_err(|_| Error::Invalid("mesh too large"))?;
+    let edge_key = |a: i32, b: i32| (u64::from(a.min(b) as u32) << 32) | u64::from(a.max(b) as u32);
     for &[a, b] in &geo.edges {
         if a < 0 || b < 0 || a as usize >= nverts || b as usize >= nverts {
             return Err(Error::Invalid("edge vertex index out of range"));
@@ -131,12 +134,10 @@ fn validate(geo: &Geometry, materials: &[u64]) -> Result<Topology> {
         if a == b {
             return Err(Error::Invalid("self-loop edge"));
         }
-        let key = if a < b { (a, b) } else { (b, a) };
-        if edge_lookup.contains_key(&key) {
+        let index = to_i32(edges.len())?;
+        if edge_lookup.insert(edge_key(a, b), index).is_some() {
             return Err(Error::Invalid("duplicate edge"));
         }
-        let index = to_i32(edges.len())?;
-        edge_lookup.insert(key, index);
         edges.push([a, b]);
     }
 
@@ -170,17 +171,17 @@ fn validate(geo: &Geometry, materials: &[u64]) -> Result<Topology> {
             for corner in start..end {
                 let a = geo.corner_verts[corner];
                 let b = geo.corner_verts[if corner + 1 == end { start } else { corner + 1 }];
-                let key = if a < b { (a, b) } else { (b, a) };
-                let index = if let Some(&index) = edge_lookup.get(&key) {
-                    index
-                } else {
-                    if edges.len() >= i32::MAX as usize {
-                        return Err(Error::Invalid("mesh too large"));
+                let index = match edge_lookup.entry(edge_key(a, b)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        if edges.len() >= i32::MAX as usize {
+                            return Err(Error::Invalid("mesh too large"));
+                        }
+                        let index = to_i32(edges.len())?;
+                        entry.insert(index);
+                        edges.push([a, b]);
+                        index
                     }
-                    let index = to_i32(edges.len())?;
-                    edge_lookup.insert(key, index);
-                    edges.push([a, b]);
-                    index
                 };
                 corner_edges.push(index);
             }
@@ -200,14 +201,14 @@ fn attribute_record(
     name: &str,
     data_type: i32,
     domain: i32,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     size: i32,
 ) -> Result<Record> {
     let mut name_bytes = Vec::with_capacity(name.len() + 1);
     name_bytes.extend_from_slice(name.as_bytes());
     name_bytes.push(0);
     let name_old = w.raw(name_bytes);
-    let data_old = w.raw(data);
+    let data_old = w.raw_shared(data);
 
     let mut array = w.record("AttributeArray")?;
     array.ptr("data", data_old)?;
@@ -224,24 +225,29 @@ fn attribute_record(
     Ok(attribute)
 }
 
-/// Emit a Mesh ID and its attribute, material and face-offset DATA blocks.
-///
-/// `materials` holds material ID addresses in slot order. The mesh uses the
-/// 5.3 AttributeStorage layout: `position`, `.edge_verts`, `.corner_vert`,
-/// `.corner_edge`, optional `UVMap` and optional `material_index`.
-pub(crate) fn emit(
-    w: &mut Writer,
-    id: u64,
-    name: &str,
-    geo: &Geometry,
-    materials: &[u64],
-) -> Result<()> {
-    let topology = validate(geo, materials)?;
+/// Validated mesh DATA payloads, independent of names and relocation addresses.
+#[derive(Clone, Debug)]
+pub struct PreparedGeometry {
+    pub(crate) material_count: usize,
+    nverts: i32,
+    ncorners: i32,
+    nfaces: i32,
+    nedges: i32,
+    positions: Arc<Vec<u8>>,
+    edges: Arc<Vec<u8>>,
+    corner_verts: Arc<Vec<u8>>,
+    corner_edges: Arc<Vec<u8>>,
+    uv: Option<Arc<Vec<u8>>>,
+    material_indices: Option<Arc<Vec<u8>>>,
+    face_offsets: Option<Arc<Vec<u8>>>,
+}
+
+pub(crate) fn prepare(geo: &Geometry, material_count: usize) -> Result<PreparedGeometry> {
+    let topology = validate(geo, material_count)?;
     let nverts = to_i32(geo.positions.len())?;
     let ncorners = to_i32(geo.corner_verts.len())?;
     let nfaces = to_i32(topology.face_count)?;
     let nedges = to_i32(topology.edges.len())?;
-    let nslots = to_i32(materials.len())?;
     let has_uvs = !geo.uvs.is_empty();
     let has_material_indices = !geo.material_indices.is_empty();
 
@@ -348,6 +354,34 @@ pub(crate) fn emit(
         None
     };
 
+    Ok(PreparedGeometry {
+        material_count,
+        nverts,
+        ncorners,
+        nfaces,
+        nedges,
+        positions: Arc::new(position_data),
+        edges: Arc::new(edge_data),
+        corner_verts: Arc::new(corner_vert_data),
+        corner_edges: Arc::new(corner_edge_data),
+        uv: uv_data.map(Arc::new),
+        material_indices: material_index_data.map(Arc::new),
+        face_offsets: face_offset_data.map(Arc::new),
+    })
+}
+
+/// Emit the 5.3 mesh record and its DATA blocks in relocation order.
+pub(crate) fn emit(
+    w: &mut Writer,
+    id: u64,
+    name: &str,
+    geo: &PreparedGeometry,
+    materials: &[u64],
+    users: usize,
+) -> Result<()> {
+    let PreparedGeometry { nverts, ncorners, nfaces, nedges, .. } = *geo;
+    let nslots = to_i32(materials.len())?;
+    let has_uvs = geo.uv.is_some();
     let material_data = if materials.is_empty() {
         None
     } else {
@@ -378,10 +412,7 @@ pub(crate) fn emit(
         Some(bytes) => w.raw(bytes),
         None => 0,
     };
-    let face_offsets_old = match face_offset_data {
-        Some(bytes) => w.raw(bytes),
-        None => 0,
-    };
+    let face_offsets_old = geo.face_offsets.as_ref().map_or(0, |bytes| w.raw_shared(bytes.clone()));
 
     let mut attributes = Vec::with_capacity(6);
     attributes.push(attribute_record(
@@ -389,16 +420,16 @@ pub(crate) fn emit(
         "position",
         7,
         0,
-        position_data,
+        geo.positions.clone(),
         nverts,
     )?);
-    attributes.push(attribute_record(w, ".edge_verts", 4, 1, edge_data, nedges)?);
+    attributes.push(attribute_record(w, ".edge_verts", 4, 1, geo.edges.clone(), nedges)?);
     attributes.push(attribute_record(
         w,
         ".corner_vert",
         3,
         3,
-        corner_vert_data,
+        geo.corner_verts.clone(),
         ncorners,
     )?);
     attributes.push(attribute_record(
@@ -406,14 +437,14 @@ pub(crate) fn emit(
         ".corner_edge",
         3,
         3,
-        corner_edge_data,
+        geo.corner_edges.clone(),
         ncorners,
     )?);
-    if let Some(bytes) = uv_data {
-        attributes.push(attribute_record(w, "UVMap", 6, 3, bytes, ncorners)?);
+    if let Some(bytes) = &geo.uv {
+        attributes.push(attribute_record(w, "UVMap", 6, 3, bytes.clone(), ncorners)?);
     }
-    if let Some(bytes) = material_index_data {
-        attributes.push(attribute_record(w, "material_index", 3, 2, bytes, nfaces)?);
+    if let Some(bytes) = &geo.material_indices {
+        attributes.push(attribute_record(w, "material_index", 3, 2, bytes.clone(), nfaces)?);
     }
     let attribute_count = to_i32(attributes.len())?;
     let attributes_old = w.array(attributes)?;
@@ -433,6 +464,8 @@ pub(crate) fn emit(
         mesh.ptr("active_uv_map_attribute", active_uv_old)?;
         mesh.ptr("default_uv_map_attribute", default_uv_old)?;
     }
+    let users = i32::try_from(users).map_err(|_| Error::Invalid("too many mesh users"))?;
+    mesh.int("id.us", users)?;
     w.fill(slot, mesh);
     Ok(())
 }

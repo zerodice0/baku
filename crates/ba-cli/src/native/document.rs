@@ -4,7 +4,7 @@
 use super::{fallback, write_atomic};
 use anyhow::{Context, Result};
 use ba_core::{blend_bridge, studio};
-use ba_native_script::execute;
+use ba_native_script::{RawBlendDocument, Staged, execute};
 use ba_spec::ResetSpec;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -22,21 +22,30 @@ pub(super) fn can_open(p: &Value) -> bool {
     })
 }
 
-pub(super) fn raw(dir: &Path) -> Result<TempPath> {
-    let target = tempfile::Builder::new()
+pub(super) fn temp_blend(dir: &Path) -> Result<TempPath> {
+    Ok(tempfile::Builder::new()
         .suffix(".blend")
         .tempfile_in(dir)?
-        .into_temp_path();
-    execute(dir, "session.save", &json!({"path":target.to_path_buf()}))?;
-    Ok(target)
+        .into_temp_path())
 }
 
 pub(super) fn checkpoint(dir: &Path) -> Result<TempPath> {
-    let tmp = raw(dir)?;
-    let state = selection(dir)?;
+    Ok(checkpoint_with_selection(dir)?.0)
+}
+
+pub(super) fn checkpoint_with_selection(dir: &Path) -> Result<(TempPath, Value)> {
+    let mut draft = ba_native_script::open(dir)?;
+    let (raw, _) = draft.blend_document_raw()?;
+    let state = select_staged(&mut draft, dir)?;
     let mut settings = state["settings"].clone();
     settings["placeholders"] = state["placeholders"].clone();
-    fs::write(&tmp, blend_bridge::studio_bytes(&tmp, &settings, false)?)?;
+    Ok((write_private_export(raw, dir, &settings)?, state))
+}
+
+fn write_private_export(raw: RawBlendDocument, dir: &Path, settings: &Value) -> Result<TempPath> {
+    let bytes = blend_bridge::studio_export(raw, settings, false)?;
+    let tmp = temp_blend(dir)?;
+    fs::write(&tmp, bytes)?;
     Ok(tmp)
 }
 
@@ -45,8 +54,40 @@ pub(super) fn render_job(
     cmd: &str,
     p: &Value,
 ) -> Result<(TempPath, Value, Option<super::warm::CameraMeta>)> {
-    let tmp = raw(dir)?;
-    let state = selection(dir)?;
+    render_job_staged(&mut ba_native_script::open(dir)?, dir, cmd, p)
+}
+
+pub(super) fn render_job_staged(
+    staged: &mut Staged,
+    settings_dir: &Path,
+    cmd: &str,
+    p: &Value,
+) -> Result<(TempPath, Value, Option<super::warm::CameraMeta>)> {
+    let (raw, _) = staged.blend_document_raw()?;
+    let mut state = select_staged(staged, settings_dir)?;
+    let settings = state["settings"].take();
+    finish_render_job(raw, settings_dir, cmd, p, state, settings)
+}
+
+pub(super) fn render_job_with_selection(
+    staged: &mut Staged,
+    settings_dir: &Path,
+    cmd: &str,
+    p: &Value,
+    state: Value,
+) -> Result<(TempPath, Value, Option<super::warm::CameraMeta>)> {
+    let (raw, _) = staged.blend_document_raw()?;
+    finish_render_job(raw, settings_dir, cmd, p, state, settings(settings_dir)?)
+}
+
+fn finish_render_job(
+    raw: RawBlendDocument,
+    settings_dir: &Path,
+    cmd: &str,
+    p: &Value,
+    state: Value,
+    mut settings: Value,
+) -> Result<(TempPath, Value, Option<super::warm::CameraMeta>)> {
     if state["placeholders"]
         .as_array()
         .is_some_and(|v| v.iter().any(|s| s == "Camera"))
@@ -65,9 +106,8 @@ pub(super) fn render_job(
             state["engine"]
         )));
     }
-    let mut settings = state["settings"].clone();
     settings["placeholders"] = state["placeholders"].clone();
-    fs::write(&tmp, blend_bridge::studio_bytes(&tmp, &settings, false)?)?;
+    let tmp = write_private_export(raw, settings_dir, &settings)?;
     let mut params = p.clone();
     let render = &state["render"];
     for key in ["width", "height"] {
@@ -151,26 +191,28 @@ pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
     // Keep the revision monotone even when replacing a populated document.
     let head = dir.join("scene.bin");
     if head.try_exists()? {
-        fs::copy(&head, draft.path().join("scene.bin"))?;
+        ba_native_script::fork(dir, draft.path())?;
         if settings(dir)?["read_only"] == true {
             execute(draft.path(), "session.reset", &json!({}))?;
         }
     }
     let load = || -> Result<(Value, Value)> {
-        let params = studio::import(&path)?;
-        let info = execute(
+        let (params, source) = studio::import(&path)?;
+        let mut staged = ba_native_script::stage(
             draft.path(),
+            None,
             "script.run",
             &json!({"code":studio::IMPORT_SCRIPT,"params":params}),
         )?;
-        let saved = raw(draft.path())?;
-        let settings = blend_bridge::studio_settings(&path)?;
-        let bytes = blend_bridge::studio_bytes(&saved, &settings, false)?;
-        fs::write(&saved, bytes)?;
+        let (raw, _) = staged.blend_document_raw()?;
+        let settings = source.settings()?;
+        let bytes = blend_bridge::studio_export(raw, &settings, false)?;
         anyhow::ensure!(
-            studio::equivalent(&path, &saved)?,
+            source.equivalent(&bytes)?,
             "authoring round trip would change the file's data"
         );
+        let info = staged.take_reply();
+        staged.commit()?;
         Ok((info, settings))
     };
     let (info, mut settings) = load().map_err(|e| {
@@ -180,7 +222,7 @@ pub(super) fn open(dir: &Path, p: &Value) -> Result<Value> {
     })?;
     settings["filepath"] = json!(path);
     settings["clean_revision"] = info["revision"].clone();
-    write_atomic(&head, &fs::read(draft.path().join("scene.bin"))?)?;
+    ba_native_script::fork(draft.path(), dir)?;
     write_atomic(&dir.join("settings.json"), &serde_json::to_vec(&settings)?)?;
     Ok(
         json!({"object_count":info["entities"],"path":path,"dirty":false,"revision":info["revision"]}),
@@ -197,14 +239,12 @@ pub(super) fn save(dir: &Path, p: &Value) -> Result<Value> {
         ));
     };
     let path = std::path::absolute(path)?;
-    let staged = tempfile::Builder::new()
-        .suffix(".blend")
-        .tempfile_in(dir)?
-        .into_temp_path();
-    let mut result = execute(dir, "session.save", &json!({"path":staged.to_path_buf()}))?;
-    let mut settings = settings(dir)?;
-    settings["placeholders"] = selection(dir)?["placeholders"].clone();
-    let bytes = blend_bridge::studio_bytes(&staged, &settings, p["compress"] == true)?;
+    let mut staged = ba_native_script::open(dir)?;
+    let (raw, mut result) = staged.blend_document_raw()?;
+    let mut state = select_staged(&mut staged, dir)?;
+    let mut settings = state["settings"].take();
+    settings["placeholders"] = state["placeholders"].take();
+    let bytes = blend_bridge::studio_export(raw, &settings, p["compress"] == true)?;
     fs::create_dir_all(path.parent().context("missing parent directory")?)?;
     write_atomic(&path, &bytes)?;
     if p["copy"] != true {
@@ -264,26 +304,28 @@ pub(super) fn settings(dir: &Path) -> Result<Value> {
     }
 }
 
-pub(super) fn selection(dir: &Path) -> Result<Value> {
-    let info = execute(
-        dir,
-        "script.run",
-        &json!({"code":r#"
-        return {active:C.active_object?.name ?? null,
-                camera:C.scene.camera?.name ?? null,
-                cameras:Array.from(C.scene.objects).filter(o=>o.type==="CAMERA").map(o=>o.name).sort(),
-                render:{width:C.scene.render.resolution_x,height:C.scene.render.resolution_y,
-                        percentage:C.scene.render.resolution_percentage,
-                        frame:C.scene.frame_current,frame_start:C.scene.frame_start,frame_end:C.scene.frame_end},
-                engine:C.scene.render.engine,
-                cycles:{samples:C.scene.cycles.samples,device:C.scene.cycles.device,
-                        use_denoising:C.scene.cycles.use_denoising,max_bounces:C.scene.cycles.max_bounces},
-                placeholders:[["Camera","CAMERA"],["Light","LIGHT"]].filter(([,t])=>!Array.from(C.scene.objects).some(o=>o.type===t)).map(([n])=>n)};
-    "#}),
-    )?;
-    let mut state = info["result"].clone();
-    state["entities"] = info["entities"].clone();
-    state["revision"] = info["revision"].clone();
+pub(crate) const RENDER_SELECTION: &str = r#"(() => {
+    const objects=Array.from(C.scene.objects);
+    const cameras=objects.filter(o=>o.type==="CAMERA").map(o=>o.name).sort();
+    const render=C.scene.render, cycles=C.scene.cycles;
+    return {active:C.active_object?.name ?? null,
+            camera:C.scene.camera?.name ?? null,
+            cameras,
+            render:{width:render.resolution_x,height:render.resolution_y,
+                    percentage:render.resolution_percentage,
+                    frame:C.scene.frame_current,frame_start:C.scene.frame_start,frame_end:C.scene.frame_end},
+            engine:render.engine,
+            cycles:{samples:cycles.samples,device:cycles.device,
+                    use_denoising:cycles.use_denoising,max_bounces:cycles.max_bounces},
+            placeholders:[...(cameras.length === 0 ? ["Camera"] : []),
+                          ...(objects.some(o=>o.type==="LIGHT") ? [] : ["Light"])]};
+})()"#;
+
+fn select_staged(staged: &mut Staged, dir: &Path) -> Result<Value> {
+    let mut info = staged.run("script.run", &json!({"code":format!("return {RENDER_SELECTION};")}))?;
+    let mut state = info["result"].take();
+    state["entities"] = info["entities"].take();
+    state["revision"] = info["revision"].take();
     state["settings"] = settings(dir)?;
     Ok(state)
 }

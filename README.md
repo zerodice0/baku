@@ -207,6 +207,23 @@ assigning work to a different GPU profile and keeps the job and final files.
 See the [Linux–Mac validation](CROSS-OS-VALIDATION.md). Unconfigured
 installations start no farm services.
 
+### Warm command process
+
+On Linux and macOS the first native command for a session starts a small
+background `ba` process that keeps the parsed scene and script runtime in
+memory. Later CLI and MCP calls reuse it. Results are the same as without
+it, and edits are on disk before a command returns. It exits after 120
+seconds without a command, above 2 GiB of memory, or when its session shuts
+down. If it dies while a command runs, the call returns `OUTCOME_UNKNOWN`:
+read the scene before you retry.
+
+Its socket lives in `<runtime>/exec/`. When the runtime path is too long for
+a Unix socket (about 100 bytes) or the directory isn't writable, commands
+still work but run in a fresh process each time.
+
+Scenes written by this version can't be read by Baku 0.7.5 or older. Older
+scenes open normally and are converted on the next edit.
+
 ### Idle checkpoints
 
 At idle timeout a GPU-enabled session parks an eligible scene and exits.

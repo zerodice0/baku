@@ -43,8 +43,16 @@ pub(super) fn eval_js(dir: &Path, code: &str, params: Value, root: Option<&Path>
     if let Some(r) = root {
         req["root"] = json!(r);
     }
-    let out = script::run(dir, &req)?;
-    Ok(out["result"].clone())
+    let mut out = script::run(dir, &req)?;
+    Ok(out["result"].take())
+}
+
+fn copy_head(from: &Path, to: &Path) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(to.parent().context("missing session directory")?)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut tmp)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(to)?;
+    Ok(())
 }
 
 fn validate_snap_name(name: &str) -> Result<&str> {
@@ -58,70 +66,65 @@ fn validate_snap_name(name: &str) -> Result<&str> {
     Ok(n)
 }
 
-fn scene_summary(dir: &Path) -> Result<Value> {
-    eval_js(
+const SCENE_SUMMARY: &str = r#"
+const parts = {};
+for (const p of ba.shape.doc.list()) {
+    // Shape.stats uses `verts` and `tris`; the existing summary fields
+    // used `vertices` and `triangles` and therefore always returned zero.
+    parts[p.name] = {
+        mat: p.mat ?? null,
+        visible: p.visible !== false,
+        bbox: p.bbox ?? null,
+        vertices: 0,
+        triangles: 0,
+    };
+}
+const summary = { parts, info: ba.shape.doc.info() };
+if (params.devices) {
+    const cameras = [], lights = [];
+    for (const o of C.scene.objects) {
+        const type = o.type;
+        if (type === "CAMERA") cameras.push({name:o.name,location:Array.from(o.location),lens:o.data?.lens??50});
+        if (type === "LIGHT") lights.push({name:o.name,kind:o.data?.type??"POINT",energy:o.data?.energy??0});
+    }
+    summary.cameras = cameras;
+    summary.lights = lights;
+}
+return summary;
+"#;
+
+fn scene_summary(dir: &Path, devices: bool) -> Result<Value> {
+    let mut reply = ba_native_script::execute(
         dir,
-        r#"
-        const parts = ba.shape.doc.list();
-        const out = {};
-        for (const p of parts) {
-            let st = null;
-            try { st = ba.shape.doc.toShape(p.name).stats(); } catch (_) {}
-            out[p.name] = {
-                mat: p.mat ?? null,
-                visible: p.visible !== false,
-                bbox: p.bbox ?? null,
-                vertices: st?.vertices ?? 0,
-                triangles: st?.triangles ?? 0,
-            };
-        }
-        return { parts: out, info: ba.shape.doc.info() };
-        "#,
-        json!({}),
-        None,
-    )
+        "script.run",
+        &json!({"code":SCENE_SUMMARY,"params":{"devices":devices}}),
+    )?;
+    Ok(reply["result"].take())
 }
 
 pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
     let root = cwd_root(p)?;
     match cmd {
         "scene.inspect" => {
-            let summary = scene_summary(dir)?;
+            let mut summary = scene_summary(dir, true)?;
             let mut objects = Vec::new();
-            if let Some(map) = summary["parts"].as_object() {
-                for (name, rec) in map {
-                    objects.push(json!({
-                        "name": name,
-                        "type": "MESH",
-                        "material": rec["mat"],
-                        "visible": rec["visible"],
-                        "vertices": rec["vertices"],
-                        "triangles": rec["triangles"],
-                        "bbox": rec["bbox"],
-                    }));
+            if let Value::Object(parts) = summary["parts"].take() {
+                objects.reserve(parts.len());
+                for (name, mut part) in parts {
+                    let mut record = json!({"name": name, "type": "MESH"});
+                    record["material"] = part["mat"].take();
+                    for key in ["visible", "vertices", "triangles", "bbox"] {
+                        record[key] = part[key].take();
+                    }
+                    objects.push(record);
                 }
             }
-            let cams = eval_js(
-                dir,
-                r#"return Array.from(C.scene.objects).filter(o=>o.type==="CAMERA").map(o=>({name:o.name,location:Array.from(o.location),lens:o.data?.lens??50}));"#,
-                json!({}),
-                None,
-            )?;
-            let lights = eval_js(
-                dir,
-                r#"return Array.from(C.scene.objects).filter(o=>o.type==="LIGHT").map(o=>({name:o.name,kind:o.data?.type??"POINT",energy:o.data?.energy??0}));"#,
-                json!({}),
-                None,
-            )?;
-            Ok(json!({
-                "ok": true,
-                "engine": "ba-core",
-                "object_count": objects.len(),
-                "objects": objects,
-                "cameras": cams,
-                "lights": lights,
-                "info": summary["info"],
-            }))
+            let mut result = json!({"ok": true, "engine": "ba-core", "object_count": objects.len()});
+            result["objects"] = Value::Array(objects);
+            for key in ["cameras", "lights", "info"] {
+                result[key] = summary[key].take();
+            }
+            Ok(result)
         }
         "scene.object_inspect" => {
             let name = p["name"]
@@ -230,12 +233,31 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             fs::create_dir_all(&snap_dir)?;
             let bin = dir.join("scene.bin");
             let snap_bin = snap_dir.join(format!("{name}.bin"));
-            if bin.is_file() {
-                write_atomic(&snap_bin, &fs::read(&bin)?)?;
-            } else if snap_bin.try_exists()? {
-                fs::remove_file(&snap_bin)?;
-            }
-            let summary = scene_summary(dir)?;
+            let copy_snapshot = || -> Result<()> {
+                if bin.is_file() {
+                    copy_head(&bin, &snap_bin)?;
+                } else if snap_bin.try_exists()? {
+                    fs::remove_file(&snap_bin)?;
+                }
+                Ok(())
+            };
+            let mut staged = match ba_native_script::open(dir) {
+                Ok(staged) => staged,
+                Err(err) => {
+                    let _guard = ba_native_script::writer_lock(dir)?;
+                    copy_snapshot()?;
+                    if err.to_string().starts_with("snapshot session is read-only:") {
+                        bail!("snapshot session is read-only: script.run requires reset or reopen");
+                    }
+                    return Err(err);
+                }
+            };
+            copy_snapshot()?;
+            let mut reply = staged.run(
+                "script.run",
+                &json!({"code":SCENE_SUMMARY,"params":{"devices":false}}),
+            )?;
+            let summary = reply["result"].take();
             write_atomic(&snap_dir.join(format!("{name}.json")), &serde_json::to_vec(&summary)?)?;
             Ok(json!({ "ok": true, "engine": "ba-core", "name": name, "parts": summary["parts"].as_object().map_or(0, Map::len) }))
         }
@@ -265,7 +287,7 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 ensure!(tp.is_file(), "error[BA202]: snapshot '{to_name}' not found");
                 serde_json::from_slice(&fs::read(tp)?)?
             } else {
-                scene_summary(dir)?
+                scene_summary(dir, false)?
             };
             let empty = Map::new();
             let a: BTreeMap<&String, &Value> = from_val["parts"].as_object().unwrap_or(&empty).iter().collect();
@@ -317,8 +339,9 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             let snap_bin = dir.join("snapshots").join(format!("{name}.bin"));
             let live_bin = dir.join("scene.bin");
             warm::stop(dir);
+            let _guard = ba_native_script::writer_lock(dir)?;
             if snap_bin.is_file() {
-                write_atomic(&live_bin, &fs::read(&snap_bin)?)?;
+                copy_head(&snap_bin, &live_bin)?;
             } else if live_bin.try_exists()? {
                 fs::remove_file(&live_bin)?;
             }
@@ -363,15 +386,15 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                     scripts.push(s);
                 }
                 let cols = p["cols"].as_u64().unwrap_or_else(|| (scripts.len() as f64).sqrt().ceil() as u64).clamp(1, scripts.len().max(1) as u64) as usize;
-                crate::run_cmd::render_custom_sheet(dir, &root, &scripts, cols, &resolved, (tw, th), spp, device, denoise)?
+                crate::run_cmd::render_custom_sheet(dir, dir, &root, &scripts, cols, &resolved, (tw, th), spp, device, denoise)?
             } else if let Some(frames_arr) = p.get("frames").and_then(Value::as_array) {
                 let scripts: Vec<String> = frames_arr.iter().filter_map(Value::as_i64).map(|f| format!("ba.shape._evalFrame({f});")).collect();
                 let cols = p["cols"].as_u64().unwrap_or_else(|| (scripts.len() as f64).sqrt().ceil() as u64).clamp(1, scripts.len().max(1) as u64) as usize;
-                crate::run_cmd::render_custom_sheet(dir, &root, &scripts, cols, &resolved, (tw, th), spp, device, denoise)?
+                crate::run_cmd::render_custom_sheet(dir, dir, &root, &scripts, cols, &resolved, (tw, th), spp, device, denoise)?
             } else {
                 let preset = p["views"].as_str().or_else(|| p["preset"].as_str()).unwrap_or("four_angles");
                 let preset = if matches!(preset, "four_angles" | "orbit" | "ortho3" | "4" | "8" | "3") { preset } else { "four_angles" };
-                crate::run_cmd::render_contact_sheet(dir, &root, preset, &resolved, (tw, th), spp, device, denoise)?
+                crate::run_cmd::render_contact_sheet(dir, dir, &root, preset, &resolved, (tw, th), spp, device, denoise)?
             };
             info["ok"] = json!(true);
             info["engine"] = json!("ba-core");

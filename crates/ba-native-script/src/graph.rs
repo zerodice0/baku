@@ -1,11 +1,19 @@
 //! Project a native authoring document into a validated BSG1 snapshot.
 
-use crate::{Document, Transform};
+use crate::{
+    Document, Material, Transform,
+    mesh::Mesh,
+    studio::{self, Uv},
+};
 use anyhow::Context;
 use ba_blend::writer::Shader;
 use ba_scene_graph as bsg;
 use bsg::shader::{Link, Node, Value};
-use std::collections::{BTreeMap, HashMap};
+use rayon::prelude::*;
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 const OBJECT_ID: u8 = 0x10;
 const CAMERA_ID: u8 = 0x20;
@@ -105,7 +113,7 @@ fn material_graph(material: &Shader) -> bsg::MaterialGraph {
 // Form smooth fans at each vertex, cutting adjacency at sharp and boundary
 // edges. A fan is transitive: e.g. four shallow bevel segments can span
 // more than the threshold angle without introducing a shading seam.
-fn split_normals(g: &crate::Geometry, angle: f32) -> anyhow::Result<Vec<[f32; 3]>> {
+pub(crate) fn split_normals(g: &Mesh, angle: f32) -> anyhow::Result<Vec<[f32; 3]>> {
     use glam::Vec3;
     anyhow::ensure!(
         (0.0..=std::f32::consts::PI).contains(&angle),
@@ -117,17 +125,23 @@ fn split_normals(g: &crate::Geometry, angle: f32) -> anyhow::Result<Vec<[f32; 3]
         .checked_mul(3)
         .context("corner count overflow")?;
     let mut parent = (0..u32::try_from(count)?).collect::<Vec<_>>();
-    let mut edges = Vec::with_capacity(count);
-    let mut normals = Vec::with_capacity(g.indices.len());
-    for (i, face) in g.indices.iter().enumerate() {
-        let [a, b, c] = face.map(|v| Vec3::from_array(g.positions[v as usize]));
-        normals.push((b - a).cross(c - a).normalize_or_zero());
-        for j in 0..3 {
-            let (x, y) = (face[j], face[(j + 1) % 3]);
-            edges.push((x.min(y), x.max(y), (3 * i + j) as u32));
-        }
-    }
-    edges.sort_unstable();
+    let face_data = |face: &[u32; 3]| {
+        let p = face.map(|v| Vec3::from_array(g.positions[v as usize]));
+        let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+        let weighted: [Vec3; 3] = std::array::from_fn(|j| {
+            let a = (p[(j + 1) % 3] - p[j]).normalize_or_zero();
+            let b = (p[(j + 2) % 3] - p[j]).normalize_or_zero();
+            // acos is the corner's weight, not the smoothing predicate.
+            a.dot(b).clamp(-1., 1.).acos() * normal
+        });
+        (normal, weighted)
+    };
+    let parallel = g.indices.len() >= crate::topology::PARALLEL_MESH;
+    let normals: Vec<_> = if parallel {
+        g.indices.par_iter().with_min_len(4096).map(face_data).collect()
+    } else {
+        g.indices.iter().map(face_data).collect()
+    };
     fn root(p: &mut [u32], mut c: u32) -> u32 {
         while p[c as usize] != c {
             p[c as usize] = p[p[c as usize] as usize];
@@ -137,14 +151,8 @@ fn split_normals(g: &crate::Geometry, angle: f32) -> anyhow::Result<Vec<[f32; 3]
     }
     let threshold = angle.cos();
     let next = |i: u32| i / 3 * 3 + (i + 1) % 3;
-    for group in edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let &[(_, _, i), (_, _, j)] = group else {
-            continue;
-        };
-        if normals[i as usize / 3].dot(normals[j as usize / 3]) < threshold
-            || g.indices[i as usize / 3][i as usize % 3]
-                == g.indices[j as usize / 3][j as usize % 3]
-        {
+    for &[i, j] in &g.index_topology().smooth_pairs {
+        if normals[i as usize / 3].0.dot(normals[j as usize / 3].0) < threshold {
             continue;
         }
         for (x, y) in [(i, next(j)), (next(i), j)] {
@@ -153,53 +161,168 @@ fn split_normals(g: &crate::Geometry, angle: f32) -> anyhow::Result<Vec<[f32; 3]
             parent[b as usize] = a;
         }
     }
-    drop(edges);
     let mut totals = vec![Vec3::ZERO; count];
-    for (i, face) in g.indices.iter().enumerate() {
-        let p = face.map(|v| Vec3::from_array(g.positions[v as usize]));
-        for j in 0..3 {
-            let a = (p[(j + 1) % 3] - p[j]).normalize_or_zero();
-            let b = (p[(j + 2) % 3] - p[j]).normalize_or_zero();
-            let weight = a.dot(b).clamp(-1., 1.).acos();
-            let fan = root(&mut parent, (3 * i + j) as u32);
-            totals[fan as usize] += weight * normals[i];
-        }
+    // Accumulate in the original face/corner order; worker partitioning must
+    // not reassociate any of the sums.
+    for (i, n) in normals.into_iter().flat_map(|(_, weighted)| weighted).enumerate() {
+        let fan = root(&mut parent, i as u32);
+        parent[i] = fan;
+        totals[fan as usize] += n;
     }
-    Ok((0..count)
-        .map(|i| {
-            let fan = root(&mut parent, i as u32);
-            totals[fan as usize]
-                .try_normalize()
-                .unwrap_or(Vec3::Z)
-                .to_array()
-        })
-        .collect())
+
+    let normalize = |(i, (&fan, total)): (usize, (&u32, &mut Vec3))| {
+        if i == fan as usize {
+            *total = total.try_normalize().unwrap_or(Vec3::Z);
+        }
+    };
+    if parallel {
+        parent.par_iter().zip(&mut totals).with_min_len(12_288).enumerate().for_each(normalize);
+    } else {
+        parent.iter().zip(&mut totals).enumerate().for_each(normalize);
+    }
+    Ok(parent.into_iter().map(|fan| totals[fan as usize].to_array()).collect())
 }
-fn scene(doc: &Document) -> anyhow::Result<bsg::Scene> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeshKey {
+    pub smooth: bool,
+    pub angle: Option<u32>,
+    pub uv: Uv,
+}
+
+impl MeshKey {
+    pub(crate) fn new(mesh: &Mesh, meta: Option<&serde_json::Value>) -> Self {
+        let smooth = meta.is_some_and(|o| o["smooth"] == true);
+        let angle = if smooth {
+            meta.and_then(|m| m["angle"].as_f64()).map(|a| (a as f32).to_bits())
+        } else {
+            None
+        };
+        Self { smooth, angle, uv: Uv::mode(meta, mesh) }
+    }
+
+    pub(crate) fn build(self, mesh: &Mesh, slots: Vec<bsg::Id>) -> anyhow::Result<bsg::Mesh> {
+        let triangles = mesh.indices.len();
+        let normals = self.angle.map(|angle| crate::export::split_normals_cached(mesh, angle))
+            .transpose()?.map_or_else(Vec::new, |normals| normals.to_vec());
+        Ok(bsg::Mesh {
+            positions: mesh.positions.clone(),
+            indices: mesh.indices.clone(),
+            uv: self.uv.get(mesh).to_vec(),
+            tri_material: vec![0; triangles],
+            tri_flags: vec![u8::from(self.smooth); triangles],
+            corner_normals: !normals.is_empty(),
+            normals,
+            slots,
+            ..Default::default()
+        })
+    }
+
+    fn prepare(self, mesh: &Mesh) -> anyhow::Result<bsg::PreparedMesh> {
+        let mut cache = mesh.derived().projection.lock().unwrap();
+        if let Some((_, prepared)) = cache.iter().find(|(key, _)| *key == self) {
+            return Ok(prepared.clone());
+        }
+        let prepared = bsg::PreparedMesh::new(self.build(mesh, Vec::new())?)
+            .map_err(|error| anyhow::anyhow!("invalid projected scene: {error}"))?;
+        if cache.len() == 4 {
+            cache.remove(0);
+        }
+        cache.push((self, prepared.clone()));
+        Ok(prepared)
+    }
+}
+
+type Json = serde_json::Value;
+struct MaterialEntry {
+    factors: [u32; 8],
+    raw: Option<Json>,
+    images: Option<Arc<Json>>,
+    material: bsg::PreparedMaterial,
+}
+
+static MATERIALS: Mutex<VecDeque<MaterialEntry>> = Mutex::new(VecDeque::new());
+
+fn lower_material(
+    material: &Material,
+    raw: Option<&Json>,
+    studio: &Json,
+    scene: &mut bsg::Scene,
+) -> anyhow::Result<bsg::MaterialGraph> {
+    if let Some(raw) = raw && raw["use_nodes"] == true {
+        crate::shader::compile(&raw["tree"], &studio["images"], scene)
+    } else {
+        Ok(material_graph(&crate::export::shader(material, raw)?))
+    }
+}
+
+fn prepare_material(
+    material: &Material,
+    raw: Option<&Json>,
+    studio: &Arc<Json>,
+) -> anyhow::Result<bsg::PreparedMaterial> {
+    let [r, g, b, a] = material.base_color;
+    let factors = [r, g, b, a, material.roughness, material.metallic, material.noise_scale,
+        material.bump_strength].map(f32::to_bits);
+    let mut cache = MATERIALS.lock().unwrap();
+    let depends_on_images = raw.is_some_and(|m| m["use_nodes"] == true);
+    if let Some(i) = cache.iter().position(|entry| {
+        entry.factors == factors && entry.raw.as_ref() == raw
+            && entry.images.as_ref().is_none_or(|previous| {
+                Arc::ptr_eq(previous, studio) || previous["images"] == studio["images"]
+            })
+    }) {
+        let entry = cache.remove(i).unwrap();
+        let result = entry.material.clone();
+        cache.push_back(entry);
+        return Ok(result);
+    }
+    let mut scene = bsg::Scene::default();
+    let graph = lower_material(material, raw, studio, &mut scene)?;
+    let prepared = bsg::PreparedMaterial::new(&graph, scene.resources, scene.assets)
+        .map_err(|error| anyhow::anyhow!("invalid projected scene: {error}"))?;
+    if cache.len() == 32 {
+        cache.pop_front();
+    }
+    cache.push_back(MaterialEntry {
+        factors, raw: raw.cloned(),
+        images: depends_on_images.then(|| Arc::clone(studio)),
+        material: prepared.clone(),
+    });
+    Ok(prepared)
+}
+
+fn scene(doc: &Document, incremental: bool) -> anyhow::Result<bsg::Scene> {
+    scene_with_export(doc, incremental, None)
+}
+
+type ExportMeshes = BTreeMap<bsg::Id, Arc<bsg::Mesh>>;
+
+fn scene_with_export(
+    doc: &Document,
+    incremental: bool,
+    mut export: Option<&mut ExportMeshes>,
+) -> anyhow::Result<bsg::Scene> {
     let mut scene = bsg::Scene::default();
     let mut materials = HashMap::new();
+    let material_meta = studio::index(&doc.studio["materials"]);
+    let objects = studio::index(&doc.studio["objects"]);
+    let visibility = studio::Visibility::new(&doc.studio, "hide_render");
+    let mut prepared = Vec::new();
     for (index, material) in doc.materials.iter().enumerate() {
         let index = u32::try_from(index).context("too many materials")?;
         let id = stable_id(MATERIAL_ID, index);
-        let raw = crate::studio::named(&doc.studio["materials"], &material.name);
-        let graph = if let Some(raw) = raw
-            && raw["use_nodes"] == true
-        {
-            crate::shader::compile(&raw["tree"], &doc.studio["images"], &mut scene)?
+        let raw = material_meta.get(material.name.as_str()).copied();
+        if incremental {
+            prepare_material(material, raw, &doc.studio)?.insert(&mut scene, id)?;
         } else {
-            material_graph(&crate::export::shader(material, raw)?)
-        };
-        scene.materials.insert(id, graph);
-        materials.insert(material.name.clone(), id);
+            let graph = lower_material(material, raw, &doc.studio, &mut scene)?;
+            scene.materials.insert(id, graph);
+        }
+        materials.insert(material.name.as_str(), id);
     }
     if doc.meshes.iter().any(|object| object.material.is_none()) {
-        scene.materials.insert(
-            DEFAULT_MATERIAL_ID,
-            material_graph(&Shader {
-                bump_strength: 0.,
-                ..Default::default()
-            }),
-        );
+        let default = material_graph(&Shader { bump_strength: 0., ..Default::default() });
+        scene.materials.insert(DEFAULT_MATERIAL_ID, default);
     }
 
     for (index, object) in doc.meshes.iter().enumerate() {
@@ -207,7 +330,7 @@ fn scene(doc: &Document) -> anyhow::Result<bsg::Scene> {
         let entity_id = stable_id(OBJECT_ID, index);
         let geometry_id = stable_id(GEOMETRY_ID, index);
         let material_id = match &object.material {
-            Some(name) => *materials.get(name).with_context(|| {
+            Some(name) => *materials.get(name.as_str()).with_context(|| {
                 format!(
                     "object {:?} references missing material {name:?}",
                     object.name
@@ -215,33 +338,21 @@ fn scene(doc: &Document) -> anyhow::Result<bsg::Scene> {
             })?,
             None => DEFAULT_MATERIAL_ID,
         };
-        let triangles = object.geometry.indices.len();
-        let meta = crate::studio::named(&doc.studio["objects"], &object.name);
-        let smooth = meta.is_some_and(|o| o["smooth"] == true);
-        let normals = if smooth && let Some(angle) = meta.and_then(|m| m["angle"].as_f64()) {
-            split_normals(&object.geometry, angle as f32)?
+        let meta = objects.get(object.name.as_str()).copied();
+        let key = MeshKey::new(&object.geometry, meta);
+        let slots = vec![material_id];
+        if incremental {
+            prepared.push((geometry_id, key.prepare(&object.geometry)?));
+            scene.meshes.insert(geometry_id, bsg::Mesh { slots, ..Default::default() });
+        } else if let Some(export) = export.as_deref_mut() {
+            export.insert(geometry_id, crate::export::model_mesh(&object.geometry, key)?);
+            scene.meshes.insert(geometry_id, bsg::Mesh { slots, ..Default::default() });
         } else {
-            Vec::new()
-        };
-        scene.meshes.insert(
-            geometry_id,
-            bsg::Mesh {
-                positions: object.geometry.positions.clone(),
-                indices: object.geometry.indices.clone(),
-                uv: crate::studio::uv(&doc.studio, object),
-                tri_material: vec![0; triangles],
-                tri_flags: vec![u8::from(smooth); triangles],
-                corner_normals: !normals.is_empty(),
-                normals,
-                slots: vec![material_id],
-                ..Default::default()
-            },
-        );
+            scene.meshes.insert(geometry_id, key.build(&object.geometry, slots)?);
+        }
         let mut entity = bsg::Entity::new(entity_id);
         entity.geometry = geometry_id;
-        if crate::studio::named(&doc.studio["objects"], &object.name)
-            .is_some_and(|r| crate::studio::hidden(&doc.studio, r, "hide_render"))
-        {
+        if meta.is_some_and(|r| visibility.hidden(r)) {
             entity.visibility = 0;
         }
         entity.transform = transform_affine(&object.transform);
@@ -319,23 +430,40 @@ fn scene(doc: &Document) -> anyhow::Result<bsg::Scene> {
     if !doc.studio.is_null() {
         crate::settings::project(&doc.studio, &mut scene)?;
     }
+    for (id, prepared) in prepared {
+        if let Some(mesh) = scene.meshes.remove(&id) {
+            prepared.insert(&mut scene, id, mesh.slots)?;
+        }
+    }
     Ok(scene)
 }
 
 /// Model export retains corner normals, UV seams and camera optics. The
 /// studio ground is a render aid, not part of the authored model. Use the
 /// base PBR value for procedural color inputs glTF cannot represent.
+#[cfg(test)]
 pub(crate) fn model(doc: &Document) -> anyhow::Result<bsg::Scene> {
-    let mut model = scene(doc)?;
+    model_scene(doc, None)
+}
+
+pub(crate) fn model_shared(doc: &Document) -> anyhow::Result<(bsg::Scene, ExportMeshes)> {
+    let mut meshes = ExportMeshes::new();
+    let scene = model_scene(doc, Some(&mut meshes))?;
+    Ok((scene, meshes))
+}
+
+fn model_scene(doc: &Document, meshes: Option<&mut ExportMeshes>) -> anyhow::Result<bsg::Scene> {
+    let mut model = scene_with_export(doc, false, meshes)?;
+    let objects = studio::index(&doc.studio["objects"]);
+    let materials = studio::index(&doc.studio["materials"]);
     for (index, object) in doc.meshes.iter().enumerate() {
-        if crate::studio::named(&doc.studio["objects"], &object.name)
-            .is_some_and(|r| r["studioRig"] == true)
+        if objects.get(object.name.as_str()).is_some_and(|r| r["studioRig"] == true)
         {
             model.entities.remove(&stable_id(OBJECT_ID, index as u32));
         }
     }
     for (index, material) in doc.materials.iter().enumerate() {
-        let raw = crate::studio::named(&doc.studio["materials"], &material.name);
+        let raw = materials.get(material.name.as_str()).copied();
         if raw.is_some_and(|m| m["shape_sig"].is_string()) {
             let shader = crate::export::shader(material, raw)?;
             model.materials.insert(
@@ -347,12 +475,8 @@ pub(crate) fn model(doc: &Document) -> anyhow::Result<bsg::Scene> {
     Ok(model)
 }
 
-pub(crate) fn session(doc: &Document) -> anyhow::Result<ba_core::Session> {
-    let scene = scene(doc)?;
-    let snapshot = scene
-        .build()
-        .map_err(|error| anyhow::anyhow!("invalid projected scene: {error}"))?;
-    Ok(ba_core::Session::new(snapshot))
+pub(crate) fn session(doc: &Document) -> anyhow::Result<bsg::Snapshot> {
+    scene(doc, true)?.build().map_err(|error| anyhow::anyhow!("invalid projected scene: {error}"))
 }
 
 #[cfg(test)]
@@ -372,6 +496,94 @@ mod tests {
         }
     }
 
+    fn reference_split(g: &Geometry, angle: f32) -> Vec<[f32; 3]> {
+        use glam::Vec3;
+        let count = g.indices.len() * 3;
+        let mut parent = (0..count as u32).collect::<Vec<_>>();
+        let mut edges = Vec::with_capacity(count);
+        let mut normals = Vec::with_capacity(g.indices.len());
+        for (i, face) in g.indices.iter().enumerate() {
+            let [a, b, c] = face.map(|v| Vec3::from_array(g.positions[v as usize]));
+            normals.push((b - a).cross(c - a).normalize_or_zero());
+            for j in 0..3 {
+                let (x, y) = (face[j], face[(j + 1) % 3]);
+                edges.push((x.min(y), x.max(y), (3 * i + j) as u32));
+            }
+        }
+        edges.sort_unstable();
+        fn root(p: &mut [u32], mut c: u32) -> u32 {
+            while p[c as usize] != c {
+                p[c as usize] = p[p[c as usize] as usize];
+                c = p[c as usize];
+            }
+            c
+        }
+        let threshold = angle.cos();
+        let next = |i: u32| i / 3 * 3 + (i + 1) % 3;
+        for group in edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+            let &[(_, _, i), (_, _, j)] = group else {
+                continue;
+            };
+            if normals[i as usize / 3].dot(normals[j as usize / 3]) < threshold
+                || g.indices[i as usize / 3][i as usize % 3] == g.indices[j as usize / 3][j as usize % 3]
+            {
+                continue;
+            }
+            for (x, y) in [(i, next(j)), (next(i), j)] {
+                let a = root(&mut parent, x);
+                let b = root(&mut parent, y);
+                parent[b as usize] = a;
+            }
+        }
+        let mut totals = vec![Vec3::ZERO; count];
+        for (i, face) in g.indices.iter().enumerate() {
+            let p = face.map(|v| Vec3::from_array(g.positions[v as usize]));
+            for j in 0..3 {
+                let a = (p[(j + 1) % 3] - p[j]).normalize_or_zero();
+                let b = (p[(j + 2) % 3] - p[j]).normalize_or_zero();
+                let weight = a.dot(b).clamp(-1., 1.).acos();
+                let fan = root(&mut parent, (3 * i + j) as u32);
+                totals[fan as usize] += weight * normals[i];
+            }
+        }
+        (0..count)
+            .map(|i| {
+                let fan = root(&mut parent, i as u32);
+                totals[fan as usize].try_normalize().unwrap_or(Vec3::Z).to_array()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shared_corner_adjacency_preserves_normal_bits() {
+        use serde_json::json;
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let (_, sphere) = crate::commands::primitive(
+            "mesh.primitive_uv_sphere_add",
+            &json!({"radius": 1.1, "segments": 100, "ring_count": 96}),
+        ).unwrap();
+        assert!(sphere.indices.len() >= crate::topology::PARALLEL_MESH);
+        let (_, cube) = crate::commands::primitive("mesh.primitive_cube_add", &json!({"size": 1.})).unwrap();
+        let mut non_manifold = quad();
+        non_manifold.positions.push([1., 0.5, 0.5]);
+        non_manifold.indices.push([0, 2, 4]);
+        let mut collapsed = quad();
+        collapsed.indices.push([0, 1, 0]);
+        for (kind, geometry) in [("sphere", sphere), ("cube", cube), ("open", quad()),
+            ("non-manifold", non_manifold), ("collapsed", collapsed)]
+        {
+            let mesh = Mesh::from(geometry);
+            for angle in [0., 0.01, 0.63, FRAC_PI_2, 2.4, PI] {
+                let expected = reference_split(&mesh, angle);
+                let actual = split_normals(&mesh, angle).unwrap();
+                assert_eq!(expected.len(), actual.len());
+                for (i, (a, b)) in expected.into_iter().zip(actual).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{kind}, {angle}, corner {i}");
+                }
+            }
+        }
+    }
+
     fn slab_string(snapshot: &bsg::Snapshot, hash: bsg::H) -> String {
         let bytes = snapshot.bytes(hash).unwrap();
         assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 1);
@@ -384,7 +596,8 @@ mod tests {
         let doc = Document {
             active: None,
             revision: 9,
-            studio: serde_json::json!({"materials":[{"name":"Paint","emission_color":[1.,0.5,0.],"emission_strength":4.,"transmission":0.25}]}),
+            bulk: Default::default(),
+            studio: serde_json::json!({"materials":[{"name":"Paint","emission_color":[1.,0.5,0.],"emission_strength":4.,"transmission":0.25}]}).into(),
             meshes: vec![Object {
                 name: "Cube".into(),
                 transform: Transform {
@@ -392,7 +605,7 @@ mod tests {
                     rotation: [0.0, 0.0, std::f32::consts::FRAC_PI_2],
                     scale: [2.0, 1.0, 1.0],
                 },
-                geometry: quad(),
+                geometry: quad().into(),
                 material: Some("Paint".into()),
             }],
             materials: vec![crate::Material {
@@ -418,8 +631,7 @@ mod tests {
                 size: 1.5,
             }),
         };
-        let session = session(&doc).unwrap();
-        let snapshot = session.head();
+        let snapshot = session(&doc).unwrap();
         assert_eq!(snapshot.revision(), 0);
 
         let object_id = stable_id(OBJECT_ID, 0);
@@ -488,19 +700,59 @@ mod tests {
         let doc = Document {
             meshes: vec![Object {
                 name: "Plain".into(),
-                geometry: quad(),
+                geometry: quad().into(),
                 material: None,
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let session = session(&doc).unwrap();
-        let snapshot = session.head();
+        let snapshot = session(&doc).unwrap();
         let view = snapshot
             .mesh_view(snapshot.entity(stable_id(OBJECT_ID, 0)).unwrap().geometry)
             .unwrap();
         assert_eq!(view.slots, &[DEFAULT_MATERIAL_ID][..]);
         assert!(snapshot.material(DEFAULT_MATERIAL_ID).is_some());
+    }
+
+    #[test]
+    fn incremental_root_matches_full_mesh_projection() {
+        let mut doc = Document {
+            meshes: vec![
+                Object { name: "First".into(), geometry: quad().into(), ..Default::default() },
+                Object { name: "Second".into(), geometry: quad().into(), ..Default::default() },
+            ],
+            materials: vec![Material { name: "Paint".into(), ..Default::default() }],
+            studio: serde_json::json!({
+                "objects": [
+                    {"name":"First","type":"MESH","shape":true,"smooth":true,"angle":0.5},
+                    {"name":"Second","type":"MESH","primitive":"plane"}
+                ]
+            }).into(),
+            ..Default::default()
+        };
+        let check = |doc: &Document| {
+            let incremental = session(doc).unwrap();
+            let full = scene(doc, false).unwrap().build().unwrap();
+            assert_eq!(incremental.root(), full.root());
+            assert_eq!(incremental.descriptor(), full.descriptor());
+            incremental
+        };
+        let original = check(&doc);
+        let mesh = original.mesh(stable_id(GEOMETRY_ID, 0)).unwrap();
+        doc.meshes[0].transform.location[1] = 1.0;
+        let translated = check(&doc);
+        assert_ne!(original.root(), translated.root());
+        assert!(std::ptr::eq(original.slab(mesh.positions).unwrap(), translated.slab(mesh.positions).unwrap()));
+        doc.meshes[0].material = Some("Paint".into());
+        doc.materials[0].roughness = 0.2;
+        let painted = check(&doc);
+        assert_ne!(painted.root(), translated.root());
+        assert!(std::ptr::eq(painted.slab(mesh.positions).unwrap(), translated.slab(mesh.positions).unwrap()));
+        doc.meshes[0].geometry.positions[0][2] = 0.25;
+        let edited = check(&doc);
+        assert_ne!(edited.root(), painted.root());
+        doc.meshes.remove(0);
+        assert_ne!(check(&doc).root(), edited.root());
     }
 
     #[test]

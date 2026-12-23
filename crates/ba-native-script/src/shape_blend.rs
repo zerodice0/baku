@@ -2,6 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, Block, Dna, Endian, buffers::MeshBuffers};
 use glam::Vec3;
+use rayon::prelude::*;
+use std::sync::Arc;
 
 // Use the writer's actual edge indices. Cutting smooth fans at sharp edges
 // keeps Blender and the native importer on the original welded topology.
@@ -42,6 +44,16 @@ fn sharp_edges(mesh: MeshBuffers<'_>, g: &crate::Geometry, angle: f32) -> Result
     Ok(sharp)
 }
 
+fn sharp_flags(
+    mesh: MeshBuffers<'_>, g: &crate::mesh::Mesh, angle: f32, cache: bool,
+) -> Result<Arc<[u8]>> {
+    if cache {
+        return crate::export::sharp_flags_cached(g, angle.to_bits(), || sharp_edges(mesh, g, angle));
+    }
+    let flags = sharp_edges(mesh, g, angle)?;
+    Ok(if flags.contains(&1) { flags.into() } else { Arc::default() })
+}
+
 fn record(dna: &Dna, ty: usize, fields: &[(&str, u64)]) -> Result<Vec<u8>> {
     let mut bytes = vec![0; dna.structure(ty).context("missing attribute SDNA")?.size];
     for &(name, value) in fields {
@@ -57,15 +69,13 @@ fn record(dna: &Dna, ty: usize, fields: &[(&str, u64)]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn write(raw: Vec<u8>, doc: &crate::Document) -> Result<Vec<u8>> {
+pub(crate) fn write(file: Blend<'static>, doc: &crate::Document) -> Result<Blend<'static>> {
     let objects = &doc.studio["objects"];
-    if !objects
-        .as_array()
-        .is_some_and(|a| a.iter().any(|o| o["shape"] == true))
-    {
-        return Ok(raw);
+    if !objects.as_array().is_some_and(|a| a.iter().any(|o| o["shape"] == true)) {
+        return Ok(file);
     }
-    let file = Blend::parse(&raw)?;
+    let objects = crate::studio::index(objects);
+    let raw = file.as_bytes();
     let header = file.header();
     ensure!(
         header.endian == Endian::Little && header.pointer_size == 8,
@@ -83,38 +93,37 @@ pub(crate) fn write(raw: Vec<u8>, doc: &crate::Document) -> Result<Vec<u8>> {
         .unwrap_or_default();
     let mut out = Vec::new();
     let mut cursor = 0;
-    for (object, mesh) in doc.meshes.iter().zip(file.mesh_buffers()) {
-        let Some(meta) = crate::studio::named(objects, &object.name).filter(|o| o["shape"] == true)
-        else {
-            continue;
-        };
+    let prepare = |object: &crate::Object, mesh: ba_blend::Result<MeshBuffers<'_>>, meta: &serde_json::Value| -> Result<_> {
         let mesh = mesh?;
         ensure!(mesh.name == object.name, "unexpected mesh order");
-        let (name, domain, flags) = if meta["smooth"] == true {
+        let edits = if meta["smooth"] == true {
             let Some(angle) = meta["angle"].as_f64() else {
-                continue;
+                return Ok(None);
             };
-            (
-                b"sharp_edge\0",
-                1,
-                sharp_edges(mesh, &object.geometry, angle as f32)?,
-            )
+            (b"sharp_edge\0", 1, sharp_flags(mesh, &object.geometry, angle as f32, meta["faces"].is_null())?)
         } else {
-            (
-                b"sharp_face\0",
-                2,
-                vec![1; mesh.face_offsets.len.saturating_sub(1)],
-            )
+            (b"sharp_face\0", 2, Arc::from(vec![1; mesh.face_offsets.len.saturating_sub(1)]))
         };
-        if !flags.contains(&1) {
-            continue;
-        }
+        Ok((!edits.2.is_empty()).then_some((mesh.old, edits)))
+    };
+    let jobs: Vec<_> = doc.meshes.iter().zip(file.mesh_buffers()).filter_map(|(object, mesh)| {
+        objects.get(object.name.as_str()).filter(|o| o["shape"] == true)
+            .map(|meta| (object, mesh, *meta))
+    }).collect();
+    let prepare = |(object, mesh, meta)| prepare(object, mesh, meta);
+    let prepared = if jobs.len() > 1 && jobs.iter().any(|(object, _, _)| object.geometry.indices.len() >= 1024) {
+        jobs.into_par_iter().map(prepare).collect::<Vec<_>>()
+    } else {
+        jobs.into_iter().map(prepare).collect()
+    };
+    for job in prepared {
+        let Some((mesh, (name, domain, flags))) = job? else { continue };
 
         // Grow the Attribute block in its owning mesh's DATA namespace.
         // Copy unchanged ranges once, even with many shapes.
-        let owner = file.block(mesh.old).context("missing mesh")?;
+        let owner = file.block(mesh).context("missing mesh")?;
         let storage = file
-            .get(mesh.old)
+            .get(mesh)
             .and_then(|m| m.field("attribute_storage"))
             .context("missing attribute storage")?;
         let attrs = *storage
@@ -178,11 +187,11 @@ pub(crate) fn write(raw: Vec<u8>, doc: &crate::Document) -> Result<Vec<u8>> {
         cursor = attrs.start + attrs.len;
     }
     if cursor == 0 {
-        return Ok(raw);
+        return Ok(file);
     }
     out.reserve_exact(raw.len() - cursor);
     out.extend_from_slice(&raw[cursor..]);
-    Ok(out)
+    Ok(Blend::from_raw(out)?)
 }
 
 #[cfg(test)]
@@ -248,7 +257,7 @@ mod tests {
             geometry: crate::Geometry {
                 positions: m.positions.clone(),
                 indices: m.indices.clone(),
-            },
+            }.into(),
             ..Default::default()
         };
         assert_eq!(crate::topology::inspect(&solid)?["watertight"], true);

@@ -295,7 +295,7 @@ impl Document {
             }));
         }
         self.active = Some(first.clone());
-        self.meshes[i].geometry = g;
+        self.meshes[i].geometry = g.into();
         self.meshes
             .retain(|o| o.name == *first || !seen.contains(&o.name));
         Ok(json!({"object":first}))
@@ -303,12 +303,12 @@ impl Document {
 }
 
 impl Draft {
-    pub(crate) fn add(&mut self, name: &str, p: &Value, geometry: Geometry) -> Result<Value> {
+    pub(crate) fn add(&mut self, name: &str, p: &Value, geometry: impl Into<crate::mesh::Mesh>) -> Result<Value> {
         let name = self.doc.unique(p["name"].as_str().unwrap_or(name))?;
         let object = Object {
             name: name.clone(),
             transform: serde_json::from_value(p.clone())?,
-            geometry,
+            geometry: geometry.into(),
             material: serde_json::from_value(p["material"].clone())?,
         };
         let result = if p.get("operation").is_some() {
@@ -604,19 +604,7 @@ impl Draft {
         );
         let evaluated = crate::studio::evaluated(&self.doc)?;
         let (data, result) = if blend {
-            let data = export::blend(&evaluated)?;
-            let triangles: usize = evaluated
-                .meshes
-                .iter()
-                .map(|m| m.geometry.indices.len())
-                .sum();
-            let result = json!({
-                "path": path,
-                "bytes": data.len(),
-                "objects": evaluated.meshes.len(),
-                "triangles": triangles,
-            });
-            (data, result)
+            export::blend_output(&evaluated, &path)?
         } else if evaluated.studio["objects"]
             .as_array()
             .is_some_and(|objects| {
@@ -625,12 +613,7 @@ impl Draft {
                     .any(|obj| obj["shape"] == true || obj["studioRig"] == true)
             })
         {
-            // Export to a private path: the draft can still fail after this call.
-            let tmp = tempfile::tempdir()?;
-            let file = tmp.path().join("model.glb");
-            let mut report = ba_core::glb::export(&crate::graph::model(&evaluated)?, &file, false)?;
-            report["path"] = json!(path);
-            (std::fs::read(file)?, report)
+            export::glb_model(&evaluated, &path)?
         } else {
             let data = export::glb(&evaluated)?;
             let result = export::glb_stats(&evaluated, &path, data.len())?;

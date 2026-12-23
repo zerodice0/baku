@@ -143,8 +143,11 @@ const __timeline_live_vector = (get, set, size) => {
     return closed("pose.bone", v);
 };
 
-const __timeline_pose_cache = Object.create(null);
-const __timeline_bone_cache = Object.create(null);
+let __timeline_pose_cache, __timeline_bone_cache;
+function __timelineInit() {
+    __timeline_pose_cache = Object.create(null);
+    __timeline_bone_cache = Object.create(null);
+}
 
 const __timeline_bone = (owner, bone_name) => {
     const ck = owner + "\u0000" + bone_name;
@@ -470,7 +473,7 @@ function actions() {
     });
     return list("bpy.data.actions",records,wrapAction,{
         new:name=>{
-            const a={name:unique(records(),name)};
+            const a={name:unique(records(),name,false)};
             state.actions.push(a);changed();return wrapAction(a);
         }
     });

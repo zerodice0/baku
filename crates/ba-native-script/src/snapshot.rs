@@ -1,64 +1,24 @@
 //! Pinned read-only saved frames. Store the BSG1 descriptor followed by
 //! its ordered slabs. No library or texture paths are reopened at export.
 //! The same atomic scene.bin replacement publishes both document kinds.
-use super::Document;
-use anyhow::{Context, Result, bail, ensure};
+use super::storage;
+use anyhow::{Context, Result, ensure};
 use ba_core::{SceneStore, blend_bridge, glb, scene};
 use ba_scene_graph::{Scene, Snapshot, wire};
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::Path,
 };
 
-const MAGIC: &[u8; 5] = b"BANS4";
+pub(super) const MAGIC: &[u8; 5] = b"BANS4";
 
-pub(super) enum Head {
-    Editable(Box<Document>),
-    Pinned {
-        revision: u64,
-        input: BufReader<File>,
-    },
-}
-
-pub(super) fn read(path: &Path) -> Result<Head> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Head::Editable(Box::default()));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut input = BufReader::new(file);
-    if input.fill_buf()?.starts_with(MAGIC) {
-        input.consume(MAGIC.len());
-        let mut rev = [0; 8];
-        input.read_exact(&mut rev)?;
-        return Ok(Head::Pinned {
-            revision: u64::from_le_bytes(rev),
-            input,
-        });
-    }
-    let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes)?;
-    let doc = if let Some(data) = bytes.strip_prefix(b"BANS3") {
-        let (mut doc, studio): (Document, &str) =
-            postcard::from_bytes(data).map_err(|e| anyhow::anyhow!("native document: {e}"))?;
-        doc.studio = serde_json::from_str(studio)?;
-        doc
-    } else {
-        postcard::from_bytes(
-            bytes
-                .strip_prefix(b"BANS2")
-                .context("unknown native document version")?,
-        )
-        .map_err(|e| anyhow::anyhow!("native document: {e}"))?
-    };
-    Ok(Head::Editable(Box::new(doc)))
-}
-
-pub(super) fn open(path: &Path, head: Head, params: &Value) -> Result<Value> {
+pub(super) fn open(
+    path: &Path,
+    revision: u64,
+    params: &Value,
+) -> Result<(tempfile::NamedTempFile, Value)> {
     ensure!(
         params
             .as_object()
@@ -78,17 +38,7 @@ pub(super) fn open(path: &Path, head: Head, params: &Value) -> Result<Value> {
                 .is_some_and(|v| v.eq_ignore_ascii_case("blend")),
         "expected a .blend file"
     );
-    let revision = match head {
-        Head::Editable(d) => d.revision,
-        Head::Pinned { revision, input } => {
-            // Windows cannot atomically replace a still-open scene.bin.
-            // The writer lock remains held while the old handle is closed.
-            drop(input);
-            revision
-        }
-    }
-    .checked_add(1)
-    .context("revision exhausted")?;
+    let revision = revision.checked_add(1).context("revision exhausted")?;
     let mut store = SceneStore::new(Scene::default().build()?);
     blend_bridge::load_blend_to_store(&source, &mut store)?;
     let snap = store.head();
@@ -109,22 +59,24 @@ pub(super) fn open(path: &Path, head: Head, params: &Value) -> Result<Value> {
         out.flush()?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    Ok(
+    Ok((
+        tmp,
         json!({"revision":revision,"object_count":count,"path":source,"dirty":false,"read_only":true}),
-    )
+    ))
 }
 
 pub(super) fn execute(
-    mut input: BufReader<File>,
+    head: &Path,
     revision: u64,
     root: Option<&Path>,
     command: &str,
     params: &Value,
-) -> Result<Value> {
+) -> Result<(Value, Option<storage::Output>)> {
     if !matches!(command, "session.info" | "session.ping" | "export.glb") {
-        bail!("snapshot session is read-only: {command} requires reset or reopen");
+        return Err(read_only(command));
     }
+    let mut input = BufReader::new(File::open(head)?);
+    input.read_exact(&mut [0; 13])?;
     let mut word = [0; 4];
     input.read_exact(&mut word)?;
     let entities = u32::from_le_bytes(word);
@@ -139,10 +91,11 @@ pub(super) fn execute(
     if command != "export.glb" {
         let (_, hash, _) = wire::parse(&desc)?;
         let digest = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        return Ok(
+        return Ok((
             json!({"revision":revision,"engine":"ba-core","libbaku_loaded":false,
             "entities":entities,"subscribers":0,"root":digest,"read_only":true}),
-        );
+            None,
+        ));
     }
     ensure!(
         params
@@ -183,9 +136,18 @@ pub(super) fn execute(
         .checked_sub((MAGIC.len() + 16 + size) as u64)
         .context("truncated snapshot")?;
     let evaluated = scene::rebuild(&Snapshot::read_payloads(&desc, input, len)?)?;
-    let mut report = glb::export(&evaluated, &path, overwrite)?;
+    let directory = path.parent().context("missing output directory")?;
+    std::fs::create_dir_all(directory)?;
+    let temporary = tempfile::Builder::new().suffix(".glb").tempfile_in(directory)?.into_temp_path();
+    let mut report = glb::export(&evaluated, &temporary, true)?;
+    File::options().write(true).open(&temporary)?.sync_all()?;
     report["revision"] = json!(revision);
-    Ok(report)
+    report["path"] = json!(path);
+    Ok((report, Some(storage::Output { file: temporary, path, overwrite })))
+}
+
+pub(super) fn read_only(command: &str) -> anyhow::Error {
+    anyhow::anyhow!("snapshot session is read-only: {command} requires reset or reopen")
 }
 
 #[cfg(test)]

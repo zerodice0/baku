@@ -154,8 +154,10 @@ pub(crate) fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Resul
     let cw = cols as u32 * tw + gutter * (cols as u32 - 1);
     let ch = rows as u32 * th + gutter * (rows as u32 - 1);
     let mut canvas: RgbaImage = ImageBuffer::from_pixel(cw, ch, Rgba([18, 20, 24, 255]));
-    for (idx, path) in tiles.iter().enumerate() {
-        let img = if idx == 0 { first.clone() } else { image::open(path)?.to_rgba8() };
+    canvas.copy_from(&first, 0, 0)?;
+    drop(first);
+    for (idx, path) in tiles.iter().enumerate().skip(1) {
+        let img = image::open(path)?.to_rgba8();
         let r = (idx / cols) as u32;
         let c = (idx % cols) as u32;
         canvas.copy_from(&img, c * (tw + gutter), r * (th + gutter))?;
@@ -169,6 +171,7 @@ pub(crate) fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Resul
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_custom_sheet(
+    renderer_dir: &Path,
     dir: &Path,
     root: &Path,
     scripts: &[String],
@@ -180,28 +183,27 @@ pub(crate) fn render_custom_sheet(
     denoise: bool,
 ) -> Result<Value> {
     ensure!(!scripts.is_empty(), "error[BA301]: contact sheet requires at least one tile");
-    struct StopTile(PathBuf);
-    impl Drop for StopTile {
-        fn drop(&mut self) { native::run_stop(&self.0); }
-    }
-    let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
-    let view_dir = tile_tmp.path().join("session");
-    fs::create_dir_all(&view_dir)?;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if entry.file_type()?.is_file() && name != "renderer.json" && name != "writer.lock" && name != "routing.lock" {
-            fs::copy(entry.path(), view_dir.join(name))?;
-        }
-    }
-    let _view_stop = StopTile(view_dir.clone());
+    // The caller holds routing.lock. All tiles see the preceding draft edits,
+    // but none publish a camera or frame change to the author's document.
+    let mut staged = open_for_script(dir)?;
+    let tile_tmp = crate::resident::CommandTemp::new(
+        tempfile::Builder::new().prefix("baku-sheet-").tempdir()?,
+    );
     let (tw, th) = tile_size;
     let mut tile_paths = Vec::with_capacity(scripts.len());
     for (idx, code) in scripts.iter().enumerate() {
-        native::run_script(&view_dir, &json!({ "code": format!("ba.shape._setRes({tw},{th});{code}"), "root": root }))?;
-        let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
-        native::run_render(&view_dir, "render.frame", &json!({ "path": tp, "width": tw, "height": th, "samples": spp, "device": device, "denoise": denoise }))?;
-        tile_paths.push(tp);
+        let source = format!("ba.shape._setRes({tw},{th});{code}\nreturn {};", native::RENDER_SELECTION);
+        let mut reply = staged.run("script.run", &json!({ "code": source, "root": root }))?;
+        let path = tile_tmp.path().join(format!("tile_{idx}.png"));
+        native::render_staged_with_selection(
+            renderer_dir,
+            &mut staged,
+            dir,
+            "render.frame",
+            &json!({ "path": path, "width": tw, "height": th, "samples": spp, "device": device, "denoise": denoise }),
+            reply["result"].take(),
+        )?;
+        tile_paths.push(path);
     }
     let (cw, ch) = compose_sheet(&tile_paths, cols.max(1).min(tile_paths.len()), out_path)?;
     Ok(json!({ "path": out_path, "width": cw, "height": ch, "tiles": tile_paths.len(), "spp": spp, "denoise": denoise }))
@@ -209,6 +211,7 @@ pub(crate) fn render_custom_sheet(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_contact_sheet(
+    renderer_dir: &Path,
     dir: &Path,
     root: &Path,
     views_name: &str,
@@ -218,58 +221,24 @@ pub(crate) fn render_contact_sheet(
     device: &str,
     denoise: bool,
 ) -> Result<Value> {
-    struct StopTile(PathBuf);
-    impl Drop for StopTile {
-        fn drop(&mut self) {
-            native::run_stop(&self.0);
-        }
-    }
     let (cols, angles) = view_angles(views_name)?;
-    let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
-    let view_dir = tile_tmp.path().join("session");
-    fs::create_dir_all(&view_dir)?;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if entry.file_type()?.is_file()
-            && name != "renderer.json"
-            && name != "writer.lock"
-            && name != "routing.lock"
-        {
-            fs::copy(entry.path(), view_dir.join(name))?;
+    let scripts: Vec<_> = angles
+        .into_iter()
+        .map(|(_, az, el)| format!("ba.shape.frame('all', {{ azimuth: {az}, elevation: {el}, fill: 0.82 }});"))
+        .collect();
+    let mut sheet = render_custom_sheet(renderer_dir, dir, root, &scripts, cols, out_path, tile_size, spp, device, denoise)?;
+    sheet["views"] = json!(views_name);
+    Ok(sheet)
+}
+
+fn open_for_script(dir: &Path) -> Result<ba_native_script::Staged> {
+    ba_native_script::open(dir).map_err(|err| {
+        if err.to_string().starts_with("snapshot session is read-only:") {
+            anyhow::anyhow!("snapshot session is read-only: script.run requires reset or reopen")
+        } else {
+            err
         }
-    }
-    let _view_stop = StopTile(view_dir.clone());
-    let (tw, th) = tile_size;
-    let mut tile_paths = Vec::with_capacity(angles.len());
-    for (idx, (_label, az, el)) in angles.iter().enumerate() {
-        native::run_script(
-            &view_dir,
-            &json!({
-                "code": format!("ba.shape._setRes({tw},{th});ba.shape.frame('all', {{ azimuth: {az}, elevation: {el}, fill: 0.82 }});"),
-                "root": root,
-            }),
-        )?;
-        let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
-        native::run_render(
-            &view_dir,
-            "render.frame",
-            &json!({
-                "path": tp,
-                "width": tw,
-                "height": th,
-                "samples": spp,
-                "device": device,
-                "denoise": denoise,
-            }),
-        )?;
-        tile_paths.push(tp);
-    }
-    let (cw, ch) = compose_sheet(&tile_paths, cols, out_path)?;
-    Ok(json!({
-        "path": out_path, "width": cw, "height": ch,
-        "views": views_name, "tiles": angles.len(), "spp": spp, "denoise": denoise,
-    }))
+    })
 }
 
 fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
@@ -283,27 +252,32 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             }
         }
     }
-    let _ephemeral;
-    let _stop_guard;
-    let dir = if globals.has_explicit_session() {
-        let d = session::runtime_root(globals)
-            .join("native")
-            .join(format!("session-{}", globals.session_name()));
-        fs::create_dir_all(&d)?;
-        _stop_guard = StopOnDrop(None);
-        d
+    let ephemeral;
+    let named = globals.has_explicit_session().then(|| {
+        (session::runtime_root(globals), globals.session_name())
+    });
+    let (dir, scratch) = if let Some((root, name)) = &named {
+        let dir = root.join("native").join(format!("session-{name}"));
+        fs::create_dir_all(&dir)?;
+        (dir, None)
     } else {
-        _ephemeral = tempfile::Builder::new().prefix("baku-run-").tempdir()?;
-        let p = _ephemeral.path().to_path_buf();
-        _stop_guard = StopOnDrop(Some(p.clone()));
-        p
+        ephemeral = crate::resident::CommandTemp::new(
+            tempfile::Builder::new().prefix("baku-run-").tempdir()?,
+        );
+        (ephemeral.path().to_path_buf(), crate::resident::scratch())
     };
+    let renderer_dir = scratch.unwrap_or(&dir);
+    let _stop_guard = StopOnDrop(if named.is_none() && scratch.is_none() {
+        Some(dir.clone())
+    } else {
+        None
+    });
 
     let (code, default_root) = if opts.script.is_empty() {
         (String::new(), std::env::current_dir()?)
     } else if opts.script == "-" {
         let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
+        crate::resident::stdin().read_to_string(&mut buf)?;
         (buf, std::env::current_dir()?)
     } else {
         let p = PathBuf::from(&opts.script);
@@ -355,7 +329,7 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
     let mut wrapped = format!("ba.shape._setRes({rw},{rh});\n");
     wrapped.push_str(&code);
     let t_script = Instant::now();
-    let script_res = native::run_script(
+    let mut script_res = native::run_script(
         &dir,
         &json!({
             "code": wrapped,
@@ -364,8 +338,8 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         }),
     )?;
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.0;
-    if globals.has_explicit_session() && !code.trim().is_empty() {
-        crate::macro_cmd::record_native_journal(globals, "script.run", &json!({ "code": &code, "params": &opts.params }));
+    if let Some((root, name)) = &named && !code.trim().is_empty() {
+        crate::macro_cmd::record_native_journal(root, name, "script.run", &json!({ "code": &code, "params": &opts.params }));
     }
     if !needs_gpu_render {
         gpu_admission = None;
@@ -385,7 +359,9 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             .render
             .clone()
             .unwrap_or_else(|| PathBuf::from("contact_sheet.png"));
+        let _guard = native::lock(&dir)?;
         let sheet = render_contact_sheet(
+            renderer_dir,
             &dir,
             &root,
             views_name,
@@ -397,7 +373,8 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         )?;
         artifacts.insert("contact_sheet".into(), sheet);
     } else if let Some(ref render_path) = opts.render {
-        let r = native::run_render(
+        let r = native::run_render_in(
+            renderer_dir,
             &dir,
             "render.frame",
             &json!({
@@ -428,33 +405,40 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         let fspp = opts.frame_spp.unwrap_or(spp);
         let mut rendered = Vec::with_capacity(frames as usize);
         let mut animated = false;
-        for f in 1..=frames {
-            let ev = native::run_script(
-                &dir,
-                &json!({
-                    "code": format!("ba.shape._setRes({fw},{fh}); return ba.shape._evalFrame({f});"),
-                    "root": root,
-                }),
-            )?;
-            animated |= ev["result"] == true;
-            let fp = out_dir.join(format!("frame_{f:04}.png"));
-            native::run_render(
-                &dir,
-                "render.frame",
-                &json!({
-                    "path": fp,
-                    "frame": f,
-                    "width": fw,
-                    "height": fh,
-                    "samples": fspp,
-                    "device": opts.device,
-                    "denoise": opts.denoise,
-                }),
-            )?;
-            rendered.push(fp);
-        }
-        if animated {
-            let _ = native::run_script(&dir, &json!({ "code": "ba.shape._evalFrame(1);", "root": root }));
+        if frames > 0 {
+            let _guard = native::lock(&dir)?;
+            let mut staged = open_for_script(&dir)?;
+            let result = (|| -> Result<()> {
+                for f in 1..=frames {
+                    let code = format!(
+                        "ba.shape._setRes({fw},{fh}); const animated=ba.shape._evalFrame({f}); return {{animated, selection:{}}};",
+                        native::RENDER_SELECTION,
+                    );
+                    let mut ev = staged.run("script.run", &json!({ "code": code, "root": root }))?;
+                    animated |= ev["result"]["animated"] == true;
+                    let path = out_dir.join(format!("frame_{f:04}.png"));
+                    native::render_staged_with_selection(
+                        renderer_dir,
+                        &mut staged,
+                        &dir,
+                        "render.frame",
+                        &json!({
+                            "path": path, "frame": f, "width": fw, "height": fh,
+                            "samples": fspp, "device": opts.device, "denoise": opts.denoise,
+                        }),
+                        ev["result"]["selection"].take(),
+                    )?;
+                    rendered.push(path);
+                }
+                if animated {
+                    let _ = staged.run("script.run", &json!({ "code": "ba.shape._evalFrame(1);", "root": root }));
+                }
+                Ok(())
+            })();
+            // As before, render errors leave any successful frame evaluations
+            // (including the one just rendered) in the session.
+            staged.commit()?;
+            result?;
         }
         artifacts.insert("sequence".into(), json!({ "out_dir": out_dir, "frames": frames, "animated": animated, "files": rendered }));
     }
@@ -487,12 +471,12 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             "export": round2(export_ms),
             "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),
         },
-        "result": script_res["result"],
-        "logs": script_res["logs"],
-        "artifacts": artifacts,
     });
+    env["result"] = script_res["result"].take();
+    env["logs"] = script_res["logs"].take();
+    env["artifacts"] = Value::Object(artifacts);
     if opts.qa && !script_res["qa"].is_null() {
-        env["qa"] = script_res["qa"].clone();
+        env["qa"] = script_res["qa"].take();
     }
     Ok(env)
 }

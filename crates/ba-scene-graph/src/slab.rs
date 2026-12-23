@@ -2,12 +2,16 @@ use crate::{
     wire::{self, Codec, Entry},
     *,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Debug)]
 pub struct Slab {
     pub entry: Entry,
     bytes: Payload,
+    summary: OnceLock<u32>,
 }
 
 // Keep the original allocation (including its alignment and destructor) when
@@ -53,25 +57,91 @@ impl Slab {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.bytes()
     }
+
+    pub(crate) fn summary(&self, measure: impl FnOnce(&[u8]) -> u32) -> u32 {
+        // Each raw format has one payload summary. Role-specific limits
+        // (for example, vertex count) still have to be checked per reference.
+        *self.summary.get_or_init(|| measure(self.bytes()))
+    }
 }
 
 /// Persistent CAS. Editing the index copies only B-tree paths. Payloads are
 /// never boxed inside those nodes: even a rebalanced node only clones Arcs.
 #[derive(Clone, Default, Debug)]
-pub struct Resources(pub(crate) Slabs, Option<Slabs>);
+pub struct Resources {
+    pub(crate) slabs: Slabs,
+    prior: Option<Slabs>,
+    meshes: Directory,
+    materials: Directory,
+    assets: Directory,
+}
 type Slabs = im::OrdMap<H, Arc<Slab>>;
+
+/// Shareable streams of a mesh, independent of its material slots.
+#[derive(Clone, Debug)]
+pub struct PreparedMesh {
+    streams: Resources,
+    record: MeshRecord,
+}
+
+impl PreparedMesh {
+    /// Encode and hash immutable streams once. Any scene using the streams
+    /// still validates their format, counts and all contextual references.
+    pub fn new(mesh: Mesh) -> Result<Self, Error> {
+        let mut streams = Resources::default();
+        let record = streams.mesh_streams(mesh, crate::PARALLEL_BYTES)?;
+        Ok(Self { streams, record })
+    }
+
+    /// Install a prepared mesh in a scene being finalized for `Scene::build`.
+    pub fn insert(&self, scene: &mut Scene, id: Id, slots: Vec<Id>) -> Result<(), Error> {
+        let mut record = self.record.clone();
+        record.slots = scene.resources.raw(1, slots.into_flattened())?;
+        scene.resources.import(&self.streams);
+        let hash = scene.resources.record(4, &record)?;
+        scene.resources.meshes.insert(id, hash);
+        scene.meshes.remove(&id);
+        Ok(())
+    }
+}
+
+/// Encoded graph and immutable resources shared by material assignments.
+#[derive(Clone, Debug)]
+pub struct PreparedMaterial {
+    resources: Resources,
+    hash: H,
+}
+
+impl PreparedMaterial {
+    pub fn new(graph: &MaterialGraph, mut resources: Resources, assets: AssetIndex) -> Result<Self, Error> {
+        let hash = resources.material(graph)?;
+        resources.index_assets(assets)?;
+        Ok(Self { resources, hash })
+    }
+
+    /// Install the material in a scene being finalized for `Scene::build`.
+    pub fn insert(&self, scene: &mut Scene, id: Id) -> Result<(), Error> {
+        scene.resources.import(&self.resources);
+        for (&id, &hash) in &self.resources.assets {
+            scene.resources.index_asset(id, hash)?;
+        }
+        scene.resources.materials.insert(id, self.hash);
+        scene.materials.remove(&id);
+        Ok(())
+    }
+}
 
 impl Resources {
     /// Candidate allocations for rebuilding an existing scene. Only an exact
     /// content hash hit can enter the new graph; old entries are neither
     /// addressable nor counted against the new snapshot's limits.
     pub fn reusing(source: &Snapshot) -> Self {
-        Self(Slabs::new(), Some(source.slabs.0.clone()))
+        Self { prior: Some(source.slabs.slabs.clone()), ..Default::default() }
     }
 
     /// Borrow an interned stream without consuming the scene to build a snapshot.
     pub fn bytes(&self, hash: H) -> Option<&[u8]> {
-        self.0.get(&hash).map(|s| s.bytes())
+        self.slabs.get(&hash).map(|s| s.bytes())
     }
 
     fn add(&mut self, kind: u16, format: u16, stride: u32, bytes: Vec<u8>) -> Result<H, Error> {
@@ -89,14 +159,15 @@ impl Resources {
         self.intern(Slab {
             entry,
             bytes: Payload::Bytes(bytes),
+            summary: OnceLock::new(),
         })
     }
 
     fn intern(&mut self, slab: Slab) -> Result<H, Error> {
         slab.entry.check()?;
         let hash = slab.entry.hash;
-        let prior = &self.1;
-        self.0.entry(hash).or_insert_with(|| {
+        let prior = &self.prior;
+        self.slabs.entry(hash).or_insert_with(|| {
             prior
                 .as_ref()
                 .and_then(|map| map.get(&hash))
@@ -108,10 +179,34 @@ impl Resources {
 
     /// Share an immutable validated stream with a rebuilt scene.
     pub fn share(&mut self, source: &Snapshot, hash: H) -> Result<(), Error> {
-        let slab = source.slabs.0.get(&hash).ok_or(Error::Reference)?;
-        self.0.entry(hash).or_insert_with(|| Arc::clone(slab));
+        let slab = source.slabs.slabs.get(&hash).ok_or(Error::Reference)?;
+        self.slabs.entry(hash).or_insert_with(|| Arc::clone(slab));
         Ok(())
     }
+    fn import(&mut self, other: &Self) {
+        for (&hash, slab) in other.slabs.iter() {
+            self.slabs.entry(hash).or_insert_with(|| Arc::clone(slab));
+        }
+    }
+
+    fn index_asset(&mut self, id: Id, hash: H) -> Result<(), Error> {
+        match self.assets.entry(id) {
+            std::collections::btree_map::Entry::Occupied(e) => require(*e.get() == hash, "asset ID collision"),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(hash);
+                Ok(())
+            }
+        }
+    }
+
+    fn index_assets(&mut self, assets: AssetIndex) -> Result<(), Error> {
+        for (id, data) in assets.0 {
+            let hash = self.raw(1, data)?;
+            self.index_asset(id, hash)?;
+        }
+        Ok(())
+    }
+
     pub fn raw(&mut self, format: u16, bytes: Vec<u8>) -> Result<H, Error> {
         let stride = wire::RAW_STRIDES
             .get(
@@ -152,6 +247,12 @@ impl Resources {
         self.add(2, 1, 48, b)
     }
     fn mesh(&mut self, mut mesh: Mesh, threshold: usize) -> Result<H, Error> {
+        let slots = std::mem::take(&mut mesh.slots);
+        let mut record = self.mesh_streams(mesh, threshold)?;
+        record.slots = self.raw(1, slots.into_flattened())?;
+        self.record(4, &record)
+    }
+    fn mesh_streams(&mut self, mut mesh: Mesh, threshold: usize) -> Result<MeshRecord, Error> {
         let vertices = mesh.positions.len().try_into().map_err(|_| Error::Size)?;
         let triangles = mesh.indices.len().try_into().map_err(|_| Error::Size)?;
         let mut streams = [
@@ -161,7 +262,6 @@ impl Resources {
             (6, Payload::Floats(mesh.uv.into_flattened())),
             (3, Payload::Words(mesh.tri_material)),
             (1, Payload::Bytes(mesh.tri_flags)),
-            (1, Payload::Bytes(mesh.slots.into_flattened())),
         ]
         .map(|(format, bytes)| {
             let stride = wire::RAW_STRIDES[usize::from(format) - 1];
@@ -176,6 +276,7 @@ impl Resources {
                     byte_len,
                 },
                 bytes,
+                summary: OnceLock::new(),
             }
         });
         let large = streams
@@ -194,7 +295,6 @@ impl Resources {
             uv,
             tri_material,
             tri_flags,
-            slots,
         ] = streams;
         let record = MeshRecord {
             subtype: 1,
@@ -220,14 +320,14 @@ impl Resources {
             } else {
                 self.attributes(&mut mesh.attrs)?
             },
-            slots: self.intern(slots)?,
+            slots: NULL,
             author_topology: mesh.author_topology,
             deform: mesh.deform,
         };
-        self.record(4, &record)
+        Ok(record)
     }
     fn get(&self, h: H) -> &[u8] {
-        self.0[&h].bytes()
+        self.slabs[&h].bytes()
     }
 }
 
@@ -257,11 +357,11 @@ impl Scene {
         for (key, page) in groups {
             pages[key as usize] = r.directory(&page)?;
         }
-        let mut geometry = Directory::new();
+        let mut geometry = std::mem::take(&mut r.meshes);
         for (id, mesh) in self.meshes {
             geometry.insert(id, r.mesh(mesh, threshold)?);
         }
-        let mut materials = Directory::new();
+        let mut materials = std::mem::take(&mut r.materials);
         for (id, m) in self.materials {
             materials.insert(id, r.material(&m)?);
         }
@@ -273,10 +373,11 @@ impl Scene {
         for (id, l) in self.lights {
             lights.insert(id, r.record(8, &l)?);
         }
-        let mut assets = Vec::new();
-        for (id, data) in self.assets.0 {
+        r.index_assets(self.assets)?;
+        let mut assets = Vec::with_capacity(r.assets.len() * 48);
+        for (id, hash) in std::mem::take(&mut r.assets) {
             id.put(&mut assets);
-            r.raw(1, data)?.put(&mut assets)
+            hash.put(&mut assets);
         }
         let mut provenance = u32::try_from(self.provenance.len())
             .map_err(|_| Error::Size)?
@@ -302,7 +403,7 @@ impl Scene {
             provenance: r.add(15, 1, 1, provenance)?,
         };
         let hash = r.record(1, &root)?;
-        r.1 = None; // No history chain in a published snapshot.
+        r.prior = None; // No history chain in a published snapshot.
         let mut s = Snapshot {
             revision: 0,
             root: hash,
@@ -340,11 +441,12 @@ impl Snapshot {
             bytes.try_reserve_exact(size).map_err(|_| Error::Size)?;
             bytes.resize(size, 0);
             input.read_exact(&mut bytes)?;
-            slabs.0.insert(
+            slabs.slabs.insert(
                 entry.hash,
                 Arc::new(Slab {
                     entry,
                     bytes: Payload::Bytes(bytes),
+                    summary: OnceLock::new(),
                 }),
             );
         }
@@ -367,35 +469,35 @@ impl Snapshot {
         wire::descriptor(self.revision, self.root, self.slabs().map(|s| s.entry))
     }
     pub fn slabs(&self) -> impl ExactSizeIterator<Item = &Slab> {
-        self.slabs.0.values().map(Arc::as_ref)
+        self.slabs.slabs.values().map(Arc::as_ref)
     }
     pub fn slab(&self, hash: H) -> Option<&Slab> {
-        self.slabs.0.get(&hash).map(Arc::as_ref)
+        self.slabs.slabs.get(&hash).map(Arc::as_ref)
     }
     pub fn bytes(&self, hash: H) -> Option<&[u8]> {
         self.slab(hash).map(Slab::bytes)
     }
     pub fn diff<'a>(&'a self, old: &'a Snapshot) -> impl Iterator<Item = H> + 'a {
         self.slabs
-            .0
+            .slabs
             .keys()
             .copied()
-            .filter(|h| !old.slabs.0.contains_key(h))
+            .filter(|h| !old.slabs.slabs.contains_key(h))
     }
 
     // Only the private builder/editor can discard detached roots. On the
     // receiving side an orphan is always an error.
     fn prune_and_validate(&mut self) -> Result<(), Error> {
-        let live = validate::reachable(self.root, self.slabs().map(|s| (s.entry, s.bytes())))?;
+        let live = validate::reachable(self.root, self.slabs())?;
         let dead: Vec<_> = self
             .slabs
-            .0
+            .slabs
             .keys()
             .filter(|h| !live.contains(*h))
             .copied()
             .collect();
         for h in dead {
-            self.slabs.0.remove(&h);
+            self.slabs.slabs.remove(&h);
         }
         Ok(())
     }
@@ -422,8 +524,8 @@ impl Snapshot {
         // A validated page directory is exactly 256 hash-sized rows.
         let mut pages = self.slabs.get(root.pages).as_chunks::<32>().0.to_vec();
         let mut r = self.slabs.clone();
-        r.0.remove(&self.root);
-        r.0.remove(&root.pages);
+        r.slabs.remove(&self.root);
+        r.slabs.remove(&root.pages);
         let mut changed = Vec::new();
         let mut structural = false;
         for (key, mut edits) in groups {
@@ -444,8 +546,8 @@ impl Snapshot {
                 let old = Entity::decode(self.slabs.get(previous))?;
                 validate::entity_fields(entity)?;
                 structural |= !same_edges(&old, entity);
-                r.0.remove(slot);
-                r.0.remove(&previous);
+                r.slabs.remove(slot);
+                r.slabs.remove(&previous);
                 let hash = r.record(3, *entity)?;
                 let mut updated = rows.to_vec();
                 updated[index][16..].copy_from_slice(&hash);
@@ -459,12 +561,12 @@ impl Snapshot {
                 while !c.is_empty() {
                     page.insert(Id::read(&mut c)?, H::read(&mut c)?);
                 }
-                r.0.remove(slot);
+                r.slabs.remove(slot);
             }
             for (id, new) in edits {
                 let old = page.remove(&id);
                 if let Some(hash) = old {
-                    r.0.remove(&hash);
+                    r.slabs.remove(&hash);
                 }
                 if let Some(e) = new {
                     validate::entity_fields(e)?;
@@ -504,7 +606,7 @@ impl Snapshot {
         if structural {
             next.prune_and_validate()?;
         }
-        changed.retain(|h| !self.slabs.0.contains_key(h));
+        changed.retain(|h| !self.slabs.slabs.contains_key(h));
         changed.sort_unstable();
         let bytes = changed.iter().map(|h| next.slabs.get(*h).len()).sum();
         Ok((next, changed, bytes))

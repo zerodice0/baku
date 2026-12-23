@@ -139,13 +139,12 @@ fn build_constraint(b: &mut Blocks<'_>, c: &Value, ob_by_name: &HashMap<String, 
     Ok((code, data_old))
 }
 
-pub(crate) fn write(raw: Vec<u8>, studio: &Value) -> Result<Vec<u8>> {
+pub(crate) fn write(file: Blend<'static>, studio: &Value) -> Result<Blend<'static>> {
     let armatures = studio["armatures"].as_array().cloned().unwrap_or_default();
     let skins = studio["skins"].as_object().cloned().unwrap_or_default();
     if armatures.is_empty() && skins.is_empty() {
-        return Ok(raw);
+        return Ok(file);
     }
-    let file = Blend::parse(&raw)?;
     let h = file.header();
     let mut b = Blocks {
         header: h,
@@ -459,7 +458,7 @@ pub(crate) fn write(raw: Vec<u8>, studio: &Value) -> Result<Vec<u8>> {
     }
 
     let mut out = h.encode()?;
-    out.reserve(raw.len() + additions.len() + 4096);
+    out.reserve(file.as_bytes().len() + additions.len() + 4096);
     for blk in file.blocks() {
         if blk.code == *b"DNA1" {
             out.append(&mut additions);
@@ -507,5 +506,5 @@ pub(crate) fn write(raw: Vec<u8>, studio: &Value) -> Result<Vec<u8>> {
             out.append(&mut p.extra);
         }
     }
-    Ok(out)
+    Ok(Blend::from_raw(out)?)
 }

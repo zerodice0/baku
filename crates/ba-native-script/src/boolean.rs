@@ -532,36 +532,30 @@ pub(crate) fn union_copies(g: &Geometry, transforms: &[Mat4], group: &[usize]) -
 /// Remove sub-ULP degenerate triangles introduced by f32 rounding during transforms,
 /// preserving exact manifold topology without altering visible geometry.
 pub(crate) fn repair_degenerates(g: &Geometry) -> Option<Geometry> {
-    let max_coord = g
-        .positions
-        .iter()
-        .flatten()
-        .map(|v| f64::from(v.abs()))
-        .fold(1.0f64, f64::max);
-    let mut positions = g.positions.clone();
-    let mut indices = g.indices.clone();
+    let mut max_coord = 1.0f64;
     // Collapse edges whose endpoints rounded onto the same f32 point.
-    let mut pos_map = std::collections::HashMap::<[u32; 3], u32>::with_capacity(positions.len());
-    let mut remap = Vec::with_capacity(positions.len());
-    let mut new_pos = Vec::with_capacity(positions.len());
-    for &p in &positions {
+    let mut pos_map = std::collections::HashMap::<[u32; 3], u32>::with_capacity(g.positions.len());
+    let mut remap = Vec::with_capacity(g.positions.len());
+    let mut positions = Vec::with_capacity(g.positions.len());
+    for &p in &g.positions {
+        for v in p {
+            max_coord = max_coord.max(f64::from(v.abs()));
+        }
         let key = p.map(|v| if v == 0.0 { 0u32 } else { v.to_bits() });
         let id = *pos_map.entry(key).or_insert_with(|| {
-            let i = new_pos.len() as u32;
-            new_pos.push(p);
+            let i = positions.len() as u32;
+            positions.push(p);
             i
         });
         remap.push(id);
     }
-    let mut welded = Vec::with_capacity(indices.len());
-    for [a, b, c] in indices {
+    let mut indices = Vec::with_capacity(g.indices.len());
+    for &[a, b, c] in &g.indices {
         let (a, b, c) = (remap[a as usize], remap[b as usize], remap[c as usize]);
         if a != b && b != c && c != a {
-            welded.push([a, b, c]);
+            indices.push([a, b, c]);
         }
     }
-    positions = new_pos;
-    indices = welded;
     let cand = Geometry { positions, indices };
     if let Ok(solid) = mesh_solid(&cand, Mat4::IDENTITY, false) {
         let tol = (max_coord * f64::from(f32::EPSILON) * 64.0).max(1e-6);
@@ -811,7 +805,7 @@ mod tests {
                 location: [1.0, 0.0, 0.0],
                 ..Default::default()
             },
-            geometry: moved_geometry,
+            geometry: moved_geometry.into(),
             material: None,
         });
 

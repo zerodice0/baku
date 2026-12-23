@@ -140,7 +140,7 @@ function nodeTree(owner,raw,world=false){
         if(!n)return null;
         if(nodes.has(n))return nodes.get(n);
         const fields={
-            get name(){return n.name;},set name(v){if(v!==n.name)n.name=unique(raw.nodes,v);changed();},
+            get name(){return n.name;},set name(v){if(v!==n.name)n.name=unique(raw.nodes,v,false);changed();},
             get bl_idname(){return n.type;},get type(){return n.type.slice(10).toUpperCase();},
             inputs:socketList(n,false),outputs:socketList(n,true)
         };
@@ -157,7 +157,7 @@ function nodeTree(owner,raw,world=false){
         const def=typeof type==="string" && type.startsWith("ShaderNode") && catalog[type.slice(10)];
         if(!Array.isArray(def))return unsupported(path+".nodes.new: "+type);
         const [name,inputs,outputs,props]=def;
-        const n={id:raw.next++,name:unique(raw.nodes,name),type,props:{location:[0,0],label:"",...props},
+        const n={id:raw.next++,name:unique(raw.nodes,name,false),type,props:{location:[0,0],label:"",...props},
             inputs:inputs.map(x=>typeof x==="string"?{name:x}:{name:x[0],value:Array.isArray(x[1])?x[1].slice():x[1]}),
             outputs:outputs.map(name=>({name}))};
         if(type==="ShaderNodeValToRGB")n.ramp={interpolation:"LINEAR",color_mode:"RGB",elements:[{position:0,color:black.slice()},{position:1,color:white.slice()}]};

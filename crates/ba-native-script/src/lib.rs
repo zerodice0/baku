@@ -14,8 +14,10 @@ mod fs_api;
 mod graph;
 mod images;
 mod imports;
+mod mesh;
 mod modifiers;
 mod polygons;
+mod prelude;
 mod primitives;
 mod ramp;
 mod settings;
@@ -23,6 +25,7 @@ mod shader;
 mod shape;
 mod shape_blend;
 mod snapshot;
+mod storage;
 mod studio;
 mod text;
 mod topology;
@@ -36,6 +39,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -62,6 +66,9 @@ fn fallback(reason: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
+/// An owned, indexed Blender checkpoint before compression.
+pub type RawBlendDocument = ba_blend::Blend<'static>;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Document {
     active: Option<String>,
@@ -73,14 +80,16 @@ struct Document {
     // JSON-valued RNA metadata is encoded separately: postcard cannot
     // deserialize self-describing Values. Geometry stays in compact binary.
     #[serde(skip)]
-    studio: Value,
+    studio: Arc<Value>,
+    #[serde(skip)]
+    bulk: Arc<storage::Bulk>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Object {
     name: String,
     transform: Transform,
-    geometry: Geometry,
+    geometry: mesh::Mesh,
     material: Option<String>,
 }
 
@@ -190,40 +199,23 @@ struct Draft {
 }
 
 pub fn lower_imports(source: &str) -> Result<String> {
-    imports::lower(source)
+    imports::lower_checked(source)
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+fn stage_file(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(path.parent().context("missing output directory")?)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     Ok(file)
 }
 
-fn document_bytes(doc: &Document) -> Result<Vec<u8>> {
-    postcard::to_extend(
-        &(doc, serde_json::to_string(&doc.studio)?),
-        b"BANS3".to_vec(),
-    )
-    .map_err(|e| anyhow::anyhow!("native document: {e}"))
-}
-
-/// Execute one command under the named native document's exclusive writer
-/// lock. `directory` is a private runtime directory selected by the host.
-/// The authoring sidecar preserves names and Euler angles across invocations;
-/// the evaluated snapshot is rebuilt because core mesh directories are immutable.
-pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value> {
-    execute_staged(directory, None, command, params)
-}
-
-pub fn execute_staged(
-    directory: &Path,
-    output_root: Option<&Path>,
-    command: &str,
-    params: &Value,
-) -> Result<Value> {
-    let output_root = output_root.map(fs::canonicalize).transpose()?;
+/// Serialize opaque saved-head copies with document writers and pack GC.
+pub fn writer_lock(directory: &Path) -> Result<File> {
     fs::create_dir_all(directory)?;
+    lock_directory(directory)
+}
+
+fn lock_directory(directory: &Path) -> Result<File> {
     let lock = File::options()
         .read(true)
         .write(true)
@@ -231,79 +223,308 @@ pub fn execute_staged(
         .truncate(false)
         .open(directory.join("writer.lock"))?;
     lock.lock()?;
-    let path = directory.join("scene.bin");
-    let head = snapshot::read(&path)?;
-    if command == "session.open" {
-        return snapshot::open(&path, head, params);
+    Ok(lock)
+}
+
+/// Load a saved session and derive what its next command needs. Returns false
+/// when there is no document yet or a command is using it.
+pub fn preload(directory: &Path) -> Result<bool> {
+    if !directory.join("scene.bin").try_exists()? {
+        return Ok(false);
     }
-    let doc = match head {
-        snapshot::Head::Editable(doc) => *doc,
-        snapshot::Head::Pinned { revision, input } if command == "session.reset" => {
-            drop(input);
-            Document {
-                revision,
-                ..Default::default()
+    let lock = File::options().read(true).write(true).create(true).truncate(false)
+        .open(directory.join("writer.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    if let storage::Head::Editable(editable) = storage::load(&directory.canonicalize()?)? {
+        graph::session(&*studio::evaluated(&editable.doc)?)?;
+    }
+    Ok(true)
+}
+
+/// Execute and publish one command under the exclusive writer lock.
+pub fn execute(directory: &Path, command: &str, params: &Value) -> Result<Value> {
+    let mut staged = stage(directory, None, command, params)?;
+    let reply = staged.take_reply();
+    staged.commit()?;
+    Ok(reply)
+}
+
+/// Run a command on a private draft; dropping it leaves the session unchanged.
+pub fn stage(
+    directory: &Path,
+    output_root: Option<&Path>,
+    command: &str,
+    params: &Value,
+) -> Result<Staged> {
+    let output_root = output_root.map(fs::canonicalize).transpose()?;
+    let mut staged = Staged::load(directory, output_root, matches!(command, "session.info" | "session.ping"))?;
+    staged.reply = staged.run(command, params)?;
+    Ok(staged)
+}
+
+/// Open the current editable draft without executing a command.
+pub fn open(directory: &Path) -> Result<Staged> {
+    let staged = Staged::load(directory, None, false)?;
+    if matches!(staged.head, storage::Head::Pinned(_)) {
+        return Err(snapshot::read_only("session.save"));
+    }
+    Ok(staged)
+}
+
+/// A private session draft that owns the writer lock.
+pub struct Staged {
+    directory: PathBuf,
+    output_root: Option<PathBuf>,
+    head: storage::Head,
+    pending_pin: Option<NamedTempFile>,
+    outputs: Vec<storage::Output>,
+    dirty: bool,
+    reply: Value,
+    _lock: File,
+}
+
+impl Staged {
+    fn load(directory: &Path, output_root: Option<PathBuf>, header_only: bool) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let directory = directory.canonicalize()?;
+        let lock = lock_directory(&directory)?;
+        let header = if header_only { storage::peek(&directory)? } else { None };
+        let head = match header {
+            Some(head) => head,
+            None => storage::load(&directory)?,
+        };
+        Ok(Self {
+            directory,
+            output_root,
+            head,
+            pending_pin: None,
+            outputs: Vec::new(),
+            dirty: false,
+            reply: Value::Null,
+            _lock: lock,
+        })
+    }
+
+    pub fn reply(&self) -> &Value {
+        &self.reply
+    }
+
+    pub fn take_reply(&mut self) -> Value {
+        std::mem::take(&mut self.reply)
+    }
+
+    fn hydrate(&mut self) -> Result<()> {
+        if matches!(self.head, storage::Head::Header(..)) {
+            self.head = storage::load(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    pub fn run(&mut self, command: &str, params: &Value) -> Result<Value> {
+        let status = matches!(command, "session.info" | "session.ping");
+        if status {
+            let known = match &self.head {
+                storage::Head::Header(revision, info) => Some((*revision, *info)),
+                storage::Head::Editable(editable) => editable.info.map(|info| (editable.doc.revision, info)),
+                storage::Head::Pinned(_) => None,
+            };
+            if let Some((revision, info)) = known {
+                let mut result = json!({ "revision": revision });
+                add_head_info(&mut result, info);
+                return Ok(result);
             }
         }
-        snapshot::Head::Pinned { revision, input } => {
-            return snapshot::execute(input, revision, output_root.as_deref(), command, params);
+        self.hydrate()?;
+        if command == "session.open" {
+            let revision = match &self.head {
+                storage::Head::Editable(editable) => editable.doc.revision,
+                storage::Head::Pinned(revision) => *revision,
+                storage::Head::Header(..) => unreachable!(),
+            };
+            let (file, reply) = snapshot::open(&self.directory.join("scene.bin"), revision, params)?;
+            self.pending_pin = Some(file);
+            self.head = storage::Head::Pinned(revision + 1);
+            self.dirty = true;
+            return Ok(reply);
         }
-    };
-    let mut draft = Draft {
-        output_root,
-        doc,
-        ..Default::default()
-    };
-    let mut result = match command {
-        "script.run" => vm::run(&mut draft, params)?,
-        "session.info" | "session.ping" => json!({}),
-        _ => draft.call(command, params)?,
-    };
-    if draft.dirty {
-        draft.doc.revision = draft
-            .doc
-            .revision
-            .checked_add(1)
-            .context("revision exhausted")?;
+        let reset;
+        let base = match &self.head {
+            storage::Head::Editable(editable) => editable,
+            storage::Head::Pinned(revision) if command == "session.reset" => {
+                reset = storage::Editable {
+                    doc: Arc::new(Document { revision: *revision, ..Default::default() }),
+                    ..Default::default()
+                };
+                &reset
+            }
+            storage::Head::Pinned(revision) => {
+                let path;
+                let head = if let Some(file) = &self.pending_pin {
+                    file.path()
+                } else {
+                    path = self.directory.join("scene.bin");
+                    &path
+                };
+                let (reply, output) = snapshot::execute(
+                    head, *revision, self.output_root.as_deref(), command, params,
+                )?;
+                self.outputs(output.into_iter().collect())?;
+                return Ok(reply);
+            }
+            storage::Head::Header(..) => unreachable!(),
+        };
+        let mut draft = Draft {
+            output_root: self.output_root.clone(),
+            ..Default::default()
+        };
+        let (mut result, materialized) = match command {
+            "script.run" => vm::run_on(&mut draft, &base.doc, params)?,
+            "session.info" | "session.ping" => (json!({}), false),
+            _ => {
+                draft.doc = base.doc.as_ref().clone();
+                (draft.call(command, params)?, true)
+            }
+        };
+        let reports_head = status || command == "script.run";
+        let mut info = base.info;
+        if draft.dirty {
+            draft.doc.revision = draft.doc.revision.checked_add(1).context("revision exhausted")?;
+        }
+        let projected = if materialized { &draft.doc } else { base.doc.as_ref() };
+        if draft.dirty || reports_head && info.is_none() {
+            let evaluated = studio::evaluated(projected)?;
+            info = Some(storage::Info {
+                root: graph::session(&evaluated)?.root(),
+                entities: evaluated.meshes.len() + studio::device_count(&evaluated),
+            });
+        }
+        result["revision"] = json!(projected.revision);
+        if reports_head {
+            add_head_info(&mut result, info.context("missing projected scene")?);
+        }
+        let next = storage::Editable {
+            doc: if draft.dirty { Arc::new(draft.doc) } else { Arc::clone(&base.doc) },
+            info,
+            locations: base.locations.clone(),
+        };
+        let files = draft.writes.into_iter().map(|(path, bytes, overwrite)| {
+            ensure!(!path.is_dir(), "output is a directory");
+            ensure!(
+                overwrite || !path.try_exists()? && !self.outputs.iter().any(|o| o.path == path),
+                "output exists: {}",
+                path.display()
+            );
+            let file = stage_file(&path, &bytes)?.into_temp_path();
+            Ok(storage::Output { file, path, overwrite })
+        }).collect::<Result<Vec<_>>>()?;
+        self.outputs(files)?;
+        self.pending_pin = None;
+        self.head = storage::Head::Editable(next);
+        self.dirty |= draft.dirty;
+        Ok(result)
     }
-    let evaluated = studio::evaluated(&draft.doc)?;
-    let session = graph::session(&evaluated)?;
-    let head = session.head();
-    let entities = evaluated.meshes.len() + studio::device_count(&evaluated);
-    result["revision"] = json!(draft.doc.revision);
-    if matches!(command, "session.info" | "session.ping" | "script.run") {
-        result["engine"] = json!("ba-core");
-        result["libbaku_loaded"] = json!(false);
-        result["entities"] = json!(entities);
-        // Process-local, one-shot sessions expose no subscription endpoint.
-        result["subscribers"] = json!(0);
-        result["root"] = json!(
-            head.root()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-    }
-    let mut files = Vec::new();
-    for (dest, bytes, overwrite) in draft.writes {
-        ensure!(!dest.is_dir(), "output is a directory");
-        ensure!(
-            overwrite || !dest.try_exists()?,
-            "output exists: {}",
-            dest.display()
-        );
-        files.push((stage(&dest, &bytes)?, dest, overwrite));
-    }
-    if draft.dirty {
-        let bytes = document_bytes(&draft.doc)?;
-        files.push((stage(&path, &bytes)?, path, true));
-    }
-    for (file, dest, overwrite) in files {
-        if overwrite {
-            file.persist(dest)?;
+
+    fn outputs(&mut self, files: Vec<storage::Output>) -> Result<()> {
+        if self.output_root.is_some() {
+            for file in files {
+                file.publish()?;
+            }
         } else {
-            file.persist_noclobber(dest)?;
+            self.outputs.extend(files);
         }
+        Ok(())
     }
-    Ok(result)
+
+    /// Export an indexed, uncompressed document for the caller's checkpoint.
+    pub fn blend_document_raw(&mut self) -> Result<(RawBlendDocument, Value)> {
+        self.hydrate()?;
+        let storage::Head::Editable(editable) = &self.head else {
+            return Err(snapshot::read_only("session.save"));
+        };
+        let evaluated = studio::evaluated(&editable.doc)?;
+        let file = export::blend_document(&evaluated)?;
+        let mut report = export::blend_stats(&evaluated, file.as_bytes().len());
+        report["revision"] = json!(editable.doc.revision);
+        Ok((file, report))
+    }
+
+    /// Export to a private path owned by the caller. The caller publishes it.
+    pub fn save_blend(&mut self, path: &Path) -> Result<Value> {
+        self.hydrate()?;
+        let storage::Head::Editable(editable) = &self.head else {
+            return Err(snapshot::read_only("session.save"));
+        };
+        let evaluated = studio::evaluated(&editable.doc)?;
+        let path = std::path::absolute(path)?;
+        let (bytes, mut report) = export::blend_output(&evaluated, &path)?;
+        fs::write(path, bytes)?;
+        report["revision"] = json!(editable.doc.revision);
+        Ok(report)
+    }
+
+    pub fn commit(self) -> Result<()> {
+        let editable = match self.head {
+            storage::Head::Editable(editable) => Some(editable),
+            storage::Head::Header(..) | storage::Head::Pinned(_) => None,
+        };
+        let head = if self.dirty && let Some(editable) = &editable {
+            Some(storage::stage_head(&self.directory, editable)?)
+        } else {
+            None
+        };
+        for output in self.outputs {
+            output.publish()?;
+        }
+        if let Some(pinned) = self.pending_pin {
+            pinned.persist(self.directory.join("scene.bin"))?;
+            storage::forget(&self.directory);
+            storage::collect_after_publish(&self.directory, &Default::default());
+        } else if let Some(editable) = editable {
+            if let Some(head) = head {
+                head.publish(&self.directory, editable)?;
+            } else {
+                storage::remember_loaded(&self.directory, &editable);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn add_head_info(reply: &mut Value, info: storage::Info) {
+    reply["engine"] = json!("ba-core");
+    reply["libbaku_loaded"] = json!(false);
+    reply["entities"] = json!(info.entities);
+    reply["subscribers"] = json!(0);
+    reply["root"] = json!(blake3::Hash::from_bytes(info.root).to_hex().as_str());
+}
+
+/// Copy a document and its packs into an independent session directory.
+pub fn fork(from: &Path, to: &Path) -> Result<()> {
+    let directory = from.canonicalize()?;
+    fork_head(&directory.join("scene.bin"), &directory, to)
+}
+
+/// Copy a saved head from `<session>/snapshots/` into another session.
+pub fn fork_snapshot(file: &Path, to: &Path) -> Result<()> {
+    let snapshots = file.parent().context("missing snapshot directory")?.canonicalize()?;
+    let directory = snapshots.parent().context("missing session directory")?;
+    let file = snapshots.join(file.file_name().context("missing snapshot filename")?);
+    fork_head(&file, directory, to)
+}
+
+fn fork_head(file: &Path, directory: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    let to = to.canonicalize()?;
+    let (first, second) = if directory <= to.as_path() {
+        (directory, to.as_path())
+    } else {
+        (to.as_path(), directory)
+    };
+    let _first = lock_directory(first)?;
+    let _second = (first != second).then(|| lock_directory(second)).transpose()?;
+    storage::fork(file, directory, &to)
 }

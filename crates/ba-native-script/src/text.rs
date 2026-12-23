@@ -400,7 +400,7 @@ mod tests {
         let object = crate::Object {
             name: "Text".into(),
             transform: crate::Transform::default(),
-            geometry,
+            geometry: geometry.into(),
             material: None,
         };
         topology::inspect(&object).unwrap()

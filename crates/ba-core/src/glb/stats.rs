@@ -2,7 +2,8 @@
 //! geometric edge incidence, and only within the current mesh node.
 use glam::{DVec3, Vec3};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path};
+use rustc_hash::FxHashMap;
+use std::path::Path;
 
 #[derive(Default)]
 pub(super) struct Stats {
@@ -16,9 +17,19 @@ pub(super) struct Stats {
 }
 #[derive(Default)]
 pub(super) struct Weld {
-    vertices: HashMap<[u32; 3], u32>,
-    edges: HashMap<[u32; 2], u32>,
+    vertices: FxHashMap<[u32; 3], u32>,
+    edges: FxHashMap<u64, u32>,
     ids: Vec<u32>,
+}
+
+impl Weld {
+    pub fn new(vertices: usize, corners: usize) -> Self {
+        Self {
+            vertices: FxHashMap::with_capacity_and_hasher(vertices, Default::default()),
+            edges: FxHashMap::with_capacity_and_hasher(corners, Default::default()),
+            ids: Vec::with_capacity(vertices),
+        }
+    }
 }
 
 impl Stats {
@@ -55,7 +66,8 @@ impl Stats {
             let [a, b, c] = tri.map(|i| ids[i as usize]);
             for (x, y) in [(a, b), (b, c), (c, a)] {
                 if x != y {
-                    *edges.entry([x.min(y), x.max(y)]).or_default() += 1;
+                    let edge = (u64::from(x.min(y)) << 32) | u64::from(x.max(y));
+                    *edges.entry(edge).or_default() += 1;
                 }
             }
             self.triangles += 1;
@@ -64,6 +76,20 @@ impl Stats {
     pub fn node(&mut self, weld: Weld) {
         self.objects += 1;
         self.non_manifold += weld.edges.values().filter(|&&n| n != 2).count();
+    }
+    pub fn merge(&mut self, mesh: &Self) {
+        if self.vertices == 0 {
+            self.min = mesh.min;
+            self.max = mesh.max;
+        } else if mesh.vertices != 0 {
+            self.min = self.min.min(mesh.min);
+            self.max = self.max.max(mesh.max);
+        }
+        self.vertices += mesh.vertices;
+        self.objects += mesh.objects;
+        self.triangles += mesh.triangles;
+        self.degenerate += mesh.degenerate;
+        self.non_manifold += mesh.non_manifold;
     }
     pub fn report(&self, path: &Path, bytes: u64) -> Value {
         json!({"path":path,"bytes":bytes,"objects":self.objects,"vertices":self.vertices,

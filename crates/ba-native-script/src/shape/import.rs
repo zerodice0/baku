@@ -450,7 +450,7 @@ pub(super) fn import_file(draft: &mut Draft, p: &Value) -> Result<Value> {
         let tcount = item.indices.len();
         let geom = Geometry { positions: item.positions, indices: item.indices };
         let final_name = if replace && let Some(ex) = draft.doc.meshes.iter_mut().find(|m| m.name == name) {
-            ex.geometry = geom;
+            ex.geometry = geom.into();
             ex.transform = Transform::default();
             draft.dirty = true;
             name

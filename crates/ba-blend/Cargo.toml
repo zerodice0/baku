@@ -10,6 +10,8 @@ thiserror.workspace = true
 flate2.workspace = true
 serde_json.workspace = true
 ruzstd = "0.9.1"
+rayon = "1.12"
+rustc-hash = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

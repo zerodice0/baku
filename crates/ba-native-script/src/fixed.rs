@@ -110,9 +110,10 @@ pub(crate) fn write(file: &mut Blend<'_>, studio: &Value) -> Result<()> {
             .map(|o| (o.old, o.data))
             .collect::<Vec<_>>();
         ensure!(records.len() <= ids.len(), "missing exported devices");
+        let data = crate::studio::index(&studio[kind]);
         for (r, (ob, id)) in records.into_iter().zip(ids) {
             let name = r["data"].as_str().context("missing device name")?;
-            let data = crate::studio::named(&studio[kind], name).context("missing device data")?;
+            let data = *data.get(name).context("missing device data")?;
             let object_name = r["name"].as_str().context("object name")?;
             rename(file, ob, object_name)?;
             rename(file, id, name)?;

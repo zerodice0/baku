@@ -36,10 +36,8 @@ fn cmd_err_to_cli(err: CommandError) -> CliError {
     out
 }
 
-pub fn record_native_journal(globals: &Globals, cmd: &str, params: &Value) {
-    let root = session::runtime_root(globals);
-    let session_id = globals.session_name();
-    ba_commands::handlers::macros::record_journal_entry(&root, &session_id, cmd, params);
+pub fn record_native_journal(root: &std::path::Path, session_id: &str, cmd: &str, params: &Value) {
+    ba_commands::handlers::macros::record_journal_entry(root, session_id, cmd, params);
 }
 
 pub fn run_command(globals: &Globals, command: &str, params: &Value) -> i32 {

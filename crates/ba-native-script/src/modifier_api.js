@@ -27,7 +27,7 @@ function modifierList(o){
         new:(name,type)=>{
             if(typeof name==="object")({name,type}=name);
             if(o.type!=="MESH" || !Object.hasOwn(modifierDefaults,type))return unsupported(path+".new: "+type);
-            const raw={name:unique(o.modifiers,name),type,...JSON.parse(JSON.stringify(modifierDefaults[type]))};
+            const raw={name:unique(o.modifiers,name,false),type,...JSON.parse(JSON.stringify(modifierDefaults[type]))};
             o.modifiers.push(raw);changed();return view(raw);
         },
         remove:mod=>{
@@ -43,7 +43,7 @@ function applyModifier(options={},ctx={}){
     check("modifier_apply context",ctx,["active_object","object","selected_objects"]);
     const ob=ctx.object || ctx.active_object || active();
     if(!ob)return unsupported("modifier_apply context");
-    const o=find(state.objects,ob.name);
+    const o=findObject(ob.name);
     const index=o.modifiers.findIndex(m=>m.name===options.modifier);
     if(index<0)throw new Error("modifier not found");
     if(index>0)return unsupported("modifier_apply: non-leading modifier");

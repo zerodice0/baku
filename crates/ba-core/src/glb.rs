@@ -1,6 +1,7 @@
 //! Static glTF 2.0 export of the evaluated, world-space BSG1 frame.
-//! Keep the BIN chunk on disk: peak scratch memory depends on the largest
-//! primitive, not on the total number of instances in the scene.
+//! Prepare geometry in bounded batches. Standalone exports spool the BIN
+//! chunk to disk; native authoring can assemble it from cached chunks.
+mod geometry;
 mod material;
 mod optics;
 mod stats;
@@ -9,13 +10,16 @@ pub use material::{MaterialNote, MaterialNotes, TextureNote, TextureTransform};
 
 use anyhow::{Context, Result, ensure};
 use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
-use glam::{DMat3, DVec3, Vec3};
+use glam::Vec3;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, BufWriter, Seek, Write},
+    ops::Range,
     path::Path,
+    sync::{Arc, Mutex, Weak},
 };
 
 /// A user mesh attribute expanded to the BSG1 triangle corners.
@@ -83,8 +87,68 @@ impl Default for ExportOptions {
     }
 }
 
+enum Chunk {
+    Mesh(Arc<geometry::Prepared>, Range<usize>),
+    Image(Vec<u8>),
+}
+
+enum Binary {
+    Disk(BufWriter<File>),
+    Shared(Vec<Chunk>),
+}
+
+impl Binary {
+    fn mesh(&mut self, geometry: &Arc<geometry::Prepared>, range: Range<usize>) -> Result<()> {
+        match self {
+            Self::Disk(bin) => bin.write_all(&geometry.bytes[range])?,
+            Self::Shared(chunks) => chunks.push(Chunk::Mesh(geometry.clone(), range)),
+        }
+        Ok(())
+    }
+
+    fn image(&mut self, bytes: &[u8]) -> Result<()> {
+        let aligned = bytes.len().next_multiple_of(4);
+        match self {
+            Self::Disk(bin) => {
+                bin.write_all(bytes)?;
+                bin.write_all(&[0; 3][..aligned - bytes.len()])?;
+            }
+            Self::Shared(chunks) => {
+                let mut data = Vec::with_capacity(aligned);
+                data.extend_from_slice(bytes);
+                data.resize(aligned, 0);
+                chunks.push(Chunk::Image(data));
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_to(&mut self, out: &mut impl Write, size: u32) -> Result<()> {
+        let copied = match self {
+            Self::Disk(bin) => {
+                bin.rewind()?;
+                io::copy(bin.get_mut(), out)?
+            }
+            Self::Shared(chunks) => {
+                let mut copied = 0;
+                for chunk in chunks {
+                    let bytes = match chunk {
+                        Chunk::Mesh(mesh, range) => &mesh.bytes[range.clone()],
+                        Chunk::Image(bytes) => bytes,
+                    };
+                    out.write_all(bytes)?;
+                    copied += bytes.len() as u64;
+                }
+                copied
+            }
+        };
+        ensure!(copied == u64::from(size), "inconsistent GLB buffer length");
+        Ok(())
+    }
+}
+
 struct Document {
-    bin: BufWriter<File>,
+    bin: Binary,
     size: u32,
     stats: Option<stats::Stats>,
     views: Vec<Value>,
@@ -213,354 +277,54 @@ impl Document {
         Ok(self.views.len() - 1)
     }
 
-    fn attribute<const N: usize>(&mut self, values: &[[f32; N]], bounds: bool) -> Result<usize> {
-        let view = self.view(std::mem::size_of_val(values), Some(34962))?;
-        let mut min = [f32::INFINITY; N];
-        let mut max = [f32::NEG_INFINITY; N];
-        for vertex in values {
-            for (i, &v) in vertex.iter().enumerate() {
-                ensure!(v.is_finite(), "non-finite GLB attribute");
-                if bounds {
-                    min[i] = min[i].min(v);
-                    max[i] = max[i].max(v);
-                }
-                self.bin.write_all(&v.to_le_bytes())?;
-            }
-        }
-        let mut accessor = json!({"bufferView":view,"componentType":5126,"count":values.len(),
-            "type":format!("VEC{N}")});
-        if bounds {
-            accessor["min"] = json!(&min[..]);
-            accessor["max"] = json!(&max[..]);
-        }
-        self.accessors.push(accessor);
-        Ok(self.accessors.len() - 1)
-    }
-
-    fn attribute_dynamic(&mut self, values: &[f32], width: usize, bounds: bool) -> Result<usize> {
-        ensure!((1..=4).contains(&width), "invalid GLB attribute width");
-        ensure!(
-            values.len().is_multiple_of(width),
-            "invalid GLB attribute length"
-        );
-        let count = values.len() / width;
-        let view = self.view(values.len() * 4, Some(34962))?;
-        let mut min = vec![f32::INFINITY; width];
-        let mut max = vec![f32::NEG_INFINITY; width];
-        for vertex in values.chunks_exact(width) {
-            for (i, &v) in vertex.iter().enumerate() {
-                ensure!(v.is_finite(), "non-finite GLB attribute");
-                if bounds {
-                    min[i] = min[i].min(v);
-                    max[i] = max[i].max(v);
-                }
-                self.bin.write_all(&v.to_le_bytes())?;
-            }
-        }
-        let kind = match width {
-            1 => "SCALAR",
-            2 => "VEC2",
-            3 => "VEC3",
-            _ => "VEC4",
+    fn mesh(
+        &mut self, scene: &Scene, entity: &Entity, slots: &[Id],
+        prepared: BuiltMesh,
+    ) -> Result<Value> {
+        let (geometry, error) = match prepared {
+            BuiltMesh::Cached(prepared) => (prepared, None),
+            BuiltMesh::Fresh(work) => (Arc::new(work.geometry), work.error),
         };
-        let mut accessor = json!({"bufferView":view,"componentType":5126,"count":count,"type":kind});
-        if bounds {
-            accessor["min"] = json!(min);
-            accessor["max"] = json!(max);
-        }
-        self.accessors.push(accessor);
-        Ok(self.accessors.len() - 1)
-    }
-
-    fn indices(&mut self, values: &[u32]) -> Result<usize> {
-        let view = self.view(std::mem::size_of_val(values), Some(34963))?;
-        for v in values {
-            self.bin.write_all(&v.to_le_bytes())?;
-        }
-        self.accessors
-            .push(json!({"bufferView":view,"componentType":5125,
-            "count":values.len(),"type":"SCALAR"}));
-        Ok(self.accessors.len() - 1)
-    }
-
-    fn mesh(&mut self, scene: &Scene, entity: &Entity, mesh: &Mesh) -> Result<Value> {
-        let slots = if entity.override_slots == NULL {
-            mesh.slots.as_slice()
-        } else {
-            let bytes = scene
-                .resources
-                .bytes(entity.override_slots)
-                .context("missing slot override")?;
-            let (slots, rest) = bytes.as_chunks::<16>();
-            ensure!(
-                rest.is_empty() && slots.len() == mesh.slots.len(),
-                "invalid slot override"
-            );
-            slots
-        };
-        let triangles = mesh.indices.len();
-        let corners = triangles.checked_mul(3).context("too many triangles")?;
-        ensure!(
-            mesh.uv.is_empty() || mesh.uv.len() == corners,
-            "invalid corner UV count"
-        );
-        ensure!(
-            mesh.normals.is_empty()
-                || mesh.normals.len()
-                    == if mesh.corner_normals {
-                        corners
-                    } else {
-                        mesh.positions.len()
-                    },
-            "invalid normal count"
-        );
-        ensure!(
-            mesh.tri_material.is_empty() || mesh.tri_material.len() == triangles,
-            "invalid triangle material count"
-        );
-        let mesh_note = self.entities.get(&entity.id).and_then(|note| note.mesh.clone());
-        let uv_layers: Vec<Vec<[f32; 2]>> = if self.options.texcoords {
-            if let Some(note) = &mesh_note
-                && !note.uv_layers.is_empty()
-            {
-                note.uv_layers
-                    .iter()
-                    .filter(|layer| layer.len() == corners)
-                    .cloned()
-                    .collect()
-            } else if !mesh.uv.is_empty() {
-                vec![mesh.uv.clone()]
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        let colors: Vec<Vec<[f32; 4]>> = mesh_note
-            .as_ref()
-            .map(|note| {
-                note.colors
-                    .iter()
-                    .filter(|layer| layer.len() == corners)
-                    .map(|layer| {
-                        layer
-                            .iter()
-                            .map(|color| {
-                                color.map(|v| {
-                                    if v.is_finite() {
-                                        v.clamp(0., 1.)
-                                    } else {
-                                        0.
-                                    }
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        struct CustomLayer {
-            name: String,
-            width: usize,
-            values: Vec<f32>,
-        }
-        let custom_layers: Vec<CustomLayer> = mesh_note
-            .as_ref()
-            .map(|note| {
-                note.custom
-                    .iter()
-                    .filter(|attr| {
-                        (1..=4).contains(&attr.width)
-                            && attr.values.len() == corners.saturating_mul(attr.width)
-                            && !attr.name.is_empty()
-                    })
-                    .map(|attr| CustomLayer {
-                        name: attr.name.clone(),
-                        width: attr.width,
-                        values: attr.values.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut groups = BTreeMap::<u32, Vec<usize>>::new();
-        for f in 0..triangles {
-            let slot = mesh.tri_material.get(f).copied().unwrap_or_default();
-            ensure!(
-                (slot as usize) < slots.len().max(1),
-                "invalid material slot"
-            );
-            groups.entry(slot).or_default().push(f);
-        }
-
-        // Blender Z-up -> glTF Y-up is a proper rotation. Only the original
-        // instance determinant can change winding when baking world matrices.
-        let t = entity.transform.map(f64::from);
-        let y_up = self.options.y_up;
-        let col = |i: usize| {
-            DVec3::new(
-                t[i],
-                if y_up { t[i + 8] } else { t[i + 4] },
-                if y_up { -t[i + 4] } else { t[i + 8] },
-            )
-        };
-        let linear = DMat3::from_cols(col(0), col(1), col(2));
-        let det = linear.determinant();
-        ensure!(det.is_finite() && det != 0., "invalid GLB transform");
-        let normal_matrix = linear.inverse().transpose();
-        let order = if det < 0. { [0, 2, 1] } else { [0, 1, 2] };
-        let push_normals = self.options.normals && !mesh.normals.is_empty();
-        let mut primitives = Vec::with_capacity(groups.len());
-        let mut weld = stats::Weld::default();
-        for (slot, faces) in groups {
-            let material_id = slots.get(slot as usize).copied();
-            let material_note = material_id.and_then(|id| self.notes.get(&id));
-            let has_normal_texture = material_note
-                .and_then(|note| note.normal.as_ref())
-                .is_some_and(|texture| texture.bytes.is_some());
-            let tangent_uv = material_note
-                .and_then(|note| note.normal.as_ref())
-                .map(|texture| texture.tex_coord as usize)
-                .filter(|&index| index < uv_layers.len())
-                .unwrap_or(0);
-            let mut positions = Vec::new();
-            let mut normals = Vec::new();
-            let mut uvs_out: Vec<Vec<[f32; 2]>> = (0..uv_layers.len())
-                .map(|_| Vec::new())
-                .collect();
-            let mut colors_out: Vec<Vec<[f32; 4]>> = (0..colors.len())
-                .map(|_| Vec::new())
-                .collect();
-            let mut custom_out: Vec<Vec<f32>> = custom_layers
-                .iter()
-                .map(|_| Vec::new())
-                .collect();
-            let mut indices = Vec::with_capacity(faces.len() * 3);
-            // A glTF vertex has one index across all attributes. Split only
-            // on attribute seams, never weld distinct IDs.
-            let mut seen: HashMap<Vec<u32>, u32> = HashMap::new();
-            let bits = |x: f32| if x == 0. { 0 } else { x.to_bits() };
-            for face in faces {
-                for i in order {
-                    let v = mesh.indices[face][i] as usize;
-                    let c = 3 * face + i;
-                    let p = mesh.positions.get(v).context("invalid triangle index")?;
-                    let n = mesh.normals.get(if mesh.corner_normals { c } else { v });
-                    let mut key = Vec::new();
-                    key.push(v as u32);
-                    if push_normals
-                        && let Some(n) = n
-                    {
-                        for value in n {
-                            key.push(bits(*value));
-                        }
-                    }
-                    for layer in &uv_layers {
-                        let uv = layer.get(c).copied().unwrap_or_default();
-                        key.push(bits(uv[0]));
-                        key.push(bits(1. - uv[1]));
-                    }
-                    for layer in &colors {
-                        let color = layer.get(c).copied().unwrap_or_default();
-                        for value in color {
-                            key.push(bits(value));
-                        }
-                    }
-                    for (attr, layer) in custom_layers.iter().zip(&custom_out) {
-                        let _ = layer;
-                        let start = c * attr.width;
-                        for value in &attr.values[start..start + attr.width] {
-                            key.push(bits(*value));
-                        }
-                    }
-                    let index = match seen.entry(key) {
-                        Entry::Occupied(e) => *e.get(),
-                        Entry::Vacant(e) => {
-                            let index = u32::try_from(positions.len())?;
-                            let world = linear * DVec3::from_array(p.map(f64::from)) + col(3);
-                            positions.push(world.as_vec3().to_array());
-                            if push_normals {
-                                let n = n.copied().unwrap_or_default();
-                                let n = normal_matrix * DVec3::from_array(n.map(f64::from));
-                                ensure!(n.is_finite(), "invalid normal");
-                                normals.push(
-                                    n.try_normalize()
-                                        .map_or(Vec3::Y, |n| n.as_vec3())
-                                        .to_array(),
-                                );
-                            }
-                            for (layer, out) in uv_layers.iter().zip(&mut uvs_out) {
-                                let [u, v] = layer.get(c).copied().unwrap_or_default();
-                                out.push([u, 1. - v]);
-                            }
-                            for (layer, out) in colors.iter().zip(&mut colors_out) {
-                                out.push(layer.get(c).copied().unwrap_or_default());
-                            }
-                            for (attr, out) in custom_layers.iter().zip(&mut custom_out) {
-                                let start = c * attr.width;
-                                out.extend_from_slice(&attr.values[start..start + attr.width]);
-                            }
-                            e.insert(index);
-                            index
-                        }
-                    };
-                    indices.push(index);
+        let mut primitives = Vec::with_capacity(geometry.primitives.len());
+        for primitive in &geometry.primitives {
+            let mut attributes = json!({});
+            let mut indices = 0;
+            for accessor in &primitive.accessors {
+                let target = if accessor.name.is_some() { 34962 } else { 34963 };
+                let view = self.view(accessor.len, Some(target))?;
+                let mut value = accessor.json.clone();
+                value["bufferView"] = json!(view);
+                let index = self.accessors.len();
+                self.accessors.push(value);
+                if let Some(name) = &accessor.name {
+                    attributes[name] = json!(index);
+                } else {
+                    indices = index;
                 }
             }
-            drop(seen);
-            if let Some(stats) = &mut self.stats {
-                stats.primitive(&mut weld, &positions, &indices);
+            self.bin.mesh(&geometry, primitive.bytes.clone())?;
+            let mut value = json!({"attributes":attributes,"indices":indices});
+            if self.options.materials && let Some(&id) = slots.get(primitive.slot) {
+                value["material"] = json!(self.material(scene, id, primitive.uv)?);
             }
-            let mut attributes = json!({"POSITION":self.attribute(&positions,true)?});
-            if push_normals && !normals.is_empty() {
-                attributes["NORMAL"] = json!(self.attribute(&normals, false)?);
-            }
-            for (index, layer) in uvs_out.iter().enumerate() {
-                if !layer.is_empty() {
-                    attributes[format!("TEXCOORD_{index}")] =
-                        json!(self.attribute(layer, false)?);
-                }
-            }
-            for (index, layer) in colors_out.iter().enumerate() {
-                if !layer.is_empty() {
-                    attributes[format!("COLOR_{index}")] =
-                        json!(self.attribute(layer, false)?);
-                }
-            }
-            for (attr, out) in custom_layers.iter().zip(&custom_out) {
-                if !out.is_empty() {
-                    attributes[&attr.name] =
-                        json!(self.attribute_dynamic(out, attr.width, false)?);
-                }
-            }
-            if (self.options.tangents || has_normal_texture)
-                && push_normals
-                && !normals.is_empty()
-                && !uvs_out.is_empty()
-                && let Some(uvs) = uvs_out.get(tangent_uv)
-                && uvs.len() == positions.len()
-            {
-                let tangents = compute_tangents(&positions, &normals, uvs, &indices);
-                attributes["TANGENT"] = json!(self.attribute(&tangents, false)?);
-            }
-            let mut prim = json!({"attributes":attributes,"indices":self.indices(&indices)?});
-            if self.options.materials
-                && let Some(id) = material_id
-            {
-                prim["material"] = json!(self.material(scene, id, !uvs_out.is_empty())?);
-            }
-            primitives.push(prim);
-        }
-        if let Some(stats) = &mut self.stats {
-            stats.node(weld);
+            primitives.push(value);
         }
         let mut value = json!({"primitives":primitives});
-        if let Some(extras) = mesh_note.as_ref().and_then(|note| note.extras.as_ref()) {
+        if let Some(extras) = self.entities.get(&entity.id)
+            .and_then(|note| note.mesh.as_ref()).and_then(|mesh| mesh.extras.as_ref())
+        {
             value["extras"] = extras.clone();
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.merge(&geometry.stats);
+        }
+        if let Some(error) = error {
+            return Err(error);
         }
         Ok(value)
     }
 
-    fn finish(mut self, mut root: Value, mut out: impl Write) -> Result<()> {
+    fn finish<W: Write>(mut self, mut root: Value, output: impl FnOnce(u32) -> W) -> Result<W> {
         if self.size != 0 {
             root["buffers"] = json!([{"byteLength": self.size}]);
         }
@@ -602,28 +366,109 @@ impl Document {
             } else {
                 0
             };
+        let total = u32::try_from(total).context("GLB exceeds 4 GiB")?;
+        let mut out = output(total);
         out.write_all(b"glTF\x02\0\0\0")?;
-        out.write_all(
-            &u32::try_from(total)
-                .context("GLB exceeds 4 GiB")?
-                .to_le_bytes(),
-        )?;
+        out.write_all(&total.to_le_bytes())?;
         out.write_all(&(text.len() as u32).to_le_bytes())?;
         out.write_all(b"JSON")?;
         out.write_all(&text)?;
         if self.size > 0 {
             out.write_all(&self.size.to_le_bytes())?;
             out.write_all(b"BIN\0")?;
-            self.bin.rewind()?;
-            let copied = io::copy(self.bin.get_mut(), &mut out)?;
-            ensure!(
-                copied == u64::from(self.size),
-                "inconsistent GLB buffer length"
-            );
+            self.bin.copy_to(&mut out, self.size)?;
         }
         out.flush()?;
-        Ok(())
+        Ok(out)
     }
+}
+
+enum BuiltMesh {
+    Fresh(geometry::Work),
+    Cached(Arc<geometry::Prepared>),
+}
+
+type SharedMeshes = BTreeMap<Id, Arc<Mesh>>;
+
+struct CachedMesh {
+    mesh: Weak<Mesh>,
+    transform: [u32; 12],
+    slots: usize,
+    geometry: Arc<geometry::Prepared>,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: VecDeque<CachedMesh>,
+    bytes: usize,
+}
+
+static MESH_CACHE: Mutex<Cache> = Mutex::new(Cache { entries: VecDeque::new(), bytes: 0 });
+
+fn cached_geometry(
+    entity: &Entity, mesh: &Arc<Mesh>, slots: &[Id], doc: &Document,
+) -> Result<BuiltMesh> {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_BYTES: usize = 256 << 20;
+    let identity = Arc::downgrade(mesh);
+    let transform = entity.transform.map(f32::to_bits);
+    let matches = |entry: &CachedMesh| {
+        entry.mesh.ptr_eq(&identity) && entry.transform == transform && entry.slots == slots.len()
+    };
+    let get = |cache: &mut Cache| {
+        let index = cache.entries.iter().position(matches)?;
+        let entry = cache.entries.remove(index).unwrap();
+        let result = entry.geometry.clone();
+        cache.entries.push_back(entry);
+        Some(BuiltMesh::Cached(result))
+    };
+    if let Some(hit) = get(&mut MESH_CACHE.lock().unwrap()) {
+        return Ok(hit);
+    }
+    // This API uses default export options without authored notes. The Arc
+    // itself fixes stream contents and per-face slot indices; bindings are
+    // resolved later so a material replacement cannot invalidate the bytes.
+    let work = geometry::prepare(entity, mesh, slots, None, &doc.options, &doc.notes, true)?;
+    let bytes = work.geometry.retained_bytes();
+    if work.error.is_some() || bytes > MAX_BYTES {
+        return Ok(BuiltMesh::Fresh(work));
+    }
+    let mut cache = MESH_CACHE.lock().unwrap();
+    if let Some(hit) = get(&mut cache) {
+        return Ok(hit);
+    }
+    while cache.entries.len() >= MAX_ENTRIES || cache.bytes > MAX_BYTES - bytes {
+        let removed = cache.entries.pop_front().unwrap();
+        cache.bytes -= removed.geometry.retained_bytes();
+    }
+    let geometry = Arc::new(work.geometry);
+    cache.bytes += bytes;
+    cache.entries.push_back(CachedMesh { mesh: identity, transform, slots: slots.len(), geometry: geometry.clone() });
+    Ok(BuiltMesh::Cached(geometry))
+}
+
+type Job<'a> = (&'a Entity, Option<&'a Mesh>, Option<&'a Arc<Mesh>>);
+
+fn build_job<'a>(scene: &'a Scene, doc: &Document, &(entity, record, raw): &Job<'a>) -> Result<(&'a [Id], BuiltMesh)> {
+    let record = record.context("missing entity mesh")?;
+    let slots = mesh_slots(scene, entity, record)?;
+    let built = if let Some(raw) = raw {
+        cached_geometry(entity, raw, slots, doc)?
+    } else {
+        let note = doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref());
+        BuiltMesh::Fresh(geometry::prepare(entity, record, slots, note, &doc.options, &doc.notes, doc.stats.is_some())?)
+    };
+    Ok((slots, built))
+}
+
+fn mesh_slots<'a>(scene: &'a Scene, entity: &Entity, mesh: &'a Mesh) -> Result<&'a [Id]> {
+    if entity.override_slots == NULL {
+        return Ok(&mesh.slots);
+    }
+    let bytes = scene.resources.bytes(entity.override_slots).context("missing slot override")?;
+    let (slots, rest) = bytes.as_chunks::<16>();
+    ensure!(rest.is_empty() && slots.len() == mesh.slots.len(), "invalid slot override");
+    Ok(slots)
 }
 
 /// Atomically publish the current evaluated frame. A failed export never
@@ -637,6 +482,7 @@ pub fn write(scene: &Scene, path: &Path) -> Result<()> {
         MaterialNotes::new(),
         EntityNotes::new(),
         ExportOptions::default(),
+        true,
     )
     .map(drop)
 }
@@ -680,9 +526,26 @@ pub fn export_with(
         notes,
         entities,
         options,
+        true,
     )
 }
 
+/// Use immutable mesh streams shared with the authoring document. The
+/// scene's corresponding mesh records still supply the material slots.
+pub fn export_shared(
+    scene: &Scene, meshes: &BTreeMap<Id, Arc<Mesh>>, path: &Path,
+) -> Result<(Vec<u8>, Value)> {
+    let (mut doc, root) = assemble(
+        scene, Binary::Shared(Vec::new()), Some(stats::Stats::default()), MaterialNotes::new(),
+        EntityNotes::new(), ExportOptions::default(), Some(meshes), true,
+    )?;
+    let stats = doc.stats.take().unwrap();
+    let bytes = doc.finish(root, |size| Vec::with_capacity(size as usize))?;
+    let report = stats.report(path, bytes.len() as u64);
+    Ok((bytes, report))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn publish(
     scene: &Scene,
     path: &Path,
@@ -691,14 +554,35 @@ fn publish(
     notes: MaterialNotes,
     entities: EntityNotes,
     options: ExportOptions,
+    parallel: bool,
 ) -> Result<Value> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
+    let bin = Binary::Disk(BufWriter::new(tempfile::tempfile_in(dir)?));
+    let (mut doc, root) = assemble(scene, bin, stats, notes, entities, options, None, parallel)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let stats = doc.stats.take();
+    let out = tmp.as_file_mut();
+    doc.finish(root, |_| out)?;
+    let len = tmp.as_file().metadata()?.len();
+    if overwrite {
+        tmp.persist(path)?;
+    } else {
+        tmp.persist_noclobber(path)?;
+    }
+    Ok(stats.map_or(Value::Null, |s| s.report(path, len)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    scene: &Scene, bin: Binary, stats: Option<stats::Stats>, notes: MaterialNotes,
+    entities: EntityNotes, options: ExportOptions, shared: Option<&SharedMeshes>, parallel: bool,
+) -> Result<(Document, Value)> {
     let mut doc = Document {
-        bin: BufWriter::new(tempfile::tempfile_in(dir)?),
+        bin,
         size: 0,
         stats,
         views: vec![],
@@ -728,28 +612,38 @@ fn publish(
     }
     let mut meshes = Vec::new();
     let mut nodes = Vec::new();
-    for entity in scene.entities.values() {
-        if entity.geometry == [0; 16] || !exportable(entity) {
-            continue;
+    let jobs: Vec<_> = scene.entities.values()
+        .filter(|e| e.geometry != [0; 16] && exportable(e))
+        .filter_map(|entity| {
+            let raw = shared.and_then(|map| map.get(&entity.geometry));
+            let record = scene.meshes.get(&entity.geometry);
+            if raw.map(Arc::as_ref).or(record).is_some_and(|mesh| mesh.indices.is_empty()) {
+                None
+            } else {
+                Some((entity, record, raw))
+            }
+        }).collect();
+    // Bound temporary storage even when exporting large instanced scenes.
+    for batch in jobs.chunks(8) {
+        let mut prepared = (parallel && batch.len() > 1 && batch.iter().any(|&(_, mesh, raw)| {
+            raw.map(Arc::as_ref).or(mesh).is_some_and(|m| m.indices.len() >= 1024)
+        })).then(|| batch.par_iter().map(|job| build_job(scene, &doc, job)).collect::<Vec<_>>().into_iter());
+        for job @ (entity, record, _) in batch {
+            record.context("missing entity mesh")?;
+            let mut node = json!({"mesh":meshes.len()});
+            if let Some(name) = name(scene, entity)? {
+                node["name"] = json!(name);
+            }
+            if let Some(note) = doc.entities.get(&entity.id) && let Some(extras) = &note.node_extras {
+                node["extras"] = extras.clone();
+            }
+            let (slots, built) = match &mut prepared {
+                Some(results) => results.next().unwrap()?,
+                None => build_job(scene, &doc, job)?,
+            };
+            meshes.push(doc.mesh(scene, entity, slots, built)?);
+            nodes.push(node);
         }
-        let mesh = scene
-            .meshes
-            .get(&entity.geometry)
-            .context("missing entity mesh")?;
-        if mesh.indices.is_empty() {
-            continue;
-        }
-        let mut node = json!({"mesh":meshes.len()});
-        if let Some(name) = name(scene, entity)? {
-            node["name"] = json!(name);
-        }
-        if let Some(note) = doc.entities.get(&entity.id)
-            && let Some(extras) = &note.node_extras
-        {
-            node["extras"] = extras.clone();
-        }
-        meshes.push(doc.mesh(scene, entity, mesh)?);
-        nodes.push(node);
     }
     if !meshes.is_empty() {
         root["meshes"] = Value::Array(meshes);
@@ -776,16 +670,7 @@ fn publish(
     if !used.is_empty() {
         root["extensionsUsed"] = json!(used.into_iter().collect::<Vec<String>>());
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let stats = doc.stats.take();
-    doc.finish(root, tmp.as_file_mut())?;
-    let len = tmp.as_file().metadata()?.len();
-    if overwrite {
-        tmp.persist(path)?;
-    } else {
-        tmp.persist_noclobber(path)?;
-    }
-    Ok(stats.map_or(Value::Null, |s| s.report(path, len)))
+    Ok((doc, root))
 }
 #[cfg(test)]
 mod tests {
@@ -794,6 +679,71 @@ mod tests {
         MaterialGraph,
         shader::{Link, Node, Value as Param},
     };
+
+    #[test]
+    fn shared_parallel_export_matches_serial_bytes_and_report() -> Result<()> {
+        let mut full = Scene::default();
+        for id in [[11; 16], [12; 16]] {
+            full.materials.insert(id, MaterialGraph::principled([f32::from(id[0]) / 20.; 3]));
+        }
+        let mut mesh = Mesh {
+            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 1.]],
+            slots: vec![[11; 16], [12; 16]],
+            corner_normals: true,
+            ..Default::default()
+        };
+        for _ in 0..512 {
+            mesh.indices.extend([[0, 1, 2], [0, 2, 3]]);
+            mesh.tri_material.extend([1, 0]);
+            mesh.uv.extend([[0., 0.], [1., 0.], [1., 1.], [0.5, 0.], [1., 1.], [0., 1.]]);
+            mesh.normals.extend([[0., -0., 1.]; 3]);
+            mesh.normals.extend([[0., -0.70710677, 0.70710677]; 3]);
+        }
+        full.meshes.insert([1; 16], mesh.clone());
+        mesh.uv.clear();
+        full.meshes.insert([2; 16], mesh);
+        for (n, geometry) in [(1, 1), (2, 1), (3, 1), (4, 2)] {
+            let mut entity = Entity::new([n; 16]);
+            entity.geometry = [geometry; 16];
+            if n == 3 {
+                entity.transform[0] = -1.;
+                entity.transform[3] = 2.;
+                entity.override_slots = full.resources.raw(1, [[12; 16], [11; 16]].into_iter().flatten().collect())?;
+            }
+            full.entities.insert(entity.id, entity);
+        }
+        let mut shared = full.clone();
+        let streams = shared.meshes.iter_mut().map(|(&id, mesh)| {
+            let mut source = std::mem::take(mesh);
+            mesh.slots = std::mem::take(&mut source.slots);
+            (id, Arc::new(source))
+        }).collect::<BTreeMap<_, _>>();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.glb");
+        let serial = |scene: &Scene| publish(
+            scene, &path, true, Some(stats::Stats::default()), MaterialNotes::new(),
+            EntityNotes::new(), ExportOptions::default(), false,
+        );
+        let expected = serial(&full)?;
+        let initial_bounds = expected["bounds_yup"].clone();
+        let bytes = fs::read(&path)?;
+        for _ in 0..2 {
+            let (cached, report) = export_shared(&shared, &streams, &path)?;
+            assert_eq!(expected, report);
+            assert!(bytes == cached);
+        }
+
+        full.entities.get_mut(&[3; 16]).unwrap().transform[3] = -4.;
+        shared.entities.get_mut(&[3; 16]).unwrap().transform[3] = -4.;
+        let expected = serial(&full)?;
+        let moved_bytes = fs::read(&path)?;
+        assert_ne!(expected["bounds_yup"], initial_bounds);
+        assert_ne!(moved_bytes, bytes);
+        let (cached, report) = export_shared(&shared, &streams, &path)?;
+        assert_eq!(expected, report);
+        assert!(moved_bytes == cached);
+        Ok(())
+    }
 
     #[test]
     fn snapshot_overrides_and_uv_seams_survive_export() -> Result<()> {

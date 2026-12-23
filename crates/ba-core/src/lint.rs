@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use ba_scene_graph::{Entity, Id, MaterialGraph, NULL, Snapshot, shader::Value as ShaderValue};
 use glam::{DVec2, DVec3};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::SQRT_2;
 use std::path::Path;
 
@@ -19,10 +19,7 @@ pub fn lint(blend: &Path, options: &Value) -> Result<Value> {
     let mut store = SceneStore::new(empty);
     let loaded = load_blend_to_store(blend, &mut store)
         .with_context(|| format!("load {}", blend.display()))?;
-    let snapshot = store
-        .pin(loaded.revision)
-        .context("missing imported revision")?;
-    Ok(analyze(&snapshot, options))
+    Ok(analyze(loaded.sidecar.original(), options))
 }
 
 struct MeshData {
@@ -30,9 +27,6 @@ struct MeshData {
     points: Vec<DVec3>,
     tris: Vec<[usize; 3]>,
     bounds: (DVec3, DVec3),
-    slot_graphs: Vec<Option<MaterialGraph>>,
-    tri_material: Vec<u32>,
-    uv: Option<Vec<[DVec2; 3]>>,
 }
 
 impl MeshData {
@@ -96,13 +90,12 @@ fn uv_nodes(graph: &MaterialGraph) -> (bool, bool) {
     (checks, texture)
 }
 
-fn effective_slots(s: &Snapshot, e: &Entity, view_slots: &[Id]) -> Vec<Id> {
+fn effective_slots<'a>(s: &'a Snapshot, e: &Entity, view_slots: &'a [Id]) -> &'a [Id] {
     if e.override_slots == NULL {
-        view_slots.to_vec()
+        view_slots
     } else {
         s.bytes(e.override_slots)
-            .map(|b| b.as_chunks::<16>().0.to_vec())
-            .unwrap_or_else(|| view_slots.to_vec())
+            .map_or(view_slots, |b| b.as_chunks::<16>().0)
     }
 }
 
@@ -110,6 +103,7 @@ fn analyze(s: &Snapshot, options: &Value) -> Value {
     let frame = i64::from(s.root_record().frame);
     let mut findings: BTreeMap<(Vec<String>, &'static str), Finding> = BTreeMap::new();
     let mut meshes = Vec::new();
+    let mut material_uv = HashMap::new();
 
     for e in scene::entities(s) {
         if e.visibility == 0 || e.geometry == [0; 16] {
@@ -150,42 +144,23 @@ fn analyze(s: &Snapshot, options: &Value) -> Value {
                 hi = hi.max(points[i]);
             }
         }
-        let slots = effective_slots(s, &e, view.slots);
-        let slot_graphs: Vec<_> = slots.iter().map(|id| s.material(*id)).collect();
-        let tri_material: Vec<u32> = view
-            .tri_material
-            .iter()
-            .map(|row| u32::from_le_bytes(*row))
-            .collect();
-        let uv = view.uv.and_then(|raw| {
-            if raw.len() != view.indices.len() * 3 {
-                return None;
-            }
-            let mut out = Vec::with_capacity(view.indices.len());
-            for tri in 0..view.indices.len() {
-                let mut corners = [[0.; 2]; 3];
-                for (k, corner) in corners.iter_mut().enumerate() {
-                    let row = raw[tri * 3 + k];
-                    *corner = [
-                        f32::from_le_bytes(row[0..4].try_into().ok()?) as f64,
-                        f32::from_le_bytes(row[4..8].try_into().ok()?) as f64,
-                    ];
-                }
-                out.push(corners.map(DVec2::from_array));
-            }
-            Some(out)
-        });
         let mesh = MeshData {
             name: name(s, &e),
             points,
             tris,
             bounds: (lo, hi),
-            slot_graphs,
-            tri_material,
-            uv,
         };
         if options["profile"] != "geometry_only" {
-            check_uv(&mesh, &mut findings);
+            let slots = effective_slots(s, &e, view.slots);
+            let slot_uv: Vec<_> = slots.iter().map(|&id| {
+                *material_uv.entry(id).or_insert_with(|| {
+                    s.material(id).as_ref().map_or((true, false), uv_nodes)
+                })
+            }).collect();
+            let uv = view.uv
+                .filter(|raw| raw.len() == view.indices.len() * 3)
+                .map(|raw| raw.as_chunks::<3>().0);
+            check_uv(&mesh, &slot_uv, view.tri_material, uv, &mut findings);
         }
         meshes.push(mesh);
     }
@@ -273,22 +248,21 @@ fn record(
         });
 }
 
-fn check_uv(mesh: &MeshData, findings: &mut BTreeMap<(Vec<String>, &'static str), Finding>) {
-    let slot_check: Vec<bool> = mesh
-        .slot_graphs
-        .iter()
-        .map(|g| g.as_ref().is_none_or(|g| uv_nodes(g).0))
-        .collect();
-    let needs_uv = mesh.slot_graphs.iter().flatten().any(|g| uv_nodes(g).1);
-    let checked = |i: usize| -> bool {
-        mesh.tri_material
-            .get(i)
-            .and_then(|m| slot_check.get(*m as usize))
-            .copied()
-            .unwrap_or(true)
+fn check_uv(
+    mesh: &MeshData,
+    slot_uv: &[(bool, bool)],
+    tri_material: &[[u8; 4]],
+    uv: Option<&[[[u8; 8]; 3]]>,
+    findings: &mut BTreeMap<(Vec<String>, &'static str), Finding>,
+) {
+    let slot = |i| tri_material.get(i).copied().map(u32::from_le_bytes);
+    let checked = |i| {
+        slot(i)
+            .and_then(|m| slot_uv.get(m as usize))
+            .is_none_or(|s| s.0)
     };
-    let Some(uv) = &mesh.uv else {
-        if needs_uv {
+    let Some(uv) = uv else {
+        if slot_uv.iter().any(|s| s.1) {
             record(
                 findings,
                 vec![mesh.name.clone()],
@@ -311,7 +285,15 @@ fn check_uv(mesh: &MeshData, findings: &mut BTreeMap<(Vec<String>, &'static str)
             continue;
         }
         let tri = mesh.triangle(i);
-        let corner_uv = uv.get(i).copied().unwrap_or([DVec2::ZERO; 3]);
+        let corner_uv = uv.get(i).map_or([DVec2::ZERO; 3], |tri| {
+            tri.map(|row| {
+                let (u, v) = row.split_at(4);
+                DVec2::new(
+                    f64::from(f32::from_le_bytes(u.try_into().unwrap())),
+                    f64::from(f32::from_le_bytes(v.try_into().unwrap())),
+                )
+            })
+        });
         if tri.iter().any(|v| !v.is_finite()) || corner_uv.iter().any(|v| !v.is_finite()) {
             continue;
         }
@@ -321,7 +303,7 @@ fn check_uv(mesh: &MeshData, findings: &mut BTreeMap<(Vec<String>, &'static str)
         *metric = Some((ratio, signed));
         if signed.abs() > 0. {
             groups
-                .entry(mesh.tri_material.get(i).copied().unwrap_or(0))
+                .entry(slot(i).unwrap_or(0))
                 .or_default()
                 .push(signed.abs());
         }
@@ -398,8 +380,7 @@ fn check_uv(mesh: &MeshData, findings: &mut BTreeMap<(Vec<String>, &'static str)
                 json!({"ratio": ratio}),
             );
         }
-        let slot = mesh.tri_material.get(i).copied().unwrap_or(0);
-        let median = medians.get(&slot).copied().unwrap_or(0.);
+        let median = medians.get(&slot(i).unwrap_or(0)).copied().unwrap_or(0.);
         if median > 0. {
             let density = signed.abs();
             let deviation = if density >= median {

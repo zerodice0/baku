@@ -10,16 +10,26 @@ pub(crate) fn faces(doc: &Document, name: &str) -> Result<Option<Vec<Vec<u32>>>>
     let Some(s) = named(&doc.studio["objects"], name) else {
         return Ok(None);
     };
-    let Some(value) = s.get("faces").filter(|v| !v.is_null()) else {
+    if s["faces"].is_null() {
         return Ok(None);
-    };
-    let faces: Vec<Vec<u32>> = serde_json::from_value(value.clone())?;
+    }
     let mesh = &doc
         .meshes
         .iter()
         .find(|m| m.name == name)
         .context("missing polygon mesh")?
         .geometry;
+    object_faces(mesh, Some(s))
+}
+
+pub(crate) fn object_faces(
+    mesh: &Geometry,
+    record: Option<&Value>,
+) -> Result<Option<Vec<Vec<u32>>>> {
+    let Some(value) = record.and_then(|r| r.get("faces")).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let faces: Vec<Vec<u32>> = serde_json::from_value(value.clone())?;
     ensure!(
         faces.iter().all(
             |face| face.len() >= 3 && face.iter().all(|&i| (i as usize) < mesh.positions.len())
@@ -84,7 +94,7 @@ pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<Option<
         polygons.push(f.to_vec());
     }
     ensure!(indices.len() <= 2_000_000, "evaluated modifier too large");
-    object.geometry = Geometry { positions, indices };
+    object.geometry = Geometry { positions, indices }.into();
     Ok(Some(json!({"faces":polygons})))
 }
 pub(crate) const CUBE: [[u32; 4]; 6] = [

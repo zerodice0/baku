@@ -6,12 +6,13 @@
 //! session IDs or ID names. Neither contains BHeads, geometry or a scene graph.
 //! All references, arrays, lists, shader connections and IDs are constructed here.
 use crate::{
-    Block, Compression, Dna, Error, Header, Result, compression, write_mesh, write_shader,
+    Blend, Block, Compression, Dna, Error, Header, Result, compression, write_mesh, write_shader,
 };
-pub use crate::{write_mesh::Geometry, write_shader::Shader};
+pub use crate::{write_mesh::{Geometry, PreparedGeometry}, write_shader::Shader};
+use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
-    rc::Rc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Debug, Clone)]
@@ -84,6 +85,31 @@ impl Scene {
         mode: Compression,
         data_names: &[Option<String>],
     ) -> Result<Vec<u8>> {
+        let (raw, _, _) = self.encode_shared_raw(data_names, &[], true)?;
+        match mode {
+            Compression::Raw => Ok(raw),
+            Compression::Zstd => compression::encode(&raw, mode),
+        }
+    }
+
+    /// Construct an indexed document. A supplied cache slot belongs to the
+    /// immutable geometry (including UVs, faces and per-face material indices).
+    /// A filled slot may replace its corresponding raw geometry entirely.
+    pub fn encode_shared_document(
+        &self,
+        data_names: &[Option<String>],
+        cache: &[Option<Arc<OnceLock<PreparedGeometry>>>],
+    ) -> Result<Blend<'static>> {
+        let (raw, dna, block_count) = self.encode_shared_raw(data_names, cache, true)?;
+        Blend::from_writer(raw, dna, block_count)
+    }
+
+    fn encode_shared_raw(
+        &self,
+        data_names: &[Option<String>],
+        cache: &[Option<Arc<OnceLock<PreparedGeometry>>>],
+        parallel: bool,
+    ) -> Result<(Vec<u8>, Arc<Dna>, usize)> {
         if self.materials.len() > i16::MAX as usize || self.lens <= 0. || self.energy < 0. {
             return Err(Error::Invalid("invalid scene parameters"));
         }
@@ -149,29 +175,45 @@ impl Scene {
             lamp.floats(field, &[c])?
         }
         w.emit("LA", data[1], lamp);
-        for (group, (name, canonical, users)) in groups.iter().enumerate() {
+        let prepare = |&(_, canonical, _): &(String, usize, usize)| {
+            let cached = cache.get(canonical).and_then(Option::as_deref);
+            if let Some(geometry) = cached.and_then(OnceLock::get) {
+                if geometry.material_count != materials.len() {
+                    return Err(Error::Invalid("mesh cache material count changed"));
+                }
+                return Ok(std::borrow::Cow::Borrowed(geometry));
+            }
+            let geometry = write_mesh::prepare(&self.meshes[canonical].geometry, materials.len())?;
+            if let Some(slot) = cached {
+                Ok(std::borrow::Cow::Borrowed(slot.get_or_init(|| geometry)))
+            } else {
+                Ok(std::borrow::Cow::Owned(geometry))
+            }
+        };
+        // Prepare only the canonical datablocks; emit addresses and consume
+        // errors in exactly the original first-use order.
+        let mut prepared = (parallel && groups.len() > 1
+            && groups.iter().any(|&(_, i, _)| self.meshes[i].geometry.corner_verts.len() >= 1024))
+            .then(|| groups.par_iter().map(prepare).collect::<Vec<_>>().into_iter());
+        for (group, item @ (name, _, users)) in groups.iter().enumerate() {
             let id = data[2 + group];
-            write_mesh::emit(
-                &mut w,
-                id,
-                name,
-                &self.meshes[*canonical].geometry,
-                &materials,
-            )?;
-            let users = i32::try_from(*users).map_err(|_| Error::Invalid("too many mesh users"))?;
-            w.patch_int(id, "id.us", users)?;
+            let geometry = match &mut prepared {
+                Some(results) => results.next().unwrap(),
+                None => prepare(item),
+            }?;
+            write_mesh::emit(&mut w, id, name, &geometry, &materials, *users)?;
         }
         write_shader::world(&mut w, world, self.world_color)?;
         for (shader, id) in self.materials.iter().zip(materials) {
             write_shader::emit(&mut w, id, shader)?;
         }
-        w.finish(mode)
+        w.finish()
     }
 }
 
 /// Only internal records from the pinned, validated schema reach the emitter.
 pub(crate) struct Record {
-    dna: Rc<Dna>,
+    dna: Arc<Dna>,
     sdna: usize,
     bytes: Vec<u8>,
 }
@@ -255,18 +297,34 @@ impl Record {
     }
 }
 
-pub(crate) struct Writer {
-    header: Header,
-    dna: Rc<Dna>,
-    defaults: HashMap<usize, Vec<u8>>,
-    next: u64,
-    blocks: Vec<(Block, Vec<u8>)>,
+enum Payload {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
 }
-impl Writer {
-    fn new() -> Result<Self> {
+
+impl Payload {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+struct Schema {
+    header: Header,
+    dna: Arc<Dna>,
+    defaults: HashMap<usize, Vec<u8>>,
+    encoded_dna: Arc<Vec<u8>>,
+}
+
+static SCHEMA: OnceLock<Schema> = OnceLock::new();
+
+impl Schema {
+    fn load() -> Result<Self> {
         let header = Header::parse(b"BLENDER17-01v0503")?;
         let bytes = compression::decode(include_bytes!("dna.bin.gz"), 1 << 20)?;
-        let dna = Rc::new(Dna::parse(&bytes, header)?);
+        let dna = Arc::new(Dna::parse(&bytes, header)?);
         let bytes = compression::decode(include_bytes!("defaults.bin.gz"), 1 << 20)?;
         let mut rest = &bytes[..];
         let mut defaults = HashMap::new();
@@ -279,13 +337,27 @@ impl Writer {
             defaults.insert(key, rest[4..4 + n].to_vec());
             rest = &rest[4 + n..];
         }
-        Ok(Self {
-            header,
-            dna,
-            defaults,
-            next: 0x1000,
-            blocks: vec![],
-        })
+        let encoded_dna = Arc::new(dna.encode()?);
+        Ok(Self { header, dna, defaults, encoded_dna })
+    }
+}
+
+pub(crate) struct Writer {
+    schema: &'static Schema,
+    next: u64,
+    blocks: Vec<(Block, Payload)>,
+}
+
+impl Writer {
+    fn new() -> Result<Self> {
+        let schema = match SCHEMA.get() {
+            Some(schema) => schema,
+            None => {
+                let schema = Schema::load()?;
+                SCHEMA.get_or_init(|| schema)
+            }
+        };
+        Ok(Self { schema, next: 0x1000, blocks: vec![] })
     }
     pub(crate) fn alloc(&mut self) -> u64 {
         self.next += 16;
@@ -295,23 +367,15 @@ impl Writer {
         (0..n).map(|_| self.alloc()).collect()
     }
     pub(crate) fn record(&self, ty: &str) -> Result<Record> {
-        let sdna = self
-            .dna
-            .find(ty)
-            .ok_or(Error::Invalid("missing writer type"))?;
-        let size = self.dna.structure(sdna).unwrap().size;
-        let bytes = self
-            .defaults
-            .get(&sdna)
-            .cloned()
-            .unwrap_or_else(|| vec![0; size]);
-        Ok(Record {
-            dna: self.dna.clone(),
-            sdna,
-            bytes,
-        })
+        let sdna = self.schema.dna.find(ty).ok_or(Error::Invalid("missing writer type"))?;
+        let size = self.schema.dna.structure(sdna).unwrap().size;
+        let bytes = self.schema.defaults.get(&sdna).cloned().unwrap_or_else(|| vec![0; size]);
+        Ok(Record { dna: self.schema.dna.clone(), sdna, bytes })
     }
     fn push(&mut self, key: &str, old: u64, sdna: usize, count: usize, bytes: Vec<u8>) {
+        self.push_payload(key, old, sdna, count, Payload::Owned(bytes));
+    }
+    fn push_payload(&mut self, key: &str, old: u64, sdna: usize, count: usize, payload: Payload) {
         let mut code = [0; 4];
         code[..key.len()].copy_from_slice(key.as_bytes());
         self.blocks.push((
@@ -320,10 +384,10 @@ impl Writer {
                 old,
                 sdna,
                 count,
-                len: bytes.len(),
+                len: payload.bytes().len(),
                 start: 0,
             },
-            bytes,
+            payload,
         ));
     }
     pub(crate) fn emit(&mut self, code: &str, id: u64, record: Record) {
@@ -336,7 +400,7 @@ impl Writer {
     }
     pub(crate) fn fill(&mut self, slot: usize, record: Record) {
         debug_assert_eq!(self.blocks[slot].0.sdna, record.sdna);
-        self.blocks[slot].1 = record.bytes;
+        self.blocks[slot].1 = Payload::Owned(record.bytes);
     }
     pub(crate) fn raw(&mut self, bytes: Vec<u8>) -> u64 {
         if bytes.is_empty() {
@@ -344,6 +408,14 @@ impl Writer {
         }
         let id = self.alloc();
         self.push("DATA", id, 0, 1, bytes);
+        id
+    }
+    pub(crate) fn raw_shared(&mut self, bytes: Arc<Vec<u8>>) -> u64 {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let id = self.alloc();
+        self.push_payload("DATA", id, 0, 1, Payload::Shared(bytes));
         id
     }
     pub(crate) fn array(&mut self, records: Vec<Record>) -> Result<u64> {
@@ -542,55 +614,22 @@ impl Writer {
         self.fill(slot, ob);
         Ok(())
     }
-    /// Replace one integer field of an already emitted record.
-    fn patch_int(&mut self, old: u64, path: &str, value: i32) -> Result<()> {
-        let dna = self.dna.clone();
-        let (block, bytes) = self
-            .blocks
-            .iter_mut()
-            .find(|(block, _)| block.old == old)
-            .ok_or(Error::Invalid("missing emitted record"))?;
-        let mut index = block.sdna;
-        let mut base = 0usize;
-        let segments = path.split('.').collect::<Vec<_>>();
-        for (position, key) in segments.iter().enumerate() {
-            let f = dna.field(index, key).ok_or(Error::Invalid("unknown writer field"))?;
-            base += f.offset;
-            if position + 1 == segments.len() {
-                let dst = bytes
-                    .get_mut(base..base + f.size)
-                    .ok_or(Error::Invalid("field outside record"))?;
-                let fits = match dst.len() {
-                    1 => i8::try_from(value).is_ok(),
-                    2 => i16::try_from(value).is_ok(),
-                    4 | 8 => true,
-                    _ => false,
-                };
-                if !fits {
-                    return Err(Error::Invalid("wrong integer width"));
-                }
-                dst.copy_from_slice(&i64::from(value).to_le_bytes()[..dst.len()]);
-                return Ok(());
-            }
-            index = dna
-                .find(dna.type_name(f.ty))
-                .ok_or(Error::Invalid("not a struct"))?;
-        }
-        Err(Error::Invalid("unknown writer field"))
-    }
-    fn finish(mut self, mode: Compression) -> Result<Vec<u8>> {
+    fn finish(mut self) -> Result<(Vec<u8>, Arc<Dna>, usize)> {
         let id = self.alloc();
-        self.push("DNA1", id, 0, 1, self.dna.encode()?);
+        self.push_payload("DNA1", id, 0, 1, Payload::Shared(self.schema.encoded_dna.clone()));
         self.push("ENDB", 0, 0, 0, vec![]);
-        let mut out = self.header.encode()?;
-        for (block, bytes) in self.blocks {
-            out.extend(block.encode(self.header)?);
-            out.extend(bytes);
+        let header = self.schema.header;
+        let mut out = header.encode()?;
+        let extra = self.blocks.iter().try_fold(0usize, |size, (block, _)| {
+            size.checked_add(header.block_size())?.checked_add(block.len)
+        }).ok_or(Error::Invalid("blend too large"))?;
+        out.try_reserve_exact(extra).map_err(|_| Error::Invalid("blend too large"))?;
+        let block_count = self.blocks.len();
+        for (block, payload) in self.blocks {
+            out.extend(block.encode(header)?);
+            out.extend_from_slice(payload.bytes());
         }
-        match mode {
-            Compression::Raw => Ok(out),
-            Compression::Zstd => compression::encode(&out, mode),
-        }
+        Ok((out, self.schema.dna.clone(), block_count))
     }
 }
 
@@ -598,6 +637,48 @@ impl Writer {
 mod tests {
     use super::*;
     use crate::Blend;
+
+    #[test]
+    fn prepared_parallel_blend_matches_serial_bytes() -> Result<()> {
+        let mut geometry = Geometry { face_offsets: vec![0], ..Default::default() };
+        for i in 0..400 {
+            let n = geometry.positions.len() as i32;
+            let x = i as f32;
+            geometry.positions.extend([[x, 0., 0.], [x, 1., 0.], [x, 0., 1.]]);
+            geometry.edges.push([n + 1, n]);
+            geometry.corner_verts.extend([n, n + 1, n + 2]);
+            geometry.face_offsets.push(n + 3);
+            geometry.uvs.extend([[0., 0.], [1., 0.], [0., 1.]]);
+            geometry.material_indices.push(i % 2);
+        }
+        let mut plain = geometry.clone();
+        plain.uvs.clear();
+        let mut scene = Scene {
+            materials: vec![
+                Shader { name: "Paint".into(), ..Default::default() },
+                Shader { name: "Clay".into(), ..Default::default() },
+            ],
+            meshes: vec![
+                MeshObject { name: "One".into(), geometry, ..Default::default() },
+                MeshObject { name: "Instance".into(), transform: Transform { location: [2., 3., 4.], ..Default::default() }, ..Default::default() },
+                MeshObject { name: "Plain".into(), geometry: plain, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let names = [Some("One".into()), Some("One".into()), None];
+        let (serial, _, _) = scene.encode_shared_raw(&names, &[], false)?;
+        let cache = [Some(Arc::new(OnceLock::new())), None, Some(Arc::new(OnceLock::new()))];
+        let cold = scene.encode_shared_document(&names, &cache)?;
+        assert!(cold.as_bytes() == serial);
+        let file = Blend::parse(&serial)?;
+        let mut meshes = file.mesh_buffers();
+        assert_eq!(meshes.next().transpose()?.unwrap().edges.items[0], [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(meshes.next().transpose()?.unwrap().uvs.is_none());
+        scene.meshes[0].geometry = Geometry::default();
+        scene.meshes[2].geometry = Geometry::default();
+        assert!(scene.encode_shared_document(&names, &cache)?.as_bytes() == serial);
+        Ok(())
+    }
 
     #[test]
     fn shared_mesh_objects_emit_one_mesh_with_user_count() {

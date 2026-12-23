@@ -882,8 +882,7 @@ mod tests {
             "#}),
         )
         .unwrap();
-        let session = crate::graph::session(&draft.doc).unwrap();
-        let head = session.head();
+        let head = crate::graph::session(&draft.doc).unwrap();
         let proto = head.entity(crate::graph::stable_id(0x10, 0)).unwrap();
         let first = head.entity(crate::graph::stable_id(0x10, 1)).unwrap();
         let second = head.entity(crate::graph::stable_id(0x10, 2)).unwrap();

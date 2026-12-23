@@ -424,7 +424,7 @@ pub(super) fn fluid(draft: &mut Draft, p: &Value) -> Result<Value> {
         indices,
     };
     let res_obj = if let Some(existing) = draft.doc.meshes.iter_mut().find(|m| m.name == out_name) {
-        existing.geometry = geom;
+        existing.geometry = geom.into();
         existing.transform = Transform::default();
         draft.dirty = true;
         json!({"object": out_name, "replaced": true})

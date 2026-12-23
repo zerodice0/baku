@@ -1580,7 +1580,7 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
     temp.meshes.push(Object {
         name: "__modifier_operand".into(),
         transform: Transform::default(),
-        geometry: operand_geometry,
+        geometry: operand_geometry.into(),
         material: None,
     });
     let params = serde_json::json!({
@@ -1596,11 +1596,11 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
                 doc.meshes[target_index].geometry = original_base;
                 return Err(error);
             }
-            doc.meshes[target_index].geometry = geometry;
+            doc.meshes[target_index].geometry = geometry.into();
             Ok(())
         }
         Ok(None) => {
-            doc.meshes[target_index].geometry = Geometry::default();
+            doc.meshes[target_index].geometry = Default::default();
             Ok(())
         }
         Err(error) => {
@@ -1615,7 +1615,7 @@ fn apply_plan(doc: &mut Document, index: usize, plan: Plan) -> Result<()> {
     let result = execute_plan(&geometry, plan);
     match result {
         Ok(output) => {
-            doc.meshes[index].geometry = output;
+            doc.meshes[index].geometry = output.into();
             Ok(())
         }
         Err(error) => {
@@ -1794,7 +1794,7 @@ mod tests {
         doc.meshes.push(Object {
             name: name.into(),
             transform,
-            geometry,
+            geometry: geometry.into(),
             material: None,
         });
         doc
@@ -1842,13 +1842,13 @@ mod tests {
         doc.meshes.push(Object {
             name: "Base".into(),
             transform: target_transform.clone(),
-            geometry: cube(2.0),
+            geometry: cube(2.0).into(),
             material: None,
         });
         doc.meshes.push(Object {
             name: "Tool".into(),
             transform: operand_transform,
-            geometry: cube(2.0),
+            geometry: cube(2.0).into(),
             material: None,
         });
         let tool_before = doc.meshes[1].geometry.clone();
@@ -1882,7 +1882,7 @@ mod tests {
         doc.meshes.push(Object {
             name: "Base".into(),
             transform: Transform::default(),
-            geometry: cube(2.0),
+            geometry: cube(2.0).into(),
             material: None,
         });
         doc.meshes.push(Object {
@@ -1891,7 +1891,7 @@ mod tests {
                 location: [1.0, 0.0, 0.0],
                 ..Default::default()
             },
-            geometry: cube(2.0),
+            geometry: cube(2.0).into(),
             material: None,
         });
         apply(

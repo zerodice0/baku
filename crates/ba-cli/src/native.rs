@@ -10,7 +10,8 @@ mod spatial;
 mod store;
 pub(crate) mod warm;
 
-use crate::{client, error::CliError, output, session};
+use crate::{client, error::CliError, output, resident, session};
+pub(crate) use document::RENDER_SELECTION;
 use anyhow::{Context, Result, ensure};
 use ba_cli::args::Globals;
 use ba_core::route::{self, Capabilities, Requirement, Route};
@@ -111,8 +112,21 @@ fn worker_stamp(binary: &Path) -> Option<(u64, String)> {
     Some((meta.len(), mtime))
 }
 
+type WorkerProbe = (PathBuf, (u64, String), Value);
+
+thread_local! {
+    static WORKER_PROBE: std::cell::RefCell<Option<WorkerProbe>> = const { std::cell::RefCell::new(None) };
+}
+
 fn read_worker_cache(binary: &Path) -> Option<Value> {
-    let (size, mtime) = worker_stamp(binary)?;
+    let stamp = worker_stamp(binary)?;
+    if let Some(cached) = WORKER_PROBE.with_borrow(|probe| {
+        let (path, previous, value) = probe.as_ref()?;
+        (path == binary && previous == &stamp).then(|| value.clone())
+    }) {
+        return Some(cached);
+    }
+    let (size, mtime) = stamp;
     let cache_file = worker_probe_cache_file();
     let raw = match fs::read(&cache_file) {
         Ok(raw) => raw,
@@ -136,10 +150,15 @@ fn read_worker_cache(binary: &Path) -> Option<Value> {
         }
     };
     let path_str = binary.to_string_lossy();
-    (cached["path"].as_str() == Some(path_str.as_ref())
+    if cached["path"].as_str() == Some(path_str.as_ref())
         && cached["size"].as_u64() == Some(size)
-        && cached["mtime_ns"].as_str() == Some(mtime.as_str()))
-    .then_some(cached)
+        && cached["mtime_ns"].as_str() == Some(mtime.as_str())
+    {
+        WORKER_PROBE.set(Some((binary.to_owned(), (size, mtime), cached.clone())));
+        Some(cached)
+    } else {
+        None
+    }
 }
 
 fn cached_worker_devices(binary: &Path) -> Option<Vec<String>> {
@@ -257,6 +276,7 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
             anyhow::bail!("{err}");
         }
     }
+    let before = worker_stamp(binary);
     let probe = std::process::Command::new(binary)
         .args(["--version", "--features"])
         .output()
@@ -286,8 +306,8 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
         }
         Err(e) => (Err(format!("{e:#}")), vec!["CPU".to_owned()]),
     };
-    if let Some((size, mtime)) = worker_stamp(binary)
-        && cache_file.parent().is_some_and(Path::is_dir)
+    if let Some((size, mtime)) = before
+        && worker_stamp(binary).as_ref().is_some_and(|after| after.0 == size && after.1 == mtime)
     {
         let record = match &verdict {
             Ok(()) => {
@@ -297,16 +317,19 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
                 json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": false, "error": err, "devices": &devices})
             }
         };
-        match serde_json::to_vec(&record)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| write_atomic(&cache_file, &bytes))
-        {
-            Ok(()) => {}
-            Err(error) => eprintln!(
-                "ba: warning: could not write {}: {error:#}",
-                cache_file.display()
-            ),
+        if cache_file.parent().is_some_and(Path::is_dir) {
+            match serde_json::to_vec(&record)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| write_atomic(&cache_file, &bytes))
+            {
+                Ok(()) => {}
+                Err(error) => eprintln!(
+                    "ba: warning: could not write {}: {error:#}",
+                    cache_file.display()
+                ),
+            }
         }
+        WORKER_PROBE.set(Some((binary.to_owned(), (size, mtime), record)));
     }
     verdict.map_err(anyhow::Error::msg)
 }
@@ -330,13 +353,30 @@ pub fn run_script(dir: &Path, p: &Value) -> Result<Value> {
     script::run(dir, p)
 }
 
-pub fn run_render(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
-    let _guard = lock(dir)?;
-    let binary = worker()?.context(
+fn run_worker() -> Result<PathBuf> {
+    worker()?.context(
         "error[BA403]: ba-cycles-worker not found | help: install ba-cycles-worker or set BA_CYCLES_WORKER=/path/to/ba-cycles-worker",
-    )?;
+    )
+}
+
+pub fn run_render(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
+    run_render_in(dir, dir, cmd, p)
+}
+
+pub(crate) fn run_render_in(renderer_dir: &Path, dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
+    let _guard = lock(dir)?;
+    let binary = run_worker()?;
     let (blend, params, camera) = document::render_job(dir, cmd, p)?;
-    warm::run(dir, &binary, &blend, cmd, params, camera)
+    warm::run(renderer_dir, &binary, &blend, cmd, params, camera)
+}
+
+pub(crate) fn render_staged_with_selection(
+    renderer_dir: &Path, staged: &mut ba_native_script::Staged, settings_dir: &Path,
+    cmd: &str, p: &Value, state: Value,
+) -> Result<Value> {
+    let binary = run_worker()?;
+    let (blend, params, camera) = document::render_job_with_selection(staged, settings_dir, cmd, p, state)?;
+    warm::run(renderer_dir, &binary, &blend, cmd, params, camera)
 }
 
 pub fn run_export(dir: &Path, cmd: &str, path: &Path) -> Result<Value> {
@@ -391,8 +431,6 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             "an edit project requires ba-daemon for scene checkout and lineage validation",
         ));
     }
-    let mut request = Request::new(cmd, p.clone());
-    request.extensions = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let verified = match cmd {
         "session.info" | "session.ping" | "session.reset" => Requirement::Lifecycle,
         "session.open" | "session.save" => Requirement::NativeDocument,
@@ -417,15 +455,17 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         cmd,
         "bake" | "snapshot.list" | "fluid.solve" | "fluid.presets" | "cloth.presets"
     );
-    if !skip_classify
-        && let Route::CompilerFallback { reason } = route::classify(
+    if !skip_classify {
+        let mut request = Request::new(cmd, p.clone());
+        if cmd == "script.run" {
+            request.extensions = ba_ext::env_extensions_project().map(|p| p.display().to_string());
+        }
+        if let Route::CompilerFallback { reason } = route::classify(
             &request,
-            &Capabilities {
-                verified: Some(verified),
-            },
-        )?
-    {
-        return Err(fallback(format!("{cmd} requires ba-daemon ({reason:?})")));
+            &Capabilities { verified: Some(verified) },
+        )? {
+            return Err(fallback(format!("{cmd} requires ba-daemon ({reason:?})")));
+        }
     }
     match cmd {
         "session.info" | "session.ping" => {
@@ -510,15 +550,23 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
 }
 
 fn directory(g: &Globals) -> PathBuf {
-    session::runtime_root(g)
-        .join("native")
-        .join(format!("session-{}", g.session_name()))
+    directory_at(&session::runtime_root(g), &g.session_name())
+}
+
+fn directory_at(root: &Path, name: &str) -> PathBuf {
+    root.join("native").join(format!("session-{name}"))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_inner(path, bytes, true)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
     file.write_all(bytes)?;
-    file.as_file().sync_all()?;
+    if durable {
+        file.as_file().sync_all()?;
+    }
     file.persist(path)?;
     Ok(())
 }
@@ -541,20 +589,26 @@ impl Drop for ActiveStatusGuard {
     }
 }
 
-fn try_lock(dir: &Path) -> Result<Option<File>> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+fn open_lock(dir: &Path) -> Result<File> {
+    let path = dir.join("routing.lock");
+    let open = || File::options().read(true).write(true).create(true).truncate(false).open(&path);
+    match open() {
+        Ok(file) => Ok(file),
+        Err(_) => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(dir)?;
+            Ok(open()?)
+        }
     }
-    builder.recursive(true).create(dir)?;
-    let guard = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("routing.lock"))?;
+}
+
+fn try_lock(dir: &Path) -> Result<Option<File>> {
+    let guard = open_lock(dir)?;
     match guard.try_lock() {
         Ok(()) => Ok(Some(guard)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -562,20 +616,8 @@ fn try_lock(dir: &Path) -> Result<Option<File>> {
     }
 }
 
-fn lock(dir: &Path) -> Result<File> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(dir)?;
-    let guard = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("routing.lock"))?;
+pub(crate) fn lock(dir: &Path) -> Result<File> {
+    let guard = open_lock(dir)?;
     guard.lock()?;
     Ok(guard)
 }
@@ -592,7 +634,7 @@ fn write_active_core_status(
     info["running"] = json!({ "command": running_cmd });
     let snap = status_snapshot_path(dir);
     let bytes = serde_json::to_vec(&info).ok()?;
-    write_atomic(&snap, &bytes).ok()?;
+    write_atomic_inner(&snap, &bytes, false).ok()?;
     Some(ActiveStatusGuard(snap))
 }
 
@@ -639,14 +681,18 @@ fn native_snapshot_rows(dir: &Path) -> Result<(Vec<Value>, Option<String>)> {
                 .context("snapshot.list returned a non-string snapshot name")
         })
         .collect::<Result<_>>()?;
+    if names.is_empty() {
+        return Ok((Vec::new(), None));
+    }
     let live_path = dir.join("scene.bin");
-    let live = match fs::read(&live_path) {
-        Ok(bytes) => Some(bytes),
+    let live_len = match fs::metadata(&live_path) {
+        Ok(meta) => Some(meta.len()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", live_path.display()));
         }
     };
+    let mut live = None;
     let snap_dir = dir.join("snapshots");
     let mut rows = Vec::with_capacity(names.len());
     for name in names {
@@ -673,13 +719,16 @@ fn native_snapshot_rows(dir: &Path) -> Result<(Vec<Value>, Option<String>)> {
             }
         };
         let bytes = bin_meta.as_ref().map_or(json_meta.len(), |meta| meta.len());
-        let matches_live = match (&live, &bin_meta) {
-            (Some(live), Some(meta)) if meta.len() == live.len() as u64 => {
-                let bin = fs::read(&bin_path)
-                    .with_context(|| format!("reading snapshot {}", bin_path.display()))?;
-                bin == *live
+        let matches_live = if bin_meta.as_ref().is_some_and(|meta| Some(meta.len()) == live_len) {
+            if live.is_none() {
+                live = Some(fs::read(&live_path)
+                    .with_context(|| format!("reading {}", live_path.display()))?);
             }
-            _ => false,
+            let bin = fs::read(&bin_path)
+                .with_context(|| format!("reading snapshot {}", bin_path.display()))?;
+            Some(&bin) == live.as_ref()
+        } else {
+            false
         };
         let object_count = summary["parts"]
             .as_object()
@@ -768,6 +817,13 @@ fn session_snapshot_metadata(dir: &Path, value: &mut Value) {
     }
 }
 
+fn command_metadata(value: &mut Value) {
+    static COMMANDS: std::sync::LazyLock<Value> =
+        std::sync::LazyLock::new(|| json!(ba_spec::SpecRegistry::load_all().names()));
+    value["registered_commands"] = json!(COMMANDS.as_array().map_or(0, Vec::len));
+    value["commands"] = COMMANDS.clone();
+}
+
 fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
     let counts = store::accounting(dir)?;
     let now = std::time::SystemTime::now()
@@ -778,11 +834,9 @@ fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
     let n = counts["count"].as_u64().unwrap_or_default();
     value["uptime_s"] = json!((now - started).max(0.));
     value["idle_seconds"] = json!((now - last).max(0.));
-    value["pid"] = json!(std::process::id());
+    value["pid"] = json!(resident::reported_pid());
     session_base_metadata(value)?;
-    let commands = ba_spec::SpecRegistry::load_all().names();
-    value["registered_commands"] = json!(commands.len());
-    value["commands"] = json!(commands);
+    command_metadata(value);
     value["command_count"] = json!(n);
     session_snapshot_metadata(dir, value);
     value["build"] = json!({
@@ -796,19 +850,21 @@ fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
 }
 
 fn reserved(g: &Globals) -> Result<bool> {
-    let root = session::runtime_root(g);
-    let name = g.session_name();
-    let manager = session::Paths::resolve(g.runtime_dir.as_deref()).manager();
-    Ok(manager.read_record(&name).is_some()
-        || manager.liveness(&name)?.is_alive()
-        || logical::generated(&root, &name).map_err(anyhow::Error::msg)?
-        || logical::pending(&root, &name)
-            .map_err(anyhow::Error::msg)?
-            .is_some()
-        || parking::is_parked(&root, &name).map_err(anyhow::Error::msg)?
-        || parking::expiry(&root, &name)
-            .map_err(anyhow::Error::msg)?
-            .is_some())
+    reserved_at(&session::runtime_root(g), &g.session_name())
+}
+
+fn reserved_at(root: &Path, name: &str) -> Result<bool> {
+    ba_supervisor::validate_session_id(name)?;
+    // These read-only probes use only the runtime paths, not daemon configuration.
+    let record = fs::read_to_string(root.join("sessions").join(format!("{name}.json")))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ba_supervisor::SessionRecord>(&raw).ok());
+    Ok(record.is_some_and(|r| r.session_id == name)
+        || ba_supervisor::probe(&ba_supervisor::life_lock_path(root, name)).is_alive()
+        || logical::generated(root, name).map_err(anyhow::Error::msg)?
+        || logical::pending(root, name).map_err(anyhow::Error::msg)?.is_some()
+        || parking::is_parked(root, name).map_err(anyhow::Error::msg)?
+        || parking::expiry(root, name).map_err(anyhow::Error::msg)?.is_some())
 }
 
 // The daemon is started on this store's document, and becomes the owner in
@@ -817,13 +873,13 @@ fn reserved(g: &Globals) -> Result<bool> {
 // obsolete. Never retry a possibly executed user mutation or replay a stale
 // checkpoint on a later call.
 fn move_to_daemon(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
+    resident::require_local()?;
     ensure!(
         !g.no_start,
         "--no-start prevents starting ba-daemon for this session"
     );
     let name = g.session_name();
-    let checkpoint = document::checkpoint(dir)?;
-    let mut state = document::selection(dir)?;
+    let (checkpoint, mut state) = document::checkpoint_with_selection(dir)?;
     // Use the original clean save only when it is byte-for-byte the
     // checkpoint. Otherwise the checkpoint is the store's document for the
     // life of the daemon's session; never overwrite an edited project file.
@@ -1048,6 +1104,7 @@ fn route(
     daemon: impl FnOnce() -> i32,
 ) -> Result<i32> {
     let serve = |reason: &str| {
+        resident::require_local()?;
         if g.native_strict {
             return Err(fallback(reason));
         }
@@ -1058,9 +1115,10 @@ fn route(
     {
         return serve("an explicit daemon connection or this session name requires ba-daemon");
     }
-    let dir = directory(g);
-    if !dir.exists()
-        && (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
+    let root = session::runtime_root(g);
+    let dir = directory_at(&root, &name);
+    if (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
+        && !dir.exists()
     {
         return serve("no in-process session; this command requires ba-daemon");
     }
@@ -1073,13 +1131,13 @@ fn route(
         return serve("--request-key only applies to session.open and session.reset");
     }
     let unowned = || -> Result<bool> {
-        Ok(store::owner(&dir)? == store::Owner::None && !reserved(g)?)
+        Ok(store::owner(&dir)? == store::Owner::None && !reserved_at(&root, &name)?)
     };
     if !g.daemon && !status && !g.native && cmd == "session.ping" && unowned()? {
         return serve("a daemon metadata probe requires ba-daemon");
     }
     if (status || (cmd == "session.info" && (g.native || !g.no_start))) && !g.daemon && unowned()? {
-        let scratch = tempfile::tempdir()?;
+        let scratch = resident::CommandTemp::new(tempfile::tempdir()?);
         let mut info = match execute(scratch.path(), cmd, p) {
             // A digest or producer fingerprint needs the
             // daemon. A disposable probe has no document to move first.
@@ -1093,7 +1151,7 @@ fn route(
             crate::tasks_cmd::augment_status(g, &mut info)
                 .map_err(|e| anyhow::anyhow!(e.message))?;
         } else {
-            metadata(scratch.path(), cmd, &mut info)?;
+            metadata(scratch.path(), json!({}), cmd, &mut info)?;
         }
         output::print_json(&info, g.pretty);
         return Ok(0);
@@ -1105,7 +1163,7 @@ fn route(
         match try_lock(&dir) {
             Ok(Some(guard)) => guard,
             Ok(None) => {
-                if reserved(g)? && store::owner(&dir)? != store::Owner::Core {
+                if reserved_at(&root, &name)? && store::owner(&dir)? != store::Owner::Core {
                     return serve("the session is served by ba-daemon");
                 }
                 let snap_path = status_snapshot_path(&dir);
@@ -1118,7 +1176,7 @@ fn route(
                     output::print_json(&info, g.pretty);
                     return Ok(0);
                 }
-                if reserved(g)? {
+                if reserved_at(&root, &name)? {
                     return serve("the session is served by ba-daemon");
                 }
                 lock(&dir)?
@@ -1147,9 +1205,11 @@ fn route(
             }
         }
     };
-    let owned = reserved(g)?;
-    let owner = match store::owner(&dir)? {
+    let owned = reserved_at(&root, &name)?;
+    let (owner, counts) = store::load(&dir)?;
+    let owner = match owner {
         store::Owner::Daemon(mut daemon) => {
+            resident::require_local()?;
             // The record decides. Whatever an interrupted move left of the
             // in-process document is obsolete and is never served again.
             retire(&dir)?;
@@ -1199,7 +1259,7 @@ fn route(
         return serve("an attach-only command requires ba-daemon");
     }
     if !native
-        && logical::reserve_name(&session::runtime_root(g), &name).map_err(anyhow::Error::msg)?
+        && logical::reserve_name(&root, &name).map_err(anyhow::Error::msg)?
     {
         return serve("a reserved generated session requires ba-daemon");
     }
@@ -1236,8 +1296,8 @@ fn route(
     match result {
         Ok(mut value) => {
             if !status && cmd != "session.shutdown" {
-                metadata(&dir, cmd, &mut value)?;
-                crate::macro_cmd::record_native_journal(g, cmd, p);
+                metadata(&dir, counts, cmd, &mut value)?;
+                crate::macro_cmd::record_native_journal(&root, &name, cmd, p);
             }
             if matches!(cmd, "session.info" | "session.ping" | "session.shutdown") {
                 value["session_id"] = json!(name);
@@ -1257,6 +1317,7 @@ fn route(
             let Some(f) = e.downcast_ref::<FallbackRequired>() else {
                 return Err(e);
             };
+            resident::require_local()?;
             if g.native_strict {
                 return Err(e);
             }
@@ -1379,6 +1440,9 @@ pub fn dispatch(
     match route(g, cmd, p, status, daemon) {
         Ok(exit) => exit,
         Err(error) => {
+            if error.is::<resident::Reroute>() {
+                return resident::REROUTE_EXIT;
+            }
             if error.is::<ba_supervisor::SupervisorError>() {
                 let mapped = session::map_sup_err(
                     error.downcast::<ba_supervisor::SupervisorError>().unwrap(),
@@ -1490,8 +1554,8 @@ pub fn admin(g: &Globals, operation: &str, name: &str, all: bool) -> Result<Vec<
 
 // The process is one-shot, but command accounting belongs to the named
 // document. Keep volatile fields out of the stable `ba status` projection.
-fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
-    let mut counts = store::accounting(dir)?;    let now = std::time::SystemTime::now()
+fn metadata(dir: &Path, mut counts: Value, cmd: &str, value: &mut Value) -> Result<()> {
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
     let started = counts["started"].as_f64().unwrap_or(now);
@@ -1500,12 +1564,10 @@ fn metadata(dir: &Path, cmd: &str, value: &mut Value) -> Result<()> {
     if matches!(cmd, "session.info" | "session.ping") {
         value["uptime_s"] = json!((now - started).max(0.));
         value["idle_seconds"] = json!((now - last).max(0.));
-        value["pid"] = json!(std::process::id());
+        value["pid"] = json!(resident::reported_pid());
         session_base_metadata(value)?;
         if cmd == "session.info" {
-            let commands = ba_spec::SpecRegistry::load_all().names();
-            value["registered_commands"] = json!(commands.len());
-            value["commands"] = json!(commands);
+            command_metadata(value);
             value["command_count"] = json!(n);
             session_snapshot_metadata(dir, value);
             value["build"] = json!({"version":env!("BA_BUILD_VERSION"),"commit":env!("BA_BUILD_COMMIT"),"date":env!("BA_BUILD_DATE"),"lib":"","lib_patch":null});

@@ -122,14 +122,14 @@ pub(super) fn replace(
 ) -> Result<HashMap<u64, Vec<u8>>> {
     let mut replacements = HashMap::new();
     let mut font = None;
+    let objects = crate::studio::index(&studio["objects"]);
+    let fonts = crate::studio::index(&studio["fonts"]);
     for ob in file.ids("OB") {
-        let Some(o) =
-            crate::studio::named(&studio["objects"], ob.id_name()).filter(|o| o["type"] == "FONT")
+        let Some(o) = objects.get(ob.id_name()).filter(|o| o["type"] == "FONT")
         else {
             continue;
         };
-        let data = crate::studio::named(&studio["fonts"], o["data"].as_str().context("font name")?)
-            .context("missing font")?;
+        let data = *fonts.get(o["data"].as_str().context("font name")?).context("missing font")?;
         let vf = match font {
             Some(f) => f,
             None => {

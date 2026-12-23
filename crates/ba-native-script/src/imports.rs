@@ -7,6 +7,7 @@ use crate::fallback;
 use anyhow::Result;
 use oxc_parser::Kind;
 use oxc_span::{SourceType, Span};
+use std::borrow::Cow;
 
 const MAX_SOURCE: usize = 4 << 20;
 const MAX_OUTPUT: usize = 8 << 20;
@@ -144,7 +145,26 @@ fn named_import<'a>(
     simple_ident(name).then_some(name)
 }
 
-pub(crate) fn lower(source: &str) -> Result<String> {
+pub(crate) fn lower(source: &str) -> Result<Cow<'_, str>> {
+    if source.len() > MAX_SOURCE {
+        return Err(fallback("script exceeds 4 MiB"));
+    }
+    // False positives only cost a parse. Backslashes can escape identifier
+    // characters, so the absence of a literal keyword alone is not enough.
+    let bytes = source.as_bytes();
+    if !bytes.iter().enumerate().any(|(i, &b)| match b {
+        b'\\' => true,
+        b'i' => bytes[i..].starts_with(b"import"),
+        b'e' => bytes[i..].starts_with(b"export"),
+        b'r' => bytes[i..].starts_with(b"require"),
+        _ => false,
+    }) {
+        return Ok(Cow::Borrowed(source));
+    }
+    lower_checked(source).map(Cow::Owned)
+}
+
+pub(crate) fn lower_checked(source: &str) -> Result<String> {
     if source.len() > MAX_SOURCE {
         return Err(fallback("script exceeds 4 MiB"));
     }
@@ -345,7 +365,7 @@ pub(crate) fn lower(source: &str) -> Result<String> {
 mod tests {
     use super::lower;
 
-    fn ok(source: &str) -> String {
+    fn ok(source: &str) -> std::borrow::Cow<'_, str> {
         lower(source).expect("expected source to lower")
     }
 

@@ -5,20 +5,29 @@ use crate::{
     Camera, Document, Draft, Light, Material, Transform, edit, fallback, images, modifiers, text,
 };
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 pub(crate) fn named<'a>(records: &'a Value, name: &str) -> Option<&'a Value> {
     records.as_array()?.iter().find(|r| r["name"] == name)
 }
 
+pub(crate) fn index(records: &Value) -> HashMap<&str, &Value> {
+    let mut index = HashMap::new();
+    for record in records.as_array().into_iter().flatten() {
+        if let Some(name) = record["name"].as_str() {
+            index.entry(name).or_insert(record);
+        }
+    }
+    index
+}
+
 /// The mesh datablock name an object references, defaulting to its own name.
-pub(crate) fn mesh_data_name(doc: &Document, object: &crate::Object) -> String {
-    named(&doc.studio["objects"], &object.name)
-        .and_then(|record| record["data"].as_str())
+pub(crate) fn mesh_data_name<'a>(record: Option<&'a Value>, name: &'a str) -> &'a str {
+    record.and_then(|record| record["data"].as_str())
         .filter(|name| !name.is_empty())
-        .unwrap_or(&object.name)
-        .to_owned()
+        .unwrap_or(name)
 }
 
 pub(crate) fn device_count(doc: &Document) -> usize {
@@ -43,7 +52,7 @@ fn string<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn transform(record: &Value) -> Result<Transform> {
-    let t: Transform = serde_json::from_value(record.clone())?;
+    let t = Transform::deserialize(record)?;
     ensure!(t.matrix().is_finite(), "non-finite transform");
     Ok(t)
 }
@@ -95,6 +104,10 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
         return Err(fallback("scene.camera: unlinked camera"));
     }
     let mut names = std::collections::HashSet::new();
+    let mut meshes: HashMap<_, _> = doc.meshes.iter().enumerate()
+        .map(|(i, mesh)| (mesh.name.clone(), i)).collect();
+    let cameras = index(&state["cameras"]);
+    let lights = index(&state["lights"]);
     let mut camera = None;
     let mut light = None;
     for o in objects {
@@ -106,21 +119,17 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
         let t = transform(o)?;
         match string(o, "type")? {
             "MESH" | "FONT" => {
-                let material = serde_json::from_value(o["material"].clone())?;
+                let material = Option::<String>::deserialize(&o["material"])?;
                 let data = o["data"]
                     .as_str()
                     .filter(|data| !data.is_empty())
                     .unwrap_or(name);
-                if let Some(mesh) = doc.meshes.iter_mut().find(|m| m.name == name) {
-                    mesh.transform = t;
-                    mesh.material = material;
+                if let Some(&i) = meshes.get(name) {
+                    doc.meshes[i].transform = t;
+                    doc.meshes[i].material = material;
                 } else {
-                    let geometry = doc
-                        .meshes
-                        .iter()
-                        .find(|m| m.name == data)
-                        .map(|m| m.geometry.clone())
-                        .context("missing mesh")?;
+                    let geometry = doc.meshes[*meshes.get(data).context("missing mesh")?].geometry.clone();
+                    meshes.insert(name.to_owned(), doc.meshes.len());
                     doc.meshes.push(crate::Object {
                         name: name.to_owned(),
                         transform: t,
@@ -134,15 +143,14 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
                 if o["linked"] != false
                     && (camera.is_none() || state["scene"]["camera"] == name) =>
             {
-                let data =
-                    named(&state["cameras"], string(o, "data")?).context("missing camera")?;
+                let data = cameras.get(string(o, "data")?).context("missing camera")?;
                 camera = Some(Camera {
                     transform: t,
-                    lens: serde_json::from_value(data["lens"].clone())?,
+                    lens: f32::deserialize(&data["lens"])?,
                 });
             }
             "LIGHT" if o["linked"] != false && light.is_none() => {
-                let data = named(&state["lights"], string(o, "data")?).context("missing light")?;
+                let data = lights.get(string(o, "data")?).context("missing light")?;
                 let kind = string(data, "type")?;
                 let size = match kind {
                     "SUN" => "angle",
@@ -153,9 +161,9 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
                 light = Some(Light {
                     transform: t,
                     kind: kind.into(),
-                    color: serde_json::from_value(data["color"].clone())?,
-                    energy: serde_json::from_value(data["energy"].clone())?,
-                    size: serde_json::from_value(data[size].clone())?,
+                    color: <[f32; 3]>::deserialize(&data["color"])?,
+                    energy: f32::deserialize(&data["energy"])?,
+                    size: f32::deserialize(&data[size])?,
                 });
             }
             "CAMERA" | "LIGHT" | "ARMATURE" => {}
@@ -166,9 +174,9 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
     for raw in state["materials"].as_array().context("missing materials")? {
         let mut mat = Material {
             name: string(raw, "name")?.into(),
-            base_color: serde_json::from_value(raw["diffuse_color"].clone())?,
-            metallic: serde_json::from_value(raw["metallic"].clone())?,
-            roughness: serde_json::from_value(raw["roughness"].clone())?,
+            base_color: <[f32; 4]>::deserialize(&raw["diffuse_color"])?,
+            metallic: f32::deserialize(&raw["metallic"])?,
+            roughness: f32::deserialize(&raw["roughness"])?,
             ..Default::default()
         };
         if let Some(n) = raw["noise_scale"].as_f64() {
@@ -187,19 +195,19 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
                     let v = &input["value"];
                     match (node["type"].as_str(), input["name"].as_str()) {
                         (Some("ShaderNodeBsdfPrincipled"), Some("Base Color")) => {
-                            mat.base_color = serde_json::from_value(v.clone())?
+                            mat.base_color = <[f32; 4]>::deserialize(v)?
                         }
                         (Some("ShaderNodeBsdfPrincipled"), Some("Metallic")) => {
-                            mat.metallic = serde_json::from_value(v.clone())?
+                            mat.metallic = f32::deserialize(v)?
                         }
                         (Some("ShaderNodeBsdfPrincipled"), Some("Roughness")) => {
-                            mat.roughness = serde_json::from_value(v.clone())?
+                            mat.roughness = f32::deserialize(v)?
                         }
                         (Some("ShaderNodeTexNoise"), Some("Scale")) => {
-                            mat.noise_scale = serde_json::from_value(v.clone())?
+                            mat.noise_scale = f32::deserialize(v)?
                         }
                         (Some("ShaderNodeBump"), Some("Strength")) => {
-                            mat.bump_strength = serde_json::from_value(v.clone())?
+                            mat.bump_strength = f32::deserialize(v)?
                         }
                         _ => {}
                     }
@@ -218,36 +226,24 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
             .as_str()
             .filter(|data| !data.is_empty())
             .unwrap_or(name);
-        if data != name
-            && let Some(geometry) = doc
-                .meshes
-                .iter()
-                .find(|m| m.name == data)
-                .map(|m| m.geometry.clone())
-            && let Some(mesh) = doc.meshes.iter_mut().find(|m| m.name == name)
-        {
-            mesh.geometry = geometry;
+        if data != name && let (Some(&source), Some(&target)) = (meshes.get(data), meshes.get(name)) {
+            doc.meshes[target].geometry = doc.meshes[source].geometry.clone();
         }
     }
     doc.materials = materials;
     doc.camera = camera;
     doc.light = light;
-    doc.active = serde_json::from_value(state["active"].clone())?;
-    if let Some(fields) = state.as_object_mut() {
-        for key in ["__bulk", "__bulk_groups"] {
-            if fields.get(key).is_none()
-                && let Some(value) = doc.studio.get(key)
-            {
-                fields.insert(key.into(), value.clone());
-            }
-        }
+    doc.active = Option::<String>::deserialize(&state["active"])?;
+    doc.absorb_bulk(&mut state);
+    if doc.studio.as_ref() != &state {
+        doc.studio = Arc::new(state);
     }
-    doc.studio = state;
     Ok(())
 }
 
 pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
     let mut result = Cow::Borrowed(doc);
+    let mut fonts = None;
     for (index, record) in doc.studio["objects"]
         .as_array()
         .into_iter()
@@ -260,8 +256,8 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
             continue;
         }
         if record["type"] == "FONT" {
-            let data = named(&doc.studio["fonts"], string(record, "data")?)
-                .context("missing text data")?;
+            let data = *fonts.get_or_insert_with(|| self::index(&doc.studio["fonts"]))
+                .get(string(record, "data")?).context("missing text data")?;
             let mesh = result
                 .to_mut()
                 .meshes
@@ -277,7 +273,8 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
                     fields.remove(k);
                 }
             }
-            mesh.geometry = text::geometry(&fields)?;
+            let input = mesh.geometry.clone();
+            mesh.geometry = input.evaluate(true, &fields, || Ok(text::geometry(&fields)?.into()))?;
         }
         for m in record["modifiers"].as_array().into_iter().flatten() {
             if m["show_viewport"] == false
@@ -288,45 +285,153 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
                 continue;
             }
             let doc = result.to_mut();
-            let polygons = crate::polygons::apply(doc, name, m)?;
-            if polygons.is_none() {
+            let mut faces = Value::Null;
+            if doc.studio["objects"][index]["faces"].is_null()
+                && !m["type"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("BOOLEAN"))
+                && m["use_object_offset"] != true
+                && m["offset_object"].is_null()
+                && let Some(i) = doc.meshes.iter().position(|mesh| mesh.name == name)
+            {
+                let input = doc.meshes[i].geometry.clone();
+                doc.meshes[i].geometry = input.evaluate(false, m, || {
+                    modifiers::apply(doc, name, m)?;
+                    Ok(doc.meshes[i].geometry.clone())
+                })?;
+            } else if let Some(mut polygons) = crate::polygons::apply(doc, name, m)? {
+                faces = polygons["faces"].take();
+            } else {
                 modifiers::apply(doc, name, m)?;
             }
-            let rec = &mut doc.studio["objects"][index];
-            rec["faces"] = polygons.map_or(Value::Null, |mut result| result["faces"].take());
+            let rec = &mut Arc::make_mut(&mut doc.studio)["objects"][index];
+            rec["faces"] = faces;
             rec["primitive"] = Value::Null;
         }
     }
     Ok(result)
 }
 
+impl Document {
+    fn studio_metadata(&self, delta: bool) -> Value {
+        let objects = index(&self.studio["objects"]);
+        let mesh_data = delta.then(|| index(&self.studio["meshes"]));
+        let same_vec = |record: &Value, actual: [f32; 3]| {
+            record.as_array().is_some_and(|items| {
+                items.len() == 3 && items.iter().zip(actual).all(|(n, x)|
+                    n.as_f64().is_some_and(|n| n.to_bits() == f64::from(x).to_bits()))
+            })
+        };
+        let meshes: Vec<_> = self.meshes.iter().filter_map(|m| {
+            let object = objects.get(m.name.as_str()).copied();
+            let data = mesh_data_name(object, &m.name);
+            if mesh_data.as_ref().is_some_and(|meshes| meshes.contains_key(data))
+                && let Some(o) = object
+                && o["data"] == data
+                && o.get("material").is_some_and(|v| match &m.material {
+                    Some(name) => v == name,
+                    None => v.is_null(),
+                })
+                && same_vec(&o["location"], m.transform.location)
+                && same_vec(&o["rotation"], m.transform.rotation)
+                && same_vec(&o["scale"], m.transform.scale)
+            {
+                return None;
+            }
+            Some(json!({"name":m.name,"data":data,"material":m.material,"transform":m.transform}))
+        }).collect();
+        if delta {
+            let materials = index(&self.studio["materials"]);
+            let missing: Vec<_> = self.materials.iter()
+                .filter(|m| !materials.contains_key(m.name.as_str())).collect();
+            json!({"meshes":meshes,"materials":missing,"active":self.active})
+        } else {
+            json!({"meshes":meshes,"materials":self.materials,"active":self.active,"camera":self.camera,"light":self.light})
+        }
+    }
+
+    fn studio_snapshot(&self) -> Value {
+        let mut result = self.studio_metadata(false);
+        let mut state = self.studio.as_ref().clone();
+        if let Some(fields) = state.as_object_mut() {
+            fields.extend(self.bulk.fields().iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        result["state"] = state;
+        result
+    }
+
+    pub(crate) fn studio_snapshot_text(&self) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a> {
+            #[serde(flatten)]
+            metadata: Value,
+            state: &'a Value,
+        }
+        Ok(serde_json::to_string(&Snapshot {
+            metadata: self.studio_metadata(self.studio.is_object()),
+            state: &self.studio,
+        })?)
+    }
+}
+
+// Unread sections of the initial snapshot still cross the same number model
+// as sections that made the round trip through HostValue.
+fn snapshot_json(value: &Value) -> Value {
+    match value {
+        Value::Number(n) => match n.as_f64() {
+            Some(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Value::from(n as i64),
+            Some(n) => Value::from(n),
+            None => Value::Null,
+        },
+        Value::Array(items) => Value::Array(items.iter().map(snapshot_json).collect()),
+        Value::Object(fields) => Value::Object(fields.iter()
+            .map(|(k, v)| (k.clone(), snapshot_json(v))).collect()),
+        other => other.clone(),
+    }
+}
+
 impl Draft {
+    pub(crate) fn studio_sync(&mut self, mut state: Value) -> Result<Value> {
+        images::sequence_frames(self.root.as_deref(), &mut state)?;
+        apply_state(&mut self.doc, state)?;
+        self.dirty = true;
+        Ok(Value::Null)
+    }
+
+    pub(crate) fn studio_sync_sections(
+        &mut self,
+        base: &Document,
+        mut sections: Value,
+        replaced: &Value,
+        record_names: &Value,
+    ) -> Result<Value> {
+        let fields = sections.as_object_mut().context("missing studio sections")?;
+        let replaced = replaced.as_array().context("missing studio section names")?;
+        if let Some(record_names) = record_names.as_array() {
+            let Some(Value::Array(records)) = fields.remove("objects") else {
+                anyhow::bail!("missing studio object records");
+            };
+            let mut updates: HashMap<_, _> = record_names.iter().zip(records)
+                .filter_map(|(name, record)| name.as_str().map(|name| (name, record)))
+                .collect();
+            let baseline = base.studio["objects"].as_array().context("missing objects")?;
+            let merged = baseline.iter().map(|record| {
+                record["name"].as_str().and_then(|name| updates.remove(name))
+                    .unwrap_or_else(|| snapshot_json(record))
+            }).collect();
+            fields.insert("objects".into(), Value::Array(merged));
+        }
+        for (key, value) in base.studio.as_object().into_iter().flatten().chain(base.bulk.fields()) {
+            if !fields.contains_key(key) && !replaced.iter().any(|name| name.as_str() == Some(key.as_str())) {
+                fields.insert(key.clone(), snapshot_json(value));
+            }
+        }
+        self.studio_sync(sections)
+    }
+
     pub(crate) fn studio_call(&mut self, cmd: &str, p: &Value) -> Result<Value> {
         match cmd {
-            "studio.read" => {
-                let meshes: Vec<_> = self
-                    .doc
-                    .meshes
-                    .iter()
-                    .map(|m| {
-                        json!({
-                            "name": m.name,
-                            "data": mesh_data_name(&self.doc, m),
-                            "material": m.material,
-                            "transform": m.transform,
-                        })
-                    })
-                    .collect();
-                return Ok(
-                    json!({"state":self.doc.studio,"meshes":meshes,"materials":self.doc.materials,"active":self.doc.active,"camera":self.doc.camera,"light":self.doc.light}),
-                );
-            }
+            "studio.read" => return Ok(self.doc.studio_snapshot()),
             "studio.image" => return images::load(self.root.as_deref(), string(p, "path")?),
-            "studio.sync" => {
-                let mut state = p.clone();
-                images::sequence_frames(self.root.as_deref(), &mut state)?;
-                apply_state(&mut self.doc, state)?;
-            }
+            "studio.sync" => return self.studio_sync(p.clone()),
             "studio.boolean" => {
                 let name = string(p, "base")?;
                 let mut geometry = crate::boolean::boolean(&self.doc, p)?.unwrap_or_default();
@@ -347,7 +452,7 @@ impl Draft {
                         tri.swap(1, 2);
                     }
                 }
-                ob.geometry = geometry;
+                ob.geometry = geometry.into();
             }
             "studio.cube_faces" => return Ok(json!(crate::polygons::CUBE)),
             "studio.apply" => {
@@ -407,47 +512,59 @@ impl Draft {
     }
 }
 
-pub(crate) fn hidden(studio: &Value, record: &Value, key: &str) -> bool {
-    if record[key] == true {
-        return true;
-    }
-    let Some(names) = record["collections"].as_array().filter(|n| !n.is_empty()) else {
-        return false;
-    };
-    let Some(collections) = studio["collections"].as_array() else {
-        return false;
-    };
-    let mut pending = names.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::new();
-    while let Some(name) = pending.pop() {
-        if !seen.insert(name) || named(&studio["collections"], name).is_some_and(|r| r[key] == true)
-        {
-            continue;
-        }
-        if name == "Collection" {
-            return false;
-        }
-        for c in collections {
-            if c["children"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == name))
-                && let Some(parent) = c["name"].as_str()
-            {
-                pending.push(parent);
+pub(crate) struct Visibility<'a> {
+    key: &'static str,
+    reachable: Option<std::collections::HashSet<&'a str>>,
+}
+
+impl<'a> Visibility<'a> {
+    pub(crate) fn new(studio: &'a Value, key: &'static str) -> Self {
+        let reachable = studio["collections"].as_array().map(|collections| {
+            let mut children = HashMap::<_, Vec<_>>::new();
+            let mut first = HashMap::new();
+            for r in collections {
+                if let Some(name) = r["name"].as_str() {
+                    first.entry(name).or_insert(r);
+                    children.entry(name).or_default().extend(
+                        r["children"].as_array().into_iter().flatten().filter_map(Value::as_str),
+                    );
+                }
             }
-        }
+            let mut pending = vec!["Collection"];
+            let mut reachable = std::collections::HashSet::new();
+            while let Some(name) = pending.pop() {
+                if !first.get(name).is_some_and(|r| r[key] == true)
+                    && reachable.insert(name)
+                    && let Some(children) = children.get(name)
+                {
+                    pending.extend(children.iter().copied());
+                }
+            }
+            reachable
+        });
+        Self { key, reachable }
     }
-    true
+
+    pub(crate) fn hidden(&self, record: &Value) -> bool {
+        record[self.key] == true || self.reachable.as_ref().is_some_and(|reachable| {
+            record["collections"].as_array().is_some_and(|names| {
+                !names.is_empty() && !names.iter().filter_map(Value::as_str).any(|name| reachable.contains(name))
+            })
+        })
+    }
 }
 
 pub(crate) fn visibility(file: &mut ba_blend::Blend<'_>, studio: &Value) -> Result<()> {
     let mut edits = Vec::new();
+    let objects = index(&studio["objects"]);
+    let viewport = Visibility::new(studio, "hide_viewport");
+    let render = Visibility::new(studio, "hide_render");
     for ob in file.ids("OB") {
-        let Some(record) = named(&studio["objects"], ob.id_name()) else {
+        let Some(&record) = objects.get(ob.id_name()) else {
             continue;
         };
-        let flags = u32::from(hidden(studio, record, "hide_viewport"))
-            | (u32::from(hidden(studio, record, "hide_render")) << 2)
+        let flags = u32::from(viewport.hidden(record))
+            | (u32::from(render.hidden(record)) << 2)
             | (u32::from(record["hide_camera"] == true) << 3);
         if flags != 0 {
             let f = ob
@@ -469,23 +586,35 @@ pub(crate) fn visibility(file: &mut ba_blend::Blend<'_>, studio: &Value) -> Resu
 
 /// Default planar UVs are corner attributes, not per-vertex data. Preserve
 /// the winding of both triangles even after an object transform is baked.
-pub(crate) fn uv(studio: &Value, o: &crate::Object) -> Vec<[f32; 2]> {
-    let rec = named(&studio["objects"], &o.name);
-    if rec.is_some_and(|r| r["shape"] == true) {
-        return crate::shape::uv(&o.geometry);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Uv {
+    None,
+    Shape,
+    Plane,
+}
+
+impl Uv {
+    pub(crate) fn mode(record: Option<&Value>, mesh: &crate::mesh::Mesh) -> Self {
+        if record.is_some_and(|r| r["shape"] == true) {
+            Self::Shape
+        } else if record.is_some_and(|r| r["isDecal"] == true || r["primitive"] == "plane")
+            && mesh.positions.len() == 4
+            && mesh.indices.len() == 2
+        {
+            Self::Plane
+        } else {
+            Self::None
+        }
     }
-    if rec.is_some_and(|r| r["isDecal"] == true || r["primitive"] == "plane")
-        && o.geometry.positions.len() == 4
-        && o.geometry.indices.len() == 2
-    {
-        let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-        return o
-            .geometry
-            .indices
-            .iter()
-            .flatten()
-            .map(|&i| corners[i as usize])
-            .collect();
+
+    pub(crate) fn get(self, mesh: &crate::mesh::Mesh) -> &[[f32; 2]] {
+        match self {
+            Self::None => &[],
+            Self::Shape => mesh.derived().uv[0].get_or_init(|| crate::shape::uv(mesh)),
+            Self::Plane => mesh.derived().uv[1].get_or_init(|| {
+                let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+                mesh.indices.iter().flatten().map(|&i| corners[i as usize]).collect()
+            }),
+        }
     }
-    Vec::new()
 }

@@ -20,6 +20,8 @@ struct Endpoint {
     socket: PathBuf,
     binary: PathBuf,
     build: String,
+    #[serde(default)]
+    stamp: Option<(u64, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,7 +51,9 @@ fn connect(dir: &Path, binary: Option<&Path>) -> Option<transport::Stream> {
     let saved: Endpoint =
         serde_json::from_slice(&fs::read(dir.join("renderer.json")).ok()?).ok()?;
     let mut stream = transport::connect(&saved.socket).ok()?;
-    if binary != Some(saved.binary.as_path()) || saved.build != crate::output::cli_build() {
+    if binary != Some(saved.binary.as_path()) || saved.build != crate::output::cli_build()
+        || binary.and_then(super::worker_stamp) != saved.stamp
+    {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         if write_frame(&mut stream, &None::<Job>).is_ok() {
             let _ = stream.read_exact(&mut [0; 1]);
@@ -59,7 +63,7 @@ fn connect(dir: &Path, binary: Option<&Path>) -> Option<transport::Stream> {
     Some(stream)
 }
 
-pub(super) fn stop(dir: &Path) {
+pub(crate) fn stop(dir: &Path) {
     connect(dir, None);
     let _ = fs::remove_file(dir.join("renderer.json"));
 }
@@ -168,6 +172,7 @@ pub(crate) fn serve(binary: &Path) -> Result<()> {
         socket: folder.path().join("r"),
         binary: binary.to_owned(),
         build: crate::output::cli_build().to_owned(),
+        stamp: super::worker_stamp(binary),
     };
     let listener = transport::bind(&endpoint.socket)?;
     listener.set_nonblocking(true)?;

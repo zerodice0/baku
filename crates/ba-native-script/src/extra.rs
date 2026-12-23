@@ -18,6 +18,9 @@ pub(crate) fn reserve<'a>(
     meshes: &mut Vec<MeshObject>,
 ) -> Result<Vec<Extra<'a>>> {
     let mut extras = Vec::new();
+    let cameras = crate::studio::index(&studio["cameras"]);
+    let lights = crate::studio::index(&studio["lights"]);
+    let armatures = crate::studio::index(&studio["armatures"]);
     let mut first_light = true;
     let mut first_cam = true;
     for o in studio["objects"]
@@ -46,7 +49,7 @@ pub(crate) fn reserve<'a>(
             Some("EMPTY") => ("", ""),
             Some("ARMATURE") => {
                 let oname = o["name"].as_str().unwrap_or("");
-                let has_arm = studio["armatures"].as_array().is_some_and(|a| a.iter().any(|x| x["name"].as_str() == Some(oname)));
+                let has_arm = armatures.contains_key(oname);
                 if has_arm { ("AR", "") } else { ("", "") }
             }
             _ => continue,
@@ -54,11 +57,8 @@ pub(crate) fn reserve<'a>(
         let data = if kind.is_empty() {
             o
         } else {
-            crate::studio::named(
-                &studio[kind],
-                o["data"].as_str().context("missing device data")?,
-            )
-            .context("device data not found")?
+            let data = if kind == "cameras" { &cameras } else { &lights };
+            *data.get(o["data"].as_str().context("missing device data")?).context("device data not found")?
         };
         let object_name = o["name"].as_str().context("missing device name")?;
         let mut i = meshes.len();
@@ -91,11 +91,10 @@ fn numeric(v: ba_blend::Value<'_>, bytes: &mut [u8], name: &str, n: i64) -> Resu
     Ok(())
 }
 
-pub(crate) fn expand(raw: Vec<u8>, extras: &[Extra<'_>]) -> Result<Vec<u8>> {
+pub(crate) fn expand(file: Blend<'static>, extras: &[Extra<'_>]) -> Result<Blend<'static>> {
     if extras.is_empty() {
-        return Ok(raw);
+        return Ok(file);
     }
-    let file = Blend::parse(&raw)?;
     let h = file.header();
     let start = file
         .ids("OB")
@@ -109,6 +108,7 @@ pub(crate) fn expand(raw: Vec<u8>, extras: &[Extra<'_>]) -> Result<Vec<u8>> {
         data.insert(ob.ptr("data"), extra);
     }
     let mut out = h.encode()?;
+    out.reserve_exact(file.as_bytes().len() - out.len());
     let mut skip = false;
     for b in file.blocks() {
         if b.code == *b"DATA" {
@@ -206,5 +206,5 @@ pub(crate) fn expand(raw: Vec<u8>, extras: &[Extra<'_>]) -> Result<Vec<u8>> {
             out.extend(file.payload(b));
         }
     }
-    Ok(out)
+    Ok(Blend::from_raw(out)?)
 }

@@ -7,7 +7,8 @@ use image::{DynamicImage, ImageFormat, Rgba32FImage, RgbaImage};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -290,7 +291,7 @@ impl Renderer {
 fn publish(path: &Path, frame: LiveFrame, exr: bool) -> Result<(u64, Option<String>)> {
     let parent = path.parent().context("missing output directory")?;
     fs::create_dir_all(parent)?;
-    let file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     let (w, h) = (frame.width, frame.height);
     let (pixels, format) = if exr {
         let linear = frame.linear.into_flattened();
@@ -309,6 +310,16 @@ fn publish(path: &Path, frame: LiveFrame, exr: bool) -> Result<(u64, Option<Stri
             ImageFormat::Png,
         )
     };
+    if !exr {
+        let mut encoded = io::Cursor::new(Vec::new());
+        pixels.write_to(&mut encoded, format)?;
+        let encoded = encoded.into_inner();
+        let verified = image::load_from_memory_with_format(&encoded, format)?;
+        ensure!(verified.as_bytes() == pixels.as_bytes(), "frame verification failed");
+        file.write_all(&encoded)?;
+        file.persist(path)?;
+        return Ok((encoded.len() as u64, None));
+    }
     pixels.save_with_format(file.path(), format)?;
     let verified =
         image::ImageReader::with_format(io::BufReader::new(file.reopen()?), format).decode()?;
@@ -316,13 +327,9 @@ fn publish(path: &Path, frame: LiveFrame, exr: bool) -> Result<(u64, Option<Stri
         verified.as_bytes() == pixels.as_bytes(),
         "frame verification failed"
     );
-    let sha256 = if exr {
-        let mut hasher = Sha256::new();
-        io::copy(&mut file.reopen()?, &mut hasher)?;
-        Some(format!("{:x}", hasher.finalize()))
-    } else {
-        None
-    };
+    let mut hasher = Sha256::new();
+    io::copy(&mut file.reopen()?, &mut hasher)?;
+    let sha256 = Some(format!("{:x}", hasher.finalize()));
     let len = file.as_file().metadata()?.len();
     file.persist(path)?;
     Ok((len, sha256))

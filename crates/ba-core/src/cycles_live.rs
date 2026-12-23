@@ -2316,21 +2316,19 @@ impl StudioRenderer {
             .or_else(|| parsed.ids("SC").next())
             .map_or(1, |s| s.int("r.cfra") as i32);
         let has_anim = blend_has_animation(&parsed);
-        drop(parsed);
         if has_anim || first_frame.is_some_and(|f| f != saved_frame) {
-            let engine = crate::dom::NativeEngine::open_at(blend, first_frame)?;
+            let engine = crate::dom::NativeEngine::from_parsed_at(parsed, blend, first_frame)?;
             self.warnings = engine.warnings().to_vec();
-            let fresh = (*engine.snapshot()).clone();
+            let fresh = engine.snapshot();
             if let Some((store, _)) = &mut self.current {
                 let base = store.head().revision();
-                if store.publish(base, "blend.load", fresh).is_err() {
+                if store.publish(base, "blend.load", (*fresh).clone()).is_err() {
                     self.current = None;
                 }
             }
             if self.current.is_none() {
-                let fresh = (*engine.snapshot()).clone();
                 let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
-                store.publish(0, "blend.load", fresh)?;
+                store.publish(0, "blend.load", (*fresh).clone())?;
                 let renderer = LiveRenderer::start(&store, config.clone())?;
                 self.current = Some((store, renderer));
             }
@@ -2344,10 +2342,10 @@ impl StudioRenderer {
         let loaded = if let Some((store, _)) = &mut self.current {
             // Import against this stream's revision, not a fresh revision
             // zero: returning to a prior edit must not reuse tombstoned IDs.
-            crate::blend_bridge::load_blend_to_store(blend, store)?
+            crate::blend_bridge::install_blend(blend, store, parsed)?
         } else {
             let mut store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
-            let loaded = crate::blend_bridge::load_blend_to_store(blend, &mut store)?;
+            let loaded = crate::blend_bridge::install_blend(blend, &mut store, parsed)?;
             let renderer = LiveRenderer::start(&store, config)?;
             self.current = Some((store, renderer));
             loaded

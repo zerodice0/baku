@@ -37,9 +37,32 @@ pub type CliExec =
     Arc<dyn Fn(&[String], Option<&str>, Option<&Path>) -> Result<CliOutput, String> + Send + Sync>;
 
 pub fn default_exec() -> CliExec {
-    Arc::new(|args, stdin_text, cwd| {
-        let exe = std::env::current_exe().map_err(|e| format!("resolve ba binary: {e}"))?;
-        let mut cmd = Command::new(exe);
+    #[cfg(unix)]
+    let executable = std::sync::OnceLock::new();
+    #[cfg(unix)]
+    let identity = std::sync::OnceLock::new();
+    Arc::new(move |args, stdin_text, cwd| {
+        let resolve = || std::env::current_exe().map_err(|e| format!("resolve ba binary: {e}"));
+        #[cfg(unix)]
+        let local_only = {
+            let exe: &PathBuf = match executable.get() {
+                Some(exe) => exe,
+                None => {
+                    let exe = resolve()?;
+                    executable.get_or_init(|| exe)
+                }
+            };
+            match resident_exec(exe, args, stdin_text, cwd, &identity)? {
+                Some(ResidentExec::Complete(output)) => return Ok(output),
+                Some(ResidentExec::Local) => true,
+                None => false,
+            }
+        };
+        let mut cmd = Command::new(resolve()?);
+        #[cfg(unix)]
+        if local_only {
+            cmd.arg(ba_protocol::resident::LOCAL);
+        }
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -80,6 +103,82 @@ pub fn default_exec() -> CliExec {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     })
+}
+
+#[cfg(unix)]
+enum ResidentExec {
+    Complete(CliOutput),
+    Local,
+}
+
+#[cfg(unix)]
+fn resident_exec(
+    exe: &Path, args: &[String], stdin: Option<&str>, cwd: Option<&Path>,
+    identity: &std::sync::OnceLock<Option<ba_protocol::resident::SlotIdentity>>,
+) -> Result<Option<ResidentExec>, String> {
+    use ba_protocol::resident::{Reply, Slot, capture_file};
+    use std::{io::Seek, os::fd::AsFd};
+
+    let cwd = match cwd {
+        Some(dir) => std::path::absolute(dir),
+        None => std::env::current_dir(),
+    };
+    let Ok(cwd) = cwd else { return Ok(None) };
+    let Some(slot) = Slot::acquire_cached(exe, args, &cwd, identity) else { return Ok(None) };
+    let client = match slot.connect() {
+        Ok(client) => client,
+        Err(error) => {
+            if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+                && identity.get().and_then(Option::as_ref).is_some_and(|key| key.unchanged())
+                && let Ok(mut child) = slot.start(exe)
+            {
+                // Unlike a one-shot CLI, MCP outlives its idle resident.
+                let _ = std::thread::Builder::new().spawn(move || child.wait());
+            }
+            return Ok(Some(ResidentExec::Local));
+        }
+    };
+    let captures = || {
+        let input = if let Some(text) = stdin {
+            let mut file = capture_file()?;
+            file.write_all(text.as_bytes())?;
+            file.rewind()?;
+            file
+        } else {
+            File::open("/dev/null")?
+        };
+        Ok::<_, std::io::Error>((input, capture_file()?, capture_file()?))
+    };
+    let Ok((input, mut stdout, mut stderr)) = captures() else {
+        return Ok(Some(ResidentExec::Local));
+    };
+    let unknown = |message: String| {
+        let code = crate::client::CODE_OUTCOME_UNKNOWN;
+        Some(ResidentExec::Complete(CliOutput {
+            exit: crate::result::exit_code(code),
+            stdout: String::new(),
+            stderr: json!({"ok": false, "error": {"code": code, "message": message, "retryable": false}}).to_string(),
+        }))
+    };
+    match client.call(args, &cwd, [input.as_fd(), stdout.as_fd(), stderr.as_fd()], None) {
+        Ok(Some(Reply::Exit(exit))) => {
+            let read = |file: &mut File| {
+                file.rewind()?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                })
+            };
+            let stdout = read(&mut stdout).map_err(|e| format!("read ba stdout: {e}"))?;
+            let stderr = read(&mut stderr).map_err(|e| format!("read ba stderr: {e}"))?;
+            Ok(Some(ResidentExec::Complete(CliOutput { exit, stdout, stderr })))
+        }
+        Ok(None | Some(Reply::Reroute { .. })) => Ok(Some(ResidentExec::Local)),
+        Ok(Some(_)) => Ok(unknown("invalid resident reply; command outcome is unknown".into())),
+        Err(err) => Ok(unknown(format!("resident disconnected; command outcome is unknown: {err}"))),
+    }
 }
 
 pub fn is_compact_tool(name: &str) -> bool {
@@ -219,7 +318,7 @@ fn attach_result_images(
     }
     const RESERVE: usize = 128 << 10;
     let budget = MAX_REPLY_BYTES.saturating_sub(RESERVE);
-    let base_len = serde_json::to_vec(content).map_or(0, |v| v.len());
+    let base_len = serialized_len(content).unwrap_or(0);
     let attached = crate::image::attach(&confined, budget, base_len);
     for (_path, block) in attached.images {
         content.push(block);
@@ -229,8 +328,56 @@ fn attach_result_images(
     }
 }
 
+fn text_block(text: String) -> Value {
+    let mut block = json!({"type": "text", "text": null});
+    block["text"] = Value::String(text);
+    block
+}
+
+fn content_reply(content: Vec<Value>, is_error: bool) -> Value {
+    let mut reply = json!({"content": null, "isError": is_error});
+    reply["content"] = Value::Array(content);
+    reply
+}
+
 fn ok_text(text: String) -> Value {
-    json!({"content": [{"type": "text", "text": text}], "isError": false})
+    content_reply(vec![text_block(text)], false)
+}
+
+fn trimmed_output(out: CliOutput) -> (i32, String) {
+    let mut text = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout };
+    text.truncate(text.trim_end().len());
+    let start = text.len() - text.trim_start().len();
+    text.drain(..start);
+    (out.exit, text)
+}
+
+fn serialized_len(value: &impl serde::Serialize) -> Option<usize> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut bytes = Count(0);
+    serde_json::to_writer(&mut bytes, value).ok()?;
+    Some(bytes.0)
+}
+
+fn exceeds_budget(reply: &Value, budget: usize) -> bool {
+    // Replies have a small fixed envelope with flat string-valued content blocks.
+    // A JSON string byte expands to at most six bytes; only borderline replies need counting.
+    let upper = reply["content"].as_array().and_then(|items| {
+        items.iter().try_fold(64usize, |sum, item| {
+            item.as_object()?.iter().try_fold(sum.saturating_add(3), |sum, (key, value)| {
+                let bytes = key.len().saturating_add(value.as_str()?.len());
+                Some(sum.saturating_add(bytes.saturating_mul(6)).saturating_add(6))
+            })
+        })
+    });
+    !upper.is_some_and(|n| n <= budget) && serialized_len(reply).is_some_and(|n| n > budget)
 }
 
 fn err_text(code: &str, msg: &str) -> Value {
@@ -361,29 +508,35 @@ pub fn call(
     runtime_dir: Option<&Path>,
     default_session: Option<&str>,
 ) -> Value {
+    let empty;
     let args = match arguments {
-        None | Some(Value::Null) => json!({}),
-        Some(v @ Value::Object(_)) => v.clone(),
+        None | Some(Value::Null) => {
+            empty = json!({});
+            &empty
+        }
+        Some(v @ Value::Object(_)) => v,
         Some(_) => return err_text("VALIDATION_ERROR", "arguments must be a JSON object"),
     };
     let mut result = match name {
-        TOOL_RUN => handle_run(&args, exec, runtime_dir),
-        TOOL_CALL => handle_call(&args, exec, runtime_dir, default_session),
-        TOOL_GUIDE => handle_guide(&args, exec),
-        TOOL_STATUS => handle_status(&args, exec, runtime_dir, default_session),
+        TOOL_RUN => handle_run(args, exec, runtime_dir),
+        TOOL_CALL => handle_call(args, exec, runtime_dir, default_session),
+        TOOL_GUIDE => handle_guide(args, exec),
+        TOOL_STATUS => handle_status(args, exec, runtime_dir, default_session),
         _ => return err_text("UNKNOWN_TOOL", &format!("unknown tool '{name}'")),
     };
     const RESERVE: usize = 64 << 10;
     let budget = MAX_REPLY_BYTES.saturating_sub(RESERVE);
-    if serde_json::to_vec(&result).is_ok_and(|v| v.len() > budget) {
-        if let Some(items) = result.get_mut("content").and_then(Value::as_array_mut) {
-            let had_img = items.iter().any(|b| b.get("type") == Some(&json!("image")));
-            if had_img {
-                items.retain(|b| b.get("type") != Some(&json!("image")));
-                items.push(json!({"type": "text", "text": "note: image attachment omitted because serialized reply exceeded the 12 MiB MCP frame budget; the rendered file remains on disk."}));
-            }
+    if exceeds_budget(&result, budget) {
+        let Some(items) = result.get_mut("content").and_then(Value::as_array_mut) else {
+            return err_text("REPLY_TOO_LARGE", "reply exceeds MCP JSON-RPC frame budget (12 MiB)");
+        };
+        let before = items.len();
+        items.retain(|block| block["type"] != "image");
+        if before == items.len() {
+            return err_text("REPLY_TOO_LARGE", "reply exceeds MCP JSON-RPC frame budget (12 MiB)");
         }
-        if serde_json::to_vec(&result).is_ok_and(|v| v.len() > budget) {
+        items.push(json!({"type": "text", "text": "note: image attachment omitted because serialized reply exceeded the 12 MiB MCP frame budget; the rendered file remains on disk."}));
+        if exceeds_budget(&result, budget) {
             return err_text("REPLY_TOO_LARGE", "reply exceeds MCP JSON-RPC frame budget (12 MiB)");
         }
     }
@@ -506,16 +659,12 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
         Ok(o) => o,
         Err(e) => return err_text("EXEC_ERROR", &e),
     };
-    let text = if !out.stdout.trim().is_empty() {
-        out.stdout.trim().to_owned()
-    } else {
-        out.stderr.trim().to_owned()
-    };
-    let mut content = vec![json!({"type": "text", "text": text})];
+    let (exit, text) = trimmed_output(out);
     let attach = args.get("attach").and_then(Value::as_bool).unwrap_or(true);
-    if out.exit == 0 && attach {
+    let parsed = (exit == 0 && attach).then(|| serde_json::from_str::<Value>(&text).unwrap_or(Value::Null));
+    let mut content = vec![text_block(text)];
+    if let Some(parsed) = parsed {
         let base = root.as_deref().unwrap_or_else(|| Path::new("."));
-        let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
         let mut extra: Vec<&str> = Vec::new();
         for ptr in ["/artifacts/render/path", "/artifacts/contact_sheet/path"] {
             if let Some(s) = parsed.pointer(ptr).and_then(Value::as_str) {
@@ -541,7 +690,7 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
         let exempt_dir = temp_guard.as_ref().map(|g| g.0.as_path());
         attach_result_images(&parsed, &extra, base, exempt_dir, &mut content);
     }
-    json!({"content": content, "isError": out.exit != 0})
+    content_reply(content, exit != 0)
 }
 
 fn handle_call(
@@ -586,21 +735,15 @@ fn handle_call(
         Ok(o) => o,
         Err(e) => return err_text("EXEC_ERROR", &e),
     };
-    let text = if !out.stdout.trim().is_empty() {
-        out.stdout.trim().to_owned()
-    } else {
-        out.stderr.trim().to_owned()
-    };
-    let mut content = vec![json!({"type": "text", "text": text})];
+    let (exit, text) = trimmed_output(out);
     let attach = args.get("attach").and_then(Value::as_bool).unwrap_or(true);
-    if out.exit == 0
-        && attach
-        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-    {
+    let parsed = (exit == 0 && attach).then(|| serde_json::from_str::<Value>(&text).ok()).flatten();
+    let mut content = vec![text_block(text)];
+    if let Some(parsed) = parsed {
         let base = root.as_deref().unwrap_or_else(|| Path::new("."));
         attach_result_images(&parsed, &[], base, None, &mut content);
     }
-    json!({"content": content, "isError": out.exit != 0})
+    content_reply(content, exit != 0)
 }
 
 fn handle_guide(args: &Value, exec: &CliExec) -> Value {
@@ -611,8 +754,7 @@ fn handle_guide(args: &Value, exec: &CliExec) -> Value {
     }
     if let Some(cmd) = args.get("describe").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
-        let registry = SpecRegistry::load_all();
-        if full && let Some(spec) = registry.get(cmd) {
+        if full && let Some(spec) = SpecRegistry::command(cmd) {
             return ok_text(describe_value(spec).to_string());
         }
         let mut cli = vec!["describe".into(), cmd.to_owned()];

@@ -477,6 +477,19 @@ impl Document {
         namespace: Option<ba_scene_graph::Id>,
         document_id: Option<ba_scene_graph::Id>,
     ) -> Result<Self> {
+        Self::parse_input(Some(bytes), path, previous, namespace, document_id, || {
+            Ok(Blend::from_reader(bytes, usize::MAX)?)
+        })
+    }
+
+    fn parse_input(
+        bytes: Option<&[u8]>,
+        path: PathBuf,
+        previous: Option<&Self>,
+        namespace: Option<ba_scene_graph::Id>,
+        document_id: Option<ba_scene_graph::Id>,
+        read_authored: impl FnOnce() -> Result<Blend<'static>>,
+    ) -> Result<Self> {
         let eval_cache = previous
             .map(|doc| Arc::clone(&doc.eval_cache))
             .unwrap_or_default();
@@ -495,7 +508,7 @@ impl Document {
         );
         static INIT_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedInit>>> =
             std::sync::OnceLock::new();
-        let init_digest = use_init_cache.then(|| *blake3::hash(bytes).as_bytes());
+        let init_digest = bytes.filter(|_| use_init_cache).map(|bytes| *blake3::hash(bytes).as_bytes());
         let cached_init = init_digest.and_then(|digest| {
             INIT_CACHE
                 .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)))
@@ -519,7 +532,7 @@ impl Document {
                     Some(&eval_cache),
                 )?;
                 let original = Arc::clone(sampled.original());
-                let authored = Blend::from_reader(bytes, usize::MAX)?;
+                let authored = read_authored()?;
                 let file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
                     authored,
                     namespace,
@@ -531,7 +544,7 @@ impl Document {
                 (Self::decouple_sidecar(&cached_file)?, None, cached_graph, None)
             }
         } else {
-            let authored = Blend::from_reader(bytes, usize::MAX)?;
+            let authored = read_authored()?;
             let patches = eval::compute_channel_patches(&authored)?;
             let (namespace, document_id) =
                 crate::blend_bridge::derive_identity(&authored, namespace, document_id);
@@ -583,7 +596,7 @@ impl Document {
                 guard.push((digest, sidecar, graph));
             }
         }
-        let original = (!bytes.starts_with(b"BLENDER")).then(|| Arc::from(bytes));
+        let original = bytes.filter(|bytes| !bytes.starts_with(b"BLENDER")).map(Arc::from);
         let fresh = generation();
         let mut lifetimes = HashMap::with_capacity(file.blend().blocks().len());
         for key in keys(file.blend()) {
@@ -984,10 +997,42 @@ impl NativeEngine {
         }
         Self::load(bytes, path.to_owned())
     }
+    pub(crate) fn from_parsed_at(mut blend: Blend<'static>, path: &Path, frame: Option<i32>) -> Result<Self> {
+        let raw = blend.as_bytes();
+        if strip_fluid_trailer(raw).len() != raw.len() {
+            return Self::open_at(path, frame);
+        }
+        if let Some(frame) = frame {
+            if !(-1_048_574..=1_048_574).contains(&frame) {
+                return Err(ShimError::range("frame outside scene limits"));
+            }
+            let current = scene(&blend).map_or(1, |v| v.int("r.cfra") as i32);
+            if current != frame {
+                let target = scene(&blend).ok_or_else(|| ShimError::missing("no scene"))?;
+                let mut edit = Edit::new(&blend);
+                edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
+                let finished = edit.finish_meta()?;
+                blend = Blend::from_edit_parts(
+                    &blend,
+                    finished.bytes,
+                    finished.blocks,
+                    finished.owners,
+                    finished.old_to_new,
+                    finished.added_positions,
+                )?;
+            }
+        }
+        let doc = Document::parse_input(None, path.to_owned(), None, None, None, || Ok(blend))?;
+        Ok(Self::from_document(doc))
+    }
+
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
-        let doc = Document::parse(bytes, path, None)?;
+        Ok(Self::from_document(Document::parse(bytes, path, None)?))
+    }
+
+    fn from_document(doc: Document) -> Self {
         let graph = (*doc.graph).clone();
-        Ok(Self {
+        Self {
             doc,
             store: SceneStore::new(graph),
             renderer: None,
@@ -1000,8 +1045,9 @@ impl NativeEngine {
             transaction_edits: 0,
             transaction_created: None,
             transaction_pending_link: None,
-        })
+        }
     }
+
     fn has_live_observers(&self) -> bool {
         !(self
             .renderer

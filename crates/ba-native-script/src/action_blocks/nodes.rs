@@ -648,15 +648,12 @@ pub(crate) fn write(file: &Blend<'_>, studio: &Value) -> Result<Option<Vec<u8>>>
     let mut fonts = super::font::replace(file, &mut b, studio, &mut additions)?;
     let mut trees = HashMap::new();
     let mut mat_disp: HashMap<u64, u8> = HashMap::new();
+    let materials = crate::studio::index(&studio["materials"]);
+    let world = studio["scene"]["world"].as_str()
+        .and_then(|name| crate::studio::named(&studio["worlds"], name));
     for code in ["MA", "WO"] {
         for id in file.ids(code) {
-            let owner = if code == "MA" {
-                crate::studio::named(&studio["materials"], id.id_name())
-            } else {
-                studio["scene"]["world"]
-                    .as_str()
-                    .and_then(|name| crate::studio::named(&studio["worlds"], name))
-            };
+            let owner = if code == "MA" { materials.get(id.id_name()).copied() } else { world };
             let Some(owner) = owner.filter(|v| v["use_nodes"] == true) else {
                 continue;
             };

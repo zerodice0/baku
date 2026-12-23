@@ -1,25 +1,26 @@
 //! Machine GPU admission for solvers that run inside a host process.
 //!
 //! The process that hosts a solver knows how the machine queues GPU work; the solver does
-//! not. The host installs a gate once, and every solve enters it before touching the GPU and
-//! holds what it gets until it is done. Without a gate a solve runs at once.
-use std::{any::Any, sync::OnceLock};
+//! not. Every solve enters the host's current gate before touching the GPU and holds
+//! what it gets until it is done. Without a gate a solve runs at once.
+use std::{any::Any, sync::{Arc, RwLock}};
 
 /// What a solve holds while it uses the GPU. Dropping it gives the slot back.
 pub type Guard = Box<dyn Any>;
 
-type Gate = Box<dyn Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync>;
+type Gate = Arc<dyn Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync>;
 
-static GATE: OnceLock<Gate> = OnceLock::new();
+static GATE: RwLock<Option<Gate>> = RwLock::new(None);
 
-/// Installs the gate of this process. The first one stays.
+/// Installs the gate for the next host invocation. In-flight solvers retain their guards.
 pub fn install(gate: impl Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync + 'static) {
-    let _ = GATE.set(Box::new(gate));
+    *GATE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(gate));
 }
 
 /// Waits for the GPU on behalf of `workload`. None when nothing has to be held.
 pub fn enter(workload: &str) -> anyhow::Result<Option<Guard>> {
-    GATE.get().map_or(Ok(None), |gate| gate(workload))
+    let gate = GATE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    gate.map_or(Ok(None), |gate| gate(workload))
 }
 
 #[cfg(test)]
@@ -50,8 +51,6 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             Ok(Some(Box::new(Held(Arc::clone(&counter)))))
         });
-        // A later gate does not replace the host's.
-        install(|_| anyhow::bail!("replaced"));
         let guard = enter("cloth.solve").unwrap();
         assert!(guard.is_some());
         assert_eq!(held.load(Ordering::SeqCst), 1);
@@ -59,5 +58,7 @@ mod tests {
         assert_eq!(held.load(Ordering::SeqCst), 0);
         assert!(enter("unlimited").unwrap().is_none());
         assert!(enter("refused").is_err());
+        install(|_| anyhow::bail!("replaced"));
+        assert!(enter("cloth.solve").is_err());
     }
 }

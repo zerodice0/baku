@@ -1,0 +1,319 @@
+use super::{CustomAttributeNote, ExportOptions, MaterialNotes, MeshNote, compute_tangents, stats};
+use anyhow::{Context, Result, ensure};
+use ba_scene_graph::{Entity, Id, Mesh};
+use glam::{DMat3, DVec3, Vec3};
+use rustc_hash::{FxHashMap, FxHasher};
+use serde_json::{Value, json};
+use std::{collections::{BTreeMap, hash_map::Entry}, hash::Hasher, ops::Range};
+
+pub(super) struct Accessor {
+    pub name: Option<String>,
+    pub len: usize,
+    pub json: Value,
+}
+
+pub(super) struct Primitive {
+    pub slot: usize,
+    pub uv: bool,
+    pub bytes: Range<usize>,
+    pub accessors: Vec<Accessor>,
+}
+
+pub(super) struct Prepared {
+    pub bytes: Vec<u8>,
+    pub primitives: Vec<Primitive>,
+    pub stats: stats::Stats,
+}
+
+pub(super) struct Work {
+    pub geometry: Prepared,
+    pub error: Option<anyhow::Error>,
+}
+
+impl Prepared {
+    pub fn retained_bytes(&self) -> usize {
+        self.bytes.capacity() + self.primitives.iter().map(|p| p.accessors.len() * 512).sum::<usize>()
+    }
+}
+
+fn bits(x: f32) -> u32 {
+    if x == 0. { 0 } else { x.to_bits() }
+}
+
+struct Layers<'a> {
+    uv: Vec<&'a [[f32; 2]]>,
+    colors: Vec<&'a [[f32; 4]]>,
+    custom: Vec<&'a CustomAttributeNote>,
+}
+
+impl Layers<'_> {
+    fn uv_at(layer: &[[f32; 2]], c: usize) -> [f32; 2] {
+        let [u, v] = layer[c];
+        [u, 1. - v]
+    }
+
+    fn color_at(layer: &[[f32; 4]], c: usize) -> [f32; 4] {
+        layer[c].map(|v| if v.is_finite() { v.clamp(0., 1.) } else { 0. })
+    }
+
+    fn corner_words(&self, mesh: &Mesh, corner_normals: bool, c: usize, mut word: impl FnMut(u32)) {
+        if corner_normals {
+            mesh.normals[c].map(bits).into_iter().for_each(&mut word);
+        }
+        for layer in &self.uv {
+            Self::uv_at(layer, c).map(bits).into_iter().for_each(&mut word);
+        }
+        for layer in &self.colors {
+            Self::color_at(layer, c).map(bits).into_iter().for_each(&mut word);
+        }
+        for attr in &self.custom {
+            let start = c * attr.width;
+            attr.values[start..start + attr.width].iter().copied().map(bits).for_each(&mut word);
+        }
+    }
+
+    fn same_corner(&self, mesh: &Mesh, corner_normals: bool, a: usize, b: usize) -> bool {
+        (!corner_normals || mesh.normals[a].map(bits) == mesh.normals[b].map(bits))
+            && self.uv.iter().all(|layer| Self::uv_at(layer, a).map(bits) == Self::uv_at(layer, b).map(bits))
+            && self.colors.iter().all(|layer| Self::color_at(layer, a).map(bits) == Self::color_at(layer, b).map(bits))
+            && self.custom.iter().all(|attr| {
+                let a = a * attr.width;
+                let b = b * attr.width;
+                (0..attr.width).all(|i| bits(attr.values[a + i]) == bits(attr.values[b + i]))
+            })
+    }
+}
+
+struct Transform {
+    linear: DMat3,
+    normal_matrix: DMat3,
+    translation: DVec3,
+    order: [usize; 3],
+}
+
+fn attribute(
+    bin: &mut Vec<u8>, name: String, values: impl IntoIterator<Item = f32>,
+    count: usize, kind: &str, bounds: bool,
+) -> Result<Accessor> {
+    let start = bin.len();
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for (i, v) in values.into_iter().enumerate() {
+        ensure!(v.is_finite(), "non-finite GLB attribute");
+        if bounds {
+            let j = i % 3;
+            min[j] = min[j].min(v);
+            max[j] = max[j].max(v);
+        }
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut accessor = json!({"bufferView":0,"componentType":5126,"count":count,"type":kind});
+    if bounds {
+        accessor["min"] = json!(min);
+        accessor["max"] = json!(max);
+    }
+    Ok(Accessor { name: Some(name), len: bin.len() - start, json: accessor })
+}
+
+struct Input<'a> {
+    mesh: &'a Mesh,
+    layers: Layers<'a>,
+    transform: Transform,
+    normals: bool,
+    tangents: bool,
+}
+
+impl Input<'_> {
+    fn primitive(
+        &self, out: &mut Prepared, weld: Option<&mut stats::Weld>, slot: usize,
+        faces: impl ExactSizeIterator<Item = usize>, has_normal_texture: bool, tangent_uv: usize,
+    ) -> Result<Primitive> {
+        let Self { mesh, layers, transform, normals: push_normals, tangents } = self;
+        let corners = faces.len() * 3;
+        let capacity = corners.min(mesh.positions.len());
+        let mut positions = Vec::with_capacity(capacity);
+        let mut normals = Vec::with_capacity(if *push_normals { capacity } else { 0 });
+        let mut uvs_out: Vec<Vec<[f32; 2]>> = layers.uv.iter().map(|_| Vec::with_capacity(capacity)).collect();
+        let mut colors_out: Vec<Vec<[f32; 4]>> = layers.colors.iter().map(|_| Vec::with_capacity(capacity)).collect();
+        let mut custom_out: Vec<Vec<f32>> = layers.custom.iter().map(|a| Vec::with_capacity(capacity * a.width)).collect();
+        let mut indices = Vec::with_capacity(corners);
+        let corner_normals = *push_normals && mesh.corner_normals;
+        let seams = corner_normals || !layers.uv.is_empty() || !layers.colors.is_empty() || !layers.custom.is_empty();
+        let mut seen = FxHashMap::<(u32, u64), u32>::default();
+        let mut representatives = Vec::<(usize, u32)>::with_capacity(if seams { capacity } else { 0 });
+        let mut vertices = if seams || mesh.positions.len() > corners.saturating_mul(4) {
+            seen.reserve(if seams { corners } else { capacity });
+            Vec::new()
+        } else {
+            vec![u32::MAX; mesh.positions.len()]
+        };
+        const MISSING: u32 = u32::MAX;
+        for face in faces {
+            for i in transform.order {
+                let v = mesh.indices[face][i];
+                let c = 3 * face + i;
+                let p = mesh.positions.get(v as usize).context("invalid triangle index")?;
+                let mut insert = |head: u32, representatives: &mut Vec<(usize, u32)>| -> Result<u32> {
+                    let index = u32::try_from(positions.len())?;
+                    let world = transform.linear * DVec3::from_array(p.map(f64::from)) + transform.translation;
+                    positions.push(world.as_vec3().to_array());
+                    if *push_normals {
+                        let n = mesh.normals[if mesh.corner_normals { c } else { v as usize }];
+                        let n = transform.normal_matrix * DVec3::from_array(n.map(f64::from));
+                        ensure!(n.is_finite(), "invalid normal");
+                        normals.push(n.try_normalize().map_or(Vec3::Y, |n| n.as_vec3()).to_array());
+                    }
+                    for (layer, out) in layers.uv.iter().zip(&mut uvs_out) {
+                        out.push(Layers::uv_at(layer, c));
+                    }
+                    for (layer, out) in layers.colors.iter().zip(&mut colors_out) {
+                        out.push(Layers::color_at(layer, c));
+                    }
+                    for (attr, out) in layers.custom.iter().zip(&mut custom_out) {
+                        let start = c * attr.width;
+                        out.extend_from_slice(&attr.values[start..start + attr.width]);
+                    }
+                    if seams {
+                        representatives.push((c, head));
+                    }
+                    Ok(index)
+                };
+                let index = if let Some(index) = vertices.get_mut(v as usize) {
+                    if *index == MISSING {
+                        *index = insert(MISSING, &mut representatives)?;
+                    }
+                    *index
+                } else {
+                    let mut hash = FxHasher::default();
+                    if seams {
+                        layers.corner_words(mesh, corner_normals, c, |v| hash.write_u32(v));
+                    }
+                    match seen.entry((v, hash.finish())) {
+                        Entry::Occupied(mut entry) if seams => {
+                            let head = *entry.get();
+                            let mut candidate = head;
+                            loop {
+                                let (old, next) = representatives[candidate as usize];
+                                if layers.same_corner(mesh, corner_normals, c, old) {
+                                    break candidate;
+                                }
+                                if next == MISSING {
+                                    let index = insert(head, &mut representatives)?;
+                                    entry.insert(index);
+                                    break index;
+                                }
+                                candidate = next;
+                            }
+                        }
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => *entry.insert(insert(MISSING, &mut representatives)?),
+                    }
+                };
+                indices.push(index);
+            }
+        }
+        drop((seen, representatives, vertices));
+        if let Some(weld) = weld {
+            out.stats.primitive(weld, &positions, &indices);
+        }
+        let start = out.bytes.len();
+        let mut accessors = Vec::with_capacity(4 + uvs_out.len() + colors_out.len() + custom_out.len());
+        let tan = (*tangents || has_normal_texture) && !normals.is_empty() && !uvs_out.is_empty();
+        let mut floats = |name, values: &[[f32; 3]], bounds| {
+            attribute(&mut out.bytes, name, values.iter().flatten().copied(), values.len(), "VEC3", bounds)
+        };
+        accessors.push(floats("POSITION".into(), &positions, true)?);
+        if !normals.is_empty() {
+            accessors.push(floats("NORMAL".into(), &normals, false)?);
+        }
+        for (i, layer) in uvs_out.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+            accessors.push(attribute(&mut out.bytes, format!("TEXCOORD_{i}"), layer.iter().flatten().copied(), layer.len(), "VEC2", false)?);
+        }
+        for (i, layer) in colors_out.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+            accessors.push(attribute(&mut out.bytes, format!("COLOR_{i}"), layer.iter().flatten().copied(), layer.len(), "VEC4", false)?);
+        }
+        for (attr, values) in layers.custom.iter().zip(&custom_out).filter(|(_, v)| !v.is_empty()) {
+            let kind = ["SCALAR", "VEC2", "VEC3", "VEC4"][attr.width - 1];
+            accessors.push(attribute(&mut out.bytes, attr.name.clone(), values.iter().copied(), values.len() / attr.width, kind, false)?);
+        }
+        if tan && let Some(uvs) = uvs_out.get(tangent_uv) && uvs.len() == positions.len() {
+            let tangents = compute_tangents(&positions, &normals, uvs, &indices);
+            accessors.push(attribute(&mut out.bytes, "TANGENT".into(), tangents.iter().flatten().copied(), tangents.len(), "VEC4", false)?);
+        }
+        for i in &indices {
+            out.bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        accessors.push(Accessor { name: None, len: size_of_val(indices.as_slice()), json: json!({"bufferView":0,"componentType":5125,"count":indices.len(),"type":"SCALAR"}) });
+        Ok(Primitive { slot, uv: !uvs_out.is_empty(), bytes: start..out.bytes.len(), accessors })
+    }
+}
+
+pub(super) fn prepare(
+    entity: &Entity, mesh: &Mesh, slots: &[Id], note: Option<&MeshNote>,
+    options: &ExportOptions, notes: &MaterialNotes, with_stats: bool,
+) -> Result<Work> {
+    let triangles = mesh.indices.len();
+    let corners = triangles.checked_mul(3).context("too many triangles")?;
+    ensure!(mesh.uv.is_empty() || mesh.uv.len() == corners, "invalid corner UV count");
+    ensure!(mesh.normals.is_empty() || mesh.normals.len() == if mesh.corner_normals { corners } else { mesh.positions.len() }, "invalid normal count");
+    ensure!(mesh.tri_material.is_empty() || mesh.tri_material.len() == triangles, "invalid triangle material count");
+    let layers = Layers {
+        uv: if !options.texcoords { Vec::new() }
+            else if let Some(note) = note.filter(|n| !n.uv_layers.is_empty()) {
+                note.uv_layers.iter().filter(|l| l.len() == corners).map(Vec::as_slice).collect()
+            } else if !mesh.uv.is_empty() { vec![mesh.uv.as_slice()] } else { Vec::new() },
+        colors: note.into_iter().flat_map(|n| &n.colors).filter(|l| l.len() == corners).map(Vec::as_slice).collect(),
+        custom: note.into_iter().flat_map(|n| &n.custom).filter(|a| {
+            (1..=4).contains(&a.width) && a.values.len() == corners.saturating_mul(a.width) && !a.name.is_empty()
+        }).collect(),
+    };
+    let single = mesh.tri_material.is_empty() || mesh.tri_material.iter().all(|&s| s == mesh.tri_material[0]);
+    let mut groups = BTreeMap::<u32, Vec<usize>>::new();
+    let single_slot = mesh.tri_material.first().copied().unwrap_or_default();
+    if single {
+        ensure!((single_slot as usize) < slots.len().max(1), "invalid material slot");
+    } else {
+        for (face, &slot) in mesh.tri_material.iter().enumerate() {
+            ensure!((slot as usize) < slots.len().max(1), "invalid material slot");
+            groups.entry(slot).or_default().push(face);
+        }
+    }
+    let t = entity.transform.map(f64::from);
+    let col = |i: usize| DVec3::new(t[i], if options.y_up { t[i + 8] } else { t[i + 4] }, if options.y_up { -t[i + 4] } else { t[i + 8] });
+    let linear = DMat3::from_cols(col(0), col(1), col(2));
+    let det = linear.determinant();
+    ensure!(det.is_finite() && det != 0., "invalid GLB transform");
+    let push_normals = options.normals && !mesh.normals.is_empty();
+    let vertex_stride = 12 + 12 * usize::from(push_normals) + layers.uv.len() * 8 + layers.colors.len() * 16 + layers.custom.iter().map(|a| a.width * 4).sum::<usize>();
+    let capacity = corners.saturating_mul(4).saturating_add(mesh.positions.len().min(corners).saturating_mul(vertex_stride));
+    let mut out = Prepared { bytes: Vec::with_capacity(capacity), primitives: Vec::with_capacity(groups.len().max(1)), stats: stats::Stats::default() };
+    let input = Input {
+        mesh, layers, normals: push_normals, tangents: options.tangents,
+        transform: Transform { linear, normal_matrix: linear.inverse().transpose(), translation: col(3), order: if det < 0. { [0, 2, 1] } else { [0, 1, 2] } },
+    };
+    let mut weld = with_stats.then(|| stats::Weld::new(mesh.positions.len().min(corners), corners));
+    let tangent = |s: usize| {
+        let texture = slots.get(s).and_then(|id| notes.get(id)).and_then(|note| note.normal.as_ref());
+        (texture.is_some_and(|texture| texture.bytes.is_some()), texture.map(|t| t.tex_coord as usize).filter(|&i| i < input.layers.uv.len()).unwrap_or(0))
+    };
+    let mut error = None;
+    if single {
+        let s = single_slot as usize;
+        let (has_normal_texture, uv) = tangent(s);
+        match input.primitive(&mut out, weld.as_mut(), s, 0..triangles, has_normal_texture, uv) {
+            Ok(prim) => out.primitives.push(prim),
+            Err(e) => error = Some(e),
+        }
+    } else {
+        for (slot, faces) in groups {
+            let s = slot as usize;
+            let (has_normal_texture, uv) = tangent(s);
+            match input.primitive(&mut out, weld.as_mut(), s, faces.into_iter(), has_normal_texture, uv) {
+                Ok(prim) => out.primitives.push(prim),
+                Err(e) => { error = Some(e); break; }
+            }
+        }
+    }
+    if let Some(weld) = weld { out.stats.node(weld); }
+    Ok(Work { geometry: out, error })
+}

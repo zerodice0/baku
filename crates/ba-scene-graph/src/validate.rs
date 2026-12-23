@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-type Blocks<'a> = BTreeMap<H, (Entry, &'a [u8])>;
+type Blocks<'a> = BTreeMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
 
 /// Borrowed view: no payload allocation and no self-referential pointers.
 pub struct Validated<'a> {
@@ -33,7 +33,7 @@ impl<'a> Validated<'a> {
             } else if wire::slab_hash(e.kind, e.format, e.stride, e.count, b) != e.hash {
                 return Err(Error::Digest);
             }
-            blocks.insert(e.hash, (e, b));
+            blocks.insert(e.hash, (e, b, None));
         }
         require(iter.next().is_none(), "extra payload")?;
         let count = large.len();
@@ -64,24 +64,16 @@ impl<'a> Validated<'a> {
 
 pub(crate) fn reachable<'a>(
     root: H,
-    slabs: impl Iterator<Item = (Entry, &'a [u8])>,
+    slabs: impl Iterator<Item = &'a Slab>,
 ) -> Result<BTreeSet<H>, Error> {
-    let blocks = slabs.map(|(e, b)| (e.hash, (e, b))).collect();
+    let blocks = slabs.map(|s| (s.entry.hash, (s.entry, s.bytes(), Some(s)))).collect();
     check(root, &blocks)
 }
 
 // Called only on validated u32 and u32x3 streams. Empty streams are
 // permitted even for an empty vertex or material table.
-fn in_bounds(bytes: &[u8], limit: usize) -> bool {
-    bytes.is_empty()
-        || (bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .fold(0, u32::max) as usize)
-            < limit
+fn max_word(bytes: &[u8]) -> u32 {
+    bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).fold(0, u32::max)
 }
 
 struct Walk<'b, 'a> {
@@ -96,7 +88,7 @@ struct Walk<'b, 'a> {
 
 impl<'a> Walk<'_, 'a> {
     fn block(&mut self, h: H, kind: u16) -> Result<&'a [u8], Error> {
-        let &(e, b) = self.blocks.get(&h).ok_or(Error::Reference)?;
+        let &(e, b, _) = self.blocks.get(&h).ok_or(Error::Reference)?;
         if e.kind != kind {
             return Err(Error::Reference);
         }
@@ -108,17 +100,26 @@ impl<'a> Walk<'_, 'a> {
                 13 if matches!(e.format, 5..=8 | 10) => {
                     // Entry::check guarantees a multiple of four bytes.
                     // A reduction (rather than a branch per word) vectorizes.
-                    let invalid = b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
-                        let bits = u32::from_le_bytes(word);
-                        bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
+                    let invalid = self.summary(h, |b| {
+                        u32::from(b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
+                            let bits = u32::from_le_bytes(word);
+                            bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
+                        }))
                     });
-                    require(!invalid, "noncanonical float")?;
+                    require(invalid == 0, "noncanonical float")?;
                 }
                 14 => shader::validate_strings(b)?,
                 _ => {}
             }
         }
         Ok(b)
+    }
+    fn summary(&self, h: H, measure: impl FnOnce(&[u8]) -> u32) -> u32 {
+        let (_, bytes, slab) = self.blocks[&h];
+        match slab {
+            Some(slab) => slab.summary(measure),
+            None => measure(bytes),
+        }
     }
     fn raw(&mut self, h: H, format: u16, count: Option<u64>) -> Result<&'a [u8], Error> {
         let b = self.block(h, 13)?;
@@ -246,7 +247,10 @@ impl<'a> Walk<'_, 'a> {
         }
         self.raw(m.positions, 7, Some(v))?;
         let indices = self.raw(m.indices, 9, Some(t))?;
-        require(in_bounds(indices, m.vertices as usize), "vertex index")?;
+        require(
+            indices.is_empty() || self.summary(m.indices, max_word) < m.vertices,
+            "vertex index",
+        )?;
         if m.normals != NULL {
             self.raw(m.normals, 7, Some(if m.flags == 1 { 3 * t } else { v }))?;
         } else {
@@ -257,14 +261,13 @@ impl<'a> Walk<'_, 'a> {
         }
         let slots = self.slots(m.slots)?;
         let materials = self.raw(m.tri_material, 3, Some(t))?;
-        require(in_bounds(materials, slots), "material index")?;
         require(
-            self.raw(m.tri_flags, 1, Some(t))?
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0)
-                < 16,
+            materials.is_empty() || (self.summary(m.tri_material, max_word) as usize) < slots,
+            "material index",
+        )?;
+        self.raw(m.tri_flags, 1, Some(t))?;
+        require(
+            self.summary(m.tri_flags, |bytes| u32::from(bytes.iter().copied().max().unwrap_or(0))) < 16,
             "triangle flags",
         )?;
         self.attrs(m.attrs, Some((v, t)))?;
@@ -476,7 +479,7 @@ fn check(root: H, blocks: &Blocks<'_>) -> Result<BTreeSet<H>, Error> {
         return Err(Error::Size);
     }
     let mut total = 0u64;
-    for (e, _) in blocks.values() {
+    for (e, _, _) in blocks.values() {
         total = total
             .checked_add(e.byte_len)
             .filter(|&n| n <= wire::MAX_BYTES)

@@ -629,6 +629,12 @@ impl<'a> Blend<'a> {
     pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
         compression::encode(&self.bytes, mode)
     }
+    pub fn into_bytes(self, mode: Compression) -> Result<Vec<u8>> {
+        match mode {
+            Compression::Raw => Ok(self.bytes.into_owned()),
+            Compression::Zstd => compression::encode(&self.bytes, mode),
+        }
+    }
     pub fn write(&self, mut out: impl Write, mode: Compression) -> Result<()> {
         match mode {
             Compression::Raw => out.write_all(&self.bytes)?,
@@ -639,6 +645,17 @@ impl<'a> Blend<'a> {
 }
 
 impl Blend<'static> {
+    /// Parse an owned, uncompressed stream without copying its backing bytes.
+    pub fn from_raw(bytes: Vec<u8>) -> Result<Self> {
+        Self::index(Cow::Owned(bytes), None)
+    }
+
+    pub(crate) fn from_writer(bytes: Vec<u8>, dna: Arc<Dna>, block_count: usize) -> Result<Self> {
+        // The emitter generated both the BHeads and their records from this
+        // exact schema; only the address indexes still need to be built.
+        Self::from_indexed(Cow::Owned(bytes), Some(dna), None, None, true, block_count)
+    }
+
     /// Stream from a file or buffered source, retaining only the decoded
     /// backing store. The byte budget here applies to raw streams too.
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {

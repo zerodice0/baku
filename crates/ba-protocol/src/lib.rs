@@ -10,6 +10,8 @@ pub mod farm;
 pub mod framing;
 pub mod messages;
 pub mod platform;
+#[cfg(unix)]
+pub mod resident;
 pub mod shm;
 pub mod transport;
 

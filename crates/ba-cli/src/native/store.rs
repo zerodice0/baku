@@ -5,12 +5,12 @@
 //! file named by the owner record is the same document once ba-daemon does.
 //! `session.json` is that record. It is replaced atomically and only under `routing.lock`,
 //! so there is never a second owner, and no copy of the document outlives its owner.
-use super::write_atomic;
+use super::{write_atomic, write_atomic_inner};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -40,24 +40,31 @@ pub(super) enum Owner {
     Daemon(Daemon),
 }
 
-fn state(dir: &Path) -> Result<Value> {
-    let path = dir.join(STATE);
-    if path.try_exists()? {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
-    } else {
-        Ok(json!({}))
+fn state(dir: &Path) -> Result<Option<Value>> {
+    match fs::read(dir.join(STATE)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
 pub(super) fn owner(dir: &Path) -> Result<Owner> {
+    Ok(load(dir)?.0)
+}
+
+/// Read the owner and the counters together under `routing.lock`.
+pub(super) fn load(dir: &Path) -> Result<(Owner, Value)> {
     let state = state(dir)?;
-    if state["owner"] == "ba-daemon" {
-        return Ok(Owner::Daemon(serde_json::from_value(state)?));
+    if let Some(state) = state {
+        if state["owner"] == "ba-daemon" {
+            return Ok((Owner::Daemon(serde_json::from_value(state)?), json!({})));
+        }
+        return Ok((Owner::Core, state));
     }
-    let held = ["scene.bin", STATE, "renderer.json"]
+    let held = ["scene.bin", "renderer.json"]
         .iter()
         .any(|file| dir.join(file).is_file());
-    Ok(if held { Owner::Core } else { Owner::None })
+    Ok((if held { Owner::Core } else { Owner::None }, json!({})))
 }
 
 /// Makes ba-daemon the owner: the one step that moves a session. Until it returns, the
@@ -81,12 +88,14 @@ pub(super) fn release(dir: &Path) -> Result<()> {
 
 /// The command accounting of a document served in this process.
 pub(super) fn accounting(dir: &Path) -> Result<Value> {
-    state(dir)
+    Ok(state(dir)?.unwrap_or_else(|| json!({})))
 }
 
 pub(super) fn account(dir: &Path, mut counts: Value) -> Result<()> {
+    // Publish counts to all processes immediately; only taking ownership needs a sync.
+    let changed_owner = counts["owner"] != "ba-core";
     counts["owner"] = json!("ba-core");
-    write_atomic(&dir.join(STATE), &serde_json::to_vec(&counts)?)
+    write_atomic_inner(&dir.join(STATE), &serde_json::to_vec(&counts)?, changed_owner)
 }
 
 #[cfg(test)]

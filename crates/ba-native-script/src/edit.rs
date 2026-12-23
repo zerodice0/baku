@@ -172,7 +172,7 @@ fn empty_mesh(doc: &mut Document, p: &Value) -> Result<Value> {
     doc.meshes.push(Object {
         name: name.clone(),
         transform: Transform::default(),
-        geometry: Geometry::default(),
+        geometry: Default::default(),
         material: None,
     });
     Ok(json!({"object": name}))
@@ -185,7 +185,7 @@ fn from_pydata(doc: &mut Document, p: &Value) -> Result<Value> {
     parse_edges(p.get("edges"), positions.len())?;
     let indices = parse_faces(p.get("faces"), positions.len())?;
     let index = mesh_index(doc, name)?;
-    doc.meshes[index].geometry = Geometry { positions, indices };
+    doc.meshes[index].geometry = Geometry { positions, indices }.into();
     Ok(json!({"object": name}))
 }
 
@@ -346,7 +346,7 @@ mod tests {
         doc.meshes.push(Object {
             name: "Cube".into(),
             transform: Transform::default(),
-            geometry: cube_geometry(),
+            geometry: cube_geometry().into(),
             material: None,
         });
         doc
@@ -563,7 +563,7 @@ mod tests {
         doc.meshes.push(Object {
             name: "Quad".into(),
             transform: Transform::default(),
-            geometry: Geometry::default(),
+            geometry: Default::default(),
             material: None,
         });
         let result = command(

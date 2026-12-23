@@ -7,7 +7,7 @@ use ba_blend::{
     scene::{LightType, ObjectType},
 };
 use serde_json::{Value, json};
-use std::{fs::File, path::Path};
+use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 
 pub const IMPORT_SCRIPT: &str = r#"
 ba.session.reset();
@@ -20,10 +20,30 @@ for (const item of params.objects) {
 }
 "#;
 
-pub fn import(path: &Path) -> Result<Value> {
+const EQUIVALENCE_LIMIT: usize = 2 << 30;
+
+pub struct Source(Arc<Blend<'static>>);
+
+impl Source {
+    pub fn settings(&self) -> Result<Value> {
+        blend_bridge::studio_settings(&self.0)
+    }
+
+    /// `raw` is a freshly validated studio export after patching settings.
+    pub fn equivalent(&self, raw: &[u8]) -> Result<bool> {
+        if self.0.as_bytes().len() > EQUIVALENCE_LIMIT || raw.len() > EQUIVALENCE_LIMIT {
+            return Err(ba_blend::Error::Invalid("decompression limit exceeded").into());
+        }
+        Ok(self.0.as_bytes() == raw)
+    }
+}
+
+pub fn import(path: &Path) -> Result<(Value, Source)> {
     let mut store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
     let loaded = blend_bridge::load_blend_to_store(path, &mut store)?;
-    let blend = loaded.sidecar.blend();
+    let source = Source(loaded.sidecar.into_blend());
+    drop(store);
+    let blend = &source.0;
     let mut materials = vec![];
     for mat in blend.materials() {
         let tree = mat.node_tree.context("missing material nodes")?;
@@ -52,7 +72,9 @@ pub fn import(path: &Path) -> Result<Value> {
     let meshes = blend
         .meshes()
         .map(|m| m.map(|m| (m.old, m)))
-        .collect::<ba_blend::Result<std::collections::HashMap<_, _>>>()?;
+        .collect::<ba_blend::Result<HashMap<_, _>>>()?;
+    let mut lights = None;
+    let mut cameras = None;
     let mut objects = vec![];
     for object in blend.objects() {
         if matches!(object.ty, ObjectType::Camera | ObjectType::Light)
@@ -66,14 +88,16 @@ pub fn import(path: &Path) -> Result<Value> {
         match object.ty {
             ObjectType::Mesh => {
                 let m = meshes.get(&object.data).context("missing mesh")?;
-                ensure!(
-                    m.face_offsets.windows(2).all(|w| {
+                let mut all_triangles = true;
+                for w in m.face_offsets.windows(2) {
+                    ensure!(
                         w[0] >= 0
                             && w[1] >= w[0].saturating_add(3)
-                            && (w[1] as usize) <= m.corner_verts.len()
-                    }),
-                    "degenerate polygon"
-                );
+                            && (w[1] as usize) <= m.corner_verts.len(),
+                        "degenerate polygon"
+                    );
+                    all_triangles &= w[1] - w[0] == 3;
+                }
                 let has_binding = blend
                     .get(m.old)
                     .context("missing mesh block")?
@@ -85,7 +109,7 @@ pub fn import(path: &Path) -> Result<Value> {
                     .filter(|_| has_binding)
                     .and_then(|i| object.material_slots.get(*i as usize))
                     .map(|s| &s.name);
-                if m.face_offsets.windows(2).all(|w| w[1] - w[0] == 3) {
+                if all_triangles {
                     item["mesh"] = json!({"name":object.name,"positions":m.positions,"indices":m.corner_verts,"material":material});
                 } else {
                     let faces: Vec<&[i32]> = m
@@ -97,9 +121,9 @@ pub fn import(path: &Path) -> Result<Value> {
                 }
             }
             ObjectType::Light => {
-                let lamp = blend
-                    .lights()
-                    .find(|l| l.old == object.data)
+                let lamp = lights
+                    .get_or_insert_with(|| blend.lights().map(|l| (l.old, l)).collect::<HashMap<_, _>>())
+                    .get(&object.data)
                     .context("missing lamp")?;
                 let size = match lamp.ty {
                     LightType::Area => lamp.area_size_x,
@@ -109,9 +133,9 @@ pub fn import(path: &Path) -> Result<Value> {
                 item["light"] = json!({"type":lamp.ty.as_str(),"size":size,"color":lamp.rgb,"energy":lamp.energy});
             }
             ObjectType::Camera => {
-                let camera = blend
-                    .cameras()
-                    .find(|c| c.old == object.data)
+                let camera = cameras
+                    .get_or_insert_with(|| blend.cameras().map(|c| (c.old, c)).collect::<HashMap<_, _>>())
+                    .get(&object.data)
                     .context("missing camera")?;
                 item["camera"] = json!({"lens":camera.lens});
             }
@@ -119,10 +143,10 @@ pub fn import(path: &Path) -> Result<Value> {
         }
         objects.push(item);
     }
-    Ok(json!({"materials":materials,"objects":objects}))
+    Ok((json!({"materials":materials,"objects":objects}), source))
 }
 
 pub fn equivalent(a: &Path, b: &Path) -> Result<bool> {
-    let load = |p: &Path| Blend::from_reader(File::open(p)?, 2 << 30);
+    let load = |p: &Path| Blend::from_reader(File::open(p)?, EQUIVALENCE_LIMIT);
     Ok(load(a)?.as_bytes() == load(b)?.as_bytes())
 }

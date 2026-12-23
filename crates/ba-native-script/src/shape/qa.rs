@@ -1,28 +1,13 @@
 //! Inline spatial QA: topology, 3D AABB contact-graph connectivity, clearances, scale and framing.
-use crate::{Draft, Object, topology};
+use crate::{Draft, Object, mesh::Lru};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::Vec3;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::{collections::{HashSet, VecDeque}, sync::{LazyLock, Mutex}};
 
 fn round4(v: f32) -> f64 {
     ((f64::from(v)) * 10_000.0).round() / 10_000.0
-}
-
-fn world_aabb(obj: &Object) -> Option<(Vec3, Vec3)> {
-    if obj.geometry.positions.is_empty() {
-        return None;
-    }
-    let m = obj.transform.matrix();
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for &p in &obj.geometry.positions {
-        let w = m.transform_point3(Vec3::from_array(p));
-        lo = lo.min(w);
-        hi = hi.max(w);
-    }
-    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
 }
 
 /// Signed axis-aligned box gap: negative = minimum penetration depth, positive = Euclidean distance.
@@ -43,7 +28,6 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let max_pairs = opts["maxPairs"].as_u64().unwrap_or(12) as usize;
     let ground_opt = opts["groundZ"].as_f64().map(|v| v as f32);
 
     let mut items: Vec<(&Object, Vec3, Vec3)> = Vec::new();
@@ -56,12 +40,13 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
     let mut scene_lo = Vec3::splat(f32::INFINITY);
     let mut scene_hi = Vec3::splat(f32::NEG_INFINITY);
 
+    let objects = crate::studio::index(&draft.doc.studio["objects"]);
     for obj in &draft.doc.meshes {
-        let rec = crate::studio::named(&draft.doc.studio["objects"], &obj.name);
+        let rec = objects.get(obj.name.as_str()).copied();
         if rec.is_some_and(|r| r["studioRig"] == true || r["isDecal"] == true || r["linked"] == false) {
             continue;
         }
-        let Some((lo, hi)) = world_aabb(obj) else {
+        let Some((lo, hi)) = obj.world_aabb() else {
             continue;
         };
         total_tris += obj.geometry.indices.len();
@@ -70,26 +55,20 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
         if obj.material.is_none() {
             default_mat += 1;
         }
-        if let Ok(rep) = topology::inspect(obj) {
-            let wt = rep["watertight"] == true;
-            let be = rep["boundary_edges"].as_u64().unwrap_or(0);
-            let nm = rep["non_manifold_edges"].as_u64().unwrap_or(0);
-            if wt {
-                watertight += 1;
-            } else {
-                let is_cloth = rec.is_some_and(|r| r["isCloth"] == true);
-                // Cloth is an open sheet by design: its boundary is not a defect.
-                if be > 0 {
-                    if !is_cloth {
-                        open.push(json!({"name": obj.name, "boundaryEdges": be}));
-                    }
-                } else if nm == 0 {
-                    non_watertight.push(json!({"name": obj.name, "reason": "degenerate, pinched, or inconsistent winding"}));
-                }
+        let connectivity = obj.connectivity();
+        let be = connectivity.boundary_edges;
+        let nm = connectivity.non_manifold_edges;
+        if obj.watertight() {
+            watertight += 1;
+        } else if be > 0 {
+            if !rec.is_some_and(|r| r["isCloth"] == true) {
+                open.push(json!({"name": obj.name, "boundaryEdges": be}));
             }
-            if nm > 0 {
-                non_manifold.push(json!({"name": obj.name, "nonManifoldEdges": nm}));
-            }
+        } else if nm == 0 {
+            non_watertight.push(json!({"name": obj.name, "reason": "degenerate, pinched, or inconsistent winding"}));
+        }
+        if nm > 0 {
+            non_manifold.push(json!({"name": obj.name, "nonManifoldEdges": nm}));
         }
         items.push((obj, lo, hi));
     }
@@ -149,7 +128,7 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
     }
 
 
-    // Only report explicit pairs if given; otherwise report up to max_pairs intersecting/near pairs (skip clear!).
+    // Unrequested AABB gaps are not included in the report.
     let mut clearances = Vec::new();
     if let Some(pairs) = opts["pairs"].as_array() {
         for pair in pairs {
@@ -164,18 +143,6 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
                 clearances.push(json!({"a": a, "b": b, "gap_m": round4(gap), "status": status}));
             }
         }
-    } else if parts <= 120 {
-        let mut raw = Vec::new();
-        for i in 0..parts {
-            for j in (i + 1)..parts {
-                let gap = aabb_gap(items[i].1, items[i].2, items[j].1, items[j].2);
-                if gap < -0.002 {
-                    raw.push((gap, json!({"a": items[i].0.name, "b": items[j].0.name, "gap_m": round4(gap), "status": "intersecting"})));
-                }
-            }
-        }
-        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
-        clearances = raw.into_iter().take(max_pairs).map(|(_, v)| v).collect();
     }
 
     if !open.is_empty() {
@@ -225,7 +192,7 @@ pub(crate) fn inspect_scene(draft: &Draft, opts: &Value) -> Result<Value> {
             "size": [round4(size.x), round4(size.y), round4(size.z)],
         },
         "floating": floating,
-        "clearances": if opts["pairs"].is_array() { clearances } else { vec![] },
+        "clearances": clearances,
         "warnings": warnings,
     }))
 }
@@ -242,8 +209,8 @@ pub(crate) fn pair_clearance(draft: &Draft, a: &str, b: &str) -> Result<Value> {
         let names: Vec<&str> = draft.doc.meshes.iter().map(|o| o.name.as_str()).collect();
         super::diag::unknown("BA202", "part", b, &names, |h| format!("clearance(\"{a}\", \"{h}\")"))
     })?;
-    let (a0, a1) = world_aabb(oa).unwrap_or((Vec3::ZERO, Vec3::ZERO));
-    let (b0, b1) = world_aabb(ob).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    let (a0, a1) = oa.world_aabb().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    let (b0, b1) = ob.world_aabb().unwrap_or((Vec3::ZERO, Vec3::ZERO));
     let gap = aabb_gap(a0, a1, b0, b1);
     let status = if gap < -0.0005 { "intersecting" } else if gap <= 0.0005 { "contact" } else if gap <= 0.005 { "near" } else { "clear" };
     Ok(json!({"a": a, "b": b, "gap_m": round4(gap), "status": status}))
@@ -272,8 +239,9 @@ pub(crate) fn surfaces(draft: &Draft, names: &Value) -> Result<Value> {
         }
     }
     let mut out = Vec::with_capacity(found.len());
+    let objects = crate::studio::index(&draft.doc.studio["objects"]);
     for (obj, visible) in found {
-        let rec = crate::studio::named(&draft.doc.studio["objects"], &obj.name);
+        let rec = objects.get(obj.name.as_str());
         let world = obj.transform.matrix().as_dmat4();
         let mut positions = Vec::with_capacity(obj.geometry.positions.len() * 24);
         for &p in &obj.geometry.positions {
@@ -289,7 +257,7 @@ pub(crate) fn surfaces(draft: &Draft, names: &Value) -> Result<Value> {
             "name": obj.name,
             "visible": visible,
             "part": rec.is_none_or(|r| r["studioRig"] != true && r["isDecal"] != true),
-            "closed": topology::inspect(obj).is_ok_and(|rep| rep["watertight"] == true),
+            "closed": obj.watertight(),
             "positions": STANDARD.encode(positions),
             "triangles": STANDARD.encode(triangles),
         }));
@@ -584,13 +552,41 @@ fn bvh_intersects(a: &MeshBvh, b: &MeshBvh, tol: f32) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Placement {
+    mesh: [u8; 32],
+    transform: [u32; 9],
+}
+
+impl Placement {
+    fn of(obj: &Object) -> Self {
+        Self { mesh: obj.geometry.op_id(), transform: obj.transform.key() }
+    }
+}
+
+type Pair = (Placement, Placement);
+type ClearanceCache = Lru<Pair, (f32, bool)>;
+type OverlapCache = Lru<(Pair, u32), bool>;
+static EXACT_CLEARANCES: LazyLock<Mutex<ClearanceCache>> =
+    LazyLock::new(|| Mutex::new(Lru::new(4096, 2 * 1024 * 1024)));
+static EXACT_OVERLAPS: LazyLock<Mutex<OverlapCache>> =
+    LazyLock::new(|| Mutex::new(Lru::new(4096, 2 * 1024 * 1024)));
+
+fn exact_distance(oa: &Object, ob: &Object) -> (f32, bool) {
+    let key = (Placement::of(oa), Placement::of(ob));
+    if let Some(hit) = EXACT_CLEARANCES.lock().unwrap().get(&key) {
+        return hit;
+    }
+    let distance = bvh_min_dist2(&MeshBvh::from_object(oa), &MeshBvh::from_object(ob));
+    EXACT_CLEARANCES.lock().unwrap().insert(key, distance, 384);
+    distance
+}
+
 pub(crate) fn exact_pair_clearance(draft: &Draft, a: &str, b: &str) -> Result<Value> {
     let find_obj = |name: &str| draft.doc.meshes.iter().find(|o| o.name == name);
     let oa = find_obj(a).ok_or_else(|| super::diag::err("BA202", format!("part '{a}' not found"), Some(a), "", None))?;
     let ob = find_obj(b).ok_or_else(|| super::diag::err("BA202", format!("part '{b}' not found"), Some(b), "", None))?;
-    let ba = MeshBvh::from_object(oa);
-    let bb = MeshBvh::from_object(ob);
-    let (d2, hit) = bvh_min_dist2(&ba, &bb);
+    let (d2, hit) = exact_distance(oa, ob);
     let gap = if hit { 0.0 } else { d2.sqrt() };
     let status = if hit { "intersecting" } else if gap <= 0.0002 { "contact" } else if gap <= 0.005 { "near" } else { "clear" };
     Ok(json!({
@@ -602,21 +598,34 @@ pub(crate) fn exact_pair_clearance(draft: &Draft, a: &str, b: &str) -> Result<Va
 }
 
 pub(crate) fn exact_overlaps(draft: &Draft, tol: f32) -> Value {
-    let items: Vec<(&str, MeshBvh)> = draft
+    let objects = crate::studio::index(&draft.doc.studio["objects"]);
+    let mut items: Vec<(&Object, Placement, Option<MeshBvh>)> = draft
         .doc
         .meshes
         .iter()
         .filter(|o| {
-            let rec = crate::studio::named(&draft.doc.studio["objects"], &o.name);
+            let rec = objects.get(o.name.as_str());
             rec.is_none_or(|r| r["studioRig"] != true && r["isDecal"] != true && r["linked"] != false)
         })
-        .map(|o| (o.name.as_str(), MeshBvh::from_object(o)))
+        .map(|o| (o, Placement::of(o), None))
         .collect();
     let mut overlaps = Vec::new();
+    let tol = tol.max(0.0);
     for i in 0..items.len() {
-        for j in (i + 1)..items.len() {
-            if bvh_intersects(&items[i].1, &items[j].1, tol.max(0.0)) {
-                overlaps.push(json!({ "a": items[i].0, "b": items[j].0 }));
+        let (left, right) = items.split_at_mut(i + 1);
+        let (a, pa, tree_a) = &mut left[i];
+        for (b, pb, tree_b) in right {
+            let key = ((*pa, *pb), tol.to_bits());
+            let cached = EXACT_OVERLAPS.lock().unwrap().get(&key);
+            let hit = cached.unwrap_or_else(|| {
+                let ba = tree_a.get_or_insert_with(|| MeshBvh::from_object(a));
+                let bb = tree_b.get_or_insert_with(|| MeshBvh::from_object(b));
+                let hit = bvh_intersects(ba, bb, tol);
+                EXACT_OVERLAPS.lock().unwrap().insert(key, hit, 384);
+                hit
+            });
+            if hit {
+                overlaps.push(json!({ "a": a.name, "b": b.name }));
             }
         }
     }

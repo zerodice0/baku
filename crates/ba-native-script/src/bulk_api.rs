@@ -152,22 +152,20 @@ fn ensure_studio(doc: &mut Document) {
         .is_some_and(Value::is_array)
         && doc.studio.get("scene").is_some_and(Value::is_object);
     if !valid {
-        let bulk = doc.studio.get("__bulk").cloned();
-        doc.studio = default_studio();
-        if let Some(bulk) = bulk {
-            doc.studio["__bulk"] = bulk;
+        doc.studio = default_studio().into();
+        if doc.bulk.fields().contains_key("__bulk_groups") {
+            std::sync::Arc::make_mut(&mut doc.bulk).fields_mut().remove("__bulk_groups");
         }
     }
-    if !doc.studio.get("__bulk").is_some_and(Value::is_object) {
-        doc.studio["__bulk"] = json!({});
-    }
-    if !doc.studio.get("__bulk_groups").is_some_and(Value::is_object) {
-        doc.studio["__bulk_groups"] = json!({});
+    for key in crate::storage::BULK_FIELDS {
+        if !doc.bulk.fields().get(key).is_some_and(Value::is_object) {
+            std::sync::Arc::make_mut(&mut doc.bulk).fields_mut().insert(key.into(), json!({}));
+        }
     }
 }
 
 fn bulk_entry<'a>(doc: &'a Document, object: &str) -> Option<&'a Value> {
-    doc.studio
+    doc.bulk.fields()
         .get("__bulk")
         .and_then(|bulk| bulk.get(object))
         .filter(|entry| entry.is_object() && entry.get("positions").is_some())
@@ -175,7 +173,9 @@ fn bulk_entry<'a>(doc: &'a Document, object: &str) -> Option<&'a Value> {
 
 fn set_bulk_entry(doc: &mut Document, object: &str, entry: Value) {
     ensure_studio(doc);
-    if let Some(bulk) = doc.studio.get_mut("__bulk").and_then(Value::as_object_mut) {
+    if let Some(bulk) = std::sync::Arc::make_mut(&mut doc.bulk).fields_mut()
+        .get_mut("__bulk").and_then(Value::as_object_mut)
+    {
         bulk.insert(object.to_owned(), entry);
     }
 }
@@ -329,7 +329,7 @@ fn mesh_upload(draft: &mut Draft, arg: Option<&HostValue>) -> Result<HostValue> 
     let geometry = triangle_geometry(&positions, &face_vertices, &face_sizes)?;
     let object = match draft.doc.meshes.iter().position(|mesh| mesh.name == requested) {
         Some(index) => {
-            draft.doc.meshes[index].geometry = geometry;
+            draft.doc.meshes[index].geometry = geometry.into();
             requested
         }
         None => {
@@ -337,7 +337,7 @@ fn mesh_upload(draft: &mut Draft, arg: Option<&HostValue>) -> Result<HostValue> 
             draft.doc.meshes.push(Object {
                 name: object.clone(),
                 transform: Transform::default(),
-                geometry,
+                geometry: geometry.into(),
                 material: None,
             });
             object
@@ -719,8 +719,8 @@ fn vertex_groups(draft: &mut Draft, arg: Option<&HostValue>) -> Result<HostValue
         Some(_) => bail!(invalid("clear: expected true or false")),
     };
     ensure_studio(&mut draft.doc);
-    let groups = draft.doc.studio["__bulk_groups"]
-        .get(&object)
+    let groups = draft.doc.bulk.fields().get("__bulk_groups")
+        .and_then(|groups| groups.get(&object))
         .cloned()
         .unwrap_or_else(|| json!([]));
     let mut groups: Vec<Value> = serde_json::from_value(groups)?;
@@ -793,7 +793,9 @@ fn vertex_groups(draft: &mut Draft, arg: Option<&HostValue>) -> Result<HostValue
         }
     }
     ensure_studio(&mut draft.doc);
-    if let Some(map) = draft.doc.studio["__bulk_groups"].as_object_mut() {
+    if let Some(map) = std::sync::Arc::make_mut(&mut draft.doc.bulk).fields_mut()
+        .get_mut("__bulk_groups").and_then(Value::as_object_mut)
+    {
         map.insert(object.clone(), json!(groups));
     }
     draft.dirty = true;
@@ -832,8 +834,8 @@ fn vertex_group_weights(draft: &Draft, arg: Option<&HostValue>) -> Result<HostVa
     let object = object_name(NAME, arg)?;
     let index = mesh_index(&draft.doc, &object)?;
     let vertices = draft.doc.meshes[index].geometry.positions.len();
-    let groups = draft.doc.studio["__bulk_groups"]
-        .get(&object)
+    let groups = draft.doc.bulk.fields().get("__bulk_groups")
+        .and_then(|groups| groups.get(&object))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();

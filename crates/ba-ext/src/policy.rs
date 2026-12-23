@@ -10,7 +10,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::RwLock,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +29,7 @@ impl Default for Policy {
     }
 }
 
-static PROCESS: OnceLock<Policy> = OnceLock::new();
+static PROCESS: RwLock<Option<Policy>> = RwLock::new(None);
 
 impl Policy {
     pub fn disable(&mut self, id: &str) -> ExtResult<()> {
@@ -38,12 +38,10 @@ impl Policy {
         Ok(())
     }
 
-    /// Set once at executable startup. Unlike changing the environment this
-    /// does not leak client restrictions into automatically started daemons.
+    /// Set the policy for this host invocation. Unlike changing the environment
+    /// this does not leak client restrictions into automatically started daemons.
     pub fn set_process(self) {
-        PROCESS
-            .set(self)
-            .expect("extension flags already initialized");
+        *PROCESS.write().unwrap_or_else(|e| e.into_inner()) = Some(self);
     }
 
     fn restrict(&mut self, other: Self) {
@@ -52,7 +50,7 @@ impl Policy {
     }
 
     fn invocation() -> Self {
-        let mut p = PROCESS.get().cloned().unwrap_or_default();
+        let mut p = PROCESS.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
         if std::env::var("BAKU_NO_DEFAULT_EXTENSIONS").as_deref() == Ok("1") {
             p.defaults_enabled = false;
         }
