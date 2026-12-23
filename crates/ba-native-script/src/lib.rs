@@ -439,6 +439,15 @@ impl Staged {
         Ok(())
     }
 
+    /// Name, vertex count and triangle count of each mesh, before modifiers.
+    pub fn mesh_counts(&self) -> impl Iterator<Item = (&str, usize, usize)> {
+        let meshes = match &self.head {
+            storage::Head::Editable(editable) => editable.doc.meshes.as_slice(),
+            storage::Head::Header(..) | storage::Head::Pinned(_) => &[],
+        };
+        meshes.iter().map(|o| (o.name.as_str(), o.geometry.positions.len(), o.geometry.indices.len()))
+    }
+
     /// Export an indexed, uncompressed document for the caller's checkpoint.
     pub fn blend_document_raw(&mut self) -> Result<(RawBlendDocument, Value)> {
         self.hydrate()?;

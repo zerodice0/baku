@@ -69,14 +69,10 @@ fn validate_snap_name(name: &str) -> Result<&str> {
 const SCENE_SUMMARY: &str = r#"
 const parts = {};
 for (const p of ba.shape.doc.list()) {
-    // Shape.stats uses `verts` and `tris`; the existing summary fields
-    // used `vertices` and `triangles` and therefore always returned zero.
     parts[p.name] = {
         mat: p.mat ?? null,
         visible: p.visible !== false,
         bbox: p.bbox ?? null,
-        vertices: 0,
-        triangles: 0,
     };
 }
 const summary = { parts, info: ba.shape.doc.info() };
@@ -94,12 +90,34 @@ return summary;
 "#;
 
 fn scene_summary(dir: &Path, devices: bool) -> Result<Value> {
-    let mut reply = ba_native_script::execute(
-        dir,
+    let mut staged = ba_native_script::open(dir)?;
+    let summary = summarize(&mut staged, devices)?;
+    staged.commit()?;
+    Ok(summary)
+}
+
+fn summarize(staged: &mut ba_native_script::Staged, devices: bool) -> Result<Value> {
+    let mut reply = staged.run(
         "script.run",
         &json!({"code":SCENE_SUMMARY,"params":{"devices":devices}}),
     )?;
-    Ok(reply["result"].take())
+    let mut summary = reply["result"].take();
+    if let Some(parts) = summary["parts"].as_object_mut() {
+        for (name, vertices, triangles) in staged.mesh_counts() {
+            if let Some(part) = parts.get_mut(name) {
+                part["vertices"] = json!(vertices);
+                part["triangles"] = json!(triangles);
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Whether two summaries of one part differ. Baku 0.7.5 and older recorded
+/// zero for every count, so a zero count is not compared.
+fn part_changed(a: &Value, b: &Value) -> bool {
+    ["mat", "visible", "bbox"].iter().any(|key| a[key] != b[key])
+        || ["vertices", "triangles"].iter().any(|key| a[key] != b[key] && a[key] != 0 && b[key] != 0)
 }
 
 pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
@@ -253,11 +271,7 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 }
             };
             copy_snapshot()?;
-            let mut reply = staged.run(
-                "script.run",
-                &json!({"code":SCENE_SUMMARY,"params":{"devices":false}}),
-            )?;
-            let summary = reply["result"].take();
+            let summary = summarize(&mut staged, false)?;
             write_atomic(&snap_dir.join(format!("{name}.json")), &serde_json::to_vec(&summary)?)?;
             Ok(json!({ "ok": true, "engine": "ba-core", "name": name, "parts": summary["parts"].as_object().map_or(0, Map::len) }))
         }
@@ -299,7 +313,7 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             for (k, vb) in &b {
                 match a.get(k) {
                     None => added.push((*k).clone()),
-                    Some(va) if va != vb => changed.push((*k).clone()),
+                    Some(va) if part_changed(va, vb) => changed.push((*k).clone()),
                     Some(_) => unchanged += 1,
                 }
             }

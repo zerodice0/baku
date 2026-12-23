@@ -392,6 +392,58 @@ fn explicit_entry_does_not_extend_script_root() {
 }
 
 #[test]
+fn inspect_and_snapshots_report_mesh_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let call = |command: &str, params: Value| {
+        ok(cli(dir)
+            .args(["--native-strict", command, "--json", &params.to_string()])
+            .output()
+            .unwrap())
+    };
+    let counts = |name: &str| {
+        let scene = call("scene.inspect", json!({}));
+        let part = scene["objects"].as_array().unwrap().iter().find(|o| o["name"] == name).unwrap();
+        json!([part["vertices"], part["triangles"]])
+    };
+    call(
+        "script.run",
+        json!({"code": r#"
+            ba.mesh.cube({name:"Box"});
+            ba.mesh.uv_sphere({name:"Ball",radius:1,segments:16,ring_count:8,location:[0,0,5]});
+        "#}),
+    );
+    assert_eq!(counts("Box"), json!([8, 12]));
+    let ball = call("mesh.inspect", json!({"object":"Ball"}));
+    assert!(ball["triangles"].as_u64().unwrap() > 12);
+    assert_eq!(counts("Ball"), json!([ball["vertices"], ball["triangles"]]));
+
+    // A snapshot written by Baku 0.7.5 or older recorded zero counts.
+    call("snapshot.save", json!({"name":"old"}));
+    let file = dir.join("native/session-native-test/snapshots/old.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(old["parts"]["Box"]["triangles"], 12);
+    for part in old["parts"].as_object_mut().unwrap().values_mut() {
+        part["vertices"] = json!(0);
+        part["triangles"] = json!(0);
+    }
+    std::fs::write(&file, old.to_string()).unwrap();
+    call("snapshot.save", json!({"name":"new"}));
+    assert_eq!(call("snapshot.diff", json!({"name":"old"}))["changed"], json!([]));
+
+    // The same bounds and material with a different mesh is a change.
+    call(
+        "script.run",
+        json!({"code": r#"
+            const box = ba.shape.box(1);
+            ba.shape.doc.replace("Box", box.cut(ba.shape.box(0.2, 0.2, 2)));
+        "#}),
+    );
+    let diff = call("snapshot.diff", json!({"name":"new"}));
+    assert_eq!(diff["changed"], json!(["Box"]), "{diff}");
+}
+
+#[test]
 fn overlaps_and_clearance_measure_triangles_in_process() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
