@@ -503,9 +503,13 @@ fn scan_pointer_struct(
         return None;
     }
     let structure = dna.structure(sdna)?;
+    let in_id = structure.name == "ID";
     for field in &structure.fields {
         let full_name = dna.member_name(field.name);
         if field.pointer {
+            if in_id && matches!(full_name, "*next" | "*prev") {
+                continue;
+            }
             for index in 0..field.count {
                 let at = field.offset.checked_add(index.checked_mul(pointer_size)?)?;
                 let raw = bytes.get(at..at + pointer_size)?;
@@ -829,6 +833,9 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             int_if(e, key, "Volume", "frame_duration", 1)?;
             floats_if(e, key, "Volume", "velocity_scale", &[1.0])?;
         }
+        Kind::CacheFile => {
+            floats_if(e, key, "CacheFile", "scale", &[1.0])?;
+        }
         Kind::Library => {
             e.string(key, "name", name)?;
         }
@@ -855,6 +862,16 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.string(key, "view_settings.look", "None")?;
             e.floats(key, "view_settings.exposure", &[0.0])?;
             e.floats(key, "view_settings.gamma", &[1.0])?;
+            if e.file.dna().find("BakeData").is_some() {
+                e.int(key, "r.bake.margin", 16)?;
+                e.int(key, "r.bake.width", 512)?;
+                e.int(key, "r.bake.height", 512)?;
+                e.int(key, "r.bake.flag", 1)?;
+                e.int(key, "r.bake.pass_filter", 478)?;
+                e.int(key, "r.bake.normal_space", 3)?;
+                e.int(key, "r.bake.displacement_space", 2)?;
+                e.string(key, "r.bake.filepath", "//")?;
+            }
             init_scene(e, key)?;
         }
         _ => {}
@@ -880,7 +897,9 @@ fn creatable(kind: Kind) -> bool {
             | Kind::Text
             | Kind::Font
             | Kind::Volume
+            | Kind::CacheFile
             | Kind::Curves
+            | Kind::PointCloud
             | Kind::Library
     )
 }
@@ -899,6 +918,7 @@ fn object_type_for_ty(ty: &str) -> Option<i64> {
         "Lattice" => Some(22),
         "bArmature" => Some(25),
         "Curves" => Some(27),
+        "PointCloud" => Some(28),
         "Volume" => Some(29),
         _ => None,
     }
@@ -941,6 +961,13 @@ impl NativeEngine {
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
+                let data_key = Key::id(data_old);
+                if let Ok(data_val) = e.value(data_key)
+                    && data_val.field("id.us").is_some()
+                {
+                    let next_us = data_val.int("id.us").saturating_add(1);
+                    e.int(data_key, "id.us", next_us)?;
+                }
             }
             Ok(object)
         })?;
@@ -974,6 +1001,13 @@ impl NativeEngine {
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
+                let data_key = Key::id(data_old);
+                if let Ok(data_val) = e.value(data_key)
+                    && data_val.field("id.us").is_some()
+                {
+                    let next_us = data_val.int("id.us").saturating_add(1);
+                    e.int(data_key, "id.us", next_us)?;
+                }
             }
             if !deferred {
                 let view_layers = scene_view_layers(e, scene_key)?;
@@ -1124,7 +1158,7 @@ impl NativeEngine {
         base_doc
             .cache
             .apply_edit(&ops, &[], &[], old_file, old_file);
-        let mut doc = super::Document::parse_edit(finished, &base_doc)?;
+        let mut doc = super::Document::parse_edit(finished, &base_doc, false)?;
         if let Some(generation) = generation {
             let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
             let map = std::sync::Arc::make_mut(&mut lifetimes);
@@ -1406,7 +1440,28 @@ impl NativeEngine {
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
             let mut skip_entries: HashSet<(u64, u64)> = HashSet::new();
             match kind {
+                Kind::Mesh => {
+                    if let Ok(mesh_val) = e.value(key) {
+                        let key_ptr = mesh_val.ptr("key");
+                        if key_ptr != 0 {
+                            skip_entries.insert((key_ptr, key_ptr));
+                        }
+                    }
+                }
                 Kind::Object => {
+                    if let Ok(obj_val) = e.value(key) {
+                        let data_ptr = obj_val.ptr("data");
+                        if data_ptr != 0 {
+                            let data_key = Key::id(data_ptr);
+                            if let Ok(data_val) = e.value(data_key)
+                                && data_val.field("id.us").is_some()
+                            {
+                                let min_us = i64::from(data_val.int("id.flag") & 512 != 0);
+                                let next_us = data_val.int("id.us").saturating_sub(1).max(min_us);
+                                e.int(data_key, "id.us", next_us)?;
+                            }
+                        }
+                    }
                     let collections = all_collection_keys(e)?;
                     let mut links = Vec::new();
                     for collection in collections {
@@ -1501,6 +1556,17 @@ impl NativeEngine {
                     "cannot remove {}: still referenced by {reference}",
                     kind.sdna()
                 )));
+            }
+            if matches!(kind, Kind::Mesh)
+                && let Ok(mesh_val) = e.value(key)
+            {
+                let key_ptr = mesh_val.ptr("key");
+                if key_ptr != 0 {
+                    let shape_key = Key::id(key_ptr);
+                    if e.value(shape_key).is_ok() {
+                        e.delete(shape_key)?;
+                    }
+                }
             }
             if matches!(kind, Kind::Collection) {
                 e.note_collection_deleted(key);

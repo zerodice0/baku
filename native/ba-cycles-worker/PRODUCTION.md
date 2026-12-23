@@ -19,6 +19,12 @@ scene-linear float EXR and/or linear 16-bit PNG. If no UV triangle covers
 a texel center the bake fails before writing either file, even when a
 conservative edge or margin would have touched pixels.
 
+`--bake-corners FILE` bakes face corners instead of the UV map, for vertex
+colours. The file holds one little-endian u32 per texel, from the bottom
+left: `3 * triangle + corner`, or `0xffffffff` for a texel to leave empty.
+Each is sampled exactly at the corner, with the same noise for all corners
+of a vertex. It takes no margin and is not available in `--serve stdio`.
+
 For `--serve stdio`, use the [live protocol](LIVE.md) with this control line:
 
 ```json

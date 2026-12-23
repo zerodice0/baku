@@ -84,6 +84,22 @@ impl ResetSpec {
             e.int(sc, path, i64::from(n))?;
         }
         e.floats(sc, "r.frs_sec_base", &[1.])?;
+        if file.dna().find("BakeData").is_some() && scene.int("r.bake.pass_filter") == 0 {
+            e.int(sc, "r.bake.margin", 16)?;
+            e.int(sc, "r.bake.width", 512)?;
+            e.int(sc, "r.bake.height", 512)?;
+            e.int(sc, "r.bake.flag", 1)?;
+            e.int(sc, "r.bake.pass_filter", 478)?;
+            e.int(sc, "r.bake.normal_space", 3)?;
+            e.int(sc, "r.bake.displacement_space", 2)?;
+            if let Ok(bytes) = e.field(sc, "r.bake.normal_swizzle")
+                && bytes.len() >= 3
+                && bytes[..3] == [0, 0, 0]
+            {
+                bytes[..3].copy_from_slice(&[0, 1, 2]);
+            }
+            e.string(sc, "r.bake.filepath", "//")?;
+        }
         if !self.factory {
             let master = scene
                 .follow("master_collection")

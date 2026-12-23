@@ -51,6 +51,10 @@ bool receive(Request &job)
     require(msg.at("denoise").is_boolean(), "invalid denoise field");
     job.denoise = msg.at("denoise").get<bool>();
   }
+  if (msg.contains("delta_arena")) {
+    require(msg.at("delta_arena").is_boolean(), "invalid delta_arena field");
+    job.delta_arena = msg.at("delta_arena").get<bool>();
+  }
   job.width = number(msg.at("width"), INT32_MAX);
   job.height = number(msg.at("height"), INT32_MAX);
   check_frame_shape(job.width, job.height);
@@ -66,6 +70,25 @@ bool receive(Request &job)
                                ? msg.at("bake_pass_filter").get<std::string>()
                                : "";
     job.margin = msg.contains("bake_margin") ? number(msg.at("bake_margin"), 32767) : 0;
+    job.bake_margin_type = msg.value("bake_margin_type", "EXTEND");
+    job.bake_material_slots.clear();
+    if (msg.contains("bake_material_slots") && msg.at("bake_material_slots").is_array()) {
+      for (const auto &slot : msg.at("bake_material_slots"))
+        job.bake_material_slots.push_back(int(number(slot, INT32_MAX)));
+    }
+    job.bake_normal_space = msg.value("bake_normal_space", "TANGENT");
+    job.bake_normal_r = msg.value("bake_normal_r", "POS_X");
+    job.bake_normal_g = msg.value("bake_normal_g", "POS_Y");
+    job.bake_normal_b = msg.value("bake_normal_b", "POS_Z");
+    job.bake_sources.clear();
+    if (msg.contains("bake_sources") && msg.at("bake_sources").is_array()) {
+      for (const auto &src : msg.at("bake_sources"))
+        job.bake_sources.push_back(src.get<std::string>());
+    }
+    job.bake_use_cage = msg.value("bake_use_cage", false);
+    job.bake_cage_object = msg.value("bake_cage_object", "");
+    job.bake_cage_extrusion = msg.value("bake_cage_extrusion", 0.0f);
+    job.bake_max_ray_distance = msg.value("bake_max_ray_distance", 0.0f);
     job.exr = msg.value("out_exr", "");
     job.png = msg.value("out_png", "");
     require(!job.bake_object.empty() && job.exr != job.png &&

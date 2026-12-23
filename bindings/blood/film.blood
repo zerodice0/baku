@@ -1,0 +1,708 @@
+namespace baku
+
+/// Copyable references. One Scene owns every native resource until close().
+@derive(Copy) pub struct Scene { pub handle: u64 }
+@derive(Copy) pub struct Obj { pub scene: Scene, pub id: u32 }
+@derive(Copy) pub struct Mat { pub scene: Scene, pub id: u32 }
+
+pub fn Scene.new() -> Scene needs { Baku } fails { BaError } {
+    Scene { handle: scene_new()? }
+}
+pub fn Scene.close(s: Scene) needs { Baku } fails { BaError } {
+    scene_free(s.handle)?
+}
+
+priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { BaError } {
+    try { std.ffi.CStr.from_str(s)? } catch {
+        std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+}
+priv fn same(a: Scene, b: Scene) fails { BaError } {
+    if a.handle != b.handle { fail BaError { status: BA_INVALID_HANDLE } }
+}
+
+priv fn shape(s: Scene, name: str, kind: u32, a: f32, b: f32, c: f32, n: u32) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.primitive(s.handle, cstr(name)?, kind, a, b, c, n, mut id))?
+    }
+    Obj { scene: s, id }
+}
+pub fn Scene.box(s: Scene, name: str, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    shape(s, name, 0, x, y, z, 0)?
+}
+pub fn Scene.plane(s: Scene, name: str, x: f32, y: f32) -> Obj needs { Baku } fails { BaError } {
+    shape(s, name, 1, x, y, 0.0, 0)?
+}
+pub fn Scene.sphere(s: Scene, name: str, radius: f32, segments: u32) -> Obj needs { Baku } fails { BaError } {
+    shape(s, name, 2, radius, 0.0, 0.0, segments)?
+}
+pub fn Scene.cylinder(s: Scene, name: str, radius: f32, height: f32, segments: u32) -> Obj needs { Baku } fails { BaError } {
+    shape(s, name, 3, radius, height, 0.0, segments)?
+}
+pub fn Scene.cone(s: Scene, name: str, radius: f32, height: f32, segments: u32) -> Obj needs { Baku } fails { BaError } {
+    shape(s, name, 4, radius, height, 0.0, segments)?
+}
+pub fn Scene.tube(s: Scene, name: str, outer: f32, inner: f32, height: f32, segments: u32) -> Obj needs { Baku } fails { BaError } {
+    shape(s, name, 5, outer, height, inner, segments)?
+}
+pub fn Scene.mesh(s: Scene, name: str, xyz: [f32], indices: [u32]) -> Obj needs { Baku } fails { BaError } {
+    let id = provide { std.mem.Arena } { scene_add_mesh(s.handle, cstr(name)?, xyz, indices)? }
+    Obj { scene: s, id }
+}
+/// Update vertex positions (and optional normals / triangle indices) in-place, preserving id, material, parent, transforms, and keyframes.
+pub fn Obj.update_mesh(o: Obj, xyz: [f32], normals: [f32], indices: [u32]) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.update_mesh(o.scene.handle, o.id, xyz, normals, indices))?
+    o
+}
+pub fn Obj.uv(o: Obj, data: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if data.len % 2 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    expect_ok(Baku.uv(o.scene.handle, o.id, data, std.ffi.CSize.from_u64(data.len / 2)))?
+    o
+}
+priv fn pose(o: Obj, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.pose(o.scene.handle, o.id, channel, frame, x, y, z))?
+    o
+}
+pub fn Obj.at(o: Obj, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 0, 0, x, y, z)?
+}
+pub fn Obj.rot(o: Obj, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 1, 0, x, y, z)?
+}
+pub fn Obj.scale(o: Obj, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 2, 0, x, y, z)?
+}
+pub fn Obj.key_loc(o: Obj, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 3, frame, x, y, z)?
+}
+pub fn Obj.key_rot(o: Obj, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 4, frame, x, y, z)?
+}
+pub fn Obj.key_scale(o: Obj, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 5, frame, x, y, z)?
+}
+pub fn Obj.key_shape_key(o: Obj, key_id: u32, frame: u32, weight: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.key_shape(o.scene.handle, o.id, key_id, frame, weight))?
+    o
+}
+
+@derive(Copy) pub enum Interp { Linear, Bezier, Step }
+priv fn interp_code(m: Interp) -> u32 {
+    match m { .Linear => BA_INTERP_LINEAR, .Bezier => BA_INTERP_BEZIER, .Step => BA_INTERP_STEP }
+}
+/// Set F-curve interpolation mode on an object track (channel 0=all, 1=loc, 2=rot, 3=scale, 4=shape_keys).
+pub fn Obj.interp(o: Obj, channel: u32, mode: Interp) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.anim_set_interpolation(o.scene.handle, o.id, channel, interp_code(mode)))?
+    o
+}
+
+@derive(Copy) pub enum ConstraintKind { TrackTo, CopyTransforms, ChildOf }
+pub fn Obj.constraint(o: Obj, kind: ConstraintKind, target: Obj, influence: f32) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    let k = match kind {
+        .TrackTo => BA_CONSTRAINT_TRACK_TO,
+        .CopyTransforms => BA_CONSTRAINT_COPY_TRANSFORMS,
+        .ChildOf => BA_CONSTRAINT_CHILD_OF,
+    }
+    expect_ok(Baku.object_add_constraint(o.scene.handle, o.id, k, target.id, influence, 0u32, 1u32))?
+    o
+}
+pub fn Obj.track_to(o: Obj, target: Obj, influence: f32, track_axis: u32, up_axis: u32) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    expect_ok(Baku.object_add_constraint(o.scene.handle, o.id, BA_CONSTRAINT_TRACK_TO, target.id, influence, track_axis, up_axis))?
+    o
+}
+pub fn Obj.clear_constraints(o: Obj) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_clear_constraints(o.scene.handle, o.id))?
+    o
+}
+pub fn Obj.parent(o: Obj, target: Obj) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    expect_ok(Baku.parent(o.scene.handle, o.id, target.id))?
+    o
+}
+pub fn Obj.on(o: Obj, target: Obj) -> Obj needs { Baku } fails { BaError } {
+    o.parent(target)?
+}
+pub fn Obj.mat(o: Obj, m: Mat) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, m.scene)?
+    expect_ok(Baku.assign(o.scene.handle, o.id, m.id))?
+    o
+}
+
+pub fn linear(r: f32, g: f32, b: f32) -> [f32; 3] { [r,g,b] }
+priv fn decode_srgb(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+pub fn srgb(r: f32, g: f32, b: f32) -> [f32; 3] { [decode_srgb(r),decode_srgb(g),decode_srgb(b)] }
+
+@repr(C)
+pub struct Pbr {
+    pub base_color: [f32; 3] = [0.8,0.8,0.8]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub ior: f32 = 1.5
+    pub specular: f32 = 0.5
+    pub coat: f32 = 0.0
+    pub coat_roughness: f32 = 0.03
+    pub transmission: f32 = 0.0
+    pub sss: f32 = 0.0
+    pub aniso: f32 = 0.0
+    pub emission: [f32; 3] = [0.0,0.0,0.0]
+    pub emission_strength: f32 = 0.0
+    pub volume_absorption_color: [f32; 3] = [1.0,1.0,1.0]
+    pub volume_absorption_density: f32 = 0.0
+    pub volume_scatter_color: [f32; 3] = [1.0,1.0,1.0]
+    pub volume_scatter_density: f32 = 0.0
+    pub volume_anisotropy: f32 = 0.0
+    pub thin_wall: u32 = 0
+    pub bump: f32 = 0.0
+    pub noise_scale: f32 = 5.0
+}
+pub fn pbr(r: f32, g: f32, b: f32, metallic: f32, roughness: f32) -> Pbr {
+    Pbr { base_color: [r,g,b], metallic, roughness }
+}
+pub fn Pbr.emit(p: Pbr, r: f32, g: f32, b: f32, strength: f32) -> Pbr {
+    Pbr { emission: [r,g,b], emission_strength: strength, ..p.clone() }
+}
+pub fn Pbr.noise(p: Pbr, scale: f32, bump: f32) -> Pbr {
+    Pbr { noise_scale: scale, bump, ..p.clone() }
+}
+pub fn Scene.material(s: Scene, name: str, spec: Pbr) -> Mat needs { Baku } fails { BaError } {
+    let id = 0u32
+    let specs: [Pbr; 1] = [spec.clone()]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.material(s.handle, cstr(name)?, specs, mut id))?
+    }
+    Mat { scene: s, id }
+}
+priv fn bind_map(m: Mat, channel: u32, path: str, strength: f32) -> Mat needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.bind_map(m.scene.handle,m.id,channel,cstr(path)?,strength))? }
+    m
+}
+pub fn Mat.albedo_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,0,path,1.0)?
+}
+pub fn Mat.normal_map(m: Mat, path: str, strength: f32) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,1,path,strength)?
+}
+pub fn Mat.roughness_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,2,path,1.0)?
+}
+pub fn Mat.metallic_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,3,path,1.0)?
+}
+pub fn Mat.emission_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,4,path,1.0)?
+}
+pub fn Mat.texture(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } { m.albedo_map(path)? }
+pub fn Mat.uv_scale(m: Mat, u: f32, v: f32) -> Mat needs { Baku } fails { BaError } {
+    expect_ok(Baku.uv_scale(m.scene.handle,m.id,u,v))?
+    m
+}
+pub fn Scene.hdri(s: Scene, path: str, strength: f32, rotation: f32) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.hdri(s.handle,cstr(path)?,strength,rotation))? }
+}
+pub fn Scene.sky(s: Scene, r: f32, g: f32, b: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.sky(s.handle, r, g, b))?
+}
+pub fn Scene.atmosphere(s: Scene, elevation: f32, rotation: f32, aerosol: f32, strength: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.atmosphere(s.handle, elevation, rotation, aerosol, strength))?
+}
+/// Configure volumetric world fog/haze (PrincipledVolume with optional distance start/falloff).
+pub fn Scene.world_fog(s: Scene, fog: WorldFog) needs { Baku } fails { BaError } {
+    let cfgs: [WorldFog; 1] = [fog]
+    expect_ok(Baku.world_fog(s.handle, cfgs))?
+}
+/// Configure physical Nishita sky with full atmospheric parameters.
+pub fn Scene.world_sky(s: Scene, sky: WorldSky) needs { Baku } fails { BaError } {
+    let cfgs: [WorldSky; 1] = [sky]
+    expect_ok(Baku.world_sky(s.handle, cfgs))?
+}
+/// Configure HDRI environment with rotation, strength, and RGB tint.
+pub fn Scene.world_hdri(s: Scene, path: str, strength: f32, rotation: f32, tint: [f32; 3]) needs { Baku } fails { BaError } {
+    let t: [f32; 3] = tint
+    provide { std.mem.Arena } {
+        expect_ok(Baku.world_hdri_ex(s.handle, cstr(path)?, strength, rotation, t))?
+    }
+}
+/// Configure extended camera optics (shift_x/y, ortho scale, sensor fit, clip planes, aperture blades).
+pub fn Scene.camera_ex(s: Scene, cam: CameraEx) needs { Baku } fails { BaError } {
+    let cfgs: [CameraEx; 1] = [cam]
+    expect_ok(Baku.camera_set_ex(s.handle, cfgs))?
+}
+pub fn Scene.camera_key_loc(s: Scene, frame: u32, x: f32, y: f32, z: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_loc(s.handle, frame, x, y, z))?
+}
+pub fn Scene.camera_key_target(s: Scene, frame: u32, x: f32, y: f32, z: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_target(s.handle, frame, x, y, z))?
+}
+pub fn Scene.camera_key_lens(s: Scene, frame: u32, lens_mm: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_lens(s.handle, frame, lens_mm))?
+}
+pub fn Scene.camera_key_dof(s: Scene, frame: u32, focus_m: f32, fstop: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_dof(s.handle, frame, focus_m, fstop))?
+}
+pub fn Scene.camera_shutter(s: Scene, shutter: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_shutter(s.handle, shutter))?
+}
+pub fn Scene.camera_interp(s: Scene, mode: Interp) needs { Baku } fails { BaError } {
+    expect_ok(Baku.anim_set_interpolation(s.handle, 0u32, 6u32, interp_code(mode)))?
+}
+
+@derive(Copy) @repr(C)
+pub struct Camera {
+    pub eye: [f32; 3] = [0.0, -4.0, 1.0]
+    pub target: [f32; 3] = [0.0, 0.0, 0.0]
+    pub lens_mm: f32 = 50.0
+    pub focus_m: f32 = 0.0
+    pub fstop: f32 = 0.0
+    pub shutter: f32 = 0.0
+    pub shutter_open: f32 = 0.0
+    pub shutter_close: f32 = 0.0
+    pub continuous: u32 = 0
+}
+pub fn camera(lens_mm: f32) -> Camera { Camera { lens_mm } }
+pub fn Camera.at(c: Camera, x: f32, y: f32, z: f32) -> Camera { Camera { eye: [x,y,z], ..c } }
+pub fn Camera.look_at(c: Camera, x: f32, y: f32, z: f32) -> Camera { Camera { target: [x,y,z], ..c } }
+pub fn Camera.dof(c: Camera, focus_m: f32, fstop: f32) -> Camera { Camera { focus_m, fstop, ..c } }
+
+pub fn Camera.exposure(c: Camera, duration: f32) -> Camera {
+    Camera { shutter: duration, shutter_open: 0.0, shutter_close: 0.0, ..c }
+}
+pub fn Camera.interval(c: Camera, start: f32, end: f32) -> Camera {
+    Camera { shutter: 0.0, shutter_open: start, shutter_close: end, ..c }
+}
+pub fn Camera.glide(c: Camera) -> Camera { Camera { continuous: 1, ..c } }
+
+pub struct Shot { pub frame: u32, pub name: str, pub camera: Camera }
+pub struct Beat { pub frame: u32, pub name: str }
+pub fn Scene.shot(s: Scene, shot: Shot) needs { Baku } fails { BaError } {
+    let cameras: [Camera; 1] = [shot.camera]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.shot(s.handle, shot.frame, cstr(shot.name)?, cameras))?
+    }
+}
+pub fn Scene.beat(s: Scene, beat: Beat) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.beat(s.handle, beat.frame, cstr(beat.name)?))?
+    }
+}
+
+@derive(Copy) @repr(C)
+pub struct Light {
+    pub kind: u32
+    pub eye: [f32; 3] = [0.0, 0.0, 3.0]
+    pub target: [f32; 3] = [0.0, 0.0, 0.0]
+    pub rgb: [f32; 3] = [1.0, 1.0, 1.0]
+    pub energy: f32
+    pub size: f32
+    pub kelvin: f32 = 0.0
+    pub angle: f32 = 1.0
+    pub blend: f32 = 0.25
+}
+pub fn point(energy: f32, radius: f32) -> Light { Light { kind: 1, energy, size: radius } }
+pub fn sun(energy: f32, angle: f32) -> Light { Light { kind: 2, energy, size: angle } }
+pub fn spot(energy: f32, angle: f32, blend: f32) -> Light { Light { kind: 3, energy, size: 0.0, angle, blend } }
+pub fn area(energy: f32, size: f32) -> Light { Light { kind: 4, energy, size } }
+pub fn Light.at(l: Light, x: f32, y: f32, z: f32) -> Light { Light { eye: [x,y,z], ..l } }
+pub fn Light.look_at(l: Light, x: f32, y: f32, z: f32) -> Light { Light { target: [x,y,z], ..l } }
+pub fn Light.color(l: Light, r: f32, g: f32, b: f32) -> Light { Light { rgb: [r,g,b], ..l } }
+pub fn Light.temperature(l: Light, kelvin: f32) -> Light { Light { kelvin, ..l } }
+@derive(Copy) pub struct LightHandle { pub scene: Scene, pub id: u32 }
+
+pub fn Scene.light(s: Scene, l: Light) -> LightHandle needs { Baku } fails { BaError } {
+    let lamps: [Light; 1] = [l]
+    let id = 0u32
+    expect_ok(Baku.add_light(s.handle, lamps, mut id))?
+    LightHandle { scene: s, id }
+}
+pub fn LightHandle.key_energy(l: LightHandle, frame: u32, watts: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_key_energy(l.scene.handle, l.id, frame, watts))?
+    l
+}
+pub fn LightHandle.key_color(l: LightHandle, frame: u32, r: f32, g: f32, b: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_key_color(l.scene.handle, l.id, frame, r, g, b))?
+    l
+}
+pub fn LightHandle.key_temperature(l: LightHandle, frame: u32, kelvin: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_key_temperature(l.scene.handle, l.id, frame, kelvin))?
+    l
+}
+pub fn LightHandle.spread(l: LightHandle, radians: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_spread(l.scene.handle, l.id, radians))?
+    l
+}
+pub fn LightHandle.ray_visibility(l: LightHandle, mask: u32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_visibility(l.scene.handle, l.id, mask))?
+    l
+}
+pub fn LightHandle.interp(l: LightHandle, mode: Interp) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.anim_set_interpolation(l.scene.handle, l.id, 5u32, interp_code(mode)))?
+    l
+}
+
+/// OCIO color management configuration (AgX, Filmic, Khronos PBR Neutral, ACES, Standard, Raw).
+pub struct ColorConfig {
+    pub view_transform: str = "AgX"
+    pub look: str = ""
+    pub exposure: f32 = 0.0
+    pub gamma: f32 = 1.0
+}
+pub fn Scene.color_config(s: Scene, cfg: ColorConfig) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        let vt = cstr(cfg.view_transform)?.as_ptr()
+        let lk = if cfg.look.is_empty() { 0u64 } else { cstr(cfg.look)?.as_ptr() }
+        let raw: [BaColorConfig; 1] = [BaColorConfig { view_transform: vt, look: lk, exposure: cfg.exposure, gamma: cfg.gamma }]
+        expect_ok(Baku.set_color_config(s.handle, raw))?
+    }
+}
+pub fn Scene.glare(s: Scene, cfg: GlareConfig) needs { Baku } fails { BaError } {
+    let raw: [GlareConfig; 1] = [cfg]
+    expect_ok(Baku.set_glare(s.handle, raw))?
+}
+pub fn apply_glare(in_path: str, cfg: GlareConfig, out_path: str) needs { Baku } fails { BaError } {
+    let raw: [GlareConfig; 1] = [cfg]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.image_apply_glare(cstr(in_path)?, raw, cstr(out_path)?))?
+    }
+}
+
+pub fn Scene.sequence(s: Scene, path: str, material: Option<Mat>) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.sequence(s.handle, material_id(s,material)?, cstr(path)?))?
+    }
+}
+
+@derive(Copy) @repr(C)
+pub struct BaFilm { pub width: u32, pub height: u32, pub samples: u32, pub columns: u32, pub shutter: f32 = 0.0 }
+pub struct Film {
+    pub width: u32 = 960
+    pub height: u32 = 540
+    pub samples: u32 = 32
+    pub device: str = "CPU"
+    pub shutter: f32 = 0.0
+}
+pub struct ContactSheet { pub frames: Vec<u32>, pub columns: u32 = 3 }
+
+priv fn capture(s: Scene, f: Film, path: str, frames: [u32], columns: u32) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns, shutter: f.shutter }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.render(s.handle, cfg, cstr(f.device)?, frames, cstr(path)?))?
+    }
+}
+pub fn Scene.render(s: Scene, f: Film, path: str, frame: u32) needs { Baku } fails { BaError } {
+    let frames: [u32; 1] = [frame]
+    capture(s, f, path, frames, 0)?
+}
+pub fn Scene.contact_sheet(s: Scene, f: Film, path: str, sheet: ContactSheet) needs { Baku } fails { BaError } {
+    if sheet.columns == 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    capture(s, f, path, sheet.frames, sheet.columns)?
+}
+pub fn Scene.save_blend(s: Scene, path: str, frame: u32) needs { Baku } fails { BaError } {
+    s.frame(frame)?
+    provide { std.mem.Arena } { scene_save_blend(s.handle, cstr(path)?)? }
+}
+
+pub fn Scene.find_material(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.find_material(s.handle, cstr(name)?, mut id))? }
+    Mat { scene: s, id }
+}
+pub fn Mat.update(m: Mat, spec: Pbr) -> Mat needs { Baku } fails { BaError } {
+    let specs: [Pbr; 1] = [spec.clone()]
+    expect_ok(Baku.set_pbr(m.scene.handle, m.id, specs))?
+    m
+}
+pub fn Scene.clear_lights(s: Scene) needs { Baku } fails { BaError } {
+    expect_ok(Baku.clear_lights(s.handle))?
+}
+pub fn Scene.set_light(s: Scene, index: u32, l: Light) needs { Baku } fails { BaError } {
+    let lamps: [Light; 1] = [l]
+    expect_ok(Baku.set_light(s.handle, index, lamps))?
+}
+pub fn Scene.light_count(s: Scene) -> u32 needs { Baku } fails { BaError } {
+    let count = 0u32
+    expect_ok(Baku.light_count(s.handle, mut count))?
+    count
+}
+pub fn Obj.hide(o: Obj) needs { Baku } fails { BaError } {
+    expect_ok(Baku.remove_mesh(o.scene.handle, o.id))?
+}
+pub fn Scene.remove_mesh(s: Scene, o: Obj) needs { Baku } fails { BaError } {
+    same(s, o.scene)?
+    expect_ok(Baku.remove_mesh(s.handle, o.id))?
+}
+
+/// Options for warm multi-frame sequence rendering (`Scene.render_sequence`).
+pub struct SequenceOptions {
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 1u32
+    pub step: u32 = 1u32
+    pub pattern: str = ""
+    pub format: u32 = BA_SEQ_PNG
+    pub overwrite: bool = true
+    pub denoise: bool = false
+    pub log_progress: bool = true
+    pub sparse_frames: Vec<u32> = []
+}
+
+/// One audio track mixed onto the movie timeline (`WAV`, `MP3`, `FLAC`, `AAC/M4A`, `OGG`).
+pub struct AudioTrack {
+    pub path: str
+    pub start_seconds: f64 = 0.0
+    pub gain_db: f32 = 0.0
+}
+
+/// Encoding options for `encode_video` and `encode_sequence`.
+pub struct VideoOptions {
+    pub fps_num: u32 = 24u32
+    pub fps_den: u32 = 1u32
+    pub preset: u32 = BA_VIDEO_PREVIEW
+    pub crf: u32 = 0u32
+    pub audio: Vec<AudioTrack> = []
+}
+
+/// Combined warm sequence render + native `ba-edit` encode options (`Scene.render_video`).
+pub struct RenderVideoOptions {
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 48u32
+    pub step: u32 = 1u32
+    pub fps_num: u32 = 24u32
+    pub fps_den: u32 = 1u32
+    pub preset: u32 = BA_VIDEO_PREVIEW
+    pub crf: u32 = 0u32
+    pub audio: Vec<AudioTrack> = []
+    pub keep_frames: str = ""
+    pub format: u32 = BA_SEQ_PNG
+    pub overwrite: bool = true
+    pub denoise: bool = false
+    pub log_progress: bool = true
+}
+
+/// Named beat timestamp for `Scene.beats` and `baku.workbench`.
+pub struct BeatMark {
+    pub label: str
+    pub frame: u32
+}
+
+/// Contact-sheet layout & render options for `Scene.beats`.
+pub struct BeatsOptions {
+    pub layout: u32 = BA_SHEET_GRID
+    pub columns: u32 = 0u32
+    pub denoise: bool = false
+    pub log_progress: bool = true
+    pub title: str = ""
+}
+
+/// Parse a video preset name (`preview`, `master`, `social`, `prores`) into its C ABI constant.
+pub fn preset_from_name(name: str) -> u32 fails { BaError } {
+    match name {
+        "preview" | "draft" => BA_VIDEO_PREVIEW,
+        "master" | "high" => BA_VIDEO_MASTER,
+        "social" | "social-x" | "web" => BA_VIDEO_SOCIAL,
+        "prores" | "prores422hq" | "mov" => BA_VIDEO_PRORES,
+        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+}
+
+/// Parse a beat contact-sheet layout name (`grid`, `hero_top`) into its C ABI constant.
+pub fn layout_from_name(name: str) -> u32 fails { BaError } {
+    match name {
+        "grid" => BA_SHEET_GRID,
+        "hero_top" | "hero-top" | "hero" => BA_SHEET_HERO_TOP,
+        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+}
+
+/// Generate `count` evenly spaced beat marks across `start_frame..=end_frame`.
+pub fn auto_beats(start_frame: u32, end_frame: u32, count: u32) -> Vec<BeatMark> fails { BaError } {
+    if count == 0u32 || end_frame < start_frame {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let out: Vec<BeatMark> = []
+    if count == 1u32 {
+        out.push(BeatMark { label: "beat_01", frame: start_frame })
+        return out
+    }
+    let span = (end_frame - start_frame).to_u64()
+    let denom = (count - 1u32).to_u64()
+    let i = 0u64
+    while i < count.to_u64() {
+        let frame = start_frame + ((span * i + denom / 2u64) / denom).to_u32()
+        let n = i + 1u64
+        let lbl = if n < 10u64 { "beat_0$n" } else { "beat_$n" }
+        out.push(BeatMark { label: lbl, frame })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn opt_cstr(s: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { BaError } {
+    if s.is_empty() { return Option.None }
+    Option.Some { value: cstr(s)? }
+}
+
+priv fn pack_audio_tracks(tracks: [AudioTrack]) -> Vec<BaAudioTrack> needs { std.mem.Arena } fails { BaError } {
+    let raw: Vec<BaAudioTrack> = []
+    for t in tracks {
+        raw.push(BaAudioTrack { path: cstr(t.path)?.as_ptr(), start_seconds: t.start_seconds, gain_db: t.gain_db })
+    }
+    raw
+}
+
+/// Render an arbitrary frame range (or sparse frame list) into `out_dir` using
+/// one persistent warm Cycles worker (zero worker respawn between frames).
+pub fn Scene.render_sequence(s: Scene, f: Film, out_dir: str, opts: SequenceOptions) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
+    let seq: [BaSequenceOptions; 1] = [BaSequenceOptions {
+        start_frame: opts.start_frame,
+        end_frame: opts.end_frame,
+        step: opts.step,
+        format: opts.format,
+        overwrite: if opts.overwrite { 1u32 } else { 0u32 },
+        denoise: if opts.denoise { 1u32 } else { 0u32 },
+        log_progress: if opts.log_progress { 1u32 } else { 0u32 },
+    }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.render_sequence(
+            s.handle,
+            cfg,
+            cstr(f.device)?,
+            cstr(out_dir)?,
+            opt_cstr(opts.pattern)?,
+            opts.sparse_frames,
+            seq,
+            0u64,
+            0u64
+        ))?
+    }
+}
+
+/// Encode an explicit list of PNG/EXR frame paths + optional audio tracks into an MP4 or ProRes MOV via `ba-edit`.
+pub fn encode_video(frame_paths: [str], opts: VideoOptions, out_path: str) needs { Baku } fails { BaError } {
+    let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
+        fps_num: opts.fps_num,
+        fps_den: opts.fps_den,
+        preset: opts.preset,
+        crf: opts.crf,
+    }]
+    provide { std.mem.Arena } {
+        let c_frames: Vec<u64> = []
+        for p in frame_paths { c_frames.push(cstr(p)?.as_ptr()) }
+        let c_audio = pack_audio_tracks(opts.audio)?
+        expect_ok(Baku.encode_video(c_frames, c_audio, vcfg, cstr(out_path)?))?
+    }
+}
+
+/// Encode a numbered PNG/EXR frame sequence directory + optional audio tracks into an MP4 or ProRes MOV via `ba-edit`.
+pub fn encode_sequence(
+    frames_dir: str,
+    pattern: str,
+    start_frame: u32,
+    end_frame: u32,
+    step: u32,
+    opts: VideoOptions,
+    out_path: str
+) needs { Baku } fails { BaError } {
+    let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
+        fps_num: opts.fps_num,
+        fps_den: opts.fps_den,
+        preset: opts.preset,
+        crf: opts.crf,
+    }]
+    provide { std.mem.Arena } {
+        let c_audio = pack_audio_tracks(opts.audio)?
+        expect_ok(Baku.encode_sequence(
+            cstr(frames_dir)?,
+            opt_cstr(pattern)?,
+            start_frame,
+            end_frame,
+            step,
+            c_audio,
+            vcfg,
+            cstr(out_path)?
+        ))?
+    }
+}
+
+/// Render a warm Cycles sequence AND encode the MP4/ProRes movie via `ba-edit` in one call.
+pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOptions) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
+    let seq: [BaSequenceOptions; 1] = [BaSequenceOptions {
+        start_frame: opts.start_frame,
+        end_frame: opts.end_frame,
+        step: opts.step,
+        format: opts.format,
+        overwrite: if opts.overwrite { 1u32 } else { 0u32 },
+        denoise: if opts.denoise { 1u32 } else { 0u32 },
+        log_progress: if opts.log_progress { 1u32 } else { 0u32 },
+    }]
+    let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
+        fps_num: opts.fps_num,
+        fps_den: opts.fps_den,
+        preset: opts.preset,
+        crf: opts.crf,
+    }]
+    provide { std.mem.Arena } {
+        let c_audio = pack_audio_tracks(opts.audio)?
+        expect_ok(Baku.render_video(
+            s.handle,
+            cfg,
+            cstr(f.device)?,
+            opt_cstr(opts.keep_frames)?,
+            seq,
+            c_audio,
+            vcfg,
+            cstr(out_path)?,
+            0u64,
+            0u64
+        ))?
+    }
+}
+
+/// Render named beat stills into `<out_dir>/beats/<NN>_<label>.png` using the warm worker
+/// AND generate a labeled `<out_dir>/contact_sheet.png` (`grid` or `hero_top`) in one call.
+pub fn Scene.beats(s: Scene, f: Film, out_dir: str, marks: [BeatMark], opts: BeatsOptions) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
+    provide { std.mem.Arena } {
+        let raw_marks: Vec<BaBeatMark> = []
+        for m in marks {
+            let lbl = if m.label.is_empty() { 0u64 } else { cstr(m.label)?.as_ptr() }
+            raw_marks.push(BaBeatMark { frame: m.frame, label: lbl })
+        }
+        let raw_title = if opts.title.is_empty() { 0u64 } else { cstr(opts.title)?.as_ptr() }
+        let bopts: [BaBeatsOptions; 1] = [BaBeatsOptions {
+            layout: opts.layout,
+            columns: opts.columns,
+            denoise: if opts.denoise { 1u32 } else { 0u32 },
+            log_progress: if opts.log_progress { 1u32 } else { 0u32 },
+            title: raw_title,
+        }]
+        expect_ok(Baku.render_beats(
+            s.handle,
+            cfg,
+            cstr(f.device)?,
+            cstr(out_dir)?,
+            raw_marks,
+            bopts,
+            0u64,
+            0u64
+        ))?
+    }
+}
+
+/// Auto-space `count` beats across `start_frame..=end_frame` and render stills + contact sheet in one call.
+pub fn Scene.beats_auto(
+    s: Scene,
+    f: Film,
+    out_dir: str,
+    start_frame: u32,
+    end_frame: u32,
+    count: u32,
+    opts: BeatsOptions
+) needs { Baku } fails { BaError } {
+    let marks = auto_beats(start_frame, end_frame, count)?
+    s.beats(f, out_dir, marks, opts)?
+}

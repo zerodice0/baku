@@ -36,12 +36,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(crate) mod bku2_ext;
+pub(crate) mod bku2_session;
 mod session_rpc;
 
 pub(crate) enum Work {
@@ -73,7 +75,14 @@ pub(crate) enum ActorMsg {
         target: String,
         reply: Sender<bool>,
     },
+    /// Zero-JSON `BKU2` main-thread actor operation.
+    Bku2(bku2_session::Bku2ActorReq),
     /// A job was queued (or a worker woke up); re-check the queue.
+    /// Execute a zero-JSON BKU2 native extension v2 RPC on the actor thread.
+    ExtV2 {
+        op: bku2_ext::ExtV2Rpc,
+        reply: Sender<Result<bku2_ext::ExtV2RpcReply, (String, String)>>,
+    },
     Wake,
 }
 
@@ -81,6 +90,8 @@ pub(crate) enum ActorMsg {
 pub(crate) struct Shared {
     pub scene_revision: Mutex<u64>,
     pub changed: std::sync::Condvar,
+    pub bku2_blobs: Arc<bku2_session::BlobCas>,
+    pub last_actor_role: AtomicU8,
     pub observers: crate::observe::Mailbox,
     pub subscriptions: AtomicUsize,
     pub queue: Arc<crate::jobs::JobQueue>,
@@ -89,6 +100,9 @@ pub(crate) struct Shared {
     /// Requests being handled on connection threads. An open but silent connection
     /// does not hold the session up; one waiting for a reply does.
     pub in_flight: AtomicUsize,
+    /// Active connected UI subscribers (`BKU2` sessions and live `session.watch` streams).
+    /// Idle shutdown never fires while any UI subscriber is attached.
+    pub ui_subscribers: AtomicUsize,
     pub actor_wake: std::sync::OnceLock<Sender<ActorMsg>>,
     /// Closed while a park holds admission (see [`Shared::begin_park`]). It is changed
     /// only under this lock, in the same critical section that checks [`Self::in_flight`],
@@ -133,6 +147,8 @@ pub(crate) struct Shared {
     /// Scene-replacing commands admitted and queued on the actor but not started yet: a job
     /// submitted meanwhile would run after one and act on a scene its caller never saw.
     scene_pending: AtomicUsize,
+    /// Active BKU2 `Topic::ExtState` push subscribers.
+    pub(crate) bku2_ext_subs: Mutex<Vec<std::sync::Weak<bku2_session::SharedWriter>>>,
 }
 
 impl Shared {
@@ -152,9 +168,12 @@ impl Shared {
             connections: AtomicUsize::new(0),
             scene_revision: Default::default(),
             changed: Default::default(),
+            bku2_blobs: Default::default(),
+            last_actor_role: AtomicU8::new(1),
             observers: Default::default(),
             subscriptions: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            ui_subscribers: AtomicUsize::new(0),
             actor_wake: std::sync::OnceLock::new(),
             park_closed: Mutex::new(false),
             upgrade_committed: Mutex::new(false),
@@ -175,6 +194,7 @@ impl Shared {
             lease: unclaimed_lease,
             unclaimed: Mutex::new(unclaimed_lease.map(|lease| Instant::now() + lease)),
             scene_pending: AtomicUsize::new(0),
+            bku2_ext_subs: Mutex::new(Vec::new()),
         }
     }
 
@@ -322,7 +342,10 @@ impl Shared {
 
     fn close_idle_gate(&self, stopping: bool) -> bool {
         let mut closed = self.park_closed.lock().unwrap_or_else(|e| e.into_inner());
-        if *closed || self.in_flight.load(Ordering::SeqCst) != 0 {
+        if *closed
+            || self.in_flight.load(Ordering::SeqCst) != 0
+            || self.ui_subscribers.load(Ordering::SeqCst) != 0
+        {
             return false;
         }
         // Only an admitted request queues or starts a job, so with nothing in flight this
@@ -695,6 +718,25 @@ fn binary_session(
                 operation,
                 input: input.into_input(),
             },
+            Call::ExtOverlay {
+                session,
+                id,
+                selection,
+            } => Query::ExtOverlay {
+                session,
+                id,
+                selection,
+            },
+            Call::AnimKeysList { session } => Query::AnimKeysList { session },
+            Call::AnimKeysEdit {
+                session,
+                operation,
+                input,
+            } => Query::AnimKeysEdit {
+                session,
+                operation,
+                input: input.into_input(),
+            },
             other => {
                 return crate::observe::binary_read(
                     &mut out,
@@ -746,6 +788,10 @@ fn connection_loop(
                 Ok(Preface::Eof) => break,
                 Ok(Preface::Binary) => {
                     binary_session(&writer, &shared, &tx, &opts);
+                    break;
+                }
+                Ok(Preface::BinaryV2) => {
+                    bku2_session::serve_direct(&writer, &reader, &shared, &tx, &opts);
                     break;
                 }
                 Ok(Preface::Legacy(bytes)) => read_frame(&mut bytes.as_slice().chain(input)),
@@ -1148,6 +1194,33 @@ impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if self.registered
             && self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+            && let Some(tx) = self.shared.actor_wake.get()
+        {
+            let _ = tx.send(ActorMsg::Wake);
+        }
+    }
+}
+
+/// RAII guard for an active UI subscriber (`BKU2` multiplexed UI session or continuous
+/// `session.watch` stream). Keeps the session resident while the UI is open and resets
+/// the idle timer on detach so the full `idle_shutdown` grace window begins when the
+/// last UI window closes.
+pub(crate) struct UiSubscriberGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl<'a> UiSubscriberGuard<'a> {
+    pub(crate) fn new(shared: &'a Shared) -> Self {
+        shared.ui_subscribers.fetch_add(1, Ordering::SeqCst);
+        handlers::session::mark_work();
+        Self { shared }
+    }
+}
+
+impl Drop for UiSubscriberGuard<'_> {
+    fn drop(&mut self) {
+        handlers::session::mark_work();
+        if self.shared.ui_subscribers.fetch_sub(1, Ordering::SeqCst) == 1
             && let Some(tx) = self.shared.actor_wake.get()
         {
             let _ = tx.send(ActorMsg::Wake);

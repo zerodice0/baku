@@ -2,7 +2,8 @@
 //! or for many pairs over many frames.
 
 mod instances;
-mod solid;
+pub(super) use ba_core::dom::geom::solid::Welded;
+use ba_core::dom::geom::solid::{self, Welder};
 
 use crate::native_core_ops::geom::math::transform_point;
 use crate::native_core_ops::geom::select::FRAME_LIMIT;
@@ -11,82 +12,12 @@ use crate::native_core_ops::support::{invalid_state, str_param, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::{Kind, NativeEngine, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::DVec3;
 use instances::{Instances, Linking, Named};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use solid::{Measurement, Solid};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
-
-/// An evaluated world-space triangle mesh whose vertices are identified by position: the
-/// evaluated surface splits a vertex along UV and normal seams, and gaps, sections and
-/// closedness are about the sheet those copies form together.
-pub(super) struct Welded {
-    pub points: Vec<DVec3>,
-    /// The triangles with three different vertices.
-    pub faces: Vec<[usize; 3]>,
-    /// The triangles with corners in one place: the segment between the two vertices left,
-    /// or a point when both are one. They have no area and join nothing, but they are where
-    /// the mesh is: a mesh scaled to nothing is made of them.
-    pub slivers: Vec<[usize; 2]>,
-}
-
-/// Joins triangle corners at one position into one vertex.
-#[derive(Default)]
-struct Welder {
-    ids: HashMap<[u64; 3], usize>,
-    points: Vec<DVec3>,
-    faces: Vec<[usize; 3]>,
-    slivers: Vec<[usize; 2]>,
-    /// The slivers so far, each kept once.
-    listed: HashSet<[usize; 2]>,
-}
-
-impl Welder {
-    /// Adds triangles over `positions`. A triangle with two corners at one position is kept
-    /// as the segment or the point it is. False when a triangle names a vertex that is not
-    /// there.
-    fn add(&mut self, positions: &[V3], triangles: &[[u32; 3]]) -> bool {
-        self.faces.reserve(triangles.len());
-        for triangle in triangles {
-            let mut face = [0; 3];
-            for (corner, &vertex) in face.iter_mut().zip(triangle) {
-                let Some(p) = positions.get(vertex as usize) else {
-                    return false;
-                };
-                // Adding zero folds -0.0 into 0.0, which are one position.
-                let p = p.map(|x| x + 0.0);
-                *corner = *self.ids.entry(p.map(f64::to_bits)).or_insert_with(|| {
-                    self.points.push(DVec3::from_array(p));
-                    self.points.len() - 1
-                });
-            }
-            let [a, b, c] = face;
-            if a != b && b != c && c != a {
-                self.faces.push(face);
-                continue;
-            }
-            // Two corners are one vertex: what is left is the other one, if any.
-            let other = if a == b { c } else { b };
-            let sliver = [a.min(other), a.max(other)];
-            if self.listed.insert(sliver) {
-                self.slivers.push(sliver);
-            }
-        }
-        true
-    }
-
-    /// The mesh, when it has triangles and every vertex is finite.
-    fn finish(self) -> Option<Welded> {
-        let any = !self.faces.is_empty() || !self.slivers.is_empty();
-        (any && self.points.iter().all(|p| p.is_finite())).then_some(Welded {
-            points: self.points,
-            faces: self.faces,
-            slivers: self.slivers,
-        })
-    }
-}
 
 /// How a request may name a scene object.
 #[derive(Clone, Copy, PartialEq)]
@@ -338,6 +269,146 @@ fn link_into_scene(engine: &mut NativeEngine, linking: &Linking) -> Result<(), C
 /// collections place evaluated too. The engine evaluates only the objects its scene holds,
 /// so nested instancers and members outside it, with the objects those follow, join a
 /// private copy of the scene for the read.
+/// Objects in `names` that have an active Geometry Nodes modifier whose tree
+/// emits instances without a trailing `GeometryNodeRealizeInstances`.
+fn gn_needs_realize(engine: &NativeEngine, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names {
+        let Ok(object) = author::object_handle(engine, name) else {
+            continue;
+        };
+        let Ok(mods) = engine.modifiers(object) else {
+            continue;
+        };
+        let mut has_gn_instances = false;
+        let mut last_is_realize = false;
+        for m in mods {
+            let Ok(v) = engine.value(m) else { continue };
+            if v.int("modifier.mode") & 2 == 0 {
+                continue;
+            }
+            if engine.modifier_kind(m).ok() != Some("NODES") {
+                continue;
+            }
+            let Some(tree) = v.follow("node_group") else {
+                continue;
+            };
+            let mut emits = false;
+            let mut has_realize = false;
+            for node in tree.list("nodes") {
+                let idname = node.string("idname");
+                if matches!(
+                    idname,
+                    "GeometryNodeInstanceOnPoints"
+                        | "GeometryNodeCollectionInfo"
+                        | "GeometryNodeObjectInfo"
+                        | "GeometryNodeGeometryToInstance"
+                ) {
+                    emits = true;
+                }
+                if idname == "GeometryNodeRealizeInstances" {
+                    has_realize = true;
+                }
+            }
+            if emits {
+                has_gn_instances = true;
+                last_is_realize = has_realize;
+            } else if has_realize {
+                last_is_realize = true;
+            }
+        }
+        if has_gn_instances && !last_is_realize {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Append a temporary `GeometryNodeRealizeInstances` modifier on `scratch` for
+/// every object in `targets` so unrealized GN instances contribute to clearance.
+fn attach_realize_modifiers(engine: &mut NativeEngine, targets: &[String]) -> Result<(), CommandError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let tree = engine
+        .create_node_group("ClearanceRealize", "GeometryNodeTree")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .tree_interface_new_socket(tree, "Geometry", "INPUT", "NodeSocketGeometry", "")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .tree_interface_new_socket(tree, "Geometry", "OUTPUT", "NodeSocketGeometry", "")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let input = engine
+        .create_node(tree, "NodeGroupInput", "Group Input")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let in_geo = engine
+        .create_output_socket(input, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let realize = engine
+        .create_node(tree, "GeometryNodeRealizeInstances", "Realize Instances")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_geo_in = engine
+        .create_input_socket(realize, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_sel = engine
+        .create_input_socket(realize, "NodeSocketBool", "Selection", "Selection")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_bool(r_sel, true)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_all = engine
+        .create_input_socket(realize, "NodeSocketBool", "Realize All", "Realize All")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_bool(r_all, true)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_depth = engine
+        .create_input_socket(realize, "NodeSocketInt", "Depth", "Depth")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_int(r_depth, 0)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_norm = engine
+        .create_input_socket(
+            realize,
+            "NodeSocketBool",
+            "Preserve Normals",
+            "Preserve Normals",
+        )
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_bool(r_norm, false)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_geo_out = engine
+        .create_output_socket(realize, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let output = engine
+        .create_node(tree, "NodeGroupOutput", "Group Output")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let out_geo = engine
+        .create_input_socket(output, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .create_link(tree, input, in_geo, realize, r_geo_in)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .create_link(tree, realize, r_geo_out, output, out_geo)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    for name in targets {
+        if let Ok(object) = author::object_handle(engine, name)
+            && let Ok(m) = engine.create_modifier(object, "NODES", "ClearanceRealize")
+        {
+            let _ = engine.set_ptr(m, "node_group", Some(tree));
+        }
+    }
+    Ok(())
+}
+
+/// As [`at_frames_shown`] for the objects a spatial request names, with what instanced
+/// collections place evaluated too. The engine evaluates only the objects its scene holds,
+/// so nested instancers and members outside it, with the objects those follow, join a
+/// private copy of the scene for the read.
 pub(super) fn at_frames_measured(
     engine: &mut NativeEngine,
     scene: &Scene,
@@ -354,7 +425,8 @@ pub(super) fn at_frames_measured(
     } else {
         instances::linking(engine, &instancers)?
     };
-    if linking.is_empty() {
+    let realize = gn_needs_realize(engine, names);
+    if linking.is_empty() && realize.is_empty() {
         return at_frames_shown(engine, frames, names, read);
     }
     let mut out = None;
@@ -362,6 +434,7 @@ pub(super) fn at_frames_measured(
     let _ = engine.transaction(|scratch| -> Result<(), ShimError> {
         out = Some(
             link_into_scene(scratch, &linking)
+                .and_then(|()| attach_realize_modifiers(scratch, &realize))
                 .and_then(|()| at_frames_shown(scratch, frames, names, &mut read)),
         );
         Err(ShimError::invalid("read-only"))

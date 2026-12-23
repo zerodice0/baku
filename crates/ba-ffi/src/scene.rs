@@ -46,21 +46,50 @@ const EPSILON: f32 = 1e-6;
 
 // The writer does not encode image nodes. Retain their bytes and links
 // across pose changes so a render never reopens a mutable external file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Textures {
+    pub images: Vec<super::texture::Image>,
+    pub attributes: HashMap<usize, Vec<Vec<u8>>>,
+    pub curves: HashMap<(usize, u32), Vec<u8>>,
+    pub arrays: HashMap<ba_scene_graph::H, Vec<u8>>,
+    pub graphs: HashMap<usize, MaterialGraph>,
+    pub scale: HashMap<usize, [f32; 2]>,
     pub assets: ba_scene_graph::AssetIndex,
     links: Vec<TextureLink>,
     uv_nodes: Vec<UvNode>,
 }
 
-struct TextureLink {
-    material: usize,
-    inlet: &'static str,
-    hash: ba_scene_graph::H,
-    space: &'static str,
-    uv: Option<usize>,
+impl Textures {
+    pub(crate) fn base_color(&mut self, material: usize, bytes: Vec<u8>) -> Result<()> {
+        ensure!(
+            !self
+                .links
+                .iter()
+                .any(|l| l.material == material && l.inlet == "base_color"),
+            "material already has a base color texture"
+        );
+        let hash = self.assets.intern_encoded(vec![bytes.into()])?;
+        self.links.push(TextureLink {
+            material,
+            inlet: "base_color",
+            hash,
+            space: "sRGB",
+            uv: None,
+        });
+        Ok(())
+    }
 }
 
+#[derive(Clone)]
+pub(crate) struct TextureLink {
+    pub(crate) material: usize,
+    pub(crate) inlet: &'static str,
+    pub(crate) hash: ba_scene_graph::H,
+    pub(crate) space: &'static str,
+    pub(crate) uv: Option<usize>,
+}
+
+#[derive(Clone)]
 struct UvNode {
     material: usize,
     uv_map: String,
@@ -68,6 +97,7 @@ struct UvNode {
     binding: UvBinding,
 }
 
+#[derive(Clone)]
 enum UvBinding {
     TextureCoordinate,
     Attribute,
@@ -268,7 +298,7 @@ pub fn import_with_textures(
 
 // For node worlds, the viewport swatch is not the rendered background.
 // The writer has a constant unit-strength background: fold strength into RGB.
-fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[f32; 3]> {
+pub(super) fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[f32; 3]> {
     let Some(tree) = blend.get(world.old).and_then(|w| w.follow("nodetree")) else {
         return Ok(world.color);
     };
@@ -313,7 +343,7 @@ fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[
     Ok([r * strength, g * strength, b * strength])
 }
 
-fn import_geometry(
+pub(super) fn import_geometry(
     blend: &Blend<'_>,
     object: &Object,
     mesh: &BlendMesh,
@@ -564,7 +594,52 @@ fn stage_uv_attributes(
     }
 }
 
-fn color_bytes(value: f32) -> [u8; 4] {
+/// Bind a stored attribute to the current evaluated positions and entity ID.
+pub(super) fn mesh_attribute(
+    assets: &mut ba_scene_graph::AssetIndex,
+    mesh: &Mesh,
+    index: usize,
+    payload: &[u8],
+) -> Result<()> {
+    let mut data = b"BAATTR02".to_vec();
+    mesh_hashes(&mut data, mesh);
+    data.extend(id(3, index));
+    data.extend(payload);
+    assets.intern_encoded(vec![data.into()])?;
+    Ok(())
+}
+
+pub(super) fn mesh_hashes(data: &mut Vec<u8>, mesh: &Mesh) {
+    let positions: Vec<_> = mesh
+        .positions
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(color_bytes)
+        .collect();
+    let triangles: Vec<_> = mesh
+        .indices
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    data.extend(ba_scene_graph::wire::slab_hash(
+        13,
+        7,
+        12,
+        mesh.positions.len() as u64,
+        &positions,
+    ));
+    data.extend(ba_scene_graph::wire::slab_hash(
+        13,
+        9,
+        12,
+        mesh.indices.len() as u64,
+        &triangles,
+    ));
+}
+pub(super) fn color_bytes(value: f32) -> [u8; 4] {
     (if value == 0. { 0. } else { value }).to_le_bytes()
 }
 
@@ -896,7 +971,7 @@ fn mat4_from_blend(matrix: [[f32; 4]; 4]) -> Mat4 {
     ])
 }
 
-fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
+pub(crate) fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
     ensure!(
         transform
             .location
@@ -919,7 +994,7 @@ fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
     ))
 }
 
-fn transform_from_blend_matrix(matrix: [[f32; 4]; 4]) -> Result<Transform> {
+pub(super) fn transform_from_blend_matrix(matrix: [[f32; 4]; 4]) -> Result<Transform> {
     transform_from_mat4(mat4_from_blend(matrix))
 }
 
@@ -1118,7 +1193,7 @@ fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -
     })
 }
 
-fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
+pub(super) fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
     ensure!(
         shader.base_color.iter().all(|value| value.is_finite()),
         "non-finite base color"
@@ -1182,7 +1257,28 @@ fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
     Ok(graph)
 }
 
-fn background_graph(color: [f32; 3]) -> MaterialGraph {
+pub(crate) fn atmosphere(graph: &mut ba_scene_graph::Scene, params: [f32; 4]) -> Result<()> {
+    let [elevation, rotation, aerosol, strength] = params;
+    let mut sky = background_graph([1.; 3]);
+    let background = &mut sky.nodes.get_mut(&1).unwrap().params;
+    background.remove("color");
+    background.insert("strength", Value::F32(strength));
+    sky.nodes.insert(2, GraphNode {
+        ty: "sky_texture",
+        params: BTreeMap::from([
+            ("sky_type", Value::Enum("multiple_scattering".into())),
+            ("sun_elevation", Value::F32(elevation)),
+            ("sun_rotation", Value::F32(rotation)),
+            ("sun_disc", Value::Bool(true)),
+            ("aerosol_density", Value::F32(aerosol)),
+        ]),
+    });
+    sky.links.push(GraphLink { src: 2, out: "color", dst: 1, inlet: "color" });
+    graph.world.shader = graph.resources.material(&sky)?;
+    Ok(())
+}
+
+pub(super) fn background_graph(color: [f32; 3]) -> MaterialGraph {
     MaterialGraph {
         nodes: BTreeMap::from([(
             1,
@@ -1210,7 +1306,7 @@ pub(crate) fn id(tag: u8, index: usize) -> [u8; 16] {
     id
 }
 
-fn affine_from_transform(transform: &Transform, what: &str) -> Result<[f32; 12]> {
+pub(crate) fn affine_from_transform(transform: &Transform, what: &str) -> Result<[f32; 12]> {
     let matrix = mat4_from_transform(transform).with_context(|| format!("{what} transform"))?;
     let determinant = matrix.determinant();
     ensure!(
@@ -1253,15 +1349,100 @@ fn string_hash(scene: &mut ba_scene_graph::Scene, text: &str, what: &str) -> Res
 /// The descriptor is the canonical BSG1 v1 table and the arena packs the
 /// snapshot's slabs in descriptor order with 64-byte alignment and zero
 /// padding, including a full 64-byte allocation for empty slabs.
-pub fn export_with_textures(
+#[cfg(test)]
+pub(crate) fn export_frame(
     scene: &Scene,
     textures: &Textures,
     width: u32,
     height: u32,
     samples: u32,
+    configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    let snapshot = export_snapshot(scene, textures, width, height, samples, configure)?;
+    encode_snapshot(&snapshot)
+}
+
+pub(crate) fn export_snapshot(
+    scene: &Scene,
+    textures: &Textures,
+    width: u32,
+    height: u32,
+    samples: u32,
+    configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
+) -> Result<Snapshot> {
     let mut graph = build_graph(scene, width, height, samples)?;
     graph.assets.clone_from(&textures.assets);
+    for bytes in textures.arrays.values() {
+        graph.resources.raw(8, bytes.clone())?;
+    }
+    for (&i, mat) in &textures.graphs {
+        graph.materials.insert(
+            id(5, i),
+            super::shader::publish(mat, i, textures, &mut graph.assets)?,
+        );
+    }
+    for (&index, attrs) in &textures.attributes {
+        let mesh = &graph.meshes[&id(4, index)];
+        for attribute in attrs {
+            mesh_attribute(&mut graph.assets, mesh, index, attribute)?;
+        }
+    }
+    configure(&mut graph)?;
+    for mesh in graph.meshes.values_mut() {
+        for (uvs, &slot) in mesh
+            .uv
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&mesh.tri_material)
+        {
+            if let Some([u, v]) = textures.scale.get(&(slot as usize)) {
+                for uv in uvs {
+                    uv[0] *= u;
+                    uv[1] *= v;
+                }
+            }
+        }
+    }
+    // The writer shares all material slots. Cycles checks every bound slot
+    // for UVs, even on an untextured mesh which never references that slot.
+    if !textures.links.is_empty()
+        || !textures.graphs.is_empty()
+        || graph.assets.0.values().any(|a| a.starts_with(b"BAHAIR01"))
+    {
+        for mesh in graph.meshes.values_mut() {
+            let mut remap = vec![None; mesh.slots.len()];
+            let mut used = Vec::new();
+            for slot in &mut mesh.tri_material {
+                let old = *slot as usize;
+                *slot = *remap[old].get_or_insert_with(|| {
+                    used.push(mesh.slots[old]);
+                    (used.len() - 1) as u32
+                });
+            }
+            mesh.slots = used;
+        }
+    }
+    for (index, obj) in scene.meshes.iter().enumerate() {
+        let Some(mesh) = graph.meshes.get(&id(4, index)) else {
+            continue;
+        };
+        if mesh.uv.is_empty()
+            && mesh.slots.iter().any(|slot| {
+                graph.materials.get(slot).is_some_and(|mat| {
+                    mat.nodes.iter().any(|(&id, node)| {
+                        node.ty == "image_texture"
+                            && !mat.links.iter().any(|l| l.dst == id && l.inlet == "vector")
+                    })
+                })
+            })
+        {
+            bail!(
+                "mesh '{}' has an image map but no UVs; supply Obj.uv per corner",
+                obj.name
+            );
+        }
+    }
     let mut uv_ids: HashMap<(usize, usize), (u32, &'static str)> = HashMap::new();
     for link in &textures.links {
         let mat = graph
@@ -1336,8 +1517,7 @@ pub fn export_with_textures(
             inlet: link.inlet,
         });
     }
-    let snapshot = graph.build().context("invalid BSG1 scene")?;
-    encode_snapshot(&snapshot)
+    graph.build().context("invalid BSG1 scene")
 }
 
 fn build_graph(
@@ -1353,11 +1533,14 @@ fn build_graph(
     ensure!(
         width
             .checked_mul(height)
-            .is_some_and(|pixels| pixels <= 16 << 20 && width <= 16384 && height <= 16384),
+            .is_some_and(|pixels| pixels <= i32::MAX as u32),
         "render dimensions are too large"
     );
     ensure!(samples > 0, "sample count must be positive");
-    ensure!(samples <= 65536, "sample count exceeds BSG1 limit");
+    ensure!(
+        samples <= i32::MAX as u32,
+        "sample count exceeds BSG1 limit"
+    );
     ensure!(
         scene.lens.is_finite() && scene.lens > 0.0,
         "camera lens must be finite and positive"
@@ -1385,10 +1568,6 @@ fn build_graph(
         options: NULL,
     };
 
-    ensure!(
-        scene.meshes.len() <= 4096 && scene.materials.len() <= 1024,
-        "worker scene exceeds geometry or material limit"
-    );
     let fallback = Shader {
         bump_strength: 0.,
         ..Default::default()
@@ -1486,16 +1665,9 @@ fn build_graph(
         },
     );
 
-    let mut mesh_budget = 32_000_000usize;
     for (index, object) in scene.meshes.iter().enumerate() {
         let what = format!("mesh '{}'", object.name);
         let input = &object.geometry;
-        let faces = input.face_offsets.len().saturating_sub(1);
-        let triangles = input.corner_verts.len().saturating_sub(faces * 2);
-        mesh_budget = mesh_budget
-            .checked_sub(input.positions.len())
-            .and_then(|n| n.checked_sub(triangles))
-            .context("worker geometry budget exceeded")?;
         let geometry = export_geometry(input, &material_ids, &what)?;
         let mesh_id = id(4, index);
         graph.meshes.insert(mesh_id, geometry);
@@ -1512,7 +1684,7 @@ fn build_graph(
     Ok(graph)
 }
 
-fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
     let descriptor = snapshot.descriptor();
     let mut arena = Vec::new();
     for slab in snapshot.slabs() {
@@ -1544,7 +1716,7 @@ fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((descriptor, arena))
 }
 
-fn arena_payloads<'a>(descriptor: &[u8], arena: &'a [u8]) -> Result<Vec<&'a [u8]>> {
+pub(super) fn arena_payloads<'a>(descriptor: &[u8], arena: &'a [u8]) -> Result<Vec<&'a [u8]>> {
     ensure!(
         descriptor.len() >= 128 && &descriptor[..4] == b"BSG1",
         "invalid BSG1 descriptor header"
@@ -1728,7 +1900,7 @@ mod tests {
         import_with_textures(bytes, std::path::Path::new("."), &mut Textures::default())
     }
     fn export(scene: &Scene, width: u32, height: u32, samples: u32) -> Result<(Vec<u8>, Vec<u8>)> {
-        export_with_textures(scene, &Textures::default(), width, height, samples)
+        export_frame(scene, &Textures::default(), width, height, samples, |_| Ok(()))
     }
 
     fn sample_scene() -> Scene {

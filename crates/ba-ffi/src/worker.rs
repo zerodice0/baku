@@ -177,6 +177,467 @@ pub(crate) fn resolve(requested: Option<String>) -> Result<PathBuf> {
     }
 }
 
+// The standalone worker accepts scene slabs by path. Keep the transport on
+// tmpfs on Linux, including raw texture bytes and intermediate proof frames.
+pub(super) fn scratch() -> Result<tempfile::TempDir> {
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/dev/shm").is_dir() {
+        return tempfile::tempdir_in("/dev/shm").map_err(crate::io);
+    }
+    tempfile::tempdir().map_err(crate::io)
+}
+
+pub(super) fn png(
+    dir: &std::path::Path,
+    (desc, data): (Vec<u8>, Vec<u8>),
+    device: &str,
+    path: &std::path::Path,
+) -> Result {
+    use crate::{engine, invalid, io};
+    if !matches!(device, "CPU" | "METAL" | "OPTIX") {
+        return Err(invalid("invalid device"));
+    }
+    let descriptor = dir.join("scene.bsg");
+    let arena = dir.join("scene.bin");
+    std::fs::write(&descriptor, desc).map_err(io)?;
+    std::fs::write(&arena, data).map_err(io)?;
+    let output = std::process::Command::new(resolve(None)?)
+        .arg("--scene")
+        .arg(descriptor)
+        .arg("--arena")
+        .arg(arena)
+        .arg("--out-png")
+        .arg(path)
+        .arg("--device")
+        .arg(device)
+        .output()
+        .map_err(io)?;
+    if !output.status.success() {
+        return Err(engine(format!(
+            "{device}: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// Owned output of one Cycles frame from the persistent warm worker:
+/// both display-referred AgX RGBA8 (for PNG/contact sheets) and scene-linear
+/// RGBA32F (for EXR), plus render wall time in milliseconds.
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+    pub linear: Vec<[f32; 4]>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Copy, Clone)]
+struct ErasedLiveHook(*mut ());
+
+type LiveTrampoline = unsafe fn(
+    ErasedLiveHook,
+    std::sync::Arc<ba_scene_graph::Snapshot>,
+    u32,
+    u32,
+    u32,
+    &str,
+) -> anyhow::Result<image::RgbaImage>;
+
+type LiveFullTrampoline = unsafe fn(
+    ErasedLiveHook,
+    std::sync::Arc<ba_scene_graph::Snapshot>,
+    u32,
+    u32,
+    u32,
+    &str,
+    bool,
+) -> anyhow::Result<RenderedFrame>;
+
+type LiveHookSlot = Option<(ErasedLiveHook, LiveTrampoline)>;
+type LiveFullHookSlot = Option<(ErasedLiveHook, LiveFullTrampoline)>;
+
+thread_local! {
+    static LIVE_HOOK: std::cell::Cell<LiveHookSlot> = const { std::cell::Cell::new(None) };
+    static LIVE_FULL_HOOK: std::cell::Cell<LiveFullHookSlot> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn has_live_hook() -> bool {
+    LIVE_FULL_HOOK.with(|s| s.get().is_some()) || LIVE_HOOK.with(|s| s.get().is_some())
+}
+
+pub(crate) fn register_edit_lib_dirs() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        if let Some(library) = module_path() {
+            #[cfg(unix)]
+            let library = std::fs::canonicalize(&library).unwrap_or(library);
+            if let Some(dir) = library.parent() {
+                ba_edit::codec::sys::register_lib_dir(dir.join("edit"));
+                if let Some(prefix) = dir.parent() {
+                    ba_edit::codec::sys::register_lib_dir(prefix.join("lib").join("edit"));
+                }
+            }
+        }
+    });
+}
+
+/// Scoped persistent warm Cycles worker for multi-frame sequences and beat sheets.
+/// Spawns one `ba-cycles-worker --serve` process on first frame, reuses it across
+/// all subsequent frames with zero respawn, and shuts it down cleanly on drop.
+pub(crate) struct WarmCycles {
+    store: ba_core::SceneStore,
+    live: Option<ba_core::cycles_live::LiveRenderer>,
+}
+
+impl WarmCycles {
+    pub(crate) fn new() -> Self {
+        let snap = ba_scene_graph::Scene::default()
+            .build()
+            .expect("empty BSG1 snapshot");
+        Self {
+            store: ba_core::SceneStore::new(snap),
+            live: None,
+        }
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: &str,
+        denoise: bool,
+    ) -> Result<RenderedFrame> {
+        use ba_core::cycles_live::{LiveConfig, LiveRenderer};
+        use std::time::{Duration, Instant};
+
+        let target = samples.max(1);
+        let binary = resolve(None)?;
+        let cfg = LiveConfig::new(binary, width, height, vec![target])
+            .with_device(device)
+            .with_denoise(denoise);
+        let compatible = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.is_compatible(&cfg).unwrap_or(false));
+        if !compatible {
+            self.live = Some(LiveRenderer::start_idle(&self.store, cfg).map_err(crate::engine)?);
+        }
+        let request_id = self
+            .live
+            .as_ref()
+            .unwrap()
+            .submit_render(snapshot, width, height, vec![target], denoise)
+            .map_err(crate::engine)?;
+        let started = Instant::now();
+        let timeout = Duration::from_secs(600);
+        let res = {
+            let live = self.live.as_ref().unwrap();
+            loop {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break Err(anyhow::anyhow!("warm Cycles worker timed out"));
+                }
+                match live.recv_request_timeout(request_id, left.min(Duration::from_millis(100))) {
+                    Ok(frame) => {
+                        if frame.samples_done >= target {
+                            break Ok(frame);
+                        }
+                    }
+                    Err(e) if e.to_string() == "timed out waiting for live frame" => continue,
+                    Err(e) => break Err(e),
+                }
+            }
+        };
+        match res {
+            Ok(frame) => Ok(RenderedFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba8: frame.rgba8,
+                linear: frame.linear,
+                elapsed_ms: frame.elapsed_ms,
+            }),
+            Err(err) => {
+                self.live.take();
+                Err(crate::engine(err))
+            }
+        }
+    }
+}
+
+pub(crate) fn with_live_render_full<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
+where
+    F: FnMut(
+        std::sync::Arc<ba_scene_graph::Snapshot>,
+        u32,
+        u32,
+        u32,
+        &str,
+        bool,
+    ) -> anyhow::Result<RenderedFrame>,
+{
+    unsafe fn trampoline<F>(
+        erased: ErasedLiveHook,
+        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        w: u32,
+        h: u32,
+        spp: u32,
+        device: &str,
+        denoise: bool,
+    ) -> anyhow::Result<RenderedFrame>
+    where
+        F: FnMut(
+            std::sync::Arc<ba_scene_graph::Snapshot>,
+            u32,
+            u32,
+            u32,
+            &str,
+            bool,
+        ) -> anyhow::Result<RenderedFrame>,
+    {
+        // SAFETY: `erased` points to a live `&mut F` guarded on this thread's stack until `Guard::drop`.
+        let cb = unsafe { &mut *erased.0.cast::<F>() };
+        cb(snapshot, w, h, spp, device, denoise)
+    }
+
+    struct Guard(LiveFullHookSlot);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = LIVE_FULL_HOOK.try_with(|slot| slot.set(self.0));
+        }
+    }
+
+    let next: LiveFullHookSlot = hook.map(|cb| {
+        (
+            ErasedLiveHook((cb as *mut F).cast::<()>()),
+            trampoline::<F> as LiveFullTrampoline,
+        )
+    });
+    let prev = LIVE_FULL_HOOK.with(|slot| slot.replace(next));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn with_live_render<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
+where
+    F: FnMut(
+        std::sync::Arc<ba_scene_graph::Snapshot>,
+        u32,
+        u32,
+        u32,
+        &str,
+    ) -> anyhow::Result<image::RgbaImage>,
+{
+    unsafe fn trampoline<F>(
+        erased: ErasedLiveHook,
+        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        w: u32,
+        h: u32,
+        spp: u32,
+        device: &str,
+    ) -> anyhow::Result<image::RgbaImage>
+    where
+        F: FnMut(
+            std::sync::Arc<ba_scene_graph::Snapshot>,
+            u32,
+            u32,
+            u32,
+            &str,
+        ) -> anyhow::Result<image::RgbaImage>,
+    {
+        // SAFETY: `erased` points to a live `&mut F` guarded on this thread's stack until `Guard::drop`.
+        let cb = unsafe { &mut *erased.0.cast::<F>() };
+        cb(snapshot, w, h, spp, device)
+    }
+
+    struct Guard(LiveHookSlot);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = LIVE_HOOK.try_with(|slot| slot.set(self.0));
+        }
+    }
+
+    let next: LiveHookSlot = hook.map(|cb| {
+        (
+            ErasedLiveHook((cb as *mut F).cast::<()>()),
+            trampoline::<F> as LiveTrampoline,
+        )
+    });
+    let prev = LIVE_HOOK.with(|slot| slot.replace(next));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn normalize_device(raw: &str) -> Result<String> {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "CPU" | "OPTIX" | "METAL" => return Ok(up),
+        "GPU" | "AUTO" => {}
+        _ => return Err(crate::invalid("invalid device")),
+    }
+    if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
+        return Ok("CPU".to_owned());
+    }
+    static DEVICES: LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>> =
+        LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(bin) = resolve(None) else {
+        return Ok(if cfg!(target_os = "macos") {
+            "METAL".to_owned()
+        } else {
+            "OPTIX".to_owned()
+        });
+    };
+    let list = {
+        let mut cache = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(&bin) {
+            existing.clone()
+        } else {
+            let detected = std::process::Command::new(&bin)
+                .arg("--list-devices")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("devices="))
+                        .map(|s| {
+                            s.split(',')
+                                .map(|d| d.trim().to_ascii_uppercase())
+                                .filter(|d| !d.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                })
+                .unwrap_or_else(|| vec!["CPU".to_owned()]);
+            cache.insert(bin, detected.clone());
+            detected
+        }
+    };
+    let want = if cfg!(target_os = "macos") {
+        "METAL"
+    } else {
+        "OPTIX"
+    };
+    if list.iter().any(|d| d == want) {
+        Ok(want.to_owned())
+    } else {
+        Ok("CPU".to_owned())
+    }
+}
+
+pub(super) fn render_snapshot_full(
+    snapshot: ba_scene_graph::Snapshot,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+    denoise: bool,
+) -> Result<RenderedFrame> {
+    let device = normalize_device(device)?;
+    if let Some((erased, call)) = LIVE_FULL_HOOK.with(|slot| slot.get()) {
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render_full`.
+        return unsafe {
+            call(
+                erased,
+                std::sync::Arc::new(snapshot),
+                width,
+                height,
+                samples,
+                &device,
+                denoise,
+            )
+        }
+        .map_err(crate::engine);
+    }
+    if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
+        let t0 = std::time::Instant::now();
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
+        let img = unsafe {
+            call(
+                erased,
+                std::sync::Arc::new(snapshot),
+                width,
+                height,
+                samples,
+                &device,
+            )
+        }
+        .map_err(crate::engine)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (w, h) = img.dimensions();
+        let rgba8 = img.into_raw();
+        let linear = rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                [
+                    p[0] as f32 / 255.0,
+                    p[1] as f32 / 255.0,
+                    p[2] as f32 / 255.0,
+                    p[3] as f32 / 255.0,
+                ]
+            })
+            .collect();
+        return Ok(RenderedFrame {
+            width: w,
+            height: h,
+            rgba8,
+            linear,
+            elapsed_ms,
+        });
+    }
+    let mut warm = WarmCycles::new();
+    warm.render(
+        std::sync::Arc::new(snapshot),
+        width,
+        height,
+        samples,
+        &device,
+        denoise,
+    )
+}
+
+pub(super) fn render_snapshot(
+    snapshot: ba_scene_graph::Snapshot,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+) -> Result<image::RgbaImage> {
+    let device = normalize_device(device)?;
+    if let Some((erased, call)) = LIVE_FULL_HOOK.with(|slot| slot.get()) {
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render_full`.
+        let frame = unsafe {
+            call(
+                erased,
+                std::sync::Arc::new(snapshot),
+                width,
+                height,
+                samples,
+                &device,
+                false,
+            )
+        }
+        .map_err(crate::engine)?;
+        return image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
+            .ok_or_else(|| crate::engine("malformed RGBA8 framebuffer from live Cycles worker"));
+    }
+    if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
+        return unsafe { call(erased, std::sync::Arc::new(snapshot), width, height, samples, &device) }
+            .map_err(crate::engine);
+    }
+    let job = crate::scene::encode_snapshot(&snapshot).map_err(crate::engine)?;
+    let dir = scratch()?;
+    let path = dir.path().join("preview.png");
+    png(dir.path(), job, &device, &path)?;
+    Ok(image::open(path).map_err(crate::engine)?.into_rgba8())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

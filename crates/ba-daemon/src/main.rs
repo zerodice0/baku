@@ -62,7 +62,14 @@ fn main() {
         first.as_deref().and_then(std::ffi::OsStr::to_str),
         Some("--farm-home" | "--farm-worker" | "--farm-admin" | "--render-child" | "--farm-verify")
     ) {
-        if let Err(error) = ba_daemon::farm::entry() {
+        ba_core::perf_ring::global().configure(
+            ba_core::perf_ring::PerfRole::Farm,
+            ba_supervisor::resolve_runtime_root(None),
+            "farm",
+        );
+        let res = ba_daemon::farm::entry();
+        let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
+        if let Err(error) = res {
             eprintln!("ba-daemon: {error:#}");
             std::process::exit(1);
         }
@@ -76,6 +83,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(unix)]
+    close_inherited_non_stdio_fds();
     ba_supervisor::boot::enter(ba_supervisor::boot::Stage::Setup);
     let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
     if let Some(notice) = ba_daemon::renamed_env_notice(names) {
@@ -324,7 +333,7 @@ fn configure_cache(
 /// Populate `BA_CYCLES_WORKER` and `OCIO` from the discovered `lib/cycles` runtime
 /// when the caller did not set them (e.g. a relocated install started with a clean env).
 fn seed_cycles_env() {
-    let Ok(dir) = ba_daemon::cycles_runtime_dir() else {
+    let Ok(runtime) = ba_daemon::cycles_runtime() else {
         return;
     };
     let need_worker = ["BA_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CCL_WORKER"]
@@ -334,10 +343,10 @@ fn seed_cycles_env() {
     // SAFETY: called once at single-threaded process startup before any worker thread exists.
     unsafe {
         if need_worker {
-            std::env::set_var("BA_CYCLES_WORKER", dir.join(ba_daemon::CYCLES_WORKER_EXE));
+            std::env::set_var("BA_CYCLES_WORKER", &runtime.worker);
         }
         if need_ocio {
-            std::env::set_var("OCIO", dir.join("colormanagement").join("config.ocio"));
+            std::env::set_var("OCIO", &runtime.ocio_config);
         }
     }
 }
@@ -375,4 +384,35 @@ fn trim_shader_cache(
         );
     }
     Ok(())
+}
+
+/// Close any inherited file descriptors above stdio (>= 3) when launching a long-lived
+/// daemon directly under a caller holding locks (such as `flock`).
+#[cfg(unix)]
+fn close_inherited_non_stdio_fds() {
+    #[cfg(target_os = "linux")]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    let fd_dir = "/dev/fd";
+
+    if let Ok(entries) = std::fs::read_dir(fd_dir) {
+        let mut to_close: Vec<libc::c_int> = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<libc::c_int>().ok())
+                && fd >= 3
+            {
+                to_close.push(fd);
+            }
+        }
+        // `entries` was already dropped when `flatten()` completed, closing its directory fd.
+        for fd in to_close {
+            // SAFETY: closing inherited non-stdio fds at process startup before threads/runtime exist.
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
 }

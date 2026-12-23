@@ -34,6 +34,9 @@ mod audit_bpy_types;
 #[path = "audit_fit_blank_build.rs"]
 mod audit_fit_blank_build;
 #[cfg(feature = "script")]
+#[path = "bake_attribute_matches_stock.rs"]
+mod bake_attribute_matches_stock;
+#[cfg(feature = "script")]
 #[path = "bl_ops_b1.rs"]
 mod bl_ops_b1;
 #[cfg(feature = "script")]
@@ -290,6 +293,9 @@ mod render_previews;
 #[path = "render_result_schemas.rs"]
 mod render_result_schemas;
 #[cfg(feature = "script")]
+#[path = "render_p0_parity.rs"]
+mod render_p0_parity;
+
 #[path = "render_wireframe_gpu.rs"]
 mod render_wireframe_gpu;
 #[cfg(feature = "script")]
@@ -326,6 +332,9 @@ mod save_leaves_depsgraph_evaluated;
 #[cfg(feature = "script")]
 #[path = "save_matches_stock.rs"]
 mod save_matches_stock;
+#[cfg(feature = "script")]
+#[path = "session_open_id_us_mesh_seq_cache.rs"]
+mod session_open_id_us_mesh_seq_cache;
 #[cfg(feature = "script")]
 #[path = "scene_overview.rs"]
 mod scene_overview;
@@ -459,6 +468,8 @@ mod step1_session_file;
 #[cfg(feature = "script")]
 #[path = "text_references.rs"]
 mod text_references;
+#[path = "spatial_lasso.rs"]
+mod spatial_lasso;
 #[path = "tilde_expansion.rs"]
 mod tilde_expansion;
 #[path = "verified_sequence.rs"]
@@ -515,6 +526,9 @@ mod collider_eval;
 mod softbody_gpu;
 
 #[cfg(feature = "script")]
+#[path = "bake_join_polygons_parity.rs"]
+mod bake_join_polygons_parity;
+#[cfg(feature = "script")]
 #[path = "dev89_mesh_and_bpy_fixes.rs"]
 mod dev89_mesh_and_bpy_fixes;
 
@@ -541,3 +555,7 @@ mod mm_r2_bulk_upload_rss;
 #[cfg(feature = "script")]
 #[path = "mm_r2_nodes_dof_cycles.rs"]
 mod mm_r2_nodes_dof_cycles;
+
+#[cfg(feature = "script")]
+#[path = "p0_bake_and_spray_parity.rs"]
+mod p0_bake_and_spray_parity;

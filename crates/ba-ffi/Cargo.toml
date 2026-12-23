@@ -11,9 +11,23 @@ description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks, far
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ba-bake-gpu = { path = "../ba-bake-gpu" }
+ba-cloth-gpu = { path = "../ba-cloth-gpu" }
+ba-hair-gpu = { path = "../ba-hair-gpu" }
+ba-remesh-gpu = { path = "../ba-remesh-gpu" }
+ba-rigid-gpu = { path = "../ba-rigid-gpu" }
+ufbx = "0.11.7"
+ufbx-write = { path = "../ufbx-write" }
+image.workspace = true
+ba-imaging = { path = "../ba-imaging" }
+manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+tempfile.workspace = true
 ba-core = { path = "../ba-core", default-features = false }
+ba-edit = { path = "../ba-edit" }
+exr.workspace = true
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
+ba-ext = { path = "../ba-ext" }
 ba-farm = { path = "../ba-farm" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
@@ -23,12 +37,13 @@ ba-ui-rpc = { path = "../ba-ui-rpc" }
 anyhow.workspace = true
 blake3.workspace = true
 glam = "0.30"
+ba-native-script = { path = "../ba-native-script" }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 hex = "0.4"
 png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
@@ -39,7 +54,6 @@ libc.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Threading"] }
 
 [dev-dependencies]
-ba-native-script = { path = "../ba-native-script" }
 exr.workspace = true
 image.workspace = true
 

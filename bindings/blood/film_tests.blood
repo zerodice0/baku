@@ -1,0 +1,342 @@
+namespace baku
+
+test "a scene owns its materials and cannot be parented cyclically" {
+    provide { Baku } {
+        let a = Scene.new()?
+        defer a.close()?
+        let b = Scene.new()?
+        defer b.close()?
+        let steel = a.material("Steel", pbr(0.5, 0.5, 0.5, 0.9, 0.2))?
+        let root = b.box("Stage", 4.0, 4.0, 0.3)?
+        let part = b.cylinder("Bolt", 0.25, 0.1, 32)?.on(root)?
+        let wrong = try { part.mat(steel)?; BA_OK } catch { BaError { status } => status }
+        assert wrong == BA_INVALID_HANDLE
+        let cycle = try { root.parent(part)?; BA_OK } catch { BaError { status } => status }
+        assert cycle == BA_INVALID_ARGUMENT
+        assert last_error().len() > 0
+    }
+}
+
+test "frame lists preserve order including backward seeks" {
+    let r = parse(Film {}, ["--sheet","test.png","--frames","f10,0,6","--size","640x360"])?
+    assert r.frames.len() == 3
+    assert r.frames[0] == 10 && r.frames[1] == 0 && r.frames[2] == 6
+    assert r.film.width == 640 && r.film.height == 360
+    let bad = try { parse(Film {}, ["--still","x","--at","f4294967296"])?; false } catch { Usage {} => true }
+    assert bad
+}
+
+test "transfer curve and linear exposure are distinct" {
+    let middle = srgb(0.5,0.0,1.0)
+    assert middle[0] > 0.214 && middle[0] < 0.215
+    assert middle[1] == 0.0 && middle[2] == 1.0
+    assert linear(0.5,0.0,1.0)[0] == 0.5
+}
+
+test "MatGraph composes typed nodes, detects cycles and isolates materials" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let g = s.graph("Wear")?
+        let noise = g.node("noise_texture")?.float("scale",8.0)?.text("dimensions","3D")?.flag("use_normalize",true)?
+        let wear = g.node("color_ramp")?.ramp([0.0,0.45,1.0],[0.0,0.0,0.0,1.0, 0.6,0.25,0.1,1.0, 0.85,0.9,0.94,1.0])?.input("fac",noise,"fac")?
+        let ao = g.node("ambient_occlusion")?.int("samples",2)?.input("color",wear,"color")?
+        g.bsdf().input("base_color",ao,"color")?
+        let bad = try { noise.input("scale",wear,"color")?; false } catch { BaError { .. } => true }
+        assert bad
+        let glass = s.graph("Medium")?
+        let volume = glass.node("volume_absorption")?.vec("color",[0.3,0.4,0.8])?.float("density",0.3)?
+        glass.output("volume",volume,"volume")?
+        let wrong = try { glass.bsdf().input("roughness",noise,"fac")?; BA_OK } catch { BaError { status } => status }
+        assert wrong == BA_INVALID_HANDLE
+        let block = s.box("Steel",1.0,0.5,0.6)?.mat(g.mat)?
+        let dial = block.decal("examples/gauge.png",Decal { size_x: 0.4 })?
+        assert dial.id != block.id
+        s.lint()?
+    }
+}
+
+test "animated shape keys, custom attributes and ray flags survive a seek" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let g = s.graph("Fibre")?
+        let attr = g.node("attribute")?.text("attribute","weight")?
+        g.bsdf().input("base_color",attr,"color")?
+        let p = s.plane("Sheet",2.0,2.0)?.mat(g.mat)?.visibility(Visibility { rays: 31, shadow_catcher: true })?
+        p.attribute("weight",.Point,1,[0.0,0.5,0.75,1.0])?
+        p.attribute("ink",.Corner,3,[1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0, 1.0,1.0,1.0])?
+        p.attribute("tint",.Face,4,[0.25,0.5,0.75,1.0])?
+        let fold = p.shape_key("Fold",[-1.0,-1.0,0.0, 1.0,-1.0,0.0, 1.0,1.0,1.0, -1.0,1.0,1.0])?
+        fold.set(0.25)?.key(0,0.0)?.key(4,1.0)?
+        let stop = s.box("Stop",1.0,1.0,1.0)?.at(0.0,0.0,2.0)?.key_loc(0,0.0,0.0,2.0)?.key_loc(4,0.3,0.0,2.0)?
+        s.shot(Shot { name: "Wide", frame: 0, camera: camera(44.0).exposure(0.5) })?
+        s.shot(Shot { name: "Push", frame: 4, camera: camera(44.0).at(0.0,-3.0,1.0).interval(-0.25,0.25).glide() })?
+        s.frame(2)?
+        assert clearance(p,stop)? < 1.01
+        s.lint()?
+        s.frame(0)?
+        assert clearance(p,stop)? > 1.49
+        let hair = s.graph("Hair")?
+        hair.output("surface",hair.node("hair_bsdf")?,"BSDF")?
+        s.curves("Strand",hair.mat,[0.0,0.0,0.0, 0.0,0.0,0.2, 0.1,0.0,0.4],[0.01,0.008,0.001],[0,3])?
+        s.lint()?
+    }
+}
+
+test "bad physics and worker requests fail before submission" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let p = s.plane("Flag",1.0,1.0)?
+        let pins: [f32; 2] = [1.0,0.0]
+        let none: Vec<u32> = []
+        let cloth = try { p.cloth(Cloth { frames: 3 },pins,none)?; BA_OK } catch { BaError { status } => status }
+        assert cloth == BA_INVALID_ARGUMENT
+        let bodies: [Body; 2] = [p.body(0,[0.5,0.5,0.02],0.0),p.body(0,[0.5,0.5,0.02],1.0)]
+        let rigid = try { s.rigid(Rigid { frames: 3 },bodies)?; BA_OK } catch { BaError { status } => status }
+        assert rigid == BA_INVALID_ARGUMENT
+        let bake = try { p.bake(Film {},0,"BAD",2,"","bad.png")?; BA_OK } catch { BaError { status } => status }
+        assert bake == BA_INVALID_ARGUMENT
+        let pass = try { s.render_aovs(Film {},0,"bad","bad.exr")?; BA_OK } catch { BaError { status } => status }
+        assert pass == BA_INVALID_ARGUMENT
+    }
+}
+
+test "image handles, float samples, UDIM, UV seams and photo reprojection" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let bad = try { s.image_from_rgba8("short",1,2,[1,2,3,4],ColorSpace {})?; false } catch { BaError { .. } => true }
+        assert bad
+        let color = s.image_from_rgba8("patch",2,2,[255,24,8,255, 0,240,20,255, 30,20,245,255, 255,230,50,255],ColorSpace {})?
+        let hdr = s.image_from_rgba32f("bright",1,1,[3.5,0.5,1.0,1.0],ColorSpace { space: "Linear Rec.709", alpha: "premul" })?
+        let tiles = s.image_udim("paint",[Tile { number: 1002, image: color },Tile { number: 1001, image: hdr }],ColorSpace { space: "ACEScg", alpha: "none" })?
+        let g = s.graph("Surface")?
+        let tex = g.node("image_texture")?.image_id(tiles)?.uv_map("DetailUV")?
+        g.bsdf().input("base_color",tex,"color")?
+        let p = s.plane("Swatch",2.0,2.0)?.uv_named("UVMap",[0.0,0.0, 1.0,0.0, 1.0,1.0, 0.0,1.0])?.mat(g.mat)?
+        p.uv_unwrap("DetailUV","smart",0.01)?.uv_unwrap("Lightmap","angle",0.02)?
+        let rect = color.texture_extract([0.0,0.0, 1.0,0.0, 1.0,1.0, 0.0,1.0],32,32)?
+        let even = rect.texture_delight(0.8,0.5)?
+        let bake = p.texture_project("UVMap",[
+            Photo { image: even, eye: [0.0,0.0,3.0], target: [0.0,0.0,0.0], up: [0.0,1.0,0.0], ortho_width: 2.2 },
+            Photo { image: rect, eye: [0.5,0.0,3.0], target: [0.0,0.0,0.0], up: [0.0,1.0,0.0], focal: [30.0,30.0] }
+        ],32,2)?
+        assert bake.coverage_pct > 80.0
+        bake.albedo.save_png(".blood/albedo.png")?
+        let stats = image_stats(".blood/albedo.png")?
+        assert stats.width == 32 && stats.std_luma > 0.01
+        s.lint()?
+        s.shot(Shot { frame: 0, name: "Top", camera: camera(50.0).at(0.0,0.0,4.0) })?
+        s.render(Film { width: 48, height: 48, samples: 1 },".blood/udim.png",0)?
+        assert image_stats(".blood/udim.png")?.is_blank == 0
+    }
+}
+
+test "signed BVH distance, overlap enumeration, plane cuts and projection round trip" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let a = s.box("A",2.0,2.0,2.0)?
+        let b = s.box("B",2.0,2.0,2.0)?.at(3.0,0.0,0.0)?
+        let gap = clearance_exact(a,b)?
+        assert gap.surface_distance == 1.0 && gap.p_a[0] == 1.0 && gap.p_b[0] == 2.0
+        b.at(1.5,0.0,0.0)?
+        let hit = clearance_exact(a,b)?
+        assert hit.signed_distance < 0.0 && hit.surface_distance == 0.0
+        let pairs = s.overlaps([a,b])?
+        assert pairs.len() == 1 && pairs[0].b == b.id && pairs[0].contact.intersects == 1
+        let cuts = b.section([0.0,0.0,0.5],[0.0,0.0,1.0])?
+        assert cuts.len() == 8 && cuts[0].a[2] == 0.5
+        let f = Film { width: 320, height: 200 }
+        let cam = s.camera_fit([a],f,0.0,0.0,0.8,50.0)?
+        let px = cam.project(f,[0.0,-1.0,1.0])?
+        assert px[0] == 160.0 && px[1] > 19.99 && px[1] < 20.01
+        let xyz = cam.unproject(f,px)?
+        assert xyz[1] < -0.999 && xyz[2] > 0.999
+        let button = s.box("Button",0.002,0.002,0.002)?
+        let macro_cam = s.camera_fit([button],f,0.0,0.0,0.8,50.0)?
+        let edge = macro_cam.project(f,[0.0,-0.001,0.001])?
+        assert edge[1] > 19.99 && edge[1] < 20.01
+    }
+}
+
+test "rulers and visual diff measure the edit without changing the hero camera" {
+    provide { Baku } {
+        let r = parse(Film {},["--views","four_angles","--rulers","--target","Box"])?
+        assert r.rulers && r.sheet == "views.png"
+        let s = Scene.new()?
+        defer s.close()?
+        let f = Film { width: 96, height: 80, samples: 2 }
+        let tex = s.image_from_rgba8("dots",2,1,[240,70,10,255, 20,120,250,255],ColorSpace {})?
+        let m = s.material("Vinyl",Pbr {})?.map_image(0,tex,1.0)?
+        let o = s.box("Box",1.0,1.0,1.0)?.uv_unwrap("UVMap","box",0.0)?.mat(m)?
+        o.key_loc(0,0.0,0.0,0.0)?.key_loc(1,0.5,0.0,0.0)?
+        s.sky(0.3,0.4,0.5)?
+        s.shot(Shot { frame: 0, name: "Hero", camera: camera(50.0) })?
+        s.render(f,".blood/a.png",0)?
+        s.views("four_angles",f,".blood/rulers.png",Views { rulers: true, targets: [s.find_mesh("Box")?] })?
+        let stats = image_stats(".blood/rulers.png")?
+        assert stats.width > 192 && stats.height > 160 && stats.is_blank == 0
+        s.render(f,".blood/b.png",1)?
+        let diff = visual_diff(".blood/a.png",".blood/b.png",".blood/comparison.png")?
+        assert diff.has_2d == 1 && diff.has_3d == 0 && diff.changed_pct > 1.0 && diff.ssim < 1.0
+        let frames = visual_diff_scenes(s,0,s,1,f,".blood/frames.png")?
+        assert frames.has_3d == 1 && frames.bbox_3d[0] == -0.5 && frames.bbox_3d[3] == 1.0
+        assert frames.mse == diff.mse
+        let same_pixels = image_diff(".blood/a.png",".blood/a.png",".blood/heat.png")?
+        assert same_pixels.mse == 0.0 && same_pixels.has_2d == 0 && same_pixels.ssim > 0.99999
+    }
+}
+
+test "overlapping bounds are not a triangle hit" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let a = s.mesh("Lower",[0.0,0.0,0.0, 2.0,0.0,0.0, 0.0,2.0,0.0],[0,1,2])?
+        let b = s.mesh("Upper",[2.0,2.0,0.0, 1.0,2.0,0.0, 2.0,1.0,0.0],[0,1,2])?
+        let gap = clearance_exact(a,b)?
+        assert gap.intersects == 0 && gap.signed_distance > 0.70710 && gap.signed_distance < 0.70711
+        assert s.overlaps([a,b])?.len() == 0
+    }
+}
+
+test "known RGB deltas retain precision and inclusive bounds" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let a = s.image_from_rgba8("Black",2,1,[0,0,0,255, 0,0,0,255],ColorSpace {})?
+        let b = s.image_from_rgba8("Split",2,1,[0,0,0,255, 255,255,255,255],ColorSpace {})?
+        a.save_png(".blood/black.png")?
+        b.save_png(".blood/split.png")?
+        let stats = image_stats(".blood/split.png")?
+        assert stats.mean_luma > 0.49999 && stats.mean_luma < 0.50001 && stats.clipped_pct == 50.0
+        assert stats.std_luma > 0.49999 && stats.std_luma < 0.50001 && stats.min_luma == 0.0
+        let d = image_diff(".blood/black.png",".blood/split.png",".blood/delta.png")?
+        assert d.mse == 0.5 && d.mean_abs_diff == 0.5 && d.max_abs_diff == 1.0 && d.changed_pct == 50.0
+        assert d.psnr_db > 3.01029 && d.psnr_db < 3.01031 && d.bbox_2d[0] == 1 && d.bbox_2d[2] == 1
+    }
+}
+
+test "workbench parses Blood-Motion flags, timecodes, frame ranges and presets" {
+    let base = Workbench { fps: 24, start_frame: 1, end_frame: 48 }
+    assert parse_at_frame("48", 24)? == 48
+    assert parse_at_frame("f12", 24)? == 12
+    assert parse_at_frame("2.5s", 24)? == 60
+    assert parse_at_frame("500ms", 24)? == 12
+
+    let v = parse_workbench(base, ["--verify"])?
+    assert v.verify
+
+    let st = parse_workbench(base, ["--still", "hero.png", "--at", "0.5s"])?
+    assert st.still == "hero.png" && parse_at_frame(st.at_raw, st.fps)? == 12
+
+    let bt = parse_workbench(base, ["--beats", "out_beats", "--layout", "hero_top", "--columns", "2"])?
+    assert bt.beats_dir == "out_beats" && bt.beat_layout == BA_SHEET_HERO_TOP && bt.beat_columns == 2
+
+    let rv = parse_workbench(base, ["--render", "cut.mp4", "--preset", "master", "--frames", "1..12", "--fps", "30", "--samples", "64", "--audio", "mix.wav@0.5s", "--keep-frames", "frames"])?
+    assert rv.render_out == "cut.mp4" && rv.preset_raw == "master"
+    assert rv.start_frame == 1 && rv.end_frame == 12 && rv.fps == 30 && rv.film.samples == 64
+    assert rv.keep_frames == "frames" && rv.audio.len() == 1 && rv.audio[0].path == "mix.wav"
+    assert rv.audio[0].start_seconds > 0.49 && rv.audio[0].start_seconds < 0.51
+
+    let bl = parse_workbench(base, ["--blend", "scene.blend", "--at", "1.0s"])?
+    assert bl.blend_out == "scene.blend" && parse_at_frame(bl.at_raw, bl.fps)? == 24
+
+    let marks = auto_beats(1, 25, 5)?
+    assert marks.len() == 5 && marks[0].frame == 1 && marks[2].frame == 13 && marks[4].frame == 25
+    assert preset_from_name("preview")? == BA_VIDEO_PREVIEW
+    assert preset_from_name("master")? == BA_VIDEO_MASTER
+    assert preset_from_name("social")? == BA_VIDEO_SOCIAL
+    assert preset_from_name("prores")? == BA_VIDEO_PRORES
+    assert layout_from_name("grid")? == BA_SHEET_GRID
+    assert layout_from_name("hero_top")? == BA_SHEET_HERO_TOP
+}
+test "in-place mesh update, bmesh ops, modifier stack, typed matgraph, keyframed lights, world fog, OCIO and asset I/O" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+
+        // In-place mesh update preserving id, material, transform, and keyframes; plus removed-name reuse
+        let m = s.material("Steel", pbr(0.7, 0.72, 0.76, 0.9, 0.25))?
+        let tri = s.mesh("Dyn", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0u32, 1u32, 2u32])?.mat(m)?.at(1.0, 2.0, 3.0)?
+        let _ = tri.update_mesh(
+            [0.0, 0.0, 1.0, 2.0, 0.0, 1.0, 0.0, 2.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            []
+        )?
+        tri.hide()?
+        let tri2 = s.mesh("Dyn", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0u32, 1u32, 2u32])?
+        assert tri2.id != tri.id
+        assert s.find_mesh("Dyn")?.id == tri2.id
+
+        // BMesh modeling ops & modifier stack & vertex groups/creases/sharp edges
+        let blk = s.box("Block", 1.0, 1.0, 1.0)?
+            .bevel_ex(0.06, 2u32, 0.5, false)?
+            .subdivide(1u32, 0.2)?
+            .smooth_verts(0.25, 2u32)?
+            .recalc_normals(false)?
+            .merge_by_distance(0.0001)?
+        let sheet = s.plane("Sheet", 2.0, 2.0)?
+            .extrude([0.0, 0.0, 0.4], 0.9)?
+            .solidify(0.04, 0.0)?
+            .array(2u32, [2.5, 0.0, 0.0])?
+            .mirror_axes(BA_AXIS_X)?
+        let _ = blk.add_modifier("Sub", ModifierSpec { kind: ModifierKind.Subsurf, count: 1u32 })?
+        let _ = sheet.vertex_group("Pin", []) catch { BaError { .. } => sheet }
+
+        // Ergonomic typed Cycles 5.3 MatGraph
+        let g = s.graph("Procedural")?
+        let tc = g.tex_coord()?
+        let mp = g.mapping([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 2.0, 2.0])?.input("vector", tc, "object")?
+        let ns = g.noise(6.0, 4.0, 0.55)?.input("vector", mp, "vector")?
+        let vr = g.voronoi(8.0, "f1")?.input("vector", mp, "vector")?
+        let rm = g.color_ramp([
+            RampStop { pos: 0.0, color: [0.05, 0.05, 0.08, 1.0] },
+            RampStop { pos: 1.0, color: [0.85, 0.78, 0.72, 1.0] },
+        ])?.input("fac", ns, "fac")?
+        let ao_n = g.ao(0.4, 8i32)?
+        let mx = g.mix_color("multiply", 0.5)?.input("a", rm, "color")?.input("b", ao_n, "color")?
+        let bp = g.bump(0.15, 0.02)?.input("height", vr, "distance")?
+        let _ = g.bsdf().input("base_color", mx, "result")?.input("normal", bp, "normal")?
+        let vol = g.principled_volume(0.01, 0.2, [0.9, 0.9, 1.0])?
+        let _ = g.volume(vol, "volume")?
+        let _ = blk.mat(g.mat)?
+
+        // Keyframed flickering light, world fog, Nishita sky, extended camera, constraints & F-curves
+        let tube = s.light(area(180.0, 1.2).at(0.0, 0.0, 3.0).look_at(0.0, 0.0, 0.0))?
+            .key_energy(0u32, 180.0)?
+            .key_energy(1u32, 8.0)?
+            .key_energy(2u32, 195.0)?
+            .key_color(1u32, 0.75, 0.9, 1.0)?
+            .key_temperature(1u32, 5600.0)?
+            .spread(0.9)?
+            .ray_visibility(31u32)?
+            .interp(Interp.Step)?
+        assert tube.id == 0u32
+
+        s.world_sky(WorldSky { elevation: 0.4, rotation: 0.8, strength: 1.0 })?
+        s.world_fog(WorldFog { density: 0.02, anisotropy: 0.45, start_m: 1.0, falloff_m: 15.0 })?
+        s.camera_ex(CameraEx { shift_x: 0.04, shift_y: -0.02, blades: 7u32 })?
+        s.camera_key_loc(0u32, 0.0, -5.0, 1.5)?
+        s.camera_key_target(0u32, 0.0, 0.0, 0.5)?
+        s.camera_key_lens(0u32, 35.0)?
+        s.camera_key_dof(0u32, 4.0, 2.8)?
+        s.camera_shutter(0.5)?
+        s.camera_interp(Interp.Bezier)?
+
+        let _ = blk.key_scale(0u32, 1.0, 1.0, 1.0)?.key_scale(10u32, 1.5, 1.5, 1.5)?.interp(3u32, Interp.Bezier)?
+        let _ = blk.constraint(ConstraintKind.TrackTo, tri2, 1.0)?
+
+        // OCIO, glare, force fields, and asset I/O roundtrip (.obj + .usda)
+        s.color_config(ColorConfig { view_transform: "AgX", look: "AgX - Punchy", exposure: 0.25, gamma: 1.0 })?
+        s.glare(GlareConfig { enabled: 1u32, threshold: 0.8, intensity: 0.35, size: 6u32 })?
+        s.force_field(ForceField { kind: BA_FORCE_WIND, strength: 2.0, direction: [1.0, 0.0, 0.0] })?
+        s.export_asset(0u32, ".blood/sdk_roundtrip.obj")?
+        s.export_asset(0u32, ".blood/sdk_roundtrip.usda")?
+        let imp = s.import_asset(".blood/sdk_roundtrip.obj")?
+        assert imp.id == 0u32
+        s.lint()?
+    }
+}

@@ -10,7 +10,10 @@ use crate::native_script_ops::fs::{FileTracking, Jail};
 #[cfg(feature = "script")]
 use crate::native_script_ops::HostIoCall;
 use ba_core::dom::eval::EvaluatedMesh;
-use ba_core::dom::{Handle, Kind, NativeEngine, media::ImagePixels};
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    media::ImagePixels,
+};
 use ba_blend::mesh::Mesh as BlendMesh;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
@@ -193,6 +196,17 @@ fn scene_bool(engine: &NativeEngine, key: &str, default: bool) -> bool {
     scene_setting(engine, key)
         .and_then(|value| value.as_bool())
         .unwrap_or(default)
+}
+
+/// Whether the bake writes to the active colour attribute of each object: the operator's
+/// `target`, else the scene's.
+fn bakes_attributes(engine: &NativeEngine, op: Op, args: &Value) -> bool {
+    op == Op::Bake
+        && args
+            .get("target")
+            .cloned()
+            .or_else(|| scene_setting(engine, "target"))
+            .is_some_and(|target| target == "VERTEX_COLORS")
 }
 
 fn check_settings(engine: &NativeEngine, op: Op, args: &Value) -> Result<bool, CommandError> {
@@ -415,7 +429,23 @@ fn coverage_uvs(
     evaluated: &EvaluatedMesh,
     layer: &str,
 ) -> Result<Vec<[f32; 2]>, CommandError> {
-    if layer.is_empty() {
+    let active_layer = if layer.is_empty() {
+        engine
+            .ptr(handle, "data")
+            .ok()
+            .flatten()
+            .and_then(|data| engine.value(data).ok())
+            .map(|v| v.string("active_uv_map_attribute").to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let effective = if !layer.is_empty() {
+        Some(layer)
+    } else {
+        active_layer.as_deref()
+    };
+    let Some(target_layer) = effective else {
         if evaluated.uvs.len() == evaluated.triangles.len() * 3 {
             return Ok(evaluated.uvs.clone());
         }
@@ -423,13 +453,18 @@ fn coverage_uvs(
             ErrorCode::InvalidState,
             format!("the UV map of object {object:?} does not reach its evaluated mesh"),
         ));
-    }
+    };
     let authored = engine
         .mesh_read(handle)
         .map_err(|error| invalid(error.to_string()))?;
-    let map = authored.uv_map(layer).ok_or_else(|| {
-        invalid(format!("UV map '{layer}' not found on object '{object}'"))
-    })?;
+    let Some(map) = authored.uv_map(target_layer) else {
+        if layer.is_empty() && evaluated.uvs.len() == evaluated.triangles.len() * 3 {
+            return Ok(evaluated.uvs.clone());
+        }
+        return Err(invalid(format!(
+            "UV map '{target_layer}' not found on object '{object}'"
+        )));
+    };
     if let Some(corners) = authored_corners_plain(&authored, evaluated) {
         let mut out = Vec::with_capacity(evaluated.triangles.len() * 3);
         for triangle in corners {
@@ -489,6 +524,7 @@ fn covers(uv: [[f32; 2]; 3], w: u32, h: u32) -> bool {
 #[derive(Clone, Debug)]
 struct SlotTarget {
     object: String,
+    material_index: usize,
     image: String,
     image_handle: Handle,
     width: u32,
@@ -567,8 +603,7 @@ fn process_object(
     if slots.is_empty() {
         return Ok(());
     }
-    let render_only = plan.render_only.contains_key(object);
-    let mut used = vec![render_only; slots.len()];
+    let mut used = vec![false; slots.len()];
     for &material in &evaluated.tri_material {
         used[(material as usize).min(slots.len().saturating_sub(1))] = true;
     }
@@ -648,13 +683,14 @@ fn process_object(
         slot_image[index] = Some((image_name.clone(), width, height));
         plan.slots.push(SlotTarget {
             object: object.to_owned(),
+            material_index: index,
             image: image_name,
             image_handle: image,
             width,
             height,
         });
     }
-    if pending.is_empty() || (render_only && false) {
+    if pending.is_empty() {
         return Ok(());
     }
     let uvs = match coverage_uvs(engine, object, handle, &evaluated, layer) {
@@ -735,10 +771,14 @@ fn build_plan(
         objects: objects.clone(),
         ..Default::default()
     };
+    let scene_layer = scene_setting(engine, "uv_layer")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
     let layer = args["uv_layer"]
         .as_str()
         .or_else(|| args["uv_map"].as_str())
-        .unwrap_or("");
+        .filter(|s| !s.is_empty())
+        .unwrap_or(scene_layer.as_str());
     for (name, handle) in &objects {
         process_object(engine, op, name, *handle, layer, isolated, &mut out)?;
     }
@@ -766,6 +806,9 @@ pub fn validate_op(
     args: &Value,
     overrides: &Value,
 ) -> Result<(), CommandError> {
+    if bakes_attributes(engine, Op::parse(op)?, args) {
+        return attribute_targets(engine, args, overrides).map(drop);
+    }
     build_plan(engine, op, args, overrides, true).map(drop)
 }
 
@@ -775,6 +818,328 @@ pub fn finished(raw: &Value) -> bool {
         && raw["status"]
             .as_array()
             .is_some_and(|s| s.iter().any(|v| v == "FINISHED"))
+}
+
+/// The active colour attribute of an object a bake writes to.
+struct AttributeTarget {
+    object: String,
+    handle: Handle,
+    name: String,
+    domain: MeshAttributeDomain,
+    ty: MeshAttributeType,
+}
+
+fn attribute_target(
+    engine: &NativeEngine,
+    object: String,
+    handle: Handle,
+) -> Result<AttributeTarget, CommandError> {
+    let shim = |error: ba_core::dom::ShimError| invalid(error.to_string());
+    let kind = engine.get_json(handle, "type").ok();
+    if kind.as_ref().and_then(Value::as_str) != Some("MESH") {
+        return Err(invalid(format!(
+            "colour attributes are only baked on mesh objects, and '{object}' is not one"
+        ))
+        .with_hint("Deselect it, or pass selected_objects."));
+    }
+    let active = engine
+        .ptr(handle, "data")
+        .map_err(shim)?
+        .and_then(|data| engine.value(data).ok())
+        .map(|mesh| mesh.string("active_color_attribute").to_owned())
+        .unwrap_or_default();
+    let found = engine
+        .mesh_attributes(handle)
+        .map_err(shim)?
+        .into_iter()
+        .find(|attribute| !active.is_empty() && attribute.name == active)
+        .and_then(|attribute| {
+            let domain = MeshAttributeDomain::from_name(attribute.domain)?;
+            let ty = MeshAttributeType::from_name(attribute.data_type)?;
+            (matches!(
+                domain,
+                MeshAttributeDomain::Point | MeshAttributeDomain::Corner
+            ) && matches!(
+                ty,
+                MeshAttributeType::FloatColor | MeshAttributeType::ByteColor
+            ))
+            .then_some((domain, ty))
+        });
+    let Some((domain, ty)) = found else {
+        return Err(invalid(format!(
+            "object '{object}' has no active colour attribute to bake to"
+        ))
+        .with_hint("Add one with mesh.color_attributes.new, or set color_attributes.active_color.")
+        .with_details(json!({"object": object})));
+    };
+    Ok(AttributeTarget {
+        object,
+        handle,
+        name: active,
+        domain,
+        ty,
+    })
+}
+
+/// The axis and sign each channel of a NORMAL bake holds, from the operator's arguments, else
+/// the scene. Only object space is baked: tangent space, Blender's default, belongs to a UV
+/// map rather than to the corners.
+fn normal_channels(engine: &NativeEngine, args: &Value) -> Result<[(usize, f32); 3], CommandError> {
+    let setting = |key: &str, default: &str| {
+        args.get(key)
+            .cloned()
+            .or_else(|| scene_setting(engine, key))
+            .and_then(|value| value.as_str().map(str::to_ascii_uppercase))
+            .unwrap_or_else(|| default.into())
+    };
+    let space = setting("normal_space", "TANGENT");
+    if space != "OBJECT" {
+        return Err(invalid(format!(
+            "normal_space {space} cannot be baked to a colour attribute"
+        ))
+        .with_hint("Pass normal_space: 'OBJECT'."));
+    }
+    let mut channels = [(0, 1.); 3];
+    for (channel, (key, default)) in channels.iter_mut().zip([
+        ("normal_r", "POS_X"),
+        ("normal_g", "POS_Y"),
+        ("normal_b", "POS_Z"),
+    ]) {
+        let axis = setting(key, default);
+        *channel = match axis.as_str() {
+            "POS_X" => (0, 1.),
+            "POS_Y" => (1, 1.),
+            "POS_Z" => (2, 1.),
+            "NEG_X" => (0, -1.),
+            "NEG_Y" => (1, -1.),
+            "NEG_Z" => (2, -1.),
+            _ => return Err(invalid(format!("{key} '{axis}' is not an axis"))),
+        };
+    }
+    Ok(channels)
+}
+
+/// Turn world normals, stored as `n / 2 + 0.5`, into those of an object at `world`. Corners
+/// that were not baked have no alpha and stay as they are.
+fn object_normals(world: glam::Mat4, channels: [(usize, f32); 3], colors: &mut [[f32; 4]]) {
+    let to_object = glam::Mat3::from_mat4(world).inverse();
+    for color in colors.iter_mut().filter(|color| color[3] > 0.) {
+        let normal = glam::Vec3::new(color[0], color[1], color[2]) * 2. - 1.;
+        let normal = (to_object * normal).normalize_or_zero();
+        for (value, (axis, sign)) in color.iter_mut().zip(channels) {
+            *value = normal[axis] * sign * 0.5 + 0.5;
+        }
+    }
+}
+
+fn attribute_targets(
+    engine: &NativeEngine,
+    args: &Value,
+    overrides: &Value,
+) -> Result<Vec<AttributeTarget>, CommandError> {
+    let selected_to_active = args
+        .get("use_selected_to_active")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| scene_bool(engine, "use_selected_to_active", false));
+    if selected_to_active {
+        return Err(
+            invalid("target VERTEX_COLORS does not support use_selected_to_active").with_hint(
+                "Bake each object to its own attribute, or bake selected to active into an image.",
+            ),
+        );
+    }
+    if bake_pass(engine, args) == "NORMAL" {
+        normal_channels(engine, args)?;
+    }
+    let objects = baked_objects(engine, false, overrides)?;
+    if objects.is_empty() {
+        return Err(invalid("no object is selected to bake").with_hint("Select a mesh object."));
+    }
+    objects
+        .into_iter()
+        .map(|(object, handle)| attribute_target(engine, object, handle))
+        .collect()
+}
+
+/// The mean colour of the corners at each point, as Blender bakes to the point domain. A
+/// point no face uses gets transparent black.
+fn point_colors(corner_verts: &[i32], corners: &[[f32; 4]], points: usize) -> Vec<[f32; 4]> {
+    let mut sums = vec![([0f32; 4], 0u32); points];
+    for (&vertex, color) in corner_verts.iter().zip(corners) {
+        if let Some((sum, count)) = usize::try_from(vertex).ok().and_then(|v| sums.get_mut(v)) {
+            for (sum, value) in sum.iter_mut().zip(color) {
+                *sum += value;
+            }
+            *count += 1;
+        }
+    }
+    sums.into_iter()
+        .map(|(sum, count)| sum.map(|value| value / count.max(1) as f32))
+        .collect()
+}
+
+fn bake_attributes(
+    engine: &mut NativeEngine,
+    targets: &[AttributeTarget],
+    args: &Value,
+) -> Result<Value, CommandError> {
+    let lease = tempfile::Builder::new()
+        .prefix("ba-bake-script-")
+        .tempdir()
+        .map_err(invalid)?;
+    let mut host = TempHost {
+        root: lease.path().to_path_buf(),
+    };
+    let pass = bake_pass(engine, args);
+    let normals = (pass == "NORMAL")
+        .then(|| normal_channels(engine, args))
+        .transpose()?;
+    // Every object is baked before the first attribute changes: a bake that fails leaves
+    // all of them, and none sees the result of another.
+    let mut baked = Vec::with_capacity(targets.len());
+    for target in targets {
+        let params = bake_params(engine, args, &target.object, &lease.path().join("bake.exr"));
+        let mut hooks = native_physics_bake_ops::GpuHooks::default();
+        let mut ctx = NativeContext {
+            engine: &mut *engine,
+            host: &mut host,
+            hooks: &mut hooks,
+        };
+        let mut corners =
+            native_physics_bake_ops::cycles_bake::bake_corners(&mut ctx, &Value::Object(params))?;
+        if let Some(channels) = normals {
+            let world = native_physics_bake_ops::scene::world_matrix(engine, target.handle)?;
+            // Rows to columns.
+            let world = glam::DMat4::from_cols_array_2d(&world)
+                .transpose()
+                .as_mat4();
+            object_normals(world, channels, &mut corners);
+        }
+        baked.push(match target.domain {
+            MeshAttributeDomain::Point => {
+                let mesh = engine
+                    .mesh_read(target.handle)
+                    .map_err(|error| invalid(error.to_string()))?;
+                point_colors(&mesh.corner_verts, &corners, mesh.positions.len())
+            }
+            _ => corners,
+        });
+    }
+    let checkpoint = engine.checkpoint();
+    for (target, colors) in targets.iter().zip(&baked) {
+        let floats: &[f32] = colors.as_flattened();
+        // Byte colours are stored as sRGB, except for passes that are not colours.
+        let bytes: Vec<u8>;
+        let values = if target.ty == MeshAttributeType::ByteColor
+            && matches!(pass.as_str(), "NORMAL" | "UV")
+        {
+            bytes = floats
+                .iter()
+                .map(|value| (value.clamp(0., 1.) * 255. + 0.5) as u8)
+                .collect();
+            MeshAttributeValues::Bytes(&bytes)
+        } else {
+            MeshAttributeValues::Floats(floats)
+        };
+        if let Err(error) = engine.mesh_attribute_set(
+            target.handle,
+            &target.name,
+            target.domain,
+            target.ty,
+            values,
+        ) {
+            let _ = engine.restore(&checkpoint);
+            return Err(invalid(error));
+        }
+    }
+    Ok(json!({"status": "FINISHED"}))
+}
+
+fn bake_pass(engine: &NativeEngine, args: &Value) -> String {
+    args["type"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.bake_type")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "COMBINED".into())
+        .to_ascii_uppercase()
+}
+
+/// The parameters every bake of `object` through the worker takes from the scene and the
+/// operator.
+fn bake_params(
+    engine: &NativeEngine,
+    args: &Value,
+    object: &str,
+    output: &Path,
+) -> Map<String, Value> {
+    let pass_filter = match args.get("pass_filter") {
+        Some(val) if !val.is_null() => Some(val.clone()),
+        _ => {
+            let direct = scene_bool(engine, "use_pass_direct", true);
+            let indirect = scene_bool(engine, "use_pass_indirect", true);
+            let color = scene_bool(engine, "use_pass_color", true);
+            if !direct || !indirect || !color {
+                let mut tokens = Vec::new();
+                if direct {
+                    tokens.push(json!("DIRECT"));
+                }
+                if indirect {
+                    tokens.push(json!("INDIRECT"));
+                }
+                if color {
+                    tokens.push(json!("COLOR"));
+                }
+                Some(Value::Array(tokens))
+            } else {
+                None
+            }
+        }
+    };
+    let samples = args["samples"]
+        .as_u64()
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.samples")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(16)
+        .max(1);
+    let device = args["device"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.device")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(|d| d.to_ascii_uppercase())
+        .filter(|device| {
+            matches!(
+                device.as_str(),
+                "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
+            )
+        })
+        .unwrap_or_else(|| "CPU".into());
+    let mut params = Map::new();
+    params.insert("object".into(), json!(object));
+    params.insert("path".into(), json!(output.to_string_lossy()));
+    params.insert("type".into(), json!(bake_pass(engine, args)));
+    params.insert("samples".into(), json!(samples));
+    params.insert("device".into(), json!(device));
+    if let Some(filter) = pass_filter {
+        params.insert("pass_filter".into(), filter);
+    }
+    params
 }
 
 struct TempHost {
@@ -790,78 +1155,100 @@ impl Host for TempHost {
     }
 }
 
-fn location(engine: &NativeEngine, handle: Handle) -> Option<[f64; 3]> {
-    let value = engine.get_json(handle, "location").ok()?;
-    let array = value.as_array()?;
-    if array.len() < 3 {
-        return None;
-    }
-    Some([
-        array[0].as_f64()?,
-        array[1].as_f64()?,
-        array[2].as_f64()?,
-    ])
+fn scene_string(engine: &NativeEngine, key: &str) -> Option<String> {
+    scene_setting(engine, key)
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
 }
 
-fn check_selected_to_active(
+fn scene_f64(engine: &NativeEngine, key: &str, default: f64) -> f64 {
+    scene_setting(engine, key)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(default)
+}
+
+fn resolve_cage_object(
+    engine: &NativeEngine,
+    args: &Value,
+) -> Result<Option<(String, Handle)>, CommandError> {
+    if let Some(name) = args["cage_object"].as_str().filter(|s| !s.is_empty()) {
+        let handle = find_object(engine, name)?;
+        return Ok(Some((name.to_owned(), handle)));
+    }
+    if let Ok(scene) = engine.active_scene()
+        && let Ok(Some(handle)) = engine.ptr(scene, "render.bake.cage_object")
+    {
+        return Ok(Some((object_name(engine, handle)?, handle)));
+    }
+    Ok(None)
+}
+
+fn selected_sources(
     engine: &NativeEngine,
     target: Handle,
-    object: &str,
-    image: &str,
-    args: &Value,
-) -> Result<(), CommandError> {
-    let max_distance = args["max_ray_distance"].as_f64().unwrap_or(0.0);
-    if max_distance <= 0.0 {
-        // A zero distance means unlimited rays in Blender's operator only when unset;
-        // accept explicit zero with no proximity rejection.
-        return Ok(());
-    }
-    let Some(target_location) = location(engine, target) else {
-        return Ok(());
+    cage: Option<Handle>,
+    overrides: &Value,
+) -> Result<Vec<String>, CommandError> {
+    let handles: Vec<Handle> = if let Some(selected) = overrides.get("selected_objects") {
+        selected
+            .as_array()
+            .ok_or_else(|| invalid("selected_objects must be an array"))?
+            .iter()
+            .map(|value| {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| invalid("expected object name"))?;
+                find_object(engine, name)
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        engine
+            .selected_objects()
+            .map_err(|error| invalid(error.to_string()))?
     };
-    let selected = engine
-        .selected_objects()
-        .map_err(|error| invalid(error.to_string()))?;
-    let mut nearest = f64::INFINITY;
-    for handle in selected {
-        if handle == target {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for handle in handles {
+        if handle == target || Some(handle) == cage {
             continue;
         }
-        if let Some(source) = location(engine, handle) {
-            let distance = ((source[0] - target_location[0]).powi(2)
-                + (source[1] - target_location[1]).powi(2)
-                + (source[2] - target_location[2]).powi(2))
-            .sqrt();
-            nearest = nearest.min(distance);
+        let kind = engine
+            .get_json(handle, "type")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if kind != "MESH" {
+            continue;
+        }
+        let name = object_name(engine, handle)?;
+        if seen.insert(name.clone()) {
+            out.push(name);
         }
     }
-    if nearest.is_finite() && nearest > max_distance {
-        return Err(empty(
-            image,
-            object,
-            "no projection rays hit; check selected sources, cage and ray distance",
-        ));
-    }
-    Ok(())
+    Ok(out)
 }
 
-fn perform_bake(
-    engine: &mut NativeEngine,
+struct BakeJob {
+    object: String,
+    image_handle: Handle,
+    image_name: String,
+    material_slots: Vec<usize>,
+    slot_dims: Option<(u32, u32)>,
+}
+
+fn build_jobs(
+    engine: &NativeEngine,
     plan: &Plan,
-    _op: Op,
     args: &Value,
-    jail: Option<&Jail>,
-    mut files: Option<&mut dyn FileTracking>,
-) -> Result<Value, CommandError> {
-    let explicit_image = args["image"].as_str();
-    let (object, image_handle, image_name) = if let Some(name) = explicit_image {
-        let image = engine
+) -> Result<Vec<BakeJob>, CommandError> {
+    if let Some(name) = args["image"].as_str() {
+        let image_handle = engine
             .find(Kind::Image, name)
             .map_err(|_| invalid(format!("image '{name}' not found")))?;
         let object = if let Some(slot) = plan.slots.first() {
             slot.object.clone()
-        } else if let Some((name, _)) = plan.objects.first() {
-            name.clone()
+        } else if let Some((obj, _)) = plan.objects.first() {
+            obj.clone()
         } else if let Some(active) = engine.active_object() {
             object_name(engine, active)?
         } else {
@@ -869,165 +1256,403 @@ fn perform_bake(
                 "bake wrote 0 texels: no active image target. Select the target Image Texture node on each baked material.",
             ));
         };
-        (object, image, name.to_owned())
-    } else if let Some(slot) = plan.slots.first() {
-        (slot.object.clone(), slot.image_handle, slot.image.clone())
-    } else {
+        let slot_dims = plan
+            .slots
+            .iter()
+            .find(|slot| slot.image_handle == image_handle)
+            .map(|slot| (slot.width, slot.height));
+        return Ok(vec![BakeJob {
+            object,
+            image_handle,
+            image_name: name.to_owned(),
+            material_slots: Vec::new(),
+            slot_dims,
+        }]);
+    }
+    if plan.slots.is_empty() {
         return Err(invalid(
             "bake wrote 0 texels: no active image target. Select the target Image Texture node on each baked material.",
         ));
-    };
-    let object_handle = find_object(engine, &object)?;
-    if plan.selected_to_active {
-        check_selected_to_active(engine, object_handle, &object, &image_name, args)?;
     }
-    let current = engine.image_pixels(image_handle).ok();
-    let slot_dims = plan
-        .slots
-        .iter()
-        .find(|slot| slot.image_handle == image_handle)
-        .map(|slot| (slot.width, slot.height));
-    let (current_width, current_height) = current
-        .as_ref()
-        .map(|pixels| (pixels.width, pixels.height))
-        .or(slot_dims)
-        .unwrap_or_else(|| {
-            let value = engine.value(image_handle).ok();
-            let w = value
-                .as_ref()
-                .map(|v| v.int("gen_x"))
-                .filter(|&v| v > 0)
-                .unwrap_or(1024) as u32;
-            let h = value
-                .as_ref()
-                .map(|v| v.int("gen_y"))
-                .filter(|&v| v > 0)
-                .unwrap_or(1024) as u32;
-            (w, h)
-        });
-    let width = args["width"]
-        .as_u64()
-        .map(|v| v as u32)
-        .unwrap_or(current_width);
-    let height = args["height"]
-        .as_u64()
-        .map(|v| v as u32)
-        .unwrap_or(current_height);
-    let float_image = engine
-        .value(image_handle)
-        .map(|v| v.int("gen_flag") & 1 != 0)
-        .unwrap_or(false);
+    let mut jobs: Vec<BakeJob> = Vec::new();
+    for slot in &plan.slots {
+        if let Some(existing) = jobs
+            .iter_mut()
+            .find(|job| job.object == slot.object && job.image_handle == slot.image_handle)
+        {
+            if !existing.material_slots.contains(&slot.material_index) {
+                existing.material_slots.push(slot.material_index);
+            }
+        } else {
+            jobs.push(BakeJob {
+                object: slot.object.clone(),
+                image_handle: slot.image_handle,
+                image_name: slot.image.clone(),
+                material_slots: vec![slot.material_index],
+                slot_dims: Some((slot.width, slot.height)),
+            });
+        }
+    }
+    Ok(jobs)
+}
+
+fn resolve_pass_filter(engine: &NativeEngine, args: &Value, pass: &str) -> Option<Value> {
+    if let Some(val) = args.get("pass_filter")
+        && !val.is_null()
+    {
+        return Some(val.clone());
+    }
+    let direct = scene_bool(engine, "use_pass_direct", true);
+    let indirect = scene_bool(engine, "use_pass_indirect", true);
+    let color = scene_bool(engine, "use_pass_color", true);
+    if pass == "COMBINED" {
+        let diffuse = scene_bool(engine, "use_pass_diffuse", true);
+        let glossy = scene_bool(engine, "use_pass_glossy", true);
+        let transmission = scene_bool(engine, "use_pass_transmission", true);
+        let emit = scene_bool(engine, "use_pass_emit", true);
+        if !direct || !indirect || !color || !diffuse || !glossy || !transmission || !emit {
+            let mut tokens = Vec::new();
+            if direct {
+                tokens.push(json!("DIRECT"));
+            }
+            if indirect {
+                tokens.push(json!("INDIRECT"));
+            }
+            if color {
+                tokens.push(json!("COLOR"));
+            }
+            if diffuse {
+                tokens.push(json!("DIFFUSE"));
+            }
+            if glossy {
+                tokens.push(json!("GLOSSY"));
+            }
+            if transmission {
+                tokens.push(json!("TRANSMISSION"));
+            }
+            if emit {
+                tokens.push(json!("EMIT"));
+            }
+            if tokens.is_empty() {
+                tokens.push(json!("NONE"));
+            }
+            return Some(Value::Array(tokens));
+        }
+        return None;
+    }
+    if matches!(pass, "DIFFUSE" | "GLOSSY" | "TRANSMISSION") && (!direct || !indirect || !color) {
+        let mut tokens = Vec::new();
+        if direct {
+            tokens.push(json!("DIRECT"));
+        }
+        if indirect {
+            tokens.push(json!("INDIRECT"));
+        }
+        if color {
+            tokens.push(json!("COLOR"));
+        }
+        return Some(Value::Array(tokens));
+    }
+    None
+}
+
+fn perform_bake(
+    engine: &mut NativeEngine,
+    plan: &Plan,
+    _op: Op,
+    args: &Value,
+    overrides: &Value,
+    jail: Option<&Jail>,
+    mut files: Option<&mut dyn FileTracking>,
+) -> Result<Value, CommandError> {
+    let jobs = build_jobs(engine, plan, args)?;
     let clear = args
         .get("use_clear")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| scene_bool(engine, "use_clear", true));
     let pass = args["type"]
         .as_str()
-        .unwrap_or("COMBINED")
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.bake_type")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "COMBINED".into())
         .to_ascii_uppercase();
-    let pass_filter = args.get("pass_filter").cloned();
-    let margin = args["margin"]
+    let pass_filter = resolve_pass_filter(engine, args, &pass);
+    let margin = args["margin"].as_u64().unwrap_or_else(|| {
+        scene_setting(engine, "margin")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16)
+    });
+    let margin_type = args["margin_type"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| scene_string(engine, "margin_type"))
+        .unwrap_or_else(|| "ADJACENT_FACES".into())
+        .to_ascii_uppercase();
+    let normal_space = args["normal_space"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| scene_string(engine, "normal_space"))
+        .unwrap_or_else(|| "TANGENT".into())
+        .to_ascii_uppercase();
+    let normal_r = args["normal_r"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| scene_string(engine, "normal_r"))
+        .unwrap_or_else(|| "POS_X".into())
+        .to_ascii_uppercase();
+    let normal_g = args["normal_g"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| scene_string(engine, "normal_g"))
+        .unwrap_or_else(|| "POS_Y".into())
+        .to_ascii_uppercase();
+    let normal_b = args["normal_b"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| scene_string(engine, "normal_b"))
+        .unwrap_or_else(|| "POS_Z".into())
+        .to_ascii_uppercase();
+    let use_cage = args
+        .get("use_cage")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| scene_bool(engine, "use_cage", false));
+    let cage_resolved = if plan.selected_to_active && use_cage {
+        resolve_cage_object(engine, args)?
+    } else {
+        None
+    };
+    let cage_extrusion = args["cage_extrusion"]
+        .as_f64()
+        .unwrap_or_else(|| scene_f64(engine, "cage_extrusion", 0.0))
+        .max(0.0);
+    let max_ray_distance = args["max_ray_distance"]
+        .as_f64()
+        .unwrap_or_else(|| scene_f64(engine, "max_ray_distance", 0.0))
+        .max(0.0);
+    let samples = args["samples"]
         .as_u64()
-        .unwrap_or_else(|| {
-            scene_setting(engine, "margin")
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.samples")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-        });
-    let samples = engine
-        .rna_get_json("scene.cycles.samples")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_u64())
+        })
         .unwrap_or(16)
         .max(1);
-    let device = engine
-        .rna_get_json("scene.cycles.device")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .filter(|device| matches!(device.as_str(), "CPU" | "METAL" | "OPTIX"))
+    let device = args["device"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.device")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(|d| d.to_ascii_uppercase())
+        .filter(|device| {
+            matches!(
+                device.as_str(),
+                "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
+            )
+        })
         .unwrap_or_else(|| "CPU".into());
+    let scene_uv_layer = scene_string(engine, "uv_layer");
+    let uv_layer = args["uv_layer"]
+        .as_str()
+        .or_else(|| args["uv_map"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(scene_uv_layer);
+
     let lease = tempfile::Builder::new()
         .prefix("ba-bake-script-")
         .tempdir()
         .map_err(invalid)?;
-    let output = lease.path().join(if float_image { "bake.exr" } else { "bake.png" });
-    let mut params = Map::new();
-    params.insert("object".into(), json!(object));
-    params.insert("path".into(), json!(output.to_string_lossy()));
-    params.insert("type".into(), json!(pass));
-    params.insert("resolution".into(), json!(width.max(height)));
-    params.insert("width".into(), json!(width));
-    params.insert("height".into(), json!(height));
-    params.insert("samples".into(), json!(samples));
-    params.insert("margin".into(), json!(margin));
-    params.insert("device".into(), json!(device));
-    if let Some(filter) = pass_filter {
-        params.insert("pass_filter".into(), filter);
-    }
-    if let Some(layer) = args["uv_layer"]
-        .as_str()
-        .or_else(|| args["uv_map"].as_str())
-    {
-        params.insert("uv_map".into(), json!(layer));
-    }
-    let params = Value::Object(params);
-    let mut host = TempHost {
-        root: lease.path().to_path_buf(),
-    };
-    let mut hooks = native_physics_bake_ops::GpuHooks::default();
-    let baked = {
-        let mut ctx = NativeContext {
-            engine,
-            host: &mut host,
-            hooks: &mut hooks,
+
+    let mut touched_images: BTreeSet<u64> = BTreeSet::new();
+    let mut external_images: Vec<(Handle, bool)> = Vec::new();
+    let mut external_seen: BTreeSet<u64> = BTreeSet::new();
+
+    for (job_idx, job) in jobs.iter().enumerate() {
+        let object_handle = find_object(engine, &job.object)?;
+        let sources = if plan.selected_to_active {
+            let sources = selected_sources(
+                engine,
+                object_handle,
+                cage_resolved.as_ref().map(|(_, h)| *h),
+                overrides,
+            )?;
+            if sources.is_empty() {
+                return Err(empty(
+                    &job.image_name,
+                    &job.object,
+                    "no selected source objects for selected-to-active bake",
+                ));
+            }
+            sources
+        } else {
+            Vec::new()
         };
-        native_physics_bake_ops::cycles_bake::handle(&mut ctx, &params)
-    };
-    let result = match baked {
-        Ok(value) => value,
-        Err(error) => {
-            if error.message.contains("0 texels") || error.message.contains("missing bake coverage") {
-                let mut mapped = empty(&image_name, &object, "no UV texel centres covered");
-                mapped.code = error.code;
-                return Err(mapped);
-            }
-            return Err(error);
+
+        let current = engine.image_pixels(job.image_handle).ok();
+        let (current_width, current_height) = current
+            .as_ref()
+            .map(|pixels| (pixels.width, pixels.height))
+            .or(job.slot_dims)
+            .unwrap_or_else(|| {
+                let value = engine.value(job.image_handle).ok();
+                let w = value
+                    .as_ref()
+                    .map(|v| v.int("gen_x"))
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1024) as u32;
+                let h = value
+                    .as_ref()
+                    .map(|v| v.int("gen_y"))
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1024) as u32;
+                (w, h)
+            });
+        let width = args["width"]
+            .as_u64()
+            .map(|v| v as u32)
+            .unwrap_or(current_width);
+        let height = args["height"]
+            .as_u64()
+            .map(|v| v as u32)
+            .unwrap_or(current_height);
+        let float_image = engine.image_is_float(job.image_handle);
+        let output = lease.path().join(if float_image {
+            format!("bake_{job_idx}.exr")
+        } else {
+            format!("bake_{job_idx}.png")
+        });
+
+        let mut params = Map::new();
+        params.insert("object".into(), json!(job.object));
+        params.insert("path".into(), json!(output.to_string_lossy()));
+        params.insert("type".into(), json!(pass));
+        params.insert("resolution".into(), json!(width.max(height)));
+        params.insert("width".into(), json!(width));
+        params.insert("height".into(), json!(height));
+        params.insert("samples".into(), json!(samples));
+        params.insert("margin".into(), json!(margin));
+        params.insert("margin_type".into(), json!(margin_type));
+        params.insert("device".into(), json!(device));
+        if let Some(filter) = &pass_filter {
+            params.insert("pass_filter".into(), filter.clone());
         }
-    };
-    let baked_path = result["path"]
-        .as_str()
-        .map(PathBuf::from)
-        .unwrap_or(output);
-    let bytes = fs::read(&baked_path).map_err(invalid)?;
-    let mut pixels = ImagePixels::from_encoded(&bytes).map_err(invalid)?;
-    if !clear
-        && let Some(old) = &current
-        && old.width == pixels.width
-        && old.height == pixels.height
-    {
-        for (new_pixel, old_pixel) in pixels
-            .rgba
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(old.rgba.as_chunks::<4>().0.iter())
+        if !job.material_slots.is_empty() {
+            params.insert("material_slots".into(), json!(job.material_slots));
+        }
+        if pass == "NORMAL" {
+            params.insert("normal_space".into(), json!(normal_space));
+            params.insert("normal_r".into(), json!(normal_r));
+            params.insert("normal_g".into(), json!(normal_g));
+            params.insert("normal_b".into(), json!(normal_b));
+        }
+        if plan.selected_to_active {
+            params.insert("use_selected_to_active".into(), json!(true));
+            params.insert("source_objects".into(), json!(sources));
+            params.insert("use_cage".into(), json!(use_cage));
+            if let Some((cage_name, _)) = &cage_resolved {
+                params.insert("cage_object".into(), json!(cage_name));
+            }
+            if cage_extrusion > 0.0 {
+                params.insert("cage_extrusion".into(), json!(cage_extrusion));
+            }
+            if max_ray_distance > 0.0 {
+                params.insert("max_ray_distance".into(), json!(max_ray_distance));
+            }
+        }
+        if let Some(layer) = &uv_layer {
+            params.insert("uv_map".into(), json!(layer));
+        }
+
+        let params = Value::Object(params);
+        let mut host = TempHost {
+            root: lease.path().to_path_buf(),
+        };
+        let mut hooks = native_physics_bake_ops::GpuHooks::default();
+        let baked = {
+            let mut ctx = NativeContext {
+                engine,
+                host: &mut host,
+                hooks: &mut hooks,
+            };
+            native_physics_bake_ops::cycles_bake::handle(&mut ctx, &params)
+        };
+        let result = match baked {
+            Ok(value) => value,
+            Err(error) => {
+                if error.message.contains("0 texels")
+                    || error.message.contains("missing bake coverage")
+                {
+                    let reason = if error.message.contains("projection rays") {
+                        "no projection rays hit; check selected sources, cage and ray distance"
+                            .to_owned()
+                    } else if let Some(modifier) = plan.render_only.get(&job.object) {
+                        format!(
+                            "no render UV coverage; check modifier '{modifier}' and its render visibility"
+                        )
+                    } else {
+                        "no UV texel centres covered".to_owned()
+                    };
+                    let mut mapped = empty(&job.image_name, &job.object, &reason);
+                    mapped.code = error.code;
+                    return Err(mapped);
+                }
+                return Err(error);
+            }
+        };
+        let baked_path = result["path"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or(output);
+        let bytes = fs::read(&baked_path).map_err(invalid)?;
+        let mut pixels = ImagePixels::from_encoded(&bytes).map_err(invalid)?;
+        let first_write = touched_images.insert(job.image_handle.old());
+        let merge_existing = !clear || !first_write;
+        if merge_existing
+            && let Some(old) = &current
+            && old.width == pixels.width
+            && old.height == pixels.height
         {
-            if new_pixel[3] <= 0.0 {
-                new_pixel.copy_from_slice(old_pixel);
+            for (new_pixel, old_pixel) in pixels
+                .rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(old.rgba.as_chunks::<4>().0.iter())
+            {
+                if new_pixel[3] <= 0.0 {
+                    new_pixel.copy_from_slice(old_pixel);
+                }
             }
         }
+        if float_image {
+            engine
+                .set_image_pixels_as(job.image_handle, &pixels, "OPEN_EXR")
+                .map_err(|error| invalid(error.to_string()))?;
+        } else {
+            engine
+                .set_image_pixels(job.image_handle, &pixels)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        engine.image_mark_painted(job.image_handle, false);
+        if external_seen.insert(job.image_handle.old()) {
+            external_images.push((job.image_handle, float_image));
+        }
     }
-    if float_image {
-        engine
-            .set_image_pixels_as(image_handle, &pixels, "OPEN_EXR")
-            .map_err(|error| invalid(error.to_string()))?;
-    } else {
-        engine
-            .set_image_pixels(image_handle, &pixels)
-            .map_err(|error| invalid(error.to_string()))?;
-    }
-    engine.image_mark_painted(image_handle, false);
+
     let save_mode = args["save_mode"]
         .as_str()
         .map(str::to_owned)
@@ -1037,47 +1662,52 @@ fn perform_bake(
                 .unwrap_or_else(|| "INTERNAL".into())
         });
     if save_mode == "EXTERNAL" {
-        let filepath = if let Some(path) = args["filepath"].as_str() {
-            path.to_owned()
-        } else {
-            engine
-                .value(image_handle)
-                .ok()
-                .map(|v| v.string("filepath").to_owned())
-                .filter(|path| !path.is_empty())
-                .ok_or_else(|| invalid("save_mode EXTERNAL requires a filepath"))?
-        };
-        let resolved = if let Some(jail) = jail {
-            jail.resolve("bake", &filepath, true).map_err(invalid)?
-        } else {
-            std::path::absolute(&filepath).map_err(invalid)?
-        };
-        let lower = resolved
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let format = if lower == "exr" {
-            "OPEN_EXR"
-        } else if lower == "png" {
-            "PNG"
-        } else if float_image {
-            "OPEN_EXR"
-        } else {
-            "PNG"
-        };
-        let encoded = pixels.encoded(format).map_err(invalid)?;
-        let key = match files.as_mut() {
-            Some(tracker) => tracker.before_write(&resolved)?,
-            None => None,
-        };
-        let written = fs::write(&resolved, &encoded);
-        if let Some(tracker) = files
-            && let Some(key) = &key
-        {
-            tracker.after_write(key);
+        for (image_handle, float_image) in external_images {
+            let filepath = if let Some(path) = args["filepath"].as_str() {
+                path.to_owned()
+            } else {
+                engine
+                    .value(image_handle)
+                    .ok()
+                    .map(|v| v.string("filepath").to_owned())
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| invalid("save_mode EXTERNAL requires a filepath"))?
+            };
+            let resolved = if let Some(jail) = jail {
+                jail.resolve("bake", &filepath, true).map_err(invalid)?
+            } else {
+                std::path::absolute(&filepath).map_err(invalid)?
+            };
+            let lower = resolved
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let format = if lower == "exr" {
+                "OPEN_EXR"
+            } else if lower == "png" {
+                "PNG"
+            } else if float_image {
+                "OPEN_EXR"
+            } else {
+                "PNG"
+            };
+            let pixels = engine
+                .image_pixels(image_handle)
+                .map_err(|error| invalid(error.to_string()))?;
+            let encoded = pixels.encoded(format).map_err(invalid)?;
+            let key = match files.as_mut() {
+                Some(tracker) => tracker.before_write(&resolved)?,
+                None => None,
+            };
+            let written = fs::write(&resolved, &encoded);
+            if let Some(tracker) = files.as_mut()
+                && let Some(key) = &key
+            {
+                tracker.after_write(key);
+            }
+            written.map_err(|error| invalid(format!("writing '{}': {error}", resolved.display())))?;
         }
-        written.map_err(|error| invalid(format!("writing '{}': {error}", resolved.display())))?;
     }
     Ok(json!({"status": "FINISHED"}))
 }
@@ -1085,6 +1715,10 @@ fn perform_bake(
 #[cfg(feature = "script")]
 fn host_bake(call: &mut HostIoCall<'_>, op: &str) -> Result<Value, CommandError> {
     let args = Value::Object(call.kwargs.clone());
+    if bakes_attributes(call.engine, Op::parse(op)?, &args) {
+        let targets = attribute_targets(call.engine, &args, &call.overrides)?;
+        return bake_attributes(call.engine, &targets, &args);
+    }
     let plan = build_plan(call.engine, op, &args, &call.overrides, true)?;
     let op = Op::parse(op)?;
     perform_bake(
@@ -1092,6 +1726,7 @@ fn host_bake(call: &mut HostIoCall<'_>, op: &str) -> Result<Value, CommandError>
         &plan,
         op,
         &args,
+        &call.overrides,
         Some(call.jail),
         Some(&mut *call.files),
     )
@@ -1113,6 +1748,11 @@ pub fn execute(
     args: &Value,
     overrides: &Value,
 ) -> Result<Value, CommandError> {
+    if bakes_attributes(eng, Op::parse(op)?, args) {
+        let targets = attribute_targets(eng, args, overrides)?;
+        let result = bake_attributes(eng, &targets, args)?;
+        return Ok(succeeded(result));
+    }
     run(eng, op, args, overrides, true, None)
 }
 
@@ -1136,21 +1776,56 @@ pub(crate) fn run(
 ) -> Result<Value, CommandError> {
     let plan = build_plan(eng, op, args, overrides, isolated)?;
     let parsed = Op::parse(op)?;
-    let result = perform_bake(eng, &plan, parsed, args, None, None)?;
+    let result = perform_bake(eng, &plan, parsed, args, overrides, None, None)?;
     if let Some(dir) = output {
         capture_matching(eng, dir, |name| plan.targets.contains_key(name))?;
     }
-    Ok(json!({
+    Ok(succeeded(result))
+}
+
+fn succeeded(result: Value) -> Value {
+    json!({
         "ok": true,
         "polled": true,
         "status": ["FINISHED"],
         "result": result,
-    }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normals_are_turned_to_the_object_and_the_axes_asked_for() {
+        // The object's X axis points along the world's Y.
+        let world = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::splat(3.),
+            glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            glam::Vec3::splat(7.),
+        );
+        for (channels, expected) in [
+            ([(0, 1.), (1, 1.), (2, 1.)], [1., 0.5, 0.5, 1.]),
+            ([(2, 1.), (0, -1.), (0, 1.)], [0.5, 0., 1., 1.]),
+        ] {
+            let mut colors = [[0.5, 1., 0.5, 1.], [0.; 4]];
+            object_normals(world, channels, &mut colors);
+            for (value, expected) in colors[0].iter().zip(expected) {
+                assert!((value - expected).abs() < 1e-6, "{colors:?}");
+            }
+            // A corner that was not baked.
+            assert_eq!(colors[1], [0.; 4]);
+        }
+    }
+
+    #[test]
+    fn points_take_the_mean_of_their_corners() {
+        let corners = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 4., 1.]];
+        assert_eq!(
+            point_colors(&[0, 2, 0], &corners, 4),
+            [[0.5, 0., 2., 1.], [0.; 4], [0., 1., 0., 1.], [0.; 4]]
+        );
+    }
 
     #[test]
     fn restore_baked_allows_empty_expectation_with_empty_index() {

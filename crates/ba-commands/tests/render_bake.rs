@@ -34,31 +34,21 @@ fn effective_bake_settings_are_checked_before_dispatch() {
         render_bake::validate(engine, &json!({"type": "AO"})).unwrap();
 
         // bake_set_props copies an unset operator setting from the scene, so a
-        // scene-level target decides where Blender writes.
+        // scene-level target decides where Blender writes. The factory cube has
+        // no colour attribute to write to.
         engine
             .rna_set_str("scene.render.bake.target", "VERTEX_COLORS")
             .unwrap();
         let error = render_bake::validate(engine, &json!({"type": "AO"})).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
-        assert!(error.message.contains("VERTEX_COLORS"), "{}", error.message);
-        assert_eq!(
-            error
-                .details
-                .as_ref()
-                .and_then(|details| details["set_by"].as_str()),
-            Some("scene.render.bake.target")
+        assert!(
+            error.message.contains("no active colour attribute"),
+            "{}",
+            error.message
         );
 
         // An explicit target is already set, so Blender keeps it instead.
         render_bake::validate(engine, &json!({"type": "AO", "target": "IMAGE_TEXTURES"})).unwrap();
-        let error = render_bake::validate(engine, &json!({"target": "VERTEX_COLORS"})).unwrap_err();
-        assert_eq!(
-            error
-                .details
-                .as_ref()
-                .and_then(|details| details["set_by"].as_str()),
-            Some("target")
-        );
 
         // External save writes beside the scene, which the worker cannot carry
         // back to the author's image datablocks.
@@ -91,6 +81,75 @@ fn effective_bake_settings_are_checked_before_dispatch() {
         let error =
             render_bake::validate_op(engine, "render.render", &json!({}), &json!({})).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
+    });
+}
+
+#[test]
+fn a_colour_attribute_bake_checks_its_targets() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("test-attribute-bake");
+        let mut config = BaConfig::default();
+        let names = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            for (const object of D.objects) object.select_set(false);
+            const make = (name, domain, type) => {
+                bpy.ops.mesh.primitive_cube_add();
+                const object = C.active_object; object.name = name;
+                if (domain) object.data.color_attributes.new({name: "Lit", type, domain});
+                object.select_set(false);
+            };
+            make("Points", "POINT", "FLOAT_COLOR");
+            make("Corners", "CORNER", "BYTE_COLOR");
+            make("Bare");
+            bpy.ops.object.camera_add(); C.active_object.name = "Eye";
+            return D.objects.keys();
+        "#,
+        );
+        assert!(names["result"].is_array(), "{names}");
+        let check = |engine: &NativeEngine, args: serde_json::Value, objects: &[&str]| {
+            render_bake::validate_op(
+                engine,
+                "object.bake",
+                &args,
+                &json!({"selected_objects": objects}),
+            )
+        };
+        let args = || json!({"type": "DIFFUSE", "target": "VERTEX_COLORS"});
+        // No image, UV map or external file is involved.
+        check(engine, args(), &["Points", "Corners"]).unwrap();
+        check(
+            engine,
+            json!({"type": "AO", "target": "VERTEX_COLORS", "save_mode": "EXTERNAL"}),
+            &["Points"],
+        )
+        .unwrap();
+        for (args, objects, message) in [
+            (
+                args(),
+                vec!["Points", "Bare"],
+                "'Bare' has no active colour attribute",
+            ),
+            (args(), vec!["Eye"], "'Eye' is not one"),
+            (args(), vec![], "no object is selected"),
+            (
+                json!({"target": "VERTEX_COLORS", "use_selected_to_active": true}),
+                vec!["Points"],
+                "use_selected_to_active",
+            ),
+            (
+                json!({"target": "VERTEX_COLORS", "type": "NORMAL"}),
+                vec!["Points"],
+                "normal_space TANGENT",
+            ),
+        ] {
+            let error = check(engine, args, &objects).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert!(error.message.contains(message), "{}", error.message);
+        }
     });
 }
 

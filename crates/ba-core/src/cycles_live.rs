@@ -115,10 +115,25 @@ pub fn executable_name() -> &'static str {
 
 const WORKER_VARIABLES: [&str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"];
 
+/// Return `true` if `path` resolves to an existing regular file with execute
+/// permission (any execute bit on Unix; regular file on non-Unix).
+pub fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn find_in_path(path: Option<OsString>, name: &Path) -> Option<PathBuf> {
     std::env::split_paths(&path?)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
 }
 
 fn discovery_candidates() -> Vec<PathBuf> {
@@ -157,6 +172,32 @@ fn discovery_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+fn discover_installed(
+    bundled: &[PathBuf],
+    var: &impl Fn(&str) -> Option<OsString>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let name = executable_name();
+    // The worker a caller ships matches it; one on PATH may be older.
+    if let Some(found) = bundled
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+    {
+        return Ok(found);
+    }
+    if let Some(found) = find_in_path(var("PATH"), Path::new(name)) {
+        return Ok(found);
+    }
+    if let Some(found) = candidates()
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+    {
+        return Ok(found);
+    }
+    bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
+}
+
 fn discover(
     bundled: &[PathBuf],
     var: impl Fn(&str) -> Option<OsString>,
@@ -166,34 +207,29 @@ fn discover(
         if let Some(value) = var(key)
             && !value.is_empty()
         {
-            return Ok(PathBuf::from(value));
+            let raw = PathBuf::from(value);
+            let resolved = if raw.components().count() == 1 && !raw.exists() {
+                find_in_path(var("PATH"), &raw).unwrap_or_else(|| raw.clone())
+            } else {
+                raw.clone()
+            };
+            if !is_executable_file(&resolved) {
+                bail!(
+                    "{key} points to '{}', which does not exist or is not an executable file",
+                    raw.display()
+                );
+            }
+            return Ok(resolved);
         }
     }
-    let name = executable_name();
-    // The worker a caller ships matches it; one on PATH may be older.
-    if let Some(found) = bundled
-        .iter()
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-    {
-        return Ok(found);
-    }
-    if let Some(found) = find_in_path(var("PATH"), Path::new(name)) {
-        return Ok(found);
-    }
-    if let Some(found) = candidates()
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-    {
-        return Ok(found);
-    }
-    bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
+    discover_installed(bundled, &var, candidates)
 }
 
 /// Locate the worker as an empty [`LiveConfig::binary`] does:
-/// `BA_CORE_CYCLES_WORKER` or `BA_CYCLES_WORKER`, then `PATH`, then
-/// `lib/cycles`, `cycles` and build-package locations around the running
-/// executable and the working directory.
+/// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER` or `BA_CCL_WORKER` (accepting
+/// any executable file path and failing closed if missing or non-executable),
+/// then `bundled`, `PATH`, and `lib/cycles`, `cycles` and build-package
+/// locations around the running executable and the working directory.
 ///
 /// A caller that ships its own worker passes the absolute directories that
 /// may hold it in `bundled`. They are searched after the environment
@@ -202,17 +238,121 @@ pub fn discover_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
     discover(bundled, |key| std::env::var_os(key), discovery_candidates)
 }
 
+/// Locate an installed/bundled standard Cycles worker without consulting
+/// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER` or `BA_CCL_WORKER`.
+pub fn discover_installed_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
+    discover_installed(bundled, &|key| std::env::var_os(key), discovery_candidates)
+}
+
+fn ocio_in_dir(dir: &Path) -> Option<PathBuf> {
+    let ocio = dir.join("colormanagement").join("config.ocio");
+    ocio.is_file().then_some(ocio)
+}
+
+fn home_cycles_dir(var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = var("HOME").or_else(|| var("USERPROFILE"))?;
+    (!home.is_empty()).then(|| {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("baku")
+            .join("current")
+            .join("lib")
+            .join("cycles")
+    })
+}
+
+fn bundled_dirs_from_exe() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let mut dirs = Vec::new();
+    if let Some(exe_dir) = exe.parent() {
+        if let Some(prefix) = exe_dir.parent() {
+            dirs.push(prefix.join("lib").join("cycles"));
+        }
+        dirs.push(exe_dir.to_path_buf());
+    }
+    dirs
+}
+
+fn resolve_ocio_with(
+    worker: &Path,
+    bundled: &[PathBuf],
+    var: impl Fn(&str) -> Option<OsString>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> Option<PathBuf> {
+    let worker_resolved = fs::canonicalize(worker).unwrap_or_else(|_| worker.to_path_buf());
+    if let Some(parent) = worker_resolved.parent()
+        && let Some(ocio) = ocio_in_dir(parent)
+    {
+        return Some(ocio);
+    }
+    if let Some(ocio) = var("OCIO").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ocio);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    for dir in bundled {
+        if let Some(ocio) = ocio_in_dir(dir) {
+            return Some(ocio);
+        }
+    }
+    let candidate_list = candidates();
+    if let Ok(installed) = discover_installed(bundled, &var, || candidate_list.clone()) {
+        let installed = fs::canonicalize(&installed).unwrap_or(installed);
+        if let Some(parent) = installed.parent()
+            && let Some(ocio) = ocio_in_dir(parent)
+        {
+            return Some(ocio);
+        }
+    }
+    for candidate in &candidate_list {
+        if let Some(parent) = candidate.parent()
+            && let Some(ocio) = ocio_in_dir(parent)
+        {
+            return Some(ocio);
+        }
+    }
+    if let Some(home_dir) = home_cycles_dir(&var)
+        && let Some(ocio) = ocio_in_dir(&home_dir)
+    {
+        return Some(ocio);
+    }
+    None
+}
+
+/// Locate `colormanagement/config.ocio` for `worker`: first colocated beside
+/// `worker`, then the `OCIO` environment variable, then bundled/installed
+/// `lib/cycles/colormanagement/config.ocio`.
+pub fn resolve_ocio_config(worker: &Path, bundled: &[PathBuf]) -> Option<PathBuf> {
+    resolve_ocio_with(
+        worker,
+        bundled,
+        |key| std::env::var_os(key),
+        discovery_candidates,
+    )
+}
+
 pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
         return discover_worker(&[]);
     }
-    if requested.components().count() == 1
-        && !requested.exists()
-        && let Some(found) = find_in_path(std::env::var_os("PATH"), requested)
-    {
-        return Ok(found);
+    let resolved = if requested.components().count() == 1 && !requested.exists() {
+        find_in_path(std::env::var_os("PATH"), requested)
+            .unwrap_or_else(|| requested.to_path_buf())
+    } else {
+        requested.to_path_buf()
+    };
+    if !is_executable_file(&resolved) {
+        bail!(
+            "Cycles worker '{}' does not exist or is not an executable file",
+            requested.display()
+        );
     }
-    Ok(requested.to_path_buf())
+    Ok(resolved)
 }
 
 fn validate_shape(width: u32, height: u32, samples: &[u32]) -> Result<()> {
@@ -266,6 +406,7 @@ fn prepare_config(mut config: LiveConfig) -> Result<Config> {
 struct WorkerFeatures {
     profile_v2: bool,
     request_id: bool,
+    delta_arena: bool,
 }
 
 fn worker_features(binary: &Path) -> WorkerFeatures {
@@ -297,6 +438,7 @@ fn worker_features(binary: &Path) -> WorkerFeatures {
                 match feature {
                     "profile_v2" => features.profile_v2 = true,
                     "request_id" => features.request_id = true,
+                    "delta_arena" => features.delta_arena = true,
                     _ => {}
                 }
             }
@@ -548,6 +690,12 @@ impl WorkerProc {
         if config.denoise {
             command.arg("--oidn");
         }
+        if std::env::var_os("OCIO").is_none_or(|v| v.is_empty()) {
+            let bundled = bundled_dirs_from_exe();
+            if let Some(ocio) = resolve_ocio_config(&config.binary, &bundled) {
+                command.env("OCIO", ocio);
+            }
+        }
         command
             .env("TMPDIR", scratch.path())
             .env("TEMP", scratch.path())
@@ -713,10 +861,19 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     render_view_with(snapshot, false)
 }
 
+#[cfg(test)]
 fn render_view_with(
     snapshot: &Snapshot,
     strip_profile_v2: bool,
 ) -> Result<std::borrow::Cow<'_, Snapshot>> {
+    render_view_with_cache(snapshot, strip_profile_v2, None)
+}
+
+fn render_view_with_cache<'a>(
+    snapshot: &'a Snapshot,
+    strip_profile_v2: bool,
+    mut finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
+) -> Result<std::borrow::Cow<'a, Snapshot>> {
     use crate::scene::{entities, ids, rebuild};
     use std::collections::{HashMap, HashSet};
     let root = snapshot.root_record();
@@ -733,48 +890,125 @@ fn render_view_with(
     }
     let mut used = HashMap::new();
     let mut project = strip_profile_v2 && ids(snapshot, root.cameras).count() > 1;
-    if strip_profile_v2
-        && ids(snapshot, root.assets).any(|id| {
-            snapshot
+    let mut strip_cyc_assets = Vec::new();
+    if strip_profile_v2 {
+        for id in ids(snapshot, root.assets) {
+            if snapshot
                 .asset(id)
                 .is_some_and(|data| data.starts_with(b"BACYC001"))
-        })
-    {
-        project = true;
+            {
+                project = true;
+                strip_cyc_assets.push(id);
+            }
+        }
     }
+    let mut needs_mesh_rewrite = false;
+    let mut remove_entities = Vec::new();
+    let mut clear_parent_entities = Vec::new();
     for entity in entities(snapshot) {
-        project |= entity.parent != [0; 16];
-        project |= entity.override_slots != ba_scene_graph::NULL;
+        if entity.parent != [0; 16] {
+            project = true;
+            clear_parent_entities.push(entity.clone());
+        }
+        if entity.override_slots != ba_scene_graph::NULL {
+            project = true;
+            needs_mesh_rewrite = true;
+        }
         if entity.geometry == [0; 16] {
-            project |= !actors.contains(&entity.id);
+            if !actors.contains(&entity.id) {
+                project = true;
+                remove_entities.push(entity.id);
+            }
         } else if let Some(mesh) = snapshot.mesh(entity.geometry).filter(|m| m.triangles != 0) {
             let scale = unit_scale(&entity.transform);
-            project |= scale != 1.;
+            if scale != 1. {
+                project = true;
+                needs_mesh_rewrite = true;
+            }
             // Leave shared geometry and motion streams in their original space.
             used.entry(entity.geometry)
                 .and_modify(|v| *v = 1.)
                 .or_insert_with(|| {
-                    // Check only the first user and only if the borrowed fast
-                    // path is still possible. A worker validates even unused UVs.
-                    if !project && mesh.uv != ba_scene_graph::NULL {
-                        project = snapshot.bytes(mesh.uv).is_some_and(|uv| {
-                            uv.as_chunks::<4>()
-                                .0
-                                .iter()
-                                .any(|&v| !f32::from_le_bytes(v).is_finite())
-                        });
+                    if !needs_mesh_rewrite && mesh.uv != ba_scene_graph::NULL {
+                        let already_ok = finite_uv_cache
+                            .as_deref()
+                            .is_some_and(|cache| cache.contains(&mesh.uv));
+                        if !already_ok {
+                            let bad = snapshot.bytes(mesh.uv).is_some_and(|uv| {
+                                uv.as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .any(|&v| !f32::from_le_bytes(v).is_finite())
+                            });
+                            if bad {
+                                project = true;
+                                needs_mesh_rewrite = true;
+                            } else if let Some(cache) = finite_uv_cache.as_deref_mut() {
+                                cache.insert(mesh.uv);
+                            }
+                        }
                     }
                     scale
                 });
         } else {
             project = true;
+            if !actors.contains(&entity.id) {
+                remove_entities.push(entity.id);
+            }
         }
     }
-    if !project
-        && ids(snapshot, root.geometry).count() == used.len()
-        && lights_are_canonical(snapshot)
-    {
+    let canonical_lights = lights_are_canonical(snapshot);
+    let unused_meshes: Vec<_> = ids(snapshot, root.geometry)
+        .filter(|id| !used.contains_key(id))
+        .collect();
+    if !project && unused_meshes.is_empty() && canonical_lights {
         return Ok(std::borrow::Cow::Borrowed(snapshot));
+    }
+    // Fast incremental projection: when no mesh buffers need rewriting (no
+    // override_slots, no miniature unit_scale, no non-finite UVs), patch only
+    // lights/cameras/entities/assets without decoding or rehashing all meshes!
+    if !needs_mesh_rewrite {
+        let mut patch = ba_scene_graph::SnapshotPatch::default();
+        let remove_set: HashSet<_> = remove_entities.iter().copied().collect();
+        patch.entities_remove = remove_entities;
+        for mut e in clear_parent_entities {
+            if !remove_set.contains(&e.id) {
+                e.parent = [0; 16];
+                patch.entities_put.push(e);
+            }
+        }
+        patch.meshes_remove = unused_meshes;
+        for cam_id in ids(snapshot, root.cameras) {
+            if Some(cam_id) != active {
+                patch.cameras_remove.push(cam_id);
+            }
+        }
+        if snapshot.render_settings().camera != active.unwrap_or_default() {
+            let mut render = snapshot.render_settings();
+            render.camera = active.unwrap_or_default();
+            patch.render = Some(render);
+        }
+        if !canonical_lights {
+            let mut light_list: Vec<_> = ids(snapshot, root.lights)
+                .filter_map(|id| {
+                    let light = snapshot.light(id)?;
+                    let ent = snapshot.entity(light.entity)?;
+                    let tf: [u32; 12] = ent.transform.map(f32::to_bits);
+                    Some((ent.name, tf, light))
+                })
+                .collect();
+            light_list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut new_lights = BTreeMap::new();
+            for (ordinal, (name, _, light)) in light_list.into_iter().enumerate() {
+                new_lights.insert(canonical_light_id(name, ordinal), light);
+            }
+            patch.lights_replace = Some(new_lights);
+        }
+        patch.assets_remove = strip_cyc_assets;
+        let view = snapshot
+            .patch_incremental(patch)?
+            .with_revision(snapshot.revision())?;
+        return Ok(std::borrow::Cow::Owned(view));
     }
     let mut scene = rebuild(snapshot)?;
     scene.cameras.retain(|id, _| Some(*id) == active);
@@ -923,15 +1157,22 @@ pub(crate) struct StagedInput {
     _dir: tempfile::TempDir,
     pub(crate) bsg: PathBuf,
     pub(crate) arena: PathBuf,
+    pub(crate) delta_arena: bool,
+    pub(crate) slab_hashes: Arc<std::collections::HashSet<ba_scene_graph::H>>,
 }
 
 impl StagedInput {
     pub(crate) fn create(snapshot: &Snapshot) -> Result<Self> {
-        Self::create_with(snapshot, false)
+        Self::create_with_resident(snapshot, false, None, None)
     }
 
-    fn create_with(snapshot: &Snapshot, strip_profile_v2: bool) -> Result<Self> {
-        let snapshot = render_view_with(snapshot, strip_profile_v2)?;
+    fn create_with_resident(
+        snapshot: &Snapshot,
+        strip_profile_v2: bool,
+        resident: Option<&std::collections::HashSet<ba_scene_graph::H>>,
+        finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
+    ) -> Result<Self> {
+        let snapshot = render_view_with_cache(snapshot, strip_profile_v2, finite_uv_cache)?;
         let descriptor = snapshot.descriptor();
         let max_descriptor = ba_scene_graph::wire::HEADER
             .checked_add(
@@ -973,10 +1214,17 @@ impl StagedInput {
         let bsg = dir.path().join("scene.bsg");
         let arena = dir.path().join("scene.bin");
         fs::write(&bsg, &descriptor).context("writing BSG1 descriptor lease")?;
+        let delta_arena = resident.is_some();
+        let mut slab_hashes = std::collections::HashSet::with_capacity(slabs);
         let mut writer =
             io::BufWriter::new(File::create(&arena).context("creating BSG1 arena lease")?);
         let zeros = [0u8; 64];
         for slab in snapshot.slabs() {
+            let h = slab.entry.hash;
+            slab_hashes.insert(h);
+            if resident.is_some_and(|known| known.contains(&h)) {
+                continue;
+            }
             let bytes = slab.bytes();
             writer
                 .write_all(bytes)
@@ -998,6 +1246,8 @@ impl StagedInput {
             _dir: dir,
             bsg,
             arena,
+            delta_arena,
+            slab_hashes: Arc::new(slab_hashes),
         })
     }
 
@@ -1033,6 +1283,9 @@ impl StagedInput {
         if let Some(request_id) = request_id {
             message["request_id"] = serde_json::json!(request_id);
             message["denoise"] = serde_json::json!(denoise);
+        }
+        if self.delta_arena {
+            message["delta_arena"] = serde_json::json!(true);
         }
         let line = serde_json::to_string(&message).context("encoding worker control request")?;
         let mut bytes = line.into_bytes();
@@ -1309,6 +1562,8 @@ struct Supervisor {
     staged: BTreeMap<u64, Arc<StagedInput>>,
     inflight: BTreeMap<u64, InFlight>,
     last_staged: Option<([u8; 32], u64, bool, Arc<StagedInput>)>,
+    worker_resident: Option<Arc<std::collections::HashSet<ba_scene_graph::H>>>,
+    finite_uv_cache: std::collections::HashSet<ba_scene_graph::H>,
     last_explicit: Option<PendingRender>,
     pending_explicit: VecDeque<PendingRender>,
     pending_subscription: Option<(u64, u64)>,
@@ -1348,6 +1603,8 @@ impl Supervisor {
             staged: BTreeMap::new(),
             inflight: BTreeMap::new(),
             last_staged: None,
+            worker_resident: None,
+            finite_uv_cache: std::collections::HashSet::new(),
             last_explicit: None,
             pending_explicit: VecDeque::new(),
             pending_subscription: None,
@@ -1379,6 +1636,7 @@ impl Supervisor {
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
+        self.worker_resident = None;
         Ok(())
     }
 
@@ -1494,6 +1752,7 @@ impl Supervisor {
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
+        self.worker_resident = None;
     }
 
     fn fatal_close(&mut self, message: String) {
@@ -1667,6 +1926,9 @@ impl Supervisor {
         self.release_staged_upto(request_id);
         if self.sent_request == Some(request_id) {
             self.superseding = false;
+            if let Some(inflight) = self.inflight.get(&request_id) {
+                self.worker_resident = Some(Arc::clone(&inflight.staged.slab_hashes));
+            }
         }
         let shm_path = PathBuf::from(&notification.shm_path);
         let private = self
@@ -1759,15 +2021,24 @@ impl Supervisor {
         };
         let root = pending.snapshot.root();
         let strip_profile_v2 = !self.features.profile_v2;
+        let worker_idle = self
+            .sent_request
+            .and_then(|previous| {
+                self.inflight
+                    .get(&previous)
+                    .map(|inflight| (previous, *inflight.samples.last().unwrap()))
+            })
+            .is_none_or(|(previous, last)| self.last_delivered == Some((previous, last)));
         let cached = if let Some(previous) = self.inflight.get(&pending.request_id) {
             Some(Arc::clone(&previous.staged))
         } else {
             self.last_staged
                 .as_ref()
-                .filter(|(cached_root, cached_revision, cached_strip, _)| {
+                .filter(|(cached_root, cached_revision, cached_strip, staged)| {
                     *cached_root == root
                         && *cached_revision == worker_revision
                         && *cached_strip == strip_profile_v2
+                        && (!staged.delta_arena || worker_idle)
                 })
                 .map(|(_, _, _, staged)| Arc::clone(staged))
         };
@@ -1791,7 +2062,19 @@ impl Supervisor {
                     }
                 }
             };
-            match StagedInput::create_with(source, strip_profile_v2) {
+            let resident = if self.features.delta_arena && worker_idle {
+                self.worker_resident.clone()
+            } else {
+                // Sending a full arena resets resident state once prepared.
+                self.worker_resident = None;
+                None
+            };
+            match StagedInput::create_with_resident(
+                source,
+                strip_profile_v2,
+                resident.as_deref(),
+                Some(&mut self.finite_uv_cache),
+            ) {
                 Ok(staged) => Arc::new(staged),
                 Err(error) => {
                     self.fatal_close(format!(
@@ -1951,7 +2234,7 @@ impl LiveRenderer {
         Self::start_with_viewport(store, config, Viewport::default())
     }
 
-    pub(crate) fn start_idle(store: &SceneStore, config: LiveConfig) -> Result<Self> {
+    pub fn start_idle(store: &SceneStore, config: LiveConfig) -> Result<Self> {
         Self::start_inner(store, config, Viewport::default(), true)
     }
 
@@ -2398,6 +2681,10 @@ impl StudioRenderer {
         }
         Ok(output)
     }
+
+    pub fn snapshot(&self) -> Option<std::sync::Arc<ba_scene_graph::Snapshot>> {
+        self.current.as_ref().map(|(store, _)| store.head())
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2771,6 +3058,11 @@ mod discovery_tests {
     fn touch(path: &Path) -> Result<()> {
         fs::create_dir_all(path.parent().context("worker path has no parent")?)?;
         fs::write(path, b"")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
         Ok(())
     }
 
@@ -2783,19 +3075,124 @@ mod discovery_tests {
     fn environment_overrides_precede_a_bundled_worker() -> Result<()> {
         let sdk = tempfile::tempdir()?;
         touch(&sdk.path().join(executable_name()))?;
+        let custom = tempfile::tempdir()?;
+        let core_worker = custom.path().join("custom-core-cycles-worker");
+        let cycles_worker = custom.path().join("custom-cycles-worker");
+        let ccl_worker = custom.path().join("custom-ccl-worker");
+        touch(&core_worker)?;
+        touch(&cycles_worker)?;
+        touch(&ccl_worker)?;
         let bundled = [sdk.path().to_path_buf()];
         let var = |key: &str| match key {
-            "BA_CORE_CYCLES_WORKER" => Some(OsString::from("core-worker")),
-            "BA_CYCLES_WORKER" => Some(OsString::from("worker")),
+            "BA_CORE_CYCLES_WORKER" => Some(core_worker.as_os_str().to_owned()),
+            "BA_CYCLES_WORKER" => Some(cycles_worker.as_os_str().to_owned()),
+            "BA_CCL_WORKER" => Some(ccl_worker.as_os_str().to_owned()),
             _ => None,
         };
-        assert_eq!(discover(&bundled, var, Vec::new)?, Path::new("core-worker"));
+        assert_eq!(discover(&bundled, var, Vec::new)?, core_worker);
         let var = |key: &str| match key {
             "BA_CORE_CYCLES_WORKER" => Some(OsString::new()),
-            "BA_CYCLES_WORKER" => Some(OsString::from("worker")),
+            "BA_CYCLES_WORKER" => Some(cycles_worker.as_os_str().to_owned()),
+            "BA_CCL_WORKER" => Some(ccl_worker.as_os_str().to_owned()),
             _ => None,
         };
-        assert_eq!(discover(&bundled, var, Vec::new)?, Path::new("worker"));
+        assert_eq!(discover(&bundled, var, Vec::new)?, cycles_worker);
+        let var = |key: &str| match key {
+            "BA_CCL_WORKER" => Some(ccl_worker.as_os_str().to_owned()),
+            _ => None,
+        };
+        assert_eq!(discover(&bundled, var, Vec::new)?, ccl_worker);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_env_worker_fails_closed_when_missing_or_non_executable() -> Result<()> {
+        let sdk = tempfile::tempdir()?;
+        touch(&sdk.path().join(executable_name()))?;
+        let custom = tempfile::tempdir()?;
+        let missing = custom.path().join("missing-custom-worker");
+        let fallback = custom.path().join("fallback-worker");
+        touch(&fallback)?;
+        let bundled = [sdk.path().to_path_buf()];
+
+        // Missing explicit override fails closed; never falls through to lower env or bundled.
+        let err = discover(
+            &bundled,
+            |key| match key {
+                "BA_CORE_CYCLES_WORKER" => Some(missing.as_os_str().to_owned()),
+                "BA_CYCLES_WORKER" => Some(fallback.as_os_str().to_owned()),
+                _ => None,
+            },
+            Vec::new,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("BA_CORE_CYCLES_WORKER"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = custom.path().join("non-exec-custom-worker");
+            fs::write(&non_exec, b"#!/bin/sh\n")?;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+            let err = discover(
+                &bundled,
+                |key| match key {
+                    "BA_CYCLES_WORKER" => Some(non_exec.as_os_str().to_owned()),
+                    _ => None,
+                },
+                Vec::new,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("BA_CYCLES_WORKER"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_ocio_falls_back_from_colocated_to_env_and_bundled() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let custom_worker = root.path().join("custom/alt-cycles-worker");
+        touch(&custom_worker)?;
+        let env_ocio = root.path().join("env-ocio/config.ocio");
+        fs::create_dir_all(env_ocio.parent().unwrap())?;
+        fs::write(&env_ocio, b"ocio-env")?;
+        let bundled_dir = root.path().join("bundled/lib/cycles");
+        let bundled_ocio = bundled_dir.join("colormanagement/config.ocio");
+        fs::create_dir_all(bundled_ocio.parent().unwrap())?;
+        fs::write(&bundled_ocio, b"ocio-bundled")?;
+
+        // Without colocated OCIO, OCIO env var takes precedence over bundled.
+        let found = resolve_ocio_with(
+            &custom_worker,
+            std::slice::from_ref(&bundled_dir),
+            |key| (key == "OCIO").then(|| env_ocio.as_os_str().to_owned()),
+            Vec::new,
+        );
+        assert_eq!(found, Some(env_ocio.clone()));
+
+        // Without colocated OCIO or OCIO env var, bundled lib/cycles OCIO is reused.
+        let found = resolve_ocio_with(
+            &custom_worker,
+            std::slice::from_ref(&bundled_dir),
+            |_| None,
+            Vec::new,
+        );
+        assert_eq!(found, Some(bundled_ocio.clone()));
+
+        // When colocated beside the custom worker, colocated OCIO wins.
+        let colocated = custom_worker
+            .parent()
+            .unwrap()
+            .join("colormanagement/config.ocio");
+        fs::create_dir_all(colocated.parent().unwrap())?;
+        fs::write(&colocated, b"ocio-colocated")?;
+        let found = resolve_ocio_with(
+            &custom_worker,
+            std::slice::from_ref(&bundled_dir),
+            |key| (key == "OCIO").then(|| env_ocio.as_os_str().to_owned()),
+            Vec::new,
+        );
+        assert_eq!(found, Some(fs::canonicalize(&colocated)?));
         Ok(())
     }
 

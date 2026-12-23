@@ -27,7 +27,7 @@ $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
-$bindings = 'baku.blood', 'ba_farm.blood', 'package.blood', 'smoke.blood'
+$bindings = 'baku.blood', 'package.blood', 'smoke.blood'
 $files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
 # As tools/release-build.ps1: the CPython C API is exported undecorated, boost::python mangled.
@@ -177,7 +177,7 @@ try {
         Copy-Item "$target\release\ba_ffi.dll" "$stage\bin\"
         Copy-Item "$target\release\ba_ffi.dll.lib" "$stage\lib\"
         Copy-Item 'crates\ba-ffi\include\baku.h' "$stage\include\"
-        foreach ($file in $bindings) { Copy-Item "crates\ba-ffi\bindings\blood\$file" "$stage\bindings\blood\" }
+        foreach ($file in $bindings) { Copy-Item "bindings\blood\$file" "$stage\bindings\blood\" }
         Copy-Item LICENSE "$stage\"
         if ($cycles) { Copy-Item -LiteralPath $cycles -Destination "$stage\lib\cycles" -Recurse }
         @"

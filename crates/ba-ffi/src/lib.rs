@@ -3,13 +3,48 @@
 //! before releasing the table lock, so concurrent free cannot invalidate them.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod asset;
+mod dynamics;
 mod eval;
+pub mod ext;
 pub mod farm;
+mod film;
 mod fluid;
+pub mod host;
+mod liquid;
+mod model;
+mod motion;
+mod objects;
+mod optics;
+mod passes;
+mod physical;
 mod scene;
+mod shader;
+mod smoke;
+mod spatial;
+mod texture;
+mod vision;
+mod workbench;
 mod worker;
+pub use asset::*;
+pub use dynamics::*;
+pub use ext::*;
 pub use farm::*;
+pub use film::*;
 pub use fluid::*;
+pub use host::*;
+pub use liquid::*;
+pub use model::*;
+pub use objects::*;
+pub use optics::BaLiquidLook;
+pub use passes::*;
+pub use physical::*;
+pub use shader::*;
+pub use smoke::*;
+pub use spatial::*;
+pub use texture::*;
+pub use vision::*;
+pub use workbench::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{
@@ -17,7 +52,6 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
     fs,
-    io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     process::Command,
     ptr::NonNull,
@@ -53,6 +87,7 @@ fn io(e: std::io::Error) -> Failure {
 
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
+    static BASE_DIR: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn set_thread_error(msg: &str) {
@@ -139,6 +174,21 @@ fn pointer<T>(p: *mut T) -> Result<NonNull<T>> {
     }
     NonNull::new(p).ok_or_else(|| invalid("null pointer"))
 }
+// The caller guarantees a readable allocation for the declared length.
+unsafe fn slice<'a, T>(p: *const T, n: usize) -> Result<&'a [T]> {
+    if n == 0 {
+        return Ok(&[]);
+    }
+    if n > isize::MAX as usize / size_of::<T>() {
+        return Err(invalid("slice size overflow"));
+    }
+    unsafe {
+        Ok(std::slice::from_raw_parts(
+            pointer(p.cast_mut())?.as_ptr(),
+            n,
+        ))
+    }
+}
 unsafe fn text(p: *const c_char) -> Result<String> {
     pointer(p.cast_mut())?;
     // SAFETY: caller guarantees a readable NUL-terminated string.
@@ -151,13 +201,43 @@ unsafe fn text(p: *const c_char) -> Result<String> {
     Ok(s.to_owned())
 }
 
+fn resolve_host_path(raw: String) -> String {
+    let p = std::path::Path::new(&raw);
+    if p.is_absolute() {
+        return raw;
+    }
+    BASE_DIR
+        .try_with(|dir| {
+            dir.borrow()
+                .as_ref()
+                .map(|base| base.join(p).to_string_lossy().into_owned())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(raw)
+}
+
+unsafe fn path_text(p: *const c_char) -> Result<String> {
+    Ok(resolve_host_path(unsafe { text(p) }?))
+}
+
+type BonePoseMap = std::collections::BTreeMap<(u32, String, u32), ([f32; 4], Option<[f32; 3]>)>;
+
+#[derive(Clone, Default)]
 struct Document {
+    film: film::Timeline,
     scene: Scene,
     textures: scene::Textures,
     source: Option<Vec<u8>>,
+    ext_states: std::collections::BTreeMap<(String, String), Vec<u8>>,
+    bone_poses: BonePoseMap,
     edited: bool,
+    live_borrowed: bool,
 }
 static SCENES: Table<Document> = table();
+// Writer corner offsets are signed 32-bit, and FFI slices must fit isize.
+const MAX_VERTICES: usize = i32::MAX as usize;
+const MAX_TRIANGLES: usize = MAX_VERTICES / 3;
 
 /// # Safety
 /// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
@@ -165,15 +245,7 @@ static SCENES: Table<Document> = table();
 pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
     boundary(|| {
         let out = pointer(out)?;
-        let id = insert(
-            &SCENES,
-            Document {
-                scene: Scene::default(),
-                textures: scene::Textures::default(),
-                source: None,
-                edited: false,
-            },
-        )?;
+        let id = insert(&SCENES, Document::default())?;
         unsafe { out.write(id) };
         Ok(())
     })
@@ -185,21 +257,8 @@ pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
 pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64) -> BaStatus {
     boundary(|| {
         let out = pointer(out)?;
-        let path = unsafe { text(path) }?;
-        // Bound the source as well as the blend decoder's inflated input.
-        const MAX_SOURCE: u64 = 512 << 20;
-        let file = fs::File::open(&path).map_err(io)?;
-        let info = file.metadata().map_err(io)?;
-        if !info.is_file() || info.len() > MAX_SOURCE {
-            return Err(invalid("expected a blend file of at most 512 MiB"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_SOURCE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > MAX_SOURCE {
-            return Err(invalid("blend input exceeds 512 MiB"));
-        }
+        let path = unsafe { path_text(path) }?;
+        let bytes = fs::read(&path).map_err(io)?;
         let mut textures = scene::Textures::default();
         let base = std::path::Path::new(&path)
             .parent()
@@ -209,10 +268,14 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
         let id = insert(
             &SCENES,
             Document {
+                film: film::Timeline::default(),
                 scene,
                 textures,
                 source: Some(bytes),
+                ext_states: Default::default(),
+                bone_poses: Default::default(),
                 edited: false,
+                live_borrowed: false,
             },
         )?;
         unsafe { out.write(id) };
@@ -225,18 +288,32 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) -> BaStatus {
     boundary(|| {
-        let path = unsafe { text(path) }?;
+        let path = unsafe { path_text(path) }?;
         with(&SCENES, scene, |doc| {
             if !doc.edited
                 && let Some(bytes) = &doc.source
             {
                 return fs::write(path, bytes).map_err(io);
             }
-            if !doc.textures.assets.0.is_empty() {
-                return Err(engine("edited image textures require BSG1 export"));
-            }
-            let bytes = doc
+            let mut snapshot = doc
+                .film
+                .sample(&doc.scene, doc.film.frame)?
                 .scene
+                .into_owned();
+            let mut index = 0;
+            snapshot.meshes.retain(|_| {
+                let keep = !doc.film.hidden.contains(&index);
+                index += 1;
+                keep
+            });
+            if snapshot.meshes.iter().any(|o| o.name.len() > 63)
+                || snapshot.materials.iter().any(|m| m.name.len() > 63)
+            {
+                return Err(invalid(
+                    "snapshot names must fit the writer's 63-byte ID field",
+                ));
+            }
+            let bytes = snapshot
                 .encode(ba_blend::Compression::Raw)
                 .map_err(engine)?;
             fs::write(path, bytes).map_err(io)
@@ -248,7 +325,18 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
 /// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_free(scene: u64) -> BaStatus {
-    boundary(|| remove(&SCENES, scene))
+    boundary(|| {
+        with(&SCENES, scene, |doc| {
+            if doc.live_borrowed {
+                return Err((
+                    BaStatus::InvalidHandle,
+                    "cannot free the host session's live scene".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        remove(&SCENES, scene)
+    })
 }
 
 /// # Safety
@@ -266,10 +354,10 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
     boundary(|| {
         let out = pointer(mesh_id)?;
         let name = unsafe { text(name) }?;
-        if name.len() > 63
-            || matches!(name.as_str(), "Camera" | "Light")
-            || !(3..=8_000_000).contains(&vertex_count)
-            || !(1..=8_000_000).contains(&triangle_count)
+        if matches!(name.as_str(), "Camera" | "Light")
+            || !(3..=MAX_VERTICES).contains(&vertex_count)
+            || !(1..=MAX_TRIANGLES).contains(&triangle_count)
+            || vertex_count.max(triangle_count) > isize::MAX as usize / 12
         {
             return Err(invalid("invalid mesh name or counts"));
         }
@@ -277,7 +365,11 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
         pointer(indices.cast_mut())?;
         with(&SCENES, scene, |doc| {
             let meshes = &mut doc.scene.meshes;
-            if meshes.iter().any(|m| m.name == name) {
+            if meshes
+                .iter()
+                .enumerate()
+                .any(|(i, m)| !doc.film.hidden.contains(&(i as u32)) && m.name == name)
+            {
                 return Err(invalid("duplicate mesh name"));
             }
             // SAFETY: both lengths bounded above; arrays are borrowed for this call only.
@@ -299,6 +391,7 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
                 ..Default::default()
             };
             let id = u32::try_from(meshes.len()).map_err(|_| invalid("too many meshes"))?;
+            doc.film.smooth.insert(id, model::AUTO);
             meshes.push(MeshObject {
                 name,
                 geometry,
@@ -306,6 +399,133 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
             });
             doc.edited = true;
             unsafe { out.write(id) };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
+/// `xyz` has `xyz_len` floats (multiple of 3). `normals` is optional (`normals_len == 0`
+/// clears custom normals; otherwise `xyz_len` for per-vertex or `corner_count * 3` for
+/// per-corner normals). `indices` is optional (`indices_len == 0` preserves existing
+/// topology, UVs, and material assignment).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_update_mesh(
+    scene: u64,
+    mesh_id: u32,
+    xyz: *const f32,
+    xyz_len: usize,
+    normals: *const f32,
+    normals_len: usize,
+    indices: *const u32,
+    indices_len: usize,
+) -> BaStatus {
+    boundary(|| {
+        if xyz_len < 9 || !xyz_len.is_multiple_of(3) {
+            return Err(invalid("xyz_len must be a multiple of 3 and >= 9"));
+        }
+        let vertex_count = xyz_len / 3;
+        if vertex_count > MAX_VERTICES || vertex_count > isize::MAX as usize / 12 {
+            return Err(invalid("vertex count out of range"));
+        }
+        let positions = unsafe { slice(xyz.cast::<[f32; 3]>(), vertex_count)? };
+        if positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("nonfinite vertex position"));
+        }
+        let new_tris = if indices_len > 0 {
+            if !indices_len.is_multiple_of(3) {
+                return Err(invalid("indices_len must be a multiple of 3"));
+            }
+            let tri_count = indices_len / 3;
+            if tri_count > MAX_TRIANGLES || tri_count > isize::MAX as usize / 12 {
+                return Err(invalid("triangle count out of range"));
+            }
+            let tris = unsafe { slice(indices.cast::<[u32; 3]>(), tri_count)? };
+            if tris.iter().any(|&[a, b, c]| {
+                a == b || a == c || b == c || a.max(b).max(c) as usize >= vertex_count
+            }) {
+                return Err(invalid("invalid or degenerate triangle index"));
+            }
+            Some(tris)
+        } else {
+            None
+        };
+        let custom_normals = if normals_len > 0 {
+            if !normals_len.is_multiple_of(3) {
+                return Err(invalid("normals_len must be a multiple of 3"));
+            }
+            let n_count = normals_len / 3;
+            let norms = unsafe { slice(normals.cast::<[f32; 3]>(), n_count)? };
+            if norms.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(invalid("nonfinite normal"));
+            }
+            Some(norms)
+        } else {
+            None
+        };
+        with(&SCENES, scene, |doc| {
+            if doc.film.hidden.contains(&mesh_id) {
+                return Err(invalid("cannot update removed mesh"));
+            }
+            let mesh = doc
+                .scene
+                .meshes
+                .get_mut(mesh_id as usize)
+                .ok_or_else(|| invalid("mesh index"))?;
+            let corner_count = if let Some(tris) = new_tris {
+                tris.len() * 3
+            } else {
+                if mesh
+                    .geometry
+                    .corner_verts
+                    .iter()
+                    .any(|&v| v < 0 || v as usize >= vertex_count)
+                {
+                    return Err(invalid(
+                        "existing topology references vertex outside updated xyz buffer",
+                    ));
+                }
+                mesh.geometry.corner_verts.len()
+            };
+            let parsed_normals = if let Some(norms) = custom_normals {
+                if norms.len() == vertex_count {
+                    Some((false, norms.to_vec()))
+                } else if norms.len() == corner_count {
+                    Some((true, norms.to_vec()))
+                } else {
+                    return Err(invalid(
+                        "normals_len must match xyz_len (per-vertex) or corner_count * 3 (per-corner)",
+                    ));
+                }
+            } else {
+                None
+            };
+            mesh.geometry.positions = positions.to_vec();
+            if let Some(tris) = new_tris {
+                let tri_count = tris.len();
+                let new_corners: Vec<i32> = tris.iter().flatten().map(|&i| i as i32).collect();
+                let new_offsets: Vec<i32> = (0..=tri_count).map(|i| (3 * i) as i32).collect();
+                if mesh.geometry.uvs.len() != new_corners.len() {
+                    mesh.geometry.uvs.clear();
+                }
+                if mesh.geometry.material_indices.len() != tri_count {
+                    if let Some(&first_mat) = mesh.geometry.material_indices.first() {
+                        mesh.geometry.material_indices = vec![first_mat; tri_count];
+                    } else {
+                        mesh.geometry.material_indices.clear();
+                    }
+                }
+                mesh.geometry.corner_verts = new_corners;
+                mesh.geometry.face_offsets = new_offsets;
+                mesh.geometry.edges.clear();
+            }
+            if let Some(norms) = parsed_normals {
+                doc.film.custom_normals.insert(mesh_id, norms);
+            } else {
+                doc.film.custom_normals.remove(&mesh_id);
+            }
+            doc.edited = true;
             Ok(())
         })
     })
@@ -360,6 +580,11 @@ pub unsafe extern "C" fn ba_geonodes_eval(
     boundary(|| {
         let matrix = unsafe { pointer(matrix.cast_mut().cast::<[f32; 16]>())?.read() };
         with(&SCENES, scene, |doc| {
+            if doc.film.objects.bound(mesh_id) {
+                return Err(invalid(
+                    "evaluate geometry before binding attributes, morphs, curves or cloth",
+                ));
+            }
             eval::geonodes(&mut doc.scene, mesh_id as usize, matrix, subdivision_levels)
                 .map_err(engine)?;
             doc.edited = true;
@@ -405,13 +630,12 @@ pub unsafe extern "C" fn ba_scene_export_bsg1(
     samples: u32,
 ) -> BaStatus {
     boundary(|| {
-        let (descriptor, arena) = unsafe { (text(descriptor)?, text(arena)?) };
+        let (descriptor, arena) = unsafe { (path_text(descriptor)?, path_text(arena)?) };
         if descriptor == arena {
             return Err(invalid("descriptor and arena must differ"));
         }
         let (d, a) = with(&SCENES, scene, |doc| {
-            scene::export_with_textures(&doc.scene, &doc.textures, width, height, samples)
-                .map_err(engine)
+            doc.export(doc.film.frame, width, height, samples)
         })?;
         fs::write(arena, a).map_err(io)?;
         fs::write(descriptor, d).map_err(io)
@@ -465,10 +689,10 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         let options = unsafe { pointer(options.cast_mut())?.read() };
         let (worker, descriptor, arena, out, device) = unsafe {
             (
-                worker::requested(worker)?,
-                text(descriptor)?,
-                text(arena)?,
-                text(out_exr)?,
+                worker::requested(worker)?.map(resolve_host_path),
+                path_text(descriptor)?,
+                path_text(arena)?,
+                path_text(out_exr)?,
                 text(device)?,
             )
         };
@@ -506,7 +730,7 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
             args.push("--transparent-film".to_owned());
         }
         if let Some(index) = options.holdout_object_id.checked_sub(1) {
-            if index >= 4096 || !passes.split(',').any(|p| p == "holdout") {
+            if index > u32::MAX as u64 || !passes.split(',').any(|p| p == "holdout") {
                 return Err(invalid("expected a scene mesh ID + 1 and the holdout AOV"));
             }
             let entity = scene::id(3, index as usize);
@@ -527,6 +751,9 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         Ok(())
     })
 }
+#[cfg(test)]
+mod sdk_complete_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

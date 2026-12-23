@@ -26,6 +26,10 @@ pub mod state;
 mod tests;
 
 pub use ba_core::dom::NativeEngine;
+
+pub fn ba_imaging_decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    ba_imaging::decode_rgba8(bytes)
+}
 pub use native_core_ops::checkpoint;
 
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -172,6 +176,9 @@ impl HandlerRegistry {
         if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
             return Some(crate::native_core_ops::spatial::visual_diff::handle);
         }
+        if cmd == "script.run_blood" {
+            return Some(crate::handlers::blood::handle);
+        }
         self.handlers.get(cmd).copied()
     }
 
@@ -201,6 +208,23 @@ impl HandlerRegistry {
         if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
             let clean = crate::native_core_ops::spatial::visual_diff::validate(params)?;
             let (_, params) = handlers::jobs::extract_job_options(&clean);
+            return Ok(Admitted {
+                cmd: cmd.to_string(),
+                params,
+                queued_at: None,
+            });
+        }
+        if cmd == "script.run_blood" {
+            let clean = crate::handlers::blood::validate(params)?;
+            let (_, params) = handlers::jobs::extract_job_options(&clean);
+            return Ok(Admitted {
+                cmd: cmd.to_string(),
+                params,
+                queued_at: None,
+            });
+        }
+        if crate::handlers::ext_v2::is_ext_v2_command(cmd) {
+            let (_, params) = handlers::jobs::extract_job_options(params);
             return Ok(Admitted {
                 cmd: cmd.to_string(),
                 params,
@@ -269,6 +293,39 @@ impl HandlerRegistry {
                 registered_commands: &self.names,
             };
             let val = crate::native_core_ops::spatial::visual_diff::handle(&mut ctx, &clean_params)?;
+            ctx.state.command_count += 1;
+            return Ok(val);
+        }
+        if crate::handlers::ext_v2::is_ext_v2_command(cmd) {
+            let clean_params = admitted.params.clone();
+            let handler = self.handlers.get(cmd).copied().ok_or_else(|| {
+                CommandError::new(ErrorCode::UnknownCommand, format!("Unknown command '{cmd}'"))
+            })?;
+            let mut ctx = CommandContext {
+                engine,
+                state,
+                config,
+                registry: specs,
+                registered_commands: &self.names,
+            };
+            let val = handler(&mut ctx, &clean_params)?;
+            ctx.state.command_count += 1;
+            return Ok(val);
+        }
+        if cmd == "script.run_blood" {
+            let clean_params = admitted.params.clone();
+            let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
+            let mut ctx = CommandContext {
+                engine,
+                state,
+                config,
+                registry: specs,
+                registered_commands: &self.names,
+            };
+            let val = handlers::gpu::run_command(gpu, || {
+                crate::handlers::blood::handle(&mut ctx, &clean_params)
+            })?;
+            let _ = take_dirty_override();
             ctx.state.command_count += 1;
             return Ok(val);
         }
@@ -447,6 +504,10 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("script.run", "root"),
     ("session.open", "path"),
     ("session.save", "path"),
+    ("spatial.lasso", "cam_meta"),
+    ("spatial.lasso", "image"),
+    ("spatial.lasso", "out_crop"),
+    ("spatial.lasso", "scene"),
     ("texture.delight", "image"),
     ("texture.delight", "out"),
     ("texture.extract", "image"),

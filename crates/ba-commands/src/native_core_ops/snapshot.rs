@@ -388,6 +388,8 @@ fn restore_to(
     let objects = engine.file_open_copy(&path).map_err(|e| {
         shim(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
     })?;
+    engine.stop_renderer();
+    crate::render_executor::reset();
     // A copy of a scene without a file reports the path it recorded; the session keeps its own
     // (empty when it has none).
     engine
@@ -407,6 +409,7 @@ fn restore_to(
     state.restore_access(access);
 
     state.metal_tile_cap = None;
+    state.replica_sync = None;
     // What the replaced scene read from disk is not what the snapshot's scene reads.
     state.inputs = Default::default();
     state.current_snapshot = Some(name.to_string());

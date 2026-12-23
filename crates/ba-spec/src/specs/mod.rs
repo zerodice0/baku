@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod asset;
 pub mod bake;
 pub mod bulk;
@@ -37,9 +38,14 @@ pub(crate) fn command(name: &str) -> Option<&'static CommandSpec> {
     let prefix = name.split_once('.')?.0;
     let candidates = match prefix {
         "session" => family!(|| normalize(session::specs())),
+        "anim" | "rig" => family!(|| normalize(anim::specs())),
         "snapshot" => family!(|| normalize(snapshot::specs())),
         "scene" if name == "scene.lint" => family!(|| normalize(vec![spatial::lint_spec()])),
-        "spatial" => family!(|| normalize(vec![spatial::clearance_spec(), spatial::section_spec()])),
+        "spatial" => family!(|| normalize(vec![
+            spatial::clearance_spec(),
+            spatial::section_spec(),
+            spatial::lasso_spec(),
+        ])),
         _ if prefix == "camera" || name == "scene.overlaps" => {
             family!(|| normalize(spatial::specs()))
         }
@@ -89,6 +95,7 @@ pub fn script_functions() -> Vec<CommandSpec> {
 pub fn all_specs() -> Vec<CommandSpec> {
     let mut out = Vec::new();
     out.extend(session::specs());
+    out.extend(anim::specs());
     out.extend(snapshot::specs());
     out.extend(scene::specs());
     out.extend(config::specs());

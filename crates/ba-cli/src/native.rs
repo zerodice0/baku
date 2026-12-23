@@ -344,7 +344,8 @@ fn worker_status() -> Value {
     }
 }
 
-const NO_WORKER: &str = "no ba-cycles-worker is installed for the CLI; the render requires ba-daemon";
+const NO_WORKER: &str =
+    "no ba-cycles-worker is installed for the CLI; the render requires ba-daemon";
 
 // This is a CLI-only lightmap job. bake.maps is a different (high-to-low
 // projection) operation; never reinterpret one as the other on fallback.
@@ -408,6 +409,9 @@ pub fn bake_spec() -> ba_spec::CommandSpec {
             "margin":{"type":"integer","minimum":0,"maximum":16384},
             "device":{"type":"string","enum":["AUTO","GPU","CPU","METAL","OPTIX","CUDA","HIP","ONEAPI"]},
             "pass_filter":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string","enum":["DIRECT","INDIRECT","COLOR"]}}]},
+            "pass_direct":{"type":"boolean"},
+            "pass_indirect":{"type":"boolean"},
+            "pass_color":{"type":"boolean"},
             "uv_map":{"type":"string","minLength":1},
             "uv_layer":{"type":"string","minLength":1},
             "uv":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},
@@ -438,8 +442,15 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         "script.run" => Requirement::PureScript,
         "mesh.boolean" => Requirement::SampledGeometry,
         "mesh.from_buffers" | "mesh.compare" => Requirement::MeshStack,
-        "mesh.inspect" | "scene.lint" | "scene.inspect" | "scene.object_inspect"
-        | "scene.validate" | "scene.overlaps" | "spatial.clearance" | "camera.fit"
+        "mesh.inspect"
+        | "scene.lint"
+        | "scene.inspect"
+        | "scene.object_inspect"
+        | "scene.validate"
+        | "scene.overlaps"
+        | "spatial.clearance"
+        | "spatial.lasso"
+        | "camera.fit"
         | "camera.project" => Requirement::EvaluatedScene,
         "snapshot.save" | "snapshot.diff" | "snapshot.restore" | "snapshot.list" => {
             Requirement::NativeSnapshot
@@ -540,11 +551,26 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             }
             Ok(value)
         }
-        "scene.inspect" | "scene.object_inspect" | "scene.validate" | "scene.overlaps"
-        | "spatial.clearance" | "mesh.compare" | "camera.fit" | "camera.project"
-        | "snapshot.save" | "snapshot.diff" | "snapshot.restore" | "snapshot.list"
-        | "render.contact_sheet" | "asset.import" | "cloth.presets" | "fluid.presets"
-        | "cloth.solve" | "fluid.solve" | "rigid.solve" => ops::dispatch(dir, cmd, p),
+        "scene.inspect"
+        | "scene.object_inspect"
+        | "scene.validate"
+        | "scene.overlaps"
+        | "spatial.clearance"
+        | "spatial.lasso"
+        | "mesh.compare"
+        | "camera.fit"
+        | "camera.project"
+        | "snapshot.save"
+        | "snapshot.diff"
+        | "snapshot.restore"
+        | "snapshot.list"
+        | "render.contact_sheet"
+        | "asset.import"
+        | "cloth.presets"
+        | "fluid.presets"
+        | "cloth.solve"
+        | "fluid.solve"
+        | "rigid.solve" => ops::dispatch(dir, cmd, p),
         "script.run" => script::run(dir, p),
         _ => ba_native_script::execute(dir, cmd, p),
     }
@@ -898,7 +924,7 @@ fn move_to_daemon(g: &Globals, dir: &Path, reason: &str) -> Result<()> {
         checkpoint.persist(&stored)?;
         stored.clone()
     };
-    let mut manager = session::Paths::resolve(g.runtime_dir.as_deref()).manager();
+    let mut manager = session::Paths::from_globals(g).manager();
     if name != ba_supervisor::DEFAULT_SESSION {
         manager.daemon = manager.daemon.env("BAKU_AUTO_SESSION", &name);
     }
@@ -982,8 +1008,7 @@ pub fn handoff_core_session_to_daemon(
             "{reason}; --no-start prevents starting ba-daemon"
         )));
     }
-    move_to_daemon(&selected, &dir, reason)
-        .map_err(|e| CliError::internal(format!("{e:#}")))?;
+    move_to_daemon(&selected, &dir, reason).map_err(|e| CliError::internal(format!("{e:#}")))?;
     Ok(())
 }
 
@@ -998,8 +1023,7 @@ fn retire(dir: &Path) -> Result<()> {
 fn library_loaded(info: &Value) -> bool {
     match info.get("build") {
         Some(build) => {
-            build["lib"].as_str().is_none_or(|lib| !lib.is_empty())
-                || !build["lib_patch"].is_null()
+            build["lib"].as_str().is_none_or(|lib| !lib.is_empty()) || !build["lib_patch"].is_null()
         }
         None => info["libbaku_loaded"] != false,
     }
@@ -1116,6 +1140,52 @@ fn route(
     }
     let root = session::runtime_root(g);
     let dir = directory_at(&root, &name);
+    let unowned = || -> Result<bool> {
+        Ok(store::owner(&dir)? == store::Owner::None && !reserved_at(&root, &name)?)
+    };
+    let standalone_lasso = cmd == "spatial.lasso" && !g.daemon && g.request_key.is_none() && {
+        let has_scene = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+        if has_scene(&p["scene"]) {
+            true
+        } else if !g.has_explicit_session() {
+            let sidecar_has_scene = |path: &Path| -> bool {
+                fs::read(path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|sidecar| has_scene(&sidecar["scene_path"]))
+            };
+            let from_meta = match p.get("cam_meta") {
+                Some(Value::Object(map)) => map.get("scene_path").is_some_and(has_scene),
+                Some(Value::String(s)) if !s.trim().is_empty() => sidecar_has_scene(Path::new(s)),
+                _ => p["image"]
+                    .as_str()
+                    .and_then(|img| ba_core::cam_sidecar::discover_cam_sidecar(Path::new(img)))
+                    .is_some_and(|sc| sidecar_has_scene(&sc)),
+            };
+            from_meta || unowned()?
+        } else {
+            unowned()?
+        }
+    };
+    if standalone_lasso {
+        return match ba_core::lasso::run_standalone_lasso(p, None) {
+            Ok(value) => {
+                output::print_json(&value, g.pretty);
+                Ok(0)
+            }
+            Err(err) => {
+                let mut cli_err = CliError::new(err.code.as_str(), err.message);
+                if let Some(hint) = err.fix_hint {
+                    cli_err = cli_err.with_hint(hint);
+                }
+                if let Some(details) = err.details {
+                    cli_err = cli_err.with_details(details);
+                }
+                output::print_error(&cli_err, g.pretty);
+                Ok(cli_err.exit)
+            }
+        };
+    }
     if (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
         && !dir.exists()
     {
@@ -1129,9 +1199,6 @@ fn route(
     if g.request_key.is_some() && !matches!(cmd, "session.open" | "session.reset") {
         return serve("--request-key only applies to session.open and session.reset");
     }
-    let unowned = || -> Result<bool> {
-        Ok(store::owner(&dir)? == store::Owner::None && !reserved_at(&root, &name)?)
-    };
     if !g.daemon && !status && !g.native && cmd == "session.ping" && unowned()? {
         return serve("a daemon metadata probe requires ba-daemon");
     }

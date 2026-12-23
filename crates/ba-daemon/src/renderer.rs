@@ -744,6 +744,7 @@ impl Replica {
                 revision,
                 digest,
                 routing: expected,
+                document_path,
             } => {
                 self.revision = None;
                 let path = dir.join(".render.blend");
@@ -755,7 +756,9 @@ impl Replica {
                         json!(format!("{got:016x}")),
                     ));
                 }
-                self.engine.file_open_copy(&path).map_err(failure)?;
+                self.engine
+                    .file_open_copy_with_home(&path, document_path.as_deref())
+                    .map_err(failure)?;
                 verify_routing(&expected, &routing(&self.engine))?;
                 crate::actor::trim_heap();
                 self.state.shot_tiles = Default::default();
@@ -764,6 +767,20 @@ impl Replica {
                     &dir.join(".render-pixels"),
                 )?;
                 (revision, None)
+            }
+            Scene::Patch(delta) => {
+                if self.revision != Some(delta.base_revision) {
+                    self.revision = None;
+                    return Ok(Message::NeedBase);
+                }
+                self.engine
+                    .frame_set_subframe(delta.frame, delta.subframe)
+                    .map_err(failure)?;
+                if verify_routing(&delta.routing, &routing(&self.engine)).is_err() {
+                    self.revision = None;
+                    return Ok(Message::NeedBase);
+                }
+                (delta.revision, Some(1))
             }
         };
         self.revision = Some(rev);
@@ -1129,8 +1146,8 @@ pub fn serve() -> Result<(), String> {
         if watcher.lost() {
             return Err(failure("author exited during admission"));
         }
-        let runtime = crate::cycles_runtime_dir().map_err(gpu_unavailable)?;
-        let worker = runtime.join(crate::CYCLES_WORKER_EXE);
+        let runtime = crate::cycles_runtime().map_err(gpu_unavailable)?;
+        let worker = runtime.worker;
         let probe = probe_worker_for_device(&worker, &cfg.cycles_device)?;
         let mut engine = NativeEngine::init_default(true).map_err(failure)?;
         let active_device = if cfg.cycles_device.trim().eq_ignore_ascii_case("CPU") {
@@ -1341,6 +1358,7 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
                 revision: 1,
                 digest: 0,
                 routing: vec![],
+                document_path: None,
             },
             scratch: "scratch".into(),
             config: BaConfig {

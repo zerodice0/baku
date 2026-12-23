@@ -4,8 +4,8 @@
 //! lights are nodes of their own; motion is one animation stack per
 //! animation, keyed or baked once a frame.
 use super::model::{
-    Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model, Morph, Motion, Projection,
-    Rig, Skin, Target, Texture, Weights, matrix, z_up_to_y_up,
+    BoneMotion, Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model, Morph, MorphMotion,
+    MorphTarget, Motion, Projection, Rig, Skin, Target, Texture, Weights, matrix, z_up_to_y_up,
 };
 use glam::{DMat4, Mat4};
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::path::Path;
 use ufbx_write::{
     AnimLayer, AnimStack, AttributeMapping, BLENDER_COMPAT_CREATOR, BlendChannel, BoneType,
     CoordinateAxes, CoordinateAxis, FBX_VERSION_7400, KEYFRAME_LINEAR, KTIME_SECOND, LightDecay,
-    LightType, MaterialType, Matrix, Node, PropType, Scene, SkinningType, Vec2, Vec3,
+    LightType, MaterialType, Matrix, Node, PropType, Scene, SkinningType, TimeMode, Vec2, Vec3, Vec4,
 };
 
 #[cfg(test)]
@@ -584,6 +584,9 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
 
 /// [`write`], with the frame rate the model's motions are keyed at.
 pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
+    if !(fps.is_finite() && fps > 0.) {
+        return Err("the frame rate is not positive".into());
+    }
     let mut fbx = Scene::new(true)?;
     fbx.set_coordinate_axes(CoordinateAxes {
         right: CoordinateAxis::PositiveX,
@@ -591,6 +594,21 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
         front: CoordinateAxis::PositiveZ,
     });
     fbx.set_unit_scale_factor(1.0);
+    let time_mode = if (fps - 24.0).abs() < 1e-3 {
+        TimeMode::Fps24
+    } else if (fps - 25.0).abs() < 1e-3 {
+        TimeMode::Pal
+    } else if (fps - 30.0).abs() < 1e-3 {
+        TimeMode::Fps30
+    } else if (fps - 60.0).abs() < 1e-3 {
+        TimeMode::Fps60
+    } else {
+        TimeMode::Custom
+    };
+    fbx.set_time_mode(time_mode);
+    if matches!(time_mode, TimeMode::Custom) {
+        fbx.set_custom_frame_rate(fps);
+    }
     fbx.set_save_info("", "Baku", "Baku", "5.3.0")?;
     // Each image is embedded once, under a file name its bytes can be saved as.
     let mut videos = Vec::with_capacity(model.textures.len());
@@ -654,6 +672,8 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
             corners: source.corners.clone(),
             normals: source.normals.clone(),
             uvs: source.uvs.clone(),
+            extra_uvs: source.extra_uvs.clone(),
+            colors: source.colors.clone(),
             ..Mesh::named("")
         };
         mesh.bake();
@@ -684,6 +704,44 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
                 })
                 .collect();
             fbx.mesh_set_uvs(data, 0, "UVMap", &uvs, AttributeMapping::PolygonVertex);
+        }
+        for (uv_ch, (uv_name, uv_vals)) in mesh.extra_uvs.iter().enumerate() {
+            if uv_vals.len() == mesh.corners.len() {
+                let uvs: Vec<Vec2> = uv_vals
+                    .iter()
+                    .map(|uv| Vec2 {
+                        x: f64::from(uv[0]),
+                        y: f64::from(uv[1]),
+                    })
+                    .collect();
+                fbx.mesh_set_uvs(
+                    data,
+                    (uv_ch + 1) as i32,
+                    uv_name,
+                    &uvs,
+                    AttributeMapping::PolygonVertex,
+                );
+            }
+        }
+        for (col_ch, (col_name, col_vals)) in mesh.colors.iter().enumerate() {
+            if col_vals.len() == mesh.corners.len() {
+                let cols: Vec<Vec4> = col_vals
+                    .iter()
+                    .map(|c| Vec4 {
+                        x: f64::from(c[0]),
+                        y: f64::from(c[1]),
+                        z: f64::from(c[2]),
+                        w: f64::from(c[3]),
+                    })
+                    .collect();
+                fbx.mesh_set_colors(
+                    data,
+                    col_ch as i32,
+                    col_name,
+                    &cols,
+                    AttributeMapping::PolygonVertex,
+                );
+            }
         }
         // A node lists each material once, in the order faces first use it.
         if source.slots.iter().any(Option::is_some) {
@@ -735,9 +793,6 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
     }
     for (index, light) in model.lights.iter().enumerate() {
         nodes.insert(Target::Light(index), write_light(&mut fbx, light)?);
-    }
-    if !(fps.is_finite() && fps > 0.) {
-        return Err("the frame rate is not positive".into());
     }
     write_motions(&mut fbx, model, &nodes, &rig_nodes, &morphs, fps)?;
     fbx.prepare(false);
@@ -855,6 +910,14 @@ fn bind(mesh: &mut Mesh, bound: &[DMat4], unheld: DMat4) -> Result<(), String> {
         let turned = blend.transform_vector3(glam::DVec3::from(normal.map(f64::from)));
         *normal = turned.normalize_or_zero().as_vec3().to_array();
     }
+    for target in &mut mesh.morph_targets {
+        for (delta, blend) in target.deltas.iter_mut().zip(&blends) {
+            *delta = blend
+                .transform_vector3(glam::DVec3::from(delta.map(f64::from)))
+                .as_vec3()
+                .to_array();
+        }
+    }
     mesh.transform = IDENTITY;
     Ok(())
 }
@@ -957,14 +1020,39 @@ fn read_skin(
         .collect();
     Ok((skin, weights, bound))
 }
-/// Bake each animation stack to the world transform of every object it moves,
+/// Bake each animation stack to the world transform of every object, bone and morph channel it moves,
 /// once a frame.
+#[allow(clippy::too_many_arguments)]
 fn read_motions(
     scene: &ufbx::Scene,
     placed: &[(usize, Target)],
+    bone_refs: &[(u32, usize, usize)],
+    morph_refs: &[(u32, usize, usize)],
     fps: f64,
     model: &mut Model,
 ) -> Result<(), String> {
+    // Map element_id -> index in scene.nodes and scene.blend_channels
+    let node_by_id: HashMap<u32, usize> = scene
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.element.element_id, i))
+        .collect();
+    let chan_by_id: HashMap<u32, usize> = scene
+        .blend_channels
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.element.element_id, i))
+        .collect();
+    let resolved_bones: Vec<(usize, usize, usize)> = bone_refs
+        .iter()
+        .filter_map(|&(eid, skin, joint)| node_by_id.get(&eid).map(|&ni| (ni, skin, joint)))
+        .collect();
+    let resolved_morphs: Vec<(usize, usize, usize)> = morph_refs
+        .iter()
+        .filter_map(|&(eid, mesh, target)| chan_by_id.get(&eid).map(|&ci| (ci, mesh, target)))
+        .collect();
+
     for stack in scene.anim_stacks.iter() {
         let name: &str = stack.element.name.as_ref();
         let (begin, end) = (stack.time_begin, stack.time_end);
@@ -978,6 +1066,8 @@ fn read_motions(
         i32::try_from(last)
             .map_err(|_| format!("animation '{name}' ends outside the frame range"))?;
         let mut series: Vec<Vec<[f32; 12]>> = vec![Vec::new(); placed.len()];
+        let mut bone_series: Vec<Vec<[f32; 12]>> = vec![Vec::new(); resolved_bones.len()];
+        let mut morph_series: Vec<Vec<f32>> = vec![Vec::new(); resolved_morphs.len()];
         for frame in first..=last {
             let pose = ufbx::evaluate_scene(
                 scene,
@@ -1000,6 +1090,16 @@ fn read_motions(
                     Target::Mesh(_) => &node.geometry_to_world,
                     Target::Camera(_) | Target::Light(_) => &node.node_to_world,
                 }));
+            }
+            for (&(node_idx, _, _), transforms) in resolved_bones.iter().zip(&mut bone_series) {
+                if let Some(node) = pose.nodes.get(node_idx) {
+                    transforms.push(affine(&node.node_to_world));
+                }
+            }
+            for (&(chan_idx, _, _), weights) in resolved_morphs.iter().zip(&mut morph_series) {
+                if let Some(ch) = pose.blend_channels.get(chan_idx) {
+                    weights.push(ch.weight as f32);
+                }
             }
         }
         let index = model.animations.len();
@@ -1024,6 +1124,43 @@ fn read_motions(
                 });
             }
         }
+        for (&(_, skin, joint), transforms) in resolved_bones.iter().zip(bone_series) {
+            if transforms.len() < 2 || transforms.iter().flatten().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let still = transforms.windows(2).all(|pair| {
+                pair[0]
+                    .iter()
+                    .zip(pair[1])
+                    .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.))
+            });
+            if !still {
+                moved = true;
+                model.bone_motions.push(BoneMotion {
+                    animation: index,
+                    skin,
+                    joint,
+                    first_frame,
+                    transforms,
+                });
+            }
+        }
+        for (&(_, mesh, target), weights) in resolved_morphs.iter().zip(morph_series) {
+            if weights.len() < 2 || weights.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let still = weights.windows(2).all(|pair| (pair[0] - pair[1]).abs() <= 1e-5);
+            if !still {
+                moved = true;
+                model.morph_motions.push(MorphMotion {
+                    animation: index,
+                    mesh,
+                    target,
+                    first_frame,
+                    weights,
+                });
+            }
+        }
         if moved {
             model.animations.push(if name.is_empty() {
                 format!("Animation_{index}")
@@ -1034,6 +1171,7 @@ fn read_motions(
     }
     Ok(())
 }
+
 /// Read every mesh instance of a binary or ASCII FBX file.
 pub fn read(bytes: &[u8]) -> Result<Model, String> {
     read_at(bytes, 24.)
@@ -1041,6 +1179,15 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
 
 /// [`read`], with the frame rate the file's animation is baked at.
 pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
+    read_at_with(bytes, fps, &|_| None)
+}
+
+/// [`read_at`], with a relative file loader for external disk textures beside the FBX.
+pub fn read_at_with(
+    bytes: &[u8],
+    fps: f64,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Model, String> {
     // Blender's camera and light look down -Z with +Y up.
     let optic_axes = ufbx::CoordinateAxes {
         right: ufbx::CoordinateAxis::PositiveX,
@@ -1072,7 +1219,23 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
         if let Some((_, index)) = embedded.iter().find(|(known, _)| *known == id) {
             return Some(*index);
         }
-        let bytes: &[u8] = texture.content.as_ref();
+        let embedded_bytes: &[u8] = texture.content.as_ref();
+        let rel_file: &str = texture.relative_filename.as_ref();
+        let full_file: &str = texture.filename.as_ref();
+        let ext_bytes: Option<Vec<u8>> = if embedded_bytes.is_empty() {
+            let candidates = [
+                rel_file,
+                rel_file.rsplit(['/', '\\']).next().unwrap_or(""),
+                full_file.rsplit(['/', '\\']).next().unwrap_or(""),
+            ];
+            candidates
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .find_map(load)
+        } else {
+            None
+        };
+        let bytes: &[u8] = ext_bytes.as_deref().unwrap_or(embedded_bytes);
         // A TIFF is kept as the PNG a document's image can be read from.
         let converted = super::image::is_tiff(bytes)
             .then(|| super::image::tiff_to_png(bytes).ok())
@@ -1156,6 +1319,9 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
             .position(|other| other.element.element_id == material.element.element_id)
     };
     let mut placed: Vec<(usize, Target)> = Vec::new();
+    let mut bone_refs: Vec<(u32, usize, usize)> = Vec::new();
+    let mut morph_refs: Vec<(u32, usize, usize)> = Vec::new();
+    let mut skins_by_bones: HashMap<Vec<u32>, usize> = HashMap::new();
     for (node_index, node) in scene.nodes.iter().enumerate() {
         if let Some(target) = read_optics(node, node_index, &mut model) {
             placed.push((node_index, target));
@@ -1211,21 +1377,122 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
                 *slot = (*slot).min(last);
             }
         }
-        if mesh.face_count() > 0 {
-            if let Some(deformer) = source.skin_deformers.iter().next()
-                && deformer.clusters.iter().any(|c| c.bone_node.is_some())
-            {
-                let (skin, weights, bound) = read_skin(&mesh.name, deformer, mesh.positions.len())?;
-                mesh.skin = Some(model.skins.len());
-                mesh.weights = weights;
-                bind(&mut mesh, &bound, dmat(&node.geometry_to_world))?;
-                model.skins.push(skin);
-            } else {
-                // A skinned mesh is placed by its joints, not by its node.
-                placed.push((node_index, Target::Mesh(model.meshes.len())));
+        // Read extra UV sets (1+) and vertex color sets (0+)
+        for (set_i, uv_set) in source.uv_sets.iter().enumerate().skip(1) {
+            if uv_set.vertex_uv.exists {
+                let mut vals = Vec::with_capacity(mesh.corners.len());
+                for face in source.faces.iter() {
+                    let range = face.index_begin as usize..(face.index_begin + face.num_indices) as usize;
+                    if range.len() < 3 {
+                        continue;
+                    }
+                    for i in range {
+                        let uv = &uv_set.vertex_uv[i];
+                        vals.push([uv.x as f32, uv.y as f32]);
+                    }
+                }
+                if vals.len() == mesh.corners.len() {
+                    let sname: &str = uv_set.name.as_ref();
+                    let name = if sname.is_empty() {
+                        format!("UVMap.{set_i:03}")
+                    } else {
+                        sname.to_owned()
+                    };
+                    mesh.extra_uvs.push((name, vals));
+                }
             }
-            model.meshes.push(mesh);
         }
+        for (set_i, col_set) in source.color_sets.iter().enumerate() {
+            if col_set.vertex_color.exists {
+                let mut vals = Vec::with_capacity(mesh.corners.len());
+                for face in source.faces.iter() {
+                    let range = face.index_begin as usize..(face.index_begin + face.num_indices) as usize;
+                    if range.len() < 3 {
+                        continue;
+                    }
+                    for i in range {
+                        let c = &col_set.vertex_color[i];
+                        vals.push([c.x as f32, c.y as f32, c.z as f32, c.w as f32]);
+                    }
+                }
+                if vals.len() == mesh.corners.len() {
+                    let sname: &str = col_set.name.as_ref();
+                    let name = if sname.is_empty() {
+                        if set_i == 0 {
+                            "Color".into()
+                        } else {
+                            format!("Color.{set_i:03}")
+                        }
+                    } else {
+                        sname.to_owned()
+                    };
+                    mesh.colors.push((name, vals));
+                }
+            }
+        }
+        if mesh.face_count() == 0 {
+            continue;
+        }
+        // Read BlendDeformer / BlendShape morph targets.
+        let model_mesh_idx = model.meshes.len();
+        for bdef in source.blend_deformers.iter() {
+            for chan in bdef.channels.iter() {
+                let Some(shape) = chan.target_shape.as_ref() else {
+                    continue;
+                };
+                let mut deltas = vec![[0.0f32; 3]; mesh.positions.len()];
+                for (&vi, off) in shape.offset_vertices.iter().zip(shape.position_offsets.iter()) {
+                    if let Some(slot) = deltas.get_mut(vi as usize) {
+                        *slot = [off.x as f32, off.y as f32, off.z as f32];
+                    }
+                }
+                let cname: &str = chan.element.name.as_ref();
+                let sname: &str = shape.element.name.as_ref();
+                let name = if !cname.is_empty() {
+                    cname.to_owned()
+                } else if !sname.is_empty() {
+                    sname.to_owned()
+                } else {
+                    format!("Key_{}", mesh.morph_targets.len())
+                };
+                let target_idx = mesh.morph_targets.len();
+                mesh.morph_targets.push(MorphTarget {
+                    name,
+                    deltas,
+                    default_weight: chan.weight as f32,
+                });
+                morph_refs.push((chan.element.element_id, model_mesh_idx, target_idx));
+            }
+        }
+        if let Some(deformer) = source.skin_deformers.iter().next()
+            && deformer.clusters.iter().any(|c| c.bone_node.is_some())
+        {
+            let (skin, weights, bound) = read_skin(&mesh.name, deformer, mesh.positions.len())?;
+            // Deduplicate shared armatures across multiple skinned meshes!
+            let bone_ids: Vec<u32> = deformer
+                .clusters
+                .iter()
+                .filter_map(|c| c.bone_node.as_ref().map(|b| b.element.element_id))
+                .collect();
+            let skin_idx = if let Some(&existing) = skins_by_bones.get(&bone_ids) {
+                existing
+            } else {
+                let idx = model.skins.len();
+                for (ji, &eid) in bone_ids.iter().enumerate() {
+                    bone_refs.push((eid, idx, ji));
+                }
+                model.skins.push(skin);
+                skins_by_bones.insert(bone_ids, idx);
+                idx
+            };
+            mesh.skin = Some(skin_idx);
+            mesh.weights = weights;
+            bind(&mut mesh, &bound, dmat(&node.geometry_to_world))?;
+        } else {
+            // A skinned mesh is placed by its joints, not by its node.
+            placed.push((node_index, Target::Mesh(model_mesh_idx)));
+        }
+        model.meshes.push(mesh);
     }
     model.sanitize()?;
     // A mesh left without faces is dropped; what named it follows.
@@ -1246,17 +1513,19 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
         },
         _ => true,
     });
+    morph_refs.retain_mut(|(_, mesh_idx, _)| match kept[*mesh_idx] {
+        Some(now) => {
+            *mesh_idx = now;
+            true
+        }
+        None => false,
+    });
     if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
         return Err("the FBX file has no polygon mesh, camera or light".into());
     }
     if !(fps.is_finite() && fps > 0.) {
         return Err("the frame rate to bake the animation at is not positive".into());
     }
-    read_motions(&scene, &placed, fps, &mut model)?;
-    if !model.skins.is_empty() && scene.anim_stacks.iter().next().is_some() {
-        model
-            .warnings
-            .push("bone animation is not imported: skinned meshes keep their bind pose".into());
-    }
+    read_motions(&scene, &placed, &bone_refs, &morph_refs, fps, &mut model)?;
     Ok(model)
 }

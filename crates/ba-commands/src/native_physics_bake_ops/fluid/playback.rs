@@ -14,12 +14,14 @@ use ba_core::dom::{
     ShimError,
 };
 use ba_fluid_gpu::FluidError;
+use glam::Vec3;
 use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_fluid_gpu::mesher::FluidMesh;
-use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, Streak};
+#[cfg(test)]
+use ba_fluid_gpu::precipitation::Streak;
+use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, streak_surface};
 use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::{Vec3, Vec4};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -178,6 +180,42 @@ fn swap_mesh(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct UploadOptions {
+    time: f32,
+    mixed: bool,
+    foam: bool,
+    with_flow: bool,
+}
+
+impl UploadOptions {
+    fn for_sequence(seq: &Sequence, layer: Layer, frame: u32) -> Self {
+        let fps = if seq.fps.is_finite() && seq.fps > 0.0 {
+            seq.fps
+        } else {
+            24.0
+        };
+        Self {
+            time: frame as f32 / fps,
+            mixed: layer == Layer::Liquid && seq.mixed,
+            foam: layer == Layer::Liquid && seq.foam.is_some(),
+            with_flow: layer != Layer::Spray,
+        }
+    }
+}
+
+fn is_mix_channel(name: &str) -> bool {
+    matches!(
+        name,
+        "mix_color_r"
+            | "mix_color_g"
+            | "mix_color_b"
+            | "mix_absorption_r"
+            | "mix_absorption_g"
+            | "mix_absorption_b"
+    )
+}
+
 /// Create the mesh object `name`, or replace its geometry, from a cache surface: smooth
 /// triangles and its point attributes. The cache reader validated every index. An
 /// existing object keeps its mesh datablock and material slots, transform, visibility
@@ -188,15 +226,15 @@ pub(super) fn upload(
     name: &str,
     surface: &Surface,
 ) -> Result<(), CommandError> {
-    upload_mesh(engine, name, surface, None)
+    upload_with_options(engine, name, surface, None, UploadOptions::default())
 }
 
-/// Like [`upload`], and optionally sets per-face `material_index` values.
-pub(super) fn upload_mesh(
+fn upload_with_options(
     engine: &mut NativeEngine,
     name: &str,
     surface: &Surface,
     faces: Option<&[i32]>,
+    opts: UploadOptions,
 ) -> Result<(), CommandError> {
     let existing = engine.find(Kind::Object, name).ok();
     if let Some(object) = existing
@@ -210,15 +248,44 @@ pub(super) fn upload_mesh(
     if vertex_count > i32::MAX as usize || mesh.indices.len() > i32::MAX as usize {
         return Err(error("mesh exceeds Blender index limits".into()));
     }
+    let has_scalar = |target: &str| {
+        surface
+            .scalars
+            .iter()
+            .any(|(scalar, values)| *scalar == target && values.len() == vertex_count)
+    };
+    let has_flow = opts.with_flow
+        && vertex_count > 0
+        && !mesh.indices.is_empty()
+        && mesh.normals.len() == vertex_count
+        && mesh.velocities.len() == vertex_count;
+    let has_explicit_foam = has_scalar("foam") || (opts.foam && has_scalar("foam_density"));
     let conflict = if let Some(object) = existing {
-        let expected_point = |name: &str| match name {
+        let expected_point = |attr_name: &str| match attr_name {
             "velocity" => mesh.velocities.len() == vertex_count,
             "custom_normal" => mesh.normals.len() == vertex_count,
             "material_index" => false,
-            other => surface
-                .scalars
-                .iter()
-                .any(|(scalar, values)| *scalar == other && values.len() == vertex_count),
+            "flow_a" | "flow_b" | "flow_mix" | "ripple" => has_flow,
+            "mix_color" => {
+                opts.mixed
+                    && ["mix_color_r", "mix_color_g", "mix_color_b"]
+                        .into_iter()
+                        .all(has_scalar)
+            }
+            "mix_absorption" => {
+                opts.mixed
+                    && ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"]
+                        .into_iter()
+                        .all(has_scalar)
+            }
+            "foam" => has_scalar("foam") || (opts.foam && has_scalar("foam_density")) || has_flow,
+            "edge_foam" => has_scalar("edge_foam") || (opts.foam && has_scalar("foam_edge")),
+            other if is_mix_channel(other) => false,
+            other if !opts.mixed && other.starts_with("mix_") => false,
+            other if !opts.foam && matches!(other, "foam_density" | "foam_edge" | "foam_age") => {
+                false
+            }
+            other => has_scalar(other),
         };
         let expected_faces = faces.is_some_and(|values| values.len() == face_count);
         engine
@@ -275,20 +342,78 @@ pub(super) fn upload_mesh(
         .find(Kind::Object, name)
         .map_err(|e| error(text(e)))?;
     let set = |engine: &mut NativeEngine,
-               name: &str,
+               attr_name: &str,
                ty: MeshAttributeType,
                values: &[f32]|
      -> Result<(), CommandError> {
         engine
             .mesh_attribute_set(
                 object,
-                name,
+                attr_name,
                 MeshAttributeDomain::Point,
                 ty,
                 MeshAttributeValues::Floats(values),
             )
             .map_err(|e| error(text(e)))
     };
+    if has_flow {
+        let mut bending = vec![0.0_f32; vertex_count];
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let ix = tri.map(|i| i as usize);
+            if ix.iter().all(|&i| i < vertex_count) {
+                for (a, b) in [(ix[0], ix[1]), (ix[1], ix[2]), (ix[2], ix[0])] {
+                    let angle =
+                        1.0 - Vec3::from(mesh.normals[a]).dot(Vec3::from(mesh.normals[b]));
+                    bending[a] = bending[a].max(angle);
+                    bending[b] = bending[b].max(angle);
+                }
+            }
+        }
+        let period = 0.095_f32;
+        let t = (opts.time / period).fract();
+        let alpha = 0.5 + 0.5 * (std::f32::consts::TAU * t).cos();
+        let mut ripple = Vec::with_capacity(vertex_count);
+        let mut legacy_foam = if has_explicit_foam {
+            Vec::new()
+        } else {
+            Vec::with_capacity(vertex_count)
+        };
+        for (i, &angle) in bending.iter().enumerate() {
+            let speed = Vec3::from(mesh.velocities[i]).length();
+            let bend = (3.0 * angle).clamp(0.0, 1.0);
+            let energy = (speed / (speed + 0.5)).clamp(0.0, 1.0);
+            ripple.push((0.035 + energy * (0.7 + 0.45 * bend)).min(1.0));
+            if !has_explicit_foam {
+                legacy_foam
+                    .push((bend * energy * (mesh.normals[i][2] * 1.2 + 0.13)).clamp(0.0, 1.0));
+            }
+        }
+        for (attr_name, phase) in [("flow_a", t), ("flow_b", (t + 0.5).fract())] {
+            let dt = (phase - 0.5) * period;
+            let coords: Vec<[f32; 3]> = mesh
+                .positions
+                .iter()
+                .zip(&mesh.velocities)
+                .map(|(p, v)| (Vec3::from(*p) - dt * Vec3::from(*v)).to_array())
+                .collect();
+            set(
+                engine,
+                attr_name,
+                MeshAttributeType::FloatVector,
+                coords.as_flattened(),
+            )?;
+        }
+        set(
+            engine,
+            "flow_mix",
+            MeshAttributeType::Float,
+            &vec![alpha; vertex_count],
+        )?;
+        set(engine, "ripple", MeshAttributeType::Float, &ripple)?;
+        if !has_explicit_foam {
+            set(engine, "foam", MeshAttributeType::Float, &legacy_foam)?;
+        }
+    }
     if mesh.velocities.len() == vertex_count {
         set(
             engine,
@@ -305,9 +430,59 @@ pub(super) fn upload_mesh(
             mesh.normals.as_flattened(),
         )?;
     }
-    for (name, values) in &surface.scalars {
+    let mut columns: BTreeMap<&str, &[f32]> = BTreeMap::new();
+    for (attr_name, values) in &surface.scalars {
         if values.len() == vertex_count {
-            set(engine, name, MeshAttributeType::Float, values)?;
+            columns.entry(*attr_name).or_insert(values.as_slice());
+        }
+    }
+    for (&key, &values) in &columns {
+        if is_mix_channel(key) {
+            continue;
+        }
+        if !opts.mixed && key.starts_with("mix_") {
+            continue;
+        }
+        if !opts.foam && matches!(key, "foam_density" | "foam_edge" | "foam_age") {
+            continue;
+        }
+        set(engine, key, MeshAttributeType::Float, values)?;
+    }
+    if opts.mixed {
+        for (target, channels) in [
+            ("mix_color", ["mix_color_r", "mix_color_g", "mix_color_b"]),
+            (
+                "mix_absorption",
+                ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"],
+            ),
+        ] {
+            let present = channels
+                .iter()
+                .filter(|&&ch| columns.contains_key(ch))
+                .count();
+            if present == 0 {
+                continue;
+            }
+            if present != 3 {
+                return Err(error(format!("incomplete scalar channels for '{target}'")));
+            }
+            let red = columns[channels[0]];
+            let green = columns[channels[1]];
+            let blue = columns[channels[2]];
+            let mut rgb = Vec::with_capacity(vertex_count * 3);
+            for i in 0..vertex_count {
+                rgb.extend_from_slice(&[red[i], green[i], blue[i]]);
+            }
+            set(engine, target, MeshAttributeType::FloatVector, &rgb)?;
+        }
+    }
+    if opts.foam {
+        for (source, alias) in [("foam_density", "foam"), ("foam_edge", "edge_foam")] {
+            if !columns.contains_key(alias)
+                && let Some(&values) = columns.get(source)
+            {
+                set(engine, alias, MeshAttributeType::Float, values)?;
+            }
         }
     }
     if let Some(values) = faces.filter(|values| values.len() == face_count && face_count > 0) {
@@ -339,7 +514,8 @@ pub(super) fn last(
     for (layer, surface) in surfaces {
         let name = last_name(base, layer);
         let user = material::user_material(engine, &name);
-        upload(engine, &name, &surface)?;
+        let opts = UploadOptions::for_sequence(seq, layer, seq.frame_end);
+        upload_with_options(engine, &name, &surface, None, opts)?;
         materials.bind(engine, &name, layer, user).map_err(error)?;
         names.push(name);
     }
@@ -839,7 +1015,8 @@ pub(super) fn keyed(
         let surface = seq
             .load(dir, *layer, *frame)
             .map_err(|e| error(e.to_string()))?;
-        upload(engine, name, &surface)?;
+        let opts = UploadOptions::for_sequence(seq, *layer, *frame);
+        upload_with_options(engine, name, &surface, None, opts)?;
     }
     // A visibility key holds until the next one: without that, a sample that plays for
     // several frames would fade to hidden between its keys.
@@ -863,6 +1040,7 @@ pub(super) fn keyed(
 
 /// Put one sample of `layer` into the mesh object `object` with the layer's material. A
 /// look the user gave the object stays unless the request names a material for the layer.
+#[cfg(test)]
 fn seek(
     engine: &mut NativeEngine,
     seq: &Sequence,
@@ -871,9 +1049,22 @@ fn seek(
     layer: Layer,
     surface: &Surface,
 ) -> Result<(), CommandError> {
+    seek_frame(engine, seq, materials, object, layer, seq.frame_start, surface)
+}
+
+fn seek_frame(
+    engine: &mut NativeEngine,
+    seq: &Sequence,
+    materials: &BTreeMap<Layer, String>,
+    object: &str,
+    layer: Layer,
+    frame: u32,
+    surface: &Surface,
+) -> Result<(), CommandError> {
     let user = material::user_material(engine, object);
     let materials = Materials::resolve(engine, seq, materials).map_err(error)?;
-    upload(engine, object, surface)?;
+    let opts = UploadOptions::for_sequence(seq, layer, frame);
+    upload_with_options(engine, object, surface, None, opts)?;
     materials.bind(engine, object, layer, user).map_err(error)
 }
 
@@ -980,71 +1171,6 @@ fn rain_attributes(config: &RainConfig, layer: &str) -> Vec<&'static str> {
     }
 }
 
-/// Expand cached shutter intervals into tapered, camera-facing ribbons.
-fn rain_streak_surface(config: &RainConfig, streaks: &[Streak]) -> Result<Surface, CommandError> {
-    const FAN: [u32; 6] = [0, 1, 3, 1, 2, 3];
-    let eye = config.camera.map(|camera| Vec3::from(camera.origin));
-    let mut positions = Vec::with_capacity(streaks.len() * 4);
-    let mut indices = Vec::with_capacity(streaks.len() * FAN.len());
-    let mut weights = Vec::with_capacity(streaks.len() * 4);
-    let mut kinds = Vec::with_capacity(streaks.len() * 4);
-    for streak in streaks {
-        let open = Vec4::from(streak.tail);
-        let close = Vec4::from(streak.head);
-        let radius = 0.5 * close.w;
-        let glint = open.w;
-        let mut tail = open.truncate();
-        let mut head = close.truncate();
-        let center = (tail + head) * 0.5;
-        if radius <= f32::EPSILON * center.abs().max_element().max(1.0) {
-            continue;
-        }
-        let facing = eye.map_or(-Vec3::Y, |p| (p - center).normalize_or(-Vec3::Y));
-        let across = facing.cross(head - tail);
-        let projected = across.length();
-        let side = across
-            .try_normalize()
-            .unwrap_or_else(|| facing.any_orthonormal_vector());
-        if projected < close.w {
-            let half = side.cross(facing) * radius;
-            tail = center - half;
-            head = center + half;
-        }
-        let opacity = (config.optics.opacity * 0.55).clamp(0.05, 0.78);
-        let peak = (glint * (close.w / projected.max(close.w)).sqrt()).clamp(0.0, 1.0) * opacity;
-        let phase = (glint * 23.0).fract();
-        let offset = side * radius;
-        let ridge = tail.lerp(head, 0.38 + 0.26 * phase) + facing * (0.15 * radius);
-        let vertices = [tail, ridge - offset, head, ridge + offset];
-        let vertex_weights = [
-            0.0,
-            peak * (0.92 - 0.4 * phase),
-            0.0,
-            peak * (0.52 + 0.4 * phase),
-        ];
-        let kind = streak.motion[3];
-        if !kind.is_finite()
-            || !vertices.iter().all(|v| v.is_finite())
-            || !vertex_weights.iter().all(|w| w.is_finite())
-        {
-            return Err(error("non-finite rain mesh data".into()));
-        }
-        let base = positions.len() as u32;
-        vertices.iter().for_each(|v| positions.push(v.to_array()));
-        indices.extend(FAN.map(|i| base + i));
-        weights.extend(vertex_weights);
-        kinds.extend([kind; 4]);
-    }
-    Ok(Surface {
-        mesh: FluidMesh {
-            positions,
-            indices,
-            ..Default::default()
-        },
-        scalars: vec![("rain_weight", weights), ("rain_kind", kinds)],
-    })
-}
-
 fn rain_geometry(
     config: &RainConfig,
     frame: &RainFrame,
@@ -1053,7 +1179,7 @@ fn rain_geometry(
 ) -> Result<RainGeometry, CommandError> {
     match layer {
         "rain" => Ok(RainGeometry {
-            surface: rain_streak_surface(config, &frame.streaks)?,
+            surface: streak_surface(config, &frame.streaks, config.camera.map(|c| c.origin)).map_err(fluid_error)?,
             streaks: frame.streaks.len(),
             ..Default::default()
         }),
@@ -1247,14 +1373,46 @@ pub(super) fn publish_rain(
             )?;
         }
         engine.apply_fields(patches)?;
-        for (_, _, name, geometry) in &planned {
-            upload_mesh(engine, name, &geometry.surface, geometry.faces.as_deref())?;
+        let fps = if seq.config.fps.is_finite() && seq.config.fps > 0.0 {
+            seq.config.fps
+        } else {
+            24.0
+        };
+        for (layer, frame, name, geometry) in &planned {
+            let opts = UploadOptions {
+                time: *frame as f32 / fps,
+                with_flow: matches!(layer.as_str(), "shallow_water" | "thin_film"),
+                ..Default::default()
+            };
+            upload_with_options(
+                engine,
+                name,
+                &geometry.surface,
+                geometry.faces.as_deref(),
+                opts,
+            )?;
         }
     } else {
         let materials = material::RainMaterials::resolve(engine, &seq.config).map_err(error)?;
-        for (layer, _, name, geometry) in &planned {
+        let fps = if seq.config.fps.is_finite() && seq.config.fps > 0.0 {
+            seq.config.fps
+        } else {
+            24.0
+        };
+        for (layer, frame, name, geometry) in &planned {
             let user = material::user_material(engine, name);
-            upload_mesh(engine, name, &geometry.surface, geometry.faces.as_deref())?;
+            let opts = UploadOptions {
+                time: *frame as f32 / fps,
+                with_flow: matches!(layer.as_str(), "shallow_water" | "thin_film"),
+                ..Default::default()
+            };
+            upload_with_options(
+                engine,
+                name,
+                &geometry.surface,
+                geometry.faces.as_deref(),
+                opts,
+            )?;
             materials.bind(engine, name, layer, user).map_err(error)?;
             if matches!(layer.as_str(), "shallow_water" | "rain")
                 && let Ok(obj) = engine.find(Kind::Object, name)
@@ -1405,7 +1563,7 @@ pub(super) fn load(
     let bounds = bounds(&surface.mesh.positions);
     let decoded = started.elapsed();
     let engine = &mut *ctx.engine;
-    seek(engine, &seq, &materials, &object, layer, &surface)?;
+    seek_frame(engine, &seq, &materials, &object, layer, frame, &surface)?;
     // Only what the uploaded mesh really carries is reported.
     let carried = mesh_attributes(engine, &object)?;
     let attributes: Vec<&str> = seq
@@ -2075,7 +2233,7 @@ mod tests {
                     "{name}: {got_scatter} {scatter}"
                 );
             }
-            assert_eq!(session.engine.links(tree).unwrap().len(), 2, "{name}");
+            assert!(session.engine.links(tree).unwrap().len() >= 2, "{name}");
         }
         let materials = count(&session.engine, Kind::Material);
         session

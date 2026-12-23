@@ -33,6 +33,8 @@ pub struct Globals {
     pub runtime_dir: Option<PathBuf>,
     /// One stable key for a retried session.open/session.reset (`--request-key`).
     pub request_key: Option<String>,
+    /// Override `idle_shutdown_secs` when starting a session daemon (`--idle-shutdown SECS`, `0` disables).
+    pub idle_shutdown_secs: Option<u64>,
     pub pretty: bool,
     pub no_start: bool,
     pub native: bool,
@@ -117,7 +119,7 @@ const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--
 
 /// Usage of ba bake: one material map of a scene object to an image file.
 /// Distinct from bake.maps, the high-to-low projection baker.
-pub const BAKE_USAGE: &str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image.\n  --object NAME        object to bake\n  --path FILE          output image path (.png or .exr)\n  --type TYPE          COMBINED (default), DIFFUSE, EMIT, AO or NORMAL\n  --resolution N       square image size in pixels (default 1024)\n  --samples N          samples per pixel (default 16)\n  --margin N           margin around UV islands in pixels (default 0)\n  --device DEVICE      AUTO (default), GPU, CPU, METAL, OPTIX, CUDA, HIP or ONEAPI\n  --unwrap true        unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS      supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_normal.exr --type NORMAL --resolution 1024 --samples 16 --margin 0 --device CPU\n";
+pub const BAKE_USAGE: &str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image.\n  --object NAME        object to bake\n  --path FILE          output image path (.png or .exr)\n  --type TYPE          COMBINED (default), DIFFUSE, EMIT, AO or NORMAL\n  --resolution N       square image size in pixels (default 1024)\n  --samples N          samples per pixel (default 16)\n  --margin N           margin around UV islands in pixels (default 0)\n  --device DEVICE      AUTO (default), GPU, CPU, METAL, OPTIX, CUDA, HIP or ONEAPI\n  --pass-filter CSV    comma-separated passes: DIRECT,INDIRECT,COLOR\n  --pass-direct BOOL   include direct lighting (--no-pass-direct to omit)\n  --pass-indirect BOOL include indirect lighting (--no-pass-indirect to omit)\n  --pass-color BOOL    multiply by surface color (--no-pass-color to omit)\n  --uv-map NAME        target UV layer to bake into (defaults to active UV)\n  --unwrap true        unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS      supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_normal.exr --type NORMAL --resolution 1024 --samples 16 --margin 0 --device CPU\n";
 
 /// Usage of "ba rigid <presets|solve>": the rigid-body solve verbs route to rigid.solve and
 /// rigid.presets through the session daemon.
@@ -231,6 +233,7 @@ const VALUE_GLOBALS: &[&str] = &[
     "token",
     "runtime-dir",
     "request-key",
+    "idle-shutdown",
     "disable-extension",
 ];
 const BOOL_GLOBALS: &[&str] = &[
@@ -371,6 +374,7 @@ pub fn parse_with_stdin(argv: &[String], stdin: &mut dyn std::io::Read) -> Resul
             | "--token"
             | "--runtime-dir"
             | "--request-key"
+            | "--idle-shutdown"
             | "--disable-extension" => {
                 let value = argv.get(i + 1).ok_or_else(|| {
                     CliError::parse(format!("{arg} expects a value"))
@@ -880,9 +884,38 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
     })
 }
 
-/// "ba script FILE|-": script.run with the program read from FILE or stdin; other flags
-/// pass through (--params, --timeout_ms, ...). Without a positional it is plain script.run.
+/// Recognize Blood before the JavaScript alias consumes stdin or rewrites paths.
+/// Run flags may precede the source; a flag value is not the source.
+fn blood_script(rest: &[String]) -> bool {
+    let mut tokens = rest.iter().map(String::as_str).peekable();
+    let mut saw_source = false;
+    while let Some(token) = tokens.next() {
+        match token {
+            "--" => break,
+            "--blood" => return true,
+            "--preview" | "--rulers" | "--denoise" | "--no-denoise" | "--qa" | "--no-qa"
+            | "--strict" | "--json" => {}
+            flag if flag.starts_with("--") && !flag.contains('=') => {
+                tokens.next_if(|t| !t.starts_with('-'));
+            }
+            source if !saw_source && (source == "-" || !source.starts_with('-')) => {
+                if source.ends_with(".blood") {
+                    return true;
+                }
+                saw_source = true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// "ba script FILE|-": dispatch Blood through `ba run`, otherwise run JavaScript
+/// with the program from FILE or stdin. Without a positional it is plain script.run.
 fn script_invocation(rest: Vec<String>, stdin: &mut dyn std::io::Read) -> Result<Invocation, CliError> {
+    if blood_script(&rest) {
+        return Ok(Invocation::RunScript(rest));
+    }
     let mut args = Vec::with_capacity(rest.len() + 1);
     let mut source = None;
     let mut tokens = rest.into_iter().peekable();
@@ -1040,6 +1073,18 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
             check_conflict("runtime-dir", existing.as_deref(), &clean)?;
             globals.runtime_dir = Some(ba_protocol::platform::expand_home(&clean));
         }
+        "idle-shutdown" => {
+            let clean = non_empty(name, value)?;
+            let existing = globals.idle_shutdown_secs.map(|v| v.to_string());
+            check_conflict("idle-shutdown", existing.as_deref(), &clean)?;
+            let secs = clean.parse::<u64>().map_err(|_| {
+                CliError::parse(format!(
+                    "--idle-shutdown expects non-negative seconds, got '{clean}'"
+                ))
+                .with_hint("Pass --idle-shutdown 0 to disable idle shutdown.")
+            })?;
+            globals.idle_shutdown_secs = Some(secs);
+        }
         "disable-extension" => globals
             .extensions
             .disable(&value)
@@ -1132,6 +1177,28 @@ mod tests {
     fn err_for(argv: &[&str]) -> CliError {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         parse(&argv).expect_err("expected parse error")
+    }
+
+    #[test]
+    fn blood_script_alias_passes_options_and_defers_stdin() {
+        for args in [
+            &["--root", "scenes", "--preview", "scene.blood"][..],
+            &["-", "--blood", "--at", "f6"][..],
+        ] {
+            let argv = ["script"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let source = b"pub fn run(s: baku.Scene) {}";
+            let mut stdin = source.as_slice();
+            let parsed = parse_with_stdin(&argv, &mut stdin).unwrap();
+            assert!(matches!(parsed.invocation, Invocation::RunScript(tokens) if tokens.as_slice() == &argv[1..]));
+            assert_eq!(stdin, source);
+        }
+
+        let parsed = parsed_for(&["script", "--text", "example.blood"]);
+        assert!(matches!(parsed.invocation, Invocation::Run { cmd, .. } if cmd == "script.run"));
     }
 
     #[test]
@@ -1615,7 +1682,12 @@ mod tests {
     #[test]
     fn daemon_flag_conflicts_with_native() {
         // --legacy-blender is the deprecated spelling of --daemon.
-        for flag in ["--daemon", "--daemon=true", "--legacy-blender", "--legacy-blender=1"] {
+        for flag in [
+            "--daemon",
+            "--daemon=true",
+            "--legacy-blender",
+            "--legacy-blender=1",
+        ] {
             let parsed = parsed_for(&[flag, "commands"]);
             assert!(parsed.globals.daemon, "{flag}");
             assert!(!parsed.globals.native);

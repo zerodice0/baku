@@ -14,8 +14,12 @@
 
 pub mod archive;
 pub mod assets;
+pub mod overlay;
 pub mod panel;
 mod transport;
+pub use overlay::{
+    GizmoMode, MAX_OVERLAY_BYTES, OverlayBone, OverlayHandle, OverlaySpec, validate_overlay,
+};
 pub use panel::{MAX_PANEL_BYTES, PanelSpec, validate_panel};
 #[cfg(feature = "test-hooks")]
 pub use transport::resolve_scripted;
@@ -25,6 +29,7 @@ pub mod index;
 pub mod jcs;
 pub mod lock;
 pub mod manifest;
+pub mod native_v2;
 pub mod path_hygiene;
 pub mod policy;
 pub mod registry;

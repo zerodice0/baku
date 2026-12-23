@@ -3,16 +3,15 @@
 //! GLB and .gltf come from the evaluated frame through `ba_core::glb`, with
 //! the document's material names and PBR images, then have their textures
 //! resized and their geometry compressed as asked, and with the objects'
-//! motion over a frame range as an animation; OBJ, STL and FBX come from the
-//! polygon model, FBX with its images embedded. USD and Alembic have no native writer and are refused
-//! by name, as is anything else this writer would silently drop.
+//! motion over a frame range as an animation. OBJ, STL, PLY, ASCII USD and
+//! FBX come from the polygon model, FBX with its images embedded.
 use super::{
     NativeContext, animation, deform, draco, elapsed_ms, failed, fbx,
     files::{Output, Payload, same_file, stage_beside},
-    flag, gltf, invalid, meshopt,
-    names, obj, required_text,
+    flag, gltf, invalid, ktx2, meshopt,
+    names, obj, ply, required_text,
     scene::{self, Selection},
-    stl, text,
+    stl, text, usd,
 };
 use ba_core::{
     dom::{
@@ -21,18 +20,19 @@ use ba_core::{
     },
     glb::{
         CustomAttributeNote, EntityNote, EntityNotes, ExportOptions, MaterialNote, MaterialNotes,
-        MeshNote, TextureNote, TextureTransform,
+        MeshNote, SamplerNote, TextureNote, TextureTransform,
     },
 };
 use ba_protocol::{CommandError, ErrorCode};
+use ba_scene_graph::Id;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-const EXTENSIONS: &str = ".glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl, .fbx";
+const EXTENSIONS: &str = ".glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl, .ply, .fbx";
 const LIMITS: &[&str] = &[
     "triangles",
     "primitives",
@@ -51,6 +51,7 @@ pub enum Format {
     Abc,
     Obj,
     Stl,
+    Ply,
     Fbx,
 }
 
@@ -64,6 +65,7 @@ impl Format {
             Self::Abc => "abc",
             Self::Obj => "obj",
             Self::Stl => "stl",
+            Self::Ply => "ply",
             Self::Fbx => "fbx",
         }
     }
@@ -76,6 +78,7 @@ impl Format {
             Self::Abc => "ALEMBIC",
             Self::Obj => "OBJ",
             Self::Stl => "STL",
+            Self::Ply => "PLY",
             Self::Fbx => "FBX",
         }
     }
@@ -88,6 +91,7 @@ impl Format {
             Self::Abc => "Alembic",
             Self::Obj => "OBJ",
             Self::Stl => "STL",
+            Self::Ply => "PLY",
             Self::Fbx => "FBX",
         }
     }
@@ -100,6 +104,7 @@ impl Format {
             Self::Abc => ".abc",
             Self::Obj => ".obj",
             Self::Stl => ".stl",
+            Self::Ply => ".ply",
             Self::Fbx => ".fbx",
         }
     }
@@ -112,6 +117,7 @@ impl Format {
             "abc" => Some(Self::Abc),
             "obj" => Some(Self::Obj),
             "stl" => Some(Self::Stl),
+            "ply" => Some(Self::Ply),
             "fbx" => Some(Self::Fbx),
             _ => None,
         }
@@ -125,6 +131,7 @@ impl Format {
             Self::Abc,
             Self::Obj,
             Self::Stl,
+            Self::Ply,
             Self::Fbx,
         ]
         .into_iter()
@@ -290,15 +297,44 @@ fn channel_u8(value: f32) -> u8 {
     }
 }
 
-fn pixels_to_rgba8(pixels: &ImagePixels) -> Rgba8 {
+fn linear_to_srgb_u8(value: f32) -> u8 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let v = value.clamp(0.0, 1.0);
+    let srgb = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn image_is_srgb(engine: &NativeEngine, handle: Handle) -> bool {
+    let cs = engine
+        .get_json(handle, "colorspace_settings.name")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    cs.is_empty() || cs.eq_ignore_ascii_case("sRGB")
+}
+
+fn pixels_to_rgba8(pixels: &ImagePixels, srgb: bool) -> Rgba8 {
     let width = pixels.width;
     let height = pixels.height;
     let row = width as usize * 4;
     let mut data = Vec::with_capacity(pixels.rgba.len());
     for y in (0..height as usize).rev() {
         for pixel in pixels.rgba[y * row..(y + 1) * row].as_chunks::<4>().0 {
-            for &value in pixel {
-                data.push(channel_u8(value));
+            if srgb {
+                data.push(linear_to_srgb_u8(pixel[0]));
+                data.push(linear_to_srgb_u8(pixel[1]));
+                data.push(linear_to_srgb_u8(pixel[2]));
+                data.push(channel_u8(pixel[3]));
+            } else {
+                for &value in pixel {
+                    data.push(channel_u8(value));
+                }
             }
         }
     }
@@ -320,7 +356,7 @@ fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8, String> {
         });
     }
     let pixels = decode_image_pixels(bytes).map_err(|error| error.message)?;
-    Ok(pixels_to_rgba8(&pixels))
+    Ok(pixels_to_rgba8(&pixels, false))
 }
 
 /// Read one authored Image once: packed or external bytes when there are any,
@@ -335,6 +371,7 @@ fn read_raw_image(
         .value(handle)
         .map_err(|error| failed(format!("glTF export image: {}", error.message)))?;
     let name = value.id_name().to_owned();
+    let srgb = image_is_srgb(engine, handle);
     let packed = engine.image_packed_bytes(handle).ok().flatten();
     let ephemeral = engine.image_is_ephemeral_packed(handle);
     if let Some(bytes) = packed {
@@ -343,7 +380,7 @@ fn read_raw_image(
                 let pixels = engine
                     .image_pixels(handle)
                     .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
-                return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels))));
+                return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels, srgb))));
             }
             return Ok(classify_image_bytes(bytes));
         }
@@ -353,7 +390,7 @@ fn read_raw_image(
         let pixels = engine
             .image_pixels(handle)
             .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
-        return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels))));
+        return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels, srgb))));
     }
     let raw_fp = engine.image_filepath(handle).unwrap_or_default();
     if !raw_fp.is_empty() {
@@ -422,11 +459,15 @@ fn read_raw_image(
     let pixels = engine
         .image_pixels(handle)
         .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
-    Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels))))
+    Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels, srgb))))
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
 }
 
 fn classify_image_bytes(bytes: Vec<u8>) -> RawImage {
-    if is_png(&bytes) || is_jpeg(&bytes) {
+    if is_png(&bytes) || is_jpeg(&bytes) || is_webp(&bytes) || ktx2::is_ktx2(&bytes) {
         RawImage::Encoded(bytes.into())
     } else {
         RawImage::Bytes(bytes.into())
@@ -477,9 +518,20 @@ fn encode_jpeg_rgba8(width: u32, height: u32, data: &[u8], quality: u8) -> Resul
     Ok(out)
 }
 
+fn encode_webp_rgba8(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .encode(data, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 fn encode_rgba8(image: &Rgba8, format: &str) -> Result<Arc<[u8]>, String> {
-    if format == "JPEG" {
-        return encode_jpeg_rgba8(image.width, image.height, &image.data, 75).map(Into::into);
+    match format {
+        "JPEG" => return encode_jpeg_rgba8(image.width, image.height, &image.data, 75).map(Into::into),
+        "WEBP" => return encode_webp_rgba8(image.width, image.height, &image.data).map(Into::into),
+        "KTX2" => return Ok(ktx2::from_rgba8(image.width, image.height, &image.data, true).into()),
+        _ => {}
     }
     let opaque = image
         .data
@@ -492,13 +544,13 @@ fn encode_rgba8(image: &Rgba8, format: &str) -> Result<Arc<[u8]>, String> {
 
 fn passthrough(raw: &RawImage, format: &str) -> Option<Arc<[u8]>> {
     match raw {
-        RawImage::Encoded(bytes) => {
-            if format == "AUTO" || is_jpeg(bytes) {
-                Some(bytes.clone())
-            } else {
-                None
-            }
-        }
+        RawImage::Encoded(bytes) => match format {
+            "AUTO" => (is_png(bytes) || is_jpeg(bytes)).then(|| bytes.clone()),
+            "JPEG" => is_jpeg(bytes).then(|| bytes.clone()),
+            "WEBP" => is_webp(bytes).then(|| bytes.clone()),
+            "KTX2" => ktx2::is_ktx2(bytes).then(|| bytes.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -765,6 +817,7 @@ fn mapping_transform(
 struct Binding {
     tex_coord: u32,
     transform: Option<TextureTransform>,
+    sampler: Option<SamplerNote>,
 }
 
 #[derive(Clone)]
@@ -777,7 +830,38 @@ struct ImageRef {
 struct ChannelRef {
     handle: Handle,
     channel: usize,
+    /// True when a SeparateColor/RGB/XYZ explicitly chose the channel; false when plugged directly.
+    explicit: bool,
     binding: Binding,
+}
+
+fn texture_sampler(engine: &NativeEngine, texture: Handle) -> Option<SamplerNote> {
+    let interp = engine
+        .get_json(texture, "interpolation")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let ext = engine
+        .get_json(texture, "extension")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let (mag_filter, min_filter) = if interp.eq_ignore_ascii_case("Closest") {
+        (Some(9728), Some(9984)) // NEAREST, NEAREST_MIPMAP_NEAREST
+    } else {
+        (Some(9729), Some(9987)) // LINEAR, LINEAR_MIPMAP_LINEAR
+    };
+    let wrap = match ext.to_ascii_uppercase().as_str() {
+        "EXTEND" | "CLIP" => 33071, // CLAMP_TO_EDGE
+        "MIRROR" => 33648,          // MIRRORED_REPEAT
+        _ => 10497,                 // REPEAT
+    };
+    Some(SamplerNote {
+        mag_filter,
+        min_filter,
+        wrap_s: wrap,
+        wrap_t: wrap,
+    })
 }
 
 fn texture_binding(
@@ -789,7 +873,11 @@ fn texture_binding(
     warnings: &mut Vec<String>,
     material_name: &str,
 ) -> Binding {
-    let mut binding = Binding::default();
+    let mut binding = Binding {
+        tex_coord: 0,
+        transform: None,
+        sampler: texture_sampler(engine, texture),
+    };
     let mut node = texture;
     for _ in 0..16 {
         let Some(vector) = input_socket(engine, node, &["Vector"]) else {
@@ -856,8 +944,8 @@ fn image_from_source(
                 texture_binding(engine, tree, source, uv_names, active_uv, warnings, material_name);
             Some(ImageRef { handle, binding })
         }
-        "ShaderNodeNormalMap" | "ShaderNodeBump" => {
-            let socket = input_socket(engine, source, &["Color", "Height"])?;
+        "NodeReroute" => {
+            let socket = engine.inputs(source).ok()?.into_iter().next()?;
             image_from_socket(
                 engine,
                 tree,
@@ -869,6 +957,46 @@ fn image_from_source(
                 depth + 1,
             )
         }
+        "ShaderNodeGroup" => {
+            // Traverse inside the node group from its matching GroupOutput back to GroupInput.
+            if let Some(inner_tree) = group_tree_handle(engine, source)
+                && let Ok(inner_nodes) = engine.nodes(inner_tree)
+                && let Some(group_out) = inner_nodes
+                    .into_iter()
+                    .find(|&n| node_kind(engine, n) == "NodeGroupOutput")
+                && let Some(out_sock) = input_socket(engine, group_out, &[output])
+                    .or_else(|| engine.inputs(group_out).ok().and_then(|v| v.into_iter().next()))
+                && let Some(found) = image_from_group_socket(
+                    engine,
+                    tree,
+                    source,
+                    inner_tree,
+                    out_sock,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    material_name,
+                    depth + 1,
+                )
+            {
+                return Some(found);
+            }
+            None
+        }
+        "ShaderNodeNormalMap" => {
+            let socket = input_socket(engine, source, &["Color"])?;
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+                depth + 1,
+            )
+        }
+        "ShaderNodeBump" => None,
         "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" | "ShaderNodeSeparateXYZ" => {
             let socket = input_socket(engine, source, &["Color", "Image"])?;
             image_from_socket(
@@ -949,6 +1077,19 @@ fn channel_from_source(
         return None;
     }
     match node_kind(engine, source).as_str() {
+        "NodeReroute" => {
+            let socket = engine.inputs(source).ok()?.into_iter().next()?;
+            channel_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+                depth + 1,
+            )
+        }
         "ShaderNodeTexImage" => {
             let handle = engine.ptr(source, "image").ok().flatten()?;
             let binding =
@@ -956,6 +1097,7 @@ fn channel_from_source(
             Some(ChannelRef {
                 handle,
                 channel: 0,
+                explicit: false,
                 binding,
             })
         }
@@ -979,6 +1121,7 @@ fn channel_from_source(
                 depth + 1,
             )?;
             inner.channel = channel;
+            inner.explicit = true;
             Some(inner)
         }
         _ => {
@@ -1032,16 +1175,138 @@ fn channel_from_socket(
     )
 }
 
-fn group_tree_name(engine: &NativeEngine, group: Handle) -> Option<String> {
+fn group_tree_handle(engine: &NativeEngine, group: Handle) -> Option<Handle> {
     let old = engine.value(group).ok()?.ptr("id");
     if old == 0 {
         return None;
     }
-    let tree = engine
+    engine
         .items(Kind::ShaderNodeTree)
         .into_iter()
-        .find(|handle| handle.old() == old)?;
+        .find(|handle| handle.old() == old)
+}
+
+fn group_tree_name(engine: &NativeEngine, group: Handle) -> Option<String> {
+    let tree = group_tree_handle(engine, group)?;
     Some(engine.value(tree).ok()?.id_name().to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_from_group_socket(
+    engine: &NativeEngine,
+    outer_tree: Handle,
+    group_node: Handle,
+    inner_tree: Handle,
+    inner_socket: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+    depth: usize,
+) -> Option<ImageRef> {
+    if depth > 24 {
+        return None;
+    }
+    let (src, _, out_name) = linked_socket(engine, inner_tree, inner_socket)?;
+    if node_kind(engine, src) == "NodeGroupInput" {
+        let outer_sock = input_socket(engine, group_node, &[&out_name])?;
+        return image_from_socket(
+            engine,
+            outer_tree,
+            outer_sock,
+            uv_names,
+            active_uv,
+            warnings,
+            material_name,
+            depth + 1,
+        );
+    }
+    image_from_source(
+        engine,
+        inner_tree,
+        src,
+        &out_name,
+        uv_names,
+        active_uv,
+        warnings,
+        material_name,
+        depth + 1,
+    )
+}
+
+/// Extract an optional scalar multiplier when a socket feeds through a MULTIPLY Math node
+/// combining one linked texture and one unlinked constant scalar.
+fn multiply_scalar_factor(engine: &NativeEngine, tree: Handle, socket: Handle) -> Option<f32> {
+    let (source, _, _) = linked_socket(engine, tree, socket)?;
+    if node_kind(engine, source) != "ShaderNodeMath" {
+        return None;
+    }
+    let op = engine
+        .get_json(source, "operation")
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if !op.eq_ignore_ascii_case("MULTIPLY") {
+        return None;
+    }
+    let inputs = engine.inputs(source).ok()?;
+    let mut linked = 0usize;
+    let mut constant = None;
+    for inp in inputs.into_iter().take(2) {
+        if linked_socket(engine, tree, inp).is_some() {
+            linked += 1;
+        } else {
+            constant = socket_default_f32(engine, inp);
+        }
+    }
+    (linked == 1).then_some(constant).flatten()
+}
+
+/// Extract an optional color multiplier when a Base Color socket feeds through a MULTIPLY Mix node
+/// combining one linked texture and one unlinked constant color.
+fn multiply_color_factor(engine: &NativeEngine, tree: Handle, socket: Handle) -> Option<[f32; 3]> {
+    let (source, _, _) = linked_socket(engine, tree, socket)?;
+    if !matches!(
+        node_kind(engine, source).as_str(),
+        "ShaderNodeMix" | "ShaderNodeMixRGB"
+    ) {
+        return None;
+    }
+    let blend = engine
+        .value(source)
+        .ok()
+        .map(|v| v.string("blend_type").to_owned())
+        .or_else(|| {
+            engine
+                .get_json(source, "blend_type")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_default();
+    if !blend.eq_ignore_ascii_case("MULTIPLY") {
+        return None;
+    }
+    let inputs = engine.inputs(source).ok()?;
+    let mut linked_count = 0usize;
+    let mut const_color = None;
+    for inp in inputs {
+        let sname = engine
+            .value(inp)
+            .ok()
+            .map(|v| v.string("name").to_owned())
+            .unwrap_or_default();
+        if sname == "Factor" || sname == "Fac" {
+            continue;
+        }
+        if linked_socket(engine, tree, inp).is_some() {
+            linked_count += 1;
+        } else if let Some(c) = socket_floats::<4>(engine, inp) {
+            const_color = Some([c[0], c[1], c[2]]);
+        } else if let Some(c) = socket_floats::<3>(engine, inp) {
+            const_color = Some(c);
+        }
+    }
+    (linked_count == 1).then_some(const_color).flatten()
 }
 
 fn occlusion_from_groups(
@@ -1172,6 +1437,38 @@ struct PlannedMaterial {
     emissive: Option<ImageRef>,
     emissive_factor: Option<[f32; 3]>,
     emissive_strength: Option<f32>,
+    clearcoat_factor: Option<f32>,
+    clearcoat_roughness_factor: Option<f32>,
+    clearcoat_texture: Option<ImageRef>,
+    clearcoat_roughness_texture: Option<ImageRef>,
+    clearcoat_normal_texture: Option<(ImageRef, f32)>,
+    transmission_factor: Option<f32>,
+    transmission_texture: Option<ImageRef>,
+    sheen_color_factor: Option<[f32; 3]>,
+    sheen_roughness_factor: Option<f32>,
+    sheen_color_texture: Option<ImageRef>,
+    sheen_roughness_texture: Option<ImageRef>,
+    unlit: bool,
+    ior: Option<f32>,
+    specular_factor: Option<f32>,
+    specular_color_factor: Option<[f32; 3]>,
+    specular_texture: Option<ImageRef>,
+    specular_color_texture: Option<ImageRef>,
+    volume_thickness_factor: Option<f32>,
+    volume_thickness_texture: Option<ImageRef>,
+    volume_attenuation_distance: Option<f32>,
+    volume_attenuation_color: Option<[f32; 3]>,
+    anisotropy_strength: Option<f32>,
+    anisotropy_rotation: Option<f32>,
+    anisotropy_texture: Option<ImageRef>,
+    iridescence_factor: Option<f32>,
+    iridescence_ior: Option<f32>,
+    iridescence_thickness_min: Option<f32>,
+    iridescence_thickness_max: Option<f32>,
+    iridescence_texture: Option<ImageRef>,
+    iridescence_thickness_texture: Option<ImageRef>,
+    dispersion: Option<f32>,
+    double_sided: bool,
     extras: Option<Value>,
 }
 
@@ -1181,6 +1478,18 @@ struct PreparedRoles {
     normal: Option<(OutRef, Binding, f32)>,
     occlusion: Option<(OutRef, Binding)>,
     emissive: Option<(OutRef, Binding)>,
+    clearcoat: Option<(OutRef, Binding)>,
+    clearcoat_roughness: Option<(OutRef, Binding)>,
+    clearcoat_normal: Option<(OutRef, Binding, f32)>,
+    transmission: Option<(OutRef, Binding)>,
+    sheen_color: Option<(OutRef, Binding)>,
+    sheen_roughness: Option<(OutRef, Binding)>,
+    specular: Option<(OutRef, Binding)>,
+    specular_color: Option<(OutRef, Binding)>,
+    volume_thickness: Option<(OutRef, Binding)>,
+    anisotropy: Option<(OutRef, Binding)>,
+    iridescence: Option<(OutRef, Binding)>,
+    iridescence_thickness: Option<(OutRef, Binding)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1220,30 +1529,75 @@ fn analyze_material(
     let id = engine.material_frame_id(handle).ok().flatten()?;
     let value = engine.value(handle).ok()?;
     let name = value.id_name().to_owned();
+    let double_sided = engine
+        .idprop_get(handle, "gltf_double_sided")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            engine
+                .get_json(handle, "use_backface_culling")
+                .ok()
+                .and_then(|v| v.as_bool())
+                .map(|cull| !cull)
+        })
+        .unwrap_or_else(|| (value.int("blend_flag") & 2) == 0);
     let extras = if export_extras {
         collect_extras(engine, handle)
     } else {
         None
     };
+    let empty_plan = |extras: Option<Value>| PlannedMaterial {
+        id,
+        name: name.clone(),
+        base_color: None,
+        base_color_factor: [0.8, 0.8, 0.8, 1.0],
+        alpha_mode: None,
+        alpha_cutoff: None,
+        rough: None,
+        metal: None,
+        roughness_factor: 0.5,
+        metallic_factor: 0.0,
+        normal: None,
+        occlusion: None,
+        emissive: None,
+        emissive_factor: None,
+        emissive_strength: None,
+        clearcoat_factor: None,
+        clearcoat_roughness_factor: None,
+        clearcoat_texture: None,
+        clearcoat_roughness_texture: None,
+        clearcoat_normal_texture: None,
+        transmission_factor: None,
+        transmission_texture: None,
+        sheen_color_factor: None,
+        sheen_roughness_factor: None,
+        sheen_color_texture: None,
+        sheen_roughness_texture: None,
+        unlit: false,
+        ior: None,
+        specular_factor: None,
+        specular_color_factor: None,
+        specular_texture: None,
+        specular_color_texture: None,
+        volume_thickness_factor: None,
+        volume_thickness_texture: None,
+        volume_attenuation_distance: None,
+        volume_attenuation_color: None,
+        anisotropy_strength: None,
+        anisotropy_rotation: None,
+        anisotropy_texture: None,
+        iridescence_factor: None,
+        iridescence_ior: None,
+        iridescence_thickness_min: None,
+        iridescence_thickness_max: None,
+        iridescence_texture: None,
+        iridescence_thickness_texture: None,
+        dispersion: None,
+        double_sided,
+        extras,
+    };
     let Some(tree) = engine.node_tree(handle).ok().flatten() else {
-        return Some(PlannedMaterial {
-            id,
-            name,
-            base_color: None,
-            base_color_factor: [0.8, 0.8, 0.8, 1.0],
-            alpha_mode: None,
-            alpha_cutoff: None,
-            rough: None,
-            metal: None,
-            roughness_factor: 0.5,
-            metallic_factor: 0.0,
-            normal: None,
-            occlusion: None,
-            emissive: None,
-            emissive_factor: None,
-            emissive_strength: None,
-            extras,
-        });
+        return Some(empty_plan(extras));
     };
     let nodes = engine.nodes(tree).ok()?;
     let principled = nodes
@@ -1254,26 +1608,22 @@ fn analyze_material(
         .iter()
         .copied()
         .find(|node| node_kind(engine, *node) == "ShaderNodeEmission");
-    let surface = principled.or(emission_node);
+    let background = nodes
+        .iter()
+        .copied()
+        .find(|node| node_kind(engine, *node) == "ShaderNodeBackground");
+    let unlit_mix = nodes.iter().copied().find(|&n| {
+        node_kind(engine, n) == "ShaderNodeMixShader"
+            && input_socket(engine, n, &["Fac"])
+                .and_then(|s| linked_socket(engine, tree, s))
+                .is_some_and(|(src, _, out)| {
+                    node_kind(engine, src) == "ShaderNodeLightPath" && out == "Is Camera Ray"
+                })
+    });
+    let is_unlit = principled.is_none() && (background.is_some() || unlit_mix.is_some());
+    let surface = principled.or(background).or(emission_node);
     let Some(surface) = surface else {
-        return Some(PlannedMaterial {
-            id,
-            name,
-            base_color: None,
-            base_color_factor: [0.8, 0.8, 0.8, 1.0],
-            alpha_mode: None,
-            alpha_cutoff: None,
-            rough: None,
-            metal: None,
-            roughness_factor: 0.5,
-            metallic_factor: 0.0,
-            normal: None,
-            occlusion: None,
-            emissive: None,
-            emissive_factor: None,
-            emissive_strength: None,
-            extras,
-        });
+        return Some(empty_plan(extras));
     };
     let is_principled = principled == Some(surface);
     let _ = &value;
@@ -1308,10 +1658,18 @@ fn analyze_material(
         .unwrap_or(1.0)
         .clamp(0., 1.);
     let alpha_linked = alpha_socket.is_some_and(|socket| linked_socket(engine, tree, socket).is_some());
-    let base_color_factor = if !is_principled {
+    let base_mult = base_socket.and_then(|s| multiply_color_factor(engine, tree, s));
+    let base_color_factor = if is_unlit {
+        let col_sock = input_socket(engine, surface, &["Color"]);
+        let col = col_sock
+            .and_then(|s| socket_floats::<4>(engine, s))
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        [col[0].clamp(0., 1.), col[1].clamp(0., 1.), col[2].clamp(0., 1.), alpha_value]
+    } else if !is_principled {
         [0., 0., 0., 1.]
     } else if base_image.is_some() {
-        [1., 1., 1., alpha_value]
+        let m = base_mult.unwrap_or([1.0, 1.0, 1.0]);
+        [m[0].clamp(0., 1.), m[1].clamp(0., 1.), m[2].clamp(0., 1.), alpha_value]
     } else {
         [
             base_default[0].clamp(0., 1.),
@@ -1326,21 +1684,43 @@ fn analyze_material(
     let metal_socket = is_principled
         .then(|| input_socket(engine, surface, &["Metallic"]))
         .flatten();
+    // When a ShaderNodeTexImage is connected directly without SeparateColor, preserve
+    // ORM layout: G=1 for Roughness and B=2 for Metallic (for grayscale R==G==B, identical).
     let rough = rough_socket.and_then(|socket| {
-        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0)
+        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0).map(
+            |mut ch| {
+                if !ch.explicit {
+                    ch.channel = 1;
+                }
+                ch
+            },
+        )
     });
     let metal = metal_socket.and_then(|socket| {
-        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0)
+        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0).map(
+            |mut ch| {
+                if !ch.explicit {
+                    ch.channel = 2;
+                }
+                ch
+            },
+        )
     });
     let roughness_factor = if rough.is_some() {
-        1.0
+        rough_socket
+            .and_then(|s| multiply_scalar_factor(engine, tree, s))
+            .unwrap_or(1.0)
+            .clamp(0., 1.)
     } else {
         rough_socket
             .and_then(|socket| socket_default_f32(engine, socket))
             .unwrap_or(0.5)
     };
     let metallic_factor = if metal.is_some() {
-        1.0
+        metal_socket
+            .and_then(|s| multiply_scalar_factor(engine, tree, s))
+            .unwrap_or(1.0)
+            .clamp(0., 1.)
     } else {
         metal_socket
             .and_then(|socket| socket_default_f32(engine, socket))
@@ -1367,6 +1747,7 @@ fn analyze_material(
         occlusion = Some(ChannelRef {
             handle: rough.handle,
             channel: 0,
+            explicit: false,
             binding: rough.binding.clone(),
         });
     }
@@ -1408,49 +1789,58 @@ fn analyze_material(
         }
     }
     let normal = if is_principled {
-        input_socket(engine, surface, &["Normal"]).and_then(|socket| {
-            let (source, _, _) = linked_socket(engine, tree, socket)?;
-            let kind = node_kind(engine, source);
-            if kind == "ShaderNodeNormalMap" {
-                let tangent = engine
-                    .value(source)
-                    .ok()
-                    .and_then(|value| value.follow("storage"))
-                    .is_none_or(|storage| storage.int("space") == 0);
-                if !tangent {
+        input_socket(engine, surface, &["Normal"]).and_then(|mut socket| {
+            for _ in 0..8 {
+                let (source, _, _) = linked_socket(engine, tree, socket)?;
+                let kind = node_kind(engine, source);
+                if kind == "NodeReroute" {
+                    socket = engine.inputs(source).ok()?.into_iter().next()?;
+                    continue;
+                }
+                if kind == "ShaderNodeBump" {
+                    if let Some(chained) = input_socket(engine, source, &["Normal"])
+                        && linked_socket(engine, tree, chained).is_some()
+                    {
+                        socket = chained;
+                        continue;
+                    }
+                    warnings.push(format!(
+                        "material '{name}': ShaderNodeBump height map skipped (glTF normalTexture requires a tangent-space normal map)"
+                    ));
                     return None;
                 }
-                let strength = scalar_input(engine, tree, source, &["Strength"]).unwrap_or(1.0);
-                let color = input_socket(engine, source, &["Color"])?;
-                let mut image = image_from_socket(
-                    engine,
-                    tree,
-                    color,
-                    uv_names,
-                    active_uv,
-                    warnings,
-                    &name,
-                    0,
-                )?;
-                if let Some(uv_name) = node_string_property(engine, source, "uv_map")
-                    && let Some(index) = uv_names.iter().position(|candidate| candidate == &uv_name)
-                {
-                    image.binding.tex_coord = index as u32;
+                if kind == "ShaderNodeNormalMap" {
+                    let tangent = engine
+                        .value(source)
+                        .ok()
+                        .and_then(|value| value.follow("storage"))
+                        .is_none_or(|storage| storage.int("space") == 0);
+                    if !tangent {
+                        return None;
+                    }
+                    let strength = scalar_input(engine, tree, source, &["Strength"]).unwrap_or(1.0);
+                    let color = input_socket(engine, source, &["Color"])?;
+                    let mut image = image_from_socket(
+                        engine,
+                        tree,
+                        color,
+                        uv_names,
+                        active_uv,
+                        warnings,
+                        &name,
+                        0,
+                    )?;
+                    if let Some(uv_name) = node_string_property(engine, source, "uv_map")
+                        && let Some(index) =
+                            uv_names.iter().position(|candidate| candidate == &uv_name)
+                    {
+                        image.binding.tex_coord = index as u32;
+                    }
+                    return Some((image, strength));
                 }
-                Some((image, strength))
-            } else {
-                image_from_socket(
-                    engine,
-                    tree,
-                    socket,
-                    uv_names,
-                    active_uv,
-                    warnings,
-                    &name,
-                    0,
-                )
-                .map(|image| (image, 1.0))
+                return None;
             }
+            None
         })
     } else {
         None
@@ -1536,30 +1926,426 @@ fn analyze_material(
     } else {
         None
     };
-    let alpha_mode = if alpha_linked || alpha_value < 1.0 {
+    let clearcoat_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Coat Weight", "Clearcoat"])
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let clearcoat_roughness_factor = if is_principled {
+        scalar_input(
+            engine,
+            tree,
+            surface,
+            &["Coat Roughness", "Clearcoat Roughness"],
+        )
+        .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    let clearcoat_texture = if is_principled {
+        input_socket(engine, surface, &["Coat Weight", "Clearcoat"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let clearcoat_roughness_texture = if is_principled {
+        input_socket(engine, surface, &["Coat Roughness", "Clearcoat Roughness"]).and_then(
+            |socket| {
+                image_from_socket(
+                    engine,
+                    tree,
+                    socket,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )
+            },
+        )
+    } else {
+        None
+    };
+    let clearcoat_normal_texture = if is_principled {
+        input_socket(engine, surface, &["Coat Normal", "Clearcoat Normal"]).and_then(|socket| {
+            let (source, _, _) = linked_socket(engine, tree, socket)?;
+            let kind = node_kind(engine, source);
+            if kind == "ShaderNodeNormalMap" {
+                let strength = scalar_input(engine, tree, source, &["Strength"]).unwrap_or(1.0);
+                let color = input_socket(engine, source, &["Color"])?;
+                let image = image_from_socket(
+                    engine,
+                    tree,
+                    color,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )?;
+                Some((image, strength))
+            } else {
+                image_from_socket(
+                    engine,
+                    tree,
+                    socket,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )
+                .map(|image| (image, 1.0))
+            }
+        })
+    } else {
+        None
+    };
+    let transmission_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Transmission Weight", "Transmission"])
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let transmission_texture = if is_principled {
+        input_socket(engine, surface, &["Transmission Weight", "Transmission"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let sheen_weight = if is_principled {
+        scalar_input(engine, tree, surface, &["Sheen Weight", "Sheen"])
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let sheen_roughness_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Sheen Roughness"]).filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    let sheen_color_texture = if is_principled {
+        input_socket(engine, surface, &["Sheen Tint"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let sheen_roughness_texture = if is_principled {
+        input_socket(engine, surface, &["Sheen Roughness"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let sheen_color_factor = if let Some(weight) = sheen_weight {
+        let tint = input_socket(engine, surface, &["Sheen Tint"])
+            .and_then(|socket| {
+                socket_floats::<3>(engine, socket)
+                    .or_else(|| socket_floats::<4>(engine, socket).map(|c| [c[0], c[1], c[2]]))
+            })
+            .unwrap_or([1.0, 1.0, 1.0]);
+        Some([
+            (tint[0].max(0.0) * weight).clamp(0.0, 1.0),
+            (tint[1].max(0.0) * weight).clamp(0.0, 1.0),
+            (tint[2].max(0.0) * weight).clamp(0.0, 1.0),
+        ])
+    } else {
+        None
+    };
+    // Detect alphaMode: MASK from ShaderNodeMath GREATER_THAN/LESS_THAN on Alpha or blend_method == CLIP
+    let mut alpha_cutoff: Option<f32> = None;
+    let blend_method = engine
+        .idprop_get(handle, "gltf_alpha_mode")
+        .ok()
+        .and_then(|v| v.as_str().map(|s| match s {
+            "MASK" => "CLIP".to_owned(),
+            other => other.to_owned(),
+        }))
+        .or_else(|| {
+            engine
+                .get_json(handle, "blend_method")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| match value.int("blend_method") {
+            3 => "CLIP".into(),
+            4 => "HASHED".into(),
+            5 => "BLEND".into(),
+            _ => String::new(),
+        });
+    let alpha_threshold = engine
+        .idprop_get(handle, "gltf_alpha_cutoff")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            engine
+                .get_json(handle, "alpha_threshold")
+                .ok()
+                .and_then(|v| v.as_f64())
+        })
+        .map(|v| v as f32)
+        .or_else(|| {
+            let t = value.float("alpha_threshold");
+            (t > 0.0 && t.is_finite()).then_some(t)
+        });
+    let math_mask_cutoff = alpha_socket.and_then(|sock| {
+        let (src, _, _) = linked_socket(engine, tree, sock)?;
+        if node_kind(engine, src) != "ShaderNodeMath" {
+            return None;
+        }
+        let op = engine
+            .get_json(src, "operation")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if op.eq_ignore_ascii_case("GREATER_THAN") || op.eq_ignore_ascii_case("LESS_THAN") {
+            let inputs = engine.inputs(src).ok()?;
+            inputs.get(1).and_then(|&s| socket_default_f32(engine, s))
+        } else {
+            None
+        }
+    });
+    let alpha_mode = if let Some(cut) = math_mask_cutoff {
+        alpha_cutoff = Some(cut.clamp(0.0, 1.0));
+        Some("MASK".into())
+    } else if blend_method.eq_ignore_ascii_case("CLIP") {
+        alpha_cutoff = Some(alpha_threshold.unwrap_or(0.5).clamp(0.0, 1.0));
+        Some("MASK".into())
+    } else if blend_method.eq_ignore_ascii_case("OPAQUE") {
+        None
+    } else if alpha_linked || alpha_value < 1.0 {
         Some("BLEND".into())
     } else {
         None
     };
+
+    // Remaining KHR_materials_* extensions
+    let ior = if is_principled {
+        scalar_input(engine, tree, surface, &["IOR"]).filter(|v| v.is_finite() && (*v - 1.5).abs() > 1e-4)
+    } else {
+        None
+    };
+    let specular_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Specular IOR Level", "Specular"])
+            .map(|v| (v * 2.0).clamp(0.0, 1.0))
+            .filter(|v| v.is_finite() && (*v - 1.0).abs() > 1e-4)
+    } else {
+        None
+    };
+    let specular_color_factor = if is_principled {
+        input_socket(engine, surface, &["Specular Tint"]).and_then(|s| {
+            let c = socket_floats::<4>(engine, s)
+                .map(|c| [c[0], c[1], c[2]])
+                .or_else(|| socket_floats::<3>(engine, s))?;
+            c.iter().any(|&v| (v - 1.0).abs() > 1e-4).then_some(c)
+        })
+    } else {
+        None
+    };
+    let specular_texture = if is_principled {
+        input_socket(engine, surface, &["Specular IOR Level", "Specular"]).and_then(|s| {
+            image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0)
+        })
+    } else {
+        None
+    };
+    let specular_color_texture = if is_principled {
+        input_socket(engine, surface, &["Specular Tint"]).and_then(|s| {
+            image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0)
+        })
+    } else {
+        None
+    };
+
+    // KHR_materials_volume: VolumeAbsorption on Material Output Volume + glTF Settings Thickness
+    let mut volume_attenuation_distance = None;
+    let mut volume_attenuation_color = None;
+    if let Some(mat_out) = nodes
+        .iter()
+        .copied()
+        .find(|&n| node_kind(engine, n) == "ShaderNodeOutputMaterial")
+        && let Some(vol_sock) = input_socket(engine, mat_out, &["Volume"])
+        && let Some((vol_src, _, _)) = linked_socket(engine, tree, vol_sock)
+        && node_kind(engine, vol_src) == "ShaderNodeVolumeAbsorption"
+    {
+        if let Some(density) = scalar_input(engine, tree, vol_src, &["Density"])
+            && density > 1e-6
+        {
+            volume_attenuation_distance = Some(1.0 / density);
+        }
+        if let Some(col_sock) = input_socket(engine, vol_src, &["Color"]) {
+            volume_attenuation_color = socket_floats::<4>(engine, col_sock)
+                .map(|c| [c[0], c[1], c[2]])
+                .or_else(|| socket_floats::<3>(engine, col_sock));
+        }
+    }
+    let mut volume_thickness_factor = None;
+    let mut volume_thickness_texture = None;
+    let mut iridescence_factor = None;
+    let mut iridescence_ior = None;
+    let mut iridescence_thickness_min = None;
+    let mut iridescence_thickness_max = None;
+    let mut iridescence_texture = None;
+    let mut iridescence_thickness_texture = None;
+    for &node in &nodes {
+        if node_kind(engine, node) != "ShaderNodeGroup" {
+            continue;
+        }
+        if group_tree_name(engine, node).is_some_and(|gn| {
+            gn == "glTF Settings" || gn.starts_with("glTF Material Output")
+        }) {
+            if let Some(s) = input_socket(engine, node, &["Thickness"]) {
+                volume_thickness_factor = socket_default_f32(engine, s).filter(|v| *v > 0.0);
+                volume_thickness_texture =
+                    image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0);
+            }
+            if let Some(s) = input_socket(engine, node, &["Iridescence"]) {
+                iridescence_factor = socket_default_f32(engine, s).filter(|v| *v > 0.0);
+                iridescence_texture =
+                    image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0);
+            }
+            if let Some(s) = input_socket(engine, node, &["Iridescence IOR"]) {
+                iridescence_ior = socket_default_f32(engine, s);
+            }
+            if let Some(s) = input_socket(engine, node, &["Iridescence Thickness Minimum"]) {
+                iridescence_thickness_min = socket_default_f32(engine, s);
+            }
+            if let Some(s) = input_socket(engine, node, &["Iridescence Thickness Maximum"]) {
+                iridescence_thickness_max = socket_default_f32(engine, s);
+            }
+            if let Some(s) = input_socket(engine, node, &["Iridescence Thickness"]) {
+                iridescence_thickness_texture =
+                    image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0);
+            }
+        }
+    }
+    let anisotropy_strength = if is_principled {
+        scalar_input(engine, tree, surface, &["Anisotropic"]).filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let anisotropy_rotation = if is_principled {
+        scalar_input(engine, tree, surface, &["Anisotropic Rotation"])
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .map(|v| v * std::f32::consts::TAU)
+    } else {
+        None
+    };
+    let anisotropy_texture = if is_principled {
+        input_socket(engine, surface, &["Anisotropic"]).and_then(|s| {
+            image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0)
+        })
+    } else {
+        None
+    };
+    let dispersion = if is_principled {
+        scalar_input(engine, tree, surface, &["Dispersion"]).filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    // Also read unlit base color texture if Background/Emission has a linked Color image
+    let final_base = if is_unlit && base_image.is_none() {
+        input_socket(engine, surface, &["Color"]).and_then(|s| {
+            image_from_socket(engine, tree, s, uv_names, active_uv, warnings, &name, 0).map(|img| {
+                let binding = img.binding.clone();
+                (img, binding)
+            })
+        })
+    } else {
+        base_image.map(|image| {
+            let binding = image.binding.clone();
+            (image, binding)
+        })
+    };
+
     Some(PlannedMaterial {
         id,
         name,
-        base_color: base_image.map(|image| {
-            let binding = image.binding.clone();
-            (image, binding)
-        }),
+        base_color: final_base,
         base_color_factor,
         alpha_mode,
-        alpha_cutoff: None,
+        alpha_cutoff,
         rough,
         metal,
         roughness_factor,
         metallic_factor,
         normal,
         occlusion,
-        emissive: emissive_image,
-        emissive_factor,
-        emissive_strength,
+        emissive: if is_unlit { None } else { emissive_image },
+        emissive_factor: if is_unlit { None } else { emissive_factor },
+        emissive_strength: if is_unlit { None } else { emissive_strength },
+        clearcoat_factor,
+        clearcoat_roughness_factor,
+        clearcoat_texture,
+        clearcoat_roughness_texture,
+        clearcoat_normal_texture,
+        transmission_factor,
+        transmission_texture,
+        sheen_color_factor,
+        sheen_roughness_factor,
+        sheen_color_texture,
+        sheen_roughness_texture,
+        unlit: is_unlit,
+        ior,
+        specular_factor,
+        specular_color_factor,
+        specular_texture,
+        specular_color_texture,
+        volume_thickness_factor,
+        volume_thickness_texture,
+        volume_attenuation_distance,
+        volume_attenuation_color,
+        anisotropy_strength,
+        anisotropy_rotation,
+        anisotropy_texture,
+        iridescence_factor,
+        iridescence_ior,
+        iridescence_thickness_min,
+        iridescence_thickness_max,
+        iridescence_texture,
+        iridescence_thickness_texture,
+        dispersion,
+        double_sided,
         extras,
     })
 }
@@ -1595,6 +2381,42 @@ fn prepare_images(
         if let Some(channel) = &plan.occlusion {
             add(channel.handle);
         }
+        if let Some(image) = &plan.clearcoat_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.clearcoat_roughness_texture {
+            add(image.handle);
+        }
+        if let Some((image, _)) = &plan.clearcoat_normal_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.transmission_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.sheen_color_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.sheen_roughness_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.specular_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.specular_color_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.volume_thickness_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.anisotropy_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.iridescence_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.iridescence_thickness_texture {
+            add(image.handle);
+        }
     }
     let mut raw: HashMap<u64, RawImage> = HashMap::new();
     for (&old, &handle) in &handles {
@@ -1625,6 +2447,54 @@ fn prepare_images(
             )
         });
         let emissive = plan.emissive.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let clearcoat = plan.clearcoat_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let clearcoat_roughness = plan.clearcoat_roughness_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let clearcoat_normal = plan.clearcoat_normal_texture.as_ref().map(|(image, scale)| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone(), *scale)
+        });
+        let transmission = plan.transmission_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let sheen_color = plan.sheen_color_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let sheen_roughness = plan.sheen_roughness_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let specular = plan.specular_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let specular_color = plan.specular_color_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let volume_thickness = plan.volume_thickness_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let anisotropy = plan.anisotropy_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let iridescence = plan.iridescence_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let iridescence_thickness = plan.iridescence_thickness_texture.as_ref().map(|image| {
             source_needed.insert(image.handle.old());
             (OutRef::Source(image.handle.old()), image.binding.clone())
         });
@@ -1718,6 +2588,18 @@ fn prepare_images(
             normal,
             occlusion: occlusion_ref.zip(occlusion_binding),
             emissive,
+            clearcoat,
+            clearcoat_roughness,
+            clearcoat_normal,
+            transmission,
+            sheen_color,
+            sheen_roughness,
+            specular,
+            specular_color,
+            volume_thickness,
+            anisotropy,
+            iridescence,
+            iridescence_thickness,
         });
     }
     for &handle in &source_needed {
@@ -1831,53 +2713,63 @@ fn to_material_notes(
                 bytes: Some(bytes),
                 tex_coord: binding.tex_coord,
                 transform: binding.transform.clone(),
+                sampler: binding.sampler,
                 scale: None,
                 strength: None,
             })
         });
-        let metallic_roughness = role
-            .metallic_roughness
-            .as_ref()
-            .and_then(|(reference, binding)| {
+        let simple_tex = |slot: &Option<(OutRef, Binding)>| {
+            slot.as_ref().and_then(|(reference, binding)| {
                 let bytes = resolve(*reference)?;
                 Some(TextureNote {
                     bytes: Some(bytes),
                     tex_coord: binding.tex_coord,
                     transform: binding.transform.clone(),
+                    sampler: binding.sampler,
                     scale: None,
                     strength: None,
                 })
-            });
+            })
+        };
+        let metallic_roughness = simple_tex(&role.metallic_roughness);
         let normal = role.normal.as_ref().and_then(|(reference, binding, scale)| {
             let bytes = resolve(*reference)?;
             Some(TextureNote {
                 bytes: Some(bytes),
                 tex_coord: binding.tex_coord,
                 transform: binding.transform.clone(),
+                sampler: binding.sampler,
                 scale: Some(*scale),
                 strength: None,
             })
         });
-        let occlusion = role.occlusion.as_ref().and_then(|(reference, binding)| {
-            let bytes = resolve(*reference)?;
-            Some(TextureNote {
-                bytes: Some(bytes),
-                tex_coord: binding.tex_coord,
-                transform: binding.transform.clone(),
-                scale: None,
-                strength: None,
-            })
-        });
-        let emissive = role.emissive.as_ref().and_then(|(reference, binding)| {
-            let bytes = resolve(*reference)?;
-            Some(TextureNote {
-                bytes: Some(bytes),
-                tex_coord: binding.tex_coord,
-                transform: binding.transform.clone(),
-                scale: None,
-                strength: None,
-            })
-        });
+        let occlusion = simple_tex(&role.occlusion);
+        let emissive = simple_tex(&role.emissive);
+        let clearcoat_texture = simple_tex(&role.clearcoat);
+        let clearcoat_roughness_texture = simple_tex(&role.clearcoat_roughness);
+        let clearcoat_normal_texture =
+            role.clearcoat_normal
+                .as_ref()
+                .and_then(|(reference, binding, scale)| {
+                    let bytes = resolve(*reference)?;
+                    Some(TextureNote {
+                        bytes: Some(bytes),
+                        tex_coord: binding.tex_coord,
+                        transform: binding.transform.clone(),
+                        sampler: binding.sampler,
+                        scale: Some(*scale),
+                        strength: None,
+                    })
+                });
+        let transmission_texture = simple_tex(&role.transmission);
+        let sheen_color_texture = simple_tex(&role.sheen_color);
+        let sheen_roughness_texture = simple_tex(&role.sheen_roughness);
+        let specular_texture = simple_tex(&role.specular);
+        let specular_color_texture = simple_tex(&role.specular_color);
+        let volume_thickness_texture = simple_tex(&role.volume_thickness);
+        let anisotropy_texture = simple_tex(&role.anisotropy);
+        let iridescence_texture = simple_tex(&role.iridescence);
+        let iridescence_thickness_texture = simple_tex(&role.iridescence_thickness);
         notes.insert(
             plan.id,
             MaterialNote {
@@ -1892,9 +2784,40 @@ fn to_material_notes(
                 roughness_factor: Some(plan.roughness_factor),
                 emissive_factor: plan.emissive_factor,
                 emissive_strength: plan.emissive_strength,
+                clearcoat_factor: plan.clearcoat_factor,
+                clearcoat_roughness_factor: plan.clearcoat_roughness_factor,
+                clearcoat_texture,
+                clearcoat_roughness_texture,
+                clearcoat_normal_texture,
+                transmission_factor: plan.transmission_factor,
+                transmission_texture,
+                sheen_color_factor: plan.sheen_color_factor,
+                sheen_roughness_factor: plan.sheen_roughness_factor,
+                sheen_color_texture,
+                sheen_roughness_texture,
+                unlit: plan.unlit,
+                ior: plan.ior,
+                specular_factor: plan.specular_factor,
+                specular_color_factor: plan.specular_color_factor,
+                specular_texture,
+                specular_color_texture,
+                volume_thickness_factor: plan.volume_thickness_factor,
+                volume_thickness_texture,
+                volume_attenuation_distance: plan.volume_attenuation_distance,
+                volume_attenuation_color: plan.volume_attenuation_color,
+                anisotropy_strength: plan.anisotropy_strength,
+                anisotropy_rotation: plan.anisotropy_rotation,
+                anisotropy_texture,
+                iridescence_factor: plan.iridescence_factor,
+                iridescence_ior: plan.iridescence_ior,
+                iridescence_thickness_min: plan.iridescence_thickness_min,
+                iridescence_thickness_max: plan.iridescence_thickness_max,
+                iridescence_texture,
+                iridescence_thickness_texture,
+                dispersion: plan.dispersion,
                 alpha_mode: plan.alpha_mode.clone(),
                 alpha_cutoff: plan.alpha_cutoff,
-                double_sided: Some(true),
+                double_sided: Some(plan.double_sided),
                 extras: plan.extras.clone(),
             },
         );
@@ -1938,13 +2861,13 @@ fn material_notes(
     ))
 }
 
-fn authored_corner_map(
+pub(super) fn authored_corner_map(
     authored: &ba_blend::mesh::Mesh,
-    mesh: &ba_scene_graph::Mesh,
+    triangles: &[[u32; 3]],
 ) -> Option<Vec<(usize, usize, usize)>> {
     let offsets = &authored.face_offsets;
     if offsets.len() < 2 {
-        return mesh.indices.is_empty().then(Vec::new);
+        return triangles.is_empty().then(Vec::new);
     }
     if offsets.iter().any(|&value| value < 0) || offsets[0] != 0 {
         return None;
@@ -1954,18 +2877,18 @@ fn authored_corner_map(
         .map(|pair| (pair[1] - pair[0]) as usize)
         .map(|count| count.saturating_sub(2))
         .sum();
-    if expected != mesh.indices.len() {
+    if expected != triangles.len() {
         return None;
     }
     let faces = offsets.len() - 1;
-    let mut map = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut map = Vec::with_capacity(triangles.len() * 3);
     let mut triangle = 0usize;
     for face in 0..faces {
         let start = offsets[face] as usize;
         let end = offsets[face + 1] as usize;
         let count = end.saturating_sub(start).saturating_sub(2);
         for _ in 0..count {
-            let tri = *mesh.indices.get(triangle)?;
+            let tri = *triangles.get(triangle)?;
             triangle += 1;
             for vertex in tri {
                 let corner = (start..end)
@@ -1974,7 +2897,74 @@ fn authored_corner_map(
             }
         }
     }
-    (triangle == mesh.indices.len()).then_some(map)
+    (triangle == triangles.len()).then_some(map)
+}
+
+/// Fallback transfer map when a constructive modifier (Subsurf, Bevel, Mirror, Solidify, etc.)
+/// changed triangle count: maps each evaluated triangle corner to the closest authored vertex
+/// and one of its incident corners/faces so secondary UVs, vertex colors and custom attributes
+/// survive instead of being silently wiped.
+fn nearest_corner_map(
+    authored: &ba_blend::mesh::Mesh,
+    mesh: &ba_scene_graph::Mesh,
+) -> Option<Vec<(usize, usize, usize)>> {
+    if authored.positions.is_empty() || authored.face_offsets.len() < 2 || mesh.indices.is_empty() {
+        return None;
+    }
+    // Precompute one representative (corner, face) per authored vertex.
+    let mut vert_rep = vec![(0usize, 0usize); authored.positions.len()];
+    let mut has_rep = vec![false; authored.positions.len()];
+    let face_count = authored.face_offsets.len() - 1;
+    for f in 0..face_count {
+        let start = authored.face_offsets[f].max(0) as usize;
+        let end = authored.face_offsets[f + 1].max(0) as usize;
+        for (offset, &cv) in authored
+            .corner_verts
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(start)
+        {
+            let v = cv as usize;
+            let c = offset;
+            if v < vert_rep.len() && !has_rep[v] {
+                vert_rep[v] = (c, f);
+                has_rep[v] = true;
+            }
+        }
+    }
+    let mut vert_cache: HashMap<u32, (usize, usize, usize)> = HashMap::new();
+    let mut map = Vec::with_capacity(mesh.indices.len() * 3);
+    for tri in &mesh.indices {
+        for &v_idx in tri {
+            let mapped = *vert_cache.entry(v_idx).or_insert_with(|| {
+                let p = mesh
+                    .positions
+                    .get(v_idx as usize)
+                    .copied()
+                    .unwrap_or([0.0; 3]);
+                let mut best_v = 0usize;
+                let mut best_d2 = f32::INFINITY;
+                for (av_idx, ap) in authored.positions.iter().enumerate() {
+                    let dx = p[0] - ap[0];
+                    let dy = p[1] - ap[1];
+                    let dz = p[2] - ap[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_v = av_idx;
+                        if d2 == 0.0 {
+                            break;
+                        }
+                    }
+                }
+                let (c, f) = vert_rep[best_v];
+                (c, f, best_v)
+            });
+            map.push(mapped);
+        }
+    }
+    Some(map)
 }
 
 fn expand_floats(
@@ -2043,25 +3033,51 @@ fn build_entity_notes(
         let object = engine.find(Kind::Object, &name).ok();
         let mut note = EntityNote::default();
         let data_handle = object.and_then(|object| engine.ptr(object, "data").ok().flatten());
-        if params.extras {
-            if let Some(object) = object {
-                note.node_extras = collect_extras(engine, object);
+        if let Some(data) = data_handle {
+            let ty = engine.value(data).map(|value| value.ty().to_owned()).unwrap_or_default();
+            if matches!(ty.as_str(), "Lamp" | "Light") {
+                let range = engine
+                    .get_json(data, "use_custom_distance")
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b)
+                    .and_then(|_| engine.get_json(data, "cutoff_distance").ok())
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        engine
+                            .idprop_get(data, "gltf_light_range")
+                            .ok()
+                            .and_then(|v| v.as_f64())
+                    });
+                if let Some(cutoff) = range
+                    && cutoff.is_finite()
+                    && cutoff > 0.0
+                {
+                    note.light_range = Some(cutoff as f32);
+                }
             }
-            if let Some(data) = data_handle {
-                let ty = engine.value(data).map(|value| value.ty().to_owned()).unwrap_or_default();
+            if params.extras {
+                if let Some(object) = object {
+                    note.node_extras = collect_extras(engine, object);
+                }
                 match ty.as_str() {
                     "Camera" => note.camera_extras = collect_extras(engine, data),
                     "Lamp" | "Light" => note.light_extras = collect_extras(engine, data),
                     _ => {}
                 }
             }
+        } else if params.extras
+            && let Some(object) = object
+        {
+            note.node_extras = collect_extras(engine, object);
         }
         if entity.geometry != [0; 16]
             && let Some(object) = object
             && let Ok(authored) = engine.mesh_read(object)
             && let Some(bsg_mesh) = scene.meshes.get(&entity.geometry)
         {
-            let map = authored_corner_map(&authored, bsg_mesh);
+            let map = authored_corner_map(&authored, &bsg_mesh.indices)
+                .or_else(|| nearest_corner_map(&authored, bsg_mesh));
             for layer in &authored.uv_maps {
                 if !uv_names.contains(&layer.name) {
                     uv_names.push(layer.name.clone());
@@ -2097,7 +3113,7 @@ fn build_entity_notes(
                 }
                 let choose: Vec<usize> = match params.vertex_color.as_str() {
                     "NONE" => Vec::new(),
-                    "ACTIVE" => {
+                    "ACTIVE" if !params.all_vertex_colors => {
                         let mut chosen = None;
                         if let Some(data) = data_handle
                             && let Ok(value) = engine.value(data)
@@ -2116,9 +3132,40 @@ fn build_entity_notes(
                                 }
                             }
                         }
-                        chosen.or_else(|| (!authored.colors.is_empty()).then_some(0)).into_iter().collect()
+                        chosen
+                            .or_else(|| (!authored.colors.is_empty()).then_some(0))
+                            .into_iter()
+                            .collect()
                     }
-                    _ => (0..authored.colors.len()).collect(),
+                    _ => {
+                        // Place active/default color attribute first as COLOR_0,
+                        // followed by all remaining color attributes as COLOR_1, COLOR_2, ...
+                        let mut order = Vec::with_capacity(authored.colors.len());
+                        if let Some(data) = data_handle
+                            && let Ok(value) = engine.value(data)
+                        {
+                            let active = value.string("active_color_attribute").to_owned();
+                            let default = value.string("default_color_attribute").to_owned();
+                            for candidate in [active, default] {
+                                if !candidate.is_empty()
+                                    && let Some(index) = authored
+                                        .colors
+                                        .iter()
+                                        .position(|layer| layer.name == candidate)
+                                    && !order.contains(&index)
+                                {
+                                    order.push(index);
+                                    break;
+                                }
+                            }
+                        }
+                        for index in 0..authored.colors.len() {
+                            if !order.contains(&index) {
+                                order.push(index);
+                            }
+                        }
+                        order
+                    }
                 };
                 for index in choose {
                     if let Some(layer) = authored.colors.get(index)
@@ -2201,11 +3248,11 @@ fn build_entity_notes(
                         }
                     }
                 }
-                if params.extras
-                    && let Some(data) = data_handle
-                {
-                    mesh_note.extras = collect_extras(engine, data);
-                }
+            }
+            if params.extras
+                && let Some(data) = data_handle
+            {
+                mesh_note.extras = collect_extras(engine, data);
             }
             note.mesh = Some(mesh_note);
         }
@@ -2233,12 +3280,14 @@ struct GltfParams {
     extras: bool,
     attributes: bool,
     vertex_color: String,
+    all_vertex_colors: bool,
     image_format: String,
     tangents: bool,
     texcoords: bool,
     normals: bool,
     materials: bool,
     copyright: Option<String>,
+    pointer_animation: bool,
 }
 
 fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
@@ -2258,17 +3307,11 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
         .unwrap_or("AUTO")
         .to_ascii_uppercase();
     match image_format.as_str() {
-        "AUTO" | "JPEG" => {}
-        "KTX2" => {
-            return Err(unsupported(
-                "export_image_format 'KTX2' is not supported by the native glTF writer",
-                "Use AUTO or JPEG.",
-            ));
-        }
+        "AUTO" | "JPEG" | "WEBP" | "KTX2" => {}
         other => {
             return Err(invalid(
                 format!("Unsupported export_image_format '{other}'"),
-                "Use AUTO or JPEG.",
+                "Use AUTO, JPEG, WEBP or KTX2.",
             ));
         }
     }
@@ -2302,12 +3345,14 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
         extras: flag(params, "export_extras", false)?,
         attributes: flag(params, "export_attributes", false)?,
         vertex_color,
+        all_vertex_colors: flag(params, "export_all_vertex_colors", true)?,
         image_format,
         tangents: flag(params, "export_tangents", false)?,
         texcoords: flag(params, "export_texcoords", true)?,
         normals: flag(params, "export_normals", true)?,
         materials,
         copyright,
+        pointer_animation: flag(params, "export_pointer_animation", false)?,
     })
 }
 
@@ -2463,13 +3508,138 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
     }
 }
 
-type StagedGlb = (tempfile::TempPath, Value, Vec<String>, Vec<(usize, ba_scene_graph::Id)>);
+fn bsg_from_authored(
+    authored: &ba_blend::mesh::Mesh,
+    existing_slots: &[ba_scene_graph::Id],
+) -> ba_scene_graph::Mesh {
+    let positions: Vec<[f32; 3]> = authored.positions.clone();
+    let mut indices = Vec::new();
+    let mut tri_material = Vec::new();
+    let mut normals = Vec::new();
+    let mut uv = Vec::new();
+    let has_uv = !authored.uvs.is_empty() && authored.uvs.len() == authored.corner_verts.len();
+    let face_count = authored.face_offsets.len().saturating_sub(1);
+    for f in 0..face_count {
+        let start = authored.face_offsets[f].max(0) as usize;
+        let end = authored.face_offsets[f + 1].max(0) as usize;
+        if end < start + 3 || end > authored.corner_verts.len() {
+            continue;
+        }
+        let mat = authored
+            .material_indices
+            .get(f)
+            .copied()
+            .unwrap_or(0)
+            .max(0) as u32;
+        for k in 1..(end - start - 1) {
+            let c0 = start;
+            let c1 = start + k;
+            let c2 = start + k + 1;
+            let v0 = authored.corner_verts[c0] as u32;
+            let v1 = authored.corner_verts[c1] as u32;
+            let v2 = authored.corner_verts[c2] as u32;
+            indices.push([v0, v1, v2]);
+            tri_material.push(mat);
+            let p0 = glam::Vec3::from_array(positions[v0 as usize]);
+            let p1 = glam::Vec3::from_array(positions[v1 as usize]);
+            let p2 = glam::Vec3::from_array(positions[v2 as usize]);
+            let n = (p1 - p0).cross(p2 - p0).normalize_or_zero().to_array();
+            normals.extend([n, n, n]);
+            if has_uv {
+                uv.push(authored.uvs[c0]);
+                uv.push(authored.uvs[c1]);
+                uv.push(authored.uvs[c2]);
+            }
+        }
+    }
+    let tri_flags = vec![0u8; indices.len()];
+    ba_scene_graph::Mesh {
+        positions,
+        indices,
+        normals,
+        corner_normals: true,
+        uv,
+        tri_material,
+        tri_flags,
+        attrs: Vec::new(),
+        slots: existing_slots.to_vec(),
+        author_topology: ba_scene_graph::NULL,
+        deform: ba_scene_graph::NULL,
+    }
+}
 
-/// Write geometry beside `destination`, retaining the chosen glTF mesh-node indices.
+struct StagedGlb {
+    file: tempfile::TempPath,
+    report: Value,
+    written: Vec<String>,
+    node_ids: Vec<Id>,
+    mesh_nodes: Vec<(usize, Id)>,
+    variants: Vec<VariantMesh>,
+}
+
+struct VariantMesh {
+    mesh: usize,
+    slots: BTreeSet<u32>,
+    variants: Map<String, Value>,
+}
+
+fn attach_variants(json: &mut Value, variants: Vec<VariantMesh>) -> bool {
+    if variants.is_empty() {
+        return false;
+    }
+    const EXTENSION: &str = "KHR_materials_variants";
+    let materials: HashMap<_, _> = json["materials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, material)| material["name"].as_str().map(|name| (name.to_owned(), i)))
+        .collect();
+    let mut names = Vec::new();
+    for variant_mesh in variants {
+        for (primitive, slot) in variant_mesh.slots.into_iter().enumerate() {
+            let mut mapping = BTreeMap::<usize, Vec<usize>>::new();
+            for (name, slots) in &variant_mesh.variants {
+                let Some(material) = slots.get(slot as usize).and_then(Value::as_str).and_then(|name| materials.get(name)) else {
+                    continue;
+                };
+                let variant = names.iter().position(|v| v == name).unwrap_or_else(|| {
+                    names.push(name.clone());
+                    names.len() - 1
+                });
+                mapping.entry(*material).or_default().push(variant);
+            }
+            if !mapping.is_empty() {
+                let mappings: Vec<_> = mapping.into_iter()
+                    .map(|(material, variants)| json!({"material": material, "variants": variants}))
+                    .collect();
+                json["meshes"][variant_mesh.mesh]["primitives"][primitive]["extensions"][EXTENSION] =
+                    json!({"mappings": mappings});
+            }
+        }
+    }
+    if names.is_empty() {
+        return false;
+    }
+    json["extensions"][EXTENSION] = json!({"variants": names.into_iter().map(|name| json!({"name":name})).collect::<Vec<_>>()});
+    gltf::add_extension_used(json, EXTENSION);
+    true
+}
+
+fn free_geometry_id(meshes: &BTreeMap<Id, ba_scene_graph::Mesh>, seed: Id) -> Id {
+    let mut id = u128::from_le_bytes(seed);
+    while meshes.contains_key(&id.to_le_bytes()) {
+        id = id.wrapping_add(1);
+    }
+    id.to_le_bytes()
+}
+
+/// Write geometry beside the destination, retaining the emitted node identities.
 fn stage_glb(
     engine: &NativeEngine,
     files: &dyn super::files::FileHost,
     wanted: Option<&HashSet<String>>,
+    apply_modifiers: bool,
     destination: &Path,
     warnings: &mut Vec<String>,
     params: &GltfParams,
@@ -2510,11 +3680,7 @@ fn stage_glb(
             {
                 posed.insert(id, current.positions.clone());
             }
-            let mut geom = u128::from_le_bytes(id);
-            while scene.meshes.contains_key(&geom.to_le_bytes()) {
-                geom = geom.wrapping_add(1);
-            }
-            entity.geometry = geom.to_le_bytes();
+            entity.geometry = free_geometry_id(&scene.meshes, id);
             scene.meshes.insert(entity.geometry, mesh);
         }
     }
@@ -2533,6 +3699,19 @@ fn stage_glb(
         let Ok(object) = engine.find(Kind::Object, &ename) else {
             continue;
         };
+        if !apply_modifiers
+            && !deform.meshes.contains_key(&eid)
+            && let Ok(authored) = engine.mesh_read(object)
+            && let Some(existing) = scene.meshes.get(&geom)
+        {
+            let base = bsg_from_authored(&authored, &existing.slots);
+            let base_geom = free_geometry_id(&scene.meshes, eid);
+            scene.meshes.insert(base_geom, base);
+            if let Some(ent) = scene.entities.get_mut(&eid) {
+                ent.geometry = base_geom;
+            }
+        }
+        let geom = scene.entities[&eid].geometry;
         let Ok(slots) = engine.material_slots(object) else {
             continue;
         };
@@ -2554,32 +3733,49 @@ fn stage_glb(
         }
         mesh.slots = resolved;
     }
-    // What the writer makes a node of: a triangle mesh, a camera or a light.
+    // ba_core emits all mesh nodes in entity order, then all optics in entity order.
     let mut written = Vec::new();
+    let mut node_ids = Vec::new();
     let mut mesh_nodes = Vec::new();
-    let mut index = 0;
+    let mut optics = Vec::new();
+    let mut variants = Vec::new();
+    let cameras: HashSet<_> = scene.cameras.values().map(|c| c.entity).collect();
+    let lights: HashSet<_> = scene.lights.values().map(|l| l.entity).collect();
     for entity in scene.entities.values() {
-        let drawn = entity.geometry != [0; 16]
-            && scene
-                .meshes
-                .get(&entity.geometry)
-                .is_some_and(|mesh| !mesh.indices.is_empty());
-        let camera = params.cameras && scene.cameras.values().any(|c| c.entity == entity.id);
-        let light = params.lights && scene.lights.values().any(|l| l.entity == entity.id);
+        if entity.visibility == 0 && entity.flags & 1 == 0 {
+            continue;
+        }
         let name = name_of(entity.name);
-        let visible = entity.visibility != 0 || entity.flags & 1 != 0;
-        if drawn && visible {
+        let drawn = scene.meshes.get(&entity.geometry).filter(|mesh| !mesh.indices.is_empty());
+        let optic = if cameras.contains(&entity.id) { params.cameras }
+            else { params.lights && lights.contains(&entity.id) };
+        if let Some(mesh) = drawn {
+            let index = node_ids.len();
+            node_ids.push(entity.id);
             if deform.meshes.contains_key(&entity.id) {
                 mesh_nodes.push((index, entity.id));
             }
-            index += 1;
+            if params.materials
+                && let Ok(object) = engine.find(Kind::Object, &name)
+                && let Ok(Some(data)) = engine.ptr(object, "data")
+                && let Ok(Value::Object(properties)) = engine.idprop_get(data, "gltf2_variants")
+                && !properties.is_empty()
+            {
+                let mut slots: BTreeSet<_> = mesh.tri_material.iter().copied().collect();
+                if slots.is_empty() {
+                    slots.insert(0);
+                }
+                variants.push(VariantMesh { mesh: index, slots, variants: properties });
+            }
         }
-        if visible && (drawn || camera || light)
-            && !name.is_empty()
-        {
+        if optic {
+            optics.push(entity.id);
+        }
+        if (drawn.is_some() || optic) && !name.is_empty() {
             written.push(name);
         }
     }
+    node_ids.extend(optics);
     if params.lights {
         for light in scene.lights.values() {
             if light.kind == 4
@@ -2635,7 +3831,7 @@ fn stage_glb(
     let staged = stage_beside(destination)?;
     let report = ba_core::glb::export_with(&scene, &staged, true, notes, entities, options)
         .map_err(error)?;
-    Ok((staged, report, written, mesh_nodes))
+    Ok(StagedGlb { file: staged, report, written, node_ids, mesh_nodes, variants })
 }
 
 fn violations(receipt: &Value, budget: &Map<String, Value>) -> Vec<Value> {
@@ -2643,7 +3839,22 @@ fn violations(receipt: &Value, budget: &Map<String, Value>) -> Vec<Value> {
         .iter()
         .filter_map(|(limit, max)| {
             let (max, actual) = (max.as_u64()?, receipt[limit].as_u64()?);
-            (actual > max).then(|| json!({"limit": limit, "max": max, "actual": actual}))
+            if actual <= max {
+                return None;
+            }
+            let mut entry = json!({"limit": limit, "max": max, "actual": actual});
+            let top_key = match limit.as_str() {
+                "triangles" | "primitives" | "draw_calls" => Some("top_meshes"),
+                "textures" | "texture_bytes" | "max_texture_edge" => Some("top_textures"),
+                _ => None,
+            };
+            if let Some(k) = top_key
+                && let Some(top) = receipt.get(k)
+                && top.is_array()
+            {
+                entry["top"] = top.clone();
+            }
+            Some(entry)
         })
         .collect()
 }
@@ -2750,7 +3961,12 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             "Omit export_animations (a frame range turns it on) or drop the frame range for a static export.",
         ));
     }
-    let animate = !qa && (animations == Some(true) || ranged);
+    let has_actions = !ctx.engine.items(Kind::Action).is_empty();
+    let animate = !qa
+        && match animations {
+            Some(v) => v,
+            None => ranged || ((is_gltf || format == Format::Fbx) && has_actions),
+        };
     let compression = text(params, "gltf_compression")?.unwrap_or("none");
     if !matches!(compression, "none" | "meshopt" | "draco") {
         return Err(invalid(
@@ -2781,24 +3997,30 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     }
     let wanted = scene::wanted(ctx.engine, &selection)?;
 
-    // Everything below this line is a limit of the native writers.
-    if matches!(format, Format::Usd | Format::Abc) {
+    // Binary crate .usdc / packaged .usdz and Alembic .abc have no native writer yet;
+    // ASCII .usda / .usd, .ply, multi-frame .obj and ASCII .stl are natively supported!
+    let path_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if format == Format::Abc || matches!(path_ext.as_str(), "usdc" | "usdz") {
         return Err(unsupported(
             format!(
                 "{} export is not available: this build has no native {} writer",
-                format.what(),
-                format.what()
+                if format == Format::Abc { "Alembic" } else { "Binary USD" },
+                if format == Format::Abc { "Alembic" } else { ".usdc/.usdz" }
             ),
-            "Export to .glb, .gltf, .fbx, .obj or .stl instead.",
+            "Export to .glb, .gltf, .fbx, .obj, .stl, .ply or .usda/.usd instead.",
         ));
     }
-    if animate && !is_gltf && format != Format::Fbx {
+    if animate && !is_gltf && !matches!(format, Format::Fbx | Format::Obj) {
         return Err(unsupported(
             format!(
                 "The native {} writer exports the current frame only",
                 format.name()
             ),
-            "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb, .gltf or .fbx.",
+            "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb, .gltf, .fbx or .obj.",
         ));
     }
     if animate && span.0 > span.1 {
@@ -2808,8 +4030,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         ));
     }
     let mut warnings = Vec::new();
-    // OBJ and STL still write the current geometry, not its skin.
-    if matches!(format, Format::Obj | Format::Stl) {
+    // These formats write the current geometry, not its skin.
+    if matches!(format, Format::Obj | Format::Stl | Format::Ply | Format::Usd) {
         for name in scene::object_names(ctx.engine) {
             let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(&name));
             let rigged = chosen
@@ -2827,14 +4049,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             }
         }
     }
-    if !qa && animations.is_none() && !animate && !ctx.engine.items(Kind::Action).is_empty() {
-        warnings.push(
-            if is_gltf || format == Format::Fbx {
-                "animation is not exported: use export_animations: true or pass a frame range to include it".to_owned()
-            } else {
-                "animation is not exported: the native writers write the current frame".to_owned()
-            },
-        );
+    if !qa && animations.is_none() && !animate && has_actions {
+        warnings.push("animation is not exported: the native writer writes the current frame".into());
     }
 
     let mut result = Map::new();
@@ -2842,30 +4058,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     let bytes;
     let objects;
     if is_gltf {
-        if !selection.apply_modifiers {
-            // The frame is evaluated: an object it changes cannot be left
-            // unapplied, also when the change leaves nothing of it to write.
-            let members = scene::object_names(ctx.engine);
-            let evaluated = members.iter().find(|name| {
-                let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(*name));
-                chosen
-                    && ctx.engine.find(Kind::Object, name).is_ok_and(|object| {
-                        ctx.engine.modifiers(object).is_ok_and(|modifiers| {
-                            modifiers.iter().any(|&m| {
-                                ctx.engine.modifier_kind(m).is_ok_and(|kind| kind != "ARMATURE")
-                            })
-                        })
-                    })
-            });
-            if let Some(name) = evaluated {
-                return Err(unsupported(
-                    format!(
-                        "The native glTF writer exports evaluated geometry: it cannot leave the modifiers of '{name}' unapplied"
-                    ),
-                    "Omit apply_modifiers, or export to .fbx, .obj or .stl to keep the base meshes.",
-                ));
-            }
-        }
         let gltf_params = parse_gltf_params(params)?;
         let mut deformation = deform::collect(ctx.engine, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
         if compression != "none" && !deformation.meshes.is_empty() {
@@ -2875,21 +4067,22 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             ));
         }
         let samples = if animate {
-            deformation.sample(ctx.engine, span, &mut warnings)?
+            deformation.sample(ctx.engine, span, gltf_params.cameras && gltf_params.pointer_animation, &mut warnings)?
         } else {
             Vec::new()
         };
-        let (staged, mut report, written, mesh_nodes) = stage_glb(
+        let StagedGlb { file: staged, mut report, written, mesh_nodes, node_ids, variants } = stage_glb(
             ctx.engine,
             &*ctx.files,
             wanted.as_ref(),
+            selection.apply_modifiers,
             &path,
             &mut warnings,
             &gltf_params,
             &mut deformation,
         )?;
         objects = written;
-        if qa && mesh_nodes.is_empty() {
+        if qa && mesh_nodes.is_empty() && variants.is_empty() {
             if report["triangles"].as_u64() == Some(0) {
                 return Err(failed("GLB export: no triangles in exported scene"));
             }
@@ -2914,16 +4107,17 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         if animate || rewritten {
             let animated = animation::write(
                 ctx.engine, &mut container.json, &mut bin, &deformation, &mesh_nodes,
-                &samples, gltf_params.y_up, &mut warnings,
+                &node_ids, &samples, gltf_params.y_up, &mut warnings,
             )?;
             rewritten |= animated;
-            if animate && !animated {
+            if animate && !animated && (animations == Some(true) || ranged) {
                 warnings.push(format!(
                     "no object moves or deforms between frames {} and {}: no animation was written",
                     span.0, span.1
                 ));
             }
         }
+        rewritten |= attach_variants(&mut container.json, variants);
         if qa {
             let data = gltf::pack(&container.json, &bin).map_err(read_back)?;
             report["bytes"] = json!(data.len());
@@ -2944,7 +4138,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         }
         if compression != "none" && !bin.is_empty() {
             match compression {
-                "draco" => draco::compress(&mut container.json, &mut bin, &json!({})),
+                "draco" => draco::compress(&mut container.json, &mut bin, params),
                 _ => meshopt::compress(&mut container.json, &mut bin),
             }
             .map_err(|e| failed(format!("glTF {compression} compression failed: {e}")))?;
@@ -3007,8 +4201,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         } else {
             deform::Deformations::default()
         };
-        let samples = if animate {
-            deform.sample(ctx.engine, span, &mut warnings)?
+        let samples = if animate && format == Format::Fbx {
+            deform.sample(ctx.engine, span, false, &mut warnings)?
         } else {
             Vec::new()
         };
@@ -3017,7 +4211,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             ctx.engine, &selection, wanted.as_ref(), &mut deform,
         )?;
         let mesh_names = written.clone();
-        if format == Format::Fbx {
+        if matches!(format, Format::Fbx | Format::Usd) {
             scene::collect_optics(ctx.engine, &selection, &mut model, &mut written)?;
         }
         if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
@@ -3029,31 +4223,92 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         objects = written;
         match format {
             Format::Obj => {
-                let (mtl_path, mtl_name) = sidecar(ctx, &path, "mtl")?;
-                let written = obj::write(&model, &mtl_name);
-                if written.mtl.is_some() && !obj::representable(&mtl_name) {
-                    warnings.push(format!(
-                        "an OBJ line cannot name '{mtl_name}': readers will not find the material library"
-                    ));
-                }
-                bytes = written.obj.len() as u64;
-                outputs.push(Output::bytes(path.clone(), written.obj));
-                if let Some(mtl) = written.mtl {
-                    outputs.push(Output::bytes(mtl_path, mtl));
-                }
-                if !model.textures.is_empty() {
-                    warnings.push("textures are not written to OBJ material libraries".into());
+                let out_dir = path.parent().unwrap_or(Path::new(".")).to_owned();
+                if animate && span.1 > span.0 {
+                    // Multi-frame OBJ sequence export: {stem}_{frame:04}.obj + shared .mtl & textures
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "export".into());
+                    let checkpoint = ctx.engine.checkpoint();
+                    let mut total_bytes = 0u64;
+                    let mut emitted_tex: HashSet<String> = HashSet::new();
+                    let mut frame_files: Vec<String> = Vec::new();
+                    let seq_res: Result<(), CommandError> = (span.0..=span.1).try_for_each(|f| {
+                        let fi = i32::try_from(f).map_err(|_| failed("frame out of range"))?;
+                        ctx.engine.frame_set(fi)?;
+                        let (frame_model, _) = scene::collect(ctx.engine, &selection)?;
+                        let frame_obj_path = ctx
+                            .files
+                            .destination(&out_dir.join(format!("{stem}_{fi:04}.obj")))?;
+                        let (mtl_path, mtl_name) = sidecar(ctx, &frame_obj_path, "mtl")?;
+                        let written = obj::write(&frame_model, &mtl_name);
+                        total_bytes += written.obj.len() as u64;
+                        frame_files.push(frame_obj_path.to_string_lossy().into_owned());
+                        outputs.push(Output::bytes(frame_obj_path, written.obj));
+                        if let Some(mtl) = written.mtl {
+                            outputs.push(Output::bytes(mtl_path, mtl));
+                        }
+                        for (tname, tbytes) in written.textures {
+                            if emitted_tex.insert(tname.clone()) {
+                                let tpath = ctx.files.destination(&out_dir.join(&tname))?;
+                                outputs.push(Output::bytes(tpath, tbytes));
+                            }
+                        }
+                        Ok(())
+                    });
+                    let _ = ctx.engine.restore(&checkpoint);
+                    seq_res?;
+                    bytes = total_bytes;
+                    result.insert("files".into(), json!(frame_files));
+                } else {
+                    let (mtl_path, mtl_name) = sidecar(ctx, &path, "mtl")?;
+                    let written = obj::write(&model, &mtl_name);
+                    if written.mtl.is_some() && !obj::representable(&mtl_name) {
+                        warnings.push(format!(
+                            "an OBJ line cannot name '{mtl_name}': readers will not find the material library"
+                        ));
+                    }
+                    bytes = written.obj.len() as u64;
+                    outputs.push(Output::bytes(path.clone(), written.obj));
+                    if let Some(mtl) = written.mtl {
+                        outputs.push(Output::bytes(mtl_path, mtl));
+                    }
+                    for (tname, tbytes) in written.textures {
+                        let tpath = ctx.files.destination(&out_dir.join(&tname))?;
+                        outputs.push(Output::bytes(tpath, tbytes));
+                    }
                 }
             }
             Format::Stl => {
-                let data = stl::write(&model).map_err(failed)?;
+                let ascii = flag(params, "ascii", false)? || flag(params, "ascii_format", false)?;
+                let data = if ascii {
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Baku".into());
+                    stl::write_ascii(&model, &stem).map_err(failed)?
+                } else {
+                    stl::write(&model).map_err(failed)?
+                };
+                bytes = data.len() as u64;
+                outputs.push(Output::bytes(path.clone(), data));
+            }
+            Format::Ply => {
+                let ascii = flag(params, "ascii", false)? || flag(params, "ascii_format", false)?;
+                let data = ply::write(&model, ascii).map_err(failed)?;
+                bytes = data.len() as u64;
+                outputs.push(Output::bytes(path.clone(), data));
+            }
+            Format::Usd => {
+                let data = usd::write(&model).map_err(failed)?;
                 bytes = data.len() as u64;
                 outputs.push(Output::bytes(path.clone(), data));
             }
             _ => {
                 if let Some((first, _)) = model.rig_frames {
-                    let objects_move = scene::collect_motions(&mut model, &mesh_names, &samples, first);
-                    if !objects_move && !deformation_moves {
+                    let objects_move = scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
+                    if !objects_move && !deformation_moves && (animations == Some(true) || ranged) {
                         warnings.push(format!(
                             "no object moves or deforms between frames {} and {}: no animation was written",
                             span.0, span.1

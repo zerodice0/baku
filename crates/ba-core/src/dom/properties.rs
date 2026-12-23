@@ -236,6 +236,8 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "render.use_crop_to_border") => Bit("r.mode", 1 << 11),
         ("Scene", "render.use_motion_blur") => Bit("r.mode", 1 << 14),
         ("Scene", "render.use_simplify") => Bit("r.mode", 1 << 24),
+        ("Scene", "render.simplify_subdivision") => Int("r.simplify_subsurf", 0, 32767),
+        ("Scene", "render.simplify_subdivision_render") => Int("r.simplify_subsurf_render", 0, 32767),
         ("Scene", "render.use_persistent_data") => Bit("r.mode", 1 << 26),
         ("Scene", "render.use_sequencer") => Bit("r.scemode", 1 << 0),
         ("Scene", "render.use_file_extension") => Bit("r.scemode", 1 << 4),
@@ -284,6 +286,86 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ),
         ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.image_settings.exr_codec") => Enum(
+            "r.im_format.exr_codec",
+            &[
+                ("NONE", 0),
+                ("PXR24", 1),
+                ("ZIP", 2),
+                ("PIZ", 3),
+                ("RLE", 4),
+                ("ZIPS", 5),
+                ("B44", 6),
+                ("B44A", 7),
+                ("DWAA", 8),
+                ("DWAB", 9),
+                ("HTJ2K", 10),
+            ],
+        ),
+        ("Scene", "render.bake.margin") => Int("r.bake.margin", 0, 32767),
+        ("Scene", "render.bake.margin_type") => Enum(
+            "r.bake.margin_type",
+            &[("ADJACENT_FACES", 0), ("EXTEND", 1)],
+        ),
+        ("Scene", "render.bake.width") => Int("r.bake.width", 4, 10000),
+        ("Scene", "render.bake.height") => Int("r.bake.height", 4, 10000),
+        ("Scene", "render.bake.filepath") => Text("r.bake.filepath"),
+        ("Scene", "render.bake.type") => Enum(
+            "r.bake.type",
+            &[
+                ("NORMALS", 0),
+                ("DISPLACEMENT", 1),
+                ("VECTOR_DISPLACEMENT", 3),
+            ],
+        ),
+        ("Scene", "render.bake.target") => Enum(
+            "r.bake.target",
+            &[("IMAGE_TEXTURES", 0), ("VERTEX_COLORS", 1)],
+        ),
+        ("Scene", "render.bake.save_mode") => Enum(
+            "r.bake.save_mode",
+            &[("INTERNAL", 0), ("EXTERNAL", 1)],
+        ),
+        ("Scene", "render.bake.view_from") => Enum(
+            "r.bake.view_from",
+            &[("ABOVE_SURFACE", 0), ("ACTIVE_CAMERA", 1)],
+        ),
+        ("Scene", "render.bake.normal_space") => Enum(
+            "r.bake.normal_space",
+            &[("OBJECT", 2), ("TANGENT", 3)],
+        ),
+        ("Scene", "render.bake.displacement_space") => Enum(
+            "r.bake.displacement_space",
+            &[("OBJECT", 2), ("TANGENT", 3)],
+        ),
+        ("Scene", "render.bake.cage_extrusion") => Number("r.bake.cage_extrusion", 0.0, MAX),
+        ("Scene", "render.bake.max_ray_distance") => Number("r.bake.max_ray_distance", 0.0, MAX),
+        ("Scene", "render.bake.use_clear") => Bit("r.bake.flag", 1 << 0),
+        ("Scene", "render.bake.use_selected_to_active") => Bit("r.bake.flag", 1 << 2),
+        ("Scene", "render.bake.use_multires") => Bit("r.bake.flag", 1 << 4),
+        ("Scene", "render.bake.use_lores_mesh") => Bit("r.bake.flag", 1 << 5),
+        ("Scene", "render.bake.use_cage") => Bit("r.bake.flag", 1 << 8),
+        ("Scene", "render.bake.use_split_materials") => Bit("r.bake.flag", 1 << 9),
+        ("Scene", "render.bake.use_automatic_name") => Bit("r.bake.flag", 1 << 10),
+        ("Scene", "render.bake.use_pass_emit") => Bit("r.bake.pass_filter", 1 << 1),
+        ("Scene", "render.bake.use_pass_diffuse") => Bit("r.bake.pass_filter", 1 << 2),
+        ("Scene", "render.bake.use_pass_glossy") => Bit("r.bake.pass_filter", 1 << 3),
+        ("Scene", "render.bake.use_pass_transmission") => Bit("r.bake.pass_filter", 1 << 4),
+        ("Scene", "render.bake.use_pass_direct") => Bit("r.bake.pass_filter", 1 << 6),
+        ("Scene", "render.bake.use_pass_indirect") => Bit("r.bake.pass_filter", 1 << 7),
+        ("Scene", "render.bake.use_pass_color") => Bit("r.bake.pass_filter", 1 << 8),
+        ("Scene", "render.bake.pass_filter") => FlagSet(
+            "r.bake.pass_filter",
+            &[
+                ("EMIT", 1 << 1),
+                ("DIFFUSE", 1 << 2),
+                ("GLOSSY", 1 << 3),
+                ("TRANSMISSION", 1 << 4),
+                ("DIRECT", 1 << 6),
+                ("INDIRECT", 1 << 7),
+                ("COLOR", 1 << 8),
+            ],
+        ),
         ("Scene", "render.compositor_device") if record.field("r.compositor_device").is_some() => {
             Enum("r.compositor_device", &[("CPU", 0), ("GPU", 1)])
         }
@@ -295,6 +377,14 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
         ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
         ("Scene", "view_settings.look") => Text("view_settings.look"),
+        ("Scene", "view_settings.use_curve_mapping") => Bit("view_settings.flag", 1 << 0),
+        ("Scene", "view_settings.use_white_balance") => Bit("view_settings.flag", 1 << 2),
+        ("Scene", "view_settings.white_balance_temperature") => {
+            Number("view_settings.temperature", 1800., 100_000.)
+        }
+        ("Scene", "view_settings.white_balance_tint") => {
+            Number("view_settings.tint", -500., 500.)
+        }
         ("Scene", "display_settings.display_device") => Text("display_settings.display_device"),
         ("Scene", "unit_settings.scale_length") => Number("unit.scale_length", 1e-9, 1e9),
         ("Scene", "unit_settings.system") => Enum(
@@ -524,6 +614,34 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Material", "roughness") => Number("roughness", 0., 1.),
         ("Material", "metallic") => Number("metallic", 0., 1.),
         ("Material", "alpha") => Number("alpha", 0., 1.),
+        ("Material", "surface_render_method") => Enum(
+            "surface_render_method",
+            &[("DITHERED", 0), ("BLENDED", 1)],
+        ),
+        ("Material", "blend_method") => Enum(
+            "blend_method",
+            &[("OPAQUE", 0), ("CLIP", 3), ("HASHED", 4), ("BLEND", 5)],
+        ),
+        ("Material", "displacement_method") => Enum(
+            "displacement_method",
+            &[("BUMP", 0), ("DISPLACEMENT", 1), ("BOTH", 2)],
+        ),
+        ("Material", "thickness_mode") => Enum(
+            "thickness_mode",
+            &[("SPHERE", 0), ("SLAB", 1)],
+        ),
+        ("Material", "volume_intersection_method") => Enum(
+            "volume_intersection_method",
+            &[("FAST", 0), ("ACCURATE", 1)],
+        ),
+        ("Material", "alpha_threshold") => Number("alpha_threshold", 0., 1.),
+        ("Material", "refraction_depth") => Number("refract_depth", 0., MAX),
+        ("Material", "use_backface_culling") => Bit("blend_flag", 1 << 0),
+        ("Material", "use_backface_culling_shadow") => Bit("blend_flag", 1 << 7),
+        ("Material", "use_backface_culling_lightprobe_volume") => Bit("blend_flag", 1 << 5),
+        ("Material", "specular_intensity") => Number("spec", 0., 1.),
+        ("Material", "specular_color") => Color(&["specr", "specg", "specb"]),
+        ("Material", "pass_index") => Int("index", 0, 32767),
         ("Collection", "hide_viewport") => Bit("flag", 1),
         ("Collection", "hide_render") => Bit("flag", 8),
         ("Collection", "instance_offset") => Vector(
@@ -544,6 +662,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             &[("CLIP", 0), ("EXTEND", 1), ("REPEAT", 2), ("PING_PONG", 3)],
         ),
         ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
+        ("Image", "generated_color") => Vector("gen_color", 4),
         ("Image", "source") => Enum(
             "source",
             &[
@@ -609,8 +728,10 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Bone", "tail") => Vector("tail", 3),
         ("Bone", "roll") => Number("roll", -MAX, MAX),
         ("Bone", "length") => Number("length", 0., MAX),
+        ("Bone", "select") => Bit("flag", 1 << 0),
         ("Bone", "use_connect") => Bit("flag", 1 << 4),
         ("Bone", "use_deform") => InvBit("flag", 1 << 12),
+        ("bPoseChannel", "select") => Bit("flag", 1 << 6),
         ("bPoseChannel", "location") => Vector("loc", 3),
         ("bPoseChannel", "scale") => Vector(
             if record.field("scale").is_some() {
@@ -653,6 +774,8 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ),
         ("SubsurfModifierData", "levels") => Int("levels", 0, 11),
         ("SubsurfModifierData", "render_levels") => Int("renderLevels", 0, 11),
+        ("MultiresModifierData", "levels") => Int("lvl", 0, 11),
+        ("MultiresModifierData", "render_levels") => Int("renderlvl", 0, 11),
         ("SubsurfModifierData", "subdivision_type") => {
             Enum("subdivType", &[("CATMULL_CLARK", 0), ("SIMPLE", 1)])
         }
@@ -717,6 +840,15 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         }
         ("MirrorModifierData", "merge_threshold") => Number("tolerance", 0., MAX),
         ("MirrorModifierData", "bisect_threshold") => Number("bisect_threshold", 0., MAX),
+        ("MeshSeqCacheModifierData", "object_path") => Text("object_path"),
+        ("MeshSeqCacheModifierData", "use_vertex_interpolation") => Bit("read_flag", 1 << 4),
+        ("MeshSeqCacheModifierData", "velocity_scale") => Number("velocity_scale", -MAX, MAX),
+        ("CacheFile", "filepath") => Text("filepath"),
+        ("CacheFile", "is_sequence") => Bit("is_sequence", 1),
+        ("CacheFile", "override_frame") => Bit("override_frame", 1),
+        ("CacheFile", "frame") => Number("frame", -MAX, MAX),
+        ("CacheFile", "frame_offset") => Number("frame_offset", -MAX, MAX),
+        ("CacheFile", "scale") => Number("scale", 0.0, MAX),
         ("DisplaceModifierData", "strength") => Number("strength", -MAX, MAX),
         ("DisplaceModifierData", "mid_level") => Number("midlevel", -MAX, MAX),
         ("DisplaceModifierData", "direction") => Enum(
@@ -770,6 +902,70 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("OceanModifierData", "use_foam") => Bit("flag", 1 << 0),
         ("OceanModifierData", "use_normals") => Bit("flag", 1 << 1),
         ("OceanModifierData", "foam_layer_name") => Text("foamlayername"),
+        ("DataTransferModifierData", "use_object_transform") => Bit("flags", 1 << 0),
+        ("DataTransferModifierData", "use_max_distance") => Bit("flags", 1 << 1),
+        ("DataTransferModifierData", "invert_vertex_group") => Bit("flags", 1 << 2),
+        ("DataTransferModifierData", "max_distance") => Number("map_max_distance", 0., MAX),
+        ("DataTransferModifierData", "ray_radius") => Number("map_ray_radius", 0., MAX),
+        ("DataTransferModifierData", "islands_precision") => Number("islands_precision", 0., 1.),
+        ("DataTransferModifierData", "mix_factor") => Number("mix_factor", 0., 1.),
+        ("DataTransferModifierData", "mix_mode") => Enum(
+            "mix_mode",
+            &[
+                ("REPLACE", 0),
+                ("ABOVE_THRESHOLD", 1),
+                ("BELOW_THRESHOLD", 2),
+                ("MIX", 16),
+                ("ADD", 17),
+                ("SUB", 18),
+                ("MUL", 19),
+            ],
+        ),
+        ("DataTransferModifierData", "vert_mapping") => Enum(
+            "vmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST", 0x0100_0110),
+                ("EDGE_NEAREST", 0x0100_0120),
+                ("EDGEINTERP_NEAREST", 0x0100_0520),
+                ("POLY_NEAREST", 0x0100_0180),
+                ("POLYINTERP_NEAREST", 0x0100_0580),
+                ("POLYINTERP_VNORPROJ", 0x0100_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0100_0680),
+            ],
+        ),
+        ("DataTransferModifierData", "edge_mapping") => Enum(
+            "emap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("VERT_NEAREST", 0x0200_0110),
+                ("NEAREST", 0x0200_0120),
+                ("POLY_NEAREST", 0x0200_0180),
+                ("EDGEINTERP_VNORPROJ", 0x0200_0610),
+            ],
+        ),
+        ("DataTransferModifierData", "loop_mapping") => Enum(
+            "lmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST_NORMAL", 0x0400_0950),
+                ("NEAREST_POLYNOR", 0x0400_0990),
+                ("NEAREST_POLY", 0x0400_0180),
+                ("POLYINTERP_NEAREST", 0x0400_0580),
+                ("POLYINTERP_LNORPROJ", 0x0400_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0400_0680),
+            ],
+        ),
+        ("DataTransferModifierData", "poly_mapping") => Enum(
+            "pmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST", 0x0800_0180),
+                ("NORMAL", 0x0800_0880),
+                ("POLYINTERP_PNORPROJ", 0x0800_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0800_0680),
+            ],
+        ),
         (ty, "vertex_group")
             if ty.ends_with("ModifierData") && record.field("defgrp_name").is_some() =>
         {
@@ -1314,6 +1510,105 @@ fn cycles_enum_store(key: &str, value: &Value, items: &[(&str, i64)]) -> Result<
     }
 }
 
+const SHADER_MIX_BLEND_TYPES: &[(&str, i64)] = &[
+    ("MIX", 0),
+    ("ADD", 1),
+    ("MULTIPLY", 2),
+    ("SUBTRACT", 3),
+    ("SCREEN", 4),
+    ("DIVIDE", 5),
+    ("DIFFERENCE", 6),
+    ("DARKEN", 7),
+    ("LIGHTEN", 8),
+    ("OVERLAY", 9),
+    ("DODGE", 10),
+    ("BURN", 11),
+    ("HUE", 12),
+    ("SATURATION", 13),
+    ("VALUE", 14),
+    ("COLOR", 15),
+    ("SOFT_LIGHT", 16),
+    ("LINEAR_LIGHT", 17),
+    ("EXCLUSION", 18),
+];
+
+const SHADER_MATH_OPS: &[(&str, i64)] = &[
+    ("ADD", 0),
+    ("SUBTRACT", 1),
+    ("MULTIPLY", 2),
+    ("DIVIDE", 3),
+    ("SINE", 4),
+    ("COSINE", 5),
+    ("TANGENT", 6),
+    ("ARCSINE", 7),
+    ("ARCCOSINE", 8),
+    ("ARCTANGENT", 9),
+    ("POWER", 10),
+    ("LOGARITHM", 11),
+    ("MINIMUM", 12),
+    ("MAXIMUM", 13),
+    ("ROUND", 14),
+    ("LESS_THAN", 15),
+    ("GREATER_THAN", 16),
+    ("MODULO", 17),
+    ("ABSOLUTE", 18),
+    ("ARCTAN2", 19),
+    ("FLOOR", 20),
+    ("CEIL", 21),
+    ("FRACTION", 22),
+    ("SQRT", 23),
+    ("INVERSESQRT", 24),
+    ("SIGN", 25),
+    ("EXPONENT", 26),
+    ("RADIANS", 27),
+    ("DEGREES", 28),
+    ("SINH", 29),
+    ("COSH", 30),
+    ("TANH", 31),
+    ("TRUNC", 32),
+    ("SNAP", 33),
+    ("WRAP", 34),
+    ("COMPARE", 35),
+    ("MULTIPLY_ADD", 36),
+    ("PINGPONG", 37),
+    ("SMOOTH_MIN", 38),
+    ("SMOOTH_MAX", 39),
+    ("FLOORED_MODULO", 40),
+];
+
+const SHADER_VECTOR_MATH_OPS: &[(&str, i64)] = &[
+    ("ADD", 0),
+    ("SUBTRACT", 1),
+    ("MULTIPLY", 2),
+    ("DIVIDE", 3),
+    ("CROSS_PRODUCT", 4),
+    ("PROJECT", 5),
+    ("REFLECT", 6),
+    ("DOT_PRODUCT", 7),
+    ("DISTANCE", 8),
+    ("LENGTH", 9),
+    ("SCALE", 10),
+    ("NORMALIZE", 11),
+    ("SNAP", 12),
+    ("FLOOR", 13),
+    ("CEIL", 14),
+    ("MODULO", 15),
+    ("FRACTION", 16),
+    ("ABSOLUTE", 17),
+    ("MINIMUM", 18),
+    ("MAXIMUM", 19),
+    ("WRAP", 20),
+    ("SINE", 21),
+    ("COSINE", 22),
+    ("TANGENT", 23),
+    ("REFRACT", 24),
+    ("FACEFORWARD", 25),
+    ("MULTIPLY_ADD", 26),
+    ("POWER", 27),
+    ("SIGN", 28),
+    ("ROUND", 29),
+];
+
 impl NativeEngine {
     fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
         let h = self.driver_base(h, path);
@@ -1622,7 +1917,7 @@ impl NativeEngine {
             (Kind::Socket, "is_linked") => return Ok(json!(v.int("flag") & 4 != 0)),
             (_, "name") if v.field("id.name").is_some() => return Ok(json!(v.id_name())),
             (_, "name") => return Ok(json!(v.string(name_path(v)))),
-            (_, "users") => return Ok(json!(v.int("id.us"))),
+            (_, "users") => return Ok(json!(self.doc.id_users(h.old()))),
             (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
             (Kind::Object, "type") => {
                 return Ok(json!(
@@ -1711,6 +2006,47 @@ impl NativeEngine {
             (Kind::Image, "is_dirty") => {
                 return Ok(json!(self.image_is_dirty(h)));
             }
+            (Kind::Image, "is_float") => {
+                return Ok(json!(self.image_is_float(h)));
+            }
+            (Kind::Scene, "render.bake.normal_r" | "render.bake.normal_g" | "render.bake.normal_b") => {
+                let idx = match path {
+                    "render.bake.normal_r" => 0,
+                    "render.bake.normal_g" => 1,
+                    _ => 2,
+                };
+                let raw = v
+                    .field("r.bake.normal_swizzle")
+                    .and_then(|f| f.bytes().get(idx).copied())
+                    .unwrap_or(idx as u8);
+                let name = match raw {
+                    0 => "POS_X",
+                    1 => "POS_Y",
+                    2 => "POS_Z",
+                    3 => "NEG_X",
+                    4 => "NEG_Y",
+                    5 => "NEG_Z",
+                    _ => match idx {
+                        0 => "POS_X",
+                        1 => "POS_Y",
+                        _ => "POS_Z",
+                    },
+                };
+                return Ok(json!(name));
+            }
+            (Kind::Scene, "render.bake.uv_layer") => {
+                let name = system_group(v, "bake")
+                    .and_then(|group| group_member(group, "uv_layer"))
+                    .and_then(member_json)
+                    .or_else(|| {
+                        self.idprop_get(h, "bake")
+                            .ok()
+                            .and_then(|group| group.get("uv_layer").cloned())
+                    })
+                    .and_then(|val| val.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                return Ok(json!(name));
+            }
             (Kind::Mesh, "active_uv_map_attribute" | "default_uv_map_attribute") => {
                 let stored = if v.field(path).is_some() {
                     let p = v.ptr(path);
@@ -1770,6 +2106,9 @@ impl NativeEngine {
             }
             (Kind::Constraint, _) if self.get_constraint_extra(v, path)?.is_some() => {
                 return Ok(self.get_constraint_extra(v, path)?.unwrap());
+            }
+            (Kind::Modifier, _) if self.get_modifier_extra(h, v, path)?.is_some() => {
+                return Ok(self.get_modifier_extra(h, v, path)?.unwrap());
             }
             _ => {}
         }
@@ -1864,6 +2203,10 @@ impl NativeEngine {
             self.note_animated_write(h, path, -1);
             return Ok(());
         }
+        if kind == Kind::Modifier && self.set_modifier_extra(h, path, &value)? {
+            self.note_animated_write(h, path, -1);
+            return Ok(());
+        }
         let v = self.value(h)?;
         let has_use_nodes = v.field("use_nodes").is_some();
         let key = h.key;
@@ -1877,6 +2220,45 @@ impl NativeEngine {
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected boolean"))
         };
+        if kind == Kind::Scene
+            && matches!(
+                path,
+                "render.bake.normal_r" | "render.bake.normal_g" | "render.bake.normal_b"
+            )
+        {
+            let text = string()?;
+            let code: u8 = match text {
+                "POS_X" => 0,
+                "POS_Y" => 1,
+                "POS_Z" => 2,
+                "NEG_X" => 3,
+                "NEG_Y" => 4,
+                "NEG_Z" => 5,
+                other => {
+                    return Err(ShimError::value(format!(
+                        "invalid normal swizzle '{other}' (expected POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, or NEG_Z)"
+                    )));
+                }
+            };
+            let idx = match path {
+                "render.bake.normal_r" => 0,
+                "render.bake.normal_g" => 1,
+                _ => 2,
+            };
+            self.writable(h)?;
+            return self.edit(move |e| {
+                let bytes = e.field(key, "r.bake.normal_swizzle")?;
+                if bytes.len() <= idx {
+                    return Err(ShimError::missing("r.bake.normal_swizzle"));
+                }
+                bytes[idx] = code;
+                Ok(())
+            });
+        }
+        if kind == Kind::Scene && path == "render.bake.uv_layer" {
+            let text = string()?;
+            return self.set_group_value(h, "bake", "uv_layer", json!(text));
+        }
         if kind == Kind::Scene
             && let Some(key) = path.strip_prefix("cycles.")
         {
@@ -2938,6 +3320,373 @@ impl NativeEngine {
                     "FLOAT"
                 })))
             }
+            ("ShaderNodeMath", "operation") => Ok(Some(json!(
+                SHADER_MATH_OPS
+                    .iter()
+                    .find(|&&(_, id)| id == v.int("custom1"))
+                    .map_or("ADD", |&(label, _)| label)
+            ))),
+            ("ShaderNodeMath", "use_clamp") => Ok(Some(json!(v.int("custom2") != 0))),
+            ("ShaderNodeVectorMath", "operation") => Ok(Some(json!(
+                SHADER_VECTOR_MATH_OPS
+                    .iter()
+                    .find(|&&(_, id)| id == v.int("custom1"))
+                    .map_or("ADD", |&(label, _)| label)
+            ))),
+            ("ShaderNodeMixRGB", "blend_type") => Ok(Some(json!(
+                SHADER_MIX_BLEND_TYPES
+                    .iter()
+                    .find(|&&(_, id)| id == v.int("custom1"))
+                    .map_or("MIX", |&(label, _)| label)
+            ))),
+            ("ShaderNodeMixRGB", "use_clamp") => Ok(Some(json!(v.int("custom2") & 2 != 0))),
+            ("ShaderNodeTexNoise", "noise_dimensions") => {
+                let code = v.follow("storage").map_or(3, |s| s.int("dimensions"));
+                Ok(Some(json!(match code {
+                    1 => "1D",
+                    2 => "2D",
+                    4 => "4D",
+                    _ => "3D",
+                })))
+            }
+            ("ShaderNodeTexNoise", "noise_type") => {
+                let code = v.follow("storage").map_or(1, |s| s.int("type"));
+                Ok(Some(json!(match code {
+                    0 => "MULTIFRACTAL",
+                    2 => "HYBRID_MULTIFRACTAL",
+                    3 => "RIDGED_MULTIFRACTAL",
+                    4 => "HETERO_TERRAIN",
+                    _ => "FBM",
+                })))
+            }
+            ("ShaderNodeTexNoise", "normalize") => Ok(Some(json!(
+                v.follow("storage").is_none_or(|s| s.int("normalize") != 0)
+            ))),
+            ("ShaderNodeMix", "data_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("data_type"));
+                Ok(Some(json!(match code {
+                    1 => "VECTOR",
+                    2 => "RGBA",
+                    16 => "ROTATION",
+                    _ => "FLOAT",
+                })))
+            }
+            ("ShaderNodeMix", "blend_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("blend_type"));
+                Ok(Some(json!(
+                    SHADER_MIX_BLEND_TYPES
+                        .iter()
+                        .find(|&&(_, id)| id == code)
+                        .map_or("MIX", |&(label, _)| label)
+                )))
+            }
+            ("ShaderNodeMix", "factor_mode") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("factor_mode"));
+                Ok(Some(json!(if code == 1 { "NON_UNIFORM" } else { "UNIFORM" })))
+            }
+            ("ShaderNodeMix", "clamp_factor") => Ok(Some(json!(
+                v.follow("storage").is_none_or(|s| s.int("clamp_factor") != 0)
+            ))),
+            ("ShaderNodeMix", "clamp_result") => Ok(Some(json!(
+                v.follow("storage").is_some_and(|s| s.int("clamp_result") != 0)
+            ))),
+            ("ShaderNodeNormalMap", "space") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("space"));
+                Ok(Some(json!(match code {
+                    1 => "OBJECT",
+                    2 => "WORLD",
+                    3 => "BLENDER_OBJECT",
+                    4 => "BLENDER_WORLD",
+                    _ => "TANGENT",
+                })))
+            }
+            ("ShaderNodeNormalMap", "uv_map") => Ok(Some(json!(
+                v.follow("storage").map_or("", |s| s.string("uv_map"))
+            ))),
+            ("ShaderNodeNormalMap", "convention") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("convention"));
+                Ok(Some(json!(if code == 1 { "DIRECTX" } else { "OPENGL" })))
+            }
+            ("ShaderNodeNormalMap", "base") => {
+                let code = v.follow("storage").map_or(1, |s| s.int("base"));
+                Ok(Some(json!(if code == 0 { "ORIGINAL" } else { "DISPLACED" })))
+            }
+            ("ShaderNodeBump", "invert") => Ok(Some(json!(v.int("custom1") != 0))),
+            ("ShaderNodeMapping", "vector_type") => Ok(Some(json!(match v.int("custom1") {
+                1 => "TEXTURE",
+                2 => "VECTOR",
+                3 => "NORMAL",
+                _ => "POINT",
+            }))),
+            ("ShaderNodeDisplacement" | "ShaderNodeVectorDisplacement", "space") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    1 => "WORLD",
+                    2 => "TANGENT",
+                    _ => "OBJECT",
+                })))
+            }
+            ("ShaderNodeSeparateColor" | "ShaderNodeCombineColor", "mode") => {
+                let code = v.follow("storage").map_or_else(|| v.int("custom1"), |s| s.int("mode"));
+                Ok(Some(json!(match code {
+                    1 => "HSV",
+                    2 => "HSL",
+                    _ => "RGB",
+                })))
+            }
+            ("ShaderNodeClamp", "clamp_type") => Ok(Some(json!(if v.int("custom1") == 1 {
+                "RANGE"
+            } else {
+                "MINMAX"
+            }))),
+            ("ShaderNodeVectorRotate", "rotation_type") => Ok(Some(json!(match v.int("custom1") {
+                1 => "X_AXIS",
+                2 => "Y_AXIS",
+                3 => "Z_AXIS",
+                4 => "EULER_XYZ",
+                _ => "AXIS_ANGLE",
+            }))),
+            ("ShaderNodeVectorRotate", "invert") => Ok(Some(json!(v.int("custom2") != 0))),
+            ("ShaderNodeVectorTransform", "vector_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("type"));
+                Ok(Some(json!(match code {
+                    1 => "POINT",
+                    2 => "NORMAL",
+                    _ => "VECTOR",
+                })))
+            }
+            ("ShaderNodeVectorTransform", "convert_from") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("convert_from"));
+                Ok(Some(json!(match code {
+                    1 => "OBJECT",
+                    2 => "CAMERA",
+                    _ => "WORLD",
+                })))
+            }
+            ("ShaderNodeVectorTransform", "convert_to") => {
+                let code = v.follow("storage").map_or(1, |s| s.int("convert_to"));
+                Ok(Some(json!(match code {
+                    0 => "WORLD",
+                    2 => "CAMERA",
+                    _ => "OBJECT",
+                })))
+            }
+            ("ShaderNodeTexVoronoi", "voronoi_dimensions") => {
+                let code = v.follow("storage").map_or(3, |s| s.int("dimensions"));
+                Ok(Some(json!(match code {
+                    1 => "1D",
+                    2 => "2D",
+                    4 => "4D",
+                    _ => "3D",
+                })))
+            }
+            ("ShaderNodeTexVoronoi", "feature") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("feature"));
+                Ok(Some(json!(match code {
+                    1 => "F2",
+                    2 => "SMOOTH_F1",
+                    3 => "DISTANCE_TO_EDGE",
+                    4 => "N_SPHERE_RADIUS",
+                    _ => "F1",
+                })))
+            }
+            ("ShaderNodeTexVoronoi", "distance") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("distance"));
+                Ok(Some(json!(match code {
+                    1 => "MANHATTAN",
+                    2 => "CHEBYCHEV",
+                    3 => "MINKOWSKI",
+                    _ => "EUCLIDEAN",
+                })))
+            }
+            ("ShaderNodeTexVoronoi", "normalize") => Ok(Some(json!(
+                v.follow("storage").is_some_and(|s| s.int("normalize") != 0)
+            ))),
+            ("ShaderNodeTexWave", "wave_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("wave_type"));
+                Ok(Some(json!(if code == 1 { "RINGS" } else { "BANDS" })))
+            }
+            ("ShaderNodeTexWave", "bands_direction") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("bands_direction"));
+                Ok(Some(json!(match code {
+                    1 => "Y",
+                    2 => "Z",
+                    3 => "DIAGONAL",
+                    _ => "X",
+                })))
+            }
+            ("ShaderNodeTexWave", "rings_direction") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("rings_direction"));
+                Ok(Some(json!(match code {
+                    1 => "Y",
+                    2 => "Z",
+                    3 => "SPHERICAL",
+                    _ => "X",
+                })))
+            }
+            ("ShaderNodeTexWave", "wave_profile") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("wave_profile"));
+                Ok(Some(json!(match code {
+                    1 => "SAW",
+                    2 => "TRI",
+                    _ => "SIN",
+                })))
+            }
+            ("ShaderNodeTexGradient", "gradient_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("gradient_type"));
+                Ok(Some(json!(match code {
+                    1 => "QUADRATIC",
+                    2 => "EASING",
+                    3 => "DIAGONAL",
+                    4 => "RADIAL",
+                    5 => "QUADRATIC_SPHERE",
+                    6 => "SPHERICAL",
+                    _ => "LINEAR",
+                })))
+            }
+            ("ShaderNodeTexSky", "sky_type") => {
+                let code = v.follow("storage").map_or(2, |s| s.int("sky_model"));
+                Ok(Some(json!(match code {
+                    0 => "PREETHAM",
+                    1 => "HOSEK_WILKIE",
+                    3 => "MULTIPLE_SCATTERING",
+                    _ => "NISHITA",
+                })))
+            }
+            ("ShaderNodeTexSky", "sun_disc") => Ok(Some(json!(
+                v.follow("storage").is_none_or(|s| s.int("sun_disc") != 0)
+            ))),
+            ("ShaderNodeTexSky", "sun_direction") => Ok(Some(json!(
+                v.follow("storage").map_or([0.0, 0.0, 1.0], |s| s.floats::<3>("sun_direction"))
+            ))),
+            (
+                "ShaderNodeTexSky",
+                "sun_size"
+                | "sun_intensity"
+                | "sun_elevation"
+                | "sun_rotation"
+                | "altitude"
+                | "air_density"
+                | "dust_density"
+                | "ozone_density"
+                | "turbidity"
+                | "ground_albedo",
+            ) => Ok(Some(json!(
+                v.follow("storage").map_or(0.0, |s| s.float(path))
+            ))),
+            ("ShaderNodeTexEnvironment", "projection") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("projection"));
+                Ok(Some(json!(if code == 1 { "MIRROR_BALL" } else { "EQUIRECTANGULAR" })))
+            }
+            ("ShaderNodeTexEnvironment", "interpolation") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("interpolation"));
+                Ok(Some(json!(match code {
+                    1 => "Closest",
+                    2 => "Cubic",
+                    3 => "Smart",
+                    _ => "Linear",
+                })))
+            }
+            ("ShaderNodeTexBrick", "offset") => Ok(Some(json!(
+                v.follow("storage").map_or(0.5, |s| s.float("offset"))
+            ))),
+            ("ShaderNodeTexBrick", "offset_frequency") => Ok(Some(json!(
+                v.follow("storage").map_or(2, |s| s.int("offset_freq"))
+            ))),
+            ("ShaderNodeTexBrick", "squash") => Ok(Some(json!(
+                v.follow("storage").map_or(1.0, |s| s.float("squash"))
+            ))),
+            ("ShaderNodeTexBrick", "squash_frequency") => Ok(Some(json!(
+                v.follow("storage").map_or(2, |s| s.int("squash_freq"))
+            ))),
+            ("ShaderNodeTexMagic", "turbulence_depth") => Ok(Some(json!(
+                v.follow("storage").map_or(2, |s| s.int("depth"))
+            ))),
+            ("ShaderNodeTexWhiteNoise", "noise_dimensions") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    1 => "1D",
+                    2 => "2D",
+                    4 => "4D",
+                    _ => "3D",
+                })))
+            }
+            ("ShaderNodeTexGabor", "gabor_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("type"));
+                Ok(Some(json!(if code == 1 { "3D" } else { "2D" })))
+            }
+            ("ShaderNodeTexIES", "mode") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("mode"));
+                Ok(Some(json!(if code == 1 { "EXTERNAL" } else { "INTERNAL" })))
+            }
+            ("ShaderNodeTexIES", "filepath") => Ok(Some(json!(
+                v.follow("storage").map_or("", |s| s.string("filepath"))
+            ))),
+            ("ShaderNodeAmbientOcclusion", "samples") => {
+                let n = v.int("custom1");
+                Ok(Some(json!(if n == 0 { 16 } else { n })))
+            }
+            ("ShaderNodeAmbientOcclusion", "inside") => Ok(Some(json!(v.int("custom2") & 1 != 0))),
+            ("ShaderNodeAmbientOcclusion", "only_local") => {
+                Ok(Some(json!(v.int("custom2") & 2 != 0)))
+            }
+            ("ShaderNodeBevel", "samples") => {
+                let n = v.int("custom1");
+                Ok(Some(json!(if n == 0 { 4 } else { n })))
+            }
+            ("ShaderNodeWireframe", "use_pixel_size") => Ok(Some(json!(v.int("custom1") != 0))),
+            ("ShaderNodeSubsurfaceScattering", "falloff") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    3 => "BURLEY",
+                    5 => "RANDOM_WALK_SKIN",
+                    _ => "RANDOM_WALK",
+                })))
+            }
+            ("ShaderNodeBsdfMetallic", "fresnel_type") => Ok(Some(json!(if v.int("custom2") == 1 {
+                "F82"
+            } else {
+                "PHYSICAL_CONDUCTOR"
+            }))),
+            ("ShaderNodeBsdfMetallic", "distribution") => Ok(Some(json!(match v.int("custom1") {
+                0 => "BECKMANN",
+                2 => "GGX",
+                _ => "MULTI_GGX",
+            }))),
+            ("ShaderNodeBsdfSheen", "distribution") => Ok(Some(json!(if v.int("custom1") == 0 {
+                "ASHIKHMIN"
+            } else {
+                "MICROFIBER"
+            }))),
+            ("ShaderNodeBsdfToon", "component") => Ok(Some(json!(if v.int("custom1") == 1 {
+                "GLOSSY"
+            } else {
+                "DIFFUSE"
+            }))),
+            ("ShaderNodeBsdfHair", "component") => Ok(Some(json!(if v.int("custom1") == 1 {
+                "Transmission"
+            } else {
+                "Reflection"
+            }))),
+            ("ShaderNodeBsdfHairPrincipled", "model") => Ok(Some(json!(if v.int("custom2") == 1 {
+                "HUANG"
+            } else {
+                "CHIANG"
+            }))),
+            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    0 => "ABSORPTION",
+                    2 => "COLOR",
+                    _ => "MELANIN",
+                })))
+            }
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    1 => "EEVEE",
+                    2 => "CYCLES",
+                    _ => "ALL",
+                })))
+            }
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "is_active_output") => {
+                Ok(Some(json!(v.int("flag") & (1 << 6) != 0)))
+            }
             _ => Ok(None),
         }
     }
@@ -3285,6 +4034,774 @@ impl NativeEngine {
                 self.edit(move |e| e.int(sk, "data_type", code))?;
                 Ok(true)
             }
+            ("ShaderNodeMath", "operation") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = SHADER_MATH_OPS
+                    .iter()
+                    .find(|&&(label, _)| label == s)
+                    .map(|&(_, id)| id)
+                    .or(match s {
+                        "SMOOTHMIN" => Some(38),
+                        "SMOOTHMAX" => Some(39),
+                        _ => None,
+                    })
+                    .ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMath", "use_clamp") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom2", i64::from(flag)))?;
+                Ok(true)
+            }
+            ("ShaderNodeVectorMath", "operation") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = SHADER_VECTOR_MATH_OPS
+                    .iter()
+                    .find(|&&(label, _)| label == s)
+                    .map(|&(_, id)| id)
+                    .ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMixRGB", "blend_type") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = SHADER_MIX_BLEND_TYPES
+                    .iter()
+                    .find(|&&(label, _)| label == s)
+                    .map(|&(_, id)| id)
+                    .ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMixRGB", "use_clamp") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| {
+                    let old = e.value(node_key)?.int("custom2");
+                    e.int(node_key, "custom2", if flag { old | 2 } else { old & !2 })
+                })?;
+                Ok(true)
+            }
+            ("ShaderNodeTexNoise", "noise_dimensions" | "noise_type" | "normalize") => {
+                let (field, code) = match path {
+                    "noise_dimensions" => (
+                        "dimensions",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "1D" => 1,
+                            "2D" => 2,
+                            "3D" => 3,
+                            "4D" => 4,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    "noise_type" => (
+                        "type",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "MULTIFRACTAL" => 0,
+                            "FBM" => 1,
+                            "HYBRID_MULTIFRACTAL" => 2,
+                            "RIDGED_MULTIFRACTAL" => 3,
+                            "HETERO_TERRAIN" => 4,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    _ => (
+                        "normalize",
+                        i64::from(value.as_bool().ok_or_else(|| ShimError::value(path))?),
+                    ),
+                };
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeTexNoise").is_none() {
+                        return Ok(false);
+                    }
+                    self.create_node_storage(
+                        h,
+                        "NodeTexNoise",
+                        &[
+                            super::StorageField::Int("dimensions", 3),
+                            super::StorageField::Int("type", 1),
+                            super::StorageField::Int("normalize", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, field, code))?;
+                Ok(true)
+            }
+            (
+                "ShaderNodeMix",
+                "data_type" | "blend_type" | "factor_mode" | "clamp_factor" | "clamp_result",
+            ) => {
+                if storage_old == 0 && self.document().dna().find("NodeShaderMix").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeShaderMix",
+                        &[
+                            super::StorageField::Int("data_type", 0),
+                            super::StorageField::Int("factor_mode", 0),
+                            super::StorageField::Int("clamp_factor", 1),
+                            super::StorageField::Int("clamp_result", 0),
+                            super::StorageField::Int("blend_type", 0),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let sk = Key::data(owner, st_old);
+                let (field, code) = match path {
+                    "data_type" => (
+                        "data_type",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "FLOAT" => 0,
+                            "VECTOR" => 1,
+                            "RGBA" => 2,
+                            "ROTATION" => 16,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    "blend_type" => {
+                        let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                        let code = SHADER_MIX_BLEND_TYPES
+                            .iter()
+                            .find(|&&(label, _)| label == s)
+                            .map(|&(_, id)| id)
+                            .ok_or_else(|| ShimError::value(path))?;
+                        ("blend_type", code)
+                    }
+                    "factor_mode" => (
+                        "factor_mode",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "UNIFORM" => 0,
+                            "NON_UNIFORM" => 1,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    "clamp_factor" => (
+                        "clamp_factor",
+                        i64::from(value.as_bool().ok_or_else(|| ShimError::value(path))?),
+                    ),
+                    _ => (
+                        "clamp_result",
+                        i64::from(value.as_bool().ok_or_else(|| ShimError::value(path))?),
+                    ),
+                };
+                self.edit(move |e| e.int(sk, field, code))?;
+                Ok(true)
+            }
+            ("ShaderNodeNormalMap", "space" | "uv_map" | "convention" | "base") => {
+                if storage_old == 0 && self.document().dna().find("NodeShaderNormalMap").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeShaderNormalMap",
+                        &[super::StorageField::Int("space", 0)],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let sk = Key::data(owner, st_old);
+                if path == "uv_map" {
+                    let s = value
+                        .as_str()
+                        .ok_or_else(|| ShimError::value("expected string"))?
+                        .to_owned();
+                    self.edit(move |e| e.string(sk, "uv_map", &s))?;
+                } else {
+                    let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                    let (field, code) = match path {
+                        "space" => (
+                            "space",
+                            match s {
+                                "TANGENT" => 0,
+                                "OBJECT" => 1,
+                                "WORLD" => 2,
+                                "BLENDER_OBJECT" => 3,
+                                "BLENDER_WORLD" => 4,
+                                _ => return Err(ShimError::value(path)),
+                            },
+                        ),
+                        "convention" => (
+                            "convention",
+                            match s {
+                                "OPENGL" => 0,
+                                "DIRECTX" => 1,
+                                _ => return Err(ShimError::value(path)),
+                            },
+                        ),
+                        _ => (
+                            "base",
+                            match s {
+                                "ORIGINAL" => 0,
+                                "DISPLACED" => 1,
+                                _ => return Err(ShimError::value(path)),
+                            },
+                        ),
+                    };
+                    self.edit(move |e| e.int(sk, field, code))?;
+                }
+                Ok(true)
+            }
+            ("ShaderNodeBump", "invert") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", i64::from(flag)))?;
+                Ok(true)
+            }
+            ("ShaderNodeMapping", "vector_type") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "POINT" => 0,
+                    "TEXTURE" => 1,
+                    "VECTOR" => 2,
+                    "NORMAL" => 3,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeDisplacement" | "ShaderNodeVectorDisplacement", "space") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "OBJECT" => 0,
+                    "WORLD" => 1,
+                    "TANGENT" => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeSeparateColor" | "ShaderNodeCombineColor", "mode") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "RGB" => 0,
+                    "HSV" => 1,
+                    "HSL" => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                if storage_old == 0 && self.document().dna().find("NodeCombSepColor").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeCombSepColor",
+                        &[super::StorageField::Int("mode", code)],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                self.edit(move |e| {
+                    e.int(node_key, "custom1", code)?;
+                    if st_old != 0 {
+                        e.int(Key::data(owner, st_old), "mode", code)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(true)
+            }
+            ("ShaderNodeClamp", "clamp_type") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "MINMAX" => 0,
+                    "RANGE" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeVectorRotate", "rotation_type") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "AXIS_ANGLE" => 0,
+                    "X_AXIS" => 1,
+                    "Y_AXIS" => 2,
+                    "Z_AXIS" => 3,
+                    "EULER_XYZ" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeVectorRotate", "invert") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom2", i64::from(flag)))?;
+                Ok(true)
+            }
+            ("ShaderNodeVectorTransform", "vector_type" | "convert_from" | "convert_to") => {
+                if storage_old == 0
+                    && self.document().dna().find("NodeShaderVectTransform").is_some()
+                {
+                    self.create_node_storage(
+                        h,
+                        "NodeShaderVectTransform",
+                        &[
+                            super::StorageField::Int("type", 0),
+                            super::StorageField::Int("convert_from", 0),
+                            super::StorageField::Int("convert_to", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let (field, code) = match path {
+                    "vector_type" => (
+                        "type",
+                        match s {
+                            "VECTOR" => 0,
+                            "POINT" => 1,
+                            "NORMAL" => 2,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    _ => (
+                        path,
+                        match s {
+                            "WORLD" => 0,
+                            "OBJECT" => 1,
+                            "CAMERA" => 2,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                };
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, field, code))?;
+                Ok(true)
+            }
+            ("ShaderNodeTexVoronoi", "voronoi_dimensions" | "feature" | "distance" | "normalize") => {
+                if storage_old == 0 && self.document().dna().find("NodeTexVoronoi").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeTexVoronoi",
+                        &[
+                            super::StorageField::Int("dimensions", 3),
+                            super::StorageField::Int("feature", 0),
+                            super::StorageField::Int("distance", 0),
+                            super::StorageField::Int("normalize", 0),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let (field, code) = match path {
+                    "voronoi_dimensions" => (
+                        "dimensions",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "1D" => 1,
+                            "2D" => 2,
+                            "3D" => 3,
+                            "4D" => 4,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    "feature" => (
+                        "feature",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "F1" => 0,
+                            "F2" => 1,
+                            "SMOOTH_F1" => 2,
+                            "DISTANCE_TO_EDGE" => 3,
+                            "N_SPHERE_RADIUS" => 4,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    "distance" => (
+                        "distance",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "EUCLIDEAN" => 0,
+                            "MANHATTAN" => 1,
+                            "CHEBYCHEV" => 2,
+                            "MINKOWSKI" => 3,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    _ => (
+                        "normalize",
+                        i64::from(value.as_bool().ok_or_else(|| ShimError::value(path))?),
+                    ),
+                };
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, field, code))?;
+                Ok(true)
+            }
+            (
+                "ShaderNodeTexWave",
+                "wave_type" | "bands_direction" | "rings_direction" | "wave_profile",
+            ) => {
+                if storage_old == 0 && self.document().dna().find("NodeTexWave").is_some() {
+                    self.create_node_storage(h, "NodeTexWave", &[])?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match path {
+                    "wave_type" => match s {
+                        "BANDS" => 0,
+                        "RINGS" => 1,
+                        _ => return Err(ShimError::value(path)),
+                    },
+                    "bands_direction" => match s {
+                        "X" => 0,
+                        "Y" => 1,
+                        "Z" => 2,
+                        "DIAGONAL" => 3,
+                        _ => return Err(ShimError::value(path)),
+                    },
+                    "rings_direction" => match s {
+                        "X" => 0,
+                        "Y" => 1,
+                        "Z" => 2,
+                        "SPHERICAL" => 3,
+                        _ => return Err(ShimError::value(path)),
+                    },
+                    _ => match s {
+                        "SIN" => 0,
+                        "SAW" => 1,
+                        "TRI" => 2,
+                        _ => return Err(ShimError::value(path)),
+                    },
+                };
+                let sk = Key::data(owner, st_old);
+                let field = path.to_owned();
+                self.edit(move |e| e.int(sk, &field, code))?;
+                Ok(true)
+            }
+            ("ShaderNodeTexGradient", "gradient_type") => {
+                if storage_old == 0 && self.document().dna().find("NodeTexGradient").is_some() {
+                    self.create_node_storage(h, "NodeTexGradient", &[])?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "LINEAR" => 0,
+                    "QUADRATIC" => 1,
+                    "EASING" => 2,
+                    "DIAGONAL" => 3,
+                    "RADIAL" => 4,
+                    "QUADRATIC_SPHERE" => 5,
+                    "SPHERICAL" => 6,
+                    _ => return Err(ShimError::value(path)),
+                };
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, "gradient_type", code))?;
+                Ok(true)
+            }
+            (
+                "ShaderNodeTexSky",
+                "sky_type"
+                | "sun_disc"
+                | "sun_direction"
+                | "sun_size"
+                | "sun_intensity"
+                | "sun_elevation"
+                | "sun_rotation"
+                | "altitude"
+                | "air_density"
+                | "dust_density"
+                | "ozone_density"
+                | "turbidity"
+                | "ground_albedo",
+            ) => {
+                if storage_old == 0 && self.document().dna().find("NodeTexSky").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeTexSky",
+                        &[
+                            super::StorageField::Int("sky_model", 2),
+                            super::StorageField::Int("sun_disc", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let sk = Key::data(owner, st_old);
+                match path {
+                    "sky_type" => {
+                        let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "PREETHAM" => 0,
+                            "HOSEK_WILKIE" => 1,
+                            "NISHITA" | "SINGLE_SCATTERING" => 2,
+                            "MULTIPLE_SCATTERING" => 3,
+                            _ => return Err(ShimError::value(path)),
+                        };
+                        self.edit(move |e| e.int(sk, "sky_model", code))?;
+                    }
+                    "sun_disc" => {
+                        let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                        self.edit(move |e| e.int(sk, "sun_disc", i64::from(flag)))?;
+                    }
+                    "sun_direction" => {
+                        let vec = vector(value, 3)?;
+                        self.edit(move |e| e.floats(sk, "sun_direction", &vec))?;
+                    }
+                    _ => {
+                        let f = number(value)? as f32;
+                        let field = path.to_owned();
+                        self.edit(move |e| e.floats(sk, &field, &[f]))?;
+                    }
+                }
+                Ok(true)
+            }
+            ("ShaderNodeTexEnvironment", "projection" | "interpolation") => {
+                if storage_old == 0 && self.document().dna().find("NodeTexEnvironment").is_some() {
+                    self.create_node_storage(h, "NodeTexEnvironment", &[])?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let (field, code) = match path {
+                    "projection" => (
+                        "projection",
+                        match s {
+                            "EQUIRECTANGULAR" => 0,
+                            "MIRROR_BALL" => 1,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    _ => (
+                        "interpolation",
+                        match s {
+                            "Linear" => 0,
+                            "Closest" => 1,
+                            "Cubic" => 2,
+                            "Smart" => 3,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                };
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, field, code))?;
+                Ok(true)
+            }
+            ("ShaderNodeTexBrick", "offset" | "offset_frequency" | "squash" | "squash_frequency") => {
+                if storage_old == 0 && self.document().dna().find("NodeTexBrick").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeTexBrick",
+                        &[
+                            super::StorageField::Floats("offset", &[0.5]),
+                            super::StorageField::Int("offset_freq", 2),
+                            super::StorageField::Floats("squash", &[1.0]),
+                            super::StorageField::Int("squash_freq", 2),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let sk = Key::data(owner, st_old);
+                match path {
+                    "offset" | "squash" => {
+                        let f = number(value)? as f32;
+                        let field = path.to_owned();
+                        self.edit(move |e| e.floats(sk, &field, &[f]))?;
+                    }
+                    "offset_frequency" => {
+                        let n = value.as_i64().ok_or_else(|| ShimError::value(path))?;
+                        self.edit(move |e| e.int(sk, "offset_freq", n))?;
+                    }
+                    _ => {
+                        let n = value.as_i64().ok_or_else(|| ShimError::value(path))?;
+                        self.edit(move |e| e.int(sk, "squash_freq", n))?;
+                    }
+                }
+                Ok(true)
+            }
+            ("ShaderNodeTexMagic", "turbulence_depth") => {
+                if storage_old == 0 && self.document().dna().find("NodeTexMagic").is_some() {
+                    self.create_node_storage(
+                        h,
+                        "NodeTexMagic",
+                        &[super::StorageField::Int("depth", 2)],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let n = value.as_i64().ok_or_else(|| ShimError::value(path))?;
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, "depth", n))?;
+                Ok(true)
+            }
+            ("ShaderNodeTexWhiteNoise", "noise_dimensions") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "1D" => 1,
+                    "2D" => 2,
+                    "3D" => 3,
+                    "4D" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeTexGabor", "gabor_type") => {
+                if storage_old == 0 && self.document().dna().find("NodeTexGabor").is_some() {
+                    self.create_node_storage(h, "NodeTexGabor", &[])?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "2D" => 0,
+                    "3D" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, "type", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeTexIES", "mode" | "filepath") => {
+                if storage_old == 0 && self.document().dna().find("NodeShaderTexIES").is_some() {
+                    self.create_node_storage(h, "NodeShaderTexIES", &[])?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                if st_old == 0 {
+                    return Ok(false);
+                }
+                let sk = Key::data(owner, st_old);
+                if path == "filepath" {
+                    let s = value.as_str().ok_or_else(|| ShimError::value(path))?.to_owned();
+                    self.edit(move |e| e.string(sk, "filepath", &s))?;
+                } else {
+                    let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                        "INTERNAL" => 0,
+                        "EXTERNAL" => 1,
+                        _ => return Err(ShimError::value(path)),
+                    };
+                    self.edit(move |e| e.int(sk, "mode", code))?;
+                }
+                Ok(true)
+            }
+            ("ShaderNodeAmbientOcclusion", "samples") => {
+                let n = value.as_i64().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", n.clamp(1, 128)))?;
+                Ok(true)
+            }
+            ("ShaderNodeAmbientOcclusion", "inside" | "only_local") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                let bit = if path == "inside" { 1 } else { 2 };
+                self.edit(move |e| {
+                    let old = e.value(node_key)?.int("custom2");
+                    e.int(node_key, "custom2", if flag { old | bit } else { old & !bit })
+                })?;
+                Ok(true)
+            }
+            ("ShaderNodeBevel", "samples") => {
+                let n = value.as_i64().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", n.clamp(2, 16)))?;
+                Ok(true)
+            }
+            ("ShaderNodeWireframe", "use_pixel_size") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", i64::from(flag)))?;
+                Ok(true)
+            }
+            ("ShaderNodeSubsurfaceScattering", "falloff") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "BURLEY" => 3,
+                    "RANDOM_WALK" => 6,
+                    "RANDOM_WALK_SKIN" => 5,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfMetallic", "distribution") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "BECKMANN" => 0,
+                    "GGX" => 2,
+                    "MULTI_GGX" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfMetallic", "fresnel_type") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "PHYSICAL_CONDUCTOR" => 0,
+                    "F82" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom2", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfSheen", "distribution") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "ASHIKHMIN" => 0,
+                    "MICROFIBER" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfToon", "component") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "DIFFUSE" => 0,
+                    "GLOSSY" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfHair", "component") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "Reflection" => 0,
+                    "Transmission" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfHairPrincipled", "model") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "CHIANG" => 0,
+                    "HUANG" => 1,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom2", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "ABSORPTION" => 0,
+                    "MELANIN" => 1,
+                    "COLOR" => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
+                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                    "ALL" => 0,
+                    "EEVEE" => 1,
+                    "CYCLES" => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "is_active_output") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| {
+                    let old = e.value(node_key)?.int("flag");
+                    e.int(
+                        node_key,
+                        "flag",
+                        if flag { old | (1 << 6) } else { old & !(1 << 6) },
+                    )
+                })?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -3472,6 +4989,466 @@ impl NativeEngine {
             }
         }
         Ok(true)
+    }
+
+    /// Assign or clear the source mesh object on a `DataTransferModifierData` record.
+    pub fn set_data_transfer_object(
+        &mut self,
+        modifier: Handle,
+        source: Option<Handle>,
+    ) -> Result<()> {
+        self.writable(modifier)?;
+        self.check_driven(modifier, "object")?;
+        if self.value(modifier)?.ty() != "DataTransferModifierData" {
+            return Err(ShimError::invalid("expected DataTransferModifierData"));
+        }
+        let target_old = match source {
+            None => 0,
+            Some(target) => {
+                let tv = self.value(target)?;
+                if tv.ty() != "Object" || tv.int("type") != 1 {
+                    return Err(ShimError::value(
+                        "DataTransferModifier.object expects a mesh Object",
+                    ));
+                }
+                if target.old() == modifier.owner() {
+                    return Err(ShimError::value(
+                        "DataTransferModifier.object cannot point at its own owner",
+                    ));
+                }
+                target.old()
+            }
+        };
+        let key = modifier.key;
+        self.edit(move |e| e.ptr(key, "ob_source", target_old))
+    }
+
+    fn get_modifier_extra(
+        &self,
+        h: Handle,
+        v: Record<'_>,
+        path: &str,
+    ) -> Result<Option<Value>> {
+        if v.ty() != "DataTransferModifierData" {
+            return Ok(None);
+        }
+        const USE_VERT: u32 = 1 << 28;
+        const USE_EDGE: u32 = 1 << 29;
+        const USE_LOOP: u32 = 1 << 30;
+        const USE_POLY: u32 = 1 << 31;
+        let flags = v.int("flags") as i32 as u32;
+        let dt = v.int("data_types") as i32 as u32;
+        let out = match path {
+            "object" | "ob_source" => {
+                let src_old = v.ptr("ob_source");
+                if src_old == 0 {
+                    Value::Null
+                } else if let Some(src) = self.document().get(src_old) {
+                    json!(src.id_name())
+                } else {
+                    Value::Null
+                }
+            }
+            "use_vert_data" => json!(flags & USE_VERT != 0),
+            "use_edge_data" => json!(flags & USE_EDGE != 0),
+            "use_loop_data" => json!(flags & USE_LOOP != 0),
+            "use_poly_data" => json!(flags & USE_POLY != 0),
+            "data_types_verts" => {
+                let mut items = Vec::new();
+                if dt & (1 << 0) != 0 {
+                    items.push("VGROUP_WEIGHTS");
+                }
+                if dt & (1 << 3) != 0 {
+                    items.push("BEVEL_WEIGHT_VERT");
+                }
+                if dt & ((1 << 16) | (1 << 27)) != 0 {
+                    items.push("COLOR_VERTEX");
+                }
+                json!(items)
+            }
+            "data_types_edges" => {
+                let mut items = Vec::new();
+                if dt & (1 << 8) != 0 {
+                    items.push("SHARP_EDGE");
+                }
+                if dt & (1 << 9) != 0 {
+                    items.push("SEAM");
+                }
+                if dt & (1 << 10) != 0 {
+                    items.push("CREASE");
+                }
+                if dt & (1 << 11) != 0 {
+                    items.push("BEVEL_WEIGHT_EDGE");
+                }
+                if dt & (1 << 12) != 0 {
+                    items.push("FREESTYLE_EDGE");
+                }
+                json!(items)
+            }
+            "data_types_loops" => {
+                let mut items = Vec::new();
+                if dt & (1 << 17) != 0 {
+                    items.push("CUSTOM_NORMAL");
+                }
+                if dt & ((1 << 28) | (1 << 29)) != 0 {
+                    items.push("COLOR_CORNER");
+                }
+                if dt & (1 << 24) != 0 {
+                    items.push("UV");
+                }
+                json!(items)
+            }
+            "data_types_polys" => {
+                let mut items = Vec::new();
+                if dt & (1 << 25) != 0 {
+                    items.push("SMOOTH");
+                }
+                if dt & (1 << 26) != 0 {
+                    items.push("FREESTYLE_FACE");
+                }
+                if dt & (1 << 30) != 0 {
+                    items.push("MATERIAL");
+                }
+                json!(items)
+            }
+            "layers_vgroup_select_src"
+            | "layers_vcol_loop_select_src"
+            | "layers_uv_select_src"
+            | "layers_vcol_vert_select_src" => {
+                let slot = match path {
+                    "layers_vgroup_select_src" => 0,
+                    "layers_vcol_loop_select_src" => 2,
+                    "layers_uv_select_src" => 3,
+                    _ => 4,
+                };
+                let code = v
+                    .field("layers_select_src")
+                    .and_then(|f| f.at(slot))
+                    .map_or(-2, |e| e.int("") as i32);
+                match code {
+                    -1 => json!("ACTIVE"),
+                    -2 => json!("ALL"),
+                    -257 => json!("BONE_SELECT"),
+                    -258 => json!("BONE_DEFORM"),
+                    idx if idx >= 0 => {
+                        let resolved = self.dt_layer_name(v.ptr("ob_source"), slot, idx as usize);
+                        resolved.map_or_else(|| json!(idx), |name| json!(name))
+                    }
+                    other => json!(other),
+                }
+            }
+            "layers_vgroup_select_dst"
+            | "layers_vcol_loop_select_dst"
+            | "layers_uv_select_dst"
+            | "layers_vcol_vert_select_dst" => {
+                let slot = match path {
+                    "layers_vgroup_select_dst" => 0,
+                    "layers_vcol_loop_select_dst" => 2,
+                    "layers_uv_select_dst" => 3,
+                    _ => 4,
+                };
+                let code = v
+                    .field("layers_select_dst")
+                    .and_then(|f| f.at(slot))
+                    .map_or(-2, |e| e.int("") as i32);
+                match code {
+                    -1 => json!("ACTIVE"),
+                    -2 => json!("NAME"),
+                    -3 => json!("INDEX"),
+                    idx if idx >= 0 => {
+                        let resolved = self.dt_layer_name(h.owner(), slot, idx as usize);
+                        resolved.map_or_else(|| json!(idx), |name| json!(name))
+                    }
+                    other => json!(other),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
+    }
+
+    fn dt_layer_names(&self, obj_old: u64, slot: usize) -> Vec<String> {
+        if obj_old == 0 {
+            return Vec::new();
+        }
+        let Some(obj) = self.document().get(obj_old) else {
+            return Vec::new();
+        };
+        let mesh_old = obj.ptr("data");
+        if mesh_old == 0 {
+            return Vec::new();
+        }
+        let Ok(mesh) = self.document().mesh(mesh_old) else {
+            return Vec::new();
+        };
+        match slot {
+            0 => {
+                if !mesh.vertex_groups.is_empty() {
+                    mesh.vertex_groups
+                } else {
+                    obj.list("defbase")
+                        .map(|g| g.string("name").to_owned())
+                        .collect()
+                }
+            }
+            3 => mesh.uv_maps.into_iter().map(|u| u.name).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn dt_layer_name(&self, obj_old: u64, slot: usize, idx: usize) -> Option<String> {
+        self.dt_layer_names(obj_old, slot).into_iter().nth(idx)
+    }
+
+    fn set_modifier_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
+        let v = self.value(h)?;
+        if v.ty() != "DataTransferModifierData" {
+            return Ok(false);
+        }
+        const USE_VERT: u32 = 1 << 28;
+        const USE_EDGE: u32 = 1 << 29;
+        const USE_LOOP: u32 = 1 << 30;
+        const USE_POLY: u32 = 1 << 31;
+        const VERT_ALL: u32 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 16) | (1 << 27);
+        const EDGE_ALL: u32 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+        const LOOP_ALL: u32 = (1 << 17) | (1 << 24) | (1 << 28) | (1 << 29);
+        const POLY_ALL: u32 = (1 << 25) | (1 << 26) | (1 << 30);
+
+        let key = h.key;
+        match path {
+            "object" | "ob_source" => {
+                if value.is_null() {
+                    self.set_data_transfer_object(h, None)?;
+                } else if let Some(name) = value.as_str() {
+                    if name.is_empty() {
+                        self.set_data_transfer_object(h, None)?;
+                    } else {
+                        let target = self.find(Kind::Object, name)?;
+                        self.set_data_transfer_object(h, Some(target))?;
+                    }
+                } else {
+                    return Err(ShimError::value(
+                        "DataTransferModifier.object expects an Object name or null",
+                    ));
+                }
+            }
+            "use_vert_data" | "use_edge_data" | "use_loop_data" | "use_poly_data" => {
+                let enabled = value
+                    .as_bool()
+                    .ok_or_else(|| ShimError::value("expected boolean"))?;
+                let (use_bit, clear_mask) = match path {
+                    "use_vert_data" => (USE_VERT, VERT_ALL),
+                    "use_edge_data" => (USE_EDGE, EDGE_ALL),
+                    "use_loop_data" => (USE_LOOP, LOOP_ALL),
+                    _ => (USE_POLY, POLY_ALL),
+                };
+                let mut flags = v.int("flags") as i32 as u32;
+                let mut dt = v.int("data_types") as i32 as u32;
+                if enabled {
+                    flags |= use_bit;
+                } else {
+                    flags &= !use_bit;
+                    dt &= !clear_mask;
+                }
+                let next_flags = i64::from(flags as i32);
+                let next_dt = i64::from(dt as i32);
+                self.edit(move |e| {
+                    e.int(key, "flags", next_flags)?;
+                    e.int(key, "data_types", next_dt)
+                })?;
+            }
+            "data_types_verts"
+            | "data_types_edges"
+            | "data_types_loops"
+            | "data_types_polys" => {
+                let names: Vec<&str> = if let Some(s) = value.as_str() {
+                    vec![s]
+                } else if let Some(arr) = value.as_array() {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        list.push(
+                            item.as_str()
+                                .ok_or_else(|| ShimError::value("expected enum flag string"))?,
+                        );
+                    }
+                    list
+                } else {
+                    return Err(ShimError::value(
+                        "expected an array of enum flag strings or a single flag string",
+                    ));
+                };
+                let (domain_mask, use_bit, table): (u32, u32, &[(&str, u32)]) = match path {
+                    "data_types_verts" => (
+                        VERT_ALL,
+                        USE_VERT,
+                        &[
+                            ("VGROUP_WEIGHTS", 1 << 0),
+                            ("BEVEL_WEIGHT_VERT", 1 << 3),
+                            ("COLOR_VERTEX", (1 << 16) | (1 << 27)),
+                        ],
+                    ),
+                    "data_types_edges" => (
+                        EDGE_ALL,
+                        USE_EDGE,
+                        &[
+                            ("SHARP_EDGE", 1 << 8),
+                            ("SEAM", 1 << 9),
+                            ("CREASE", 1 << 10),
+                            ("BEVEL_WEIGHT_EDGE", 1 << 11),
+                            ("FREESTYLE_EDGE", 1 << 12),
+                        ],
+                    ),
+                    "data_types_loops" => (
+                        LOOP_ALL,
+                        USE_LOOP,
+                        &[
+                            ("CUSTOM_NORMAL", 1 << 17),
+                            ("COLOR_CORNER", (1 << 28) | (1 << 29)),
+                            ("UV", 1 << 24),
+                        ],
+                    ),
+                    _ => (
+                        POLY_ALL,
+                        USE_POLY,
+                        &[
+                            ("SMOOTH", 1 << 25),
+                            ("POLY_SMOOTH", 1 << 25),
+                            ("FREESTYLE_FACE", 1 << 26),
+                            ("MATERIAL", 1 << 30),
+                        ],
+                    ),
+                };
+                let mut bits = 0u32;
+                for label in names {
+                    let found = table
+                        .iter()
+                        .find(|(item, _)| *item == label)
+                        .ok_or_else(|| ShimError::value(path))?
+                        .1;
+                    bits |= found;
+                }
+                let mut dt = (v.int("data_types") as i32 as u32 & !domain_mask) | bits;
+                let mut flags = v.int("flags") as i32 as u32;
+                if bits != 0 {
+                    flags |= use_bit;
+                }
+                // Keep UI flags consistent with remaining active bits.
+                if dt & VERT_ALL != 0 {
+                    flags |= USE_VERT;
+                }
+                if dt & EDGE_ALL != 0 {
+                    flags |= USE_EDGE;
+                }
+                if dt & LOOP_ALL != 0 {
+                    flags |= USE_LOOP;
+                }
+                if dt & POLY_ALL != 0 {
+                    flags |= USE_POLY;
+                }
+                let _ = &mut dt;
+                let next_dt = i64::from(dt as i32);
+                let next_flags = i64::from(flags as i32);
+                self.edit(move |e| {
+                    e.int(key, "data_types", next_dt)?;
+                    e.int(key, "flags", next_flags)
+                })?;
+            }
+            "layers_vgroup_select_src"
+            | "layers_vcol_loop_select_src"
+            | "layers_uv_select_src"
+            | "layers_vcol_vert_select_src" => {
+                let slot = match path {
+                    "layers_vgroup_select_src" => 0usize,
+                    "layers_vcol_loop_select_src" => 2,
+                    "layers_uv_select_src" => 3,
+                    _ => 4,
+                };
+                let code: i32 = if let Some(n) = value.as_i64() {
+                    let idx = i32::try_from(n).map_err(|_| ShimError::range(path))?;
+                    if idx < 0 && !matches!(idx, -1 | -2 | -257 | -258) {
+                        return Err(ShimError::range(path));
+                    }
+                    idx
+                } else if let Some(s) = value.as_str() {
+                    match s {
+                        "ACTIVE" => -1,
+                        "ALL" => -2,
+                        "BONE_SELECT" => -257,
+                        "BONE_DEFORM" => -258,
+                        name => {
+                            let names = self.dt_layer_names(v.ptr("ob_source"), slot);
+                            let idx = names
+                                .iter()
+                                .position(|n| n == name)
+                                .ok_or_else(|| ShimError::value(path))?;
+                            i32::try_from(idx).map_err(|_| ShimError::range(path))?
+                        }
+                    }
+                } else {
+                    return Err(ShimError::value(path));
+                };
+                self.write_dt_layer_slot(key, "layers_select_src", slot, code)?;
+            }
+            "layers_vgroup_select_dst"
+            | "layers_vcol_loop_select_dst"
+            | "layers_uv_select_dst"
+            | "layers_vcol_vert_select_dst" => {
+                let slot = match path {
+                    "layers_vgroup_select_dst" => 0usize,
+                    "layers_vcol_loop_select_dst" => 2,
+                    "layers_uv_select_dst" => 3,
+                    _ => 4,
+                };
+                let code: i32 = if let Some(n) = value.as_i64() {
+                    let idx = i32::try_from(n).map_err(|_| ShimError::range(path))?;
+                    if idx < 0 && !(-3..=-1).contains(&idx) {
+                        return Err(ShimError::range(path));
+                    }
+                    idx
+                } else if let Some(s) = value.as_str() {
+                    match s {
+                        "ACTIVE" => -1,
+                        "NAME" => -2,
+                        "INDEX" => -3,
+                        name => {
+                            let names = self.dt_layer_names(h.owner(), slot);
+                            let idx = names
+                                .iter()
+                                .position(|n| n == name)
+                                .ok_or_else(|| ShimError::value(path))?;
+                            i32::try_from(idx).map_err(|_| ShimError::range(path))?
+                        }
+                    }
+                } else {
+                    return Err(ShimError::value(path));
+                };
+                self.write_dt_layer_slot(key, "layers_select_dst", slot, code)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn write_dt_layer_slot(
+        &mut self,
+        key: Key,
+        field: &'static str,
+        slot: usize,
+        code: i32,
+    ) -> Result<()> {
+        self.edit(move |e| {
+            let endian = e.file.header().endian;
+            let dst = e.field(key, field)?;
+            let start = slot * 4;
+            let slice = dst
+                .get_mut(start..start + 4)
+                .ok_or_else(|| ShimError::range(field))?;
+            match endian {
+                ba_blend::Endian::Little => slice.copy_from_slice(&code.to_le_bytes()),
+                ba_blend::Endian::Big => slice.copy_from_slice(&code.to_be_bytes()),
+            }
+            Ok(())
+        })
     }
 }
 

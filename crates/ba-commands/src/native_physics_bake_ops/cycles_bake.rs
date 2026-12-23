@@ -10,6 +10,7 @@ use super::{Host, NativeContext, invalid, scene, state};
 use ba_blend::mesh::Mesh as BlendMesh;
 use ba_core::dom::NativeEngine;
 use ba_core::dom::eval::EvaluatedMesh;
+use ba_core::dom::media::ImagePixels;
 use ba_protocol::{CommandError, ErrorCode};
 use ba_scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
 use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot, wire};
@@ -34,8 +35,23 @@ const PASSES: &[&str] = &[
     "SHADOW",
     "UV",
     "ENVIRONMENT",
+    "POSITION",
 ];
-const PASS_FILTERS: &[&str] = &["DIRECT", "INDIRECT", "COLOR"];
+const PASS_FILTERS: &[&str] = &[
+    "DIRECT",
+    "INDIRECT",
+    "COLOR",
+    "DIFFUSE",
+    "GLOSSY",
+    "TRANSMISSION",
+    "SUBSURFACE",
+    "AO",
+    "EMIT",
+    "NONE",
+];
+const MARGIN_TYPES: &[&str] = &["EXTEND", "ADJACENT_FACES"];
+const NORMAL_SPACES: &[&str] = &["TANGENT", "OBJECT", "WORLD"];
+const NORMAL_SWIZZLES: &[&str] = &["POS_X", "POS_Y", "POS_Z", "NEG_X", "NEG_Y", "NEG_Z"];
 const DEVICES: &[&str] = &[
     "AUTO", "GPU", "CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI",
 ];
@@ -58,37 +74,68 @@ const UV_LIMIT: f32 = 1e10;
 
 /// The parameters `bake` accepts.
 pub fn params_schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["object", "path"],
-        "properties": {
-            "object": {"type": "string", "minLength": 1},
-            "path": {"type": "string", "minLength": 1},
-            "type": {"type": "string", "enum": PASSES},
-            "resolution": {"type": "integer", "minimum": 1, "maximum": 4096},
-            "width": {"type": "integer", "minimum": 1, "maximum": 16384},
-            "height": {"type": "integer", "minimum": 1, "maximum": 16384},
-            "samples": {"type": "integer", "minimum": 1, "maximum": 65536},
-            "margin": {"type": "integer", "minimum": 0, "maximum": 16384},
-            "device": {"type": "string", "enum": DEVICES},
-            "pass_filter": {
+    let mut properties = serde_json::Map::new();
+    for (k, v) in [
+        ("object", json!({"type": "string", "minLength": 1})),
+        ("path", json!({"type": "string", "minLength": 1})),
+        ("type", json!({"type": "string", "enum": PASSES})),
+        ("resolution", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("width", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("height", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("samples", json!({"type": "integer", "minimum": 1, "maximum": 65536})),
+        ("margin", json!({"type": "integer", "minimum": 0, "maximum": 16384})),
+        ("margin_type", json!({"type": "string", "enum": MARGIN_TYPES})),
+        ("device", json!({"type": "string", "enum": DEVICES})),
+        (
+            "pass_filter",
+            json!({
                 "anyOf": [
                     {"type": "string"},
                     {"type": "array", "items": {"type": "string", "enum": PASS_FILTERS}}
                 ]
-            },
-            "uv_map": {"type": "string", "minLength": 1},
-            "uv_layer": {"type": "string", "minLength": 1},
-            "uv": {
+            }),
+        ),
+        ("pass_direct", json!({"type": "boolean"})),
+        ("pass_indirect", json!({"type": "boolean"})),
+        ("pass_color", json!({"type": "boolean"})),
+        (
+            "material_slots",
+            json!({"type": "array", "items": {"type": "integer", "minimum": 0}}),
+        ),
+        ("normal_space", json!({"type": "string", "enum": NORMAL_SPACES})),
+        ("normal_r", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("normal_g", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("normal_b", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("use_selected_to_active", json!({"type": "boolean"})),
+        (
+            "source_objects",
+            json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+        ),
+        ("use_cage", json!({"type": "boolean"})),
+        ("cage_object", json!({"type": "string", "minLength": 1})),
+        ("cage_extrusion", json!({"type": "number", "minimum": 0.0})),
+        ("max_ray_distance", json!({"type": "number", "minimum": 0.0})),
+        ("uv_map", json!({"type": "string", "minLength": 1})),
+        ("uv_layer", json!({"type": "string", "minLength": 1})),
+        (
+            "uv",
+            json!({
                 "type": "array",
                 "items": {
                     "type": "array", "minItems": 2, "maxItems": 2,
                     "items": {"type": "number", "minimum": -UV_LIMIT, "maximum": UV_LIMIT}
                 }
-            },
-            "unwrap": {"type": "boolean"}
-        }
+            }),
+        ),
+        ("unwrap", json!({"type": "boolean"})),
+    ] {
+        properties.insert(k.to_owned(), v);
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object", "path"],
+        "properties": Value::Object(properties),
     })
 }
 
@@ -136,6 +183,18 @@ struct Request {
     height: u32,
     samples: u32,
     margin: u32,
+    margin_type: String,
+    material_slots: Vec<u32>,
+    normal_space: String,
+    normal_r: String,
+    normal_g: String,
+    normal_b: String,
+    use_selected_to_active: bool,
+    source_objects: Vec<String>,
+    use_cage: bool,
+    cage_object: Option<String>,
+    cage_extrusion: f32,
+    max_ray_distance: f32,
     device: String,
     uv_map: Option<String>,
     /// One UV pair per triangle corner, for a mesh without a UV map.
@@ -212,6 +271,11 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             Some(pairs)
         }
     };
+    let pass_direct = params.get("pass_direct").and_then(Value::as_bool);
+    let pass_indirect = params.get("pass_indirect").and_then(Value::as_bool);
+    let pass_color = params.get("pass_color").and_then(Value::as_bool);
+    let has_pass_flags =
+        pass_direct.is_some() || pass_indirect.is_some() || pass_color.is_some();
     let filter = match params.get("pass_filter") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
@@ -254,6 +318,41 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             tokens.push(token.to_owned());
         }
     }
+    if has_pass_flags {
+        if tokens.is_empty() && params.get("pass_filter").is_none_or(Value::is_null) {
+            if pass_direct.unwrap_or(true) {
+                tokens.push("DIRECT".to_owned());
+            }
+            if pass_indirect.unwrap_or(true) {
+                tokens.push("INDIRECT".to_owned());
+            }
+            if pass_color.unwrap_or(true) {
+                tokens.push("COLOR".to_owned());
+            }
+        } else {
+            let mut set: BTreeSet<String> = tokens.into_iter().collect();
+            for (flag, token) in [
+                (pass_direct, "DIRECT"),
+                (pass_indirect, "INDIRECT"),
+                (pass_color, "COLOR"),
+            ] {
+                match flag {
+                    Some(true) => {
+                        set.insert(token.to_owned());
+                    }
+                    Some(false) => {
+                        set.remove(token);
+                    }
+                    None => {}
+                }
+            }
+            tokens = PASS_FILTERS
+                .iter()
+                .filter(|t| set.contains(**t))
+                .map(|t| (*t).to_owned())
+                .collect();
+        }
+    }
     let pass_filter = tokens.join(",");
     let uv_map = {
         let a = params.get("uv_map").and_then(Value::as_str);
@@ -276,6 +375,49 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             params_hint(),
         ));
     }
+    let material_slots: Vec<u32> = params
+        .get("material_slots")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|slot| slot as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+    let source_objects: Vec<String> = params
+        .get("source_objects")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let use_selected_to_active = params
+        .get("use_selected_to_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(!source_objects.is_empty());
+    let use_cage = params
+        .get("use_cage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cage_object = params
+        .get("cage_object")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let cage_extrusion = params
+        .get("cage_extrusion")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
+    let max_ray_distance = params
+        .get("max_ray_distance")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
     let resolution = integer(params, "resolution", 1024);
     let width = integer(params, "width", resolution);
     let height = integer(params, "height", resolution);
@@ -290,6 +432,18 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         height,
         samples: integer(params, "samples", 16),
         margin: integer(params, "margin", 0),
+        margin_type: text("margin_type", "EXTEND"),
+        material_slots,
+        normal_space: text("normal_space", "TANGENT"),
+        normal_r: text("normal_r", "POS_X"),
+        normal_g: text("normal_g", "POS_Y"),
+        normal_b: text("normal_b", "POS_Z"),
+        use_selected_to_active,
+        source_objects,
+        use_cage,
+        cage_object,
+        cage_extrusion,
+        max_ray_distance,
         device: {
             let requested = text("device", "AUTO");
             match requested.as_str() {
@@ -556,10 +710,22 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
         .filter(|(_, node)| node.ty == "texture_coordinate")
         .map(|(&id, _)| id)
         .collect();
-    let uv_links = out
-        .links
+    let default_uvmap: BTreeSet<u32> = out
+        .nodes
         .iter()
-        .any(|link| link.out == "UV" && texcoord.contains(&link.src));
+        .filter(|(_, node)| {
+            node.ty == "uvmap"
+                && match node.params.get("attribute") {
+                    None => true,
+                    Some(ShaderValue::Str(s)) => s.is_empty(),
+                    _ => false,
+                }
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    let uv_links = out.links.iter().any(|link| {
+        (link.out == "UV" && texcoord.contains(&link.src)) || default_uvmap.contains(&link.src)
+    });
     let unlinked: Vec<u32> = out
         .nodes
         .iter()
@@ -589,7 +755,7 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
         },
     );
     for link in &mut out.links {
-        if link.out == "UV" && texcoord.contains(&link.src) {
+        if (link.out == "UV" && texcoord.contains(&link.src)) || default_uvmap.contains(&link.src) {
             link.src = attr_id;
             link.out = "vector";
         }
@@ -727,6 +893,8 @@ fn emit_uv_attribute(
 struct Export {
     snapshot: Snapshot,
     entity: Id,
+    sources: Vec<Id>,
+    cage: Option<Id>,
     /// Whether the atlas was generated for this bake instead of read from the mesh.
     generated: bool,
 }
@@ -880,33 +1048,46 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
         request,
     )?;
     let carried = carried_uv_name(&authored);
+    let render_uv_candidate = |bake_name: &str| -> Option<String> {
+        let render = if !default_name.is_empty() {
+            default_name.as_str()
+        } else if !active_name.is_empty() {
+            active_name.as_str()
+        } else {
+            authored
+                .uv_maps
+                .first()
+                .map(|layer| layer.name.as_str())
+                .unwrap_or("")
+        };
+        if !render.is_empty() && render != bake_name && authored.uv_map(render).is_some() {
+            Some(render.to_owned())
+        } else {
+            None
+        }
+    };
     let mut new_uv = None;
     let mut render_uv_name = None;
     if let Some(name) = request.uv_map.as_deref() {
         let uvs = layer_triangle_uvs(object, &authored, &evaluated, name, carried.as_deref())?;
         new_uv = Some(uvs);
-        let render = if !default_name.is_empty() {
-            default_name.as_str()
+        render_uv_name = render_uv_candidate(name);
+    } else if request.uv.is_none() && !generated {
+        // Bake into the active UV layer while keeping active_render available
+        // for shader texture sampling during the bake.
+        let target_uv = if !active_name.is_empty() && authored.uv_map(&active_name).is_some() {
+            Some(active_name.as_str())
         } else {
-            active_name.as_str()
+            carried.as_deref()
         };
-        if !render.is_empty() && render != name && authored.uv_map(render).is_some() {
-            render_uv_name = Some(render.to_owned());
+        if let Some(bake_name) = target_uv {
+            if carried.as_deref() != Some(bake_name) {
+                let uvs =
+                    layer_triangle_uvs(object, &authored, &evaluated, bake_name, carried.as_deref())?;
+                new_uv = Some(uvs);
+            }
+            render_uv_name = render_uv_candidate(bake_name);
         }
-    } else if request.uv.is_none()
-        && !generated
-        && !default_name.is_empty()
-        && carried.as_deref() != Some(default_name.as_str())
-        && authored.uv_map(&default_name).is_some()
-    {
-        let uvs = layer_triangle_uvs(
-            object,
-            &authored,
-            &evaluated,
-            &default_name,
-            carried.as_deref(),
-        )?;
-        new_uv = Some(uvs);
     }
     if let Some(uv) = new_uv {
         geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
@@ -922,6 +1103,142 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
             render_attribute = Some((render_uv.clone(), uvs));
         }
     }
+    let mut source_entities = Vec::new();
+    let mut cage_entity = None;
+    if request.use_selected_to_active {
+        for src_name in &request.source_objects {
+            let src_handle = scene::object(engine, src_name).map_err(|_| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("unknown bake source {src_name:?}"),
+                )
+            })?;
+            if scene::object_type(engine, src_handle)? != "MESH" {
+                continue;
+            }
+            let src_eval = engine.evaluated_mesh_named(src_name).map_err(|error| {
+                scene::shim(&format!("evaluating bake source '{src_name}'"), error)
+            })?;
+            if src_eval.entity != evaluated.entity && scene.entities.contains_key(&src_eval.entity)
+            {
+                source_entities.push(src_eval.entity);
+            }
+        }
+        if let Some(cage_name) = &request.cage_object {
+            let cage_handle = scene::object(engine, cage_name).map_err(|_| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("unknown bake cage object {cage_name:?}"),
+                )
+            })?;
+            if scene::object_type(engine, cage_handle)? != "MESH" {
+                return Err(state(
+                    format!("bake cage object '{cage_name}' is not a mesh"),
+                    "Choose a mesh object with matching topology as the cage.",
+                ));
+            }
+            if let Ok(cage_eval) = engine.evaluated_mesh_named(cage_name)
+                && scene.entities.contains_key(&cage_eval.entity)
+            {
+                cage_entity = Some(cage_eval.entity);
+            } else {
+                // Support hidden-for-render cage objects by inserting their authored
+                // geometry with visibility = 0 into the exported scene.
+                let cage_mesh = engine.mesh_read(cage_handle).map_err(|error| {
+                    scene::shim(&format!("reading bake cage '{cage_name}'"), error)
+                })?;
+                let mut indices = Vec::new();
+                for face in 0..cage_mesh.face_count() {
+                    if let Some(verts) = cage_mesh.face_verts(face)
+                        && verts.len() >= 3
+                    {
+                        let v0 = verts[0] as u32;
+                        for tri in verts[1..].windows(2) {
+                            indices.push([v0, tri[0] as u32, tri[1] as u32]);
+                        }
+                    }
+                }
+                let mut transform: Affine = ba_scene_graph::IDENTITY;
+                if let Ok(mat_val) = engine.get_json(cage_handle, "matrix_world")
+                    && let Some(rows) = mat_val.as_array()
+                    && rows.len() >= 3
+                {
+                    let mut parsed = [0.0f32; 12];
+                    let mut ok = true;
+                    for r in 0..3 {
+                        if let Some(row) = rows[r].as_array()
+                            && row.len() >= 4
+                        {
+                            for c in 0..4 {
+                                if let Some(v) = row[c].as_f64() {
+                                    parsed[r * 4 + c] = v as f32;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        transform = parsed;
+                    }
+                }
+                let fallback_slot = scene
+                    .meshes
+                    .get(&geometry)
+                    .and_then(|m| m.slots.first().copied())
+                    .or_else(|| scene.materials.keys().next().copied())
+                    .unwrap_or([0; 16]);
+                let cage_id_hash =
+                    blake3::hash(&[&b"bake cage entity"[..], cage_name.as_bytes()].concat());
+                let mut cage_id: Id = [0; 16];
+                cage_id.copy_from_slice(&cage_id_hash.as_bytes()[..16]);
+                let cage_geo_hash =
+                    blake3::hash(&[&b"bake cage geom"[..], cage_name.as_bytes()].concat());
+                let mut cage_geo: Id = [0; 16];
+                cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
+                let mut sg_mesh = ba_scene_graph::Mesh {
+                    positions: cage_mesh.positions.clone(),
+                    indices,
+                    ..Default::default()
+                };
+                sg_mesh.slots.push(fallback_slot);
+                let mut sg_ent = ba_scene_graph::Entity::new(cage_id);
+                sg_ent.geometry = cage_geo;
+                sg_ent.visibility = 0;
+                sg_ent.transform = transform;
+                scene.meshes.insert(cage_geo, sg_mesh);
+                scene.entities.insert(cage_id, sg_ent);
+                cage_entity = Some(cage_id);
+            }
+        }
+    }
+    finish_export(
+        scene,
+        evaluated.entity,
+        geometry,
+        generated,
+        source_entities,
+        cage_entity,
+        render_attribute,
+        request,
+    )
+}
+
+/// Set `scene` up for the request and encode it. `render_attribute` is the UV map the
+/// target's materials read, when its own UVs are only the atlas.
+#[allow(clippy::too_many_arguments)]
+fn finish_export(
+    mut scene: Scene,
+    entity: Id,
+    geometry: Id,
+    generated: bool,
+    sources: Vec<Id>,
+    cage: Option<Id>,
+    render_attribute: Option<(String, Vec<[f32; 2]>)>,
+    request: &Request,
+) -> Result<Export, CommandError> {
     scene.render.width = request.width;
     scene.render.height = request.height;
     scene.render.samples = request.samples;
@@ -929,17 +1246,94 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     project(&mut scene, geometry);
     if let Some((render_uv, uvs)) = &render_attribute {
         let label = format!(".cycles.uv.{render_uv}");
-        emit_uv_attribute(&mut scene, geometry, object, &label, uvs)?;
+        emit_uv_attribute(&mut scene, geometry, &request.object, &label, uvs)?;
     }
-    let snapshot = scene
-        .build()
-        .map_err(|error| failed("Encoding the scene for the worker", &error))?;
+    let snapshot = scene.build().map_err(|error| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Encoding the scene for the worker: {error}"),
+        )
+    })?;
     Ok(Export {
         snapshot,
-        entity: evaluated.entity,
+        entity,
+        sources,
+        cage,
         generated,
     })
 }
+
+/// The scene for a bake with one texel per authored face corner of the target, and for each
+/// the corner the worker samples: three times the triangle plus the corner in it, or `u32::MAX`
+/// for a corner no triangle uses. As in Blender the first triangle that uses a corner bakes
+/// it. Sets the size of the request to hold them.
+fn export_corners(
+    engine: &NativeEngine,
+    request: &mut Request,
+) -> Result<(Export, Vec<u32>), CommandError> {
+    let object = request.object.clone();
+    let failed = |error| scene::shim(&format!("reading bake target '{object}'"), error);
+    let handle = scene::object(engine, &object)?;
+    let authored = engine.mesh_read(handle).map_err(failed)?;
+    let default_name = engine
+        .ptr(handle, "data")
+        .map_err(failed)?
+        .and_then(|data| engine.value(data).ok())
+        .map(|mesh| mesh.string("default_uv_map_attribute").to_owned())
+        .unwrap_or_default();
+    let evaluated = engine
+        .evaluated_mesh_named(&object)
+        .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
+    if evaluated.triangles.is_empty() {
+        return Err(state(
+            format!("object '{object}' has no faces to bake"),
+            "Give the bake target at least one face.",
+        ));
+    }
+    let triangles = authored_corners(&authored, &evaluated).ok_or_else(|| {
+        state(
+            format!(
+                "the modifiers of object '{object}' change its faces, so its face corners cannot be baked"
+            ),
+            "Apply the modifiers that change the faces, then bake again.",
+        )
+    })?;
+    let mut samples = vec![u32::MAX; authored.corner_verts.len()];
+    for (index, &corner) in triangles.as_flattened().iter().enumerate() {
+        if samples[corner] == u32::MAX {
+            samples[corner] = index as u32;
+        }
+    }
+    let side = (samples.len() as f64).sqrt().ceil() as u32;
+    (request.width, request.height) = (side, side);
+
+    let mut scene = ba_core::scene::rebuild(&engine.snapshot()).map_err(|error| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Reading the evaluated scene: {error:#}"),
+        )
+    })?;
+    let entity = evaluated.entity;
+    let mut geometry = evaluated.geometry;
+    // The evaluated mesh carries the active UV map; renders use the default one.
+    let carried = carried_uv_name(&authored);
+    if authored.uv_map(&default_name).is_some() && carried.as_ref() != Some(&default_name) {
+        let uv = layer_triangle_uvs(
+            &object,
+            &authored,
+            &evaluated,
+            &default_name,
+            carried.as_deref(),
+        )?;
+        geometry = ensure_private_geometry(&mut scene, entity, geometry);
+        if let Some(mesh) = scene.meshes.get_mut(&geometry) {
+            mesh.uv = uv;
+        }
+    }
+    let export = finish_export(scene, entity, geometry, false, Vec::new(), None, None, request)?;
+    Ok((export, samples))
+}
+
 /// Write `snapshot` as the worker reads it: the descriptor to `bsg`, and every slab, padded
 /// to 64 bytes, to `arena`.
 fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), String> {
@@ -976,7 +1370,12 @@ fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), Stri
     write().map_err(|error| error.to_string())
 }
 
+fn hex_id(id: Id) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The worker's command line for one bake; the image path comes last.
+#[cfg(test)]
 fn arguments(
     request: &Request,
     entity: Id,
@@ -984,7 +1383,19 @@ fn arguments(
     arena: &Path,
     output: &Path,
 ) -> Vec<OsString> {
-    let entity: String = entity.iter().map(|byte| format!("{byte:02x}")).collect();
+    arguments_with_projection(request, entity, &[], None, bsg, arena, output)
+}
+
+fn arguments_with_projection(
+    request: &Request,
+    entity: Id,
+    sources: &[Id],
+    cage: Option<Id>,
+    bsg: &Path,
+    arena: &Path,
+    output: &Path,
+) -> Vec<OsString> {
+    let entity = hex_id(entity);
     let mut args: Vec<OsString> =
         vec!["--scene".into(), bsg.into(), "--arena".into(), arena.into()];
     args.extend(
@@ -1000,9 +1411,55 @@ fn arguments(
         ]
         .map(OsString::from),
     );
+    if request.margin_type != "EXTEND" {
+        args.push("--bake-margin-type".into());
+        args.push(request.margin_type.clone().into());
+    }
     if !request.pass_filter.is_empty() {
         args.push("--bake-pass-filter".into());
         args.push(request.pass_filter.clone().into());
+    }
+    if !request.material_slots.is_empty() {
+        let csv = request
+            .material_slots
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--bake-material-slots".into());
+        args.push(csv.into());
+    }
+    if request.pass == "NORMAL" {
+        args.push("--bake-normal-space".into());
+        args.push(request.normal_space.clone().into());
+        args.push("--bake-normal-swizzle".into());
+        args.push(
+            format!(
+                "{},{},{}",
+                request.normal_r, request.normal_g, request.normal_b
+            )
+            .into(),
+        );
+    }
+    if request.use_selected_to_active {
+        let csv = sources.iter().copied().map(hex_id).collect::<Vec<_>>().join(",");
+        args.push("--bake-sources".into());
+        args.push(csv.into());
+        if request.use_cage {
+            args.push("--bake-use-cage".into());
+        }
+        if let Some(cage_id) = cage {
+            args.push("--bake-cage-object".into());
+            args.push(hex_id(cage_id).into());
+        }
+        if request.cage_extrusion > 0.0 {
+            args.push("--bake-cage-extrusion".into());
+            args.push(request.cage_extrusion.to_string().into());
+        }
+        if request.max_ray_distance > 0.0 {
+            args.push("--bake-max-ray-distance".into());
+            args.push(request.max_ray_distance.to_string().into());
+        }
     }
     args.push(
         if request.exr {
@@ -1278,11 +1735,22 @@ fn publish(host: &dyn Host, image: &Path, path: &Path) -> Result<(), String> {
     staging.publish(std::slice::from_ref(&path.to_path_buf()))
 }
 
-/// bake: bake one map of a mesh object's material into an image, in its UV space.
-pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let request = parse(&*ctx.host, params)?;
-    let binary = find_worker(&*ctx.host)?;
-    let exported = export(ctx.engine, &request)?;
+/// An image the worker baked, checked, in a scratch folder of its own.
+struct Baked {
+    output: PathBuf,
+    texels: u64,
+    bytes: u64,
+    _lease: tempfile::TempDir,
+}
+
+/// Bake `exported` with the worker `binary`: its UV map, or the face corners `corners` lists.
+fn bake_export(
+    ctx: &mut NativeContext<'_>,
+    request: &Request,
+    binary: &Path,
+    exported: &Export,
+    corners: Option<&[u32]>,
+) -> Result<Baked, CommandError> {
     let on_gpu = request.device != "CPU";
     if on_gpu && !ctx.host.gpu_enabled() {
         return Err(state(
@@ -1312,6 +1780,11 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         lease.path().join("scene.bin"),
     );
     write_scene(&exported.snapshot, &bsg, &arena).map_err(|error| unstaged(&error))?;
+    let list = lease.path().join("corners.bin");
+    if let Some(corners) = corners {
+        let bytes: Vec<u8> = corners.iter().flat_map(|c| c.to_le_bytes()).collect();
+        std::fs::write(&list, bytes).map_err(|error| unstaged(&error))?;
+    }
     let scratch = lease.path().join("tmp");
     std::fs::create_dir(&scratch).map_err(|error| unstaged(&error))?;
     // The worker tells the format from a lower-case extension.
@@ -1327,8 +1800,21 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         } else {
             None
         };
-        let args = arguments(&request, exported.entity, &bsg, &arena, &output);
-        run_worker(&*ctx.host, worker_command(&binary, &args, &scratch))?
+        let mut args = arguments_with_projection(
+            request,
+            exported.entity,
+            &exported.sources,
+            exported.cage,
+            &bsg,
+            &arena,
+            &output,
+        );
+        if corners.is_some() {
+            // The image and its option stay last.
+            let at = args.len() - 2;
+            args.splice(at..at, ["--bake-corners".into(), list.into()]);
+        }
+        run_worker(&*ctx.host, worker_command(binary, &args, &scratch))?
     };
     let worker_error = |message: &str| {
         CommandError::new(
@@ -1341,13 +1827,52 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
     if covered == 0 {
         return Err(worker_error("bake wrote 0 texels"));
     }
-    check_image(&output, &request).map_err(|error| worker_error(&error))?;
+    check_image(&output, request).map_err(|error| worker_error(&error))?;
     let bytes = std::fs::metadata(&output)
         .map_err(|error| worker_error(&error.to_string()))?
         .len();
+    Ok(Baked {
+        output,
+        texels: covered,
+        bytes,
+        _lease: lease,
+    })
+}
+
+/// Bake one map of a mesh object at its face corners: the linear RGBA of each authored
+/// corner, transparent black for a corner no triangle uses. `params` are those of `handle`;
+/// the image they name is not written.
+pub(crate) fn bake_corners(
+    ctx: &mut NativeContext<'_>,
+    params: &Value,
+) -> Result<Vec<[f32; 4]>, CommandError> {
+    let mut request = parse(&*ctx.host, params)?;
+    // Colours are read back as floats, and corners have no margin.
+    (request.exr, request.margin) = (true, 0);
+    let (exported, corners) = export_corners(ctx.engine, &mut request)?;
+    let binary = find_worker(&*ctx.host)?;
+    let baked = bake_export(ctx, &request, &binary, &exported, Some(&corners))?;
+    let unread = |error: &dyn std::fmt::Display| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not read the baked corners: {error}"),
+        )
+    };
+    let bytes = std::fs::read(&baked.output).map_err(|error| unread(&error))?;
+    let image = ImagePixels::from_encoded(&bytes).map_err(|error| unread(&error))?;
+    // One texel per corner from the bottom left, transparent black where nothing was baked.
+    Ok(image.rgba.as_chunks::<4>().0[..corners.len()].to_vec())
+}
+
+/// bake: bake one map of a mesh object's material into an image, in its UV space.
+pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let request = parse(&*ctx.host, params)?;
+    let binary = find_worker(&*ctx.host)?;
+    let exported = export(ctx.engine, &request)?;
+    let baked = bake_export(ctx, &request, &binary, &exported, None)?;
 
     ctx.host.before_write(&request.path)?;
-    let published = publish(&*ctx.host, &output, &request.path);
+    let published = publish(&*ctx.host, &baked.output, &request.path);
     // The host hears the end of the write whether or not it happened.
     ctx.host.after_write(&request.path);
     published.map_err(|error| {
@@ -1361,8 +1886,8 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         "path": request.path.to_string_lossy(),
         "object": request.object,
         "type": request.pass,
-        "texels": covered,
-        "bytes": bytes,
+        "texels": baked.texels,
+        "bytes": baked.bytes,
         "width": request.width,
         "height": request.height,
         "resolution": request.width.max(request.height),
@@ -1516,10 +2041,10 @@ mod tests {
         }
         for (key, value) in [
             ("object", json!("")),
-            ("type", json!("POSITION")),
+            ("type", json!("BOGUS_PASS")),
             ("type", json!("ao")),
             ("resolution", json!(0)),
-            ("resolution", json!(4097)),
+            ("resolution", json!(16385)),
             ("resolution", json!(12.5)),
             ("width", json!(0)),
             ("width", json!(16385)),
@@ -1531,7 +2056,7 @@ mod tests {
             ("samples", json!(65537)),
             ("margin", json!(-1)),
             ("margin", json!(16385)),
-            ("device", json!("CUDA")),
+            ("device", json!("BOGUS_DEV")),
             ("unwrap", json!("maybe")),
             ("uv", json!([[0.5]])),
             ("uv", json!([[0.5, 0.5, 0.5]])),
@@ -1574,7 +2099,24 @@ mod tests {
                 height: 1024,
                 samples: 16,
                 margin: 0,
-                device: "CPU".into(),
+                margin_type: "EXTEND".into(),
+                material_slots: Vec::new(),
+                normal_space: "TANGENT".into(),
+                normal_r: "POS_X".into(),
+                normal_g: "POS_Y".into(),
+                normal_b: "POS_Z".into(),
+                use_selected_to_active: false,
+                source_objects: Vec::new(),
+                use_cage: false,
+                cage_object: None,
+                cage_extrusion: 0.0,
+                max_ray_distance: 0.0,
+                device: if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
+                    "CPU"
+                } else {
+                    "AUTO"
+                }
+                .into(),
                 uv_map: None,
                 uv: None,
                 unwrap: false,
@@ -1600,6 +2142,18 @@ mod tests {
                 height: 256,
                 samples: 4,
                 margin: 8,
+                margin_type: "EXTEND".into(),
+                material_slots: Vec::new(),
+                normal_space: "TANGENT".into(),
+                normal_r: "POS_X".into(),
+                normal_g: "POS_Y".into(),
+                normal_b: "POS_Z".into(),
+                use_selected_to_active: false,
+                source_objects: Vec::new(),
+                use_cage: false,
+                cage_object: None,
+                cage_extrusion: 0.0,
+                max_ray_distance: 0.0,
                 device: "METAL".into(),
                 uv_map: None,
                 uv: Some(vec![[0., 0.5], [1., 0.], [0.25, 1.]]),
@@ -2274,6 +2828,7 @@ mod tests {
             let mut engine = testing::factory();
             let before = engine.exact_save().to_vec();
             let mut host = TestHost::new(&out, Some(worker));
+            host.gpu = false;
             let params = json!({
                 "object": "Cube", "path": "ao.png", "type": "AO", "resolution": 32,
                 "samples": 2, "margin": 1,
@@ -2353,6 +2908,60 @@ mod tests {
                 std::fs::metadata(tools.join("scene.bin")).unwrap().len(),
                 arena
             );
+        }
+
+        #[test]
+        fn a_corner_bake_reads_back_the_texel_of_each_corner() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            // Every texel holds its own number, counted from the bottom left.
+            let numbered =
+                image::ImageBuffer::<image::Rgba<f32>, Vec<f32>>::from_fn(5, 5, |x, y| {
+                    image::Rgba([(x + 5 * (4 - y)) as f32, 0.25, 0., 1.])
+                });
+            numbered.save(base.join("answer.exr")).unwrap();
+            let worker = answering(
+                &base,
+                &base.join("answer.exr"),
+                &format!(
+                    "while [ $# -gt 1 ]; do [ \"$1\" = --bake-corners ] && cp \"$2\" '{}/list'; shift; done\n\
+                     echo '{{\"texels\":24}}'",
+                    base.display()
+                ),
+            );
+            let mut engine = testing::factory();
+            let mut req = request(&base, json!({"object": "Cube", "path": "x.exr"}));
+            let (_, samples) = export_corners(&engine, &mut req).unwrap();
+            let before = engine.exact_save().to_vec();
+            let mut host = TestHost::new(&base, Some(worker));
+            let mut hooks = GpuHooks::default();
+            let colors = bake_corners(
+                &mut NativeContext {
+                    engine: &mut engine,
+                    host: &mut host,
+                    hooks: &mut hooks,
+                },
+                &json!({"object": "Cube", "path": "x.exr", "type": "DIFFUSE", "margin": 4, "device": "CPU"}),
+            )
+            .unwrap();
+            assert_eq!(colors.len(), 24);
+            for (corner, color) in colors.iter().enumerate() {
+                assert_eq!(*color, [corner as f32, 0.25, 0., 1.]);
+            }
+            let list = std::fs::read(base.join("list")).unwrap();
+            let sent: Vec<u32> = list
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .collect();
+            assert_eq!(sent, samples);
+            let argv = std::fs::read_to_string(base.join("argv")).unwrap();
+            assert!(argv.contains("--bake-margin\n0\n"), "{argv}");
+            // Neither the image nor the document is written.
+            assert!(!base.join("x.exr").exists());
+            assert!(host.events.is_empty());
+            assert_eq!(engine.exact_save(), before);
         }
 
         #[test]
@@ -2706,6 +3315,56 @@ mod tests {
     }
 
     #[test]
+    fn a_corner_bake_samples_every_authored_corner_once() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = testing::factory();
+        let before = engine.exact_save().to_vec();
+        let mut req = request(
+            root.path(),
+            json!({"object": "Cube", "path": "corners.exr", "samples": 2}),
+        );
+        let (exported, samples) = export_corners(&engine, &mut req).unwrap();
+        // 24 corners need 5x5 texels.
+        assert_eq!((req.width, req.height, samples.len()), (5, 5, 24));
+        let cube = engine.evaluated_mesh_named("Cube").unwrap();
+        let object = engine.find(Kind::Object, "Cube").unwrap();
+        let authored = engine.mesh_read(object).unwrap();
+        for (corner, &sample) in samples.iter().enumerate() {
+            let vertex = cube.triangles[sample as usize / 3][sample as usize % 3];
+            assert_eq!(vertex as i32, authored.corner_verts[corner]);
+            // Quads are two triangles, and the first one that has the corner bakes it.
+            assert_eq!(sample as usize / 6, corner / 4);
+        }
+        assert_eq!(samples.iter().filter(|&&s| s / 3 % 2 == 0).count(), 18);
+        // The target is exported as it renders.
+        let baked = ba_core::scene::rebuild(&exported.snapshot).unwrap();
+        assert_eq!((baked.render.width, baked.render.height), (5, 5));
+        let target = &baked.meshes[&cube.geometry];
+        assert_eq!(target.uv, cube.uvs);
+        assert_eq!(target.indices, cube.triangles);
+        assert_eq!(engine.exact_save(), before);
+    }
+
+    #[test]
+    fn faces_changed_by_a_modifier_have_no_corners_to_bake() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = testing::factory();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        engine.create_modifier(cube, "SUBSURF", "Smooth").unwrap();
+        let mut req = request(
+            root.path(),
+            json!({"object": "Cube", "path": "corners.exr"}),
+        );
+        let error = export_corners(&engine, &mut req).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(
+            error.message.contains("modifiers of object 'Cube'"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn pass_filter_width_height_and_named_uv_are_parsed() {
         let root = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(root.path()).unwrap();
@@ -2733,6 +3392,15 @@ mod tests {
         assert_eq!((req.width, req.height), (128, 64));
         assert_eq!(req.pass_filter, "INDIRECT");
         assert_eq!(req.uv_map.as_deref(), Some("Atlas"));
+
+        let req_flags = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "a.exr",
+                "pass_direct": true, "pass_indirect": true, "pass_color": false,
+            }),
+        );
+        assert_eq!(req_flags.pass_filter, "DIRECT,INDIRECT");
         let mut args = arguments(
             &req,
             [7; 16],

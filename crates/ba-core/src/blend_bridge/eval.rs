@@ -19,6 +19,8 @@ mod cast_geometry;
 mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
+#[path = "data_transfer.rs"]
+mod data_transfer;
 #[path = "deform.rs"]
 mod deform;
 #[path = "displace_image.rs"]
@@ -1283,9 +1285,20 @@ fn lower_in_with_cage_impl(
     }
     let mut active = active_modifiers.into_iter().peekable();
     let armature = skin.is_some() && active.peek().is_some_and(|m| m.kind == "ARMATURE");
-    let mut cached = active
+    let full_cache = active
         .peek()
-        .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
+        .is_some_and(|m| m.kind == "MESH_SEQUENCE_CACHE")
+        .then(|| {
+            nodes
+                .cache_meshes
+                .and_then(|map| map.get(&object.old))
+                .map(|staged| &staged.mesh)
+        })
+        .flatten();
+    let mut cached = full_cache.is_none()
+        && active
+            .peek()
+            .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
     if cached && skin.is_none() && partial_on_unsupported {
         if let Some(skipped) = active.next() {
             warnings.push(format!(
@@ -1295,7 +1308,7 @@ fn lower_in_with_cage_impl(
         }
         cached = false;
     }
-    if armature || cached {
+    if armature || cached || full_cache.is_some() {
         active.next();
     }
     if armature {
@@ -1304,10 +1317,40 @@ fn lower_in_with_cage_impl(
             active.next();
         }
     }
-    // A skin changes positions, not polygon connectivity. Temporarily
-    // replace the position domain instead of cloning the entire cage for
-    // each skinned user. Always restore the authored streams on failure.
-    let result = if armature || cached {
+    // A full mesh-sequence cache (e.g. USD) can change vertex and face topology
+    // on every frame; run any remaining modifiers on top of the cached frame mesh.
+    let result = if let Some(cached_mesh) = full_cache {
+        let mut working = cached_mesh.clone();
+        working.old = mesh.old;
+        working.name = mesh.name.clone();
+        // Preserve any staged custom attributes that `shader_attributes.rs`
+        // attached to `mesh.colors` (prefix `.ba_stage.`).
+        for staged_attr in &mesh.colors {
+            if staged_attr.name.starts_with(".ba_stage.")
+                && !working.colors.iter().any(|c| c.name == staged_attr.name)
+            {
+                working.colors.push(staged_attr.clone());
+            }
+        }
+        let mut cage_slot = None;
+        let out = run_stack(
+            file,
+            object,
+            &working,
+            active,
+            slots,
+            remaining,
+            nodes,
+            None,
+            Some(&mut cage_slot),
+            warnings,
+            partial_on_unsupported,
+        );
+        if let Some(target_cage) = evaluated_cage {
+            *target_cage = cage_slot.or(Some(working));
+        }
+        out
+    } else if armature || cached {
         let mut positions = skin.context("unresolved armature or saved cache")?;
         ensure!(
             positions.len() == mesh.positions.len(),
@@ -1445,6 +1488,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
                 | "CURVE"
                 | "CORRECTIVE_SMOOTH"
                 | "SHRINKWRAP"
+                | "DATA_TRANSFER"
                 | "VERTEX_WEIGHT_MIX"
                 | "WEIGHT_VG_MIX"
         ) || cache_geometry::is_cache_modifier(kind)
@@ -1861,7 +1905,12 @@ fn run_stack<'a>(
         if stack.is_empty()
             && !matches!(
                 m.kind.as_str(),
-                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES" | "BOOLEAN"
+                "EDGE_SPLIT"
+                    | "WEIGHTED_NORMAL"
+                    | "DATA_TRANSFER"
+                    | "SUBSURF"
+                    | "MULTIRES"
+                    | "BOOLEAN"
             )
         {
             let unsupported_custom = current
@@ -1906,6 +1955,7 @@ fn run_stack<'a>(
                 | "MASK"
                 | "WEIGHTED_NORMAL"
                 | "SHRINKWRAP"
+                | "DATA_TRANSFER"
                 | "MESH_DEFORM"
                 | "CAST"
                 | "WARP"
@@ -1991,6 +2041,7 @@ fn run_stack<'a>(
                                     | "CORRECTIVE_SMOOTH"
                                     | "MESH_DEFORM"
                                     | "SHRINKWRAP"
+                                    | "DATA_TRANSFER"
                                     | "CAST"
                                     | "WARP"
                                     | "CURVE"
@@ -2016,6 +2067,9 @@ fn run_stack<'a>(
                     "LATTICE" => lattice_geometry::apply_in_stack(file, object, m.old, mesh, nodes),
                     "SHRINKWRAP" => {
                         shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining, nodes)
+                    }
+                    "DATA_TRANSFER" => {
+                        data_transfer::apply(file, object, m.old, mesh, remaining, nodes)
                     }
                     "MESH_DEFORM" => {
                         let saved_prev = mesh.positions.clone();
@@ -2050,7 +2104,7 @@ fn run_stack<'a>(
             );
             if m.kind != "EDGE_SPLIT" {
                 ordered_current = after_ordered || masked_current || index == 0;
-                if m.kind != "MASK"
+                if !matches!(m.kind.as_str(), "MASK" | "DATA_TRANSFER")
                     && let (Some(mut g), Some(cur)) = (carried, current.as_ref())
                     && g.positions.len() == cur.positions.len()
                 {
@@ -2071,8 +2125,12 @@ fn run_stack<'a>(
                     && mesh.positions.len() == source.positions.len(),
                 "missing multires grid provenance"
             );
-            let stage = multires_geometry::Multires::decode(file, source, m)?
+            let mut stage = multires_geometry::Multires::decode(file, source, m)?
                 .context("invalid multires modifier")?;
+            if let Some(cap) = super::simplify_subdiv_cap(file) {
+                stage.settings.render_level = stage.settings.render_level.min(cap);
+                stage.settings.level = stage.settings.level.min(cap);
+            }
             let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
             if stage.level(render) == 0 {
                 // Disabled subdivision is an identity. Finish through
@@ -2490,7 +2548,10 @@ fn run_stack<'a>(
                 current = Some(output);
                 return Ok(StepFlow::Continue);
             }
-            if matches!(&op, Modifier::Subsurf(_)) {
+            if let Modifier::Subsurf(s) = &op {
+                if s.levels == 0 {
+                    return Ok(StepFlow::Continue);
+                }
                 // Blender 2.80 migration sets missing quality to min(renderLevels, 3)
                 // and converts legacy eSubsurfModifierFlag_SubsurfUv_DEPRECATED (1 << 3)
                 // into SUBSURF_UV_SMOOTH_PRESERVE_CORNERS (1).

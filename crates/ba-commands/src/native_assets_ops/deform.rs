@@ -721,8 +721,9 @@ impl Deformations {
         &mut self,
         engine: &mut NativeEngine,
         span: (i64, i64),
+        camera_fovs: bool,
         warnings: &mut Vec<String>,
-    ) -> Result<Vec<HashMap<String, animation::Affine>>, CommandError> {
+    ) -> Result<Vec<animation::Frame>, CommandError> {
         let to_frame = |f| {
             i32::try_from(f).map_err(|_| failed(format!("frame {f} is outside the frame range")))
         };
@@ -733,7 +734,7 @@ impl Deformations {
         let mut relative_motion = HashSet::new();
         let sampled = (first..=last).try_for_each(|frame| {
             engine.frame_set(frame)?;
-            let world = animation::transforms(engine)?;
+            let sample = animation::Frame::capture(engine, camera_fovs);
             for (&armature, rig) in self.armatures.iter().zip(&mut self.rigs) {
                 let pose = engine.evaluated_bone_matrices(armature)?;
                 let by_name: HashMap<_, _> = pose
@@ -759,7 +760,7 @@ impl Deformations {
             for (id, mesh) in &mut self.meshes {
                 if let Some(rig) = mesh.rig.map(|index| &self.rigs[index])
                     && !relative_motion.contains(id)
-                    && let Some(matrix) = world.get(&mesh.name)
+                    && let Some(matrix) = sample.transforms.get(id)
                     && let Some(&armature) = rig.frames.last()
                     && !(armature.inverse() * model::matrix(matrix))
                         .abs_diff_eq(rig.world.inverse() * mesh.world, 1e-5)
@@ -773,7 +774,7 @@ impl Deformations {
                     }
                 }
             }
-            transforms.push(world);
+            transforms.push(sample);
             Ok::<_, CommandError>(())
         });
         engine.restore(&checkpoint)?;

@@ -144,6 +144,13 @@ impl Resources {
         self.slabs.get(&hash).map(|s| s.bytes())
     }
 
+    /// Merge all interned slabs from `other` into `self`.
+    pub fn extend_from(&mut self, other: Resources) {
+        for (h, slab) in other.slabs {
+            self.slabs.entry(h).or_insert(slab);
+        }
+    }
+
     fn add(&mut self, kind: u16, format: u16, stride: u32, bytes: Vec<u8>) -> Result<H, Error> {
         let byte_len = bytes.len() as u64;
         let count = byte_len / u64::from(stride);
@@ -339,12 +346,86 @@ fn pack<T: Codec>(values: &[T]) -> Vec<u8> {
     bytes
 }
 
+/// Incremental delta applied to an already-validated [`Snapshot`].
+/// Any unchanged mesh, material, entity page, camera, light or asset reuses its
+/// pre-hashed, pre-validated slabs directly from the base snapshot.
+#[derive(Default)]
+pub struct SnapshotPatch {
+    pub document_id: Option<Id>,
+    pub scene_id: Option<Id>,
+    pub frame: Option<i32>,
+    pub subframe: Option<f32>,
+    pub fps: Option<[u32; 2]>,
+    pub provenance: Option<String>,
+    pub entities_put: Vec<Entity>,
+    pub entities_remove: Vec<Id>,
+    pub meshes_put: Vec<(Id, Mesh)>,
+    pub meshes_remove: Vec<Id>,
+    pub materials_put: Vec<(Id, MaterialGraph)>,
+    pub materials_remove: Vec<Id>,
+    pub cameras_put: Vec<(Id, Camera)>,
+    pub cameras_remove: Vec<Id>,
+    pub lights_replace: Option<BTreeMap<Id, Light>>,
+    pub lights_put: Vec<(Id, Light)>,
+    pub lights_remove: Vec<Id>,
+    pub world: Option<World>,
+    pub render: Option<RenderSettings>,
+    pub color: Option<ColorConfig>,
+    pub assets_put: Vec<(Id, Vec<u8>)>,
+    pub assets_remove: Vec<Id>,
+    /// Extra interned resource slabs referenced by new records in this patch.
+    pub resources: Resources,
+}
+
+fn decode_directory(mut bytes: &[u8]) -> Result<Directory, Error> {
+    let mut out = Directory::new();
+    while !bytes.is_empty() {
+        let id = Id::read(&mut bytes)?;
+        let hash = H::read(&mut bytes)?;
+        out.insert(id, hash);
+    }
+    Ok(out)
+}
+
 impl Scene {
     pub fn build(self) -> Result<Snapshot, Error> {
         self.build_with_threshold(crate::PARALLEL_BYTES)
     }
 
+    /// Build a snapshot while reusing pre-hashed, pre-validated mesh, material,
+    /// and asset slab hashes directly from `base`. Unchanged meshes need not
+    /// be present in `self.meshes` if their IDs are in `reused_meshes`.
+    pub fn build_incremental(
+        mut self,
+        base: &Snapshot,
+        reused_meshes: &BTreeMap<Id, H>,
+        reused_materials: &BTreeMap<Id, H>,
+        reused_assets: &BTreeMap<Id, H>,
+    ) -> Result<Snapshot, Error> {
+        let mut slabs = base.slabs.slabs.clone();
+        for (h, slab) in self.resources.slabs {
+            slabs.entry(h).or_insert(slab);
+        }
+        self.resources.slabs = slabs;
+        for (&id, &h) in reused_meshes {
+            self.resources.meshes.entry(id).or_insert(h);
+        }
+        for (&id, &h) in reused_materials {
+            self.resources.materials.entry(id).or_insert(h);
+        }
+        for (&id, &h) in reused_assets {
+            if !self.assets.0.contains_key(&id) {
+                self.resources.assets.entry(id).or_insert(h);
+            }
+        }
+        self.build_scene(crate::PARALLEL_BYTES, Some(base))
+    }
+
     pub(crate) fn build_with_threshold(self, threshold: usize) -> Result<Snapshot, Error> {
+        self.build_scene(threshold, None)
+    }
+
+    fn build_scene(self, threshold: usize, base: Option<&Snapshot>) -> Result<Snapshot, Error> {
         let mut r = self.resources;
         let mut groups = BTreeMap::<u8, Directory>::new();
         for (id, e) in self.entities {
@@ -409,7 +490,11 @@ impl Scene {
             root: hash,
             slabs: r,
         };
-        s.prune_and_validate()?;
+        if let Some(base) = base {
+            s.prune_and_validate_incremental(base)?;
+        } else {
+            s.prune_and_validate()?;
+        }
         Ok(s)
     }
 }
@@ -485,10 +570,188 @@ impl Snapshot {
             .filter(|h| !old.slabs.slabs.contains_key(h))
     }
 
+    /// Read the `(Id, H)` directory for geometry, materials, cameras, lights, or assets.
+    pub fn directory_hashes(&self, hash: H) -> Result<Directory, Error> {
+        if hash == NULL {
+            return Ok(Directory::new());
+        }
+        let slab = self.slab(hash).ok_or(Error::Reference)?;
+        decode_directory(slab.bytes())
+    }
+
+    /// Apply a targeted incremental delta to this already-validated snapshot,
+    /// reusing pre-hashed, pre-validated slabs for all untouched records.
+    pub fn patch_incremental(&self, patch: SnapshotPatch) -> Result<Snapshot, Error> {
+        let mut r = self.slabs.clone();
+        r.extend_from(patch.resources);
+        let mut root = self.root_record();
+        if let Some(id) = patch.document_id {
+            root.document_id = id;
+        }
+        if let Some(id) = patch.scene_id {
+            root.scene_id = id;
+        }
+        if let Some(frame) = patch.frame {
+            root.frame = frame;
+        }
+        if let Some(subframe) = patch.subframe {
+            root.subframe = subframe;
+        }
+        if let Some(fps) = patch.fps {
+            root.fps_num = fps[0];
+            root.fps_den = fps[1];
+        }
+        if !patch.entities_put.is_empty() || !patch.entities_remove.is_empty() {
+            let mut pages = self.slabs.get(root.pages).as_chunks::<32>().0.to_vec();
+            let mut groups = BTreeMap::<u8, (Vec<Entity>, Vec<Id>)>::new();
+            for e in patch.entities_put {
+                groups.entry(e.id[0]).or_default().0.push(e);
+            }
+            for id in patch.entities_remove {
+                groups.entry(id[0]).or_default().1.push(id);
+            }
+            for (key, (puts, removes)) in groups {
+                let slot = &mut pages[usize::from(key)];
+                let mut page = if *slot != NULL {
+                    decode_directory(self.slabs.get(*slot))?
+                } else {
+                    Directory::new()
+                };
+                for id in removes {
+                    page.remove(&id);
+                }
+                for e in puts {
+                    let h = r.record(3, &e)?;
+                    page.insert(e.id, h);
+                }
+                *slot = if page.is_empty() {
+                    NULL
+                } else {
+                    r.directory(&page)?
+                };
+            }
+            root.pages = r.add(17, 1, 1, pages.into_flattened())?;
+        }
+        if !patch.meshes_put.is_empty() || !patch.meshes_remove.is_empty() {
+            let mut geometry = decode_directory(self.slabs.get(root.geometry))?;
+            for id in patch.meshes_remove {
+                geometry.remove(&id);
+            }
+            for (id, mesh) in patch.meshes_put {
+                geometry.insert(id, r.mesh(mesh, crate::PARALLEL_BYTES)?);
+            }
+            root.geometry = r.directory(&geometry)?;
+        }
+        if !patch.materials_put.is_empty() || !patch.materials_remove.is_empty() {
+            let mut materials = decode_directory(self.slabs.get(root.materials))?;
+            for id in patch.materials_remove {
+                materials.remove(&id);
+            }
+            for (id, m) in patch.materials_put {
+                materials.insert(id, r.material(&m)?);
+            }
+            root.materials = r.directory(&materials)?;
+        }
+        if !patch.cameras_put.is_empty() || !patch.cameras_remove.is_empty() {
+            let mut cameras = decode_directory(self.slabs.get(root.cameras))?;
+            for id in patch.cameras_remove {
+                cameras.remove(&id);
+            }
+            for (id, c) in patch.cameras_put {
+                cameras.insert(id, r.record(7, &c)?);
+            }
+            root.cameras = r.directory(&cameras)?;
+        }
+        if let Some(lights_map) = patch.lights_replace {
+            let mut lights = Directory::new();
+            for (id, l) in lights_map {
+                lights.insert(id, r.record(8, &l)?);
+            }
+            root.lights = r.directory(&lights)?;
+        } else if !patch.lights_put.is_empty() || !patch.lights_remove.is_empty() {
+            let mut lights = decode_directory(self.slabs.get(root.lights))?;
+            for id in patch.lights_remove {
+                lights.remove(&id);
+            }
+            for (id, l) in patch.lights_put {
+                lights.insert(id, r.record(8, &l)?);
+            }
+            root.lights = r.directory(&lights)?;
+        }
+        if let Some(world) = patch.world {
+            root.world = r.record(9, &world)?;
+        }
+        if let Some(render) = patch.render {
+            root.render = r.record(10, &render)?;
+        }
+        if let Some(color) = patch.color {
+            root.color = r.record(16, &color)?;
+        }
+        if !patch.assets_put.is_empty() || !patch.assets_remove.is_empty() {
+            let mut asset_dir = decode_directory(self.slabs.get(root.assets))?;
+            for id in patch.assets_remove {
+                asset_dir.remove(&id);
+            }
+            for (id, data) in patch.assets_put {
+                asset_dir.insert(id, r.raw(1, data)?);
+            }
+            let mut assets = Vec::with_capacity(asset_dir.len() * 48);
+            for (id, h) in asset_dir {
+                id.put(&mut assets);
+                h.put(&mut assets);
+            }
+            root.assets = r.add(11, 1, 1, assets)?;
+        }
+        if let Some(prov) = patch.provenance {
+            let mut provenance = u32::try_from(prov.len())
+                .map_err(|_| Error::Size)?
+                .encode();
+            provenance.extend(prov.as_bytes());
+            root.provenance = r.add(15, 1, 1, provenance)?;
+        }
+        let hash = r.record(1, &root)?;
+        r.prior = None;
+        let mut next = Snapshot {
+            revision: 0,
+            root: hash,
+            slabs: r,
+        };
+        next.prune_and_validate_incremental(self)?;
+        Ok(next)
+    }
+
     // Only the private builder/editor can discard detached roots. On the
     // receiving side an orphan is always an error.
     fn prune_and_validate(&mut self) -> Result<(), Error> {
         let live = validate::reachable(self.root, self.slabs())?;
+        self.prune(&live);
+        Ok(())
+    }
+
+    fn prune_and_validate_incremental(&mut self, base: &Snapshot) -> Result<(), Error> {
+        let base_geom = base.root_record().geometry;
+        let trusted_meshes = base
+            .bytes(base_geom)
+            .map(|bytes| {
+                bytes
+                    .as_chunks::<48>()
+                    .0
+                    .iter()
+                    .map(|row| row[16..].try_into().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let live = validate::reachable_incremental(
+            self.root,
+            self.slabs(),
+            &base.slabs.slabs,
+            &trusted_meshes,
+        )?;
+        self.prune(&live);
+        Ok(())
+    }
+
+    fn prune(&mut self, live: &std::collections::BTreeSet<H>) {
         let dead: Vec<_> = self
             .slabs
             .slabs
@@ -499,7 +762,6 @@ impl Snapshot {
         for h in dead {
             self.slabs.slabs.remove(&h);
         }
-        Ok(())
     }
 
     pub(crate) fn apply(
@@ -630,3 +892,151 @@ pub(crate) fn lookup(bytes: &[u8], id: Id) -> Option<H> {
 
 mod fields;
 pub use fields::FieldEdit;
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    fn sample_mesh(offset: f32, mat: Id) -> Mesh {
+        Mesh {
+            positions: vec![
+                [offset, 0.0, 0.0],
+                [offset + 1.0, 0.0, 0.0],
+                [offset, 1.0, 0.0],
+            ],
+            indices: vec![[0, 1, 2]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            corner_normals: false,
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            tri_material: vec![0],
+            tri_flags: vec![1],
+            attrs: vec![],
+            slots: vec![mat],
+            author_topology: NULL,
+            deform: NULL,
+        }
+    }
+
+    #[test]
+    fn patch_incremental_rechecks_shared_indices_for_changed_vertex_count() {
+        let mat = [1; 16];
+        let mesh = [2; 16];
+        let mut scene = Scene::default();
+        scene.materials.insert(mat, MaterialGraph::principled([0.2, 0.3, 0.4]));
+        scene.meshes.insert(mesh, sample_mesh(0.0, mat));
+        let base = scene.build().expect("base build");
+
+        let mut smaller = sample_mesh(0.0, mat);
+        smaller.positions.pop();
+        smaller.normals.pop();
+        let patch = SnapshotPatch {
+            meshes_put: vec![(mesh, smaller)],
+            ..SnapshotPatch::default()
+        };
+        assert!(matches!(
+            base.patch_incremental(patch),
+            Err(Error::Invalid("vertex index"))
+        ));
+    }
+
+    #[test]
+    fn patch_incremental_matches_full_build_bit_exact_and_shares_static_slabs() {
+        let mat_static = [1u8; 16];
+        let mat_dyn = [2u8; 16];
+        let mesh_static = [10u8; 16];
+        let mesh_dyn = [11u8; 16];
+        let ent_static_id = [20u8; 16];
+        let ent_dyn_id = [21u8; 16];
+        let light_id = [30u8; 16];
+        let asset_static = [40u8; 16];
+        let asset_dyn = [41u8; 16];
+
+        let mut base_scene = Scene {
+            document_id: [1; 16],
+            scene_id: [2; 16],
+            frame: 1,
+            subframe: 0.0,
+            fps: [24, 1],
+            provenance: "test".into(),
+            ..Scene::default()
+        };
+        base_scene.materials.insert(mat_static, MaterialGraph::principled([0.2, 0.3, 0.4]));
+        base_scene.materials.insert(mat_dyn, MaterialGraph::principled([0.9, 0.1, 0.1]));
+        base_scene.meshes.insert(mesh_static, sample_mesh(0.0, mat_static));
+        base_scene.meshes.insert(mesh_dyn, sample_mesh(2.0, mat_dyn));
+        let mut e_static = Entity::new(ent_static_id);
+        e_static.geometry = mesh_static;
+        let mut e_dyn = Entity::new(ent_dyn_id);
+        e_dyn.geometry = mesh_dyn;
+        let e_light = Entity::new(light_id);
+        base_scene.entities.insert(ent_static_id, e_static.clone());
+        base_scene.entities.insert(ent_dyn_id, e_dyn.clone());
+        base_scene.entities.insert(light_id, e_light.clone());
+        base_scene.lights.insert(
+            light_id,
+            Light {
+                entity: light_id,
+                kind: 1,
+                flags: 0,
+                rgb: [1.0, 1.0, 1.0],
+                energy: 100.0,
+                size_x: 0.0,
+                size_y: 0.0,
+                radius: 0.1,
+                spot_angle: 0.0,
+                blend: 0.0,
+                sun_angle: 0.0,
+                shader: NULL,
+                options: NULL,
+            },
+        );
+        base_scene.assets.0.insert(asset_static, b"STATIC".to_vec());
+        base_scene.assets.0.insert(asset_dyn, b"OLD_DYN".to_vec());
+
+        let base_snap = base_scene.clone().build().expect("base build");
+
+        // Frame 2: update dynamic entity transform, dynamic mesh, dynamic material, dynamic light, dynamic asset.
+        let mut e_dyn_2 = e_dyn;
+        e_dyn_2.transform[3] = 5.0;
+        let mesh_dyn_2 = sample_mesh(7.0, mat_dyn);
+        let mat_dyn_2 = MaterialGraph::principled([0.1, 0.9, 0.2]);
+        let mut light_2 = base_scene.lights[&light_id].clone();
+        light_2.energy = 250.0;
+
+        let mut full_scene = base_scene;
+        full_scene.frame = 2;
+        full_scene.entities.insert(ent_dyn_id, e_dyn_2.clone());
+        full_scene.meshes.insert(mesh_dyn, mesh_dyn_2.clone());
+        full_scene.materials.insert(mat_dyn, mat_dyn_2.clone());
+        full_scene.lights.insert(light_id, light_2.clone());
+        full_scene.assets.0.remove(&asset_dyn);
+        full_scene.assets.0.insert(asset_dyn, b"NEW_DYN".to_vec());
+        let expected = full_scene.build().expect("full frame 2 build");
+
+        let patch = SnapshotPatch {
+            frame: Some(2),
+            entities_put: vec![e_dyn_2],
+            meshes_put: vec![(mesh_dyn, mesh_dyn_2)],
+            materials_put: vec![(mat_dyn, mat_dyn_2)],
+            lights_put: vec![(light_id, light_2)],
+            assets_put: vec![(asset_dyn, b"NEW_DYN".to_vec())],
+            ..SnapshotPatch::default()
+        };
+        let patched = base_snap.patch_incremental(patch).expect("incremental patch");
+
+        assert_eq!(patched.root(), expected.root(), "root hash mismatch");
+        assert_eq!(patched.descriptor(), expected.descriptor(), "descriptor mismatch");
+        assert_eq!(patched.slabs().len(), expected.slabs().len());
+        let desc = patched.descriptor();
+        Validated::new(&desc, patched.slabs().map(Slab::bytes)).expect("patched validates");
+
+        // Verify the unchanged static mesh's position slab pointer is literally shared with base_snap.
+        let static_base_rec = base_snap.mesh(mesh_static).unwrap();
+        let static_patched_rec = patched.mesh(mesh_static).unwrap();
+        assert_eq!(static_base_rec.positions, static_patched_rec.positions);
+        assert!(std::ptr::eq(
+            base_snap.bytes(static_base_rec.positions).unwrap().as_ptr(),
+            patched.bytes(static_patched_rec.positions).unwrap().as_ptr(),
+        ));
+    }
+}

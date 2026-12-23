@@ -875,6 +875,15 @@ const createBa=()=>group("ba",{
     cloth:group("ba.cloth",{solve:(p={})=>__shapeApi.cloth(p.object??p.target??p.cloth??p,p),presets:()=>__call("shape",{kind:"cloth_presets"})}),
     fluid:group("ba.fluid",{solve:(p={})=>__shapeApi.fluid(p),presets:()=>__call("shape",{kind:"fluid_presets"})}),
     rigid:group("ba.rigid",{solve:(p={})=>__shapeApi.rigid(p.bodies??[],p)}),
+    anim:group("ba.anim",{
+        solve_fullbody_ik:(p={})=>call("anim.fullbody_ik",p),
+        fullbody_ik:(p={})=>call("anim.fullbody_ik",p)
+    }),
+    rig:group("ba.rig",{
+        transfer_weights:(p={})=>call("rig.transfer_weights",p),
+        reduce_game_rig:(p={})=>call("rig.reduce_game_rig",p),
+        check_poke_through:(p={})=>call("rig.check_poke_through",p)
+    }),
     asset:group("ba.asset",{import:(p={})=>__shapeApi.import(typeof p==="string"?p:p.path,typeof p==="object"?p:{})}),
     export:group("ba.export",{glb:p=>{shapeFinish();return call("export.glb",p);}})
 });

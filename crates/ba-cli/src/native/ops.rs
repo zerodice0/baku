@@ -191,6 +191,17 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         }
         "scene.overlaps" => super::spatial::overlaps(dir, p),
         "spatial.clearance" => super::spatial::clearance(dir, p),
+        "spatial.lasso" => {
+            let checkpoint = if p["scene"].as_str().is_none_or(|s| s.trim().is_empty())
+                && dir.join("scene.bin").is_file()
+            {
+                Some(super::document::checkpoint(dir)?)
+            } else {
+                None
+            };
+            ba_core::lasso::run_standalone_lasso(p, checkpoint.as_deref())
+                .map_err(|e| anyhow::anyhow!("{}", e.message))
+        }
         "mesh.compare" => {
             let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["source"].as_str())
                 .context("mesh.compare requires 'a' and 'b'")?;
@@ -400,11 +411,11 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                     scripts.push(s);
                 }
                 let cols = p["cols"].as_u64().unwrap_or_else(|| (scripts.len() as f64).sqrt().ceil() as u64).clamp(1, scripts.len().max(1) as u64) as usize;
-                crate::run_cmd::render_custom_sheet(dir, dir, &root, &scripts, cols, &resolved, (tw, th), spp, device, denoise)?
+                crate::run_cmd::render_custom_sheet(dir, dir, &root, &scripts, None, cols, &resolved, (tw, th), spp, device, denoise)?
             } else if let Some(frames_arr) = p.get("frames").and_then(Value::as_array) {
                 let scripts: Vec<String> = frames_arr.iter().filter_map(Value::as_i64).map(|f| format!("ba.shape._evalFrame({f});")).collect();
                 let cols = p["cols"].as_u64().unwrap_or_else(|| (scripts.len() as f64).sqrt().ceil() as u64).clamp(1, scripts.len().max(1) as u64) as usize;
-                crate::run_cmd::render_custom_sheet(dir, dir, &root, &scripts, cols, &resolved, (tw, th), spp, device, denoise)?
+                crate::run_cmd::render_custom_sheet(dir, dir, &root, &scripts, None, cols, &resolved, (tw, th), spp, device, denoise)?
             } else {
                 let preset = p["views"].as_str().or_else(|| p["preset"].as_str()).unwrap_or("four_angles");
                 let preset = if matches!(preset, "four_angles" | "orbit" | "ortho3" | "4" | "8" | "3") { preset } else { "four_angles" };

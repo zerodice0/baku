@@ -40,7 +40,9 @@ fn peer() {
     let Request::Execute(task, _) = next(&mut s) else {
         panic!("expected exact scene")
     };
-    let Scene::Exact { digest, .. } = task.scene;
+    let Scene::Exact { digest, .. } = task.scene else {
+        panic!("expected exact scene");
+    };
     let path = task.scratch.join(".render.blend");
     assert_eq!(staged_digest(&path).unwrap(), digest);
     let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -486,6 +488,7 @@ fn render(
             revision: 1,
             digest: 0,
             routing: vec![],
+            document_path: None,
         },
         scratch: std::env::temp_dir(),
         config: BaConfig {
@@ -768,6 +771,7 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                         revision: 1,
                         digest: 0,
                         routing: vec![],
+                        document_path: None,
                     },
                     scratch: root.clone(),
                     config: BaConfig {

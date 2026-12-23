@@ -34,7 +34,11 @@ impl SpecRegistry {
                 if name.contains('.') {
                     return None;
                 }
-                Self::command(&format!("{family}.{command}"))
+                Self::command(&format!("{family}.{command}")).or_else(|| {
+                    // Grouped commands: `anim_clip_set_length` is `anim.clip.set_length`.
+                    let (group, leaf) = command.split_once('_')?;
+                    Self::command(&format!("{family}.{group}.{leaf}"))
+                })
             })
             .or_else(|| specs::script_function(name))
     }
@@ -71,7 +75,8 @@ impl SpecRegistry {
     /// Commands routed through ba_exec instead of dedicated MCP tools.
     /// Use an explicit allowlist: future commands need their own review.
     pub fn via_exec(name: &str) -> bool {
-        matches!(
+        name.starts_with("anim.") || name.starts_with("rig.")
+            || matches!(
             name,
             "texture.extract"
                 | "texture.project"
@@ -90,6 +95,7 @@ impl SpecRegistry {
                 | "mesh.evaluate"
                 | "spatial.clearance"
                 | "spatial.section"
+                | "spatial.lasso"
                 | "scene.lint"
                 | "rigid.solve"
                 | "rigid.presets"

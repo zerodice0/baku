@@ -15,7 +15,9 @@
 pub mod align;
 mod compare;
 mod contact_sheet;
+pub mod exr_io;
 mod font;
+pub use font::glyph;
 mod model_image;
 pub mod sequence;
 pub mod stats;
@@ -43,7 +45,12 @@ pub use stats::{
     ImageStats, TileLuma, compute_image_stats, compute_image_stats_from_pixels,
     compute_image_stats_from_rgb8, tile_luma,
 };
+pub use exr_io::{
+    ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass, ExrWindow, encode_exr_multilayer,
+    encode_exr_single,
+};
 pub use thumbnail::{
-    PngChannels, decode_rgba8, decode_tga, encode_png_rgb8, encode_png_rgba8, fit_image_rgb8,
-    fit_image_rgba8, image_dimensions, write_png_rgba8,
+    PngChannels, decode_rgba8, decode_tga, encode_png_from_linear16, encode_png_rgb8,
+    encode_png_rgba8, encode_png_rgba8_uncompressed, fit_image_rgb8, fit_image_rgba8,
+    image_dimensions, write_png_rgba8,
 };

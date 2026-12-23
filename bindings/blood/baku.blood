@@ -1,0 +1,1493 @@
+namespace baku;
+
+/// Status values returned by the Baku C ABI.
+pub const BA_OK: i32 = 0i32;
+pub const BA_INVALID_ARGUMENT: i32 = 1i32;
+pub const BA_INVALID_HANDLE: i32 = 2i32;
+pub const BA_BUFFER_TOO_SMALL: i32 = 3i32;
+pub const BA_IO: i32 = 4i32;
+pub const BA_ENGINE: i32 = 5i32;
+pub const BA_PANIC: i32 = 6i32;
+
+/// Fluid mask passes.
+pub const BA_COVERAGE: u32 = 0u32;
+pub const BA_BUBBLE_OPACITY: u32 = 1u32;
+pub const BA_SPRAY: u32 = 2u32;
+pub const BA_HEIGHT: u32 = 3u32;
+pub const BA_NORMAL: u32 = 4u32;
+
+/// One wake prop.
+@derive(Copy)
+@repr(C)
+pub struct BaProp {
+    pub x_offset_m: f32
+    pub aft_m: f32
+    pub radius_m: f32
+    pub immersion: f32
+}
+
+/// Wake simulation configuration. `prop_count` is 1 or 2.
+@repr(C)
+pub struct BaWakeConfig {
+    pub width: u32
+    pub height: u32
+    pub v_boat_m_s: f32
+    pub beam_m: f32
+    pub length_m: f32
+    pub meters_per_px: f32
+    pub transom_px: [f32; 2]
+    pub prop_count: u32
+    pub props: [BaProp; 2]
+}
+
+/// Named AOVs: transparent_film 0/1, or opaque film and holdout AOV
+/// with holdout_object_id = mesh ordinal + 1 (0 disables).
+@derive(Copy)
+@repr(C)
+pub struct BaRenderOptions {
+    pub transparent_film: u32
+    pub holdout_object_id: u64
+}
+
+/// Non-OK C ABI status. Read `last_error()` for the borrowed message.
+@derive(Copy)
+pub struct BaError {
+    pub status: i32
+}
+
+@derive(Copy) @repr(C) pub struct BaMaterial {
+    pub rgb: [f32; 3], pub metallic: f32, pub roughness: f32
+    pub emission: [f32; 3], pub strength: f32, pub transmission: f32, pub bump: f32, pub noise_scale: f32
+}
+
+/// Sequence output formats (`BaSequenceOptions.format`).
+pub const BA_SEQ_PNG: u32 = 0u32;
+pub const BA_SEQ_EXR: u32 = 1u32;
+
+/// Video encode presets (`BaVideoOptions.preset`).
+pub const BA_VIDEO_PREVIEW: u32 = 0u32;
+pub const BA_VIDEO_MASTER: u32 = 1u32;
+pub const BA_VIDEO_SOCIAL: u32 = 2u32;
+pub const BA_VIDEO_PRORES: u32 = 3u32;
+
+/// Beat contact-sheet layouts (`BaBeatsOptions.layout`).
+pub const BA_SHEET_GRID: u32 = 0u32;
+pub const BA_SHEET_HERO_TOP: u32 = 1u32;
+
+@derive(Copy) @repr(C)
+pub struct BaSequenceOptions {
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 1u32
+    pub step: u32 = 1u32
+    pub format: u32 = 0u32
+    pub overwrite: u32 = 1u32
+    pub denoise: u32 = 0u32
+    pub log_progress: u32 = 1u32
+}
+
+@derive(Copy) @repr(C)
+pub struct BaAudioTrack {
+    pub path: u64 = 0u64
+    pub start_seconds: f64 = 0.0
+    pub gain_db: f32 = 0.0
+}
+
+@derive(Copy) @repr(C)
+pub struct BaVideoOptions {
+    pub fps_num: u32 = 24u32
+    pub fps_den: u32 = 1u32
+    pub preset: u32 = 0u32
+    pub crf: u32 = 0u32
+}
+
+@derive(Copy) @repr(C)
+pub struct BaBeatMark {
+    pub frame: u32 = 0u32
+    pub label: u64 = 0u64
+}
+
+@derive(Copy) @repr(C)
+pub struct BaBeatsOptions {
+    pub layout: u32 = 0u32
+    pub columns: u32 = 0u32
+    pub denoise: u32 = 0u32
+    pub log_progress: u32 = 1u32
+    pub title: u64 = 0u64
+}
+
+pub const BA_MOD_SUBSURF: u32 = 0u32;
+pub const BA_MOD_BEVEL: u32 = 1u32;
+pub const BA_MOD_SOLIDIFY: u32 = 2u32;
+pub const BA_MOD_DISPLACE: u32 = 3u32;
+pub const BA_MOD_SHRINKWRAP: u32 = 4u32;
+pub const BA_MOD_DATA_TRANSFER: u32 = 5u32;
+pub const BA_MOD_ARMATURE: u32 = 6u32;
+pub const BA_MOD_MASK: u32 = 7u32;
+pub const BA_MOD_MESH_SEQUENCE_CACHE: u32 = 8u32;
+
+pub const BA_INTERP_LINEAR: u32 = 0u32;
+pub const BA_INTERP_BEZIER: u32 = 1u32;
+pub const BA_INTERP_STEP: u32 = 2u32;
+
+pub const BA_CONSTRAINT_TRACK_TO: u32 = 0u32;
+pub const BA_CONSTRAINT_COPY_TRANSFORMS: u32 = 1u32;
+pub const BA_CONSTRAINT_CHILD_OF: u32 = 2u32;
+
+pub const BA_FORCE_WIND: u32 = 0u32;
+pub const BA_FORCE_GRAVITY: u32 = 1u32;
+pub const BA_FORCE_TURBULENCE: u32 = 2u32;
+pub const BA_FORCE_VORTEX: u32 = 3u32;
+
+pub const BA_AXIS_X: u32 = 1u32;
+pub const BA_AXIS_Y: u32 = 2u32;
+pub const BA_AXIS_Z: u32 = 4u32;
+
+pub const BA_GAS_SMOKE: u32 = 0u32;
+pub const BA_GAS_FIRE: u32 = 1u32;
+pub const BA_GAS_EXPLOSION: u32 = 2u32;
+pub const BA_GAS_STEAM: u32 = 3u32;
+pub const BA_GAS_CUSTOM: u32 = 4u32;
+
+pub const BA_BAKE_NORMAL: u32 = 0u32;
+pub const BA_BAKE_OBJECT_NORMAL: u32 = 1u32;
+pub const BA_BAKE_AO: u32 = 2u32;
+pub const BA_BAKE_BENT_NORMAL: u32 = 3u32;
+pub const BA_BAKE_CURVATURE: u32 = 4u32;
+pub const BA_BAKE_THICKNESS: u32 = 5u32;
+pub const BA_BAKE_HEIGHT: u32 = 6u32;
+pub const BA_BAKE_MATERIAL_ID: u32 = 7u32;
+pub const BA_BAKE_VERTEX_COLOR: u32 = 8u32;
+
+pub const BA_BAKE_PNG8: u32 = 0u32;
+pub const BA_BAKE_PNG16: u32 = 1u32;
+pub const BA_BAKE_EXR32: u32 = 2u32;
+
+@derive(Copy) @repr(C)
+pub struct BaModifierSpec {
+    pub kind: u32
+    pub param0: f32 = 0.0
+    pub param1: f32 = 0.0
+    pub param2: f32 = 0.0
+    pub param3: f32 = 0.0
+    pub count: u32 = 1u32
+    pub flags: u32 = 0u32
+    pub target_id: u32 = 4294967295u32
+    pub text: u64 = 0u64
+}
+
+@derive(Copy) @repr(C)
+pub struct WorldFog {
+    pub density: f32 = 0.02
+    pub anisotropy: f32 = 0.4
+    pub tint: [f32; 3] = [0.85, 0.9, 1.0]
+    pub emission_color: [f32; 3] = [0.0, 0.0, 0.0]
+    pub emission_strength: f32 = 0.0
+    pub start_m: f32 = 0.0
+    pub falloff_m: f32 = 0.0
+}
+
+@derive(Copy) @repr(C)
+pub struct WorldSky {
+    pub elevation: f32 = 0.35
+    pub rotation: f32 = 0.0
+    pub altitude: f32 = 0.0
+    pub air_density: f32 = 1.0
+    pub aerosol_density: f32 = 1.0
+    pub ozone_density: f32 = 1.0
+    pub sun_size: f32 = 0.00951
+    pub sun_intensity: f32 = 1.0
+    pub sun_disc: u32 = 1u32
+    pub strength: f32 = 1.0
+}
+
+@derive(Copy) @repr(C)
+pub struct CameraEx {
+    pub projection: u32 = 0u32
+    pub sensor_fit: u32 = 0u32
+    pub sensor_x_mm: f32 = 36.0
+    pub sensor_y_mm: f32 = 24.0
+    pub shift_x: f32 = 0.0
+    pub shift_y: f32 = 0.0
+    pub ortho_scale: f32 = 6.0
+    pub near: f32 = 0.0
+    pub far: f32 = 0.0
+    pub blades: u32 = 0u32
+    pub blade_rotation: f32 = 0.0
+    pub aperture_ratio: f32 = 1.0
+}
+
+@derive(Copy) @repr(C)
+pub struct ForceField {
+    pub kind: u32 = 0u32
+    pub strength: f32 = 1.0
+    pub direction: [f32; 3] = [1.0, 0.0, 0.0]
+    pub origin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub noise_scale: f32 = 1.0
+    pub falloff: f32 = 0.0
+}
+
+@derive(Copy) @repr(C)
+pub struct ColliderConfig {
+    pub mesh_id: u32
+    pub friction: f32 = 0.5
+    pub sticky: f32 = 0.0
+    pub thickness: f32 = 0.003
+}
+
+@derive(Copy) @repr(C)
+pub struct GasEmitter {
+    pub shape: u32 = 0u32
+    pub center: [f32; 3] = [0.0, 0.0, 0.2]
+    pub size: [f32; 3] = [0.2, 0.2, 0.2]
+    pub density: f32 = 2.0
+    pub temperature_k: f32 = 1400.0
+    pub fuel: f32 = 1.0
+    pub speed: f32 = 1.5
+    pub emission_rate: f32 = 1.0
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 120u32
+}
+
+@repr(C)
+pub struct SmokeEx {
+    pub min: [f32; 3] = [-1.0, -1.0, 0.0]
+    pub max: [f32; 3] = [1.0, 1.0, 2.0]
+    pub grid: [u32; 3] = [64u32, 64u32, 64u32]
+    pub fps: f32 = 24.0
+    pub preset: u32 = 1u32
+    pub open_boundaries: u32 = 32u32
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub wind: [f32; 3] = [0.0, 0.0, 0.0]
+    pub vortex_strength: f32 = 0.0
+    pub buoyancy_alpha: f32 = 0.5
+    pub buoyancy_beta: f32 = 1.5
+    pub vorticity: f32 = 2.0
+    pub density_dissipation: f32 = 0.2
+    pub temp_cooling: f32 = 1.2
+    pub burn_rate: f32 = 2.0
+    pub heat_release_k: f32 = 1800.0
+    pub soot_rate: f32 = 0.6
+    pub expansion_rate: f32 = 1.0
+    pub color: [f32; 3] = [0.35, 0.35, 0.38]
+    pub density_scale: f32 = 2.5
+    pub anisotropy: f32 = 0.2
+    pub threshold: f32 = 0.01
+    pub emission_strength: f32 = 0.0
+    pub emission_color: [f32; 3] = [1.0, 0.6, 0.2]
+    pub blackbody_intensity: f32 = 1.5
+    pub blackbody_tint: [f32; 3] = [1.0, 0.85, 0.65]
+    pub temperature_scale: f32 = 1500.0
+}
+
+@derive(Copy) @repr(C)
+pub struct BaColorConfig {
+    pub view_transform: u64
+    pub look: u64
+    pub exposure: f32
+    pub gamma: f32
+}
+
+@derive(Copy) @repr(C)
+pub struct GlareConfig {
+    pub enabled: u32 = 1u32
+    pub threshold: f32 = 0.8
+    pub mix: f32 = 0.0
+    pub size: u32 = 8u32
+    pub intensity: f32 = 0.35
+    pub tint: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+@derive(Copy) @repr(C)
+pub struct BakeConfig {
+    pub target_id: u32
+    pub high_id: u32 = 4294967295u32
+    pub cage_id: u32 = 4294967295u32
+    pub resolution: u32 = 1024u32
+    pub map_kind: u32 = 0u32
+    pub directx: u32 = 0u32
+    pub aa: u32 = 1u32
+    pub ao_samples: u32 = 16u32
+    pub ao_distance: f32 = 1.0
+    pub cage_extrusion: f32 = 0.1
+    pub max_ray_distance: f32 = 0.1
+    pub margin_px: u32 = 16u32
+    pub format: u32 = 0u32
+}
+
+/// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
+pub extern service Baku {
+    fn rgba8(scene: u64, name: std.ffi.CStr, w: u32, h: u32, @ptr rgba: [u8], space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_from_rgba8";
+    fn rgba32f(scene: u64, name: std.ffi.CStr, w: u32, h: u32, @ptr rgba: [f32], space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_from_rgba32f";
+    fn image_load(scene: u64, path: std.ffi.CStr, space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_load";
+    fn image_save(scene: u64, id: u32, path: std.ffi.CStr) -> i32 = "ba_image_save_png";
+    fn udim(scene: u64, name: std.ffi.CStr, @ptr tiles: [u32], n: std.ffi.CSize, space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_udim";
+    fn shader_image_id(scene: u64, mat: u32, node: u32, image: u32) -> i32 = "ba_shader_set_image_id";
+    fn map_image(scene: u64, mat: u32, channel: u32, image: u32, strength: f32) -> i32 = "ba_scene_map_image";
+    fn uv_named(scene: u64, id: u32, name: std.ffi.CStr, @ptr uv: [f32], n: std.ffi.CSize) -> i32 = "ba_mesh_set_uv_named";
+    fn uv_unwrap(scene: u64, id: u32, name: std.ffi.CStr, method: std.ffi.CStr, margin: f32) -> i32 = "ba_mesh_uv_unwrap";
+    fn extract(scene: u64, image: u32, @ptr quad: [f64], width: u32, height: u32, mut id: u32) -> i32 = "ba_texture_extract";
+    fn delight(scene: u64, image: u32, strength: f32, specular: f32, mut id: u32) -> i32 = "ba_texture_delight";
+    fn project_texture(scene: u64, mesh: u32, uv: std.ffi.CStr, views: [BaPhoto], size: u32, gutter: u32, mut id: u32, mut coverage: f64) -> i32 = "ba_texture_project";
+    fn find_mesh(scene: u64, name: std.ffi.CStr, mut id: u32) -> i32 = "ba_scene_find_mesh";
+    fn find_material(scene: u64, name: std.ffi.CStr, mut id: u32) -> i32 = "ba_scene_find_material";
+    fn set_pbr(scene: u64, mat: u32, @ptr spec: [Pbr]) -> i32 = "ba_scene_set_pbr";
+    fn clear_lights(scene: u64) -> i32 = "ba_scene_clear_lights";
+    fn set_light(scene: u64, index: u32, @ptr lamp: [Light]) -> i32 = "ba_scene_set_light";
+    fn light_count(scene: u64, mut count: u32) -> i32 = "ba_scene_light_count";
+    fn remove_mesh(scene: u64, id: u32) -> i32 = "ba_scene_remove_mesh";
+    fn views(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, preset: std.ffi.CStr, ids: [u32], rulers: u32, steps: u32, png: std.ffi.CStr) -> i32 = "ba_scene_views";
+    fn camera_fit(scene: u64, ids: [u32], width: u32, height: u32, az: f32, el: f32, fill: f32, lens: f32, mut result: Camera) -> i32 = "ba_camera_fit";
+    fn camera_project(@ptr cam: [Camera], width: u32, height: u32, @ptr p: [f32], inverse: u32, @ptr mut result: [f32]) -> i32 = "ba_camera_project";
+    fn exact(scene: u64, a: u32, b: u32, mut result: Clearance) -> i32 = "ba_spatial_clearance_exact";
+    fn overlaps(scene: u64, ids: [u32], @ptr mut pairs: Option<[Overlap]>, capacity: std.ffi.CSize, mut n: std.ffi.CSize) -> i32 = "ba_spatial_overlaps";
+    fn section(scene: u64, id: u32, @ptr origin: [f64], @ptr normal: [f64], @ptr mut cuts: Option<[Segment]>, capacity: std.ffi.CSize, mut n: std.ffi.CSize) -> i32 = "ba_spatial_section";
+    fn stats(path: std.ffi.CStr, mut result: ImageStats) -> i32 = "ba_image_stats";
+    fn image_diff(a: std.ffi.CStr, b: std.ffi.CStr, png: std.ffi.CStr, mut result: Diff) -> i32 = "ba_image_diff";
+    fn visual_diff(a: std.ffi.CStr, b: std.ffi.CStr, png: std.ffi.CStr, mut result: Diff) -> i32 = "ba_visual_diff";
+    fn diff_scenes(a: u64, frame_a: u32, b: u64, frame_b: u32, @ptr cfg: [BaFilm], device: std.ffi.CStr, png: std.ffi.CStr, mut result: Diff) -> i32 = "ba_visual_diff_scenes";
+    fn ba_scene_material(scene: u64, name: std.ffi.CStr, @ptr spec: [BaMaterial], mut id: u32) -> i32 = "ba_scene_material";
+    fn ba_scene_jet(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [BaJet]) -> i32 = "ba_scene_jet";
+    fn ba_scene_rain(scene: u64, mat: u32, @ptr rain: [BaRain]) -> i32 = "ba_scene_rain";
+    fn shader_node(scene: u64, mat: u32, kind: std.ffi.CStr, mut id: u32) -> i32 = "ba_shader_node_add";
+    fn shader_float(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: f32) -> i32 = "ba_shader_set_float";
+    fn shader_int(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: i32) -> i32 = "ba_shader_set_int";
+    fn shader_bool(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: u32) -> i32 = "ba_shader_set_bool";
+    fn shader_vec(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, @ptr v: [f32]) -> i32 = "ba_shader_set_vec";
+    fn shader_str(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: std.ffi.CStr) -> i32 = "ba_shader_set_str";
+    fn shader_image(scene: u64, mat: u32, id: u32, path: std.ffi.CStr) -> i32 = "ba_shader_set_image";
+    fn shader_ramp(scene: u64, mat: u32, id: u32, @ptr pos: [f32], @ptr rgba: [f32], n: std.ffi.CSize) -> i32 = "ba_shader_set_ramp";
+    fn shader_link(scene: u64, mat: u32, src: u32, outlet: std.ffi.CStr, dst: u32, inlet: std.ffi.CStr) -> i32 = "ba_shader_link";
+    fn shader_output(scene: u64, mat: u32, slot: std.ffi.CStr, src: u32, outlet: std.ffi.CStr) -> i32 = "ba_shader_output";
+    fn decal(scene: u64, id: u32, path: std.ffi.CStr, @ptr cfg: [Decal], mut mesh: u32) -> i32 = "ba_scene_decal";
+    fn attribute(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, width: u32, @ptr data: [f32], count: std.ffi.CSize) -> i32 = "ba_mesh_set_attribute";
+    fn morph(scene: u64, id: u32, name: std.ffi.CStr, @ptr data: [f32], count: std.ffi.CSize, mut key: u32) -> i32 = "ba_mesh_add_shape_key";
+    fn set_shape(scene: u64, id: u32, key: u32, weight: f32) -> i32 = "ba_mesh_set_shape_key";
+    fn key_shape(scene: u64, id: u32, key: u32, frame: u32, weight: f32) -> i32 = "ba_mesh_key_shape_key";
+    fn visibility(scene: u64, id: u32, mask: u32, holdout: u32, catcher: u32) -> i32 = "ba_object_set_visibility";
+    fn curves(scene: u64, name: std.ffi.CStr, mat: u32, @ptr xyz: [f32], radii: [f32], @ptr offsets: [u32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_curves";
+    fn cloth(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_cloth";
+    fn soft_body(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_soft_body";
+    fn hair(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], n: std.ffi.CSize) -> i32 = "ba_scene_hair";
+    fn rigid(scene: u64, @ptr cfg: [Rigid], bodies: [Body]) -> i32 = "ba_scene_rigid";
+    fn bake(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, id: u32, kind: std.ffi.CStr, margin: u32, filter: std.ffi.CStr, path: std.ffi.CStr) -> i32 = "ba_scene_bake";
+    fn render_aovs(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, path: std.ffi.CStr) -> i32 = "ba_scene_render_aovs";
+    fn profile(scene: u64, name: std.ffi.CStr, @ptr ring: [f32], np: std.ffi.CSize, @ptr path: [f32], nt: std.ffi.CSize, n: u32, closed: u32, mut id: u32) -> i32 = "ba_scene_profile";
+    fn rounded_box(scene: u64, name: std.ffi.CStr, x: f32, y: f32, z: f32, r: f32, n: u32, mut id: u32) -> i32 = "ba_scene_rounded_box";
+    fn shading(scene: u64, id: u32, degrees: f32) -> i32 = "ba_scene_shading";
+    fn modify(scene: u64, id: u32, op: std.ffi.CStr, x: f32, y: f32, n: u32) -> i32 = "ba_scene_modify";
+    fn boolean(scene: u64, id: u32, other: u32, op: std.ffi.CStr) -> i32 = "ba_scene_boolean";
+    fn blank(path: std.ffi.CStr, mut value: u32) -> i32 = "ba_scene_blank";
+    fn lint(scene: u64) -> i32 = "ba_scene_lint";
+    fn clearance(scene: u64, a: u32, b: u32, mut gap: f32) -> i32 = "ba_scene_clearance";
+    fn load_asset(scene: u64, path: std.ffi.CStr, kind: u32, mut id: u32) -> i32 = "ba_scene_import";
+    fn part(scene: u64, id: u32, name: std.ffi.CStr, mut mesh: u32) -> i32 = "ba_scene_part";
+    fn asset_pose(scene: u64, id: u32, channel: u32, name: std.ffi.CStr, x: f32, y: f32, z: f32) -> i32 = "ba_scene_asset_pose";
+    fn motion(scene: u64, id: u32, path: std.ffi.CStr, start: u32) -> i32 = "ba_scene_motion";
+    fn bind_map(scene: u64, mat: u32, channel: u32, path: std.ffi.CStr, strength: f32) -> i32 = "ba_scene_map";
+    fn uv_scale(scene: u64, mat: u32, u: f32, v: f32) -> i32 = "ba_scene_uv_scale";
+    fn hdri(scene: u64, path: std.ffi.CStr, strength: f32, rotation: f32) -> i32 = "ba_scene_hdri";
+    fn primitive(scene: u64, name: std.ffi.CStr, kind: u32, a: f32, b: f32, c: f32,
+                 segments: u32, mut id: u32) -> i32 = "ba_scene_primitive";
+    fn uv(scene: u64, id: u32, @ptr data: [f32], corners: std.ffi.CSize) -> i32 = "ba_scene_uv";
+    fn pose(scene: u64, id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_scene_pose";
+    fn parent(scene: u64, child: u32, parent: u32) -> i32 = "ba_scene_parent";
+    fn material(scene: u64, name: std.ffi.CStr, @ptr spec: [Pbr], mut id: u32) -> i32 = "ba_scene_pbr";
+    fn assign(scene: u64, id: u32, mat: u32) -> i32 = "ba_scene_assign";
+    fn texture(scene: u64, mat: u32, path: std.ffi.CStr) -> i32 = "ba_scene_texture";
+    fn sky(scene: u64, r: f32, g: f32, b: f32) -> i32 = "ba_scene_sky";
+    fn atmosphere(scene: u64, elevation: f32, rotation: f32, aerosol: f32, strength: f32) -> i32 = "ba_scene_atmosphere";
+    fn shot(scene: u64, frame: u32, name: std.ffi.CStr, @ptr cam: [Camera]) -> i32 = "ba_scene_shot";
+    fn beat(scene: u64, frame: u32, name: std.ffi.CStr) -> i32 = "ba_scene_beat";
+    fn light(scene: u64, @ptr lamp: [Light]) -> i32 = "ba_scene_light";
+    fn fluid(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [BaJet], @ptr look: [BeerLambert],
+             obstacles: [BaCollider], particles: u32, jitter: f32) -> i32 = "ba_scene_fluid";
+    fn liquid(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr domain: [BaLiquidDomain],
+              @ptr look: [BeerLambert], emitters: [FluidEmitter], obstacles: [FluidCollider]) -> i32 = "ba_scene_liquid";
+    fn weather(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr rain: [BaRain], @ptr look: [BeerLambert],
+               @ptr weather: [BaWeather], pool: std.ffi.CStr, surface: std.ffi.CStr) -> i32 = "ba_scene_weather";
+    fn smoke(scene: u64, @ptr cfg: [VdbSmoke], mut id: u32) -> i32 = "ba_scene_smoke";
+    fn vdb(scene: u64, id: u32, frame: u32, path: std.ffi.CStr) -> i32 = "ba_scene_vdb";
+    fn sequence(scene: u64, mat: u32, directory: std.ffi.CStr) -> i32 = "ba_scene_sequence";
+    fn frame(scene: u64, frame: u32) -> i32 = "ba_scene_frame";
+    fn render(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frames: [u32],
+              png: std.ffi.CStr) -> i32 = "ba_scene_render";
+    fn render_sequence(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr,
+                       out_dir: std.ffi.CStr, pattern: Option<std.ffi.CStr>,
+                       sparse_frames: [u32], @ptr options: [BaSequenceOptions],
+                       progress_cb: u64, progress_user_data: u64) -> i32 = "ba_scene_render_sequence";
+    fn encode_video(frame_paths: [u64], audio_tracks: [BaAudioTrack],
+                    @ptr options: [BaVideoOptions], out_path: std.ffi.CStr) -> i32 = "ba_edit_encode_video";
+    fn encode_sequence(frames_dir: std.ffi.CStr, pattern: Option<std.ffi.CStr>,
+                       start_frame: u32, end_frame: u32, step: u32,
+                       audio_tracks: [BaAudioTrack], @ptr options: [BaVideoOptions],
+                       out_path: std.ffi.CStr) -> i32 = "ba_edit_encode_sequence";
+    fn render_video(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr,
+                    keep_frames_dir: Option<std.ffi.CStr>, @ptr seq_options: [BaSequenceOptions],
+                    audio_tracks: [BaAudioTrack], @ptr video_options: [BaVideoOptions],
+                    out_path: std.ffi.CStr, progress_cb: u64, progress_user_data: u64) -> i32 = "ba_scene_render_video";
+    fn render_beats(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr,
+                    out_dir: std.ffi.CStr, beats: [BaBeatMark],
+                    @ptr options: [BaBeatsOptions], progress_cb: u64, progress_user_data: u64) -> i32 = "ba_scene_render_beats";
+    fn update_mesh(scene: u64, mesh_id: u32, xyz: [f32], normals: [f32], indices: [u32]) -> i32 = "ba_scene_update_mesh";
+    fn mesh_bevel(scene: u64, id: u32, width: f32, segments: u32, profile: f32, affect_verts: u32) -> i32 = "ba_mesh_bevel";
+    fn mesh_subdivide(scene: u64, id: u32, cuts: u32, smoothness: f32) -> i32 = "ba_mesh_subdivide";
+    fn mesh_extrude(scene: u64, id: u32, ox: f32, oy: f32, oz: f32, scale: f32) -> i32 = "ba_mesh_extrude";
+    fn mesh_solidify(scene: u64, id: u32, thickness: f32, offset: f32) -> i32 = "ba_mesh_solidify";
+    fn mesh_smooth_verts(scene: u64, id: u32, factor: f32, iterations: u32) -> i32 = "ba_mesh_smooth_verts";
+    fn mesh_recalc_normals(scene: u64, id: u32, inside: u32) -> i32 = "ba_mesh_recalc_normals";
+    fn mesh_merge_by_distance(scene: u64, id: u32, distance: f32) -> i32 = "ba_mesh_merge_by_distance";
+    fn mesh_remesh(scene: u64, id: u32, voxel_size: f32) -> i32 = "ba_mesh_remesh";
+    fn mesh_decimate(scene: u64, id: u32, ratio: f32) -> i32 = "ba_mesh_decimate";
+    fn mesh_shrinkwrap(scene: u64, id: u32, target_id: u32, offset: f32) -> i32 = "ba_mesh_shrinkwrap";
+    fn mesh_array(scene: u64, id: u32, count: u32, ox: f32, oy: f32, oz: f32) -> i32 = "ba_mesh_array";
+    fn mesh_mirror_axes(scene: u64, id: u32, axis_mask: u32) -> i32 = "ba_mesh_mirror_axes";
+    fn mesh_add_modifier(scene: u64, id: u32, name: std.ffi.CStr, @ptr spec: [BaModifierSpec]) -> i32 = "ba_mesh_add_modifier";
+    fn mesh_clear_modifiers(scene: u64, id: u32) -> i32 = "ba_mesh_clear_modifiers";
+    fn mesh_set_vertex_group(scene: u64, id: u32, name: std.ffi.CStr, weights: [f32]) -> i32 = "ba_mesh_set_vertex_group";
+    fn mesh_set_creases(scene: u64, id: u32, values: [f32]) -> i32 = "ba_mesh_set_creases";
+    fn mesh_set_sharp_edges(scene: u64, id: u32, @ptr edges: [u32], pair_count: std.ffi.CSize) -> i32 = "ba_mesh_set_sharp_edges";
+    fn add_light(scene: u64, @ptr lamp: [Light], mut out_id: u32) -> i32 = "ba_scene_add_light";
+    fn light_key_energy(scene: u64, id: u32, frame: u32, watts: f32) -> i32 = "ba_light_key_energy";
+    fn light_key_color(scene: u64, id: u32, frame: u32, r: f32, g: f32, b: f32) -> i32 = "ba_light_key_color";
+    fn light_key_temperature(scene: u64, id: u32, frame: u32, kelvin: f32) -> i32 = "ba_light_key_temperature";
+    fn light_set_spread(scene: u64, id: u32, radians: f32) -> i32 = "ba_light_set_spread";
+    fn light_set_visibility(scene: u64, id: u32, mask: u32) -> i32 = "ba_light_set_visibility";
+    fn world_fog(scene: u64, @ptr cfg: [WorldFog]) -> i32 = "ba_scene_world_fog";
+    fn world_sky(scene: u64, @ptr cfg: [WorldSky]) -> i32 = "ba_scene_world_sky";
+    fn world_hdri_ex(scene: u64, path: std.ffi.CStr, strength: f32, rotation: f32, @ptr tint: [f32]) -> i32 = "ba_scene_world_hdri_ex";
+    fn camera_set_ex(scene: u64, @ptr cfg: [CameraEx]) -> i32 = "ba_scene_camera_set_ex";
+    fn camera_key_loc(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_camera_key_loc";
+    fn camera_key_target(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_camera_key_target";
+    fn camera_key_lens(scene: u64, frame: u32, lens_mm: f32) -> i32 = "ba_camera_key_lens";
+    fn camera_key_dof(scene: u64, frame: u32, focus_m: f32, fstop: f32) -> i32 = "ba_camera_key_dof";
+    fn camera_set_shutter(scene: u64, shutter: f32) -> i32 = "ba_camera_set_shutter";
+    fn anim_set_interpolation(scene: u64, id: u32, channel: u32, mode: u32) -> i32 = "ba_anim_set_interpolation";
+    fn object_add_constraint(scene: u64, id: u32, kind: u32, target_id: u32, influence: f32, track_axis: u32, up_axis: u32) -> i32 = "ba_object_add_constraint";
+    fn object_clear_constraints(scene: u64, id: u32) -> i32 = "ba_object_clear_constraints";
+    fn add_force_field(scene: u64, @ptr cfg: [ForceField]) -> i32 = "ba_scene_add_force_field";
+    fn clear_force_fields(scene: u64) -> i32 = "ba_scene_clear_force_fields";
+    fn cloth_vgroup(scene: u64, id: u32, @ptr cfg: [Cloth], pin_group: Option<std.ffi.CStr>, colliders: [u32]) -> i32 = "ba_scene_cloth_vgroup";
+    fn cloth_ex(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [ColliderConfig]) -> i32 = "ba_scene_cloth_ex";
+    fn soft_body_vgroup(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pin_group: Option<std.ffi.CStr>, colliders: [u32]) -> i32 = "ba_scene_soft_body_vgroup";
+    fn hair_ex(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], sphere_count: std.ffi.CSize, collider_meshes: [u32]) -> i32 = "ba_scene_hair_ex";
+    fn smoke_ex(scene: u64, @ptr cfg: [SmokeEx], emitters: [GasEmitter], colliders: [u32], mut out_id: u32) -> i32 = "ba_scene_smoke_ex";
+    fn set_color_config(scene: u64, @ptr cfg: [BaColorConfig]) -> i32 = "ba_scene_set_color_config";
+    fn set_glare(scene: u64, @ptr cfg: [GlareConfig]) -> i32 = "ba_scene_set_glare";
+    fn image_apply_glare(in_path: std.ffi.CStr, @ptr cfg: [GlareConfig], out_path: std.ffi.CStr) -> i32 = "ba_image_apply_glare";
+    fn render_exr(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, denoise: u32, transparent_film: u32, path: std.ffi.CStr) -> i32 = "ba_scene_render_exr";
+    fn bake_selected(scene: u64, frame: u32, @ptr cfg: [BakeConfig], out_path: std.ffi.CStr) -> i32 = "ba_scene_bake_selected";
+    fn import_asset(scene: u64, path: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_import_asset";
+    fn export_asset(scene: u64, frame: u32, path: std.ffi.CStr) -> i32 = "ba_scene_export_asset";
+    fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
+    fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
+    fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";
+    fn ba_scene_save_blend(scene: u64, path: std.ffi.CStr) -> i32 = "ba_scene_save_blend";
+    fn ba_scene_free(scene: u64) -> i32 = "ba_scene_free";
+    fn ba_scene_add_mesh(scene: u64, name: std.ffi.CStr,
+                         @ptr xyz: [f32], vertex_count: std.ffi.CSize,
+                         @ptr indices: [u32], triangle_count: std.ffi.CSize,
+                         mut mesh_id: u32) -> i32 = "ba_scene_add_mesh";
+    fn ba_scene_set_transform(scene: u64, mesh_id: u32,
+                              @ptr trs: [f32]) -> i32 = "ba_scene_set_transform";
+    fn ba_scene_export_bsg1(scene: u64, descriptor: std.ffi.CStr,
+                            arena: std.ffi.CStr, width: u32, height: u32,
+                            samples: u32) -> i32 = "ba_scene_export_bsg1";
+    fn ba_geonodes_eval(scene: u64, mesh_id: u32,
+                        @ptr matrix: [f32], subdivision_levels: u32) -> i32 = "ba_geonodes_eval";
+    fn ba_anim_eval_frame(scene: u64, armature: std.ffi.CStr, frame: f32) -> i32 = "ba_anim_eval_frame";
+    fn ba_fluid_create(@ptr config: [BaWakeConfig], mut out: u64) -> i32 = "ba_fluid_create";
+    fn ba_fluid_step_ns(sim: u64, t_ns: u64) -> i32 = "ba_fluid_step_ns";
+    fn ba_fluid_read_mask(sim: u64, pass_kind: u32,
+                          @ptr mut out_buf: Option<[f32]>,
+                          capacity: std.ffi.CSize,
+                          mut required: std.ffi.CSize) -> i32 = "ba_fluid_read_mask";
+    fn ba_fluid_free(sim: u64) -> i32 = "ba_fluid_free";
+    fn ba_render_bsg1(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                      arena: std.ffi.CStr, out_exr: std.ffi.CStr,
+                      device: std.ffi.CStr,
+                      aovs: Option<std.ffi.CStr>) -> i32 = "ba_render_bsg1";
+    fn ba_render_bsg1_with_options(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                      arena: std.ffi.CStr, out_exr: std.ffi.CStr, device: std.ffi.CStr,
+                      aovs: Option<std.ffi.CStr>,
+                      @ptr options: [BaRenderOptions]) -> i32 = "ba_render_bsg1_with_options";
+}
+
+fn expect_ok(status: i32) fails { BaError } {
+    if status != BA_OK {
+        fail BaError { status: status }
+    }
+}
+
+/// Borrowed error text for the last status call on this thread.
+pub fn last_error() -> std.ffi.CStr needs { Baku } {
+    Baku.ba_last_error()
+}
+
+/// Create an empty scene with a camera and light.
+pub fn scene_new() -> u64 needs { Baku } fails { BaError } {
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_scene_new(mut out))?
+    out
+}
+
+/// Open a `.blend` file as a scene.
+pub fn scene_open_blend(path: std.ffi.CStr) -> u64 needs { Baku } fails { BaError } {
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_scene_open_blend(path, mut out))?
+    out
+}
+
+/// Save a scene to a `.blend` file.
+pub fn scene_save_blend(scene: u64, path: std.ffi.CStr) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_scene_save_blend(scene, path))?
+}
+
+/// Release a scene handle.
+pub fn scene_free(scene: u64) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_scene_free(scene))?
+}
+
+/// Add a triangle mesh from packed XYZ vertices and zero-based triangle indices.
+pub fn scene_add_mesh(scene: u64, name: std.ffi.CStr,
+                      xyz: [f32], indices: [u32]) -> u32 needs { Baku } fails { BaError } {
+    if xyz.len % 3u64 != 0u64 || indices.len % 3u64 != 0u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let mesh_id: u32 = 0u32
+    expect_ok(Baku.ba_scene_add_mesh(
+        scene, name,
+        xyz, std.ffi.CSize.from_u64(xyz.len / 3u64),
+        indices, std.ffi.CSize.from_u64(indices.len / 3u64),
+        mut mesh_id))?
+    mesh_id
+}
+
+/// Set translation XYZ, XYZ Euler radians and scale XYZ for a mesh.
+pub fn scene_set_transform(scene: u64, mesh_id: u32, trs: [f32]) needs { Baku } fails { BaError } {
+    if trs.len != 9u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    expect_ok(Baku.ba_scene_set_transform(scene, mesh_id, trs))?
+}
+
+/// Export a scene as a BSG1 descriptor and matching arena.
+pub fn scene_export_bsg1(scene: u64, descriptor: std.ffi.CStr,
+                         arena: std.ffi.CStr, width: u32, height: u32,
+                         samples: u32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_scene_export_bsg1(scene, descriptor, arena, width, height, samples))?
+}
+
+/// Apply a column-major 4x4 affine matrix and subdivision levels to a mesh.
+pub fn geonodes_eval(scene: u64, mesh_id: u32, matrix: [f32],
+                     subdivision_levels: u32) needs { Baku } fails { BaError } {
+    if matrix.len != 16u64 {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    expect_ok(Baku.ba_geonodes_eval(scene, mesh_id, matrix, subdivision_levels))?
+}
+
+/// Evaluate a named armature in an opened blend at an absolute frame time.
+pub fn anim_eval_frame(scene: u64, armature: std.ffi.CStr, frame: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_anim_eval_frame(scene, armature, frame))?
+}
+
+/// Create a wake fluid simulation.
+pub fn fluid_create(config: BaWakeConfig) -> u64 needs { Baku } fails { BaError } {
+    let configs: [BaWakeConfig; 1] = [config.clone()]
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_fluid_create(configs, mut out))?
+    out
+}
+
+/// Sample the fluid at an absolute timestamp in nanoseconds.
+pub fn fluid_step_ns(sim: u64, t_ns: u64) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_fluid_step_ns(sim, t_ns))?
+}
+
+/// Return the required float count for a mask pass without reading it.
+pub fn fluid_mask_len(sim: u64, pass_kind: u32) -> u64 needs { Baku } fails { BaError } {
+    let none: Option<[f32]> = Option.None
+    let required: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let status: i32 = Baku.ba_fluid_read_mask(sim, pass_kind, mut none,
+        std.ffi.CSize.from_u64(0u64), mut required)
+    if status != BA_OK && status != BA_BUFFER_TOO_SMALL {
+        fail BaError { status: status }
+    }
+    required.to_u64()
+}
+
+/// Fill a caller slice with one mask pass and return the float count.
+pub fn fluid_read_mask(sim: u64, pass_kind: u32, mut out_buf: [f32]) -> u64 needs { Baku } fails { BaError } {
+    let capacity: u64 = out_buf.len
+    let opt: Option<[f32]> = Option.Some { value: out_buf }
+    let required: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    expect_ok(Baku.ba_fluid_read_mask(sim, pass_kind, mut opt,
+        std.ffi.CSize.from_u64(capacity), mut required))?
+    required.to_u64()
+}
+
+/// Release a fluid handle.
+pub fn fluid_free(sim: u64) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_fluid_free(sim))?
+}
+
+/// Run a standalone Cycles worker synchronously. Pass `c""` as `worker` for
+/// the one shipped with the library (or `BA_CYCLES_WORKER`, then `PATH`).
+pub fn render_bsg1(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                   arena: std.ffi.CStr, out_exr: std.ffi.CStr,
+                   device: std.ffi.CStr,
+                   aovs: Option<std.ffi.CStr>) needs { Baku } fails { BaError } {
+    expect_ok(Baku.ba_render_bsg1(worker, descriptor, arena, out_exr, device, aovs))?
+}
+
+/// Render with film or holdout options.
+pub fn render_bsg1_with_options(worker: std.ffi.CStr, descriptor: std.ffi.CStr,
+                   arena: std.ffi.CStr, out_exr: std.ffi.CStr, device: std.ffi.CStr,
+                   aovs: Option<std.ffi.CStr>, options: BaRenderOptions) needs { Baku } fails { BaError } {
+    let opts: [BaRenderOptions; 1] = [options]
+    expect_ok(Baku.ba_render_bsg1_with_options(worker, descriptor, arena, out_exr, device, aovs, opts))?
+}
+
+
+/// Farm node roles (`BaFarmRole`).
+pub const BA_FARM_ROLE_HOME: u32 = 0u32;
+pub const BA_FARM_ROLE_LAN_WORKER: u32 = 1u32;
+pub const BA_FARM_ROLE_CLOUD_WORKER: u32 = 2u32;
+pub const BA_FARM_ROLE_BROKER_CLIENT: u32 = 3u32;
+
+/// Farm peer states (`BaFarmPeerState`).
+pub const BA_FARM_PEER_IDLE: u32 = 0u32;
+pub const BA_FARM_PEER_BUSY: u32 = 1u32;
+pub const BA_FARM_PEER_OFFLINE: u32 = 2u32;
+pub const BA_FARM_PEER_QUARANTINED: u32 = 3u32;
+pub const BA_FARM_PEER_WARMING: u32 = 4u32;
+pub const BA_FARM_PEER_RECONNECTING: u32 = 5u32;
+pub const BA_FARM_PEER_DRAINING: u32 = 6u32;
+
+/// Render device backends (`BaFarmDevice`).
+pub const BA_FARM_DEVICE_CPU: u32 = 0u32;
+pub const BA_FARM_DEVICE_OPTIX: u32 = 1u32;
+pub const BA_FARM_DEVICE_CUDA: u32 = 2u32;
+pub const BA_FARM_DEVICE_HIP: u32 = 3u32;
+pub const BA_FARM_DEVICE_ONEAPI: u32 = 4u32;
+pub const BA_FARM_DEVICE_METAL: u32 = 5u32;
+pub const BA_FARM_DEVICE_AUTO: u32 = 6u32;
+
+/// Farm calibration policies (`BaFarmCalibration`).
+pub const BA_FARM_CALIBRATION_DEFAULT: u32 = 0u32;
+pub const BA_FARM_CALIBRATION_STRICT: u32 = 1u32;
+pub const BA_FARM_CALIBRATION_OFF: u32 = 2u32;
+
+/// Rendered output frame formats (`BaFarmOutputFormat`).
+pub const BA_FARM_OUTPUT_PNG: u8 = 0u8;
+pub const BA_FARM_OUTPUT_EXR: u8 = 1u8;
+pub const BA_FARM_OUTPUT_RAW_RGBA8: u8 = 2u8;
+
+/// Farm job states (`BaFarmJobState`).
+pub const BA_FARM_JOB_QUEUED: u32 = 0u32;
+pub const BA_FARM_JOB_RUNNING: u32 = 1u32;
+pub const BA_FARM_JOB_COMPLETED: u32 = 2u32;
+pub const BA_FARM_JOB_CANCELLED: u32 = 3u32;
+pub const BA_FARM_JOB_FAILED: u32 = 4u32;
+
+/// Waitable watch event kinds (`BaFarmEventKind`).
+pub const BA_FARM_EVENT_NONE: u32 = 0u32;
+pub const BA_FARM_EVENT_PEER_JOINED: u32 = 1u32;
+pub const BA_FARM_EVENT_PEER_LEFT: u32 = 2u32;
+pub const BA_FARM_EVENT_PEER_STATE_CHANGED: u32 = 3u32;
+pub const BA_FARM_EVENT_JOB_PROGRESS: u32 = 4u32;
+pub const BA_FARM_EVENT_FRAME_VERIFIED: u32 = 5u32;
+pub const BA_FARM_EVENT_LEASE_GRANTED: u32 = 6u32;
+pub const BA_FARM_EVENT_LEASE_RECLAIMED: u32 = 7u32;
+pub const BA_FARM_EVENT_ERROR: u32 = 8u32;
+pub const BA_FARM_EVENT_CLOSED: u32 = 9u32;
+
+/// Cloud pod states (`BaFarmPodState`).
+pub const BA_FARM_POD_PENDING: u32 = 0u32;
+pub const BA_FARM_POD_RUNNING: u32 = 1u32;
+pub const BA_FARM_POD_IDLE: u32 = 2u32;
+pub const BA_FARM_POD_BUSY: u32 = 3u32;
+pub const BA_FARM_POD_RETIRING: u32 = 4u32;
+pub const BA_FARM_POD_UNHEALTHY: u32 = 5u32;
+pub const BA_FARM_POD_TERMINATED: u32 = 6u32;
+
+/// Raw owned byte buffer allocated by Baku (`BaBytes` in `baku.h`, 24 bytes).
+@derive(Copy)
+@repr(C)
+pub struct BaBytes {
+    pub data: u64
+    pub len: std.ffi.CSize
+    pub capacity: std.ffi.CSize
+}
+
+/// Raw 32-byte BLAKE3 / SHA-256 / Ed25519 public node identifier (`BaHash32`, 32 bytes).
+@derive(Copy)
+@repr(C)
+pub struct BaHash32 {
+    pub bytes: [u8; 32]
+}
+
+/// Cloud provider configuration entry (`BaFarmCloudProviderConfig`, 72 bytes).
+@repr(C)
+pub struct BaFarmCloudProviderConfig {
+    pub name: std.ffi.Ptr<u8>
+    pub kind: std.ffi.Ptr<u8>
+    pub api_origin: std.ffi.Ptr<u8>
+    pub api_key: std.ffi.Ptr<u8>
+    pub api_key_env: std.ffi.Ptr<u8>
+    pub worker_image: std.ffi.Ptr<u8>
+    pub network_volume_id: std.ffi.Ptr<u8>
+    pub volume_mount_path: std.ffi.Ptr<u8>
+    pub budget_cap_micro_usd: u64
+}
+
+/// Home node startup configuration (`BaFarmHomeConfig`, 64 bytes).
+@repr(C)
+pub struct BaFarmHomeConfig {
+    pub runtime_dir: std.ffi.Ptr<u8>
+    pub bind_port: u16
+    pub loopback_only: u8
+    pub enable_relay: u8
+    pub enable_mdns: u8
+    pub local_worker: u8
+    pub reserved: u16
+    pub device: u32
+    pub cpu_threads: u32
+    pub cache_budget_bytes: u64
+    pub shared_cache_dir: std.ffi.Ptr<u8>
+    pub worker_binary: std.ffi.Ptr<u8>
+    pub cloud_providers: std.ffi.Ptr<BaFarmCloudProviderConfig>
+    pub cloud_provider_count: std.ffi.CSize
+}
+
+/// Worker node startup configuration (`BaFarmWorkerConfig`, 72 bytes).
+@repr(C)
+pub struct BaFarmWorkerConfig {
+    pub runtime_dir: std.ffi.Ptr<u8>
+    pub hostname: std.ffi.Ptr<u8>
+    pub invite_ticket: std.ffi.Ptr<u8>
+    pub home_farm: u64
+    pub loopback_only: u8
+    pub enable_relay: u8
+    pub enable_mdns: u8
+    pub reserved: u8
+    pub device: u32
+    pub cpu_threads: u32
+    pub reserved2: u32
+    pub cache_budget_bytes: u64
+    pub shared_cache_dir: std.ffi.Ptr<u8>
+    pub worker_binary: std.ffi.Ptr<u8>
+}
+
+/// Raw C ABI endpoint descriptor (`BaFarmEndpointInfo`, 128 bytes).
+@repr(C)
+pub struct BaFarmEndpointInfo {
+    pub node_id: BaHash32
+    pub node_id_hex: u64
+    pub endpoint_addr: u64
+    pub bound_port: u16
+    pub role: u16
+    pub flags: u32
+    pub runtime_dir: u64
+    pub watch_sock_path: u64
+    pub control_sock_path: u64
+    pub cap_path: u64
+    pub auth_token: [u8; 32]
+    pub invite_ticket: u64
+}
+
+/// Owned Blood representation of `BaFarmEndpointInfo`.
+pub struct FarmEndpointInfo {
+    pub node_id: BaHash32
+    pub node_id_hex: str
+    pub endpoint_addr: str
+    pub bound_port: u16
+    pub role: u16
+    pub flags: u32
+    pub runtime_dir: str
+    pub watch_sock_path: str
+    pub control_sock_path: str
+    pub cap_path: str
+    pub auth_token: [u8; 32]
+    pub invite_ticket: str
+}
+
+/// Raw C ABI peer roster entry (`BaFarmPeer`, 152 bytes).
+@repr(C)
+pub struct BaFarmPeer {
+    pub peer_id: BaHash32
+    pub abi_tag: BaHash32
+    pub peer_id_hex: std.ffi.Ptr<u8>
+    pub hostname: std.ffi.Ptr<u8>
+    pub gpu_name: std.ffi.Ptr<u8>
+    pub provider: std.ffi.Ptr<u8>
+    pub role: u32
+    pub state: u32
+    pub device: u32
+    pub cpu_threads: u32
+    pub vram_mib: u64
+    pub rtt_ms: f64
+    pub active_leases: u32
+    pub reserved: u32
+    pub cache_used_bytes: u64
+    pub cache_hit_bytes: u64
+}
+
+/// Owned Blood peer entry decoded from `BaFarmPeer`.
+pub struct FarmPeer {
+    pub peer_id: BaHash32
+    pub abi_tag: BaHash32
+    pub peer_id_hex: str
+    pub hostname: str
+    pub gpu_name: str
+    pub provider: str
+    pub role: u32
+    pub state: u32
+    pub device: u32
+    pub cpu_threads: u32
+    pub vram_mib: u64
+    pub rtt_ms: f64
+    pub active_leases: u32
+    pub cache_used_bytes: u64
+    pub cache_hit_bytes: u64
+}
+
+/// Flat waitable watch event (`BaFarmWatchEvent`, 88 bytes).
+@repr(C)
+pub struct BaFarmWatchEvent {
+    pub kind: u32
+    pub peer_state: u32
+    pub job_id: u64
+    pub peer_id: BaHash32
+    pub frame: i32
+    pub completed_frames: u32
+    pub total_frames: u32
+    pub error_code: u32
+    pub timestamp_ms: u64
+    pub elapsed_ms: u64
+    pub payload_bytes: u64
+}
+
+/// Per-frame BSG1 descriptor + arena pair (`BaFarmBsg1Frame`, 56 bytes).
+@derive(Copy)
+@repr(C)
+pub struct BaFarmBsg1Frame {
+    pub frame: i32
+    pub reserved: u32
+    pub descriptor: std.ffi.Ptr<u8>
+    pub descriptor_len: std.ffi.CSize
+    pub arena: std.ffi.Ptr<u8>
+    pub arena_len: std.ffi.CSize
+    pub descriptor_path: std.ffi.Ptr<u8>
+    pub arena_path: std.ffi.Ptr<u8>
+}
+
+/// Scene job submission descriptor (`BaFarmSceneDesc`, 160 bytes).
+@repr(C)
+pub struct BaFarmSceneDesc {
+    pub blend_path: u64
+    pub blend_data: u64
+    pub blend_len: std.ffi.CSize
+    pub bsg_descriptor_path: u64
+    pub bsg_arena_path: u64
+    pub bsg_descriptor: u64
+    pub bsg_descriptor_len: std.ffi.CSize
+    pub bsg_arena: u64
+    pub bsg_arena_len: std.ffi.CSize
+    pub bsg_frames: u64
+    pub bsg_frame_count: std.ffi.CSize
+    pub frames: u64
+    pub frame_count: std.ffi.CSize
+    pub frame_start: i32
+    pub frame_end: i32
+    pub frame_step: i32
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub device: u32
+    pub calibration_mode: u32
+    pub cloud_only: u8
+    pub force_cloud: u8
+    pub denoise: u8
+    pub output_format: u8
+    pub chunk_size: u32
+    pub reserved: u32
+    pub output_dir: u64
+}
+
+/// Raw numeric job progress and transfer counters (`BaFarmJobStatus`, 72 bytes).
+@repr(C)
+pub struct BaFarmJobStatus {
+    pub state: u32
+    pub active_workers: u32
+    pub total_frames: u64
+    pub completed_frames: u64
+    pub verified_frames: u64
+    pub failed_frames: u64
+    pub in_flight_frames: u64
+    pub home_frames: u64
+    pub p2p_bytes: u64
+    pub elapsed_ms: u64
+}
+
+/// Verified frame receipt delivered to `BaFarmFrameCallback` (`BaFarmFrameEvent`, 112 bytes).
+@repr(C)
+pub struct BaFarmFrameEvent {
+    pub job_id: u64
+    pub frame: i32
+    pub ordinal: u32
+    pub worker_id: BaHash32
+    pub sha256: BaHash32
+    pub byte_len: u64
+    pub elapsed_ms: u64
+    pub verified_frames: u64
+    pub total_frames: u64
+}
+
+/// Raw C ABI cloud pod entry (`BaFarmCloudPod`, 112 bytes).
+@repr(C)
+pub struct BaFarmCloudPod {
+    pub pod_id: std.ffi.Ptr<u8>
+    pub provider: std.ffi.Ptr<u8>
+    pub name: std.ffi.Ptr<u8>
+    pub gpu_sku: std.ffi.Ptr<u8>
+    pub r#region: std.ffi.Ptr<u8>
+    pub network_volume_id: std.ffi.Ptr<u8>
+    pub worker_image: std.ffi.Ptr<u8>
+    pub gpu_count: u32
+    pub state: u32
+    pub rate_micro_usd_hr: u64
+    pub uptime_s: u64
+    pub peer_id: BaHash32
+}
+
+/// Owned Blood cloud pod entry decoded from `BaFarmCloudPod`.
+pub struct FarmCloudPod {
+    pub pod_id: str
+    pub provider: str
+    pub name: str
+    pub gpu_sku: str
+    pub r#region: str
+    pub network_volume_id: str
+    pub worker_image: str
+    pub gpu_count: u32
+    pub state: u32
+    pub rate_micro_usd_hr: u64
+    pub uptime_s: u64
+    pub peer_id: BaHash32
+}
+
+/// Cloud pod scale descriptor (`BaFarmCloudScaleDesc`, 80 bytes).
+@repr(C)
+pub struct BaFarmCloudScaleDesc {
+    pub provider: std.ffi.Ptr<u8>
+    pub gpu_sku: std.ffi.Ptr<u8>
+    pub count: u32
+    pub gpus_per_pod: u32
+    pub regions: std.ffi.Ptr<std.ffi.Ptr<u8>>
+    pub region_count: std.ffi.CSize
+    pub network_volume_id: std.ffi.Ptr<u8>
+    pub volume_mount_path: std.ffi.Ptr<u8>
+    pub worker_image: std.ffi.Ptr<u8>
+    pub disk_gb: u32
+    pub max_lifetime_s: u32
+    pub budget_cap_micro_usd: u64
+}
+
+/// Raw Farm C ABI operations from `baku.h`.
+pub extern service BakuFarm {
+    fn ba_bytes_free(mut bytes: BaBytes) -> i32 = "ba_bytes_free";
+    fn ba_farm_connect(runtime_dir: Option<std.ffi.CStr>,
+                       cap_path: Option<std.ffi.CStr>,
+                       mut out_farm: u64) -> i32 = "ba_farm_connect";
+    fn ba_farm_start_home(@ptr config: [BaFarmHomeConfig],
+                          mut out_farm: u64) -> i32 = "ba_farm_start_home";
+    fn ba_farm_start_worker(@ptr config: [BaFarmWorkerConfig],
+                            mut out_worker: u64) -> i32 = "ba_farm_start_worker";
+    fn ba_farm_endpoint_info(farm: u64,
+                             mut out_info: BaFarmEndpointInfo) -> i32 = "ba_farm_endpoint_info";
+    fn ba_farm_endpoint_info_free(mut info: BaFarmEndpointInfo) -> i32 = "ba_farm_endpoint_info_free";
+    fn ba_farm_issue_invite(farm: u64,
+                            worker_node_id: Option<std.ffi.Ptr<BaHash32>>,
+                            lifetime_s: u64,
+                            mut out_ticket: BaBytes) -> i32 = "ba_farm_issue_invite";
+    fn ba_farm_shutdown(farm: u64) -> i32 = "ba_farm_shutdown";
+    fn ba_farm_free(farm: u64) -> i32 = "ba_farm_free";
+
+    fn ba_farm_peers(farm: u64,
+                     mut out_peers: Option<std.ffi.MutPtr<BaFarmPeer>>,
+                     mut out_count: std.ffi.CSize) -> i32 = "ba_farm_peers";
+    fn ba_farm_peers_free(peers: Option<std.ffi.MutPtr<BaFarmPeer>>,
+                          count: std.ffi.CSize) -> i32 = "ba_farm_peers_free";
+    fn ba_farm_watch_open(farm: u64, mut out_watch: u64) -> i32 = "ba_farm_watch_open";
+    fn ba_farm_watch_poll(watch: u64,
+                          timeout_ms: i64,
+                          mut out_event: BaFarmWatchEvent) -> i32 = "ba_farm_watch_poll";
+    fn ba_farm_watch_fd(watch: u64) -> i64 = "ba_farm_watch_fd";
+    fn ba_farm_watch_close(watch: u64) -> i32 = "ba_farm_watch_close";
+
+    fn ba_farm_submit_scene(farm: u64,
+                            @ptr desc: [BaFarmSceneDesc],
+                            mut out_job: u64) -> i32 = "ba_farm_submit_scene";
+    fn ba_farm_job_status(farm: u64,
+                          job_id: u64,
+                          mut out_status: BaFarmJobStatus) -> i32 = "ba_farm_job_status";
+    fn ba_farm_job_wait(farm: u64,
+                        job_id: u64,
+                        timeout_ms: i64,
+                        on_frame: Option<std.ffi.CFn<fn(std.ffi.Ptr<BaFarmFrameEvent>, std.ffi.MutPtr<u8>) -> ()>>,
+                        user_data: std.ffi.MutPtr<u8>,
+                        mut out_status: BaFarmJobStatus) -> i32 = "ba_farm_job_wait";
+    fn ba_farm_job_cancel(farm: u64, job_id: u64) -> i32 = "ba_farm_job_cancel";
+    fn ba_farm_job_read_frame(farm: u64,
+                              job_id: u64,
+                              frame: i32,
+                              mut out_bytes: BaBytes) -> i32 = "ba_farm_job_read_frame";
+
+    fn ba_farm_cas_put(farm: u64,
+                       @ptr data: Option<[u8]>,
+                       len: std.ffi.CSize,
+                       mut out_hash32: BaHash32) -> i32 = "ba_farm_cas_put";
+    fn ba_farm_cas_get(farm: u64,
+                       @ptr hash32: [BaHash32],
+                       mut out_bytes: BaBytes) -> i32 = "ba_farm_cas_get";
+    fn ba_farm_cas_has(farm: u64,
+                       @ptr hash32: [BaHash32],
+                       mut out_present: u32) -> i32 = "ba_farm_cas_has";
+
+    fn ba_farm_cloud_list_pods(farm: u64,
+                               provider: Option<std.ffi.CStr>,
+                               mut out_pods: Option<std.ffi.MutPtr<BaFarmCloudPod>>,
+                               mut out_count: std.ffi.CSize) -> i32 = "ba_farm_cloud_list_pods";
+    fn ba_farm_cloud_pods_free(pods: Option<std.ffi.MutPtr<BaFarmCloudPod>>,
+                               count: std.ffi.CSize) -> i32 = "ba_farm_cloud_pods_free";
+    fn ba_farm_cloud_scale(farm: u64,
+                           @ptr scale_desc: [BaFarmCloudScaleDesc]) -> i32 = "ba_farm_cloud_scale";
+    fn ba_farm_cloud_terminate(farm: u64,
+                               provider: Option<std.ffi.CStr>,
+                               pod_id: Option<std.ffi.CStr>) -> i32 = "ba_farm_cloud_terminate";
+}
+
+priv fn farm_expect_ok(status: i32) fails { BaError } {
+    if status != BA_OK {
+        fail BaError { status: status }
+    }
+}
+
+priv fn empty_ba_bytes() -> BaBytes {
+    BaBytes {
+        data: 0u64
+        len: std.ffi.CSize.from_u64(0u64)
+        capacity: std.ffi.CSize.from_u64(0u64)
+    }
+}
+
+/// Convert a `std.ffi.CStr` to a `std.ffi.Ptr<u8>` suitable for `@repr(C)` struct fields.
+pub fn cstr_ptr(s: std.ffi.CStr) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(s.as_ptr())
+}
+
+priv fn read_c_utf8_addr(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 {
+        return ""
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let n: u64 = 0u64
+    while p.read_at(n) != 0u8 {
+        n = n + 1u64
+    }
+    if n == 0u64 {
+        return ""
+    }
+    let buf = std.Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(p.read_at(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn take_ba_bytes(mut raw: BaBytes) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let n: u64 = raw.len.to_u64()
+    let out = std.Vec.with_capacity<u8>(n)
+    if n > 0u64 && raw.data != 0u64 {
+        let p = std.ffi.Ptr.from_raw<u8>(raw.data)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(p.read_at(i))
+            i = i + 1u64
+        }
+    }
+    farm_expect_ok(BakuFarm.ba_bytes_free(mut raw))?
+    out
+}
+
+/// Default zeroed `BaFarmHomeConfig` for convenient field overrides.
+pub fn default_home_config() -> BaFarmHomeConfig {
+    BaFarmHomeConfig {
+        runtime_dir: std.ffi.Ptr.null<u8>()
+        bind_port: 0u16
+        loopback_only: 0u8
+        enable_relay: 0u8
+        enable_mdns: 0u8
+        local_worker: 0u8
+        reserved: 0u16
+        device: BA_FARM_DEVICE_CPU
+        cpu_threads: 0u32
+        cache_budget_bytes: 0u64
+        shared_cache_dir: std.ffi.Ptr.null<u8>()
+        worker_binary: std.ffi.Ptr.null<u8>()
+        cloud_providers: std.ffi.Ptr.null<BaFarmCloudProviderConfig>()
+        cloud_provider_count: std.ffi.CSize.from_u64(0u64)
+    }
+}
+
+/// Default zeroed `BaFarmWorkerConfig` for convenient field overrides.
+pub fn default_worker_config() -> BaFarmWorkerConfig {
+    BaFarmWorkerConfig {
+        runtime_dir: std.ffi.Ptr.null<u8>()
+        hostname: std.ffi.Ptr.null<u8>()
+        invite_ticket: std.ffi.Ptr.null<u8>()
+        home_farm: 0u64
+        loopback_only: 0u8
+        enable_relay: 0u8
+        enable_mdns: 0u8
+        reserved: 0u8
+        device: BA_FARM_DEVICE_CPU
+        cpu_threads: 0u32
+        reserved2: 0u32
+        cache_budget_bytes: 0u64
+        shared_cache_dir: std.ffi.Ptr.null<u8>()
+        worker_binary: std.ffi.Ptr.null<u8>()
+    }
+}
+
+/// Default zeroed `BaFarmSceneDesc` for convenient field overrides.
+pub fn default_scene_desc() -> BaFarmSceneDesc {
+    BaFarmSceneDesc {
+        blend_path: 0u64
+        blend_data: 0u64
+        blend_len: std.ffi.CSize.from_u64(0u64)
+        bsg_descriptor_path: 0u64
+        bsg_arena_path: 0u64
+        bsg_descriptor: 0u64
+        bsg_descriptor_len: std.ffi.CSize.from_u64(0u64)
+        bsg_arena: 0u64
+        bsg_arena_len: std.ffi.CSize.from_u64(0u64)
+        bsg_frames: 0u64
+        bsg_frame_count: std.ffi.CSize.from_u64(0u64)
+        frames: 0u64
+        frame_count: std.ffi.CSize.from_u64(0u64)
+        frame_start: 1i32
+        frame_end: 1i32
+        frame_step: 1i32
+        width: 64u32
+        height: 64u32
+        samples: 4u32
+        device: BA_FARM_DEVICE_CPU
+        calibration_mode: BA_FARM_CALIBRATION_DEFAULT
+        cloud_only: 0u8
+        force_cloud: 0u8
+        denoise: 0u8
+        output_format: BA_FARM_OUTPUT_PNG
+        chunk_size: 0u32
+        reserved: 0u32
+        output_dir: 0u64
+    }
+}
+
+/// Attach to an existing local machine farm broker (`watch.sock`/`control.sock` + `.cap`).
+pub fn farm_connect(runtime_dir: Option<std.ffi.CStr>,
+                    cap_path: Option<std.ffi.CStr>) -> u64 needs { BakuFarm } fails { BaError } {
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_connect(runtime_dir, cap_path, mut out))?
+    out
+}
+
+/// Start an in-process `ba-farm` Home node.
+pub fn farm_start_home(config: BaFarmHomeConfig) -> u64 needs { BakuFarm } fails { BaError } {
+    let cfgs: [BaFarmHomeConfig; 1] = [config.clone()]
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_start_home(cfgs, mut out))?
+    out
+}
+
+/// Join a Home/mesh programmatically as a Worker node.
+pub fn farm_start_worker(config: BaFarmWorkerConfig) -> u64 needs { BakuFarm } fails { BaError } {
+    let cfgs: [BaFarmWorkerConfig; 1] = [config.clone()]
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_start_worker(cfgs, mut out))?
+    out
+}
+
+/// Query real node ID, QUIC endpoint address, runtime sockets, capability token and bootstrap ticket.
+pub fn farm_endpoint_info(farm: u64) -> FarmEndpointInfo needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let raw = BaFarmEndpointInfo {
+        node_id: BaHash32 { bytes: [0u8; 32] }
+        node_id_hex: 0u64
+        endpoint_addr: 0u64
+        bound_port: 0u16
+        role: 0u16
+        flags: 0u32
+        runtime_dir: 0u64
+        watch_sock_path: 0u64
+        control_sock_path: 0u64
+        cap_path: 0u64
+        auth_token: [0u8; 32]
+        invite_ticket: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_endpoint_info(farm, mut raw))?
+    let info = FarmEndpointInfo {
+        node_id: raw.node_id
+        node_id_hex: read_c_utf8_addr(raw.node_id_hex)
+        endpoint_addr: read_c_utf8_addr(raw.endpoint_addr)
+        bound_port: raw.bound_port
+        role: raw.role
+        flags: raw.flags
+        runtime_dir: read_c_utf8_addr(raw.runtime_dir)
+        watch_sock_path: read_c_utf8_addr(raw.watch_sock_path)
+        control_sock_path: read_c_utf8_addr(raw.control_sock_path)
+        cap_path: read_c_utf8_addr(raw.cap_path)
+        auth_token: raw.auth_token
+        invite_ticket: read_c_utf8_addr(raw.invite_ticket)
+    }
+    farm_expect_ok(BakuFarm.ba_farm_endpoint_info_free(mut raw))?
+    info
+}
+
+/// Issue a signed LAN (`worker_node_id != None`) or single-use bootstrap (`None`) invite ticket.
+pub fn farm_issue_invite(farm: u64,
+                         worker_node_id: Option<std.ffi.Ptr<BaHash32>>,
+                         lifetime_s: u64) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let raw: BaBytes = empty_ba_bytes()
+    farm_expect_ok(BakuFarm.ba_farm_issue_invite(farm, worker_node_id, lifetime_s, mut raw))?
+    take_ba_bytes(mut raw)?
+}
+
+/// Deterministically shut down a farm handle and reap all child workers.
+pub fn farm_shutdown(farm: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_shutdown(farm))?
+}
+
+/// Shut down and release a farm handle.
+pub fn farm_free(farm: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_free(farm))?
+}
+
+/// Snapshot the raw peer roster into owned Blood `FarmPeer` records.
+pub fn farm_peers(farm: u64) -> std.Vec<FarmPeer> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let ptr_opt: Option<std.ffi.MutPtr<BaFarmPeer>> = Option.None
+    let count_c: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    farm_expect_ok(BakuFarm.ba_farm_peers(farm, mut ptr_opt, mut count_c))?
+    let n: u64 = count_c.to_u64()
+    let out = std.Vec.with_capacity<FarmPeer>(n)
+    if ptr_opt is .Some(base) {
+        let stride: u64 = std.mem.size_of<BaFarmPeer>()
+        let i: u64 = 0u64
+        while i < n {
+            let addr: u64 = base.raw() + i * stride
+            let hashes = std.ffi.Ptr.from_raw<BaHash32>(addr)
+            let words = std.ffi.Ptr.from_raw<u64>(addr)
+            let u32s = std.ffi.Ptr.from_raw<u32>(addr)
+            let f64s = std.ffi.Ptr.from_raw<f64>(addr)
+            out.push(FarmPeer {
+                peer_id: hashes.read_at(0u64)
+                abi_tag: hashes.read_at(1u64)
+                peer_id_hex: read_c_utf8_addr(words.read_at(8u64))
+                hostname: read_c_utf8_addr(words.read_at(9u64))
+                gpu_name: read_c_utf8_addr(words.read_at(10u64))
+                provider: read_c_utf8_addr(words.read_at(11u64))
+                role: u32s.read_at(24u64)
+                state: u32s.read_at(25u64)
+                device: u32s.read_at(26u64)
+                cpu_threads: u32s.read_at(27u64)
+                vram_mib: words.read_at(14u64)
+                rtt_ms: f64s.read_at(15u64)
+                active_leases: u32s.read_at(32u64)
+                cache_used_bytes: words.read_at(17u64)
+                cache_hit_bytes: words.read_at(18u64)
+            })
+            i = i + 1u64
+        }
+    }
+    farm_expect_ok(BakuFarm.ba_farm_peers_free(ptr_opt, count_c))?
+    out
+}
+
+/// Open a kernel-waitable watch event stream for `farm`.
+pub fn farm_watch_open(farm: u64) -> u64 needs { BakuFarm } fails { BaError } {
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_watch_open(farm, mut out))?
+    out
+}
+
+/// Poll the next watch event (`timeout_ms < 0` blocks indefinitely; `0` is non-blocking).
+pub fn farm_watch_poll(watch: u64, timeout_ms: i64) -> BaFarmWatchEvent needs { BakuFarm } fails { BaError } {
+    let ev = BaFarmWatchEvent {
+        kind: 0u32
+        peer_state: 0u32
+        job_id: 0u64
+        peer_id: BaHash32 { bytes: [0u8; 32] }
+        frame: 0i32
+        completed_frames: 0u32
+        total_frames: 0u32
+        error_code: 0u32
+        timestamp_ms: 0u64
+        elapsed_ms: 0u64
+        payload_bytes: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_watch_poll(watch, timeout_ms, mut ev))?
+    ev
+}
+
+/// Return the kernel-waitable file descriptor (Unix) or SOCKET (Windows) for `watch`.
+pub fn farm_watch_fd(watch: u64) -> i64 needs { BakuFarm } fails { BaError } {
+    let fd: i64 = BakuFarm.ba_farm_watch_fd(watch)
+    if fd < 0i64 {
+        fail BaError { status: BA_INVALID_HANDLE }
+    }
+    fd
+}
+
+/// Close and release a watch stream handle.
+pub fn farm_watch_close(watch: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_watch_close(watch))?
+}
+
+/// Submit a `.blend` or `BSG1` render sequence job to `farm`.
+pub fn farm_submit_scene(farm: u64, desc: BaFarmSceneDesc) -> u64 needs { BakuFarm } fails { BaError } {
+    let descs: [BaFarmSceneDesc; 1] = [desc.clone()]
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_submit_scene(farm, descs, mut out))?
+    out
+}
+
+/// Query raw numeric progress and transfer counters for `job_id`.
+pub fn farm_job_status(farm: u64, job_id: u64) -> BaFarmJobStatus needs { BakuFarm } fails { BaError } {
+    let st = BaFarmJobStatus {
+        state: 0u32
+        active_workers: 0u32
+        total_frames: 0u64
+        completed_frames: 0u64
+        verified_frames: 0u64
+        failed_frames: 0u64
+        in_flight_frames: 0u64
+        home_frames: 0u64
+        p2p_bytes: 0u64
+        elapsed_ms: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_job_status(farm, job_id, mut st))?
+    st
+}
+
+/// Wait for `job_id` completion (or up to `timeout_ms`) with an optional C frame callback.
+pub fn farm_job_wait(farm: u64,
+                     job_id: u64,
+                     timeout_ms: i64,
+                     on_frame: Option<std.ffi.CFn<fn(std.ffi.Ptr<BaFarmFrameEvent>, std.ffi.MutPtr<u8>) -> ()>>,
+                     user_data: std.ffi.MutPtr<u8>) -> BaFarmJobStatus needs { BakuFarm } fails { BaError } {
+    let st = BaFarmJobStatus {
+        state: 0u32
+        active_workers: 0u32
+        total_frames: 0u64
+        completed_frames: 0u64
+        verified_frames: 0u64
+        failed_frames: 0u64
+        in_flight_frames: 0u64
+        home_frames: 0u64
+        p2p_bytes: 0u64
+        elapsed_ms: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_job_wait(farm, job_id, timeout_ms, on_frame, user_data, mut st))?
+    st
+}
+
+/// Cancel `job_id` immediately and reclaim in-flight worker leases.
+pub fn farm_job_cancel(farm: u64, job_id: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_job_cancel(farm, job_id))?
+}
+
+/// Read verified rendered frame bytes for `frame` directly from the frame store.
+pub fn farm_job_read_frame(farm: u64, job_id: u64, frame: i32) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let raw: BaBytes = empty_ba_bytes()
+    farm_expect_ok(BakuFarm.ba_farm_job_read_frame(farm, job_id, frame, mut raw))?
+    take_ba_bytes(mut raw)?
+}
+
+/// Store an arbitrary-length binary payload in the BLAKE3 content-addressed store.
+pub fn farm_cas_put(farm: u64, data: [u8]) -> BaHash32 needs { BakuFarm } fails { BaError } {
+    let hash = BaHash32 { bytes: [0u8; 32] }
+    let opt: Option<[u8]> = if data.len == 0u64 {
+        Option.None
+    } else {
+        Option.Some { value: data }
+    }
+    farm_expect_ok(BakuFarm.ba_farm_cas_put(farm, opt, std.ffi.CSize.from_u64(data.len), mut hash))?
+    hash
+}
+
+/// Check whether a 32-byte BLAKE3 digest is present locally or across the farm mesh.
+pub fn farm_cas_has(farm: u64, hash: BaHash32) -> bool needs { BakuFarm } fails { BaError } {
+    let hashes: [BaHash32; 1] = [hash]
+    let present: u32 = 0u32
+    farm_expect_ok(BakuFarm.ba_farm_cas_has(farm, hashes, mut present))?
+    present != 0u32
+}
+
+/// Fetch and BLAKE3-verify a binary payload from local or remote mesh CAS.
+pub fn farm_cas_get(farm: u64, hash: BaHash32) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let hashes: [BaHash32; 1] = [hash]
+    let raw: BaBytes = empty_ba_bytes()
+    farm_expect_ok(BakuFarm.ba_farm_cas_get(farm, hashes, mut raw))?
+    take_ba_bytes(mut raw)?
+}
+
+/// List pods for a configured cloud provider (or `None` for all configured providers).
+pub fn farm_cloud_list_pods(farm: u64, provider: Option<std.ffi.CStr>) -> std.Vec<FarmCloudPod> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let ptr_opt: Option<std.ffi.MutPtr<BaFarmCloudPod>> = Option.None
+    let count_c: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    farm_expect_ok(BakuFarm.ba_farm_cloud_list_pods(farm, provider, mut ptr_opt, mut count_c))?
+    let n: u64 = count_c.to_u64()
+    let out = std.Vec.with_capacity<FarmCloudPod>(n)
+    if ptr_opt is .Some(base) {
+        let stride: u64 = std.mem.size_of<BaFarmCloudPod>()
+        let i: u64 = 0u64
+        while i < n {
+            let addr: u64 = base.raw() + i * stride
+            let words = std.ffi.Ptr.from_raw<u64>(addr)
+            let u32s = std.ffi.Ptr.from_raw<u32>(addr)
+            let peer_hash = std.ffi.Ptr.from_raw<BaHash32>(addr + 80u64).read()
+            out.push(FarmCloudPod {
+                pod_id: read_c_utf8_addr(words.read_at(0u64))
+                provider: read_c_utf8_addr(words.read_at(1u64))
+                name: read_c_utf8_addr(words.read_at(2u64))
+                gpu_sku: read_c_utf8_addr(words.read_at(3u64))
+                r#region: read_c_utf8_addr(words.read_at(4u64))
+                network_volume_id: read_c_utf8_addr(words.read_at(5u64))
+                worker_image: read_c_utf8_addr(words.read_at(6u64))
+                gpu_count: u32s.read_at(14u64)
+                state: u32s.read_at(15u64)
+                rate_micro_usd_hr: words.read_at(8u64)
+                uptime_s: words.read_at(9u64)
+                peer_id: peer_hash
+            })
+            i = i + 1u64
+        }
+    }
+    farm_expect_ok(BakuFarm.ba_farm_cloud_pods_free(ptr_opt, count_c))?
+    out
+}
+
+/// Scale/spawn cloud worker pods according to `scale_desc`.
+pub fn farm_cloud_scale(farm: u64, scale_desc: BaFarmCloudScaleDesc) needs { BakuFarm } fails { BaError } {
+    let descs: [BaFarmCloudScaleDesc; 1] = [scale_desc.clone()]
+    farm_expect_ok(BakuFarm.ba_farm_cloud_scale(farm, descs))?
+}
+
+/// Terminate one cloud pod (`Some(pod_id)`) or all pods (`None`).
+pub fn farm_cloud_terminate(farm: u64,
+                            provider: Option<std.ffi.CStr>,
+                            pod_id: Option<std.ffi.CStr>) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_cloud_terminate(farm, provider, pod_id))?
+}

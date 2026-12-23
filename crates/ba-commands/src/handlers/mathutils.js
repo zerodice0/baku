@@ -252,12 +252,19 @@ class __Matrix {
     m[0] = c + x * x * t; m[1] = y * x * t + z * s; m[2] = z * x * t - y * s; m[n] = x * y * t - z * s; m[n + 1] = c + y * y * t; m[n + 2] = z * y * t + x * s;
     m[2 * n] = x * z * t + y * s; m[2 * n + 1] = y * z * t - x * s; m[2 * n + 2] = c + z * z * t; return __Matrix.of(m, n);
   }
+  /* bpy scales the upper 3x3 only (a 4x4 keeps w at 1), along any axis vector. */
   static Scale(factor, size, axis) {
-    const n = size === undefined ? 4 : size | 0, m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1;
+    const n = size === undefined ? 4 : size | 0, d = Math.min(n, 3), m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1;
     if (axis === undefined || axis === null) {
-      if (typeof factor === "number") { for (let i = 0; i < n; i++) m[n * i + i] = factor; }
+      if (typeof factor === "number") { for (let i = 0; i < d; i++) m[n * i + i] = factor; }
       else { const s = __seq(factor); for (let i = 0; i < n && i < s.length; i++) m[n * i + i] = s[i]; }
-    } else { const i = typeof axis === "string" ? __AXES[axis.toUpperCase()] : axis | 0; if (i === undefined) throw new TypeError("mathutils: Matrix.Scale(): bad axis '" + axis + "'"); m[n * i + i] = typeof factor === "number" ? factor : __seq(factor)[i]; }
+    } else if (typeof axis === "string" || typeof axis === "number") {
+      const i = typeof axis === "string" ? __AXES[axis.toUpperCase()] : axis | 0; if (i === undefined) throw new TypeError("mathutils: Matrix.Scale(): bad axis '" + axis + "'"); m[n * i + i] = typeof factor === "number" ? factor : __seq(factor)[i];
+    } else {
+      if (typeof factor !== "number") throw new TypeError("mathutils: Matrix.Scale(): an axis vector takes a number factor");
+      const v = __seq(axis); let l = 0; for (let i = 0; i < d; i++) l += v[i] * v[i];
+      for (let c = 0; c < d; c++) for (let row = 0; row < d; row++) m[n * c + row] += (factor - 1) * v[c] * v[row] / l;
+    }
     return __Matrix.of(m, n);
   }
   static LocRotScale(loc, rot, scale) {

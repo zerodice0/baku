@@ -122,8 +122,11 @@ patched scene transfers and their timings.
 
 Inside scripts use `await ba.render.frame(...)` or `await ba.render.sequence(...)`.
 Raw `render.render` and `render.opengl` are refused in GPU-enabled sessions.
-Isolated bakes return internal image pixels. Vertex colours, external
-destinations and dirty tiled images cannot be transferred and are refused.
+Isolated bakes return internal image pixels. External destinations and
+dirty tiled images cannot be transferred and are refused.
+`bpy.ops.object.bake({target: 'VERTEX_COLORS'})` bakes to the active colour
+attribute of each selected mesh, without a UV map or an image. Modifiers that
+change the faces must be applied first, and normals are baked in object space.
 The renderer checks size and modification time for external inputs,
 including image sequences, movie files, UDIM tiles, volumes and disk
 caches. Reload or reopen files that change on disk. Inputs that cannot

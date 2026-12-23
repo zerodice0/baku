@@ -337,8 +337,8 @@ fn a_gpu_worker_failure_and_cancel_never_touch_the_author() {
         "const i=D.images.get('Baked');return [i.pixels[0],i.pixels[1],i.pixels[2],i.is_dirty]"}),
     );
     assert_eq!(readback["result"], json!([0.5, 0.5, 1, true]));
-    // Omitting the operator target must not let a vertex-colour
-    // bake report success while only image data comes back.
+    // A colour attribute bake that only the scene asks for must not
+    // report success after baking the image instead.
     let refused = client
         .call(
             "script.run",
@@ -348,7 +348,10 @@ fn a_gpu_worker_failure_and_cancel_never_touch_the_author() {
     "#}),
         )
         .unwrap_err();
-    assert!(refused.to_string().contains("VERTEX_COLORS"), "{refused:?}");
+    assert!(
+        refused.to_string().contains("no active colour attribute"),
+        "{refused:?}"
+    );
     assert_eq!(manager.liveness(SESSION).unwrap().pid(), Some(author));
 }
 

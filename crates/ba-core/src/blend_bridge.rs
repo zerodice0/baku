@@ -7,11 +7,14 @@ mod constraints;
 mod coordinates;
 mod corner_uv;
 mod eval;
+mod eval_plan;
 mod generated;
 mod geometry;
 mod groups;
 mod image;
 pub use image::texture;
+pub use geometry::smooth_by_angle;
+pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
 mod ramp;
@@ -39,6 +42,22 @@ use std::{
     sync::Arc,
 };
 
+pub use surface::world_settings::{SceneColorSettings, extract_color_settings};
+
+/// Evaluated polygon topology preserved alongside BSG1 triangles so wireframe
+/// and workbench preview rasters ink authored polygon boundaries (quads and
+/// n-gons) without internal triangulation diagonals.
+#[derive(Clone, Debug)]
+pub struct PreviewPolygons {
+    pub vertex_count: usize,
+    pub face_offsets: Vec<i32>,
+    pub corner_verts: Vec<i32>,
+    pub sharp_face: Vec<bool>,
+    pub material_indices: Vec<i32>,
+}
+
+pub type PreviewPolygonMap = Arc<HashMap<Id, Arc<PreviewPolygons>>>;
+
 pub struct LoadedBlend {
     pub revision: u64,
     pub sidecar: BlendSidecar,
@@ -50,6 +69,7 @@ pub struct BlendSidecar {
     document_id: Id,
     original: Arc<Snapshot>,
     warnings: Vec<String>,
+    polygons: PreviewPolygonMap,
 }
 
 impl BlendSidecar {
@@ -76,6 +96,7 @@ impl BlendSidecar {
             document_id,
             original,
             warnings: Vec::new(),
+            polygons: Arc::new(HashMap::new()),
         }
     }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
@@ -86,7 +107,31 @@ impl BlendSidecar {
             document_id: self.document_id,
             original,
             warnings,
+            polygons: Arc::clone(&self.polygons),
         }
+    }
+    /// Share the parsed SDNA stream while updating the evaluated snapshot and
+    /// evaluated polygon topology map.
+    pub(crate) fn with_original_and_polygons(
+        &self,
+        original: Arc<Snapshot>,
+        warnings: Vec<String>,
+        polygons: PreviewPolygonMap,
+    ) -> Self {
+        Self {
+            blend: Arc::clone(&self.blend),
+            namespace: self.namespace,
+            document_id: self.document_id,
+            original,
+            warnings,
+            polygons,
+        }
+    }
+    pub fn polygons(&self, id: Id) -> Option<&PreviewPolygons> {
+        self.polygons.get(&id).map(Arc::as_ref)
+    }
+    pub(crate) fn polygons_map(&self) -> PreviewPolygonMap {
+        Arc::clone(&self.polygons)
     }
     pub fn blend(&self) -> &Blend<'static> {
         &self.blend
@@ -201,6 +246,7 @@ pub(crate) fn install_blend(
         None,
     )?;
     let warnings = lowered.warnings;
+    let polygons = Arc::new(lowered.polygons);
     let snapshot = lowered.scene.build()?;
     let original = store.install(base, snapshot)?;
     Ok(LoadedBlend {
@@ -211,6 +257,7 @@ pub(crate) fn install_blend(
             document_id,
             original,
             warnings,
+            polygons,
         },
     })
 }
@@ -540,6 +587,14 @@ impl EvalCache {
             .unwrap_or_else(|error| error.into_inner())
             .last = None;
     }
+    pub(crate) fn adt_owners_for_rev(&self, authored_rev: u64) -> Option<Vec<([u8; 2], u64)>> {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let last = guard.last.as_ref()?;
+        if last.authored_rev == Some(authored_rev) {
+            return last.plan.as_ref().map(|p| p.adt_owners.clone());
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -568,6 +623,7 @@ fn shrink_cached_mesh(mut mesh: graph::Mesh) -> graph::Mesh {
 }
 
 struct CachedLower {
+    authored_rev: Option<u64>,
     non_scene_hash: [u8; 32],
     geometry_assets_hash: [u8; 32],
     materials_hash: [u8; 32],
@@ -581,10 +637,13 @@ struct CachedLower {
     evaluation: ba_blend::scene::InstanceMode,
     /// Scene metadata with `meshes` empty; `meshes` is the sole decoded copy.
     base_scene: Scene,
+    snapshot: Option<Arc<Snapshot>>,
+    plan: Option<eval_plan::DependencyPlan>,
     skins_hash: [u8; 32],
     worlds_hash: [u8; 32],
     has_time_mods: bool,
     meshes: HashMap<Id, CachedMesh>,
+    polygons: PreviewPolygonMap,
     cages: HashMap<Id, Vec<[f32; 3]>>,
     axes: HashMap<Id, usize>,
     warnings: Vec<String>,
@@ -594,6 +653,8 @@ impl CachedLower {
     #[allow(clippy::too_many_arguments)]
     fn from_lowered(
         lowered: LoweredScene,
+        authored_rev: Option<u64>,
+        snapshot: Option<Arc<Snapshot>>,
         non_scene_hash: [u8; 32],
         geometry_assets_hash: [u8; 32],
         materials_hash: [u8; 32],
@@ -612,8 +673,11 @@ impl CachedLower {
             worlds_hash,
             has_time_mods,
             mesh_meta,
+            mut polygons,
             cage_updates,
             axes,
+            plan,
+            reused_mesh_ids: _,
             warnings,
         } = lowered;
         let meshes: HashMap<Id, CachedMesh> = std::mem::take(&mut scene.meshes)
@@ -635,7 +699,9 @@ impl CachedLower {
             .filter_map(|(id, cage)| cage.map(|cage| (id, cage)))
             .collect();
         cages.retain(|id, _| meshes.contains_key(id));
+        polygons.retain(|id, _| meshes.contains_key(id));
         Self {
+            authored_rev,
             non_scene_hash,
             geometry_assets_hash,
             materials_hash,
@@ -648,10 +714,13 @@ impl CachedLower {
             subframe_bits,
             evaluation,
             base_scene: scene,
+            snapshot,
+            plan,
             skins_hash,
             worlds_hash,
             has_time_mods,
             meshes,
+            polygons: Arc::new(polygons),
             cages,
             axes: axes.unwrap_or_default(),
             warnings,
@@ -670,6 +739,7 @@ impl CachedLower {
 
 struct CachedReuse<'a> {
     meshes: &'a HashMap<Id, CachedMesh>,
+    polygons: &'a HashMap<Id, Arc<PreviewPolygons>>,
     cages: &'a HashMap<Id, Vec<[f32; 3]>>,
     axes: &'a HashMap<Id, usize>,
 }
@@ -680,8 +750,11 @@ struct LoweredScene {
     worlds_hash: [u8; 32],
     has_time_mods: bool,
     mesh_meta: HashMap<Id, (u64, bool)>,
+    polygons: HashMap<Id, Arc<PreviewPolygons>>,
     cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)>,
     axes: Option<HashMap<Id, usize>>,
+    plan: Option<eval_plan::DependencyPlan>,
+    reused_mesh_ids: HashSet<Id>,
     warnings: Vec<String>,
 }
 
@@ -753,90 +826,9 @@ fn hash_block(hasher: &mut blake3::Hasher, block: &ba_blend::Block, payload: &[u
     hasher.update(payload);
 }
 
-fn full_non_scene_hash(blend: &Blend<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    let mut owner = [0u8; 4];
-    for block in blend.blocks() {
-        if block.code != *b"DATA" {
-            owner = block.code;
-        }
-        if matches!(
-            &owner,
-            b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
-        ) {
-            continue;
-        }
-        hash_block(&mut hasher, block, blend.payload(block));
-    }
-    *hasher.finalize().as_bytes()
-}
-
 const CHANNEL_PATCHABLE: [&[u8; 4]; 6] = [
     b"OB\0\0", b"CA\0\0", b"LA\0\0", b"MA\0\0", b"WO\0\0", b"NT\0\0",
 ];
-
-fn geometry_assets_hash(blend: &Blend<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(blend.blocks().len() as u64).to_le_bytes());
-    let mut owner = [0u8; 4];
-    let mut identities = Vec::new();
-    for block in blend.blocks() {
-        let is_id = block.code != *b"DATA";
-        if is_id {
-            owner = block.code;
-            if CHANNEL_PATCHABLE.contains(&&block.code) {
-                identities.push((block.code, block.old));
-            }
-        }
-        if matches!(
-            &owner,
-            b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
-        ) || (CHANNEL_PATCHABLE.contains(&&owner) && owner != *b"OB\0\0")
-        {
-            continue;
-        }
-        if is_id && CHANNEL_PATCHABLE.contains(&&block.code) {
-            continue;
-        }
-        hash_block(&mut hasher, block, blend.payload(block));
-    }
-    hasher.update(&(identities.len() as u64).to_le_bytes());
-    for (code, old) in identities {
-        hasher.update(&code);
-        hasher.update(&old.to_le_bytes());
-    }
-    *hasher.finalize().as_bytes()
-}
-
-fn materials_hash(blend: &Blend<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    let mut owner = [0u8; 4];
-    for block in blend.blocks() {
-        if block.code != *b"DATA" {
-            owner = block.code;
-        }
-        if !matches!(&owner, b"MA\0\0" | b"NT\0\0") {
-            continue;
-        }
-        hash_block(&mut hasher, block, blend.payload(block));
-    }
-    *hasher.finalize().as_bytes()
-}
-
-fn world_hash(blend: &Blend<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    let mut owner = [0u8; 4];
-    for block in blend.blocks() {
-        if block.code != *b"DATA" {
-            owner = block.code;
-        }
-        if !matches!(&owner, b"WO\0\0") {
-            continue;
-        }
-        hash_block(&mut hasher, block, blend.payload(block));
-    }
-    *hasher.finalize().as_bytes()
-}
 
 fn world_is_animated(blend: &Blend<'_>) -> bool {
     ["WO", "NT"]
@@ -890,56 +882,7 @@ fn excluded_scene_data(scene: ba_blend::Value<'_>) -> HashSet<u64> {
     out
 }
 
-fn scene_struct_hash(blend: &Blend<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&blend.header().version.to_le_bytes());
-    if let Some(glob) = blend.ids("GLOB").next() {
-        hasher.update(&glob.ptr("curscene").to_le_bytes());
-        hasher.update(&glob.ptr("cur_view_layer").to_le_bytes());
-        hasher.update(&glob.int("subversion").to_le_bytes());
-    }
-    let source = source_scene(blend);
-    if let Some(scene) = source {
-        hasher.update(&scene.old().to_le_bytes());
-        for field in ["world", "master_collection", "toolsettings", "adt"] {
-            hasher.update(&scene.ptr(field).to_le_bytes());
-        }
-        for field in [
-            "view_layers.first",
-            "view_layers.last",
-            "base.first",
-            "base.last",
-        ] {
-            hasher.update(&scene.ptr(field).to_le_bytes());
-        }
-        if let Some(render) = scene.field("r") {
-            hasher.update(&render.int("mode").to_le_bytes());
-            hasher.update(&render.float("blurfac").to_bits().to_le_bytes());
-            hasher.update(&render.int("motion_blur_position").to_le_bytes());
-            hasher.update(&render.int("alphamode").to_le_bytes());
-            hasher.update(&render.int("actlay").to_le_bytes());
-            hasher.update(
-                &render
-                    .float("simplify_particles_render")
-                    .to_bits()
-                    .to_le_bytes(),
-            );
-        }
-        let excluded = excluded_scene_data(scene);
-        let mut in_scene = false;
-        for block in blend.blocks() {
-            if block.code != *b"DATA" {
-                in_scene = block.code == *b"SC\0\0" && block.old == scene.old();
-                continue;
-            }
-            if !in_scene || excluded.contains(&block.old) {
-                continue;
-            }
-            hash_block(&mut hasher, block, blend.payload(block));
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
+
 
 fn scene_frame(blend: &Blend<'_>) -> (i32, f32) {
     let Some(scene) = source_scene(blend) else {
@@ -1296,13 +1239,30 @@ fn hash_id_and_owned_data(
     }
 }
 
-fn materials_fingerprint(blend: &Blend<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    let mut seen = HashSet::new();
+fn material_fingerprints(blend: &Blend<'_>, namespace: Id) -> HashMap<Id, [u8; 32]> {
+    let mut out = HashMap::new();
     for material in blend.ids("MA") {
+        let mut hasher = blake3::Hasher::new();
+        let mut seen = HashSet::new();
         hash_id_and_owned_data(&mut hasher, blend, material.old(), &mut seen);
+        out.insert(key(namespace, b"MA", material.old()), *hasher.finalize().as_bytes());
     }
-    *hasher.finalize().as_bytes()
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn simplify_subdiv_cap(blend: &Blend<'_>) -> Option<u32> {
+    let scene = source_scene(blend)?;
+    if scene.int("r.mode") & (1 << 24) == 0 {
+        return None;
+    }
+    let field = if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+        "r.simplify_subsurf_render"
+    } else {
+        "r.simplify_subsurf"
+    };
+    let cap = scene.field(field).map_or(0, |v| v.int("")).max(0);
+    Some(cap.min(i64::from(u32::MAX)) as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1316,15 +1276,25 @@ fn mesh_input_hash(
     worlds: &HashMap<u64, Mat4>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     poses: &HashMap<u64, rigs::Pose>,
-    materials_hash: &[u8; 32],
+    material_fps: &HashMap<Id, [u8; 32]>,
 ) -> (u64, bool) {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&id);
+    if let Some(cap) = simplify_subdiv_cap(blend) {
+        hasher.update(&[1u8]);
+        hasher.update(&cap.to_le_bytes());
+    } else {
+        hasher.update(&[0u8]);
+    }
     hasher.update(&mesh_old.to_le_bytes());
     for slot in slots {
         hasher.update(slot);
+        if let Some(fp) = material_fps.get(slot) {
+            hasher.update(fp);
+        } else {
+            hasher.update(&[0u8; 32]);
+        }
     }
-    hasher.update(materials_hash);
     let mut seen = HashSet::new();
     hash_id_and_owned_data(&mut hasher, blend, mesh_old, &mut seen);
     let mut frame_sensitive = mesh_key_animated(blend, mesh_old);
@@ -1420,6 +1390,8 @@ fn scene_pose(
         skins,
         poses,
         linked,
+        cache_meshes,
+        ..
     } = rigs::evaluate(blend, dir, &objects, frame);
     let mut probe = Scene::default();
     for object in &objects {
@@ -1459,7 +1431,7 @@ fn scene_pose(
     (
         hash_worlds(&worlds, &probe.entities, &objects, namespace),
         hash_skins(&skins, &poses),
-        !linked.is_empty(),
+        !linked.is_empty() || !cache_meshes.is_empty(),
     )
 }
 
@@ -2012,7 +1984,10 @@ fn lower_impl(
         skins,
         poses,
         linked,
+        cache_meshes,
+        cache_warnings,
     } = rigs::evaluate(blend, dir, &objects, frame);
+    warnings.extend(cache_warnings);
     // Resolve instance bindings first. Decode one source mesh at a time,
     // sharing its polygon buffers across all object material overrides.
     let mut bindings = HashMap::<u64, BTreeMap<Id, Vec<Id>>>::new();
@@ -2136,7 +2111,8 @@ fn lower_impl(
         let l = lower_light_with_context(blend, id, l_data, pose, &mut scene, dir, &mut warnings)?;
         scene.lights.insert(id, l);
     }
-    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let nodes_context =
+        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;
@@ -2237,13 +2213,15 @@ fn lower_impl(
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     let mut remaining = usize::MAX;
     let mut mesh_meta: HashMap<Id, (u64, bool)> = HashMap::new();
+    let mut polygons: HashMap<Id, Arc<PreviewPolygons>> = HashMap::new();
     let mut cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)> = Vec::new();
-    let materials_hash = if collect_cache || reuse.is_some() {
-        materials_fingerprint(blend)
+    let material_fps = if collect_cache || reuse.is_some() {
+        material_fingerprints(blend, namespace)
     } else {
-        [0u8; 32]
+        HashMap::new()
     };
     let mut used_meshes = HashSet::new();
+    let mut reused_mesh_ids = HashSet::new();
     let linked_meshes: Vec<_> = linked.into_values().collect();
     let mesh_sources = blend
         .ids("ME")
@@ -2273,7 +2251,7 @@ fn lower_impl(
                     &worlds,
                     &skins,
                     &poses,
-                    &materials_hash,
+                    &material_fps,
                 )
             } else {
                 (0, false)
@@ -2293,10 +2271,14 @@ fn lower_impl(
                     .meshes
                     .entry(binding_id)
                     .or_insert_with(|| cached_mesh.mesh.clone());
+                if let Some(poly) = cached.polygons.get(&binding_id) {
+                    polygons.insert(binding_id, Arc::clone(poly));
+                }
                 if collect_cache {
                     mesh_meta.insert(binding_id, (input_hash, true));
                 }
                 used_meshes.insert(binding_id);
+                reused_mesh_ids.insert(binding_id);
                 continue;
             }
             pending.push((id, slots, owner, input_hash, frame_sensitive));
@@ -2455,6 +2437,20 @@ fn lower_impl(
                     ));
                 }
             }
+            if color_source.positions.len() == lowered.positions.len()
+                && color_source.face_offsets.len() >= 2
+            {
+                polygons.insert(
+                    id,
+                    Arc::new(PreviewPolygons {
+                        vertex_count: color_source.positions.len(),
+                        face_offsets: color_source.face_offsets.clone(),
+                        corner_verts: color_source.corner_verts.clone(),
+                        sharp_face: color_source.sharp_face.clone(),
+                        material_indices: color_source.material_indices.clone(),
+                    }),
+                );
+            }
             scene.meshes.insert(id, lowered);
             used_meshes.insert(id);
         }
@@ -2606,38 +2602,118 @@ fn lower_impl(
                 .or_insert(bytes);
         }
     }
+    polygons.retain(|id, _| used_meshes.contains(id));
+    let plan = if collect_cache {
+        Some(eval_plan::DependencyPlan::analyze(
+            blend,
+            &objects,
+            &worlds,
+            &scene,
+            membership,
+            namespace,
+        ))
+    } else {
+        None
+    };
     Ok(LoweredScene {
         scene,
         skins_hash,
         worlds_hash,
         has_time_mods,
         mesh_meta,
+        polygons,
         cage_updates,
         axes: recompute_axes.then_some(axes),
+        plan,
+        reused_mesh_ids,
         warnings,
     })
 }
 
-fn lower_cached(
+fn build_snapshot_reusing(
+    mut scene: Scene,
+    prev_snapshot: Option<&Snapshot>,
+    reused_mesh_ids: &HashSet<Id>,
+) -> Result<Arc<Snapshot>> {
+    if let Some(prev) = prev_snapshot
+        && !reused_mesh_ids.is_empty()
+        && let Ok(prev_geom) = prev.directory_hashes(prev.root_record().geometry)
+    {
+        let mut reused_meshes = BTreeMap::new();
+        for &id in reused_mesh_ids {
+            if let Some(&h) = prev_geom.get(&id) {
+                reused_meshes.insert(id, h);
+                scene.meshes.remove(&id);
+            }
+        }
+        if !reused_meshes.is_empty() {
+            return Ok(Arc::new(scene.build_incremental(
+                prev,
+                &reused_meshes,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )?));
+        }
+    }
+    Ok(Arc::new(scene.build()?))
+}
+
+fn lower_cached_snapshot(
     blend: &Blend<'_>,
     document_id: Id,
     namespace: Id,
     dir: &Path,
     cache: Option<&EvalCache>,
-) -> Result<(Scene, Vec<String>)> {
+    authored_rev: Option<u64>,
+) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
     let Some(cache) = cache else {
         let lowered = lower_impl(blend, document_id, namespace, dir, None, None, false, false, None)?;
-        return Ok((lowered.scene, lowered.warnings));
+        return Ok((
+            Arc::new(lowered.scene.build()?),
+            lowered.warnings,
+            Arc::new(lowered.polygons),
+        ));
     };
     let evaluation = blend.evaluation();
-    let non_scene = full_non_scene_hash(blend);
-    let geometry_assets = geometry_assets_hash(blend);
-    let materials = materials_hash(blend);
-    let world = world_hash(blend);
-    let world_animated = world_is_animated(blend);
-    let scene_struct = scene_struct_hash(blend);
     let (frame_bits, subframe_bits) = frame_bits(blend);
     let mut guard = cache.0.lock().unwrap_or_else(|error| error.into_inner());
+
+    // Ultra-fast incremental frame-only path when `authored_rev` matches:
+    // zero full-file hashing, zero static-object decoding, zero static-mesh cloning/hashing.
+    if authored_rev.is_some()
+        && let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut)
+        && cached.authored_rev == authored_rev
+        && cached.dir.as_path() == dir
+        && cached.namespace == namespace
+        && cached.document_id == document_id
+        && cached.evaluation == evaluation
+    {
+        if cached.frame_bits == frame_bits
+            && cached.subframe_bits == subframe_bits
+            && let Some(snap) = cached.snapshot.as_ref()
+        {
+            let snap = Arc::clone(snap);
+            let warnings = cached.warnings.clone();
+            let polygons = Arc::clone(&cached.polygons);
+            guard.hits += 1;
+            return Ok((snap, warnings, polygons));
+        }
+        if let Some((snap, warnings, polygons)) =
+            eval_plan::lower_frame_incremental(blend, dir, namespace, document_id, cached)?
+        {
+            guard.hits += 1;
+            return Ok((snap, warnings, polygons));
+        }
+    }
+
+    let hashes = eval_plan::BlendHashes::compute(blend);
+    let non_scene = hashes.non_scene;
+    let geometry_assets = hashes.geometry_assets;
+    let materials = hashes.materials;
+    let world = hashes.world;
+    let world_animated = world_is_animated(blend);
+    let scene_struct = hashes.scene_struct;
+
     let identity_matches = |last: &CachedLower| {
         last.scene_struct_hash == scene_struct
             && last.dir.as_path() == dir
@@ -2657,6 +2733,7 @@ fn lower_cached(
         });
     if !exact && !reusable {
         let previous = guard.last.clone();
+        let prev_snapshot = previous.as_ref().and_then(|p| p.snapshot.clone());
         let lowered = match previous.as_deref() {
             Some(last)
                 if last.namespace == namespace
@@ -2666,6 +2743,7 @@ fn lower_cached(
             {
                 let reuse = CachedReuse {
                     meshes: &last.meshes,
+                    polygons: &last.polygons,
                     cages: &last.cages,
                     axes: &last.axes,
                 };
@@ -2685,8 +2763,11 @@ fn lower_cached(
         };
         drop(previous);
         guard.last = None;
+        let reused_mesh_ids = lowered.reused_mesh_ids.clone();
         let cached = CachedLower::from_lowered(
             lowered,
+            authored_rev,
+            None,
             non_scene,
             geometry_assets,
             materials,
@@ -2700,65 +2781,90 @@ fn lower_cached(
             evaluation,
         );
         let warnings = cached.warnings.clone();
+        let polygons = Arc::clone(&cached.polygons);
+        let scene_for_build = cached.scene_with_meshes(cached.base_scene.clone());
+        let snap = build_snapshot_reusing(
+            scene_for_build,
+            prev_snapshot.as_deref(),
+            &reused_mesh_ids,
+        )?;
+        let mut cached = cached;
+        cached.snapshot = Some(Arc::clone(&snap));
         guard.last = Some(Arc::new(cached));
         guard.misses += 1;
-        let cached = guard.last.as_ref().unwrap();
-        return Ok((cached.scene_with_meshes(cached.base_scene.clone()), warnings));
+        return Ok((snap, warnings, polygons));
     }
     if exact {
         let last = Arc::clone(guard.last.as_ref().unwrap());
+        let prev_snap = last.snapshot.clone();
+        let all_mesh_ids: HashSet<Id> = last.meshes.keys().copied().collect();
         if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits {
-            let scene = last.scene_with_meshes(refresh_scene(
+            let refreshed = refresh_scene(
                 blend,
                 &last.base_scene,
                 dir,
                 namespace,
                 document_id,
                 false,
-            )?);
+            )?;
             let warnings = last.warnings.clone();
+            let polygons = Arc::clone(&last.polygons);
+            let scene_for_build = last.scene_with_meshes(refreshed);
+            let snap =
+                build_snapshot_reusing(scene_for_build, prev_snap.as_deref(), &all_mesh_ids)?;
+            drop(last);
+            if let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut) {
+                cached.authored_rev = authored_rev;
+                cached.snapshot = Some(Arc::clone(&snap));
+            }
             guard.hits += 1;
-            return Ok((scene, warnings));
+            return Ok((snap, warnings, polygons));
         }
         if !last.has_time_mods {
             let (frame, subframe) = scene_frame(blend);
             let (worlds_hash, skins_hash, linked) =
                 scene_pose(blend, dir, namespace, frame as f32 + subframe);
             if worlds_hash == last.worlds_hash && skins_hash == last.skins_hash && !linked {
-                let scene = last.scene_with_meshes(refresh_scene(
+                let refreshed = refresh_scene(
                     blend,
                     &last.base_scene,
                     dir,
                     namespace,
                     document_id,
                     true,
-                )?);
+                )?;
                 let warnings = last.warnings.clone();
+                let polygons = Arc::clone(&last.polygons);
+                let scene_for_build = last.scene_with_meshes(refreshed.clone());
+                let snap =
+                    build_snapshot_reusing(scene_for_build, prev_snap.as_deref(), &all_mesh_ids)?;
                 drop(last);
                 if let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut) {
+                    cached.authored_rev = authored_rev;
+                    cached.snapshot = Some(Arc::clone(&snap));
                     cached.frame_bits = frame_bits;
                     cached.subframe_bits = subframe_bits;
-                    cached.base_scene.document_id = scene.document_id;
-                    cached.base_scene.scene_id = scene.scene_id;
-                    cached.base_scene.frame = scene.frame;
-                    cached.base_scene.subframe = scene.subframe;
-                    cached.base_scene.fps = scene.fps;
-                    cached.base_scene.render = scene.render.clone();
-                    cached.base_scene.color = scene.color.clone();
-                    cached.base_scene.provenance = scene.provenance.clone();
+                    cached.base_scene.document_id = refreshed.document_id;
+                    cached.base_scene.scene_id = refreshed.scene_id;
+                    cached.base_scene.frame = refreshed.frame;
+                    cached.base_scene.subframe = refreshed.subframe;
+                    cached.base_scene.fps = refreshed.fps;
+                    cached.base_scene.render = refreshed.render.clone();
+                    cached.base_scene.color = refreshed.color.clone();
+                    cached.base_scene.provenance = refreshed.provenance.clone();
                     cached
                         .base_scene
                         .assets
                         .0
                         .retain(|_, data| !is_refresh_settings_asset(data));
-                    for (id, data) in &scene.assets.0 {
+                    for (id, data) in &refreshed.assets.0 {
                         if is_refresh_settings_asset(data.as_slice()) {
                             cached.base_scene.assets.0.insert(*id, data.clone());
                         }
                     }
                 }
                 guard.hits += 1;
-                return Ok((scene, warnings));
+                return Ok((snap, warnings, polygons));
             }
         }
         drop(last);
@@ -2777,6 +2883,7 @@ fn lower_cached(
     } else {
         Vec::new()
     };
+    let prev_snapshot = guard.last.as_ref().and_then(|l| l.snapshot.clone());
     let result = {
         let cached = guard
             .last
@@ -2786,6 +2893,7 @@ fn lower_cached(
         let seed = std::mem::take(&mut cached.base_scene);
         let reuse = CachedReuse {
             meshes: &cached.meshes,
+            polygons: &cached.polygons,
             cages: &cached.cages,
             axes: &cached.axes,
         };
@@ -2814,6 +2922,7 @@ fn lower_cached(
             warnings.push(warning.clone());
         }
     }
+    let reused_mesh_ids = std::mem::take(&mut lowered.reused_mesh_ids);
     let cached = guard
         .last
         .as_mut()
@@ -2836,6 +2945,8 @@ fn lower_cached(
         .collect();
     cached.base_scene = lowered.scene;
     cached.base_scene.meshes.clear();
+    cached.authored_rev = authored_rev;
+    cached.plan = lowered.plan;
     cached.non_scene_hash = non_scene;
     cached.geometry_assets_hash = geometry_assets;
     cached.materials_hash = materials;
@@ -2858,12 +2969,17 @@ fn lower_cached(
         }
     }
     cached.cages.retain(|id, _| cached.meshes.contains_key(id));
+    lowered.polygons.retain(|id, _| cached.meshes.contains_key(id));
+    cached.polygons = Arc::new(lowered.polygons);
     if let Some(axes) = lowered.axes {
         cached.axes = axes;
     }
+    let scene_for_build = cached.scene_with_meshes(cached.base_scene.clone());
+    let snap = build_snapshot_reusing(scene_for_build, prev_snapshot.as_deref(), &reused_mesh_ids)?;
+    cached.snapshot = Some(Arc::clone(&snap));
+    let polygons = Arc::clone(&cached.polygons);
     guard.hits += 1;
-    let cached = guard.last.as_ref().unwrap();
-    Ok((cached.scene_with_meshes(cached.base_scene.clone()), warnings))
+    Ok((snap, warnings, polygons))
 }
 
 pub fn lower_existing_blend_cached(
@@ -2873,8 +2989,31 @@ pub fn lower_existing_blend_cached(
     document_id: Id,
     cache: Option<&EvalCache>,
 ) -> Result<(Arc<Snapshot>, Vec<String>)> {
-    let (scene, warnings) = lower_cached(blend, document_id, namespace, dir, cache)?;
-    Ok((Arc::new(scene.build()?), warnings))
+    let (snap, warnings, _polygons) =
+        lower_cached_snapshot(blend, document_id, namespace, dir, cache, None)?;
+    Ok((snap, warnings))
+}
+
+pub(crate) fn lower_existing_blend_cached_with_polygons_rev(
+    blend: &Blend<'_>,
+    dir: &Path,
+    namespace: Id,
+    document_id: Id,
+    cache: Option<&EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
+    lower_cached_snapshot(blend, document_id, namespace, dir, cache, authored_rev)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lower_existing_blend_cached_with_polygons(
+    blend: &Blend<'_>,
+    dir: &Path,
+    namespace: Id,
+    document_id: Id,
+    cache: Option<&EvalCache>,
+) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
+    lower_cached_snapshot(blend, document_id, namespace, dir, cache, None)
 }
 
 pub fn load_blend_bytes_cached(
@@ -2885,7 +3024,7 @@ pub fn load_blend_bytes_cached(
     cache: Option<&EvalCache>,
 ) -> Result<LoadedBlend> {
     let blend = Blend::from_reader(bytes, usize::MAX)?;
-    load_blend_cached(blend, dir, namespace, document_id, cache)
+    load_blend_cached_rev(blend, dir, namespace, document_id, cache, None)
 }
 
 pub(crate) fn load_blend_cached(
@@ -2895,9 +3034,26 @@ pub(crate) fn load_blend_cached(
     document_id: Option<Id>,
     cache: Option<&EvalCache>,
 ) -> Result<LoadedBlend> {
+    load_blend_cached_rev(blend, dir, namespace, document_id, cache, None)
+}
+
+pub(crate) fn load_blend_cached_rev(
+    blend: Blend<'static>,
+    dir: &Path,
+    namespace: Option<Id>,
+    document_id: Option<Id>,
+    cache: Option<&EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<LoadedBlend> {
     let (namespace, document_id) = derive_identity(&blend, namespace, document_id);
-    let (original, warnings) =
-        lower_existing_blend_cached(&blend, dir, namespace, document_id, cache)?;
+    let (original, warnings, polygons) = lower_existing_blend_cached_with_polygons_rev(
+        &blend,
+        dir,
+        namespace,
+        document_id,
+        cache,
+        authored_rev,
+    )?;
     let revision = original.revision();
     Ok(LoadedBlend {
         revision,
@@ -2907,6 +3063,7 @@ pub(crate) fn load_blend_cached(
             document_id,
             original,
             warnings,
+            polygons,
         },
     })
 }
@@ -3396,6 +3553,71 @@ fn studio_patches(file: &Blend<'_>, settings: &serde_json::Value) -> Result<Vec<
         });
     }
     Ok(patches)
+}
+
+/// Evaluate a single mesh object's active modifier stack and return its
+/// evaluated polygon mesh (preserving quads/ngons and attributes before BSG1
+/// triangulation). Returns `None` when the object is not a mesh or its stack
+/// cannot produce a polygon mesh.
+pub fn evaluate_polygon_mesh(
+    blend: &Blend<'_>,
+    dir: &Path,
+    object_old: u64,
+) -> Option<ba_blend::mesh::Mesh> {
+    let source = source_scene(blend);
+    let frame = source
+        .and_then(|sc| sc.field("r"))
+        .map_or(1.0, |r| r.int("cfra") as f32 + r.float("subframe"));
+    let mut objects: Vec<_> = blend.objects().collect();
+    let _ = animation::sample(blend, &mut objects, frame);
+    let rigs::Sample {
+        skins,
+        poses,
+        ..
+    } = rigs::evaluate(blend, dir, &objects, frame);
+    let mut worlds: HashMap<u64, Mat4> = HashMap::with_capacity(objects.len());
+    for o in &objects {
+        worlds.insert(o.old, matrix(world_transform(o)));
+    }
+    let owner = objects.iter().find(|o| o.old == object_old)?;
+    if owner.ty != ObjectType::Mesh || owner.data == 0 {
+        return None;
+    }
+    let mut mesh = blend.mesh(owner.data).ok()?;
+    let skin = skins.get(&owner.old).cloned();
+    if skin.is_none()
+        && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
+        && let Ok(positions) = shapes::positions(blend, &mesh, frame)
+    {
+        mesh.positions = positions;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+    }
+    let has_active = owner
+        .modifiers
+        .iter()
+        .any(|m| m.show_render && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM");
+    if !has_active {
+        return Some(mesh);
+    }
+    let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
+    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let mut remaining = 64_000_000usize;
+    let mut eval_cage = None;
+    let mut warnings = Vec::new();
+    let _ = eval::lower_in_with_cage_warnings(
+        blend,
+        &mut mesh,
+        owner,
+        &slots,
+        skin,
+        &mut remaining,
+        &nodes,
+        Some(&mut eval_cage),
+        &mut warnings,
+    )
+    .ok()?;
+    eval_cage
 }
 
 pub(crate) fn studio_settings(file: &Blend<'_>) -> Result<serde_json::Value> {

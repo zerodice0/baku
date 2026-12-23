@@ -261,6 +261,8 @@ const c = Color([0.5, 0.25, 0.125]);
 const hsv = [c.h, c.s, c.v];
 const linear = c.from_srgb_to_scene_linear();
 const scaled = Matrix.Scale([2, 3, 4], 4).toFlat();
+const uniform = Matrix.Scale(2, 4);
+const placed = Matrix.Translation([1.3, 0, 0]).matmul(uniform);
 return {
   lrs_translation: lrs.translation.toArray(),
   lrs_scale: [lrs.col(0).length, lrs.col(1).length, lrs.col(2).length],
@@ -274,6 +276,12 @@ return {
   hsv: hsv,
   linear: linear.toArray(),
   scaled: scaled,
+  uniform: uniform.toFlat(),
+  uniform_3x3: Matrix.Scale(2, 3).toFlat(),
+  placed: placed.translation.toArray(),
+  along_y: Matrix.Scale(2, 4, [0, 1, 0]).toFlat(),
+  along_diagonal: Matrix.Scale(3, 4, Vector([1, 1, 0])).toFlat(),
+  along_name: Matrix.Scale(2, 3, 'Z').toFlat(),
   rotation_3x3: Matrix.Rotation(Math.PI / 2, 3, 'X').to_3x3().toFlat(),
 };"#,
         );
@@ -321,6 +329,45 @@ return {
         for (i, want) in [(0, 2.0), (5, 3.0), (10, 4.0), (15, 1.0)] {
             assert!((scaled[i] - want).abs() < 1e-6, "scaled[{i}]: {out}");
         }
+        // A uniform 4x4 scale leaves the homogeneous w at 1, so a translation before it is kept.
+        assert_floats(
+            &out,
+            "uniform",
+            &[
+                2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            0.0,
+        );
+        assert_floats(
+            &out,
+            "uniform_3x3",
+            &[2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0],
+            0.0,
+        );
+        assert_floats(&out, "placed", &[1.3, 0.0, 0.0], 1e-6);
+        // An axis is a direction of any length, as an array or a Vector.
+        assert_floats(
+            &out,
+            "along_y",
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            0.0,
+        );
+        assert_floats(
+            &out,
+            "along_diagonal",
+            &[
+                2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            1e-6,
+        );
+        assert_floats(
+            &out,
+            "along_name",
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0],
+            0.0,
+        );
         assert_floats(
             &out,
             "rotation_3x3",

@@ -156,11 +156,15 @@ fn finish_render_job(
             }
         }
     }
+    let scene_path = settings["filepath"]
+        .as_str()
+        .and_then(ba_core::cam_sidecar::normalize_scene_path);
     let camera = if let Some(name) = state["camera"].as_str() {
         Some(super::warm::CameraMeta {
             name: name.to_owned(),
             source: "scene".into(),
             auto_selected: false,
+            scene_path,
         })
     } else {
         state["cameras"]
@@ -171,6 +175,7 @@ fn finish_render_job(
                 name: name.to_owned(),
                 source: "override".into(),
                 auto_selected: true,
+                scene_path,
             })
     };
     Ok((tmp, params, camera))

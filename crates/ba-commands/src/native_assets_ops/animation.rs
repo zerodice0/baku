@@ -1,24 +1,55 @@
 //! glTF skin nodes and sampled channels. Mesh positions are already in world
 //! space, so their nodes are either identity skins or relative object motion.
-use super::{deform::Deformations, scene::resource_name};
+use super::{deform::Deformations, gltf};
 use ba_core::dom::NativeEngine;
 use ba_protocol::CommandError;
 use ba_scene_graph::Id;
 use glam::{DMat4, DQuat, DVec3, Mat4};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 pub(super) type Affine = [f32; 12];
 type Trs = (DVec3, DQuat, DVec3);
 
-pub(super) fn transforms(engine: &NativeEngine) -> Result<HashMap<String, Affine>, CommandError> {
-    let snapshot = engine.snapshot();
-    Ok(ba_core::scene::entities(&snapshot)
-        .filter(|entity| entity.name != ba_scene_graph::NULL)
-        .filter_map(|entity| {
-            resource_name(snapshot.bytes(entity.name)).map(|name| (name, entity.transform))
-        })
-        .collect())
+pub(super) struct Frame {
+    pub transforms: HashMap<Id, Affine>,
+    camera_fovs: HashMap<Id, f32>,
+}
+
+impl Frame {
+    pub(super) fn capture(engine: &NativeEngine, camera_fovs: bool) -> Self {
+        let snapshot = engine.snapshot();
+        let transforms = ba_core::scene::entities(&snapshot)
+            .map(|entity| (entity.id, entity.transform))
+            .collect();
+        let camera_fovs = if camera_fovs {
+            let render = snapshot.render_settings();
+            let width = f64::from(render.width) * f64::from(render.aspect[0]);
+            let height = f64::from(render.height) * f64::from(render.aspect[1]);
+            let aspect = width / height;
+            ba_core::scene::ids(&snapshot, snapshot.root_record().cameras)
+                .filter_map(|id| {
+                    let camera = snapshot.camera(id)?;
+                    if camera.projection != 1 || camera.lens_mm <= 0. || !aspect.is_finite() {
+                        return None;
+                    }
+                    let sensor = if camera.fit == 2 {
+                        camera.sensor_y_mm
+                    } else {
+                        camera.sensor_x_mm
+                    };
+                    let horizontal = camera.fit == 1 || (camera.fit == 0 && width >= height);
+                    let tangent = f64::from(sensor) / (2. * f64::from(camera.lens_mm));
+                    let vertical = if horizontal { tangent / aspect } else { tangent };
+                    let yfov = (2. * vertical.atan()) as f32;
+                    (yfov.is_finite() && yfov > 0.).then_some((camera.entity, yfov))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        Self { transforms, camera_fovs }
+    }
 }
 
 pub(super) fn fps(engine: &NativeEngine) -> Result<f64, CommandError> {
@@ -235,17 +266,29 @@ struct Tracks<'a, 'b> {
 
 impl Tracks<'_, '_> {
     fn push(&mut self, node: usize, path: &str, kind: &str, values: &[f32]) {
+        self.channel(json!({"node": node, "path": path}), kind, values);
+    }
+
+    fn camera_fov(&mut self, camera: u64, values: &[f32]) {
+        const EXTENSION: &str = "KHR_animation_pointer";
+        gltf::add_extension_used(self.writer.json, EXTENSION);
+        self.channel(json!({"path": "pointer", "extensions": {
+            (EXTENSION): {"pointer": format!("/cameras/{camera}/perspective/yfov")}
+        }}), "SCALAR", values);
+    }
+
+    fn channel(&mut self, target: Value, kind: &str, values: &[f32]) {
         let input = *self.input.get_or_insert_with(|| {
             let (first, last) = self.span;
             let origin = first.min(0);
             let times = (first..=last)
-                .map(|f| (f64::from(f - origin) / self.fps) as f32)
+                .map(|f| ((f64::from(f) - f64::from(origin)) / self.fps) as f32)
                 .collect::<Vec<_>>();
             self.writer.accessor(&times, "SCALAR", true)
         });
         let output = self.writer.accessor(values, kind, false);
         self.channels
-            .push(json!({"sampler":self.samplers.len(),"target":{"node":node,"path":path}}));
+            .push(json!({"sampler": self.samplers.len(), "target": target}));
         self.samplers
             .push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
     }
@@ -313,31 +356,17 @@ pub(super) fn write(
     bin: &mut Vec<u8>,
     deform: &Deformations,
     mesh_nodes: &[(usize, Id)],
-    samples: &[HashMap<String, Affine>],
+    node_ids: &[Id],
+    samples: &[Frame],
     y_up: bool,
     warnings: &mut Vec<String>,
 ) -> Result<bool, CommandError> {
-    let count = json["nodes"].as_array().map_or(0, Vec::len);
     let mut writer = Writer { json, bin };
     let axes = axes(y_up);
     let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
     let mut animated = false;
     if let Some(span) = deform.frames {
-        let base = transforms(engine)?;
-        let mut seen = BTreeMap::new();
-        for index in 0..count {
-            let node = &writer.json["nodes"][index];
-            if node.get("skin").is_none()
-                && let Some(name) = node["name"].as_str()
-                && seen
-                    .insert(name.to_owned(), (index, node.get("mesh").is_some()))
-                    .is_some()
-            {
-                warnings.push(format!(
-                    "'{name}' names more than one node: only the last is animated"
-                ));
-            }
-        }
+        let snapshot = engine.snapshot();
         let mut tracks = Tracks {
             writer: &mut writer,
             span,
@@ -346,23 +375,37 @@ pub(super) fn write(
             channels: Vec::new(),
             samplers: Vec::new(),
         };
-        for (name, (index, mesh)) in seen {
-            let Some(rest) = base.get(&name) else {
+        for (index, &id) in node_ids.iter().enumerate() {
+            let node = &tracks.writer.json["nodes"][index];
+            if node.get("skin").is_some() {
+                continue;
+            }
+            let Some(rest) = snapshot.entity(id) else {
                 continue;
             };
-            let undo = if mesh {
-                (axes * matrix(rest)).inverse()
+            let rest = rest.transform;
+            let name = node["name"].as_str().unwrap_or_default().to_owned();
+            let camera = node["camera"].as_u64();
+            let undo = if node.get("mesh").is_some() {
+                (axes * matrix(&rest)).inverse()
             } else {
                 DMat4::IDENTITY
             };
             tracks.transform(
                 index,
                 &name,
-                samples
-                    .iter()
-                    .map(|sample| axes * matrix(sample.get(&name).unwrap_or(rest)) * undo),
+                samples.iter().map(|sample| {
+                    axes * matrix(sample.transforms.get(&id).unwrap_or(&rest)) * undo
+                }),
                 warnings,
             );
+            if let Some(camera) = camera
+                && let Some(base) = tracks.writer.json["cameras"][camera as usize]["perspective"]["yfov"].as_f64()
+                && samples.iter().any(|s| s.camera_fovs.get(&id).is_some_and(|&f| (f - base as f32).abs() > 1e-6))
+                && let Some(values) = samples.iter().map(|s| s.camera_fovs.get(&id).copied()).collect::<Option<Vec<_>>>()
+            {
+                tracks.camera_fov(camera, &values);
+            }
         }
         for (rig, index) in deform.rigs.iter().zip(rig_nodes) {
             tracks.transform(
