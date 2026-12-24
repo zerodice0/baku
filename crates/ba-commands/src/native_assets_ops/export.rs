@@ -3954,24 +3954,29 @@ fn stage_glb(
     }
     let mut line_notes = HashMap::new();
     if params.mesh_edges {
+        let mut polygon_reads = ba_core::dom::eval::PolygonReadCache::default();
         for (&id, entity) in &scene.entities {
             if entity.visibility == 0 && entity.flags & 1 == 0 {
                 continue;
             }
             let name = name_of(entity.name);
             let Some(object) = objects.get(&name) else { continue };
-            let Some(mesh) = engine.object_polygon_mesh(object, apply_modifiers, warnings)? else { continue };
+            let Some(read) = engine.object_polygon_mesh_in(
+                object, apply_modifiers, warnings, None, Some(&mut polygon_reads),
+            )? else { continue };
+            let mesh = read.mesh;
             let mut used = vec![false; mesh.edges.len()];
             for &edge in &mesh.corner_edges {
                 if let Some(slot) = used.get_mut(edge as usize) {
                     *slot = true;
                 }
             }
-            let edges: Vec<_> = mesh.edges.into_iter().zip(used).filter_map(|(edge, used)| {
+            let edges: Vec<_> = mesh.edges.iter().zip(used).filter_map(|(edge, used)| {
                 (!used).then_some(edge.map(|v| v as u32))
             }).collect();
             if !edges.is_empty() {
-                line_notes.insert(id, ba_core::glb::LineNote { positions: mesh.positions, edges });
+                let positions = Arc::try_unwrap(mesh).map_or_else(|mesh| mesh.positions.clone(), |mesh| mesh.positions);
+                line_notes.insert(id, ba_core::glb::LineNote { positions, edges });
             }
         }
         for &id in line_notes.keys() {

@@ -789,10 +789,10 @@ fn mesh_new_from_object(args: Vec<HostValue>) -> Host {
         let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
         let mut warnings = Vec::new();
         let mut materials = Vec::new();
-        let mesh = run
-            .engine
-            .object_polygon_mesh_and_slots(object, evaluated, &mut warnings, Some(&mut materials))?
-            .ok_or_else(|| ShimError::value("Object has no mesh geometry"))?;
+        let mesh = run.engine
+            .object_polygon_mesh_in(object, evaluated, &mut warnings, Some(&mut materials), Some(&mut run.polygon_reads))?
+            .ok_or_else(|| ShimError::value("Object has no mesh geometry"))?
+            .mesh;
         let object_name = run.engine.value(object)?.id_name().to_owned();
         let name = if mesh.name.is_empty() {
             &object_name
