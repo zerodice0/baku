@@ -20,8 +20,9 @@ use ba_geonodes_gpu::{
 };
 use ba_shape::model;
 use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 
@@ -120,6 +121,13 @@ fn geometry_from_triangles(triangles: ba_shape::Geometry) -> Result<MeshGeometry
 }
 
 fn dom_to_triangles(geometry: &MeshGeometry) -> Result<ba_shape::Geometry> {
+    Ok(ba_shape::Geometry {
+        positions: geometry.positions.clone(),
+        indices: triangle_indices(geometry)?,
+    })
+}
+
+fn triangle_indices(geometry: &MeshGeometry) -> Result<Vec<[u32; 3]>> {
     let mut indices = Vec::new();
     for window in geometry.face_offsets.windows(2) {
         let start = window[0] as usize;
@@ -141,10 +149,7 @@ fn dom_to_triangles(geometry: &MeshGeometry) -> Result<ba_shape::Geometry> {
             ]);
         }
     }
-    Ok(ba_shape::Geometry {
-        positions: geometry.positions.clone(),
-        indices,
-    })
+    Ok(indices)
 }
 
 fn geometry_from_mesh_record(mesh: &ba_blend::mesh::Mesh) -> MeshGeometry {
@@ -343,10 +348,10 @@ pub(crate) fn profile(
     create_mesh(ctx, name, &geometry, true)
 }
 
-fn clear_custom_normal(ctx: &mut EngineCtx<'_>, mesh_h: Handle) -> Result<()> {
-    let attributes = dom(ctx.engine.mesh_attributes(mesh_h))?;
+fn clear_custom_normal(engine: &mut NativeEngine, mesh_h: Handle) -> Result<()> {
+    let attributes = dom(engine.mesh_attributes(mesh_h))?;
     if attributes.iter().any(|attr| attr.name == "custom_normal") {
-        dom(ctx.engine.mesh_attribute_remove(mesh_h, "custom_normal"))?;
+        dom(engine.mesh_attribute_remove(mesh_h, "custom_normal"))?;
     }
     Ok(())
 }
@@ -378,7 +383,7 @@ fn set_mesh_normals(
                 MeshAttributeValues::Floats(&flat),
             ))?;
         }
-        None => clear_custom_normal(ctx, mesh_h)?,
+        None => clear_custom_normal(ctx.engine, mesh_h)?,
     }
     Ok(())
 }
@@ -695,19 +700,20 @@ fn to_gn_mesh(engine: &GnEngine, geometry: &MeshGeometry) -> Result<(GnMesh, boo
     Ok((mesh, has_uvs))
 }
 
+fn gn_positions(engine: &GnEngine, mesh: &GnMesh) -> Result<Vec<[f32; 3]>> {
+    Ok(engine_result(engine.download(&mesh.positions))?
+        .into_iter()
+        .map(|point| [point.x, point.y, point.z])
+        .collect())
+}
+
 fn from_gn_mesh(
     engine: &GnEngine,
     mesh: &GnMesh,
     keep_uvs: bool,
     had_materials: bool,
 ) -> Result<MeshGeometry> {
-    let positions_v4 = engine_result(engine.download(&mesh.positions))?;
-    let uvs_v2 = engine_result(engine.download(&mesh.uvs))?;
-    let materials = engine_result(engine.download(&mesh.materials))?;
-    let positions: Vec<[f32; 3]> = positions_v4
-        .into_iter()
-        .map(|point| [point.x, point.y, point.z])
-        .collect();
+    let positions = gn_positions(engine, mesh)?;
     let corner_verts: Vec<i32> = mesh
         .topology
         .indices
@@ -720,7 +726,8 @@ fn from_gn_mesh(
         .iter()
         .map(|&offset| offset as i32)
         .collect();
-    let uvs = if keep_uvs && !uvs_v2.is_empty() {
+    let uvs = if keep_uvs && !mesh.uvs.is_empty() {
+        let uvs_v2 = engine_result(engine.download(&mesh.uvs))?;
         mesh.topology
             .indices
             .iter()
@@ -735,8 +742,8 @@ fn from_gn_mesh(
     } else {
         Vec::new()
     };
-    let material_indices = if had_materials && materials.len() == mesh.topology.face_count() {
-        materials
+    let material_indices = if had_materials && mesh.materials.len() == mesh.topology.face_count() {
+        engine_result(engine.download(&mesh.materials))?
             .into_iter()
             .map(|material| material as i32)
             .collect()
@@ -755,12 +762,83 @@ fn from_gn_mesh(
     })
 }
 
-fn replace_with_gn(
-    ctx: &mut EngineCtx<'_>,
-    mesh_h: Handle,
-    old: &MeshGeometry,
-    mut new: MeshGeometry,
+fn reject_shape_keys(
+    engine: &NativeEngine,
+    mesh: Handle,
+    operation: &str,
+    reason: &str,
 ) -> Result<()> {
+    if dom(engine.ptr(mesh, "shape_keys"))?.is_some() {
+        return Err(invalid(&format!(
+            "{operation} cannot edit a mesh with shape keys: {reason}. Bake the desired pose to a separate mesh without shape keys first."
+        )));
+    }
+    Ok(())
+}
+
+const POSITION_DEPENDENT_TOPOLOGY: &str = "the resulting topology depends on vertex positions";
+
+fn replace_replaying_keys(
+    ctx: &mut EngineCtx<'_>,
+    mesh: Handle,
+    operation: &str,
+    original: &[[f32; 3]],
+    new: &MeshGeometry,
+    mut replay: impl FnMut(Vec<[f32; 3]>) -> Result<Option<Vec<[f32; 3]>>>,
+) -> Result<()> {
+    let blocks = shape_key_blocks(ctx.engine, mesh)?;
+    if blocks.is_empty() {
+        dom(ctx.engine.mesh_replace_dropping_attrs(mesh, new))?;
+        return clear_custom_normal(ctx.engine, mesh);
+    }
+    let mut poses = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let coords = dom(ctx.engine.key_block_points(block))?;
+        let name = dom(ctx.engine.value(block))?.string("name");
+        if coords.len() != original.len() {
+            return Err(invalid(&format!(
+                "{operation}: shape key '{name}' does not match the source vertex count. Repair the key or bake the desired pose to a separate mesh first."
+            )));
+        }
+        if coords
+            .iter()
+            .zip(original)
+            .all(|(key, base)| key.map(f32::to_bits) == base.map(f32::to_bits))
+        {
+            poses.push(Cow::Borrowed(new.positions.as_slice()));
+        } else {
+            let transformed = replay(coords).map_err(|(status, error)| {
+                (status, format!("{operation} could not replay shape key '{name}': {error}"))
+            })?;
+            let Some(transformed) = transformed.filter(|points| points.len() == new.positions.len())
+            else {
+                return Err(invalid(&format!(
+                    "{operation}: shape key '{name}' produces different topology from the basis. Bake the desired pose to a separate mesh without shape keys first."
+                )));
+            };
+            poses.push(Cow::Owned(transformed));
+        }
+    }
+    ctx.engine.transaction_with(
+        |engine| {
+            dom(engine.mesh_replace_dropping_attrs_with_key_positions(mesh, new, &poses))?;
+            clear_custom_normal(engine, mesh)
+        },
+        super::shim_err,
+    )
+}
+
+fn apply_gn_rewrite(
+    ctx: &mut EngineCtx<'_>,
+    mesh: Handle,
+    operation: &str,
+    edit: impl Fn(&GnEngine, &GnMesh) -> Result<GnMesh>,
+) -> Result<()> {
+    let old = dom(ctx.engine.mesh_geometry(mesh))?;
+    let engine = GnEngine::cpu();
+    let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
+    let output = edit(&engine, &input)?;
+    let mut new = from_gn_mesh(&engine, &output, has_uvs, !old.material_indices.is_empty())?;
     let faces = new.face_offsets.len().saturating_sub(1);
     if new.material_indices.is_empty()
         && let Some(&material) = old.material_indices.first()
@@ -774,8 +852,23 @@ fn replace_with_gn(
     {
         new.sharp_face = vec![old.sharp_face[0]; faces];
     }
-    dom(ctx.engine.mesh_replace_dropping_attrs(mesh_h, &new))?;
-    clear_custom_normal(ctx, mesh_h)?;
+    replace_replaying_keys(ctx, mesh, operation, &old.positions, &new, |coords| {
+        let positions = engine_result(
+            engine.upload_owned(
+                coords
+                    .into_iter()
+                    .map(|[x, y, z]| Vec4::new(x, y, z, 1.0))
+                    .collect(),
+            ),
+        )?;
+        let posed = engine_result(input.with_positions(&engine, positions))?;
+        let replayed = edit(&engine, &posed)?;
+        if replayed.topology != output.topology {
+            return Ok(None);
+        }
+        Ok(Some(gn_positions(&engine, &replayed)?))
+    })?;
+    ctx.mark_edited();
     Ok(())
 }
 
@@ -783,23 +876,15 @@ pub(crate) fn solidify(ctx: &mut EngineCtx<'_>, id: u32, thickness: f32, offset:
     if !thickness.is_finite() || thickness == 0.0 || !offset.is_finite() {
         return Err(invalid("invalid solidify parameters"));
     }
-    let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
-    let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
-    let had_materials = !old.material_indices.is_empty();
-    let engine = GnEngine::cpu();
-    let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
-    let output = engine_result(
-        GnSolidify {
-            thickness,
-            offset,
-            rim: true,
-        }
-        .apply(&engine, &input),
-    )?;
-    let next = from_gn_mesh(&engine, &output, has_uvs, had_materials)?;
-    replace_with_gn(ctx, mesh_h, &old, next)?;
-    ctx.mark_edited();
-    Ok(())
+    let (_, mesh) = ctx.resolve_mesh_object(id)?;
+    let solidify = GnSolidify {
+        thickness,
+        offset,
+        rim: true,
+    };
+    apply_gn_rewrite(ctx, mesh, "Solidify", |engine, input| {
+        engine_result(solidify.apply(engine, input))
+    })
 }
 
 pub(crate) fn smooth_verts(
@@ -841,14 +926,12 @@ pub(crate) fn merge_by_distance(ctx: &mut EngineCtx<'_>, id: u32, distance: f32)
     if !distance.is_finite() || distance <= 0.0 {
         return Err(invalid("invalid merge distance"));
     }
-    run_bmesh_op(
-        ctx,
-        id,
-        json!({
-            "op": "merge_by_distance",
-            "distance": distance,
-        }),
-    )?;
+    let (_, mesh) = ctx.resolve_mesh_object(id)?;
+    reject_shape_keys(ctx.engine, mesh, "Merge by distance", POSITION_DEPENDENT_TOPOLOGY)?;
+    dom(ctx
+        .engine
+        .bmesh_apply(mesh, &[json!({ "op": "merge_by_distance", "distance": distance })]))?;
+    ctx.mark_edited();
     Ok(())
 }
 
@@ -857,6 +940,7 @@ pub(crate) fn remesh(ctx: &mut EngineCtx<'_>, id: u32, voxel_size: f32) -> Resul
         return Err(invalid("invalid remesh voxel_size"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
+    reject_shape_keys(ctx.engine, mesh_h, "Voxel remesh", POSITION_DEPENDENT_TOPOLOGY)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
     let triangles = dom_to_triangles(&old)?;
     let input = RemeshMesh {
@@ -889,6 +973,7 @@ pub(crate) fn decimate(ctx: &mut EngineCtx<'_>, id: u32, ratio: f32) -> Result {
         return Err(invalid("decimate ratio must be in (0, 1]"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
+    reject_shape_keys(ctx.engine, mesh_h, "Decimate", POSITION_DEPENDENT_TOPOLOGY)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
     let triangles = dom_to_triangles(&old)?;
     let target_tris = ((triangles.indices.len() as f32) * ratio).round().max(4.0) as usize;
@@ -958,12 +1043,11 @@ fn closest_point_on_triangle(point: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * v + ac * w
 }
 
-fn apply_shrinkwrap(
-    geometry: &mut MeshGeometry,
+fn shrinkwrap_projection(
     source_matrix: Mat4,
     target: &ba_shape::Geometry,
     offset: f32,
-) -> Result<()> {
+) -> Result<impl Fn(&mut [[f32; 3]])> {
     if target.indices.is_empty() {
         return Err(invalid("shrinkwrap target has no triangles"));
     }
@@ -994,24 +1078,25 @@ fn apply_shrinkwrap(
         let normal = (b - a).cross(c - a).normalize_or_zero();
         triangles.push((a, b, c, normal));
     }
-    for position in &mut geometry.positions {
-        let world = source_matrix.transform_point3(Vec3::from(*position));
-        let mut best_distance = f32::INFINITY;
-        let mut best_point = world;
-        let mut best_normal = Vec3::Z;
-        for &(a, b, c, normal) in &triangles {
-            let closest = closest_point_on_triangle(world, a, b, c);
-            let distance = world.distance_squared(closest);
-            if distance < best_distance {
-                best_distance = distance;
-                best_point = closest;
-                best_normal = normal;
+    Ok(move |positions: &mut [[f32; 3]]| {
+        for position in positions {
+            let world = source_matrix.transform_point3(Vec3::from(*position));
+            let mut best_distance = f32::INFINITY;
+            let mut best_point = world;
+            let mut best_normal = Vec3::Z;
+            for &(a, b, c, normal) in &triangles {
+                let closest = closest_point_on_triangle(world, a, b, c);
+                let distance = world.distance_squared(closest);
+                if distance < best_distance {
+                    best_distance = distance;
+                    best_point = closest;
+                    best_normal = normal;
+                }
             }
+            let snapped = best_point + best_normal * offset;
+            *position = inverse.transform_point3(snapped).to_array();
         }
-        let snapped = best_point + best_normal * offset;
-        *position = inverse.transform_point3(snapped).to_array();
-    }
-    Ok(())
+    })
 }
 
 fn world_triangles(
@@ -1049,9 +1134,19 @@ pub(crate) fn shrinkwrap(ctx: &mut EngineCtx<'_>, id: u32, target_id: u32, offse
     let source_matrix = ctx.world_matrix(obj_h);
     let (target, _) = world_triangles(ctx, target_obj)?;
     let mut geometry = dom(ctx.engine.mesh_geometry(mesh_h))?;
-    apply_shrinkwrap(&mut geometry, source_matrix, &target, offset)?;
-    dom(ctx.engine.mesh_replace(mesh_h, &geometry))?;
-    clear_custom_normal(ctx, mesh_h)?;
+    let project = shrinkwrap_projection(source_matrix, &target, offset)?;
+    if dom(ctx.engine.ptr(mesh_h, "shape_keys"))?.is_some() {
+        let original = geometry.positions.clone();
+        project(&mut geometry.positions);
+        replace_replaying_keys(ctx, mesh_h, "Shrinkwrap", &original, &geometry, |mut points| {
+            project(&mut points);
+            Ok(Some(points))
+        })?;
+    } else {
+        project(&mut geometry.positions);
+        dom(ctx.engine.mesh_replace(mesh_h, &geometry))?;
+        clear_custom_normal(ctx.engine, mesh_h)?;
+    }
     ctx.mark_edited();
     Ok(())
 }
@@ -1067,25 +1162,17 @@ pub(crate) fn array(
     if count == 0 || ![ox, oy, oz].into_iter().all(f32::is_finite) {
         return Err(invalid("invalid array parameters"));
     }
-    let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
-    let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
-    let had_materials = !old.material_indices.is_empty();
-    let engine = GnEngine::cpu();
-    let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
-    let output = engine_result(
-        GnArray {
-            count,
-            constant: Vec3::new(ox, oy, oz),
-            relative: Vec3::ZERO,
-            object: Mat4::IDENTITY,
-            merge: None,
-        }
-        .apply(&engine, &input),
-    )?;
-    let next = from_gn_mesh(&engine, &output, has_uvs, had_materials)?;
-    replace_with_gn(ctx, mesh_h, &old, next)?;
-    ctx.mark_edited();
-    Ok(())
+    let (_, mesh) = ctx.resolve_mesh_object(id)?;
+    let array = GnArray {
+        count,
+        constant: Vec3::new(ox, oy, oz),
+        relative: Vec3::ZERO,
+        object: Mat4::IDENTITY,
+        merge: None,
+    };
+    apply_gn_rewrite(ctx, mesh, "Array", |engine, input| {
+        engine_result(array.apply(engine, input))
+    })
 }
 
 pub(crate) fn mirror_axes(ctx: &mut EngineCtx<'_>, id: u32, axis_mask: u32) -> Result {
@@ -1094,31 +1181,19 @@ pub(crate) fn mirror_axes(ctx: &mut EngineCtx<'_>, id: u32, axis_mask: u32) -> R
             "axis_mask must be non-zero bitmask of X(1)|Y(2)|Z(4)",
         ));
     }
-    let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
-    let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
-    let had_materials = !old.material_indices.is_empty();
-    let engine = GnEngine::cpu();
-    let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
-    let output = engine_result(
-        GnMirror {
-            axes: [axis_mask & 1 != 0, axis_mask & 2 != 0, axis_mask & 4 != 0],
-            bisect: false,
-            merge: Some(1e-4),
-        }
-        .apply(&engine, &input),
-    )?;
-    let next = from_gn_mesh(&engine, &output, has_uvs, had_materials)?;
-    replace_with_gn(ctx, mesh_h, &old, next)?;
-    ctx.mark_edited();
-    Ok(())
+    let (_, mesh) = ctx.resolve_mesh_object(id)?;
+    reject_shape_keys(ctx.engine, mesh, "Mirror with merge", POSITION_DEPENDENT_TOPOLOGY)?;
+    let mirror = GnMirror {
+        axes: [axis_mask & 1 != 0, axis_mask & 2 != 0, axis_mask & 4 != 0],
+        bisect: false,
+        merge: Some(1e-4),
+    };
+    apply_gn_rewrite(ctx, mesh, "Mirror with merge", |engine, input| {
+        engine_result(mirror.apply(engine, input))
+    })
 }
 
-fn replace_with_triangles(
-    ctx: &mut EngineCtx<'_>,
-    mesh_h: Handle,
-    old: &MeshGeometry,
-    triangles: ba_shape::Geometry,
-) -> Result<()> {
+fn prepare_triangle_rewrite(old: &MeshGeometry, triangles: ba_shape::Geometry) -> Result<MeshGeometry> {
     let mut new = geometry_from_triangles(triangles)?;
     let faces = new.face_offsets.len().saturating_sub(1);
     if let Some(&material) = old.material_indices.first() {
@@ -1133,9 +1208,18 @@ fn replace_with_triangles(
     if old.sharp_face.len() == faces && faces > 0 {
         new.sharp_face = old.sharp_face.clone();
     }
+    Ok(new)
+}
+
+fn replace_with_triangles(
+    ctx: &mut EngineCtx<'_>,
+    mesh_h: Handle,
+    old: &MeshGeometry,
+    triangles: ba_shape::Geometry,
+) -> Result<()> {
+    let new = prepare_triangle_rewrite(old, triangles)?;
     dom(ctx.engine.mesh_replace_dropping_attrs(mesh_h, &new))?;
-    clear_custom_normal(ctx, mesh_h)?;
-    Ok(())
+    clear_custom_normal(ctx.engine, mesh_h)
 }
 
 pub(crate) fn boolean(ctx: &mut EngineCtx<'_>, id: u32, other_id: u32, op: &str) -> Result {
@@ -1144,6 +1228,7 @@ pub(crate) fn boolean(ctx: &mut EngineCtx<'_>, id: u32, other_id: u32, op: &str)
     }
     let (target_obj, target_mesh) = ctx.resolve_mesh_object(id)?;
     let (other_obj, _) = ctx.resolve_mesh_object(other_id)?;
+    reject_shape_keys(ctx.engine, target_mesh, "Boolean", POSITION_DEPENDENT_TOPOLOGY)?;
     let (first, matrix) = world_triangles(ctx, target_obj)?;
     let (second, _) = world_triangles(ctx, other_obj)?;
     let mut output = engine_result(model::boolean(&first, &second, op))?;
@@ -1172,16 +1257,44 @@ pub(crate) fn modify(ctx: &mut EngineCtx<'_>, id: u32, op: &str, x: f32, y: f32,
         return Err(invalid("nonfinite modifier"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
-    let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
-    let base = dom_to_triangles(&old)?;
-    let result = match op {
-        "bevel" => engine_result(model::bevel(&base, x, n as usize))?,
-        "subsurf" => engine_result(model::subsurf(&base, n))?,
-        "displace" => engine_result(model::displace(base, x, y, n))?,
-        "x" | "y" | "z" | "X" | "Y" | "Z" => engine_result(model::mirror(&base, op, x))?,
+    let operation = match op {
+        "bevel" => "Bevel",
+        "subsurf" => "Subdivision",
+        "displace" => "Displace",
+        "x" | "y" | "z" | "X" | "Y" | "Z" => "Mirror with merge",
         _ => return Err(invalid("unknown modifier or axis")),
     };
-    replace_with_triangles(ctx, mesh_h, &old, result)?;
+    if !matches!(op, "subsurf" | "displace") {
+        reject_shape_keys(ctx.engine, mesh_h, operation, POSITION_DEPENDENT_TOPOLOGY)?;
+    }
+    let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
+    let evaluate = |base: ba_shape::Geometry| {
+        engine_result(match op {
+            "bevel" => model::bevel(&base, x, n as usize),
+            "subsurf" => model::subsurf(&base, n),
+            "displace" => model::displace(base, x, y, n),
+            _ => model::mirror(&base, op, x),
+        })
+    };
+    let output = prepare_triangle_rewrite(&old, evaluate(dom_to_triangles(&old)?)?)?;
+    let mut source_indices = None;
+    replace_replaying_keys(ctx, mesh_h, operation, &old.positions, &output, |coords| {
+        let indices = match &mut source_indices {
+            Some(indices) => indices,
+            None => source_indices.insert(triangle_indices(&old)?),
+        };
+        let posed = evaluate(ba_shape::Geometry {
+            positions: coords,
+            indices: indices.clone(),
+        })?;
+        let same_faces = posed
+            .indices
+            .as_flattened()
+            .iter()
+            .map(|&index| index as i32)
+            .eq(output.corner_verts.iter().copied());
+        Ok(same_faces.then_some(posed.positions))
+    })?;
     ctx.mark_edited();
     Ok(())
 }
@@ -1937,6 +2050,12 @@ pub(crate) fn apply_modifiers(ctx: &mut EngineCtx<'_>, id: u32) -> Result {
     if modifiers.is_empty() {
         return Ok(());
     }
+    reject_shape_keys(
+        ctx.engine,
+        mesh_h,
+        "Apply modifiers",
+        "the stack may change topology or combine shape-key poses",
+    )?;
     dom(ctx.engine.flush_deferred())?;
     let evaluated = dom(ctx.engine.evaluated_polygon_mesh(obj_h, &mut Vec::new()))?
         .ok_or_else(|| invalid("mesh has no evaluated geometry"))?;
