@@ -232,15 +232,14 @@ impl NativeEngine {
                 &addresses
             };
             let actions: Vec<_> = wanted.iter().filter_map(|&old| {
-                let block = file.id_block_meta(old)?;
-                if block.code != *b"AC\0\0" {
-                    return None;
+                if let Some(previous) = pending(old) {
+                    if file.id_block_meta(old)?.code != *b"AC\0\0" {
+                        return None;
+                    }
+                    previous.get(old).and_then(ba_blend::rig::action)
+                } else {
+                    file.action(old)
                 }
-                let value = match pending(old) {
-                    Some(previous) => previous.get(old),
-                    None => file.get(old),
-                };
-                value.and_then(ba_blend::rig::action)
             }).collect();
             let stacks = ba_anim::fmodifier::stacks(file, &actions);
             if let Ok(sampled) =

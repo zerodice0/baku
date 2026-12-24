@@ -1608,7 +1608,6 @@ fn plural(kind: Kind) -> Option<&'static str> {
         Kind::Curves => "hair_curves",
         Kind::CacheFile => "cache_files",
         Kind::GreasePencil => "grease_pencils",
-        Kind::ShapeKey => "shape_keys",
         Kind::ParticleSettings => "particles",
         Kind::Texture => "textures",
         _ => return None,
@@ -1650,41 +1649,33 @@ fn set_element(args: Vec<HostValue>) -> Host {
             ));
         }
         let index = index as usize;
-        // The engine checks one element when it is named by its path from bpy.data: a
-        // data-block that its name finds. Any other record is written whole.
-        let named = {
-            let record = run.engine.value(*handle)?;
-            let kind = run.engine.kind(*handle)?;
-            (record.field("id.name").is_some())
-                .then(|| plural(kind))
-                .flatten()
-                .map(|plural| {
-                    let name: String = record
-                        .id_name()
-                        .chars()
-                        .flat_map(|c| match c {
-                            '"' | '\\' => vec!['\\', c],
-                            c => vec![c],
-                        })
-                        .collect();
-                    format!("{plural}[\"{name}\"]")
-                })
+        // Checking one channel is reserved for a data-block that its RNA
+        // collection can address by name. Other records are written whole.
+        let record = run.engine.value(*handle)?;
+        let kind = run.engine.kind(*handle)?;
+        let collection = record.field("id.name").and_then(|_| plural(kind));
+        let named = collection.is_some()
+            && run.engine.find(kind, record.id_name()).ok() == Some(*handle);
+        let result = if named && (key.contains(['.', '[', ']']) || key.trim() != key) {
+            let mut name = String::new();
+            for ch in record.id_name().chars() {
+                if matches!(ch, '"' | '\\') {
+                    name.push('\\');
+                }
+                name.push(ch);
+            }
+            let path = format!("{}[\"{name}\"].{key}[{index}]", collection.unwrap());
+            run.engine.rna_set_any_json(&path, &value.to_string()).map(|_| ())
+        } else {
+            let mut whole = current;
+            whole[index] = value;
+            if named {
+                run.engine.set_json_element(*handle, &key, whole, index as i32)
+            } else {
+                run.engine.set_json(*handle, &key, whole)
+            }
         };
-        let by_path = named.filter(|path| run.engine.resolve(path).ok() == Some(*handle));
-        match by_path {
-            Some(path) => {
-                run.engine
-                    .rna_set_any_json(&format!("{path}.{key}[{index}]"), &value.to_string())
-                    .map_err(|error| at(run, &reference, &key, error))?;
-            }
-            None => {
-                let mut whole = current;
-                whole[index] = value;
-                run.engine
-                    .set_json(*handle, &key, whole)
-                    .map_err(|error| at(run, &reference, &key, error))?;
-            }
-        }
+        result.map_err(|error| at(run, &reference, &key, error))?;
         run.touched = true;
         hold(run, *handle, &key, index as i32);
         Ok(HostValue::Undefined)

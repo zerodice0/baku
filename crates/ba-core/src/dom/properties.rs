@@ -2383,6 +2383,13 @@ impl NativeEngine {
         self.set_json_indexed(h, path, value, None)
     }
 
+    /// Set the complete value of an array while checking and recording one changed channel.
+    pub fn set_json_element(&mut self, h: Handle, path: &str, value: Value, index: i32) -> Result<()> {
+        self.writable(h)?;
+        self.check_driven(h, &format!("{path}[{index}]"))?;
+        self.set_json_indexed(h, path, value, Some(index))
+    }
+
     pub(super) fn set_json_indexed(
         &mut self,
         h: Handle,
