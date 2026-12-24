@@ -22,6 +22,7 @@ const GP_LAYER_TREE_GROUP: i64 = 1;
 const GP_LAYER_TREE_NODE_HIDE: i64 = 1 << 0;
 const GP_DRAWING: i64 = 0;
 const DT_BOOL: i64 = 0;
+const DT_INT: i64 = 3;
 const DT_FLOAT: i64 = 5;
 const DT_FLOAT3: i64 = 7;
 const DT_FLOAT4: i64 = 10;
@@ -34,6 +35,7 @@ struct StrokeSpec {
     opacities: Vec<f32>,
     colors: Vec<[f32; 4]>,
     cyclic: bool,
+    fill_id: i32,
 }
 
 fn add_drawing(patch: &mut BlendPatch, gp_old: u64, stroke: &StrokeSpec) -> u64 {
@@ -51,7 +53,7 @@ fn add_drawing(patch: &mut BlendPatch, gp_old: u64, stroke: &StrokeSpec) -> u64 
     patch.set_i64(dr, 0, "GreasePencilDrawing", "geometry.curve_size", 1);
     patch.set_u64(dr, 0, "GreasePencilDrawing", "geometry.curve_offsets", offsets);
 
-    let attrs = patch.add_data_struct(gp_old, "Attribute", 5);
+    let attrs = patch.add_data_struct(gp_old, "Attribute", 6);
     let push = |p: &mut BlendPatch, slot: usize, name: &str, dt: i64, dom: i64, sz: usize, bytes: Vec<u8>| {
         let np = p.add_cstr(gp_old, name);
         let dp = p.add_data_raw(gp_old, bytes);
@@ -108,6 +110,16 @@ fn add_drawing(patch: &mut BlendPatch, gp_old: u64, stroke: &StrokeSpec) -> u64 
         1,
         vec![u8::from(stroke.cyclic)],
     );
+    // Current Blender stores fill membership independently of cyclic closure.
+    push(
+        patch,
+        5,
+        "fill_id",
+        DT_INT,
+        DOMAIN_CURVE,
+        1,
+        stroke.fill_id.to_le_bytes().to_vec(),
+    );
     patch.set_u64(
         dr,
         0,
@@ -120,7 +132,7 @@ fn add_drawing(patch: &mut BlendPatch, gp_old: u64, stroke: &StrokeSpec) -> u64 
         0,
         "GreasePencilDrawing",
         "geometry.attribute_storage.dna_attributes_num",
-        5,
+        6,
     );
     dr
 }
@@ -210,6 +222,7 @@ fn line_stroke(x_end: f32, radius: f32) -> StrokeSpec {
         opacities: vec![1.0, 0.8, 0.5],
         colors: vec![[1.0, 0.0, 0.0, 1.0]; 3],
         cyclic: false,
+        fill_id: 0,
     }
 }
 
@@ -288,6 +301,7 @@ fn gpv3_concave_cyclic_fill_does_not_overfill_notch() {
         opacities: vec![1.0; 6],
         colors: vec![[0.0, 1.0, 0.0, 1.0]; 6],
         cyclic: true,
+        fill_id: 1,
     };
     let bytes = build_gp_scene(&[l_shape], &[(1, 0)], false, 1.0, None);
     let engine = NativeEngine::from_bytes(&bytes).unwrap();

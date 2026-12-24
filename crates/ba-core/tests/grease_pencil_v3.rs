@@ -7,14 +7,10 @@ use ba_blend::{
     grease_pencil as gp,
     scene::ObjectType,
 };
-use ba_core::{
-    cycles_live::LiveConfig,
-    dom::{Kind, NativeEngine, render::RenderOutput},
-};
+use ba_core::dom::{Kind, NativeEngine, render::RenderOutput};
 use std::{
     fs::File,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -219,47 +215,3 @@ fn non_gp_scene_never_composites_ink() {
     assert!(ink(&engine).iter().all(|p| *p == [0.; 4]));
 }
 
-#[test]
-fn render_cycles_parity_when_requested() {
-    let Ok(out_dir) = std::env::var("BA_GP_RENDER_OUT") else {
-        return;
-    };
-    let worker = std::env::var("BA_CYCLES_WORKER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| ba_core::cycles_live::discover_worker(&[]).expect("discover worker"));
-    let device = std::env::var("BA_GP_DEVICE").unwrap_or_else(|_| "CPU".to_string());
-    let out_dir = PathBuf::from(out_dir);
-    std::fs::create_dir_all(&out_dir).unwrap();
-
-    let jobs: &[(&str, u32, u32, u32, &[i32])] = &[
-        ("gp_strokes_fills", 512, 512, 32, &[1]),
-        ("gp_animated", 256, 256, 16, &[1, 3, 5, 8, 10]),
-        ("gp_lights", 256, 256, 64, &[1]),
-        ("gp_modifiers", 512, 512, 32, &[1]),
-        ("gp_3d_order", 256, 256, 16, &[1]),
-    ];
-
-    for &(name, w, h, samples, frames) in jobs {
-        let path = fixture(&format!("{name}.blend"));
-        let mut engine = NativeEngine::open_at(&path, Some(frames[0])).unwrap();
-        for &f in frames {
-            engine.frame_set(f).unwrap();
-            let cfg = LiveConfig::new(worker.clone(), w, h, vec![samples]).with_device(&device);
-            let t0 = Instant::now();
-            let out = engine
-                .render_cycles_output(cfg, Duration::from_secs(120), |_| {})
-                .unwrap_or_else(|e| panic!("render {name} f{f}: {e:#}"));
-            let ms = t0.elapsed().as_millis();
-            let png_path = out_dir.join(format!("{name}_f{f:02}_baku.png"));
-            image::save_buffer(
-                &png_path,
-                &out.rgba,
-                out.width,
-                out.height,
-                image::ColorType::Rgba8,
-            )
-            .unwrap();
-            eprintln!("RENDERED {} ({ms} ms)", png_path.display());
-        }
-    }
-}
