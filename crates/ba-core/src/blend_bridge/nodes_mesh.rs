@@ -843,6 +843,29 @@ impl<'g> FieldEval<'g> {
     }
 
     fn values(&mut self, field: &Field) -> Result<Data> {
+        // Keep debug stack use independent of the number of supported field
+        // operators. Inlining these arms grows the frame even for Index.
+        match field {
+            Field::Const(_) | Field::Index | Field::Position | Field::Normal
+            | Field::LegacyNormal | Field::TrueNormal | Field::AttributeExists(_)
+            | Field::FloatCurve(..) | Field::Color(..) | Field::ColorRamp(..)
+            | Field::Attribute(..) => self.input_values(field),
+            Field::Convert(..) | Field::Math(..) | Field::VectorMath(..) | Field::Separate(..)
+            | Field::Combine(..) | Field::Compare { .. } | Field::BoolMath(..)
+            | Field::MapRange { .. } | Field::SampleIndex { .. } | Field::Clamp(..)
+            | Field::RotateVector(..) | Field::Mix { .. } => self.numeric_values(field),
+            Field::Proximity { .. } | Field::SampleNearest { .. } | Field::SampleSurface { .. }
+            | Field::IdOrIndex | Field::Builtin(_) | Field::Curve(_) | Field::Texture(_)
+            | Field::DomainField { .. } | Field::TransformVector(..) | Field::VectorRotate { .. }
+            | Field::SampleGrid(..) | Field::SampleGridIndex(..) => self.geometry_values(field),
+            Field::RandomValue { .. } | Field::Noise { .. } => self.noise_values(field),
+            Field::Switch { .. } | Field::IndexSwitch { .. } | Field::Blur { .. } =>
+                self.switch_blur_values(field),
+        }
+    }
+
+    #[inline(never)]
+    fn input_values(&mut self, field: &Field) -> Result<Data> {
         let geo = self.geo;
         let count = geo.domain_size(self.domain);
         Ok(match field {
@@ -957,6 +980,14 @@ impl<'g> FieldEval<'g> {
                     data.convert(*kind)
                 }
             }
+            _ => unreachable!("input field dispatch"),
+        })
+    }
+
+    #[inline(never)]
+    fn numeric_values(&mut self, field: &Field) -> Result<Data> {
+        let count = self.geo.domain_size(self.domain);
+        Ok(match field {
             Field::Convert(kind, inner) => self.eval(inner)?.convert(*kind),
             Field::Math(op, clamped, args) => {
                 let a = self.eval(&args[0])?;
@@ -1173,6 +1204,15 @@ impl<'g> FieldEval<'g> {
                     })
                 }
             }
+            _ => unreachable!("numeric field dispatch"),
+        })
+    }
+
+    #[inline(never)]
+    fn geometry_values(&mut self, field: &Field) -> Result<Data> {
+        let geo = self.geo;
+        let count = geo.domain_size(self.domain);
+        Ok(match field {
             Field::Proximity { tree, position, output } => {
                 let values=self.eval(position)?;
                 let positions=vectors(&values)?;
@@ -1246,6 +1286,14 @@ impl<'g> FieldEval<'g> {
                 self.sample_grid(grid.as_deref(), *interpolation, position)?,
             Field::SampleGridIndex(grid, coords) =>
                 self.sample_grid_index(grid.as_deref(), coords)?,
+            _ => unreachable!("geometry field dispatch"),
+        })
+    }
+
+    #[inline(never)]
+    fn noise_values(&mut self, field: &Field) -> Result<Data> {
+        let count = self.geo.domain_size(self.domain);
+        Ok(match field {
             Field::RandomValue {
                 kind,
                 min,
@@ -1387,6 +1435,15 @@ impl<'g> FieldEval<'g> {
                     )).collect())
                 }
             }
+            _ => unreachable!("noise field dispatch"),
+        })
+    }
+
+    #[inline(never)]
+    fn switch_blur_values(&mut self, field: &Field) -> Result<Data> {
+        let geo = self.geo;
+        let count = geo.domain_size(self.domain);
+        Ok(match field {
             Field::Switch {
                 kind,
                 condition,
@@ -1518,6 +1575,7 @@ impl<'g> FieldEval<'g> {
                 self.hold(count)?;
                 super::gn_blur::blur(geo, self.domain, *kind, &values, weight_data, *iterations)?
             }
+            _ => unreachable!("switch/blur field dispatch"),
         })
     }
 }
@@ -2526,6 +2584,27 @@ impl<'f, 'a> Interp<'f, 'a> {
             "FunctionNodeMatrixMultiply" | "FunctionNodeRotateRotation" |
             "FunctionNodeTransformDirection" | "FunctionNodeTransformPoint" =>
                 self.transform_value_node(frame, index, out),
+            "GeometryNodeInputNamedAttribute" | "ShaderNodeMath" | "ShaderNodeVectorMath"
+            | "ShaderNodeSeparateXYZ" | "FunctionNodeCombineColor" | "ShaderNodeCombineXYZ"
+            | "ShaderNodeMapRange" | "ShaderNodeClamp" | "FunctionNodeCompare"
+            | "FunctionNodeBooleanMath" | "FunctionNodeRotateVector" | "ShaderNodeMix" =>
+                self.compute_numeric_node(frame, index, out),
+            "ShaderNodeTexWave" | "ShaderNodeTexVoronoi" | "ShaderNodeFloatCurve"
+            | "ShaderNodeValToRGB" | "FunctionNodeEulerToRotation" | "FunctionNodeRotationToEuler"
+            | "FunctionNodeAxisAngleToRotation" | "FunctionNodeRotationToAxisAngle"
+            | "FunctionNodeInvertRotation" | "FunctionNodeRandomValue" | "ShaderNodeTexNoise" =>
+                self.compute_procedural_node(frame, index, out),
+            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch"
+            | "GeometryNodeBlurAttribute" => self.compute_switch_blur_node(frame, index, out),
+            _ => self.geometry_node(frame, index, out),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_numeric_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        let field = |f: Field| Ok(Value::Field(Rc::new(f)));
+        match node.idname.as_str() {
             "GeometryNodeInputNamedAttribute" => {
                 if named(out,"Exists") {
                     return field(Field::AttributeExists(self.text(frame,index,"Name")?));
@@ -2711,6 +2790,16 @@ impl<'f, 'a> Interp<'f, 'a> {
                     clamp_result:self.storage_int(node,ty,"clamp_result")?!=0,
                 })
             }
+            other => bail!("unsupported numeric node {other}"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_procedural_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        let tree = &frame.tree;
+        let field = |f: Field| Ok(Value::Field(Rc::new(f)));
+        match node.idname.as_str() {
             "ShaderNodeTexWave" | "ShaderNodeTexVoronoi" => self.procedural_texture(frame, index, out),
             "ShaderNodeFloatCurve" => {
                 let map=self.file.get(node.old).and_then(|n|n.follow("storage"))
@@ -2825,6 +2914,15 @@ impl<'f, 'a> Interp<'f, 'a> {
                 if color { field(Field::Color(Rc::new(noise),Rc::new(Field::Const(Scalar::Float(1.0))))) }
                 else { field(noise) }
             }
+            _ => unreachable!("procedural node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_switch_blur_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        let field = |f: Field| Ok(Value::Field(Rc::new(f)));
+        match node.idname.as_str() {
             "GeometryNodeSwitch" => {
                 let condition = self.field(frame, index, &["Switch"])?;
                 if self.is_const(&condition) {
@@ -2909,7 +3007,7 @@ impl<'f, 'a> Interp<'f, 'a> {
                     iterations,
                 })
             }
-            _ => self.geometry_node(frame, index, out),
+            _ => unreachable!("switch/blur node dispatch"),
         }
     }
 
@@ -3098,11 +3196,9 @@ impl<'f, 'a> Interp<'f, 'a> {
     }
 
     fn geometry_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
-        let tree = frame.tree.clone();
-        let node = &tree.nodes[index];
-        let anonymous = |name: &str| format!(".anon.{}.{:x}.{name}", frame.id, node.old);
-        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
-        match node.idname.as_str() {
+        // Each category has its own stack frame, including in unoptimized
+        // builds on the evaluator's deliberately small-stack callers.
+        match frame.tree.nodes[index].idname.as_str() {
             "GeometryNodeGetNamedGrid" | "GeometryNodeStoreNamedGrid" | "GeometryNodeGridInfo"
             | "GeometryNodeGridToMesh" | "GeometryNodeGridToPoints" | "GeometryNodeMeshToDensityGrid"
             | "GeometryNodeMeshToSDFGrid" | "GeometryNodeMeshToVolume" | "GeometryNodePointsToSDFGrid"
@@ -3111,6 +3207,48 @@ impl<'f, 'a> Interp<'f, 'a> {
             | "GeometryNodeSDFGridMedian" | "GeometryNodeSDFGridOffset" | "GeometryNodeSampleGrid"
             | "GeometryNodeSampleGridIndex" | "GeometryNodeSetGridBackground" | "GeometryNodeSetGridTransform"
             | "GeometryNodeVolumeCube" | "GeometryNodeVolumeToMesh" => self.volume_node(frame, index, out),
+            "GeometryNodeTransform" | "GeometryNodeInputSceneTime" | "GeometryNodeSelfObject"
+            | "GeometryNodeBoundBox" | "GeometryNodeScaleElements" | "GeometryNodeDuplicateElements"
+            | "GeometryNodePointsToVertices" | "GeometryNodeSeparateComponents" | "GeometryNodeGeometryToInstance"
+            | "GeometryNodeMeshToCurve" | "GeometryNodeMeshToPoints"
+            | "GeometryNodeCurvePrimitiveLine" | "GeometryNodeInterpolateCurves" | "GeometryNodeDeformCurvesOnSurface"
+            | "GeometryNodeCurvePrimitiveBezierSegment" | "GeometryNodeCurveSplineType"
+            | "GeometryNodeCurveQuadraticBezier" | "GeometryNodeFillCurve" | "GeometryNodePoints"
+            | "GeometryNodePointsToCurves" | "GeometryNodeReverseCurve" | "GeometryNodeSetCurveNormal"
+            | "GeometryNodeSetSplineCyclic" | "GeometryNodeSetSplineResolution" | "GeometryNodeSubdivideCurve"
+            | "GeometryNodeGreasePencilToCurves" | "GeometryNodeCurvePrimitiveCircle"
+            | "GeometryNodeResampleCurve" | "GeometryNodeCurveToPoints" | "GeometryNodeTrimCurve" | "GeometryNodeFilletCurve"
+            | "GeometryNodeSetCurveRadius" | "GeometryNodeSetCurveTilt" | "GeometryNodeStringToCurves"
+            | "GeometryNodeCurveToMesh" => self.compute_curve_component_node(frame, index, out),
+            "GeometryNodeSetPosition" | "GeometryNodeSetID" | "GeometryNodeSetMaterialIndex"
+            | "GeometryNodeRemoveAttribute" | "GeometryNodeCaptureAttribute" | "GeometryNodeAttributeStatistic"
+            | "GeometryNodeStoreNamedAttribute" | "GeometryNodeSeparateGeometry" | "GeometryNodeDeleteGeometry" =>
+                self.compute_attribute_node(frame, index, out),
+            "GeometryNodeCollectionInfo" | "GeometryNodeObjectInfo" | "GeometryNodeSampleIndex"
+            | "GeometryNodeProximity" | "GeometryNodeSampleNearest" | "GeometryNodeSampleNearestSurface"
+            | "GeometryNodeRaycast" => self.compute_lookup_node(frame, index, out),
+            "GeometryNodeTriangulate" | "GeometryNodeSplitEdges" | "GeometryNodeDualMesh"
+            | "GeometryNodeSubdivisionSurface" | "GeometryNodeConvexHull" | "GeometryNodeMeshBoolean"
+            | "GeometryNodeSubdivideMesh" | "GeometryNodeExtrudeMesh" | "GeometryNodeSetMeshNormal"
+            | "GeometryNodeSetShadeSmooth" => self.compute_topology_node(frame, index, out),
+            "GeometryNodeSetMaterial" | "GeometryNodeJoinGeometry" | "GeometryNodeFlipFaces" =>
+                self.compute_mesh_edit_node(frame, index),
+            "GeometryNodeMeshCube" | "GeometryNodeMeshGrid" | "GeometryNodeMeshIcoSphere"
+            | "GeometryNodeMeshCircle" | "GeometryNodeMeshLine" | "GeometryNodeMeshCylinder"
+            | "GeometryNodeMeshCone" | "GeometryNodeMeshUVSphere" | "GeometryNodeDistributePointsOnFaces" =>
+                self.compute_primitive_node(frame, index, out),
+            "GeometryNodeInstanceOnPoints" | "GeometryNodeTranslateInstances" | "GeometryNodeRotateInstances"
+            | "GeometryNodeScaleInstances" | "GeometryNodeRealizeInstances" | "GeometryNodeMergeByDistance" =>
+                self.compute_instance_merge_node(frame, index, out),
+            other => bail!("unsupported node {other}"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_curve_component_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeTransform" => {
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
                     return Ok(Value::Geo(None));
@@ -3302,6 +3440,17 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let scale = FieldEval::new(&curve,Domain::Point,self.remaining).eval(&scale)?;
                 done(gn_curves::sweep(&curve,profile.as_deref(),floats(&scale)?,caps,self.remaining)?)
             }
+            _ => unreachable!("curve/component node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_attribute_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let tree = &frame.tree;
+        let node = &tree.nodes[index];
+        let anonymous = |name: &str| format!(".anon.{}.{:x}.{name}", frame.id, node.old);
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeSetPosition" => {
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
                     return Ok(Value::Geo(None));
@@ -3561,6 +3710,16 @@ impl<'f, 'a> Interp<'f, 'a> {
                     mesh_nodes::Kept::Nothing => Ok(Value::Geo(None)),
                 }
             }
+            _ => unreachable!("attribute node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_lookup_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let tree = &frame.tree;
+        let node = &tree.nodes[index];
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeCollectionInfo" => {
                 let Value::Collection(collection) = self.input(frame,index,find_input(node,&["Collection"])?)? else {
                     bail!("expected collection input");
@@ -3766,6 +3925,17 @@ impl<'f, 'a> Interp<'f, 'a> {
                 Ok(Value::Field(Rc::new(Field::SampleSurface {tree,corners,output,position,ray})))
             }
 
+            _ => unreachable!("geometry lookup node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_topology_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let tree = &frame.tree;
+        let node = &tree.nodes[index];
+        let anonymous = |name: &str| format!(".anon.{}.{:x}.{name}", frame.id, node.old);
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeTriangulate" | "GeometryNodeSplitEdges" | "GeometryNodeDualMesh"
             | "GeometryNodeSubdivisionSurface" | "GeometryNodeConvexHull" => {
                 let Some(geo)=self.geo(frame,index,&["Mesh","Geometry"])? else {return Ok(Value::Geo(None));};
@@ -4000,6 +4170,16 @@ impl<'f, 'a> Interp<'f, 'a> {
                 geo.set_attr(name, domain, Data::Bool(sharp), storage);
                 done(geo)
             }
+            _ => unreachable!("topology node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_mesh_edit_node(&mut self, frame: &Rc<Frame>, index: usize) -> Result<Value> {
+        let tree = &frame.tree;
+        let node = &tree.nodes[index];
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeSetMaterial" => {
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
                     return Ok(Value::Geo(None));
@@ -4142,6 +4322,17 @@ impl<'f, 'a> Interp<'f, 'a> {
                 geo.check()?;
                 done(geo)
             }
+            _ => unreachable!("mesh edit node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_primitive_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let tree = &frame.tree;
+        let node = &tree.nodes[index];
+        let anonymous = |name: &str| format!(".anon.{}.{:x}.{name}", frame.id, node.old);
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeMeshCube" | "GeometryNodeMeshGrid" => {
                 let name = anonymous("UV Map");
                 if !is_geometry(out) {
@@ -4366,6 +4557,15 @@ impl<'f, 'a> Interp<'f, 'a> {
                     super::gn_distribute::build_cloud(&mesh, &sample, seed, Some(&normal_name))?;
                 done(output.geo)
             }
+            _ => unreachable!("primitive node dispatch"),
+        }
+    }
+
+    #[inline(never)]
+    fn compute_instance_merge_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
+        match node.idname.as_str() {
             "GeometryNodeInstanceOnPoints" => {
                 ensure!(named(out, "Instances"), "unsupported instance output");
                 let Some(points) = self.geo(frame, index, &["Points"])? else {
