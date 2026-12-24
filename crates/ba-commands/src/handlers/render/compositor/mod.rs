@@ -6,6 +6,7 @@ mod effects;
 pub(super) mod pixels;
 mod point;
 pub(super) use point::Curve;
+mod smaa;
 mod spatial;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -806,7 +807,7 @@ impl<'a> Compiler<'a> {
                 Arg::color("Image", WHITE), Arg::float("Z|Depth", 1.),
             ])
         } else if idname == "CompositorNodeGlare" {
-            let (op, a) = effects::operation(node, oid)?;
+            let (op, a) = effects::operation(node, oid, self.scene)?;
             (Kernel::Glare(op), a)
         } else {
             return Err(node_error(
@@ -1057,6 +1058,246 @@ mod tests {
         fn pass(&self, layer: &str, pass: &str) -> Option<&[[f32; 4]]> {
             (layer == "ViewLayer" && pass == "Combined").then_some(self.0.as_slice())
         }
+    }
+
+    #[test]
+    fn default_scene_has_no_active_compositor() {
+        assert!(plan(&NativeEngine::new().unwrap()).unwrap().is_none());
+    }
+
+    #[test]
+    fn mix_modes_preserve_background_alpha_and_legacy_clamp() {
+        let shape = Shape { w: 1, h: 1 };
+        let a = Data::Constant([0.25, 0.6, 0.8, 0.9]);
+        let b = Data::Constant([0.75, 0.2, 0.5, 0.5]);
+        let f = Data::Constant([1.; 4]);
+        for mode in 0..=18 {
+            let op = point::Op::Mix {
+                mode, use_alpha: false, clamp_factor: true, clamp_result: false,
+            };
+            let p = op.apply(&[a.clone(), b.clone(), f.clone()]).unwrap().pixel(shape, 0, 0);
+            assert!(p.iter().all(|v| v.is_finite()), "mix mode {mode}: {p:?}");
+            assert_eq!(p[3], 0.9);
+            if let Some(r) = match mode { 1 => Some(1.), 2 => Some(0.1875), 5 => Some(0.8125), _ => None } {
+                assert_eq!(p[0], r, "mix mode {mode}");
+            }
+        }
+        let high = Data::Constant([0.8, 0.8, 0.8, 0.5]);
+        for (clamp_result, expected) in [(true, 1.), (false, 1.2)] {
+            let op = point::Op::Mix { mode: 1, use_alpha: true, clamp_factor: true, clamp_result };
+            let p = op.apply(&[high.clone(), high.clone(), f.clone()]).unwrap().pixel(shape, 0, 0);
+            assert!((p[0] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn alpha_over_association_and_coverage() {
+        let shape = Shape { w: 1, h: 1 };
+        for (bg, mode, straight, expected) in [
+            ([0.2, 0.4, 0.6, 1.], 0., 0., [0.9, 0.4, 0.3, 1.]),
+            ([0.2, 0.4, 0.6, 1.], 0., 1., [0.5, 0.3, 0.3, 1.]),
+            ([0.1, 0.1, 0.1, 0.25], 1., 1., [0.5, 0.2, 0.1, 0.75]),
+            ([0.1, 0.1, 0.1, 0.25], 2., 1., [0.4, 0.1, 0., 0.5]),
+        ] {
+            let p = point::Op::Over.apply(&[
+                Data::Constant(bg), Data::Constant([0.8, 0.2, 0., 0.5]), Data::Constant([1.; 4]),
+                Data::Constant([mode; 4]), Data::Constant([straight; 4]),
+            ]).unwrap().pixel(shape, 0, 0);
+            assert!(p.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn point_color_transfers_preserve_association_and_alpha() {
+        let shape = Shape { w: 1, h: 1 };
+        let source = Data::Constant([0.25, 0.5, -0.5, 0.5]);
+        let alpha_convert = |source, mode| point::Op::AlphaConvert
+            .apply(&[source, Data::Constant([mode; 4])]).unwrap();
+        let premul = alpha_convert(source.clone(), 0.);
+        assert_eq!(premul.pixel(shape, 0, 0), [0.125, 0.25, -0.25, 0.5]);
+        assert_eq!(alpha_convert(premul, 1.).pixel(shape, 0, 0), source.pixel(shape, 0, 0));
+        let gamma = point::Op::Gamma.apply(&[source, Data::Constant([2.; 4])]).unwrap();
+        assert_eq!(gamma.pixel(shape, 0, 0), [0.0625, 0.25, -0.5, 0.5]);
+        let transparent = Data::Constant([0.25, 0.5, -0.5, 0.]);
+        assert_eq!(alpha_convert(transparent, 1.).pixel(shape, 0, 0), [0.25, 0.5, -0.5, 0.]);
+    }
+
+    #[test]
+    fn legacy_crop_uses_image_dimensions_and_preserves_alpha_crop_canvas() {
+        let shape = Shape { w: 8, h: 4 };
+        let plane = pixels::frame_pixels(shape, |x, y| [x as f32, y as f32, 0., 1.]);
+        let args = |alpha| [
+            Data::Borrowed(shape, &plane),
+            Data::Constant([0.25; 4]), Data::Constant([0.25; 4]),
+            Data::Constant([0.5; 4]), Data::Constant([0.5; 4]),
+            Data::Constant([alpha; 4]),
+        ];
+        let trim = spatial::Op::Crop(true).apply(&args(0.), shape).unwrap();
+        let expected = Shape { w: 4, h: 2 };
+        assert_eq!(trim.shape(), Some(expected));
+        assert_eq!(trim.pixel(expected, 0, 0), [2., 1., 0., 1.]);
+        assert_eq!(trim.pixel(expected, 3, 1), [5., 2., 0., 1.]);
+
+        let alpha = spatial::Op::Crop(true).apply(&args(1.), shape).unwrap();
+        assert_eq!(alpha.shape(), Some(shape));
+        assert_eq!(alpha.pixel(shape, 2, 1), [2., 1., 0., 1.]);
+        assert_eq!(alpha.pixel(shape, 1, 1), [0.; 4]);
+        assert_eq!(alpha.pixel(shape, 2, 3), [0.; 4]);
+    }
+
+    #[test]
+    fn non_square_impulse_spreads_in_blur_glare_and_defocus() {
+        let shape = Shape { w: 48, h: 32 };
+        let (x, y) = (shape.w / 2, shape.h / 2);
+        let mut image = vec![[0.; 4]; shape.len()];
+        image[y * shape.w + x] = [20., 10., 5., 1.];
+        let src = Data::Borrowed(shape, &image);
+        let d = |x| Data::Constant([x; 4]);
+        for filter in 0..8 {
+            let out = spatial::Op::Blur.apply(&[
+                src.clone(), Data::Constant([12., 12., 0., 0.]), d(filter as f32), d(0.), d(1.),
+            ], shape).unwrap();
+            assert_eq!(out.shape(), Some(shape));
+            assert!(out.pixel(shape, x, y)[0] < 20. && out.pixel(shape, x + 2, y)[0] > 0., "blur {filter}");
+        }
+        let out = spatial::Op::Blur.apply(&[
+            Data::owned(shape, vec![[0.42, 0.42, 0.42, 1.]; shape.len()]),
+            Data::Constant([18., 18., 0., 0.]), d(7.), d(0.), d(1.),
+        ], shape).unwrap();
+        assert!((out.pixel(shape, x, y)[0] - 0.42).abs() < 1e-3);
+
+        for (mode, diagonal) in [(0., 0.), (0., 1.), (1., 0.), (2., 0.), (3., 0.), (4., 0.)] {
+            let args = [src.clone(), d(mode), d(0.), d(1.), d(0.1), d(0.), d(10.), d(1.),
+                d(1.), d(1.), d(0.5), d(4.), d(0.), d(3.), d(0.9), d(0.25), d(diagonal)];
+            let highlights = effects::glare(&args, effects::Output::Highlights).unwrap();
+            let glare = effects::glare(&args, effects::Output::Glare).unwrap();
+            let blended = effects::glare(&args, effects::Output::Image).unwrap();
+            let h = highlights.pixel(shape, x, y);
+            let p = blended.pixel(shape, x, y);
+            assert_eq!(glare.shape(), Some(shape));
+            assert_eq!(p[3], 1.);
+            assert!(h[0] > 0. && h[0] < 20.);
+            assert!((p[0] - 20. - glare.pixel(shape, x, y)[0]).abs() < 1e-5, "glare {mode}");
+        }
+
+        let df = spatial::Op::Defocus(spatial::Defocus {
+            focal: 50., sensor: [36., 24.], sensor_fit: 0, distance: 10.,
+            blades: 0, rotation: 0., fstop: 2.8, max: 8., depth: false, scale: 1.,
+        });
+        let out = df.apply(&[src, d(4.)], shape).unwrap();
+        assert!(out.pixel(shape, x, y)[0] < 20. && out.pixel(shape, x + 2, y)[0] > 0.);
+    }
+
+    #[test]
+    fn blender_compositor_reference_psnr() {
+        let Some(dir) = std::env::var_os("BA_COMP_PARITY_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        fn plane(path: &std::path::Path) -> FloatImage {
+            use exr::prelude::{ReadChannels, ReadLayers};
+            let img = exr::prelude::read().no_deep_data().largest_resolution_level()
+                .all_channels().first_valid_layer().all_attributes().from_file(path).unwrap();
+            let [w, h] = [img.layer_data.size.x(), img.layer_data.size.y()];
+            let mut pixels = vec![[0., 0., 0., 1.]; w * h];
+            for ch in &img.layer_data.channel_data.list {
+                let name = ch.name.to_string();
+                match name.rsplit('.').next().unwrap() {
+                    "V" | "Y" | "Z" => for (p, v) in pixels.iter_mut().zip(ch.sample_data.values_as_f32()) {
+                        p[..3].fill(v);
+                    },
+                    name => if let Some(channel) = ["R", "G", "B", "A"].iter().position(|&c| c == name) {
+                        for (p, v) in pixels.iter_mut().zip(ch.sample_data.values_as_f32()) {
+                            p[channel] = v;
+                        }
+                    },
+                }
+            }
+            FloatImage { width: w as u32, height: h as u32, pixels }
+        }
+        struct FixturePasses(HashMap<(String, String), FloatImage>);
+        impl PassSource for FixturePasses {
+            fn pass(&self, layer: &str, pass: &str) -> Option<&[[f32; 4]]> {
+                self.0.iter().find(|((l, p), _)| l == layer && p == pass).map(|(_, p)| p.pixels.as_slice())
+            }
+        }
+        let mut cases = 0;
+        let mut failures = Vec::new();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let file = file.unwrap().path();
+            if file.extension().and_then(|s| s.to_str()) != Some("blend") {
+                continue;
+            }
+            cases += 1;
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            let expected = plane(&dir.join(format!("{name}_ref.exr")));
+            let p = plan(&NativeEngine::open(&file).unwrap()).unwrap().unwrap();
+            let src = FixturePasses(p.required_passes().iter().filter_map(|(layer, pass)| {
+                let name = if pass == "Combined" { format!("{name}_in.exr") } else { format!("{name}_{pass}.exr") };
+                let path = dir.join(name);
+                path.is_file().then(|| ((layer.clone(), pass.clone()), plane(&path)))
+            }).collect());
+            let out = p.apply(&src, expected.width, expected.height).unwrap();
+            assert_eq!(out.pixels.len(), expected.pixels.len(), "{name}");
+            let mut squared = 0.;
+            let mut peak: f64 = 1.;
+            for (&a, &b) in out.pixels.as_flattened().iter().zip(expected.pixels.as_flattened()) {
+                squared += (f64::from(a) - f64::from(b)).powi(2);
+                peak = peak.max(f64::from(b).abs());
+            }
+            let psnr = 10. * (peak.powi(2) * (out.pixels.len() * 4) as f64 / squared).log10();
+            eprintln!("{name}: {psnr:.2} dB");
+            if psnr.is_nan() || psnr < 45. { failures.push(format!("{name}: {psnr:.2} dB")); }
+        }
+        assert!(cases > 0, "no .blend fixtures in {}", dir.display());
+        assert!(failures.is_empty(), "below 45 dB: {failures:?}");
+    }
+
+    #[test]
+    fn spatial_mask_and_levels_keep_dimensions_and_bounds() {
+        let shape = Shape { w: 17, h: 17 };
+        let plane = pixels::frame_pixels(shape, |x, _| [x as f32 / 16., 0., 0., 1.]);
+        let image = Data::Borrowed(shape, &plane);
+        let d = |x| Data::Constant([x; 4]);
+        for (statistic, value) in [(0, 0.5), (1, (3. / 32f32).sqrt()), (2, 0.), (3, 1.)] {
+            let out = spatial::Op::Levels(statistic).apply(&[image.clone(), d(2.)], shape).unwrap();
+            assert!((out.scalar("levels").unwrap() - value).abs() < 1e-6);
+        }
+        let normalized = spatial::Op::Normalize.apply(&[image], shape).unwrap();
+        assert_eq!(normalized.pixel(shape, 0, 0)[0], 0.);
+        assert_eq!(normalized.pixel(shape, 16, 0)[0], 1.);
+        let mask = spatial::Op::Mask(false).apply(&[d(0.), d(1.), d(0.5), d(0.5), d(0.), d(0.)], shape).unwrap();
+        assert_eq!(mask.pixel(shape, 8, 8)[0], 1.);
+        assert_eq!(mask.pixel(shape, 0, 0)[0], 0.);
+        for mode in 0..4 {
+            let out = spatial::Op::Dilate.apply(&[mask.clone(), d(2.), d(mode as f32), d(1.), d(0.)], shape).unwrap();
+            assert!(out.pixel(shape, 12, 8)[0] > 0., "dilate {mode}");
+            assert_eq!(out.pixel(shape, 0, 0)[0], 0.);
+        }
+    }
+
+    #[test]
+    fn multi_node_fixture_can_measure_1080p_latency() {
+        let (w, h) = if std::env::var_os("BA_COMP_BENCH_1080P").is_some() { (1920, 1080) } else { (48, 32) };
+        let shape = Shape::new(w, h).unwrap();
+        let base = pixels::frame_pixels(shape, |x, _| [x as f32 / (w - 1) as f32, 0.25, 0.125, 1.]);
+        let source = Step::Image(Data::owned(shape, base));
+        let constant = |p| Step::Constant([p; 4]);
+        let node = |label: &str, kind, args| Step::Node { label: label.into(), kind, args };
+        let plan = Plan {
+            steps: vec![
+                source, constant(1.), constant(0.), constant(7.),
+                Step::Constant([6., 6., 0., 0.]),
+                node("Exposure", Kernel::Point(point::Op::Exposure), vec![0, 1]),
+                node("Blur", Kernel::Spatial(spatial::Op::Blur), vec![5, 4, 3, 2, 1]),
+                node("Gamma", Kernel::Point(point::Op::Gamma), vec![6, 1]),
+            ],
+            output: Some(7), sinks: Vec::new(), warnings: Vec::new(), passes: BTreeSet::new(),
+        };
+        let started = std::time::Instant::now();
+        let result = plan.apply(&Source([[0.; 4]; 2]), w, h).unwrap();
+        eprintln!("{w}×{h} compositor pipeline: {:?}", started.elapsed());
+        let mid = result.pixels[shape.len() / 2 + shape.w / 2];
+        assert!((mid[1] - 0.5).abs() < 1e-4 && (mid[3] - 1.).abs() < 1e-4, "{mid:?}");
     }
 
     #[test]
@@ -1327,8 +1568,8 @@ mod tests {
         let node = e
             .create_node_at(
                 tree,
-                "CompositorNodeAntiAliasing",
-                "Unsupported Anti-Aliasing",
+                "CompositorNodeKuwahara",
+                "Unsupported Kuwahara",
                 [0.; 2],
             )
             .unwrap();
@@ -1342,8 +1583,8 @@ mod tests {
         };
         let message = err.to_string();
         assert!(
-            message.contains("Unsupported Anti-Aliasing")
-                && message.contains("CompositorNodeAntiAliasing"),
+            message.contains("Unsupported Kuwahara")
+                && message.contains("CompositorNodeKuwahara"),
             "{message}"
         );
     }

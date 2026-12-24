@@ -7,13 +7,14 @@ use super::{Arg, WHITE, node_error};
 #[derive(Clone, Copy)]
 pub(super) enum Op {
     Blur,
-    LegacyBlur { size: [f32; 2], relative: bool },
+    LegacyBlur { size: [f32; 2], relative: bool, aspect: i64 },
+    AntiAliasing,
     Scale(f32),
     Translate,
     Transform,
     Rotate,
     Flip,
-    Crop,
+    Crop(bool),
     Normalize,
     Filter,
     Dilate,
@@ -101,6 +102,15 @@ pub(super) fn operation(
                 f("Despill Balance", old_f("despill_balance", 0.5)),
             ])
         }
+        "CompositorNodeAntiAliasing" => {
+            let old = storage.filter(|s| s.ty() == "NodeAntiAliasingData");
+            (Op::AntiAliasing, vec![
+                image,
+                f("Threshold", old.map_or(0.2, |s| s.float("threshold"))),
+                f("Contrast Limit", old.map_or(2., |s| s.float("contrast_limit") * 10.)),
+                f("Corner Rounding", old.map_or(0.25, |s| s.float("corner_rounding"))),
+            ])
+        }
         "CompositorNodeIDMask" => (
             Op::IdMask,
             vec![f("ID value|ID Value", 1.), f("Index", n.int("custom1") as f32), f("Anti-Alias", n.int("custom2") as f32)],
@@ -184,9 +194,9 @@ pub(super) fn operation(
                 let relative = st.int("relative") != 0;
                 let size = if relative { [st.float("percentx") * 0.01, st.float("percenty") * 0.01] }
                     else { [st.int("sizex") as f32, st.int("sizey") as f32] };
-                (Op::LegacyBlur { size, relative }, vec![
+                (Op::LegacyBlur { size, relative, aspect: st.int("aspect") }, vec![
                     image, f("Size", 1.), m("Type", st.int("filtertype") as i32),
-                    f("Extend Bounds", f32::from(n.int("custom1") != 0)),
+                    f("Extend Bounds", f32::from(n.int("custom1") & (1 << 1) != 0)),
                     f("Separable", f32::from(st.int("bokeh") == 0)),
                 ])
             } else {
@@ -213,10 +223,22 @@ pub(super) fn operation(
                 f("Flip Y", if n.int("custom1") != 0 { 1. } else { 0. }),
             ],
         ),
-        "CompositorNodeCrop" => (
-            Op::Crop,
-            vec![image, f("X", 0.), f("Y", 0.), f("Width", 1920.), f("Height", 1080.), f("Alpha Crop", 0.)],
-        ),
+        "CompositorNodeCrop" => {
+            let legacy = storage.filter(|s| s.ty() == "NodeTwoXYs");
+            let relative = legacy.is_some() && n.int("custom2") != 0;
+            let [x, y, w, h] = legacy.map_or([0., 0., 1920., 1080.], |s| {
+                let [x1, x2, y1, y2] = if relative {
+                    ["fac_x1", "fac_x2", "fac_y1", "fac_y2"].map(|key| s.float(key))
+                } else {
+                    ["x1", "x2", "y1", "y2"].map(|key| s.int(key) as f32)
+                };
+                [x1, y2, x2 - x1, y1 - y2]
+            });
+            (Op::Crop(relative), vec![
+                image, f("X", x), f("Y", y), f("Width", w), f("Height", h),
+                f("Alpha Crop", f32::from(legacy.is_some() && n.int("custom1") == 0)),
+            ])
+        }
         "CompositorNodeNormalize" => (Op::Normalize, vec![f("Value", 0.)]),
         "CompositorNodeFilter" => (Op::Filter, vec![image, f("Fac|Factor", 1.), m("Type", n.int("custom1") as i32)]),
         "CompositorNodeDilateErode" => (
@@ -285,19 +307,25 @@ impl Op {
     pub(super) fn apply<'a>(self, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, String> {
         match self {
             Self::Blur => blur(a),
-            Self::LegacyBlur { mut size, relative } => {
+            Self::LegacyBlur { mut size, relative, aspect } => {
                 if relative && let Some(s) = a[0].shape() {
-                    size[0] *= s.w as f32;
-                    size[1] *= s.h as f32;
+                    size[0] *= if aspect == 1 { s.h } else { s.w } as f32;
+                    size[1] *= if aspect == 2 { s.w } else { s.h } as f32;
                 }
                 let size = a[1].clone().map(|p| [size[0] * p[0], size[1] * p[0], 0., 0.]);
                 blur(&[a[0].clone(), size, a[2].clone(), a[3].clone(), a[4].clone()])
+            }
+            Self::AntiAliasing => {
+                let threshold = a[1].scalar("Threshold")?.clamp(0., 1.) / 2.;
+                let contrast = a[2].scalar("Contrast Limit")?.max(0.);
+                let corners = (a[3].scalar("Corner Rounding")?.clamp(0., 1.) * 100.).trunc() / 100.;
+                Ok(super::smaa::apply(a[0].clone(), [0.2126, 0.7152, 0.0722], threshold, contrast, corners))
             }
             Self::Mask(ellipse) => mask(a, frame, ellipse),
             Self::Lens => lens(a),
             Self::Scale(_) | Self::Translate | Self::Transform | Self::Rotate => transform(self, a, frame),
             Self::Flip => flip(a),
-            Self::Crop => crop(a),
+            Self::Crop(relative) => crop(a, relative),
             Self::Normalize => Ok(normalize(&a[0])),
             Self::Filter => filter(a),
             Self::Dilate => dilate(a),
@@ -333,10 +361,10 @@ impl Op {
             Self::Keying(output) => keying(a, output),
             Self::IdMask => {
                 let index = a[1].scalar("Index")?.max(0.);
-                if a[0].shape().is_some() && a[2].scalar("Anti-Alias")? != 0. {
-                    return Err("ID Mask anti-aliasing requires SMAA".into());
-                }
-                Ok(a[0].clone().map(|p| scalar(f32::from(p[0].round() == index))))
+                let mask = a[0].clone().map(|p| scalar(f32::from(p[0].round() == index)));
+                Ok(if a[2].scalar("Anti-Alias")? != 0. {
+                    super::smaa::apply(mask, [1., 0., 0.], 0.1, 2., 0.25)
+                } else { mask })
             }
             Self::Blank => {
                 // Blender's single-value inputs use a zero value when a loaded file
@@ -516,12 +544,13 @@ fn flip<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     })
 }
 
-fn crop<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
+fn crop<'a>(a: &[Data<'a>], relative: bool) -> Result<Data<'a>, String> {
     let Some(input) = a[0].shape() else { return Ok(a[0].clone()) };
-    let x = (a[1].scalar("X")? as usize).min(input.w - 1);
-    let y = (a[2].scalar("Y")? as usize).min(input.h - 1);
-    let w = (a[3].scalar("Width")? as usize).clamp(1, input.w - x);
-    let h = (a[4].scalar("Height")? as usize).clamp(1, input.h - y);
+    let scale = if relative { [input.w as f32, input.h as f32] } else { [1.; 2] };
+    let x = ((a[1].scalar("X")? * scale[0]) as usize).min(input.w - 1);
+    let y = ((a[2].scalar("Y")? * scale[1]) as usize).min(input.h - 1);
+    let w = ((a[3].scalar("Width")? * scale[0]) as usize).clamp(1, input.w - x);
+    let h = ((a[4].scalar("Height")? * scale[1]) as usize).clamp(1, input.h - y);
     let top = input.h - y - h;
     if w == input.w && h == input.h {
         return Ok(a[0].clone());
