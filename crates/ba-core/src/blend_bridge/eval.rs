@@ -27,11 +27,6 @@ mod deform;
 mod displace_image;
 #[path = "even_shell.rs"]
 mod even_shell;
-#[cfg(test)]
-#[path = "gn_reference.rs"]
-mod gn_reference;
-#[cfg(test)]
-use super::shapes;
 #[path = "gn_blur.rs"]
 pub(super) mod gn_blur;
 #[path = "gn_distribute.rs"]

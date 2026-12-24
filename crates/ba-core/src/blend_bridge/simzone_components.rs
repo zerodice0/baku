@@ -80,11 +80,11 @@ pub(super) fn join_parts(parts: &[Rc<Geo>], budget: &mut usize) -> Result<Option
     }
     let mut merged = Vec::new();
     for (i, parts) in components.iter().enumerate() {
-        if i == Component::Volume as usize && parts.len() > 1 {
-            continue;
-        }
         if let [one] = parts.as_slice() {
             merged.push(one.clone());
+        } else if i == Component::Volume as usize && !parts.is_empty() {
+            // Blender joins only one volume component.
+            merged.push(parts[0].clone());
         } else if i == Component::Layers as usize && !parts.is_empty() {
             merged.push(Rc::new(simzone_layers::join(parts, budget)?));
         } else if !parts.is_empty() {
@@ -131,12 +131,17 @@ pub(super) fn combine(
 }
 
 pub(super) fn transform_geometry(geo: &Geo, transform: Mat4, budget: &mut usize) -> Result<Geo> {
-    ensure!(
-        geo.volume.is_none() || transform == Mat4::IDENTITY,
-        "transforming OpenVDB grids is unsupported"
-    );
     charge(budget, geo.size())?;
     let mut result = geo.clone();
+    if let Some(volume) = &mut result.volume
+        && transform != Mat4::IDENTITY
+    {
+        for (_, grid) in &mut volume.grids_mut()?.grids {
+            charge(budget, grid.len())?;
+            let grid = Rc::make_mut(grid);
+            grid.transform = transform * grid.transform;
+        }
+    }
     result.source = false;
     for p in &mut result.positions {
         *p = transform.transform_point3(Vec3::from_array(*p)).to_array();

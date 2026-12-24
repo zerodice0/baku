@@ -11,6 +11,7 @@ fn keep_color(node: &Node) -> bool {
             | "GeometryNodeBake"
             | "NodeCombineBundle"
             | "GeometryNodeStoreNamedAttribute"
+            | "ShaderNodeMix"
             | "NodeGroupOutput"
             | "GeometryNodeGroup"
     )

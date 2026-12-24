@@ -244,7 +244,10 @@ impl Writer {
                     self.stored_attr(&mut attributes, &layers.attrs, attr, "LAYER");
                 }
                 result["grease_pencil"] = json!({"layers":rows,"opacities":opacities,"blend_modes":blend_modes,"transforms":transforms,"layer_attributes":attributes,"materials":materials});
-            } else if let Some(bytes) = &geo.volume {
+            } else if let Some(volume) = &geo.volume {
+                let gn_volume::VolumeComponent::Archive(bytes) = volume else {
+                    bail!("baking generated volume grids requires an OpenVDB archive");
+                };
                 ensure!(
                     bytes.len() <= MAX_BLOB_BYTES && bytes.starts_with(b" BDV"),
                     "invalid baked OpenVDB archive"
@@ -731,7 +734,7 @@ impl Reader<'_, '_> {
                     bytes.len() >= 8 && bytes.starts_with(b" BDV"),
                     "invalid baked OpenVDB archive"
                 );
-                geo.volume = Some(Rc::from(bytes));
+                geo.volume = Some(gn_volume::VolumeComponent::Archive(Rc::from(bytes)));
                 geo.materials = self.materials(component)?;
                 components.push(Rc::new(geo));
                 continue;

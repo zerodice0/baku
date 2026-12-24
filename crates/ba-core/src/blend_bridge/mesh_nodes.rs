@@ -418,8 +418,7 @@ pub(super) struct Geo {
     /// input's own, in its order: only then do the `unmodeled` layers
     /// still belong to them.
     pub source: bool,
-    /// The input has a custom normal layer (of zeros), which makes the
-    /// Normal field follow corner fans; that is not modelled.
+    /// The mesh has a custom normal layer. Its values travel with topology.
     pub custom_normals: bool,
     /// A point cloud component: only the point domain exists.
     pub cloud: bool,
@@ -428,8 +427,7 @@ pub(super) struct Geo {
     /// Curve control points with no mesh topology. Face-domain storage on
     /// this component refers to splines, not polygons.
     pub curves: Option<CurveLayout>,
-    /// An OpenVDB archive, shared unchanged between bake frames and copies.
-    pub volume: Option<Rc<[u8]>>,
+    pub volume: Option<super::nodes_mesh::gn_volume::VolumeComponent>,
     pub layers: Option<Rc<super::nodes_mesh::Layers>>,
     /// Other real components of the same GeometrySet, each with its own points and attributes.
     pub components: Vec<Rc<Geo>>,
@@ -605,17 +603,7 @@ impl Geo {
             mesh.corner_verts.is_empty() || !mesh.edges.is_empty(),
             "geometry-nodes input without edges"
         );
-        // Custom normals are not carried. A layer of zeros shades like no
-        // layer, but still changes what the Normal field reads.
-        let custom_normals = match &mesh.custom_normals {
-            None => false,
-            Some(ba_blend::mesh::CustomNormals::Encoded(_, v))
-                if v.iter().all(|n| *n == [0, 0]) =>
-            {
-                true
-            }
-            Some(_) => bail!("unsupported custom-normal propagation"),
-        };
+        let custom_normals = mesh.custom_normals.is_some();
         let mut geo = Geo {
             positions: mesh.positions.clone(),
             edges: mesh.edges.clone(),
@@ -682,7 +670,7 @@ impl Geo {
                 };
                 if matches!(
                     attr.name.as_str(),
-                    "position" | ".edge_verts" | ".corner_vert" | ".corner_edge"
+                    "position" | ".edge_verts" | ".corner_vert" | ".corner_edge" | "custom_normal"
                 ) {
                     continue;
                 }
@@ -759,6 +747,21 @@ impl Geo {
                 data: Data::Bool(mesh.sharp_edge.clone()),
                 storage: Storage::Unsure,
             });
+        }
+        if let Some(custom) = &mesh.custom_normals {
+            use ba_blend::mesh::CustomNormals;
+            let (domain, data) = match custom {
+                CustomNormals::Float(domain, values) => (*domain, Data::Vector(values.clone())),
+                CustomNormals::Encoded(domain, pairs) => (*domain, Data::Int(pairs.iter().map(|&[a,b]|
+                    i32::from(a as u16) | (i32::from(b as u16) << 16)).collect())),
+            };
+            let domain = match domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                _ => bail!("unsupported custom-normal domain"),
+            };
+            geo.set_attr("custom_normal", domain, data, Storage::Array);
         }
         let corners_n = geo.corner_verts.len();
         if mesh.uv_maps.is_empty() && mesh.uvs.len() == corners_n && corners_n > 0 {
@@ -1048,7 +1051,7 @@ impl Geo {
             if attr.name.starts_with('.')
                 || matches!(
                     attr.name.as_str(),
-                    "position" | "material_index" | "sharp_face" | "sharp_edge"
+                    "position" | "material_index" | "sharp_face" | "sharp_edge" | "custom_normal"
                 )
                 || colors.iter().any(|c| c.name == attr.name)
                 || float2_attributes.iter().any(|f| f.name == attr.name)
@@ -1152,8 +1155,26 @@ impl Geo {
             uv_maps,
             float2_attributes,
             colors,
+            custom_normals: self.custom_normal_layer(),
             ..BlendMesh::default()
         })
+    }
+
+    pub(super) fn custom_normal_layer(&self) -> Option<ba_blend::mesh::CustomNormals> {
+        use ba_blend::mesh::CustomNormals;
+        let attr = self.attr("custom_normal")?;
+        let domain = match attr.domain {
+            Domain::Point => MeshDomain::Point,
+            Domain::Face => MeshDomain::Face,
+            Domain::Corner => MeshDomain::Corner,
+            Domain::Edge => return None,
+        };
+        match &attr.data {
+            Data::Vector(values) => Some(CustomNormals::Float(domain, values.clone())),
+            Data::Int(values) if domain == MeshDomain::Corner => Some(CustomNormals::Encoded(domain,
+                values.iter().map(|&value| [value as i16, (value >> 16) as i16]).collect())),
+            _ => None,
+        }
     }
 
     pub(super) fn vert_to_face(&self) -> Groups {
@@ -2270,6 +2291,13 @@ pub(super) struct SurfaceTree {
     nodes: Vec<SurfaceNode>,
 }
 
+pub(super) struct SurfaceView<'a> {
+    positions: &'a [[f32; 3]],
+    tris: &'a [[u32; 3]],
+    order: &'a [u32],
+    nodes: &'a [SurfaceNode],
+}
+
 #[derive(Debug)]
 struct SurfaceNode {
     min: [f32; 3],
@@ -2431,10 +2459,29 @@ impl SurfaceTree {
     }
 
     pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
+        self.view().nearest(p)
+    }
+
+    pub(super) fn view(&self) -> SurfaceView<'_> {
+        SurfaceView {
+            positions: &self.geometry.positions,
+            tris: &self.tris,
+            order: &self.order,
+            nodes: &self.nodes,
+        }
+    }
+}
+
+impl SurfaceView<'_> {
+    pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
         let mut best: Option<ClosestPoint> = None;
         let mut best_sq = f32::INFINITY;
-        let mut stack = vec![0u32];
-        while let Some(ni) = stack.pop() {
+        // A balanced binary split of u32-indexed triangles has depth <= 32.
+        let mut pending = [0u32; 32];
+        let mut count = 1;
+        while count != 0 {
+            count -= 1;
+            let ni = pending[count];
             let node = &self.nodes[ni as usize];
             if box_distance_sq(node.min, node.max, p) > best_sq {
                 continue;
@@ -2442,9 +2489,7 @@ impl SurfaceTree {
             if node.left == u32::MAX {
                 for &ti in &self.order[node.start as usize..node.end as usize] {
                     let tri = self.tris[ti as usize];
-                    let v1 = self.geometry.positions[tri[0] as usize];
-                    let v2 = self.geometry.positions[tri[1] as usize];
-                    let v3 = self.geometry.positions[tri[2] as usize];
+                    let [v1, v2, v3] = tri.map(|i| self.positions[i as usize]);
                     let (position, bary) = closest_on_tri(p, v1, v2, v3);
                     let d = sub(p, position);
                     let d2 = dot(d, d);
@@ -2468,16 +2513,71 @@ impl SurfaceTree {
                 let r = &self.nodes[node.right as usize];
                 let dl = box_distance_sq(l.min, l.max, p);
                 let dr = box_distance_sq(r.min, r.max, p);
-                if dl <= dr {
-                    stack.push(node.right);
-                    stack.push(node.left);
-                } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
-                }
+                let ordered = if dl <= dr { [node.right, node.left] } else { [node.left, node.right] };
+                pending[count..count + 2].copy_from_slice(&ordered);
+                count += 2;
             }
         }
         best
+    }
+
+    pub(super) fn is_inside(&self, point: [f32; 3]) -> bool {
+        let root = &self.nodes[0];
+        if (0..3).any(|i| !(root.min[i]..=root.max[i]).contains(&point[i])) {
+            return false;
+        }
+        // Three different oblique rays avoid a false result when one grazes an edge.
+        const RAYS: [[f32; 3]; 3] = [
+            [0.999_847_7, 0.012_345_6, 0.012_345_7],
+            [0.013_579_1, 0.999_801_2, -0.014_567_8],
+            [-0.011_223_3, 0.015_678_9, 0.999_814_1],
+        ];
+        let point = glam::Vec3::from_array(point);
+        let mut votes = 0;
+        for (i, dir) in RAYS.into_iter().enumerate() {
+            votes += usize::from(self.ray_parity(point, glam::Vec3::from_array(dir)));
+            if votes == 2 { return true; }
+            if i + 1 - votes == 2 { return false; }
+        }
+        false
+    }
+
+    fn ray_parity(&self, point: glam::Vec3, direction: glam::Vec3) -> bool {
+        let inv = direction.recip();
+        let mut pending = [0u32; 32];
+        let mut count = 1;
+        let mut odd = false;
+        while count > 0 {
+            count -= 1;
+            let node = &self.nodes[pending[count] as usize];
+            let a = (glam::Vec3::from_array(node.min) - point) * inv;
+            let b = (glam::Vec3::from_array(node.max) - point) * inv;
+            if a.max(b).min_element() < a.min(b).max_element().max(0.0) {
+                continue;
+            }
+            if node.left != u32::MAX {
+                pending[count..count + 2].copy_from_slice(&[node.left, node.right]);
+                count += 2;
+                continue;
+            }
+            for &i in &self.order[node.start as usize..node.end as usize] {
+                let [a, b, c] = self.tris[i as usize].map(|p| glam::Vec3::from_array(self.positions[p as usize]));
+                let ab = b - a;
+                let ac = c - a;
+                let p = direction.cross(ac);
+                let det = ab.dot(p);
+                if det == 0.0 { continue; }
+                let delta = point - a;
+                let u = delta.dot(p) / det;
+                let q = delta.cross(ab);
+                let v = direction.dot(q) / det;
+                let t = ac.dot(q) / det;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 {
+                    odd = !odd;
+                }
+            }
+        }
+        odd
     }
 }
 

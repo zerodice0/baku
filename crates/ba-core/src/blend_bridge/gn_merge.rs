@@ -573,7 +573,8 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         geo.instances.is_none() && !geo.cloud && geo.curves.is_none(),
         "unsupported weld geometry"
     );
-    ensure!(!geo.custom_normals, "unsupported custom normals");
+    ensure!(!matches!(geo.attr("custom_normal").map(|a| &a.data), Some(Data::Int(_))),
+        "tangent-space custom normals cannot be averaged during weld");
     let mut vert_affected = vec![false; nverts];
     for v in 0..nverts {
         let target = vert_target[v] as usize;
@@ -1050,7 +1051,7 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         unmodeled: geo.unmodeled.clone(),
         active_uv: geo.active_uv.clone(),
         source: false,
-        custom_normals: false,
+        custom_normals: geo.custom_normals,
         cloud: false,
         instances: None,
         ..Geo::default()
