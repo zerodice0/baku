@@ -201,6 +201,15 @@ fn varying_topology_abc_usda_usdc_forward_backward_and_empty_frame() {
     }
 }
 
+const QUAD_USDA: &str = r#"#usda 1.0
+( upAxis = "Z" )
+def Mesh "Sim" {
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(0,0,0), (2,0,0), (2,2,0), (0,2,0)]
+}
+"#;
+
 #[test]
 fn cache_file_frame_offset_override_frame_and_sequence() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -230,16 +239,8 @@ def Mesh "Sim" {
     point3f[] points = [(0,0,0), (1,0,0), (0,1,0)]
 }
 "#;
-    let f2_usda = r#"#usda 1.0
-( upAxis = "Z" )
-def Mesh "Sim" {
-    int[] faceVertexCounts = [4]
-    int[] faceVertexIndices = [0, 1, 2, 3]
-    point3f[] points = [(0,0,0), (2,0,0), (2,2,0), (0,2,0)]
-}
-"#;
     std::fs::write(tmp.path().join("sim_0001.usda"), f1_usda).unwrap();
-    std::fs::write(tmp.path().join("sim_0002.usda"), f2_usda).unwrap();
+    std::fs::write(tmp.path().join("sim_0002.usda"), QUAD_USDA).unwrap();
     let mut seq_eng = setup_cached_scene(tmp.path(), "//sim_####.usda", "/Sim", false);
     let seq_cf = seq_eng.find(Kind::CacheFile, "FracCache").unwrap();
     seq_eng.set_json(seq_cf, "is_sequence", json!(true)).unwrap();
@@ -250,23 +251,32 @@ def Mesh "Sim" {
     seq_eng.frame_set(1).unwrap();
     assert_eq!(seq_eng.evaluated_mesh_named("FracObj").unwrap().positions.len(), 3);
 
-    // Overwriting sim_0001.usda invalidates the cached UsdStage handle.
-    std::fs::write(tmp.path().join("sim_0001.usda"), f2_usda).unwrap();
+    // Neither seek evaluates until the read, which must not reuse the stale frame 1.
+    std::fs::write(tmp.path().join("sim_0001.usda"), QUAD_USDA).unwrap();
     seq_eng.frame_set(2).unwrap();
     seq_eng.frame_set(1).unwrap();
     assert_eq!(seq_eng.evaluated_mesh_named("FracObj").unwrap().positions.len(), 4);
+}
 
-    // An explicit update must reparse a file even when its stamp is unchanged.
-    let path = tmp.path().join("sim_0001.usda");
+#[test]
+fn depsgraph_update_rereads_archive_with_unchanged_stamp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cache.usda");
+    std::fs::write(&path, QUAD_USDA).unwrap();
+    let mut eng = setup_cached_scene(tmp.path(), "//cache.usda", "/Sim", false);
+    assert!(eng.evaluated_mesh_named("FracObj").unwrap().positions.contains(&[2., 2., 0.]));
+
     let stamp = std::fs::metadata(&path).unwrap();
-    let new_frame = f2_usda.replace("(2,2,0)", "(3,2,0)");
-    assert_eq!(new_frame.len() as u64, stamp.len());
+    let modified = stamp.modified().unwrap();
+    let new_frame = QUAD_USDA.replace("(2,2,0)", "(3,2,0)");
     std::fs::write(&path, new_frame).unwrap();
     std::fs::File::open(&path).unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(stamp.modified().unwrap()))
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    seq_eng.depsgraph_update().unwrap();
-    assert!(seq_eng.evaluated_mesh_named("FracObj").unwrap().positions.contains(&[3., 2., 0.]));
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!((after.len(), after.modified().unwrap()), (stamp.len(), modified));
+    eng.depsgraph_update().unwrap();
+    assert!(eng.evaluated_mesh_named("FracObj").unwrap().positions.contains(&[3., 2., 0.]));
 }
 
 #[test]
