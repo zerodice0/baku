@@ -3120,6 +3120,7 @@ fn lower_impl(
             &objects,
             &worlds,
             &scene,
+            &authored_materials,
             membership,
             namespace,
         ))
