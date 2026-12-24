@@ -278,9 +278,11 @@ fn a_gpu_daemon_whose_gpu_backend_fails_runs_gpu_free() {
         real_worker.display()
     );
     let wrapper = root.join("failing-gpu-worker.sh");
+    let probes = root.join("gpu-probes");
     let escaped = real_worker.to_string_lossy().replace('\'', "'\\''");
+    let probe_log = probes.to_string_lossy().replace('\'', "'\\''");
     let script = format!(
-        "#!/bin/sh\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--device\" ]; then\n    case \"$arg\" in\n      METAL|OPTIX|CUDA|HIP)\n        echo \"GPU backend unavailable\" >&2\n        exit 1\n        ;;\n    esac\n  fi\n  prev=\"$arg\"\ndone\nexec '{escaped}' \"$@\"\n"
+        "#!/bin/sh\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--device\" ]; then\n    case \"$arg\" in\n      METAL|OPTIX|CUDA|HIP)\n        echo \"$arg\" >> '{probe_log}'\n        echo \"GPU backend unavailable\" >&2\n        exit 1\n        ;;\n    esac\n  fi\n  prev=\"$arg\"\ndone\nexec '{escaped}' \"$@\"\n"
     );
     std::fs::write(&wrapper, script).unwrap();
     let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
@@ -299,6 +301,110 @@ fn a_gpu_daemon_whose_gpu_backend_fails_runs_gpu_free() {
     );
     daemon.call("session.open", json!({"path": blend}));
     assert_lazy_boot_and_gpu_refusal(&daemon, &root, true);
+    std::fs::remove_file(&probes).unwrap();
+
+    // Adding an armature in a fresh CLI session selects the daemon's default EEVEE
+    // scene rather than the native CLI's default Cycles scene.
+    daemon.call(
+        "script.run",
+        json!({"code":"bpy.ops.object.armature_add(); C.scene.render.engine = 'BLENDER_EEVEE';"}),
+    );
+    for (command, mut params) in [
+        ("render.frame", json!({"path":root.join("rig.png")})),
+        (
+            "render.sequence",
+            json!({"out_dir":root.join("rig-seq"),"frame_start":1,"frame_end":2}),
+        ),
+        (
+            "render.contact_sheet",
+            json!({"path":root.join("rig-sheet.png"),"frames":[1,2],"tile_width":32,"tile_height":18}),
+        ),
+    ] {
+        params["device"] = json!("CPU");
+        params["samples"] = json!(1);
+        let result = daemon.call(command, params);
+        assert_eq!(result["device"], "CPU", "{command}: {result}");
+        assert!(result.get("device_fallback_reason").is_none(), "{result}");
+    }
+    assert!(!probes.exists(), "an explicit CPU render probed the GPU");
+
+    let rig = root.join("rig.blend");
+    daemon.call("session.save", json!({"path":rig}));
+    daemon.call("session.open", json!({"path":rig}));
+    for (command, mut params, output) in [
+        (
+            "render.frame",
+            json!({"path":root.join("rig-auto.png")}),
+            root.join("rig-auto.png"),
+        ),
+        (
+            "render.sequence",
+            json!({"out_dir":root.join("rig-auto-seq"),"frame_start":1,"frame_end":2}),
+            root.join("rig-auto-seq/frame_0002.png"),
+        ),
+        (
+            "render.contact_sheet",
+            json!({"path":root.join("rig-auto-sheet.png"),"frames":[1,2],"tile_width":32,"tile_height":18}),
+            root.join("rig-auto-sheet.png"),
+        ),
+    ] {
+        params["samples"] = json!(1);
+        let result = daemon.call(command, params);
+        assert_eq!(result["device"], "CPU", "{command}: {result}");
+        let reason = result["device_fallback_reason"]
+            .as_str()
+            .expect("AUTO fallback reason");
+        assert!(reason.contains("No usable GPU backend"), "{result}");
+        assert!(result["warnings"].as_array().unwrap().contains(&json!(reason)));
+        assert!(output.is_file(), "{command}: {result}");
+    }
+    let scene = daemon.call(
+        "script.run",
+        json!({"code":"return [C.scene.render.engine, D.objects.get('Armature').type];"}),
+    );
+    assert_eq!(scene["result"], json!(["BLENDER_EEVEE", "ARMATURE"]));
+
+    daemon.call(
+        "script.run",
+        json!({"code":"C.scene.render.engine = 'CYCLES'; C.scene.cycles.device = 'GPU';"}),
+    );
+    let cycles = daemon.call(
+        "render.frame",
+        json!({"path":root.join("cycles-auto.png"),"samples":1}),
+    );
+    assert_eq!(cycles["device"], "CPU", "{cycles}");
+    assert!(
+        cycles["device_fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("No usable GPU backend")
+    );
+
+    if !cfg!(target_os = "macos") {
+        for device in ["OPTIX", "CUDA", "HIP"] {
+            daemon.call(
+                "config.set",
+                json!({"cycles_device":device,"apply_engine":false,"persist":false}),
+            );
+            let err = daemon
+                .try_call("render.frame", json!({"path":root.join("named-gpu.png")}))
+                .unwrap_err();
+            assert!(
+                matches!(&err, SupervisorError::Remote(body)
+                    if body.code == ba_supervisor::ba_protocol::ErrorCode::InvalidState
+                        && body.message.contains(&format!("No usable GPU backend for Cycles device '{device}'"))),
+                "{err:?}"
+            );
+        }
+    }
+    daemon.call(
+        "config.set",
+        json!({"cycles_device":"CPU","apply_engine":false,"persist":false}),
+    );
+    let before = std::fs::read(&probes).unwrap();
+    let status = daemon.call("session.ping", json!({"init_gpu": true}));
+    assert_eq!(status["gpu"]["cycles_device"], "CPU");
+    assert_eq!(std::fs::read(&probes).unwrap(), before, "CPU preference probed a GPU");
     daemon.stop();
     let _ = std::fs::remove_dir_all(&root);
 }

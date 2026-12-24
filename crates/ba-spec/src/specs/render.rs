@@ -213,7 +213,7 @@ fn device_schema() -> Value {
         "type": "string",
         "enum": ["AUTO", "GPU", "CPU"],
         "default": "AUTO",
-        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, session.info gpu.cycles_device) and the scene's cycles.device are. AUTO follows the scene; fresh GPU sessions on macOS default to GPU with AUTO or METAL. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. AUTO reports why Cycles ran on CPU. EEVEE accepts GPU or AUTO; Workbench accepts AUTO. The override leaves the scene unchanged."
+        "description": "Processor this render runs on. AUTO follows the scene and falls back to Cycles on the CPU when no GPU is usable, reporting why; fresh GPU sessions on macOS default to GPU with AUTO or METAL. CPU: render the scene with Cycles without a GPU slot or GPU admission. GPU: require a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), returning INVALID_STATE when none is usable. An explicitly requested EEVEE engine accepts GPU or AUTO; Workbench accepts AUTO. The override leaves the scene unchanged."
     })
 }
 
@@ -575,6 +575,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
                     "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string", "description": "Render engine the tiles used."},
+                    "device": {"type": "string", "description": "Processor used for Cycles tiles: CPU or a GPU backend."},
                     "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still", "views"], "description": "What the tiles show; absent with images."},
                     "tile_width": {"type": "integer", "description": "Resolved tile width in pixels."},
                     "tile_height": {"type": "integer", "description": "Resolved tile height in pixels."},

@@ -930,18 +930,20 @@ fn probe_candidates_match_supported_gpu_backends() {
     let expected = if cfg!(target_os = "macos") {
         vec!["METAL"]
     } else {
-        vec!["OPTIX", "CUDA"]
+        vec!["OPTIX", "CUDA", "HIP"]
     };
-    for req in ["AUTO", "CPU", "", "auto", "cpu"] {
+    for req in ["AUTO", "", "auto"] {
         assert_eq!(probe_candidates(req), expected, "{req}");
     }
-    assert!(probe_candidates("HIP").is_empty());
+    assert!(probe_candidates("CPU").is_empty());
     assert!(probe_candidates("ONEAPI").is_empty());
     if cfg!(target_os = "macos") {
         assert!(probe_candidates("OPTIX").is_empty());
         assert!(probe_candidates("CUDA").is_empty());
+        assert!(probe_candidates("HIP").is_empty());
     } else {
         assert!(probe_candidates("METAL").is_empty());
+        assert_eq!(probe_candidates("HIP"), ["HIP"]);
     }
 }
 
@@ -972,17 +974,17 @@ fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
     let err = probe_worker_for_device(&no_serve, "AUTO").unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 
-    // Unsupported backends (HIP, ONEAPI) are refused without spawning the worker.
+    // Probing CPU or an unsupported backend must not spawn the worker.
     let marker = dir.join("invoked");
     let spy = write_script("spy", &format!("touch '{}'\nexit 1", marker.display()));
-    for unsupported in ["HIP", "ONEAPI"] {
+    for unsupported in ["CPU", "ONEAPI"] {
         let err = probe_worker_for_device(&spy, unsupported).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidState, "{unsupported}: {err:?}");
         assert!(!marker.exists(), "{unsupported} must not spawn worker");
     }
 
-    // No usable GPU device -> InvalidState for both AUTO and CPU (never starts
-    // the GPU replica on a host without a GPU).
+    // No usable GPU device -> InvalidState with a reason the author can
+    // distinguish from an unrelated replica failure.
     let no_gpu = write_script(
         "no-gpu",
         r#"if [ "$1" = "--version" ]; then
@@ -990,20 +992,14 @@ fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
   echo 'features=serve'
   exit 0
 fi
-if [ "$4" = "CPU" ]; then
-  echo 'device=Fake CPU id=CPU' >&2
-  exit 0
-fi
 echo "ba-cycles-worker: requested device unavailable: $4" >&2
 exit 1"#,
     );
-    for req in ["AUTO", "CPU"] {
-        let err = probe_worker_for_device(&no_gpu, req).unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidState, "{req}: {err:?}");
-    }
+    let err = probe_worker_for_device(&no_gpu, "AUTO").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert_eq!(err.details.unwrap()["reason"], "cycles_gpu_unavailable");
 
-    // Usable GPU device -> parsed renderer, vendor, version; CPU startup still
-    // reports the real GPU backend rather than backend="CPU".
+    // Usable GPU device -> parsed renderer, vendor and version.
     let gpu = write_script(
         "ok-gpu",
         r#"if [ "$1" = "--version" ]; then
@@ -1031,14 +1027,6 @@ fi"#,
         assert_eq!(found.vendor.as_deref(), Some("NVIDIA"));
         assert_eq!(found.renderer.as_deref(), Some("NVIDIA RTX 5090"));
     }
-
-    let cpu_probe = probe_worker_for_device(&gpu, "CPU").unwrap();
-    assert_eq!(cpu_probe.device, backend);
-    let engine = NativeEngine::init_default(true).unwrap();
-    let info = build_gpu_info(&engine, &cpu_probe).unwrap();
-    assert_eq!(info["enabled"], true);
-    assert_eq!(info["backend"], backend);
-    assert_ne!(info["backend"], "CPU");
 
     // Replica::set_device probes the worker for non-CPU devices, refuses with
     // InvalidState leaving config untouched on failure, and skips probing for CPU.

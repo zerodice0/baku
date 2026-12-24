@@ -715,16 +715,16 @@ impl Replica {
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), CommandError> {
-        let target = if device.trim().eq_ignore_ascii_case("CPU") {
-            "CPU".to_owned()
-        } else {
-            probe_worker_for_device(&self.worker, device)?.device
-        };
-        render::activate_cycles_device(&mut self.engine, &target).map_err(|e| {
+        let probe = probe_configured_device(&self.worker, device)?;
+        let target = probe.as_ref().map_or("CPU", |probe| probe.device.as_str());
+        render::activate_cycles_device(&mut self.engine, target).map_err(|e| {
             gpu_unavailable(format!("Cycles device '{device}' was rejected: {e}")).with_hint(
                 "Use AUTO or CPU, or apply_engine: false to store the preference without activating it.",
             )
         })?;
+        if let Some(probe) = &probe {
+            gpu::remember_info(&build_gpu_info(&self.engine, probe)?);
+        }
         self.config.cycles_device = device.to_owned();
         self.identity = identity_of(&self.engine);
         Ok(())
@@ -962,12 +962,10 @@ fn parse_device_line(output: &str) -> Option<String> {
     })
 }
 
-/// Backends accepted by `ba_commands::handlers::render::activate_cycles_device`
-/// on this platform. `"CPU"` at render-worker startup still probes a real GPU
-/// backend so a GPU-less host cannot boot the GPU replica.
+/// GPU backends accepted by `activate_cycles_device` on this platform.
 fn probe_candidates(requested: &str) -> Vec<&'static str> {
     match requested.trim().to_ascii_uppercase().as_str() {
-        "AUTO" | "CPU" | "" => ba_protocol::CYCLES_AUTO_ORDER
+        "AUTO" | "" => ba_protocol::CYCLES_AUTO_ORDER
             .iter()
             .copied()
             .filter(|&d| match d {
@@ -1076,7 +1074,19 @@ fn probe_worker_for_device(
     Err(gpu_unavailable(format!(
         "No usable GPU backend for Cycles device '{requested}': {}",
         errors.join("; ")
-    )))
+    ))
+    .with_details(json!({"reason":"cycles_gpu_unavailable"})))
+}
+
+fn probe_configured_device(
+    worker: &std::path::Path,
+    requested: &str,
+) -> Result<Option<WorkerProbe>, CommandError> {
+    if requested.trim().eq_ignore_ascii_case("CPU") {
+        Ok(None)
+    } else {
+        probe_worker_for_device(worker, requested).map(Some)
+    }
 }
 
 fn build_gpu_info(engine: &NativeEngine, probe: &WorkerProbe) -> Result<Value, CommandError> {
@@ -1148,20 +1158,17 @@ pub fn serve() -> Result<(), String> {
         }
         let runtime = crate::cycles_runtime().map_err(gpu_unavailable)?;
         let worker = runtime.worker;
-        let probe = probe_worker_for_device(&worker, &cfg.cycles_device)?;
+        let probe = probe_configured_device(&worker, &cfg.cycles_device)?;
         let mut engine = NativeEngine::init_default(true).map_err(failure)?;
-        let active_device = if cfg.cycles_device.trim().eq_ignore_ascii_case("CPU") {
-            "CPU"
-        } else {
-            probe.device.as_str()
-        };
+        let active_device = probe.as_ref().map_or("CPU", |probe| probe.device.as_str());
         render::activate_cycles_device(&mut engine, active_device).map_err(|err| {
             gpu_unavailable(format!(
                 "Cycles device '{active_device}' was rejected: {err}"
             ))
         })?;
-        let info = build_gpu_info(&engine, &probe)?;
-        gpu::remember_info(&info);
+        if let Some(probe) = &probe {
+            gpu::remember_info(&build_gpu_info(&engine, probe)?);
+        }
         Ok((permit, engine, worker))
     })();
     let (permit, engine, worker) = match startup {
