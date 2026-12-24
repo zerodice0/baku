@@ -283,7 +283,13 @@ mod native {
                     json!({"edges":[0,1]}),
                     json!({"faces":[0]}),
                 ] {
-                    let out=cube.apply(&[json!({"op":"bevel","segments":segments,"profile":profile,"selection":selection})]).unwrap();
+                    let out = cube.apply(&[json!({
+                        "op": "bevel",
+                        "offset": 0.05,
+                        "segments": segments,
+                        "profile": profile,
+                        "selection": selection
+                    })]).unwrap();
                     closed(&out);
                     let mut points = BTreeSet::new();
                     for p in &out.positions {

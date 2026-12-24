@@ -599,12 +599,21 @@ impl NativeEngine {
             ));
         }
         self.transaction(|engine| {
-            if !has_keys {
-                engine.shape_key_add(object, "Basis", false)?;
-            }
+            let basis = if has_keys {
+                None
+            } else {
+                Some(engine.shape_key_add(object, "Basis", false)?)
+            };
             let shape = engine.shape_key_add(object, &name, false)?;
+            // Applying a modifier creates inactive keys, unlike Object.shape_key_add.
+            engine.edit(|e| {
+                if let Some(basis) = basis {
+                    e.floats(basis.key, "curval", &[0.0])?;
+                }
+                e.floats(shape.key, "curval", &[0.0])?;
+                e.int(object.key, "shapenr", active)
+            })?;
             engine.key_block_set_points_flat(shape, result.positions.as_flattened())?;
-            engine.edit(|e| e.int(object.key, "shapenr", active))?;
             if !keep_modifier {
                 engine.remove_object_modifier(object, modifier)?;
             }
@@ -767,6 +776,7 @@ mod tests {
         assert_eq!(engine.modifiers(cube)?, [copies, reflect, displace]);
         let mesh = engine.value(cube)?.follow("data").unwrap();
         let keys = ba_blend::shape::shape_keys(mesh)?.unwrap();
+        assert_eq!(keys.blocks[0].value, 0.0);
         assert_eq!(keys.blocks[1].name, "Shift");
         assert_eq!(keys.blocks[1].value, 0.0);
         assert!(
@@ -785,6 +795,7 @@ mod tests {
         let mesh = engine.value(cube)?.follow("data").unwrap();
         let keys = ba_blend::shape::shape_keys(mesh)?.unwrap();
         assert_eq!(keys.blocks.len(), 4);
+        assert_eq!(keys.blocks[3].value, 0.0);
         assert!(
             (keys.blocks[3].positions[0][2] - keys.blocks[0].positions[0][2] - 2.5).abs() < 1e-6,
             "basis {:?}, first baked {:?}, active {:?}, second baked {:?}",

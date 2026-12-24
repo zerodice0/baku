@@ -199,12 +199,12 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
         .map_or("", |spec| spec.ty);
     match kind_id {
         1 => {
-            e.int(key, "flag", 511)?;
+            e.int(key, "flag", 511 | (1 << 9))?; // CHILDOF_ALL | CHILDOF_SET_INVERSE
             floats_if(e, key, ty, "invmat", &IDENTITY4)?;
         }
         2 => {
-            e.int(key, "reserved1", 4)?;
-            e.int(key, "reserved2", 1)?;
+            e.int(key, "reserved1", 5)?; // TRACK_NEGATIVE_Z
+            e.int(key, "reserved2", 1)?; // UP_Y
         }
         3 => {
             e.int(key, "flag", 1 | 16 | 32)?;

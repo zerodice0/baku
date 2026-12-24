@@ -171,10 +171,10 @@ fn f_a22_c10_shape_key_add_and_child_name_dedup() {
         assert_eq!(v.int("type"), 0, "KEY_LINEAR");
         assert_eq!(v.float("curval"), 1.0);
     }
-    let g1 = e.vertex_group_new(cube, "G.001").unwrap();
-    let g2 = e.vertex_group_new(cube, "G.001").unwrap();
-    assert_eq!(e.value(g1).unwrap().string("name"), "G.001");
-    assert_eq!(e.value(g2).unwrap().string("name"), "G.002");
+    let g1 = e.vertex_group_new(cube, "G.005").unwrap();
+    let g2 = e.vertex_group_new(cube, "G.005").unwrap();
+    assert_eq!(e.value(g1).unwrap().string("name"), "G.005");
+    assert_eq!(e.value(g2).unwrap().string("name"), "G.006");
 }
 
 #[test]
@@ -225,7 +225,8 @@ fn f_c02_constraint_creation_defaults() {
     let mv = check(&mut e, "MAINTAIN_VOLUME");
     {
         let d = e.value(mv).unwrap().follow("data").unwrap();
-        assert_eq!(d.int("flag"), 1);
+        let axis = if d.field("free_axis").is_some() { "free_axis" } else { "flag" };
+        assert_eq!(d.int(axis), 1);
         assert_eq!(d.float("volume"), 1.0);
     }
     let sw = check(&mut e, "SHRINKWRAP");
@@ -281,9 +282,17 @@ fn f_a01_remove_unlinking_object_data_removes_owner_object() {
     let mut e = NativeEngine::new().unwrap();
     let me = e.create(Kind::Mesh, "MeRm").unwrap();
     let ob = e.create_object("ObRm", Some(me)).unwrap();
+    let other = e.create_unlinked_object("Unlinked", Some(me)).unwrap();
+    let child = e.create_object("Child", None).unwrap();
+    e.set_ptr(child, "parent", Some(ob)).unwrap();
+    assert!(e.remove(me).is_err());
+    assert_eq!(e.ptr(child, "parent").unwrap(), Some(ob));
+
     e.remove_unlinking(me).unwrap();
     assert!(e.find(Kind::Object, "ObRm").is_err());
     assert!(e.value(ob).is_err());
+    assert!(e.value(other).is_err());
+    assert_eq!(e.ptr(child, "parent").unwrap(), None);
 
     let cam = e.create(Kind::Camera, "CamRm").unwrap();
     let _ob_cam = e.create_object("ObCamRm", Some(cam)).unwrap();
