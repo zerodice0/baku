@@ -20,6 +20,7 @@ impl Builtin {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::blend_bridge::eval) enum DomainOp {
     OnDomain,
     AtIndex(Rc<Field>),
@@ -77,6 +78,54 @@ impl VectorRotation {
     }
 }
 
+/// Blender chooses the XYZ Euler solution with the least total rotation.
+pub(super) fn rotation_angles(q: Quat) -> [f32; 3] {
+    let m = glam::Mat3::from_quat(q);
+    let cy = m.x_axis.x.hypot(m.x_axis.y);
+    let y = (-m.x_axis.z).atan2(cy);
+    if cy <= 16.0 * f32::EPSILON {
+        return [(-m.z_axis.y).atan2(m.y_axis.y), y, 0.0];
+    }
+    let first = [m.y_axis.z.atan2(m.z_axis.z), y, m.x_axis.y.atan2(m.x_axis.x)];
+    let second = [
+        (-m.y_axis.z).atan2(-m.z_axis.z),
+        (-m.x_axis.z).atan2(-cy),
+        (-m.x_axis.y).atan2(-m.x_axis.x),
+    ];
+    let magnitude = |v: [f32; 3]| v[0].abs() + v[1].abs() + v[2].abs();
+    if magnitude(second) < magnitude(first) { second } else { first }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::blend_bridge::eval) enum RotationMap {
+    Canonical,
+    ToExpMap,
+    FromExpMap,
+}
+
+impl RotationMap {
+    pub(super) fn apply(self, value: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Canonical => rotation_angles(euler(value)),
+            Self::ToExpMap => rotation_expmap(euler(value)),
+            Self::FromExpMap => rotation_angles(Quat::from_scaled_axis(Vec3::from_array(value))),
+        }
+    }
+}
+
+fn rotation_expmap(q: Quat) -> [f32; 3] {
+    let q = if q.w < 0.0 { -q } else { q };
+    q.to_scaled_axis().to_array()
+}
+
+pub(super) fn rotation_expmap_field(value: Value) -> Result<Rc<Field>> {
+    Ok(match value {
+        Value::Rotation(q) => Rc::new(Field::Const(Scalar::Vector(rotation_expmap(q)))),
+        Value::Field(field) if field.kind() == Kind::Vector => Rc::new(Field::RotationMap(RotationMap::ToExpMap, field)),
+        _ => bail!("expected a rotation field"),
+    })
+}
+
 fn integers(data: &Data) -> Result<&[i32]> {
     match data {
         Data::Int(v) => Ok(v),
@@ -92,8 +141,18 @@ impl FieldEval<'_> {
         self.geo.adapt(data, from, self.domain)
     }
 
-    pub(super) fn domain_field(&mut self, domain: Domain, value: &Rc<Field>, op: &DomainOp) -> Result<Data> {
-        let (values, groups) = if domain == self.domain {
+    pub(super) fn field_domain(&self) -> Option<Domain> {
+        (!self.geo.instance_proxy).then_some(self.domain)
+    }
+
+    pub(super) fn domain_field(&mut self, target: Option<Domain>, value: &Rc<Field>, op: &DomainOp) -> Result<Data> {
+        let same = target == self.field_domain();
+        let domain = match target {
+            Some(domain) if !self.geo.instance_proxy => domain,
+            None if same => Domain::Point,
+            _ => return Ok(Data::zeros(value.kind(), self.geo.domain_size(self.domain))),
+        };
+        let (values, groups) = if same {
             let values = self.eval(value)?;
             let groups = if let DomainOp::Accumulate(_, group) = op { Some(self.eval(group)?) } else { None };
             (values, groups)
@@ -267,9 +326,11 @@ impl Interp<'_, '_> {
         let node = &frame.tree.nodes[index];
         let accumulate = node.idname == "GeometryNodeAccumulateField";
         let raw_domain = if accumulate { self.storage_int(node, "NodeAccumulateField", "domain")? } else { i64::from(node.custom1) };
-        let domain = if raw_domain == 4 { Domain::Face } else { attribute_domain(raw_domain)? };
-        let kind = socket_kind(out).context("unsupported domain field type")?;
-        let value = convert(self.field(frame, index, &["Value"])?, kind);
+        let domain = match raw_domain {
+            4 => Some(Domain::Face),
+            5 => None,
+            _ => Some(attribute_domain(raw_domain)?),
+        };
         let op = if accumulate {
             let mode = if named(out, "Leading") { Accumulation::Leading } else if named(out, "Trailing") { Accumulation::Trailing } else { Accumulation::Total };
             DomainOp::Accumulate(mode, convert(self.field(frame, index, &["Group Index"])?, Kind::Int))
@@ -278,6 +339,20 @@ impl Interp<'_, '_> {
         } else {
             DomainOp::OnDomain
         };
+        if out.type_code == 2 {
+            let input = find_input(node, &["Value"])?;
+            let (rgb, alpha) = simzone_values::color_fields(self.input(frame, index, input)?)?;
+            let rgb = Rc::new(Field::DomainField { domain, value: rgb, op: op.clone() });
+            let alpha = Rc::new(Field::DomainField { domain, value: alpha, op });
+            return Ok(Value::Field(Rc::new(Field::Color(rgb, alpha))));
+        }
+        if out.type_code == 14 {
+            let value = rotation_expmap_field(self.input(frame, index, find_input(node, &["Value"])?)?)?;
+            let field = Rc::new(Field::DomainField { domain, value, op });
+            return Ok(Value::Field(Rc::new(Field::RotationMap(RotationMap::FromExpMap, field))));
+        }
+        let kind = socket_kind(out).context("unsupported domain field type")?;
+        let value = convert(self.field(frame, index, &["Value"])?, kind);
         Ok(Value::Field(Rc::new(Field::DomainField { domain, value, op })))
     }
 
@@ -292,6 +367,30 @@ impl Interp<'_, '_> {
             _ => bail!("unsupported vector rotation type"),
         };
         Ok(Value::Field(Rc::new(Field::VectorRotate { center, vector, rotation, invert: node.custom2 != 0 })))
+    }
+
+    pub(super) fn image_info_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        use ::image::{ImageDecoder, ImageReader};
+        let input = find_input(&frame.tree.nodes[index], &["Image"])?;
+        let Value::Image(old) = self.input(frame, index, input)? else { bail!("expected an image input") };
+        if old == 0 { return default_value(out); }
+        let image = self.file.get(old).filter(|v| v.ty() == "Image").context("missing image")?;
+        let (width, height, alpha) = if image.int("source") == 4 {
+            let tile = image.field("tiles").and_then(|list| list.follow("first")).unwrap_or(image);
+            (tile.int("gen_x") as i32, tile.int("gen_y") as i32, tile.int("gen_depth") == 32)
+        } else {
+            let image = self.file.images().find(|image| image.old == old).context("missing image")?;
+            let bytes = image.packed_bytes(self.file).context("image information requires generated or packed image data")?;
+            let decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+            let (width, height) = decoder.dimensions();
+            (i32::try_from(width)?, i32::try_from(height)?, decoder.color_type().has_alpha())
+        };
+        Ok(literal(if named(out, "Width") { Scalar::Int(width) }
+            else if named(out, "Height") { Scalar::Int(height) }
+            else if named(out, "Has Alpha") { Scalar::Bool(alpha) }
+            else if named(out, "Frame Count") { Scalar::Int(1) }
+            else if named(out, "FPS") { Scalar::Float(0.0) }
+            else { bail!("unsupported image information output") }))
     }
 
     pub(super) fn matrix_input(&mut self, frame: &Rc<Frame>, index: usize, ids: &[&str]) -> Result<Mat4> {
@@ -348,27 +447,38 @@ impl Interp<'_, '_> {
 
     pub(super) fn set_ids(&mut self, geo: &Rc<Geo>, selection: &Rc<Field>, id: &Rc<Field>) -> Result<Geo> {
         let mut result = self.copy(geo)?;
-        if !geo.positions.is_empty() {
-            let mut eval = FieldEval::shared(geo, Domain::Point, self.remaining, &mut self.normals);
-            let selection = eval.eval(selection)?;
-            let chosen = bools(&selection)?;
-            if chosen.contains(&true) {
-                let ids = eval.eval(id)?;
-                let ids = integers(&ids)?;
-                let current = match geo.attr("id") {
-                    Some(attr) => geo.adapt(&attr.data, attr.domain, Domain::Point)?.convert(Kind::Int),
-                    None => Data::Int((0..ids.len() as i32).collect()),
-                };
-                let Data::Int(mut current) = current else { unreachable!() };
-                for ((dst, &src), &pick) in current.iter_mut().zip(ids).zip(chosen) {
-                    if pick { *dst = src; }
-                }
-                result.set_attr("id", Domain::Point, Data::Int(current), Storage::Array);
+        if !geo.positions.is_empty()
+            && let Some(data) = self.updated_ids(geo, selection, id)?
+        {
+            result.set_attr("id", Domain::Point, data, Storage::Array);
+        }
+        if let Some(instances) = &mut result.instances {
+            let mut proxy = simzone_realize::instance_proxy(instances);
+            if let Some(data) = self.updated_ids(&proxy, selection, id)? {
+                proxy.set_attr("id", Domain::Point, data, Storage::Array);
+                instances.attrs = proxy.attrs;
             }
         }
         for (source, target) in geo.components.iter().zip(&mut result.components) {
             *target = Rc::new(self.set_ids(source, selection, id)?);
         }
         Ok(result)
+    }
+
+    fn updated_ids(&mut self, geo: &Geo, selection: &Rc<Field>, id: &Rc<Field>) -> Result<Option<Data>> {
+        let mut eval = FieldEval::new(geo, Domain::Point, self.remaining);
+        let chosen = eval.bools(selection)?;
+        if !chosen.contains(&true) { return Ok(None); }
+        let ids = eval.eval(id)?;
+        let ids = integers(&ids)?;
+        let data = match geo.attr("id") {
+            Some(attr) => geo.adapt(&attr.data, attr.domain, Domain::Point)?.convert(Kind::Int),
+            None => Data::zeros(Kind::Int, ids.len()),
+        };
+        let Data::Int(mut current) = data else { unreachable!() };
+        for ((dst, &src), &pick) in current.iter_mut().zip(ids).zip(&chosen) {
+            if pick { *dst = src; }
+        }
+        Ok(Some(Data::Int(current)))
     }
 }

@@ -573,15 +573,6 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         geo.instances.is_none() && !geo.cloud && geo.curves.is_none(),
         "unsupported weld geometry"
     );
-    // Fan-space pairs belong to the original mesh's corner topology. Weld
-    // their decoded directions, never their packed angular coordinates.
-    let decoded = if matches!(geo.attr("custom_normal").map(|a| &a.data), Some(Data::Int(_))) {
-        let mut decoded = geo.clone();
-        let values = super::nodes_mesh::gn_normals::custom_values(geo, Domain::Corner)?;
-        decoded.set_attr("custom_normal", Domain::Corner, Data::Vector(values), Storage::Array);
-        Some(decoded)
-    } else { None };
-    let geo = decoded.as_ref().unwrap_or(geo);
     let mut vert_affected = vec![false; nverts];
     for v in 0..nverts {
         let target = vert_target[v] as usize;
@@ -983,6 +974,23 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         if attr.domain != Domain::Corner
             || matches!(attr.name.as_str(), ".corner_vert" | ".corner_edge")
         {
+            continue;
+        }
+        // Blender retains the fan-space shorts on surviving corners.
+        // When corners collapse, mix the two shorts independently rather
+        // than treating their packed representation as a signed integer.
+        if attr.name == "custom_normal" && let Data::Int(packed) = &attr.data {
+            let mut values = corner_dst_to_src.iter().map(|&i| packed[i]).collect::<Vec<_>>();
+            for (dst, src) in &corner_mixed {
+                let (a, b) = src.iter().fold((0f64, 0f64), |(a,b), &i| {
+                    let p = packed[i];
+                    (a + f64::from(p as i16), b + f64::from((p >> 16) as i16))
+                });
+                let n = src.len() as f64;
+                values[*dst] = i32::from((a/n).round() as i16 as u16)
+                    | (i32::from((b/n).round() as i16) << 16);
+            }
+            out_attrs.push(Attr { data: Data::Int(values), ..attr.clone() });
             continue;
         }
         let attr_out = mix_attr(

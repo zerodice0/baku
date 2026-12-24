@@ -424,6 +424,8 @@ pub(super) struct Geo {
     pub cloud: bool,
     /// An instances component without mesh data.
     pub instances: Option<Instances>,
+    /// Temporary field context whose point rows represent instances.
+    pub instance_proxy: bool,
     /// Curve control points with no mesh topology. Face-domain storage on
     /// this component refers to splines, not polygons.
     pub curves: Option<CurveLayout>,
@@ -1435,7 +1437,43 @@ impl Geo {
                 );
                 data.mix_groups(self.positions.len(), BoolRule::Any, |v| map.get(v))
             }
-            _ => bail!("unsupported attribute domain interpolation"),
+            (Domain::Face, Domain::Edge) => {
+                let map = Groups::build(self.edges.len(), (0..faces).flat_map(|face| {
+                    self.corner_edges[self.face(face)].iter().map(move |&e| (e as usize, face))
+                }));
+                data.mix_groups(self.edges.len(), BoolRule::Any, |edge| map.get(edge))
+            }
+            (Domain::Corner, Domain::Edge) => {
+                let map = Groups::build(self.edges.len(), (0..faces).flat_map(|face| {
+                    let r = self.face(face);
+                    r.clone().flat_map(move |corner| {
+                        let edge = self.corner_edges[corner] as usize;
+                        [(edge, corner), (edge, if corner + 1 == r.end { r.start } else { corner + 1 })]
+                    })
+                }));
+                let mut out = data.mix_groups(self.edges.len(), BoolRule::All, |edge| map.get(edge));
+                if let Data::Bool(values) = &mut out {
+                    for (edge, value) in values.iter_mut().enumerate() {
+                        *value &= !map.get(edge).is_empty();
+                    }
+                }
+                out
+            }
+            (Domain::Edge, Domain::Face) => {
+                let edges: Vec<usize> = self.corner_edges.iter().map(|&edge| edge as usize).collect();
+                data.mix_groups(faces, BoolRule::All, |face| &edges[self.face(face)])
+            }
+            (Domain::Edge, Domain::Corner) => {
+                let pairs: Vec<_> = (0..faces).flat_map(|face| {
+                    let r = self.face(face);
+                    r.clone().map(move |corner| {
+                        let prev = if corner == r.start { r.end - 1 } else { corner - 1 };
+                        [self.corner_edges[corner] as usize, self.corner_edges[prev] as usize]
+                    })
+                }).collect();
+                data.mix_groups(pairs.len(), BoolRule::All, |corner| &pairs[corner])
+            }
+            _ => unreachable!("all mesh domains are covered"),
         })
     }
 

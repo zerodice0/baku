@@ -32,9 +32,10 @@ fn real_bounds(geo: &Geo, radius: bool, budget: &mut usize) -> Result<Option<(Ve
                 _ => None,
             })
         } else { None };
+        let default_radius = if radius && part.curves.is_some() { 0.01 } else { 0.0 };
         for (i, &point) in part.positions.iter().enumerate() {
             let p = Vec3::from_array(point);
-            let r = Vec3::splat(radii.map_or(0.0, |values| values[i].max(0.0)));
+            let r = Vec3::splat(radii.map_or(default_radius, |values| values[i].max(0.0)));
             min = min.min(p - r);
             max = max.max(p + r);
         }
@@ -44,7 +45,11 @@ fn real_bounds(geo: &Geo, radius: bool, budget: &mut usize) -> Result<Option<(Ve
 
 fn box_mesh(bounds: (Vec3,Vec3), budget: &mut usize) -> Result<Geo> {
     let (min, max) = bounds;
-    let mut mesh = gn_primitives::cube([2; 3], (max - min).to_array(), Some("uv_map"), budget)?;
+    let mut mesh = gn_primitives::cube([2; 3], (max - min).to_array(), Some(".ba_f2.uv_map"), budget)?;
+    if let Some(uv) = mesh.attr(".ba_f2.uv_map") {
+        mesh.set_attr("uv_map", Domain::Corner, uv.data.clone(), Storage::Array);
+    }
+    mesh.materials.clear();
     let center = min + (max - min) * 0.5;
     for p in &mut mesh.positions { *p = (Vec3::from_array(*p) + center).to_array(); }
     Ok(mesh)

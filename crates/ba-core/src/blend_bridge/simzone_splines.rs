@@ -325,13 +325,14 @@ pub(super) fn evaluated_selected<'a>(
         ends: offsets,
         cyclic: curves.cyclic.clone(),
     });
-    let keep_control = selected.is_some_and(|selection| selection.contains(&false));
+    let keep = |ty| (0..curves.ends.len()).any(|i| !selected_at(i) && int(geo, "curve_type", i, 1) == ty);
     for attr in &geo.attrs {
-        if !keep_control && matches!(attr.name.as_str(), "curve_type" | "resolution" | "knots_mode"
-            | "nurbs_order" | "nurbs_weight" | "handle_left" | "handle_right" | "handle_type_left" | "handle_type_right")
-        {
-            continue;
-        }
+        let type_specific = match attr.name.as_str() {
+            "knots_mode" | "nurbs_order" | "nurbs_weight" => Some(3),
+            "handle_left" | "handle_right" | "handle_type_left" | "handle_type_right" => Some(2),
+            _ => None,
+        };
+        if type_specific.is_some_and(|ty| !keep(ty)) { continue; }
         if attr.domain == Domain::Face {
             if attr.name == "curve_type" && let Data::Int(mut types) = attr.data.clone() {
                 for (i, ty) in types.iter_mut().enumerate() { if selected_at(i) { *ty = 1; } }
@@ -340,8 +341,24 @@ pub(super) fn evaluated_selected<'a>(
                 out.attrs.push(attr.clone());
             }
         } else {
-            out.set_attr(&attr.name, Domain::Point, interpolate_samples(&attr.data, &samples, &weights), attr.storage);
+            let mut values = interpolate_samples(&attr.data, &samples, &weights);
+            if type_specific.is_some() {
+                let layout = out.curves.as_ref().unwrap();
+                for i in (0..layout.ends.len()).filter(|&i| selected_at(i)) {
+                    let r = spline_range(layout, i);
+                    match &mut values {
+                        Data::Int(v) => v[r].fill(0),
+                        Data::Float(v) => v[r].fill(0.),
+                        Data::Vector(v) => v[r].fill([0.; 3]),
+                        Data::Bool(v) => v[r].fill(false),
+                    }
+                }
+            }
+            out.set_attr(&attr.name, Domain::Point, values, attr.storage);
         }
+    }
+    if out.attr("curve_type").is_none() {
+        out.set_attr("curve_type", Domain::Face, Data::Int(vec![1; curves.ends.len()]), Storage::Single);
     }
     Ok(Cow::Owned(out))
 }
@@ -361,6 +378,178 @@ fn interpolate_samples(data: &Data, samples: &[Sample], weights: &[(usize, f32)]
         Data::Float(v) => Data::Float(rows().map(|r| r.iter().map(|&(i,w)| v[i]*w).sum()).collect()),
         Data::Vector(v) => Data::Vector(rows().map(|r| r.iter().map(|&(i,w)| Vec3::from_array(v[i])*w).sum::<Vec3>().to_array()).collect()),
     }
+}
+
+fn split_cubic([a,b,c,d]: [Vec3; 4], t: f32) -> ([Vec3; 4], [Vec3; 4]) {
+    let (ab,bc,cd) = (a.lerp(b,t),b.lerp(c,t),c.lerp(d,t));
+    let (abc,bcd) = (ab.lerp(bc,t),bc.lerp(cd,t));
+    let p = abc.lerp(bcd,t);
+    ([a,ab,abc,p],[p,bcd,cd,d])
+}
+
+pub(super) fn trim(
+    original: &Geo, selection: Option<&[bool]>, start: &[f32], end: &[f32], factor: bool,
+    budget: &mut usize,
+) -> Result<Geo> {
+    use super::gn_curves::ArcLength;
+    let selected = |i| selection.is_none_or(|mask| mask[i]);
+    let layout = original.curves.as_ref().context("missing curve controls")?;
+    let nurbs: Vec<_> = (0..layout.ends.len()).map(|i| selected(i) && int(original,"curve_type",i,1)==3).collect();
+    // Only NURBS become poly splines; Bézier and Catmull–Rom use evaluated
+    // lengths to locate endpoints, but retain their control-point topology.
+    let geo = evaluated_selected(original, Some(&nurbs), budget)?;
+    let eval = evaluated_selected(&geo, selection, budget)?;
+    let layout = geo.curves.as_ref().unwrap();
+    let eval_layout = eval.curves.as_ref().unwrap();
+    let mut out = Geo { complete: geo.complete, materials: geo.materials.clone(), ..Geo::default() };
+    let mut ends = Vec::with_capacity(layout.ends.len());
+    let mut cyclic_out = Vec::with_capacity(layout.ends.len());
+    let mut samples = Vec::new();
+    let mut weights = Vec::new();
+    let mut bezier_edits = Vec::new();
+    for (i, &cyclic) in layout.cyclic.iter().enumerate() {
+        let controls = spline_range(layout, i);
+        let ty = int(&geo,"curve_type",i,1);
+        let first = samples.len();
+        let mut add = |row: &[(usize, f32)]| {
+            samples.push(Sample { start: weights.len(), count: row.len() });
+            weights.extend_from_slice(row);
+        };
+        if !selected(i) || controls.len() < 2 {
+            charge(budget, controls.len())?;
+            for j in controls.clone() { add(&[(j,1.)]); }
+        } else {
+            let r = spline_range(eval_layout, i);
+            let arc = ArcLength::new(&eval.positions, r.clone(), cyclic);
+            let length = arc.length();
+            let clamp = |v: f32| (if factor { v * length } else { v }).clamp(0., length);
+            let lo = clamp(start[i]);
+            let mut hi = clamp(end[i]);
+            if !cyclic { hi = hi.max(lo); }
+            let n = controls.len();
+            let num_segments = n - usize::from(!cyclic);
+            let resolution = int(&geo,"resolution",i,12).max(1) as usize;
+            let wrap = |local: usize| controls.start + local % n;
+            let mut offsets = Vec::with_capacity(num_segments + 1);
+            offsets.push(0);
+            for j in 0..num_segments {
+                let steps = match ty {
+                    0 => resolution,
+                    2 if int(&geo,"handle_type_right",wrap(j),0) != 2
+                      || int(&geo,"handle_type_left",wrap(j+1),0) != 2 => resolution,
+                    _ => 1,
+                };
+                offsets.push(offsets[j] + steps);
+            }
+            let parameter = |d: f32| {
+                if d <= 0.0 { return 0.0; }
+                if d >= length { return num_segments as f32; }
+                let p = arc.at(d);
+                let row = p.a - r.start;
+                let k = offsets.partition_point(|&at| at <= row) - 1;
+                k as f32 + ((row-offsets[k]) as f32 + p.t) / (offsets[k+1]-offsets[k]) as f32
+            };
+            let l = parameter(lo);
+            let mut h = parameter(hi);
+            if cyclic && h < l && !(lo == length && hi == 0.) { h += num_segments as f32; }
+            let push_count = if h > l { (h.ceil() as usize).saturating_sub(l.floor() as usize) + 1 } else { 1 };
+            charge(budget, push_count.saturating_mul(5))?;
+            let mut values = Vec::with_capacity(push_count);
+            values.push(l);
+            if h > l {
+                values.extend(((l.floor() as usize + 1)..h.ceil() as usize).map(|x| x as f32));
+                values.push(h);
+            }
+            for (j,&u) in values.iter().enumerate() {
+                let k = u.floor() as usize;
+                let t = u.fract();
+                let a = wrap(k);
+                if t == 0. {
+                    add(&[(a,1.)]);
+                } else if ty == 0 {
+                    let b = wrap(k+1);
+                    let prev = if !cyclic && k==0 {a} else {wrap(k+n-1)};
+                    let next = if !cyclic && k+2>=n {b} else {wrap(k+2)};
+                    add(&catmull_weights([prev,a,b,next],t));
+                } else {
+                    let b = wrap(k+1);
+                    add(&[(a,1.-t),(b,t)]);
+                    if ty == 2 {
+                        let curve = [Vec3::from_array(geo.positions[a]), vector(&geo,"handle_right",a),
+                                     vector(&geo,"handle_left",b), Vec3::from_array(geo.positions[b])];
+                        let (left,right) = split_cubic(curve,t);
+                        let dst = first+j;
+                        if j == 0 {
+                            bezier_edits.push((dst,left[3],left[2],right[1],a,a));
+                            if let Some(&next) = values.get(1) {
+                                if next.fract() == 0. {
+                                    bezier_edits.push((dst+1,right[3],right[2],vector(&geo,"handle_right",b),b,b));
+                                } else if next.floor() == u.floor() {
+                                    let (lower,upper) = split_cubic(right,(next-u)/(1.-t));
+                                    bezier_edits.push((dst,lower[0],left[2],lower[1],a,a));
+                                    bezier_edits.push((dst+1,lower[3],lower[2],upper[1],b,b));
+                                    break;
+                                }
+                            }
+                        } else {
+                            let prev = wrap(values[j-1].floor() as usize);
+                            bezier_edits.push((dst-1,left[0],vector(&geo,"handle_left",prev),left[1],prev,a));
+                            bezier_edits.push((dst,left[3],left[2],right[1],b,b));
+                        }
+                    }
+                }
+            }
+            // A curve entirely inside one Bézier segment still has two
+            // attribute samples, even though both handles were planned at once.
+            if samples.len() == first + 1 && values.len() == 2 {
+                let u = values[1];
+                let k = u.floor() as usize;
+                if u.fract() != 0. {
+                    samples.push(Sample { start: weights.len(), count: 2 });
+                    weights.extend([(wrap(k),1.-u.fract()),(wrap(k+1),u.fract())]);
+                }
+            }
+        }
+        ends.push(samples.len());
+        cyclic_out.push(cyclic && !selected(i));
+    }
+    let positions = interpolate_samples(&Data::Vector(geo.positions.clone()), &samples, &weights);
+    let Data::Vector(positions) = positions else { unreachable!() };
+    out.positions = positions;
+    out.curves = Some(mesh_nodes::CurveLayout { ends, cyclic: cyclic_out });
+    for attr in &geo.attrs {
+        let data = if attr.domain == Domain::Face {
+            attr.data.clone()
+        } else {
+            interpolate_samples(&attr.data, &samples, &weights)
+        };
+        out.set_attr(&attr.name, attr.domain, data, attr.storage);
+    }
+    if !bezier_edits.is_empty() {
+        let mut left = vec![[0.;3];out.positions.len()];
+        let mut right = left.clone();
+        let mut lt = vec![0;out.positions.len()];
+        let mut rt = lt.clone();
+        for (i,s) in samples.iter().enumerate() {
+            let j = weights[s.start].0;
+            left[i] = vector(&geo,"handle_left",j).to_array();
+            right[i] = vector(&geo,"handle_right",j).to_array();
+            lt[i] = int(&geo,"handle_type_left",j,0);
+            rt[i] = int(&geo,"handle_type_right",j,0);
+        }
+        for (i,p,l,r,li,ri) in bezier_edits {
+            out.positions[i] = p.to_array();
+            left[i] = l.to_array();
+            right[i] = r.to_array();
+            lt[i] = int(&geo,"handle_type_left",li,0);
+            rt[i] = int(&geo,"handle_type_right",ri,0);
+        }
+        for (name,data) in [("handle_left",Data::Vector(left)),("handle_right",Data::Vector(right)),
+                            ("handle_type_left",Data::Int(lt)),("handle_type_right",Data::Int(rt))] {
+            out.set_attr(name,Domain::Point,data,Storage::Array);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn subdivide(geo: &Geo, cuts: &[i32], budget: &mut usize) -> Result<Geo> {

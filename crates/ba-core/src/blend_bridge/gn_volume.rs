@@ -522,11 +522,12 @@ pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
         voxel_size.is_finite() && voxel_size > 1e-6,
         "invalid SDF voxel size"
     );
-    // Blender initializes the OpenVDB grid with unit background before
-    // rasterization, so a point sphere has a one-voxel narrow band.
-    let half_width = voxel_size;
+    // ParticlesToLevelSet rasterizes in index space and Blender applies
+    // the world transform afterward. The resulting band is one voxel
+    // wide but the stored distances are also in voxel units.
+    let inv = voxel_size.recip();
     if positions.is_empty() {
-        return Ok(FloatGrid::empty(voxel_size, half_width, true));
+        return Ok(FloatGrid::empty(voxel_size, 1.0, true));
     }
     let mut mn = [f32::INFINITY; 3];
     let mut mx = [f32::NEG_INFINITY; 3];
@@ -543,11 +544,11 @@ pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
         }
     }
     if !any {
-        return Ok(FloatGrid::empty(voxel_size, half_width, true));
+        return Ok(FloatGrid::empty(voxel_size, 1.0, true));
     }
     let ([ox, oy, oz], dims) = index_bounds(mn, mx, voxel_size, 4)?;
     let total = checked_grid_len(dims, budget)?;
-    let mut values = vec![half_width; total];
+    let mut values = vec![1.0; total];
     let mut active = vec![false; total];
     let [nx, ny, nz] = dims;
 
@@ -557,7 +558,7 @@ pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
         if r <= 0.0 || !p.iter().all(|v| v.is_finite()) || !r.is_finite() {
             continue;
         }
-        let reach = r + half_width;
+        let reach = r + voxel_size;
         let x0 = (((p[0] - reach) / voxel_size).floor() as i32 - ox).clamp(0, nx as i32 - 1) as usize;
         let x1 = (((p[0] + reach) / voxel_size).ceil() as i32 - ox).clamp(0, nx as i32 - 1) as usize;
         let y0 = (((p[1] - reach) / voxel_size).floor() as i32 - oy).clamp(0, ny as i32 - 1) as usize;
@@ -572,11 +573,11 @@ pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
                 let base = (z * ny + y) * nx;
                 for x in x0..=x1 {
                     let dx = (ox + x as i32) as f32 * voxel_size - p[0];
-                    let d = (dx * dx + dyz2).sqrt() - r;
+                    let d = ((dx * dx + dyz2).sqrt() - r) * inv;
                     let idx = base + x;
                     if d < values[idx] {
-                        values[idx] = d.max(-half_width);
-                        active[idx] = d.abs() <= half_width;
+                        values[idx] = d.max(-1.0);
+                        active[idx] = d.abs() <= 1.0;
                     }
                 }
             }
@@ -587,7 +588,7 @@ pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
         dims,
         origin_ijk: [ox, oy, oz],
         transform: Mat4::from_scale(Vec3::splat(voxel_size)),
-        background: half_width,
+        background: 1.0,
         is_sdf: true,
         values,
         active,
@@ -626,14 +627,12 @@ pub(in crate::blend_bridge::eval) fn points_to_volume(
         return Ok(VolumeGeo::default());
     }
     let mut sdf = points_to_sdf_grid(positions, radii, vs, budget)?;
-    let inv_vs = 1.0 / vs;
     sdf.values
         .par_iter_mut()
         .zip(sdf.active.par_iter_mut())
         .for_each(|(v, a)| {
             if *v < 0.0 {
-                let t = ((-*v) * inv_vs).clamp(0.0, 1.0);
-                *v = t * density;
+                *v = (-*v).min(1.0) * density;
                 *a = *v > 0.0;
             } else {
                 *v = 0.0;
@@ -680,13 +679,10 @@ pub(in crate::blend_bridge::eval) fn set_grid_background(
     update_inactive: bool,
 ) -> FloatGrid {
     let mut out = grid.clone();
-    let old_bg = out.background;
     out.background = background;
     if update_inactive {
         for (v, &act) in out.values.iter_mut().zip(&out.active) {
-            if !act || (*v - old_bg).abs() <= 1e-7 {
-                *v = background;
-            }
+            if !act { *v = background; }
         }
     }
     out
@@ -695,8 +691,13 @@ pub(in crate::blend_bridge::eval) fn set_grid_background(
 /// `GeometryNodeSDFGridOffset`: positive `distance` expands the surface (`sdf - distance`).
 pub(in crate::blend_bridge::eval) fn sdf_grid_offset(grid: &FloatGrid, distance: f32) -> FloatGrid {
     let mut out = grid.clone();
-    out.values.par_iter_mut().for_each(|v| *v -= distance);
-    out.background -= distance;
+    let band = out.background.abs();
+    out.values.par_iter_mut().zip(out.active.par_iter_mut()).for_each(|(v,active)| {
+        if *active {
+            *v = (*v - distance).clamp(-band,band);
+            *active = v.abs() < band;
+        }
+    });
     out.is_sdf = true;
     out
 }
@@ -758,6 +759,7 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_boolean(
                         acc = match op {
                             0 => acc.max(b),  // INTERSECT
                             1 => acc.min(b),  // UNION
+                            _ if acc == 0.0 && b == 0.0 => f32::EPSILON * vs,
                             _ => acc.max(-b), // DIFFERENCE
                         };
                     }
@@ -986,7 +988,12 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         grid.background > threshold
     };
     let is_inside = |v: f32| -> bool {
-        if inside_less {
+        if grid.is_sdf {
+            // A lattice point exactly on the level set is solid. Otherwise
+            // the cell touching an aligned sharp corner is classified wholly
+            // outside, shaving one cell off the three intersecting faces.
+            v <= threshold
+        } else if inside_less {
             v < threshold
         } else {
             v >= threshold
@@ -1157,15 +1164,17 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         positions,corner_verts,face_offsets,grid,adaptivity,budget,
     )?;
     let (edges, corner_edges) = build_edges_from_faces(&corner_verts, &face_offsets);
-    let geo = Geo {
+    let mut geo = Geo {
         positions,
         edges,
         corner_verts,
         corner_edges,
         face_offsets,
+        materials: vec![0],
         complete: true,
         ..Geo::default()
     };
+    super::gn_primitives::flat(&mut geo);
     geo.check()?;
     Ok(geo)
 }
@@ -1311,9 +1320,9 @@ pub(in crate::blend_bridge::eval) fn grid_to_points(
     let mut xs = Vec::new();
     let mut ys = Vec::new();
     let mut zs = Vec::new();
-    for z in 0..nz {
+    for x in 0..nx {
         for y in 0..ny {
-            for x in 0..nx {
+            for z in 0..nz {
                 let i = grid.idx(x, y, z);
                 if !grid.active[i] {
                     continue;

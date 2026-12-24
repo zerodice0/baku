@@ -287,6 +287,7 @@ pub(super) fn instance_proxy(instances: &Instances) -> Geo {
             .collect(),
         attrs: instances.attrs.clone(),
         complete: true,
+        instance_proxy: true,
         ..Geo::default()
     }
 }

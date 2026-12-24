@@ -481,7 +481,7 @@ pub(super) fn fractal_distorted_channels<const N: usize>(
     std::array::from_fn(|channel| {
         let mut q = p;
         if channel != 0 {
-            let shift = random_offset(channel as f32, 0, dim);
+            let shift = random_offset((dim + channel - 1) as f32, 0, dim);
             for i in 0..dim { q[i] += shift[i]; }
         }
         perlin_select(dim, q, detail, roughness, lacunarity, offset, gain, ty, normalize)

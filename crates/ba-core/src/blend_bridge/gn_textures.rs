@@ -1,59 +1,42 @@
 //! Procedural textures and RGB blending for Geometry Nodes.
 
 use super::super::node_noise::{
-    fractal_distorted, hash1, hash2, hash3, hash4, uint_to_float_01,
+    fractal_distorted, hash_float_to_float, hash_float2_to_float,
 };
 use std::f32::consts::PI;
 
-#[inline]
-fn hash_int_to_f(x: i32) -> f32 {
-    uint_to_float_01(hash1(x as u32))
-}
-
-#[inline]
-fn hash_int2_to_f2(x: i32, y: i32) -> [f32; 2] {
-    [
-        uint_to_float_01(hash2(x as u32, y as u32)),
-        uint_to_float_01(hash3(x as u32, y as u32, 1)),
-    ]
-}
-
-#[inline]
-fn hash_int3_to_f3(x: i32, y: i32, z: i32) -> [f32; 3] {
-    [
-        uint_to_float_01(hash3(x as u32, y as u32, z as u32)),
-        uint_to_float_01(hash4(x as u32, y as u32, z as u32, 1)),
-        uint_to_float_01(hash4(x as u32, y as u32, z as u32, 2)),
-    ]
-}
-
-#[inline]
-fn hash_int4_to_f4(x: i32, y: i32, z: i32, w: i32) -> [f32; 4] {
-    let h = hash4(x as u32, y as u32, z as u32, w as u32);
-    [
-        uint_to_float_01(h),
-        uint_to_float_01(hash2(h, 1)),
-        uint_to_float_01(hash2(h, 2)),
-        uint_to_float_01(hash2(h, 3)),
-    ]
+/// Signed PCG cell randomization, with Blender's wraparound arithmetic.
+fn pcg_cell<const N: usize>(cell: [i32; N]) -> [f32; N] {
+    let mut v = cell.map(|k| k.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+    let mix = |v: &mut [i32; N]| {
+        if N == 2 {
+            v[0] = v[0].wrapping_add(v[1].wrapping_mul(1_664_525));
+            v[1] = v[1].wrapping_add(v[0].wrapping_mul(1_664_525));
+        } else {
+            v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[N - 1]));
+            v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+            v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+            if N == 4 { v[3] = v[3].wrapping_add(v[1].wrapping_mul(v[2])); }
+        }
+    };
+    mix(&mut v);
+    v.iter_mut().for_each(|k| *k ^= *k >> 16);
+    mix(&mut v);
+    v.map(|k| (k & i32::MAX) as f32 / i32::MAX as f32)
 }
 
 #[inline]
 fn hash_cell_color(dim: usize, c: [i32; 4]) -> [f32; 3] {
     match dim {
         1 => [
-            uint_to_float_01(hash1(c[0] as u32)),
-            uint_to_float_01(hash2(c[0] as u32, 1)),
-            uint_to_float_01(hash2(c[0] as u32, 2)),
+            hash_float_to_float(c[0] as f32),
+            hash_float2_to_float([c[0] as f32, 1.0]),
+            hash_float2_to_float([c[0] as f32, 2.0]),
         ],
-        2 => [
-            uint_to_float_01(hash2(c[0] as u32, c[1] as u32)),
-            uint_to_float_01(hash3(c[0] as u32, c[1] as u32, 1)),
-            uint_to_float_01(hash3(c[0] as u32, c[1] as u32, 2)),
-        ],
-        3 => hash_int3_to_f3(c[0], c[1], c[2]),
+        2 => pcg_cell([c[0], c[1], 0]),
+        3 => pcg_cell([c[0], c[1], c[2]]),
         _ => {
-            let v = hash_int4_to_f4(c[0], c[1], c[2], c[3]);
+            let v = pcg_cell(c);
             [v[0], v[1], v[2]]
         }
     }
@@ -62,16 +45,16 @@ fn hash_cell_color(dim: usize, c: [i32; 4]) -> [f32; 3] {
 #[inline]
 fn hash_cell_offset(dim: usize, c: [i32; 4]) -> [f32; 4] {
     match dim {
-        1 => [hash_int_to_f(c[0]), 0.0, 0.0, 0.0],
+        1 => [hash_float_to_float(c[0] as f32), 0.0, 0.0, 0.0],
         2 => {
-            let v = hash_int2_to_f2(c[0], c[1]);
-            [v[0], v[1], 0.0, 0.0]
+            let [x, y] = pcg_cell([c[0], c[1]]);
+            [x, y, 0.0, 0.0]
         }
         3 => {
-            let v = hash_int3_to_f3(c[0], c[1], c[2]);
-            [v[0], v[1], v[2], 0.0]
+            let [x, y, z] = pcg_cell([c[0], c[1], c[2]]);
+            [x, y, z, 0.0]
         }
-        _ => hash_int4_to_f4(c[0], c[1], c[2], c[3]),
+        _ => pcg_cell(c),
     }
 }
 
@@ -148,13 +131,14 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
         local[i] = coord[i] - fl;
     }
 
-    let r_range = if p.feature == 2 { 2 } else { 1 };
+    let feature = if p.feature == 2 && p.smoothness <= 0.0 { 0 } else { p.feature };
+    let r_range = if feature == 2 { 2 } else { 1 };
     let rx = -r_range..=r_range;
     let ry = if dim >= 2 { -r_range..=r_range } else { 0..=0 };
     let rz = if dim >= 3 { -r_range..=r_range } else { 0..=0 };
     let rw = if dim >= 4 { -r_range..=r_range } else { 0..=0 };
 
-    match p.feature {
+    match feature {
         // F1 (0) or F2 (1)
         0 | 1 => {
             let mut d1 = f32::MAX;
@@ -196,7 +180,7 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
                     }
                 }
             }
-            let (dist, pt, oc) = if p.feature == 0 {
+            let (dist, pt, oc) = if feature == 0 {
                 (d1, p1, o1)
             } else {
                 (d2, p2, o2)
@@ -216,7 +200,8 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
         // SMOOTH_F1 (2)
         2 => {
             let smooth = p.smoothness.clamp(0.0, 1.0) * 0.5;
-            let mut smooth_d = 8.0f32;
+            let mut smooth_d = 0.0f32;
+            let mut first = true;
             let mut smooth_col = [0.0f32; 3];
             let mut smooth_pos = [0.0f32; 4];
             for dw in rw {
@@ -237,15 +222,13 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
                             }
                             let d = voronoi_metric(dim, pt, local, p.metric, p.exponent);
                             let col = hash_cell_color(dim, c);
-                            let k = if smooth > 1e-6 {
-                                (0.5 + 0.5 * (smooth_d - d) / smooth).clamp(0.0, 1.0)
-                            } else if d < smooth_d {
-                                1.0
-                            } else {
-                                0.0
+                            let k = if first { first = false; 1.0 } else {
+                                let t = (0.5 + 0.5 * (smooth_d - d) / smooth).clamp(0.0, 1.0);
+                                t * t * (3.0 - 2.0 * t)
                             };
                             let corr = smooth * k * (1.0 - k);
                             smooth_d = smooth_d * (1.0 - k) + d * k - corr;
+                            let corr = corr / (1.0 + 3.0 * smooth);
                             for i in 0..3 {
                                 smooth_col[i] = smooth_col[i] * (1.0 - k) + col[i] * k - corr;
                             }
@@ -268,6 +251,13 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
         }
         // DISTANCE_TO_EDGE (3)
         3 => {
+            if dim == 1 {
+                let point = |offset: i32| offset as f32
+                    + hash_float_to_float((cell[0].wrapping_add(offset)) as f32) * rand;
+                let mid = point(0);
+                let edge = |offset| ((mid + point(offset)) * 0.5 - local[0]).abs();
+                return VoronoiOut { distance: edge(-1).min(edge(1)), color: [0.0; 4], position: [0.0; 4], radius: 0.0 };
+            }
             let mut min_d = 8.0f32;
             let mut vec_to_closest = [0.0f32; 4];
             let mut cell_off = [0i32; 4];
@@ -435,66 +425,63 @@ pub(in crate::blend_bridge::eval) fn eval_voronoi(
     let detail = detail.clamp(0.0, 15.0);
     let roughness = roughness.max(0.0);
     let lac = lacunarity.max(0.0);
-    let octaves = detail.ceil() as usize;
+    let octaves = if params.feature == 4 || roughness == 0.0 { 0 } else { detail.ceil() as usize };
     let mut amp = 1.0f32;
     let mut max_amp = 0.0f32;
     let mut scale_acc = 1.0f32;
     let mut out_d = 0.0f32;
     let mut out_c = [0.0f32; 3];
     let mut out_p = [0.0f32; 4];
-    let mut out_r = 0.0f32;
-    let total = if params.feature == 4 { 1 } else { octaves + 1 };
-    for i in 0..total {
+    let max_cell_distance = 0.5 + 0.5 * params.randomness.clamp(0.0, 1.0);
+    let mut edge_normalizer = max_cell_distance;
+    if params.feature == 3 { out_d = 8.0; }
+    let mut out_r = 0.0;
+    for i in 0..=octaves {
         let mut q = p;
         for v in q.iter_mut().take(params.dim) {
             *v *= scale_acc;
         }
         let oct = voronoi_single(q, params);
         let is_last = i == octaves && detail.fract() > 0.0;
-        let w = if is_last {
-            amp * detail.fract()
+        let remainder = if is_last && i > 0 { detail.fract() } else { 1.0 };
+        let w = amp * remainder;
+        let mix = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+        if params.feature == 3 {
+            edge_normalizer = mix(edge_normalizer, max_cell_distance / scale_acc, w);
+            out_d = mix(out_d, (oct.distance / scale_acc).min(out_d), w);
         } else {
-            amp
-        };
-        out_d += oct.distance * w;
-        for k in 0..3 {
-            out_c[k] += oct.color[k] * w;
+            out_d += oct.distance * w;
+            for k in 0..3 {
+                out_c[k] += oct.color[k] * w;
+            }
+            for k in 0..params.dim {
+                out_p[k] = mix(out_p[k], oct.position[k] / scale_acc, w);
+            }
+            out_r = oct.radius;
+            max_amp += w;
         }
-        for k in 0..params.dim {
-            out_p[k] += (oct.position[k] / scale_acc.max(1e-6)) * w;
-        }
-        out_r += oct.radius * w;
-        max_amp += w;
         scale_acc *= lac;
         amp *= roughness;
         if amp <= 1e-6 {
             break;
         }
     }
-    let inv_amp = if max_amp > 0.0 { 1.0 / max_amp } else { 1.0 };
-    if params.normalize && params.feature != 4 {
-        let max_d = match params.metric {
-            0 => (params.dim as f32).sqrt(),
-            1 => params.dim as f32,
-            2 => 1.0,
-            _ => (params.dim as f32).powf(1.0 / params.exponent.max(1e-6)),
-        };
-        out_d *= inv_amp / max_d.max(1e-6);
-    } else if total > 1 {
-        out_d *= inv_amp;
+    if params.normalize && params.feature == 3 {
+        out_d /= edge_normalizer;
+    } else if params.normalize && params.feature != 4 {
+        let max_d = voronoi_metric(params.dim, [0.0; 4], [max_cell_distance; 4], params.metric, params.exponent)
+            * if params.feature == 1 { 2.0 } else { 1.0 };
+        out_d /= max_amp * max_d;
+        for c in &mut out_c { *c /= max_amp; }
     }
-    for c in &mut out_c {
-        *c *= inv_amp;
-    }
-    let inv_scale = if scale.abs() > 1e-6 { 1.0 / scale } else { 0.0 };
     for v in out_p.iter_mut().take(params.dim) {
-        *v *= inv_amp * inv_scale;
+        *v = if scale == 0.0 { 0.0 } else { *v / scale };
     }
     VoronoiOut {
         distance: out_d,
         color: [out_c[0], out_c[1], out_c[2], 1.0],
         position: out_p,
-        radius: out_r * inv_amp,
+        radius: out_r,
     }
 }
 
@@ -513,7 +500,7 @@ pub(in crate::blend_bridge::eval) fn eval_wave(
     rings_dir: i32,
     profile: i32,
 ) -> f32 {
-    let sp = [p[0] * scale, p[1] * scale, p[2] * scale];
+    let sp = p.map(|v| (v * scale + 0.000001) * 0.999999);
     let mut n = if wave_type == 0 {
         // BANDS
         match bands_dir {

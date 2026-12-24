@@ -243,7 +243,15 @@ pub(super) fn cube(
                     4 => [0, a, b],
                     _ => [nx, a, b],
                 });
-                polygon(&mut mesh, &mut edges, &points.map(|p| index[&p]));
+                let verts = points.map(|p| index[&p]);
+                // Blender inserts each face's closing edge first.
+                let [a, b] = [verts[3].min(verts[0]), verts[3].max(verts[0])];
+                edges.entry([a, b]).or_insert_with(|| {
+                    let i = mesh.edges.len() as i32;
+                    mesh.edges.push([a, b]);
+                    i
+                });
+                polygon(&mut mesh, &mut edges, &verts);
                 if uv.is_some() {
                     tex.extend(quad.map(|(a, b)| {
                         let u = 0.25 * (a as f32 / columns as f32);
@@ -347,6 +355,7 @@ pub(super) fn cone(
     centered: bool,
     fill: i64,
     names: [Option<&str>; 3],
+    uv_name: Option<&str>,
     budget: &mut usize,
 ) -> Result<Geo> {
     ensure!(
@@ -475,16 +484,102 @@ pub(super) fn cone(
     }
     for (class, name) in names.into_iter().enumerate() {
         if let Some(name) = name {
-            mesh.set_attr(
-                name,
-                Domain::Face,
-                Data::Bool(mask.iter().map(|&x| x == class).collect()),
-                Storage::Array,
-            );
+            let point_selection = match class {
+                0 if top == 0.0 || fill == 0 => Some(rings[0].0 as usize..rings[0].0 as usize + if top == 0.0 {1} else {n as usize}),
+                1 if bottom == 0.0 || fill == 0 => {
+                    let start = rings.last().unwrap().0 as usize;
+                    Some(start..start + if bottom == 0.0 {1} else {n as usize})
+                }
+                _ => None,
+            };
+            let (domain, values) = if let Some(range) = point_selection {
+                let mut values = vec![false; mesh.positions.len()];
+                values[range].fill(true);
+                (Domain::Point, values)
+            } else {
+                (Domain::Face, mask.iter().map(|&x| x == class).collect())
+            };
+            mesh.set_attr(name, domain, Data::Bool(values), Storage::Array);
         }
+    }
+    if let Some(name) = uv_name {
+        let mut uv = Vec::with_capacity(mesh.corner_verts.len());
+        let c: Vec<_> = circle_coords(n as usize, 0.225).collect();
+        let disk = |x: f32, radius: f32, i: i32| {
+            let [u,v,_] = c[(i % n) as usize];
+            [x + u * radius, 0.25 + v * radius, 0.]
+        };
+        if top > 0.0 && fill == 1 {
+            uv.extend((0..n).map(|i| disk(0.25, 1./caps as f32, i)));
+        }
+        for (r, pair) in rings.windows(2).enumerate() {
+            let (pole, next_pole) = (pair[0].1,pair[1].1);
+            let left = (r < side_start) || (r < side_end && top == 0.0);
+            let right = (r >= side_end) || (r >= side_start && bottom == 0.0);
+            for i in 0..n {
+                if left {
+                    let (a,b) = if top == 0.0 { (r as f32/sides as f32, (r+1) as f32/sides as f32) } else {
+                        let lower = r + usize::from(fill != 2);
+                        (lower as f32/caps as f32,(lower+1) as f32/caps as f32)
+                    };
+                    if pole {
+                        uv.extend([disk(0.25,b,i),disk(0.25,b,i+1),disk(0.25,0.,i)]);
+                    } else {
+                        uv.extend([disk(0.25,a,i),disk(0.25,b,i),disk(0.25,b,i+1),disk(0.25,a,i+1)]);
+                    }
+                } else if right {
+                    let (a,b) = if bottom == 0.0 {
+                        (1.0-(r-side_start) as f32/sides as f32,1.0-(r-side_start+1) as f32/sides as f32)
+                    } else {
+                        (1.0-(r-side_end) as f32/caps as f32,1.0-(r-side_end+1) as f32/caps as f32)
+                    };
+                    if next_pole {
+                        uv.extend([disk(0.75,a,i),disk(0.75,0.,i),disk(0.75,a,i+1)]);
+                    } else {
+                        uv.extend([disk(0.75,a,i),disk(0.75,b,i),disk(0.75,b,i+1),disk(0.75,a,i+1)]);
+                    }
+                } else {
+                    let x = i as f32/n as f32;
+                    let y = if fill == 0 {0.0} else {0.5};
+                    let step = (1.-y)/sides as f32;
+                    let y = y + (r-side_start) as f32*step;
+                    let next = (i+1) as f32/n as f32;
+                    uv.extend([[x,y,0.],[x,y+step,0.],[next,y+step,0.],[next,y,0.]]);
+                }
+            }
+        }
+        if bottom > 0.0 && fill == 1 {
+            uv.extend((0..n).rev().map(|i| disk(0.75, 1./caps as f32, i)));
+        }
+        debug_assert_eq!(uv.len(), mesh.corner_verts.len());
+        mesh.set_attr(name, Domain::Corner, Data::Vector(uv), Storage::Array);
     }
     flat(&mut mesh);
     Ok(mesh)
+}
+
+pub(super) fn sphere_uvs(segments: usize, rings: usize) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(segments * (rings*4 - 2));
+    let s = 1.0 / segments as f32;
+    let dy = 1.0 / rings as f32;
+    for i in 0..segments {
+        let i = i as f32;
+        out.extend([[(i+0.5)*s,0.,0.],[i*s,dy,0.],[(i+1.0)*s,dy,0.]]);
+    }
+    for r in 1..rings-1 {
+        let y = r as f32 / rings as f32;
+        let next = (r+1) as f32 / rings as f32;
+        for i in 0..segments {
+            let x = i as f32 * s;
+            let u = (i+1) as f32 * s;
+            out.extend([[x,y,0.],[x,next,0.],[u,next,0.],[u,y,0.]]);
+        }
+    }
+    for i in 0..segments {
+        let i = i as f32;
+        out.extend([[(i+0.5)*s,1.,0.],[(i+1.0)*s,1.-dy,0.],[i*s,1.-dy,0.]]);
+    }
+    out
 }
 
 #[cfg(test)]
