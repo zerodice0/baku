@@ -30,6 +30,29 @@ pub(super) fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
     String::from_utf8(bytes.get(8..8usize.checked_add(len)?)?.to_vec()).ok()
 }
 
+/// Index once per export, using the same local-first and first-in-file
+/// precedence as the authoring API's name lookup.
+pub(super) struct ObjectIndex(HashMap<String, (bool, Handle)>);
+
+impl ObjectIndex {
+    pub(super) fn new(engine: &NativeEngine) -> Self {
+        let mut objects = HashMap::new();
+        for handle in engine.items(Kind::Object) {
+            let Ok(object) = engine.value(handle) else { continue };
+            let linked = object.ptr("id.lib") != 0;
+            let entry = objects.entry(object.id_name().to_owned()).or_insert((linked, handle));
+            if entry.0 && !linked {
+                *entry = (false, handle);
+            }
+        }
+        Self(objects)
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<Handle> {
+        self.0.get(name).map(|&(_, handle)| handle)
+    }
+}
+
 /// The objects of the evaluated scene. A data-block no scene uses is not one.
 pub(super) fn object_names(engine: &NativeEngine) -> Vec<String> {
     let snapshot = engine.snapshot();

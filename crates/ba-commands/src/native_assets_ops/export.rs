@@ -1543,14 +1543,15 @@ fn collect_extras(engine: &NativeEngine, handle: Handle) -> Option<Value> {
 
 fn analyze_material(
     engine: &NativeEngine,
+    material_ids: &HashMap<String, ba_scene_graph::Id>,
     handle: Handle,
     uv_names: &[String],
     active_uv: usize,
     export_extras: bool,
     warnings: &mut Vec<String>,
 ) -> Option<PlannedMaterial> {
-    let id = engine.material_frame_id(handle).ok().flatten()?;
     let value = engine.value(handle).ok()?;
+    let id = *material_ids.get(value.id_name())?;
     let name = value.id_name().to_owned();
     let double_sided = engine
         .idprop_get(handle, "gltf_double_sided")
@@ -2865,6 +2866,7 @@ type PreparedImages = (HashMap<u64, Arc<[u8]>>, Vec<Arc<[u8]>>, Vec<PreparedRole
 #[allow(clippy::too_many_arguments)]
 fn material_notes(
     engine: &NativeEngine,
+    material_ids: &HashMap<String, ba_scene_graph::Id>,
     files: &dyn super::files::FileHost,
     uv_names: &[String],
     active_uv: usize,
@@ -2877,6 +2879,7 @@ fn material_notes(
     for handle in engine.items(Kind::Material) {
         if let Some(plan) = analyze_material(
             engine,
+            material_ids,
             handle,
             uv_names,
             active_uv,
@@ -2923,17 +2926,68 @@ pub(super) fn authored_corner_map(
         let start = offsets[face] as usize;
         let end = offsets[face + 1] as usize;
         let count = end.saturating_sub(start).saturating_sub(2);
+        let mut corners = HashMap::new();
+        if count > 2 {
+            for corner in start..end {
+                corners.entry(*authored.corner_verts.get(corner)?).or_insert(corner);
+            }
+        }
         for _ in 0..count {
             let tri = *triangles.get(triangle)?;
             triangle += 1;
             for vertex in tri {
-                let corner = (start..end)
-                    .find(|&corner| authored.corner_verts.get(corner).copied() == Some(vertex as i32))?;
+                let vertex = vertex as i32;
+                let corner = if count > 2 {
+                    corners.get(&vertex).copied()
+                } else {
+                    (start..end).find(|&corner| authored.corner_verts.get(corner).copied() == Some(vertex))
+                }?;
                 map.push((corner, face, vertex as usize));
             }
         }
     }
     (triangle == triangles.len()).then_some(map)
+}
+
+fn partition_vertices(positions: &[[f32; 3]], vertices: &mut [usize], axis: usize) {
+    if vertices.len() < 2 {
+        return;
+    }
+    let mid = vertices.len() / 2;
+    let (left, _, right) = vertices.select_nth_unstable_by(mid, |&a, &b| {
+        positions[a][axis].total_cmp(&positions[b][axis])
+    });
+    let next = (axis + 1) % 3;
+    partition_vertices(positions, left, next);
+    partition_vertices(positions, right, next);
+}
+
+fn nearest_vertex(
+    positions: &[[f32; 3]],
+    vertices: &[usize],
+    p: [f32; 3],
+    axis: usize,
+    best: &mut (f32, usize),
+) {
+    if vertices.is_empty() {
+        return;
+    }
+    let (left, tail) = vertices.split_at(vertices.len() / 2);
+    let (&index, right) = tail.split_first().unwrap();
+    let other = positions[index];
+    let [dx, dy, dz] = std::array::from_fn(|i| p[i] - other[i]);
+    let d2 = dx * dx + dy * dy + dz * dz;
+    // The exhaustive search chose the first vertex for exact ties.
+    if d2 < best.0 || (d2 == best.0 && index < best.1) {
+        *best = (d2, index);
+    }
+    let d = [dx, dy, dz][axis];
+    let (near, far) = if d <= 0.0 { (left, right) } else { (right, left) };
+    let next = (axis + 1) % 3;
+    nearest_vertex(positions, near, p, next, best);
+    if d * d <= best.0 {
+        nearest_vertex(positions, far, p, next, best);
+    }
 }
 
 /// Fallback transfer map when a constructive modifier (Subsurf, Bevel, Mirror, Solidify, etc.)
@@ -2969,35 +3023,32 @@ fn nearest_corner_map(
             }
         }
     }
-    let mut vert_cache: HashMap<u32, (usize, usize, usize)> = HashMap::new();
+    let mut vertices: Vec<_> = authored.positions.iter().enumerate()
+        .filter_map(|(i, p)| p.iter().all(|v| v.is_finite()).then_some(i))
+        .collect();
+    partition_vertices(&authored.positions, &mut vertices, 0);
+    let find = |p: [f32; 3]| {
+        let mut best = (f32::INFINITY, 0);
+        if p.iter().all(|v| v.is_finite()) {
+            nearest_vertex(&authored.positions, &vertices, p, 0, &mut best);
+        }
+        best.1
+    };
+    let mut nearest = vec![usize::MAX; mesh.positions.len()];
     let mut map = Vec::with_capacity(mesh.indices.len() * 3);
     for tri in &mesh.indices {
         for &v_idx in tri {
-            let mapped = *vert_cache.entry(v_idx).or_insert_with(|| {
-                let p = mesh
-                    .positions
-                    .get(v_idx as usize)
-                    .copied()
-                    .unwrap_or([0.0; 3]);
-                let mut best_v = 0usize;
-                let mut best_d2 = f32::INFINITY;
-                for (av_idx, ap) in authored.positions.iter().enumerate() {
-                    let dx = p[0] - ap[0];
-                    let dy = p[1] - ap[1];
-                    let dz = p[2] - ap[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_v = av_idx;
-                        if d2 == 0.0 {
-                            break;
-                        }
-                    }
+            let vertex = v_idx as usize;
+            let authored_vertex = if let Some(slot) = nearest.get_mut(vertex) {
+                if *slot == usize::MAX {
+                    *slot = find(mesh.positions[vertex]);
                 }
-                let (c, f) = vert_rep[best_v];
-                (c, f, best_v)
-            });
-            map.push(mapped);
+                *slot
+            } else {
+                find([0.0; 3])
+            };
+            let (corner, face) = vert_rep[authored_vertex];
+            map.push((corner, face, authored_vertex));
         }
     }
     Some(map)
@@ -3053,6 +3104,7 @@ fn custom_attribute_name(name: &str) -> String {
 
 fn build_entity_notes(
     engine: &NativeEngine,
+    objects: &scene::ObjectIndex,
     scene: &ba_scene_graph::Scene,
     name_of: &impl Fn(ba_scene_graph::H) -> String,
     params: &GltfParams,
@@ -3066,7 +3118,7 @@ fn build_entity_notes(
         if name.is_empty() {
             continue;
         }
-        let object = engine.find(Kind::Object, &name).ok();
+        let object = objects.get(&name);
         let mut note = EntityNote::default();
         let data_handle = object.and_then(|object| engine.ptr(object, "data").ok().flatten());
         if let Some(data) = data_handle {
@@ -3775,6 +3827,7 @@ fn free_geometry_id(meshes: &BTreeMap<Id, ba_scene_graph::Mesh>, seed: Id) -> Id
 /// Write geometry beside the destination, retaining the emitted node identities.
 fn stage_glb(
     engine: &NativeEngine,
+    objects: &scene::ObjectIndex,
     files: &dyn super::files::FileHost,
     wanted: Option<&HashSet<String>>,
     apply_modifiers: bool,
@@ -3793,6 +3846,7 @@ fn stage_glb(
             .unwrap_or_default()
     };
     let mut scene = ba_core::scene::rebuild(&snapshot).map_err(error)?;
+    let material_ids = engine.material_frame_ids().unwrap_or_default();
     apply_linked_staging(&mut scene);
     if let Some(wanted) = wanted {
         scene
@@ -3836,7 +3890,7 @@ fn stage_glb(
         if geom == [0; 16] || ename.is_empty() {
             continue;
         }
-        let Ok(object) = engine.find(Kind::Object, &ename) else {
+        let Some(object) = objects.get(&ename) else {
             continue;
         };
         if !apply_modifiers
@@ -3875,7 +3929,8 @@ fn stage_glb(
         for (index, slot) in slots.into_iter().enumerate() {
             let fallback = existing.get(index).copied().unwrap_or([0; 16]);
             let id = slot
-                .and_then(|material| engine.material_frame_id(material).ok().flatten())
+                .and_then(|handle| engine.value(handle).ok())
+                .and_then(|material| material_ids.get(material.id_name()).copied())
                 .filter(|id| scene.materials.contains_key(id))
                 .unwrap_or(fallback);
             resolved.push(id);
@@ -3904,7 +3959,7 @@ fn stage_glb(
                 continue;
             }
             let name = name_of(entity.name);
-            let Ok(object) = engine.find(Kind::Object, &name) else { continue };
+            let Some(object) = objects.get(&name) else { continue };
             let Some(mesh) = engine.object_polygon_mesh(object, apply_modifiers, warnings)? else { continue };
             let mut used = vec![false; mesh.edges.len()];
             for &edge in &mesh.corner_edges {
@@ -3951,7 +4006,7 @@ fn stage_glb(
                 mesh_nodes.push((index, entity.id));
             }
             if params.materials
-                && let Ok(object) = engine.find(Kind::Object, &name)
+                && let Some(object) = objects.get(&name)
                 && let Ok(Some(data)) = engine.ptr(object, "data")
                 && let Ok(Value::Object(properties)) = engine.idprop_get(data, "gltf2_variants")
                 && !properties.is_empty()
@@ -3985,7 +4040,7 @@ fn stage_glb(
         }
     }
     let (mut entities, uv_names, active_uv) =
-        build_entity_notes(engine, &scene, &name_of, params, warnings)?;
+        build_entity_notes(engine, objects, &scene, &name_of, params, warnings)?;
     for (id, lines) in line_notes {
         entities.entry(id).or_default().mesh.get_or_insert_with(MeshNote::default).lines = Some(lines);
     }
@@ -3999,6 +4054,7 @@ fn stage_glb(
     let notes = if params.materials {
         material_notes(
             engine,
+            &material_ids,
             files,
             &uv_names,
             active_uv,
@@ -4248,7 +4304,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     let mut objects;
     if is_gltf {
         let gltf_params = parse_gltf_params(params)?;
-        let mut deformation = deform::collect(ctx.engine, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
+        let object_index = scene::ObjectIndex::new(ctx.engine);
+        let mut deformation = deform::collect(ctx.engine, &object_index, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
         if compression != "none" && !deformation.meshes.is_empty() {
             return Err(unsupported(
                 format!("glTF {compression} compression does not support skins or morph targets"),
@@ -4273,6 +4330,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             }
             stage_glb(
                 ctx.engine,
+                &object_index,
                 &*ctx.files,
                 wanted.as_ref(),
                 selection.apply_modifiers,
@@ -4289,7 +4347,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let StagedGlb { file: staged, mut report, written, mesh_nodes, node_ids, variants } = staged_result?;
         objects = written;
         if qa && objects.iter().any(|name| {
-            ctx.engine.find(Kind::Object, name).is_ok_and(|object| {
+            object_index.get(name).is_some_and(|object| {
                 ba_core::blend_bridge::object_has_export_animation(ctx.engine.document(), object.old())
             })
         }) {
@@ -4319,7 +4377,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let mut rewritten = !mesh_nodes.is_empty();
         if animate || rewritten {
             let animated = if nla {
-                animation::write_nla(ctx.engine, &mut container.json, &mut bin, &mut deformation,
+                animation::write_nla(ctx.engine, &object_index, &mut container.json, &mut bin, &mut deformation,
                     &mesh_nodes, &node_ids, gltf_params.y_up, camera_fovs, &mut warnings)?
             } else {
                 animation::write(
@@ -4431,7 +4489,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         result.insert("gltf".into(), receipt);
     } else {
         let mut deform = if matches!(format, Format::Fbx | Format::Usd) {
-            deform::collect(ctx.engine, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?
+            let objects = scene::ObjectIndex::new(ctx.engine);
+            deform::collect(ctx.engine, &objects, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?
         } else {
             deform::Deformations::default()
         };
@@ -4662,6 +4721,22 @@ mod tests {
     fn factory() -> NativeEngine {
         let bytes = ResetSpec { factory: true, ..Default::default() }.encode().unwrap();
         NativeEngine::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn gltf_nearest_corner_preserves_first_authored_vertex_on_ties() {
+        let authored = ba_blend::mesh::Mesh {
+            positions: vec![[1., 0., 0.], [-1., 0., 0.], [0., 2., 0.], [-1., 0., 0.]],
+            face_offsets: vec![0, 4],
+            corner_verts: vec![0, 1, 2, 3],
+            ..Default::default()
+        };
+        let evaluated = ba_scene_graph::Mesh {
+            positions: vec![[0., 0., 0.], [-1., 0., 0.], [0., 1.75, 0.]],
+            indices: vec![[0, 1, 2]],
+            ..Default::default()
+        };
+        assert_eq!(nearest_corner_map(&authored, &evaluated), Some(vec![(0, 0, 0), (1, 0, 1), (2, 0, 2)]));
     }
 
     #[test]
