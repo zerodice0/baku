@@ -15,37 +15,342 @@ fn load_fixture() -> Blend<'static> {
 }
 
 fn eval_obj(file: &Blend<'_>, name: &str) -> Geo {
-    let objects: Vec<_> = file.objects().collect();
-    let obj = objects
-        .iter()
-        .find(|o| o.name == name)
-        .unwrap_or_else(|| panic!("missing object {name}"));
-    let mod_summary = obj
-        .modifiers
-        .iter()
-        .find(|m| m.kind == "NODES")
-        .unwrap_or_else(|| panic!("missing NODES modifier on {name}"));
-    let mut budget = usize::MAX;
-    let mesh;
-    let input = if obj.object_type==27 {
-        Input::Geo(Box::new(gn_surface_curves::read_controls(file.get(obj.data).unwrap(),&mut budget).unwrap()))
-    } else {
-        mesh = file.mesh(obj.data).expect("read object mesh");
-        Input::Mesh(&mesh,None)
-    };
-    let worlds = objects.iter().map(|o| (o.old, Mat4::from_cols_array_2d(&o.matrix_world))).collect();
-    let (skins, poses) = (HashMap::new(), HashMap::new());
-    let ctx = NodesContext::new(&objects, &skins, &worlds, &poses);
-    evaluate(
-        file,
-        mod_summary.old,
-        input,
-        &mut budget,
-        Some(&ctx),
-        obj.old,
-    )
-    .unwrap_or_else(|| panic!("no node group on {name}"))
-    .unwrap_or_else(|e| panic!("evaluate {name} failed: {e:#}"))
+    FixtureEval::new(file).object(name).unwrap_or_else(|e| panic!("evaluate {name}: {e:#}"))
+}
+
+struct FixtureEval<'a> {
+    file: &'a Blend<'a>,
+    objects: Vec<ba_blend::scene::Object>,
+    worlds: HashMap<u64, Mat4>,
+}
+
+impl<'a> FixtureEval<'a> {
+    fn new(file: &'a Blend<'a>) -> Self {
+        let objects: Vec<_> = file.objects().collect();
+        let worlds = objects.iter().map(|o| (o.old, Mat4::from_cols_array_2d(&o.matrix_world))).collect();
+        Self { file, objects, worlds }
+    }
+
+    fn object(&self, name: &str) -> Result<Geo> {
+        let obj = self.objects.iter().find(|o| o.name == name).context("missing object")?;
+        let modifier = obj.modifiers.iter().find(|m| m.kind == "NODES").context("missing NODES modifier")?;
+        let mut budget = usize::MAX;
+        let mesh;
+        let input = if obj.object_type == 27 {
+            let curves = self.file.get(obj.data).context("missing curve datablock")?;
+            Input::Geo(Box::new(gn_surface_curves::read_controls(curves, &mut budget)?))
+        } else {
+            mesh = self.file.mesh(obj.data).context("missing mesh datablock")?;
+            Input::Mesh(&mesh, None)
+        };
+        let (skins, poses) = (HashMap::new(), HashMap::new());
+        let context = NodesContext::new(&self.objects, &skins, &self.worlds, &poses);
+        evaluate(self.file, modifier.old, input, &mut budget, Some(&context), obj.old)
+            .context("missing node group")?
+    }
+}
+
+use serde_json::{Value as Json, json};
+
+const FLOAT_EPS: f64 = 1e-5;
+
+fn matrix_json(matrix: Mat4) -> Json {
+    json!(matrix.transpose().to_cols_array_2d())
+}
+
+fn snapshot_attrs(attrs: &[mesh_nodes::Attr], spline: bool, instance: bool) -> Json {
+    let mut out = serde_json::Map::new();
+    for attr in attrs {
+        let internal = attr.name.as_str();
+        let name = internal.strip_prefix(".ba_col_rgb.").unwrap_or(internal);
+        if name.starts_with(".anon.") || name.starts_with(".ba_")
+            || matches!(name, "position" | ".edge_verts" | ".corner_vert" | ".corner_edge")
+            || name.starts_with(".select")
+        {
+            continue;
+        }
+        let domain = if instance { "POINT" } else { match attr.domain {
+            Domain::Point => "POINT",
+            Domain::Edge => "EDGE",
+            Domain::Face if spline => "CURVE",
+            Domain::Face => "FACE",
+            Domain::Corner => "CORNER",
+        }};
+        let (kind, data) = match &attr.data {
+            Data::Bool(v) => ("BOOLEAN", json!(v)),
+            Data::Int(v) if matches!(name, "curve_type" | "handle_type_left" | "handle_type_right"
+                | "nurbs_order" | "knots_mode" | ".normal_mode" | "normal_mode") => ("INT8", json!(v)),
+            Data::Int(v) if name == "custom_normal" => ("INT16_2D", json!(
+                v.iter().map(|&p| [p as i16, (p >> 16) as i16]).collect::<Vec<_>>())),
+            Data::Int(v) => ("INT", json!(v)),
+            Data::Float(v) => ("FLOAT", json!(v)),
+            Data::Vector(v) => {
+                let companion = |tag: &str| attrs.iter().find(|a| a.name == format!("{tag}{name}"));
+                if let Some(alpha) = companion(".ba_col_a.").and_then(|a| match &a.data {
+                    Data::Float(values) => Some(values), _ => None,
+                }) {
+                    ("FLOAT_COLOR", json!(v.iter().zip(alpha).map(|(&[r, g, b], &a)| [r,g,b,a]).collect::<Vec<_>>()))
+                } else if companion(".ba_f2.").is_some() || companion(".ba_uv.").is_some() {
+                    ("FLOAT2", json!(v.iter().map(|&[u,v,_]| [u,v]).collect::<Vec<_>>()))
+                } else {
+                    ("FLOAT_VECTOR", json!(v))
+                }
+            }
+        };
+        out.insert(name.to_owned(), json!([domain, kind, data]));
+    }
+    Json::Object(out)
+}
+
+fn snapshot(geo: &Geo, materials: &HashMap<u64, String>) -> Result<Json> {
+    let mut out = serde_json::Map::new();
+    for g in std::iter::once(geo).chain(geo.components.iter().map(Rc::as_ref)) {
+        if let Some(instances) = &g.instances {
+            let refs = instances.references.iter().map(|r| r.as_ref().map_or(Ok(Json::Null), |r| snapshot(r, materials)))
+                .collect::<Result<Vec<_>>>()?;
+            out.insert("instances".into(), json!({
+                "count": instances.handles.len(), "handles": instances.handles, "refs": refs,
+                "transforms": instances.transforms.iter().copied().map(matrix_json).collect::<Vec<_>>(),
+                "attrs": snapshot_attrs(&instances.attrs, false, true),
+            }));
+        }
+        if !simzone_components::has_component(g) {
+            continue;
+        }
+        if let Some(volume) = &g.volume {
+            let grids = volume.grids()?.grids.iter().map(|(name, grid)| {
+                (name.clone(), json!(["FLOAT", matrix_json(grid.transform)]))
+            }).collect::<serde_json::Map<_, _>>();
+            out.insert("volume".into(), json!({ "grids": grids }));
+            continue;
+        }
+        let attrs = snapshot_attrs(&g.attrs, g.curves.is_some(), false);
+        let slots = g.materials.iter().map(|id| materials.get(id)).collect::<Vec<_>>();
+        let mut component = json!({
+            "count": g.positions.len(), "positions": g.positions, "attrs": attrs, "materials": slots,
+        });
+        let key = if let Some(layout) = &g.curves {
+            component["ends"] = json!(layout.ends);
+            if layout.cyclic.contains(&true) || component["attrs"].get("cyclic").is_some() {
+                component["attrs"]["cyclic"] = json!(["CURVE", "BOOLEAN", layout.cyclic]);
+            }
+            "curve"
+        } else if g.cloud {
+            "points"
+        } else if let Some(layers) = &g.layers {
+            component["count"] = json!(layers.rows.len());
+            "layers"
+        } else {
+            component["edges"] = json!(g.edges.iter().map(|&[a,b]| [a.min(b), a.max(b)]).collect::<Vec<_>>());
+            component["faces"] = json!((0..g.face_count()).map(|i| &g.corner_verts[g.face(i)]).collect::<Vec<_>>());
+            "mesh"
+        };
+        out.insert(key.into(), component);
+    }
+    Ok(Json::Object(out))
+}
+
+#[derive(Default)]
+struct Difference {
+    paths: Vec<String>,
+    delta: f64,
+}
+
+impl Difference {
+    fn compare(&mut self, expect: &Json, actual: &Json, path: &str) {
+        if expect == actual {
+            return;
+        }
+        if let (Some(a), Some(b)) = (expect.as_f64(), actual.as_f64())
+            && (expect.as_i64().is_none() || actual.as_i64().is_none())
+        {
+            let error = (a - b).abs();
+            self.delta = self.delta.max(error);
+            if error <= FLOAT_EPS { return; }
+        }
+        match (expect, actual) {
+            (Json::Array(a), Json::Array(b)) if a.len() == b.len() => {
+                for (i, (a,b)) in a.iter().zip(b).enumerate() {
+                    // Terminal sequences have one row per field, not one row per vertex.
+                    let key = if a.is_object() || b.is_object() { format!("{path}[{i}]") } else { path.into() };
+                    self.compare(a,b,&key);
+                }
+            }
+            (Json::Object(a), Json::Object(b)) => {
+                for key in a.keys().chain(b.keys().filter(|key| !a.contains_key(*key))) {
+                    let path = format!("{path}.{key}");
+                    match (a.get(key), b.get(key)) {
+                        (Some(a), Some(b)) => self.compare(a,b,&path),
+                        (None, Some(_)) => self.note(format!("{path} (extra)")),
+                        (Some(_), None) => self.note(format!("{path} (missing)")),
+                        (None, None) => unreachable!(),
+                    }
+                }
+            }
+            (Json::Array(a), Json::Array(b)) => self.note(format!("{path} ({} → {})", a.len(), b.len())),
+            _ => self.note(path.into()),
+        }
+    }
+
+    fn note(&mut self, path: String) {
+        if self.paths.last() != Some(&path) && !self.paths.contains(&path) {
+            self.paths.push(path);
+        }
+    }
+}
+
+struct Surface {
+    geometry: Rc<Geo>,
+    triangles: Vec<[u32; 3]>,
+    closed: bool,
+}
+
+impl Surface {
+    fn from_snapshot(mesh: &Json) -> Result<Self> {
+        let positions: Vec<[f32; 3]> = serde_json::from_value(mesh["positions"].clone())?;
+        let faces: Vec<Vec<u32>> = serde_json::from_value(mesh["faces"].clone())?;
+        let mut triangles = Vec::new();
+        let mut edge_uses = HashMap::<[u32; 2], u8>::new();
+        for face in faces {
+            ensure!(face.len() >= 3 && face.iter().all(|&i| (i as usize) < positions.len()), "invalid face");
+            for (&a,&b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                let count = edge_uses.entry([a.min(b),a.max(b)]).or_default();
+                *count = count.saturating_add(1);
+            }
+            triangles.extend(face[1..].windows(2).map(|p| [face[0],p[0],p[1]]));
+        }
+        let closed = !triangles.is_empty() && edge_uses.values().all(|&uses| uses == 2);
+        Ok(Self { geometry: Rc::new(Geo { positions, ..Geo::default() }), triangles, closed })
+    }
+
+    fn volume(&self) -> f64 {
+        self.triangles.iter().map(|t| {
+            let [a,b,c] = t.map(|i| glam::Vec3::from_array(self.geometry.positions[i as usize]).as_dvec3());
+            a.dot(b.cross(c)) / 6.0
+        }).sum::<f64>().abs()
+    }
+
+    fn directed_distance(&self, other: &Surface, step: f32, limit: f32) -> Result<(f32, bool)> {
+        let tree = SurfaceTree::from_triangles(other.geometry.clone(), other.triangles.clone())
+            .context("empty target surface")?;
+        let mut max = 0f32;
+        let mut bound = 0f32;
+        // Sample all triangles, including edges and interiors. Distance to
+        // a surface is 1-Lipschitz, so max + diameter of the sample lattice
+        // cells is an upper bound, not just a vertex-to-vertex distance.
+        for tri in &self.triangles {
+            let [a,b,c] = tri.map(|i| Vec3::from_array(self.geometry.positions[i as usize]));
+            let diameter = a.distance(b).max(b.distance(c)).max(c.distance(a));
+            let mut n = (diameter / step).ceil().max(1.) as usize;
+            loop {
+                let mut sampled = 0f32;
+                for i in 0..=n {
+                    for j in 0..=n-i {
+                        let p = a + (b-a) * (i as f32/n as f32) + (c-a) * (j as f32/n as f32);
+                        let distance = tree.nearest(p.to_array()).context("empty BVH")?.distance;
+                        sampled = sampled.max(distance);
+                    }
+                }
+                max = max.max(sampled);
+                let upper = sampled + diameter / n as f32;
+                if upper < limit || sampled >= limit || n >= 64 {
+                    bound = bound.max(upper);
+                    break;
+                }
+                n *= 2;
+            }
+        }
+        Ok((max, bound < limit))
+    }
+}
+
+fn compare_volume_surface(expected: &Json, actual: &Json, voxel: f32) -> Result<(bool, String)> {
+    let expected = Surface::from_snapshot(expected)?;
+    let actual = Surface::from_snapshot(actual)?;
+    ensure!(expected.closed && actual.closed, "surface is not closed");
+    let (forward, forward_ok) = expected.directed_distance(&actual, voxel * 0.25, voxel * 0.5)?;
+    let (reverse, reverse_ok) = actual.directed_distance(&expected, voxel * 0.25, voxel * 0.5)?;
+    let error = (actual.volume() - expected.volume()).abs() / expected.volume();
+    Ok((forward_ok && reverse_ok && error <= 0.01, format!(
+        "surface {forward:.5}/{reverse:.5} (< {:.5}), volume Δ {:.3}%",
+        voxel * 0.5, error * 100.,
+    )))
+}
+
+fn topo_counts(mesh: &Json) -> [usize;3] {
+    [mesh["count"].as_u64().unwrap_or(0) as usize,
+     mesh["edges"].as_array().map_or(0, Vec::len), mesh["faces"].as_array().map_or(0, Vec::len)]
+}
+
+#[test]
+fn gn_bulk_blender_5_3_1_parity() {
+    let file = Blend::parse(include_bytes!("../../tests/fixtures/eval/gn_bulk.blend")).unwrap();
+    let oracle: Json = serde_json::from_slice(include_bytes!("../../tests/fixtures/eval/gn_bulk.json")).unwrap();
+    assert_eq!(oracle["blender"], "6dba84d904e6");
+    let cases = oracle["cases"].as_object().unwrap();
+    let evaluator = FixtureEval::new(&file);
+    let materials = file.materials().map(|m| (m.old, m.name)).collect();
+    let actual = cases.keys().map(|name| {
+        let result = evaluator.object(name).and_then(|g| snapshot(&g, &materials));
+        (name, result)
+    }).collect::<HashMap<_,_>>();
+
+    let mut total = [0;3];
+    let mut table = String::from("| Case | Result | Comparison |\n|:--|:--|:--|\n");
+    use std::fmt::Write;
+    for (name, case) in cases {
+        let expected = &case["geometry"];
+        let evaluated = &actual[name];
+        let mut comparison = Difference::default();
+        let mut details = String::new();
+        let mut surface_tolerance = false;
+        match evaluated {
+            Ok(got) if case["voxel"].is_number() && &got["mesh"] != &expected["mesh"] => {
+                let counts = topo_counts(&got["mesh"]);
+                let stock_counts = topo_counts(&expected["mesh"]);
+                let mut got = got.clone();
+                let mut expected = expected.clone();
+                for key in ["count", "positions", "edges", "faces"] {
+                    for mesh in [&mut got["mesh"], &mut expected["mesh"]] {
+                        if let Some(mesh) = mesh.as_object_mut() { mesh.remove(key); }
+                    }
+                }
+                comparison.compare(&expected, &got, "geometry");
+                let _ = write!(details, "{stock_counts:?} → {counts:?}; ");
+                let actual_mesh = &evaluated.as_ref().expect("evaluated geometry")["mesh"];
+                match compare_volume_surface(&case["geometry"]["mesh"], actual_mesh, case["voxel"].as_f64().unwrap() as f32) {
+                    Ok((true, stats)) => { surface_tolerance = true; details.push_str(&stats); }
+                    Ok((false, stats)) => comparison.note(stats),
+                    Err(e) => comparison.note(format!("surface: {e:#}")),
+                }
+            }
+            Ok(got) => comparison.compare(expected, got, "geometry"),
+            Err(e) => comparison.note(format!("evaluation: {e:#}")),
+        }
+        if let Some(baseline) = case["baseline"].as_str() {
+            let baseline_stock = topo_counts(&cases[baseline]["geometry"]["mesh"])[2];
+            let baseline_actual = cases.get_key_value(baseline).and_then(|(name, _)| actual[name].as_ref().ok())
+                .map_or(0, |g| topo_counts(&g["mesh"])[2]);
+            let stock = topo_counts(&expected["mesh"])[2];
+            let faces = evaluated.as_ref().map_or(0, |g| topo_counts(&g["mesh"])[2]);
+            let _ = write!(details, "; faces (stock {baseline_stock} → {stock}, Baku {baseline_actual} → {faces})");
+            if stock < baseline_stock && faces >= baseline_actual {
+                comparison.note("adaptivity did not reduce faces".into());
+            }
+        }
+        let status = if !comparison.paths.is_empty() { 2 } else if surface_tolerance || comparison.delta > 0.0 { 1 } else { 0 };
+        total[status] += 1;
+        if status != 0 || !details.is_empty() {
+            if !comparison.paths.is_empty() || comparison.delta > 0.0 {
+                let _ = write!(details, " {}; max scalar Δ {:.6}", comparison.paths.join(", "), comparison.delta);
+            }
+            let _ = writeln!(table, "| {name} | {} | {details} |", ["exact", "within tolerance", "different"][status]);
+        }
+    }
+    let summary = format!("Total {}: exact {}, within tolerance {}, different {} (scalar {FLOAT_EPS}; OpenVDB < half voxel, ≤ 1% volume)",
+        cases.len(), total[0],total[1],total[2]);
+    println!("{summary}\n{table}");
+    assert_eq!(total[2], 0, "{summary}");
 }
 
 fn bbox(geo: &Geo) -> ([f32; 3], [f32; 3]) {
