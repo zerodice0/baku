@@ -35,7 +35,8 @@ struct Mailbox {
   uint64_t latest = 0;
   bool closed = false;
   bool synchronous = false;
-  bool running = false; // lifecycle lock
+  Session *running = nullptr; // lifecycle lock
+  uint64_t running_id = 0;     // lifecycle lock
 
   bool current(uint64_t request_id)
   {
@@ -49,7 +50,6 @@ struct Stream final : OutputDriver {
   Mailbox &mail;
   const bool oidn;
   Sync sync;
-  Store::ResidentCache resident_slabs;
   Request request{};
   Settings settings{};
   Slot slots[2];
@@ -71,23 +71,22 @@ struct Stream final : OutputDriver {
   {
   }
 
-  void prepare(const fs::path &scratch, SessionParams &params)
+  bool reusable(const Request &request) const
+  {
+    return sync.width && request.revision == last_revision &&
+           request.scene == last_scene_path && request.arena == last_arena_path &&
+           request.width == sync.width && request.height == sync.height &&
+           request.lease.empty() && !last_had_lease;
+  }
+
+  void prepare(const fs::path &scratch, SessionParams &params, Store *store)
   {
     check_gpu_work(work_states, request.width, request.height, request.milestones.back());
     const bool first = !sync.width;
     auto &scene = *session.scene;
     const auto previous = settings.profile;
-    const bool reusable = !first && request.revision == last_revision &&
-                          request.scene == last_scene_path &&
-                          request.arena == last_arena_path && request.width == sync.width &&
-                          request.height == sync.height && request.lease.empty() &&
-                          !last_had_lease;
-    if (!reusable) {
-      auto descriptor = load(request.scene);
-      auto arena = std::make_shared<const std::vector<uint8_t>>(load(request.arena));
-      Store store(descriptor, arena, &resident_slabs, request.delta_arena);
-      require(request.revision == store.revision, "control/BSG1 revision mismatch");
-      settings = populate(scene, store, scratch, sync, request.width, request.height, false);
+    if (store) {
+      settings = populate(scene, *store, scratch, sync, request.width, request.height, false);
     } else {
       sync.changes = {};
     }
@@ -253,27 +252,65 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   require(bool(std::cout), "bake notification failed");
 }
 
-void render(Session &session, SessionParams params, Stream &out, const fs::path &scratch)
+void render(std::unique_ptr<Session> &current, SessionParams params, SceneParams scene_params,
+            Mailbox &mail, const fs::path &scratch, bool oidn)
 {
-  auto &mail = out.mail;
+  Store::ResidentCache resident_slabs;
+  Stream *stream = nullptr;
+  bool current_osl = false;
   for (;;) {
+    Request request;
     {
       std::unique_lock lock(mail.publication);
       mail.ready.wait(lock, [&] { return mail.closed || mail.pending; });
       if (!mail.pending)
         return;
-      out.request = std::move(*mail.pending);
+      request = std::move(*mail.pending);
       mail.pending.reset();
     }
-    if (!out.request.bake_object.empty()) {
-      bake_request(out.request, params, scratch);
+    if (!request.bake_object.empty()) {
+      bake_request(request, params, scratch);
       std::lock_guard lock(mail.publication);
       mail.synchronous = false;
       mail.ready.notify_all();
       continue;
     }
+    std::vector<uint8_t> descriptor;
+    std::optional<Store> store;
+    if (!stream || !stream->reusable(request)) {
+      descriptor = load(request.scene);
+      auto arena = std::make_shared<const std::vector<uint8_t>>(load(request.arena));
+      store.emplace(descriptor, arena, &resident_slabs, request.delta_arena);
+      require(request.revision == store->revision, "control/BSG1 revision mismatch");
+      const bool osl = store->has_osl_asset();
+      if (!stream || current_osl != osl) {
+        if (osl) {
+#ifdef WITH_OSL
+          require(params.device.type == DEVICE_CPU || params.device.type == DEVICE_OPTIX,
+                  "OSL ShaderNodeScript requires a CPU or OptiX device");
+          scene_params.shadingsystem = SHADINGSYSTEM_OSL;
+#else
+          throw std::runtime_error("OSL ShaderNodeScript requires ba-cycles-worker built with WITH_CYCLES_OSL");
+#endif
+        } else {
+          scene_params.shadingsystem = SHADINGSYSTEM_SVM;
+        }
+        const uint64_t seq = stream ? stream->seq : 0;
+        current.reset();
+        current = std::make_unique<Session>(params, scene_params);
+        require(!current->device->have_error(), "Cycles device initialization failed");
+        auto driver = std::make_unique<Stream>(*current, mail, oidn);
+        driver->seq = seq;
+        stream = driver.get();
+        current->set_output_driver(std::move(driver));
+        current_osl = osl;
+      }
+    }
+    auto &out = *stream;
+    auto &session = *current;
+    out.request = std::move(request);
     std::unique_ptr<ExternalLease> lease;
-    out.prepare(scratch, params);
+    out.prepare(scratch, params, store ? &*store : nullptr);
     if (!out.request.lease.empty()) {
       auto &actor = out.sync.target(out.request.lease_object);
       auto &shape = out.sync.shapes.at(actor.mesh);
@@ -289,12 +326,13 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
       if (!mail.current(out.request.request_id))
         continue;
       session.start();
-      mail.running = true;
+      mail.running = &session;
+      mail.running_id = out.request.request_id;
     }
     session.wait();
     {
       std::lock_guard lock(mail.lifecycle);
-      mail.running = false;
+      mail.running = nullptr;
     }
     if (out.error)
       std::rethrow_exception(out.error);
@@ -318,7 +356,7 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
 }
 } // namespace
 
-int serve(Session &session, SessionParams params, const fs::path &scratch, bool oidn)
+int serve(SessionParams params, SceneParams scene_params, const fs::path &scratch, bool oidn)
 {
 #ifndef _WIN32
   // A closed viewer must unwind the mapping owners, not strand files in
@@ -326,13 +364,11 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
   require(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, "setting SIGPIPE handler failed");
 #endif
   Mailbox mail;
-  auto driver = std::make_unique<Stream>(session, mail, oidn);
-  auto &out = *driver;
-  session.set_output_driver(std::move(driver));
+  std::unique_ptr<Session> session;
   std::exception_ptr failed;
   std::thread controller([&] {
     try {
-      render(session, params, out, scratch);
+      render(session, params, scene_params, mail, scratch, oidn);
     } catch (const std::exception &e) {
       std::lock_guard lock(mail.publication);
       failed = std::current_exception();
@@ -358,8 +394,8 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
       }
       {
         std::lock_guard lock(mail.lifecycle);
-        if (mail.running && out.request.request_id != request_id)
-          session.cancel(true);
+        if (mail.running && mail.running_id != request_id)
+          mail.running->cancel(true);
       }
       mail.ready.notify_one();
       std::unique_lock lock(mail.publication);
@@ -376,7 +412,8 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
   }
   mail.ready.notify_one();
   controller.join();
-  session.set_output_driver(nullptr);
+  if (session)
+    session->set_output_driver(nullptr);
   if (failed)
     std::rethrow_exception(failed);
   if (input_error)
