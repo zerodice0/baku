@@ -339,9 +339,12 @@ impl Op {
                 Ok(a[0].clone().map(|p| scalar(f32::from(p[0].round() == index))))
             }
             Self::Blank => {
-                let [w, h, ..] = a[1].constant("Size")?;
+                // Blender's single-value inputs use a zero value when a loaded file
+                // contains a link from an image instead of a single value.
+                let [w, h, ..] = a[1].constant("Size").unwrap_or([0.; 4]);
                 let shape = Shape::new(w.max(1.) as u32, h.max(1.) as u32).map_err(|e| e.to_string())?;
-                Ok(Data::owned(shape, vec![a[0].constant("Color")?; shape.len()]))
+                let color = a[0].constant("Color").unwrap_or([0.; 4]);
+                Ok(Data::owned(shape, vec![color; shape.len()]))
             }
         }
     }

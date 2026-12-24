@@ -108,7 +108,9 @@ impl Sink {
         let blend_name = blend.file_stem().and_then(|p| p.to_str()).unwrap_or("untitled");
         let tokens = [("{blend_name}", blend_name), ("{scene_name}", scene_name), ("{node_name}", node_name), ("{node_tree_name}", tree_name)];
         let modern = store.field("items_count").is_some();
-        let raw = expand(&text(store, if modern { "directory" } else { "base_path" }), &tokens);
+        // The first dynamic-item files still serialize NodeImageMultiFile::base_path.
+        let directory_field = if store.field("directory").is_some() { "directory" } else { "base_path" };
+        let raw = expand(store.string(directory_field), &tokens);
         let base = blend.parent().unwrap_or_else(|| Path::new(""));
         let directory = if let Some(rel) = raw.strip_prefix("//") { base.join(rel) }
                         else if raw.is_empty() { base.to_owned() }
@@ -197,10 +199,14 @@ impl Sink {
 
 fn write_exr<'a>(path: &Path, format: Format, images: impl Iterator<Item=(&'a str, ValueType, &'a FloatImage)>) -> Result<(), String> {
     let mut dims = None;
+    let mut layer_name = None;
     let mut channels = SmallVec::new();
     let mut names = HashSet::new();
     for (slot, kind, image) in images {
         let size = *dims.get_or_insert((image.width as usize, image.height as usize));
+        if !slot.is_empty() {
+            layer_name.get_or_insert(slot);
+        }
         let components = match kind {
             ValueType::Color if !format.multilayer() && format.planes == 24 => "RGB",
             ValueType::Color => "RGBA",
@@ -224,11 +230,14 @@ fn write_exr<'a>(path: &Path, format: Format, images: impl Iterator<Item=(&'a st
             let values = (0..size.0 * size.1).map(read);
             let samples = if format.depth == 16 { FlatSamples::F16(values.map(f16::from_f32).collect()) }
                           else { FlatSamples::F32(values.collect()) };
-            channels.push(AnyChannel::new(name.as_str(), samples));
+            let mut channel = AnyChannel::new(name.as_str(), samples);
+            channel.quantize_linearly = false;
+            channels.push(channel);
         }
     }
     let size = dims.ok_or("no image channels")?;
-    let layer = Layer::new(size, LayerAttributes::default(), Encoding {
+    let attributes = layer_name.map_or_else(LayerAttributes::default, LayerAttributes::named);
+    let layer = Layer::new(size, attributes, Encoding {
         compression: format.compression()?, blocks: Blocks::ScanLines, line_order: LineOrder::Increasing,
     }, AnyChannels::sort(channels));
     Image::from_layer(layer).write().to_file(path).map_err(|error| error.to_string())
