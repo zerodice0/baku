@@ -202,6 +202,12 @@ pub struct PolygonReadCache {
     frame: Option<(u64, i32, u32, blend_bridge::PolygonFrame)>,
 }
 
+pub struct PolygonRead {
+    pub mesh: Arc<ba_blend::mesh::Mesh>,
+    /// The polygon buffers come directly from the authored Mesh ID.
+    pub authored: bool,
+}
+
 impl NativeEngine {
     /// Extract the object-local polygon cage used by Object.to_mesh and conversion.
     pub fn object_polygon_mesh(&self, object: Handle, evaluated: bool, warnings: &mut Vec<String>) -> Result<Option<ba_blend::mesh::Mesh>> {
@@ -213,13 +219,13 @@ impl NativeEngine {
         slots: Option<&mut Vec<Option<Handle>>>,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
         self.object_polygon_mesh_in(object, evaluated, warnings, slots, None)
-            .map(|mesh| mesh.map(Arc::unwrap_or_clone))
+            .map(|mesh| mesh.map(|read| Arc::unwrap_or_clone(read.mesh)))
     }
 
     pub fn object_polygon_mesh_in(
         &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
         slots: Option<&mut Vec<Option<Handle>>>, cache: Option<&mut PolygonReadCache>,
-    ) -> Result<Option<Arc<ba_blend::mesh::Mesh>>> {
+    ) -> Result<Option<PolygonRead>> {
         let value = self.value(object)?;
         if value.ty() != "Object" { return Err(ShimError::value("expected an Object")); }
         let ty = value.int("type");
@@ -239,7 +245,7 @@ impl NativeEngine {
                     if let Some(slots) = slots {
                         *slots = self.object_conversion_materials(object)?;
                     }
-                    return Ok(Some(Arc::new(self.mesh_read(object)?)));
+                    return Ok(Some(PolygonRead { mesh: Arc::new(self.mesh_read(object)?), authored: true }));
                 }
                 let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let stamp = (self.doc.authored_rev, self.frame(), self.subframe().to_bits());
@@ -273,13 +279,13 @@ impl NativeEngine {
                 if let Some(slots) = slots {
                     slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
                 }
-                Ok(mesh)
+                Ok(mesh.map(|mesh| PolygonRead { mesh, authored: false }))
             }
             1 => {
                 if let Some(slots) = slots {
                     *slots = self.object_conversion_materials(object)?;
                 }
-                Ok(Some(Arc::new(self.mesh_read(object)?)))
+                Ok(Some(PolygonRead { mesh: Arc::new(self.mesh_read(object)?), authored: true }))
             }
             2..=5 => {
                 if evaluated && self.modifiers(object)?.iter().any(|m| self.value(*m).is_ok_and(|v| v.int("mode") & 1 != 0)) {
@@ -291,7 +297,7 @@ impl NativeEngine {
                 {
                     *slots = self.object_conversion_materials(object)?;
                 }
-                Ok(mesh.map(Arc::new))
+                Ok(mesh.map(|mesh| PolygonRead { mesh: Arc::new(mesh), authored: false }))
             }
             _ => Ok(None),
         }

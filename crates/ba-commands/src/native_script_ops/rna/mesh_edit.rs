@@ -838,25 +838,26 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             Some(&mut run.polygon_reads),
         )?;
         mesh_warnings(run, warnings);
-        let Some(mesh) = mesh else {
+        let Some(read) = mesh else {
             return Ok(HostValue::from_json(&Value::Null));
         };
+        let mesh = &*read.mesh;
         let materials = HostValue::array(slots.into_iter().map(|slot| {
             slot.map_or(HostValue::Null, |mat| HostValue::Number(run.refs.intern(RnaRef::Record(mat))))
         }));
         let uvs = HostValue::array(mesh.uv_maps.iter().map(|a| {
             HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
         }));
-        let rest_position = if evaluated
-            && run.engine.value(object)?.int("modifier_flag") & 1 != 0
-            && run.engine.value(object)?.int("type") == 1
-        {
-            let original = run.engine.mesh_read(object)?;
+        let value = run.engine.value(object)?;
+        let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
+        let original_rest = (rest && !read.authored).then(|| run.engine.mesh_read(object)).transpose()?;
+        let rest_position = if rest {
+            let original = original_rest.as_ref().unwrap_or(mesh);
             if original.corner_verts == mesh.corner_verts
                 && original.face_offsets == mesh.face_offsets
                 && original.positions.len() == mesh.positions.len()
             {
-                Some(original.positions)
+                Some(original.positions.as_slice())
             } else {
                 let warning = format!(
                     "Object '{}': evaluation cannot yet propagate rest_position through topology-changing modifiers",
@@ -869,23 +870,31 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             None
         };
         let document = run.engine.document();
+        let same_source = original_rest.as_ref().filter(|original| original.old == mesh.old);
         // A topology-changing stack usually changes the vertex count. Check
         // the ID before decoding the authored buffers just to discard them.
-        let authored = document.get(mesh.old)
-            .filter(|raw| ["verts_num", "totvert"].into_iter()
-                .find_map(|field| raw.field(field).map(|count| count.int("")))
-                .is_none_or(|count| usize::try_from(count).ok() == Some(mesh.positions.len())))
-            .and_then(|_| document.mesh(mesh.old).ok())
-            .filter(|source| {
+        let original_topology = if !read.authored && same_source.is_none() {
+            document.get(mesh.old).filter(|raw| {
+                raw.field("verts_num").or_else(|| raw.field("totvert"))
+                    .is_none_or(|count| usize::try_from(count.int("")).ok() == Some(mesh.positions.len()))
+            }).and_then(|_| document.mesh(mesh.old).ok())
+        } else {
+            None
+        };
+        let authored = if read.authored {
+            Some(mesh)
+        } else {
+            same_source.or(original_topology.as_ref()).filter(|source| {
                 source.positions.len() == mesh.positions.len()
                     && source.edges == mesh.edges
                     && source.corner_verts == mesh.corner_verts
                     && source.face_offsets == mesh.face_offsets
-            });
+            })
+        };
         let mut attrs = Vec::new();
-        if let Some(authoring_mesh) = &authored {
+        if let Some(authoring_mesh) = authored {
             use ba_blend::mesh::AttributeValues;
-            for attr in run.engine.document().generic_attributes(authoring_mesh)?.0 {
+            for attr in document.generic_attributes(authoring_mesh)?.0 {
                 if matches!(
                     attr.name.as_str(),
                     "sharp_edge" | "sharp_face" | "material_index" | "custom_normal"
@@ -914,14 +923,13 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             ));
         }
         let active_uv = authored
-            .as_ref()
-            .and_then(|m| run.engine.document().get(m.old))
+            .and_then(|m| document.get(m.old))
             .map(|m| m.string("active_uv_map_attribute"))
             .filter(|n| !n.is_empty());
         let custom_normals = mesh
             .custom_normals
             .as_ref()
-            .map(|_| ba_core::dom::api_mesh_normals(&mesh, "CORNER"))
+            .map(|_| ba_core::dom::api_mesh_normals(mesh, "CORNER"))
             .transpose()?;
         let name: &str = if mesh.name.is_empty() {
             run.engine.value(object)?.id_name()

@@ -233,11 +233,27 @@ mod tests {
             keys.push((key, render, cage.unwrap()));
         }
         assert_eq!(keys.iter().map(|(key, _, _)| *key).collect::<HashSet<_>>().len(),400);
-        for (key, render, cage) in keys {
-            let (cached_render, cached_cage) = get(key, &mut remaining).expect("unchanged object hits cache");
-            assert!(Arc::ptr_eq(&render, &cached_render));
-            assert!(Arc::ptr_eq(&cage, &cached_cage));
+        for (key, render, cage) in &keys {
+            let (cached_render, cached_cage) = get(*key, &mut remaining).expect("unchanged object hits cache");
+            assert!(Arc::ptr_eq(render, &cached_render));
+            assert!(Arc::ptr_eq(cage, &cached_cage));
         }
+        let modified = engine.find(Kind::Object, "Subdivided 399")?;
+        let modifier = engine.modifiers(modified)?[0];
+        engine.defer_edit_no_flush(|engine| engine.set_json(modifier, "levels", serde_json::json!(2)))?;
+        let file = engine.document();
+        let mut unchanged = 0;
+        for object in file.objects().filter(|o| o.name.starts_with("Subdivided ")) {
+            let key = key(file, None, &object, &slots).expect("local, unshaped geometry key");
+            let cached = get(key, &mut remaining);
+            if object.old == modified.old() {
+                assert!(cached.is_none(), "changed modifier must be evaluated");
+            } else {
+                assert!(cached.is_some(), "unrelated modifier edit emptied a cage");
+                unchanged += 1;
+            }
+        }
+        assert_eq!(unchanged, 399);
         Ok(())
     }
 }
