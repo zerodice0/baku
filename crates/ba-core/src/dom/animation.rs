@@ -1380,7 +1380,7 @@ impl NativeEngine {
             )));
         }
         let target_old = target.old();
-        if file.block(target_old).is_some_and(|b| b.code != *b"DATA") {
+        if file.id_block_meta(target_old).is_some() {
             namespace_owner = target_old;
         }
         let code = id_code(target.ty())?;
@@ -1652,9 +1652,7 @@ impl NativeEngine {
     fn relative_item_matches_name(&self, h: Handle, wanted: &str) -> Result<bool> {
         let value = self.value(h)?;
         let document = self.document();
-        let is_id = document
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let is_id = document.id_block_meta(h.old()).is_some();
         if is_id && value.id_name() == wanted {
             return Ok(true);
         }

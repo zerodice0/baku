@@ -25,6 +25,7 @@ getrandom.workspace = true
 glam = "0.30"
 parry3d = "0.28"
 memmap2 = "0.9"
+im = "15.1"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 rayon = "1.12"
 rustc-hash = "2"

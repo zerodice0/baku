@@ -63,24 +63,8 @@ impl RnaRef {
     }
     pub fn named(&self, engine: &NativeEngine, name: &str) -> Result<Option<Handle>> {
         if let Self::Ids(kind) = self {
-            // Lookup needs only the exact name and the local-before-linked
-            // preference, not the sorted collection or every ID's handle.
-            let mut linked = None;
-            for id in engine.document().ids(kind.code()) {
-                let placeholder = id.ty() == "ID";
-                let label = if placeholder { id.string("name") } else { id.id_name() };
-                if label != name {
-                    continue;
-                }
-                let Ok(handle) = engine.handle(super::Key::id(id.old())) else {
-                    continue;
-                };
-                if placeholder || id.ptr("id.lib") == 0 {
-                    return Ok(Some(handle));
-                }
-                linked.get_or_insert(handle);
-            }
-            return Ok(linked);
+            return Ok(engine.document().find_rna_id(kind.code(), name)
+                .and_then(|id| engine.handle(super::Key::id(id.old())).ok()));
         }
         let sockets = match self {
             Self::Children(node, key) if matches!(key.as_str(), "inputs" | "outputs") => {

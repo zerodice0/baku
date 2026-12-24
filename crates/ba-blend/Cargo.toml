@@ -13,6 +13,7 @@ ruzstd = "0.9.1"
 rayon = "1.12"
 rustc-hash = "2"
 openusd = "0.9.0"
+im = "15.1"
 
 [dev-dependencies]
 tempfile.workspace = true
