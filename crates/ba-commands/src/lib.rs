@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod native_assets_ops;
 pub mod native_core_ops;
 pub mod native_physics_bake_ops;
+pub mod native_script_ops;
 pub mod phases;
 pub mod render_bake;
 pub mod render_executor;
@@ -102,7 +103,13 @@ impl Admitted {
         &self.cmd
     }
 
-
+    /// Session RPCs carry the whole (bounded) script result in their frame.
+    /// Set only after schema admission, never by an untrusted script parameter.
+    pub fn inline_script_result(mut self) -> Self {
+        debug_assert_eq!(self.cmd, "script.run");
+        self.params["inline_result"] = Value::Bool(true);
+        self
+    }
 
     pub fn params(&self) -> &Value {
         &self.params
@@ -348,10 +355,13 @@ impl HandlerRegistry {
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
         let writes = spec.writes_scene(&clean_params);
         let prev_dirty = state.dirty;
-        // session.save, session.open and session.reset manage their own dirty flags.
+        // script.run marks the session dirty itself when the program writes: a program that only
+        // reads leaves the flag as it found it. session.save, session.open and session.reset own
+        // their dirty flags too.
+        let script = cmd == "script.run";
         let manages_dirty = matches!(
             cmd,
-            "session.save" | "session.open" | "session.reset"
+            "script.run" | "session.save" | "session.open" | "session.reset"
         );
         if writes && !manages_dirty {
             state.dirty = true;
@@ -371,7 +381,7 @@ impl HandlerRegistry {
             .then(phases::Scope::begin);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
         let clock = timing.map(phases::Scope::finish);
-        if writes {
+        if writes && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none())) {
             ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
         }
         match result {
@@ -397,7 +407,7 @@ impl HandlerRegistry {
                         ctx.state.inputs.rebase(ctx.engine)
                     }
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
-                    "session.save" | "program.run" | "bake.physics" | "bake.maps"
+                    "session.save" | "script.run" | "bake.physics" | "bake.maps"
                         if render_executor::enabled() =>
                     {
                         ctx.state.inputs.refresh(ctx.engine)
@@ -411,6 +421,7 @@ impl HandlerRegistry {
                     val["render_input_error"] = Value::String(err.message);
                 }
                 ctx.state.command_count += 1;
+                handlers::macros::record_session_command(&ctx.state.session_id, cmd, &clean_params);
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
                 }
@@ -488,6 +499,10 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("scene.lint", "baseline"),
     ("scene.lint", "save_baseline"),
     ("scene.lint", "crops"),
+    ("script.run", "module_paths"),
+    ("script.run", "path"),
+    ("script.run", "post.save"),
+    ("script.run", "root"),
     ("program.run", "cwd"),
     ("program.run", "path"),
     ("program.run", "plugin"),

@@ -26,6 +26,7 @@ pub const LONG_RUNNING_COMMANDS: &[&str] = &[
     "asset.import",
     "session.open",
     "session.save",
+    "script.run",
     "program.run",
 ];
 

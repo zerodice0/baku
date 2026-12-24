@@ -1,5 +1,5 @@
 //! End-to-end integration tests for `BKU2` priority-muxed binary session protocol over `BSG1` + `.bmot` v1.
-#![cfg(feature = "farm")]
+#![cfg(all(feature = "script", feature = "farm"))]
 
 mod common;
 

@@ -82,8 +82,8 @@ fn image_blocks(result: &Value) -> Vec<&Value> {
 #[test]
 fn program_run_spec_is_listed_and_classified() {
     let registry = SpecRegistry::load_all();
-    assert!(registry.get("script.run").is_none(), "script.run must be removed");
-    assert!(registry.get("script.run_blood").is_none(), "script.run_blood must be removed");
+    assert!(registry.get("script.run").is_some(), "keep the JavaScript command");
+    assert!(registry.get("script.run_blood").is_none(), "no alias for the old Blood command");
     let spec = registry.get("program.run").expect("program.run");
     assert_eq!(spec.category, "program");
     assert!(spec.mutating);

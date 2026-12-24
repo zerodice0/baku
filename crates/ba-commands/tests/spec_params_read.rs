@@ -29,7 +29,7 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "ba_core::schema_oracle::search parses headless_only from the forwarded params",
     ),
     (
-        "program.run",
+        "script.run",
         "disable_extension",
         "ba_ext::policy::ExtensionPolicy::from_params parses disable_extension",
     ),
@@ -74,7 +74,7 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "CLI/MCP translates device into post_render.device",
     ),
     (
-        "program.run",
+        "script.run",
         "no_default_extensions",
         "ba_ext::policy::ExtensionPolicy::from_params parses no_default_extensions",
     ),

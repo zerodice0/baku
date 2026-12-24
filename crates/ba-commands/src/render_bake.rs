@@ -6,6 +6,9 @@
 //! bake, target image buffers can still be staged via `images.json` + raw
 //! `ImagePixels` files and restored atomically into the owning engine.
 use crate::native_physics_bake_ops::{self, Host, NativeContext};
+use crate::native_script_ops::fs::{FileTracking, Jail};
+#[cfg(feature = "script")]
+use crate::native_script_ops::HostIoCall;
 use ba_core::dom::eval::EvaluatedMesh;
 use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
@@ -1359,6 +1362,8 @@ fn perform_bake(
     _op: Op,
     args: &Value,
     overrides: &Value,
+    jail: Option<&Jail>,
+    mut files: Option<&mut dyn FileTracking>,
 ) -> Result<Value, CommandError> {
     let jobs = build_jobs(engine, plan, args)?;
     let clear = args
@@ -1668,7 +1673,11 @@ fn perform_bake(
                     .filter(|path| !path.is_empty())
                     .ok_or_else(|| invalid("save_mode EXTERNAL requires a filepath"))?
             };
-            let resolved = std::path::absolute(&filepath).map_err(invalid)?;
+            let resolved = if let Some(jail) = jail {
+                jail.resolve("bake", &filepath, true).map_err(invalid)?
+            } else {
+                std::path::absolute(&filepath).map_err(invalid)?
+            };
             let lower = resolved
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -1687,10 +1696,50 @@ fn perform_bake(
                 .image_pixels(image_handle)
                 .map_err(|error| invalid(error.to_string()))?;
             let encoded = pixels.encoded(format).map_err(invalid)?;
-            fs::write(&resolved, &encoded).map_err(|error| invalid(format!("writing '{}': {error}", resolved.display())))?;
+            let key = match files.as_mut() {
+                Some(tracker) => tracker.before_write(&resolved)?,
+                None => None,
+            };
+            let written = fs::write(&resolved, &encoded);
+            if let Some(tracker) = files.as_mut()
+                && let Some(key) = &key
+            {
+                tracker.after_write(key);
+            }
+            written.map_err(|error| invalid(format!("writing '{}': {error}", resolved.display())))?;
         }
     }
     Ok(json!({"status": "FINISHED"}))
+}
+
+#[cfg(feature = "script")]
+fn host_bake(call: &mut HostIoCall<'_>, op: &str) -> Result<Value, CommandError> {
+    let args = Value::Object(call.kwargs.clone());
+    if bakes_attributes(call.engine, Op::parse(op)?, &args) {
+        let targets = attribute_targets(call.engine, &args, &call.overrides)?;
+        return bake_attributes(call.engine, &targets, &args);
+    }
+    let plan = build_plan(call.engine, op, &args, &call.overrides, true)?;
+    let op = Op::parse(op)?;
+    perform_bake(
+        call.engine,
+        &plan,
+        op,
+        &args,
+        &call.overrides,
+        Some(call.jail),
+        Some(&mut *call.files),
+    )
+}
+
+#[cfg(feature = "script")]
+pub(crate) fn bpy_bake(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    host_bake(call, "object.bake")
+}
+
+#[cfg(feature = "script")]
+pub(crate) fn bpy_bake_image(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    host_bake(call, "object.bake_image")
 }
 
 pub fn execute(
@@ -1727,7 +1776,7 @@ pub(crate) fn run(
 ) -> Result<Value, CommandError> {
     let plan = build_plan(eng, op, args, overrides, isolated)?;
     let parsed = Op::parse(op)?;
-    let result = perform_bake(eng, &plan, parsed, args, overrides)?;
+    let result = perform_bake(eng, &plan, parsed, args, overrides, None, None)?;
     if let Some(dir) = output {
         capture_matching(eng, dir, |name| plan.targets.contains_key(name))?;
     }

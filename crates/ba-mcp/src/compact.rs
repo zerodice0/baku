@@ -91,7 +91,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": TOOL_RUN,
-            "description": "Run a Blood 0.0.20 program (code or path), return inline QA JSON + optional attached PNG.",
+            "description": "Run native JS (ba.shape) or Blood 0.0.20 (code or path); inline QA and optional PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

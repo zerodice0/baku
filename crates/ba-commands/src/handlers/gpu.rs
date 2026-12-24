@@ -771,8 +771,13 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
             waited = true;
         })
     };
-    let mut acquire = acquire;
-    let result = acquire();
+    #[cfg(feature = "script")]
+    let result = crate::native_script_ops::outside_budget(acquire);
+    #[cfg(not(feature = "script"))]
+    let result = {
+        let mut acquire = acquire;
+        acquire()
+    };
     if let Some(meter) = &meter {
         meter.set(None);
     }

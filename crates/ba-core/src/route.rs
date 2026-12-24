@@ -116,6 +116,13 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("rig.check_poke_through", EvaluatedScene),
     ("rig.reduce_game_rig", BlenderEdit),
     ("rig.transfer_weights", BlenderEdit),
+    ("macro.save", BlenderEdit),
+    ("macro.record", BlenderEdit),
+    ("macro.list", BlenderEdit),
+    ("macro.show", BlenderEdit),
+    ("macro.rm", BlenderEdit),
+    ("macro.run", BlenderEdit),
+    ("script.run", PureScript),
     ("program.run", PureScript),
 ];
 
@@ -158,9 +165,10 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
         BlenderEdit => true,
         Lifecycle => p["digest"] == true || p["producer"] == true,
         NativeDocument => {
-            !p["path"].as_str().is_some_and(|s| {
-                s.ends_with(".bsg1") || s.to_ascii_lowercase().ends_with(".blend")
-            })
+            p["run_scripts"] == true
+                || !p["path"].as_str().is_some_and(|s| {
+                    s.ends_with(".bsg1") || s.to_ascii_lowercase().ends_with(".blend")
+                })
         }
         EvaluatedScene => p["rig"] == true,
         CyclesJob => {
@@ -171,7 +179,9 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
         AssetReader => p["path"]
             .as_str()
             .is_some_and(|s| s.to_ascii_lowercase().ends_with(".blend")),
-        PureScript => true,
+        PureScript => {
+            request.cmd == "program.run" || request.extensions.is_some() || !p["text"].is_null()
+        }
         _ => false,
     };
     Ok(
@@ -195,17 +205,13 @@ mod tests {
 
     #[test]
     fn exact_registry() {
-        for (rows, specs, count) in [
-            (COMMANDS, specs::all_specs(), 72),
-            (HELPERS, specs::script_functions(), 9),
-        ] {
+        for (rows, specs) in [(COMMANDS, specs::all_specs()), (HELPERS, specs::script_functions())] {
             let mut registered: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
             let mut mapped: Vec<_> = rows.iter().map(|r| r.0).collect();
             registered.sort_unstable();
             mapped.sort_unstable();
             mapped.dedup();
-            assert_eq!(rows.len(), count);
-            assert_eq!(mapped.len(), count);
+            assert_eq!(rows.len(), mapped.len(), "duplicate route entries");
             assert_eq!(registered, mapped);
         }
         for (name, _) in COMMANDS {
@@ -225,6 +231,13 @@ mod tests {
                 json!({"path":"a.fbx"}),
                 NativeDocument,
             ),
+            (
+                "session.open",
+                json!({"path":"a.blend","run_scripts":true}),
+                NativeDocument,
+            ),
+            ("program.run", json!({"plugin":"scene.so"}), PureScript),
+            ("script.run", json!({"text":"Build"}), PureScript),
             ("session.info", json!({"digest":true}), Lifecycle),
             ("scene.lint", json!({"rig":true}), EvaluatedScene),
             ("render.frame", json!({"engine":"BLENDER_EEVEE"}), CyclesJob),

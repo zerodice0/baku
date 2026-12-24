@@ -22,6 +22,7 @@ pub fn mcp_primer() -> &'static str {
 
 /// The commands whose signatures the guide shows: the loop's.
 pub const KEY_COMMANDS: &[&str] = &[
+    "script.run",
     "program.run",
     "session.open",
     "scene.validate",

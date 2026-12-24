@@ -166,14 +166,17 @@ pub(super) fn cached_registry(
 pub(super) const BKU2_ANIM_EDIT_OPS: [&str; 5] = ANIM_EDIT_OPS;
 
 #[derive(Clone, Copy)]
-enum ReplyKind {
+enum ReplyKind<'a> {
+    Panel(&'a ba_ext::PanelSpec),
+    Overlay,
     Raw,
+    Invoke,
     AnimEdit,
 }
 
-impl ReplyKind {
+impl ReplyKind<'_> {
     fn read(&self) -> bool {
-        matches!(self, Self::Raw)
+        matches!(self, Self::Panel(_) | Self::Overlay | Self::Raw)
     }
 }
 
@@ -325,10 +328,31 @@ pub(super) fn serve_query(
     if !(op.has_brief_adapter && input["brief"].is_string()) {
         op.validate_input(&input).map_err(io::Error::other)?;
     }
-    let _ = (out, shared, tx, project, selector, input, read, panel, ext_kind);
-    Err(io::Error::other(
-        "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions",
-    ))
+    let mut script = Request::new(
+        "script.run",
+        json!({
+            "code":"return (await ba.extensions.use(params)).output;",
+            "params":{"module":selector,"input":input},"atomic":true,"rollback":read,"max_result_mb":1,
+        }),
+    );
+    script.extensions = project.map(|p| p.to_string_lossy().into_owned());
+    let admitted = admit(&script)
+        .map_err(io::Error::other)?
+        .inline_script_result();
+    let work = if read {
+        Work::Panel(admitted)
+    } else {
+        Work::Invoke(admitted)
+    };
+    let kind = match ext_kind {
+        ExtKind::Invoke => ReplyKind::Invoke,
+        ExtKind::Panel => match panel.as_ref() {
+            Some(p) => ReplyKind::Panel(p),
+            None => ReplyKind::Raw,
+        },
+        ExtKind::Overlay => ReplyKind::Overlay,
+    };
+    dispatch(out, shared, tx, script, work, kind)
 }
 
 fn dispatch(
@@ -337,7 +361,7 @@ fn dispatch(
     tx: &Sender<ActorMsg>,
     req: Request,
     work: Work,
-    kind: ReplyKind,
+    kind: ReplyKind<'_>,
 ) -> io::Result<()> {
     let frame = matches!(work, Work::SetFrame(_));
     let (reply, rx) = mpsc::channel();
@@ -385,8 +409,20 @@ fn dispatch(
                             .unwrap_or(Value::Null);
                         (result, revision)
                     }
+                    ReplyKind::Panel(_) | ReplyKind::Overlay | ReplyKind::Invoke => {
+                        let result = receipt["result"].take();
+                        (result, receipt["scene_revision"].clone())
+                    }
                 };
                 match kind {
+                    ReplyKind::Panel(spec) => {
+                        ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
+                        return out.message(&result);
+                    }
+                    ReplyKind::Overlay => {
+                        ba_ext::validate_overlay(&result).map_err(io::Error::other)?;
+                        return out.message(&result);
+                    }
                     ReplyKind::Raw => return out.message(&result),
                     ReplyKind::AnimEdit => {
                         return out.message(&json!({
@@ -394,6 +430,14 @@ fn dispatch(
                             "result": result,
                             "scene_revision": revision,
                         }));
+                    }
+                    ReplyKind::Invoke => {
+                        if out.binary.is_some() {
+                            return out.message(
+                                &json!({"result":result,"scene_revision":revision}),
+                            );
+                        }
+                        return out.message(&json!({"result":result}));
                     }
                 }
             }

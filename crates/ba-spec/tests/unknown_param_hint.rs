@@ -24,9 +24,9 @@ fn an_unknown_parameter_lists_every_parameter_in_the_hint_and_details_alike() {
             vec!["path"],
         ),
         (
-            "program.run",
-            json!({"code": "use baku", "render": "/tmp/a.png", "bogus": 1}),
-            vec!["code", "render"],
+            "script.run",
+            json!({"code": "return 1", "params": {}, "bogus": 1}),
+            vec!["code", "params"],
         ),
     ] {
         let schema = SpecRegistry::find_command(cmd).unwrap().params_schema;

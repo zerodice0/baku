@@ -1,6 +1,6 @@
 //! High-level, stateful GPU fluid session.
 //!
-//! [`FluidSession`] is the unified entry point for Baku (`bake.physics`, `program.run`
+//! [`FluidSession`] is the unified entry point for Baku (`bake.physics`, Psychoscript
 //! `ba.fluid`, standalone CLI `ba fluid`, and Tear MBT/PBT tests):
 //! - **Lazy GPU initialization:** [`FluidSession::new`] and [`FluidSession::init_domain`]
 //!   never initialize `wgpu` or allocate VRAM. GPU resources are acquired only on the first

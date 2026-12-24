@@ -721,7 +721,14 @@ impl McpServer {
             let arguments = args.cloned().unwrap_or_else(|| json!({}));
             return Ok(crate::edit::call(project, &arguments));
         }
-        // ba_exec only accepts the unlisted commands; it cannot bypass another tool's routing policy.
+        // Compatibility spellings for Code Mode clients. The advertised
+        // script_run stays unchanged. ba_exec only accepts the unlisted
+        // commands; it cannot bypass another tool's routing policy.
+        let name = if name == "ba_script" {
+            "script_run"
+        } else {
+            name
+        };
         let (spec, mut arguments) = if name == "ba_exec" {
             let envelope = args
                 .and_then(Value::as_object)
@@ -1436,9 +1443,14 @@ impl McpServer {
         let more = |name: &str| {
             format!("More: {DESCRIBE_TOOL} {{\"command\": \"{name}\", \"full\": true}}")
         };
-        // Command (x.y) or tool (x_y) names, the server's own tools, helper functions
+        // Command (x.y) or tool (x_y) names, the server's own tools, script.run's functions
         // (bulk.*), and names with a client's "ba_" server prefix (ba_scene_inspect).
         let lookup = |name: &str| {
+            let name = if name == "ba_script" {
+                "script_run"
+            } else {
+                name
+            };
             if let Some(mut spec) = unlisted_spec(name) {
                 // Describe what tools/call actually accepts, not an unlisted
                 // dedicated tool. Address the envelope, never its inner params.

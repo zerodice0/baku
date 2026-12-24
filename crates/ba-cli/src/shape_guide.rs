@@ -173,7 +173,7 @@ SURGICAL LIVE EDITS (on a persistent --session; never rebuilds unrelated parts!)
 "##;
 
 const QA: &str = r##"ba.shape inline QA, contact sheets & self-teaching error codes
-INLINE QA (auto-appended to `ba run` and `ba program.run` JSON):
+INLINE QA (auto-appended to `ba run` and `ba script` JSON when `ba.shape` is used):
   qa({ groundZ, allowFloating: [], pairs: [["A", "B"]] })
     Returns: { ok, geometryOk, parts, watertight, open: [{ name, boundaryEdges }],
       nonManifold, nonWatertight, triangles, defaultMat, lights, bbox, floating, clearances, warnings }
@@ -195,6 +195,7 @@ MULTI-ANGLE CONTACT SHEETS, LINT, DIFF & SNAPSHOTS (CLI or MCP `ba_call`; native
   ba run scene.js --views four_angles|orbit|ortho3 --render sheet.png --spp 16
   Visual QA:  render.contact_sheet | image.diff (PSNR/SSIM + diff heatmap) | image.stats
   Audits:     scene.lint | scene.overlaps | scene.validate | scene.inspect | spatial.clearance | spatial.section | mesh.compare | mesh.inspect
+  Batch QA:   ba macro run qa_audit <dir_or_glob>  (zero-token parallel watertight, non-manifold & overlap audit)
   Versions:   snapshot.save | snapshot.diff | snapshot.restore | camera.fit | camera.project
 
 ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-pasteable fix):
@@ -207,8 +208,10 @@ ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-past
 "##;
 
 const CLI: &str = r##"ba run — single-command native workflow
-Usage: ba run <script.js | -> [options]
-  Runs script in native ba-core (no daemon), appends inline QA, and optionally renders/exports.
+Usage: ba run <script.js | program.blood | -> [options]
+  JavaScript runs in native ba-core (no daemon), with inline QA and optional render/export.
+  Blood 0.0.20 runs on the warm daemon. Use --blood for Blood source on stdin.
+  Also available: ba program.run --path program.blood (see ba describe program.run --full).
   Flags:
     --session NAME           Use a persistent session (default: ephemeral temp dir for this run)
     --root DIR               Directory confining decal/image paths (default: script parent dir or .)
@@ -230,6 +233,7 @@ Examples:
   ba run lamp.js --views four_angles --render sheet.png --spp 16 --device GPU
   ba run lamp.js --render final.png --spp 32 --size 960x960 --out lamp.glb --device GPU
   ba run --session desk edit.js --render edited.png --frames 4 --out-dir frames --frame-size 512x512 --frame-spp 16 --device GPU
+  ba macro run <preset_or_path> <inputs...> --out <dir>   # zero-token parallel batch replay
 "##;
 
 pub fn manifest() -> &'static str {
