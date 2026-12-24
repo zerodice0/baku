@@ -6,8 +6,16 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Parsed SDNA payloads are reused across edits of the same document. The
 /// payload bytes are the cache key, so a changed schema is parsed afresh.
@@ -439,6 +447,8 @@ pub struct Blend<'a> {
     /// frame seeks and channel patches share the immutable base buffer in O(1)
     /// without copying multi-hundred-MB `.blend` files.
     overlay: Option<Arc<BlockOverlay>>,
+    base_revision: u64,
+    id_revisions: Arc<HashMap<u64, u64>>,
     materialized_layout: OnceLock<MaterializedLayout>,
     materialized_bytes: OnceLock<Vec<u8>>,
     layout: Arc<BlockLayout>,
@@ -472,6 +482,8 @@ impl<'a> Blend<'a> {
             header: self.header,
             bytes: BlendBytes::Shared(self.bytes.to_shared()),
             overlay: self.overlay.clone(),
+            base_revision: self.base_revision,
+            id_revisions: Arc::clone(&self.id_revisions),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::clone(&self.layout),
@@ -508,6 +520,8 @@ impl<'a> Blend<'a> {
             header: self.header,
             bytes: BlendBytes::Shared(Arc::new(bytes)),
             overlay: None,
+            base_revision: next_revision(),
+            id_revisions: Arc::default(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout,
@@ -558,6 +572,8 @@ impl<'a> Blend<'a> {
         if resolved.is_empty() {
             return Ok(next);
         }
+        let revision = next_revision();
+        let revisions = Arc::make_mut(&mut next.id_revisions);
         let ov_arc = next
             .overlay
             .get_or_insert_with(|| Arc::new(BlockOverlay::default()));
@@ -567,11 +583,15 @@ impl<'a> Blend<'a> {
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
+                    revisions.insert(entry.owner_old, revision);
                     entry.payload = shared;
                 } else {
                     return Err(Error::Invalid("block override offset not found"));
                 }
             } else {
+                if let Some(owner) = next.layout.owner_old(raw_start) {
+                    revisions.insert(owner, revision);
+                }
                 ov.base_overrides.insert(raw_start, shared);
             }
         }
@@ -668,6 +688,23 @@ impl<'a> Blend<'a> {
         }).collect();
 
         // Infallible mutation phase.
+        let revision = next_revision();
+        let revisions = Arc::make_mut(&mut self.id_revisions);
+        for old in &delta.deleted_ids {
+            revisions.remove(old);
+        }
+        for &(old, _) in &delta.deleted_data {
+            revisions.insert(old, revision);
+        }
+        for (old, _) in &delta.changed_ids {
+            revisions.insert(*old, revision);
+        }
+        for (old, _, _) in &delta.changed_data {
+            revisions.insert(*old, revision);
+        }
+        for spec in &delta.added {
+            revisions.insert(spec.owner.unwrap_or(spec.old), revision);
+        }
         let has_structural = !delta.added.is_empty()
             || !delta.deleted_ids.is_empty()
             || !delta.deleted_data.is_empty();
@@ -905,6 +942,8 @@ impl<'a> Blend<'a> {
             header: previous.header,
             bytes: BlendBytes::Shared(Arc::new(bytes)),
             overlay: None,
+            base_revision: next_revision(),
+            id_revisions: Arc::default(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1034,6 +1073,8 @@ impl<'a> Blend<'a> {
             header,
             bytes: BlendBytes::from_cow(bytes),
             overlay: None,
+            base_revision: next_revision(),
+            id_revisions: Arc::default(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1439,6 +1480,16 @@ impl<'a> Blend<'a> {
         Some(self.payload_raw(self.global_raw(old)?))
     }
 
+    /// Revision of the ID's payload and all of its owned DATA blocks. Scoped
+    /// to the specified ID, it is preserved by snapshots and unaffected by
+    /// edits to other IDs. A different revision does not imply different
+    /// bytes, but the same ID and revision always imply the same content.
+    /// Referenced IDs have independent revisions.
+    pub fn id_revision(&self, old: u64) -> Option<u64> {
+        self.global_raw(old)?;
+        Some(self.id_revisions.get(&old).copied().unwrap_or(self.base_revision))
+    }
+
     /// O(1) metadata lookup for a DATA block owned by `owner` without
     /// materializing serialized file offsets.
     pub fn local_block_meta(&self, owner: u64, old: u64) -> Option<BlockMeta> {
@@ -1535,7 +1586,7 @@ impl<'a> Blend<'a> {
             }
         }
         self.flatten_in_place();
-        let range = {
+        let (range, affected_owner) = {
             let b = if owner == 0 {
                 self.block_raw(old)
             } else {
@@ -1545,8 +1596,11 @@ impl<'a> Blend<'a> {
                 self.local_data_raw(id.start, old)
             }
             .ok_or(Error::Invalid("missing block"))?;
-            b.start..b.start + b.len
+            (b.start..b.start + b.len, self.layout.owner_old(b.start))
         };
+        if let Some(owner) = affected_owner {
+            Arc::make_mut(&mut self.id_revisions).insert(owner, next_revision());
+        }
         Ok(&mut self.bytes.make_mut()[range])
     }
     pub fn patch_f32(&mut self, old: u64, offset: usize, values: &[f32]) -> Result<()> {
@@ -1689,6 +1743,8 @@ impl<'a> Blend<'a> {
     }
     pub(crate) fn materialize_mut(&mut self) -> &mut [u8] {
         self.flatten_in_place();
+        self.base_revision = next_revision();
+        self.id_revisions = Arc::default();
         self.materialized_bytes = OnceLock::new();
         self.bytes.make_mut()
     }
@@ -1731,6 +1787,37 @@ impl Blend<'static> {
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
         Self::index(Cow::Owned(compression::read(source, limit)?), None)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn id_revision_tracks_owned_payloads_and_distinguishes_checkpoint_branches() {
+    let bytes = include_bytes!("../tests/instances.blend");
+    let blend = Blend::parse(bytes).unwrap();
+    let owner = blend.ids("OB").next().unwrap().old();
+    let other = blend.ids("SC").next().unwrap().old();
+    let data = blend.owned_data_olds(other).into_iter().next().unwrap();
+    let mut payload = blend.local_payload(other, data).unwrap().to_vec();
+    payload[0] ^= 1;
+    let first = blend.with_delta(BlockDelta {
+        changed_data: vec![(other, data, payload.clone())],
+        ..Default::default()
+    }).unwrap();
+    payload[0] ^= 2;
+    let second = blend.with_delta(BlockDelta {
+        changed_data: vec![(other, data, payload)],
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(blend.id_revision(owner), first.id_revision(owner));
+    assert_eq!(blend.id_revision(owner), second.id_revision(owner));
+    assert_ne!(blend.id_revision(other), first.id_revision(other));
+    assert_ne!(first.id_revision(other), second.id_revision(other));
+    let reopened = Blend::parse(first.as_bytes()).unwrap();
+    assert_ne!(first.id_revision(other), reopened.id_revision(other));
+    let mut mutated = first.clone_shared();
+    mutated.data_mut_in(other, data).unwrap()[0] ^= 4;
+    assert_ne!(first.id_revision(other), mutated.id_revision(other));
+    assert_eq!(first.id_revision(owner), mutated.id_revision(owner));
 }
 
 #[cfg(test)]
