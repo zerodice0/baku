@@ -11,7 +11,9 @@
 #include "util/hash.h"
 #include "util/transform.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <limits>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -20,6 +22,7 @@
 #ifdef WITH_OPENVDB
 #  include <openvdb/io/Stream.h>
 #  include <openvdb/openvdb.h>
+#  include <openvdb/tools/SignedFloodFill.h>
 #  include <sstream>
 #endif
 namespace ba
@@ -28,6 +31,108 @@ using namespace ccl;
 #ifdef WITH_OPENVDB
 namespace
 {
+constexpr std::string_view generated_grid_magic = "BAGRD001";
+
+bool is_generated_grids(Bytes bytes)
+{
+  return bytes.size() >= generated_grid_magic.size() &&
+         std::equal(generated_grid_magic.begin(), generated_grid_magic.end(), bytes.begin());
+}
+
+bool is_openvdb(Bytes bytes)
+{
+  return bytes.size() >= 8 && bytes[0] == 0x20 && bytes[1] == 0x42 &&
+         bytes[2] == 0x44 && bytes[3] == 0x56;
+}
+
+openvdb::GridPtrVecPtr read_volume_grids(Bytes bytes)
+{
+  openvdb::initialize();
+  if (!is_generated_grids(bytes)) {
+    require(is_openvdb(bytes), "invalid VDB asset magic");
+    std::istringstream input(std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()),
+                             std::ios::binary);
+    return openvdb::io::Stream(input, false).getGrids();
+  }
+
+  Reader r{bytes.subspan(generated_grid_magic.size())};
+  const uint32_t count = r.u32();
+  constexpr size_t minimum_grid_header = 4 + 4 + 3 * 4 + 3 * 4 + 4 + 16 * 4 + 2 * 4;
+  require(count <= r.bytes.size() / minimum_grid_header, "invalid generated grid count");
+  auto grids = std::make_shared<openvdb::GridPtrVec>();
+  std::set<std::string> names;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto name_bytes = r.take(r.u32());
+    require(!name_bytes.empty() && std::find(name_bytes.begin(), name_bytes.end(), 0) == name_bytes.end(),
+            "invalid generated grid name");
+    const std::string name(reinterpret_cast<const char *>(name_bytes.data()), name_bytes.size());
+    require(names.insert(name).second, "duplicate generated grid name");
+    const auto flags = r.u32();
+    require(flags <= 1, "invalid generated grid flags");
+    int32_t origin[3];
+    uint32_t dims[3];
+    for (int32_t &start : origin)
+      start = std::bit_cast<int32_t>(r.u32());
+    uint64_t cells = 1;
+    for (int axis = 0; axis < 3; ++axis) {
+      dims[axis] = r.u32();
+      require(dims[axis] <= uint32_t(INT32_MAX) &&
+                  int64_t(origin[axis]) + dims[axis] - 1 <= INT32_MAX,
+              "invalid generated grid bounds");
+      cells *= dims[axis];
+      require(cells <= UINT32_MAX, "generated grid exceeds sparse index range");
+    }
+    const float background = r.f32();
+    require(std::isfinite(background), "invalid generated grid background");
+    // Rust stores column matrices; OpenVDB uses row vectors.
+    double m[16];
+    for (double &x : m) {
+      x = r.f32();
+      require(std::isfinite(x), "nonfinite generated grid transform");
+    }
+    const openvdb::math::Mat4d matrix(m);
+    const auto det = matrix.det();
+    require(std::isfinite(det) && det != 0.0 && m[3] == 0.0 && m[7] == 0.0 &&
+                m[11] == 0.0 && m[15] == 1.0,
+            "invalid generated grid transform");
+    const uint32_t voxels = r.u32();
+    require(voxels <= cells && voxels <= r.bytes.size() / 8, "invalid generated grid voxel count");
+    const auto records = r.take(size_t(voxels) * 8);
+    require(r.u32() == 0, "unexpected inactive bake voxels in generated volume");
+    Reader validate{records};
+    uint32_t prior = 0;
+    for (uint32_t j = 0; j < voxels; ++j) {
+      const auto cell = validate.u32();
+      require(cell < cells && (!j || cell > prior) && std::isfinite(validate.f32()),
+              "invalid generated grid voxel");
+      prior = cell;
+    }
+
+    auto grid = openvdb::FloatGrid::create(background);
+    grid->setName(name);
+    grid->setGridClass(flags ? openvdb::GRID_LEVEL_SET : openvdb::GRID_FOG_VOLUME);
+    grid->setTransform(openvdb::math::Transform::createLinearTransform(matrix));
+    Reader rows{records};
+    auto accessor = grid->getAccessor();
+    for (uint32_t j = 0; j < voxels; ++j) {
+      const auto cell = rows.u32();
+      const auto x = cell % dims[0];
+      const auto yz = cell / dims[0];
+      const auto y = yz % dims[1];
+      const auto z = yz / dims[1];
+      accessor.setValue(openvdb::Coord(int32_t(int64_t(origin[0]) + x),
+                                        int32_t(int64_t(origin[1]) + y),
+                                        int32_t(int64_t(origin[2]) + z)),
+                        rows.f32());
+    }
+    if (flags && voxels)
+      openvdb::tools::signedFloodFill(grid->tree());
+    grids->push_back(grid);
+  }
+  r.end();
+  return grids;
+}
+
 // BKE_volume_min_max merges the padded leaf bounds of all grids, not
 // just active density voxels. Transform the entire box for rotated grids.
 template<typename Grids> void add_generated_transform(Scene &scene, Volume &volume, const Grids &grids)
@@ -73,10 +178,7 @@ Geometry *sync_volume(Scene &scene, Store &store, Reader &r, Geometry *node,
     }
     return node;
   }
-  openvdb::initialize();
-  std::istringstream input(std::string(reinterpret_cast<const char *>(file.data()), file.size()),
-                           std::ios::binary);
-  auto grids = openvdb::io::Stream(input, false).getGrids();
+  auto grids = read_volume_grids(file);
   auto *volume = node ? static_cast<Volume *>(node) : scene.create_node<Volume>();
   if (!shader)
     shader = scene.create_node<Shader>();
@@ -207,8 +309,7 @@ ParsedVolume parse_volume(const Hash &asset, Bytes payload)
   const auto n = r.u32();
   require(n > 4, "invalid VDB asset length");
   p.vdb = r.take(n);
-  require(p.vdb[0] == 0x20 && p.vdb[1] == 0x42 && p.vdb[2] == 0x44 && p.vdb[3] == 0x56,
-          "invalid VDB asset magic");
+  require(is_openvdb(p.vdb) || is_generated_grids(p.vdb), "invalid VDB asset magic");
   r.end();
   return p;
 }
@@ -217,10 +318,7 @@ void load_volume_grids(Scene &scene,
                        Volume &volume,
                        const ParsedVolume &p)
 {
-  openvdb::initialize();
-  std::istringstream input(std::string(reinterpret_cast<const char *>(p.vdb.data()), p.vdb.size()),
-                           std::ios::binary);
-  auto grids = openvdb::io::Stream(input, false).getGrids();
+  auto grids = read_volume_grids(p.vdb);
   require(bool(grids), "invalid VDB grid list");
   const int precision = p.precision == 0 ? 16 : (p.precision == 1 ? 32 : 0);
   std::set<std::string> added;

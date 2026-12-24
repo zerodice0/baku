@@ -1,4 +1,4 @@
-import bpy, json, math, os
+import bpy, json, math, os, sys
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
@@ -417,8 +417,8 @@ s4 = ng.nodes.new("GeometryNodeStoreNamedAttribute"); s4.data_type = 'FLOAT'; s4
 L(ng, s3.outputs[0], s4.inputs["Geometry"]); L(ng, vr.outputs["Distance"], s4.inputs["Value"])
 L(ng, s4.outputs[0], go.inputs[0])
 
-# Save at frame 1
-out_blend = os.path.abspath("crates/ba-core/tests/fixtures/eval/gn_parity.blend")
+# Save at frame 1. Outputs are explicit so the comparison can use a managed directory.
+out_blend, out_oracle = map(os.path.abspath, sys.argv[sys.argv.index("--") + 1:])
 bpy.ops.wm.save_as_mainfile(filepath=out_blend, compress=True)
 
 # Record Blender 5.3.1 oracle
@@ -436,7 +436,7 @@ for obj in sorted(sc.objects, key=lambda x: x.name):
     info = {"verts": len(vs), "edges": len(em.edges), "faces": len(em.polygons), "min": mn, "max": mx}
     if len(vs) <= 10:
         info["positions"] = vs
-    for an in ("out_f","out_i","out_b","out_c","acc_lead","menu_v","wave","fcurve","ramp"):
+    for an in ("out_f","out_i","out_b","out_c","acc_lead","menu_v","wave","fcurve","ramp","vor"):
         if an in em.attributes:
             a = em.attributes[an]
             if a.data_type == 'FLOAT':
@@ -462,7 +462,7 @@ for f in [1, 2, 3, 4, 5]:
     eo.to_mesh_clear()
 oracle["__sim_frames__"] = sim_frames
 
-with open("/tmp/gn_parity_oracle.json", "w") as fp:
+with open(out_oracle, "w") as fp:
     json.dump(oracle, fp, indent=2)
 print("ORACLE_OK", len(oracle), "size=", os.path.getsize(out_blend))
 for k, v in oracle.items():

@@ -55,7 +55,7 @@ pub(in crate::blend_bridge) struct Coordinate {
 }
 
 impl Influences {
-    pub(crate) fn new(part: Value<'_>, mesh: &Mesh, notices: &mut Vec<String>) -> Self {
+    pub(crate) fn new(part: Value<'_>, mesh: &Mesh, dir: Option<&std::path::Path>, notices: &mut Vec<String>) -> Self {
         let mut slots = Vec::new();
         let mut mask = 0;
         for i in 0..18 {
@@ -73,7 +73,7 @@ impl Influences {
             if bits == 0 {
                 continue;
             }
-            let Some(texture) = Texture::from_tex(tex) else {
+            let Some(texture) = Texture::from_tex(tex, dir) else {
                 notices.push(format!(
                     "particle texture slot {} ('{}') uses an unsupported texture",
                     i + 1,

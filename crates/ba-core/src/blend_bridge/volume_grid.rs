@@ -287,6 +287,7 @@ fn put_text(out: &mut Vec<u8>, text: &str) -> Option<()> {
 
 fn encode(
     data: &GridData,
+    bytes: &[u8],
     name: &str,
     transform: [f32; 12],
     visibility: u32,
@@ -301,7 +302,7 @@ fn encode(
         128usize
             .checked_add(name.len())?
             .checked_add(data.velocity_grid.len())?
-            .checked_add(data.bytes.len())?,
+            .checked_add(bytes.len())?,
     )
     .ok()?;
     out.extend_from_slice(b"BAVDB002");
@@ -318,8 +319,8 @@ fn encode(
     }
     put_text(&mut out, name)?;
     put_text(&mut out, &data.velocity_grid)?;
-    out.extend_from_slice(&u32::try_from(data.bytes.len()).ok()?.to_le_bytes());
-    out.extend_from_slice(&data.bytes);
+    out.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(bytes);
     Some(out)
 }
 
@@ -334,8 +335,97 @@ pub(super) fn generated(bytes: Vec<u8>, name: &str, key: H) -> anyhow::Result<Ve
         velocity_unit: 0,
         velocity_grid: "velocity".into(),
     };
-    encode(&grid, name, ba_scene_graph::IDENTITY, 63, key)
+    encode(&grid,&grid.bytes,name,ba_scene_graph::IDENTITY,63,key)
         .ok_or_else(|| anyhow::anyhow!("invalid volume grid"))
+}
+
+#[derive(Clone)]
+pub(in crate::blend_bridge) struct EvaluatedVolume {
+    pub payload: std::sync::Arc<[u8]>,
+    pub local_transform: glam::Mat4,
+    pub material: u64,
+}
+
+#[derive(Clone)]
+pub(in crate::blend_bridge) struct CachedVolumes {
+    pub owner: u64,
+    pub input_hash: u64,
+    pub frame: (i32,u32),
+    pub volume_only: bool,
+    pub reusable: bool,
+    pub rows: std::sync::Arc<[EvaluatedVolume]>,
+}
+
+pub(in crate::blend_bridge) fn stage_cached(
+    scene: &mut Scene,
+    blend: &Blend<'_>,
+    objects: &std::collections::HashMap<u64,&Object>,
+    volumes: &std::collections::HashMap<ba_scene_graph::Id,CachedVolumes>,
+    key: &impl Fn(&[u8],u64) -> ba_scene_graph::Id,
+) -> anyhow::Result<()> {
+    // The generated default shader is owned by the evaluated volume assets.
+    scene.materials.remove(&key(b"evaluation-volume-default",0));
+    for entry in volumes.values() {
+        if let Some(object) = objects.get(&entry.owner) {
+            stage_evaluated(scene,blend,object,&entry.rows,key)?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_evaluated_material(scene: &mut Scene, material: ba_scene_graph::Id, binding: H) {
+    use ba_scene_graph::{shader::Value,wire};
+    let Some(graph) = scene.materials.get_mut(&material) else { return; };
+    for node in graph.nodes.values_mut() {
+        let Some(Value::Asset(hash)) = node.params.get_mut("filename") else { continue; };
+        let id: ba_scene_graph::Id = hash[..16].try_into().unwrap();
+        let Some(bytes) = scene.assets.0.get(&id) else { continue; };
+        if !bytes.starts_with(b"BACL0001") || !matches!(bytes.get(8),Some(1..=3)) { continue; }
+        let mut bound = bytes.clone();
+        bound[..8].copy_from_slice(b"BACL0002");
+        bound.extend(binding);
+        *hash = wire::slab_hash(13,1,1,bound.len() as u64,&bound);
+        scene.assets.0.entry(hash[..16].try_into().unwrap()).or_insert(bound);
+    }
+}
+
+pub(in crate::blend_bridge) fn stage_evaluated(
+    scene: &mut Scene,
+    blend: &Blend<'_>,
+    object: &Object,
+    volumes: &[EvaluatedVolume],
+    key: &impl Fn(&[u8],u64) -> ba_scene_graph::Id,
+) -> anyhow::Result<()> {
+    let object_id = key(b"OB",object.old);
+    let Some(entity) = scene.entities.get(&object_id) else { return Ok(()); };
+    let (world,visibility) = (super::super::matrix(entity.transform),super::super::visibility(object) & 63);
+    if visibility == 0 || super::super::matrix(super::super::world_transform(object)).determinant() == 0.0 {
+        return Ok(());
+    }
+    for (i,volume) in volumes.iter().enumerate() {
+        let id = super::super::key(object_id,b"evaluation-volume",i as u64);
+        let material = if volume.material == 0 {
+            let id = key(b"evaluation-volume-default",0);
+            if !scene.materials.contains_key(&id) {
+                super::generated_volume_material(scene,id,[1.0;3],1.0,0.0,0.0,[0.0;3],0.0,[1.0;3],1000.0)?;
+            }
+            binding(scene,u64::from_le_bytes(id[8..].try_into().unwrap()))
+        } else if let Some(tree) = blend.get(volume.material).and_then(|value|value.follow("nodetree")) {
+            let bound = binding(scene,tree.old());
+            bind_evaluated_material(scene,key(b"MA",volume.material),bound);
+            bound
+        } else { continue; };
+        let data = GridData {
+            bytes: Vec::new(), object_space: true, precision: 1, clipping: 0.0, step_size: 0.0,
+            velocity_scale: 1.0, velocity_unit: 0, velocity_grid: "velocity".into(),
+        };
+        let transform = (world*volume.local_transform).to_cols_array_2d();
+        let pose = std::array::from_fn(|i|transform[i%4][i/4]);
+        let bytes = encode(&data,&volume.payload,&object.name,pose,visibility,material)
+            .ok_or_else(||anyhow::anyhow!("invalid geometry-nodes volume asset"))?;
+        scene.assets.0.insert(id,bytes);
+    }
+    Ok(())
 }
 
 /// Attach every authored Volume object in the active scene that uses `m`.
@@ -377,7 +467,7 @@ pub(super) fn import(
         if visibility == 0 || super::super::matrix(transform).determinant().abs() <= 1e-12 {
             continue;
         }
-        let Some(bytes) = encode(&data, &object.name, transform, visibility, binding_key) else {
+        let Some(bytes) = encode(&data,&data.bytes,&object.name,transform,visibility,binding_key) else {
             continue;
         };
         // Directory keys identify actors, not payloads. The arena still

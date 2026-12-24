@@ -1,6 +1,7 @@
 //! Legacy emitter paths are viewport/RNA data, not Cycles hair geometry.
 use super::{
-    Particle, Simulation, decode_frame, history, influences::Influences, sample_keyed, world,
+    Particle, Simulation, cache_read::{sample_history, visit_history}, history,
+    influences::Influences, sample_keyed, world,
 };
 use anyhow::{Result, ensure};
 use ba_blend::{
@@ -106,21 +107,20 @@ pub(crate) fn add_paths(
     let states = if let Some(cache) = cache {
         let mut states = vec![Vec::new(); parent_count];
         let mut decoded_count = 0;
-        for entry in cache.list("mem_cache").take(100_000) {
-            let frame = entry.int("frame") as f32;
-            if frame <= 0. {
-                continue;
+        visit_history(system, part, cache, (emitter.0, emitter.3), |frame, id, p| {
+            if let Some(states) = states.get_mut(id) {
+                decoded_count += 1;
+                ensure!(
+                    decoded_count <= MAX_PATH_KEYS,
+                    "emitter trail history exceeds the evaluation limit"
+                );
+                states.push((frame, p));
             }
-            for (id, p) in decode_frame(system, part, entry, frame)? {
-                if let Some(states) = states.get_mut(id) {
-                    decoded_count += 1;
-                    ensure!(
-                        decoded_count <= MAX_PATH_KEYS,
-                        "emitter trail history exceeds the evaluation limit"
-                    );
-                    states.push((frame, p));
-                }
-            }
+            Ok(())
+        })?;
+        for track in &mut states {
+            track.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            track.dedup_by(|a, b| a.0 == b.0);
         }
         Some(states)
     } else {
@@ -164,7 +164,7 @@ pub(crate) fn add_paths(
         for k in 0..=segments {
             let frame = start + (end - start) * k as f32 / segments as f32;
             let position = if let Some(track) = state {
-                Some(cache_sample(track, frame, part.float("timetweak") * 0.04))
+                Some(sample_history(track, frame, part.float("timetweak") * 0.04))
             } else {
                 sim.and_then(|s| sample_keyed(&s.keyed, i, row, frame, part.int("keyed_loops")))
             };
@@ -213,7 +213,7 @@ pub(crate) fn add_paths(
         let matrix = sample
             .as_ref()
             .map_or_else(|| world(file, object.old), |s| s.world(file, object.old));
-        let mapping = Influences::new(part, mesh, notices);
+        let mapping = Influences::new(part, mesh, Some(dir), notices);
         let sample =
             |face, weights: &[f32; 4], length| mapping.hair(mesh, matrix, face, weights, length);
         let sampler: Option<ba_blend::hair::HairTexSampler<'_>> =
@@ -238,21 +238,3 @@ pub(crate) fn add_paths(
     Ok(())
 }
 
-fn cache_sample(track: &[(f32, Particle)], frame: f32, timestep: f32) -> Vec3 {
-    if track.len() == 1 {
-        return track[0].1.position;
-    }
-    let hi = track
-        .partition_point(|&(time, _)| time < frame)
-        .clamp(1, track.len() - 1);
-    let (start, a) = track[hi - 1];
-    let (end, b) = track[hi];
-    let t = (frame - start) / (end - start);
-    let dt = (end - start) * timestep;
-    let t2 = t * t;
-    let t3 = t2 * t;
-    a.position * (2. * t3 - 3. * t2 + 1.)
-        + a.velocity * (dt * (t3 - 2. * t2 + t))
-        + b.position * (-2. * t3 + 3. * t2)
-        + b.velocity * (dt * (t3 - t2))
-}

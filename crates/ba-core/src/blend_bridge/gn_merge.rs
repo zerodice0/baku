@@ -573,7 +573,15 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         geo.instances.is_none() && !geo.cloud && geo.curves.is_none(),
         "unsupported weld geometry"
     );
-    ensure!(!geo.custom_normals, "unsupported custom normals");
+    // Fan-space pairs belong to the original mesh's corner topology. Weld
+    // their decoded directions, never their packed angular coordinates.
+    let decoded = if matches!(geo.attr("custom_normal").map(|a| &a.data), Some(Data::Int(_))) {
+        let mut decoded = geo.clone();
+        let values = super::nodes_mesh::gn_normals::custom_values(geo, Domain::Corner)?;
+        decoded.set_attr("custom_normal", Domain::Corner, Data::Vector(values), Storage::Array);
+        Some(decoded)
+    } else { None };
+    let geo = decoded.as_ref().unwrap_or(geo);
     let mut vert_affected = vec![false; nverts];
     for v in 0..nverts {
         let target = vert_target[v] as usize;
@@ -1050,7 +1058,7 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         unmodeled: geo.unmodeled.clone(),
         active_uv: geo.active_uv.clone(),
         source: false,
-        custom_normals: false,
+        custom_normals: geo.custom_normals,
         cloud: false,
         instances: None,
         ..Geo::default()

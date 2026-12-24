@@ -782,6 +782,9 @@ struct CachedLower {
     has_time_mods: bool,
     external_cache_inputs: ExternalCacheInputs,
     meshes: HashMap<Id, CachedMesh>,
+    /// Preserve these sidecars whenever their evaluated mesh binding is reused.
+    evaluated_volumes: HashMap<Id,surface::volume_grid::CachedVolumes>,
+    evaluated_hair: HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
     polygons: PreviewPolygonMap,
     cages: HashMap<Id, Vec<[f32; 3]>>,
     axes: HashMap<Id, usize>,
@@ -816,6 +819,8 @@ impl CachedLower {
             has_time_mods,
             external_cache_inputs,
             mesh_meta,
+            evaluated_volumes,
+            evaluated_hair,
             mut mesh_warnings,
             world_warnings,
             material_warnings,
@@ -869,6 +874,8 @@ impl CachedLower {
             has_time_mods,
             external_cache_inputs,
             meshes,
+            evaluated_volumes,
+            evaluated_hair,
             polygons: Arc::new(polygons),
             cages,
             axes: axes.unwrap_or_default(),
@@ -890,6 +897,9 @@ impl CachedLower {
 
 struct CachedReuse<'a> {
     meshes: &'a HashMap<Id, CachedMesh>,
+    /// Restore the volume sidecar together with its reused mesh binding.
+    evaluated_volumes: &'a HashMap<Id,surface::volume_grid::CachedVolumes>,
+    evaluated_hair: &'a HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
     polygons: &'a HashMap<Id, Arc<PreviewPolygons>>,
     cages: &'a HashMap<Id, Vec<[f32; 3]>>,
     axes: &'a HashMap<Id, usize>,
@@ -904,6 +914,8 @@ struct LoweredScene {
     has_time_mods: bool,
     external_cache_inputs: ExternalCacheInputs,
     mesh_meta: HashMap<Id, (u64, bool)>,
+    evaluated_volumes: HashMap<Id,surface::volume_grid::CachedVolumes>,
+    evaluated_hair: HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
     mesh_warnings: HashMap<Id, Vec<String>>,
     world_warnings: Vec<String>,
     material_warnings: Vec<String>,
@@ -2386,6 +2398,9 @@ fn lower_impl(
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     let mut remaining = usize::MAX;
     let mut mesh_meta: HashMap<Id, (u64, bool)> = HashMap::new();
+    let mut evaluated_volumes = HashMap::new();
+    let volume_frame = (scene.frame,scene.subframe.to_bits());
+    let mut evaluated_hair = HashMap::new();
     let mut polygons: HashMap<Id, Arc<PreviewPolygons>> = HashMap::new();
     let mut cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)> = Vec::new();
     let material_fps = if collect_cache || reuse.is_some() {
@@ -2429,10 +2444,20 @@ fn lower_impl(
             } else {
                 (0, false)
             };
+            let cached_volume = reuse.and_then(|r|r.evaluated_volumes.get(&binding_id))
+                .filter(|v|v.reusable && v.input_hash==input_hash && v.frame==volume_frame);
+            if let Some(volume) = cached_volume.filter(|v|v.volume_only) {
+                if let Some(entity) = scene.entities.get_mut(&key(b"OB",volume.owner)) {
+                    entity.geometry = [0;16];
+                    entity.visibility = 0;
+                }
+                evaluated_volumes.insert(binding_id,volume.clone());
+                continue;
+            }
             if let Some(cached) = reuse
-                && !frame_sensitive
                 && let Some(cached_mesh) = cached.meshes.get(&binding_id)
-                && cached_mesh.reusable
+                && ((!frame_sensitive && cached_mesh.reusable && !cached.evaluated_volumes.contains_key(&binding_id))
+                    || cached_volume.is_some())
                 && cached_mesh.input_hash == input_hash
             {
                 if let Some(owner) = owner
@@ -2456,6 +2481,12 @@ fn lower_impl(
                 }
                 used_meshes.insert(binding_id);
                 reused_mesh_ids.insert(binding_id);
+                if let Some(volume) = cached_volume {
+                    evaluated_volumes.insert(binding_id,volume.clone());
+                }
+                if let Some(hair) = cached.evaluated_hair.get(&binding_id) {
+                    evaluated_hair.insert(binding_id,Arc::clone(hair));
+                }
                 continue;
             }
             pending.push((id, slots, owner, input_hash, frame_sensitive));
@@ -2520,9 +2551,28 @@ fn lower_impl(
                     Some(&mut eval_cage),
                     &mut warnings,
                 ) {
-                    Ok(result) => {
+                    Ok(mut result) => {
+                        if let Some(hair) = nodes_context.curve_outputs.borrow_mut().remove(&owner_object.old) {
+                            if let Some(material) = hair.material {
+                                let material = key(b"MA",material);
+                                if scene.materials.contains_key(&material) {
+                                    result.slots = vec![material];
+                                }
+                            }
+                            evaluated_hair.insert(binding_id,Arc::new(hair));
+                        }
                         if let Some(cage) = &eval_cage {
                             eval_cages.insert(owner_object.old, cage.positions.clone());
+                        }
+                        let volume_only = result.indices.is_empty()
+                            && blend.evaluation() == ba_blend::scene::InstanceMode::Render
+                            && !owner_object.modifiers.iter().any(|m|m.kind=="PARTICLE_SYSTEM");
+                        if let Some(rows) = nodes_context.volume_outputs.borrow_mut().remove(&owner_object.old) {
+                            evaluated_volumes.insert(binding_id,surface::volume_grid::CachedVolumes {
+                                owner:owner_object.old,input_hash,frame:volume_frame,volume_only,
+                                reusable:warnings.len()==first_warning,
+                                rows:rows.into(),
+                            });
                         }
                         if result.indices.is_empty()
                             && blend.evaluation() == ba_blend::scene::InstanceMode::Render
@@ -2545,7 +2595,7 @@ fn lower_impl(
                         lowered_result = Some(result);
                     }
                     Err(error) => warnings.push(format!(
-                        "Object '{}': modifier stack failed: {error}",
+                        "Object '{}': modifier stack failed: {error:#}",
                         owner_object.name
                     )),
                 }
@@ -2708,6 +2758,7 @@ fn lower_impl(
             ent.transform = std::array::from_fn(|i| cols[i % 4][i / 4]);
         }
     }
+    surface::volume_grid::stage_cached(&mut scene,blend,&object_index,&evaluated_volumes,&key)?;
     let mut dupli_order: HashMap<u64, Vec<Id>> = HashMap::new();
     eval::particle_instances(
         blend,
@@ -2738,7 +2789,7 @@ fn lower_impl(
         &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
-    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old))?;
+    surface::shader_hair::stage_attributes(blend,&mut scene,&objects,&|old|key(b"OB",old),&evaluated_hair)?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {
@@ -2825,6 +2876,8 @@ fn lower_impl(
         has_time_mods,
         external_cache_inputs: external_cache_inputs.finish(),
         mesh_meta,
+        evaluated_volumes,
+        evaluated_hair,
         mesh_warnings,
         world_warnings,
         material_warnings,
@@ -2971,6 +3024,8 @@ fn lower_cached_snapshot(
             {
                 let reuse = CachedReuse {
                     meshes: &last.meshes,
+                    evaluated_volumes: &last.evaluated_volumes,
+                    evaluated_hair: &last.evaluated_hair,
                     polygons: &last.polygons,
                     cages: &last.cages,
                     axes: &last.axes,
@@ -3118,6 +3173,8 @@ fn lower_cached_snapshot(
         let seed = std::mem::take(&mut cached.base_scene);
         let reuse = CachedReuse {
             meshes: &cached.meshes,
+            evaluated_volumes: &cached.evaluated_volumes,
+            evaluated_hair: &cached.evaluated_hair,
             polygons: &cached.polygons,
             cages: &cached.cages,
             axes: &cached.axes,
@@ -3167,6 +3224,8 @@ fn lower_cached_snapshot(
             )
         })
         .collect();
+    cached.evaluated_volumes = lowered.evaluated_volumes;
+    cached.evaluated_hair = lowered.evaluated_hair;
     cached.base_scene = lowered.scene;
     cached.base_scene.meshes.clear();
     cached.authored_rev = authored_rev;

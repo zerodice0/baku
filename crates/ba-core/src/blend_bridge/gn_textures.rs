@@ -1,11 +1,8 @@
-//! Procedural textures, curve mapping, color ramp, and color mix helpers for
-//! the Geometry Nodes interpreter, matching Blender 5.3 math.
+//! Procedural textures and RGB blending for Geometry Nodes.
 
-use super::node_noise::{
+use super::super::node_noise::{
     fractal_distorted, hash1, hash2, hash3, hash4, uint_to_float_01,
 };
-use anyhow::{Context, Result};
-use ba_blend::Blend;
 use std::f32::consts::PI;
 
 #[inline]
@@ -122,7 +119,7 @@ fn voronoi_metric(dim: usize, a: [f32; 4], b: [f32; 4], metric: i32, exponent: f
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct VoronoiOut {
+pub(in crate::blend_bridge::eval) struct VoronoiOut {
     pub distance: f32,
     pub color: [f32; 4],
     pub position: [f32; 4],
@@ -130,7 +127,7 @@ pub(super) struct VoronoiOut {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct VoronoiParams {
+pub(in crate::blend_bridge::eval) struct VoronoiParams {
     pub dim: usize,
     pub feature: i32,
     pub metric: i32,
@@ -423,7 +420,7 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
 }
 
 /// Evaluate Blender's fractal Voronoi texture at `coord` (already scaled by `scale`).
-pub(super) fn eval_voronoi(
+pub(in crate::blend_bridge::eval) fn eval_voronoi(
     coord: [f32; 4],
     scale: f32,
     detail: f32,
@@ -503,7 +500,7 @@ pub(super) fn eval_voronoi(
 
 /// Evaluate Blender's `ShaderNodeTexWave` at `p`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn eval_wave(
+pub(in crate::blend_bridge::eval) fn eval_wave(
     p: [f32; 3],
     scale: f32,
     distortion: f32,
@@ -573,131 +570,6 @@ pub(super) fn eval_wave(
     }
 }
 
-/// A 1D curve mapping (`ShaderNodeFloatCurve`) decoded from Blender's `CurveMapping` SDNA.
-#[derive(Clone, Debug)]
-pub(super) struct FloatCurve {
-    points: Vec<(f32, f32, bool)>, // (x, y, is_vector_handle)
-    extrapolate: bool,
-    clip: Option<[f32; 4]>, // xmin, ymin, xmax, ymax
-}
-
-impl FloatCurve {
-    pub(super) fn from_node(file: &Blend<'_>, node_old: u64) -> Result<Self> {
-        let cm_block = file
-            .get(node_old)
-            .and_then(|n| n.follow("storage"))
-            .filter(|s| s.ty() == "CurveMapping")
-            .context("missing CurveMapping")?;
-        let flag = cm_block.int("flag");
-        let use_clip = (flag & 1) != 0; // CUMA_DO_CLIP
-        let extrapolate = (flag & 16) != 0; // CUMA_EXTEND_EXTRAPOLATE
-        let clip = use_clip.then(|| {
-            [
-                cm_block.float("clipr.xmin"),
-                cm_block.float("clipr.ymin"),
-                cm_block.float("clipr.xmax"),
-                cm_block.float("clipr.ymax"),
-            ]
-        });
-        let cm0 = cm_block
-            .field("cm")
-            .and_then(|v| v.at(0))
-            .context("missing CurveMap")?;
-        let tot = usize::try_from(cm0.int("totpoint").max(0)).unwrap_or(0);
-        let mut points = Vec::with_capacity(tot);
-        for pt in cm0.array("curve").take(tot) {
-            let x = pt.float("x");
-            let y = pt.float("y");
-            let pflag = pt.int("flag");
-            // CUMA_HANDLE_VECTOR = 2
-            let is_vec = (pflag & 2) != 0;
-            points.push((x, y, is_vec));
-        }
-        points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if points.is_empty() {
-            points.push((0.0, 0.0, true));
-            points.push((1.0, 1.0, true));
-        }
-        Ok(Self {
-            points,
-            extrapolate,
-            clip,
-        })
-    }
-
-    pub(super) fn eval(&self, x: f32) -> f32 {
-        let pts = &self.points;
-        let n = pts.len();
-        if n == 1 {
-            return pts[0].1;
-        }
-        let y = if x <= pts[0].0 {
-            if self.extrapolate && (pts[1].0 - pts[0].0).abs() > 1e-6 {
-                let slope = (pts[1].1 - pts[0].1) / (pts[1].0 - pts[0].0);
-                pts[0].1 + slope * (x - pts[0].0)
-            } else {
-                pts[0].1
-            }
-        } else if x >= pts[n - 1].0 {
-            if self.extrapolate && (pts[n - 1].0 - pts[n - 2].0).abs() > 1e-6 {
-                let slope = (pts[n - 1].1 - pts[n - 2].1) / (pts[n - 1].0 - pts[n - 2].0);
-                pts[n - 1].1 + slope * (x - pts[n - 1].0)
-            } else {
-                pts[n - 1].1
-            }
-        } else {
-            let idx = pts.partition_point(|p| p.0 <= x).clamp(1, n - 1);
-            let (x0, y0, v0) = pts[idx - 1];
-            let (x1, y1, v1) = pts[idx];
-            let dx = x1 - x0;
-            if dx <= 1e-7 {
-                y0
-            } else {
-                let t = (x - x0) / dx;
-                if v0 && v1 {
-                    y0 + (y1 - y0) * t
-                } else {
-                    // Monotone cubic Hermite (matches Blender auto-clamped curve handles closely)
-                    let sec = (y1 - y0) / dx;
-                    let m0 = if v0 || idx == 1 {
-                        sec
-                    } else {
-                        let (xp, yp, _) = pts[idx - 2];
-                        let sp = (y0 - yp) / (x0 - xp).max(1e-6);
-                        if sp * sec <= 0.0 {
-                            0.0
-                        } else {
-                            0.5 * (sp + sec)
-                        }
-                    };
-                    let m1 = if v1 || idx + 1 >= n {
-                        sec
-                    } else {
-                        let (xn, yn, _) = pts[idx + 1];
-                        let sn = (yn - y1) / (xn - x1).max(1e-6);
-                        if sn * sec <= 0.0 {
-                            0.0
-                        } else {
-                            0.5 * (sec + sn)
-                        }
-                    };
-                    let t2 = t * t;
-                    let t3 = t2 * t;
-                    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
-                        + (t3 - 2.0 * t2 + t) * dx * m0
-                        + (-2.0 * t3 + 3.0 * t2) * y1
-                        + (t3 - t2) * dx * m1
-                }
-            }
-        };
-        if let Some([_, ymin, _, ymax]) = self.clip {
-            y.clamp(ymin, ymax)
-        } else {
-            y
-        }
-    }
-}
-
 fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
@@ -737,7 +609,7 @@ fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 }
 
 /// Blender's `ramp_blend` (`ShaderNodeMix` with `data_type = RGBA`).
-pub(super) fn mix_color(
+pub(in crate::blend_bridge::eval) fn mix_color(
     blend_type: i32,
     fac: f32,
     a: [f32; 4],
@@ -751,7 +623,7 @@ pub(super) fn mix_color(
     match blend_type {
         // MIX
         0 => {
-            for i in 0..4 {
+            for i in 0..3 {
                 out[i] = mf * a[i] + f * b[i];
             }
         }

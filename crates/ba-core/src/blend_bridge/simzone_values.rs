@@ -11,6 +11,12 @@ fn keep_color(node: &Node) -> bool {
             | "GeometryNodeBake"
             | "NodeCombineBundle"
             | "GeometryNodeStoreNamedAttribute"
+            | "GeometryNodeSwitch"
+            | "GeometryNodeIndexSwitch"
+            | "GeometryNodeMenuSwitch"
+            | "GeometryNodeRepeatInput"
+            | "GeometryNodeRepeatOutput"
+            | "ShaderNodeMix"
             | "NodeGroupOutput"
             | "GeometryNodeGroup"
     )
@@ -47,6 +53,17 @@ pub(super) fn link_color(node: &Node, socket: &Socket, value: [f32; 4]) -> Value
     }
 }
 
+pub(super) fn color_fields(value: Value) -> Result<(Rc<Field>,Rc<Field>)> {
+    Ok(match value {
+        Value::Color([r,g,b,a]) => (Rc::new(Field::Const(Scalar::Vector([r,g,b]))),Rc::new(Field::Const(Scalar::Float(a)))),
+        Value::Field(f) => match &*f {
+            Field::Color(rgb,alpha) => (rgb.clone(),alpha.clone()),
+            _ => (convert(f,Kind::Vector),Rc::new(Field::Const(Scalar::Float(1.0)))),
+        }
+        _ => bail!("expected color fields"),
+    })
+}
+
 pub(super) fn color_attribute(name: &str) -> Field {
     Field::Color(
         Rc::new(Field::Attribute(
@@ -79,17 +96,7 @@ impl Interp<'_, '_> {
         );
         let selection = self.field(frame, index, &["Selection"])?;
         let socket = find_input(&frame.tree.nodes[index], &["Value"])?;
-        let (rgb, alpha) = match self.input(frame, index, socket)? {
-            Value::Color([r, g, b, a]) => (
-                Rc::new(Field::Const(Scalar::Vector([r, g, b]))),
-                Rc::new(Field::Const(Scalar::Float(a))),
-            ),
-            Value::Field(f) => match &*f {
-                Field::Color(rgb, alpha) => (rgb.clone(), alpha.clone()),
-                _ => (f, Rc::new(Field::Const(Scalar::Float(1.0)))),
-            },
-            _ => bail!("expected color attribute value"),
-        };
+        let (rgb, alpha) = color_fields(self.input(frame,index,socket)?)?;
         let mut eval = FieldEval::shared(geo, domain, self.remaining, &mut self.normals);
         let selection = eval.bools(&selection)?;
         let rgb = eval.eval(&rgb)?;

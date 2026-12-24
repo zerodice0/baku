@@ -204,6 +204,11 @@ fn geometry_cost(geo: &Geo, seen: &mut HashSet<*const Geo>) -> usize {
         + geo.corner_edges.len()
         + geo.face_offsets.len()
         + attributes;
+    let size = size.saturating_add(match &geo.volume {
+        Some(gn_volume::VolumeComponent::Archive { bytes,.. }) => bytes.len().div_ceil(12),
+        Some(gn_volume::VolumeComponent::Grids(grids)) => grids.total_voxels(),
+        None => 0,
+    });
     let size = size.saturating_add(
         geo.components
             .iter()
@@ -233,6 +238,7 @@ fn value_cost(
     match value {
         Value::Geo(Some(geo)) => geometry_cost(geo, seen),
         Value::Text(text) => text.len().max(1),
+        Value::Grid(Some(grid)) => grid.len().max(1),
         Value::Bundle(_) if depth >= 64 => CACHE_ELEMENTS + 1,
         Value::Bundle(bundle) if bundles.insert(Rc::as_ptr(bundle)) => {
             bundle.iter().fold(1usize, |cost, (name, ty, value)| {

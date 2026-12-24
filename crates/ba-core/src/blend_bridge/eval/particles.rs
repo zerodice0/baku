@@ -10,6 +10,11 @@ use std::path::Path;
 
 #[path = "particle_boids.rs"]
 mod boids;
+#[path = "particle_cache_read.rs"]
+mod cache_read;
+pub use cache_read::from_cache;
+pub(crate) use cache_read::cache_storage;
+pub(in crate::blend_bridge) use cache_read::from_cache_indexed;
 #[path = "particle_collisions.rs"]
 mod collisions;
 #[path = "particle_coupling.rs"]
@@ -255,7 +260,7 @@ impl<'a> Simulation<'a> {
             notices
                 .push("adaptive particle subframes use the authored fixed subframe count".into());
         }
-        let mapping = influences::Influences::new(part, mesh, &mut notices);
+        let mapping = influences::Influences::new(part, mesh, Some(dir), &mut notices);
         let texture = mapping.any(influences::INIT | influences::VELOCITY | influences::PHYSICS);
         if part.ptr("adt") != 0 {
             notices.push("animated particle settings are sampled at the current frame".into());
@@ -394,7 +399,7 @@ impl<'a> Simulation<'a> {
                 if kind != 0 && scoped(ob.old, field_group) {
                     let weight = weight(pd);
                     if weight > 0.
-                        && let Some(field) = Field::new(file, &ob, pd, weight, &mut notices)
+                        && let Some(field) = Field::new(file, &ob, pd, weight, dir, &mut notices)
                     {
                         fields.push(field);
                     }
@@ -1314,11 +1319,15 @@ pub(super) fn render_states<'a>(
     frame: f32,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Vec<Particle>>> {
-    if let Some(cache) = system
-        .follow("pointcache")
-        .filter(|c| c.int("flag") & 1 != 0)
-    {
-        return from_cache(system, part, cache, frame).map(Some);
+    if let Some(cache) = cache_storage(system) {
+        match from_cache(system, part, cache, frame, (owner, dir)) {
+            Ok(rows) => return Ok(Some(rows)),
+            Err(error) => warnings.push(format!(
+                "Object '{}': particle system '{}': cache playback unavailable ({error:#}); evaluating live",
+                owner.name,
+                system.string("name"),
+            )),
+        }
     }
     // Legacy rendered documents can carry a evaluated ParticleData snapshot,
     // including fields Baku cannot simulate. Keep that authoritative snapshot
@@ -1366,211 +1375,6 @@ impl Simulation<'_> {
             .and_then(|(_, positions)| positions.get(index).copied())
             .unwrap_or(self.particles[index].position)
     }
-}
-
-/// Read Blender's sparse PTCacheMem channels, including Baku's own bakes.
-pub fn from_cache(
-    system: Value<'_>,
-    part: Value<'_>,
-    cache: Value<'_>,
-    frame: f32,
-) -> Result<Vec<Particle>> {
-    from_cache_indexed(system, part, cache, frame)
-        .map(|rows| rows.into_iter().map(|(_, p)| p).collect())
-}
-
-pub(in crate::blend_bridge) fn from_cache_indexed(
-    system: Value<'_>,
-    part: Value<'_>,
-    cache: Value<'_>,
-    frame: f32,
-) -> Result<Vec<(usize, Particle)>> {
-    ensure!(
-        cache.int("flag") & ((1 << 6) | (1 << 9)) == 0,
-        "external particle point cache playback is not evaluated"
-    );
-    ensure!(frame.is_finite(), "invalid particle cache frame");
-    let frame = frame.clamp(
-        cache.int("startframe") as f32,
-        cache.int("endframe").max(cache.int("startframe")) as f32,
-    );
-    let mut lower = None;
-    let mut upper = None;
-    for pm in cache
-        .list("mem_cache")
-        .take(100_000)
-        .filter(|v| v.ty() == "PTCacheMem")
-    {
-        let t = pm.int("frame") as f32;
-        if t <= frame && lower.is_none_or(|(lt, _)| lt < t) {
-            lower = Some((t, pm));
-        }
-        if t >= frame && upper.is_none_or(|(ut, _)| ut > t) {
-            upper = Some((t, pm));
-        }
-        if t == frame {
-            break;
-        }
-    }
-    let (start, entry) = lower
-        .or(upper)
-        .context("missing embedded particle cache frame")?;
-    let mut data = decode_frame(system, part, entry, frame)?;
-    if let Some((end, entry)) = upper
-        && start < frame
-        && frame < end
-    {
-        let next = decode_frame(system, part, entry, frame)?;
-        let t = (frame - start) / (end - start);
-        let dt = (end - start) * part.float("timetweak") * 0.04;
-        for (id, p) in &mut data {
-            if p.alive != Alive::Alive {
-                continue;
-            }
-            let Ok(j) = next.binary_search_by_key(id, |(id, _)| *id) else {
-                continue;
-            };
-            let q = next[j].1;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            p.position = p.position * (2. * t3 - 3. * t2 + 1.)
-                + p.velocity * (dt * (t3 - 2. * t2 + t))
-                + q.position * (-2. * t3 + 3. * t2)
-                + q.velocity * (dt * (t3 - t2));
-            p.velocity = p.velocity.lerp(q.velocity, t);
-            p.rotation = p.rotation.slerp(q.rotation, t);
-        }
-    }
-    Ok(data)
-}
-fn decode_frame(
-    system: Value<'_>,
-    part: Value<'_>,
-    entry: Value<'_>,
-    frame: f32,
-) -> Result<Vec<(usize, Particle)>> {
-    let n = usize::try_from(entry.int("totpoint"))?;
-    ensure!(
-        n <= MAX_PARTICLES,
-        "particle cache row count exceeds evaluation limit"
-    );
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let endian = entry.header().endian;
-    let mask = entry.int("data_types");
-    let channel = |i: usize, size: usize| -> Result<Option<&[u8]>> {
-        if mask & (1 << i) == 0 {
-            return Ok(None);
-        }
-        let bytes = entry
-            .field("data")
-            .and_then(|v| v.at(i))
-            .and_then(|v| v.data(""))
-            .context("missing particle cache channel")?;
-        ensure!(bytes.len() >= n * size, "short particle cache channel");
-        Ok(Some(bytes))
-    };
-    let index = channel(0, 4)?;
-    let loc = channel(1, 12)?.context("missing particle cache positions")?;
-    let vel = channel(2, 12)?;
-    let rot = channel(3, 16)?;
-    let angular = channel(4, 12)?;
-    let size = channel(5, 4)?;
-    let times = channel(6, 12)?;
-    let boids = channel(7, 20)?;
-    let vec3 = |bytes: &[u8], i: usize| {
-        Vec3::from_array(
-            bytes[i * 12..i * 12 + 12]
-                .as_chunks::<4>()
-                .0
-                .try_into()
-                .map(|v: [[u8; 4]; 3]| v.map(|c| endian.f32(c)))
-                .unwrap(),
-        )
-    };
-    let seed = system.int("seed");
-    let count = part.int("totpart").max(1) as f32;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let id = index.map_or(i, |b| {
-            endian.u32(b[i * 4..i * 4 + 4].try_into().unwrap()) as usize
-        });
-        let def_birth =
-            part.float("sta") + (part.float("end") - part.float("sta")) * (id as f32 / count);
-        let def_death = def_birth
-            + part.float("lifetime")
-                * (1. - part.float("randlife") * psys_frand(seed, id as u32 + 21));
-        let times = times.map_or(Vec3::new(def_birth, def_death, 0.), |b| vec3(b, i));
-        let position = vec3(loc, i);
-        let velocity = vel.map_or(Vec3::ZERO, |b| vec3(b, i));
-        let rotation = if let Some(b) = rot {
-            let at = i * 16;
-            let q: [f32; 4] = std::array::from_fn(|j| {
-                endian.f32(b[at + j * 4..at + j * 4 + 4].try_into().unwrap())
-            });
-            Quat::from_xyzw(q[1], q[2], q[3], q[0])
-        } else if part.int("flag") & (1 << 9) != 0 {
-            track(velocity)
-        } else {
-            Quat::IDENTITY
-        };
-        ensure!(
-            position.is_finite()
-                && velocity.is_finite()
-                && rotation.is_finite()
-                && times.is_finite(),
-            "invalid particle cache state"
-        );
-        let size = size.map_or(
-            part.float("size") * (1. - part.float("randsize") * psys_frand(seed, id as u32 + 1)),
-            |b| endian.f32(b[i * 4..i * 4 + 4].try_into().unwrap()),
-        );
-        let angular = angular.map_or(Vec3::ZERO, |b| vec3(b, i));
-        let alive = if frame < times.x {
-            Alive::Unborn
-        } else if frame >= times.y {
-            Alive::Dead
-        } else {
-            Alive::Alive
-        };
-        let boid_acceleration = boids.map_or(Vec3::ZERO, |bytes| {
-            Vec3::from_array(std::array::from_fn(|j| {
-                endian.f32(
-                    bytes[i * 20 + 4 + j * 4..i * 20 + 8 + j * 4]
-                        .try_into()
-                        .unwrap(),
-                )
-            }))
-        });
-        out.push((
-            id,
-            Particle {
-                index: id as u32,
-                position,
-                velocity,
-                rotation,
-                angular,
-                boid_acceleration,
-                boid_health: boids.map_or_else(
-                    || part.follow("boids").map_or(0., |b| b.float("health")),
-                    |b| endian.f32(b[i * 20..i * 20 + 4].try_into().unwrap()),
-                ),
-                boid_mode: boids.map_or(0, |b| {
-                    endian.u16(b[i * 20 + 18..i * 20 + 20].try_into().unwrap()) as i16
-                }),
-                boid_ground: 0,
-                boid_down: -(rotation * Vec3::Z),
-                sph_density: 0.,
-                birth: times.x,
-                death: times.y,
-                size,
-                alive,
-            },
-        ));
-    }
-    out.sort_unstable_by_key(|(id, _)| *id);
-    Ok(out)
 }
 
 fn sample_keyed(

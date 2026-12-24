@@ -1,9 +1,8 @@
-//! Volume, Fog Grid, and SDF Grid Geometry Nodes matching Blender 5.3.
+//! Geometry Nodes volume, fog grid and signed-distance operations.
 //!
 //! Uses flat contiguous voxel arrays with `rayon` slice parallelism and a
 //! zero-HashMap dual-contouring / Surface Nets mesher that emits watertight,
-//! outward-oriented quad meshes matching OpenVDB's `volumeToMesh` bounds and
-//! isosurface thresholds.
+//! outward-oriented quad meshes. OpenVDB's adaptive topology is distinct.
 
 use super::mesh_nodes::{Attr, Data, Domain, Geo, Storage, SurfaceTree};
 use anyhow::{Result, bail, ensure};
@@ -18,7 +17,7 @@ use std::rc::Rc;
 /// integer index-space coordinate `(origin_ijk[0] + x, origin_ijk[1] + y, origin_ijk[2] + z)`
 /// and world-space position `transform * Vec3(ix, iy, iz)`.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct FloatGrid {
+pub(in crate::blend_bridge::eval) struct FloatGrid {
     pub dims: [usize; 3],
     pub origin_ijk: [i32; 3],
     pub transform: Mat4,
@@ -29,7 +28,7 @@ pub(super) struct FloatGrid {
 }
 
 impl FloatGrid {
-    pub(super) fn empty(voxel_size: f32, background: f32, is_sdf: bool) -> Self {
+    pub(in crate::blend_bridge::eval) fn empty(voxel_size: f32, background: f32, is_sdf: bool) -> Self {
         let vs = if voxel_size.is_finite() && voxel_size > 0.0 {
             voxel_size
         } else {
@@ -47,25 +46,25 @@ impl FloatGrid {
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(in crate::blend_bridge::eval) fn is_empty(&self) -> bool {
         self.dims[0] == 0 || self.dims[1] == 0 || self.dims[2] == 0
     }
 
     #[inline]
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::blend_bridge::eval) fn len(&self) -> usize {
         self.values.len()
     }
 
     #[inline]
-    pub(super) fn idx(&self, x: usize, y: usize, z: usize) -> usize {
+    pub(in crate::blend_bridge::eval) fn idx(&self, x: usize, y: usize, z: usize) -> usize {
         (z * self.dims[1] + y) * self.dims[0] + x
     }
 
     #[inline]
-    pub(super) fn get_ijk(&self, ix: i32, iy: i32, iz: i32) -> f32 {
-        let x = ix - self.origin_ijk[0];
-        let y = iy - self.origin_ijk[1];
-        let z = iz - self.origin_ijk[2];
+    pub(in crate::blend_bridge::eval) fn get_ijk(&self, ix: i32, iy: i32, iz: i32) -> f32 {
+        let x = i64::from(ix) - i64::from(self.origin_ijk[0]);
+        let y = i64::from(iy) - i64::from(self.origin_ijk[1]);
+        let z = i64::from(iz) - i64::from(self.origin_ijk[2]);
         if x < 0
             || y < 0
             || z < 0
@@ -80,7 +79,7 @@ impl FloatGrid {
     }
 
     #[inline]
-    pub(super) fn voxel_size_approx(&self) -> f32 {
+    pub(in crate::blend_bridge::eval) fn voxel_size_approx(&self) -> f32 {
         let sx = self.transform.x_axis.truncate().length();
         let sy = self.transform.y_axis.truncate().length();
         let sz = self.transform.z_axis.truncate().length();
@@ -93,11 +92,11 @@ impl FloatGrid {
     }
 
     #[inline]
-    pub(super) fn index_to_world(&self, p: Vec3) -> Vec3 {
+    pub(in crate::blend_bridge::eval) fn index_to_world(&self, p: Vec3) -> Vec3 {
         self.transform.transform_point3(p)
     }
 
-    pub(super) fn world_bounds(&self) -> Option<(Vec3, Vec3)> {
+    pub(in crate::blend_bridge::eval) fn world_bounds(&self) -> Option<(Vec3, Vec3)> {
         if self.is_empty() {
             return None;
         }
@@ -128,7 +127,7 @@ impl FloatGrid {
 
     /// Sample in world space using `interp`:
     /// 0 = Nearest, 1 = Trilinear, 2 = Triquadratic, 3 = Tricubic.
-    pub(super) fn sample_world(&self, inv_transform: &Mat4, pos: [f32; 3], interp: i32) -> f32 {
+    pub(in crate::blend_bridge::eval) fn sample_world(&self, inv_transform: &Mat4, pos: [f32; 3], interp: i32) -> f32 {
         if self.is_empty() {
             return self.background;
         }
@@ -136,7 +135,7 @@ impl FloatGrid {
         self.sample_index_space(p, interp)
     }
 
-    pub(super) fn sample_index_space(&self, p: Vec3, interp: i32) -> f32 {
+    pub(in crate::blend_bridge::eval) fn sample_index_space(&self, p: Vec3, interp: i32) -> f32 {
         match interp {
             0 => self.get_ijk(p.x.round() as i32, p.y.round() as i32, p.z.round() as i32),
             1 => {
@@ -235,25 +234,54 @@ impl FloatGrid {
 
 /// Volume geometry component holding named scalar grids.
 #[derive(Clone, Default, Debug, PartialEq)]
-pub(super) struct VolumeGeo {
+pub(in crate::blend_bridge::eval) struct VolumeGeo {
     pub grids: Vec<(String, Rc<FloatGrid>)>,
 }
 
+/// Keep an external or baked archive opaque until a grid operation can decode it.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::blend_bridge::eval) enum VolumeComponent {
+    Archive { bytes: std::sync::Arc<[u8]>, source: Option<std::sync::Arc<str>> },
+    Grids(VolumeGeo),
+}
+
+impl VolumeComponent {
+    pub(in crate::blend_bridge::eval) fn grids(&self) -> Result<&VolumeGeo> {
+        match self {
+            Self::Grids(grids) => Ok(grids),
+            Self::Archive { source, .. } => bail!(
+                "geometry nodes cannot read OpenVDB grids from '{}'",
+                source.as_deref().unwrap_or("baked volume")
+            ),
+        }
+    }
+
+    pub(in crate::blend_bridge::eval) fn grids_mut(&mut self) -> Result<&mut VolumeGeo> {
+        match self {
+            Self::Grids(grids) => Ok(grids),
+            Self::Archive { source, .. } => bail!(
+                "geometry nodes cannot edit OpenVDB grids from '{}'",
+                source.as_deref().unwrap_or("baked volume")
+            ),
+        }
+    }
+}
+
 impl VolumeGeo {
-    pub(super) fn single(name: &str, grid: FloatGrid) -> Self {
+    pub(in crate::blend_bridge::eval) fn single(name: &str, grid: FloatGrid) -> Self {
         Self {
             grids: vec![(name.to_owned(), Rc::new(grid))],
         }
     }
 
-    pub(super) fn get(&self, name: &str) -> Option<Rc<FloatGrid>> {
+    pub(in crate::blend_bridge::eval) fn get(&self, name: &str) -> Option<Rc<FloatGrid>> {
         self.grids
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, g)| g.clone())
     }
 
-    pub(super) fn insert(&mut self, name: &str, grid: Rc<FloatGrid>) {
+    pub(in crate::blend_bridge::eval) fn insert(&mut self, name: &str, grid: Rc<FloatGrid>) {
         if let Some((_, slot)) = self.grids.iter_mut().find(|(n, _)| n == name) {
             *slot = grid;
         } else {
@@ -261,27 +289,19 @@ impl VolumeGeo {
         }
     }
 
-    pub(super) fn remove(&mut self, name: &str) -> Option<Rc<FloatGrid>> {
+    pub(in crate::blend_bridge::eval) fn remove(&mut self, name: &str) -> Option<Rc<FloatGrid>> {
         let pos = self.grids.iter().position(|(n, _)| n == name)?;
         Some(self.grids.remove(pos).1)
     }
 
-    pub(super) fn total_voxels(&self) -> usize {
+    pub(in crate::blend_bridge::eval) fn total_voxels(&self) -> usize {
         self.grids.iter().map(|(_, g)| g.len()).sum()
     }
 
-    pub(super) fn join(parts: &[&VolumeGeo]) -> Self {
-        let mut out = VolumeGeo::default();
-        for part in parts {
-            for (name, grid) in &part.grids {
-                out.grids.push((name.clone(), grid.clone()));
-            }
-        }
-        out
-    }
 }
 
 fn checked_grid_len(dims: [usize; 3], budget: &mut usize) -> Result<usize> {
+    ensure!(dims.iter().all(|&n| n < i32::MAX as usize), "volume grid axis exceeds index range");
     let total = dims[0]
         .checked_mul(dims[1])
         .and_then(|v| v.checked_mul(dims[2]))
@@ -290,11 +310,13 @@ fn checked_grid_len(dims: [usize; 3], budget: &mut usize) -> Result<usize> {
     Ok(total)
 }
 
-fn build_surface_tree(geo: &Geo) -> Result<Option<SurfaceTree>> {
+fn build_surface_tree(geo: &Rc<Geo>, budget: &mut usize) -> Result<Option<SurfaceTree>> {
     if geo.positions.is_empty() || geo.face_count() == 0 {
         return Ok(None);
     }
-    let mut tris = Vec::with_capacity(geo.face_count() * 2);
+    let triangle_count = geo.corner_verts.len() - geo.face_count() * 2;
+    super::charge(budget, triangle_count)?;
+    let mut tris = Vec::with_capacity(triangle_count);
     let mut face_tris = Vec::new();
     for f in 0..geo.face_count() {
         let verts = &geo.corner_verts[geo.face(f)];
@@ -311,7 +333,23 @@ fn build_surface_tree(geo: &Geo) -> Result<Option<SurfaceTree>> {
             }
         }
     }
-    Ok(SurfaceTree::from_triangles(geo.positions.clone(), tris))
+    Ok(SurfaceTree::from_triangles(geo.clone(), tris))
+}
+
+fn index_bounds(min: [f32; 3], max: [f32; 3], size: f32, pad: i32) -> Result<([i32; 3], [usize; 3])> {
+    let mut origin = [0; 3];
+    let mut dims = [0; 3];
+    for axis in 0..3 {
+        let lo = f64::from((min[axis] / size).floor()) - f64::from(pad);
+        let hi = f64::from((max[axis] / size).ceil()) + f64::from(pad);
+        ensure!(
+            lo > f64::from(i32::MIN) + 2.0 && hi < f64::from(i32::MAX) - 2.0 && hi >= lo,
+            "volume grid coordinate exceeds index range"
+        );
+        origin[axis] = lo as i32;
+        dims[axis] = (hi - lo + 1.0) as usize;
+    }
+    Ok((origin, dims))
 }
 
 fn mesh_bounds(positions: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
@@ -356,8 +394,8 @@ fn resolve_voxel_size(
 }
 
 /// Convert a mesh to a narrow-band signed distance grid (`GeometryNodeMeshToSDFGrid`).
-pub(super) fn mesh_to_sdf_grid(
-    geo: &Geo,
+pub(in crate::blend_bridge::eval) fn mesh_to_sdf_grid(
+    geo: &Rc<Geo>,
     voxel_size: f32,
     band_width_voxels: i32,
     budget: &mut usize,
@@ -371,21 +409,11 @@ pub(super) fn mesh_to_sdf_grid(
     let Some((mn, mx)) = mesh_bounds(&geo.positions) else {
         return Ok(FloatGrid::empty(voxel_size, half_width, true));
     };
-    let Some(tree) = build_surface_tree(geo)? else {
+    let Some(tree) = build_surface_tree(geo, budget)? else {
         return Ok(FloatGrid::empty(voxel_size, half_width, true));
     };
-    let pad = band_vox + 1;
-    let ox = (mn[0] / voxel_size).floor() as i32 - pad;
-    let oy = (mn[1] / voxel_size).floor() as i32 - pad;
-    let oz = (mn[2] / voxel_size).floor() as i32 - pad;
-    let hx = (mx[0] / voxel_size).ceil() as i32 + pad;
-    let hy = (mx[1] / voxel_size).ceil() as i32 + pad;
-    let hz = (mx[2] / voxel_size).ceil() as i32 + pad;
-    let dims = [
-        (hx - ox + 1).max(1) as usize,
-        (hy - oy + 1).max(1) as usize,
-        (hz - oz + 1).max(1) as usize,
-    ];
+    let tree = tree.view();
+    let ([ox, oy, oz], dims) = index_bounds(mn, mx, voxel_size, band_vox.saturating_add(1))?;
     let total = checked_grid_len(dims, budget)?;
     let slice_len = dims[0] * dims[1];
     let mut values = vec![half_width; total];
@@ -426,8 +454,8 @@ pub(super) fn mesh_to_sdf_grid(
 }
 
 /// Convert a mesh to a fog density grid (`GeometryNodeMeshToDensityGrid`).
-pub(super) fn mesh_to_density_grid(
-    geo: &Geo,
+pub(in crate::blend_bridge::eval) fn mesh_to_density_grid(
+    geo: &Rc<Geo>,
     density: f32,
     voxel_size: f32,
     gradient_width: f32,
@@ -459,8 +487,8 @@ pub(super) fn mesh_to_density_grid(
 }
 
 /// `GeometryNodeMeshToVolume`.
-pub(super) fn mesh_to_volume(
-    geo: &Geo,
+pub(in crate::blend_bridge::eval) fn mesh_to_volume(
+    geo: &Rc<Geo>,
     density: f32,
     res_mode: i32,
     voxel_size: f32,
@@ -484,7 +512,7 @@ pub(super) fn mesh_to_volume(
 }
 
 /// `GeometryNodePointsToSDFGrid`.
-pub(super) fn points_to_sdf_grid(
+pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
     positions: &[[f32; 3]],
     radii: &[f32],
     voxel_size: f32,
@@ -494,7 +522,9 @@ pub(super) fn points_to_sdf_grid(
         voxel_size.is_finite() && voxel_size > 1e-6,
         "invalid SDF voxel size"
     );
-    let half_width = 3.0 * voxel_size;
+    // Blender initializes the OpenVDB grid with unit background before
+    // rasterization, so a point sphere has a one-voxel narrow band.
+    let half_width = voxel_size;
     if positions.is_empty() {
         return Ok(FloatGrid::empty(voxel_size, half_width, true));
     }
@@ -515,18 +545,7 @@ pub(super) fn points_to_sdf_grid(
     if !any {
         return Ok(FloatGrid::empty(voxel_size, half_width, true));
     }
-    let pad = 4i32;
-    let ox = (mn[0] / voxel_size).floor() as i32 - pad;
-    let oy = (mn[1] / voxel_size).floor() as i32 - pad;
-    let oz = (mn[2] / voxel_size).floor() as i32 - pad;
-    let hx = (mx[0] / voxel_size).ceil() as i32 + pad;
-    let hy = (mx[1] / voxel_size).ceil() as i32 + pad;
-    let hz = (mx[2] / voxel_size).ceil() as i32 + pad;
-    let dims = [
-        (hx - ox + 1).max(1) as usize,
-        (hy - oy + 1).max(1) as usize,
-        (hz - oz + 1).max(1) as usize,
-    ];
+    let ([ox, oy, oz], dims) = index_bounds(mn, mx, voxel_size, 4)?;
     let total = checked_grid_len(dims, budget)?;
     let mut values = vec![half_width; total];
     let mut active = vec![false; total];
@@ -576,7 +595,7 @@ pub(super) fn points_to_sdf_grid(
 }
 
 /// `GeometryNodePointsToVolume`.
-pub(super) fn points_to_volume(
+pub(in crate::blend_bridge::eval) fn points_to_volume(
     positions: &[[f32; 3]],
     radii: &[f32],
     density: f32,
@@ -588,29 +607,26 @@ pub(super) fn points_to_volume(
     if positions.is_empty() || density <= 0.0 {
         return Ok(VolumeGeo::default());
     }
-    let mut mn = [f32::INFINITY; 3];
-    let mut mx = [f32::NEG_INFINITY; 3];
-    let mut any = false;
-    for (i, p) in positions.iter().enumerate() {
-        let r = radii.get(i).copied().unwrap_or(0.0);
-        if r <= 0.0 || !p.iter().all(|v| v.is_finite()) || !r.is_finite() {
-            continue;
-        }
-        any = true;
-        for k in 0..3 {
-            mn[k] = mn[k].min(p[k] - r);
-            mx[k] = mx[k].max(p[k] + r);
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut radius = 0.0f32;
+    for (&position, &r) in positions.iter().zip(radii) {
+        let position = Vec3::from_array(position);
+        if r > 0.0 && r.is_finite() && position.is_finite() {
+            min = min.min(position);
+            max = max.max(position);
+            radius = radius.max(r);
         }
     }
-    if !any {
-        return Ok(VolumeGeo::default());
-    }
-    let vs = resolve_voxel_size(mn, mx, res_mode, voxel_size, voxel_amount)?;
+    if radius == 0.0 { return Ok(VolumeGeo::default()); }
+    let vs = if res_mode == 1 { voxel_size } else if voxel_amount > 1.0 {
+        (min.distance(max) + 2.0 * radius) / voxel_amount
+    } else { 0.0 };
     if vs <= 0.0 {
         return Ok(VolumeGeo::default());
     }
     let mut sdf = points_to_sdf_grid(positions, radii, vs, budget)?;
-    let inv_vs = 1.0 / (2.0 * vs);
+    let inv_vs = 1.0 / vs;
     sdf.values
         .par_iter_mut()
         .zip(sdf.active.par_iter_mut())
@@ -630,17 +646,19 @@ pub(super) fn points_to_volume(
 }
 
 /// Build the voxel-center positions and `FloatGrid` metadata for `GeometryNodeVolumeCube`.
-pub(super) fn volume_cube_coords(
+pub(in crate::blend_bridge::eval) fn volume_cube_coords(
     min: [f32; 3],
     max: [f32; 3],
     res: [usize; 3],
     budget: &mut usize,
 ) -> Result<(Vec<[f32; 3]>, Mat4)> {
+    ensure!(res.iter().all(|&n| n >= 2), "volume cube needs two voxels per axis");
     let total = checked_grid_len(res, budget)?;
-    let sx = (max[0] - min[0]) / (res[0].max(1) as f32);
-    let sy = (max[1] - min[1]) / (res[1].max(1) as f32);
-    let sz = (max[2] - min[2]) / (res[2].max(1) as f32);
-    let origin = Vec3::new(min[0] + 0.5 * sx, min[1] + 0.5 * sy, min[2] + 0.5 * sz);
+    let sx = (max[0] - min[0]) / ((res[0] - 1) as f32);
+    let sy = (max[1] - min[1]) / ((res[1] - 1) as f32);
+    let sz = (max[2] - min[2]) / ((res[2] - 1) as f32);
+    ensure!([sx,sy,sz].into_iter().all(|s| s.is_finite() && s.abs() > 1e-6), "invalid volume cube bounds");
+    let origin = Vec3::from_array(min);
     let transform = Mat4::from_translation(origin) * Mat4::from_scale(Vec3::new(sx, sy, sz));
     let mut coords = Vec::with_capacity(total);
     for z in 0..res[2] {
@@ -656,7 +674,7 @@ pub(super) fn volume_cube_coords(
 }
 
 /// `GeometryNodeSetGridBackground`.
-pub(super) fn set_grid_background(
+pub(in crate::blend_bridge::eval) fn set_grid_background(
     grid: &FloatGrid,
     background: f32,
     update_inactive: bool,
@@ -675,7 +693,7 @@ pub(super) fn set_grid_background(
 }
 
 /// `GeometryNodeSDFGridOffset`: positive `distance` expands the surface (`sdf - distance`).
-pub(super) fn sdf_grid_offset(grid: &FloatGrid, distance: f32) -> FloatGrid {
+pub(in crate::blend_bridge::eval) fn sdf_grid_offset(grid: &FloatGrid, distance: f32) -> FloatGrid {
     let mut out = grid.clone();
     out.values.par_iter_mut().for_each(|v| *v -= distance);
     out.background -= distance;
@@ -684,7 +702,7 @@ pub(super) fn sdf_grid_offset(grid: &FloatGrid, distance: f32) -> FloatGrid {
 }
 
 /// `GeometryNodeSDFGridBoolean`: 0 = INTERSECT, 1 = UNION, 2 = DIFFERENCE.
-pub(super) fn sdf_grid_boolean(
+pub(in crate::blend_bridge::eval) fn sdf_grid_boolean(
     op: i32,
     grids: &[&FloatGrid],
     budget: &mut usize,
@@ -715,17 +733,7 @@ pub(super) fn sdf_grid_boolean(
         .iter()
         .map(|g| g.background.abs())
         .fold(3.0 * vs, f32::max);
-    let ox = (mn.x / vs).floor() as i32 - 1;
-    let oy = (mn.y / vs).floor() as i32 - 1;
-    let oz = (mn.z / vs).floor() as i32 - 1;
-    let hx = (mx.x / vs).ceil() as i32 + 1;
-    let hy = (mx.y / vs).ceil() as i32 + 1;
-    let hz = (mx.z / vs).ceil() as i32 + 1;
-    let dims = [
-        (hx - ox + 1).max(1) as usize,
-        (hy - oy + 1).max(1) as usize,
-        (hz - oz + 1).max(1) as usize,
-    ];
+    let ([ox, oy, oz], dims) = index_bounds(mn.to_array(), mx.to_array(), vs, 1)?;
     let total = checked_grid_len(dims, budget)?;
     let invs: Vec<Mat4> = grids.iter().map(|g| g.transform.inverse()).collect();
     let [nx, ny, _] = dims;
@@ -771,7 +779,7 @@ pub(super) fn sdf_grid_boolean(
 }
 
 /// Narrow-band SDF box-mean filter (`GeometryNodeSDFGridMean`).
-pub(super) fn sdf_grid_mean(grid: &FloatGrid, width: i32, iterations: i32) -> FloatGrid {
+pub(in crate::blend_bridge::eval) fn sdf_grid_mean(grid: &FloatGrid, width: i32, iterations: i32) -> FloatGrid {
     if grid.is_empty() || iterations <= 0 || width <= 0 {
         return grid.clone();
     }
@@ -811,7 +819,7 @@ pub(super) fn sdf_grid_mean(grid: &FloatGrid, width: i32, iterations: i32) -> Fl
 }
 
 /// Narrow-band SDF median filter (`GeometryNodeSDFGridMedian`).
-pub(super) fn sdf_grid_median(grid: &FloatGrid, width: i32, iterations: i32) -> FloatGrid {
+pub(in crate::blend_bridge::eval) fn sdf_grid_median(grid: &FloatGrid, width: i32, iterations: i32) -> FloatGrid {
     if grid.is_empty() || iterations <= 0 || width <= 0 {
         return grid.clone();
     }
@@ -854,7 +862,7 @@ pub(super) fn sdf_grid_median(grid: &FloatGrid, width: i32, iterations: i32) -> 
 
 /// Narrow-band SDF Laplacian / mean-curvature / fillet smoothing.
 /// `mode`: 0 = Laplacian, 1 = MeanCurvature, 2 = Fillet (only smooth concave/negative-laplacian).
-pub(super) fn sdf_grid_smooth(grid: &FloatGrid, iterations: i32, mode: u8) -> FloatGrid {
+pub(in crate::blend_bridge::eval) fn sdf_grid_smooth(grid: &FloatGrid, iterations: i32, mode: u8) -> FloatGrid {
     if grid.is_empty() || iterations <= 0 {
         return grid.clone();
     }
@@ -899,17 +907,7 @@ fn resample_grid(grid: &FloatGrid, voxel_size: f32, budget: &mut usize) -> Resul
     let Some((mn, mx)) = grid.world_bounds() else {
         return Ok(grid.clone());
     };
-    let ox = (mn.x / voxel_size).floor() as i32 - 1;
-    let oy = (mn.y / voxel_size).floor() as i32 - 1;
-    let oz = (mn.z / voxel_size).floor() as i32 - 1;
-    let hx = (mx.x / voxel_size).ceil() as i32 + 1;
-    let hy = (mx.y / voxel_size).ceil() as i32 + 1;
-    let hz = (mx.z / voxel_size).ceil() as i32 + 1;
-    let dims = [
-        (hx - ox + 1).max(1) as usize,
-        (hy - oy + 1).max(1) as usize,
-        (hz - oz + 1).max(1) as usize,
-    ];
+    let ([ox, oy, oz], dims) = index_bounds(mn.to_array(), mx.to_array(), voxel_size, 1)?;
     let total = checked_grid_len(dims, budget)?;
     let inv = grid.transform.inverse();
     let [nx, ny, _] = dims;
@@ -965,10 +963,10 @@ const CUBE_EDGES: [[usize; 2]; 12] = [
 ///
 /// Works for both SDF grids (inside: `v < threshold`) and fog/density grids
 /// (inside: `v >= threshold`).
-pub(super) fn grid_to_mesh(
+pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     grid: &FloatGrid,
     threshold: f32,
-    _adaptivity: f32,
+    adaptivity: f32,
     budget: &mut usize,
 ) -> Result<Geo> {
     if grid.is_empty() || !threshold.is_finite() {
@@ -1155,6 +1153,9 @@ pub(super) fn grid_to_mesh(
     if corner_verts.is_empty() {
         return Ok(Geo::default());
     }
+    let (positions,corner_verts,face_offsets) = adapt_surface(
+        positions,corner_verts,face_offsets,grid,adaptivity,budget,
+    )?;
     let (edges, corner_edges) = build_edges_from_faces(&corner_verts, &face_offsets);
     let geo = Geo {
         positions,
@@ -1169,7 +1170,50 @@ pub(super) fn grid_to_mesh(
     Ok(geo)
 }
 
-pub(super) fn build_edges_from_faces(
+fn adapt_surface(
+    positions: Vec<[f32;3]>, corner_verts: Vec<i32>, face_offsets: Vec<i32>,
+    grid: &FloatGrid, adaptivity: f32, budget: &mut usize,
+) -> Result<(Vec<[f32;3]>,Vec<i32>,Vec<i32>)> {
+    use meshoptimizer::{SIMPLIFY_ERROR_ABSOLUTE,SIMPLIFY_LOCK_BORDER,simplify};
+    let adaptivity = adaptivity.clamp(0.0,1.0);
+    let faces = face_offsets.len()-1;
+    if !(adaptivity>0.0) || faces<8 {
+        return Ok((positions,corner_verts,face_offsets));
+    }
+    super::charge(budget,corner_verts.len().saturating_mul(4))?;
+    let triangles: Vec<u32> = corner_verts.chunks_exact(4).flat_map(|q| {
+        let [a,b,c,d] = [q[0],q[1],q[2],q[3]].map(|v|v as u32);
+        [a,b,c,a,c,d]
+    }).collect();
+    let mut reduced = vec![0;triangles.len()];
+    let voxel_size = grid.transform.x_axis.truncate().length()
+        .max(grid.transform.y_axis.truncate().length())
+        .max(grid.transform.z_axis.truncate().length());
+    let target = ((faces as f32*(1.0-0.75*adaptivity)) as usize).max(4)*3;
+    let len = simplify(&mut reduced,&triangles,triangles.len(),positions.as_flattened(),
+        positions.len(),12,target,voxel_size*adaptivity,
+        SIMPLIFY_ERROR_ABSOLUTE|SIMPLIFY_LOCK_BORDER,None)
+        .map_err(|e|anyhow::anyhow!("simplify volume surface: {e:?}"))?;
+    // If converting quads to triangles would make the mesh larger, keep the quads.
+    if len/3>=faces || len==0 {
+        return Ok((positions,corner_verts,face_offsets));
+    }
+    let mut remap = vec![-1i32;positions.len()];
+    let mut vertices = Vec::new();
+    let mut corners = Vec::with_capacity(len);
+    for &i in &reduced[..len] {
+        let point = &mut remap[i as usize];
+        if *point == -1 {
+            *point = i32::try_from(vertices.len())?;
+            vertices.push(positions[i as usize]);
+        }
+        corners.push(*point);
+    }
+    let offsets = (0..=len/3).map(|i|i32::try_from(i*3)).collect::<std::result::Result<_,_>>()?;
+    Ok((vertices,corners,offsets))
+}
+
+pub(in crate::blend_bridge::eval) fn build_edges_from_faces(
     corner_verts: &[i32],
     face_offsets: &[i32],
 ) -> (Vec<[i32; 2]>, Vec<i32>) {
@@ -1198,7 +1242,7 @@ pub(super) fn build_edges_from_faces(
 
 /// `GeometryNodeVolumeToMesh`.
 /// `res_mode`: 0 = Grid, 1 = Amount, 2 = Size.
-pub(super) fn volume_to_mesh(
+pub(in crate::blend_bridge::eval) fn volume_to_mesh(
     vol: &VolumeGeo,
     res_mode: i32,
     voxel_size: f32,
@@ -1252,7 +1296,7 @@ pub(super) fn volume_to_mesh(
 
 /// `GeometryNodeGridToPoints`: converts active voxels to a point cloud with
 /// anonymous attributes for `Value`, `X`, `Y`, `Z`, `Is Tile`, `Extent`.
-pub(super) fn grid_to_points(
+pub(in crate::blend_bridge::eval) fn grid_to_points(
     grid: &FloatGrid,
     anon_prefix: &str,
     budget: &mut usize,

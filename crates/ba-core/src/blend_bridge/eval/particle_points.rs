@@ -1,9 +1,9 @@
-//! Legacy HALO and LINE particle render proxies. This is triangle geometry
-//! for the same reason the scene graph's PointCloud lowers to spheres.
+//! Legacy particles use a native Cycles point cloud for HALO and moving
+//! mesh proxies for LINE.
 use super::particles::Particle;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use ba_blend::{Value, scene::Object};
-use ba_scene_graph::{Entity, Id, MaterialGraph, Mesh, Motion, Scene};
+use ba_scene_graph::{Entity, Id, MaterialGraph, Mesh, Motion, Scene, wire};
 use glam::{Mat4, Quat, Vec3};
 
 pub(super) fn affine(mat: Mat4) -> [f32; 12] {
@@ -56,6 +56,7 @@ pub(super) fn set_motion(
 pub(super) fn render(
     scene: &mut Scene,
     owner: &Object,
+    owner_id: Id,
     scope: Id,
     settings: Value<'_>,
     particles: &[Particle],
@@ -63,7 +64,7 @@ pub(super) fn render(
     key: &impl Fn(&[u8], u64) -> Id,
 ) -> Result<()> {
     let flags = settings.int("flag");
-    let visible = |p: &Particle| p.alive.visible(flags) && p.size > 0. && p.size.is_finite();
+    let visible = |p: &Particle| p.alive.visible(flags) && p.position.is_finite() && p.size > 0. && p.size.is_finite();
     if !particles.iter().any(visible) {
         return Ok(());
     }
@@ -81,6 +82,26 @@ pub(super) fn render(
                 .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
             id
         });
+    if settings.int("ren_as") == 1 {
+        let count = particles.iter().filter(|p| visible(p)).count();
+        ensure!(count <= i32::MAX as usize, "particle point cloud exceeds Cycles limit");
+        super::charge(remaining, count)?;
+        let mut bytes = Vec::with_capacity(48 + count * 16);
+        bytes.extend_from_slice(b"BAPCLD01");
+        bytes.extend_from_slice(&owner_id);
+        bytes.extend_from_slice(&material);
+        let visibility = 0x80 | (super::super::visibility(owner) as u8 & 0x3f);
+        bytes.extend_from_slice(&[visibility, 1, 0, 0]); // Positions are in world space.
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        for p in particles.iter().filter(|p| visible(p)) {
+            for value in [p.position.x,p.position.y,p.position.z,p.size] {
+                bytes.extend_from_slice(&super::geometry::color_bytes(value));
+            }
+        }
+        let digest = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+        scene.assets.0.entry(digest[..16].try_into().unwrap()).or_insert(bytes);
+        return Ok(());
+    }
     let mut proto = Mesh::default();
     proto.positions = vec![
         [1., 0., 0.],
@@ -107,7 +128,6 @@ pub(super) fn render(
     let name = scene
         .resources
         .string(&format!("{} particles", owner.name))?;
-    let line = settings.int("ren_as") == 5;
     let length = settings.floats::<2>("draw_line");
     let timestep = settings.float("timetweak") * 0.04;
     let velocity_length = settings.int("draw") & (1 << 12) != 0;
@@ -117,7 +137,7 @@ pub(super) fn render(
             continue;
         }
         super::charge(remaining, 1)?;
-        let (scale, rotation, position) = if line && let Some(v) = p.velocity.try_normalize() {
+        let (scale, rotation, position) = if let Some(v) = p.velocity.try_normalize() {
             let factor = if velocity_length {
                 p.velocity.length()
             } else {

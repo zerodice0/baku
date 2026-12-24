@@ -61,6 +61,16 @@ pub(super) fn select_component(
         .cloned())
 }
 
+pub(super) fn replace_component(
+    geo: &Rc<Geo>, old: Component, new: Geo, budget: &mut usize,
+) -> Result<Option<Rc<Geo>>> {
+    let replaced = |g: &Geo| kind(g) == old || kind(g) == kind(&new);
+    let mut parts: Vec<_> = geo.components.iter().filter(|g| !replaced(g)).cloned().collect();
+    if has_component(geo) && !replaced(geo) { parts.push(drop_siblings(geo,budget)?); }
+    if has_component(&new) { parts.push(Rc::new(new)); }
+    combine(parts,geo.instances.clone(),budget)
+}
+
 pub(super) fn join_parts(parts: &[Rc<Geo>], budget: &mut usize) -> Result<Option<Rc<Geo>>> {
     if let [only] = parts {
         return Ok(Some(only.clone()));
@@ -80,11 +90,11 @@ pub(super) fn join_parts(parts: &[Rc<Geo>], budget: &mut usize) -> Result<Option
     }
     let mut merged = Vec::new();
     for (i, parts) in components.iter().enumerate() {
-        if i == Component::Volume as usize && parts.len() > 1 {
-            continue;
-        }
         if let [one] = parts.as_slice() {
             merged.push(one.clone());
+        } else if i == Component::Volume as usize && !parts.is_empty() {
+            // Blender joins only one volume component.
+            merged.push(parts[0].clone());
         } else if i == Component::Layers as usize && !parts.is_empty() {
             merged.push(Rc::new(simzone_layers::join(parts, budget)?));
         } else if !parts.is_empty() {
@@ -131,12 +141,17 @@ pub(super) fn combine(
 }
 
 pub(super) fn transform_geometry(geo: &Geo, transform: Mat4, budget: &mut usize) -> Result<Geo> {
-    ensure!(
-        geo.volume.is_none() || transform == Mat4::IDENTITY,
-        "transforming OpenVDB grids is unsupported"
-    );
     charge(budget, geo.size())?;
     let mut result = geo.clone();
+    if let Some(volume) = &mut result.volume
+        && transform != Mat4::IDENTITY
+    {
+        for (_, grid) in &mut volume.grids_mut()?.grids {
+            charge(budget, grid.len())?;
+            let grid = Rc::make_mut(grid);
+            grid.transform = transform * grid.transform;
+        }
+    }
     result.source = false;
     for p in &mut result.positions {
         *p = transform.transform_point3(Vec3::from_array(*p)).to_array();
@@ -147,12 +162,18 @@ pub(super) fn transform_geometry(geo: &Geo, transform: Mat4, budget: &mut usize)
     }
     if geo.curves.is_some() {
         for attr in &mut result.attrs {
-            if matches!(attr.name.as_str(), "handle_left" | "handle_right")
-                && let Data::Vector(points) = &mut attr.data
-            {
-                for p in points {
+            let Data::Vector(points) = &mut attr.data else { continue; };
+            match attr.name.as_str() {
+                "handle_left" | "handle_right" => for p in points {
                     *p = transform.transform_point3(Vec3::from_array(*p)).to_array();
+                },
+                "custom_normal" => {
+                    let normal = glam::Mat3::from_mat4(transform).inverse().transpose();
+                    for p in points {
+                        *p = (normal * Vec3::from_array(*p)).normalize_or_zero().to_array();
+                    }
                 }
+                _ => {}
             }
         }
     }

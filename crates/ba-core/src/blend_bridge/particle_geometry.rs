@@ -1424,7 +1424,7 @@ pub(super) fn instances(
             } else { None };
             if kind == PART_EMITTER && matches!(ren_as,1|5) {
                 if let Some(states) = &simulated {
-                    super::particle_points::render(scene,owner,scope,part,states,remaining,key)?;
+                    super::particle_points::render(scene,owner,owner_key,scope,part,states,remaining,key)?;
                 }
                 continue;
             }
@@ -1488,7 +1488,8 @@ pub(super) fn instances(
                     continue;
                 }
                 if use_count {
-                    let mut weights = part.list("instance_weights").peekable();
+                    let name = if part.field("instance_weights").is_some() { "instance_weights" } else { "dupliweights" };
+                    let mut weights = part.list(name).peekable();
                     if weights.peek().is_none() {
                         oblist.extend_from_slice(&visible);
                     } else {
@@ -1604,7 +1605,7 @@ pub(super) fn instances(
                     emitter.y_axis.truncate().to_array(),
                     emitter.z_axis.truncate().to_array(),
                 ];
-                let mapping=super::particles::influences::Influences::new(part,&emit_mesh,warnings);
+                let mapping=super::particles::influences::Influences::new(part,&emit_mesh,Some(dir),warnings);
                 let sampler=|face,weights:&[f32;4],length|mapping.hair(&emit_mesh,emitter,face,weights,length);
                 let sampler_opt:Option<ba_blend::hair::HairTexSampler<'_>>=mapping.has_hair().then_some(&sampler);
                 let Some(strands) = ba_blend::hair::particle_dupli_strands(

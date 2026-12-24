@@ -37,17 +37,17 @@ fn is_source_builtin(geo: &Geo, name: &str) -> bool {
     }
 }
 
-pub(super) struct InstanceInput<'a> {
+pub(super) struct InstanceInput<'a, R> {
     pub selection: &'a [bool],
     pub pick: &'a [bool],
     pub indices: &'a [i32],
-    pub rotation: Quat,
+    pub rotation: R,
     pub scale: &'a [[f32; 3]],
     pub instance: Option<Rc<Geo>>,
 }
 
 /// `add_instances_from_component` for a point cloud or mesh point domain.
-pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Result<Geo> {
+pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_, impl Fn(usize) -> Quat>) -> Result<Geo> {
     ensure!(
         points.instances.is_none(),
         "unsupported instance on instances"
@@ -81,7 +81,7 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Resu
         let scale = input.scale[i];
         let mut m = Mat4::from_scale_rotation_translation(
             Vec3::from_array(scale),
-            input.rotation,
+            (input.rotation)(i),
             Vec3::from_array(position),
         );
         let handle = if !input.pick[i] {
