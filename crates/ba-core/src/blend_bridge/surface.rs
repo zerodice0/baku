@@ -1231,6 +1231,7 @@ fn graph_with_context(
             if let Some(mut bytes) = def.closure.take() {
                 if matches!(bytes[8], 1..=3)
                     && output_type == "ShaderNodeOutputMaterial"
+                    && file.ids("VO").next().is_some()
                 {
                     let binding = volume_grid::binding(scene, tree.old);
                     bytes[..8].copy_from_slice(b"BACL0002");

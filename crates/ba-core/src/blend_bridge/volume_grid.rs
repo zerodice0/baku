@@ -373,6 +373,22 @@ pub(in crate::blend_bridge) fn stage_cached(
     Ok(())
 }
 
+fn bind_evaluated_material(scene: &mut Scene, material: ba_scene_graph::Id, binding: H) {
+    use ba_scene_graph::{shader::Value,wire};
+    let Some(graph) = scene.materials.get_mut(&material) else { return; };
+    for node in graph.nodes.values_mut() {
+        let Some(Value::Asset(hash)) = node.params.get_mut("filename") else { continue; };
+        let id: ba_scene_graph::Id = hash[..16].try_into().unwrap();
+        let Some(bytes) = scene.assets.0.get(&id) else { continue; };
+        if !bytes.starts_with(b"BACL0001") || !matches!(bytes.get(8),Some(1..=3)) { continue; }
+        let mut bound = bytes.clone();
+        bound[..8].copy_from_slice(b"BACL0002");
+        bound.extend(binding);
+        *hash = wire::slab_hash(13,1,1,bound.len() as u64,&bound);
+        scene.assets.0.entry(hash[..16].try_into().unwrap()).or_insert(bound);
+    }
+}
+
 pub(in crate::blend_bridge) fn stage_evaluated(
     scene: &mut Scene,
     blend: &Blend<'_>,
@@ -395,7 +411,9 @@ pub(in crate::blend_bridge) fn stage_evaluated(
             }
             binding(scene,u64::from_le_bytes(id[8..].try_into().unwrap()))
         } else if let Some(tree) = blend.get(volume.material).and_then(|value|value.follow("nodetree")) {
-            binding(scene,tree.old())
+            let bound = binding(scene,tree.old());
+            bind_evaluated_material(scene,key(b"MA",volume.material),bound);
+            bound
         } else { continue; };
         let data = GridData {
             bytes: Vec::new(), object_space: true, precision: 1, clipping: 0.0, step_size: 0.0,
