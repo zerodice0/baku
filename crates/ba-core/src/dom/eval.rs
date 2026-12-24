@@ -1847,7 +1847,7 @@ mod tests {
         let node = engine.create_node(tree, "ShaderNodeTexIES", "External IES")?;
         engine.set_json(node, "mode", serde_json::json!("EXTERNAL"))?;
         engine.set_json(node, "filepath", serde_json::json!("//external.ies"))?;
-        let factor = engine.find_socket(node, "Factor")?;
+        let factor = engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Factor")?;
         let roughness = engine.find_socket(bsdf, "Roughness")?;
         engine.create_link(tree, node, factor, bsdf, roughness)?;
 
