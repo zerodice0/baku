@@ -1959,10 +1959,6 @@ pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)>
     let mut total = 0usize;
     for slab in snapshot.slabs() {
         let bytes = slab.bytes();
-        ensure!(
-            total + bytes.len() <= 1 << 30,
-            "arena exceeds standalone worker limit"
-        );
         let padding = if bytes.is_empty() {
             ALIGNMENT
         } else {
@@ -1973,13 +1969,16 @@ pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)>
             .checked_add(bytes.len())
             .and_then(|value| value.checked_add(padding))
             .context("BSG1 arena size overflow")?;
+        ensure!(
+            total as u64 <= ba_scene_graph::wire::MAX_BYTES,
+            "arena exceeds BSG1 worker limit"
+        );
         parts.push(Part {
             bytes,
             start,
             padding,
         });
     }
-    ensure!(total <= 1 << 30, "arena exceeds standalone worker limit");
     let mut arena = Vec::new();
     arena
         .try_reserve_exact(total)

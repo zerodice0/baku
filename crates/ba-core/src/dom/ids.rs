@@ -1592,6 +1592,28 @@ impl NativeEngine {
                 ));
             }
         }
+        // Blender marks Object.data as never-null for non-empties: unlinking their
+        // data must remove the objects, using the same cleanup as explicit deletion.
+        if do_unlink && object_type_for_value(self.value(handle)?).is_some() {
+            let file = self.document();
+            let owners: Vec<_> = file
+                .pointer_blocks(old)
+                .filter(|hit| hit.meta.code == *b"OB\0\0")
+                .filter_map(|hit| file.get(hit.owner))
+                .filter(|ob| ob.int("type") != 0 && ob.ptr("data") == old)
+                .map(|ob| ob.old())
+                .collect();
+            if !owners.is_empty() {
+                return self.transaction(|engine| {
+                    let mut cleared = 0;
+                    for owner in owners {
+                        let object = engine.handle(Key::id(owner))?;
+                        cleared += engine.remove_id(object, true)?;
+                    }
+                    Ok(cleared + engine.remove_id(handle, true)?)
+                });
+            }
+        }
         self.edit(move |e: &mut Edit<'_>| -> Result<usize> {
             let mut skip_entries: HashSet<(u64, u64)> = HashSet::new();
             if replacement_scene != 0

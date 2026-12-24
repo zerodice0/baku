@@ -405,7 +405,7 @@ impl Mesh {
                 }
             }
             "flip_normals" => self.flip_faces(&sel.ids),
-            "merge_by_distance" => self.weld(&sel.ids, number(op, "distance", 0.001))?,
+            "merge_by_distance" => self.weld(&sel.ids, number(op, "distance", 0.0001))?,
             "weld_verts" => self.weld_explicit(op)?,
             "merge" => self.merge_selected(op, &sel.ids)?,
             "contextual_create" => self.contextual_create(&sel.ids)?,

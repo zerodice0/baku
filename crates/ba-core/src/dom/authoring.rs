@@ -112,12 +112,14 @@ fn unique_child_name_in(base: &str, max_len: usize, existing: &[String]) -> Stri
     if !existing.iter().any(|s| s == trimmed) {
         return trimmed.to_owned();
     }
-    let stem = trimmed
+    let (stem, mut number) = trimmed
         .rsplit_once('.')
-        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(trimmed, |(s, _)| s);
-    for n in 1..100_000 {
-        let suffix = format!(".{n:03}");
+        .filter(|(_, suffix)| suffix.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|(stem, suffix)| suffix.parse::<i32>().ok().map(|n| (stem, i64::from(n))))
+        .unwrap_or((trimmed, 0));
+    loop {
+        number += 1;
+        let suffix = format!(".{number:03}");
         let keep = max_len.saturating_sub(suffix.len());
         let mut end = stem.len().min(keep);
         while !stem.is_char_boundary(end) {
@@ -128,7 +130,6 @@ fn unique_child_name_in(base: &str, max_len: usize, existing: &[String]) -> Stri
             return cand;
         }
     }
-    trimmed.to_owned()
 }
 
 impl NativeEngine {
@@ -430,7 +431,7 @@ impl NativeEngine {
             let kb = e.add(key_id.old, "KeyBlock", 1)?;
             e.string(kb, "name", &unique_kb)?;
             e.floats(kb, "pos", &[0.1 * (totkey as f32)])?;
-            e.floats(kb, "curval", &[0.0])?;
+            e.floats(kb, "curval", &[1.0])?;
             e.int(kb, "type", 0)?; // KEY_LINEAR
             e.int(kb, "relative", 0)?;
             e.int(kb, "totelem", totelem)?;

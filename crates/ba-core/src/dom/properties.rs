@@ -1011,7 +1011,7 @@ fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> Mat3 {
     }
 }
 
-fn object_basis_matrix(v: Record<'_>, with_deltas: bool) -> Mat4 {
+fn object_basis_matrix(v: Record<'_>) -> Mat4 {
     let mut loc = v.floats::<3>("loc");
     let mut scale = if v.field("scale").is_some() {
         v.floats::<3>("scale")
@@ -1023,34 +1023,32 @@ fn object_basis_matrix(v: Record<'_>, with_deltas: bool) -> Mat4 {
     } else {
         1
     };
-    let mut rot = match mode {
+    let rot = match mode {
         0 => quat_wxyz_to_mat3(v.floats::<4>("quat")),
         -1 => axis_angle_to_mat3(v.floats::<3>("rotAxis"), v.float("rotAngle")),
         _ => euler_to_mat3_mode(v.floats::<3>("rot"), mode),
     };
-    if with_deltas {
-        if v.field("dloc").is_some() {
-            let d = v.floats::<3>("dloc");
-            for i in 0..3 {
-                loc[i] += d[i];
-            }
+    if v.field("dloc").is_some() {
+        let d = v.floats::<3>("dloc");
+        for i in 0..3 {
+            loc[i] += d[i];
         }
-        if v.field("dscale").is_some() {
-            let d = v.floats::<3>("dscale");
-            for i in 0..3 {
-                scale[i] *= d[i];
-            }
-        }
-        let drot = match mode {
-            0 if v.field("dquat").is_some() => quat_wxyz_to_mat3(v.floats::<4>("dquat")),
-            -1 if v.field("drotAxis").is_some() && v.field("drotAngle").is_some() => {
-                axis_angle_to_mat3(v.floats::<3>("drotAxis"), v.float("drotAngle"))
-            }
-            _ if v.field("drot").is_some() => euler_to_mat3_mode(v.floats::<3>("drot"), mode),
-            _ => Mat3::IDENTITY,
-        };
-        rot = drot * rot;
     }
+    if v.field("dscale").is_some() {
+        let d = v.floats::<3>("dscale");
+        for i in 0..3 {
+            scale[i] *= d[i];
+        }
+    }
+    let drot = match mode {
+        0 if v.field("dquat").is_some() => quat_wxyz_to_mat3(v.floats::<4>("dquat")),
+        -1 if v.field("drotAxis").is_some() && v.field("drotAngle").is_some() => {
+            axis_angle_to_mat3(v.floats::<3>("drotAxis"), v.float("drotAngle"))
+        }
+        _ if v.field("drot").is_some() => euler_to_mat3_mode(v.floats::<3>("drot"), mode),
+        _ => Mat3::IDENTITY,
+    };
+    let rot = drot * rot;
     let scaled = Mat3::from_cols(
         rot.x_axis * scale[0],
         rot.y_axis * scale[1],
@@ -1063,11 +1061,7 @@ fn decompose_object_matrix(
     object: Record<'_>,
     local: &Mat4,
     mode: i32,
-    strip_deltas: bool,
 ) -> Result<DecomposedTransform> {
-    if !strip_deltas {
-        return decompose_matrix(local, mode);
-    }
     let (mut loc, mut scale, _, quat, _) = decompose_matrix(local, mode)?;
     if object.field("dloc").is_some() {
         let dloc = object.floats::<3>("dloc");
@@ -2000,11 +1994,11 @@ impl NativeEngine {
                 return Ok(json!(glam::Mat4::IDENTITY.to_cols_array()));
             }
             (Kind::Object, "matrix_basis") => {
-                let m = object_basis_matrix(v, false);
+                let m = object_basis_matrix(v);
                 return Ok(json!(m.to_cols_array()));
             }
             (Kind::Object, "matrix_local") => {
-                let local = object_basis_matrix(v, true);
+                let local = object_basis_matrix(v);
                 let m = if v.ptr("parent") != 0 && v.field("parentinv").is_some() {
                     let values = v.floats::<16>("parentinv");
                     let pinv = if values == [0.0; 16] {
@@ -2561,7 +2555,6 @@ impl NativeEngine {
             (Kind::Object, "matrix_world" | "matrix_local" | "matrix_basis") => {
                 let target = object_matrix(&value)?;
                 let object = self.value(h)?;
-                let with_deltas = path != "matrix_basis";
                 let rotation_mode = if object.field("rotmode").is_some() {
                     object.int("rotmode") as i32
                 } else {
@@ -2575,7 +2568,7 @@ impl NativeEngine {
                     "size"
                 };
                 let mut inverse = Mat4::IDENTITY;
-                if with_deltas && object.ptr("parent") != 0 {
+                if path != "matrix_basis" && object.ptr("parent") != 0 {
                     inverse = parent_inverse(object);
                     if path == "matrix_world" {
                         let world = parse_flat_matrix(&self.get_json(h, "matrix_world")?)?;
@@ -2588,7 +2581,7 @@ impl NativeEngine {
                 }
                 let local = inverse.inverse() * target;
                 let (location, scale, euler, quat, (axis, angle)) =
-                    decompose_object_matrix(object, &local, rotation_mode, with_deltas)?;
+                    decompose_object_matrix(object, &local, rotation_mode)?;
                 let key = h.key;
                 return self.edit(move |e| {
                     e.floats(key, "loc", &location)?;
@@ -5403,7 +5396,8 @@ mod tests {
         engine.link_object(master, parent)?;
         engine.link_object(master, child)?;
         engine.set_vec(parent, "location", &[1.0, 2.0, 3.0])?;
-        engine.set_vec(child, "location", &[5.0, 0.0, 0.0])?;
+        engine.set_vec(child, "location", &[3.0, 0.0, 0.0])?;
+        engine.set_vec(child, "delta_location", &[2.0, 0.0, 0.0])?;
         engine.set_ptr(child, "parent", Some(parent))?;
         let inverse = Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0));
         engine.set_json(child, "matrix_parent_inverse", json!(inverse.to_cols_array()))?;
@@ -5418,6 +5412,8 @@ mod tests {
             engine.set_vec(child, "location", &[9.0, 9.0, 9.0])?;
             engine.set_json(child, path, value)?;
             assert_eq!(at(&engine, "matrix_basis")?, Vec3::new(5.0, 0.0, 0.0), "{path}");
+            assert_eq!(engine.get_json(child, "location")?, json!([3.0, 0.0, 0.0]), "{path}");
+            assert_eq!(engine.get_json(child, "delta_location")?, json!([2.0, 0.0, 0.0]), "{path}");
         }
         Ok(())
     }
