@@ -8,8 +8,6 @@ use ba_blend::{Blend, mesh::Mesh};
 /// across an authored revision, avoiding per-frame `.blend` key-block decoding
 /// and delta recomputation.
 pub(super) struct PreparedShapes {
-    #[allow(dead_code)]
-    pub mesh_old: u64,
     pub key_old: u64,
     pub keys: ba_blend::shape::ShapeKeys,
     pub shapes: shape::Shapes,
@@ -18,20 +16,10 @@ pub(super) struct PreparedShapes {
 
 impl PreparedShapes {
     pub(super) fn build(blend: &Blend<'_>, mesh: &Mesh) -> Result<Option<Self>> {
-        let Some(mesh_value) = blend.get(mesh.old).filter(|v| v.ty() == "Mesh") else {
-            return Ok(None);
-        };
-        let Some(keys) = shape::shape_keys(mesh_value).context("invalid shape key data")? else {
-            return Ok(None);
-        };
-        let key_val = mesh_value
-            .follow("key")
-            .filter(|v| v.ty() == "Key")
-            .context("missing shape key owner")?;
-        let key_old = key_val.old();
+        let Some(keys) = mesh_keys(blend, mesh)? else { return Ok(None) };
+        let key_old = keys.old;
         let shapes = shape::prepare(&keys, mesh)?;
         Ok(Some(Self {
-            mesh_old: mesh.old,
             key_old,
             keys,
             shapes,
@@ -134,60 +122,54 @@ impl PreparedShapes {
     }
 }
 
-/// Evaluate a mesh's shape keys for `object_old` at `frame`, honoring
-/// `Object.show_only_shape_key` (`OB_SHAPE_LOCK = 1`).
-pub(super) fn positions_for_object(
-    blend: &Blend<'_>,
-    object_old: u64,
-    mesh: &Mesh,
-    frame: f32,
+pub(super) fn mesh_keys(blend: &Blend<'_>, mesh: &Mesh) -> Result<Option<ba_blend::shape::ShapeKeys>> {
+    let Some(value) = blend.get(mesh.old).filter(|v| v.ty() == "Mesh") else {
+        return Ok(None);
+    };
+    shape::shape_keys(value).context("invalid shape key data")
+}
+
+pub(super) use ba_anim::shape::locked_positions;
+
+pub(super) fn locked_key(blend: &Blend<'_>, object_old: u64) -> Option<usize> {
+    blend.get(object_old).and_then(shape::locked_key)
+}
+
+pub(crate) fn positions_for_object(
+    blend: &Blend<'_>, object_old: u64, mesh: &Mesh, frame: f32,
 ) -> Result<Vec<[f32; 3]>> {
-    if let Some(ob) = blend.get(object_old).filter(|v| v.ty() == "Object")
-        && ob.int("shapeflag") & 1 != 0
+    positions_for_object_in(blend, object_old, blend, mesh, frame)
+}
+
+pub(super) fn positions_for_object_in(
+    owner_file: &Blend<'_>, object_old: u64, mesh_file: &Blend<'_>, mesh: &Mesh, frame: f32,
+) -> Result<Vec<[f32; 3]>> {
+    positions_for_key_with_warnings(
+        mesh_file, locked_key(owner_file, object_old), mesh, frame, &mut Vec::new(),
+    )
+}
+
+pub(super) fn positions_for_key_with_warnings(
+    blend: &Blend<'_>, locked_key: Option<usize>, mesh: &Mesh, frame: f32, warnings: &mut Vec<String>,
+) -> Result<Vec<[f32; 3]>> {
+    let keys = mesh_keys(blend, mesh)?.context("mesh has no shape keys")?;
+    if let Some(index) = locked_key
+        && let Some(positions) = locked_positions(&keys, index, mesh)
     {
-        let mesh_value = blend
-            .get(mesh.old)
-            .filter(|v| v.ty() == "Mesh")
-            .context("missing mesh for shape keys")?;
-        let keys = shape::shape_keys(mesh_value)
-            .context("invalid shape key data")?
-            .context("mesh has no shape keys")?;
-        let idx = usize::try_from((ob.int("shapenr") - 1).max(0)).unwrap_or(0);
-        if let Some(block) = keys.blocks.get(idx)
-            && block.positions.len() == mesh.positions.len()
-        {
-            return Ok(block.positions.clone());
-        }
+        return Ok(positions.into_owned());
     }
-    positions(blend, mesh, frame)
+    positions_with_keys(blend, &keys, mesh, frame, warnings)
 }
 
 /// Evaluate a mesh's shape keys at `frame` and return vertex positions.
-pub(crate) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Vec<[f32; 3]>> {
-    positions_with_warnings(blend, mesh, frame, &mut Vec::new())
-}
-
-pub(super) fn positions_with_warnings(
-    blend: &Blend<'_>,
-    mesh: &Mesh,
-    frame: f32,
-    warnings: &mut Vec<String>,
+pub(super) fn positions_with_keys(
+    blend: &Blend<'_>, keys: &ba_blend::shape::ShapeKeys, mesh: &Mesh, frame: f32, warnings: &mut Vec<String>,
 ) -> Result<Vec<[f32; 3]>> {
     ensure!(frame.is_finite(), "invalid shape key animation frame");
-    let mesh_value = blend
-        .get(mesh.old)
-        .filter(|value| value.ty() == "Mesh")
-        .context("missing mesh for shape keys")?;
-    let keys = shape::shape_keys(mesh_value)
-        .context("invalid shape key data")?
-        .context("mesh has no shape keys")?;
-    let key = mesh_value
-        .follow("key")
-        .filter(|value| value.ty() == "Key")
+    let key = blend.get(keys.old).filter(|value| value.ty() == "Key")
         .context("missing shape key owner")?;
-
-    let prepared = shape::prepare(&keys, mesh)?;
-    let coefficients = coefficients(blend, key, &keys, frame, warnings)?;
+    let prepared = shape::prepare(keys, mesh)?;
+    let coefficients = coefficients(blend, key, keys, frame, warnings)?;
     let blended = shape::blend(&prepared, &coefficients)?;
     ensure!(
         blended.len() == mesh.positions.len(),

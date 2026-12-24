@@ -294,8 +294,6 @@ impl NativeEngine {
                     e.floats(ch, "chan_mat", &IDENTITY4)?;
                     e.floats(ch, "pose_mat", &IDENTITY4)?;
                     e.floats(ch, "constinv", &IDENTITY4)?;
-                    e.floats(ch, "scale_in", &[1.;3])?;
-                    e.floats(ch, "scale_out", &[1.;3])?;
                     ch
                 };
                 let parent_old = parent_name

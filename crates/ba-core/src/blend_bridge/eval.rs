@@ -1002,6 +1002,41 @@ pub(super) fn modifier_visible(file: &Blend<'_>, modifier: &ba_blend::scene::Mod
     }
 }
 
+/// The mesh's active key is per object, even when its Key datablock is shared.
+pub(super) fn object_geometry_binding(file: &Blend<'_>, object: &Object) -> bool {
+    object.modifiers.iter().any(|m| modifier_visible(file, m))
+        || (super::shapes::locked_key(file, object.old).is_some()
+            && file.get(object.data).is_some_and(|mesh| mesh.ptr("key") != 0))
+}
+
+pub(super) struct MeshPositions<'a> {
+    mesh: &'a mut Mesh,
+    old: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, Option<ba_blend::mesh::CustomNormals>)>,
+}
+
+impl<'a> MeshPositions<'a> {
+    pub(super) fn new(mesh: &'a mut Mesh, positions: Option<Vec<[f32; 3]>>) -> Self {
+        let old = positions.map(|positions| (
+            std::mem::replace(&mut mesh.positions, positions),
+            std::mem::take(&mut mesh.normals),
+            mesh.custom_normals.take(),
+        ));
+        Self { mesh, old }
+    }
+
+    pub(super) fn mesh(&mut self) -> &mut Mesh { self.mesh }
+}
+
+impl Drop for MeshPositions<'_> {
+    fn drop(&mut self) {
+        if let Some((positions, normals, custom)) = self.old.take() {
+            self.mesh.positions = positions;
+            self.mesh.normals = normals;
+            self.mesh.custom_normals = custom;
+        }
+    }
+}
+
 pub(super) fn lower(
     file: &Blend<'_>,
     mesh: &mut Mesh,
@@ -1378,7 +1413,7 @@ fn modifier_cage(
     ensure!(!skip_in_stack(&modifier.kind), "modifier is not a mesh operation");
     let mut source = file.mesh(object.data)?;
     if include_prefix && file.get(source.old).is_some_and(|v| v.ptr("key") != 0) {
-        source.positions = super::shapes::positions(&file, &source, frame)?;
+        source.positions = super::shapes::positions_for_object(&file, object_old, &source, frame)?;
         source.normals.clear();
         source.custom_normals = None;
     }
@@ -1593,11 +1628,13 @@ pub(super) fn target_mesh(
             .context("cached unsupported target mesh");
     }
     let result = (|| -> Result<Mesh> {
-        let object = nodes
-            .objects
-            .iter()
-            .find(|o| o.old == object_old)
-            .context("missing object info target")?;
+        let outside_scene;
+        let object = if let Some(object) = nodes.objects.iter().find(|o| o.old == object_old) {
+            object
+        } else {
+            outside_scene = file.object(object_old).context("missing object info target")?;
+            &outside_scene
+        };
         ensure!(
             object.ty == ba_blend::scene::ObjectType::Mesh,
             "unsupported object info target type"
@@ -1663,11 +1700,13 @@ pub(super) fn target_geometry(
         !nodes.active.borrow().contains(&object_old),
         "cyclic object info dependency"
     );
-    let object = nodes
-        .objects
-        .iter()
-        .find(|o| o.old == object_old)
-        .context("missing object info target")?;
+    let outside_scene;
+    let object = if let Some(object) = nodes.objects.iter().find(|o| o.old == object_old) {
+        object
+    } else {
+        outside_scene = file.object(object_old).context("missing object info target")?;
+        &outside_scene
+    };
     ensure!(
         object.ty == ba_blend::scene::ObjectType::Mesh,
         "unsupported object info target type"

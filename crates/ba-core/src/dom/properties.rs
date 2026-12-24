@@ -197,27 +197,25 @@ fn unique_name_for_code(
     } else {
         name
     };
-    let used: std::collections::HashSet<_> = file
-        .ids(code)
-        .filter(|v| {
-            if v.old() == exclude_old {
-                return false;
-            }
-            let vlib = if v.ty() == "ID" {
-                v.ptr("lib")
-            } else {
-                v.ptr("id.lib")
-            };
-            vlib == lib_old
-        })
-        .map(|v| v.id_name())
-        .collect();
     let max = file
         .dna()
         .find("ID")
         .and_then(|i| file.dna().field(i, "name"))
         .map_or(63, |f| f.size.saturating_sub(3));
     let truncated = &base[..base.floor_char_boundary(max.min(base.len()))];
+    if lib_old == 0 {
+        let old = file.get(exclude_old).map_or("", |id| id.id_name());
+        return file.unique_rename(code, truncated, max, old)
+            .ok_or_else(|| ShimError::range("no free datablock name"));
+    }
+    let used: std::collections::HashSet<_> = file
+        .ids(code)
+        .filter(|v| {
+            let lib = if v.ty() == "ID" { v.ptr("lib") } else { v.ptr("id.lib") };
+            v.old() != exclude_old && lib == lib_old
+        })
+        .map(|v| v.id_name())
+        .collect();
     if !used.contains(truncated) {
         return Ok(truncated.into());
     }
@@ -5561,6 +5559,15 @@ mod tests {
         assert_eq!(engine.value(second)?.string("modifier.name"), "Sub.001");
 
         let a = engine.create(Kind::Object, "A")?;
+        let a1 = engine.create(Kind::Object, "A")?;
+        let b = engine.create(Kind::Object, "B")?;
+        engine.set_str(a1, "name", "A")?;
+        assert_eq!(engine.value(a1)?.id_name(), "A.001");
+        engine.set_str(b, "name", "A")?;
+        assert_eq!(engine.value(b)?.id_name(), "A.002");
+        engine.set_str(a1, "name", "Moved")?;
+        engine.set_str(b, "name", "A")?;
+        assert_eq!(engine.value(b)?.id_name(), "A.001");
         let _c1 = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
         let c2 = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
         assert_eq!(engine.value(c2)?.string("name"), "CL.001");

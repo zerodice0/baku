@@ -572,8 +572,9 @@ impl NativeEngine {
         let count = value.int("totvert").max(value.int("verts_num")).max(0) as usize;
         let points = if has_keys {
             let frame = self.frame() as f32 + self.subframe();
-            Some(crate::blend_bridge::shapes::positions(
+            Some(crate::blend_bridge::shapes::positions_for_object(
                 self.document(),
+                object.old(),
                 &self.mesh_read(mesh)?,
                 frame,
             )?)
@@ -767,6 +768,7 @@ mod tests {
         let mesh = engine.value(cube)?.follow("data").unwrap();
         let keys = ba_blend::shape::shape_keys(mesh)?.unwrap();
         assert_eq!(keys.blocks[1].name, "Shift");
+        assert_eq!(keys.blocks[1].value, 0.0);
         assert!(
             keys.blocks[1]
                 .positions
@@ -784,7 +786,10 @@ mod tests {
         let keys = ba_blend::shape::shape_keys(mesh)?.unwrap();
         assert_eq!(keys.blocks.len(), 4);
         assert!(
-            (keys.blocks[3].positions[0][2] - keys.blocks[0].positions[0][2] - 2.5).abs() < 1e-6
+            (keys.blocks[3].positions[0][2] - keys.blocks[0].positions[0][2] - 2.5).abs() < 1e-6,
+            "basis {:?}, first baked {:?}, active {:?}, second baked {:?}",
+            keys.blocks[0].positions[0], keys.blocks[1].positions[0],
+            keys.blocks[2].positions[0], keys.blocks[3].positions[0],
         );
         assert_eq!(engine.modifiers(cube)?, [copies, reflect]);
         let before = engine.exact_save().to_vec();

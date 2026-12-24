@@ -203,12 +203,20 @@ fn late_reader_cannot_roll_back_publication() {
 // encodings even when encoder and validator drift together on one platform.
 #[test]
 fn portable_fixture() {
+    let mut black_emission = fixture();
+    black_emission.materials.get_mut(&id(1)).unwrap().nodes.get_mut(&1).unwrap()
+        .params.insert("emission_color", shader::Value::F3([0.0; 3]));
+    assert_eq!(
+        blake3::hash(&black_emission.build().unwrap().descriptor()).to_hex().as_str(),
+        "37c69759b8397f23fa0eec54eed3cdd5e136e692e1ff44e15440c67a50173b94"
+    );
     let scene = fixture().build().unwrap();
     let descriptor = scene.descriptor();
     let digest = blake3::hash(&descriptor);
     assert_eq!(
         digest.to_hex().as_str(),
-        "37c69759b8397f23fa0eec54eed3cdd5e136e692e1ff44e15440c67a50173b94"
+        // Blender 5.3.1's ShaderNodeBsdfPrincipled Emission Color starts white.
+        "9072b6329e5ca40eb651049477d55ba58c065b1ddbb77195700975418a11d01b"
     );
     for (row, slab) in descriptor[128..]
         .as_chunks::<64>()

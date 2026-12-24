@@ -329,14 +329,14 @@ pub(in crate::blend_bridge) fn stage(
                 "Object '{}': particle hair '{}': {reason}", o.name, system.string("name")));
             let dynamic = system.int("flag") & 4 != 0;
             if part.int("totpart") == 0 { continue; }
-            let rest_entry = match meshes.entry(o.data) {
+            let rest_entry = match meshes.entry((o.data, crate::blend_bridge::shapes::locked_key(file, o.old))) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let loaded = file.mesh(o.data).ok().map(|mut m_src| {
                         if data.ptr("key") != 0
                             && !nodes.skins.contains_key(&o.old)
                             && let Ok(pos) =
-                                crate::blend_bridge::shapes::positions(file, &m_src, frame)
+                                crate::blend_bridge::shapes::positions_for_object(file, o.old, &m_src, frame)
                         {
                             m_src.positions = pos;
                             m_src.normals.clear();

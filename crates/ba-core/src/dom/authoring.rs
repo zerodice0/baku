@@ -430,7 +430,7 @@ impl NativeEngine {
             let kb = e.add(key_id.old, "KeyBlock", 1)?;
             e.string(kb, "name", &unique_kb)?;
             e.floats(kb, "pos", &[0.1 * (totkey as f32)])?;
-            e.floats(kb, "curval", &[1.0])?;
+            e.floats(kb, "curval", &[0.0])?;
             e.int(kb, "type", 0)?; // KEY_LINEAR
             e.int(kb, "relative", 0)?;
             e.int(kb, "totelem", totelem)?;

@@ -39,7 +39,7 @@ pub(in crate::blend_bridge) fn constraint_mesh(
     if raw.ptr("modifiers.first") == 0 {
         let mut mesh = file.mesh(data.old())?;
         if data.ptr("key") != 0 {
-            mesh.positions = super::super::shapes::positions(file, &mesh, frame)?;
+            mesh.positions = super::super::shapes::positions_for_object(file, target, &mesh, frame)?;
             mesh.normals.clear();
             mesh.custom_normals = None;
         }
@@ -322,7 +322,7 @@ pub(super) fn apply(
         .or_else(|| file.object_world(target.old))?;
     let (to_target, from_target) = relative_transform(&owner_world, &target_world)?;
 
-    let mut target_mesh = if target.modifiers.iter().any(|m| m.show_render)
+    let mut target_mesh = if target.modifiers.iter().any(|m| super::modifier_visible(file, m))
         || target_data.ptr("key") != 0
     {
         super::target_mesh(file, target_old, remaining, nodes).ok()?
