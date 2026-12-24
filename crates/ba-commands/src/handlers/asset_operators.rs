@@ -133,6 +133,9 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
     const OP: &str = "export_scene.gltf";
     const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright, export_pointer_animation";
     const EXTRA: &[&str] = &[
+        "export_current_frame",
+        "export_animation_mode",
+        "use_mesh_edges",
         "export_yup",
         "export_cameras",
         "export_lights",
@@ -160,6 +163,8 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
     params.insert("apply_modifiers".into(), json!(false));
     params.insert("export_cameras".into(), json!(false));
     params.insert("export_lights".into(), json!(false));
+    params.insert("export_current_frame".into(), json!(false));
+    params.insert("export_tangents".into(), json!(false));
     let mut ignored = Vec::new();
     let unsupported_value = |key: &str, value: &Value| {
         let rendered = value
@@ -183,12 +188,10 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                 params.insert("path".into(), filepath(OP, value, WHAT)?);
             }
             "export_format" => {
-                let format = match value.as_str() {
-                    Some("GLB") => "GLB",
-                    Some("GLTF_SEPARATE") => "GLTF",
-                    _ => return Err(unsupported_value(key, value)),
-                };
-                params.insert("format".into(), json!(format));
+                if !matches!(value.as_str(), Some("GLB" | "GLTF_SEPARATE")) {
+                    return Err(unsupported_value(key, value));
+                }
+                params.insert("format".into(), value.clone());
             }
             "use_selection" => {
                 params.insert("selected_only".into(), value.clone());
@@ -196,8 +199,17 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             "export_apply" => {
                 params.insert("apply_modifiers".into(), value.clone());
             }
-            "export_animations" => {
-                params.insert("export_animations".into(), value.clone());
+            "export_animations" | "export_current_frame" | "use_mesh_edges" => {
+                if !value.is_boolean() {
+                    return Err(unsupported_value(key, value));
+                }
+                params.insert(key.clone(), value.clone());
+            }
+            "export_animation_mode" => {
+                if !matches!(value.as_str(), Some("NLA_TRACKS" | "SCENE")) {
+                    return Err(unsupported_value(key, value));
+                }
+                params.insert(key.clone(), value.clone());
             }
             "export_draco_mesh_compression_enable" | "export_meshopt_compression_enable" => {
                 let codec = if key.contains("draco") {
@@ -296,7 +308,8 @@ pub(crate) fn import_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             "merge_vertices" | "import_merge_vertices" => {
                 params.insert("merge_vertices".into(), value.clone());
             }
-            "disable_bone_shape" if stock_default(value, json!(false)) => {}
+            "disable_bone_shape" if value.is_boolean() => {}
+            "bone_heuristic" if stock_default(value, json!("BLENDER")) => {}
             "guess_original_bind_pose" if stock_default(value, json!(true)) => {}
             "import_shading" if stock_default(value, json!("NORMALS")) => {}
             _ => return Err(unsupported(OP, key, SUPPORTED)),
@@ -349,42 +362,39 @@ pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, Comma
 /// `import_scene.fbx`: `asset.import` of an .fbx.
 pub(crate) fn import_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     const OP: &str = "import_scene.fbx";
-    const SUPPORTED: &str = "filepath, directory, files, global_scale, use_custom_normals, use_custom_props, use_subsurf, colors_type, ignore_leaf_bones, use_anim, anim_offset, validate_meshes";
+    const SUPPORTED: &str = "filepath, use_anim, anim_offset";
     const WHAT: &str = "the .fbx to read";
     let mut params = Map::new();
+    params.insert("anim_offset".into(), json!(1.0));
     for (key, value) in call.kwargs {
         match key.as_str() {
             "filepath" => {
-                params.insert("path".into(), filepath(OP, value, WHAT)?);
+                let path = filepath(OP, value, WHAT)?;
+                if !path.as_str().is_some_and(|path| path.to_ascii_lowercase().ends_with(".fbx")) {
+                    return Err(CommandError::new(ErrorCode::ValidationError,
+                        format!("Operator '{OP}' requires a path ending in .fbx")));
+                }
+                params.insert("path".into(), path);
             }
-            // Accepted stock FBX import flags
-            "check_existing"
-            | "filter_glob"
-            | "ui_tab"
-            | "directory"
-            | "files"
-            | "global_scale"
-            | "use_custom_normals"
-            | "use_custom_props"
-            | "use_custom_props_enum_as_string"
-            | "use_subsurf"
-            | "colors_type"
-            | "ignore_leaf_bones"
-            | "force_connect_children"
-            | "automatic_bone_orientation"
-            | "primary_bone_axis"
-            | "secondary_bone_axis"
-            | "use_prepost_rot"
-            | "use_anim"
-            | "anim_offset"
-            | "use_image_search"
-            | "use_alpha_decals"
-            | "decal_offset"
-            | "use_manual_orientation"
-            | "axis_forward"
-            | "axis_up"
-            | "bake_space_transform"
-            | "validate_meshes" => {}
+            "use_anim" | "anim_offset" => {
+                params.insert(key.clone(), value.clone());
+            }
+            "check_existing" | "filter_glob" | "ui_tab" => {}
+            "directory" if stock_default(value, json!("")) => {}
+            "files" if stock_default(value, json!([])) => {}
+            "global_scale" if value.as_f64() == Some(1.0) => {}
+            "use_custom_normals" | "use_custom_props" | "use_custom_props_enum_as_string"
+            | "use_prepost_rot" | "validate_meshes" if stock_default(value, json!(true)) => {}
+            "use_image_search" if stock_default(value, json!(false)) => {}
+            "use_subsurf" | "ignore_leaf_bones" | "force_connect_children"
+            | "automatic_bone_orientation" | "use_alpha_decals" | "use_manual_orientation"
+            | "bake_space_transform" if stock_default(value, json!(false)) => {}
+            "colors_type" if stock_default(value, json!("SRGB")) => {}
+            "primary_bone_axis" if stock_default(value, json!("Y")) => {}
+            "secondary_bone_axis" if stock_default(value, json!("X")) => {}
+            "axis_forward" if stock_default(value, json!("-Z")) => {}
+            "axis_up" if stock_default(value, json!("Y")) => {}
+            "decal_offset" if value.as_f64() == Some(0.0) => {}
             _ => return Err(unsupported(OP, key, SUPPORTED)),
         }
     }
@@ -478,4 +488,243 @@ pub(crate) fn wm_usd_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandE
 }
 pub(crate) fn wm_usd_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     wm_export(call, "wm.usd_export", Some("USD"), "the .usd/.usda to write")
+}
+
+#[path = "asset_operators/alembic.rs"]
+mod alembic;
+pub(crate) use alembic::{wm_alembic_export, wm_alembic_import};
+
+fn library_type(group: &str) -> Option<&'static str> {
+    Some(match group {
+        "Action" => "actions",
+        "Armature" => "armatures",
+        "Brush" => "brushes",
+        "Camera" => "cameras",
+        "CacheFile" => "cache_files",
+        "Collection" | "Group" => "collections",
+        "Curve" => "curves",
+        "Curves" => "hair_curves",
+        "Font" | "VectorFont" => "fonts",
+        "GreasePencil" | "Grease Pencil" => "grease_pencils",
+        "Image" => "images",
+        "Lattice" => "lattices",
+        "Light" | "Lamp" => "lights",
+        "LineStyle" => "linestyles",
+        "Mask" => "masks",
+        "Material" => "materials",
+        "Mesh" => "meshes",
+        "Metaball" | "MetaBall" => "metaballs",
+        "MovieClip" => "movieclips",
+        "NodeTree" => "node_groups",
+        "Object" => "objects",
+        "Palette" => "palettes",
+        "ParticleSettings" => "particle_settings",
+        "PointCloud" => "pointclouds",
+        "Scene" => "scenes",
+        "Screen" => "screens",
+        "Sound" => "sounds",
+        "Speaker" => "speakers",
+        "Text" => "texts",
+        "Texture" => "textures",
+        "Volume" => "volumes",
+        "WorkSpace" | "Workspace" => "workspaces",
+        "World" => "worlds",
+        _ => return None,
+    })
+}
+
+fn wm_library(call: &mut HostIoCall<'_>, link: bool) -> Result<Value, CommandError> {
+    let op = if link { "wm.link" } else { "wm.append" };
+    let kwargs = call.kwargs;
+    let invalid = |why: &str| CommandError::new(ErrorCode::ValidationError, format!("{op}: {why}"));
+    let boolean = |key: &str, default| kwargs.get(key).map_or(Ok(default), |v| v.as_bool()
+        .ok_or_else(|| invalid(&format!("'{key}' must be a boolean"))));
+    for (key, value) in kwargs {
+        match key.as_str() {
+            "filepath" | "directory" | "filename" | "files" | "relative_path" | "link" |
+            "autoselect" | "instance_collections" | "instance_object_data" | "active_collection" |
+            "do_reuse_local_id" | "set_fake" | "clear_asset_data" | "use_recursive" => {}
+            _ => return Err(unsupported(op, key, "directory/filename or filepath, and library placement options")),
+        }
+        if matches!(key.as_str(), "filepath" | "directory" | "filename") && !value.is_string() {
+            return Err(invalid(&format!("'{key}' must be a string")));
+        }
+    }
+    if boolean("link", link)? != link {
+        return Err(invalid("call wm.link to link and wm.append to append"));
+    }
+    if !boolean("use_recursive", true)? {
+        return Err(unsupported(op, "use_recursive=false", "recursive append only"));
+    }
+    let raw = kwargs.get("directory").and_then(Value::as_str).filter(|p| !p.is_empty())
+        .or_else(|| kwargs.get("filepath").and_then(Value::as_str))
+        .ok_or_else(|| invalid("expected directory or filepath"))?;
+    let normalized = raw.replace('\\', "/");
+    let marker = normalized.to_ascii_lowercase().rfind(".blend/")
+        .ok_or_else(|| invalid("expected a path ending in .blend/DataBlockType/Name or .blend/DataBlockType/"))?;
+    let path = crate::expand_path(&normalized[..marker + 6], &call.engine.file_path())?;
+    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    use crate::native_assets_ops::files::FileHost;
+    let path = files.source(std::path::Path::new(&path))?;
+    let (group, tail) = normalized[marker + 7..].split_once('/')
+        .unwrap_or((&normalized[marker + 7..], ""));
+    let group = library_type(group)
+        .ok_or_else(|| invalid("unknown Blender data-block type in library path"))?;
+    let names = if let Some(files) = kwargs.get("files") {
+        files.as_array().ok_or_else(|| invalid("'files' must be an array"))?.iter()
+            .map(|file| file["name"].as_str().filter(|name| !name.is_empty())
+                .ok_or_else(|| invalid("each file needs a name")))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![kwargs.get("filename").and_then(Value::as_str).filter(|name| !name.is_empty())
+            .or_else(|| (!tail.is_empty()).then_some(tail))
+            .ok_or_else(|| invalid("expected at least one data-block name"))?]
+    };
+    let mut datablocks = Map::new();
+    datablocks.insert(group.into(), json!(names));
+    let placement = if boolean("instance_collections", link)? { "instance" } else { "scene" };
+    let payload = json!({
+        "path": path.to_string_lossy(),
+        "datablocks": datablocks,
+        "link": link,
+        "relative": boolean("relative_path", true)?,
+        "reuse_local": boolean("do_reuse_local_id", false)?,
+        "placement": placement,
+        "collection": call.overrides["collection"],
+        "set_fake": boolean("set_fake", false)?,
+        "autoselect": boolean("autoselect", true)?,
+        "active_collection": boolean("active_collection", true)?,
+        "instance_object_data": boolean("instance_object_data", true)?,
+        "clear_asset_data": boolean("clear_asset_data", false)?,
+        "require_all": true,
+    });
+    native_assets_ops::library::library_json(call.engine, &files, "load", &payload)?;
+    Ok(json!({"status":"FINISHED"}))
+}
+
+pub(crate) fn wm_link(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> { wm_library(call, true) }
+pub(crate) fn wm_append(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> { wm_library(call, false) }
+
+pub(crate) fn wm_lib_reload(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    use crate::native_assets_ops::files::FileHost;
+    use std::path::Path;
+    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    let requested = call.kwargs.get("filepath").and_then(Value::as_str)
+        .map(|path| crate::expand_path(path, &call.engine.file_path()))
+        .transpose()?
+        .map(|path| files.source(Path::new(&path))).transpose()?;
+    let name = call.kwargs.get("library").or_else(|| call.overrides.get("library")).and_then(Value::as_str);
+    let kind = ba_core::dom::Kind::Library;
+    let handle = if let Some(name) = name {
+        call.engine.find(kind, name)?
+    } else {
+        call.engine.items(kind).into_iter().find(|&id| {
+            call.engine.library_path(id).ok().zip(requested.as_ref())
+                .is_some_and(|(path, requested)| Path::new(&path) == requested)
+        }).ok_or_else(|| CommandError::new(ErrorCode::ValidationError,
+            "wm.lib_reload: pass the existing Library by name or filepath"))?
+    };
+    if requested.as_ref().is_some_and(|path| {
+        call.engine.library_path(handle).ok().is_none_or(|old| Path::new(&old) != path)
+    }) {
+        return Err(CommandError::new(ErrorCode::ValidationError,
+            "wm.lib_reload cannot relocate a Library; filepath must match the existing link"));
+    }
+    call.engine.library_reload(handle, |path| native_assets_ops::library::read_library_file(&files, path))?;
+    Ok(json!({"status":"FINISHED"}))
+}
+
+fn override_object(
+    engine: &ba_core::dom::NativeEngine, active: &Value,
+) -> Option<ba_core::dom::Handle> {
+    let object = engine.library_id(active.as_str()?).ok()?;
+    object_make_override_poll(engine, Some(object)).then_some(object)
+}
+
+pub(crate) fn object_make_override_poll(
+    engine: &ba_core::dom::NativeEngine, active: Option<ba_core::dom::Handle>,
+) -> bool {
+    active.is_some_and(|object| {
+        let Ok(record) = engine.value(object) else { return false };
+        record.ptr("id.lib") != 0 || record.ptr("id.override_library") != 0
+            || engine.ptr(object, "instance_collection").ok().flatten()
+                .and_then(|collection| engine.value(collection).ok())
+                .is_some_and(|collection| collection.ptr("id.lib") != 0)
+    })
+}
+
+pub(crate) fn object_make_override(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    if !call.kwargs.is_empty() {
+        return Err(unsupported("object.make_override_library", "collection", "use a linked active object or collection instance"));
+    }
+    let object = override_object(call.engine, &call.overrides["active"])
+        .ok_or_else(|| CommandError::new(ErrorCode::ValidationError,
+            "object.make_override_library: select a linked object or collection instance"))?;
+    let selected = call.overrides["selected"].as_array().into_iter().flatten()
+        .filter_map(|value| call.engine.library_id(value.as_str()?).ok()).collect::<Vec<_>>();
+    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    call.engine.transaction(|engine| {
+        for &selected in &selected {
+            let record = engine.value(selected)?;
+            if record.ptr("id.lib") == 0 && record.ptr("id.override_library") != 0 {
+                engine.library_override_editable(selected)?;
+            }
+        }
+        if engine.value(object)?.ptr("id.override_library") != 0 {
+            return Ok(());
+        }
+        let instance = engine.value(object)?.ptr("id.lib") == 0;
+        let root = if instance {
+            engine.ptr(object, "instance_collection")?
+                .ok_or_else(|| ba_core::dom::ShimError::value("missing instance collection"))?
+        } else {
+            object
+        };
+        let editable = if instance {
+            let mut arms = Vec::new();
+            let mut collections = vec![root];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(c) = collections.pop() {
+                if !visited.insert(c.old()) {
+                    continue;
+                }
+                for member in engine.collection_items(c, "objects")? {
+                    if engine.value(member)?.follow("data").is_some_and(|data| data.ty() == "bArmature") {
+                        arms.push(member);
+                    }
+                }
+                collections.extend(engine.collection_items(c, "children")?);
+            }
+            arms
+        } else {
+            selected
+        };
+        let local = engine.library_derive(root, ba_blend::linker::Mode::Override, !instance, false, false,
+            |path| native_assets_ops::library::read_library_file(&files, path))?;
+        engine.library_set_hierarchy_editability(local, &editable)?;
+        if instance {
+            engine.library_replace_collection_instance(object, local)?;
+        } else {
+            engine.library_place_override(local)?;
+            engine.select(&[local], Some(local))?;
+        }
+        engine.record_override_operations(false)?;
+        Ok(())
+    })?;
+    Ok(json!({"status":"FINISHED"}))
+}
+
+pub(crate) fn file_pack_libraries(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    native_assets_ops::library::pack(call.engine, &files)?;
+    Ok(json!({"status":"FINISHED"}))
+}
+
+pub(crate) fn file_unpack_libraries(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    let mut files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    let libraries = call.engine.items(ba_core::dom::Kind::Library);
+    let method = call.kwargs.get("method").map_or(Some("USE_ORIGINAL"), Value::as_str)
+        .ok_or_else(|| CommandError::new(ErrorCode::ValidationError, "unpack method must be a string"))?;
+    native_assets_ops::library::unpack(call.engine, &mut files, &libraries, method)?;
+    Ok(json!({"status":"FINISHED"}))
 }

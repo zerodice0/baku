@@ -161,11 +161,29 @@ fn a_division_by_zero_driver_does_not_abort_a_seek() -> Result<()> {
     engine.set_vec(cube, "location", &[3., 0., 0.])?;
     let curve = engine.driver_add(cube, "location", 0)?[0];
     engine.driver_set_expression(curve, "1 / frame")?;
-    // ba-anim evaluates a failed simple expression to zero, as Blender does.
-    engine.frame_set(0)?;
-    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0.);
     engine.frame_set(4)?;
     assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0.25);
+    engine.frame_set(0)?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0.);
+    assert!(!engine.driver_is_valid(curve)?);
+    // Blender skips the invalid driver even after the denominator becomes nonzero.
+    engine.frame_set(4)?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0.);
+    assert!(!engine.driver_is_valid(curve)?);
+    engine.driver_set_expression(curve, "1 / frame")?;
+    engine.frame_set(5)?;
+    assert!((engine.evaluated_mesh_named("Cube")?.transform[3] - 0.2).abs() < 1e-6);
+    assert!(engine.driver_is_valid(curve)?);
+    for (bad, frame) in [("1 + * 2", 6), ("unknown_name + 7", 8), ("sqrt(-frame)", 10)] {
+        engine.driver_store_expression(curve, bad)?;
+        engine.frame_set(frame)?;
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 0., "{bad}");
+        assert!(!engine.driver_is_valid(curve)?, "{bad}");
+        engine.driver_set_expression(curve, "2 * frame")?;
+        engine.frame_set(frame + 1)?;
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 2. * (frame + 1) as f32);
+        assert!(engine.driver_is_valid(curve)?);
+    }
     NativeEngine::from_bytes(engine.exact_save())?;
     Ok(())
 }

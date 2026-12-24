@@ -319,7 +319,8 @@ fn hide_set_matrix_world_and_rotation_modes() {
             return { hidden, shown, round, want, location, scale, rowsLoc, rowsRot,
                      zyxOk, quatOk, quat, axisAngle, childLocal, childWorld, mirroredOk };
         "#);
-        assert_eq!(out["hidden"], json!([true, true]), "{out}");
+        // Blender 5.3.1's hide_set changes the ViewLayer base, not Object.hide_viewport.
+        assert_eq!(out["hidden"], json!([true, false]), "{out}");
         assert_eq!(out["shown"], json!([false, true]), "{out}");
         assert_eq!(out["round"], out["want"], "{out}");
         for (actual, expected) in out["location"].as_array().unwrap().iter().zip([1.0, 2.0, 3.0]) {
@@ -333,7 +334,8 @@ fn hide_set_matrix_world_and_rotation_modes() {
         assert_eq!(out["rowsRot"], json!([0, 0, half_pi_rounded]), "{out}");
         assert_eq!(out["zyxOk"], json!(true), "{out}");
         assert_eq!(out["quatOk"], json!(true), "{out}");
-        assert_eq!(out["axisAngle"], json!([1, 0, 0, half_pi_rounded]), "{out}");
+        // Blender's rotation_axis_angle stores the angle first, followed by the axis.
+        assert_eq!(out["axisAngle"], json!([half_pi_rounded, 1, 0, 0]), "{out}");
         assert_eq!(out["childLocal"], json!([2, 8, 9]), "{out}");
         assert_eq!(out["childWorld"], json!([7, 8, 9]), "{out}");
         assert_eq!(out["mirroredOk"], json!(true), "{out}");

@@ -1,0 +1,495 @@
+use ba_blend::Value as Record;
+use ba_protocol::CommandError;
+use rustfft::{Fft, FftPlanner, num_complex::Complex32};
+
+use super::pixels::{Data, Pixel, Shape, accum, frame_pixels, lerp, sample};
+use super::point::{hsv_to_rgb, rgb_to_hsv};
+use super::spatial::gaussian;
+use super::{Arg, WHITE, node_error};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Output {
+    Image,
+    Glare,
+    Highlights,
+}
+
+pub(super) fn operation(
+    node: Record<'_>,
+    output: &str,
+) -> Result<(Output, Vec<Arg>), CommandError> {
+    let out = match output {
+        "Image" => Output::Image,
+        "Glare" => Output::Glare,
+        "Highlights" => Output::Highlights,
+        _ => return Err(node_error(node, "unknown Glare output")),
+    };
+    let f = Arg::float;
+    let m = Arg::menu;
+    Ok((
+        out,
+        vec![
+            Arg::color("Image", WHITE),
+            m("Type", 2),
+            m("Quality", 1),
+            f("Highlights Threshold|Threshold", 1.),
+            f("Highlights Smoothness|Smoothness", 0.1),
+            f("Clamp Highlights", 0.),
+            f("Maximum Highlights", 10.),
+            f("Strength", 1.),
+            f("Saturation", 1.),
+            Arg::color("Tint", WHITE),
+            f("Size", 0.5),
+            f("Streaks", 4.),
+            f("Streaks Angle", 0.),
+            f("Iterations", 3.),
+            f("Fade", 0.9),
+            f("Color Modulation", 0.25),
+        ],
+    ))
+}
+
+pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String> {
+    let source = a[0].realized();
+    let Some((shape, input)) = source.plane() else {
+        return Ok(if out == Output::Image {
+            a[0].clone()
+        } else {
+            Data::Constant([0.; 4])
+        });
+    };
+    let f = |i: usize, name| a[i].scalar(name);
+    let mode = f(1, "Type")? as i32;
+    let quality = f(2, "Quality")? as i32;
+    if !(0..=2).contains(&quality) {
+        return Err("unknown Glare quality".into());
+    }
+    let factor = 1usize << quality;
+    let small = Shape {
+        w: shape.w.div_ceil(factor),
+        h: shape.h.div_ceil(factor),
+    };
+    let threshold = f(3, "Highlights Threshold")?.max(0.);
+    let smoothness = f(4, "Highlights Smoothness")?.max(0.);
+    let max = if f(5, "Clamp Highlights")? != 0. {
+        threshold + f(6, "Maximum Highlights")?.max(0.)
+    } else {
+        f32::MAX
+    };
+    let highlights = frame_pixels(small, |x, y| {
+        let x = x * factor;
+        let bottom = (small.h - 1 - y) * factor;
+        let mut p = [0.; 4];
+        for dy in 0..factor {
+            for dx in 0..factor {
+                let index = (shape.h - 1 - (bottom + dy).min(shape.h - 1)) * shape.w
+                    + (x + dx).min(shape.w - 1);
+                accum(&mut p, input[index], 1. / (factor * factor) as f32);
+            }
+        }
+        let mut hsv = rgb_to_hsv(p);
+        let k0 = smoothness.min(threshold).min(max - threshold);
+        let k1 = smoothness.min(max).min(max - threshold);
+        hsv[2] = smooth_min(max, -smooth_min(-threshold, -hsv[2], k0), k1) - threshold;
+        hsv[3] = 1.;
+        hsv_to_rgb(hsv)
+    });
+    if out == Output::Highlights {
+        return Ok(Data::owned(
+            shape,
+            if shape == small {
+                highlights
+            } else {
+                frame_pixels(shape, |x, y| {
+                    resized(&highlights, small, shape, x as f32, y as f32)
+                })
+            },
+        ));
+    }
+    let iterations =
+        || -> Result<usize, String> { Ok((f(13, "Iterations")? as usize).clamp(2, 5)) };
+    let color_mod = || -> Result<f32, String> { Ok(f(15, "Color Modulation")?.clamp(0., 1.)) };
+    let get_size = || -> Result<f32, String> { Ok(f(10, "Size")?.clamp(0., 1.)) };
+    let (blurred, norm) = match mode {
+        1 => (fog(small, &highlights, get_size()?)?, 1.),
+        2 => (
+            streaks(
+                small,
+                &highlights,
+                (f(11, "Streaks")? as usize).clamp(1, 16),
+                f(12, "Streaks Angle")?,
+                iterations()?,
+                f(14, "Fade")?.clamp(0.75, 1.),
+                color_mod()?,
+            ),
+            1.,
+        ),
+        3 => (
+            ghosts(small, &highlights, factor, iterations()?, color_mod()?),
+            1.,
+        ),
+        4 => bloom(small, highlights, get_size()?),
+        _ => {
+            return Err(
+                "unsupported Glare Type (expected Fog Glow, Streaks, Ghosts or Bloom)".into(),
+            );
+        }
+    };
+    let strength = f(7, "Strength")?.max(0.) / norm;
+    let saturation = f(8, "Saturation")?.max(0.);
+    let tint = a[9].constant("Tint")?;
+    Ok(Data::owned(
+        shape,
+        frame_pixels(shape, |x, y| {
+            let r = resized(&blurred, small, shape, x as f32, y as f32);
+            let [h, s, v, _] = rgb_to_hsv(r);
+            let g = hsv_to_rgb([h, (s * saturation).clamp(0., 1.), v, 1.]);
+            let mut p = if out == Output::Image {
+                input[y * shape.w + x].map(|c| c.max(0.))
+            } else {
+                [0., 0., 0., 1.]
+            };
+            for i in 0..3 {
+                p[i] += g[i] * tint[i] * strength;
+            }
+            p
+        }),
+    ))
+}
+
+fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    if k == 0. {
+        return a.min(b);
+    }
+    let h = (k - (a - b).abs()).max(0.) / k;
+    a.min(b) - h * h * k * 0.25
+}
+
+fn resized(p: &[Pixel], from: Shape, to: Shape, x: f32, y: f32) -> Pixel {
+    sample(
+        p,
+        from,
+        (x + 0.5) * (from.w as f32 / to.w as f32) - 0.5,
+        (y + 0.5) * (from.h as f32 / to.h as f32) - 0.5,
+        1,
+        [1; 2],
+    )
+}
+
+fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
+    let levels = ((shape.w.min(shape.h) as f32 * size).max(1.).log2() as usize).max(1);
+    let mut chain = vec![(shape, image)];
+    for level in 1..levels {
+        let (from, p) = chain.last().unwrap();
+        let to = Shape {
+            w: from.w / 2,
+            h: from.h / 2,
+        };
+        let p = frame_pixels(to, |x, y| {
+            let x = (x as f32 + 0.5) * (from.w as f32 / to.w as f32) - 0.5;
+            let y = (y as f32 + 0.5) * (from.h as f32 / to.h as f32) - 0.5;
+            let s = |u: f32, v: f32| sample(p, *from, x + u, y + v, 1, [1; 2]);
+            let near = [s(-1., -1.), s(1., -1.), s(1., 1.), s(-1., 1.)];
+            let axes = [s(-2., 0.), s(0., -2.), s(2., 0.), s(0., 2.)];
+            let corners = [s(-2., -2.), s(2., -2.), s(2., 2.), s(-2., 2.)];
+            let center = s(0., 0.);
+            let mut out = [0.; 4];
+            if level == 1 {
+                accum(&mut out, karis(near), 0.5);
+                for i in 0..4 {
+                    accum(
+                        &mut out,
+                        karis([center, axes[i], corners[i], axes[(i + 1) % 4]]),
+                        0.125,
+                    );
+                }
+            } else {
+                accum(&mut out, center, 0.125);
+                for i in 0..4 {
+                    accum(&mut out, near[i], 0.125);
+                    accum(&mut out, axes[i], 0.0625);
+                    accum(&mut out, corners[i], 0.03125);
+                }
+            }
+            out
+        });
+        chain.push((to, p));
+    }
+    while chain.len() > 1 {
+        let (small, src) = chain.pop().unwrap();
+        let (large, dst) = chain.last_mut().unwrap();
+        for (i, p) in dst.iter_mut().enumerate() {
+            let (x, y) = ((i % large.w) as f32, (i / large.w) as f32);
+            for (dy, wy) in [(-1., 0.25), (0., 0.5), (1., 0.25)] {
+                for (dx, wx) in [(-1., 0.25), (0., 0.5), (1., 0.25)] {
+                    accum(p, resized(&src, small, *large, x + dx, y + dy), wx * wy);
+                }
+            }
+            p[3] = 1.;
+        }
+    }
+    (chain.pop().unwrap().1, levels as f32)
+}
+
+fn karis(p: [Pixel; 4]) -> Pixel {
+    let w = p.map(|c| 1. / (1. + c[0].max(c[1]).max(c[2])));
+    let sum = w.iter().sum::<f32>();
+    let mut r = [0.; 4];
+    for i in 0..4 {
+        accum(&mut r, p[i], w[i] / sum);
+    }
+    r
+}
+
+fn streaks(
+    s: Shape,
+    p: &[Pixel],
+    count: usize,
+    angle: f32,
+    it: usize,
+    fade: f32,
+    modulation: f32,
+) -> Vec<Pixel> {
+    let mut all = vec![[0.; 4]; s.len()];
+    let mut src = vec![[0.; 4]; s.len()];
+    let mut dst = vec![[0.; 4]; s.len()];
+    let attenuation = 1. / (6 - it) as f32;
+    for i in 0..count {
+        let (dy, dx) = (angle + std::f32::consts::TAU * i as f32 / count as f32).sin_cos();
+        for j in 0..it {
+            let step = 4f32.powi(j as i32);
+            let f = fade.powf(step);
+            let chroma = 1. - modulation.powi(j as i32 + 1);
+            let input = if j == 0 { p } else { src.as_slice() };
+            for (i, out) in dst.iter_mut().enumerate() {
+                let (x, y) = ((i % s.w) as f32, (i / s.w) as f32);
+                let mut r = input[i];
+                for (n, (ch, w)) in [(0, f), (2, f * f), (1, f * f * f)].into_iter().enumerate() {
+                    let d = step * (n + 1) as f32;
+                    let mut q = sample(input, s, x + dx * d, y - dy * d, 1, [0; 2]);
+                    for (i, v) in q[..3].iter_mut().enumerate() {
+                        if ch != i {
+                            *v *= chroma;
+                        }
+                    }
+                    accum(&mut r, q, w);
+                }
+                *out = r.map(|v| v * 0.5);
+            }
+            std::mem::swap(&mut src, &mut dst);
+        }
+        for (a, &s) in all.iter_mut().zip(&src) {
+            accum(a, s, attenuation);
+        }
+    }
+    all
+}
+
+fn ghosts(s: Shape, p: &[Pixel], quality: usize, it: usize, modulation: f32) -> Vec<Pixel> {
+    let r = 16. / quality as f32;
+    let blur_small = gaussian(s, p, r);
+    let blur_large = gaussian(s, p, r * 2.);
+    let sample_scaled = |img: &[Pixel], u: f32, v: f32, scale: f32| {
+        sample(
+            img,
+            s,
+            (u * scale + 0.5) * s.w as f32 - 0.5,
+            (v * scale + 0.5) * s.h as f32 - 0.5,
+            1,
+            [0; 2],
+        )
+    };
+    let coords = |x: usize, y: usize| {
+        (
+            (x as f32 + 0.5) / s.w as f32 - 0.5,
+            (y as f32 + 0.5) / s.h as f32 - 0.5,
+        )
+    };
+    let mut src = frame_pixels(s, |x, y| {
+        let (u, v) = coords(x, y);
+        let d = 2. * u.hypot(v);
+        let mut q = [0.; 4];
+        for (img, scale) in [(&blur_small, 2.13f32), (&blur_large, -0.97f32)] {
+            accum(
+                &mut q,
+                sample_scaled(img, u, v, scale),
+                (1. - d * scale.abs()).max(0.),
+            );
+        }
+        q
+    });
+    let mut dst = vec![[0.; 4]; s.len()];
+    for j in 1..it {
+        let offset = if it % 2 == 1 { 0.5 } else { 0. };
+        let scales: [f32; 4] = std::array::from_fn(|i| {
+            let v = 2.1 * (1. - ((j * 4 + i) as f32 + offset) / (it * 4) as f32);
+            if i % 2 == 1 { -0.99 / v } else { v }
+        });
+        for (i, out) in dst.iter_mut().enumerate() {
+            let (u, v) = coords(i % s.w, i / s.w);
+            let d = 2. * u.hypot(v);
+            let mut q = if j == 1 { [0.; 4] } else { src[i] };
+            for (i, scale) in scales.into_iter().enumerate() {
+                let mut g = sample_scaled(&src, u, v, scale);
+                if let Some(ch) = [None, Some(0), Some(2), Some(1)][i] {
+                    for (k, g) in g[..3].iter_mut().enumerate() {
+                        if k != ch {
+                            *g *= 1. - modulation;
+                        }
+                    }
+                }
+                accum(&mut q, g, (1. - d * scale.abs()).max(0.) * 0.25);
+            }
+            q[3] = 1.;
+            *out = q;
+        }
+        std::mem::swap(&mut src, &mut dst);
+    }
+    src
+}
+
+fn fft_size(n: usize) -> usize {
+    let mut i = n.next_multiple_of(2);
+    loop {
+        let mut j = i;
+        for p in [2, 3, 5, 7] {
+            while j % p == 0 {
+                j /= p;
+            }
+        }
+        if j == 1 {
+            return i;
+        }
+        i += 2;
+    }
+}
+
+fn fog(shape: Shape, input: &[Pixel], size: f32) -> Result<Vec<Pixel>, String> {
+    let kernel = shape.w.max(shape.h);
+    let w = fft_size((shape.w + kernel - 1).max(2));
+    let h = fft_size((shape.h + kernel - 1).max(2));
+    if w * h > 16_777_216 {
+        return Err(
+            "Fog Glow padded FFT exceeds 16M samples; reduce Quality or render size".into(),
+        );
+    }
+    let degrees = lerp(180., 10., size.cbrt()) / kernel as f32;
+    let mut spectrum = vec![Complex32::default(); w * h];
+    let mut norm = 0f64;
+    for y in 0..h {
+        let dy = y.min(h - y) as f32;
+        for x in 0..w {
+            let dx = x.min(w - x) as f32;
+            let angle = degrees * dx.hypot(dy);
+            let v = 0.384 * 2.61e6 * (-(angle / 0.02).powi(2)).exp()
+                + 0.478 * 20.91 / (angle + 0.02).powi(3)
+                + 0.138 * 72.37 / (angle + 0.02).powi(2);
+            spectrum[y * w + x].re = v;
+            norm += f64::from(v);
+        }
+    }
+    let mut planner = FftPlanner::<f32>::new();
+    let (fx, fy) = (planner.plan_fft_forward(w), planner.plan_fft_forward(h));
+    let (ix, iy) = (planner.plan_fft_inverse(w), planner.plan_fft_inverse(h));
+    let scratch_size = [&fx, &fy, &ix, &iy]
+        .iter()
+        .map(|f| f.get_inplace_scratch_len())
+        .max()
+        .unwrap();
+    let mut scratch = vec![Complex32::default(); scratch_size];
+    let mut column = vec![Complex32::default(); h];
+    let mut transform = |image: &mut [Complex32], x: &dyn Fft<f32>, y: &dyn Fft<f32>| {
+        for row in image.chunks_exact_mut(w) {
+            x.process_with_scratch(row, &mut scratch);
+        }
+        for i in 0..w {
+            for (j, v) in column.iter_mut().enumerate() {
+                *v = image[j * w + i];
+            }
+            y.process_with_scratch(&mut column, &mut scratch);
+            for (j, &v) in column.iter().enumerate() {
+                image[j * w + i] = v;
+            }
+        }
+    };
+    transform(&mut spectrum, fx.as_ref(), fy.as_ref());
+    let scale = 1. / (norm as f32 * (w * h) as f32);
+    spectrum.iter_mut().for_each(|v| *v *= scale);
+    let mut channel = vec![Complex32::default(); w * h];
+    let mut result = vec![[0., 0., 0., 1.]; shape.len()];
+    for c in 0..3 {
+        channel.fill(Complex32::default());
+        for (y, row) in input.chunks_exact(shape.w).enumerate() {
+            for (x, p) in row.iter().enumerate() {
+                channel[y * w + x].re = p[c];
+            }
+        }
+        transform(&mut channel, fx.as_ref(), fy.as_ref());
+        for (v, k) in channel.iter_mut().zip(&spectrum) {
+            *v *= *k;
+        }
+        transform(&mut channel, ix.as_ref(), iy.as_ref());
+        for (y, row) in result.chunks_exact_mut(shape.w).enumerate() {
+            for (x, p) in row.iter_mut().enumerate() {
+                p[c] = channel[y * w + x].re;
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_render_glare_modes_match_stock_float_impulse() {
+        // Blender 5.3.1 CPU compositor, High quality, default controls.
+        // The oracle is RGB from a packed EXR round-trip; test alpha separately.
+        let shape = Shape { w: 16, h: 16 };
+        let mut image = vec![[0.; 4]; shape.len()];
+        let center = 7 * shape.w + 8;
+        image[center] = [4., 2., 1., 0.25];
+        let values = [
+            4., 0., 1., 0.1, 0., 10., 1., 1., 0., 0.5, 4., 0., 3., 0.9, 0.25,
+        ];
+        let mut args = vec![Data::Borrowed(shape, &image)];
+        args.extend(values.map(|v| Data::Constant([v, 0., 0., 0.])));
+        args[9] = Data::Constant([1.; 4]);
+        let cases = [
+            (
+                4.,
+                [5.037439, 2.518685, 1.259368],
+                [0.034051, 0.017025, 0.008513],
+            ),
+            (
+                1.,
+                [7.000219, 3.500062, 1.750066],
+                [0.000002, 0.000001, 0.000001],
+            ),
+            (
+                2.,
+                [4.500151, 2.250045, 1.125045],
+                [0.112505, 0.042189, 0.021095],
+            ),
+            (
+                3.,
+                [4.019471, 2.009439, 1.004989],
+                [0.019316, 0.009392, 0.004932],
+            ),
+        ];
+        for (mode, expected_center, expected_left) in cases {
+            args[1] = Data::Constant([mode, 0., 0., 0.]);
+            let pixels = glare(&args, Output::Image).unwrap().into_frame(shape);
+            for (index, expected) in [(center, expected_center), (center - 1, expected_left)] {
+                assert_eq!(pixels[index][3], image[index][3]);
+                for (actual, target) in pixels[index].into_iter().zip(expected) {
+                    assert!(
+                        (actual - target).abs() < 3e-4,
+                        "mode {mode}, pixel {index}: {actual} != {target}"
+                    );
+                }
+            }
+        }
+    }
+}

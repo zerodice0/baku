@@ -9,9 +9,8 @@
  *   pose_creation.py  PoseActionCreator, create_pose_asset[_from_context], the keyframe copy
  *                     helpers;
  *   pose_usage.py     _find_best_slot and select_bones;
- *   functions.py      the clipboard asset file (has_assets / load_assets_from are replaced by
- *                     the host's libraryReadActionNames + libraryAppendSingleAction, which read
- *                     and append one named Action rather than every asset a file carries);
+ *   functions.py      the clipboard asset file (list and append one named Action rather than
+ *                     every asset a file carries);
  *   asset_browser.py  the asset-browser area helpers paste_asset uses.
  *
  * The context members a script's bpy exposes beyond RNA (id, selected_pose_bones_from_active_
@@ -20,11 +19,8 @@
  * how the two operators whose stock poll() needs an Asset Representation (context.asset) or an
  * active ID (context.id) can be driven from a script at all.
  *
- * File work goes through the host's Blender library functions: libraryWriteAction writes one
- * Action with BLO_write_partial_* (the write bpy.data.libraries.write does, never a save of the
- * session), libraryReadActionNames lists a file's Action names and asset flags without loading
- * it, and libraryAppendSingleAction appends exactly one named Action and answers the name it
- * took (a name already in use is suffixed).
+ * The clipboard write is restricted to the private Action file. The same library API that scripts
+ * use lists its Actions and appends the named Action, returning the data-block even on a name collision.
  */
 
 /* --- context members the runtime does not compute ------------------------------------- */
@@ -548,11 +544,9 @@ function __pl_create_pose_asset_from_context(C, new_asset_name) {
 
 /* --- functions.py ---------------------------------------------------------------------- */
 
-const __PL_LIBRARY_META = ["path", "version", "assets", "catalogs"];
-
 /* functions.py's has_assets and load_assets_from appended every asset-marked data-block of the
    clipboard file into the session and kept those that were assets. The port does neither: the
-   clipboard file is read through libraryReadActionNames and only the pose Action is appended
+   clipboard file is listed first and only the pose Action is appended
    (see __pl_target_asset_action and the paste operator), so a file never contributes data-blocks
    the caller did not ask for. */
 
@@ -872,25 +866,10 @@ function __pl_remove_new_datablocks(snapshot) {
   return failed;
 }
 
-/* The one asset-marked Action a pose-library clipboard file holds, read with
-   libraryReadActionNames (the file's Action names and whether each is an asset) without
-   appending anything. Stock pastes every asset in the file; a copy made here writes exactly the
-   pose, so the target is that single asset and a file with more is refused rather than silently
-   bringing in unrelated data-blocks. */
+/* List asset-marked Actions without appending. A clipboard copy made here holds one pose;
+   refuse a file with more instead of silently importing unrelated data-blocks. */
 function __pl_target_asset_action(filepath) {
-  let entries = null;
-  try {
-    entries = __rna.libraryReadActionNames(filepath);
-  } catch (error) {
-    entries = null;
-  }
-  const list = Array.isArray(entries) ? entries : [];
-  const assets = [];
-  for (const entry of list) {
-    if (entry && entry.is_asset) {
-      assets.push(String(entry.name));
-    }
-  }
+  const assets = D.libraries.load(filepath, {types: ["actions"], assets_only: true}).actions ?? [];
   if (assets.length === 0) {
     return null;
   }
@@ -924,14 +903,14 @@ function __pl_load_and_use_pose(C, use_pose) {
   if (asset.id_type !== "ACTION") {
     __pl_report_error("Selected asset " + asset.name + " is not an Action");
   }
-  const target = __pl_target_action_named(asset_lib_path, asset.name);
-  if (target === null) {
-    __pl_report_error("Selected asset " + asset.name + " could not be located inside the asset library");
+  const target = String(asset.name);
+  const listing = D.libraries.load(asset_lib_path, {types: ["actions"]});
+  if (!listing.actions?.includes(target)) {
+    __pl_report_error("Selected asset " + target + " could not be located inside the asset library");
   }
   const before = __pl_datablock_snapshot();
   try {
-    const loaded_name = __rna.libraryAppendSingleAction(asset_lib_path, target);
-    const action = typeof loaded_name === "string" ? D.actions.get(loaded_name) : null;
+    const action = D.libraries.load(asset_lib_path, {actions: [target]}).actions[0];
     if (action === null) {
       __pl_report_error("Selected asset " + asset.name + " is not an Action");
     }
@@ -944,24 +923,6 @@ function __pl_load_and_use_pose(C, use_pose) {
       );
     }
   }
-}
-
-/* The name a library file stores for an Action the caller names, checked against the file's own
-   listing before anything is appended. */
-function __pl_target_action_named(filepath, wanted) {
-  let entries = null;
-  try {
-    entries = __rna.libraryReadActionNames(filepath);
-  } catch (error) {
-    entries = null;
-  }
-  const list = Array.isArray(entries) ? entries : [];
-  for (const entry of list) {
-    if (entry && String(entry.name) === String(wanted)) {
-      return String(entry.name);
-    }
-  }
-  return null;
 }
 
 /* --- pose_usage.py --------------------------------------------------------------------- */
@@ -1103,9 +1064,7 @@ __bl_register("poselib.paste_asset", {
     const clipboard = String(C.window_manager.clipboard);
     const filepath = clipboard.slice(__PL_CLIPBOARD_ASSET_MARKER.length);
 
-    /* Only the pose asset the clipboard names is appended: the file's listing is read first
-       (libraryReadActionNames), then that one Action is appended by name, so unrelated
-       data-blocks a file might carry never enter the session. */
+    /* Append only the named pose Action, not other data-blocks the file carries. */
     const target = __pl_target_asset_action(filepath);
     if (target === null) {
       /* Stock's ERROR "Did not find any assets on clipboard". */
@@ -1116,8 +1075,7 @@ __bl_register("poselib.paste_asset", {
        introduced (the Action and anything it brought) goes back out. */
     const before = __pl_datablock_snapshot();
     try {
-      const loaded_name = __rna.libraryAppendSingleAction(filepath, target);
-      const asset = typeof loaded_name === "string" ? D.actions.get(loaded_name) : null;
+      const asset = D.libraries.load(filepath, {actions: [target]}).actions[0];
       if (asset === null) {
         __pl_report_error("Did not find any assets on clipboard");
       }

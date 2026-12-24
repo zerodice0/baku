@@ -962,7 +962,7 @@ static ITEMS_IMPORT_SCENE_FBX_AXIS_UP: &[EnumItem] = &[
 pub static IMPORT_SCENE_FBX: OpSpec = OpSpec {
     id: "import_scene.fbx",
     label: "Import FBX",
-    description: "Load a FBX file. Baku's native importer applies filepath, files, directory, global_scale, use_custom_normals, use_custom_props, use_custom_props_enum_as_string, use_subsurf, colors_type, ignore_leaf_bones, use_anim, anim_offset and validate_meshes, and accepts the file browser's check_existing/filter_glob/ui_tab as no-ops; every other property declared here is refused by name.",
+    description: "Load an FBX file. Baku applies filepath, use_anim and anim_offset. The native importer reads the file's axes, units, bone transforms and animation takes; non-default unsupported options are refused by name.",
     options: &["PRESET", "UNDO"],
     props: &[
         str_prop!(

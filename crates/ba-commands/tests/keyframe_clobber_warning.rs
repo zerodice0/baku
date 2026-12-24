@@ -1,9 +1,6 @@
-//! A key that stores the F-curve's old value instead of the value the script just set: a frame
-//! change (frame_set) or an update (view_layer.update, depsgraph.update) between the write and
-//! keyframe_insert evaluates the F-curve over the write, so the keys repeat old values and the
-//! animation comes out flat. script.run warns, naming the object, the data_path with its index
-//! and the frames; the right order (frame_set, then set, then key; or a key at an explicit frame)
-//! and a value held on purpose do not warn. GPU-free, on the shared engine.
+//! A frame change between a write and keyframe_insert can replace the write with the F-curve's
+//! value. script.run warns with the object, channel and frames. A view-layer update without a
+//! frame change leaves the authored values intact, as do writes followed directly by keys.
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -115,10 +112,9 @@ fn a_key_after_a_frame_change_that_replaced_the_write_warns() {
     });
 }
 
-/// The same trap through an update instead of a frame change: the key tags the animation, so
-/// view_layer.update() evaluates the F-curve over the next write.
+/// Blender 5.3.1's tagged view-layer update does not overwrite these authored transforms.
 #[test]
-fn a_key_after_an_update_that_replaced_the_write_warns() {
+fn a_key_after_a_view_layer_update_keeps_the_write() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-keyclob-update");
         let out = s.keyed(
@@ -129,13 +125,8 @@ fn a_key_after_an_update_that_replaced_the_write_warns() {
                 ob.keyframe_insert("location", 2, f);
             }"#,
         );
-        assert_eq!(out["result"], json!([[1, 10], [2, 10], [3, 10]]), "{out}");
-        let named = warnings(&out);
-        assert_eq!(named.len(), 1, "{named:?}");
-        assert!(
-            named[0].starts_with("Object 'Lift' location[2]: keyframe_insert() at frames 2, 3 "),
-            "{named:?}"
-        );
+        assert_eq!(out["result"], json!([[1, 10], [2, 20], [3, 30]]), "{out}");
+        assert!(warnings(&out).is_empty(), "{out}");
     });
 }
 

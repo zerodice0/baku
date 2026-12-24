@@ -6,11 +6,9 @@
 //! order as the reference implementation so that borderline roots and easing
 //! values stay bit-compatible.
 
-use crate::fmodifier::{Noise, evaluate_value};
+use crate::fmodifier::{FCURVE_MOD_OFF, evaluate_time, evaluate_value};
 use anyhow::{Result, ensure};
-use ba_blend::rig::{FCurve, Keyframe};
-
-const FCURVE_MOD_OFF: i32 = 1 << 6;
+use ba_blend::rig::{Cycles, FCurve, Keyframe, ModifierData};
 const FCURVE_INT_VALUES: i32 = 1 << 11;
 const FCURVE_DISCRETE_VALUES: i32 = 1 << 12;
 
@@ -42,46 +40,46 @@ const FRAC_PI_2: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Evaluate an F-Curve at `frame`.
 ///
-/// The frame is first passed through the Cycles modifier (when present and
-/// enabled), evaluated against the Bezier/sampled curve, and finally adjusted
-/// by the modifier's value offset and the integer-value flag.
+/// Apply time modifiers, sample the keys, then apply value modifiers before
+/// rounding integer channels.
 pub fn evaluate(curve: &FCurve, frame: f32) -> Result<f32> {
-    evaluate_with(curve, frame, &[])
+    evaluate_seeded(curve, frame, 0.0)
 }
 
-/// [`evaluate`] followed by the curve's Noise value modifiers, which run
-/// before integer rounding (`evaluate_fcurve_ex()`).
-pub fn evaluate_with(curve: &FCurve, frame: f32, noise: &[Noise]) -> Result<f32> {
+pub(crate) fn evaluate_seeded(curve: &FCurve, frame: f32, seed: f32) -> Result<f32> {
     validate(curve, frame)?;
-    let keys = &curve.keyframes;
-    if keys.is_empty() {
-        return Ok(0.0);
-    }
-
-    let cycles_active = curve.cycles.is_some() && curve.flag & FCURVE_MOD_OFF == 0;
-    let (eval_time, y_offset) = if cycles_active {
-        cycles_time(curve, keys, frame)
+    let mut value = if curve.flag & FCURVE_MOD_OFF != 0 {
+        unmodified(curve, frame, seed)
+    } else if curve.modifiers.is_empty() && let Some(cycles) = &curve.cycles {
+        let (time, offset) = cycles_time(cycles, &curve.keyframes, frame);
+        unmodified(curve, time, seed) + offset
     } else {
-        (frame, 0.0)
+        let (time, offset) = evaluate_time(&curve.modifiers, Some(curve), frame);
+        let value = unmodified(curve, time, seed);
+        evaluate_value(&curve.modifiers, curve, value, time, offset)
     };
-
-    let mut value = if keys[0].sampled {
-        eval_samples(keys, eval_time)
-    } else {
-        eval_keyframes(curve, keys, eval_time)
-    };
-
-    if cycles_active {
-        value += y_offset;
-    }
-    if curve.flag & FCURVE_MOD_OFF == 0 {
-        value = evaluate_value(noise, value, eval_time);
-    }
     if curve.flag & FCURVE_INT_VALUES != 0 {
         value = (value + 0.5).floor();
     }
     ensure!(value.is_finite(), "nonfinite F-Curve result");
     Ok(value)
+}
+
+pub(crate) fn unmodified(curve: &FCurve, time: f32, seed: f32) -> f32 {
+    let keys = &curve.keyframes;
+    match keys.first() {
+        None => seed,
+        Some(first) if first.sampled => eval_samples(keys, time),
+        Some(_) => eval_keyframes(curve, keys, time),
+    }
+}
+
+pub fn can_evaluate(curve: &FCurve) -> bool {
+    !curve.keyframes.is_empty() || (curve.flag & FCURVE_MOD_OFF == 0 &&
+        curve.modifiers.iter().rev().find(|m| m.flag & 9 == 0).is_some_and(|m| {
+            matches!(m.data, ModifierData::Generator { .. } | ModifierData::Function { .. } |
+                ModifierData::Limits { .. } | ModifierData::Stepped { .. })
+        }))
 }
 
 fn validate(curve: &FCurve, frame: f32) -> Result<()> {
@@ -521,11 +519,8 @@ fn trunc_is_odd(value: f64) -> bool {
     (truncated % 2.0) != 0.0
 }
 
-fn cycles_time(curve: &FCurve, keys: &[Keyframe], mut evaltime: f32) -> (f32, f32) {
-    let Some(cycles) = curve.cycles.as_ref() else {
-        return (evaltime, 0.0);
-    };
-    let first = &keys[0];
+pub(crate) fn cycles_time(cycles: &Cycles, keys: &[Keyframe], mut evaltime: f32) -> (f32, f32) {
+    let Some(first) = keys.first() else { return (evaltime, 0.0) };
     let last = &keys[keys.len() - 1];
 
     let (side, mode, cycle_count, ofs) = if evaltime < first.frame && cycles.before_mode != 0 {
@@ -954,6 +949,44 @@ mod tests {
             (actual - expected).abs() <= 1.0e-4,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn parity_animation_stock_fmodifier_values_and_order() {
+        use ba_blend::rig::{CurveModifier, ModifierData::*};
+        fn checked(data: ba_blend::rig::ModifierData, points: [(f32, f32); 2], expected: [f32; 2]) {
+            let mut c = curve(points.into_iter().map(|(t, x)| key(t, x, 1)).collect());
+            c.extend = i32::from(matches!(data, Stepped { .. }));
+            c.modifiers.push(CurveModifier { data, ..Default::default() });
+            for (t, x) in [5.0, 15.0].into_iter().zip(expected) {
+                close(evaluate(&c, t).unwrap(), x);
+            }
+        }
+
+        // Blender 5.3.1, LINEAR keys at (0,0), (20,8).
+        let keys = [(0., 0.), (20., 8.)];
+        checked(Generator { coefficients: vec![2., 0.66], factorized: false, additive: false, order: 1 }, keys, [5.30, 11.90]);
+        checked(Function { kind: 0, additive: false, amplitude: 2., multiplier: 0.3, phase: 0., offset: 2. }, keys, [3.9949899, 0.0449398]);
+        checked(Envelope { reference: 0., min: -1., max: 1., points: vec![[1., -1., 0.5]] }, keys, [1.25, 4.25]);
+        checked(Limits { flag: 12, x: [0.; 2], y: [3., 4.] }, keys, [3., 4.]);
+        checked(Smooth { sigma: 0.33, width: 6 }, keys, [2.0008183, 5.9991822]);
+        checked(Stepped { flag: 0, step: 4., offset: 0., start: 0., end: 0. }, [(4., 0.), (16., 8.)], [0., 5.3333335]);
+        for (legacy, values) in [(false, [2.134789, 6.0660753]), (true, [2.1599023, 6.1758852])] {
+            checked(Noise { size: 1.6, strength: 2.3, phase: 1.3, offset: 0., roughness: 0.5, lacunarity: 2., depth: 2, mode: 0, legacy }, keys, values);
+        }
+
+        let mut c = curve(vec![key(0., 0., 1), key(20., 8., 1)]);
+        c.modifiers = vec![
+            CurveModifier { flag: 48, influence: 0.5, range: [0., 20.], blend: [10., 5.],
+                data: Generator { coefficients: vec![10., 0.], factorized: false, additive: false, order: 1 } },
+            CurveModifier { data: Limits { flag: 8, x: [0.; 2], y: [0., 7.] }, ..Default::default() },
+        ];
+        close(evaluate(&c, 5.).unwrap(), 4.);
+        close(evaluate(&c, 15.).unwrap(), 7.);
+        c.modifiers.swap(0, 1);
+        close(evaluate(&c, 15.).unwrap(), 8.);
+        c.modifiers[1].flag |= 8;
+        close(evaluate(&c, 15.).unwrap(), 6.);
     }
 
     #[test]

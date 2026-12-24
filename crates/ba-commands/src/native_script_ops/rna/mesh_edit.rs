@@ -1,0 +1,1429 @@
+//! Mesh RNA collections, editing and evaluation.
+
+use super::*;
+use ba_core::dom::{
+    MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, mesh::MeshGeometry,
+};
+use psychoscript::TypedArray;
+
+pub(super) const PLAIN: &[(&str, Plain)] = &[
+    ("uvnames", uv_names),
+    ("mlen", mesh_len),
+    ("meshcolint", mesh_column_is_integer),
+    ("mget", mesh_elem_get),
+    ("mset", mesh_elem_set),
+    ("meshactface", mesh_active_face),
+    ("meshselhistory", mesh_selection_history),
+    ("bmeshSelectHistoryStep", mesh_history_step),
+    ("uvflag", uv_flag),
+    ("attrs", mesh_attributes),
+    ("attrnew", mesh_attribute_new),
+    ("attrrem", mesh_attribute_remove),
+    ("pydata", mesh_from_pydata),
+    ("meshnewfromobject", mesh_new_from_object),
+    ("objectmeshsnapshot", object_mesh_snapshot),
+    ("obbb", ob_bound_box_fn),
+    ("obdim", ob_dimensions_fn),
+    ("obray", ob_ray_cast_fn),
+    ("obclosest", ob_closest_fn),
+    ("sceneray", scene_ray_cast_fn),
+    ("vgact", vg_active_index_fn),
+    ("vgidx", vg_index_fn),
+    ("vgadd", vg_add_fn),
+    ("vgrem", vg_remove_fn),
+    ("vgw", vg_weight_fn),
+];
+pub(super) const DIRECT: &[(&str, Direct)] = &[("foreach", mesh_foreach)];
+
+/// The names of a mesh's UV maps, in order.
+fn uv_names(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let mesh = run.engine.mesh_read(handle)?;
+        Ok(HostValue::array(
+            mesh.uv_maps
+                .iter()
+                .map(|layer| HostValue::from(layer.name.as_str())),
+        ))
+    })
+}
+
+fn mesh_len(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::Number(
+            mesh_count(run, handle, &text(&args, 1)?)? as f64,
+        ))
+    })
+}
+
+fn mesh_column_is_integer(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let collection = text(&args, 1)?;
+        let attribute = text(&args, 2)?;
+        let write = matches!(args.get(3), Some(HostValue::Bool(true)));
+        Ok(HostValue::Bool(run.engine.mesh_column_is_integer(
+            handle,
+            &collection,
+            &attribute,
+            write,
+        )?))
+    })
+}
+
+fn mesh_elem_get(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let collection = text(&args, 1)?;
+        let attr = text(&args, 2)?;
+        let index = number(&args, 3)?;
+        if !index.is_finite() || index.fract() != 0. || index < 0. {
+            return Err(ShimError::range("mesh element index out of range"));
+        }
+        let idx = index as usize;
+        if let Some(layer) = collection.strip_prefix("uv_layers.") {
+            let _ = layer;
+            let vals = run
+                .engine
+                .foreach_get_floats(handle, &collection, "uv", 2)?;
+            let start = idx
+                .checked_mul(2)
+                .filter(|&s| s + 2 <= vals.len())
+                .ok_or_else(|| ShimError::range("UV index out of range"))?;
+            return Ok(HostValue::from_json(&json!([vals[start], vals[start + 1]])));
+        }
+        if let Some(attr_name) = collection.strip_prefix("attributes.") {
+            let info = run
+                .engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .find(|a| a.name == attr_name)
+                .ok_or_else(|| ShimError::missing(format!("attribute '{attr_name}'")))?;
+            if idx >= info.len {
+                return Err(ShimError::range("attribute element index out of range"));
+            }
+            return match info.data_type {
+                "FLOAT_COLOR" | "BYTE_COLOR" => {
+                    let field = if attr == "color_srgb" {
+                        "color_srgb"
+                    } else {
+                        "color"
+                    };
+                    let vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, field, 4)?;
+                    Ok(HostValue::from_json(&json!(&vals[idx * 4..idx * 4 + 4])))
+                }
+                "FLOAT_VECTOR" => {
+                    let vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, "vector", 3)?;
+                    Ok(HostValue::from_json(&json!(&vals[idx * 3..idx * 3 + 3])))
+                }
+                "FLOAT2" => {
+                    let vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, "vector", 2)?;
+                    Ok(HostValue::from_json(&json!(&vals[idx * 2..idx * 2 + 2])))
+                }
+                "QUATERNION" => {
+                    let vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, "value", 4)?;
+                    Ok(HostValue::from_json(&json!(&vals[idx * 4..idx * 4 + 4])))
+                }
+                "FLOAT" => {
+                    let vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, "value", 1)?;
+                    Ok(HostValue::Number(f64::from(vals[idx])))
+                }
+                "INT" => {
+                    let vals = run
+                        .engine
+                        .foreach_get_ints(handle, &collection, "value", 1)?;
+                    Ok(HostValue::Number(f64::from(vals[idx])))
+                }
+                "BOOLEAN" => {
+                    let vals = run
+                        .engine
+                        .foreach_get_ints(handle, &collection, "value", 1)?;
+                    Ok(HostValue::Bool(vals[idx] != 0))
+                }
+                other => Err(ShimError::unsupported(format!("attribute type '{other}'"))),
+            };
+        }
+        match (collection.as_str(), attr.as_str()) {
+            ("vertices", "co") => {
+                let mesh = run.engine.mesh_read(handle)?;
+                let p = *mesh
+                    .positions
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("vertex index out of range"))?;
+                Ok(HostValue::from_json(&json!(p)))
+            }
+            ("vertices", "normal") => {
+                let vals = run
+                    .engine
+                    .foreach_get_floats(handle, "vertices", "normal", 3)?;
+                let s = idx
+                    .checked_mul(3)
+                    .filter(|&s| s + 3 <= vals.len())
+                    .ok_or_else(|| ShimError::range("vertex index out of range"))?;
+                Ok(HostValue::from_json(&json!(&vals[s..s + 3])))
+            }
+            ("polygons", "normal" | "center") => {
+                let vals = run
+                    .engine
+                    .foreach_get_floats(handle, "polygons", &attr, 3)?;
+                let s = idx
+                    .checked_mul(3)
+                    .filter(|&s| s + 3 <= vals.len())
+                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
+                Ok(HostValue::from_json(&json!(&vals[s..s + 3])))
+            }
+            ("polygons", "area") => {
+                let vals = run
+                    .engine
+                    .foreach_get_floats(handle, "polygons", "area", 1)?;
+                let &v = vals
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
+                Ok(HostValue::Number(f64::from(v)))
+            }
+            ("polygons", "material_index" | "use_smooth") => {
+                let vals = run.engine.foreach_get_ints(handle, "polygons", &attr, 1)?;
+                let &v = vals
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
+                Ok(if attr == "use_smooth" {
+                    HostValue::Bool(v != 0)
+                } else {
+                    HostValue::Number(f64::from(v))
+                })
+            }
+            ("polygons", "loop_start" | "loop_total" | "vertices") => {
+                let mesh = run.engine.mesh_read(handle)?;
+                if idx >= mesh.face_count() {
+                    return Err(ShimError::range("polygon index out of range"));
+                }
+                let s = mesh.face_offsets[idx] as usize;
+                let e = mesh.face_offsets[idx + 1] as usize;
+                Ok(match attr.as_str() {
+                    "loop_start" => HostValue::Number(s as f64),
+                    "loop_total" => HostValue::Number((e - s) as f64),
+                    _ => HostValue::from_json(&json!(&mesh.corner_verts[s..e])),
+                })
+            }
+            ("edges", "vertices") => {
+                let mesh = run.engine.mesh_read(handle)?;
+                let e = *mesh
+                    .edges
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("edge index out of range"))?;
+                Ok(HostValue::from_json(&json!(e)))
+            }
+            ("vertices" | "edges" | "polygons", "select" | "hide")
+            | ("edges", "use_seam" | "use_edge_sharp")
+            | ("edges" | "polygons", "use_freestyle_mark") => {
+                let vals = run.engine.foreach_get_ints(handle, &collection, &attr, 1)?;
+                let &v = vals
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("edge index out of range"))?;
+                Ok(HostValue::Bool(v != 0))
+            }
+            ("loops", "vertex_index" | "edge_index") => {
+                let mesh = run.engine.mesh_read(handle)?;
+                if idx >= mesh.corner_verts.len() {
+                    return Err(ShimError::range("loop index out of range"));
+                }
+                let v = if attr == "vertex_index" {
+                    mesh.corner_verts[idx]
+                } else {
+                    mesh.corner_edges.get(idx).copied().unwrap_or(0)
+                };
+                Ok(HostValue::Number(f64::from(v)))
+            }
+            _ => Err(ShimError::unsupported(format!(
+                "unsupported mesh element property '{collection}.{attr}'"
+            ))),
+        }
+    })
+}
+
+fn mesh_elem_set(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let collection = text(&args, 1)?;
+        let attr = text(&args, 2)?;
+        let index = number(&args, 3)?;
+        if !index.is_finite() || index.fract() != 0. || index < 0. {
+            return Err(ShimError::range("mesh element index out of range"));
+        }
+        let idx = index as usize;
+        let val = to_json(
+            args.get(4)
+                .ok_or_else(|| ShimError::value("missing value"))?,
+        )?;
+        let parse_floats = |expected: usize| -> Rna<Vec<f32>> {
+            let arr = val
+                .as_array()
+                .filter(|a| a.len() == expected)
+                .ok_or_else(|| ShimError::value(format!("expected {expected} numbers")))?;
+            arr.iter()
+                .map(|x| {
+                    x.as_f64()
+                        .filter(|n| n.is_finite())
+                        .map(|n| n as f32)
+                        .ok_or_else(|| ShimError::value("non-finite number"))
+                })
+                .collect()
+        };
+        run.touched = true;
+        if collection.starts_with("uv_layers.") {
+            let pair = parse_floats(2)?;
+            let mut vals = run
+                .engine
+                .foreach_get_floats(handle, &collection, "uv", 2)?;
+            let s = idx
+                .checked_mul(2)
+                .filter(|&s| s + 2 <= vals.len())
+                .ok_or_else(|| ShimError::range("UV index out of range"))?;
+            vals[s..s + 2].copy_from_slice(&pair);
+            run.engine
+                .foreach_set_floats(handle, &collection, "uv", &vals)?;
+            return Ok(HostValue::Undefined);
+        }
+        if let Some(attr_name) = collection.strip_prefix("attributes.") {
+            let info = run
+                .engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .find(|a| a.name == attr_name)
+                .ok_or_else(|| ShimError::missing(format!("attribute '{attr_name}'")))?;
+            if idx >= info.len {
+                return Err(ShimError::range("attribute element index out of range"));
+            }
+            match info.data_type {
+                "FLOAT_COLOR" | "BYTE_COLOR" => {
+                    let field = if attr == "color_srgb" {
+                        "color_srgb"
+                    } else {
+                        "color"
+                    };
+                    let item = parse_floats(4)?;
+                    let mut vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, field, 4)?;
+                    vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
+                    run.engine
+                        .foreach_set_floats(handle, &collection, field, &vals)?;
+                }
+                "FLOAT_VECTOR" => {
+                    let item = parse_floats(3)?;
+                    let mut vals =
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "vector", 3)?;
+                    vals[idx * 3..idx * 3 + 3].copy_from_slice(&item);
+                    run.engine
+                        .foreach_set_floats(handle, &collection, "vector", &vals)?;
+                }
+                "FLOAT2" => {
+                    let item = parse_floats(2)?;
+                    let mut vals =
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "vector", 2)?;
+                    vals[idx * 2..idx * 2 + 2].copy_from_slice(&item);
+                    run.engine
+                        .foreach_set_floats(handle, &collection, "vector", &vals)?;
+                }
+                "QUATERNION" => {
+                    let item = parse_floats(4)?;
+                    let mut vals =
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "value", 4)?;
+                    vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
+                    run.engine
+                        .foreach_set_floats(handle, &collection, "value", &vals)?;
+                }
+                "FLOAT" => {
+                    let f = val
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| ShimError::value("expected a finite number"))?
+                        as f32;
+                    let mut vals =
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "value", 1)?;
+                    vals[idx] = f;
+                    run.engine
+                        .foreach_set_floats(handle, &collection, "value", &vals)?;
+                }
+                "INT" => {
+                    let n = val
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| ShimError::value("expected an integer"))?;
+                    let mut vals = run
+                        .engine
+                        .foreach_get_ints(handle, &collection, "value", 1)?;
+                    vals[idx] = n;
+                    run.engine
+                        .foreach_set_ints(handle, &collection, "value", &vals)?;
+                }
+                "BOOLEAN" => {
+                    let b = val
+                        .as_bool()
+                        .map(i32::from)
+                        .or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
+                        .ok_or_else(|| ShimError::value("expected a boolean"))?;
+                    let mut vals = run
+                        .engine
+                        .foreach_get_ints(handle, &collection, "value", 1)?;
+                    vals[idx] = b;
+                    run.engine
+                        .foreach_set_ints(handle, &collection, "value", &vals)?;
+                }
+                other => return Err(ShimError::unsupported(format!("attribute type '{other}'"))),
+            }
+            return Ok(HostValue::Undefined);
+        }
+        match (collection.as_str(), attr.as_str()) {
+            ("vertices", "co" | "normal") => {
+                let item = parse_floats(3)?;
+                let mut vals = run
+                    .engine
+                    .foreach_get_floats(handle, "vertices", &attr, 3)?;
+                let s = idx
+                    .checked_mul(3)
+                    .filter(|&s| s + 3 <= vals.len())
+                    .ok_or_else(|| ShimError::range("vertex index out of range"))?;
+                vals[s..s + 3].copy_from_slice(&item);
+                run.engine
+                    .foreach_set_floats(handle, "vertices", &attr, &vals)?;
+            }
+            ("polygons", "material_index") => {
+                let n = val
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| ShimError::value("expected an integer"))?;
+                let mut vals =
+                    run.engine
+                        .foreach_get_ints(handle, "polygons", "material_index", 1)?;
+                let slot = vals
+                    .get_mut(idx)
+                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
+                *slot = n;
+                run.engine
+                    .foreach_set_ints(handle, "polygons", "material_index", &vals)?;
+            }
+            ("vertices" | "edges" | "polygons", "select")
+                if run.engine.active_object().is_some_and(|o| {
+                    run.object_mode(o) == "EDIT"
+                        && run.engine.ptr(o, "data").ok().flatten() == Some(handle)
+                }) =>
+            {
+                let selected = val
+                    .as_bool()
+                    .ok_or_else(|| ShimError::value("expected a boolean"))?;
+                let mesh = run.engine.bmesh_read(handle)?;
+                let mut state = run.engine.mesh_edit_selection(handle)?;
+                let domain = match collection.as_str() {
+                    "vertices" => 0,
+                    "edges" => 1,
+                    _ => 2,
+                };
+                state
+                    .select_element(&mesh, domain, idx, selected)
+                    .map_err(|e| ShimError::value(e.to_string()))?;
+                if domain == 0 && selected {
+                    state.reconcile(&mesh, 1);
+                }
+                run.engine.mesh_write_edit_selection(handle, &state)?;
+            }
+            ("vertices" | "edges" | "polygons", "select" | "hide")
+            | ("polygons", "use_smooth")
+            | ("edges", "use_seam" | "use_edge_sharp")
+            | ("edges" | "polygons", "use_freestyle_mark") => {
+                let b = val
+                    .as_bool()
+                    .map(i32::from)
+                    .or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
+                    .ok_or_else(|| ShimError::value("expected a boolean"))?;
+                let mut vals = run.engine.foreach_get_ints(handle, &collection, &attr, 1)?;
+                let slot = vals
+                    .get_mut(idx)
+                    .ok_or_else(|| ShimError::range("element index out of range"))?;
+                *slot = b;
+                run.engine
+                    .foreach_set_ints(handle, &collection, &attr, &vals)?;
+            }
+            _ => {
+                return Err(ShimError::read_only(format!("{collection}.{attr}")));
+            }
+        }
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn mesh_active_face(args: Vec<HostValue>) -> Host {
+    step("Mesh.polygons.active", |run| {
+        let h = run.refs.record(number(&args, 0)?)?;
+        if args.len() > 1 && !matches!(args.get(1), Some(HostValue::Undefined)) {
+            let n = number(&args, 1)?;
+            let mut state = run.engine.mesh_edit_selection(h)?;
+            state.active_face = if n == -1. {
+                None
+            } else if n.fract() == 0. && n >= 0. && (n as usize) < state.flags[2].len() {
+                Some(n as usize)
+            } else {
+                return Err(ShimError::range("active polygon index out of range"));
+            };
+            run.engine.mesh_write_edit_selection(h, &state)?;
+            run.touched = true;
+        }
+        Ok(HostValue::Number(
+            run.engine.mesh_active_face(h)?.map_or(-1., |i| i as f64),
+        ))
+    })
+}
+
+fn mesh_selection_history(args: Vec<HostValue>) -> Host {
+    step("Mesh.selection_history", |run| {
+        let h = run.refs.record(number(&args, 0)?)?;
+        let state = run.engine.mesh_edit_selection(h)?;
+        Ok(HostValue::from_json(&json!(state.history)))
+    })
+}
+
+fn mesh_history_step(args: Vec<HostValue>) -> Host {
+    step("mesh.select_next_item", |run| {
+        let h = run.engine.find(Kind::Object, &text(&args, 0)?)?;
+        if run.object_mode(h) != "EDIT" {
+            return Ok(HostValue::Bool(false));
+        }
+        let mesh = run.engine.bmesh_read(h)?;
+        let mut state = run.engine.mesh_edit_selection(h)?;
+        let changed = state.step_history(
+            &mesh,
+            matches!(args.get(1), Some(HostValue::Bool(true))),
+            run.engine.mesh_select_mode()?,
+        );
+        if changed {
+            run.engine.mesh_write_edit_selection(h, &state)?;
+            run.touched = true;
+        }
+        Ok(HostValue::Bool(changed))
+    })
+}
+
+fn uv_flag(args: Vec<HostValue>) -> Host {
+    step("MeshUVLoop", |run| {
+        let mesh = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        if !name.starts_with(".pn.")
+            && !matches!(name.as_str(), ".uv_select_vert" | ".uv_select_edge")
+        {
+            return Err(ShimError::value("invalid UV loop flag"));
+        }
+        let index = number(&args, 2)?;
+        let count = mesh_count(run, mesh, "loops")?;
+        if index < 0. || index.fract() != 0. || index >= count as f64 {
+            return Err(ShimError::range("UV loop index out of range"));
+        }
+        let col = format!("attributes.{name}");
+        let mut values = match run.engine.foreach_get_ints(mesh, &col, "value", 1) {
+            Ok(values) => values,
+            Err(e) => {
+                if run
+                    .engine
+                    .mesh_attributes(mesh)?
+                    .iter()
+                    .all(|a| a.name != name)
+                {
+                    vec![0; count]
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        let i = index as usize;
+        if let Some(HostValue::Bool(on)) = args.get(3) {
+            values[i] = i32::from(*on);
+            run.engine.mesh_attribute_set(
+                mesh,
+                &name,
+                MeshAttributeDomain::Corner,
+                MeshAttributeType::Bool,
+                MeshAttributeValues::Ints(&values),
+            )?;
+            run.touched = true;
+        }
+        Ok(HostValue::Bool(values[i] != 0))
+    })
+}
+
+/// A mesh's attributes as `[name, domain, type, elements]`, in stored order.
+fn mesh_attributes(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::array(
+            run.engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .map(|attribute| {
+                    HostValue::array([
+                        HostValue::from(attribute.name),
+                        HostValue::from(attribute.domain),
+                        HostValue::from(attribute.data_type),
+                        HostValue::Number(attribute.len as f64),
+                    ])
+                }),
+        ))
+    })
+}
+
+/// `Mesh.attributes.new(name, type, domain)`, and the UV map and colour attribute forms of it:
+/// a new attribute under a name no other has, holding Blender's default for its type (a
+/// colour white, a rotation none, anything else zero) or, for a UV map made with `do_init`,
+/// the active UV map's coordinates. Returns the name it got.
+fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
+    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        let type_name = text(&args, 2)?;
+        let domain_name = text(&args, 3)?;
+        let copy_active_uv = matches!(args.get(4), Some(HostValue::Bool(true)));
+        if name.is_empty() {
+            return Err(ShimError::value("an attribute needs a name"));
+        }
+        let ty = MeshAttributeType::from_name(&type_name).ok_or_else(|| {
+            ShimError::value(format!(
+                "attribute type '{type_name}' is not one this engine creates: BOOLEAN, INT, FLOAT, FLOAT2, FLOAT_VECTOR, FLOAT_COLOR, BYTE_COLOR or QUATERNION"
+            ))
+        })?;
+        let domain = MeshAttributeDomain::from_name(&domain_name).ok_or_else(|| {
+            ShimError::value(format!(
+                "attribute domain '{domain_name}' is not POINT, EDGE, FACE or CORNER"
+            ))
+        })?;
+        let existing = run.engine.mesh_attributes(handle)?;
+        if type_name == "FLOAT2"
+            && domain_name == "CORNER"
+            && existing
+                .iter()
+                .filter(|a| a.data_type == "FLOAT2" && a.domain == "CORNER")
+                .count()
+                >= 8
+        {
+            return Err(ShimError::value("a mesh holds at most 8 UV maps"));
+        }
+        let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
+        let name = unique_attribute_name(&taken, &name);
+        let mesh = run.engine.mesh_read(handle)?;
+        let elements = match domain {
+            MeshAttributeDomain::Point => mesh.positions.len(),
+            MeshAttributeDomain::Edge => mesh.edges.len(),
+            MeshAttributeDomain::Face => mesh.face_count(),
+            MeshAttributeDomain::Corner => mesh.corner_verts.len(),
+        };
+        let count = elements
+            .checked_mul(ty.width())
+            .ok_or_else(|| ShimError::range("attribute too large"))?;
+        run.touched = true;
+        match ty {
+            MeshAttributeType::Bool | MeshAttributeType::Int => run.engine.mesh_attribute_set(
+                handle,
+                &name,
+                domain,
+                ty,
+                MeshAttributeValues::Ints(&vec![0; count]),
+            )?,
+            MeshAttributeType::ByteColor => run.engine.mesh_attribute_set(
+                handle,
+                &name,
+                domain,
+                ty,
+                MeshAttributeValues::Bytes(&vec![255; count]),
+            )?,
+            _ => {
+                let values: Vec<f32> = match ty {
+                    MeshAttributeType::FloatColor => vec![1.; count],
+                    MeshAttributeType::Quaternion => [1., 0., 0., 0.]
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(count)
+                        .collect(),
+                    MeshAttributeType::Float2 if copy_active_uv && mesh.uvs.len() == elements => {
+                        mesh.uvs.iter().flatten().copied().collect()
+                    }
+                    _ => vec![0.; count],
+                };
+                run.engine.mesh_attribute_set(
+                    handle,
+                    &name,
+                    domain,
+                    ty,
+                    MeshAttributeValues::Floats(&values),
+                )?
+            }
+        }
+        Ok(HostValue::from(name))
+    })
+}
+
+/// `Mesh.attributes.remove(attribute)` (and `color_attributes` / `vertex_colors` / `uv_layers`):
+/// removes a custom attribute from the mesh by name.
+fn mesh_attribute_remove(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        run.touched = true;
+        run.engine.mesh_attribute_remove(handle, &name)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// `mesh.from_pydata(vertices, edges, faces)`, as flat columns.
+fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
+    step("from_pydata", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let positions = floats(typed(args.get(1))?);
+        let corners = ints(typed(args.get(2))?);
+        let sizes = ints(typed(args.get(3))?);
+        let edges = ints(typed(args.get(4))?);
+        if positions.iter().any(|v| !v.is_finite()) {
+            return Err(ShimError::value(
+                "from_pydata(): non-finite vertex position",
+            ));
+        }
+        let vertices = positions.len() / 3;
+        let inside = |index: &i32| *index >= 0 && (*index as usize) < vertices;
+        if !corners.iter().all(inside) || !edges.iter().all(inside) {
+            return Err(ShimError::value(
+                "from_pydata(): a face or edge names a vertex outside vertices",
+            ));
+        }
+        let mut face_offsets = Vec::with_capacity(sizes.len() + 1);
+        if !sizes.is_empty() {
+            let mut offset = 0i32;
+            face_offsets.push(offset);
+            for size in &sizes {
+                offset = offset
+                    .checked_add(*size)
+                    .filter(|_| *size >= 3)
+                    .ok_or_else(|| ShimError::value("from_pydata(): invalid face sizes"))?;
+                face_offsets.push(offset);
+            }
+            if offset as usize != corners.len() {
+                return Err(ShimError::value(
+                    "from_pydata(): the faces do not account for their corners",
+                ));
+            }
+        }
+        let mut edges = edges.as_chunks::<2>().0.to_vec();
+        let key = |a: i32, b: i32| [a.min(b), a.max(b)];
+        let mut seen: std::collections::HashSet<_> =
+            edges.iter().map(|&[a, b]| key(a, b)).collect();
+        let existing = edges.len();
+        for range in face_offsets.windows(2) {
+            let face = &corners[range[0] as usize..range[1] as usize];
+            let mut prev = face[face.len() - 1];
+            for &vert in face {
+                let edge = key(prev, vert);
+                if prev != vert && seen.insert(edge) {
+                    edges.push(edge);
+                }
+                prev = vert;
+            }
+        }
+        // Blender partitions newly generated edges by the low endpoint on large meshes.
+        if sizes.len() >= 1000 {
+            let threads = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8);
+            let mask = (1_usize << threads.ilog2()) - 1;
+            if mask != 0 {
+                edges[existing..].sort_by_key(|e| e[0] as usize & mask);
+            }
+        }
+        let geometry = MeshGeometry {
+            positions: positions.as_chunks::<3>().0.to_vec(),
+            edges,
+            face_offsets,
+            corner_verts: corners,
+            sharp_face: if matches!(args.get(5), Some(HostValue::Bool(false))) {
+                Vec::new()
+            } else {
+                vec![true; sizes.len()]
+            },
+            ..MeshGeometry::default()
+        };
+        run.engine.mesh_replace_from_pydata(handle, &geometry)?;
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// `D.meshes.new_from_object(object, preserve_all_data_layers=False, depsgraph=None)`.
+fn mesh_new_from_object(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let object = run.refs.record(number(&args, 0)?)?;
+        let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let mut warnings = Vec::new();
+        let mut materials = Vec::new();
+        let mesh = run
+            .engine
+            .object_polygon_mesh_and_slots(object, evaluated, &mut warnings, Some(&mut materials))?
+            .ok_or_else(|| ShimError::value("Object has no mesh geometry"))?;
+        let object_name = run.engine.value(object)?.id_name().to_owned();
+        let name = if mesh.name.is_empty() {
+            &object_name
+        } else {
+            &mesh.name
+        };
+        let new_mesh = run
+            .engine
+            .mesh_from_polygon_result(name, &mesh, &materials)?;
+        run.touched = true;
+        mesh_warnings(run, warnings);
+        Ok(wrap_record(run, new_mesh))
+    })
+}
+
+pub(super) fn mesh_warnings(run: &mut Run<'_>, warnings: Vec<String>) {
+    for warning in warnings {
+        if run.warnings.len() < 20 && !run.warnings.contains(&warning) {
+            run.warnings.push(warning);
+        }
+    }
+}
+
+fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
+    step("Object.to_mesh", |run| {
+        let object = run.refs.record(number(&args, 0)?)?;
+        let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let mut warnings = Vec::new();
+        let mut slots = Vec::new();
+        let mesh = run.engine.object_polygon_mesh_and_slots(
+            object,
+            evaluated,
+            &mut warnings,
+            Some(&mut slots),
+        )?;
+        mesh_warnings(run, warnings);
+        let Some(mesh) = mesh else {
+            return Ok(HostValue::from_json(&Value::Null));
+        };
+        let materials: Vec<_> = slots
+            .into_iter()
+            .map(|slot| slot.map(|mat| run.refs.intern(RnaRef::Record(mat))))
+            .collect();
+        let uvs: Vec<_> = mesh
+            .uv_maps
+            .iter()
+            .map(|a| json!([a.name, a.values.as_ref()]))
+            .collect();
+        let rest_position = if evaluated
+            && run.engine.value(object)?.int("modifier_flag") & 1 != 0
+            && run.engine.value(object)?.int("type") == 1
+        {
+            let original = run.engine.mesh_read(object)?;
+            if original.corner_verts == mesh.corner_verts
+                && original.face_offsets == mesh.face_offsets
+                && original.positions.len() == mesh.positions.len()
+            {
+                Some(original.positions)
+            } else {
+                let warning = format!(
+                    "Object '{}': evaluation cannot yet propagate rest_position through topology-changing modifiers",
+                    run.engine.value(object)?.id_name()
+                );
+                mesh_warnings(run, vec![warning]);
+                None
+            }
+        } else {
+            None
+        };
+        let authored = run.engine.document().mesh(mesh.old).ok().filter(|source| {
+            source.positions.len() == mesh.positions.len()
+                && source.edges == mesh.edges
+                && source.corner_verts == mesh.corner_verts
+                && source.face_offsets == mesh.face_offsets
+        });
+        let mut attrs = Vec::new();
+        if let Some(authoring_mesh) = &authored {
+            use ba_blend::mesh::AttributeValues;
+            for attr in run.engine.document().generic_attributes(authoring_mesh)?.0 {
+                if matches!(
+                    attr.name.as_str(),
+                    "sharp_edge" | "sharp_face" | "material_index" | "custom_normal"
+                ) {
+                    continue;
+                }
+                let (ty, values) = match attr.values {
+                    AttributeValues::Bool(v) => ("BOOLEAN", json!(v)),
+                    AttributeValues::Int(v) => ("INT", json!(v)),
+                    AttributeValues::Float(v) => ("FLOAT", json!(v)),
+                    AttributeValues::Vector(v) => ("FLOAT_VECTOR", json!(v)),
+                };
+                attrs.push(json!([attr.name, ty, attr.domain.as_str(), values]));
+            }
+        }
+        for a in &mesh.float2_attributes {
+            if a.domain != ba_blend::mesh::MeshDomain::Corner {
+                attrs.push(json!([
+                    a.name,
+                    "FLOAT2",
+                    a.domain.as_str(),
+                    a.values.as_ref()
+                ]));
+            }
+        }
+        for a in &mesh.colors {
+            attrs.push(json!([a.name, "FLOAT_COLOR", a.domain.as_str(), a.values]));
+        }
+        let active_uv = authored
+            .as_ref()
+            .and_then(|m| run.engine.document().get(m.old))
+            .map(|m| m.string("active_uv_map_attribute"))
+            .filter(|n| !n.is_empty());
+        let custom_normals = mesh
+            .custom_normals
+            .as_ref()
+            .map(|_| ba_core::dom::api_mesh_normals(&mesh, "CORNER"))
+            .transpose()?;
+        let name = if mesh.name.is_empty() {
+            run.engine.value(object)?.id_name()
+        } else {
+            &mesh.name
+        };
+        Ok(HostValue::from_json(&json!({
+            "name":name,"positions":mesh.positions,"edges":mesh.edges,"offsets":mesh.face_offsets,
+            "corners":mesh.corner_verts,"cornerEdges":mesh.corner_edges,"normals":mesh.normals,
+            "materials":materials,"materialIndices":mesh.material_indices,"sharpFaces":mesh.sharp_face,
+            "sharpEdges":mesh.sharp_edge,"uvs":uvs,"customNormals":custom_normals,
+            "weights":mesh.weights,"restPosition":rest_position,"attrs":attrs,"activeUV":active_uv
+        })))
+    })
+}
+
+fn ob_bound_box_fn(args: Vec<HostValue>) -> Host {
+    step("Object", |run| {
+        let ob = run.refs.record(number(&args, 0)?)?;
+        let eval = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let bb = run.engine.object_bound_box(ob, eval)?;
+        Ok(HostValue::from_json(&json!(bb)))
+    })
+}
+
+fn ob_dimensions_fn(args: Vec<HostValue>) -> Host {
+    step("Object", |run| {
+        let ob = run.refs.record(number(&args, 0)?)?;
+        let eval = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let dim = run.engine.object_dimensions(ob, eval)?;
+        Ok(HostValue::from_json(&json!(dim)))
+    })
+}
+
+fn ray_vector(v: Option<&HostValue>) -> Rna<[f32; 3]> {
+    let data = to_json(v.ok_or_else(|| ShimError::value("expected [x, y, z]"))?)?;
+    let values = data
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| ShimError::value("expected [x, y, z]"))?;
+    let mut result = [0.0; 3];
+    for (dst, v) in result.iter_mut().zip(values) {
+        *dst = v
+            .as_f64()
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| ShimError::value("expected finite vector components"))?;
+    }
+    Ok(result)
+}
+
+fn ray_distance(v: Option<&HostValue>) -> Rna<f32> {
+    match v {
+        None | Some(HostValue::Undefined) => Ok(f32::MAX / 2.0),
+        Some(HostValue::Number(d)) if d.is_finite() && *d >= 0.0 => {
+            Ok(d.min(f32::MAX as f64) as f32)
+        }
+        _ => Err(ShimError::value("distance expects a non-negative number")),
+    }
+}
+
+fn ob_ray_cast_fn(args: Vec<HostValue>) -> Host {
+    step("Object.ray_cast", |run| {
+        let ob = run.refs.record(number(&args, 0)?)?;
+        let origin = ray_vector(args.get(1))?;
+        let direction = ray_vector(args.get(2))?;
+        let distance = ray_distance(args.get(3))?;
+        let result = run
+            .engine
+            .object_ray_cast(ob, origin, direction, distance)?;
+        Ok(HostValue::from_json(&json!(result)))
+    })
+}
+
+fn ob_closest_fn(args: Vec<HostValue>) -> Host {
+    step("Object.closest_point_on_mesh", |run| {
+        let ob = run.refs.record(number(&args, 0)?)?;
+        let origin = ray_vector(args.get(1))?;
+        let distance = ray_distance(args.get(2))?;
+        let result = run.engine.object_closest_point(ob, origin, distance)?;
+        Ok(HostValue::from_json(&json!(result)))
+    })
+}
+
+fn scene_ray_cast_fn(args: Vec<HostValue>) -> Host {
+    step("Scene.ray_cast", |run| {
+        let scene = run.refs.record(number(&args, 0)?)?;
+        if run.engine.kind(scene)? != Kind::Scene {
+            return Err(ShimError::value("expected a Scene"));
+        }
+        let origin = ray_vector(args.get(1))?;
+        let direction = ray_vector(args.get(2))?;
+        let distance = ray_distance(args.get(3))?;
+        let layer = match reference_of(run, args.get(4))? {
+            Some(RnaRef::Record(layer)) => layer,
+            _ => run.engine.view_layer()?,
+        };
+        if run.engine.apidata_owner_handle(layer)? != scene {
+            return Err(ShimError::value("depsgraph does not belong to this scene"));
+        }
+        if let Some(hit) = run
+            .engine
+            .scene_ray_cast_layer(layer, origin, direction, distance)?
+        {
+            Ok(HostValue::array([
+                HostValue::Bool(true),
+                HostValue::from_json(&json!(hit.position)),
+                HostValue::from_json(&json!(hit.normal)),
+                HostValue::Number(f64::from(hit.polygon)),
+                wrap_record(run, hit.object),
+                HostValue::from_json(&json!(hit.matrix)),
+            ]))
+        } else {
+            Ok(HostValue::from_json(&json!([
+                false,
+                [0, 0, 0],
+                [0, 0, 0],
+                0,
+                null,
+                [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            ])))
+        }
+    })
+}
+
+fn vg_active_index_fn(args: Vec<HostValue>) -> Host {
+    step("VertexGroups", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let object = match reference {
+            RnaRef::Children(owner, _) => owner,
+            RnaRef::Record(h) => h,
+            _ => return Err(ShimError::invalid("expected vertex_groups")),
+        };
+        if args.len() <= 1 || matches!(args.get(1), Some(HostValue::Undefined)) {
+            return Ok(HostValue::Number(f64::from(
+                run.engine.vertex_group_active_index(object)?,
+            )));
+        }
+        let idx = number(&args, 1)?;
+        if !idx.is_finite() || idx.fract() != 0.0 {
+            return Err(ShimError::value("active_index expects an integer"));
+        }
+        run.touched = true;
+        run.engine
+            .set_vertex_group_active_index(object, idx as i32)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn vg_index_fn(args: Vec<HostValue>) -> Host {
+    step("VertexGroup", |run| {
+        let vg = run.refs.record(number(&args, 0)?)?;
+        let (_, _, idx) = vg_owner_object(run, vg)?;
+        Ok(HostValue::Number(idx as f64))
+    })
+}
+
+fn vg_add_fn(args: Vec<HostValue>) -> Host {
+    step("VertexGroup", |run| {
+        let vg = run.refs.record(number(&args, 0)?)?;
+        let (obj, gname, _) = vg_owner_object(run, vg)?;
+        let idx_json = to_json(
+            args.get(1)
+                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
+        )?;
+        let arr = idx_json.as_array().ok_or_else(|| {
+            ShimError::rna_type("VertexGroup.add: index expects an array of integers")
+        })?;
+        let mut indices = Vec::with_capacity(arr.len());
+        for item in arr {
+            let i = item
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| ShimError::value("vertex index expects integer"))?;
+            indices.push(i);
+        }
+        let weight = number(&args, 2)? as f32;
+        if !weight.is_finite() {
+            return Err(ShimError::value("weight must be finite"));
+        }
+        let mode_str = text(&args, 3)?;
+        let mode = match mode_str.as_str() {
+            "REPLACE" => 0,
+            "ADD" => 1,
+            "SUBTRACT" => 2,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "invalid assign type '{mode_str}'"
+                )));
+            }
+        };
+        if indices.is_empty() {
+            return Ok(HostValue::Undefined);
+        }
+        let weights = vec![weight.clamp(0.0, 1.0); indices.len()];
+        run.touched = true;
+        run.engine
+            .vertex_group_assign(obj, &gname, &indices, &weights, mode)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn vg_remove_fn(args: Vec<HostValue>) -> Host {
+    step("VertexGroup", |run| {
+        let vg = run.refs.record(number(&args, 0)?)?;
+        let (obj, gname, _) = vg_owner_object(run, vg)?;
+        let idx_json = to_json(
+            args.get(1)
+                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
+        )?;
+        let arr = idx_json.as_array().ok_or_else(|| {
+            ShimError::value("VertexGroup.remove: index expects an array of integers")
+        })?;
+        let mut indices = Vec::with_capacity(arr.len());
+        for item in arr {
+            let i = item
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| ShimError::value("vertex index expects integer"))?;
+            indices.push(i);
+        }
+        if indices.is_empty() {
+            return Ok(HostValue::Undefined);
+        }
+        let zeros = vec![0.0_f32; indices.len()];
+        run.touched = true;
+        run.engine
+            .vertex_group_assign(obj, &gname, &indices, &zeros, 0)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn vg_weight_fn(args: Vec<HostValue>) -> Host {
+    step("VertexGroup", |run| {
+        let vg = run.refs.record(number(&args, 0)?)?;
+        let (obj, gname, _) = vg_owner_object(run, vg)?;
+        let v_idx = number(&args, 1)?;
+        if !v_idx.is_finite() || v_idx.fract() != 0.0 || v_idx < 0.0 {
+            return Err(ShimError::range("vertex index out of range"));
+        }
+        let weights = run.engine.mesh_vertex_group_weights(obj, &gname)?;
+        let Some(&w) = weights.get(v_idx as usize) else {
+            return Err(ShimError::range("vertex index out of range"));
+        };
+        Ok(HostValue::Number(f64::from(w)))
+    })
+}
+
+/// `mesh.<collection>.foreach_get/foreach_set(attribute, array)`: one typed column, in the
+/// program's own array. A direct call: the ordinary argument conversion would copy the array.
+fn mesh_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let fail = |cx: &mut HostCtx<'a>, error: &ShimError| {
+        let thrown = cx.error(&error.message);
+        let code = cx.string(error.kind);
+        let _ = cx.set(thrown, "code", code);
+        thrown
+    };
+    let name = |cx: &HostCtx<'a>, index: usize| cx.text(args.get(index)).map(|t| t.into_owned());
+    let (Some(id), Some(collection), Some(attribute), Some(kind)) =
+        (args.get(0).as_f64(), name(cx, 1), name(cx, 2), name(cx, 5))
+    else {
+        return Err(cx.error("foreach: expected (mesh, collection, attribute, array, write, kind)"));
+    };
+    let layout = match kind.as_str() {
+        "Float32Array" => Column::Float,
+        "Int32Array" | "Uint32Array" => Column::Int,
+        "Uint8Array" | "Uint8ClampedArray" => Column::Byte,
+        _ => {
+            return Err(fail(
+                cx,
+                &ShimError::value(
+                    "foreach: use a Float32Array, Int32Array, Uint32Array or Uint8Array",
+                ),
+            ));
+        }
+    };
+    let write = args.get(4).as_bool() == Some(true);
+    let Some(bytes) = cx.bytes_mut(args.get(3)) else {
+        return Err(fail(
+            cx,
+            &ShimError::value("foreach: expected a typed array"),
+        ));
+    };
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(ShimError::invalid("script.run cancelled"));
+        }
+        let handle = run.refs.record(id)?;
+        column(run, handle, &collection, &attribute, layout, write, bytes)
+    });
+    match outcome {
+        Some(Ok(())) => Ok(Val::undefined()),
+        Some(Err(mut error)) => {
+            let function = if write { "foreach_set" } else { "foreach_get" };
+            error.message = format!("{function}('{attribute}'): {}", error.message);
+            Err(fail(cx, &error))
+        }
+        None => Err(cx.error("foreach: the session is no longer serving this script")),
+    }
+}
+
+/// `name`, or the first `name.NNN` no attribute of the mesh has, as Blender names a new one.
+fn unique_attribute_name(taken: &[String], name: &str) -> String {
+    if !taken.iter().any(|other| other == name) {
+        return name.to_string();
+    }
+    let (base, start) = match name.rsplit_once('.') {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (base, digits.parse::<u64>().unwrap_or(0))
+        }
+        _ => (name, 0),
+    };
+    let mut number = start;
+    loop {
+        number += 1;
+        let candidate = format!("{base}.{number:03}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
+/// The elements of a mesh collection: vertices, edges, polygons or loops.
+fn mesh_count(run: &Run<'_>, handle: Handle, collection: &str) -> Rna<usize> {
+    let mesh = run.engine.mesh_read(handle)?;
+    Ok(match collection {
+        "vertices" => mesh.positions.len(),
+        "edges" => mesh.edges.len(),
+        "polygons" => mesh.face_count(),
+        "loops" => mesh.corner_verts.len(),
+        other => {
+            return Err(ShimError::unsupported(format!(
+                "unsupported mesh collection '{other}'"
+            )));
+        }
+    })
+}
+
+fn typed(value: Option<&HostValue>) -> Rna<&TypedArray> {
+    match value {
+        Some(HostValue::TypedArray(array)) => Ok(array),
+        _ => Err(ShimError::value(
+            "expected a typed array (e.g. new Float32Array([...]))",
+        )),
+    }
+}
+
+fn floats(array: &TypedArray) -> Vec<f32> {
+    array.with_bytes(float_column)
+}
+
+fn ints(array: &TypedArray) -> Vec<i32> {
+    array.with_bytes(int_column)
+}
+
+fn int_column(bytes: &[u8]) -> Vec<i32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
+        .collect()
+}
+
+/// One column of a mesh collection, read from or written into `bytes`: the program's own array,
+/// borrowed for the call.
+/// How a column's elements are laid out in the program's array.
+#[derive(Clone, Copy, PartialEq)]
+enum Column {
+    Float,
+    Int,
+    Byte,
+}
+
+fn column(
+    run: &mut Run<'_>,
+    handle: Handle,
+    collection: &str,
+    attribute: &str,
+    layout: Column,
+    write: bool,
+    bytes: &mut [u8],
+) -> Rna<()> {
+    let items = match layout {
+        Column::Byte => bytes.len(),
+        _ => bytes.len() / 4,
+    };
+    if write {
+        run.touched = true;
+        let selection_domain = match collection {
+            "vertices" => Some(0),
+            "edges" => Some(1),
+            "polygons" => Some(2),
+            _ => None,
+        };
+        if attribute == "select"
+            && layout != Column::Float
+            && let Some(domain) = selection_domain
+            && run.engine.active_object().is_some_and(|o| {
+                run.object_mode(o) == "EDIT"
+                    && run.engine.ptr(o, "data").ok().flatten() == Some(handle)
+            })
+        {
+            let mesh = run.engine.bmesh_read(handle)?;
+            let mut state = run.engine.mesh_edit_selection(handle)?;
+            let flags = &mut state.flags[domain];
+            if flags.len() != items {
+                return Err(ShimError::value(
+                    "selection buffer length does not match the mesh",
+                ));
+            }
+            if layout == Column::Byte {
+                for (flag, &v) in flags.iter_mut().zip(bytes.iter()) {
+                    *flag = i32::from(v != 0);
+                }
+            } else {
+                for (flag, &v) in flags.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *flag = i32::from(i32::from_le_bytes(v) != 0);
+                }
+            }
+            state.reconcile(&mesh, 1 << domain);
+            return run.engine.mesh_write_edit_selection(handle, &state);
+        }
+        return match layout {
+            Column::Float => {
+                let values = float_column(bytes);
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(ShimError::value("non-finite number"));
+                }
+                run.engine
+                    .foreach_set_floats(handle, collection, attribute, &values)
+            }
+            Column::Int => {
+                run.engine
+                    .foreach_set_ints(handle, collection, attribute, &int_column(bytes))
+            }
+            Column::Byte => {
+                let values: Vec<i32> = bytes.iter().map(|v| i32::from(*v)).collect();
+                run.engine
+                    .foreach_set_ints(handle, collection, attribute, &values)
+            }
+        };
+    }
+    let base = collection.split(['.', '[', ':']).next().unwrap_or("");
+    let count = match base {
+        "uv_layers" | "uv_layer" => mesh_count(run, handle, "loops")?,
+        "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
+        // An attribute holds one value for each element of its own domain.
+        "attributes" | "color_attributes" => {
+            let name = collection.split_once('.').map_or("", |(_, name)| name);
+            run.engine
+                .mesh_attributes(handle)?
+                .into_iter()
+                .find(|attribute| attribute.name == name)
+                .map_or(0, |attribute| attribute.len)
+        }
+        _ => 0,
+    };
+    if count == 0 && items == 0 && matches!(base, "vertices" | "edges" | "polygons" | "loops") {
+        // Validate the handle; an empty collection has nothing to read.
+        return Ok(());
+    }
+    let width = if count == 0 {
+        1
+    } else if !items.is_multiple_of(count) {
+        return Err(ShimError::value(format!(
+            "foreach_get('{attribute}'): the array holds {items} items, not a multiple of the collection's {count}"
+        )));
+    } else {
+        (items / count).max(1)
+    };
+    let short = |expected: usize| {
+        ShimError::value(format!(
+            "foreach_get('{attribute}'): expected an array of {expected} items, got {items}"
+        ))
+    };
+    if layout == Column::Float {
+        let values = run
+            .engine
+            .foreach_get_floats(handle, collection, attribute, width)?;
+        if values.len() != items {
+            return Err(short(values.len()));
+        }
+        for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&values) {
+            *slot = value.to_le_bytes();
+        }
+        return Ok(());
+    }
+    let values = run
+        .engine
+        .foreach_get_ints(handle, collection, attribute, width)?;
+    if values.len() != items {
+        return Err(short(values.len()));
+    }
+    if layout == Column::Byte {
+        for (slot, value) in bytes.iter_mut().zip(&values) {
+            *slot = *value as u8;
+        }
+    } else {
+        for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&values) {
+            *slot = value.to_le_bytes();
+        }
+    }
+    Ok(())
+}
+
+fn vg_owner_object(run: &Run<'_>, vg: Handle) -> Rna<(Handle, String, usize)> {
+    let gname = run.engine.value(vg)?.string("name").to_owned();
+    let owner_old = vg.owner();
+    let obj = run
+        .engine
+        .items(Kind::Object)
+        .into_iter()
+        .find(|&ob| {
+            ob.old() == owner_old
+                || run
+                    .engine
+                    .value(ob)
+                    .ok()
+                    .and_then(|v| v.follow("data"))
+                    .is_some_and(|d| d.old() == owner_old)
+        })
+        .ok_or_else(|| ShimError::missing("owning object of vertex group not found"))?;
+    let names = run.engine.mesh_vertex_group_names(obj)?;
+    let idx = names
+        .iter()
+        .position(|n| n == &gname)
+        .ok_or_else(|| ShimError::removed("vertex group removed"))?;
+    Ok((obj, gname, idx))
+}

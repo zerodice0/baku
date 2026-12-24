@@ -175,7 +175,8 @@ impl Mesh {
             return Ok(());
         }
 
-        let mut degree = vec![0usize; self.positions.len()];
+        let original_verts=self.positions.len();
+        let mut degree = vec![0usize; original_verts];
         for &v in selected.iter().flatten() {
             degree[v] += 1;
         }
@@ -418,7 +419,12 @@ impl Mesh {
             self.faces.push(face);
             self.attrs.push_face(&f_attr, &c_attr);
         }
-        self.cap_corners(&owner, profile.segments, profile.curve)
+        self.cap_corners(&owner, profile.segments, profile.curve)?;
+        if let Some(selection)=self.attrs.point_attrs.iter_mut().find(|a| a.name==".select_vert") {
+            selection.values[..original_verts].fill(attrs::AttrElem::Bool(false));
+            selection.values[original_verts..].fill(attrs::AttrElem::Bool(true));
+        }
+        Ok(())
     }
 
     /// Fill closed corner loops around beveled vertices with smooth curved VMesh

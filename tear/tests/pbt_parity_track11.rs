@@ -370,7 +370,7 @@ mod cases {
         use super::super::super::*;
         use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
         use mesh_nodes::{Attr, Data, Domain, Geo, Instances, Storage, SurfaceTree};
-        use nodes_mesh::{Field, Scalar};
+        use nodes_mesh::{Field, ProximityOutput, Scalar, SurfaceOutput};
         use std::collections::HashMap;
         use std::rc::Rc;
 
@@ -569,19 +569,20 @@ mod cases {
                     positions: queries.clone(),
                     ..Geo::default()
                 };
+                let target = Rc::new(target);
                 let tree = Rc::new(
-                    SurfaceTree::from_triangles(target.positions.clone(), tris.clone())
+                    SurfaceTree::from_triangles(target.clone(), tris.clone())
                         .context("surface tree")?,
                 );
                 let position = Rc::new(Field::Proximity {
                     tree: Some(tree.clone()),
                     position: Rc::new(Field::Position),
-                    distance: false,
+                    output: ProximityOutput::Position,
                 });
                 let distance = Rc::new(Field::Proximity {
                     tree: Some(tree),
                     position: Rc::new(Field::Position),
-                    distance: true,
+                    output: ProximityOutput::Distance,
                 });
                 let got_pos =
                     nodes_mesh::evaluate_field(&query_geo, Domain::Point, &position, &mut {
@@ -688,16 +689,25 @@ mod cases {
                     positions: queries.clone(),
                     ..Geo::default()
                 };
+                let target = Rc::new(target);
                 let tree = Rc::new(
-                    SurfaceTree::from_triangles(target.positions.clone(), tris.clone())
+                    SurfaceTree::from_triangles(target.clone(), tris.clone())
                         .context("surface tree")?,
                 );
-                let field = Rc::new(Field::SampleNearestSurface {
+                let mut budget = usize::MAX;
+                let values = nodes_mesh::evaluate_field(
+                    &target,
+                    Domain::Corner,
+                    &Rc::new(Field::Normal),
+                    &mut budget,
+                )?;
+                let corners = (0..tris.len()).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+                let field = Rc::new(Field::SampleSurface {
                     tree,
-                    target: Rc::new(target.clone()),
-                    value: Rc::new(Field::Normal),
-                    domain: Domain::Point,
+                    corners: Some(Rc::new(corners)),
+                    output: SurfaceOutput::Attribute(values, false),
                     position: Rc::new(Field::Position),
+                    ray: None,
                 });
                 let got = nodes_mesh::evaluate_field(&query_geo, Domain::Point, &field, &mut {
                     usize::MAX
@@ -1165,6 +1175,9 @@ mod cases {
                 let mut synthetic = nodes_mesh::Synthetic::default();
                 synthetic.trees.insert(10, g.tree(10));
                 synthetic.storage.insert((mix_old, "data_type"), 1);
+                synthetic.storage.insert((mix_old, "factor_mode"), 0);
+                synthetic.storage.insert((mix_old, "clamp_factor"), 1);
+                synthetic.storage.insert((mix_old, "clamp_result"), 0);
                 let geo = Geo {
                     positions: vec![input_vertex],
                     ..Geo::default()
@@ -2417,12 +2430,22 @@ mod cases {
                         ]
                     })
                     .collect();
+                let source_id = (seed % 2 == 0).then_some(99);
                 let src = Geo {
                     positions: src_positions.clone(),
                     edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
                     corner_verts: vec![0, 1, 2, 3],
                     corner_edges: vec![0, 1, 2, 3],
                     face_offsets: vec![0, 4],
+                    attrs: source_id
+                        .map(|id| Attr {
+                            name: "id".into(),
+                            domain: Domain::Point,
+                            data: Data::Int(vec![id; 4]),
+                            storage: Storage::Single,
+                        })
+                        .into_iter()
+                        .collect(),
                     complete: true,
                     ..Geo::default()
                 };
@@ -2519,7 +2542,12 @@ mod cases {
                         let v = transforms[i].transform_point3(glam::Vec3::from_array(p));
                         want_pos.push(v.to_array());
                         want_w.push(w[i]);
-                        want_id.push(t_hash(&[task_id, vi as u32]) as i32);
+                        if n > 1 {
+                            let id = source_id.map_or(vi as u32, |id| id as u32);
+                            want_id.push(t_hash(&[task_id, id]) as i32);
+                        } else if let Some(id) = source_id {
+                            want_id.push(id);
+                        }
                     }
                 }
                 for i in 0..want_pos.len() {
@@ -2551,12 +2579,14 @@ mod cases {
                 for i in 0..n * 4 {
                     ensure!(wv[i] == want_w[i], "seed {seed} w {i}");
                 }
-                let ida = geo.attr("id").context("id attr")?;
-                let Data::Int(idv) = &ida.data else {
-                    panic!("id kind")
-                };
-                for i in 0..n * 4 {
-                    ensure!(idv[i] == want_id[i], "seed {seed} id {i}");
+                // Blender 5.3.1 copies the mesh ID layer unchanged for one task
+                // (or leaves it absent), and only hashes IDs for multiple tasks.
+                match (geo.attr("id"), want_id.is_empty()) {
+                    (None, true) => {}
+                    (Some(Attr { data: Data::Int(ids), .. }), false) => {
+                        ensure!(ids == &want_id, "seed {seed} ids");
+                    }
+                    _ => anyhow::bail!("seed {seed} unexpected id layer"),
                 }
                 geo.check()?;
             }

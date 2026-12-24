@@ -70,6 +70,35 @@ pub(super) fn layout(mut bytes: &[u8]) -> Option<u64> {
     }
 }
 
+/// Visit text metadata without decoding or allocating image channels.
+pub(crate) fn find_text<T>(mut bytes: &[u8], mut visit: impl FnMut(&str, &[u8]) -> Option<T>) -> Option<T> {
+    if word(&mut bytes)? != 0x01312f76 {
+        return None;
+    }
+    let flags = word(&mut bytes)?;
+    if flags & 255 != 2 {
+        return None;
+    }
+    loop {
+        let key = name(&mut bytes)?;
+        if key.is_empty() {
+            // Multipart headers use an additional empty name after the last part.
+            if flags & 0x1000 == 0 || *bytes.first()? == 0 {
+                return None;
+            }
+            continue;
+        }
+        let ty = name(&mut bytes)?;
+        let len = word(&mut bytes)? as usize;
+        let value = take(&mut bytes, len)?;
+        if ty == b"string" && let Ok(key) = std::str::from_utf8(key)
+            && let Some(result) = visit(key, value)
+        {
+            return Some(result);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

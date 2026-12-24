@@ -191,12 +191,13 @@ fn object_settings(
     o: &Value<'_>,
     lights: &Sets,
     shadows: &Sets,
+    holdouts: &HashSet<u64>,
 ) -> Option<ObjectLightSettings> {
     let visibility = o
         .field("visibility_flag")
         .or_else(|| o.field("restrictflag"))
         .map_or(0, |v| v.int(""));
-    let mut flags = ((visibility as u32) >> 9) & 3;
+    let mut flags = (((visibility as u32) >> 9) & 3) | u32::from(holdouts.contains(&o.old()));
     let pass = o.int("index").clamp(0, 32767) as u32;
     let mut spread = std::f32::consts::PI;
     let mut light_flags = 0u32;
@@ -347,6 +348,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     let objects: Vec<_> = file.ids("OB").collect();
     let lights = linking(&objects, "receiver_collection").unwrap_or_default();
     let shadows = linking(&objects, "blocker_collection").unwrap_or_default();
+    let holdouts = crate::blend_bridge::animation::layer_geometry::holdout_objects(file);
     let mut unique = HashMap::new();
     for o in &objects {
         *unique.entry(o.id_name()).or_insert(0usize) += 1;
@@ -356,7 +358,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         if name.is_empty() || unique[name] != 1 {
             continue;
         }
-        let Some(settings) = object_settings(&o, &lights, &shadows) else {
+        let Some(settings) = object_settings(&o, &lights, &shadows, &holdouts) else {
             continue;
         };
         data.extend((name.len() as u32).to_le_bytes());
@@ -381,8 +383,9 @@ pub(in crate::blend_bridge) fn sync_with_ids(
     let objects: Vec<_> = file.ids("OB").collect();
     let lights = linking(&objects, "receiver_collection").unwrap_or_default();
     let shadows = linking(&objects, "blocker_collection").unwrap_or_default();
+    let holdouts = crate::blend_bridge::animation::layer_geometry::holdout_objects(file);
     for o in objects {
-        let Some(settings) = object_settings(&o, &lights, &shadows) else {
+        let Some(settings) = object_settings(&o, &lights, &shadows, &holdouts) else {
             continue;
         };
         data.extend(object_id(o.old()));

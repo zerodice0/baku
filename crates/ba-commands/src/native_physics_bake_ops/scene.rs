@@ -473,17 +473,135 @@ fn remove_intermediate_keys(
     Ok(())
 }
 
+struct HoldingPose {
+    location: [f32; 3],
+    rotation: [f32; 4],
+    channels: [u8; 2],
+}
+
+fn holding_pose(
+    engine: &NativeEngine,
+    handle: Handle,
+    mode: &str,
+    first: i64,
+) -> Result<HoldingPose> {
+    let raw = engine.value(handle)?;
+    let rotation = rotation_path(mode);
+    let width = rotation_channels(mode);
+    let mut pose = HoldingPose {
+        location: raw.floats("loc"),
+        rotation: match mode {
+            "QUATERNION" => raw.floats("quat"),
+            "AXIS_ANGLE" => {
+                let [x, y, z] = raw.floats("rotAxis");
+                [raw.float("rotAngle"), x, y, z]
+            }
+            _ => {
+                let [x, y, z] = raw.floats("rot");
+                [x, y, z, 0.]
+            }
+        },
+        channels: [0b111, (1 << width) - 1],
+    };
+    if let Some(data) = ba_blend::rig::anim_data(raw)
+        && let Some(action) = raw
+            .follow("adt")
+            .and_then(|adt| adt.follow("action"))
+            .and_then(ba_blend::rig::action)
+    {
+        for curve in action
+            .fcurves
+            .iter()
+            .chain(action.slot_fcurves(data.slot_handle))
+        {
+            let channel = match curve.path() {
+                "location" => 0,
+                path if path == rotation => 1,
+                _ => continue,
+            };
+            if (0..4).contains(&curve.array_index)
+                && curve.keys().iter().any(|key| key.frame < first as f32)
+            {
+                pose.channels[channel] &= !(1 << curve.array_index);
+            }
+        }
+    }
+    for (path, values, channels) in [
+        ("location", &mut pose.location[..], pose.channels[0]),
+        (rotation, &mut pose.rotation[..width], pose.channels[1]),
+    ] {
+        if channels != 0
+            && let Some(animated) = engine.animated_values(handle, path, values.len())?
+        {
+            for (value, sample) in values.iter_mut().zip(animated) {
+                if let Some(sample) = sample {
+                    *value = sample;
+                }
+            }
+        }
+    }
+    Ok(pose)
+}
+
+fn write_holding_keys(
+    engine: &mut NativeEngine,
+    name: &str,
+    mode: &str,
+    frame: i64,
+    pose: HoldingPose,
+) -> Result<()> {
+    if pose.channels == [0, 0] {
+        return Ok(());
+    }
+    let rotation = rotation_path(mode);
+    let handle = object(engine, name)?;
+    for (path, values, channels) in [
+        ("location", &pose.location[..], pose.channels[0]),
+        (
+            rotation,
+            &pose.rotation[..rotation_channels(mode)],
+            pose.channels[1],
+        ),
+    ] {
+        if channels == 0 {
+            continue;
+        }
+        set_pose(engine, name, path, values)?;
+        for index in 0..values.len() {
+            if channels & (1 << index) != 0 {
+                engine.keyframe_insert(handle, path, index as i32, Some(frame as f64))?;
+            }
+        }
+    }
+    let mut patches = engine.field_edits();
+    shape_keys_matching(
+        engine,
+        &mut patches,
+        name,
+        KeyShape::Linear(&[frame]),
+        |path, index| {
+            (0..4).contains(&index)
+                && ((path == "location" && pose.channels[0] & (1 << index) != 0)
+                    || (path == rotation && pose.channels[1] & (1 << index) != 0))
+        },
+    )?;
+    engine.apply_fields(patches)?;
+    Ok(())
+}
+
 /// Write location and rotation keys for `objects` from world matrices sampled at `frames`.
 ///
 /// Keys are in parent space and in each object's rotation mode; Euler angles stay continuous
 /// and quaternions keep their sign from one key to the next. `world` holds one matrix per
 /// frame for every keyed object and for every parent that is not itself keyed in `world`
-/// (those are evaluated here). Returns `keys_inserted`, `keyed` and `keyed_frames`.
+/// (those are evaluated here). An optional holding frame retains the pre-bake pose on channels
+/// with no earlier key. `keys_inserted`, `keyed` and `keyed_frames` count the requested samples.
 pub(crate) fn write_transform_keys(
     engine: &mut NativeEngine,
     objects: &[String],
     frames: &[i64],
     world: &BTreeMap<String, Vec<M4>>,
+    hold: Option<i64>,
 ) -> Result<Value> {
     if frames.is_empty() || frames.windows(2).any(|w| w[0] >= w[1]) {
         return Err(internal("Expected increasing transform samples"));
@@ -570,6 +688,20 @@ pub(crate) fn write_transform_keys(
             .or_else(|| evaluated[position].get(object_name).copied())
     };
 
+    let mut holding = if let Some(frame) = hold {
+        let poses = at_frames(engine, &[frame], |engine, _| {
+            tracks
+                .iter()
+                .map(|track| {
+                    holding_pose(engine, object(engine, &track.name)?, &track.mode, frames[0])
+                })
+                .collect::<Result<Vec<_>>>()
+        })?
+        .remove(0);
+        Some((frame, poses.into_iter()))
+    } else {
+        None
+    };
     let mut keyed = Vec::with_capacity(tracks.len());
     let mut keys_inserted = 0usize;
     for track in &tracks {
@@ -655,6 +787,9 @@ pub(crate) fn write_transform_keys(
             };
             poses.push((location.map(|value| value as f32), rotation));
         }
+        if let Some((frame, holding)) = &mut holding {
+            write_holding_keys(engine, &track.name, &track.mode, *frame, holding.next().unwrap())?;
+        }
         for (&frame, (location, rotation)) in frames.iter().zip(&poses) {
             for (path, values) in [("location", &location[..]), (rotation_path, &rotation[..])] {
                 set_pose(engine, &track.name, path, values)?;
@@ -739,6 +874,18 @@ pub(crate) fn shape_keys(
     paths: &[&str],
     shape: KeyShape<'_>,
 ) -> Result<usize> {
+    shape_keys_matching(engine, patches, object_name, shape, |path, _| {
+        paths.contains(&path)
+    })
+}
+
+fn shape_keys_matching(
+    engine: &NativeEngine,
+    patches: &mut ba_core::dom::FieldEdits,
+    object_name: &str,
+    shape: KeyShape<'_>,
+    include: impl Fn(&str, i32) -> bool,
+) -> Result<usize> {
     const INT_VALUES: i64 = 1 << 11;
     const DISCRETE_VALUES: i64 = 1 << 12;
     let read =
@@ -756,7 +903,7 @@ pub(crate) fn shape_keys(
     let channels = decoded.fcurves.iter().chain(decoded.slot_fcurves(slot));
     let mut found = 0;
     for channel in channels {
-        if !paths.contains(&channel.path()) {
+        if !include(channel.path(), channel.array_index) {
             continue;
         }
         let curve = action
@@ -846,7 +993,8 @@ mod tests {
             })
             .collect();
         let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
-        let report = write_transform_keys(&mut engine, &["Cube".into()], &frames, &world).unwrap();
+        let report =
+            write_transform_keys(&mut engine, &["Cube".into()], &frames, &world, None).unwrap();
         assert_eq!(report["keys_inserted"], 24);
         assert_eq!(report["keyed_frames"], 4);
         assert_eq!(report["keyed"][0]["channels"], 6);
@@ -908,7 +1056,7 @@ mod tests {
             "Cube".to_string(),
             vec![place(1., 0., 0.), place(5., 0., 8.)],
         )]);
-        write_transform_keys(&mut engine, &["Cube".into()], &[1, 5], &world).unwrap();
+        write_transform_keys(&mut engine, &["Cube".into()], &[1, 5], &world, None).unwrap();
         // Between two keys an eased curve lags behind the straight line.
         let eased = world_matrices(&mut engine, &["Cube".into()], &[2]).unwrap()[0]["Cube"];
         assert!(eased[0][3] < 1.9, "{}", eased[0][3]);
@@ -1031,7 +1179,7 @@ mod tests {
                 })
                 .collect();
             let world = BTreeMap::from([("Cube".to_string(), rows.clone())]);
-            write_transform_keys(&mut engine, &["Cube".into()], &[4, 5, 6], &world).unwrap();
+            write_transform_keys(&mut engine, &["Cube".into()], &[4, 5, 6], &world, None).unwrap();
             let played = world_matrices(&mut engine, &["Cube".into()], &[4, 5, 6]).unwrap();
             for (row, played) in rows.iter().zip(&played) {
                 assert!(

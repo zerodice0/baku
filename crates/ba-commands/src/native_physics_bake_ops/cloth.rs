@@ -431,6 +431,37 @@ mod tests {
         engine.apply_fields(patches).unwrap();
     }
 
+    #[cfg(feature = "script")]
+    #[test]
+    fn bake_reader_accepts_a_script_authored_cloth_modifier() {
+        use crate::native_script_ops::{NoCommands, Session, handle_run};
+        let mut engine = testing::factory();
+        let dir = tempfile::tempdir().unwrap();
+        let config = Default::default();
+        let mut commands = NoCommands::new(dir.path(), &config);
+        handle_run(
+            &mut Session {
+                engine: &mut engine,
+                config: &config,
+                scratch_dir: dir.path(),
+                command_count: 1,
+                commands: &mut commands,
+                cancel: None,
+            },
+            &json!({"code": "bpy.ops.mesh.primitive_plane_add(); const plane = C.object; plane.name = 'Sheet'; const cloth = plane.modifiers.new('Cloth', 'CLOTH'); cloth.settings.mass = 0.45; cloth.collision_settings.distance_min = 0.025;"}),
+        ).unwrap();
+        let selected = sim::select(&engine, &[SHEET.into()], CLOTH, false, 10).unwrap();
+        let (fabric, settings, pin) = material(
+            &engine,
+            &selected.subjects[0],
+            0.01,
+            &parse_options(&Value::Null).unwrap(),
+        ).unwrap();
+        assert_eq!(fabric.kg_m2, 0.45);
+        assert!((settings.thickness - 0.035).abs() < 1e-6);
+        assert!(pin.is_empty());
+    }
+
     #[test]
     fn presets_are_the_solver_tables() {
         let mut session = testing::Session::new(testing::factory());

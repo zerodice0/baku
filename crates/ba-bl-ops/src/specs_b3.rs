@@ -408,6 +408,7 @@ pub const SPECS: &[OpSpec] = &[
         label: "Bake to Keyframes",
         description: "Bake rigid body transformations of selected objects to keyframes",
         options: &["REGISTER", "UNDO"],
+        dispatch: crate::OpDispatch::Host,
         props: &[
             PropSpec {
                 name: "frame_start",

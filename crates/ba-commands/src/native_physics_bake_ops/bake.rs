@@ -6,7 +6,7 @@
 //! `bake.clear` frees point caches in the document: it clears the baked state, removes the
 //! cache's frame files and undoes what a native bake switched off.
 
-use super::{NativeContext, cloth, fluid, registry, rigid, scene, softbody};
+use super::{NativeContext, cloth, fluid, particles, registry, rigid, scene, softbody};
 use ba_blend::Value as Sdna;
 use ba_core::dom::{Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
@@ -256,35 +256,35 @@ fn bake_solver(params: &Value) -> Result<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RigidSolver {
-    Auto,
+    Cpu,
     Bullet,
     Gpu,
 }
 
 fn parse_rigid_solver(params: &Value) -> Result<RigidSolver> {
     let raw = match params.get("solver") {
-        None | Some(Value::Null) => return Ok(RigidSolver::Auto),
+        None | Some(Value::Null) => return Ok(RigidSolver::Cpu),
         Some(Value::String(raw)) => raw.trim().to_ascii_uppercase(),
         Some(other) => {
             return Err(invalid(
                 format!("'solver' must be a string, got {other}"),
-                "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" or \"GPU\".",
+                "Use solver: \"AUTO\" or \"CPU\" for the authored world, or \"GPU\" for supported keyframe bakes.",
             )
             .with_details(json!({
-                "fix": {"param": "solver", "accepted": ["AUTO", "BULLET", "GPU"]}
+                "fix": {"param": "solver", "accepted": ["AUTO", "CPU", "GPU"]}
             })));
         }
     };
     match raw.as_str() {
-        "AUTO" => Ok(RigidSolver::Auto),
+        "AUTO" | "CPU" => Ok(RigidSolver::Cpu),
         "BULLET" => Ok(RigidSolver::Bullet),
         "GPU" => Ok(RigidSolver::Gpu),
         other => Err(invalid(
             format!("Unknown rigid-body solver '{other}'"),
-            "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" for Blender's Bullet cache, or \"GPU\" to require the GPU solver.",
+            "Use solver: \"AUTO\" or \"CPU\" for the authored world, or \"GPU\" for supported keyframe bakes.",
         )
         .with_details(json!({
-            "fix": {"param": "solver", "accepted": ["AUTO", "BULLET", "GPU"]}
+            "fix": {"param": "solver", "accepted": ["AUTO", "CPU", "GPU"]}
         }))),
     }
 }
@@ -476,20 +476,6 @@ fn objects_with_modifier(
     Ok(found)
 }
 
-/// Objects the filter selects that own a particle system.
-fn particle_objects(engine: &NativeEngine, filter: &[String]) -> Result<Vec<String>> {
-    Ok(scene::scene_objects(engine)?
-        .into_iter()
-        .filter(|(name, _)| filter.is_empty() || filter.contains(name))
-        .filter(|(_, object)| {
-            engine
-                .value(*object)
-                .is_ok_and(|value| value.ptr("particlesystem.first") != 0)
-        })
-        .map(|(name, _)| name)
-        .collect())
-}
-
 fn has_simulation(root: Sdna<'_>) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![root];
@@ -603,14 +589,14 @@ fn bake_rigid(
     if solver == RigidSolver::Bullet {
         return Err(super::state(
             "solver BULLET is not available: this build has no Bullet rigid-body engine",
-            "Use solver: \"GPU\" or \"AUTO\" with to_keyframes: true.",
+            "Use solver: \"AUTO\" or \"CPU\" for the authored world, or \"GPU\" for supported keyframe bakes.",
         )
-        .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "GPU"]}})));
+        .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "CPU", "GPU"]}})));
     }
-    if !to_keyframes {
+    if !to_keyframes && solver == RigidSolver::Gpu {
         return Err(super::state(
-            "Rigid-body bakes write keyframes and require to_keyframes: true",
-            "Pass to_keyframes: true, or use rigid.solve.",
+            "The GPU rigid-body bake requires to_keyframes: true",
+            "Use to_keyframes: true or use solver: \"CPU\" for an embedded simulation cache.",
         )
         .with_details(json!({"fix": {"param": "to_keyframes", "value": true}})));
     }
@@ -624,6 +610,9 @@ fn bake_rigid(
             "requested_objects": request.objects,
             "rigidbody_world_objects": rigid::world_objects(ctx.engine),
         })));
+    }
+    if solver == RigidSolver::Cpu {
+        return rigid::run_cpu(ctx, request, &keyed_objects, to_keyframes);
     }
     if !gpu_ready(ctx) {
         return Err(super::state(
@@ -748,24 +737,36 @@ fn bake_selected(
     if wants("rigidbody") && rigid::present(ctx.engine) {
         let owners = rigid::world_objects(ctx.engine);
         if request.objects.is_empty() || owners.iter().any(|name| request.objects.contains(name)) {
-            errors.push(
-                "RIGIDBODY: the rigid-body world bakes to keyframes; request kind: \"RIGIDBODY\" with to_keyframes: true"
-                    .into(),
-            );
+            let objects = rigid::active_bodies(ctx.engine, &[]);
+            if !objects.is_empty() {
+                match rigid::run_cpu(ctx, request, &objects, false) {
+                    Ok(mut result) => {
+                        if let Some(Value::Array(items)) = result.get_mut("baked").map(Value::take) {
+                            baked.extend(items);
+                        }
+                    }
+                    Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),
+                    Err(error) => errors.push(format!("RIGIDBODY: {}", error.message)),
+                }
+            }
         }
     }
     if wants("particle") {
-        for name in particle_objects(ctx.engine, &request.objects)? {
-            errors.push(format!(
-                "{name}: PARTICLE caches have no native solver and did not bake"
-            ));
-        }
+        let mut warnings = Vec::new();
+        particles::bake(ctx, request, &mut baked, &mut skipped, &mut errors, &mut warnings)?;
+        if !warnings.is_empty() { diagnostics.insert("warnings".into(), json!(warnings)); }
     }
     if types.contains(&"geometry_nodes") {
         for name in simulation_zone_objects(ctx.engine, &request.objects)? {
-            errors.push(format!(
-                "{name}: GEONODES simulation zones have no native solver and did not bake"
-            ));
+            let checkpoint = ctx.engine.checkpoint();
+            match super::simzone::native_bake(ctx, request, &name) {
+                Ok((rows, ignored)) => { baked.extend(rows); skipped.extend(ignored); }
+                Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),
+                Err(error) => {
+                    ctx.engine.restore(&checkpoint)?;
+                    errors.push(format!("{name}: Geometry Nodes bake: {}", error.message));
+                }
+            }
         }
     }
     if baked.is_empty() && skipped.is_empty() && !errors.is_empty() {
@@ -773,7 +774,7 @@ fn bake_selected(
             ErrorCode::BlenderError,
             format!("Nothing baked: {}", errors.join("; ")),
         )
-        .with_hint("Every matching simulation failed to bake; bake cloth and soft bodies with kind CLOTH or SOFT_BODY, rigid bodies with kind RIGIDBODY and to_keyframes: true, fluids with kind FLUID.")
+        .with_hint("Every matching simulation failed to bake; bake cloth and soft bodies with kind CLOTH or SOFT_BODY, rigid bodies with kind RIGIDBODY, fluids with kind FLUID.")
         .with_details(json!({"errors": errors, "frame_start": request.frame_start, "frame_end": request.frame_end})));
     }
     let total_frames: i64 = baked
@@ -1044,13 +1045,13 @@ fn cache_file_names(engine: &NativeEngine, cache: &Cache<'_>) -> Vec<PathBuf> {
 /// Frame files set aside for deletion. Dropping the value puts back every file that was not
 /// committed, so a command that fails later leaves the cache as it found it.
 #[derive(Default)]
-struct Removal {
+pub(super) struct Removal {
     /// The file's own path and where it waits.
     parked: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Removal {
-    fn park(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+    pub(super) fn park(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let folder = path.parent().unwrap_or(std::path::Path::new("."));
         let waiting = tempfile::Builder::new()
             .prefix(".ba-clear-")
@@ -1071,7 +1072,7 @@ impl Removal {
     }
 
     /// Delete the parked files, and each cache folder they leave empty.
-    fn commit(mut self) {
+    pub(super) fn commit(mut self) {
         let mut folders = Vec::new();
         for (path, waiting) in self.parked.drain(..) {
             let _ = std::fs::remove_file(waiting);
@@ -1193,11 +1194,17 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             }
         }
     }
+    let mut zones_cleared = 0;
     if types.contains(&"geometry_nodes") {
         for name in simulation_zone_objects(ctx.engine, &objects)? {
-            errors.push(format!(
-                "{name}: Geometry Nodes simulation caches have no native support and were not freed"
-            ));
+            let checkpoint = ctx.engine.checkpoint();
+            match super::simzone::native_clear(ctx, &name) {
+                Ok(count) => zones_cleared += count,
+                Err(error) => {
+                    ctx.engine.restore(&checkpoint)?;
+                    errors.push(format!("{name}: Geometry Nodes cache: {}", error.message));
+                }
+            }
         }
     }
     let stored = if undone.is_empty() {
@@ -1279,7 +1286,7 @@ pub fn handle_clear(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     removal.commit();
     Ok(json!({
         "caches": rows,
-        "cleared_count": freed.len(),
+        "cleared_count": freed.len() + zones_cleared,
         "remaining_baked_point_caches": remaining,
         "error_count": errors.len(),
         "errors": errors,
@@ -1456,7 +1463,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_request_reports_what_it_could_not_bake() {
+    fn parity_rigid_mixed_bake_respects_kind_filter() {
         let mut empty = Session::new(testing::factory());
         let params = json!({"frame_start": 1, "frame_end": 4});
         let result = empty.run("bake.physics", params.clone()).unwrap();
@@ -1466,15 +1473,12 @@ mod tests {
         assert_eq!(result["types"], json!(CACHE_TYPES));
         assert_eq!(result["total_frames"], 0);
 
-        // A rigid-body world only bakes to keyframes, so AUTO matches it and bakes nothing.
         let mut rigid = Session::new(testing::fixture("rigid"));
-        let error = rigid.run("bake.physics", json!({})).unwrap_err();
-        assert_eq!(error.code, ErrorCode::BlenderError);
-        assert!(
-            error.message.starts_with("Nothing baked: RIGIDBODY"),
-            "{}",
-            error.message
-        );
+        let result = rigid.run("bake.physics", params.clone()).unwrap();
+        testing::assert_contract("bake.physics", &params, &result);
+        assert_eq!(result["baked"][0]["kind"], "RIGIDBODY");
+        assert_eq!(result["baked"][0]["frame_count"], 4);
+        assert_eq!(result["errors"], json!([]));
         let filtered = rigid
             .run("bake.physics", json!({"kind": "PARTICLE"}))
             .unwrap();

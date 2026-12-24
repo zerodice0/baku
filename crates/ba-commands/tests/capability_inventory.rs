@@ -114,6 +114,47 @@ fn temp_root() -> std::path::PathBuf {
 // ---------------------------------------------------------------- 1. modelling
 
 #[test]
+fn stored_rna_fields_preserve_flags_ranges_and_pointer_users() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "teartest-plain-rna");
+        let out = s.ok("script.run", json!({"code": r#"
+            const camera = D.cameras.new("Stored Camera");
+            camera.show_safe_center = true;
+            camera.show_safe_areas = true;
+            camera.show_safe_areas = false;
+            camera.passepartout_alpha = 4;
+            const view = [camera.show_safe_center, camera.show_safe_areas, camera.passepartout_alpha];
+            const obj = D.objects.new('Mask Test', D.meshes.new('Mask Mesh'));
+            obj.lock_location = [true, false, false];
+            obj.lock_rotation = [false, true, false];
+            obj.lock_location[2] = true;
+            const mask = [Array.from(obj.lock_location), Array.from(obj.lock_rotation)];
+            const modifier = obj.modifiers.new("Proximity", "VERTEX_WEIGHT_PROXIMITY");
+            modifier.proximity_geometry = new Set(["EDGE", "FACE"]);
+            const flags = Array.from(modifier.proximity_geometry).sort();
+            const im = C.scene.render.image_settings;
+            im.use_exr_interleave = true;
+            const text = D.texts.new("Custom Shader Text");
+            const before = text.users;
+            camera.custom_shader = text;
+            const assigned = camera.custom_shader.name;
+            const during = text.users;
+            camera.custom_shader = null;
+            return {view, mask, flags, nested: im.use_exr_interleave,
+                    pointer: [assigned, during - before, text.users - before, camera.custom_shader]};
+        "#}));
+        assert_eq!(out["result"]["view"], json!([true, false, 1]));
+        assert_eq!(out["result"]["mask"], json!([[true, false, true], [false, true, false]]));
+        assert_eq!(out["result"]["flags"], json!(["EDGE", "FACE"]));
+        assert_eq!(out["result"]["nested"], json!(true));
+        assert_eq!(out["result"]["pointer"], json!(["Custom Shader Text", 1, 0, null]));
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("custom_shader"))));
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("show_safe_areas"))));
+    });
+}
+
+#[test]
 fn modelling_primitives_meshes_uv_modifiers_and_curves() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-cap-modelling");
@@ -248,7 +289,21 @@ fn modelling_primitives_meshes_uv_modifiers_and_curves() {
             C.scene.collection.objects.link(D.objects.new("Bezier", bezier));
             out.bezier = [spline.type, spline.bezier_points.length,
                           spline.bezier_points.get(1).co.toArray(),
-                          spline.bezier_points.get(0).handle_left_type];
+                          spline.bezier_points.get(0).handle_left_type,
+                          spline.calc_length()];
+            const poly = bezier.splines.new("POLY");
+            poly.points.add(2);
+            poly.points.foreach_set("co", [0,0,0,1, 3,0,0,1, 3,4,0,1]);
+            const open = poly.calc_length();
+            poly.use_cyclic_u = true;
+            out.perimeter = [open, poly.calc_length()];
+            bezier.splines.remove(poly);
+            const nurbs = bezier.splines.new("NURBS");
+            nurbs.points.add(3);
+            nurbs.points.foreach_set("co", [0,0,0,1, 0,1,0,1, 1,1,0,1, 1,0,0,1]);
+            nurbs.order_u = 4;
+            nurbs.use_endpoint_u = true;
+            out.nurbs = nurbs.calc_length();
             return out;
             "#,
         );
@@ -334,6 +389,9 @@ fn modelling_primitives_meshes_uv_modifiers_and_curves() {
         assert_eq!(number(&out["bezier"][1], "bezier points"), 3.0, "{out}");
         array_close(&out["bezier"][2], &[1.0, 1.0, 0.0], "bezier co");
         assert_eq!(text(&out["bezier"][3], "bezier handle"), "AUTO", "{out}");
+        close_to(&out["bezier"][4], 2.957616090774536, "stock Blender 5.3.1 Bézier length");
+        assert_eq!(out["perimeter"], json!([7, 12]), "{out}");
+        close_to(&out["nurbs"], 1.999358892440796, "stock Blender 5.3.1 endpoint NURBS length");
     });
 }
 
@@ -864,9 +922,8 @@ fn animation_nla_and_timeline_markers() {
         );
         assert_eq!(text(&out["cycle"][0], "modifier"), "CYCLES", "{out}");
         assert_eq!(number(&out["cycle"][1], "modifier count"), 1.0, "{out}");
-        // As in stock 5.3: modifiers.new tags nothing, so the evaluated action has no modifier
-        // yet and the frames evaluate the curve's last key.
-        array_close(&out["cycled"], &[5.0, 5.0, 5.0], "cycles modifier values");
+        // Stock Blender cycles by the 19-frame distance from the first key to the last.
+        array_close(&out["cycled"], &[9.5, 50.0 / 9.0, 10.0 / 9.0], "cycles modifier values");
         assert_eq!(number(&out["inserted"], "inserted keys"), 1.0, "{out}");
         assert_eq!(out["deleted"], json!(true), "{out}");
         assert_eq!(number(&out["left"], "keys left"), 0.0, "{out}");
@@ -1128,12 +1185,12 @@ fn geometry_nodes_modifier_evaluates() {
             const group = D.node_groups.new("Geo", "GeometryNodeTree");
             group.interface.new_socket("Geometry", {in_out: "INPUT", socket_type: "NodeSocketGeometry"});
             group.interface.new_socket("Geometry", {in_out: "OUTPUT", socket_type: "NodeSocketGeometry"});
-            const input = group.nodes.new("NodeGroupInput");
+            group.nodes.new("NodeGroupInput");
             const output = group.nodes.new("NodeGroupOutput");
             const sphere = group.nodes.new("GeometryNodeMeshIcoSphere");
-            sphere.inputs.get(0).default_value = 2;
+            sphere.inputs.get("Radius").default_value = 2;
+            sphere.inputs.get("Subdivisions").default_value = 1;
             const join = group.nodes.new("GeometryNodeJoinGeometry");
-            group.links.new(input.outputs.get(0), sphere.inputs.get(0));
             group.links.new(sphere.outputs.get(0), join.inputs.get(0));
             group.links.new(join.outputs.get(0), output.inputs.get(0));
 
@@ -1161,13 +1218,13 @@ fn geometry_nodes_modifier_evaluates() {
         );
         assert_eq!(number(&out["group"][2], "interface sockets"), 2.0, "{out}");
         assert_eq!(number(&out["group"][3], "nodes"), 4.0, "{out}");
-        assert_eq!(number(&out["group"][4], "links"), 3.0, "{out}");
+        assert_eq!(number(&out["group"][4], "links"), 2.0, "{out}");
         assert_eq!(text(&out["modifier"][0], "modifier type"), "NODES", "{out}");
         assert_eq!(text(&out["modifier"][1], "node group"), "Geo", "{out}");
         assert_eq!(
             nums(&out["evaluated"]),
             [12.0, 20.0],
-            "an icosphere with subdivision 2 is evaluated by the modifier: {out}"
+            "an icosphere with subdivision 1 is evaluated by the modifier: {out}"
         );
         let sockets = out["sockets"].as_array().expect("sockets");
         assert_eq!(sockets.len(), 2, "{out}");
@@ -1265,8 +1322,11 @@ fn cameras_projection_fit_and_rays() {
             camera.ortho_scale = 3.5;
             const ortho = [camera.type, camera.ortho_scale];
 
-            const objectHit = cube.ray_cast([0, 0, 5], [0, 0, -1]);
-            const sceneHit = C.scene.ray_cast(C.evaluated_depsgraph_get(), [0, 0, 5], [0, 0, -1]);
+            const objectHit = cube.ray_cast([0, 0, 5], [0, 0, -2], {distance: 4});
+            const closest = cube.closest_point_on_mesh([0.25, 0.25, 5]);
+            const depsgraph = C.evaluated_depsgraph_get();
+            const sceneHit = C.scene.ray_cast(depsgraph, [0, 0, 5], [0, 0, -1]);
+            const sceneAtLimit = C.scene.ray_cast(depsgraph, [0, 0, 5], [0, 0, -2], {distance: 4});
             return {
               persp, ortho,
               projected: [projected.in_frame, projected.visible_fraction, projected.frame_coverage,
@@ -1274,7 +1334,9 @@ fn cameras_projection_fit_and_rays() {
               fitted: [fitted.converged, fitted.applied, fitted.after.fill, cameraObject.location.toArray()],
               zoomed: [zoomed.mode, zoomed.before.lens, zoomed.after.lens, zoomed.after.fill, zoomed.applied],
               objectHit: [objectHit[0], objectHit[1], objectHit[3]],
+              closest: [closest[0], closest[1]],
               sceneHit: [sceneHit[0], sceneHit[4] === null ? null : sceneHit[4].name, sceneHit[1]],
+              sceneAtLimit: sceneAtLimit[0],
             };
             "#,
         );
@@ -1321,6 +1383,9 @@ fn cameras_projection_fit_and_rays() {
         assert_eq!(out["objectHit"][0], json!(true), "object ray_cast: {out}");
         let hit = nums(&out["objectHit"][1]);
         assert!((hit[2] - 1.0).abs() < 0.01, "hit the top face: {out}");
+        assert_eq!(out["closest"][0], json!(true), "{out}");
+        array_close(&out["closest"][1], &[0.25, 0.25, 1.0], "closest point on top face");
+        assert_eq!(out["sceneAtLimit"], json!(false), "Scene ray uses a strict distance bound: {out}");
         assert_eq!(out["sceneHit"][0], json!(true), "scene ray_cast: {out}");
         assert_eq!(
             text(&out["sceneHit"][1], "scene hit object"),
@@ -2043,7 +2108,7 @@ fn every_deleted_command_replacement_proven() {
             for (const other of D.objects) { other.select_set(false); }
             ob.select_set(true);
             C.view_layer.objects.active = ob;
-            const status = await bpy.ops.object.transform_apply({scale: true}, {object: ob});
+            const status = await bpy.ops.object.transform_apply({location: false, rotation: false, scale: true}, {object: ob});
             const co = new Float32Array(mesh.vertices.length * 3);
             mesh.vertices.foreach_get("co", co);
             const extent = [0, 0, 0];
@@ -2053,11 +2118,11 @@ fn every_deleted_command_replacement_proven() {
         );
         assert_eq!(transformed["status"], json!(["FINISHED"]), "{transformed}");
         assert_eq!(transformed["scale"], json!([1, 1, 1]), "{transformed}");
-        assert_eq!(transformed["location"], json!([0, 0, 0]), "{transformed}");
-        // The unit cube's corners, scaled by 2/3/4 and shifted by the old [1, 2, 3].
+        assert_eq!(transformed["location"], json!([1, 2, 3]), "{transformed}");
+        // Scale-only apply changes local coordinates without moving the object.
         array_close(
             &transformed["extent"],
-            &[3.0, 5.0, 7.0],
+            &[2.0, 3.0, 4.0],
             "the applied transform in the mesh data",
         );
 

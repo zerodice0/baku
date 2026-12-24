@@ -1,0 +1,953 @@
+//! Render, image and compositor RNA extensions.
+
+use super::*;
+use ba_core::dom::NativeEngine;
+
+pub(super) const PLAIN: &[(&str, Plain)] = &[
+    ("vlset", view_layer_set),
+    ("vlactive", view_layer_active),
+    ("vlsetactive", view_layer_set_active),
+    ("imgload", image_load),
+    ("imgpack", image_pack),
+    ("imgpacked", image_packed_file),
+    ("imgsize", image_size),
+    ("imgpxlen", image_pixels_len),
+    ("imgpxat", image_pixel_get),
+    ("imgpxset", image_pixel_set),
+    ("imgdirty", image_dirty_fn),
+    ("imgscale", image_scale_fn),
+    ("imgreload", image_reload_fn),
+];
+pub(super) const DIRECT: &[(&str, Direct)] = &[("imgpx", image_pixels_foreach)];
+
+pub(super) fn create(
+    run: &mut Run<'_>,
+    owner: &Handle,
+    key: &str,
+    args: &[HostValue],
+) -> Rna<Option<Handle>> {
+    Ok(Some(match (run.engine.value(*owner)?.ty(), key) {
+        ("Scene", "view_layers") => run.engine.new_view_layer(*owner, &text(args, 1)?)?,
+        ("Scene", "render.views") => {
+            let name = optional_text(args, 1).or_else(|| {
+                args.get(1)
+                    .and_then(|obj| obj.get("name"))
+                    .and_then(HostValue::as_str)
+                    .map(str::to_owned)
+            });
+            run.engine
+                .add_render_view(*owner, name.as_deref().unwrap_or(""))?
+        }
+        ("ViewLayer", "aovs") => run.engine.add_view_layer_aov(*owner)?,
+        ("ViewLayer", "lightgroups") => run
+            .engine
+            .add_view_layer_lightgroup(*owner, &text(args, 1)?)?,
+        _ => return Ok(None),
+    }))
+}
+
+pub(super) fn item_named(
+    run: &Run<'_>,
+    owner: Handle,
+    key: &str,
+    name: &str,
+) -> Rna<Option<Handle>> {
+    Ok(run
+        .engine
+        .collection_items(owner, key)?
+        .into_iter()
+        .find(|&handle| {
+            run.engine
+                .value(handle)
+                .ok()
+                .and_then(|v| v.follow("collection"))
+                .is_some_and(|v| v.id_name() == name)
+        }))
+}
+
+pub(super) fn remove(run: &mut Run<'_>, owner: Handle, key: &str, item: Handle) -> Rna<bool> {
+    match (run.engine.value(owner)?.ty(), key) {
+        ("Scene", "view_layers") => run.engine.remove_view_layer(owner, item)?,
+        ("Scene", "render.views") => run.engine.remove_render_view(owner, item)?,
+        ("ViewLayer", "aovs" | "lightgroups") => {
+            run.engine.remove_view_layer_pass(owner, key, item)?
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+pub(super) fn clear(_run: &mut Run<'_>, _owner: Handle, _key: &str) -> Rna<bool> {
+    Ok(false)
+}
+
+pub(super) fn name(idname: &str) -> Option<&'static str> {
+    Some(match idname {
+        "ShaderNodeOutputAOV" => "AOV Output",
+        "CompositorNodeRLayers" => "Render Layers",
+        "CompositorNodeViewer" => "Viewer",
+        "CompositorNodeImage" => "Image",
+        "CompositorNodeImageCoordinates" => "Image Coordinates",
+        "CompositorNodeImageInfo" => "Image Info",
+        "CompositorNodeRGB" => "Color",
+        "CompositorNodeValue" => "Value",
+        "CompositorNodeExposure" => "Exposure",
+        "CompositorNodeBrightContrast" => "Brightness/Contrast",
+        "CompositorNodeHueSat" => "Hue/Saturation/Value",
+        "CompositorNodeColorBalance" => "Color Balance",
+        "CompositorNodeCurveRGB" => "RGB Curves",
+        "CompositorNodeInvert" => "Invert Color",
+        "CompositorNodeAlphaOver" => "Alpha Over",
+        "CompositorNodeSetAlpha" => "Set Alpha",
+        "CompositorNodeBlur" => "Blur",
+        "CompositorNodeGlare" => "Glare",
+        "CompositorNodeLensdist" => "Lens Distortion",
+        "CompositorNodeSeparateColor" => "Separate Color",
+        "CompositorNodeCombineColor" => "Combine Color",
+        "CompositorNodeScale" => "Scale",
+        "CompositorNodeTranslate" => "Translate",
+        "CompositorNodeTransform" => "Transform",
+        "CompositorNodeBoxMask" => "Box Mask",
+        "CompositorNodeEllipseMask" => "Ellipse Mask",
+        _ => return None,
+    })
+}
+
+pub(super) fn sockets(
+    engine: &mut NativeEngine,
+    _tree: Handle,
+    node: Handle,
+    idname: &str,
+) -> Rna<bool> {
+    match idname {
+        "ShaderNodeOutputAOV" => {
+            let color = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
+            engine.set_socket_color(color, [0.0, 0.0, 0.0, 1.0])?;
+            engine.create_input_socket(node, "NodeSocketFloat", "Value", "Value")?;
+        }
+        "CompositorNodeRLayers" => {
+            let scene = engine.active_scene()?;
+            engine.set_ptr(node, "scene", Some(scene))?;
+            engine.refresh_compositor_render_layer(node)?;
+        }
+        "CompositorNodeCurveRGB" => {
+            compositor_sockets(engine, node, idname)?;
+            engine.init_compositor_rgb_curves(node)?;
+        }
+        "CompositorNodeDenoise" => {
+            engine.create_input_socket(node, "NodeSocketColor", "Image", "Image")?;
+            engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
+            engine.create_input_socket(node, "NodeSocketColor", "Albedo", "Albedo")?;
+            engine.create_output_socket(node, "NodeSocketColor", "Image", "Image")?;
+        }
+        _ => return compositor_sockets(engine, node, idname),
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+enum CompositorSocket {
+    Color([f32; 4]),
+    Float(f32),
+    Vector2([f32; 2]),
+    IntVector2,
+    Bool(bool),
+    Int(i32),
+    Menu(i32),
+}
+
+fn compositor_sockets(engine: &mut NativeEngine, node: Handle, idname: &str) -> Rna<bool> {
+    use CompositorSocket::*;
+    const WHITE: CompositorSocket = Color([1.; 4]);
+    const BLACK: CompositorSocket = Color([0., 0., 0., 1.]);
+    const GRAY: CompositorSocket = Color([0.5, 0.5, 0.5, 1.]);
+    const IMAGE: (&str, &str, CompositorSocket) = ("Image", "Image", WHITE);
+    const FAC: (&str, &str, CompositorSocket) = ("Factor", "Fac", Float(1.));
+    const SAMPLING: [(&str, &str, CompositorSocket); 3] = [
+        ("Interpolation", "Interpolation", Menu(1)),
+        ("Extension X", "Extension X", Menu(0)),
+        ("Extension Y", "Extension Y", Menu(0)),
+    ];
+    type Sockets = &'static [(&'static str, &'static str, CompositorSocket)];
+    let (inputs, outputs): (Sockets, Sockets) = match idname {
+        "CompositorNodeImage" => (&[], &[IMAGE, ("Alpha", "Alpha", Float(0.))]),
+        "CompositorNodeImageCoordinates" => (
+            &[IMAGE],
+            &[
+                ("Uniform", "Uniform", Vector2([0.; 2])),
+                ("Normalized", "Normalized", Vector2([0.; 2])),
+                ("Pixel", "Pixel", IntVector2),
+            ],
+        ),
+        "CompositorNodeImageInfo" => (
+            &[IMAGE],
+            &[
+                ("Dimensions", "Dimensions", IntVector2),
+                ("Resolution", "Resolution", IntVector2),
+                ("Location", "Location", Vector2([0.; 2])),
+                ("Rotation", "Rotation", Float(0.)),
+                ("Scale", "Scale", Vector2([0.; 2])),
+            ],
+        ),
+        "CompositorNodeRGB" => (&[], &[("Color", "Color", GRAY)]),
+        "CompositorNodeValue" => (&[], &[("Value", "Value", Float(0.))]),
+        "CompositorNodeViewer" | "CompositorNodeComposite" => (&[("Image", "Image", BLACK)], &[]),
+        "CompositorNodeExposure" => (&[IMAGE, ("Exposure", "Exposure", Float(0.))], &[IMAGE]),
+        "CompositorNodeBrightContrast" => (
+            &[
+                IMAGE,
+                ("Brightness", "Bright", Float(0.)),
+                ("Contrast", "Contrast", Float(0.)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeHueSat" => (
+            &[
+                IMAGE,
+                ("Hue", "Hue", Float(0.5)),
+                ("Saturation", "Saturation", Float(1.)),
+                ("Value", "Value", Float(1.)),
+                FAC,
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeCurveRGB" => (
+            &[
+                IMAGE,
+                FAC,
+                ("Black Level", "Black Level", BLACK),
+                ("White Level", "White Level", WHITE),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeInvert" => (
+            &[
+                ("Color", "Color", WHITE),
+                FAC,
+                ("Invert Color", "Invert Color", Bool(true)),
+                ("Invert Alpha", "Invert Alpha", Bool(false)),
+            ],
+            &[("Color", "Color", WHITE)],
+        ),
+        "CompositorNodeMixRGB" => (
+            &[
+                ("Factor", "Fac", Float(0.5)),
+                ("Color1", "Color1", GRAY),
+                ("Color2", "Color2", GRAY),
+            ],
+            &[("Color", "Color", GRAY)],
+        ),
+        "CompositorNodeAlphaOver" => (
+            &[
+                ("Background", "Background", WHITE),
+                ("Foreground", "Foreground", WHITE),
+                FAC,
+                ("Type", "Type", Menu(0)),
+                ("Straight Alpha", "Straight Alpha", Bool(false)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeSetAlpha" => (
+            &[
+                IMAGE,
+                ("Alpha", "Alpha", Float(1.)),
+                ("Type", "Type", Menu(0)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeBlur" => (
+            &[
+                IMAGE,
+                ("Size", "Size", Vector2([0., 0.])),
+                ("Type", "Type", Menu(5)),
+                ("Extend Bounds", "Extend Bounds", Bool(false)),
+                ("Separable", "Separable", Bool(true)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeGlare" => (
+            &[
+                IMAGE,
+                ("Type", "Type", Menu(2)),
+                ("Quality", "Quality", Menu(1)),
+                ("Threshold", "Highlights Threshold", Float(1.)),
+                ("Smoothness", "Highlights Smoothness", Float(0.1)),
+                ("Clamp", "Clamp Highlights", Bool(false)),
+                ("Maximum", "Maximum Highlights", Float(10.)),
+                ("Strength", "Strength", Float(1.)),
+                ("Saturation", "Saturation", Float(1.)),
+                ("Tint", "Tint", WHITE),
+                ("Size", "Size", Float(0.5)),
+                ("Streaks", "Streaks", Int(4)),
+                ("Streaks Angle", "Streaks Angle", Float(0.)),
+                ("Iterations", "Iterations", Int(3)),
+                ("Fade", "Fade", Float(0.9)),
+                ("Color Modulation", "Color Modulation", Float(0.25)),
+                ("Diagonal", "Diagonal Star", Bool(true)),
+                ("Sun Position", "Sun Position", Vector2([0.5, 0.5])),
+                ("Jitter", "Jitter", Float(0.)),
+                ("Kernel Data Type", "Kernel Data Type", Menu(0)),
+                ("Kernel", "Float Kernel", Float(0.)),
+                ("Kernel", "Color Kernel", BLACK),
+            ],
+            &[
+                IMAGE,
+                ("Glare", "Glare", BLACK),
+                ("Highlights", "Highlights", BLACK),
+            ],
+        ),
+        "CompositorNodeLensdist" => (
+            &[
+                IMAGE,
+                ("Type", "Type", Menu(0)),
+                ("Distortion", "Distortion", Float(0.)),
+                ("Dispersion", "Dispersion", Float(0.)),
+                ("Jitter", "Jitter", Bool(false)),
+                ("Fit", "Fit", Bool(false)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeColorBalance" => (
+            &[
+                IMAGE,
+                FAC,
+                ("Type", "Type", Menu(0)),
+                ("Lift", "Base Lift", Float(0.)),
+                ("Lift", "Color Lift", WHITE),
+                ("Gamma", "Base Gamma", Float(1.)),
+                ("Gamma", "Color Gamma", WHITE),
+                ("Gain", "Base Gain", Float(1.)),
+                ("Gain", "Color Gain", WHITE),
+                ("Offset", "Base Offset", Float(0.)),
+                ("Offset", "Color Offset", BLACK),
+                ("Power", "Base Power", Float(1.)),
+                ("Power", "Color Power", WHITE),
+                ("Slope", "Base Slope", Float(1.)),
+                ("Slope", "Color Slope", WHITE),
+                ("Temperature", "Input Temperature", Float(6500.)),
+                ("Tint", "Input Tint", Float(10.)),
+                ("Temperature", "Output Temperature", Float(6500.)),
+                ("Tint", "Output Tint", Float(10.)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeSeparateColor" => (
+            &[IMAGE],
+            &[
+                ("Red", "Red", Float(0.)),
+                ("Green", "Green", Float(0.)),
+                ("Blue", "Blue", Float(0.)),
+                ("Alpha", "Alpha", Float(0.)),
+            ],
+        ),
+        "CompositorNodeCombineColor" => (
+            &[
+                ("Red", "Red", Float(0.)),
+                ("Green", "Green", Float(0.)),
+                ("Blue", "Blue", Float(0.)),
+                ("Alpha", "Alpha", Float(1.)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeRGBToBW" => (
+            &[("Color", "Color", WHITE)],
+            &[("Value", "Value", Float(0.))],
+        ),
+        "CompositorNodeScale" => (
+            &[
+                IMAGE,
+                ("Type", "Type", Menu(0)),
+                ("X", "X", Float(1.)),
+                ("Y", "Y", Float(1.)),
+                ("Frame Type", "Frame Type", Menu(0)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeTranslate" => (
+            &[IMAGE, ("X", "X", Float(0.)), ("Y", "Y", Float(0.))],
+            &[IMAGE],
+        ),
+        "CompositorNodeTransform" => (
+            &[
+                ("Image", "Image", Color([0.8, 0.8, 0.8, 1.])),
+                ("X", "X", Float(0.)),
+                ("Y", "Y", Float(0.)),
+                ("Angle", "Angle", Float(0.)),
+                ("Scale", "Scale", Float(1.)),
+            ],
+            &[IMAGE],
+        ),
+        "CompositorNodeBoxMask" | "CompositorNodeEllipseMask" => (
+            &[
+                ("Operation", "Operation", Menu(0)),
+                ("Mask", "Mask", Float(0.)),
+                ("Value", "Value", Float(1.)),
+                ("Position", "Position", Vector2([0.5, 0.5])),
+                ("Size", "Size", Vector2([0.2, 0.1])),
+                ("Rotation", "Rotation", Float(0.)),
+            ],
+            &[("Mask", "Mask", Float(0.))],
+        ),
+        _ => return Ok(false),
+    };
+    let add = |engine: &mut NativeEngine,
+               input,
+               &(name, id, value): &(&str, &str, CompositorSocket)|
+     -> Rna<()> {
+        let ty = match value {
+            Color(_) => "NodeSocketColor",
+            Float(_) => match (idname, id) {
+                ("CompositorNodeImageInfo", _) => "NodeSocketFloat",
+                (_, "Angle" | "Rotation" | "Streaks Angle") => "NodeSocketFloatAngle",
+                ("CompositorNodeTranslate" | "CompositorNodeTransform", "X" | "Y") => {
+                    "NodeSocketFloatPixel"
+                }
+                (_, "Fac")
+                | ("CompositorNodeHueSat", "Hue" | "Saturation" | "Value")
+                | (
+                    "CompositorNodeGlare",
+                    "Highlights Smoothness"
+                    | "Strength"
+                    | "Saturation"
+                    | "Size"
+                    | "Fade"
+                    | "Color Modulation",
+                )
+                | ("CompositorNodeLensdist", "Distortion" | "Dispersion")
+                | ("CompositorNodeCombineColor", _)
+                | ("CompositorNodeBoxMask" | "CompositorNodeEllipseMask", "Mask" | "Value")
+                    if input =>
+                {
+                    "NodeSocketFloatFactor"
+                }
+                _ => "NodeSocketFloat",
+            },
+            IntVector2 => "NodeSocketIntVector2D",
+            Vector2(_)
+                if matches!(
+                    idname,
+                    "CompositorNodeImageCoordinates" | "CompositorNodeImageInfo"
+                ) =>
+            {
+                "NodeSocketVector2D"
+            }
+            Vector2(_) if idname == "CompositorNodeBlur" => "NodeSocketVectorPixel2D",
+            Vector2(_) => "NodeSocketVectorFactor2D",
+            Bool(_) => "NodeSocketBool",
+            Int(_) => "NodeSocketInt",
+            Menu(_) => "NodeSocketMenu",
+        };
+        let socket = engine.create_socket(node, input, ty, id, name)?;
+        if input
+            && matches!(
+                idname,
+                "CompositorNodeImageCoordinates" | "CompositorNodeImageInfo"
+            )
+        {
+            engine.set_bool(socket, "hide_value", true)?;
+        }
+        match value {
+            IntVector2 => (),
+            Color(v) => engine.set_socket_color(
+                socket,
+                if !input && idname != "CompositorNodeRGB" {
+                    [0.8, 0.8, 0.8, 1.]
+                } else {
+                    v
+                },
+            )?,
+            Float(v) => engine.set_socket_float(socket, v)?,
+            Bool(v) => engine.set_socket_bool(socket, v)?,
+            Int(v) => engine.set_socket_int(socket, v)?,
+            Menu(v) => engine.set_compositor_menu_default(socket, v)?,
+            Vector2([x, y]) => {
+                engine.set_socket_vector(socket, [x, y, 0.])?;
+                engine.set_compositor_vector_dimensions(socket, 2)?;
+            }
+        }
+        Ok(())
+    };
+    for entry in inputs {
+        add(engine, true, entry)?;
+    }
+    if matches!(
+        idname,
+        "CompositorNodeScale" | "CompositorNodeTranslate" | "CompositorNodeTransform"
+    ) {
+        for entry in &SAMPLING {
+            add(engine, true, entry)?;
+        }
+    }
+    for entry in outputs {
+        add(engine, false, entry)?;
+    }
+    Ok(true)
+}
+
+fn view_layer_set(args: Vec<HostValue>) -> Host {
+    step("window.view_layer", |run| {
+        let layer = run.refs.record(number(&args, 0)?)?;
+        run.engine.set_view_layer(layer)?;
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn view_layer_active(args: Vec<HostValue>) -> Host {
+    step("ViewLayer.objects.active", |run| {
+        let layer = run.refs.record(number(&args, 0)?)?;
+        Ok(run
+            .engine
+            .view_layer_active_object(layer)?
+            .map_or(HostValue::Null, |object| wrap_record(run, object)))
+    })
+}
+
+fn view_layer_set_active(args: Vec<HostValue>) -> Host {
+    step("ViewLayer.objects.active", |run| {
+        let layer = run.refs.record(number(&args, 0)?)?;
+        let object = if matches!(args.get(1), Some(HostValue::Null)) {
+            None
+        } else {
+            Some(run.refs.record(number(&args, 1)?)?)
+        };
+        run.engine.set_view_layer_active_object(layer, object)?;
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn image_load(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(HostValue::Interrupt);
+        }
+        if let Some(error) = run.policy.function_refusal("BlendDataImages", "load") {
+            return Err(refused(run, error));
+        }
+        let path = text(&args, 0).map_err(|e| thrown(&e))?;
+        let check_existing = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let step_res = (|| -> Rna<Handle> {
+            let resolved = resolve_caller_media_path(run, &path, "images.load")?;
+            let canon = std::fs::canonicalize(&resolved).ok();
+            if check_existing {
+                for existing in run.engine.items(Kind::Image) {
+                    if run.engine.value(existing)?.ptr("id.lib") != 0 {
+                        continue;
+                    }
+                    let ep = run.engine.image_filepath(existing)?;
+                    if ep == path {
+                        return Ok(existing);
+                    }
+                    if let (Some(c), Ok(er)) =
+                        (&canon, resolve_caller_media_path(run, &ep, "images.load"))
+                        && std::fs::canonicalize(&er).ok().as_ref() == Some(c)
+                    {
+                        return Ok(existing);
+                    }
+                }
+            }
+            let movie = super::apidata::is_movie(&resolved);
+            let pixels = if movie {
+                None
+            } else {
+                Some(ba_core::dom::media::decode_bounded_image_pixels(
+                    &super::apidata::read_bounded(&resolved)?,
+                )?)
+            };
+            let [width, height] = if let Some(px) = pixels.as_ref() {
+                [px.width, px.height]
+            } else {
+                super::apidata::movie_info(&resolved)?.size
+            };
+            let name = basename_or(&path, "Image");
+            let made = run.engine.transaction(|engine| {
+                let img = engine.create(Kind::Image, &name)?;
+                engine.set_image_external_meta(img, &path, width, height)?;
+                if movie {
+                    engine.apidata_image_movie_meta(img)?;
+                }
+                Ok(img)
+            })?;
+            if let Some(px) = pixels {
+                run.engine
+                    .apidata_remember_pixels(made, 0, Some(resolved.clone()), px);
+            }
+            run.touched = true;
+            run.commands.media_imported(run.engine, Some(&resolved));
+            Ok(made)
+        })();
+        step_res
+            .map(|h| wrap_record(run, h))
+            .map_err(|e| thrown(&e))
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("D.images.load")))
+}
+
+fn image_pack(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(HostValue::Interrupt);
+        }
+        if let Some(error) = run.policy.function_refusal("Image", "pack") {
+            return Err(refused(run, error));
+        }
+        let handle = run
+            .refs
+            .record(number(&args, 0).map_err(|e| thrown(&e))?)
+            .map_err(|e| thrown(&e))?;
+        let step_res = (|| -> Rna<()> {
+            let ephemeral = run.engine.image_is_ephemeral_packed(handle);
+            let dirty = run.engine.image_is_dirty(handle);
+            if run.engine.image_packed_bytes(handle)?.is_some() && !ephemeral && !dirty {
+                return Ok(());
+            }
+            let (source, is_float) = {
+                let v = run.engine.value(handle)?;
+                (v.int("source"), v.int("gen_flag") & 1 != 0)
+            };
+            if source == 4 || ephemeral || dirty {
+                let pixels = image_pixels_for_run(run, handle)?;
+                let fmt = if is_float || pixels.rgba.iter().any(|&v| !(0.0..=1.0).contains(&v)) {
+                    "OPEN_EXR"
+                } else {
+                    "PNG"
+                };
+                run.engine.set_image_pixels_as(handle, &pixels, fmt)?;
+                run.engine.image_clear_dirty(handle, true);
+            } else {
+                let raw = run.engine.image_filepath(handle)?;
+                let resolved = resolve_caller_media_path(run, &raw, "Image.pack")?;
+                let bytes = apidata::read_bounded(&resolved)?;
+                let _ = ba_core::dom::media::decode_bounded_image_pixels(&bytes)?;
+                run.engine.set_image_packed_bytes(handle, &bytes)?;
+                run.engine.image_clear_dirty(handle, true);
+            }
+            run.touched = true;
+            Ok(())
+        })();
+        step_res
+            .map(|()| HostValue::Undefined)
+            .map_err(|e| thrown(&e))
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("Image.pack")))
+}
+
+fn image_packed_file(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        if run.engine.image_is_ephemeral_packed(handle) {
+            return Ok(HostValue::Null);
+        }
+        Ok(match run.engine.image_packed_bytes(handle)? {
+            Some(bytes) => HostValue::object([("size", HostValue::Number(bytes.len() as f64))]),
+            None => HostValue::Null,
+        })
+    })
+}
+
+fn image_size(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let (w, h) = match image_pixels_for_run(run, handle) {
+            Ok(px) => (px.width as f64, px.height as f64),
+            Err(_) => {
+                let v = run.engine.value(handle)?;
+                (v.int("gen_x").max(0) as f64, v.int("gen_y").max(0) as f64)
+            }
+        };
+        Ok(HostValue::array([
+            HostValue::Number(w),
+            HostValue::Number(h),
+        ]))
+    })
+}
+
+fn image_pixels_len(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let n = match image_pixels_for_run(run, handle) {
+            Ok(px) => px.rgba.len(),
+            Err(_) => {
+                let v = run.engine.value(handle)?;
+                (v.int("gen_x").max(0) as usize)
+                    .saturating_mul(v.int("gen_y").max(0) as usize)
+                    .saturating_mul(4)
+            }
+        };
+        Ok(HostValue::Number(n as f64))
+    })
+}
+
+fn image_pixel_get(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let idx = number(&args, 1)?;
+        if !idx.is_finite() || idx.fract() != 0. || idx < 0. {
+            return Ok(HostValue::Undefined);
+        }
+        let px = image_pixels_for_run(run, handle)?;
+        Ok(match px.rgba.get(idx as usize) {
+            Some(&v) => HostValue::Number(f64::from(v)),
+            None => HostValue::Undefined,
+        })
+    })
+}
+
+fn image_pixel_set(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let idx = number(&args, 1)?;
+        let val = number(&args, 2)?;
+        if !val.is_finite() {
+            return Err(ShimError::value("non-finite pixel value"));
+        }
+        let px = image_pixels_for_run(run, handle)?;
+        if idx < 0. || idx.fract() != 0. || idx as usize >= px.rgba.len() {
+            return Err(ShimError::range("pixel index out of range"));
+        }
+        let mut px = std::sync::Arc::unwrap_or_clone(px);
+        px.rgba[idx as usize] = val as f32;
+        write_image_pixels(run, handle, &px)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn image_dirty_fn(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        Ok(HostValue::Bool(run.engine.image_is_dirty(handle)))
+    })
+}
+
+fn image_scale_fn(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let w = number(&args, 1)?;
+        let h = number(&args, 2)?;
+        if !w.is_finite()
+            || !h.is_finite()
+            || w.fract() != 0.0
+            || h.fract() != 0.0
+            || w < 1.0
+            || h < 1.0
+        {
+            return Err(ShimError::range(
+                "Image.scale(width, height): dimensions must be positive integers",
+            ));
+        }
+        let current = image_pixels_for_run(run, handle)?;
+        run.engine
+            .image_scale(handle, w as u32, h as u32, &current)?;
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn image_reload_fn(args: Vec<HostValue>) -> Host {
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(HostValue::Interrupt);
+        }
+        if let Some(error) = run.policy.function_refusal("Image", "reload") {
+            return Err(refused(run, error));
+        }
+        let handle = run
+            .refs
+            .record(number(&args, 0).map_err(|e| thrown(&e))?)
+            .map_err(|e| thrown(&e))?;
+        let step_res = (|| -> Rna<()> {
+            let raw = run.engine.image_filepath(handle)?;
+            if !raw.is_empty() {
+                let resolved = resolve_caller_media_path(run, &raw, "Image.reload")?;
+                run.engine.apidata_image_buffers_free(handle)?;
+                if super::apidata::is_movie(&resolved) {
+                    let info = super::apidata::movie_info(&resolved)?;
+                    run.engine
+                        .set_image_external_meta(handle, &raw, info.size[0], info.size[1])?;
+                    run.engine.apidata_image_movie_meta(handle)?;
+                } else {
+                    let px = ba_core::dom::media::decode_bounded_image_pixels(
+                        &super::apidata::read_bounded(&resolved)?,
+                    )?;
+                    let source = run.engine.value(handle)?.int("source");
+                    if source == 1 {
+                        run.engine
+                            .set_image_external_meta(handle, &raw, px.width, px.height)?;
+                    }
+                    run.engine
+                        .apidata_remember_pixels(handle, 0, Some(resolved.clone()), px);
+                }
+                run.commands.media_reloaded(run.engine, Some(&resolved));
+            } else {
+                run.engine.apidata_image_buffers_free(handle)?;
+            }
+            run.touched = true;
+            Ok(())
+        })();
+        step_res
+            .map(|()| HostValue::Undefined)
+            .map_err(|e| thrown(&e))
+    });
+    outcome.unwrap_or_else(|| Err(not_serving("Image.reload")))
+}
+
+fn image_pixels_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let fail = |cx: &mut HostCtx<'a>, error: &ShimError| {
+        let thrown = cx.error(&error.message);
+        let code = cx.string(error.kind);
+        let _ = cx.set(thrown, "code", code);
+        thrown
+    };
+    let Some(id) = args.get(0).as_f64() else {
+        return Err(cx.error("imgpx: expected image handle"));
+    };
+    let write = args.get(2).as_bool() == Some(true);
+    let kind = cx
+        .text(args.get(3))
+        .map(|t| t.into_owned())
+        .unwrap_or_default();
+    if kind != "Float32Array" {
+        return Err(fail(
+            cx,
+            &ShimError::value("Image.pixels.foreach_get/set requires a Float32Array"),
+        ));
+    }
+    let Some(bytes) = cx.bytes_mut(args.get(1)) else {
+        return Err(fail(cx, &ShimError::value("expected a Float32Array")));
+    };
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(ShimError::invalid("script.run cancelled"));
+        }
+        let handle = run.refs.record(id)?;
+        let px = image_pixels_for_run(run, handle)?;
+        let items = bytes.len() / 4;
+        if items != px.rgba.len() {
+            return Err(ShimError::value(format!(
+                "Image.pixels: expected {} floats, got {items}",
+                px.rgba.len()
+            )));
+        }
+        if write {
+            let vals = float_column(bytes);
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(ShimError::value("non-finite pixel value"));
+            }
+            let mut replacement = ba_core::dom::media::ImagePixels::new(px.width, px.height, vals)?;
+            replacement.depth = px.depth;
+            replacement.resolution = px.resolution;
+            write_image_pixels(run, handle, &replacement)?;
+        } else {
+            for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&px.rgba) {
+                *slot = value.to_le_bytes();
+            }
+        }
+        Ok(())
+    });
+    match outcome {
+        Some(Ok(())) => Ok(Val::undefined()),
+        Some(Err(e)) => Err(fail(cx, &e)),
+        None => Err(cx.error("Image.pixels: session not serving")),
+    }
+}
+
+pub(super) fn image_pixels_for_run(
+    run: &Run<'_>,
+    image: Handle,
+) -> Rna<std::sync::Arc<ba_core::dom::media::ImagePixels>> {
+    image_user_pixels(run, image, None, None)
+}
+
+pub(super) fn image_user_pixels(
+    run: &Run<'_>,
+    image: Handle,
+    index: Option<i64>,
+    tile: Option<i64>,
+) -> Rna<std::sync::Arc<ba_core::dom::media::ImagePixels>> {
+    use ba_core::dom::media::{ImagePixels, decode_bounded_image_pixels};
+    let v = run.engine.value(image)?;
+    let source = v.int("source");
+    let frame = if source == 3 || source == 2 {
+        index.unwrap_or_else(|| v.int("lastframe").max(1))
+    } else {
+        0
+    };
+    let tile = if source == 6 {
+        tile.or_else(|| v.follow("tiles.first").map(|v| v.int("tile_number")))
+    } else {
+        None
+    };
+    let slot = tile.unwrap_or(frame);
+    if let Some(pixels) = run.engine.apidata_cached_pixels(image, slot, None) {
+        return Ok(pixels);
+    }
+    if let Some(pixels) = run.engine.apidata_inline_tile(image, tile)? {
+        return Ok(run
+            .engine
+            .apidata_remember_pixels(image, slot, None, pixels));
+    }
+    if !run.policy.confined() {
+        let raw = super::apidata::image_raw_path(run.engine, image, frame, tile)?;
+        if !raw.is_empty() {
+            let resolved = resolve_caller_media_path(run, &raw, "image")?;
+            if let Some(px) = run
+                .engine
+                .apidata_cached_pixels(image, slot, Some(&resolved))
+            {
+                return Ok(px);
+            }
+            let pixels = if source == 3 {
+                let index = u32::try_from(frame.saturating_sub(1))
+                    .map_err(|_| ShimError::range("invalid image movie frame"))?;
+                let rgb = ba_edit::codec::movie_frame(&resolved, index).map_err(|err| {
+                    ShimError::unsupported(format!("{}: {err}", resolved.display()))
+                })?;
+                let (w, h) = rgb.dimensions();
+                let row = w as usize * 3;
+                let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+                for row in rgb.as_raw().chunks_exact(row).rev() {
+                    for c in row.chunks_exact(3) {
+                        rgba.extend([
+                            c[0] as f32 / 255.,
+                            c[1] as f32 / 255.,
+                            c[2] as f32 / 255.,
+                            1.,
+                        ]);
+                    }
+                }
+                let mut px = ImagePixels::new(w, h, rgba)?;
+                px.depth = 24;
+                px
+            } else {
+                decode_bounded_image_pixels(&super::apidata::read_bounded(&resolved)?)?
+            };
+            return Ok(run
+                .engine
+                .apidata_remember_pixels(image, slot, Some(resolved), pixels));
+        }
+    }
+    let name = v.id_name();
+    Err(ShimError::missing(format!(
+        "Image '{name}' has no packed or readable pixels"
+    )))
+}
+
+fn write_image_pixels(
+    run: &mut Run<'_>,
+    handle: Handle,
+    pixels: &ba_core::dom::media::ImagePixels,
+) -> Rna<()> {
+    let was_unpacked = run.engine.image_packed_bytes(handle)?.is_none()
+        || run.engine.image_is_ephemeral_packed(handle);
+    let is_float = run.engine.value(handle)?.int("gen_flag") & 1 != 0
+        || pixels
+            .rgba
+            .iter()
+            .any(|&v| !(0.0..=1.0).contains(&v) || (v * 255.0 - (v * 255.0).round()).abs() > 1e-4);
+    let fmt = if is_float { "OPEN_EXR" } else { "PNG" };
+    run.engine.set_image_pixels_as(handle, pixels, fmt)?;
+    run.engine.image_mark_painted(handle, was_unpacked);
+    run.touched = true;
+    Ok(())
+}

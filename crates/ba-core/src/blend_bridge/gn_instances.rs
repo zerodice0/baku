@@ -61,39 +61,40 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Resu
     if selected.is_empty() {
         return Ok(Geo::default());
     }
-    let instance_ok = match &input.instance {
-        Some(geo) => {
-            ensure!(
-                geo.instances.is_none() && !geo.cloud,
-                "unsupported instance reference geometry"
-            );
-            ensure!(
-                geo.unmodeled.is_empty(),
-                "unsupported instance reference layers"
-            );
-            true
-        }
-        None => false,
-    };
+    let source = input.instance.as_ref().and_then(|geo| geo.instances.as_ref());
     let any_pick = selected.iter().any(|&i| input.pick[i]);
-    if any_pick && instance_ok {
-        // The source instance has no nested instances: pick resolves to the
-        // empty reference for every point.
+    let mut references = if any_pick {
+        source.map_or_else(Vec::new, |source| source.references.clone())
+    } else {
+        Vec::new()
+    };
+    let full_handle = references.len() as i32;
+    references.push(input.instance.clone());
+    let empty_handle = references.len() as i32;
+    if any_pick {
+        references.push(None);
     }
-    let full_handle = 0i32;
     let mut handles = Vec::with_capacity(selected.len());
     let mut transforms = Vec::with_capacity(selected.len());
     for &i in &selected {
         let position = points.positions[i];
         let scale = input.scale[i];
-        let m = Mat4::from_scale_rotation_translation(
+        let mut m = Mat4::from_scale_rotation_translation(
             Vec3::from_array(scale),
             input.rotation,
             Vec3::from_array(position),
         );
+        let handle = if !input.pick[i] {
+            full_handle
+        } else if let Some(source) = source.filter(|s| !s.handles.is_empty()) {
+            let chosen = input.indices[i].rem_euclid(source.handles.len() as i32) as usize;
+            m *= source.transforms[chosen];
+            source.handles[chosen]
+        } else {
+            empty_handle
+        };
         transforms.push(m);
-        let _ = input.indices[i];
-        handles.push(if input.pick[i] { -1 } else { full_handle });
+        handles.push(handle);
     }
     let count = selected.len();
     let mut attrs = Vec::new();
@@ -159,7 +160,7 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Resu
     }
     Ok(Geo {
         instances: Some(Instances {
-            references: vec![input.instance],
+            references,
             handles,
             transforms,
             attrs,
@@ -167,6 +168,46 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Resu
         complete: true,
         ..Geo::default()
     })
+}
+
+pub(super) fn join(instances: &[&Instances], budget: &mut usize) -> Result<Instances> {
+    let mut out = Instances {
+        references: Vec::new(),
+        handles: Vec::new(),
+        transforms: Vec::new(),
+        attrs: Vec::new(),
+    };
+    let mut kinds = Vec::<(&str, Kind)>::new();
+    for source in instances {
+        for a in &source.attrs {
+            if let Some((_, k))=kinds.iter_mut().find(|(name, _)|*name==a.name.as_str()) {
+                *k=(*k).max(a.data.kind());
+            } else {
+                kinds.push((&a.name,a.data.kind()));
+            }
+        }
+    }
+    for &(name, kind) in &kinds {
+        out.attrs.push(Attr {name:name.to_owned(),domain:Domain::Point,data:Data::zeros(kind,0),storage:Storage::Array});
+    }
+    for source in instances {
+        charge_join(budget, source)?;
+        let offset=i32::try_from(out.references.len())?;
+        out.references.extend(source.references.iter().cloned());
+        out.handles.extend(source.handles.iter().map(|h|h+offset));
+        out.transforms.extend_from_slice(&source.transforms);
+        for dst in &mut out.attrs {
+            let kind=dst.data.kind();
+            let values=source.attrs.iter().find(|a|a.name==dst.name)
+                .map_or_else(||Data::zeros(kind,source.handles.len()),|a|a.data.convert(kind));
+            dst.data.append(&values);
+        }
+    }
+    Ok(out)
+}
+
+fn charge_join(budget: &mut usize, source: &Instances) -> Result<()> {
+    super::charge(budget, source.handles.len().max(source.references.len()))
 }
 
 fn domain_priority(domain: Domain) -> u8 {
@@ -288,19 +329,81 @@ fn fill_slice(dst: &mut Data, at: usize, value: &Data) {
 
 /// Realize the mesh instances of an instances component; selection and
 /// depth are already resolved to all instances at every level.
-pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
-    // Only pure instance references to meshes. Nested instances and point
-    // clouds are outside the modelled subset.
-    for geo in instances.references.iter().flatten() {
-        ensure!(
-            geo.instances.is_none(),
-            "unsupported nested instance realization"
-        );
-        ensure!(!geo.cloud, "unsupported point cloud realization");
-        ensure!(
-            geo.unmodeled.is_empty(),
-            "unsupported instance reference layers"
-        );
+pub(super) fn realize_instances(instances: &Instances, budget: &mut usize) -> Result<Geo> {
+    realize_with_ids(instances,budget,None)
+}
+
+pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option<&[u32]>)->Result<Geo> {
+    let nested = instances.handles.iter().any(|&handle| instances.references
+        .get(handle as usize).and_then(Option::as_ref).is_some_and(|g|g.instances.is_some()));
+    let mut flat = Instances {
+        handles: Vec::new(),
+        references: Vec::new(),
+        transforms: Vec::new(),
+        attrs: Vec::new(),
+    };
+    let mut parents = Vec::new();
+    fn flatten(
+        source: &Instances, transform: Mat4, parent: Option<usize>,
+        out: &mut Instances, parents: &mut Vec<usize>, budget: &mut usize, depth: usize,
+    ) -> Result<()> {
+        ensure!(depth <= 64, "instance nesting limit");
+        super::charge(budget, source.handles.len())?;
+        ensure!(depth == 0 || source.attrs.is_empty(), "nested instance attributes are unsupported");
+        for (i, &h) in source.handles.iter().enumerate() {
+            let Some(Some(geo)) = source.references.get(h as usize) else { continue; };
+            let transform = transform * source.transforms[i];
+            let parent = parent.unwrap_or(i);
+            if let Some(child) = geo.instances.as_ref() {
+                ensure!(geo.positions.is_empty(), "mixed nested geometry is unsupported");
+                flatten(child, transform, Some(parent), out, parents, budget, depth + 1)?;
+            } else {
+                let h = out.references.iter().position(|g| g.as_ref().is_some_and(|g| Rc::ptr_eq(g, geo)));
+                let h = h.unwrap_or_else(|| {
+                    out.references.push(Some(geo.clone()));
+                    out.references.len()-1
+                });
+                out.handles.push(h as i32);
+                out.transforms.push(transform);
+                parents.push(parent);
+            }
+        }
+        Ok(())
+    }
+    let instances = if nested {
+        flatten(instances, Mat4::IDENTITY, None, &mut flat, &mut parents, budget, 0)?;
+        flat.attrs = instances.attrs.iter().map(|a| Attr {
+            name: a.name.clone(),
+            domain: a.domain,
+            data: a.data.gather(&parents),
+            storage: a.storage,
+        }).collect();
+        &flat
+    } else {
+        instances
+    };
+    let mut curve_component = None;
+    for &handle in &instances.handles {
+        let Some(Some(geo)) = instances.references.get(handle as usize) else { continue; };
+        if !geo.positions.is_empty() {
+            let component = (geo.curves.is_some(), geo.cloud);
+            ensure!(curve_component.is_none_or(|old| old == component), "mixed geometry instance realization requires component separation");
+            curve_component = Some(component);
+        }
+        for name in &geo.unmodeled {
+            // Mesh UV/float2/color layers use typed marker attributes. They
+            // follow the corner/point/face domain through realization like
+            // ordinary attributes and are reconstructed by Geo::to_mesh.
+            let marker = |prefix, kind| geo.attrs.iter().any(|attr| {
+                attr.name.strip_prefix(prefix) == Some(name.as_str()) && attr.data.kind() == kind
+            });
+            ensure!(
+                marker(".ba_uv.", Kind::Vector)
+                    || marker(".ba_f2.", Kind::Vector)
+                    || (marker(".ba_col_rgb.", Kind::Vector) && marker(".ba_col_a.", Kind::Float)),
+                "unsupported instance reference layer '{name}'"
+            );
+        }
         ensure!(
             geo.weights.is_empty() && geo.groups.is_empty(),
             "unsupported instance vertex groups"
@@ -309,9 +412,10 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
     // Unique referenced meshes by pointer, in reference order.
     let mut unique: Vec<Rc<Geo>> = Vec::new();
     let mut ref_to_unique: Vec<Option<usize>> = Vec::with_capacity(instances.references.len());
-    for reference in &instances.references {
+    let used: std::collections::HashSet<i32> = instances.handles.iter().copied().collect();
+    for (index, reference) in instances.references.iter().enumerate() {
         match reference {
-            Some(geo) => {
+            Some(geo) if used.contains(&(index as i32)) => {
                 if let Some(idx) = unique.iter().position(|u| Rc::ptr_eq(u, geo)) {
                     ref_to_unique.push(Some(idx));
                 } else {
@@ -319,7 +423,7 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
                     ref_to_unique.push(Some(unique.len() - 1));
                 }
             }
-            None => ref_to_unique.push(None),
+            _ => ref_to_unique.push(None),
         }
     }
     struct Task {
@@ -342,11 +446,16 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
             merged.push((name.to_owned(), domain, kind));
         }
     };
+    let instance_domain = if unique.iter().all(|geo| geo.curves.is_some()) {
+        Domain::Face
+    } else {
+        Domain::Point
+    };
     for attr in &instances.attrs {
-        if attr.name == "instance_transform" || attr.name == ".reference_index" {
+        if matches!(attr.name.as_str(), "instance_transform" | ".reference_index") {
             continue;
         }
-        add(&attr.name, Domain::Point, attr.data.kind());
+        add(&attr.name,instance_domain,attr.data.kind());
     }
     for mesh in &unique {
         for attr in &mesh.attrs {
@@ -373,10 +482,10 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
         ordered.push((name, domain, kind));
     }
     let id_attr = instances.attrs.iter().find(|a| a.name == "id");
-    let stored_ids: Option<Vec<i32>> = match id_attr {
+    let stored_ids: Option<&[i32]> = match id_attr {
         Some(Attr {
             data: Data::Int(v), ..
-        }) => Some(v.clone()),
+        }) => Some(v),
         _ => None,
     };
     let mut tasks: Vec<Task> = Vec::new();
@@ -390,6 +499,7 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
         if mesh.positions.is_empty() {
             continue;
         }
+        super::charge(budget, mesh.size())?;
         let local_id = if create_id {
             match &stored_ids {
                 Some(ids) => ids[i] as u32,
@@ -399,7 +509,7 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
             0
         };
         let id = if create_id {
-            node_noise::hash2(0, local_id)
+            ids.map_or_else(||node_noise::hash2(0,local_id),|ids|ids[i])
         } else {
             0
         };
@@ -460,16 +570,19 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
     }
     // Attributes.
     let mut out_attrs: Vec<Attr> = Vec::new();
-    if create_id {
+    if let [task] = tasks.as_slice() {
+        // Blender copies the source component when there is only one task.
+        out_attrs.extend(unique[task.mesh].attr("id").cloned());
+    } else if create_id {
         let mut data = Vec::with_capacity(dst_domain_size[0]);
         for task in &tasks {
             let mesh = &unique[task.mesh];
-            let stored: Option<Vec<i32>> = match mesh.attr("id") {
+            let stored: Option<&[i32]> = match mesh.attr("id") {
                 Some(Attr {
                     domain: Domain::Point,
                     data: Data::Int(v),
                     ..
-                }) => Some(v.clone()),
+                }) => Some(v),
                 _ => None,
             };
             for i in 0..mesh.positions.len() {
@@ -598,16 +711,17 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
         for task in &tasks {
             let mesh = &unique[task.mesh];
             let map = &mesh_slot_maps[task.mesh];
-            let faces = mesh.face_count();
-            let src_indices: Vec<i32> = match mesh.attr("material_index") {
+            let faces = mesh.domain_size(Domain::Face);
+            let src_indices = match mesh.attr("material_index") {
                 Some(Attr {
                     domain: Domain::Face,
                     data: Data::Int(v),
                     ..
-                }) => v.clone(),
-                _ => vec![0; faces],
+                }) => v.as_slice(),
+                _ => &[],
             };
-            for &src in &src_indices {
+            for i in 0..faces {
+                let src = src_indices.get(i).copied().unwrap_or(0);
                 let mapped = if mesh.materials.is_empty() {
                     map.first().copied().unwrap_or(0)
                 } else if src >= 0 && (src as usize) < mesh.materials.len() {
@@ -632,10 +746,19 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
     let mut corner_edges: Vec<i32> = Vec::with_capacity(dst_domain_size[3]);
     let mut face_offsets: Vec<i32> = Vec::new();
     let mut corners_total = 0i32;
+    let mut curves = curve_component.is_some_and(|c|c.0).then(|| super::mesh_nodes::CurveLayout {
+        ends: Vec::new(),
+        cyclic: Vec::new(),
+    });
     for task in &tasks {
         let mesh = &unique[task.mesh];
         let vert_off = positions.len() as i32;
         let edge_off = edges.len() as i32;
+        if let Some(output) = &mut curves {
+            let layout = mesh.curves.as_ref().context("missing curve layout")?;
+            output.ends.extend(layout.ends.iter().map(|&end| end + positions.len()));
+            output.cyclic.extend_from_slice(&layout.cyclic);
+        }
         for &p in &mesh.positions {
             let v = task.transform.transform_point3(Vec3::from_array(p));
             positions.push(v.to_array());
@@ -661,6 +784,14 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
             // are added above.
         }
     }
+    let mut unmodeled = Vec::new();
+    for source in &unique {
+        for name in &source.unmodeled {
+            if !unmodeled.contains(name) {
+                unmodeled.push(name.clone());
+            }
+        }
+    }
     let geo = Geo {
         positions,
         edges,
@@ -668,8 +799,12 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
         corner_edges,
         face_offsets,
         attrs: out_attrs,
+        active_uv: tasks.iter().find_map(|task| unique[task.mesh].active_uv.clone()),
+        unmodeled,
+        curves,
+        cloud: curve_component.is_some_and(|c|c.1),
         materials,
-        complete: true,
+        complete: unique.iter().all(|source| source.complete),
         source: false,
         ..Geo::default()
     };

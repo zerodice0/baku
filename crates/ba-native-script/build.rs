@@ -9,6 +9,7 @@ fn main() {
         "src/node_api.js",
         "src/timeline.js",
         "src/modifier_api.js",
+        "src/mesh_edit.js",
         "src/shape/api.js",
         "src/api.js",
     ] {

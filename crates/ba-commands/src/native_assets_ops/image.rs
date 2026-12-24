@@ -9,7 +9,7 @@ use super::{
     NativeContext, elapsed_ms, failed, files::Output, invalid, required_name, required_text,
 };
 use ba_core::dom::{
-    Kind, NativeEngine,
+    Kind,
     media::{ImagePixels, decode_image_pixels},
 };
 use ba_imaging::{
@@ -267,8 +267,7 @@ struct Output8 {
     quality: u8,
 }
 
-fn output_settings(engine: &NativeEngine, name: &str) -> Result<Output8, CommandError> {
-    let scene = engine.value(engine.active_scene()?)?;
+fn output_settings(scene:ba_blend::Value<'_>, name: &str) -> Result<Output8, CommandError> {
     // R_IMF_CHAN_DEPTH_16 and R_IMF_PLANES_*; a document that sets neither
     // writes 8-bit RGBA.
     let depth = if scene.int("r.im_format.depth") == 16 {
@@ -311,8 +310,10 @@ fn srgb_decode(v: f32) -> f32 {
 }
 
 /// The scene's view as its view settings name it.
-fn display_view(engine: &NativeEngine, name: &str) -> Result<DisplayView, CommandError> {
-    let scene = engine.value(engine.active_scene()?)?;
+pub(crate) fn display_view(
+    scene: ba_blend::Value<'_>,
+    name: &str,
+) -> Result<DisplayView, CommandError> {
     let refuse = |what: String, hint: &str| {
         Err(CommandError::new(
             ErrorCode::InvalidState,
@@ -365,7 +366,7 @@ fn display_view(engine: &NativeEngine, name: &str) -> Result<DisplayView, Comman
 /// `associated` colour is divided by its alpha before the view, as Blender
 /// treats a float buffer.
 fn colour_managed(
-    engine: &NativeEngine,
+    scene: ba_blend::Value<'_>,
     name: &str,
     mut pixels: ImagePixels,
     linear_source: bool,
@@ -387,7 +388,7 @@ fn colour_managed(
     if format == "OPEN_EXR" {
         return Ok(pixels);
     }
-    display_view(engine, name)?.apply_rgba(&mut pixels.rgba, associated);
+    display_view(scene, name)?.apply_rgba(&mut pixels.rgba, associated);
     for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
         for channel in &mut pixel[..3] {
             // An overflowing highlight is white, not a hole.
@@ -399,6 +400,34 @@ fn colour_managed(
         }
     }
     Ok(pixels)
+}
+pub(crate) fn encode_as_render(
+    scene:ba_blend::Value<'_>,
+    name:&str,
+    pixels:ImagePixels,
+    linear:bool,
+    associated:bool,
+    data:bool,
+    format:&str,
+    quality:Option<u8>,
+)->Result<Vec<u8>,CommandError>{
+    let fail=|e:String|failed(format!("Cannot save image '{name}': {e}"));
+    let mut pixels=colour_managed(scene,name,pixels,linear,associated,data,format)?;
+    let settings=output_settings(scene,name)?;
+    if format!="OPEN_EXR"&&(format=="JPEG"||!settings.alpha){
+        for pixel in pixels.rgba.as_chunks_mut::<4>().0{
+            let alpha=pixel[3].clamp(0.,1.);
+            if !data{for channel in &mut pixel[..3]{*channel*=alpha;}}
+            pixel[3]=1.;
+        }
+    }
+    match format{
+        "OPEN_EXR"=>encode_exr(&pixels,32).map_err(fail),
+        "TIFF"=>encode_tiff_as(&pixels,settings.depth,settings.alpha).map_err(fail),
+        "PNG"=>encode_png_as(&pixels,settings.depth,settings.alpha).map_err(fail),
+        "JPEG"=>encode_jpeg(&pixels,quality.unwrap_or(settings.quality)).map_err(fail),
+        _=>pixels.encoded(format).map_err(|e|fail(e.message)),
+    }
 }
 /// The image's stored pixels and whether they are scene-linear. A file the
 /// image only names is read through the host.
@@ -506,40 +535,10 @@ pub fn save(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
     let bytes = match depth {
         Some(depth) if format == "PNG" => encode_png(&pixels, depth).map_err(fail)?,
         Some(depth) => encode_exr(&pixels, depth).map_err(fail)?,
-        None => {
-            let pixels = colour_managed(
-                ctx.engine,
-                name,
-                pixels,
-                linear_source,
-                linear_file,
-                data,
-                format,
-            )?;
-            let settings = output_settings(ctx.engine, name)?;
-            let mut pixels = pixels;
-            // A file without alpha shows the image over black, and is opaque
-            // whatever channels its format writes.
-            let opaque = format != "OPEN_EXR" && (format == "JPEG" || !settings.alpha);
-            if opaque {
-                for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
-                    let alpha = pixel[3].clamp(0., 1.);
-                    if !data {
-                        for channel in &mut pixel[..3] {
-                            *channel *= alpha;
-                        }
-                    }
-                    pixel[3] = 1.;
-                }
-            }
-            match format {
-                "OPEN_EXR" => encode_exr(&pixels, 32).map_err(fail)?,
-                "TIFF" => encode_tiff_as(&pixels, settings.depth, settings.alpha).map_err(fail)?,
-                "PNG" => encode_png_as(&pixels, settings.depth, settings.alpha).map_err(fail)?,
-                "JPEG" => encode_jpeg(&pixels, settings.quality).map_err(fail)?,
-                _ => pixels.encoded(format).map_err(|e| fail(e.message))?,
-            }
-        }
+        None => encode_as_render(
+            ctx.engine.value(ctx.engine.active_scene()?)?,name,pixels,linear_source,
+            linear_file,data,format,None,
+        )?,
     };
     let len = bytes.len();
     ctx.files

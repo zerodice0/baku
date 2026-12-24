@@ -75,32 +75,11 @@ for (const p of ba.shape.doc.list()) {
         bbox: p.bbox ?? null,
     };
 }
-const summary = { parts, info: ba.shape.doc.info() };
-if (params.devices) {
-    const cameras = [], lights = [];
-    for (const o of C.scene.objects) {
-        const type = o.type;
-        if (type === "CAMERA") cameras.push({name:o.name,location:Array.from(o.location),lens:o.data?.lens??50});
-        if (type === "LIGHT") lights.push({name:o.name,kind:o.data?.type??"POINT",energy:o.data?.energy??0});
-    }
-    summary.cameras = cameras;
-    summary.lights = lights;
-}
-return summary;
+return { parts, info: ba.shape.doc.info() };
 "#;
 
-fn scene_summary(dir: &Path, devices: bool) -> Result<Value> {
-    let mut staged = ba_native_script::open(dir)?;
-    let summary = summarize(&mut staged, devices)?;
-    staged.commit()?;
-    Ok(summary)
-}
-
-fn summarize(staged: &mut ba_native_script::Staged, devices: bool) -> Result<Value> {
-    let mut reply = staged.run(
-        "script.run",
-        &json!({"code":SCENE_SUMMARY,"params":{"devices":devices}}),
-    )?;
+fn summarize(staged: &mut ba_native_script::Staged) -> Result<Value> {
+    let mut reply = staged.run("script.run", &json!({"code":SCENE_SUMMARY}))?;
     let mut summary = reply["result"].take();
     if let Some(parts) = summary["parts"].as_object_mut() {
         for (name, vertices, triangles) in staged.mesh_counts() {
@@ -123,72 +102,6 @@ fn part_changed(a: &Value, b: &Value) -> bool {
 pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
     let root = cwd_root(p)?;
     match cmd {
-        "scene.inspect" => {
-            let mut summary = scene_summary(dir, true)?;
-            let mut objects = Vec::new();
-            if let Value::Object(parts) = summary["parts"].take() {
-                objects.reserve(parts.len());
-                for (name, mut part) in parts {
-                    let mut record = json!({"name": name, "type": "MESH"});
-                    record["material"] = part["mat"].take();
-                    for key in ["visible", "vertices", "triangles", "bbox"] {
-                        record[key] = part[key].take();
-                    }
-                    objects.push(record);
-                }
-            }
-            let mut result = json!({"ok": true, "engine": "ba-core", "object_count": objects.len()});
-            result["objects"] = Value::Array(objects);
-            for key in ["cameras", "lights", "info"] {
-                result[key] = summary[key].take();
-            }
-            Ok(result)
-        }
-        "scene.object_inspect" => {
-            let name = p["name"]
-                .as_str()
-                .or_else(|| p["object"].as_str())
-                .context("scene.object_inspect requires 'name' or 'object'")?;
-            let res = eval_js(
-                dir,
-                r#"
-                const n = params.name;
-                const obj = Array.from(C.scene.objects).find(o => o.name === n);
-                if (!obj) return { found: false };
-                let bbox = null, stats = null;
-                if (obj.type === "MESH") {
-                    try { bbox = ba.shape.doc.bounds([n]); } catch (_) {}
-                    try { stats = ba.shape.doc.toShape(n).stats(); } catch (_) {}
-                }
-                return {
-                    found: true,
-                    name: obj.name,
-                    type: obj.type,
-                    location: Array.from(obj.location ?? [0,0,0]),
-                    rotation: Array.from(obj.rotation_euler ?? [0,0,0]),
-                    scale: Array.from(obj.scale ?? [1,1,1]),
-                    material: obj.material_slots?.[0]?.material?.name ?? null,
-                    bbox,
-                    stats,
-                };
-                "#,
-                json!({ "name": name }),
-                None,
-            )?;
-            ensure!(res["found"] == true, "error[BA202]: object '{name}' not found");
-            Ok(res)
-        }
-        "scene.validate" => {
-            let qa = eval_js(dir, "return { qa: ba.shape.qa(), info: ba.shape.doc.info() };", json!({}), None)?;
-            let ok = qa["qa"]["geometryOk"].as_bool().unwrap_or(true);
-            Ok(json!({
-                "ok": true,
-                "valid": ok,
-                "engine": "ba-core",
-                "qa": qa["qa"],
-                "info": qa["info"],
-            }))
-        }
         "scene.overlaps" => super::spatial::overlaps(dir, p),
         "spatial.clearance" => super::spatial::clearance(dir, p),
         "spatial.lasso" => {
@@ -202,13 +115,6 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             ba_core::lasso::run_standalone_lasso(p, checkpoint.as_deref())
                 .map_err(|e| anyhow::anyhow!("{}", e.message))
         }
-        "mesh.compare" => {
-            let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["source"].as_str())
-                .context("mesh.compare requires 'a' and 'b'")?;
-            let b = p["b"].as_str().or_else(|| p["object_b"].as_str()).or_else(|| p["target"].as_str())
-                .context("mesh.compare requires 'a' and 'b'")?;
-            eval_js(dir, "return ba.shape.compare(params.a, params.b);", json!({ "a": a, "b": b }), None)
-        }
         "camera.fit" => {
             let target = p.get("target").or_else(|| p.get("objects")).cloned().unwrap_or_else(|| json!("all"));
             let opts = p.clone();
@@ -220,36 +126,6 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 return { ok: true, camera: ba.shape.doc.info().camera };
                 "#,
                 json!({ "target": target, "azimuth": opts["azimuth"], "elevation": opts["elevation"], "fill": opts["fill"], "fov": opts["fov"], "view": opts["view"], "dof": opts["dof"] }),
-                None,
-            )
-        }
-        "camera.project" => {
-            let pt = p["point"].as_array().filter(|a| a.len() == 3).context("camera.project requires 'point': [x,y,z]")?;
-            eval_js(
-                dir,
-                r#"
-                const camName = params.camera ?? C.scene.camera?.name;
-                const cam = Array.from(C.scene.objects).find(o => o.name === camName);
-                if (!cam) throw new Error("no active camera");
-                const [px, py, pz] = params.point;
-                const [cx, cy, cz] = cam.location;
-                const [rx, ry, rz] = cam.rotation_euler ?? [0, 0, 0];
-                const dx = px - cx, dy = py - cy, dz = pz - cz;
-                const sx = Math.sin(rx), cxr = Math.cos(rx), sy = Math.sin(ry), cyr = Math.cos(ry), sz = Math.sin(rz), czr = Math.cos(rz);
-                // Inverse ZYX rotation to camera local (forward = -Z, up = +Y, right = +X)
-                const x1 = czr * dx + sz * dy, y1 = -sz * dx + czr * dy, z1 = dz;
-                const x2 = cyr * x1 - sy * z1, y2 = y1, z2 = sy * x1 + cyr * z1;
-                const lx = x2, ly = cxr * y2 + sx * z2, lz = -sx * y2 + cxr * z2;
-                const w = C.scene.render.resolution_x, h = C.scene.render.resolution_y;
-                const lens = cam.data?.lens ?? 50;
-                const sensor = cam.data?.sensor_width ?? 36;
-                const [sw, sh] = w >= h ? [sensor, sensor * (h / Math.max(1, w))] : [sensor * (w / Math.max(1, h)), sensor];
-                const depth = -lz;
-                const u = 0.5 + (lx / Math.max(1e-6, depth)) * (lens / sw);
-                const v = 0.5 + (ly / Math.max(1e-6, depth)) * (lens / sh);
-                return { ok: true, in_front: depth > 0, in_frame: depth > 0 && u >= 0 && u <= 1 && v >= 0 && v <= 1, u, v, x_px: u * w, y_px: (1 - v) * h, depth };
-                "#,
-                json!({ "point": pt, "camera": p["camera"] }),
                 None,
             )
         }
@@ -282,7 +158,7 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 }
             };
             copy_snapshot()?;
-            let summary = summarize(&mut staged, false)?;
+            let summary = summarize(&mut staged)?;
             write_atomic(&snap_dir.join(format!("{name}.json")), &serde_json::to_vec(&summary)?)?;
             Ok(json!({ "ok": true, "engine": "ba-core", "name": name, "parts": summary["parts"].as_object().map_or(0, Map::len) }))
         }
@@ -312,7 +188,7 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 ensure!(tp.is_file(), "error[BA202]: snapshot '{to_name}' not found");
                 serde_json::from_slice(&fs::read(tp)?)?
             } else {
-                scene_summary(dir, false)?
+                summarize(&mut ba_native_script::open(dir)?)?
             };
             let empty = Map::new();
             let a: BTreeMap<&String, &Value> = from_val["parts"].as_object().unwrap_or(&empty).iter().collect();

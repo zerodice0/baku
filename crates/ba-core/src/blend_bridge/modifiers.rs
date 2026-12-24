@@ -97,16 +97,18 @@ pub(super) fn decode_checked(
         "SubsurfModifierData" => {
             if !(matches!(v.int("subdivType"), 0 | 1)
                 && v.int("flags") & (32 | 64 | 128) == 0
-                && v.int("boundary_smooth") == 0)
+                && matches!(v.int("boundary_smooth"), 0 | 1))
             {
                 return Err(
-                    "SubsurfModifierData option (custom normals or boundary_smooth != ALL) is unsupported"
+                    "SubsurfModifierData subdivision type, adaptive subdivision, or custom normals are unsupported"
                         .to_string(),
                 );
             }
-            let mut levels = m.render_levels.ok_or_else(|| {
-                "SubsurfModifierData render levels are missing".to_string()
-            })?;
+            let mut levels = match file.evaluation() {
+                ba_blend::scene::InstanceMode::Viewport => m.levels,
+                ba_blend::scene::InstanceMode::Render => m.render_levels,
+            }
+            .ok_or_else(|| "SubsurfModifierData subdivision levels are missing".to_string())?;
             if let Some(cap) = super::simplify_subdiv_cap(file) {
                 levels = levels.min(cap);
             }

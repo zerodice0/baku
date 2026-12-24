@@ -5,12 +5,10 @@
 //! the layered Blender 4.4+/5.3 model (layers, strips, strip data, channel bags,
 //! slots and per-slot channel bags). Animation data exposes the active action,
 //! slot, action influence and NLA tracks/strips; F-Curves expose extrapolation,
-//! easing and their first cyclic F-Modifier. Everything is an owned snapshot.
+//! easing and ordered F-Modifiers. Everything is an owned snapshot.
 
 use crate::{Blend, Value};
-use std::collections::HashSet;
-
-const FMODIFIER_TYPE_CYCLES: i32 = 4;
+use std::{collections::HashSet, sync::Arc};
 
 fn as_i32(v: Value<'_>, name: &str) -> i32 {
     i32::try_from(v.int(name)).unwrap_or(0)
@@ -370,8 +368,10 @@ pub struct FCurve {
     pub flag: i32,
     /// Value extrapolation mode (`eFCurve_Extend`).
     pub extend: i32,
-    /// First cycles F-Modifier settings, if the curve has one.
+    /// Cycles settings when that modifier is active and first in the stack.
     pub cycles: Option<Cycles>,
+    /// Ordered modifier stack as stored in the curve.
+    pub modifiers: Vec<CurveModifier>,
     /// Keyframes (or sampled points) in curve order.
     pub keyframes: Vec<Keyframe>,
 }
@@ -386,6 +386,30 @@ impl FCurve {
     pub fn path(&self) -> &str {
         &self.rna_path
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CurveModifier {
+    pub flag: i32,
+    pub influence: f32,
+    pub range: [f32; 2],
+    pub blend: [f32; 2],
+    pub data: ModifierData,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ModifierData {
+    #[default]
+    None,
+    Generator { coefficients: Vec<f32>, factorized: bool, additive: bool, order: usize },
+    Function { kind: i32, additive: bool, amplitude: f32, multiplier: f32, phase: f32, offset: f32 },
+    Envelope { reference: f32, min: f32, max: f32, points: Vec<[f32; 3]> },
+    Cycles(Cycles),
+    Noise { size: f32, strength: f32, phase: f32, offset: f32, roughness: f32, lacunarity: f32, depth: i16, mode: i16, legacy: bool },
+    Limits { flag: i32, x: [f32; 2], y: [f32; 2] },
+    Stepped { flag: i32, step: f32, offset: f32, start: f32, end: f32 },
+    Smooth { sigma: f32, width: i32 },
+    Unsupported(String),
 }
 
 /// One keyframe (BezTriple) or sampled point (FPoint).
@@ -478,6 +502,11 @@ pub struct NlaStrip {
     pub blend_in: f32,
     /// Blend-out length in frames.
     pub blend_out: f32,
+    /// Stored local evaluation time and animated strip controls.
+    pub strip_time: f32,
+    pub fcurves: Arc<[FCurve]>,
+    pub modifiers: Arc<[CurveModifier]>,
+    pub strip_type: i32,
 }
 
 fn parse_armature(v: Value<'_>) -> Armature {
@@ -629,6 +658,11 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         }
     }
 
+    let modifiers = parse_modifiers(v);
+    let cycles = modifiers.first().and_then(|m| match m.data {
+        ModifierData::Cycles(cycles) if m.flag & 9 == 0 => Some(cycles),
+        _ => None,
+    });
     Some(FCurve {
         old: v.old(),
         rna_path,
@@ -636,41 +670,80 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
         group,
         flag: as_i32(v, "flag"),
         extend: as_i32(v, "extend"),
-        cycles: parse_cycles(v),
+        cycles,
+        modifiers,
         keyframes,
     })
 }
 
-fn parse_cycles(v: Value<'_>) -> Option<Cycles> {
-    for modifier in v.list("modifiers") {
-        if modifier.ty() != "FModifier"
-            || as_i32(modifier, "type") != FMODIFIER_TYPE_CYCLES
-            || modifier.int("flag") & 9 != 0
-        {
-            continue;
+fn parse_modifiers(v: Value<'_>) -> Vec<CurveModifier> {
+    v.list("modifiers")
+        .filter(|m| m.ty() == "FModifier" && m.int("type") != 0)
+        .map(|m| CurveModifier {
+            flag: as_i32(m, "flag"),
+            influence: m.float("influence"),
+            range: [m.float("sfra"), m.float("efra")],
+            blend: [m.float("blendin"), m.float("blendout")],
+            data: modifier_data(m).unwrap_or_else(|| {
+                let name = m.string("name");
+                let kind = m.int("type");
+                let ty = m.follow("data").map_or("missing type", |data| data.ty());
+                ModifierData::Unsupported(format!("'{name}' ({ty}, type {kind})"))
+            }),
+        })
+        .collect()
+}
+
+fn modifier_data(m: Value<'_>) -> Option<ModifierData> {
+    let d = m.follow("data")?;
+    let flag = as_i32(d, "flag");
+    let x = |name| d.float(name);
+    Some(match (m.int("type"), d.ty()) {
+        (1, "FMod_Generator") => {
+            let order = as_usize(d, "poly_order");
+            let factorized = match d.int("mode") {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let count = as_usize(d, "arraysize");
+            if count != if factorized { order.checked_mul(2)? } else { order.checked_add(1)? } {
+                return None;
+            }
+            let coefficients = d.data("coefficients").unwrap_or_default()
+                .get(..count.checked_mul(4)?)?.as_chunks::<4>().0.iter()
+                .map(|&bytes| d.header().endian.f32(bytes)).collect();
+            ModifierData::Generator { coefficients, factorized, order, additive: flag & 1 != 0 }
         }
-        let old = modifier.ptr("data");
-        if old == 0 {
-            continue;
+        (2, "FMod_FunctionGenerator") if (0..=5).contains(&d.int("type")) => ModifierData::Function {
+            kind: as_i32(d, "type"), additive: flag & 1 != 0, amplitude: x("amplitude"),
+            multiplier: x("phase_multiplier"), phase: x("phase_offset"), offset: x("value_offset"),
+        },
+        (3, "FMod_Envelope") => ModifierData::Envelope {
+            reference: x("midval"), min: x("min"), max: x("max"),
+            points: d.array("data").take(as_usize(d, "totvert"))
+                .map(|p| [p.float("time"), p.float("min"), p.float("max")]).collect(),
+        },
+        (4, "FMod_Cycles") => ModifierData::Cycles(Cycles {
+            before_mode: as_i32(d, "before_mode"), after_mode: as_i32(d, "after_mode"),
+            before_cycles: as_i32(d, "before_cycles"), after_cycles: as_i32(d, "after_cycles"),
+        }),
+        (5, "FMod_Noise") => ModifierData::Noise {
+            size: x("size"), strength: x("strength"), phase: x("phase"), offset: x("offset"),
+            roughness: x("roughness"), lacunarity: x("lacunarity"), depth: as_i16(d, "depth"),
+            mode: as_i16(d, "modification"), legacy: d.int("legacy_noise") != 0,
+        },
+        (8, "FMod_Limits") => ModifierData::Limits {
+            flag, x: [x("rect.xmin"), x("rect.xmax")], y: [x("rect.ymin"), x("rect.ymax")],
+        },
+        (9, "FMod_Stepped") if x("step_size") > 0.0 => ModifierData::Stepped {
+            flag, step: x("step_size"), offset: x("offset"), start: x("start_frame"), end: x("end_frame"),
+        },
+        (10, "FMod_Smooth") if x("sigma") > 0.0 && (1..=100_000).contains(&d.int("filter_width")) => {
+            ModifierData::Smooth { sigma: x("sigma"), width: as_i32(d, "filter_width") }
         }
-        let Some(data) = modifier.get(old) else {
-            continue;
-        };
-        // `FModifier.data` is a void pointer; accept the 5.3 block type or a
-        // layout that visibly contains the cycles fields.
-        if data.ty() != "FMod_Cycles"
-            && (data.field("before_mode").is_none() || data.field("after_mode").is_none())
-        {
-            continue;
-        }
-        return Some(Cycles {
-            before_mode: as_i32(data, "before_mode"),
-            after_mode: as_i32(data, "after_mode"),
-            before_cycles: as_i32(data, "before_cycles"),
-            after_cycles: as_i32(data, "after_cycles"),
-        });
-    }
-    None
+        _ => return None,
+    })
 }
 
 fn parse_slot(v: Value<'_>) -> ActionSlot {
@@ -702,6 +775,13 @@ fn parse_nla_strip(v: Value<'_>) -> Option<NlaStrip> {
         flags: field_i32(v, &["flag", "flags"]),
         blend_in: field_f32(v, &["blendin", "blend_in"]),
         blend_out: field_f32(v, &["blendout", "blend_out"]),
+        strip_time: v.float("strip_time"),
+        fcurves: {
+            let mut state = ParseState::new();
+            v.list("fcurves").filter_map(|f| parse_fcurve(f, &mut state)).collect()
+        },
+        modifiers: parse_modifiers(v).into(),
+        strip_type: as_i32(v, "type"),
     })
 }
 
@@ -1450,9 +1530,12 @@ mod tests {
         assert_eq!(curve.group, "Group");
         assert_eq!(curve.flag, 0x123);
         assert_eq!(curve.extend, 2);
+        // Cycles only extends the curve on its own when nothing precedes it in the stack.
+        assert_eq!(curve.cycles, None);
+        assert_eq!(curve.modifiers.len(), 2);
         assert_eq!(
-            curve.cycles,
-            Some(Cycles {
+            curve.modifiers[1].data,
+            ModifierData::Cycles(Cycles {
                 before_mode: 2,
                 after_mode: 3,
                 before_cycles: 4,

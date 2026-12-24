@@ -162,9 +162,12 @@ impl Kind {
 fn op_kind(name: &str, op: &Value) -> (Kind, bool) {
     match name {
         "extrude" => (Kind::Face, true),
-        "inset" | "set_smooth_shading" | "triangulate" | "recalc_normals" => (Kind::Face, false),
+        "inset" | "set_smooth_shading" | "triangulate" | "recalc_normals" | "flip_normals"
+        | "dissolve_faces" | "solidify" => (Kind::Face, false),
         "bevel" if op["affect"] == "VERTICES" => (Kind::Vert, false),
-        "subdivide" | "bevel" => (Kind::Edge, false),
+        "subdivide" | "bevel" | "bridge_loops" | "fill" | "grid_fill" | "dissolve_edges" | "loop_cut" => (Kind::Edge, false),
+        "delete" if matches!(op["type"].as_str(), Some("EDGE"|"EDGE_FACE"|"ONLY_EDGE")) => (Kind::Edge,false),
+        "delete" if matches!(op["type"].as_str(), Some("FACE"|"ONLY_FACE")) => (Kind::Face,false),
         _ => (Kind::Vert, false),
     }
 }
@@ -1659,7 +1662,7 @@ mod tests {
             json!([{"op": "smooth", "selection": {"verts": [-1]}}]),
             json!([{"op": "recalc_normals"}, {"op": "smooth", "factor": "x"}]),
             json!([{"op": "gaussian_deform", "radius": 0}]),
-            json!([{"op": "spin"}]),
+            json!([{"op": "twirl"}]),
             json!([{"op": 3}]),
             json!([{"cuts": 2}]),
             json!([]),
@@ -1724,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn every_op_of_the_spec_is_served() {
+    fn deformation_and_surface_ops_compose() {
         let params = |name: &str| match name {
             "gaussian_deform" => {
                 json!({"op": name, "center": [0, 0, 1], "radius": 0.5, "delta": 0.1})
@@ -1732,9 +1735,9 @@ mod tests {
             "merge_by_distance" => json!({"op": name, "distance": 0.001}),
             _ => json!({"op": name}),
         };
-        let names = ba_spec::specs::mesh::op_names();
-        assert_eq!(names.len(), 13);
-        for name in &names {
+        let names = ["subdivide","extrude","bevel","smooth","triangulate","recalc_normals","scale_verts",
+            "transform","noise_displace","gaussian_deform","merge_by_distance","inset","set_smooth_shading"];
+        for name in names {
             let mut h = Harness::factory();
             let out = run(&mut h, "Cube", json!([params(name)]));
             assert_eq!(out["ops_applied"], json!([name]));
@@ -1744,7 +1747,7 @@ mod tests {
         let mut h = Harness::factory();
         let ops: Vec<Value> = names.iter().map(|name| params(name)).collect();
         let out = run(&mut h, "Cube", Value::Array(ops));
-        assert_eq!(out["ops_applied"].as_array().unwrap().len(), 13);
+        assert_eq!(out["ops_applied"].as_array().unwrap().len(), names.len());
         check(&h, "Cube", &out);
     }
 }

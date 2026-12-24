@@ -1153,6 +1153,60 @@ fn render_view_with_cache<'a>(
     let view = crate::store::retag(scene.build()?, snapshot.revision())?;
     Ok(std::borrow::Cow::Owned(view))
 }
+/// The pass request and output are independent of the progressive-frame wire format.
+pub(crate) fn render_passes_v1(
+    snapshot: &Snapshot,
+    config: &LiveConfig,
+    request: &Value,
+    timeout: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Vec<u8>> {
+    let staged = StagedInput::create(snapshot)?;
+    let request_path = staged._dir.path().join("passes-v1.json");
+    let exr = staged._dir.path().join("passes.exr");
+    let diagnostics = staged._dir.path().join("worker.log");
+    fs::write(&request_path, serde_json::to_vec(request)?)?;
+    let mut command = Command::new(&config.binary);
+    command.arg("--scene").arg(&staged.bsg).arg("--arena").arg(&staged.arena)
+        .args(["--device", &config.device, "--blender-passes-v1"]).arg(&request_path)
+        .arg("--out-exr").arg(&exr)
+        .stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(File::create(&diagnostics)?);
+    if config.denoise {
+        command.arg("--oidn");
+    }
+    if cancelled() {
+        bail!("The render was cancelled");
+    }
+    let mut child = command.spawn().context("starting Cycles pass protocol v1 worker")?;
+    let started = Instant::now();
+    let status = loop {
+        let status = child.try_wait();
+        if let Ok(Some(status)) = status {
+            break status;
+        }
+        let cancel = cancelled();
+        if cancel || started.elapsed() >= timeout || status.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            status?;
+            if cancel {
+                bail!("The render was cancelled");
+            }
+            bail!("Cycles pass render timed out");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    if !status.success() {
+        let message = fs::read_to_string(diagnostics).unwrap_or_default();
+        if message.contains("invalid worker arguments") {
+            bail!("The Cycles worker does not support Blender pass protocol v1; install the worker from the same Baku build.");
+        }
+        bail!("Cycles pass protocol v1 render failed ({status}): {}", message.trim());
+    }
+    fs::read(exr).context("reading Cycles pass EXR")
+}
+
 pub(crate) struct StagedInput {
     _dir: tempfile::TempDir,
     pub(crate) bsg: PathBuf,
@@ -2038,7 +2092,9 @@ impl Supervisor {
                     *cached_root == root
                         && *cached_revision == worker_revision
                         && *cached_strip == strip_profile_v2
-                        && (!staged.delta_arena || worker_idle)
+                        // A delta describes the resident set before its request. After an
+                        // acknowledgement (or a restart) those bytes are no longer valid.
+                        && !staged.delta_arena
                 })
                 .map(|(_, _, _, staged)| Arc::clone(staged))
         };

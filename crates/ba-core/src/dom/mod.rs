@@ -5,8 +5,13 @@
 //! A checkpoint pins the original bytes and the evaluated graph together.
 #![forbid(unsafe_code)]
 mod actions;
+pub mod apimesh;
+pub use apimesh::{api_mesh_normals, api_mesh_triangles, mesh_split_mapping, normals_domain as api_mesh_normals_domain, smooth_groups as api_mesh_smooth_groups, tangents as api_mesh_tangents};
 pub use actions::BoundAction;
 mod authoring;
+mod assets;
+mod legacy_curves;
+mod rays;
 mod animation;
 mod bulk;
 pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
@@ -15,6 +20,7 @@ pub mod drivers;
 mod edit;
 mod epochs;
 mod fields;
+mod generated_rna;
 pub use fields::FieldEdits;
 mod shader_nodes;
 pub use shader_nodes::StorageField;
@@ -34,11 +40,18 @@ mod library;
 pub mod media;
 pub mod mesh;
 mod nested;
+mod simzone;
+pub use simzone::{SimzoneBake, SimzoneTarget};
+pub mod vse {
+    pub use super::nested::vse::{NewStrip, bounds, content_length, fps, name, rate, record_type, source_frame};
+}
 mod paths;
 mod pose;
 pub use pose::{EvaluatedBone, EvaluatedPose};
 mod properties;
+pub use properties::init_studio_cycles;
 pub mod render;
+mod grease_pencil_splines;
 pub use render::{RenderCancel, preview_mesh};
 mod reset;
 mod rna;
@@ -408,6 +421,8 @@ struct Document {
     evaluated: Option<Arc<crate::blend_bridge::BlendSidecar>>,
     graph: Arc<Snapshot>,
     pending_writes: Vec<drivers::PendingAnimWrite>,
+    pending_rna_warnings: Vec<String>,
+    driver_state: Arc<drivers::DriverState>,
     stacks: std::collections::BTreeMap<Key, eval::StackHook>,
     // A raw stream already lives in Blend; keep only the original compressed
     // representation separately, until the first actual edit.
@@ -418,8 +433,10 @@ struct Document {
     lifetimes: Arc<HashMap<Key, u64>>,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
+    apidata_cleared_users: Arc<HashMap<u64,i64>>,
     dirty_images: Arc<HashSet<u64>>,
     ephemeral_packed: Arc<HashSet<u64>>,
+    apidata_buffers: Arc<std::sync::Mutex<media::ApiImageBuffers>>,
     eval_cache: Arc<crate::blend_bridge::EvalCache>,
     authored_rev: u64,
     cache: Arc<DomCache>,
@@ -463,10 +480,9 @@ fn next_address(file: &Blend<'_>) -> u64 {
 
 impl Document {
     fn parse(bytes: &[u8], path: PathBuf, previous: Option<&Self>) -> Result<Self> {
-        Self::parse_from(bytes, path, previous, previous.is_none())
+        Self::parse_from(bytes, path, previous, false)
     }
-    /// `on_disk` means `path` is the stream itself. A restore copy keeps the
-    /// document path for `//` references but is read from another file.
+    /// A real file read cleans path separators; in-memory reparses do not.
     fn parse_from(
         bytes: &[u8],
         path: PathBuf,
@@ -526,11 +542,17 @@ impl Document {
         bytes: &[u8],
         path: PathBuf,
         previous: Option<&Self>,
-        _on_disk: bool,
+        on_disk: bool,
         namespace: Option<ba_scene_graph::Id>,
         document_id: Option<ba_scene_graph::Id>,
         reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
     ) -> Result<Self> {
+        if on_disk {
+            let mut blend = Blend::from_reader(bytes, usize::MAX)?;
+            let raw = (!blend.clean_file_paths()).then_some(bytes);
+            ba_blend::linker::materialize_file_links(&mut blend, &path)?;
+            return Self::parse_input(raw, path, previous, namespace, document_id, reuse_cache, || Ok(blend));
+        }
         Self::parse_input(
             Some(bytes),
             path,
@@ -552,6 +574,7 @@ impl Document {
         read_authored: impl FnOnce() -> Result<Blend<'static>>,
     ) -> Result<Self> {
         let authored_rev = next_authored_rev();
+        let driver_state;
         let eval_cache = reuse_cache
             .or_else(|| previous.map(|doc| Arc::clone(&doc.eval_cache)))
             .unwrap_or_default();
@@ -583,9 +606,10 @@ impl Document {
         let (file, evaluated, graph, cache_entry) = if let Some((cached_file, cached_graph)) =
             cached_init
         {
+            driver_state = Arc::new(drivers::DriverState::default());
             let namespace = cached_file.namespace();
             let document_id = cached_file.document_id();
-            if let Some(patched) = eval::compute_channel_patches_blend(cached_file.blend(), None)? {
+            if let Some(patched) = eval::compute_channel_patches_blend(cached_file.blend(), None, Some(&driver_state))? {
                 let (sampled, graph) = eval::lower_blend_rev(
                     patched,
                     &path,
@@ -608,7 +632,8 @@ impl Document {
             }
         } else {
             let authored = read_authored()?;
-            let patches = eval::compute_channel_patches_blend(&authored, None)?;
+            driver_state = Arc::new(previous.map(|doc| doc.driver_state.next(&authored)).unwrap_or_default());
+            let patches = eval::compute_channel_patches_blend(&authored, None, Some(&driver_state))?;
             let (namespace, document_id) =
                 crate::blend_bridge::derive_identity(&authored, namespace, document_id);
             match patches {
@@ -634,6 +659,7 @@ impl Document {
                     let loaded = crate::blend_bridge::load_blend_cached_rev(
                         authored,
                         dir,
+                        path.file_stem(),
                         Some(namespace),
                         Some(document_id),
                         Some(&eval_cache),
@@ -686,6 +712,8 @@ impl Document {
             pending_writes: previous
                 .map(|doc| doc.pending_writes.clone())
                 .unwrap_or_default(),
+            pending_rna_warnings: previous.map(|doc| doc.pending_rna_warnings.clone()).unwrap_or_default(),
+            driver_state,
             stacks: previous.map(|doc| doc.stacks.clone()).unwrap_or_default(),
             file,
             graph,
@@ -696,12 +724,14 @@ impl Document {
             lifetimes: Arc::new(lifetimes),
             object_ids: Arc::new(std::sync::OnceLock::new()),
             users_cache: Arc::new(std::sync::OnceLock::new()),
+            apidata_cleared_users: previous.map(|d| Arc::clone(&d.apidata_cleared_users)).unwrap_or_default(),
             dirty_images: previous
                 .map(|d| Arc::clone(&d.dirty_images))
                 .unwrap_or_default(),
             ephemeral_packed: previous
                 .map(|d| Arc::clone(&d.ephemeral_packed))
                 .unwrap_or_default(),
+            apidata_buffers: previous.map(|d| Arc::clone(&d.apidata_buffers)).unwrap_or_default(),
             eval_cache,
             authored_rev,
             next_addr,
@@ -720,6 +750,9 @@ impl Document {
             .unwrap_or_else(|| self.file.blend())
     }
     pub(super) fn id_users(&self, old: u64) -> i64 {
+        (self.id_users_computed(old) - self.apidata_cleared_users.get(&old).copied().unwrap_or(0)).max(0)
+    }
+    fn id_users_computed(&self, old:u64) -> i64 {
         let map = self
             .users_cache
             .get_or_init(|| users::compute_id_users(self.blend()));
@@ -772,7 +805,8 @@ impl Document {
         let original = (!finished.bytes.starts_with(b"BLENDER"))
             .then(|| Arc::<[u8]>::from(finished.bytes.as_slice()));
         let prev_blend = previous.file.blend();
-        let new_blend = Blend::from_edit_parts(
+        use ba_blend::IdIndexEdit;
+        let mut new_blend = Blend::from_edit_parts(
             prev_blend,
             finished.bytes,
             finished.blocks,
@@ -781,6 +815,7 @@ impl Document {
             finished.added_positions,
         )?;
         let added: HashSet<Key> = finished.added.iter().copied().collect();
+        let mut index_edits = Vec::new();
         for &key in &finished.added {
             if key.is_data() {
                 continue;
@@ -789,7 +824,8 @@ impl Document {
                 continue;
             };
             if let Some(value) = new_blend.get(key.old) {
-                new_blend.note_id_added(block.code, key.old, value.id_name());
+                let name = (value.ty() != "ID" && value.ptr("id.lib") == 0).then(|| value.id_name());
+                index_edits.push(IdIndexEdit::Add(block.code, key.old, name.map(str::to_owned)));
             }
         }
         for &key in &finished.deleted {
@@ -800,7 +836,8 @@ impl Document {
                 continue;
             };
             if let Some(value) = prev_blend.get(key.old) {
-                new_blend.note_id_removed(block.code, key.old, value.id_name());
+                let name = (value.ty() != "ID" && value.ptr("id.lib") == 0).then(|| value.id_name());
+                index_edits.push(IdIndexEdit::Remove(block.code, key.old, name.map(str::to_owned)));
             }
         }
         for &key in &finished.changed_keys {
@@ -822,11 +859,14 @@ impl Document {
             {
                 let old_name = old_value.id_name();
                 let new_name = new_value.id_name();
-                if old_name != new_name {
-                    new_blend.note_id_renamed(old_block.code, old_name, new_name);
+                if old_value.ptr("id.lib") != new_value.ptr("id.lib") {
+                    index_edits.push(IdIndexEdit::Reset);
+                } else if old_value.ty() != "ID" && old_value.ptr("id.lib") == 0 && old_name != new_name {
+                    index_edits.push(IdIndexEdit::Rename(old_block.code, old_name.to_owned(), new_name.to_owned()));
                 }
             }
         }
+        new_blend.update_id_indexes(index_edits);
         previous.cache.apply_edit(
             &finished.ops,
             &finished.changed_keys,
@@ -834,6 +874,7 @@ impl Document {
             prev_blend,
             &new_blend,
         );
+        let driver_state = Arc::new(previous.driver_state.next(&new_blend));
         let empty_graph = empty_snapshot();
         let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
             new_blend,
@@ -864,6 +905,8 @@ impl Document {
             doc_generation: generation(),
             evaluated: None,
             pending_writes: previous.pending_writes.clone(),
+            pending_rna_warnings: previous.pending_rna_warnings.clone(),
+            driver_state,
             stacks: previous.stacks.clone(),
             file: sidecar,
             graph: empty_graph,
@@ -873,8 +916,10 @@ impl Document {
             lifetimes,
             object_ids: Arc::new(OnceLock::new()),
             users_cache: Arc::new(OnceLock::new()),
+            apidata_cleared_users: Arc::clone(&previous.apidata_cleared_users),
             dirty_images: Arc::clone(&previous.dirty_images),
             ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
+            apidata_buffers: Arc::clone(&previous.apidata_buffers),
             eval_cache: Arc::clone(&previous.eval_cache),
             authored_rev: if preserve_authored_rev {
                 previous.authored_rev
@@ -898,6 +943,7 @@ impl Document {
             lifetimes.insert(key, lifetime);
         }
         let next_addr = next_address(&blend);
+        let driver_state = Arc::new(previous.driver_state.next(&blend));
         let empty_graph = empty_snapshot();
         let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
             blend,
@@ -913,6 +959,8 @@ impl Document {
             doc_generation: fresh,
             evaluated: None,
             pending_writes: previous.pending_writes.clone(),
+            pending_rna_warnings: previous.pending_rna_warnings.clone(),
+            driver_state,
             stacks: previous.stacks.clone(),
             file: sidecar,
             graph: empty_graph,
@@ -922,8 +970,10 @@ impl Document {
             lifetimes: Arc::new(lifetimes),
             object_ids: Arc::new(OnceLock::new()),
             users_cache: Arc::new(OnceLock::new()),
+            apidata_cleared_users: Arc::clone(&previous.apidata_cleared_users),
             dirty_images: Arc::clone(&previous.dirty_images),
             ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
+            apidata_buffers: Arc::clone(&previous.apidata_buffers),
             eval_cache: Arc::clone(&previous.eval_cache),
             authored_rev: next_authored_rev(),
             cache: Arc::new(DomCache::default()),
@@ -936,6 +986,13 @@ impl Document {
         if let Some(doc) = self.lazy.flushed.get() {
             return Ok(Arc::clone(doc));
         }
+        let doc = Arc::new(self.lower_document()?);
+        if self.lazy.flushed.set(Arc::clone(&doc)).is_err() {
+            return Ok(Arc::clone(self.lazy.flushed.get().unwrap()));
+        }
+        Ok(doc)
+    }
+    fn lower_document(&self) -> Result<Document> {
         let mut doc = self.clone();
         doc.lazy = Arc::new(LazyDoc::default());
         doc.dirty = false;
@@ -944,7 +1001,7 @@ impl Document {
         doc.users_cache = Arc::new(OnceLock::new());
         let adt_owners = self.eval_cache.adt_owners_for_rev(self.authored_rev);
         if let Some(patched) =
-            eval::compute_channel_patches_blend(self.file.blend(), adt_owners.as_deref())?
+            eval::compute_channel_patches_blend(self.file.blend(), adt_owners.as_deref(), Some(&self.driver_state))?
         {
             let (sampled, graph) = eval::lower_blend_rev(
                 patched,
@@ -972,11 +1029,15 @@ impl Document {
             doc.graph = graph;
         }
         doc.apply_stacks_only()?;
-        let doc = Arc::new(doc);
-        if self.lazy.flushed.set(Arc::clone(&doc)).is_err() {
-            return Ok(Arc::clone(self.lazy.flushed.get().unwrap()));
-        }
         Ok(doc)
+    }
+    fn evaluation(&self) -> Result<&Document> {
+        if self.dirty {
+            self.flush_document()?;
+            Ok(self.lazy.flushed.get().expect("successful evaluation is cached"))
+        } else {
+            Ok(self)
+        }
     }
     fn bytes(&self) -> &[u8] {
         if let Some(ref authored) = self.authored {
@@ -1049,6 +1110,8 @@ pub struct NativeEngine {
     transaction_created: Option<u64>,
     transaction_pending_link: Option<PendingLink>,
     defer_eval_depth: usize,
+    freestyle_clipboard: Option<std::sync::Arc<nested::freestyle::LineSetClipboard>>,
+    freestyle_view_map: render::freestyle::ViewMapCache,
 }
 
 struct CacheGuard {
@@ -1101,10 +1164,18 @@ impl NativeEngine {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::load(bytes, PathBuf::new())
     }
+
+    /// A document from memory whose relative paths resolve beside `path`.
+    pub fn from_bytes_at(bytes: &[u8], path: PathBuf, gpu: bool) -> Result<Self> {
+        let mut engine = Self::load(bytes, path)?;
+        engine.gpu = gpu;
+        Ok(engine)
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let raw = std::fs::read(path)?;
-        Self::load(strip_fluid_trailer(&raw), path.to_owned())
+        let doc = Document::parse_from(strip_fluid_trailer(&raw), path.to_owned(), None, true)?;
+        Ok(Self::from_document(doc))
     }
     pub fn open_at(path: impl AsRef<Path>, frame: Option<i32>) -> Result<Self> {
         let path = path.as_ref();
@@ -1121,10 +1192,12 @@ impl NativeEngine {
                 let mut edit = Edit::new(&blend);
                 edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
                 let patched = edit.finish()?;
-                return Self::load(&patched, path.to_owned());
+                let doc = Document::parse_from(&patched, path.to_owned(), None, true)?;
+                return Ok(Self::from_document(doc));
             }
         }
-        Self::load(bytes, path.to_owned())
+        let doc = Document::parse_from(bytes, path.to_owned(), None, true)?;
+        Ok(Self::from_document(doc))
     }
     pub(crate) fn from_parsed_at(mut blend: Blend<'static>, path: &Path, frame: Option<i32>) -> Result<Self> {
         let raw = blend.as_bytes();
@@ -1151,6 +1224,8 @@ impl NativeEngine {
                 )?;
             }
         }
+        blend.clean_file_paths();
+        ba_blend::linker::materialize_file_links(&mut blend, path)?;
         let doc = Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?;
         Ok(Self::from_document(doc))
     }
@@ -1176,6 +1251,8 @@ impl NativeEngine {
             transaction_created: None,
             transaction_pending_link: None,
             defer_eval_depth: 0,
+            freestyle_clipboard: None,
+            freestyle_view_map: Default::default(),
         }
     }
 
@@ -1297,7 +1374,8 @@ impl NativeEngine {
             || self.doc.pending_bind.is_some()
             || !self.doc.pending_studio_props.is_empty()
     }
-    pub fn flush_deferred_eval(&mut self) -> Result<()> {
+    fn apply_pending_evaluation_edits(&mut self) -> Result<()> {
+        self.materialize_pending_link()?;
         let pending_bind = self.doc.pending_bind.take();
         let pending_frame = self.doc.pending_frame.take();
         let props = std::mem::take(&mut self.doc.pending_studio_props);
@@ -1317,20 +1395,34 @@ impl NativeEngine {
             }
             self.defer_eval = prev;
         }
-        if let Some(authored) = self.doc.authored.take() {
-            let doc = Document::parse(authored.as_bytes(), self.doc.path.clone(), Some(&self.doc))?;
-            let graph = (*doc.graph).clone();
-            return self.publish(doc, graph);
-        }
-        if self.doc.dirty {
-            let flushed = self.doc.flush_document()?;
-            let graph = flushed.graph.clone();
-            if graph.root() != self.store.head().root() {
-                self.publish((*flushed).clone(), (*graph).clone())?;
-            } else {
-                self.doc = (*flushed).clone();
+        Ok(())
+    }
+    pub fn flush_deferred_eval(&mut self) -> Result<()> {
+        self.apply_pending_evaluation_edits()?;
+        self.finish_evaluation(false)
+    }
+    fn finish_evaluation(&mut self, refresh: bool) -> Result<()> {
+        let doc = if let Some(authored) = self.doc.authored.take() {
+            Document::parse(authored.as_bytes(), self.doc.path.clone(), Some(&self.doc))?
+        } else if refresh {
+            self.doc.reevaluated()?
+        } else if self.doc.dirty {
+            (*self.doc.flush_document()?).clone()
+        } else {
+            return Ok(());
+        };
+        self.publish_evaluation(doc)
+    }
+    fn publish_evaluation(&mut self, mut doc: Document) -> Result<()> {
+        if !self.in_transaction {
+            let head = self.store.head();
+            if doc.graph.root() != head.root() {
+                let graph = (*doc.graph).clone();
+                return self.publish(doc, graph);
             }
+            doc.graph = head;
         }
+        self.doc = doc;
         Ok(())
     }
     pub fn exact_save(&self) -> &[u8] {
@@ -1366,7 +1458,7 @@ impl NativeEngine {
         (self.doc.eval_cache.hits(), self.doc.eval_cache.misses())
     }
     pub fn warnings(&self) -> &[String] {
-        self.doc.evaluated().warnings()
+        self.doc.evaluation().unwrap_or(&self.doc).evaluated().warnings()
     }
     /// The evaluated BSG1 entity id of the authored scene object named `name`,
     /// distinct from any synthetic instance copies sharing that name.
@@ -1385,7 +1477,8 @@ impl NativeEngine {
         let store_head = self.store.head();
         let evaluated = Arc::new(OnceLock::new());
         if !self.doc.dirty {
-            let _ = evaluated.set(Arc::clone(&store_head));
+            let graph = if self.in_transaction { &self.doc.graph } else { &store_head };
+            let _ = evaluated.set(Arc::clone(graph));
         } else if let Some(flushed) = self.doc.lazy.flushed.get() {
             let _ = evaluated.set(Arc::clone(&flushed.graph));
         }
@@ -1451,6 +1544,7 @@ impl NativeEngine {
             let outer_edits = std::mem::replace(&mut self.transaction_edits, 0);
             let outer_created = self.transaction_created.take();
             let outer_pending = self.transaction_pending_link.take();
+            let freestyle_clipboard = self.freestyle_clipboard.clone();
             self.in_transaction = true;
             self.transaction_base = Some(backup.clone());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
@@ -1461,6 +1555,7 @@ impl NativeEngine {
             return match outcome {
                 Ok(Ok(value)) => {
                     if let Err(error) = self.materialize_pending_link() {
+                        self.freestyle_clipboard = freestyle_clipboard;
                         self.transaction_pending_link = None;
                         self.transaction_pending_link = outer_pending;
                         self.doc = backup;
@@ -1469,22 +1564,27 @@ impl NativeEngine {
                         return Err(error);
                     }
                     self.transaction_pending_link = outer_pending;
-                    if !self.doc.dirty && self.doc.graph.root() != self.store.head().root() {
-                        let doc = self.doc.clone();
-                        let graph = doc.graph.clone();
-                        if let Err(error) = self.publish(doc, (*graph).clone()) {
-                            self.doc = backup;
-                            guard.active = false;
-                            guard.doc.clear_caches();
-                            return Err(error);
+                    if !outer_transaction && !self.doc.dirty {
+                        let head = self.store.head();
+                        if self.doc.graph.root() == head.root() {
+                            self.doc.graph = head;
+                        } else {
+                            let doc = self.doc.clone();
+                            let graph = doc.graph.clone();
+                            if let Err(error) = self.publish(doc, (*graph).clone()) {
+                                self.freestyle_clipboard = freestyle_clipboard;
+                                self.doc = backup;
+                                guard.active = false;
+                                guard.doc.clear_caches();
+                                return Err(error);
+                            }
                         }
-                    } else if !self.doc.dirty {
-                        self.doc.graph = self.store.head();
                     }
                     guard.active = false;
                     Ok(value)
                 }
                 Ok(Err(error)) => {
+                    self.freestyle_clipboard = freestyle_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
                     guard.active = false;
@@ -1492,6 +1592,7 @@ impl NativeEngine {
                     Err(error)
                 }
                 Err(payload) => {
+                    self.freestyle_clipboard = freestyle_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
                     guard.active = false;
@@ -1520,21 +1621,22 @@ impl NativeEngine {
             transaction_created: None,
             transaction_pending_link: None,
             defer_eval_depth: 0,
+            freestyle_clipboard: self.freestyle_clipboard.clone(),
+            freestyle_view_map: Default::default(),
         };
         let result = run(&mut staged)?;
         let changed = staged.document().as_bytes() != self.document().as_bytes();
         if changed {
-            let doc = if staged.doc.dirty {
-                let flushed = staged.doc.flush_document()?;
-                (*flushed).clone()
-            } else {
-                staged.doc.clone()
-            };
-            let graph = doc.graph.clone();
-            self.publish(doc, (*graph).clone())?;
+            // Subscribers follow authored edits, including ones the graph does not show.
+            let doc = (*staged.doc.evaluation()?).clone();
+            let graph = (*doc.graph).clone();
+            self.publish(doc, graph)?;
+        } else if !staged.doc.dirty {
+            self.publish_evaluation(staged.doc)?;
         } else {
             self.doc = staged.doc;
         }
+        self.freestyle_clipboard = staged.freestyle_clipboard;
         guard.active = false;
         Ok(result)
     }
@@ -1657,6 +1759,15 @@ impl NativeEngine {
         self.frame_set_subframe(frame, 0.)
     }
     pub fn frame_set_subframe(&mut self, frame: i32, subframe: f32) -> Result<()> {
+        self.evaluate_frame(frame, subframe, true)
+    }
+
+    /// A render request changes render time without updating the original scene's RenderData.
+    pub fn frame_set_for_render(&mut self, frame: i32) -> Result<()> {
+        self.evaluate_frame(frame, 0., false)
+    }
+
+    fn evaluate_frame(&mut self, frame: i32, subframe: f32, update_render_data: bool) -> Result<()> {
         if !subframe.is_finite() {
             return Err(ShimError::value("non-finite subframe"));
         }
@@ -1668,32 +1779,53 @@ impl NativeEngine {
         }
         let scene = self.active_scene()?;
         self.writable(scene)?;
-        if self.frame() == frame && self.subframe().to_bits() == subframe.to_bits() {
+        let source = self.value(scene)?;
+        // Blender copies the animated shutter from the evaluated Scene back to
+        // its original RenderData on scene.frame_set, not on a render request.
+        let sample = |path| -> Result<Option<f32>> {
+            if !update_render_data || source.ptr("adt") == 0 {
+                return Ok(None);
+            }
+            Ok(self.animated_values_at(scene, path, 1, frame as f32 + subframe)?
+                .and_then(|values| values[0]))
+        };
+        let shutter = sample("render.motion_blur_shutter")?
+            .map(|value| value.max(0.))
+            .filter(|value| *value != source.float("r.blurfac"));
+        let position = sample("render.motion_blur_position")?
+            .map(|value| value.clamp(0., 2.) as i64)
+            .filter(|value| *value != source.int("r.motion_blur_position"));
+        if self.frame() == frame && self.subframe().to_bits() == subframe.to_bits()
+            && shutter.is_none() && position.is_none()
+        {
+            self.expire_animated_writes();
             return Ok(());
         }
-        self.edit_with_rev(true, |e| {
+        self.edit_with_rev(shutter.is_none() && position.is_none(), |e| {
             e.int(scene.key, "r.cfra", frame.into())?;
             if e.value(scene.key)?.field("r.subframe").is_some() {
                 e.floats(scene.key, "r.subframe", &[subframe])?;
             }
+            if let Some(shutter) = shutter {
+                e.floats(scene.key, "r.blurfac", &[shutter])?;
+            }
+            if let Some(position) = position {
+                e.int(scene.key, "r.motion_blur_position", position)?;
+            }
             Ok(())
-        })
+        })?;
+        self.expire_animated_writes();
+        self.doc.driver_state.sample_frame(self.doc.blend());
+        Ok(())
     }
     pub fn scene_set_frame(&mut self, frame: i32) -> Result<()> {
         self.frame_set(frame)
     }
     pub fn depsgraph_update(&mut self) -> Result<()> {
-        let was_dirty = self.doc.dirty;
-        self.flush_deferred_eval()?;
-        if was_dirty {
-            return Ok(());
-        }
-        let doc = self.doc.reevaluated()?;
-        if doc.graph.root() != self.snapshot().root() {
-            let graph = (*doc.graph).clone();
-            self.publish(doc, graph)?;
-        }
-        Ok(())
+        self.apply_pending_evaluation_edits()?;
+        // A cached lazy evaluation can predate a change to files on disk even
+        // if the authored document has not changed since that evaluation.
+        self.finish_evaluation(true)
     }
 
     fn handle(&self, key: Key) -> Result<Handle> {
@@ -1702,13 +1834,25 @@ impl NativeEngine {
             .lifetimes
             .get(&key)
             .ok_or_else(|| ShimError::removed("unknown handle"))?;
-        Ok(Handle { key, generation })
+        Ok(Handle { key, generation, row: None })
     }
     pub fn value(&self, h: Handle) -> Result<Value<'_>> {
-        if self.handle(h.key)? != h {
+        if self.handle(h.key)?.generation != h.generation {
             return Err(ShimError::removed("stale handle"));
         }
-        h.key.value(self.document())
+        self.handle_value(h, self.document())
+    }
+    /// Read an ID or embedded value after the scene's sampled RNA channels are applied.
+    pub fn evaluated_value(&self, h: Handle) -> Result<Value<'_>> {
+        self.value(h)?;
+        self.handle_value(h, self.doc.evaluation()?.evaluated().blend())
+    }
+    fn handle_value<'a>(&self, h: Handle, file: &'a ba_blend::Blend<'_>) -> Result<Value<'a>> {
+        match h.row {
+            None => h.key.value(file),
+            Some(index) => file.get(h.owner()).and_then(|owner| owner.owned_at(h.old(), index))
+                .ok_or_else(|| ShimError::removed("missing packed record")),
+        }
     }
     pub fn kind(&self, h: Handle) -> Result<Kind> {
         Ok(Kind::from_type(self.value(h)?.ty()))
@@ -1717,9 +1861,10 @@ impl NativeEngine {
         self.value(h)?;
         let owner = Key::id(h.key.owner).value(self.document())?;
         if owner.ty() == "ID" || owner.ptr("id.lib") != 0 {
-            return Err(ShimError::linked(
-                "linked datablock: create a local override first",
-            ));
+            return Err(ShimError::linked(format!(
+                "ID datablock '{}' is linked and read-only: create a local override before writing to it",
+                owner.id_name()
+            )));
         }
         Ok(())
     }
@@ -1817,7 +1962,8 @@ impl NativeEngine {
         })
     }
     pub fn file_open(&mut self, path: impl AsRef<Path>) -> Result<i32> {
-        let next = Self::open(path)?;
+        let mut next = Self::open(path)?;
+        next.restore_override_values_on_open()?;
         let count = next.document().ids("OB").count() as i32;
         // Opening a different .blend replaces the scene; drop any prior
         // persistent Cycles worker and clear cached lowering state so stale
@@ -1854,7 +2000,7 @@ impl NativeEngine {
             bytes,
             home,
             None,
-            false,
+            true,
             Some(self.doc.file.namespace()),
             Some(self.doc.file.document_id()),
             Some(Arc::clone(&self.doc.eval_cache)),

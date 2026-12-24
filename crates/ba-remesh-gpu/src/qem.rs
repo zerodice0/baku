@@ -2,6 +2,9 @@ use crate::{Decimate, Mesh};
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
 
+mod blender;
+pub use blender::{CollapseResult, modifier_collapse};
+
 const NONE: u32 = u32::MAX;
 const SHARP_COS: f64 = 0.866_025_403_784_438_6; // cos(30 degrees)
 const UV_EPS_SQ: f64 = 1e-12;

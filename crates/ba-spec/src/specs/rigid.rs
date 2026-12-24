@@ -23,8 +23,8 @@ fn solve_spec() -> CommandSpec {
         name: "rigid.solve".into(),
         category: "rigid".into(),
         summary: "Solves the rigid-body world and writes location/rotation keys by default. → bake.physics: generic bake.".into(),
-        description: "Equivalent to bake.physics with kind:\"RIGIDBODY\" (RIGID_BODY is accepted as an alias), except to_keyframes defaults to true so the ACTIVE bodies are keyed and removed. Use solver AUTO (default), BULLET or GPU, and rigid_preset preview|balanced|quality. Returns the same result as bake.physics.".into(),
-        side_effects: "Writes point-cache files next to the .blend or under the Blender cache directory, may clear prior caches, evaluates the dependency graph, writes LINEAR location/rotation keys and removes ACTIVE rigid bodies when to_keyframes is true, and marks the scene dirty.".into(),
+        description: "Equivalent to bake.physics with kind:\"RIGIDBODY\" (RIGID_BODY is accepted as an alias), except to_keyframes defaults to true so the ACTIVE bodies are keyed and removed. AUTO (default) or CPU replays the authored world, including joints, from the world start. The separate GPU solver takes rigid_preset preview|balanced|quality.".into(),
+        side_effects: "Bakes an embedded point cache, or writes LINEAR location/rotation keys and removes keyed ACTIVE rigid bodies when to_keyframes is true. Before a subrange bake, channels without an earlier key get a holding key at frame_start - 1 to retain the pre-bake pose. The reported counts cover the requested frames only. Marks the scene dirty.".into(),
         cost_hint: "Expensive; grows with frame count, bodies, substeps and solver quality, and blocks the session until the solve finishes.".into(),
         params_schema: json!({
             "type": "object",

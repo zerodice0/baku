@@ -13,7 +13,10 @@ pub const IMPORT_SCRIPT: &str = r#"
 ba.session.reset();
 for (const material of params.materials) ba.material.create(material);
 for (const item of params.objects) {
-    if(item.mesh) ba.mesh.from_buffers(item.mesh);
+    if(item.mesh) {
+        ba.mesh.from_buffers(item.mesh);
+        if(item.uvs) C.object.data.uv_layers.new({name:"UVMap",do_init:false}).uv.foreach_set("vector",item.uvs.flat());
+    }
     else if(item.camera) ba.camera.add(item.camera);
     else ba.light.add(item.light);
     ba.object.transform(item.transform);
@@ -109,6 +112,9 @@ pub fn import(path: &Path) -> Result<(Value, Source)> {
                     .filter(|_| has_binding)
                     .and_then(|i| object.material_slots.get(*i as usize))
                     .map(|s| &s.name);
+                if let Some(uv) = m.uv_map("UVMap").filter(|_| m.uv_maps.len() == 1) {
+                    item["uvs"] = json!(&*uv.values);
+                }
                 if all_triangles {
                     item["mesh"] = json!({"name":object.name,"positions":m.positions,"indices":m.corner_verts,"material":material});
                 } else {

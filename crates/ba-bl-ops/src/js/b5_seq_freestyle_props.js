@@ -538,7 +538,7 @@ __bl_register("sequencer.fades_clear", {
         }
         strip[animated_property] = 1.0;
       }
-      strip.invalidate_cache("COMPOSITE");
+      // The scene's authored changes invalidate evaluated output; Baku has no separate strip cache.
     }
     return ["FINISHED"];
   },
@@ -691,7 +691,7 @@ __bl_register("sequencer.fades_add", {
           last.co = last.co;
         }
       }
-      strip.invalidate_cache("COMPOSITE");
+      // The scene's authored changes invalidate evaluated output; Baku has no separate strip cache.
     }
     return ["FINISHED"];
   },
@@ -1526,7 +1526,7 @@ function __bl5_selected_edit_bones(C) {
   return out;
 }
 
-/* _data_from_context: the items a data_type renames and the attribute they all share. */
+/* _data_from_context: the items a data_type renames. */
 function __bl5_rename_data(C, data_type, only_selected) {
   const mode = C.mode;
   const scene = C.scene;
@@ -1667,7 +1667,7 @@ function __bl5_rename_data(C, data_type, only_selected) {
   if (data === null) {
     return null;
   }
-  return [data.filter(__bl5_rename_editable), "name"];
+  return data.filter(__bl5_rename_editable);
 }
 
 /* Python's title(): a cased letter after a non-cased character is upper-case, after a cased
@@ -1841,12 +1841,10 @@ __bl_register("wm.batch_rename", {
   },
   exec: function (C, D, p) {
     const only_selected = p.data_source === "SELECT";
-    const data = __bl5_rename_data(C, p.data_type, only_selected);
-    if (data === null) {
+    const items = __bl5_rename_data(C, p.data_type, only_selected);
+    if (items === null) {
       return ["CANCELLED"];
     }
-    const items = data[0];
-    const attr = data[1];
     const actions = Array.isArray(p.actions) ? p.actions : [];
     for (const action of actions) {
       if (action.use_replace_regex_src) {
@@ -1858,10 +1856,11 @@ __bl_register("wm.batch_rename", {
       }
     }
     for (const item of items) {
-      const name_src = item[attr];
+      const name_src = item.name;
       const name_dst = __bl5_apply_actions(actions, name_src);
       if (name_src !== name_dst) {
-        item[attr] = name_dst;
+        // Python uses setattr: RNA dot assignment, not an ID custom property.
+        item.name = name_dst;
       }
     }
     return ["FINISHED"];

@@ -8,10 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod attrs;
 mod bevel;
 mod deform;
+mod edit_topology;
+mod planar_dissolve;
 mod region;
+mod selection;
 mod subdivide;
 mod topology;
+pub mod uv;
 pub use attrs::MeshAttrs;
+pub use selection::EditSelection;
 
 pub type Edge = [usize; 2];
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +133,8 @@ struct Selection {
 
 const LIMIT: usize = 8_000_000;
 
+pub const MESH_DELIMIT_FLAGS: [&str; 5] = ["NORMAL", "MATERIAL", "SEAM", "SHARP", "UV"];
+
 impl Mesh {
     /// Transactional: a bad step (including a selection invalidated by an
     /// earlier edit) never writes a partial mesh back to the caller.
@@ -194,6 +201,9 @@ impl Mesh {
                     self.edges.push([a.vertex, b.vertex]);
                 }
             }
+        }
+        for attr in &mut self.attrs.edge_attrs {
+            attr.values.retain(|k,_| seen.contains(k));
         }
     }
 
@@ -354,17 +364,24 @@ impl Mesh {
     fn step(&mut self, op: &Value) -> Result<()> {
         let name = op["op"].as_str().context("missing op")?;
         let domain = match name {
-            "extrude" | "inset" | "set_smooth_shading" | "triangulate" | "recalc_normals" => {
-                Domain::Face
-            }
+            "extrude" | "inset" | "set_smooth_shading" | "triangulate" | "recalc_normals"
+            | "flip_normals" | "dissolve_faces" | "solidify" => Domain::Face,
             "bevel" if op["affect"] == "VERTICES" => Domain::Vert,
-            "subdivide" | "bevel" => Domain::Edge,
-            "merge_by_distance" | "smooth" | "noise_displace" | "scale_verts" | "transform"
-            | "gaussian_deform" => Domain::Vert,
+            "subdivide" | "bevel" | "dissolve_edges" | "bridge_loops" | "fill"
+            | "grid_fill" | "loop_cut" => Domain::Edge,
+            "delete" => match op["type"].as_str().unwrap_or("VERT") {
+                "VERT" => Domain::Vert,
+                "EDGE" | "EDGE_FACE" | "ONLY_EDGE" => Domain::Edge,
+                "FACE" | "ONLY_FACE" => Domain::Face,
+                kind => bail!("unsupported delete type '{kind}'"),
+            },
+            "merge_by_distance" | "weld_verts" | "merge" | "contextual_create" | "bisect" | "dissolve_verts"
+            | "dissolve_limited" | "dissolve_degenerate" | "spin" | "symmetrize"
+            | "smooth" | "noise_displace" | "scale_verts" | "transform" | "gaussian_deform" => Domain::Vert,
             _ => bail!("unknown bmesh op {name}"),
         };
         let sel = self.select(op, domain)?;
-        if sel.ids.is_empty() {
+        if sel.ids.is_empty() && name != "weld_verts" {
             return Ok(());
         }
         // Bound topology amplification before allocating chains or panels,
@@ -381,8 +398,26 @@ impl Mesh {
                     self.faces[i].smooth = flag(op, "smooth", true);
                 }
             }
-            "recalc_normals" => self.orient(&sel.ids)?,
+            "recalc_normals" => {
+                self.orient(&sel.ids)?;
+                if flag(op, "inside", false) {
+                    self.flip_faces(&sel.ids);
+                }
+            }
+            "flip_normals" => self.flip_faces(&sel.ids),
             "merge_by_distance" => self.weld(&sel.ids, number(op, "distance", 0.001))?,
+            "weld_verts" => self.weld_explicit(op)?,
+            "merge" => self.merge_selected(op, &sel.ids)?,
+            "contextual_create" => self.contextual_create(&sel.ids)?,
+            "delete" => self.delete_selected(op, &sel)?,
+            "dissolve_edges" | "dissolve_faces" | "dissolve_limited" | "dissolve_verts" => {
+                self.dissolve(op, &sel)?;
+            }
+            "dissolve_degenerate" => self.dissolve_degenerate(op, &sel.ids)?,
+            "bisect" => self.bisect(op, &sel.ids)?,
+            "bridge_loops" | "fill" | "grid_fill" => self.connect_loops(op, &sel.ids)?,
+            "loop_cut" => self.loop_cut(op, &sel.ids)?,
+            "solidify" | "spin" | "symmetrize" => self.edit_duplicate(op, &sel)?,
             "extrude" | "inset" | "subdivide" | "triangulate" | "bevel" => {
                 let old = self.face_edges();
                 let loose = self.loose();
@@ -399,6 +434,29 @@ impl Mesh {
         }
         Ok(())
     }
+    /// Append disconnected geometry, filling existing custom layers with their defaults.
+    pub fn append_geometry(&mut self, input: Mesh) -> Result<()> {
+        ensure!(self.positions.len() + input.positions.len() <= LIMIT
+            && self.faces.len() + input.faces.len() <= LIMIT
+            && self.edges.len() + input.edges.len() <= LIMIT * 3, "mesh append exceeds budget");
+        input.validate()?;
+        let start = self.positions.len();
+        for p in input.positions {
+            self.attrs.push_vert_default();
+            self.positions.push(p);
+        }
+        self.edges.extend(input.edges.into_iter().map(|[a,b]| [start+a,start+b]));
+        let face_defaults = self.attrs.default_face();
+        let corner_default = self.attrs.default_corner();
+        for mut f in input.faces {
+            for c in &mut f.corners { c.vertex += start; }
+            self.attrs.push_face(&face_defaults, &vec![corner_default.clone(); f.corners.len()]);
+            self.faces.push(f);
+        }
+        self.rebuild(&BTreeSet::new());
+        Ok(())
+    }
+
     pub(crate) fn normals(&self) -> Vec<Vec3> {
         let mut normals = vec![Vec3::ZERO; self.positions.len()];
         for face in &self.faces {

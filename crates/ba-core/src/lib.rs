@@ -8,6 +8,8 @@ pub mod broker;
 pub mod compiler;
 pub mod cycles_live;
 pub mod dom;
+mod grease_pencil_curve_fit;
+mod grease_pencil_potrace;
 pub mod geonodes_bridge;
 pub mod glb;
 pub mod ipc;

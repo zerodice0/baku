@@ -1,5 +1,7 @@
 //! Blender noise primitives used by child roughness and clump noise.
 use super::noise_tables::{HASH, HASHPNTF};
+#[path = "particle_noise_table.rs"]
+mod gradients;
 
 fn lerp(t: f32, a: f32, b: f32) -> f32 {
     a + t * (b - a)
@@ -19,7 +21,7 @@ fn grad(hash_val: i32, x: f32, y: f32, z: f32) -> f32 {
     };
     (if h & 1 == 0 { u } else { -u }) + (if h & 2 == 0 { v } else { -v })
 }
-fn new_perlin(x: f32, y: f32, z: f32) -> f32 {
+pub(super) fn new_perlin(x: f32, y: f32, z: f32) -> f32 {
     let (u, v, w) = (x.floor(), y.floor(), z.floor());
     let xi = u as i32;
     let yi = v as i32;
@@ -62,7 +64,29 @@ fn new_perlin_u(x: f32, y: f32, z: f32) -> f32 {
 }
 
 /// BLI_noise_generic_turbulence(noisebasis = 2, oct, hard = false).
-pub fn turbulence(size: f32, mut x: f32, mut y: f32, mut z: f32, oct: i32) -> f32 {
+pub fn turbulence(size: f32, x: f32, y: f32, z: f32, oct: i32) -> f32 {
+    particle_turbulence(size, x, y, z, oct, 2, false)
+}
+
+/// Blender's legacy texture `IMPROVED_PERLIN` octave sum.
+pub fn improved_turbulence(size: f32, [x, y, z]: [f32; 3], oct: i32, hard: bool) -> f32 {
+    particle_turbulence(size, x, y, z, oct, 2, hard)
+}
+
+pub fn particle_turbulence(
+    size: f32,
+    mut x: f32,
+    mut y: f32,
+    mut z: f32,
+    oct: i32,
+    basis: i32,
+    hard: bool,
+) -> f32 {
+    if basis == 0 {
+        x += 1.;
+        y += 1.;
+        z += 1.;
+    }
     if size != 0. {
         let inv = 1. / size;
         x *= inv;
@@ -73,8 +97,20 @@ pub fn turbulence(size: f32, mut x: f32, mut y: f32, mut z: f32, oct: i32) -> f3
     let mut amp = 1f32;
     let mut fscale = 1f32;
     for _ in 0..=oct {
-        let t = new_perlin_u(fscale * x, fscale * y, fscale * z);
-        sum += t * amp;
+        let [x, y, z] = [x, y, z].map(|x| x * fscale);
+        let t = match basis {
+            0 => original(x, y, z),
+            3..=8 => {
+                let (d, _) = voronoi(x, y, z);
+                match basis {
+                    3..=6 => d[basis as usize - 3],
+                    7 => d[1] - d[0],
+                    _ => ((d[1] - d[0]) * 10.).min(1.),
+                }
+            }
+            _ => new_perlin_u(x, y, z),
+        };
+        sum += (if hard { (t * 2. - 1.).abs() } else { t }) * amp;
         amp *= 0.5;
         fscale *= 2.;
     }
@@ -82,7 +118,27 @@ pub fn turbulence(size: f32, mut x: f32, mut y: f32, mut z: f32, oct: i32) -> f3
     sum
 }
 
-fn hash_pnt(x: i32, y: i32, z: i32) -> [f32; 3] {
+fn original(x: f32, y: f32, z: f32) -> f32 {
+    let f = [x.floor(), y.floor(), z.floor()];
+    let [ix, iy, iz] = f.map(|v| (v as i32) & 255);
+    let [x, y, z] = [x - f[0], y - f[1], z - f[2]];
+    let h = |i: i32| i32::from(HASH[(i & 255) as usize]);
+    let weight = |q: f32| 1. - 3. * q * q + 2. * q * q * q;
+    let mut sum = 0.5;
+    for (i, x) in [x, x - 1.].into_iter().enumerate() {
+        for (j, y) in [y, y - 1.].into_iter().enumerate() {
+            let hxy = h(h(ix + i as i32) + iy + j as i32);
+            for (k, z) in [z, z - 1.].into_iter().enumerate() {
+                let [a, b, c] = gradients::GRADIENTS[h(hxy + iz + k as i32) as usize];
+                sum +=
+                    weight(x.abs()) * weight(y.abs()) * weight(z.abs()) * (a * x + b * y + c * z);
+            }
+        }
+    }
+    sum.clamp(0., 1.)
+}
+
+pub(super) fn hash_pnt(x: i32, y: i32, z: i32) -> [f32; 3] {
     let h = |i: i32| i32::from(HASH[(i & 255) as usize]);
     let idx = h(h(h(z) + y) + x) as usize;
     [

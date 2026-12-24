@@ -24,16 +24,25 @@ function __unwrap(v) {
   }
   return v;
 }
-function __plain(v) {
-  if (v !== null && typeof v === "object" && v.__h !== undefined) { throw __err(TypeError, "a custom property holds numbers, strings, booleans, arrays and objects of them, not a data-block", "RNA_TYPE"); }
-  return __unwrap(v);
+function __idprop_set(h, key, v) {
+  if (v?.__temporary_mesh || v?.__eval) {
+    throw __err(TypeError, "an ID property cannot refer to a temporary or evaluated data-block", "RNA_TYPE");
+  }
+  if (v !== null && typeof v === "object" && __WC.get(v.__h) === v) {
+    __host.ps(h, key, undefined, v.__h);
+  } else {
+    __host.ps(h, key, v?.__h === undefined ? __unwrap(v) : v);
+  }
+}
+function __idprop_get(h, key) {
+  const result = __host.pg(h, key);
+  return result?.[0] ? __wrap(result[1]) : result?.[1];
 }
 
 /* ---- live vectors: ob.location.x = 1 writes the document ---- */
 /* The host functions as this module found them: a program that replaces the global, or a
    member of it, changes nothing here. */
-const __host = __rna;
-Object.freeze(__host);
+const __host = Object.freeze({...__rna});
 const __KINDS = { location: "v", scale: "v", translation: "v", rotation: "v", relative_offset_displace: "v", constant_offset_displace: "v", delta_location: "v", delta_scale: "v", head: "v", tail: "v", instance_offset: "v", rotation_euler: "u", delta_rotation_euler: "u", rotation_quaternion: "q", color: "k", diffuse_color: "k" };
 function __leaf(key) { const i = key.lastIndexOf("."); return i < 0 ? key : key.slice(i + 1); }
 function __seti(self, n, value) { if (self.__set !== undefined) { const a = self.toArray(); a[n] = value; self.__set(a); return; } __host.seti(self.__o, self.__k, n, value); }
@@ -52,7 +61,7 @@ const __EORDERS = ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
 function __vmath(p, len, sub) {
   const def = (name, fn) => Object.defineProperty(p, name, { configurable: true, value: fn });
   const write = function (self, v, count) { const a = []; for (let i = 0; i < count; i++) { a.push(v[i]); } if (self.__set !== undefined) { self.__set(a); return; } __host.set(self.__o, self.__k, a); };
-  const M = { v: __Vector, u: __Euler, q: __Quaternion, k: __Color }[sub];
+  const M = sub === "v" ? __Vector : sub === "u" ? __Euler : sub === "q" ? __Quaternion : __Color;
   Object.defineProperty(p, "__mu", { value: M.prototype.__mu });
   def(Symbol.toPrimitive, M.prototype[Symbol.toPrimitive]);
   def("toString", function () { return (sub === "u" ? M(this.toArray(), this.order) : M(this.toArray())).toString(); });
@@ -107,7 +116,8 @@ function __vec_proto(len, sub) {
   __VP.set(id, p); return p;
 }
 function __live(h, key, len) {
-  let sub = __KINDS[__leaf(key)];
+  const leaf = __leaf(key);
+  let sub = Object.hasOwn(__KINDS, leaf) ? __KINDS[leaf] : undefined;
   /* mathutils' Color is three channels: an RGBA property is a plain live array. */
   if ((sub === "k" || sub === "u") && len !== 3) sub = undefined;
   if (sub === "q" && len !== 4) sub = undefined;
@@ -124,7 +134,8 @@ function __custom_vec(len, sub, get, set) {
 function __out(h, key, r) {
   if (r === null || r === undefined || typeof r !== "object") return r;
   if (r.__r !== undefined) return __wrap(r.__r);
-  if (Array.isArray(r) && r.length > 0 && typeof r[0] === "number") {
+  if (r.__rna_subrecord === true) return __sub(h, key, "RNA");
+  if (Array.isArray(r) && r.length > 0 && (typeof r[0] === "number" || typeof r[0] === "boolean")) {
     if (r.length === 16 && __leaf(key).startsWith("matrix")) { return __Matrix.__owned(() => __Matrix(__host.get(h, key)).m, (a) => __host.set(h, key, Array.from(a))); }
     return __live(h, key, r.length);
   }
@@ -132,57 +143,115 @@ function __out(h, key, r) {
 }
 
 /* ---- records: a data-block, or a record it owns ---- */
-const __SUBS = { Scene: ["render", "eevee", "view_settings", "cycles", "cycles_curves", "display_settings", "unit_settings"], Image: ["colorspace_settings"], Node: ["texture_mapping"], Material: ["cycles"], Camera: ["dof"] };
+const __SUBS = {
+  Scene: ["render", "eevee", "view_settings", "cycles", "cycles_curves", "display_settings", "unit_settings", "cursor"],
+  Image: ["colorspace_settings"], Node: ["texture_mapping"], Material: ["cycles"], Camera: ["dof"],
+  ViewLayer: ["freestyle_settings"], CollectionObject: ["light_linking"], CollectionChild: ["light_linking"],
+  Bone: ["color"], PoseBone: ["color"],
+};
+const __CYCLES_SUBS = {
+  Scene:{cycles:"CyclesRenderSettings",cycles_curves:"CyclesCurveRenderSettings"},
+  Object:{cycles:"CyclesObjectSettings"}, Mesh:{cycles:"CyclesMeshSettings"},
+  Curve:{cycles:"CyclesMeshSettings"}, SurfaceCurve:{cycles:"CyclesMeshSettings"},
+  TextCurve:{cycles:"CyclesMeshSettings"}, MetaBall:{cycles:"CyclesMeshSettings"},
+  Material:{cycles:"CyclesMaterialSettings"}, Light:{cycles:"CyclesLightSettings"},
+  Camera:{cycles_custom:"CyclesCustomCameraSettings"},
+  World:{cycles:"CyclesWorldSettings",cycles_visibility:"CyclesVisibilitySettings"},
+  ViewLayer:{cycles:"CyclesRenderLayerSettings"},
+};
 const __SC = new Map();
 function __sub(h, prefix, type) {
   const id = h + ":" + prefix; let o = __SC.get(id); if (o !== undefined) return o;
-  const sub_proto = {};
-  __method(sub_proto, "is_property_set", function (k) {
-    return prefix === "cycles" ? __host.cycset(h, String(k)) : __host.has(h, prefix + "." + String(k));
+  const sub_proto = {}, cycle = __CYCLES_SUBS[type]?.[prefix];
+  __adSub(sub_proto, h, prefix);
+  if (type === "Image" && prefix === "colorspace_settings") {
+    __member(sub_proto, "is_data", function () { return __host.get(h, "colorspace_settings.name") === "Non-Color"; });
+  }
+  if (cycle !== undefined) {
+    __adRna(sub_proto, cycle);
+    __method(sub_proto, "toString", () => "<" + cycle + ">");
+  }
+  __method(sub_proto, "path_from_id", function (k) {
+    if (k === undefined || k === null) return prefix;
+    const key = prefix + "." + String(k?.property ?? k);
+    if (!__host.has(h, key)) throw __err(TypeError, key + " not found", "RNA_TYPE");
+    return key;
   });
-  if (prefix === "dof") {
-    const dof_path = (p) => { p = String(p); return p === "dof" || p.startsWith("dof.") ? p : "dof." + p; };
+  __method(sub_proto, "is_property_set", function (k) {
+    const key = String(k);
+    if (cycle !== undefined) return __host.acycles(h, prefix, key, undefined, true);
+    return __host.has(h, prefix + "." + key);
+  });
+  if (prefix === "dof" || prefix === "render" || cycle !== undefined) {
+    const propertyPath = (p) => { p = String(p); return p.startsWith(prefix + ".") ? p : prefix + "." + p; };
     __method(sub_proto, "keyframe_insert", function (data_path, index, frame) {
       if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; index = o.index; frame = o.frame; }
       if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; }
-      return __host.kf(h, dof_path(data_path), index === undefined || index === null ? -1 : index, frame === undefined ? null : frame);
+      return __host.kf(h, propertyPath(data_path), index === undefined || index === null ? -1 : index, frame === undefined ? null : frame);
     });
     __method(sub_proto, "keyframe_delete", function (data_path, opts, frame) {
       if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; opts = o; }
       let index = -1;
       if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; }
-      return __host.kfd(h, dof_path(data_path), index, frame === undefined ? null : frame);
+      return __host.kfd(h, propertyPath(data_path), index, frame === undefined ? null : frame);
     });
-    __method(sub_proto, "driver_add", function (data_path, index) { const r = __host.drvadd(h, dof_path(data_path), index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
-    __method(sub_proto, "driver_remove", function (data_path, index) { return __host.drvrem(h, dof_path(data_path), index === undefined ? -1 : index); });
+    __method(sub_proto, "driver_add", function (data_path, index) { const r = __host.drvadd(h, propertyPath(data_path), index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
+    __method(sub_proto, "driver_remove", function (data_path, index) { return __host.drvrem(h, propertyPath(data_path), index === undefined ? -1 : index); });
   }
   o = __host.hi(sub_proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     if (prefix === "render" && k === "image_settings") return __sub(h, "render.image_settings", type);
     if (prefix === "render" && k === "bake") return __sub(h, "render.bake", type);
+    if (prefix === "color" && k === "custom") return __sub(h, "color.custom", type);
     const r = __host.get(h, prefix + "." + k);
-    return r === undefined ? undefined : __out(h, prefix + "." + k, r);
+    return r === undefined && cycle !== undefined ? __host.acycles(h, prefix, k) : __out(h, prefix + "." + k, r);
   }, function (k, v) {
     const path = prefix + "." + k;
-    if (!__host.has(h, path)) { throw __err(TypeError, "'" + type + "." + path + "' is not a property this engine writes", "RNA_TYPE"); }
-    __host.set(h, path, __unwrap(v));
+    if (__host.has(h, path)) { __host.set(h, path, __unwrap(v)); return; }
+    if (cycle !== undefined) { __host.acycles(h, prefix, k, __unwrap(v)); return; }
+    throw __err(TypeError, "'" + type + "." + path + "' is not a property this engine writes", "RNA_TYPE");
   });
   __SC.set(id, o); return o;
 }
 const __RG = function (k) {
   if (k === "then" || k === "toJSON") return undefined;
-  const subs = this.__subs;
-  if (subs !== undefined && subs.includes(k)) return __sub(this.__h, k, this.__type);
+  const subs = this.__subs, cycles = __CYCLES_SUBS[this.__type];
+  if (subs?.includes(k) || (cycles !== undefined && Object.hasOwn(cycles, k))) return __sub(this.__h, k, this.__type);
   const r = __host.get(this.__h, k);
   if (r !== undefined) return __out(this.__h, k, r);
-  return __host.pg(this.__h, k);
+  return __idprop_get(this.__h, k);
 };
-/* ob.name = v writes the property; ob['key'] = v, for a name the type has no property of, sets
-   the custom property. A plain ob.typo = v is refused: it would silently become a custom
-   property, or stand for a Blender property this engine does not write. */
+/* ID subscriptions write custom properties even if RNA knows the same name. */
+function __one_edit(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  if (a.length > b.length) return __one_edit(b, a);
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  if (a.length < b.length) return a.slice(i) === b.slice(i + 1);
+  return i < a.length && (a.slice(i + 1) === b.slice(i + 1) ||
+    (a[i] === b[i+1] && a[i+1] === b[i] && a.slice(i + 2) === b.slice(i + 2)));
+}
 const __RS = function (k, v, computed) {
+  if (computed && __AD_ID_TYPES.has(this.__type)) {
+    if (this.__eval) throw __err(TypeError, "an evaluated data-block is read-only", "RNA_READ_ONLY");
+    __idprop_set(this.__h, k, v);
+    return;
+  }
+  if (computed && this.__type.endsWith("Modifier") && this.type === "NODES") {
+    throw __err(TypeError, "Nodes modifiers do not support custom properties. To set an interface input, use mod.properties.inputs[id].value.", "RNA_TYPE");
+  }
   if (__host.has(this.__h, k)) { __host.set(this.__h, k, __unwrap(v)); return; }
-  if (computed) { __host.ps(this.__h, k, __plain(v)); return; }
+  if (computed) {
+    if (this.__eval) throw __err(TypeError, "an evaluated data-block is read-only", "RNA_READ_ONLY");
+    __idprop_set(this.__h, k, v);
+    return;
+  }
+  const type = k.length > 2 ? this.__rnaTypeName : undefined;
+  const close = type === undefined ? null : __host.apidatameta("property_names", type).filter(p => __one_edit(k, p));
+  if (close?.length === 1) {
+    throw __err(TypeError, "'" + this.__type + "' object has no attribute '" + k +
+      "' (did you mean '" + close[0] + "'? A new name this close to a property name is refused: it would silently become an ID property)", "RNA_TYPE");
+  }
   throw __err(TypeError, "'" + this.__type + "' object has no property '" + k + "' this engine writes; ob['" + k + "'] = value sets a custom property", "RNA_TYPE");
 };
 const __RD = function (k) { if (__host.pg(this.__h, k) === undefined) { throw __err(Error, "KeyError: '" + k + "'", "RNA_TYPE"); } __host.pdel(this.__h, k); return true; };
@@ -190,16 +259,19 @@ const __SB = {};
 /* Read inside the property hook: a missing one would be the hook's own key. */
 __hidden(__SB, "__subs", undefined);
 __hidden(__SB, "__type", "Struct");
-__method(__SB, "get", function (k, d) { const v = __host.pg(this.__h, String(k)); return v === undefined ? (d === undefined ? null : d) : v; });
+__adStruct(__SB);
+__method(__SB, "get", function (k, d) { const v = __idprop_get(this.__h, String(k)); return v === undefined ? (d === undefined ? null : d) : v; });
 __method(__SB, "keys", function () { return __host.pk(this.__h); });
-__method(__SB, "values", function () { return this.keys().map((k) => __host.pg(this.__h, k)); });
-__method(__SB, "items", function () { return this.keys().map((k) => [k, __host.pg(this.__h, k)]); });
-__method(__SB, "pop", function (k, d) { const v = __host.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { throw __err(Error, "KeyError: '" + k + "'", "RNA_TYPE"); } return d; } __host.pdel(this.__h, String(k)); return v; });
+__method(__SB, "values", function () { return this.keys().map((k) => __idprop_get(this.__h, k)); });
+__method(__SB, "items", function () { return this.keys().map((k) => [k, __idprop_get(this.__h, k)]); });
+__method(__SB, "pop", function (k, d) { const v = __idprop_get(this.__h, String(k)); if (v === undefined) { if (d === undefined) { throw __err(Error, "KeyError: '" + k + "'", "RNA_TYPE"); } return d; } __host.pdel(this.__h, String(k)); return v; });
 __method(__SB, "keyframe_insert", function (data_path, index, frame) { if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; index = o.index; frame = o.frame; } if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } return __host.kf(this.__h, data_path, index === undefined || index === null ? -1 : index, frame === undefined ? null : frame); });
 __method(__SB, "keyframe_delete", function (data_path, opts, frame) { if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; opts = o; } let index = -1; if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; } return __host.kfd(this.__h, data_path, index, frame === undefined ? null : frame); });
 __method(__SB, "driver_add", function (data_path, index) { const r = __host.drvadd(this.__h, data_path, index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
 __method(__SB, "driver_remove", function (data_path, index) { return __host.drvrem(this.__h, data_path, index === undefined ? -1 : index); });
 __method(__SB, "animation_data_create", function () { return __wrap(__host.adtmake(this.__h)); });
+__method(__SB, "is_property_overridable_library", function (name) { return __host.librecord("is_property_overridable_library", __unwrap(this), name); });
+__method(__SB, "property_overridable_library_set", function (name, value) { return __host.librecord("property_overridable_library_set", __unwrap(this), name, value); });
 __method(__SB, "id_properties_ui", function (k) {
   const self = this, key = String(k);
   if (__host.pg(self.__h, key) === undefined) { throw __err(Error, "KeyError: '" + key + "'", "RNA_TYPE"); }
@@ -210,61 +282,159 @@ __method(__SB, "id_properties_ui", function (k) {
       }
       __host.idpui(self.__h, key, JSON.stringify(opts));
     },
+    as_dict() { return __host.idpui(self.__h, key); },
+    clear() { __host.idpui(self.__h, key, null); },
   };
 });
 __method(__SB, "copy", function () { return __wrap(__host.copyid(this.__h)); });
-__method(__SB, "toString", function () { return "<" + this.__type + ">"; });
+__method(__SB, "toString", function () { return "<" + (this.__rna_label ?? this.__type) + ">"; });
 __member(__SB, "id_data", function () { return __wrap(__host.iddata(this.__h)); });
 __member(__SB, "session_uid", function () { return __host.uid(this.__h); });
 const __ID_TYPES = { Object: "OBJECT", Mesh: "MESH", Material: "MATERIAL", Scene: "SCENE", Collection: "COLLECTION", Camera: "CAMERA", Light: "LIGHT", Armature: "ARMATURE", Action: "ACTION", World: "WORLD", Image: "IMAGE", Text: "TEXT", VectorFont: "FONT", Volume: "VOLUME", Curves: "CURVES", Key: "KEY", Library: "LIBRARY", NodeTree: "NODETREE", ShaderNodeTree: "NODETREE" };
 __member(__SB, "id_type", function () { return __ID_TYPES[this.__type]; });
 __member(__SB, "is_editable", function () { const library = this.library; return library === null || library === undefined; });
+__method(__SB, "asset_mark", function () { __host.assetmark(this.__h); });
+__method(__SB, "asset_clear", function () { __host.assetclear(this.__h); });
 
 /* A mesh's element collections: their length, per-element views, and whole columns by foreach_get/foreach_set. */
 const __RAW = ["Float32Array", "Int32Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray"];
 function __column(name, arr) { const n = arr && arr.constructor ? arr.constructor.name : ""; if (!__RAW.includes(n)) { throw new TypeError(name + " takes a Float32Array, Int32Array, Uint32Array or Uint8Array, got " + (n || typeof arr)); } return n; }
+function __float_foreach(arr, write, call) {
+  if (arr instanceof Float32Array) { call(arr); return; }
+  if (!Array.isArray(arr)) throw new TypeError("foreach_" + (write ? "set" : "get") + " takes an Array or Float32Array");
+  const data = new Float32Array(arr.length);
+  if (write) for (let i = 0; i < arr.length; ++i) {
+    if (!Number.isFinite(arr[i])) throw __err(TypeError, "foreach_set expects finite numbers", "RNA_VALUE");
+    data[i] = arr[i];
+  }
+  call(data);
+  if (!write) for (let i = 0; i < data.length; ++i) arr[i] = data[i];
+}
 function __index_of(k, len) { const n = +k; if (!Number.isInteger(n) || String(n) !== String(k)) return -1; const idx = n < 0 ? len + n : n; return idx >= 0 && idx < len ? idx : -1; }
-function __indexed_view(proto, get_len, make_item) {
-  __method(proto, Symbol.iterator, function () {
-    const self = this, n = get_len(); let i = 0;
-    return { next() { return i < n ? { value: make_item(i++), done: false } : { value: undefined, done: true }; } };
+function __iter(len, item) {
+  let i = 0;
+  return { [Symbol.iterator]() { return this; }, next() {
+    return i < len ? { value: item(i++), done: false } : { value: undefined, done: true };
+  } };
+}
+function __collection_protocol(p) {
+  const add = (name, f) => { if (!(name in p)) __method(p, name, f); };
+  add("get", function (k, d = null) {
+    const i = typeof k === "number" ? __index_of(k, this.length) : this.find(String(k));
+    return i < 0 ? d : this[i];
   });
+  add("at", function (i) { return this.get(i); });
+  add("values", function () { return Array.from(this); });
+  add("keys", function () {
+    const out = [];
+    for (const item of this) { if (typeof item?.name === "string") out.push(item.name); }
+    return out;
+  });
+  add("items", function () { return Array.from(this, (item, i) => [item?.name ?? i, item]); });
+  add("slice", function (start, end) {
+    const len = this.length;
+    const bound = (n) => { n = Math.trunc(Number(n)) || 0; return n < 0 ? Math.max(0, len + n) : Math.min(len, n); };
+    const result = [];
+    const stop = end === undefined ? len : bound(end);
+    for (let i = bound(start); i < stop; i++) result.push(this[i]);
+    return result;
+  });
+  add("find", function (key) {
+    let i = 0;
+    for (const item of this) {
+      if (typeof key === "function" ? key(item, i, this) : item?.name === key) return typeof key === "function" ? item : i;
+      i++;
+    }
+    return typeof key === "function" ? undefined : -1;
+  });
+  add("map", function (callback) { return this.values().map(callback); });
+  add("filter", function (callback) { return this.values().filter(callback); });
+  add("forEach", function (callback) { this.values().forEach(callback); });
+  add("foreach_get", function (attr, buffer) { __collection_column(this, attr, buffer, false); });
+  add("foreach_set", function (attr, buffer) { __collection_column(this, attr, buffer, true); });
+}
+function __array_collection(items) {
+  __method(items, "keys", function () { return Array.from(this, (o) => o?.name).filter((k) => typeof k === "string"); });
+  __method(items, "values", function () { return this.slice(); });
+  __method(items, "find", function (k) { return typeof k === "function" ? Array.prototype.find.call(this, k) : this.findIndex((o) => o?.name === k); });
+  __collection_protocol(items);
+  return items;
+}
+function __collection_column(collection, attr, buffer, write) {
+  if (!Array.isArray(buffer) && (!ArrayBuffer.isView(buffer) || typeof buffer.length !== "number")) {
+    throw __err(TypeError, "collection column requires an array or typed array", "RNA_TYPE");
+  }
+  const rows = [];
+  let length = 0;
+  for (const item of collection) {
+    const value = __unwrap(item?.[attr]);
+    const numeric = (v) => typeof v === "boolean" || typeof v === "number";
+    if (!numeric(value) && (!Array.isArray(value) || !value.every(numeric))) {
+      throw __err(TypeError, "unsupported collection column '" + attr + "'", "RNA_TYPE");
+    }
+    rows.push([item, value]);
+    length += Array.isArray(value) ? value.length : 1;
+  }
+  if (length !== buffer.length) throw __err(RangeError, "collection column buffer must have length " + length, "RNA_RANGE");
+  let offset = 0;
+  const coerce = (value, input) => typeof value === "boolean" ? !!input : Number(input);
+  for (const [item, value] of rows) {
+    if (write) {
+      const next = Array.isArray(value)
+        ? value.map(v => coerce(v, buffer[offset++])) : coerce(value, buffer[offset++]);
+      // A column names an RNA member, not an ID property subscription.
+      if (__AD_ID_TYPES.has(item.__type)) __RS.call(item, attr, next, false);
+      else item[attr] = next;
+    } else if (Array.isArray(value)) {
+      for (const v of value) buffer[offset++] = v;
+    } else buffer[offset++] = value;
+  }
+}
+function __indexed_view(proto, get_len, make_item) {
+  __method(proto, Symbol.iterator, function () { return __iter(get_len(), make_item); });
+  __collection_protocol(proto);
   return __host.hi(proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     const idx = __index_of(k, get_len());
     return idx < 0 ? undefined : make_item(idx);
-  }, function () { throw __err(TypeError, "mesh element collection is read-only; mutate element properties or use foreach_set", "RNA_READ_ONLY"); });
+  }, function () { throw __err(TypeError, "element collection is read-only; mutate element properties or use foreach_set", "RNA_READ_ONLY"); });
 }
 function __mesh_elem(h, name, i) {
   const e = { index: i };
-  if (name === "vertices") {
-    __member(e, "co", function () { return __custom_vec(3, "v", () => __host.mget(h, "vertices", "co", i), (a) => __host.mset(h, "vertices", "co", i, a)); }, function (v) { __host.mset(h, "vertices", "co", i, __unwrap(v)); });
-    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "vertices", "normal", i), (a) => __host.mset(h, "vertices", "normal", i, a)); }, function (v) { __host.mset(h, "vertices", "normal", i, __unwrap(v)); });
-  } else if (name === "polygons") {
-    __member(e, "material_index", function () { return __host.mget(h, "polygons", "material_index", i); }, function (v) { __host.mset(h, "polygons", "material_index", i, v); });
-    __member(e, "use_smooth", function () { return __host.mget(h, "polygons", "use_smooth", i); }, function (v) { __host.mset(h, "polygons", "use_smooth", i, !!v); });
-    __member(e, "loop_start", function () { return __host.mget(h, "polygons", "loop_start", i); });
-    __member(e, "loop_total", function () { return __host.mget(h, "polygons", "loop_total", i); });
-    __member(e, "loop_indices", function () { const s = __host.mget(h, "polygons", "loop_start", i), n = __host.mget(h, "polygons", "loop_total", i), out = []; for (let k = 0; k < n; k++) out.push(s + k); return out; });
-    __member(e, "vertices", function () { return __host.mget(h, "polygons", "vertices", i); });
-    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "normal", i), () => { throw __err(TypeError, "MeshPolygon.normal is read-only", "RNA_READ_ONLY"); }); });
-    __member(e, "center", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "center", i), () => { throw __err(TypeError, "MeshPolygon.center is read-only", "RNA_READ_ONLY"); }); });
-    __member(e, "area", function () { return __host.mget(h, "polygons", "area", i); });
-  } else if (name === "edges") {
-    __member(e, "vertices", function () { return __host.mget(h, "edges", "vertices", i); });
-    __member(e, "use_seam", function () { return __host.mget(h, "edges", "use_seam", i); }, function (v) { __host.mset(h, "edges", "use_seam", i, !!v); });
-    __member(e, "use_edge_sharp", function () { return __host.mget(h, "edges", "use_edge_sharp", i); }, function (v) { __host.mset(h, "edges", "use_edge_sharp", i, !!v); });
-  } else if (name === "loops") {
-    __member(e, "vertex_index", function () { return __host.mget(h, "loops", "vertex_index", i); });
-    __member(e, "edge_index", function () { return __host.mget(h, "loops", "edge_index", i); });
-  }
+  __meshEditElement(e, h, name, i);
+  __apiMeshElement(e, h, name, i);
   return e;
 }
+function __mesh_foreach(mesh, collection, attr, arr, write) {
+  // Polygon.vertices is the concatenation of each polygon's corner vertices.
+  if (collection === "polygons" && attr === "vertices") {
+    collection = "loops";
+    attr = "vertex_index";
+  }
+  if (!Array.isArray(arr)) {
+    __host.foreach(mesh.__h, collection, attr, arr, write, __column(write ? "foreach_set" : "foreach_get", arr));
+    return;
+  }
+  const integral = __host.meshcolint(mesh.__h, collection, attr, write);
+  const data = integral ? new Int32Array(arr.length) : new Float32Array(arr.length);
+  if (write) for (let i = 0; i < arr.length; ++i) {
+    const v = typeof arr[i] === "boolean" ? +arr[i] : arr[i];
+    if (!Number.isFinite(v) || (integral && (v < -2147483648 || v > 2147483647 || !Number.isInteger(v)))) {
+      throw __err(TypeError, "foreach_set expects finite values of the column's type", "RNA_VALUE");
+    }
+    data[i] = v;
+  }
+  __host.foreach(mesh.__h, collection, attr, data, write, data.constructor.name);
+  const boolean = __bool_column.has(attr);
+  if (!write) for (let i = 0; i < data.length; ++i) arr[i] = boolean ? data[i] !== 0 : data[i];
+}
+const __bool_column = new Set(["use_smooth","select","hide","use_seam","use_edge_sharp"]);
 function __elements(mesh, name) {
   const p = {};
   __member(p, "length", function () { return __host.mlen(mesh.__h, name); });
-  __method(p, "foreach_get", function (attr, arr) { __host.foreach(mesh.__h, name, attr, arr, false, __column("foreach_get", arr)); });
-  __method(p, "foreach_set", function (attr, arr) { __host.foreach(mesh.__h, name, attr, arr, true, __column("foreach_set", arr)); });
+  if (name === "vertices") __method(p, "add", function (count) { __apiMeshCall(mesh.__h, "add_vertices", count?.count ?? count); });
+  __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, name, attr, arr, false); });
+  __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, name, attr, arr, true); });
   __method(p, "toString", function () { return "<Mesh " + name + ">"; });
   return __indexed_view(p, () => __host.mlen(mesh.__h, name), (i) => __mesh_elem(mesh.__h, name, i));
 }
@@ -276,8 +446,8 @@ function __attribute(mesh, row) {
   const coll = "attributes." + name;
   const p = {};
   __member(p, "length", function () { return __host.mlen(mesh.__h, elements); });
-  __method(p, "foreach_get", function (attr, arr) { __host.foreach(mesh.__h, coll, attr, arr, false, __column("foreach_get", arr)); });
-  __method(p, "foreach_set", function (attr, arr) { __host.foreach(mesh.__h, coll, attr, arr, true, __column("foreach_set", arr)); });
+  __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, false); });
+  __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, true); });
   const data = __indexed_view(p, () => __host.mlen(mesh.__h, elements), (i) => {
     const item = {};
     if (data_type === "FLOAT_COLOR" || data_type === "BYTE_COLOR") {
@@ -310,12 +480,8 @@ function __attr_name(what, v, fallback) { if (v === undefined || v === null) { r
 function __attr_choice(what, key, v, items) { if (!items.includes(v)) { throw __err(TypeError, "Mesh." + what + ".new(): " + key + " " + (v === undefined || v === null ? "is required" : "'" + v + "' not found") + "; it is one of " + items.join(", "), "RNA_VALUE"); } return v; }
 function __attribute_list(mesh, what, pick, make) {
   const rows = __host.attrs(mesh.__h).filter(pick);
-  const names = rows.map((row) => row[0]);
   const list = rows.map((row) => __attribute(mesh, row));
-  __method(list, "keys", function () { return names.slice(); });
-  __method(list, "values", function () { return list.slice(); });
-  __method(list, "items", function () { return list.map((a) => [a.name, a]); });
-  __method(list, "get", function (k, d) { const found = typeof k === "number" ? list[k < 0 ? names.length + k : k] : list[names.indexOf(String(k))]; return found === undefined ? (d === undefined ? null : d) : found; });
+  __array_collection(list);
   for (const a of list) { if (!(a.name in list)) { __hidden(list, a.name, a); } }
   __method(list, "new", function (...args) { const made = make(...args); return __attribute(mesh, __host.attrs(mesh.__h).find((row) => row[0] === made)); });
   __method(list, "remove", function (attribute) {
@@ -346,255 +512,47 @@ function __color_list(mesh, what, pick, make) {
   __member(list, "render_color_index", function () { const a = named("default_color_attribute"); return a === null ? -1 : list.indexOf(list.get(a.name)); });
   return list;
 }function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
-function __mesh_members(p) {
-  for (const name of ["vertices", "edges", "polygons", "loops"]) { __member(p, name, function () { return __elements(this, name); }); }
-  __member(p, "uv_layers", function () {
-    const mesh = this;
-    const names = __host.uvnames(mesh.__h);
-    /* An array of the maps, so it iterates, indexes and maps as one; a map is also found by its name. */
-    const layers = names.map(function (name) {
-      const coll = "uv_layers." + name;
-      const p = {};
-      __member(p, "length", function () { return __host.mlen(mesh.__h, "loops"); });
-      __method(p, "foreach_get", function (attr, arr) { __host.foreach(mesh.__h, coll, attr, arr, false, __column("foreach_get", arr)); });
-      __method(p, "foreach_set", function (attr, arr) { __host.foreach(mesh.__h, coll, attr, arr, true, __column("foreach_set", arr)); });
-      const o = __indexed_view(p, () => __host.mlen(mesh.__h, "loops"), (i) => {
-        const el = {};
-        const vec = () => __custom_vec(2, "v", () => __host.mget(mesh.__h, coll, "uv", i), (a) => __host.mset(mesh.__h, coll, "uv", i, a));
-        __member(el, "uv", vec, function (v) { __host.mset(mesh.__h, coll, "uv", i, __unwrap(v)); });
-        __member(el, "vector", vec, function (v) { __host.mset(mesh.__h, coll, "uv", i, __unwrap(v)); });
-        return el;
-      });
-      const layer = { name, uv: o, data: o };
-      __member(layer, "active", function () { const cur = __host.get(mesh.__h, "active_uv_map_attribute"); return (cur ? cur : names[0]) === name; }, function (on) { if (on) __host.set(mesh.__h, "active_uv_map_attribute", name); });
-      __member(layer, "active_render", function () { const cur = __host.get(mesh.__h, "default_uv_map_attribute"); return (cur ? cur : names[0]) === name; }, function (on) { if (on) __host.set(mesh.__h, "default_uv_map_attribute", name); });
-      return layer;
-    });
-    const active_idx = function () { if (layers.length === 0) return -1; const cur = __host.get(mesh.__h, "active_uv_map_attribute"); const idx = cur ? names.indexOf(cur) : 0; return idx < 0 ? 0 : idx; };
-    __method(layers, "keys", function () { return names.slice(); });
-    __method(layers, "values", function () { return layers.slice(); });
-    __method(layers, "items", function () { return layers.map((l) => [l.name, l]); });
-    __method(layers, "get", function (k, d) { const found = typeof k === "number" ? layers[k < 0 ? names.length + k : k] : layers[names.indexOf(String(k))]; return found === undefined ? (d === undefined ? null : d) : found; });
-    __member(layers, "active", function () { const i = active_idx(); return i < 0 ? null : layers[i]; }, function (l) { __host.set(mesh.__h, "active_uv_map_attribute", l === null ? "" : String(l.name)); });
-    __member(layers, "active_index", active_idx, function (i) { const n = +i; if (Number.isInteger(n) && n >= 0 && n < names.length) __host.set(mesh.__h, "active_uv_map_attribute", names[n]); });
-    for (const l of layers) { if (!(l.name in layers)) { __hidden(layers, l.name, l); } }
-    __method(layers, "new", function (...args) {
-      const [name, do_init] = __attr_args("uv_layers", args, ["name", "do_init"]);
-      const made = __host.attrnew(mesh.__h, __attr_name("uv_layers", name, "UVMap"), "FLOAT2", "CORNER", do_init === undefined || do_init === null ? true : !!do_init);
-      return mesh.uv_layers.get(made);
-    });
-    __method(layers, "remove", function (layer) {
-      let name;
-      if (typeof layer === "string") {
-        name = layer;
-      } else if (layer !== null && typeof layer === "object" && typeof layer.name === "string") {
-        name = layer.name;
-      } else {
-        throw __err(TypeError, "Mesh.uv_layers.remove(layer): expected a MeshUVLoopLayer or layer name", "RNA_TYPE");
-      }
-      __host.attrrem(mesh.__h, name);
-    });
-    return layers;
-  });
-  __member(p, "attributes", function () {
-    const mesh = this;
-    return __attribute_list(mesh, "attributes", () => true, function (...args) {
-      const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
-      return __host.attrnew(mesh.__h, __attr_name("attributes", name, undefined), __attr_choice("attributes", "type", type, ["FLOAT", "INT", "FLOAT_VECTOR", "FLOAT_COLOR", "BYTE_COLOR", "BOOLEAN", "FLOAT2", "QUATERNION"]), __attr_choice("attributes", "domain", domain, ["POINT", "EDGE", "FACE", "CORNER"]), false);
-    });
-  });
-  __member(p, "color_attributes", function () {
-    const mesh = this;
-    return __color_list(mesh, "color_attributes", __is_color, function (...args) {
-      const [name, type, domain] = __attr_args("color_attributes", args, ["name", "type", "domain"]);
-      return __host.attrnew(mesh.__h, __attr_name("color_attributes", name, undefined), __attr_choice("color_attributes", "type", type, __COLOR_TYPES), __attr_choice("color_attributes", "domain", domain, __COLOR_DOMAINS), false);
-    });
-  });
-  /* The byte colours on face corners, by their old name. */
-  __member(p, "vertex_colors", function () {
-    const mesh = this;
-    return __color_list(mesh, "vertex_colors", (row) => row[2] === "BYTE_COLOR" && row[1] === "CORNER", function (...args) {
-      const [name] = __attr_args("vertex_colors", args, ["name", "do_init"]);
-      return __host.attrnew(mesh.__h, __attr_name("vertex_colors", name, "Col"), "BYTE_COLOR", "CORNER", false);
-    });
-  });
-  __method(p, "from_pydata", function (vertices, edges, faces) {
-    const verts = vertices === undefined || vertices === null ? [] : vertices;
-    const edge_list = edges === undefined || edges === null ? [] : edges;
-    const face_list = faces === undefined || faces === null ? [] : faces;
-    const co = new Float32Array(verts.length * 3);
-    for (let i = 0; i < verts.length; i++) { const v = __unwrap(verts[i]); if (!v || v.length !== 3) { throw __pydata("vertices[" + i + "] must be [x, y, z]"); } co[i * 3] = v[0]; co[i * 3 + 1] = v[1]; co[i * 3 + 2] = v[2]; }
-    const pairs = new Int32Array(edge_list.length * 2);
-    for (let i = 0; i < edge_list.length; i++) { const e = edge_list[i]; if (!e || e.length !== 2) { throw __pydata("edges[" + i + "] must be [v0, v1]"); } pairs[i * 2] = e[0]; pairs[i * 2 + 1] = e[1]; }
-    const sizes = new Int32Array(face_list.length); let total = 0;
-    for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; if (!f || f.length < 3) { throw __pydata("faces[" + i + "] needs at least three vertices"); } sizes[i] = f.length; total += f.length; }
-    const corners = new Int32Array(total); let at = 0;
-    for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; for (let j = 0; j < f.length; j++) { corners[at++] = f[j]; } }
-    __host.pydata(this.__h, co, corners, sizes, pairs);
-  });
-  __method(p, "update", function () {});
-  __method(p, "validate", function () { return false; });
-  __method(p, "shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
-  __method(p, "shade_smooth", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n).fill(1)); } });
-}
-function __eval_ob(h) {
-  const base = __wrap(h);
-  const eo = Object.create(Object.getPrototypeOf(base));
-  __hidden(eo, "__h", h);
-  __hidden(eo, "__eval", true);
-  __member(eo, "location", function () { return eo.matrix_world.to_translation(); });
-  __member(eo, "dimensions", function () { return __custom_vec(3, "v", () => __host.obdim(h, true)); });
-  __member(eo, "bound_box", function () { return __host.obbb(h, true); });
-  __method(eo, "ray_cast", function (origin, direction, opts) { const dist = typeof opts === "number" ? opts : (opts && typeof opts === "object" ? opts.distance : undefined); const [hit, loc, nor, idx] = __host.obray(h, __unwrap(origin), __unwrap(direction), dist, true); return [hit, __Vector(loc), __Vector(nor), idx]; });
-  return __host.hi(eo, __RG, __RS, __RD);
-}
 function __object_members(p) {
   __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
   __method(p, "select_get", function () { return __host.selget(this.__h); });
-  __method(p, "hide_set", function (state) { __host.set(this.__h, "hide_viewport", !!state); });
-  __method(p, "hide_get", function () { return !!__host.get(this.__h, "hide_viewport"); });
-  __method(p, "visible_get", function () { return !this.hide_viewport; });
-  __method(p, "shape_key_add", function (opts, from_mix) {
-    let name = "Key", mix = true;
-    if (typeof opts === "string") { name = opts; if (typeof from_mix === "boolean") mix = from_mix; else if (from_mix && typeof from_mix === "object" && from_mix.from_mix !== undefined) mix = !!from_mix.from_mix; }
-    else if (opts !== undefined && opts !== null && typeof opts === "object") { if (opts.name !== undefined) name = String(opts.name); if (opts.from_mix !== undefined) mix = !!opts.from_mix; }
-    return __wrap(__host.skadd(this.__h, name, mix));
-  });
-  __method(p, "shape_key_remove", function (kb) { if (!kb || kb.__h === undefined) { throw __err(TypeError, "Object.shape_key_remove(key): expected a ShapeKey", "RNA_TYPE"); } __host.skrem(this.__h, __unwrap(kb)); });
-  __method(p, "shape_key_clear", function () { __host.skclear(this.__h); });
-  __member(p, "active_shape_key", function () { const d = this.data; if (!d || !d.shape_keys) return null; const blocks = d.shape_keys.key_blocks; return blocks.length === 0 ? null : blocks[Math.min(Math.max(this.active_shape_key_index || 0, 0), blocks.length - 1)]; });
   __member(p, "dimensions", function () { const ob = this, ev = !!this.__eval; return __custom_vec(3, "v", () => __host.obdim(ob.__h, ev), (target) => { const cur = __host.obdim(ob.__h, ev), sc = ob.scale.toArray(); ob.scale = [cur[0] > 1e-8 ? sc[0] * (target[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (target[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (target[2] / cur[2]) : sc[2]]; }); }, function (v) { const t = __unwrap(v), cur = __host.obdim(this.__h, !!this.__eval), sc = this.scale.toArray(); this.scale = [cur[0] > 1e-8 ? sc[0] * (t[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (t[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (t[2] / cur[2]) : sc[2]]; });
   __member(p, "bound_box", function () { return __host.obbb(this.__h, !!this.__eval); });
-  __method(p, "evaluated_get", function () { return __eval_ob(this.__h); });
-  __method(p, "ray_cast", function (origin, direction, opts) { const dist = typeof opts === "number" ? opts : (opts && typeof opts === "object" ? opts.distance : undefined); const [hit, loc, nor, idx] = __host.obray(this.__h, __unwrap(origin), __unwrap(direction), dist, !!this.__eval); return [hit, __Vector(loc), __Vector(nor), idx]; });
-  __method(p, "property_overridable_library_set", function () { return true; });
-  __method(p, "update_from_editmode", function () { return this.mode === "EDIT"; });
+  __member(p, "light_linking", function () {
+    const h = this.__h, settings = {};
+    for (const field of ["receiver_collection", "blocker_collection"]) {
+      __member(settings, field, () => __out(h, field, __host.get(h, field)),
+        (v) => __host.set(h, field, __unwrap(v)));
+    }
+    return settings;
+  });
+  __method(p, "ray_cast", function (origin, direction, opts, depsgraph) {
+    if (origin?.origin !== undefined) { opts = origin; direction = opts.direction; origin = opts.origin; }
+    const [hit, loc, nor, idx] = __host.obray(this.__h, __unwrap(origin), __unwrap(direction), __ray_options(opts, depsgraph));
+    return [hit, __Vector(loc), __Vector(nor), idx];
+  });
+  __method(p, "closest_point_on_mesh", function (origin, opts, depsgraph) {
+    if (origin?.origin !== undefined) { opts = origin; origin = opts.origin; }
+    const [hit, loc, nor, idx] = __host.obclosest(this.__h, __unwrap(origin), __ray_options(opts, depsgraph));
+    return [hit, __Vector(loc), __Vector(nor), idx];
+  });
   __member(p, "users_collection", function () { const out = []; for (const c of __D.collections) { if (c.objects.values().includes(this)) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c !== null && c.objects.values().includes(this)) { out.push(c); } } return out; });
   __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children) { out.push(child); walk(child); } }; walk(this); return out; });
-  /* A slot holds a material or none; the object's slots are its data's. */
-  __member(p, "material_slots", function () { const ob = this; return __host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return __host.mslink(ob.__h, i); }, function (v) { __host.mslink(ob.__h, i, String(v)); }); return slot; }); });
-  __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { __host.msset(this.__h, null, h); return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
-}
-function __scene_members(p) {
-  __method(p, "frame_set", function (frame, opts) { const sub = opts !== null && typeof opts === "object" ? opts.subframe : opts; __host.frame(frame, sub === undefined ? 0 : sub); });
-}
-const __VL = new Map();
-function __view_layer_members(p) {
-  __method(p, "update", function () { __host.vlupdate(); });
-  __member(p, "objects", function () {
-    /* The scene's objects, with the layer's own members. The keyed lookups are a host object's:
-       a plain object made over one would not have them. */
-    const all = __C.scene.objects;
-    let o = __VL.get(all.__h);
-    if (o === undefined) {
-      o = __host.hi(Object.getPrototypeOf(all), __CG, __CS, __CD);
-      __hidden(o, "__h", all.__h);
-      __member(o, "active", function () { return __wrap(__host.active()); }, function (ob) { if (ob === undefined) { throw __err(TypeError, "C.view_layer.objects.active = undefined: assign an object, or null for none", "RNA_VALUE"); } __host.setactive(ob === null ? null : __unwrap(ob)); });
-      __member(o, "selected", function () { return this.filter((ob) => ob.select_get()); });
-      __VL.set(all.__h, o);
-    }
-    return o;
+  __member(p, "users_scene", function () {
+    return __D.scenes.filter(scene => scene.objects.values().includes(this));
   });
+  /* A slot holds a material or none; the object's slots are its data's. */
+  __member(p, "material_slots", function () { const ob = this; return __array_collection(__host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return __host.mslink(ob.__h, i); }, function (v) { __host.mslink(ob.__h, i, String(v)); }); return slot; })); });
+  __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { __host.msset(this.__h, null, h); return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
 }
 function __text_members(p) {
   __method(p, "as_string", function () { return __host.text(this.__h); });
-  __method(p, "from_string", function (body) { __host.settext(this.__h, String(body)); });
-  __method(p, "write", function (body) { __host.fnrefuse("Text", "write", true); __host.settext(this.__h, __host.text(this.__h) + String(body)); });
   __method(p, "clear", function () { __host.settext(this.__h, ""); });
 }
-function __camera_members(p) {
-  /* Blender's Camera.view_frame: the frame's four corners at the display depth, top right
-     first, then bottom right, bottom left and top left. */
-  __method(p, "view_frame", function (opts) {
-    const n = (v, d) => (typeof v === "number" ? v : d);
-    const scene = opts !== undefined && opts !== null && opts.scene !== undefined && opts.scene !== null ? opts.scene : null;
-    const fit = this.sensor_fit;
-    let ax = 1, ay = 1;
-    if (scene !== null) {
-      const r = scene.render;
-      const x = r.resolution_x * n(r.pixel_aspect_x, 1), y = r.resolution_y * n(r.pixel_aspect_y, 1);
-      if (fit === "HORIZONTAL" || (fit !== "VERTICAL" && x > y)) { ay = y / x; } else { ax = x / y; }
-    }
-    const size = n(this.display_size, 1);
-    let fx, fy, sx, sy, depth;
-    if (this.type === "ORTHO") {
-      const s = n(this.ortho_scale, 6);
-      fx = 0.5 * s * ax; fy = 0.5 * s * ay; sx = n(this.shift_x, 0) * s; sy = n(this.shift_y, 0) * s; depth = -size;
-    } else {
-      const half = 0.5 * (fit === "VERTICAL" ? n(this.sensor_height, 24) : n(this.sensor_width, 36));
-      const fac = size / 2;
-      depth = (fac * n(this.lens, 50)) / -half; fx = fac * ax; fy = fac * ay; sx = n(this.shift_x, 0) * fac * 2; sy = n(this.shift_y, 0) * fac * 2;
-    }
-    return [[sx + fx, sy + fy], [sx + fx, sy - fy], [sx - fx, sy - fy], [sx - fx, sy + fy]].map((c) => __host.Vector([c[0], c[1], depth]));
-  });
-}
-/* Data functions that read or write a file: none runs on this engine, and a program the
-   .blend carries is told it may not call one. */
-function __driver_var_members(p) {
-  __member(p, "name", function () { return __host.drvvarname(this.__h); }, function (v) { __host.drvvarname(this.__h, String(v)); });
-  __member(p, "type", function () { return __host.drvvartype(this.__h); }, function (v) { __host.drvvartype(this.__h, String(v)); });
-  __member(p, "targets", function () {
-    const vh = this.__h, n = __host.drvtgtlen(vh), list = [];
-    for (let i = 0; i < n; i++) {
-      const t = {};
-      __member(t, "id", function () { return __wrap(__host.drvtgtid(vh, i)); }, function (v) { __host.drvtgtid(vh, i, v === null ? null : v === undefined ? undefined : v.__h); });
-      __member(t, "id_type", function () { return __host.drvtgtprop(vh, i, "id_type"); }, function (v) { __host.drvtgtprop(vh, i, "id_type", String(v)); });
-      __member(t, "data_path", function () { return __host.drvtgtpath(vh, i); }, function (v) { __host.drvtgtpath(vh, i, String(v)); });
-      __member(t, "bone_target", function () { return __host.drvtgtbone(vh, i); }, function (v) { __host.drvtgtbone(vh, i, String(v)); });
-      __member(t, "transform_type", function () { return __host.drvtgtprop(vh, i, "transform_type"); }, function (v) { __host.drvtgtprop(vh, i, "transform_type", String(v)); });
-      __member(t, "transform_space", function () { return __host.drvtgtprop(vh, i, "transform_space"); }, function (v) { __host.drvtgtprop(vh, i, "transform_space", String(v)); });
-      __member(t, "rotation_mode", function () { return __host.drvtgtprop(vh, i, "rotation_mode"); }, function (v) { __host.drvtgtprop(vh, i, "rotation_mode", String(v)); });
-      __member(t, "context_property", function () { return __host.drvtgtprop(vh, i, "context_property"); }, function (v) { __host.drvtgtprop(vh, i, "context_property", String(v)); });
-      list.push(t);
-    }
-    return list;
-  });
-}
-function __fcurve_members(p) {
-  __member(p, "driver", function () {
-    const curve = this;
-    if (__host.drvexpr(curve.__h) === null) return null;
-    const driver = {};
-    __member(driver, "type", function () { return __host.drvtype(curve.__h); }, function (v) { __host.drvtype(curve.__h, String(v)); });
-    __member(driver, "expression", function () { return __host.drvexpr(curve.__h); }, function (text) { __host.drvexpr(curve.__h, String(text)); });
-    __member(driver, "is_valid", function () { return __host.drvvalid(curve.__h); });
-    __member(driver, "variables", function () {
-      const list = __host.drvvars(curve.__h).map(__wrap);
-      for (const v of list) { if (!(v.name in list)) __hidden(list, v.name, v); }
-      __method(list, "get", function (k, d) { const found = typeof k === "number" ? list[k < 0 ? list.length + k : k] : list.find((v) => v.name === String(k)); return found === undefined ? (d === undefined ? null : d) : found; });
-      __method(list, "new", function () { return __wrap(__host.drvvarnew(curve.__h)); });
-      __method(list, "remove", function (v) { if (v === null || v === undefined || v.__h === undefined) { throw __err(TypeError, "ChannelDriver.variables.remove(v): expected a DriverVariable", "RNA_TYPE"); } __host.drvvarrem(v.__h); });
-      return list;
-    });
-    return driver;
-  });
-  __member(p, "keyframe_points", function () {
-    const curve = this, kp = {};
-    __member(kp, "length", function () { return __host.fckplen(curve.__h); });
-    __method(kp, "add", function (count) { __host.fckpadd(curve.__h, count === undefined ? 1 : count); });
-    __method(kp, "foreach_get", function (attr, arr) { __host.fckpforeach(curve.__h, String(attr), arr, false, __column("foreach_get", arr)); });
-    __method(kp, "foreach_set", function (attr, arr) { __host.fckpforeach(curve.__h, String(attr), arr, true, __column("foreach_set", arr)); });
-    return __indexed_view(kp, () => __host.fckplen(curve.__h), (i) => {
-      const pt = {};
-      __member(pt, "co", function () { return __custom_vec(2, "v", () => __host.fckpget(curve.__h, i), (a) => __host.fckpset(curve.__h, i, a)); }, function (v) { __host.fckpset(curve.__h, i, __unwrap(v)); });
-      return pt;
-    });
-  });
-  __method(p, "update", function () { __host.fcupd(this.__h); });
-}
-function __action_members(p) {
-  __method(p, "fcurve_ensure_for_datablock", function (datablock, data_path, opts) {
-    if (datablock === null || datablock === undefined || datablock.__h === undefined) { throw __err(TypeError, "Action.fcurve_ensure_for_datablock: datablock is an ID", "RNA_TYPE"); }
-    let index = 0;
-    if (typeof opts === "number") index = opts;
-    else if (opts !== null && typeof opts === "object" && opts.index !== undefined) index = opts.index;
-    return __wrap(__host.actfc(this.__h, datablock.__h, String(data_path), index));
-  });
-}
-function __nodetree_members(p) {
+function __nodetree_members(p, type) {
   __member(p, "interface", function () {
+    if ((type === "NodeTree" || type === "GeometryNodeTree") && __host.geoInterface(this.__h)) return __geometryInterface(this);
     const tree = this, iface = {};
-    __member(iface, "items_tree", function () { return __host.ntitems(tree.__h); });
+    __member(iface, "items_tree", function () { return __array_collection(__host.ntitems(tree.__h)); });
     __method(iface, "new_socket", function (name, opts) {
       let nm = name, o = opts === undefined || opts === null ? {} : opts;
       if (name !== null && typeof name === "object" && !Array.isArray(name)) { o = name; nm = o.name; }
@@ -606,78 +564,33 @@ function __nodetree_members(p) {
     return iface;
   });
 }
-function __image_members(p) {
-  __method(p, "pack", function () { __host.imgpack(this.__h); });
-  __method(p, "reload", function () { __host.imgreload(this.__h); });
-  __method(p, "scale", function (w, h) { if (w !== null && typeof w === "object") { h = w.height; w = w.width; } __host.imgscale(this.__h, w, h); });
-  __member(p, "packed_file", function () { return __host.imgpacked(this.__h); });
-  __member(p, "size", function () { return __host.imgsize(this.__h); });
-  __member(p, "is_dirty", function () { return __host.imgdirty(this.__h); });
-  __member(p, "pixels", function () {
-    const img = this, px = {};
-    __member(px, "length", function () { return __host.imgpxlen(img.__h); });
-    __method(px, "toArray", function () { const n = __host.imgpxlen(img.__h), a = new Float32Array(n); if (n > 0) __host.imgpx(img.__h, a, false, "Float32Array"); return Array.from(a); });
-    __method(px, "slice", function (a, b) { return this.toArray().slice(a, b); });
-    __method(px, Symbol.iterator, function () { return this.toArray()[Symbol.iterator](); });
-    __method(px, "foreach_get", function (a, b) {
-      const arr = b === undefined ? a : b;
-      if (b !== undefined && a !== "pixels") { throw __err(TypeError, "Image.pixels.foreach_get: unexpected attribute '" + a + "'", "RNA_TYPE"); }
-      if (arr instanceof Float32Array) { __host.imgpx(img.__h, arr, false, "Float32Array"); return; }
-      throw new TypeError("foreach_get takes a Float32Array");
-    });
-    __method(px, "foreach_set", function (a, b) {
-      const arr = b === undefined ? a : b;
-      if (b !== undefined && a !== "pixels") { throw __err(TypeError, "Image.pixels.foreach_set: unexpected attribute '" + a + "'", "RNA_TYPE"); }
-      const f32 = arr instanceof Float32Array ? arr : new Float32Array(arr);
-      __host.imgpx(img.__h, f32, true, "Float32Array");
-    });
-    return __host.hi(px, function (k) {
-      if (k === "then" || k === "toJSON") return undefined;
-      const n = +k;
-      if (!Number.isInteger(n) || String(n) !== String(k) || n < 0) return undefined;
-      return __host.imgpxat(img.__h, n);
-    }, function (k, v) {
-      const n = +k;
-      if (!Number.isInteger(n) || String(n) !== String(k) || n < 0) { throw __err(TypeError, "Image.pixels['" + k + "'] is not a pixel index", "RNA_TYPE"); }
-      __host.imgpxset(img.__h, n, v);
-    });
-  }, function (v) {
-    if (v === null || v === undefined || typeof v.length !== "number") { throw __err(TypeError, "Image.pixels = ...: expected an array or Float32Array of floats", "RNA_TYPE"); }
-    const f32 = v instanceof Float32Array ? v : new Float32Array(v);
-    __host.imgpx(this.__h, f32, true, "Float32Array");
+function __spline_members(p) {
+  __method(p, "calc_length", function (resolution = 0) {
+    return __host.spline(this.__h, "length", Number(resolution?.resolution ?? resolution));
   });
-  __refused_members(p, "Image", ["save", "save_render", "unpack"]);
-}
-function __shapekey_members(p) {
-  const make_data = function () {
-    const kb = this, dp = {};
-    __member(dp, "length", function () { return __host.sklen(kb.__h); });
-    __method(dp, "foreach_get", function (attr, arr) { __host.skforeach(kb.__h, String(attr), arr, false, __column("foreach_get", arr)); });
-    __method(dp, "foreach_set", function (attr, arr) { __host.skforeach(kb.__h, String(attr), arr, true, __column("foreach_set", arr)); });
-    return __indexed_view(dp, () => __host.sklen(kb.__h), (i) => {
-      const pt = {};
-      __member(pt, "co", function () { return __custom_vec(3, "v", () => __host.skget(kb.__h, i), (a) => __host.skset(kb.__h, i, a)); }, function (v) { __host.skset(kb.__h, i, __unwrap(v)); });
-      return pt;
+  for (const field of ["points", "bezier_points"]) {
+    const bezier = field === "bezier_points";
+    __member(p, field, function () {
+      const h = this.__h, coll = {};
+      const count = () => __host.spline(h, "count", bezier);
+      __member(coll, "length", count);
+      __method(coll, "add", (n) => __host.spline(h, "add", bezier, Number(n?.count ?? n)));
+      return __indexed_view(coll, count, (i) => {
+        const pt = {};
+        __adRna(pt, bezier ? "BezierSplinePoint" : "SplinePoint");
+        const properties = bezier
+          ? ["co", "handle_left", "handle_right", "handle_left_type", "handle_right_type", "select_control_point", "select_left_handle", "select_right_handle"]
+          : ["co", "weight", "select"];
+        for (const key of properties.concat(["radius", "tilt", "weight_softbody", "hide"])) {
+          const get = () => __host.spline(h, "get", bezier, i, key);
+          const set = (value) => __host.spline(h, "set", bezier, i, key, __unwrap(value));
+          const width = key === "co" ? (bezier ? 3 : 4) : key === "handle_left" || key === "handle_right" ? 3 : 0;
+          __member(pt, key, width ? () => __custom_vec(width, "v", get, set) : get, set);
+        }
+        return pt;
+      });
     });
-  };
-  __member(p, "data", make_data);
-  __member(p, "points", make_data);
-}
-function __vg_members(p) {
-  __member(p, "index", function () { return __host.vgidx(this.__h); });
-  __method(p, "add", function (index, weight, type) {
-    let idx = index, w = weight, t = type;
-    if (index !== null && typeof index === "object" && !Array.isArray(index) && !ArrayBuffer.isView(index)) { idx = index.index; w = index.weight; t = index.type; }
-    __host.vgadd(this.__h, __unwrap(idx), w === undefined ? 1.0 : w, t === undefined ? "REPLACE" : String(t));
-  });
-  __method(p, "remove", function (index) {
-    const idx = index !== null && typeof index === "object" && !Array.isArray(index) && !ArrayBuffer.isView(index) ? index.index : index;
-    __host.vgrem(this.__h, __unwrap(idx));
-  });
-  __method(p, "weight", function (index) {
-    const idx = index !== null && typeof index === "object" ? index.index : index;
-    return __host.vgw(this.__h, idx);
-  });
+  }
 }
 function __curves_attr_view(cv, attr_name, domain, width, prop_name) {
   const dp = {};
@@ -687,11 +600,6 @@ function __curves_attr_view(cv, attr_name, domain, width, prop_name) {
   return dp;
 }
 function __curves_members(p) {
-  __method(p, "add_curves", function (sizes) {
-    const arr = sizes !== null && typeof sizes === "object" && !Array.isArray(sizes) && !ArrayBuffer.isView(sizes) ? sizes.sizes : sizes;
-    __host.cvadd(this.__h, __unwrap(arr));
-  });
-  __member(p, "position_data", function () { return __curves_attr_view(this, "position", "POINT", 3, "vector"); });
   __member(p, "attributes", function () {
     const cv = this, list = [];
     __method(list, "new", function (...args) {
@@ -706,18 +614,18 @@ function __curves_members(p) {
     return list;
   });
 }
-function __strip_members(p) {
-  __method(p, "channelbag", function (slot) {
-    const bags = this.channelbags;
-    if (!bags || bags.length === 0) return null;
-    return bags[0];
-  });
-}
 const __EBC = new Map();
 const __EBP = {};
 __hidden(__EBP, "__type", "EditBone");
+__member(__EBP, "id_data", function () { return __wrap(__host.iddata(this.__h)); });
 __method(__EBP, "toString", function () { return "<EditBone>"; });
 __member(__EBP, "name", function () { return __host.get(this.__h, "name"); }, function (v) { __host.set(this.__h, "name", String(v)); });
+for (const key of ["select", "select_head", "select_tail", "hide"]) {
+  const field = key === "hide" ? "hide_edit" : key;
+  __member(__EBP, key, function () { return __host.get(this.__h, field); }, function (v) { __host.set(this.__h, field, !!v); });
+}
+__member(__EBP, "collections", function () { return __wrap(this.__h).collections; });
+__member(__EBP, "color", function () { return __wrap(this.__h).color; });
 __member(__EBP, "head", function () { return __custom_vec(3, "v", () => __host.ebget(this.__h, "head"), (a) => __host.ebset(this.__h, "head", a)); }, function (v) { __host.ebset(this.__h, "head", __unwrap(v)); });
 __member(__EBP, "tail", function () { return __custom_vec(3, "v", () => __host.ebget(this.__h, "tail"), (a) => __host.ebset(this.__h, "tail", a)); }, function (v) { __host.ebset(this.__h, "tail", __unwrap(v)); });
 __member(__EBP, "roll", function () { return __host.ebget(this.__h, "roll"); }, function (v) { __host.ebset(this.__h, "roll", v); });
@@ -725,6 +633,7 @@ __member(__EBP, "length", function () { return __host.ebget(this.__h, "length");
 __member(__EBP, "use_connect", function () { return __host.ebget(this.__h, "use_connect"); }, function (v) { __host.ebset(this.__h, "use_connect", !!v); });
 __member(__EBP, "use_deform", function () { return __host.ebget(this.__h, "use_deform"); }, function (v) { __host.ebset(this.__h, "use_deform", !!v); });
 __member(__EBP, "parent", function () { return __wrap_eb(__host.ebget(this.__h, "parent")); }, function (v) { __host.ebset(this.__h, "parent", v === null ? null : __unwrap(v)); });
+__apiEditBoneMembers(__EBP);
 function __wrap_eb(h) {
   if (h === null || h === undefined || h < 0) return null;
   const known = __EBC.get(h); if (known !== undefined) return known;
@@ -734,77 +643,19 @@ function __wrap_eb(h) {
   __EBC.set(h, o);
   return o;
 }
-function __eb_install(coll) {
-  __method(coll, "get", function (k, d) { const e = typeof k === "number" ? __host.at(this.__h, k) : __host.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap_eb(e); });
-  __method(coll, "values", function () { return __host.items(this.__h).map(__wrap_eb); });
-  __method(coll, "new", function (name) { return __wrap_eb(__host.make(this.__h, name)); });
-}
 function __nodes_install(coll) {
   __member(coll, "active", function () { const h = __host.ntact(this.__h); return h < 0 ? null : __wrap(h); }, function (node) { __host.ntact(this.__h, node === null ? null : __unwrap(node)); });
-}
-function __vgs_install(coll) {
-  __member(coll, "active_index", function () { return __host.vgact(this.__h); }, function (i) { __host.vgact(this.__h, i); });
-  __member(coll, "active", function () { const i = __host.vgact(this.__h); return i < 0 ? null : this.get(i); }, function (vg) { if (vg && vg.__h !== undefined) __host.vgact(this.__h, vg.index); });
-}
-function __fcurves_install(coll) {
-  __method(coll, "find", function (data_path, opts) {
-    if (typeof data_path === "function") return this.values().find(data_path);
-    const p = String(data_path);
-    let idx = 0;
-    if (typeof opts === "number") idx = opts;
-    else if (opts !== null && typeof opts === "object" && opts.index !== undefined) idx = opts.index;
-    return this.values().find((fc) => fc.data_path === p && fc.array_index === idx) || null;
-  });
-}
-function __img_install(images) {
-  __method(images, "load", function (filepath, opts) {
-    if (typeof filepath !== "string") { throw __err(TypeError, "D.images.load(filepath, options): filepath is a string", "RNA_TYPE"); }
-    const check = opts !== null && typeof opts === "object" && opts.check_existing === true;
-    return __wrap(__host.imgload(filepath, check));
-  });
-}
-function __font_install(fonts) {
-  __method(fonts, "load", function (filepath, opts) {
-    if (typeof filepath !== "string") { throw __err(TypeError, "D.fonts.load(filepath, options): filepath is a string", "RNA_TYPE"); }
-    const check = opts !== null && typeof opts === "object" && opts.check_existing === true;
-    return __wrap(__host.fontload(filepath, check));
-  });
-}
-function __mesh_data_install(meshes) {
-  __method(meshes, "new_from_object", function (object, preserve, depsgraph) {
-    let target = object, keep = false, dep = depsgraph;
-    if (target !== null && typeof target === "object" && target.__h === undefined) {
-      const opts = target;
-      if (opts.object === undefined || opts.object === null || opts.object.__h === undefined) {
-        throw __err(TypeError, "D.meshes.new_from_object(object, ...): expected an Object", "RNA_TYPE");
-      }
-      for (const key of Object.keys(opts)) {
-        if (!["object", "preserve_all_data_layers", "depsgraph"].includes(key)) {
-          throw __err(TypeError, "D.meshes.new_from_object(): unknown argument '" + key + "'", "RNA_TYPE");
-        }
-      }
-      target = opts.object;
-      if (opts.preserve_all_data_layers !== undefined) keep = !!opts.preserve_all_data_layers;
-      if (opts.depsgraph !== undefined) dep = opts.depsgraph;
-    } else if (preserve !== undefined && preserve !== null && typeof preserve === "object" && !Array.isArray(preserve) && preserve.__h === undefined && preserve.constructor === Object) {
-      const opts = preserve;
-      if (opts.preserve_all_data_layers !== undefined) keep = !!opts.preserve_all_data_layers;
-      if (opts.depsgraph !== undefined) dep = opts.depsgraph;
-    } else {
-      keep = !!preserve;
-    }
-    if (target === null || target === undefined || target.__h === undefined) {
-      throw __err(TypeError, "D.meshes.new_from_object(object, ...): expected an Object", "RNA_TYPE");
-    }
-    const deps = dep !== null && typeof dep === "object" && dep.__h !== undefined ? dep.__h : undefined;
-    return __wrap(__host.meshnewfromobject(target.__h, keep, deps));
-  });
 }
 function __refused_members(p, type, names) { for (const name of names) { __method(p, name, function () { __host.fnrefuse(type, name); }); } }
 const __PROTOS = new Map();
 function __node_members(p) {
+  __color_ramp_member(p, (node) => ["ShaderNodeValToRGB", "TextureNodeValToRGB"].includes(node.bl_idname));
+  __curve_mapping_member(p, "mapping", (node) => ["CompositorNodeCurveRGB", "CompositorNodeHueCorrect", "TextureNodeCurveRGB", "ShaderNodeRGBCurve", "ShaderNodeVectorCurve", "ShaderNodeFloatCurve"].includes(node.bl_idname));
+  __curve_mapping_member(p, "curve", (node) => ["CompositorNodeTime", "TextureNodeCurveTime"].includes(node.bl_idname));
+}
+function __color_ramp_member(p, supports, unavailable) {
   __member(p, "color_ramp", function () {
-    if (this.bl_idname !== "ShaderNodeValToRGB") return undefined;
+    if (!supports(this)) return unavailable;
     const h = this.__h;
     const read = () => JSON.parse(__host.crget(h));
     const save = (state) => { __host.crset(h, JSON.stringify(state)); };
@@ -859,10 +710,12 @@ function __node_members(p) {
     });
     return ramp;
   });
-  __member(p, "mapping", function () {
-    const idn = this.bl_idname;
-    if (idn !== "ShaderNodeRGBCurve" && idn !== "ShaderNodeVectorCurve" && idn !== "ShaderNodeFloatCurve") return undefined;
-    const h = this.__h;
+}
+function __curve_mapping_member(p, property, supports) {
+  __member(p, property, function () { return supports(this) ? __curveMapping(this.__h) : undefined; });
+}
+
+function __curveMapping(h, defaultHandle = "AUTO") {
     const read = () => JSON.parse(__host.cmget(h));
     const save = (state) => { __host.cmset(h, JSON.stringify(state)); };
     const makePoint = (ci, pi) => {
@@ -870,6 +723,8 @@ function __node_members(p) {
       __member(pt, "location", () => { const s = read(); const p0 = s.curves[ci] && s.curves[ci][pi]; return p0 ? [p0.x, p0.y] : [0, 0]; }, (v) => { const s = read(); const arr = Array.from(__unwrap(v)).map(Number); if (s.curves[ci] && s.curves[ci][pi]) { s.curves[ci][pi].x = arr[0]; s.curves[ci][pi].y = arr[1]; save(s); } });
       __member(pt, "handle_type", () => { const s = read(); const p0 = s.curves[ci] && s.curves[ci][pi]; return p0 ? p0.handle_type : "AUTO"; }, (v) => { const s = read(); if (s.curves[ci] && s.curves[ci][pi]) { s.curves[ci][pi].handle_type = String(v); save(s); } });
       __hidden(pt, "__cm_pi", pi);
+      __hidden(pt, "__cm_curve", ci);
+      __hidden(pt, "__cm_map", h);
       return pt;
     };
     const makeCurve = (ci) => {
@@ -881,18 +736,20 @@ function __node_members(p) {
           const s = read();
           const pts = s.curves[ci] || [];
           const nx = Number(x), ny = Number(y);
-          pts.push({ x: nx, y: ny, handle_type: "AUTO" });
-          pts.sort((a, b) => a.x - b.x);
-          s.curves[ci] = pts;
+          for (const p of pts) p.flag &= ~17;
+          const idx = pts.findIndex((p) => nx < p.x);
+          const at = idx < 0 ? pts.length : idx;
+          pts.splice(at, 0, { x: nx, y: ny, handle_type: defaultHandle, flag: 1 });
           save(s);
-          const idx = pts.findIndex((q) => Math.abs(q.x - nx) < 1e-6 && Math.abs(q.y - ny) < 1e-6);
-          return makePoint(ci, idx < 0 ? pts.length - 1 : idx);
+          return makePoint(ci, at);
         });
         __method(proto, "remove", (pt) => {
           const s = read();
           const pts = s.curves[ci] || [];
-          const idx = typeof pt === "number" ? pt : pt.__cm_pi;
-          if (idx >= 0 && idx < pts.length) { pts.splice(idx, 1); s.curves[ci] = pts; save(s); }
+          const idx = pt?.__cm_map === h && pt.__cm_curve === ci ? pt.__cm_pi : -1;
+          if (pts.length <= 2 || idx < 0 || idx >= pts.length) throw new RangeError("Unable to remove curve point");
+          pts.splice(idx, 1);
+          save(s);
         });
         return __indexed_view(proto, () => (read().curves[ci] || []).length, (pi) => makePoint(ci, pi));
       });
@@ -906,9 +763,26 @@ function __node_members(p) {
       __member(proto, "length", () => read().curves.length);
       return __indexed_view(proto, () => read().curves.length, makeCurve);
     });
-    __method(mapping, "update", () => {});
+    __method(mapping, "update", () => {
+      const s = read();
+      for (const pts of s.curves) {
+        if (s.use_clip) {
+          for (const [key, min, max] of [["x", s.clip[0], s.clip[1]], ["y", s.clip[2], s.clip[3]]]) {
+            let shift = 0;
+            for (const pt of pts) {
+              if (!(pt.flag & 1)) continue;
+              if (pt[key] < min) shift = Math.min(shift, pt[key] - min);
+              else if (pt[key] > max) shift = Math.max(shift, pt[key] - max);
+            }
+            if (shift !== 0) for (const pt of pts) if (pt.flag & 1) pt[key] -= shift;
+          }
+        }
+        pts.sort((a, b) => a.x - b.x);
+      }
+      save(s);
+    });
+    __method(mapping, "initialize", () => { __host.cminit(h); });
     return mapping;
-  });
 }
 
 function __proto(type) {
@@ -916,42 +790,49 @@ function __proto(type) {
   p = Object.create(__SB);
   __hidden(p, "__type", type);
   if (__SUBS[type] !== undefined) __hidden(p, "__subs", __SUBS[type]);
-  if (type === "Mesh") __mesh_members(p);
-  else if (type === "Object") __object_members(p);
-  else if (type === "Scene") __scene_members(p);
-  else if (type === "ViewLayer") __view_layer_members(p);
+  if (type === "Object") __object_members(p);
   else if (type === "Text") __text_members(p);
-  else if (type === "Camera") __camera_members(p);
-  else if (type === "FCurve") __fcurve_members(p);
-  else if (type === "DriverVariable") __driver_var_members(p);
-  else if (type === "Action") __action_members(p);
-  else if (type === "ActionStrip") __strip_members(p);
   else if (type === "Node") __node_members(p);
-  else if (type === "NodeTree" || type === "ShaderNodeTree" || type === "CompositorNodeTree" || type === "GeometryNodeTree") __nodetree_members(p);
-  else if (type === "ShapeKey") __shapekey_members(p);
-  else if (type === "VertexGroup") __vg_members(p);
+  else if (type === "NodeSocket") __member(p, "links", function () {
+    const ref = __host.get(this.__h, "links");
+    return __wrap(ref.__r).values();
+  });
+  else if (type === "NodeTree" || type === "ShaderNodeTree" || type === "CompositorNodeTree" || type === "GeometryNodeTree" || type === "TextureNodeTree") __nodetree_members(p, type);
   else if (type === "Curves") __curves_members(p);
-  else if (type === "Image") __image_members(p);
-  else if (type === "Library") __refused_members(p, type, ["reload", "unpack"]);
+  else if (type === "Spline") __spline_members(p);
+  __renderMembers(p, type);
+  __freestyleMembers(p, type);
+  __modifiersMembers(p, type);
+  __geometryMembers(p, type);
+  __meshEditMembers(p, type);
+  __animationMembers(p, type);
+  __apiMeshMembers(p, type);
+  __libraryMembers(p, type);
+  __vseMembers(p, type);
+  __particleMembers(p, type);
+  __gpMembers(p, type);
+  __adMembers(p, type);
   __PROTOS.set(type, p); return p;
 }
 
 /* ---- collections ---- */
 const __CG = function (k) { if (k === "then" || k === "toJSON") return undefined; const n = +k; const e = Number.isInteger(n) && String(n) === k ? __host.at(this.__h, n) : __host.key(this.__h, k); return e < 0 ? undefined : (this.__eb ? __wrap_eb(e) : __wrap(e)); };
-const __CS = function (k) { throw __err(TypeError, this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)", "RNA_TYPE"); };
+const __CS = function (k, value) {
+  if (k === "active" && this.__armatureBones) return __set_active_bone.call(this, value);
+  const index = +k;
+  if (this.__type === "materials collection" && Number.isSafeInteger(index) && String(index) === k) {
+    return __host.msset(this.__h, index, value === null ? null : value?.__h);
+  }
+  throw __err(TypeError, this.__type + " does not support index assignment ('" + k + "'); collections are changed through their functions (new, link, remove, ...)", "RNA_TYPE");
+};
 const __CD = function (k) { throw __err(TypeError, this.__type + "['" + k + "']: collections are changed through their functions (remove, unlink, ...)", "RNA_TYPE"); };
 const __CB = {};
 __member(__CB, "length", function () { return __host.len(this.__h); });
 __method(__CB, "get", function (k, d) { const e = typeof k === "number" ? __host.at(this.__h, k) : __host.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); });
 __method(__CB, "at", function (i) { return this.get(i); });
 __method(__CB, "values", function () { return __host.items(this.__h).map(__wrap); });
-__method(__CB, "keys", function () { const out = []; for (const o of this.values()) { const k = o.name; if (k !== undefined && k !== null) { out.push(k); } } return out; });
-__method(__CB, "items", function () { return this.values().map((o, i) => { const k = o.name; return [k === undefined || k === null ? i : k, o]; }); });
 __method(__CB, Symbol.iterator, function () { return this.values()[Symbol.iterator](); });
-__method(__CB, "forEach", function (f) { this.values().forEach(f); });
-__method(__CB, "map", function (f) { return this.values().map(f); });
-__method(__CB, "filter", function (f) { return this.values().filter(f); });
-__method(__CB, "find", function (f) { if (typeof f === "function") { return this.values().find(f); } return this.values().findIndex((o) => o.name === f); });
+__collection_protocol(__CB);
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
 __method(__CB, "remove", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } __host.remove(this.__h, __unwrap(item)); });
 __method(__CB, "clear", function () { __host.collclear(this.__h); });
@@ -971,18 +852,52 @@ function __wrap(h) {
   let o;
   if (info.k === "coll") {
     const p = Object.create(__CB); __hidden(p, "__type", info.t);
-    if (info.of === "edit_bones") { __hidden(p, "__eb", true); }
     if (info.of === "nodes") { __nodes_install(p); }
-    else if (info.of === "vertex_groups") { __vgs_install(p); }
-    else if (info.of === "fcurves") { __fcurves_install(p); }
-    o = __host.hi(p, __CG, __CS, __CD);
-    if (info.of === "Library") { __lib_install(o); }
-    else if (info.of === "Image") { __img_install(o); }
-    else if (info.of === "Font") { __font_install(o); }
-    else if (info.of === "Mesh") { __mesh_data_install(o); }
-    else if (info.of === "edit_bones") { __eb_install(o); }
+    __renderCollection(p, info);
+    __freestyleCollection(p, info);
+    __modifiersCollection(p, info);
+    __geometryCollection(p, info);
+    __meshEditCollection(p, info);
+    __animationCollection(p, info);
+    __libraryCollection(p, info);
+    __vseCollection(p, info);
+    __particleCollection(p, info);
+    __gpCollection(p, info);
+    __adCollectionInstall(p, info);
+    if (info.parent !== undefined && info.owner === "Object" && info.of === "modifiers") {
+      __method(p, "path_from_id", () => "modifiers");
+    }
+    if (info.of === "materials" && info.parent !== undefined) {
+      const parent = info.parent, slots = () => __host.mslots(parent);
+      __member(p, "length", () => slots().length);
+      __method(p, "values", () => slots().map(__wrap));
+      __method(p, "get", function (k, d = null) {
+        const all = slots();
+        const i = typeof k === "number" ? __index_of(k, all.length) : all.findIndex(h => h !== null && __wrap(h).name === k);
+        return i < 0 ? d : __wrap(all[i]);
+      });
+      __method(p, "pop", (opts = -1) => __wrap(__host.mspop(parent, opts?.index ?? opts)));
+      o = __host.hi(p, function (k) {
+        if (k === "then" || k === "toJSON") return undefined;
+        const i = +k;
+        if (Number.isInteger(i) && String(i) === k) {
+          const all = slots(), n = __index_of(i, all.length);
+          return n < 0 ? undefined : __wrap(all[n]);
+        }
+        return this.get(k, undefined) ?? undefined;
+      }, function (k, v) {
+        const i = +k;
+        if (!Number.isInteger(i) || String(i) !== k) return __CS.call(this, k);
+        __host.msset(parent, i, v === null ? null : v?.__h);
+      }, __CD);
+    } else {
+      o = __host.hi(p, __CG, __CS, __CD);
+    }
   }
-  else if (info.k === "rec") { o = __host.hi(__proto(info.t), __RG, __RS, __RD); }
+  else if (info.k === "rec") {
+    o = __host.hi(__proto(info.t), __RG, __RS, __RD);
+    __hidden(o, "__rna_label", info.label);
+  }
   else { throw new TypeError("not a data-block handle"); }
   __hidden(o, "__h", h); __WC.set(h, o); return o;
 }
@@ -999,71 +914,27 @@ __method(__DP, "orphans_purge", function (opts) {
   const do_rec = o.do_recursive === undefined ? false : !!o.do_recursive;
   return __host.purge(do_local, do_linked, do_rec);
 });
+__adData(__DP);
 const __D = __host.hi(__DP, function (k) {
   if (k === "then" || k === "toJSON") return undefined;
   const r = __host.get(__DH, k);
   return r === undefined ? undefined : __out(__DH, k, r);
 }, function (k) { throw __err(TypeError, "bpy.data." + k + " is read-only; change data through its collections (D.objects.new, D.objects.remove, ...)", "RNA_READ_ONLY"); });
-const __depsgraph = { update() { __host.vlupdate(); } };
+function __ray_options(options, depsgraph) {
+  if (options && typeof options === "object") { depsgraph = options.depsgraph; options = options.distance; }
+  if (depsgraph !== undefined && depsgraph !== null) __adRequireGraph(depsgraph);
+  return options;
+}
 /* C's members are getters on its prototype, so a context an operator makes over C (a context
    override) reads them too. */
 const __CP = {};
-function __cmember(k, get) { __member(__CP, k, get, function () { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); }); }
-for (const k of ["scene", "view_layer", "tool_settings", "object", "active_object", "collection"]) { __cmember(k, function () { const r = __host.get(__CH, k); return r === undefined ? undefined : __out(__CH, k, r); }); }
+function __cmember(k, get) { __member(__CP, k, function () { return __adCtxGetter.call(this, k, get); }, function () { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); }); }
+for (const k of ["scene", "view_layer"]) { __cmember(k, function () { const r = __host.get(__CH, k); return r === undefined ? undefined : __out(__CH, k, r); }); }
 __cmember("blend_data", function () { return __D; });
 __cmember("mode", function () { return __host.get(__CH, "mode"); });
-__cmember("selected_objects", function () { return __wrap(__host.get(__CH, "selected_objects").__r).values(); });
-__cmember("selected_editable_objects", function () { return __wrap(__host.get(__CH, "selected_objects").__r).values().filter((ob) => ob.library === null); });
-for (const k of ["visible_objects", "selectable_objects", "editable_objects"]) { __cmember(k, function () { return __C.scene.objects.filter((ob) => !ob.hide_viewport && (k !== "editable_objects" || ob.library === null)); }); }
-__method(__CP, "evaluated_depsgraph_get", function () { __host.vlupdate(); return __depsgraph; });
+__vseContext(__CP);
+__adCtxMembers(__CP);
 const __C = __host.hi(__CP, function (k) { return undefined; }, function (k) { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); });
-
-/* ---- D.libraries.load ---- */
-const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
-const __LIBLIST = ["assets_only", "types"];
-function __libcall(op, params) { return JSON.parse(__host.lib(op, JSON.stringify(params))); }
-function __libnothing(given) { return __err(TypeError, "D.libraries.load(path, {" + Object.keys(given).join(", ") + "}): nothing to load. Name data-blocks per bpy.data collection, e.g. {collections: ['Hero'], objects: ['Prop'], materials: ['Skin']}, or call D.libraries.load(path) without options to list the library", "RNA_TYPE"); }
-function __libload(path, options) {
-  if (typeof path !== "string") { throw __err(TypeError, "D.libraries.load(path, options): path is a string", "RNA_TYPE"); }
-  const bare = options === undefined || options === null;
-  const given = bare ? {} : options;
-  const flags = {}; const datablocks = {}; let listingTypes = [];
-  for (const key of Object.keys(given)) {
-    if (key === "types") { listingTypes = Array.isArray(given[key]) ? given[key] : []; }
-    else if (__LIBFLAGS.includes(key)) { flags[key] = given[key]; }
-    else { datablocks[key] = given[key]; }
-  }
-  const types = Object.keys(datablocks);
-  const keys = Object.keys(given);
-  if (types.length === 0) {
-    if (!bare && !(keys.length > 0 && keys.every((key) => __LIBLIST.includes(key)))) { throw __libnothing(given); }
-    const listed = __libcall("list", { path: path, assets_only: flags.assets_only === true, types: listingTypes });
-    const out = { path: listed.path, version: listed.version, assets: listed.assets };
-    for (const type of Object.keys(listed.datablocks)) { out[type] = listed.datablocks[type]; }
-    return out;
-  }
-  if (types.every((type) => Array.isArray(datablocks[type]) && datablocks[type].length === 0)) { throw __libnothing(given); }
-  const got = __libcall("load", Object.assign({ path: path, datablocks: datablocks }, flags));
-  const out = { path: got.path, link: got.link, override: got.override, shadowed: got.shadowed, libraries: got.libraries };
-  if (got.not_in_scene !== undefined && got.not_in_scene.length > 0) { out.not_in_scene = got.not_in_scene; }
-  /* A linked data-block keeps its name beside a local one of that name: pick by library. */
-  const linked = got.link === true && got.override !== true;
-  /* The library this load read, among the document's: two libraries may each hold a name. */
-  const at = Array.isArray(got.libraries) ? got.libraries.indexOf(got.path) : -1;
-  const from = linked && at >= 0 ? __D.libraries.values()[at] : undefined;
-  for (const type of Object.keys(got.datablocks)) {
-    const list = __D[type];
-    out[type] = got.datablocks[type].map((name) => {
-      if (list === undefined) return name;
-      const found = list.values().filter((id) => id.name === name && (id.library !== null) === linked);
-      const mine = from === undefined ? [] : found.filter((id) => id.library === from);
-      if (mine.length > 0) return mine[mine.length - 1];
-      return found.length === 0 ? list.get(name) : found[found.length - 1];
-    });
-  }
-  return out;
-}
-function __lib_install(libraries) { __method(libraries, "load", __libload); __method(libraries, "write", function () { __host.fnrefuse("BlendDataLibraries", "write"); }); }
 
 /* ---- bpy.ops ---- */
 const __OM = new Map();
@@ -1074,40 +945,71 @@ function __finite(k, v) { if (typeof v === "number" && !Number.isFinite(v)) { th
 function __names(o) { o = __opargs("the arguments", o); const r = {}; for (const k of Object.keys(o)) { if (o[k] !== undefined) { r[k] = __nm(o[k]); } } return JSON.stringify(r, __finite); }
 /* A context override names its objects by what they are, not by a name another may share. */
 function __ov(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? { __r: v.__h } : Array.isArray(v) ? v.map(__ov) : v; }
-function __over(o) { o = __opargs("the context override", o); const r = {}; for (const k of Object.keys(o)) { r[k] = __ov(o[k]); } return JSON.stringify(r, __finite); }
+function __over(o) { o = __opargs("the context override", o); const r = Object.create(null); for (const k of Object.keys(o)) { r[k] = __ov(o[k]); } return JSON.stringify(r, __finite); }
 function __opwarn(id) { try { const w = __blops_take_warnings(); if (w.length) { __host.warn(id, JSON.stringify(w)); for (let i = 0; i < w.length; i++) { __blops_report_warning(w[i]); } } } catch (e) {} }
-function __opfn(id) {
-  const f = function (kw, override) {
-    if (!__host.hasop(id) && __blops_has(id)) {
-      /* The run's policy has its say before the body runs, as it has for a host operator. The
-         body itself reaches the document only through D and C, whose host functions hold the
-         boundary whatever a program does to this check. */
-      __host.opcheck(id, __names(kw));
-      /* An operator that fails leaves nothing of itself, as a host operator does. */
-      __host.opbegin();
-      let done = false;
-      try { const out = __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); done = true; return out; } finally { __host.opend(done); __opwarn(id); }
-    }
-    return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
-  };
-  f.poll = function (override) {
-    if (!__host.hasop(id) && __blops_has(id)) { try { __host.opcheck(id, null, true); } catch (e) { return false; } return __blops_poll(id, __C, __D, override === undefined ? null : override); }
-    return __host.op(id, null, null);
-  };
-  return f;
-}
-/* The operator table as a program imports it ("bl_ops"): call and poll ask the run's policy and
-   keep a failed operator's changes out of the document, as bpy.ops does. */
-function __table_call(id, context, data, kw, override) {
-  if (!__blops_has(id)) { return __blops_call(id, context, data, kw, override); }
+function __script_op(id, context, data, kw, override) {
+  /* Check the run's policy, and leave no partial changes if the JS operator throws. */
   __host.opcheck(id, __names(kw));
   __host.opbegin();
   let done = false;
-  try { const out = __blops_call(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, kw === undefined || kw === null ? {} : kw, override); done = true; return out; } finally { __host.opend(done); __opwarn(id); }
+  try { const out = __blops_call(id, context, data, kw, override); done = true; return out; } finally { __host.opend(done); __opwarn(id); }
+}
+function __script_poll(id, context, data, override) {
+  try { __host.opcheck(id, null, true); } catch (e) { return false; }
+  return __blops_poll(id, context, data, override);
+}
+function __opfn(id) {
+  const valid = id === id.trim() && /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/i.test(id);
+  const f = function (kw, override) {
+    if (!valid) throw __err(TypeError, "operator must be a 'category.name' identifier", "RNA_TYPE");
+    override = __adActiveOverride(override);
+    if (__host.hasop(id) || !__blops_has(id)) {
+      return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
+    }
+    return __script_op(id, __C, __D, kw, override);
+  };
+  f.poll = function (override) {
+    if (!valid) return false;
+    override = __adActiveOverride(override);
+    if (__host.hasop(id) || !__blops_has(id)) {
+      return __host.op(id, null, override === undefined || override === null ? null : __over(override));
+    }
+    return __script_poll(id, __C, __D, override);
+  };
+  return f;
+}
+/* Native bodies use this run's data and context, with optional explicit object targets. */
+function __native_table_override(context, data, override) {
+  if (data !== undefined && data !== null && data !== __D) {
+    throw __err(TypeError, "bl_ops: native operators require this run's bpy.data", "RNA_TYPE");
+  }
+  if (context === undefined || context === null || context === __C) {
+    return override === undefined || override === null ? null : __over(override);
+  }
+  const scope = __opargs("the context", context);
+  const proto = Object.getPrototypeOf(scope);
+  if (proto !== __C && proto !== Object.prototype && proto !== null) {
+    throw __err(TypeError, "bl_ops: native operators require this run's bpy.context or explicit object targets", "RNA_TYPE");
+  }
+  const targets = Object.create(null);
+  for (const key of Object.getOwnPropertyNames(scope)) { targets[key] = scope[key]; }
+  return __over(Object.assign(targets, __opargs("the context override", override)));
+}
+/* The operator table a program imports uses the same native priority as bpy.ops. */
+function __table_has(id) { return __host.hasop(id) || __blops_has(id); }
+function __table_call(id, context, data, kw, override) {
+  if (__host.hasop(id)) { return __host.op(id, __names(kw), __native_table_override(context, data, override)); }
+  if (!__blops_has(id)) { return __blops_call(id, context, data, kw, override); }
+  return __script_op(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, kw, override);
 }
 function __table_poll(id, context, data, override) {
-  if (__blops_has(id)) { try { __host.opcheck(id, null, true); } catch (e) { return false; } }
-  return __blops_poll(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, override === undefined ? null : override);
+  if (__host.hasop(id)) {
+    let targets;
+    try { targets = __native_table_override(context, data, override); } catch (e) { return false; }
+    return __host.op(id, null, targets);
+  }
+  if (!__blops_has(id)) { return __blops_poll(id, context, data, override); }
+  return __script_poll(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, override);
 }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __host.hi(Object.prototype, function (n) { if (n === "then" || n === "toJSON") return undefined; let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __ops = __host.hi(Object.prototype, function (m) { return m === "then" || m === "toJSON" ? undefined : __opmod(m); }, undefined);
@@ -1134,6 +1036,19 @@ function __path_relative(path, start) {
   return parts.length === 0 ? "." : __native(parts.join("/"));
 }
 const __PATH_DIRTY = /[\u0000-\u002c\u002e\u002f\u003a-\u0040\u005b-\u005e\u0060\u007b-\u00fe]/g;
+const __path_literals = [[":","_colon_"],["+","_plus_"],["/","_slash_"]];
+function __path_clean_utf8(s) {
+  return s.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, c => c.length === 2 ? c : "?");
+}
+function __path_title(s) {
+  let prev = false, result = "";
+  for (const ch of s) {
+    const up = ch.toUpperCase(), low = ch.toLowerCase();
+    result += prev ? low : up;
+    prev = up !== low;
+  }
+  return result;
+}
 const __path = {
   abspath(path, opts) {
     const o = opts === undefined || opts === null ? {} : opts;
@@ -1153,18 +1068,62 @@ const __path = {
     return "//" + __path_relative(path, start);
   },
   basename(path) { path = __path_str("basename", "path", path); return __path_split(path.slice(0, 2) === "//" ? path.slice(2) : path)[1]; },
-  clean_name(name, opts) { const o = opts === undefined || opts === null ? {} : opts; name = __path_str("clean_name", "name", name); const replace = o.replace === undefined ? "_" : o.replace; return name.replace(__PATH_DIRTY, () => replace); },
-  display_name_from_filepath(name) { name = __path_str("display_name_from_filepath", "name", name); return __path_splitext(__path_split(name)[1])[0]; },
+  clean_name(name, opts = {}) {
+    name = __path_str("clean_name", "name", name);
+    const replace = opts?.replace ?? "_";
+    if (typeof replace !== "string" || replace.length !== 1 || replace.charCodeAt(0) > 255) {
+      throw __path_error("bpy.path.clean_name(): replace must be a single byte character");
+    }
+    return name.replace(__PATH_DIRTY, () => replace);
+  },
+  display_name(name, opts = {}) {
+    name = __path_str("display_name", "name", name);
+    if (opts?.has_ext !== false) name = __path_splitext(__path.basename(name))[0];
+    for (const [text, literal] of __path_literals) name = name.split(literal).join(text);
+    name = name.replace(/_/g, " ").replace(/^ +/, "");
+    if (opts?.title_case !== false && name === name.toLowerCase()) name = __path_title(name);
+    return __path_clean_utf8(name);
+  },
+  display_name_from_filepath(name) {
+    return __path_clean_utf8(__path_splitext(__path.basename(__path_str("display_name_from_filepath", "name", name)))[0]);
+  },
+  display_name_to_filepath(name) {
+    name = __path_str("display_name_to_filepath", "name", name);
+    for (const [text, literal] of __path_literals) name = name.split(text).join(literal);
+    return name;
+  },
+  resolve_ncase(path) { return __host.resolveNcase(__path_str("resolve_ncase", "path", path)); },
+  reduce_dirs(dirs) {
+    const normalized = [...new Set(Array.from(dirs, d => __path_abs(__path_str("reduce_dirs", "directory", d))))];
+    normalized.sort((a,b) => a.length - b.length);
+    const kept = [];
+    for (const dir of normalized) if (!kept.some(parent => __path.is_subdir(dir, parent))) kept.push(dir);
+    return kept.map(__native);
+  },
+  extensions_image: new Set(".png .tga .bmp .jpg .jpeg .sgi .rgb .rgba .tif .tiff .tx .avif .jp2 .j2c .hdr .dds .dpx .cin .exr .psd .pdd .psb .webp".split(" ")),
+  extensions_movie: new Set(".avi .flc .mov .movie .mp4 .m4v .m2v .m2t .m2ts .mts .ts .mv .avs .wmv .ogv .ogg .r3d .dv .mpeg .mpg .mpg2 .vob .mkv .flv .divx .xvid .mxf .webm .gif".split(" ")),
+  extensions_audio: new Set(".wav .ogg .oga .mp3 .mp2 .ac3 .aac .flac .wma .eac3 .aif .aiff .m4a .mka .opus".split(" ")),
   ensure_ext(filepath, ext, opts) { const o = opts === undefined || opts === null ? {} : opts; filepath = __path_str("ensure_ext", "filepath", filepath); ext = __path_str("ensure_ext", "ext", ext); const tail = filepath.slice(-ext.length); return (o.case_sensitive ? tail.endsWith(ext) : tail.toLowerCase().endsWith(ext.toLowerCase())) ? filepath : filepath + ext; },
   is_subdir(path, directory) { path = __path_norm(__path_str("is_subdir", "path", path)); directory = __path_norm(__path_str("is_subdir", "directory", directory)); return path.length > directory.length && path.startsWith(directory.replace(/\/+$/, "") + "/"); },
   native_pathsep(path) { path = __path_str("native_pathsep", "path", path); if (!__host.windows) { return path.replace(/\\/g, "/"); } return path.startsWith("//") ? "//" + __native(path.slice(2)) : __native(path); },
 };
 
+const __app = Object.create(null);
+for (const [name, value] of Object.entries({
+  version: Object.freeze([5, 3, 1]), version_string: "5.3.1", background: true, autoexec: false,
+  build_options: Object.freeze({fluid: true, openvdb: true}),
+})) {
+  Object.defineProperty(__app, name, {value, enumerable: true});
+}
+Object.defineProperty(__app, "tempdir", {get: () => __host.tempdir(), enumerable: true});
+Object.freeze(__app);
 /* The native operators' bodies reach bpy through this one handle. */
-__blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
-const __app = Object.freeze({ version: Object.freeze([5, 3, 0]), version_string: "5.3.0", background: true, autoexec: false });
-export { __D as data, __C as context, __ops as ops, __path as path, __table_call, __table_poll };
-export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, app: __app });
+__blops_bind({ data: __D, context: __C, ops: __ops, app: __app, get path() { return __path; } });
+const __types = Object.freeze({ Bone: Object.freeze({
+  AxisRollFromMatrix: __apiAxisRollFromMatrix, MatrixFromAxisRoll: __apiMatrixFromAxisRoll,
+}) });
+export { __D as data, __C as context, __ops as ops, __path as path, __types as types, __table_has, __table_call, __table_poll };
+export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, app: __app, types: __types });
 
 /* fs: reading a member it does not have throws a TypeError naming its methods, at the read. */
 { const __ba_fs = __host.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __host.global("fs", __ba_fs); }

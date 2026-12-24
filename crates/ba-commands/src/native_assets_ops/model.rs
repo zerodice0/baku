@@ -56,6 +56,12 @@ pub struct Material {
     pub uv_transforms: BTreeMap<String, UvTransform>,
     /// Per-slot TEXCOORD_n index keyed by slot name.
     pub tex_coords: BTreeMap<String, u32>,
+    /// Explicit named UV layer for a material texture slot.
+    pub uv_names: BTreeMap<String, String>,
+    /// Explicit Blender image extension mode for a texture slot.
+    pub uv_wrap: BTreeMap<String, String>,
+    /// Explicit scalar output of an image (`r`, `g`, `b`, or `a`).
+    pub image_channels: BTreeMap<String, &'static str>,
     /// KHR_materials_* extensions
     pub unlit: bool,
     pub ior: Option<f32>,
@@ -111,6 +117,9 @@ impl Material {
             double_sided: true,
             uv_transforms: BTreeMap::new(),
             tex_coords: BTreeMap::new(),
+            uv_names: BTreeMap::new(),
+            uv_wrap: BTreeMap::new(),
+            image_channels: BTreeMap::new(),
             unlit: false,
             ior: None,
             clearcoat_factor: None,
@@ -549,14 +558,37 @@ pub struct Light {
 /// Per position of a mesh, the joints that hold it and by how much.
 pub type Weights = Vec<Vec<(u32, f32)>>;
 
-/// A bone of a skin at rest, in world space.
+/// A bone of an imported skin. Its rest basis is in armature space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
     pub name: String,
     pub head: [f32; 3],
     pub tail: [f32; 3],
+    pub rest_rotation: glam::Quat,
+    /// Default pose, relative to the parent's posed basis (or the armature).
+    pub pose_local: Mat4,
     /// Index of the parent joint in the skin.
     pub parent: Option<usize>,
+}
+
+impl Joint {
+    pub(super) fn from_rest(
+        name: String,
+        parent: Option<usize>,
+        rest: Mat4,
+        length: f32,
+        pose_local: Mat4,
+    ) -> Self {
+        let (_, rotation, head) = rest.to_scale_rotation_translation();
+        Self {
+            name,
+            head: head.to_array(),
+            tail: (head + rotation * Vec3::Y * length).to_array(),
+            rest_rotation: rotation,
+            pose_local,
+            parent,
+        }
+    }
 }
 
 /// The joints a skinned mesh's weights name by index.
@@ -564,6 +596,28 @@ pub struct Joint {
 pub struct Skin {
     pub name: String,
     pub joints: Vec<Joint>,
+    /// The armature object's default local transform. Skin meshes are in its space.
+    pub transform: Mat4,
+    pub(super) parent: Option<usize>,
+    pub motions: Vec<ArmatureMotion>,
+}
+
+/// One source ancestor of an armature; preserve the hierarchy so a rotated
+/// child of a non-uniformly scaled parent doesn't become one sheared Object.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ImportParent {
+    pub name: String,
+    pub transform: Mat4,
+    pub parent: Option<usize>,
+    pub motions: Vec<ArmatureMotion>,
+}
+
+/// The movement of the imported armature object or one of its ancestors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmatureMotion {
+    pub animation: usize,
+    pub first_frame: i32,
+    pub transforms: Vec<[f32; 12]>,
 }
 
 /// A shape key of a written mesh.
@@ -626,8 +680,7 @@ pub struct Motion {
     pub transforms: Vec<[f32; 12]>,
 }
 
-/// One bone's pose animation over whole frames from `first_frame` on.
-/// `transforms` are world-space bone matrices in Blender Z-up coordinates.
+/// One imported bone's parent-relative pose, sampled at the take's frames.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoneMotion {
     pub animation: usize,
@@ -637,7 +690,7 @@ pub struct BoneMotion {
     pub transforms: Vec<[f32; 12]>,
 }
 
-/// One morph target's weight animation over whole frames from `first_frame` on.
+/// One imported morph target's weights, sampled at the take's frames.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MorphMotion {
     pub animation: usize,
@@ -663,7 +716,17 @@ pub fn matrix(t: &[f32; 12]) -> Mat4 {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct GltfData {
+    pub cubic_bone_locations: std::collections::BTreeMap<(usize, usize, usize), Vec<(f32, [[f32; 3]; 3])>>,
+    pub bone_channels: std::collections::HashMap<(usize, usize, usize), [bool; 3]>,
+    pub node_extras: std::collections::HashMap<Target, serde_json::Map<String, serde_json::Value>>,
+    pub mesh_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
+    pub optic_parents: std::collections::HashMap<Target, usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
+    pub(super) gltf: GltfData,
     pub meshes: Vec<Mesh>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
@@ -675,6 +738,12 @@ pub struct Model {
     /// The name of each animation the motions belong to; the first is the
     /// one the objects play.
     pub animations: Vec<String>,
+    /// Imported takes can begin/end between frames; keep authored times as well
+    /// as whole-frame samples. Exported motions use their integer frame range.
+    pub(super) import_frames: Vec<Vec<f32>>,
+    /// FBX supplies a scene rate; glTF seconds use the scene's current rate.
+    pub(super) import_fps: Option<f64>,
+    pub(super) import_parents: Vec<ImportParent>,
     pub motions: Vec<Motion>,
     pub bone_motions: Vec<BoneMotion>,
     pub morph_motions: Vec<MorphMotion>,
@@ -682,11 +751,77 @@ pub struct Model {
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,
+    pub(super) usd: super::usd::SceneData,
     /// Material index by name, for [`Model::material`].
     pub(super) by_name: std::collections::HashMap<String, usize>,
 }
 
+/// The authored times plus integral samples inside the take.
+pub(super) fn take_frames(
+    first: f64,
+    last: f64,
+    keys: impl Iterator<Item = f64>,
+) -> Result<Vec<f32>, String> {
+    // Blender keys are float and cannot distinguish frames past 2^24.
+    const LIMIT: f64 = 16_777_215.;
+    if !first.is_finite() || !last.is_finite() || last < first
+        || first < -LIMIT || last > LIMIT || last - first > 100_000.
+    {
+        return Err("animation exceeds the supported bake range".into());
+    }
+    let mut frames = Vec::with_capacity((last - first) as usize + 2);
+    frames.extend([first as f32, last as f32]);
+    frames.extend((first.ceil() as i32..=last.floor() as i32).map(|frame| frame as f32));
+    for key in keys {
+        if !key.is_finite() || key < first || key > last {
+            return Err("animation has a key outside its take".into());
+        }
+        frames.push(key as f32);
+    }
+    for frame in &mut frames {
+        let rounded = frame.round();
+        if (*frame - rounded).abs() < 2e-5 {
+            *frame = rounded;
+        }
+    }
+    frames.sort_unstable_by(f32::total_cmp);
+    frames.dedup();
+    Ok(frames)
+}
+
 impl Model {
+    pub(super) fn import_parent(
+        &mut self,
+        source: usize,
+        mapping: &mut std::collections::BTreeMap<usize, usize>,
+        mut read: impl FnMut(usize) -> (String, Mat4, Option<usize>),
+    ) -> usize {
+        let mut node = Some(source);
+        let mut missing = Vec::new();
+        while let Some(index) = node {
+            if mapping.contains_key(&index) {
+                break;
+            }
+            let (name, transform, parent) = read(index);
+            missing.push((index, name, transform));
+            node = parent;
+        }
+        let mut parent = node.and_then(|node| mapping.get(&node).copied());
+        while let Some((source, name, transform)) = missing.pop() {
+            let index = self.import_parents.len();
+            mapping.insert(source, index);
+            self.import_parents.push(ImportParent {
+                name, transform, parent, motions: Vec::new(),
+            });
+            parent = Some(index);
+        }
+        mapping[&source]
+    }
+
+    pub(super) fn motion_frame(&self, animation: usize, first: i32, index: usize) -> f64 {
+        self.import_frames.get(animation).and_then(|frames| frames.get(index))
+            .map_or_else(|| f64::from(first) + index as f64, |&frame| f64::from(frame))
+    }
     /// The material's index, added when the name is new.
     pub fn material(&mut self, name: &str) -> usize {
         // Materials are also pushed directly: the index follows them.

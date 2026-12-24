@@ -11,6 +11,16 @@ use ba_scene_graph::wire;
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub(super) fn aov_output(file: &Blend<'_>, node: &BlenderNode) -> Option<Definition> {
+    let name = file.get(node.old)?.follow("storage")?.string("name");
+    (!name.is_empty()).then(|| {
+        Definition::new("aov_output")
+            .param("name", Value::Str(name.to_owned()))
+            .input("Color", "color")
+            .input("Value", "value")
+    })
+}
+
 const POINTINESS: &str = ".cycles.pointiness";
 const UV: &str = ".cycles.uv.";
 const ATTR: &str = ".cycles.attr.";

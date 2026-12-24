@@ -301,8 +301,17 @@ fn repair_hint(first: &str) -> Option<String> {
         msg if msg.starts_with("StructRNA has been removed") => {
             "Get a fresh handle after removal or a file change, e.g. D.objects.get(name)."
         }
+        msg if msg.strip_prefix("Object.") == Some("scale: expected 3 components") => {
+            "Set uniform scale as ob.scale = [s, s, s], or set an individual component such as ob.scale.x."
+        }
+        msg if msg.strip_prefix("Object.") == Some("location: expected 3 components") => {
+            "Provide three coordinates, e.g. ob.location = [x, y, z], or set ob.location.x."
+        }
+        msg if msg.starts_with("Scene.render.engine:") => {
+            "Use 'CYCLES', 'BLENDER_EEVEE' or 'BLENDER_WORKBENCH' for the render engine."
+        }
         msg if msg.starts_with("bpy.ops.") && msg.contains(": Unknown operator argument '") => {
-            let (op, _) = msg.strip_prefix("bpy.ops.")?.split_once(':')?;
+            let (op, _) = msg.strip_prefix("bpy.ops.")?.split_once(": Unknown operator argument '")?;
             return Some(format!(
                 "Check this operator's parameters: await ba.schema.describe({{id:'{op}', kind:'operator'}})."
             ));
@@ -457,7 +466,16 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
             run.touched = true;
         }
         match cmd {
+            "render.frame" | "render.sequence" => {
+                run.engine.clear_animated_writes();
+                run.pending_actions.clear();
+                run.held.clear();
+                run.held_values.clear();
+            }
             "session.save" => {
+                if let Some(problems) = value.get("problems") {
+                    run.save_problems = Some(problems.clone());
+                }
                 if !is_copy_save {
                     run.clean = run.engine.checkpoint();
                 }
@@ -954,11 +972,12 @@ fn execute(
     let _watch = Watch::start(cancel, Arc::clone(&budget), program.suspender())?;
     let admission = budget.admission();
     crate::handlers::gpu::with_admission_wait(admission, || {
-        with_budget(budget, || match program.run_resumable() {
+        let run = || with_budget(budget, || match program.run_resumable() {
             Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
             // Stopped by the watcher or interrupted by a host call: the budget or a cancel says why.
             Ok(RunOutcome::Suspended(_)) | Err(_) => Ok(None),
-        })
+        });
+        if file_carried { ba_core::blend_bridge::without_external_reads(run) } else { run() }
     })
 }
 
@@ -1034,13 +1053,15 @@ fn animated_write_warnings(entries: &[Value]) -> Vec<String> {
             .iter_mut()
             .find(|p| p.0 == id && p.1 == path && p.2 == action)
         {
-            Some(prop) => prop.3.push(index),
+            Some(prop) if !prop.3.contains(&index) => prop.3.push(index),
+            Some(_) => {}
             None => props.push((id, path, action, vec![index])),
         }
     }
     props
         .into_iter()
-        .map(|(id, path, action, indices)| {
+        .map(|(id, path, action, mut indices)| {
+            indices.sort_unstable();
             let elements: Vec<String> = indices
                 .iter()
                 .filter(|&&i| i >= 0)
@@ -1169,7 +1190,7 @@ fn finish(outcome: Outcome, done: Finished<'_>, shape: &Shape) -> Result<Value, 
                 .map(|(_, error)| error);
             let (code, hint) = match (&diagnostic.kind, from_command) {
                 (_, Some(error)) => (error.code, error.fix_hint.clone()),
-                (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax, _) => (
+                (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax | DiagnosticKind::InvalidDataValue, _) => (
                     ErrorCode::ValidationError,
                     diagnostic.suggestions_lossy().into_iter().next(),
                 ),
@@ -1596,8 +1617,6 @@ pub(super) fn run(
     let jail = Arc::new(
         Jail::new(root.clone(), fs_modules, max_source as u64).with_extensions(ext_project),
     );
-    // What an earlier command left pending is not this run's to report or to bring back.
-    session.engine.clear_animated_writes();
     // An atomic run is a restore point: the document as it is now, and the journal's position
     // for the files it writes.
     let checkpoint = session.engine.checkpoint();
@@ -1614,8 +1633,11 @@ pub(super) fn run(
         },
         jail,
         refs: Refs::default(),
+        apidata_mains: Default::default(),
+        apidata_graphs: Default::default(),
         stats: Stats::default(),
         warnings: Vec::new(),
+        save_problems: None,
         files: Vec::new(),
         previews: Vec::new(),
         touched: false,
@@ -1627,10 +1649,10 @@ pub(super) fn run(
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
         asset_pins: Default::default(),
         held: Default::default(),
-        flushed: Default::default(),
         clean: checkpoint.clone(),
         modes: Default::default(),
         held_values: Default::default(),
+        pending_actions: Default::default(),
         clobbered: Default::default(),
         clobber_events: Default::default(),
     };
@@ -1654,8 +1676,10 @@ pub(super) fn run(
             })
         }))
     });
-    let mut animated = run.engine.take_animated_writes();
-    animated.retain(|entry| !run.flushed.values().flatten().any(|own| own == entry));
+    run.engine.append_driver_warnings(&mut run.warnings);
+    run.warnings.extend(run.engine.take_rna_warnings());
+    run.apidata_mains.restore(run.engine, &mut run.clean);
+    let animated = run.engine.take_animated_writes();
     run.warnings.extend(clobber_warnings(&run.clobber_events));
     run.warnings.extend(animated_write_warnings(&animated));
     let stats = std::mem::take(&mut run.stats);
@@ -1719,8 +1743,19 @@ fn after_run(
         Ok(mut value) if !rollback => {
             // What the document holds now says whether the run changed it: a write that was
             // refused changed nothing.
+            let mut edit_issues = Vec::new();
             if run.wrote || run.engine.diff(checkpoint).authored_changed {
                 value["changed"] = changed(run);
+                crate::native_core_ops::scene::validate::script_edit_issues(
+                    run.engine,
+                    &mut edit_issues,
+                );
+            }
+            if let Some(problems) = crate::handlers::scene::merge_problems(
+                run.save_problems.take(),
+                edit_issues,
+            ) {
+                value["problems"] = problems;
             }
             return Ok(value);
         }
@@ -1732,9 +1767,10 @@ fn after_run(
         Default::default()
     });
     // A file put back can change what the document evaluates to without changing its bytes.
+    let authored_changed = atomic && run.engine.diff(checkpoint).authored_changed;
     let restoring = atomic
         && (run.touched
-            || run.engine.diff(checkpoint).authored_changed
+            || authored_changed
             || run.engine.snapshot().root() != checkpoint.snapshot().root());
     let mut rolled = restoring;
     if restoring && let Err(error) = run.engine.restore(checkpoint) {
@@ -1748,6 +1784,9 @@ fn after_run(
                 && files.changed_outside.is_empty()
                 && files.kept_new.is_empty() =>
         {
+            if authored_changed {
+                run.commands.rolled_back_write();
+            }
             // The files of a probe were temporary, not outputs to collect.
             if let Some(receipt) = value.as_object_mut() {
                 receipt.remove("files");

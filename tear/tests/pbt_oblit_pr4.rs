@@ -341,6 +341,7 @@ mod native {
                     assert_eq!(doc.libraries().count(), base_libraries + 1);
                     assert_eq!(doc.libraries().filter(|lib| lib.path == path).count(), 1)
                 }
+                other => unreachable!("{other:?} is not in this test's modes"),
             }
             assert_eq!(doc.ids("CA").count(), base_ca);
             assert_eq!(doc.ids("LA").count(), base_la);

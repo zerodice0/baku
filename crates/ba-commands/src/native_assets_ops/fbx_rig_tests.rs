@@ -230,11 +230,12 @@ fn fbx_rigged_mesh_round_trip_and_animation() {
     assert_eq!(skin.joints[0].name, "Ribbon");
     assert_eq!(skin.joints[1].parent, Some(0));
     assert_eq!(mesh.weights, model.meshes[0].weights);
-    for (actual, &original) in mesh.positions.iter().zip(&model.meshes[0].positions) {
+    for (&actual, &original) in mesh.positions.iter().zip(&model.meshes[0].positions) {
+        let actual = skin.transform.transform_point3(Vec3::from_array(actual));
         let expected = model.meshes[0]
             .matrix()
             .transform_point3(Vec3::from_array(original));
-        assert!(Vec3::from_array(*actual).distance(expected) < 1e-5);
+        assert!(actual.distance(expected) < 1e-5);
     }
 }
 

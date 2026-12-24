@@ -367,6 +367,7 @@ fn open_input(av: &'static Av, path: &Path) -> Result<Owned<Format>> {
     let mut opts = Options::new(av);
     opts.set(c"protocol_whitelist", "file")?;
     opts.set(c"format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2")?;
+    opts.set(c"enable_drefs", "0")?;
     let mut fmt = null_mut();
     // SAFETY: local absolute file, no protocols/playlist expansion. Input
     // context and packet outlive all dependent stream and frame borrows.
@@ -477,7 +478,7 @@ fn decode_frames(
 /// Count presented pictures, not track samples or a duration × nominal rate.
 /// Probe drains the same decoder as import, without packing or converting pixels.
 pub(crate) fn probe_movie(path: &Path) -> Result<u32> {
-    movie_frames(path, None)
+    Ok(movie_frames(path, None, None)?.frames)
 }
 
 /// Stream a single video track at its decoded resolution. Audio, timecode
@@ -487,14 +488,48 @@ pub(crate) fn import_movie(
     path: &Path,
     mut read: impl FnMut(RgbImage) -> Result<()>,
 ) -> Result<()> {
-    movie_frames(path, Some(&mut read))?;
+    movie_frames(path, None, Some(&mut read))?;
     Ok(())
+}
+
+/// Source dimensions, presentation length and average rate of the video stream.
+pub struct MovieInfo {
+    pub size: [u32; 2],
+    pub frames: u32,
+    pub fps: f32,
+}
+
+pub fn movie_info(path: &Path) -> Result<MovieInfo> {
+    movie_frames(path, None, None)
+}
+
+pub fn movie_frame(path: &Path, index: u32) -> Result<RgbImage> {
+    read_movie_frame(path, index)?.0.context("movie frame is outside the decoded stream")
+}
+
+/// Blender image users clamp to the last decoded presentation frame.
+pub fn movie_frame_clamped(path: &Path, index: u32) -> Result<RgbImage> {
+    let (frame, decoded) = read_movie_frame(path, index)?;
+    match frame {
+        Some(frame) => Ok(frame),
+        None => movie_frame(path, decoded - 1),
+    }
+}
+
+fn read_movie_frame(path: &Path, index: u32) -> Result<(Option<RgbImage>, u32)> {
+    let mut image = None;
+    let info = movie_frames(path, Some(index), Some(&mut |pixels| {
+        image = Some(pixels);
+        Ok(())
+    }))?;
+    Ok((image, info.frames))
 }
 
 fn movie_frames(
     path: &Path,
+    wanted: Option<u32>,
     mut read: Option<&mut dyn FnMut(RgbImage) -> Result<()>>,
-) -> Result<u32> {
+) -> Result<MovieInfo> {
     ensure!(
         path.is_absolute() && path.is_file(),
         "expected an absolute movie file path"
@@ -504,7 +539,7 @@ fn movie_frames(
     let fmt = input.0;
     // SAFETY: open_input checked the stream table. The SDK owns its count
     // entries and parameters; no stream borrow survives the first read.
-    let (track, declared, size, mut decoder) = unsafe {
+    let (track, declared, size, fps, mut decoder) = unsafe {
         let mut video = None;
         for i in 0..(*fmt).count {
             let s = (*(*fmt).streams.add(i as usize))
@@ -534,7 +569,9 @@ fn movie_frames(
             p.w,
             p.h
         );
-        (track, declared, [p.w, p.h], Decoder::open(av, p)?)
+        let rate = (*(*(*fmt).streams.add(track as usize))).fps;
+        let fps = if rate[0] > 0 && rate[1] > 0 { rate[0] as f32 / rate[1] as f32 } else { 0.0 };
+        (track, declared, [p.w, p.h], fps, Decoder::open(av, p)?)
     };
     // SAFETY: static format names, owned packet paired with its destructor.
     let (yuv, jpeg, pq, pkt) = unsafe {
@@ -546,13 +583,14 @@ fn movie_frames(
         )
     };
     let mut planes = Default::default();
-    let mut count = 0u32;
+    let count = std::cell::Cell::new(0u32);
     let mut last_pts = None;
     let mut present = |f: &Frame| -> Result<()> {
-        ensure!([f.w, f.h] == size, "video raster changed at frame {count}");
+        let index = count.get();
+        ensure!([f.w, f.h] == size, "video raster changed at frame {index}");
         ensure!(
             f.pts != i64::MIN && last_pts.is_none_or(|pts| f.pts >= pts),
-            "invalid presentation timestamp at frame {count}"
+            "invalid presentation timestamp at frame {index}"
         );
         last_pts = Some(f.pts);
         let hdr = f.format == pq;
@@ -566,11 +604,14 @@ fn movie_frames(
                         && matches!(f.space, 1 | 2 | 5 | 6)
                         && matches!(f.transfer, 1 | 2 | 4..=7 | 13)
                 },
-            "expected SDR 4:2:0 or 10-bit BT.2020 PQ video at frame {count}"
+            "expected SDR 4:2:0 or 10-bit BT.2020 PQ video at frame {index}"
         );
-        pack(f, hdr, &mut planes, read.is_some())?;
-        count = count.checked_add(1).context("too many video frames")?;
-        if let Some(callback) = &mut read {
+        let selected = wanted.is_none_or(|n| n == index);
+        pack(f, hdr, &mut planes, read.is_some() && selected)?;
+        count.set(index.checked_add(1).context("too many video frames")?);
+        if let Some(callback) = &mut read
+            && selected
+        {
             let size = size.map(|n| n as u32);
             let data = planes.each_ref().map(Vec::as_slice);
             let full = f.range == 2 || f.format == jpeg;
@@ -608,14 +649,20 @@ fn movie_frames(
             }
             (av.av_packet_unref)(pkt.0);
         }
+        if wanted.is_some_and(|n| count.get() > n) {
+            break;
+        }
     }
-    decoder.push(null(), present)?;
-    ensure!(count > 0, "movie has no decoded video frames");
-    ensure!(
-        packets >= declared,
-        "truncated movie: {packets}/{declared} video packets"
-    );
-    Ok(count)
+    if wanted.is_none_or(|n| count.get() <= n) {
+        decoder.push(null(), present)?;
+        ensure!(
+            packets >= declared,
+            "truncated movie: {packets}/{declared} video packets"
+        );
+    }
+    let frames = count.get();
+    ensure!(frames > 0, "movie has no decoded video frames");
+    Ok(MovieInfo { size: size.map(|n| n as u32), frames, fps })
 }
 
 // Ordinary camera/graphics sources can use JPEG range or a 601 matrix.

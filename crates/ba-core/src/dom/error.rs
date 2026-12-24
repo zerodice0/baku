@@ -62,6 +62,37 @@ impl ShimError {
         Self::new(BA_ERR_INVALID_ARG, RNA_VALUE, message.to_string())
     }
 
+    /// A value of the wrong RNA type or outside the members of an RNA enum.
+    pub fn rna_type(message: impl ToString) -> Self {
+        Self::new(BA_ERR_INVALID_ARG, RNA_TYPE, message.to_string())
+    }
+
+    pub fn expected_enum_flag_set(owner: &str, prop: &str, value: &serde_json::Value) -> Self {
+        let ty = match value {
+            serde_json::Value::Null => "NoneType",
+            serde_json::Value::Bool(_) => "bool",
+            serde_json::Value::Number(v) if v.is_f64() => "float",
+            serde_json::Value::Number(_) => "int",
+            serde_json::Value::String(_) => "str",
+            serde_json::Value::Array(_) => "list",
+            serde_json::Value::Object(_) => "dict",
+        };
+        Self::rna_type(format!("{owner}.{prop} expected a set, not a {ty}"))
+    }
+
+    pub fn invalid_enum_flag<'a>(value: &str, items: impl IntoIterator<Item = &'a str>) -> Self {
+        use std::fmt::Write as _;
+        let mut message = format!("'{value}' not found in (");
+        for (index, item) in items.into_iter().enumerate() {
+            if index != 0 {
+                message.push_str(", ");
+            }
+            let _ = write!(message, "'{item}'");
+        }
+        message.push(')');
+        Self::value(message)
+    }
+
     /// A numeric value outside a property's hard range.
     pub fn range(message: impl ToString) -> Self {
         Self::new(BA_ERR_INVALID_ARG, RNA_RANGE, message.to_string())

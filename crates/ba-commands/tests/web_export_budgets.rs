@@ -9,7 +9,7 @@
 //!   directory, .gltf sidecar or image is left.
 //! - max_texture_edge scales the exported textures down, aspect kept, alpha kept, normals unit
 //!   length, and the scene's images are unchanged.
-//! - A default export is byte for byte what the same native writer writes in place
+//! - Matching formats are byte for byte what the same native writer writes in place
 //!   (bpy.ops.export_scene.gltf), with the same sidecar names: staging changes nothing in the files.
 //! - A contact sheet with alpha: true is an RGBA PNG whose cells keep their alpha, from PNG images
 //!   and from renders with film_transparent; without it the sheet stays RGB.
@@ -246,7 +246,7 @@ fn an_export_over_budget_writes_nothing() {
         std::fs::create_dir_all(&sep).unwrap();
         let error = s.err(
             "asset.export",
-            json!({"path": sep.join("scene.gltf"), "budget": {"texture_bytes": 1000}}),
+            json!({"path": sep.join("scene.gltf"), "format": "GLTF_SEPARATE", "budget": {"texture_bytes": 1000}}),
         );
         assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
         assert!(entries(&sep).is_empty(), "{:?}", entries(&sep));
@@ -309,11 +309,11 @@ fn max_texture_edge_scales_exported_textures_and_leaves_the_scene_images() {
         }
         // The rest of the file is intact: the same meshes and counts as without the cap.
         assert_eq!(out["gltf"]["triangles"], 36);
-        // A .gltf's image files are rewritten in its staging directory.
+        // Separate image files are rewritten in the staging directory.
         let sep = dir.join("sep");
         let out = s.ok(
             "asset.export",
-            json!({"path": sep.join("capped.gltf"), "max_texture_edge": 20}),
+            json!({"path": sep.join("capped.gltf"), "format": "GLTF_SEPARATE", "max_texture_edge": 20}),
         );
         assert_eq!(out["gltf"]["max_texture_edge"], 20, "{out}");
         let (gltf, _): (Value, ()) = (
@@ -335,7 +335,7 @@ fn max_texture_edge_scales_exported_textures_and_leaves_the_scene_images() {
 }
 
 /// The same native writer exporting in place, through bpy.ops.export_scene.gltf in a script (no
-/// staging directory): what asset.export asks of it for a default export.
+/// staging directory), with each operator format matched by asset.export.
 const IN_PLACE: &str = r#"
 const options = {use_selection: false, export_apply: true, export_cameras: true,
                  export_lights: true, export_tangents: true};
@@ -345,7 +345,7 @@ return 0;
 "#;
 
 #[test]
-fn a_default_export_is_byte_for_byte_the_writers_in_place() {
+fn matching_formats_are_byte_for_byte_the_writers_in_place() {
     with_session("identical", |s, dir| {
         s.script(SCENE);
         let (staged, direct) = (dir.join("staged"), dir.join("direct"));
@@ -353,7 +353,7 @@ fn a_default_export_is_byte_for_byte_the_writers_in_place() {
         s.ok("asset.export", json!({"path": staged.join("scene.glb")}));
         s.ok(
             "asset.export",
-            json!({"path": staged.join("sep").join("scene.gltf")}),
+            json!({"path": staged.join("sep").join("scene.gltf"), "format": "GLTF_SEPARATE"}),
         );
         s.ok(
             "script.run",
@@ -493,7 +493,7 @@ fn a_gltf_publish_that_cannot_finish_leaves_the_previous_export() {
         // Its sidecar sorts after scene.bin, so a publication reaches it after the .bin.
         s.script("D.images.get('AlphaTex').name = 'tex'; return 0;");
         let sep = dir.join("sep");
-        s.ok("asset.export", json!({"path": sep.join("scene.gltf")}));
+        s.ok("asset.export", json!({"path": sep.join("scene.gltf"), "format": "GLTF_SEPARATE"}));
         // A directory where the next export writes tex.png.
         std::fs::remove_file(sep.join("tex.png")).unwrap();
         std::fs::create_dir_all(sep.join("tex.png").join("inside")).unwrap();
@@ -501,7 +501,7 @@ fn a_gltf_publish_that_cannot_finish_leaves_the_previous_export() {
         // Another export (one object: another .gltf and .bin) cannot put tex.png in place.
         let error = s.err(
             "asset.export",
-            json!({"path": sep.join("scene.gltf"), "objects": ["TwoTone"]}),
+            json!({"path": sep.join("scene.gltf"), "format": "GLTF_SEPARATE", "objects": ["TwoTone"]}),
         );
         assert_eq!(error.code, ErrorCode::BlenderError, "{error:?}");
         assert!(error.message.contains("tex.png"), "{error:?}");

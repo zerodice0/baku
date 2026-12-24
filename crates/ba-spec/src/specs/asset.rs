@@ -8,13 +8,13 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"];
+const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "GLTF_SEPARATE", "USD", "ALEMBIC", "OBJ", "STL", "FBX"];
 
 fn format_description() -> Value {
     json!({
         "type": "string",
         "enum": EXPORT_FORMATS,
-        "description": "Exchange format; omit it and the path's extension sets it: GLB .glb (binary glTF), GLTF .gltf (separate .gltf + .bin), USD .usd/.usda/.usdc/.usdz, ALEMBIC .abc, OBJ .obj, STL .stl, FBX .fbx. A format the extension does not match is rejected."
+        "description": "Exchange format; omit it and the path's extension sets it: GLB .glb (binary glTF), GLTF .gltf (.gltf + .bin including images), GLTF_SEPARATE .gltf (writes images to their own files in addition to .gltf + .bin), USD .usd/.usda/.usdc/.usdz, ALEMBIC .abc, OBJ .obj, STL .stl, FBX .fbx. A format the extension does not match is rejected."
     })
 }
 
@@ -240,8 +240,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.import".into(),
             category: "asset".into(),
-            summary: "Imports a glTF 2.0 scene (.glb or .gltf) into the current scene. → asset.library: what a .blend holds.".into(),
-            description: "Creates editable objects with their meshes, materials, textures, cameras, lights and animation, and selects the objects it created. Non-fatal problems (a node the reader cannot build, a texture it must decode) come back in warnings; they do not fail the import.
+            summary: "Imports a glTF, USD, Alembic, OBJ, STL, PLY or FBX scene. → asset.library: what a .blend holds.".into(),
+            description: "Creates editable objects with their meshes, materials, textures, cameras, lights and animation, and selects the objects it created. The loaded_count counts objects; datablocks lists the supporting data too. Non-fatal problems (a node the reader cannot build, a texture it must decode) come back in warnings; they do not fail the import.
 For .blend libraries use asset.load with datablocks; for the stock operator's full option set (export_scene.gltf, import_scene.gltf in script.run) see schema.describe.
 Like asset.export this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
             side_effects: "Reads the asset and its local resources (buffers, images) and adds data-blocks; marks the scene dirty and selects the imported objects.".into(),
@@ -252,7 +252,23 @@ Like asset.export this may be submitted as a background job: background: true re
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Absolute or session-relative file path to a .glb or .gltf."
+                        "description": "Absolute or session-relative path to a .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl, .ply or .fbx file."
+                    },
+                    "scale": {"type":"number","minimum":0.0001,"maximum":1000,"description":"Alembic: global import scale."},
+                    "relative_path": {"type":"boolean","description":"Alembic: prefer a path relative to the current .blend if the archive is beside it."},
+                    "set_frame_range": {"type":"boolean","description":"Alembic: set the scene frame range from the archive or file sequence."},
+                    "validate_meshes": {"type":"boolean","description":"Alembic: validate geometry. Index and size safety checks always run."},
+                    "always_add_cache_reader": {"type":"boolean","description":"Alembic: attach cache readers even for static objects."},
+                    "is_sequence": {"type":"boolean","description":"Alembic: resolve one numbered archive per frame."},
+                    "use_anim": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "For FBX, import animation takes as editable actions. Turn off to import the model without its actions."
+                    },
+                    "anim_offset": {
+                        "type": "number",
+                        "default": 0,
+                        "description": "For FBX, shift the imported animation by this many frames."
                     },
                     "import_point_as_pointcloud": {
                         "type": "boolean",
@@ -348,7 +364,7 @@ Like asset.export this may be submitted as a background job: background: true re
             name: "asset.export".into(),
             category: "asset".into(),
             summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
-            description: "The path's extension sets the format; an explicit format must match it.\nThe native GLB, GLTF and FBX writers carry supported armature skins and shape keys. They write the current pose unless export_animations is true or a frame range is given. OBJ and STL write the current geometry without a skin.\nExporter warnings are surfaced, not dropped.\nasset.import reads glTF and GLB. asset.load also reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
+            description: "The path's extension sets the format; an explicit format must match it.\nThe native GLB, GLTF and FBX writers carry supported armature skins and shape keys. They write the current pose unless export_animations is true or a frame range is given. OBJ and STL write the current geometry without a skin. Alembic writes the evaluated transforms and geometry over the scene range by default; repeated static data is stored once.\nExporter warnings are surfaced, not dropped.\nasset.import reads exchange files. asset.load reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
@@ -357,9 +373,31 @@ Like asset.export this may be submitted as a background job: background: true re
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Destination file path; missing parent directories are created. Its extension sets the format: .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl or .fbx."
+                        "description": "Destination path. The extension sets the format: .glb, .gltf, .usd/.usdc (binary USD), .usda (text USD), .usdz (packaged USD), .abc, .obj, .stl, .ply or .fbx. Missing parent directories are created."
                     },
                     "format": format_description(),
+                    "start": {"type":"integer","description":"Alembic: first frame; defaults to the scene's start frame."},
+                    "end": {"type":"integer","description":"Alembic: last frame; defaults to the scene's end frame."},
+                    "xsamples": {"type":"integer","minimum":1,"maximum":128,"description":"Alembic: transform samples per frame."},
+                    "gsamples": {"type":"integer","minimum":1,"maximum":128,"description":"Alembic: geometry samples per frame."},
+                    "sh_open": {"type":"number","minimum":-1,"maximum":1,"description":"Alembic: shutter opens at this offset from each frame."},
+                    "sh_close": {"type":"number","minimum":-1,"maximum":1,"description":"Alembic: shutter closes at this offset from each frame."},
+                    "flatten": {"type":"boolean","description":"Alembic: write world transforms without parent hierarchy."},
+                    "visible_objects_only": {"type":"boolean","description":"Alembic: export visible objects only."},
+                    "visible_objects": {"type":"boolean","description":"Alembic: export visible objects only."},
+                    "uvs": {"type":"boolean","description":"Alembic: include UV maps."},
+                    "packuv": {"type":"boolean","description":"Alembic: merge equal UV coordinates."},
+                    "normals": {"type":"boolean","description":"Alembic: include polygon normals."},
+                    "vcolors": {"type":"boolean","description":"Alembic: include color attributes."},
+                    "face_sets": {"type":"boolean","description":"Alembic: include per-material face sets."},
+                    "subdiv_schema": {"type":"boolean","description":"Alembic: write meshes as SubD geometry."},
+                    "apply_subdiv": {"type":"boolean","description":"Alembic: apply the trailing subdivision modifier to exported geometry."},
+                    "curves_as_mesh": {"type":"boolean","description":"Alembic: convert curves to meshes."},
+                    "global_scale": {"type":"number","minimum":0.0001,"maximum":1000,"description":"Alembic: scale the exported scene about its origin."},
+                    "triangulate": {"type":"boolean","description":"Alembic: triangulate polygons."},
+                    "export_hair": {"type":"boolean","description":"Alembic: include legacy hair particle systems."},
+                    "export_particles": {"type":"boolean","description":"Alembic: include non-hair particle systems."},
+                    "evaluation_mode": {"type":"string","enum":["RENDER","VIEWPORT"],"description":"Alembic: evaluate using render or viewport modifier and visibility settings."},
                     "gltf_compression": {
                         "type": "string",
                         "enum": ["none", "meshopt", "draco"],

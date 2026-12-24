@@ -4,6 +4,7 @@
 mod pbt_no_arbitrary_caps;
 #[path = "texture_exr.rs"]
 mod texture_exr;
+pub(crate) use texture_exr::find_text as exr_find_text;
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
 use ba_scene_graph::{AssetIndex, H};
@@ -373,6 +374,46 @@ pub(super) fn with_alpha(bytes: Cow<'_, [u8]>, alpha: i64) -> Result<Cow<'_, [u8
     } else {
         Cow::Owned(parts.concat())
     })
+}
+
+pub(super) fn has_movies(blend: &Blend<'_>) -> bool {
+    blend.ids("IM").any(|image| image.int("source") == 3)
+}
+
+pub(super) fn movie_texture(
+    image: ba_blend::Value<'_>,
+    base: &Path,
+    node: Option<ba_blend::Value<'_>>,
+    frame: i32,
+    assets: &mut AssetIndex,
+) -> Result<H> {
+    ensure!(super::eval::external_reads_allowed(), "external movie access is disabled in file scripts");
+    let field = if image.field("filepath").is_some() { "filepath" } else { "name" };
+    let raw = image.string(field).replace('\\', "/");
+    let (candidate, bound) = if let Some(relative) = raw.strip_prefix("//") {
+        let dir = base.canonicalize()?;
+        (dir.join(relative), Some(dir))
+    } else if Path::new(&raw).is_absolute() {
+        (raw.into(), None)
+    } else {
+        let dir = base.canonicalize()?;
+        (dir.join(raw), Some(dir))
+    };
+    let path = candidate.canonicalize()?;
+    let root = image.file().root_bound().or(bound.as_deref());
+    ensure!(root.is_none_or(|root| path.starts_with(root)), "movie outside document");
+    let metadata = path.metadata()?;
+    ensure!(metadata.is_file() && metadata.len() <= 4 << 30, "movie exceeds the file size limit");
+    let mut user = node
+        .and_then(ba_anim::video_frame::ImageUser::from_node_texture)
+        .unwrap_or_default();
+    if user.duration == 0 {
+        user.duration = i32::try_from(ba_edit::codec::movie_info(&path)?.frames)?;
+    }
+    let index = user.resolve(frame).frame.saturating_sub(1).max(0) as u32;
+    let pixels = ba_edit::codec::movie_frame_clamped(&path, index)?;
+    let bytes = encode_png(pixels.as_raw(), pixels.width(), pixels.height(), ExtendedColorType::Rgb8)?;
+    Ok(assets.intern_encoded(vec![Cow::Owned(bytes)])?)
 }
 
 /// Resolve a packed or document-relative image into a BSG1 asset.

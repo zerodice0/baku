@@ -569,16 +569,6 @@ const EXEMPT: &[(&str, &str, &str)] = &[
         "bpy.ops.x.y",
         "the guide's placeholder operator in the spelling-examples line",
     ),
-    (
-        "spec schema.search description",
-        "bpy.types",
-        "Blender's API namespace the schema index covers; ba's bpy has no types",
-    ),
-    (
-        "spec schema.search result/properties/items/items/properties/id",
-        "bpy.types",
-        "Blender's API namespace the schema index covers; ba's bpy has no types",
-    ),
 ];
 
 /// The EXEMPT entry (its index) that covers `name` in the text from `origin`.
@@ -735,6 +725,8 @@ const FILE_EXTENSIONS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Want {
     Command(String),
+    /// A JS path in the lightweight native script runtime, not in script.run's RNA runtime.
+    NativeJs { attrs: Vec<String>, call: bool },
     /// A config key (`config.<key>`).
     ConfigKey(String),
     /// An operator id (`bpy.ops.<id>`), looked up with schema.describe.
@@ -773,6 +765,7 @@ fn classify(
     call: bool,
     commands: &BTreeSet<String>,
     namespaces: &BTreeSet<String>,
+    native_js: bool,
 ) -> Option<Want> {
     let segs: Vec<String> = name.split('.').map(str::to_string).collect();
     if FILE_EXTENSIONS.contains(&segs.last().unwrap().to_ascii_lowercase().as_str()) {
@@ -786,6 +779,12 @@ fn classify(
             or_command,
         })
     };
+    if native_js && segs[0] == "ba" {
+        return Some(Want::NativeJs { attrs: segs[1..].to_vec(), call });
+    }
+    if commands.contains(name) {
+        return Some(Want::Command(name.to_owned()));
+    }
     match segs[0].as_str() {
         "C" => path("C", &segs[1..], None),
         "D" => path("D", &segs[1..], None),
@@ -931,14 +930,15 @@ fn shipped_text_names_paths_and_commands_that_exist() {
 
     // Commands and the script functions (bulk.*) describe shows like them.
     let functions = ba_spec::specs::script_functions();
-    let commands: BTreeSet<String> = specs
+    let mut commands: BTreeSet<String> = specs
         .names()
         .into_iter()
+        .chain(handlers.names())
         .chain(functions.iter().map(|f| f.name.clone()))
         .chain(["session.list".to_string()]) // supervisor-only CLI command
         .collect();
     let config_keys: BTreeSet<String> = ba_spec::guide::config_keys(&specs).into_iter().collect();
-    let namespaces: BTreeSet<String> = commands
+    let mut namespaces: BTreeSet<String> = commands
         .iter()
         .filter_map(|c| c.split_once('.').map(|(ns, _)| ns.to_string()))
         .collect();
@@ -1002,9 +1002,16 @@ fn shipped_text_names_paths_and_commands_that_exist() {
     let all: Vec<ba_spec::CommandSpec> =
         specs.all().into_iter().cloned().chain(functions).collect();
     texts.extend(spec_texts(&all));
+    let mut guide_native_js = false;
     for (n, line) in ba_spec::guide::guide().lines().enumerate() {
+        match line {
+            "shape" => guide_native_js = true,
+            "MCP primer" => guide_native_js = false,
+            _ => {}
+        }
+        let lane = if guide_native_js { "native shape " } else { "" };
         texts.push(Text {
-            origin: format!("guide line {}", n + 1),
+            origin: format!("guide {lane}line {}", n + 1),
             text: line.to_string(),
         });
     }
@@ -1045,8 +1052,15 @@ return true;"#}),
     for t in &texts {
         let mut names = dotted_names(&t.text);
         names.extend(scene_sets(&t.text).into_iter().map(|n| (n, false)));
+        let native_js = t.origin.starts_with("guide native shape ") || t.origin.starts_with("hint ba-native-script/");
         for (name, call) in names {
-            match classify(&name, call, &commands, &namespaces) {
+            if !commands.contains(&name) && handlers.handler(&name).is_some() {
+                if let Some((ns, _)) = name.split_once('.') {
+                    namespaces.insert(ns.to_owned());
+                }
+                commands.insert(name.clone());
+            }
+            match classify(&name, call, &commands, &namespaces, native_js) {
                 Some(want) => {
                     wants
                         .entry(want)
@@ -1070,6 +1084,7 @@ return true;"#}),
          object: D.objects.new('__probe', D.meshes.new('__probe_ob')), mesh: D.meshes.new('__probe'), \
          world: D.worlds.new('__probe'), light: D.lights.new('__probe', 'POINT'), \
          image: D.images.new('__probe', 4, 4)};\n\
+         C.scene.collection.objects.link(__probe.object);\n\
          __probe.object.animation_data_create(); __probe.object.animation_data.action = D.actions.new('__probe');\n\
          const r = [];\n",
     );
@@ -1117,6 +1132,30 @@ return true;"#}),
             failures.push(format!("{origin}: `{name}` {why}\n    in: {}", text.trim()));
         }
     };
+    let native: Vec<_> = wants.keys().filter_map(|want| match want {
+        Want::NativeJs { attrs, call } => Some((want, attrs, *call)),
+        _ => None,
+    }).collect();
+    if !native.is_empty() {
+        let scene_dir = dir.join("native-script");
+        std::fs::create_dir(&scene_dir).unwrap();
+        let mut code = String::from("const checks = [];\n");
+        for (_, attrs, call) in &native {
+            let path = format!("ba?.{}", attrs.join("?."));
+            let expected = if *call { "=== 'function'" } else { "!== 'undefined'" };
+            code.push_str(&format!("checks.push(typeof {path} {expected});\n"));
+        }
+        code.push_str("return checks;");
+        let result = ba_native_script::stage(&scene_dir, None, "script.run", &json!({"code":code}))
+            .expect("probe native JS guide references");
+        let checked = result.reply()["result"].as_array().expect("native results");
+        assert_eq!(checked.len(), native.len());
+        for ((want, _, _), found) in native.into_iter().zip(checked) {
+            if found != &Value::Bool(true) {
+                report(want, "does not resolve in the native script runtime", &mut failures);
+            }
+        }
+    }
     let mut not_global = 0;
     for (want, result) in paths.iter().zip(results) {
         let or_command = match want {

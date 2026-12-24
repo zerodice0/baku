@@ -355,6 +355,21 @@ impl MeshAttrs {
         }
     }
 
+    pub(super) fn blend_vert_into(&mut self, target: usize, sources: &[(usize, f32)]) {
+        self.push_vert_bary(sources);
+        if let Some(row) = self.vertex_weights.pop() {
+            self.vertex_weights[target] = row;
+        }
+        for layer in &mut self.shape_keys {
+            let value = layer.deltas.pop().unwrap();
+            layer.deltas[target] = value;
+        }
+        for layer in &mut self.point_attrs {
+            let value = layer.values.pop().unwrap();
+            layer.values[target] = value;
+        }
+    }
+
     pub fn compact_verts(&mut self, keep: &[bool]) {
         if !self.vertex_weights.is_empty() {
             let limit = self.vertex_weights.len().min(keep.len());
@@ -395,7 +410,7 @@ impl MeshAttrs {
             for ([a, b], v) in old {
                 let na = map[a];
                 let nb = map[b];
-                if na != nb {
+                if na != nb && na != usize::MAX && nb != usize::MAX {
                     attr.values.entry([na.min(nb), na.max(nb)]).or_insert(v);
                 }
             }

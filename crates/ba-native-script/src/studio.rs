@@ -23,6 +23,8 @@ pub(crate) fn index(records: &Value) -> HashMap<&str, &Value> {
     index
 }
 
+mod mesh_edit;
+
 /// The mesh datablock name an object references, defaulting to its own name.
 pub(crate) fn mesh_data_name<'a>(record: Option<&'a Value>, name: &'a str) -> &'a str {
     record.and_then(|record| record["data"].as_str())
@@ -216,17 +218,26 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
         }
         materials.push(mat);
     }
-    // Instances share their prototype's mesh datablock geometry.
-    for o in objects {
-        if !matches!(string(o, "type")?, "MESH" | "FONT") {
-            continue;
+    // A mesh can keep its name while the original owner becomes single-user.
+    fn mesh_record(o: &Value) -> Option<(&str, &str)> {
+        if !matches!(o["type"].as_str(), Some("MESH" | "FONT")) { return None; }
+        let name = o["name"].as_str()?;
+        Some((name, mesh_data_name(Some(o), name)))
+    }
+    let mut data_sources = HashMap::new();
+    for (name, data) in objects.iter().filter_map(mesh_record) {
+        if let Some(&index) = meshes.get(name) {
+            if name == data {
+                data_sources.insert(data, index);
+            } else {
+                data_sources.entry(data).or_insert(index);
+            }
         }
-        let name = string(o, "name")?;
-        let data = o["data"]
-            .as_str()
-            .filter(|data| !data.is_empty())
-            .unwrap_or(name);
-        if data != name && let (Some(&source), Some(&target)) = (meshes.get(data), meshes.get(name)) {
+    }
+    for (name, data) in objects.iter().filter_map(mesh_record) {
+        if let (Some(&source), Some(&target)) = (data_sources.get(data), meshes.get(name))
+            && source != target
+        {
             doc.meshes[target].geometry = doc.meshes[source].geometry.clone();
         }
     }
@@ -242,6 +253,14 @@ fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
 }
 
 pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
+    evaluate(doc, false)
+}
+
+pub(crate) fn for_blend(doc: &Document) -> Result<Cow<'_, Document>> {
+    evaluate(doc, true)
+}
+
+fn evaluate(doc: &Document, keep_stacks: bool) -> Result<Cow<'_, Document>> {
     let mut result = Cow::Borrowed(doc);
     let mut fonts = None;
     for (index, record) in doc.studio["objects"]
@@ -276,6 +295,12 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
             let input = mesh.geometry.clone();
             mesh.geometry = input.evaluate(true, &fields, || Ok(text::geometry(&fields)?.into()))?;
         }
+        if keep_stacks {
+            if modifiers::keeps_stack(doc, name) {
+                continue;
+            }
+            result.to_mut().warn(format!("Object '{name}': modifier stack was baked for .blend output"));
+        }
         for m in record["modifiers"].as_array().into_iter().flatten() {
             if m["show_viewport"] == false
                 || (m["type"] == "BOOLEAN"
@@ -286,8 +311,10 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
             }
             let doc = result.to_mut();
             let mut faces = Value::Null;
+            let is_boolean = m["type"] == "BOOLEAN";
             if doc.studio["objects"][index]["faces"].is_null()
-                && !m["type"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("BOOLEAN"))
+                && doc.studio["objects"][index]["uv"].is_null()
+                && !is_boolean
                 && m["use_object_offset"] != true
                 && m["offset_object"].is_null()
                 && let Some(i) = doc.meshes.iter().position(|mesh| mesh.name == name)
@@ -305,9 +332,33 @@ pub(crate) fn evaluated(doc: &Document) -> Result<Cow<'_, Document>> {
             let rec = &mut Arc::make_mut(&mut doc.studio)["objects"][index];
             rec["faces"] = faces;
             rec["primitive"] = Value::Null;
+            if is_boolean {
+                rec["uv"] = Value::Null;
+            }
+        }
+        if keep_stacks && let Some(data) = record["data"].as_str() {
+            // Baked data must not alias the authored mesh of another object.
+            if doc.studio["objects"].as_array().is_some_and(|objects| {
+                objects.iter().enumerate().any(|(i, other)| i != index && other["data"] == data)
+            }) {
+                let records = &doc.studio["meshes"];
+                let mut baked = format!("Baked.{index}");
+                while named(records, &baked).is_some() {
+                    baked.push('_');
+                }
+                Arc::make_mut(&mut result.to_mut().studio)["objects"][index]["data"] = json!(baked);
+            }
         }
     }
     Ok(result)
+}
+
+fn mesh_source<'a>(doc: &'a Document, p: &Value) -> Result<Cow<'a, Document>> {
+    if p["original"] == true {
+        Ok(Cow::Borrowed(doc))
+    } else {
+        evaluated(doc)
+    }
 }
 
 impl Document {
@@ -463,9 +514,15 @@ impl Draft {
                 }
                 modifiers::apply(&mut self.doc, name, &p["modifier"])?;
             }
+            "object.evaluated_mesh" => return mesh_edit::execute(&mut self.doc, cmd, p),
+            "object.convert" => {
+                let result = mesh_edit::execute(&mut self.doc, cmd, p)?;
+                self.dirty = true;
+                return Ok(result);
+            }
             "studio.triangles" => {
                 let name = string(p, "object")?;
-                let evaluated = evaluated(&self.doc)?;
+                let evaluated = mesh_source(&self.doc, p)?;
                 let mesh = evaluated
                     .meshes
                     .iter()
@@ -474,9 +531,9 @@ impl Draft {
                 return Ok(json!(mesh.geometry.indices.len()));
             }
             "studio.stats" => {
-                let evaluated = evaluated(&self.doc)?;
-                let mut result = edit::stats(&evaluated, p)?;
+                let evaluated = mesh_source(&self.doc, p)?;
                 let name = string(p, "object")?;
+                let mut result = edit::stats(&evaluated, &json!({"object":name}))?;
                 let mesh = evaluated
                     .meshes
                     .iter()
@@ -496,7 +553,10 @@ impl Draft {
                 result["edges"] = json!(edges.len());
                 return Ok(result);
             }
-            "studio.vertex" => return edit::vertex(evaluated(&self.doc)?.as_ref(), p),
+            "studio.vertex" => {
+                let evaluated = mesh_source(&self.doc, p)?;
+                return edit::vertex(&evaluated, &json!({"object":p["object"],"index":p["index"]}));
+            }
             "studio.transform_apply"
             | "studio.duplicate"
             | "studio.empty_mesh"

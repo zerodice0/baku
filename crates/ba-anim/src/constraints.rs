@@ -27,7 +27,7 @@ use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 #[path = "rig_constraints.rs"]
 pub mod rig_constraints;
 #[path = "stretch_to.rs"]
-pub(crate) mod stretch_to;
+pub mod stretch_to;
 #[path = "transform_constraint.rs"]
 pub mod transform_constraint;
 use transform_constraint::TransformConstraint;
@@ -204,7 +204,7 @@ pub fn apply(
         return Ok(owner);
     }
 
-    let solution = evaluate(c, owner, target)?;
+    let solution = evaluate_unblended(c, owner, target)?;
     ensure!(
         solution.is_finite(),
         "constraint produced a non-finite transform"
@@ -224,7 +224,7 @@ pub fn apply(
     Ok(result)
 }
 
-pub(crate) fn evaluate(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> anyhow::Result<Mat4> {
+pub fn evaluate_unblended(c: &Constraint, owner: Mat4, target: Option<Mat4>) -> anyhow::Result<Mat4> {
     match c.kind {
         KIND_NULL => Ok(owner),
         KIND_COPY_LOCATION => copy_location(c, owner, target),
@@ -557,7 +557,7 @@ fn limit_rotation(c: &Constraint, owner: Mat4) -> anyhow::Result<Mat4> {
     Ok(loc_eul_size_to_mat4(loc, &eul, size, order))
 }
 
-pub(crate) fn evaluate_bone(
+pub fn evaluate_bone(
     c: &Constraint,
     owner: Mat4,
     target: Option<Mat4>,
@@ -573,7 +573,7 @@ pub(crate) fn evaluate_bone(
         let data = stretch.context("missing decoded Stretch To constraint data")?;
         return stretch_to::evaluate_raw(owner, target, data);
     }
-    evaluate(c, owner, target)
+    evaluate_unblended(c, owner, target)
 }
 
 const TRANS_LOCATION: i32 = 0;
@@ -844,76 +844,14 @@ pub(crate) fn child_of(
         return Ok(owner);
     };
     let flags = c.data_flags;
-    let all = flags & CHILDOF_ALL == CHILDOF_ALL;
-    let parmat;
-    let mut inverse_matrix;
-    if all {
-        parmat = target;
-        inverse_matrix = Mat4::from_cols_array_2d(&c.inverse);
-        ensure!(
-            inverse_matrix.is_finite(),
-            "non-finite Child Of inverse matrix"
-        );
+    let parmat = child_of_channels(flags, target);
+    let inverse_matrix = if flags & CHILDOF_SET_INVERSE != 0 {
+        invert_child_of_parent(parmat, world)?
     } else {
-        let inverse_input = Mat4::from_cols_array_2d(&c.inverse);
-        ensure!(
-            inverse_input.is_finite(),
-            "non-finite Child Of inverse matrix"
-        );
-        let order = EULER_ORDER_XYZ;
-        let mut loc_t = target.w_axis.truncate();
-        let mut eul_t = mat4_to_eul_ordered(target, order);
-        let mut size_t = mat4_to_size(target);
-        let mut loc_i = inverse_input.w_axis.truncate();
-        let mut eul_i = mat4_to_eul_ordered(inverse_input, order);
-        let mut size_i = mat4_to_size(inverse_input);
-        if flags & CHILDOF_LOCX == 0 {
-            loc_t.x = 0.0;
-            loc_i.x = 0.0;
-        }
-        if flags & CHILDOF_LOCY == 0 {
-            loc_t.y = 0.0;
-            loc_i.y = 0.0;
-        }
-        if flags & CHILDOF_LOCZ == 0 {
-            loc_t.z = 0.0;
-            loc_i.z = 0.0;
-        }
-        if flags & CHILDOF_ROTX == 0 {
-            eul_t[0] = 0.0;
-            eul_i[0] = 0.0;
-        }
-        if flags & CHILDOF_ROTY == 0 {
-            eul_t[1] = 0.0;
-            eul_i[1] = 0.0;
-        }
-        if flags & CHILDOF_ROTZ == 0 {
-            eul_t[2] = 0.0;
-            eul_i[2] = 0.0;
-        }
-        if flags & CHILDOF_SIZEX == 0 {
-            size_t.x = 1.0;
-            size_i.x = 1.0;
-        }
-        if flags & CHILDOF_SIZEY == 0 {
-            size_t.y = 1.0;
-            size_i.y = 1.0;
-        }
-        if flags & CHILDOF_SIZEZ == 0 {
-            size_t.z = 1.0;
-            size_i.z = 1.0;
-        }
-        parmat = loc_eul_size_to_mat4(loc_t, &eul_t, size_t, order);
-        inverse_matrix = loc_eul_size_to_mat4(loc_i, &eul_i, size_i, order);
-    }
-    if flags & CHILDOF_SET_INVERSE != 0 {
-        let det = parmat.determinant();
-        ensure!(
-            det.is_finite() && det != 0.0,
-            "singular Child Of parent matrix"
-        );
-        inverse_matrix = parmat.inverse() * world;
-    }
+        let input = Mat4::from_cols_array_2d(&c.inverse);
+        ensure!(input.is_finite(), "non-finite Child Of inverse matrix");
+        child_of_channels(flags, input)
+    };
     let mut out = parmat * inverse_matrix * owner;
     if flags & CHILDOF_LOCX == 0 {
         out.w_axis.x = owner.w_axis.x;
@@ -925,6 +863,38 @@ pub(crate) fn child_of(
         out.w_axis.z = owner.w_axis.z;
     }
     Ok(out)
+}
+
+/// Inverse recorded by Blender's Set Inverse operation. `world` is the
+/// armature object's evaluated transform for a pose constraint, identity otherwise.
+pub fn child_of_inverse(c: &Constraint, target: Mat4, world: Mat4) -> anyhow::Result<Mat4> {
+    ensure!(target.is_finite(), "non-finite Child Of target");
+    invert_child_of_parent(child_of_channels(c.data_flags, target), world)
+}
+
+fn invert_child_of_parent(parent: Mat4, world: Mat4) -> anyhow::Result<Mat4> {
+    let det = parent.determinant();
+    ensure!(det.is_finite() && det != 0., "singular Child Of parent matrix");
+    Ok(parent.inverse() * world)
+}
+
+fn child_of_channels(flags: i32, matrix: Mat4) -> Mat4 {
+    if flags & CHILDOF_ALL == CHILDOF_ALL {
+        return matrix;
+    }
+    let mut loc = matrix.w_axis.truncate();
+    let mut eul = mat4_to_eul_ordered(matrix, EULER_ORDER_XYZ);
+    let mut size = mat4_to_size(matrix);
+    for (i, flag) in [CHILDOF_LOCX, CHILDOF_LOCY, CHILDOF_LOCZ].into_iter().enumerate() {
+        if flags & flag == 0 { loc[i] = 0.; }
+    }
+    for (i, flag) in [CHILDOF_ROTX, CHILDOF_ROTY, CHILDOF_ROTZ].into_iter().enumerate() {
+        if flags & flag == 0 { eul[i] = 0.; }
+    }
+    for (i, flag) in [CHILDOF_SIZEX, CHILDOF_SIZEY, CHILDOF_SIZEZ].into_iter().enumerate() {
+        if flags & flag == 0 { size[i] = 1.; }
+    }
+    loc_eul_size_to_mat4(loc, &eul, size, EULER_ORDER_XYZ)
 }
 
 fn axis(v: Vec3, i: usize) -> f32 {
@@ -1644,7 +1614,7 @@ fn interp_m3_m3m3(a: Mat3, b: Mat3, t: f32) -> Mat3 {
     u * p
 }
 
-pub(crate) fn interp_m4_m4m4(a: Mat4, b: Mat4, t: f32) -> Mat4 {
+pub fn interp_m4_m4m4(a: Mat4, b: Mat4, t: f32) -> Mat4 {
     let loc_a = a.w_axis.truncate();
     let loc_b = b.w_axis.truncate();
     let loc = loc_a.lerp(loc_b, t);

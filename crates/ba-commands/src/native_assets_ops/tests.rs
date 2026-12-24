@@ -135,7 +135,7 @@ fn every_format_round_trips_the_cube() {
         assert_eq!(exported["format"], extension);
         // glTF and FBX carry the scene's camera and light; OBJ and STL do not.
         let written = match extension {
-            "glb" | "gltf" => json!(["Light", "Cube", "Camera"]),
+            "glb" | "gltf" => json!(["Light", "Camera", "Cube"]),
             "fbx" => json!(["Cube", "Camera", "Light"]),
             _ => json!(["Cube"]),
         };
@@ -196,24 +196,6 @@ fn every_format_round_trips_the_cube() {
 fn unsupported_requests_fail_closed_and_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = factory();
-    for (file, extra) in [
-        ("a.usdc", json!({})),
-        ("a.usdz", json!({})),
-        ("a.abc", json!({})),
-    ] {
-        let path = dir.path().join(file);
-        let mut params = extra;
-        params["path"] = json!(text(&path));
-        let error = run(&mut engine, "asset.export", params).unwrap_err();
-        assert_eq!(
-            error.code,
-            ErrorCode::InvalidState,
-            "{file}: {}",
-            error.message
-        );
-        assert!(error.fix_hint.is_some(), "{file}");
-        assert!(!path.exists(), "{file}");
-    }
     for (file, extra, needle) in [
         ("a.txt", json!({}), "Cannot tell the export format"),
         ("a.glb", json!({"format": "FBX"}), "path ends in .glb"),
@@ -243,15 +225,16 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
         assert!(error.message.contains(needle), "{}", error.message);
         assert!(!path.exists(), "{file}");
     }
-    for file in ["a.usdc", "a.usdz", "a.abc"] {
+    {
+        let file = "a.abc";
         let path = dir.path().join(file);
         std::fs::write(&path, b"x").unwrap();
         let before = engine.exact_save().to_vec();
         let error = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidState, "{file}");
+        assert!(error.message.contains("Ogawa"), "{}", error.message);
         assert_eq!(engine.exact_save(), before);
     }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -263,7 +246,7 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     model.meshes[0].uvs.truncate(4);
     model.meshes[0].face_slots = vec![1];
     let written = obj::write(&model, "quad.mtl");
-    let mtl = written.mtl.clone().unwrap();
+    let mtl = written.mtl;
     let text = String::from_utf8(written.obj.clone()).unwrap();
     assert!(
         text.contains("usemtl Blue paint\nf 1/1/1 2/2/2 3/3/3 4/4/4\n"),
@@ -306,7 +289,7 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     odd.materials[0].name = "Paint #2".into();
     odd.materials[1].name = "None".into();
     let written = obj::write(&odd, "odd.mtl");
-    let mtl = written.mtl.clone().unwrap();
+    let mtl = written.mtl;
     let read = obj::read(&written.obj, "x", &|_| Some(mtl.clone())).unwrap();
     assert_eq!(read.meshes[0].name, "Wall_");
     assert_eq!(read.meshes[0].positions.len(), 4);
@@ -469,7 +452,6 @@ fn textured_gltf(ktx: &[u8]) -> Vec<u8> {
     json!({
         "asset": {"version": "2.0"},
         "extensionsUsed": ["KHR_texture_basisu"],
-        "extensionsRequired": ["KHR_texture_basisu"],
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{"mesh": 0, "name": "Tri", "translation": [0.0, 2.0, 0.0]}],
@@ -557,10 +539,11 @@ fn import_builds_materials_slots_and_shading() {
     let path = dir.path().join("quad.obj");
     let written = obj::write(&quad(), "quad.mtl");
     std::fs::write(&path, written.obj).unwrap();
-    std::fs::write(dir.path().join("quad.mtl"), written.mtl.unwrap()).unwrap();
+    std::fs::write(dir.path().join("quad.mtl"), written.mtl).unwrap();
     let mut engine = factory();
     let result = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
-    assert_eq!(result["loaded_count"], 4);
+    assert_eq!(result["loaded_count"], 1);
+    assert_eq!(result["datablocks"]["meshes"], json!(["Quad"]));
     assert_eq!(
         result["datablocks"]["materials"],
         json!(["Red", "Blue paint"])
@@ -2427,7 +2410,8 @@ fn gltf_export_samples_object_motion_over_the_frame_range() {
     let fps = 24.0_f32;
     let mut animated = Vec::new();
     for channel in animation.channels() {
-        let name = channel.target().node().name().unwrap().to_owned();
+        let node = channel.target().node();
+        let name = node.name().unwrap().to_owned();
         assert_eq!(
             channel.target().property(),
             ::gltf::animation::Property::Translation,
@@ -2461,9 +2445,10 @@ fn gltf_export_samples_object_motion_over_the_frame_range() {
             );
         }
         if name == "Cube" {
-            // The mesh is written where frame 3 puts it: its node rests there.
-            let at_rest = values[2];
-            assert!(at_rest.iter().all(|v| v.abs() < 1e-4), "{at_rest:?}");
+            // The static node has the same local translation as the sample at frame 3.
+            let (rest, _, _) = node.transform().decomposed();
+            assert!(values[2].iter().zip(rest).all(|(actual, rest)| (actual - rest).abs() < 1e-4),
+                "frame 3: {:?}, node rest {rest:?}", values[2]);
         }
         animated.push(name);
     }
@@ -3037,14 +3022,14 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
             .unwrap();
         (bone.floats::<3>("arm_head"), bone.floats::<3>("arm_tail"))
     };
-    // glTF's Y is up: the tip joint rests two above the root, which reaches it.
-    assert_eq!(bone("Root"), ([0., 0., 0.], [0., 0., 2.]));
+    // The inverse bind places the tip a metre up in the rest skeleton, while
+    // the node's two-metre translation gives it a non-identity default pose.
+    let (head, tail) = bone("Root");
+    assert_eq!(head, [0., 0., 0.]);
+    assert!((glam::Vec3::from(tail) - glam::Vec3::Z).length() < 1e-6);
     let (head, tail) = bone("Tip");
-    assert_eq!(head, [0., 0., 2.]);
-    assert!(
-        (tail[2] - 4.).abs() < 1e-5 && tail[0].abs() < 1e-5,
-        "{tail:?}"
-    );
+    assert!((glam::Vec3::from(head) - glam::Vec3::Z).length() < 1e-6);
+    assert!((glam::Vec3::from(tail) - 2. * glam::Vec3::Z).length() < 1e-6);
     let tip = engine.find_bone(armature, "Tip").unwrap();
     let root = engine.find_bone(armature, "Root").unwrap();
     assert_eq!(engine.bone_children(root).unwrap(), [tip]);
@@ -3066,10 +3051,13 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
     assert_eq!(modifiers.len(), 1);
     assert_eq!(engine.modifier_kind(modifiers[0]).unwrap(), "ARMATURE");
     assert_eq!(engine.ptr(modifiers[0], "object").unwrap(), Some(rig));
-    // The vertices stand where the rest pose holds them: the tip's are lifted.
     let geometry = engine.mesh_geometry(strip).unwrap();
     let heights: Vec<f32> = geometry.positions.iter().map(|p| p[2]).collect();
-    assert_eq!(heights, [0., 0., 2., 2.]);
+    assert_eq!(heights, [0., 0., 1., 1.]);
+    let evaluated = world_strip(&engine);
+    for (vertex, height) in evaluated.iter().zip([0., 0., 2., 2.]) {
+        assert!((vertex[2] - height).abs() < 1e-5, "{evaluated:?}");
+    }
     // Exported, the skin, armature joints, inverseBindMatrices and weights round-trip!
     let out = dir.path().join("out.glb");
     let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
@@ -3088,7 +3076,9 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
         .iter()
         .map(|p| p[2])
         .fold(0f32, f32::max);
-    assert!((top - 2.).abs() < 1e-5, "{top}");
+    assert!((top - 1.).abs() < 1e-5, "{top}");
+    let exported = ::gltf::Gltf::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    check_skin_frame(&exported, None, &evaluated, true);
 }
 
 fn check_skin_frame(
@@ -3292,7 +3282,9 @@ fn gltf_export_carries_mirrored_weights_without_changing_static_geometry() {
 fn gltf_export_keeps_the_skin_and_shape_key_of_a_mesh_subdivided_after_its_armature() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = factory();
-    let (strip, _) = add_test_skin(&mut engine, dir.path());
+    let (strip, rig) = add_test_skin(&mut engine, dir.path());
+    let tip = pose_channel(&mut engine, rig, "Tip");
+    engine.set_vec(tip, "location", &[0.; 3]).unwrap();
     engine.create_modifier(strip, "SUBSURF", "Smooth").unwrap();
     engine.shape_key_add(strip, "Basis", false).unwrap();
     let shape = engine.shape_key_add(strip, "Lean", false).unwrap();
@@ -3305,7 +3297,7 @@ fn gltf_export_keeps_the_skin_and_shape_key_of_a_mesh_subdivided_after_its_armat
         "'Strip': modifier 'Smooth' (SUBSURF) follows the Armature and was applied before skinning; bent areas are approximate"
     ]));
     let doc = ::gltf::Gltf::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    // The rig was never posed. It deforms nothing, so the subdivided surface is exact.
+    // The rig is at rest, so moving subdivision before skinning is exact here.
     let expected = world_strip(&engine);
     assert!(expected.len() > 4, "{expected:?}");
     check_skin_frame(&doc, None, &expected, true);

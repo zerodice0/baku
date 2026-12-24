@@ -951,6 +951,17 @@ mod tests {
                 .engine
                 .create_modifier(object, "SOFT_BODY", "Softbody")
                 .unwrap();
+            if name == "Bare" {
+                // A newly added modifier has settings. Deliberately load one without them.
+                let file = session.engine.document();
+                let soft = session.engine.value(object).unwrap().field("soft").unwrap();
+                let start = file.block(object.old()).unwrap().start + soft.offset();
+                let mut bytes = file.as_bytes().to_vec();
+                bytes[start..start + soft.bytes().len()].fill(0);
+                session.engine =
+                    NativeEngine::from_bytes_at(&bytes, session.engine.file_path().into(), true)
+                        .unwrap();
+            }
             let found = check::with_session(&mut session, |ctx| unsupported(ctx, &[name.into()]));
             assert_eq!(found.unwrap(), Some(format!("{name}: {expected}")));
         }

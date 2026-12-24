@@ -1,5 +1,6 @@
 //! Unified pure-Rust modeling kernel (`ba.shape`, alias `shape`).
 //! Immutable per-script mesh handles live in Rust; only explicit commits mutate `Draft`.
+pub(crate) mod blend_import;
 mod diag;
 mod edges;
 mod extrude;

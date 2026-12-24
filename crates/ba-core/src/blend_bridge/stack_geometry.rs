@@ -10,11 +10,9 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
     if mesh.corner_edges.len() == mesh.corner_verts.len() {
         return Ok(());
     }
-    ensure!(
-        mesh.edges.is_empty() && mesh.corner_edges.is_empty(),
-        "incomplete edge domain"
-    );
-    let mut indices = HashMap::new();
+    ensure!(mesh.corner_edges.is_empty(), "incomplete corner edge domain");
+    let mut indices: HashMap<_, _> = mesh.edges.iter().enumerate()
+        .map(|(i, &[a, b])| ((a.min(b), a.max(b)), i as i32)).collect();
     for pair in mesh.face_offsets.windows(2) {
         let face = &mesh.corner_verts[pair[0] as usize..pair[1] as usize];
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {

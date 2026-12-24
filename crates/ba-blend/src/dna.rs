@@ -9,6 +9,7 @@
 
 use crate::{Endian, Error, Header, Result};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// SDNA table indices are signed shorts in Blender.
 const MAX_IDS: usize = i16::MAX as usize;
@@ -18,6 +19,7 @@ const POINTER_SIZE: usize = 8;
 #[derive(Debug, Clone)]
 pub struct Dna {
     names: Vec<String>,
+    bare_names: Vec<Range<usize>>,
     types: Vec<String>,
     type_sizes: Vec<usize>,
     structures: Vec<Structure>,
@@ -61,6 +63,8 @@ pub struct Field {
     /// Index into the SDNA type table.
     pub ty: usize,
 }
+
+mod vse;
 
 impl Dna {
     /// Parse a Blender 5.0+ DNA1 payload (starting with `SDNA`).
@@ -173,8 +177,10 @@ impl Dna {
             by_name.entry(structure.name.clone()).or_insert(index);
         }
 
+        let bare_names = names.iter().map(|name| bare_name_range(name)).collect();
         Ok(Self {
             names,
+            bare_names,
             types,
             type_sizes,
             structures,
@@ -258,10 +264,11 @@ impl Dna {
             return None;
         }
         let structure = self.structure(sdna)?;
-        structure.fields.iter().find(|field| {
-            let full = self.member_name(field.name);
-            full == name || bare_name(full) == name
-        })
+        let field = |name| structure.fields.iter().find(|field| {
+            let full = &self.names[field.name];
+            full == name || &full[self.bare_names[field.name].clone()] == name
+        });
+        field(name).or_else(|| field(vse::member(&structure.name, name)?))
     }
 
     /// Name of type index `ty`, or the empty string when out of range.
@@ -422,20 +429,17 @@ fn parse_member_name(name: &str) -> Result<NameMeta> {
     Ok(NameMeta { count, pointer })
 }
 
-fn bare_name(full: &str) -> &str {
+fn bare_name_range(full: &str) -> Range<usize> {
     fn is_id(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'_'
     }
     let bytes = full.as_bytes();
     let Some(start) = bytes.iter().position(|&byte| is_id(byte)) else {
-        return "";
+        return 0..0;
     };
-    let rest = &full[start..];
-    let end = rest
-        .bytes()
-        .position(|byte| !is_id(byte))
-        .unwrap_or(rest.len());
-    &rest[..end]
+    let rest = &bytes[start..];
+    let len = rest.iter().position(|&byte| !is_id(byte)).unwrap_or(rest.len());
+    start..start + len
 }
 
 fn encode_strings(out: &mut Vec<u8>, tag: &[u8; 4], values: &[String]) -> Result<()> {

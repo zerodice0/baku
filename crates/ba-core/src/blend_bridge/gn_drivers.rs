@@ -8,31 +8,98 @@ use ba_blend::{
     material::{NodeTree, SocketValue},
 };
 
-fn idprop(id: Value<'_>, name: &str) -> Option<f64> {
-    let root = id.follow("id.properties")?;
-    let mut prop = root.field("data.group")?.follow("first");
-    while let Some(pv) = prop {
-        if pv.string("name") == name {
-            let endian = pv.header().endian;
-            let u32_of = |field: &str| -> Option<u32> {
-                let bytes = pv.field(field)?.bytes();
-                Some(endian.u32(bytes.get(..4)?.try_into().ok()?))
-            };
-            return match pv.int("type") {
-                1 => Some(pv.int("data.val") as i32 as f64),
-                2 => Some(f32::from_bits(u32_of("data.val")?) as f64),
-                8 => {
-                    let lo = u32_of("data.val")? as u64;
-                    let hi = u32_of("data.val2")? as u64;
-                    Some(f64::from_bits((hi << 32) | lo))
-                }
-                10 => Some(f64::from(pv.int("data.val") != 0)),
-                _ => None,
-            };
-        }
-        prop = pv.follow("next");
+pub(super) fn property<'a>(group: Value<'a>, name: &str) -> Option<Value<'a>> {
+    group
+        .list("data.group")
+        .find(|prop| prop.ty() == "IDProperty" && prop.string("name") == name)
+}
+
+pub(super) fn number(prop: Value<'_>) -> Option<f64> {
+    let endian = prop.header().endian;
+    let word = |field: &str| -> Option<u32> {
+        Some(endian.u32(prop.field(field)?.bytes().get(..4)?.try_into().ok()?))
+    };
+    match prop.int("type") {
+        1 => Some(prop.int("data.val") as i32 as f64),
+        2 => Some(f32::from_bits(word("data.val")?) as f64),
+        8 => Some(f64::from_bits((u64::from(word("data.val2")?) << 32) | u64::from(word("data.val")?))),
+        10 => Some(f64::from(prop.int("data.val") != 0)),
+        _ => None,
     }
-    None
+}
+
+fn idprop(id: Value<'_>, name: &str) -> Option<f64> {
+    number(property(id.follow("id.properties")?, name)?)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ModifierInputs<'a> {
+    Nested(Option<Value<'a>>),
+    Legacy(Value<'a>),
+}
+
+impl<'a> ModifierInputs<'a> {
+    pub(super) fn read(modifier: Value<'a>) -> Option<Self> {
+        if let Some(root) = modifier.follow("modifier.system_properties") {
+            return Some(Self::Nested(property(root, "inputs")));
+        }
+        modifier
+            .follow("settings_legacy.properties")
+            .or_else(|| modifier.follow("settings.properties"))
+            .map(Self::Legacy)
+    }
+
+    pub(super) fn socket(self, identifier: &str) -> (Option<Value<'a>>, Option<String>, bool) {
+        match self {
+            Self::Nested(Some(inputs)) => {
+                let Some(input) = property(inputs, identifier) else {
+                    return (None, None, false);
+                };
+                let mode = property(input, "type").and_then(number).unwrap_or(1.0) as i32;
+                (
+                    property(input, "value"),
+                    (mode == 2).then(|| property(input, "attribute_name")
+                        .map_or_else(String::new, |prop| prop.string("data.pointer").to_owned())),
+                    mode > 2,
+                )
+            }
+            Self::Nested(None) => (None, None, false),
+            Self::Legacy(inputs) => (
+                property(inputs, identifier),
+                property(inputs, &format!("{identifier}_use_attribute"))
+                    .and_then(number)
+                    .filter(|&mode| mode != 0.0)
+                    .map(|_| property(inputs, &format!("{identifier}_attribute_name"))
+                        .map_or_else(String::new, |prop| prop.string("data.pointer").to_owned())),
+                false,
+            ),
+        }
+    }
+}
+
+pub(super) fn vector<const N: usize>(prop: Value<'_>) -> Option<[f32; N]> {
+    if prop.int("type") != 5 || prop.int("len") != N as i64 {
+        return None;
+    }
+    let bytes = prop.data("data.pointer")?;
+    let endian = prop.header().endian;
+    let mut out = [0.0; N];
+    match prop.int("subtype") {
+        2 => {
+            let words = bytes.get(..N * 4)?.as_chunks::<4>().0;
+            for (value, &word) in out.iter_mut().zip(words) {
+                *value = endian.f32(word);
+            }
+        }
+        8 => {
+            let words = bytes.get(..N * 8)?.as_chunks::<8>().0;
+            for (value, &word) in out.iter_mut().zip(words) {
+                *value = f64::from_bits(endian.u64(word)) as f32;
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 fn parse_data_path(path: &str) -> Option<(String, usize)> {

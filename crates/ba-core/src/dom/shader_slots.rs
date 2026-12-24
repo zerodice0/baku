@@ -84,6 +84,9 @@ fn resolve_material(engine: &NativeEngine, old: u64) -> Option<Handle> {
 }
 
 fn mesh_materials_value(blend: &Blend<'_>, value: Value<'_>) -> Vec<u64> {
+    if value.ty() == "GreasePencil" {
+        return value.pointers("material_array").take((value.int("material_array_size").max(0) as usize).min(MAX_MATERIAL_SLOTS)).collect();
+    }
     let raw = read_pointers(blend.header(), value.data("mat").unwrap_or_default());
     let total = value.int("totcol");
     let count = if total <= 0 {
@@ -97,13 +100,13 @@ fn mesh_materials_value(blend: &Blend<'_>, value: Value<'_>) -> Vec<u64> {
     raw[..count].to_vec()
 }
 
-fn object_materials_value(blend: &Blend<'_>, value: Value<'_>) -> Vec<u64> {
+pub(super) fn object_materials_value(blend: &Blend<'_>, value: Value<'_>) -> Vec<u64> {
     let header = blend.header();
     let object = read_pointers(header, value.data("mat").unwrap_or_default());
     let bits = value.data("matbits").unwrap_or_default();
     let mesh = value
         .follow("data")
-        .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"))
+        .filter(|data| matches!(data.ty(), "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall" | "GreasePencil"))
         .map(|data| mesh_materials_value(blend, data))
         .unwrap_or_default();
     let available = object.len().max(mesh.len()).max(bits.len());
@@ -243,7 +246,7 @@ fn write_struct_int(
 
 fn mesh_slots_edit(edit: &Edit, mesh_id: u64) -> Result<Vec<u64>> {
     let value = edit.value(Key::id(mesh_id))?;
-    if !matches!(value.ty(), "Mesh" | "Curves" | "Volume") {
+    if !matches!(value.ty(), "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall") {
         return Err(ShimError::value("expected a mesh, curves or volume"));
     }
     let mut slots = mesh_materials_value(edit.file, value);
@@ -272,7 +275,7 @@ fn object_slots_edit(edit: &Edit, object_id: u64) -> Result<ObjectSlots> {
     let mut bits = value.data("matbits").unwrap_or_default().to_vec();
     let data = value
         .follow("data")
-        .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"));
+        .filter(|data| matches!(data.ty(), "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall"));
     let mesh_id = data.map(|data| data.old());
     let mut mesh = data
         .map(|data| mesh_materials_value(edit.file, data))
@@ -841,6 +844,7 @@ fn write_shader_tree(
     let tree = edit.add(material_id, "bNodeTree", 1)?;
     edit.string(tree, "id.name", "NTShader Nodetree")?;
     edit.int(tree, "id.us", 1)?;
+    edit.int(tree, "id.flag", super::nested::ID_FLAG_EMBEDDED_DATA)?;
     edit.string(tree, "idname", "ShaderNodeTree")?;
     edit.int(tree, "type", 0)?;
     edit.int(tree, "next_node_identifier_seed", 3)?;
@@ -1077,7 +1081,7 @@ impl NativeEngine {
         let blend = self.document();
         let value = self.value(handle)?;
         let materials = match self.kind(handle)? {
-            Kind::Mesh | Kind::Curves | Kind::Volume => mesh_materials_value(blend, value),
+            Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall | Kind::GreasePencil => mesh_materials_value(blend, value),
             Kind::Object => object_materials_value(blend, value),
             _ => return Err(ShimError::value("expected a mesh, curves, volume or object")),
         };
@@ -1091,7 +1095,7 @@ impl NativeEngine {
         let value = self.value(object)?;
         let mesh_old = value
             .follow("data")
-            .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"))
+            .filter(|data| matches!(data.ty(), "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall"))
             .map(Value::old);
         match mesh_old {
             Some(old) => Ok(Some(self.handle(Key::id(old))?)),
@@ -1103,7 +1107,7 @@ impl NativeEngine {
     pub fn append_material(&mut self, handle: Handle, material: Handle) -> Result<()> {
         check_material(self, material)?;
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+        if !matches!(kind, Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall | Kind::Object) {
             return Err(ShimError::value("expected a mesh, curves, volume or object"));
         }
         self.writable(handle)?;
@@ -1116,7 +1120,7 @@ impl NativeEngine {
         let object_id = handle.old();
         let material_id = material.old();
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => {
+            Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall => {
                 append_mesh_slot_edit(edit, object_id, material_id)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, material_id),
@@ -1136,7 +1140,7 @@ impl NativeEngine {
     /// Remove a material slot and clear/remap every face material index.
     pub fn remove_material_slot(&mut self, handle: Handle, index: usize) -> Result<()> {
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+        if !matches!(kind, Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall | Kind::Object) {
             return Err(ShimError::value("expected a mesh, curves, volume or object"));
         }
         self.writable(handle)?;
@@ -1151,7 +1155,7 @@ impl NativeEngine {
         self.check_driven(handle, &format!("material_slots[{index}]"))?;
         let id = handle.old();
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => remove_mesh_slot_edit(edit, id, index),
+            Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall => remove_mesh_slot_edit(edit, id, index),
             Kind::Object => remove_object_slot_edit(edit, id, index),
             _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
         })
@@ -1169,7 +1173,7 @@ impl NativeEngine {
             check_material(self, material)?;
         }
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+        if !matches!(kind, Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall | Kind::Object) {
             return Err(ShimError::value("expected a mesh, curves, volume or object"));
         }
         self.writable(handle)?;
@@ -1193,7 +1197,7 @@ impl NativeEngine {
         let id = handle.old();
         let material_id = material.map_or(0, Handle::old);
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => {
+            Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall => {
                 set_mesh_slot_edit(edit, id, index, material_id)
             }
             Kind::Object => set_object_slot_edit(edit, id, index, material_id),
@@ -1390,7 +1394,7 @@ fn range_error(message: impl Into<String>) -> ShimError {
 fn mesh_slots_edit_from_blend(blend: &Blend<'_>, mesh_id: u64) -> Vec<u64> {
     blend
         .get(mesh_id)
-        .filter(|value| value.ty() == "Mesh")
+        .filter(|value| matches!(value.ty(), "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall"))
         .map(|value| mesh_materials_value(blend, value))
         .unwrap_or_default()
 }

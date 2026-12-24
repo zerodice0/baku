@@ -1542,7 +1542,7 @@ return ob.location[0];
                 "span {span}: no Long node"
             );
             let stack = &loaded.anim_stacks[0];
-            let t = (probe_frame - 1) as f64 / 24.0;
+            let t = stack.time_begin + (probe_frame - 1) as f64 / 24.0;
             let evaluated =
                 ufbx::evaluate_scene(&loaded, &stack.anim, t, ufbx::EvaluateOpts::default())
                     .unwrap_or_else(|e| panic!("span {span}: evaluate: {}", e.description));

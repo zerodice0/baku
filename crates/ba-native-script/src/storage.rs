@@ -77,7 +77,7 @@ struct Body {
     bulk: Option<Payload>,
 }
 
-pub(super) const BULK_FIELDS: [&str; 2] = ["__bulk", "__bulk_groups"];
+pub(super) const BULK_FIELDS: [&str; 3] = ["__bulk", "__bulk_groups", "__shape_imports"];
 
 #[derive(Debug, Default)]
 pub(super) struct Bulk {
@@ -397,6 +397,7 @@ fn decode(directory: &Path, revision: u64, info: Info, body: Body) -> Result<Edi
             light: body.light,
             studio: Arc::new(serde_json::from_str(&body.studio)?),
             bulk: Arc::new(bulk),
+            warnings: Vec::new(),
         }),
         info: Some(info),
         locations: Locations(Arc::new(locations)),

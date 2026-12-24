@@ -572,6 +572,10 @@ impl Writer {
             let mut base = self.record("Base")?;
             base.link(&bases, i)?;
             base.ptr("object", object)?;
+            // The root collection is enabled, visible and selectable in this view layer.
+            let collection_flags = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7);
+            base.int("flag_from_collection", collection_flags)?;
+            base.int("flag", collection_flags)?;
             self.emit("DATA", bases[i], base);
         }
         let mut lc = self.record("LayerCollection")?;

@@ -133,6 +133,7 @@ fn regions(
     name: &str,
     surface: &Surface,
     selection: &Value,
+    warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Region>, CommandError> {
     let wanted = |key: &str| {
         selection
@@ -145,7 +146,7 @@ fn regions(
         .and_then(|base| Some((base, triangle_faces(surface, base)?)));
     let eval_poly = if authored.is_none() {
         engine
-            .evaluated_polygon_mesh(object)
+            .evaluated_polygon_mesh(object, warnings)
             .ok()
             .flatten()
             .filter(|m| m.positions.len() == surface.positions.len())
@@ -293,7 +294,12 @@ fn regions(
 }
 
 impl Mesh {
-    fn read(engine: &NativeEngine, name: &str, selection: &Value) -> Result<Self, CommandError> {
+    fn read(
+        engine: &NativeEngine,
+        name: &str,
+        selection: &Value,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, CommandError> {
         let object = mesh_object(engine, name)?;
         let surface = capture::surface(engine, name)?;
         if !surface.positions.iter().flatten().all(|x| x.is_finite()) {
@@ -313,7 +319,7 @@ impl Mesh {
         let mut regions = if selection == "none" {
             BTreeMap::new()
         } else {
-            regions(engine, object, name, &surface, selection)?
+            regions(engine, object, name, &surface, selection, warnings)?
         };
         let (mut points, mut faces) = (surface.positions, surface.triangles);
         // Loose vertices have no corresponding point on the object's own triangle surface.
@@ -613,12 +619,14 @@ fn handle(ctx: &mut NativeCommandContext<'_>, p: &Value) -> Result<Value, Comman
     let mut crossings = 0;
     let mut changed = 0;
     let mut union = 0;
+    let mut warnings = Vec::new();
     // The surfaces compared are the ones viewports show, of objects hidden everywhere too.
     let shown = names.map(str::to_string);
     let asked = listed.map(|_| frames.as_slice());
     let compare = |engine: &mut NativeEngine| {
         sweep(engine, asked, &shown, |engine, frame| {
-            let [a, b] = names.map(|name| Mesh::read(engine, name, &p["regions"]));
+            warnings.extend_from_slice(engine.warnings());
+            let [a, b] = names.map(|name| Mesh::read(engine, name, &p["regions"], &mut warnings));
             let (a, b) = (a?, b?);
             let framing;
             let cameras = match &requested {
@@ -669,6 +677,11 @@ fn handle(ctx: &mut NativeCommandContext<'_>, p: &Value) -> Result<Value, Comman
         (union - changed) as f64 / union as f64
     });
     let mut out = json!({"frames": rows, "summary": summary});
+    if !warnings.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        warnings.retain(|warning| seen.insert(warning.clone()));
+        out["warnings"] = json!(warnings);
+    }
     if let (Some(path), Some(img)) = (path, heat) {
         let mut bytes = vec![];
         use image::ImageEncoder;

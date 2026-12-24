@@ -1,0 +1,558 @@
+//! Scene view-layer creation, collection trees, bases and removal.
+
+use super::{
+    CollInfo, Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, collect_coll_info,
+    delete_lc_node, int_if, lc_tree_from_list,
+};
+use std::{borrow::Cow, collections::HashSet};
+
+const BASE_FLAG: i64 = 726;
+const BASE_SELECTED: i64 = 1;
+const BASE_FLAG_FROM_COLLECTION: i64 = 214;
+const MAX_NAME: usize = 63;
+
+pub(super) fn create_lc_tree(
+    e: &mut Edit<'_>,
+    scene_owner: u64,
+    parent: Key,
+    info: &CollInfo,
+) -> Result<Key> {
+    let lc = e.add(scene_owner, "LayerCollection", 1)?;
+    e.ptr(lc, "collection", info.old)?;
+    e.int(lc, "local_collections_bits", -1)?;
+    e.push(parent, "layer_collections", lc)?;
+    for child in &info.children {
+        create_lc_tree(e, scene_owner, lc, child)?;
+    }
+    Ok(lc)
+}
+
+pub(super) fn add_bases_to_views(
+    e: &mut Edit<'_>,
+    scene_owner: u64,
+    view_layers: &[Key],
+    objects: &HashSet<u64>,
+    select_new: bool,
+) -> Result<()> {
+    let flags = BASE_FLAG | if select_new { BASE_SELECTED } else { 0 };
+    let mut ordered: Vec<_> = objects.iter().copied().collect();
+    ordered.sort_unstable();
+    for &view_layer in view_layers {
+        let existing = e.view_data(view_layer)?;
+        for &object in &ordered {
+            if existing.contains_object(object) {
+                continue;
+            }
+            add_base(e, scene_owner, view_layer, object, flags)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_base(
+    e: &mut Edit<'_>,
+    scene_owner: u64,
+    view_layer: Key,
+    object: u64,
+    flags: i64,
+) -> Result<()> {
+    let base = e.add(scene_owner, "Base", 1)?;
+    e.ptr(base, "object", object)?;
+    e.int(base, "flag", flags)?;
+    e.int(base, "flag_from_collection", BASE_FLAG_FROM_COLLECTION)?;
+    e.push(view_layer, "object_bases", base)?;
+    e.note_view_base_added(view_layer, base.old(), object);
+    Ok(())
+}
+
+fn add_collection_bases(
+    e: &mut Edit<'_>,
+    layer: Key,
+    info: &CollInfo,
+    seen: &mut HashSet<u64>,
+) -> Result<()> {
+    for &object in &info.objects {
+        if seen.insert(object) {
+            // A fresh view layer starts with no selected or active object.
+            add_base(e, layer.owner, layer, object, BASE_FLAG)?;
+        }
+    }
+    for child in &info.children {
+        add_collection_bases(e, layer, child, seen)?;
+    }
+    Ok(())
+}
+
+fn create_layer(e: &mut Edit<'_>, scene: Key, name: &str, master: &CollInfo) -> Result<Key> {
+    let owner = scene.owner;
+    let view_layer = e.add(owner, "ViewLayer", 1)?;
+    e.string(view_layer, "name", name)?;
+    e.int(view_layer, "flag", 5)?;
+    int_if(e, view_layer, "ViewLayer", "layflag", 32767)?;
+    e.int(view_layer, "passflag", 1)?;
+    e.floats(view_layer, "pass_alpha_threshold", &[0.5])?;
+    e.int(view_layer, "cryptomatte_flag", 8)?;
+    e.int(view_layer, "cryptomatte_levels", 6)?;
+    crate::dom::nested::freestyle::init_config(e, view_layer)?;
+    let root = create_lc_tree(e, owner, view_layer, master)?;
+    e.ptr(view_layer, "active_collection", root.old())?;
+    add_collection_bases(e, view_layer, master, &mut HashSet::new())?;
+    e.push(scene, "view_layers", view_layer)?;
+    Ok(view_layer)
+}
+
+pub(super) fn init_empty(e: &mut Edit<'_>, scene: Key, master: Key) -> Result<()> {
+    let master = CollInfo {
+        old: master.old(),
+        objects: Vec::new(),
+        children: Vec::new(),
+    };
+    create_layer(e, scene, "ViewLayer", &master)?;
+    Ok(())
+}
+
+pub(in crate::dom) fn unique_name<'a>(used: &HashSet<&str>, name: &'a str) -> Cow<'a, str> {
+    if !used.contains(name) {
+        return name.into();
+    }
+    let stem = name
+        .rsplit_once('.')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(name, |(stem, _)| stem);
+    for i in 1..=used.len() + 1 {
+        let suffix = format!(".{i:03}");
+        let end = stem.floor_char_boundary(MAX_NAME.saturating_sub(suffix.len()).min(stem.len()));
+        let candidate = format!("{}{suffix}", &stem[..end]);
+        if !used.contains(candidate.as_str()) {
+            return candidate.into();
+        }
+    }
+    unreachable!("there are more candidates than existing view layers")
+}
+
+impl NativeEngine {
+    /// Add a new layer for the scene's collection tree without changing the active layer.
+    pub fn new_view_layer(&mut self, scene: Handle, name: &str) -> Result<Handle> {
+        self.writable(scene)?;
+        if self.value(scene)?.ty() != "Scene" {
+            return Err(ShimError::invalid("expected a Scene"));
+        }
+        if name.contains('\0') || name.len() > MAX_NAME {
+            return Err(ShimError::value("invalid view layer name"));
+        }
+        let name = if name.is_empty() { "ViewLayer" } else { name };
+        let key = self.edit(|e| {
+            let v = e.value(scene.key)?;
+            let master = v.ptr("master_collection");
+            if master == 0 {
+                return Err(ShimError::missing("scene has no master collection"));
+            }
+            let master = collect_coll_info(e, Key::data(scene.owner(), master), &mut Vec::new())?;
+            let names = v
+                .list("view_layers")
+                .map(|layer| layer.string("name"))
+                .collect();
+            let name = unique_name(&names, name);
+            create_layer(e, scene.key, &name, &master)
+        })?;
+        self.handle(key)
+    }
+
+    /// Select the view layer used by context lookups and render evaluation.
+    pub fn set_view_layer(&mut self, layer: Handle) -> Result<()> {
+        let scene = self.active_scene()?;
+        let sc = self.value(scene)?;
+        let view = self.value(layer)?;
+        if view.ty() != "ViewLayer"
+            || layer.owner() != scene.old()
+            || !sc.list("view_layers").any(|v| v.old() == view.old())
+        {
+            return Err(ShimError::missing("view layer is not in the active scene"));
+        }
+        if self.view_layer()? == layer {
+            return Ok(());
+        }
+        let name = view.string("name").to_owned();
+        let glob = self
+            .document()
+            .ids("GLOB")
+            .next()
+            .ok_or_else(|| ShimError::missing("document has no FileGlobal"))?;
+        let glob_key = Key::id(glob.old());
+        self.edit(|e| {
+            e.ptr(glob_key, "cur_view_layer", layer.old())?;
+            for wm in e.file.ids("WM") {
+                for window in wm.list("windows") {
+                    if window.ptr("scene") == scene.old() {
+                        e.string(Key::data(wm.old(), window.old()), "view_layer_name", &name)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Add a Blender AOV, which defaults to a Color pass named AOV.
+    pub fn add_view_layer_aov(&mut self, layer: Handle) -> Result<Handle> {
+        self.add_view_layer_pass(layer, "aovs", "ViewLayerAOV", "AOV")
+    }
+
+    /// Add a named light group to the view layer.
+    pub fn add_view_layer_lightgroup(&mut self, layer: Handle, name: &str) -> Result<Handle> {
+        self.add_view_layer_pass(layer, "lightgroups", "ViewLayerLightgroup", name)
+    }
+
+    fn add_view_layer_pass(
+        &mut self,
+        layer: Handle,
+        list: &str,
+        ty: &str,
+        name: &str,
+    ) -> Result<Handle> {
+        self.writable(layer)?;
+        let view = self.value(layer)?;
+        if view.ty() != "ViewLayer" {
+            return Err(ShimError::invalid("expected a ViewLayer"));
+        }
+        if name.is_empty() || name.contains('\0') || name.len() > MAX_NAME {
+            return Err(ShimError::value("invalid render pass name"));
+        }
+        let names: HashSet<_> = view.list(list).map(|p| p.string("name")).collect();
+        let name = unique_name(&names, name);
+        let key = self.edit(|e| {
+            let item = e.add(layer.owner(), ty, 1)?;
+            e.string(item, "name", &name)?;
+            if ty == "ViewLayerAOV" {
+                e.int(item, "type", 1)?;
+            }
+            e.push(layer.key, list, item)?;
+            e.ptr(
+                layer.key,
+                if list == "aovs" {
+                    "active_aov"
+                } else {
+                    "active_lightgroup"
+                },
+                item.old(),
+            )?;
+            Ok(item)
+        })?;
+        self.refresh_compositor_render_layers()?;
+        self.handle(key)
+    }
+
+    pub fn remove_view_layer_pass(
+        &mut self,
+        layer: Handle,
+        list: &str,
+        item: Handle,
+    ) -> Result<()> {
+        self.writable(layer)?;
+        let view = self.value(layer)?;
+        let ty = match list {
+            "aovs" => "ViewLayerAOV",
+            "lightgroups" => "ViewLayerLightgroup",
+            _ => return Err(ShimError::invalid("expected aovs or lightgroups")),
+        };
+        if view.ty() != "ViewLayer"
+            || self.value(item)?.ty() != ty
+            || layer.owner() != item.owner()
+            || !view.list(list).any(|v| v.old() == item.old())
+        {
+            return Err(ShimError::missing("pass is not in this view layer"));
+        }
+        let active = if list == "aovs" {
+            "active_aov"
+        } else {
+            "active_lightgroup"
+        };
+        let current = view.ptr(active) == item.old();
+        let pass = self.value(item)?;
+        let next = pass.ptr("next");
+        let replacement = if next != 0 { next } else { pass.ptr("prev") };
+        self.edit(|e| {
+            if current {
+                e.ptr(layer.key, active, replacement)?;
+            }
+            e.unlink(layer.key, list, item.key)?;
+            e.delete(item.key)
+        })?;
+        self.refresh_compositor_render_layers()
+    }
+
+    /// Remove a layer and its owned records. A scene must retain at least one view layer.
+    pub fn remove_view_layer(&mut self, scene: Handle, layer: Handle) -> Result<()> {
+        self.writable(scene)?;
+        let owner = self.value(scene)?;
+        let view = self.value(layer)?;
+        if owner.ty() != "Scene" || view.ty() != "ViewLayer" {
+            return Err(ShimError::invalid("expected a Scene and a ViewLayer"));
+        }
+        if layer.owner() != scene.old()
+            || !owner.list("view_layers").any(|v| v.old() == layer.old())
+        {
+            return Err(ShimError::missing("view layer is not in this scene"));
+        }
+        if !owner.list("view_layers").any(|v| v.old() != layer.old()) {
+            return Err(ShimError::value("cannot remove the last view layer"));
+        }
+        // When custom properties are present, use their own recursive cleanup.
+        let props = ["id_properties", "properties", "prop"]
+            .into_iter()
+            .find_map(|field| view.follow(field).filter(|p| p.ty() == "IDProperty"))
+            .map(|p| Key::data(layer.owner(), p.old()));
+        if let Some(props) = props {
+            self.transaction(|engine| {
+                for key in engine.idprop_keys(layer)? {
+                    engine.idprop_remove(layer, &key)?;
+                }
+                engine.edit(|e| {
+                    e.delete(props)?;
+                    remove_layer(e, scene.key, layer.key)
+                })
+            })
+        } else {
+            self.edit(|e| remove_layer(e, scene.key, layer.key))
+        }?;
+        self.refresh_compositor_render_layers()
+    }
+
+    pub fn view_layer_active_object(&self, layer: Handle) -> Result<Option<Handle>> {
+        let record = self.value(layer)?;
+        if record.ty() != "ViewLayer" {
+            return Err(ShimError::value("expected a ViewLayer"));
+        }
+        let Some(base) = record.follow("basact") else {
+            return Ok(None);
+        };
+        let object = self.handle(Key::id(base.ptr("object")))?;
+        Ok(self
+            .collection_items(layer, "objects")?
+            .contains(&object)
+            .then_some(object))
+    }
+
+    pub fn set_view_layer_active_object(
+        &mut self,
+        layer: Handle,
+        object: Option<Handle>,
+    ) -> Result<()> {
+        self.writable(layer)?;
+        let record = self.value(layer)?;
+        if record.ty() != "ViewLayer" {
+            return Err(ShimError::value("expected a ViewLayer"));
+        }
+        let base = if let Some(object) = object {
+            if self.kind(object)? != Kind::Object
+                || !self.collection_items(layer, "objects")?.contains(&object)
+            {
+                return Err(ShimError::value("object outside view layer"));
+            }
+            record
+                .list("object_bases")
+                .find(|base| base.ptr("object") == object.old())
+                .map(|base| base.old())
+                .ok_or_else(|| ShimError::missing("object base"))?
+        } else {
+            0
+        };
+        self.edit(|e| e.ptr(layer.key, "basact", base))
+    }
+}
+
+fn remove_layer(e: &mut Edit<'_>, scene: Key, layer: Key) -> Result<()> {
+    let view = e.value(layer)?;
+    let removed_name = view.string("name");
+    let owner = e.value(scene)?;
+    let removed_index = owner
+        .list("view_layers")
+        .position(|v| v.old() == layer.old())
+        .ok_or_else(|| ShimError::missing("view layer is not in this scene"))?
+        as i64;
+    let compositor = owner.ptr("compositing_node_group");
+    let trees = e
+        .file
+        .ids("NT")
+        .filter(|t| t.ptr("id.lib") == 0)
+        .map(|t| (t.old(), t, t.old() == compositor))
+        .chain(
+            e.file
+                .ids("SC")
+                .filter(|s| s.ptr("id.lib") == 0)
+                .filter_map(|s| {
+                    s.follow("nodetree")
+                        .map(|t| (s.old(), t, s.old() == scene.old()))
+                }),
+        );
+    for (id, tree, own) in trees {
+        for node in tree
+            .list("nodes")
+            .filter(|n| n.string("idname") == "CompositorNodeRLayers")
+        {
+            let target = node.ptr("id");
+            if target == scene.old() || (target == 0 && own) {
+                let index = node.int("custom1");
+                if index >= removed_index {
+                    let index = if index == removed_index { 0 } else { index - 1 };
+                    e.int(Key::data(id, node.old()), "custom1", index)?;
+                }
+            }
+        }
+    }
+    let remaining = owner
+        .list("view_layers")
+        .find(|v| v.old() != layer.old())
+        .ok_or_else(|| ShimError::value("cannot remove the last view layer"))?;
+    let name = remaining.string("name");
+    if let Some(glob) = e.file.ids("GLOB").next()
+        && glob.ptr("cur_view_layer") == layer.old()
+        && (glob.ptr("curscene") == scene.old() || glob.ptr("curscene") == 0)
+    {
+        e.ptr(Key::id(glob.old()), "cur_view_layer", remaining.old())?;
+    }
+    for wm in e.file.ids("WM") {
+        for window in wm.list("windows") {
+            if window.ptr("scene") == scene.old()
+                && window.string("view_layer_name") == removed_name
+            {
+                e.string(Key::data(wm.old(), window.old()), "view_layer_name", name)?;
+            }
+        }
+    }
+    let scene_base = e.value(scene)?.ptr("basact");
+    for base in view.list("object_bases") {
+        if base.old() == scene_base {
+            e.ptr(scene, "basact", 0)?;
+        }
+        e.delete(Key::data(layer.owner, base.old()))?;
+    }
+    for root in lc_tree_from_list(e, layer, "layer_collections", &mut HashSet::new())? {
+        delete_lc_node(e, &root)?;
+    }
+    for list in [
+        "aovs",
+        "lightgroups",
+        "freestyle_config.linesets",
+        "freestyle_config.modules",
+    ] {
+        for item in view.list(list) {
+            e.delete(Key::data(layer.owner, item.old()))?;
+        }
+    }
+    if let Some(root) = view
+        .follow("system_properties")
+        .filter(|v| v.ty() == "IDProperty")
+    {
+        crate::dom::custom::delete_property_tree(e, Key::data(layer.owner, root.old()))?;
+    }
+    e.unlink(scene, "view_layers", layer)?;
+    e.delete(layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::Kind;
+
+    #[test]
+    fn parity_render_excluded_collection_and_aov_roundtrip() -> Result<()> {
+        let mut e = NativeEngine::new()?;
+        let scene = e.active_scene()?;
+        let primary = e.view_layer()?;
+        let floor = e.create(Kind::Object, "Parity Floor")?;
+        let coll = e.create(Kind::Collection, "Floor Only")?;
+        e.link_child(scene, coll)?;
+        e.link_object(coll, floor)?;
+        let other = e.new_view_layer(scene, "Secondary")?;
+        let root = e.value(other)?.list("layer_collections").next().unwrap();
+        let child = root
+            .list("layer_collections")
+            .find(|r| r.ptr("collection") == coll.old())
+            .unwrap();
+        let child = e
+            .handle(Key::data(scene.old(), child.old()))
+            .expect("resolve layer's owned collection");
+        e.set_bool(child, "exclude", true)
+            .expect("exclude layer collection");
+        e.set_bool(other, "use_pass_z", true)?;
+        e.set_bool(other, "use_pass_object_index", true)?;
+        e.set_bool(other, "use_pass_emit", true)?;
+        e.set_bool(other, "cycles.use_pass_shadow_catcher", true)
+            .expect("write layer system properties");
+        let aov = e.add_view_layer_aov(other).expect("add AOV");
+        e.set_str(aov, "name", "Scalar")?;
+        e.set_str(aov, "type", "VALUE")?;
+        assert!(e.collection_items(primary, "objects")?.contains(&floor));
+        assert!(!e.collection_items(other, "objects")?.contains(&floor));
+        e.set_view_layer(other)
+            .expect("activate the authored view layer");
+        let mut saved = NativeEngine::from_bytes(e.exact_save()).expect("open the saved document");
+        let layer = saved
+            .view_layer()
+            .expect("resolve the saved active view layer");
+        assert_eq!(saved.get_json(layer, "name")?, "Secondary");
+        assert_eq!(
+            saved.get_json(layer, "cycles.use_pass_shadow_catcher")?,
+            true
+        );
+        assert_eq!(
+            saved.value(layer)?.int("passflag"),
+            1 | (1 << 1) | (1 << 11) | (1 << 16)
+        );
+        let aov = saved.collection_items(layer, "aovs")?[0];
+        assert_eq!(saved.get_json(aov, "name")?, "Scalar");
+        assert_eq!(saved.get_json(aov, "type")?, "VALUE");
+        saved
+            .remove_view_layer_pass(layer, "aovs", aov)
+            .expect("remove the reopened AOV");
+        assert!(saved.collection_items(layer, "aovs")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn view_layers_build_distinct_owned_trees_and_bases() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let scene = engine.create(Kind::Scene, "View Layer Test")?;
+        let default_layer = engine.collection_items(scene, "view_layers")?[0];
+        let child = engine.create(Kind::Collection, "Collection")?;
+        let object = engine.create(Kind::Object, "Member")?;
+        engine.link_child(scene, child)?;
+        engine.link_object(scene, object)?;
+        engine.link_object(child, object)?;
+
+        let layer = engine.new_view_layer(scene, "ViewLayer")?;
+        let next = engine.new_view_layer(scene, "ViewLayer.001")?;
+        let view = engine.value(layer)?;
+        assert_eq!(view.string("name"), "ViewLayer.001");
+        assert_eq!(engine.value(next)?.string("name"), "ViewLayer.002");
+        let bases: Vec<_> = view.list("object_bases").collect();
+        let base = bases[0];
+        assert_eq!(base.ptr("object"), object.old());
+        assert_eq!(base.int("flag") & 1, 0);
+        assert_eq!(bases.len(), 1, "multiple memberships make only one base");
+        let root = view
+            .list("layer_collections")
+            .next()
+            .expect("scene collection root");
+        assert_eq!(view.ptr("active_collection"), root.old());
+        let child_node = root
+            .list("layer_collections")
+            .next()
+            .expect("nested collection");
+        assert_eq!(child_node.ptr("collection"), child.old());
+        let keys = [base.old(), root.old(), child_node.old()];
+
+        engine.remove_view_layer(scene, layer)?;
+        assert!(engine.value(layer).is_err());
+        for old in keys {
+            assert!(engine.handle(Key::data(scene.old(), old)).is_err());
+        }
+        assert_eq!(
+            engine.collection_items(scene, "view_layers")?,
+            vec![default_layer, next]
+        );
+        engine.remove_view_layer(scene, next)?;
+        assert!(engine.remove_view_layer(scene, default_layer).is_err());
+        Ok(())
+    }
+}

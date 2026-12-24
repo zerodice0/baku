@@ -3,6 +3,7 @@
 
 use super::mesh_nodes::{Attr, Data, Domain, Geo, Kind, Storage};
 use anyhow::{Result, ensure};
+use ba_blend::{Blend, mesh::Mesh as BlendMesh};
 use std::collections::HashMap;
 
 const OUT_OF_CONTEXT: i32 = -1;
@@ -345,16 +346,107 @@ fn groups_map(
     (survivors.to_vec(), mixed)
 }
 
+pub(in crate::blend_bridge::eval) fn weld_mesh(
+    file: &Blend<'_>,
+    mesh: &BlendMesh,
+    materials: &[u64],
+    slots: &[u64],
+    authored: bool,
+    selection: &[bool],
+    distance: f32,
+) -> Result<BlendMesh> {
+    let geo = Geo::from_mesh(file, mesh, materials, authored)?;
+    match merge_by_distance_all(&geo, selection, distance)? {
+        Some(welded) => welded.to_mesh(materials, slots),
+        None => Ok(mesh.clone()),
+    }
+}
+
+pub(super) fn merge_by_distance_connected(
+    geo: &Geo, selected: &[bool], distance: f32,
+) -> Result<Option<Geo>> {
+    ensure!(distance.is_finite() && distance >= 0.0, "invalid merge distance");
+    ensure!(selected.len() == geo.positions.len(), "invalid merge selection");
+    let mut parents:Vec<usize>=(0..geo.positions.len()).collect();
+    let mut positions=geo.positions.clone();
+    let mut sizes=vec![1;positions.len()];
+    fn root(parents:&mut [usize],mut i:usize)->usize {
+        while parents[i]!=i {
+            let p=parents[i];
+            parents[i]=parents[p];
+            i=p;
+        }
+        i
+    }
+    let limit=distance*distance;
+    for &[a,b] in &geo.edges {
+        let (a,b)=(root(&mut parents,a as usize),root(&mut parents,b as usize));
+        if a==b || !(selected[a]&&selected[b]) {continue;}
+        let (a,b)=(a.min(b),a.max(b));
+        let delta=glam::Vec3::from_array(positions[b])-glam::Vec3::from_array(positions[a]);
+        if delta.length_squared()>limit {continue;}
+        let total=sizes[a]+sizes[b];
+        let influence=sizes[b] as f32/total as f32;
+        positions[a]=(glam::Vec3::from_array(positions[a])+delta*influence).to_array();
+        sizes[a]=total;
+        parents[b]=a;
+    }
+    let targets=(0..parents.len()).map(|i|root(&mut parents,i) as i32).collect();
+    weld_targets(geo,targets)
+}
+
+/// Weld each source into its target. Targets may themselves map to another vertex.
+pub(in crate::blend_bridge::eval) fn weld_mesh_pairs(
+    file: &Blend<'_>,
+    mesh: &BlendMesh,
+    materials: &[u64],
+    slots: &[u64],
+    authored: bool,
+    pairs: &[(usize, usize)],
+) -> Result<BlendMesh> {
+    let geo = Geo::from_mesh(file, mesh, materials, authored)?;
+    let targets = pair_targets(geo.positions.len(), pairs)?;
+    match weld_targets(&geo, targets)? {
+        Some(welded) => welded.to_mesh(materials, slots),
+        None => Ok(mesh.clone()),
+    }
+}
+
+fn pair_targets(n: usize, pairs: &[(usize, usize)]) -> Result<Vec<i32>> {
+    let mut targets: Vec<i32> = (0..n as i32).collect();
+    for &(src, dst) in pairs {
+        ensure!(src < n && dst < n, "weld vertex index out of range");
+        ensure!(
+            targets[src] == src as i32 || targets[src] == dst as i32,
+            "multiple targets for weld vertex {src}"
+        );
+        targets[src] = dst as i32;
+    }
+    let mut resolved = vec![false; n];
+    let mut path = Vec::new();
+    for (src, _) in pairs.iter().copied() {
+        let mut dst = src;
+        while !resolved[dst] && targets[dst] != dst as i32 {
+            let next = targets[dst];
+            ensure!(next >= 0, "cyclic weld vertex mapping");
+            path.push(dst);
+            targets[dst] = -1;
+            dst = next as usize;
+        }
+        let root = targets[dst];
+        for vertex in path.drain(..) {
+            targets[vertex] = root;
+            resolved[vertex] = true;
+        }
+    }
+    Ok(targets)
+}
+
 pub(super) fn merge_by_distance_all(
     geo: &Geo,
     selection: &[bool],
     distance: f32,
 ) -> Result<Option<Geo>> {
-    ensure!(
-        geo.instances.is_none() && !geo.cloud,
-        "unsupported merge by distance geometry"
-    );
-    ensure!(!geo.custom_normals, "unsupported custom normals");
     let nverts = geo.positions.len();
     ensure!(selection.len() == nverts, "merge selection size");
     let selected: Vec<usize> = selection
@@ -459,18 +551,29 @@ pub(super) fn merge_by_distance_all(
             }
         }
     }
-    let mut removed_verts = 0usize;
     for (v, target) in vert_target.iter_mut().enumerate() {
         if *target == -1 {
             *target = v as i32;
-        } else if *target != v as i32 {
-            removed_verts += 1;
         }
     }
+    weld_targets(geo, vert_target)
+}
+
+fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
+    let nverts = geo.positions.len();
+    let removed_verts = vert_target
+        .iter()
+        .enumerate()
+        .filter(|&(v, target)| *target != v as i32)
+        .count();
     if removed_verts == 0 {
         return Ok(None);
     }
-
+    ensure!(
+        geo.instances.is_none() && !geo.cloud && geo.curves.is_none(),
+        "unsupported weld geometry"
+    );
+    ensure!(!geo.custom_normals, "unsupported custom normals");
     let mut vert_affected = vec![false; nverts];
     for v in 0..nverts {
         let target = vert_target[v] as usize;
@@ -950,6 +1053,7 @@ pub(super) fn merge_by_distance_all(
         custom_normals: false,
         cloud: false,
         instances: None,
+        ..Geo::default()
     };
     result.check()?;
     Ok(Some(result))

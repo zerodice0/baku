@@ -4,6 +4,8 @@
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value};
+mod apidata;
+pub(super) use apidata::ApiImageBuffers;
 use std::{
     collections::BTreeSet,
     io::Cursor,
@@ -17,6 +19,8 @@ pub struct ImagePixels {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<f32>,
+    pub depth: u32,
+    pub resolution: [f32;2],
 }
 
 impl ImagePixels {
@@ -39,6 +43,8 @@ impl ImagePixels {
             width,
             height,
             rgba,
+            depth:32,
+            resolution:[2834.6458;2],
         })
     }
 
@@ -109,6 +115,13 @@ fn rgba_len(width: u32, height: u32) -> Result<usize> {
 
 /// Decode PNG, JPEG, WebP or EXR bytes into bottom-row-first RGBA f32 pixels.
 pub fn decode_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
+    decode_image_pixels_with_limits(bytes,image::Limits::no_limits())
+}
+/// Decode script media with an allocation ceiling before converting it to floating-point RGBA.
+pub fn decode_bounded_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
+    decode_image_pixels_with_limits(bytes, image::Limits::default())
+}
+pub(super) fn decode_image_pixels_with_limits(bytes:&[u8], limits:image::Limits)->Result<ImagePixels> {
     if bytes.is_empty() {
         return Err(ShimError::invalid("image data is empty"));
     }
@@ -130,21 +143,35 @@ pub fn decode_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
             "unsupported image format {format:?}"
         )));
     }
+    use image::ImageDecoder;
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(image::Limits::no_limits());
-    let image = reader
-        .decode()
-        .map_err(|error| ShimError::invalid(format!("cannot decode image: {error}")))?;
-    let rgba = image.to_rgba32f();
-    let (width, height) = rgba.dimensions();
-    let components = rgba_len(width, height)?;
-    let raw = rgba.into_raw();
-    let row = width as usize * 4;
-    let mut bottom_up = Vec::with_capacity(components);
-    for y in (0..height as usize).rev() {
-        bottom_up.extend_from_slice(&raw[y * row..(y + 1) * row]);
+    let budget = limits.max_alloc;
+    reader.limits(limits);
+    let decoder=reader.into_decoder().map_err(|error|ShimError::invalid(format!("cannot decode image: {error}")))?;
+    let (width,height)=decoder.dimensions();
+    if let Some(max) = budget {
+        let components = rgba_len(width, height)? as u64;
+        if components > max / std::mem::size_of::<f32>() as u64 {
+            return Err(ShimError::range("decoded RGBA buffer exceeds the allocation limit"));
+        }
     }
-    ImagePixels::new(width, height, bottom_up)
+    let color=decoder.color_type();
+    let img=image::DynamicImage::from_decoder(decoder).map_err(|error|ShimError::invalid(format!("cannot decode image: {error}")))?;
+    let mut raw=img.into_rgba32f().into_raw();
+    let row=width as usize*4;
+    for y in 0..height as usize/2{
+        let opposite=(height as usize-1-y)*row;
+        let (a,b)=raw.split_at_mut(opposite);
+        a[y*row..(y+1)*row].swap_with_slice(&mut b[..row]);
+    }
+    let mut pixels=ImagePixels::new(width,height,raw)?;
+    let channels=u32::from(color.channel_count());
+    let floats=u32::from(color.bytes_per_pixel())>channels;
+    pixels.depth=channels*if floats{32}else{8};
+    if format==image::ImageFormat::Png {
+        pixels.resolution=apidata::png_resolution(bytes).unwrap_or(pixels.resolution);
+    }
+    Ok(pixels)
 }
 
 /// Encode bottom-row-first RGBA f32 pixels with the image crate.
@@ -246,7 +273,7 @@ fn read_path(value: Value<'_>, blend: &Blend<'static>, ty: &str) -> Result<Strin
     Ok(value.string(field).to_owned())
 }
 
-fn write_path_in_edit(e: &mut Edit<'_>, key: Key, owner: u64, ty: &str, path: &str) -> Result<()> {
+pub(super) fn write_path_in_edit(e: &mut Edit<'_>, key: Key, owner: u64, ty: &str, path: &str) -> Result<()> {
     if path.as_bytes().contains(&0) {
         return Err(ShimError::invalid("path contains NUL"));
     }
@@ -369,7 +396,9 @@ fn set_text_lines_in(e: &mut Edit<'_>, key: Key, lines: &[Vec<u8>]) -> Result<()
     Ok(())
 }
 
-fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str) -> Result<()> {
+fn set_image_packed_bytes_in(
+    e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, tile: Option<i64>,
+) -> Result<()> {
     if path.as_bytes().contains(&0) {
         return Err(ShimError::invalid("path contains NUL"));
     }
@@ -379,7 +408,7 @@ fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &st
     let mut old_packed = Vec::new();
     let mut old_raw = Vec::new();
     if let Ok(value) = e.value(key) {
-        let direct = value.ptr("packedfile");
+        let direct = if tile.is_none() { value.ptr("packedfile") } else { 0 };
         if direct != 0 {
             old_direct.push(direct);
             if let Some(packed) = value.get(direct) {
@@ -390,6 +419,9 @@ fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &st
             }
         }
         for item in value.list("packedfiles") {
+            if tile.is_some_and(|tile| item.int("view") != 0 || item.int("tile_number") != tile) {
+                continue;
+            }
             old_items.push(item.old());
             let packed_old = item.ptr("packedfile");
             if packed_old != 0 {
@@ -440,7 +472,7 @@ fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &st
         let item = e.add(owner, "ImagePackedFile", 1)?;
         e.ptr(item, "packedfile", packed.old)?;
         e.int(item, "view", 0)?;
-        e.int(item, "tile_number", 1001)?;
+        e.int(item, "tile_number", tile.unwrap_or(1001))?;
         if let Some((_, size, pointer)) = field_info(e.file, "ImagePackedFile", &["filepath"]) {
             let fitted = if pointer {
                 path
@@ -457,13 +489,16 @@ fn set_image_packed_bytes_in(e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &st
             "Image has neither packedfiles nor packedfile",
         ));
     }
-    if has_field(e.file, "Image", "source") {
+    if tile.is_none()
+        && has_field(e.file, "Image", "source")
+        && e.value(key)?.int("source") != 6
+    {
         e.int(key, "source", 1)?;
     }
     Ok(())
 }
 
-fn resolve_document_image(doc_path: &Path, name: &str) -> Result<Option<PathBuf>> {
+pub(super) fn resolve_document_image(doc_path: &Path, name: &str) -> Result<Option<PathBuf>> {
     if doc_path.as_os_str().is_empty() {
         return Ok(None);
     }
@@ -716,6 +751,7 @@ impl NativeEngine {
         }
         self.writable(image)?;
         let key = image.key;
+        apidata::generated_len(width, height)?;
         let gen_flag = i64::from(float_buffer);
         let gen_depth = match (float_buffer, alpha) {
             (true, true) => 128,
@@ -739,7 +775,7 @@ impl NativeEngine {
             if has_field(e.file, "Image", "gen_color") {
                 e.floats(key, "gen_color", &color)?;
             }
-            Ok(())
+            apidata::set_tile(e, key, width, height, color, gen_flag, gen_depth)
         })
     }
 
@@ -857,7 +893,7 @@ impl NativeEngine {
         self.writable(image)?;
         let key = image.key;
         let bytes = bytes.to_vec();
-        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path))
+        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path, None))
     }
 
     pub fn set_image_packed_bytes_for_export(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
@@ -875,7 +911,7 @@ impl NativeEngine {
         let path = value.string(path_field).to_owned();
         let key = image.key;
         let bytes = bytes.to_vec();
-        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path))
+        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path, None))
     }
 
     pub fn image_pixels(&self, image: Handle) -> Result<ImagePixels> {
@@ -887,28 +923,12 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        let source = value.int("source");
-        let gen_x = value.int("gen_x");
-        let gen_y = value.int("gen_y");
-        let gen_color = value.floats::<4>("gen_color");
         let path = field_info(self.document(), "Image", &["filepath", "name"])
             .map(|(field, _, _)| value.string(field).to_owned())
             .unwrap_or_default();
         let name = value.id_name().to_owned();
-        if let Some(bytes) = self.image_packed_bytes(image)? {
-            return decode_image_pixels(&bytes);
-        }
-        if source == 4 && gen_x > 0 && gen_y > 0 {
-            let width = u32::try_from(gen_x)
-                .map_err(|_| ShimError::range("generated image width out of range"))?;
-            let height = u32::try_from(gen_y)
-                .map_err(|_| ShimError::range("generated image height out of range"))?;
-            let components = rgba_len(width, height)?;
-            let mut rgba = vec![0f32; components];
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&gen_color);
-            }
-            return ImagePixels::new(width, height, rgba);
+        if let Some(pixels) = self.apidata_inline_image(image)? {
+            return Ok(pixels);
         }
         if !path.is_empty()
             && let Some(file) = resolve_document_image(&self.doc.path, &path)?
@@ -932,7 +952,20 @@ impl NativeEngine {
         format: &str,
     ) -> Result<()> {
         let bytes = encode_image_pixels(format, pixels)?;
-        self.set_image_packed_bytes(image, &bytes)
+        let value = self.value(image)?;
+        if value.ty() != "Image" || value.int("source") != 6 {
+            return self.set_image_packed_bytes(image, &bytes);
+        }
+        self.writable(image)?;
+        // Image.pixels addresses the first tile by default; never replace other
+        // tiles or alternate views while updating that buffer.
+        let tile = value.follow("tiles.first")
+            .ok_or_else(|| ShimError::missing("tiled image has no first tile"))?
+            .int("tile_number");
+        let path_field = field_info(self.document(), "Image", &["filepath", "name"])
+            .ok_or_else(|| ShimError::unsupported("Image has no filepath field"))?.0;
+        let path = value.string(path_field).to_owned();
+        self.edit(move |e| set_image_packed_bytes_in(e, image.key, &bytes, &path, Some(tile)))
     }
 
     pub fn create_packed_image(
@@ -1145,10 +1178,7 @@ mod tests {
         let key = generated.key;
         engine.edit(|e| {
             e.int(key, "source", 4)?;
-            e.int(key, "gen_x", 2)?;
-            e.int(key, "gen_y", 2)?;
-            e.floats(key, "gen_color", &[1.0, 0.0, 0.0, 1.0])?;
-            Ok(())
+            apidata::set_tile(e, key, 2, 2, [1.0, 0.0, 0.0, 1.0], 0, 32)
         })?;
         let pixels = engine.image_pixels(generated)?;
         assert_eq!((pixels.width, pixels.height), (2, 2));

@@ -201,7 +201,6 @@ pub fn render_farm_unit(
             "Check free space and permissions in the session scratch directory.",
         )
     })?;
-    let _compositor = super::CpuCompositor::apply(eng, Some("CYCLES"))?;
     let before = super::denoise::fallbacks();
     let rendered = super::denoise::render(eng, Some("CYCLES"), |eng| match recipe.product {
         Product::Sequence => render_sequence_unit(eng, recipe, dims, unit.frame),
@@ -291,7 +290,6 @@ fn render_sequence_unit(
             exr_codec: "ZIP",
             uncropped_exr_border: None,
             display_view: &display_view,
-            extra_exr_passes: &[],
         },
     )
 }

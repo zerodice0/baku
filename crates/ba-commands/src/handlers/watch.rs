@@ -309,7 +309,24 @@ pub fn evaluated_cameras(
     out
 }
 
+fn object_label(ob: ba_blend::Value<'_>) -> String {
+    let name = ob.id_name();
+    let Some(lib) = ob.follow("id.lib") else {
+        return name.to_owned();
+    };
+    let path = if lib.field("filepath").is_some() { "filepath" } else { "name" };
+    format!("{name} ({})", lib.string(path))
+}
+
 pub fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTreeMap<String, Vec<String>> {
+    memberships(file, root_old, |ob| ob.id_name().to_owned())
+}
+
+fn memberships(
+    file: &ba_blend::Blend<'_>,
+    root_old: u64,
+    name: impl Fn(ba_blend::Value<'_>) -> String,
+) -> BTreeMap<String, Vec<String>> {
     let mut by_object = BTreeMap::<String, Vec<String>>::new();
     let mut seen = BTreeSet::new();
     let mut stack = Vec::new();
@@ -327,7 +344,7 @@ pub fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTre
         for item in col.list("gobject") {
             if let Some(ob) = item.follow("ob") {
                 by_object
-                    .entry(ob.id_name().to_owned())
+                    .entry(name(ob))
                     .or_default()
                     .push(col_name.clone());
             }
@@ -342,15 +359,59 @@ pub fn collection_memberships(file: &ba_blend::Blend<'_>, root_old: u64) -> BTre
     by_object
 }
 
+fn check_fluid_proxies(file: &ba_blend::Blend<'_>, scene: ba_blend::Value<'_>) -> Result<(), String> {
+    let proxies: BTreeSet<u64> = file.ids("OB").filter(|ob| {
+        ob.follow("id.properties").is_some_and(|props| {
+            props.list("data.group").any(|prop| {
+                super::source::CACHE_PATH_KEYS.contains(&prop.string("name"))
+                    && prop.data("data.pointer").and_then(|bytes| bytes.first())
+                        .is_some_and(|&byte| byte != 0)
+            })
+        })
+    }).map(|ob| ob.old()).collect();
+    if proxies.is_empty() {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![scene.ptr("master_collection")];
+    while let Some(old) = stack.pop() {
+        if old == 0 || !seen.insert(old) {
+            continue;
+        }
+        let Some(id) = file.get(old) else { continue };
+        match id.ty() {
+            "Collection" => {
+                stack.extend(id.list("gobject").map(|member| member.ptr("ob")));
+                stack.extend(id.list("children").map(|child| child.ptr("collection")));
+            }
+            "Object" => {
+                if proxies.contains(&old) {
+                    return Err(format!("unbound fluid proxy '{}'", id.id_name()));
+                }
+                if let Some(ob) = file.object(old) {
+                    stack.push(ob.instance_collection);
+                    stack.extend(ob.modifiers.iter().filter(|m| m.show_viewport).filter_map(|m| m.target));
+                }
+                stack.extend(id.list("modifiers")
+                    .filter(|modifier| modifier.int("modifier.mode") & 1 != 0)
+                    .map(|modifier| modifier.ptr("collection")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn capture_after(
     engine: &NativeEngine,
     previous: Option<&Snapshot>,
     epoch: u64,
 ) -> Result<Snapshot, String> {
-    let graph = engine.snapshot();
     let file = engine.document();
     let scene_handle = engine.active_scene().map_err(|e| e.to_string())?;
     let scene = engine.value(scene_handle).map_err(|e| e.to_string())?;
+    check_fluid_proxies(file, scene)?;
+    let (graph, polygons) = engine.viewport_geometry().map_err(|e| e.to_string())?;
 
     let frame = scene.int("r.cfra") as i32;
     let frame_start = scene.int("r.sfra") as i32;
@@ -375,32 +436,21 @@ fn capture_after(
 
     let active_camera_name = scene
         .follow("camera")
-        .map(|c| c.id_name().to_owned())
+        .map(object_label)
         .filter(|s| !s.is_empty());
 
-    let mut entity_transforms = BTreeMap::<String, Mat4>::new();
-    for entity in ba_core::scene::entities(&graph) {
-        if let Some(raw) = graph.bytes(entity.name)
-            && let Some(name) = decode_entity_name(raw)
-        {
-            entity_transforms.insert(name, affine_to_mat4(&entity.transform));
-        }
-    }
-
     let mut out = Snapshot::default();
-    let mut membership = collection_memberships(file, scene.ptr("master_collection"));
+    let mut membership = memberships(file, scene.ptr("master_collection"), object_label);
     let mut entries = Vec::new();
-    let mut scene_objects = BTreeMap::new();
     for ob in file.ids("OB") {
-        let name = ob.id_name().to_owned();
+        let name = object_label(ob);
         if !membership.contains_key(&name) {
             continue;
         }
         let kind = ObjectType::from_raw(ob.int("type") as i16)
             .as_str()
             .to_owned();
-        entries.push((ob.old(), kind, name.clone()));
-        scene_objects.insert(name, ob.old());
+        entries.push((ob.old(), kind, name));
     }
     if entries.len() > 32_768 {
         return Err("too many objects".into());
@@ -415,7 +465,7 @@ fn capture_after(
                 .all(|(row, (_, kind, name))| row["name"] == *name && row["object_type"] == *kind)
     });
 
-    out.local_animation = true;
+    out.local_animation = !engine.has_foreign_modifier_animation();
     out.outliner = if let Some(old) = previous {
         old.outliner.clone()
     } else {
@@ -424,7 +474,7 @@ fn capture_after(
             let parent = file
                 .get(addr)
                 .and_then(|ob| ob.follow("parent"))
-                .map(|p| p.id_name().to_owned());
+                .map(object_label);
             let collections = membership.remove(name).unwrap_or_default();
             rows.push(json!({
                 "name": name,
@@ -436,9 +486,9 @@ fn capture_after(
         Arc::new(rows)
     };
 
-    let world_for = |addr: u64, name: &str| -> Mat4 {
-        if let Some(&m) = entity_transforms.get(name) {
-            return m;
+    let world_for = |addr: u64| -> Mat4 {
+        if let Some(entity) = graph.entity(engine.object_entity_key(addr)) {
+            return affine_to_mat4(&entity.transform);
         }
         file.object_world(addr)
             .map(|m| Mat4::from_cols_array_2d(&m))
@@ -456,7 +506,7 @@ fn capture_after(
         let Some(data) = ob.follow("data") else {
             continue;
         };
-        let world = world_for(addr, name);
+        let world = world_for(addr);
         let eval = eval_cameras.get(name.as_str());
         let lens = f64::from(eval.map_or_else(|| data.float("lens"), |c| c.lens_mm)).max(1.0);
         let sensor_w =
@@ -501,8 +551,7 @@ fn capture_after(
     });
 
     let evaluated = ba_core::dom::eval::evaluated_meshes(&graph).map_err(|e| e.to_string())?;
-    let eval_by_name: BTreeMap<&str, &ba_core::dom::eval::EvaluatedMesh> =
-        evaluated.iter().map(|m| (m.name.as_str(), m)).collect();
+    let eval_by_entity: BTreeMap<_, _> = evaluated.iter().map(|m| (m.entity, m)).collect();
     let mut by_geometry = BTreeMap::<[u8; 16], String>::new();
     let mut total = 0usize;
 
@@ -523,13 +572,13 @@ fn capture_after(
         if matches!(ob.int("dt"), 1 | 2) {
             continue;
         }
-        let Some(&mesh) = eval_by_name.get(name.as_str()) else {
+        let Some(&mesh) = eval_by_entity.get(&engine.object_entity_key(addr)) else {
             continue;
         };
         if mesh.visibility == 0 || mesh.positions.is_empty() || mesh.triangles.is_empty() {
             continue;
         }
-        let stamp = rigid_mesh(ob).then_some(RigidStamp {
+        let stamp = (out.local_animation && rigid_mesh(ob)).then_some(RigidStamp {
             epoch,
             geometry: mesh.geometry,
             vertices: mesh.positions.len(),
@@ -570,7 +619,8 @@ fn capture_after(
             by_geometry.insert(mesh.geometry, hash.clone());
             hash
         };
-        let poly_count = mesh.triangles.len();
+        let poly_count = polygons.get(&mesh.geometry)
+            .map_or(mesh.triangles.len(), |mesh| mesh.face_offsets.len().saturating_sub(1));
         if let Some(stamp) = stamp {
             out.rigid.insert(name.clone(), stamp);
         }

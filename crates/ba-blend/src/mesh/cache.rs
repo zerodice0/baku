@@ -266,13 +266,10 @@ pub fn pc2_positions(
 }
 
 fn zstd_decode(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
-    let mut stream = ruzstd::decoding::StreamingDecoder::new(input).ok()?;
-    let mut out = Vec::new();
-
-    (&mut stream)
-        .take((out_len as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .ok()?;
+    if !input.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return None;
+    }
+    let out = crate::compression::read(input, out_len).ok()?;
     (out.len() == out_len).then_some(out)
 }
 
@@ -415,425 +412,39 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
     Some(positions)
 }
 
-// ---------------------------------------------------------------------------
-// Alembic Ogawa reader (bounded polymesh positions)
-// ---------------------------------------------------------------------------
-
-struct TimeSampling {
-    tpc: f64,
-    times: Vec<f64>,
-}
-
-impl TimeSampling {
-    fn sample_time(&self, index: usize) -> Option<f64> {
-        if self.times.is_empty() {
-            return None;
-        }
-        if !(self.tpc > 0.0 && self.tpc < 1.0e300) {
-            return self.times.get(index).copied();
-        }
-        let cycle = self.times.len();
-        let q = index / cycle;
-        let k = index % cycle;
-        Some(self.times[k] + q as f64 * self.tpc)
-    }
-}
-
-struct Abc<'a> {
-    data: &'a [u8],
-    top: usize,
-    times: Vec<TimeSampling>,
-}
-
-fn read_u64(data: &[u8], pos: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        data.get(pos..pos.checked_add(8)?)?.try_into().ok()?,
-    ))
-}
-
-fn read_u32(data: &[u8], pos: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        data.get(pos..pos.checked_add(4)?)?.try_into().ok()?,
-    ))
-}
-
-fn read_f64(data: &[u8], pos: usize) -> Option<f64> {
-    Some(f64::from_le_bytes(
-        data.get(pos..pos.checked_add(8)?)?.try_into().ok()?,
-    ))
-}
-
-fn group_count(data: &[u8], group: usize) -> Option<u64> {
-    if group == 0 {
-        return Some(0);
-    }
-    let n = read_u64(data, group)?;
-    // Validate the complete handle array up front.
-    let bytes = usize::try_from(n.checked_mul(8)?).ok()?;
-    data.get(group.checked_add(8)?..group.checked_add(8)?.checked_add(bytes)?)?;
-    Some(n)
-}
-
-fn child_handle(data: &[u8], group: usize, index: usize) -> Option<u64> {
-    let n = group_count(data, group)? as usize;
-    if index >= n {
+/// Decode a Blender rigid-body `.bphys` (position and WXYZ rotation channels).
+pub fn parse_rigid_bphys(data: &[u8], expected: usize) -> Option<Vec<([f32; 3], [f32; 4])>> {
+    if data.get(..8)? != b"BPHYSICS" || expected == 0 || expected > 4096 {
         return None;
     }
-    read_u64(data, group + 8 + index * 8)
-}
-
-fn is_data_handle(handle: u64) -> bool {
-    handle & (1 << 63) != 0
-}
-
-fn group_child(data: &[u8], group: usize, index: usize) -> Option<usize> {
-    let handle = child_handle(data, group, index)?;
-    if handle == 0 || is_data_handle(handle) {
+    let [kind, count, mask] = data.get(8..20)?.as_chunks::<4>().0 else {
         return None;
-    }
-    let pos = usize::try_from(handle).ok()?;
-    read_u64(data, pos)?;
-    Some(pos)
-}
-
-fn data_child(data: &[u8], group: usize, index: usize) -> Option<&[u8]> {
-    let handle = child_handle(data, group, index)?;
-    if !is_data_handle(handle) {
-        return None;
-    }
-    let pos = usize::try_from(handle & 0x7fff_ffff_ffff_ffff).ok()?;
-    if pos == 0 {
-        return Some(&[]);
-    }
-    let len = usize::try_from(read_u64(data, pos)?).ok()?;
-    data.get(pos.checked_add(8)?..pos.checked_add(8)?.checked_add(len)?)
-}
-
-fn read_hint(buf: &[u8], pos: &mut usize, hint: u32) -> Option<u32> {
-    let value = match hint {
-        0 => *buf.get(*pos)? as u32,
-        1 => u32::from(u16::from_le_bytes(
-            buf.get(*pos..*pos + 2)?.try_into().ok()?,
-        )),
-        _ => read_u32(buf, *pos)?,
     };
-    *pos += match hint {
-        0 => 1,
-        1 => 2,
-        _ => 4,
+    let (kind, count, mask) = (u32::from_le_bytes(*kind), u32::from_le_bytes(*count), u32::from_le_bytes(*mask));
+    if kind & !(1 << 16) != 6 || count as usize != expected || mask != 10 {
+        return None;
+    }
+    let unpack = |position: &[u8], rotation: &[u8]| {
+        let p = std::array::from_fn(|i| f32::from_le_bytes(position.as_chunks::<4>().0[i]));
+        let q = std::array::from_fn(|i| f32::from_le_bytes(rotation.as_chunks::<4>().0[i]));
+        (p.iter().chain(&q).all(|x| x.is_finite())).then_some((p, q))
     };
-    Some(value)
-}
-
-struct PropertyHeader {
-    ptype: u32,
-    pod: u32,
-    extent: u32,
-    samples: usize,
-    changes: Option<(usize, usize)>,
-    time_sampling: usize,
-    name: String,
-}
-
-fn parse_property_headers(buf: &[u8]) -> Option<Vec<PropertyHeader>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let info = read_u32(buf, pos)?;
-        pos += 4;
-        let ptype = info & 3;
-        let hint = (info & 0xc) >> 2;
-        let mut out_header = PropertyHeader {
-            ptype,
-            pod: 0,
-            extent: 0,
-            samples: 0,
-            changes: None,
-            time_sampling: 0,
-            name: String::new(),
-        };
-        if ptype != 0 {
-            out_header.pod = (info & 0xf0) >> 4;
-            out_header.extent = (info & 0xff000) >> 12;
-            out_header.samples = read_hint(buf, &mut pos, hint)? as usize;
-            if info & 0x200 != 0 {
-                let first = read_hint(buf, &mut pos, hint)? as usize;
-                let last = read_hint(buf, &mut pos, hint)? as usize;
-                if first > last || last >= out_header.samples {
-                    return None;
-                }
-                out_header.changes = Some((first, last));
-            }
-            if info & 0x800 != 0 {
-                out_header.changes = Some((0, 0));
-            }
-            if info & 0x100 != 0 {
-                out_header.time_sampling = read_hint(buf, &mut pos, hint)? as usize;
-            }
-        }
-        let name_len = read_hint(buf, &mut pos, hint)? as usize;
-        let name = std::str::from_utf8(buf.get(pos..pos.checked_add(name_len)?)?).ok()?;
-        pos += name_len;
-        out_header.name = name.to_string();
-        let meta = (info >> 20) & 0xff;
-        if meta == 0xff {
-            let meta_len = read_hint(buf, &mut pos, hint)? as usize;
-            pos = pos.checked_add(meta_len)?;
-            if pos > buf.len() {
-                return None;
-            }
-        }
-        out.push(out_header);
-    }
-    Some(out)
-}
-
-fn property_group(data: &[u8], group: usize) -> Option<Vec<PropertyHeader>> {
-    let n = group_count(data, group)? as usize;
-    if n == 0 {
-        return None;
-    }
-    let last = child_handle(data, group, n - 1)?;
-    if !is_data_handle(last) {
-        return None;
-    }
-    let headers = parse_property_headers(data_child(data, group, n - 1)?)?;
-    if headers.len() + 1 != n {
-        return None;
-    }
-    Some(headers)
-}
-
-fn find_child_group(data: &[u8], group: usize, name: &str) -> Option<usize> {
-    let n = group_count(data, group)? as usize;
-    if n == 0 {
-        return None;
-    }
-    let last = child_handle(data, group, n - 1)?;
-    if !is_data_handle(last) {
-        return None;
-    }
-    let buf = data_child(data, group, n - 1)?;
-    if buf.len() <= 32 {
-        return None;
-    }
-    let headers = &buf[..buf.len() - 32];
-    let mut pos = 0usize;
-    let mut child = 0usize;
-    while pos < headers.len() {
-        let name_len = read_u32(headers, pos)? as usize;
-        pos += 4;
-        let child_name = std::str::from_utf8(headers.get(pos..pos.checked_add(name_len)?)?).ok()?;
-        pos += name_len;
-        let meta = *headers.get(pos)?;
-        pos += 1;
-        if meta == 0xff {
-            let meta_len = read_u32(headers, pos)? as usize;
-            pos += 4;
-            pos = pos.checked_add(meta_len)?;
-            if pos > headers.len() {
-                return None;
-            }
-        }
-        if child_name == name {
-            return group_child(data, group, child + 1);
-        }
-        child += 1;
-    }
-    None
-}
-
-fn find_object(data: &[u8], top: usize, path: &str) -> Option<usize> {
-    let mut current = top;
-    for part in path.split('/').filter(|p| !p.is_empty()) {
-        current = find_child_group(data, current, part)?;
-    }
-    Some(current)
-}
-
-impl<'a> Abc<'a> {
-    fn new(data: &'a [u8]) -> Option<Self> {
-        if data.len() < 16 || &data[0..5] != b"Ogawa" {
+    if kind & (1 << 16) != 0 {
+        let mut offset = 20;
+        let locations = read_bphys_field(data, &mut offset, expected, 12, true)?;
+        let rotations = read_bphys_field(data, &mut offset, expected, 16, true)?;
+        if offset != data.len() {
             return None;
         }
-        let root = usize::try_from(read_u64(data, 8)?).ok()?;
-        let count = group_count(data, root)?;
-        if count < 6 {
+        locations.chunks_exact(12).zip(rotations.chunks_exact(16))
+            .map(|(p, q)| unpack(p, q)).collect()
+    } else {
+        let bytes = data.get(20..)?;
+        if bytes.len() != expected * 28 {
             return None;
         }
-        let top = group_child(data, root, 2)?;
-        let time_data = data_child(data, root, 4)?;
-        let mut times = Vec::new();
-        let mut pos = 0usize;
-        while pos < time_data.len() {
-            let _max = read_u32(time_data, pos)?;
-            pos += 4;
-            let tpc = read_f64(time_data, pos)?;
-            pos += 8;
-            let num = read_u32(time_data, pos)? as usize;
-            pos += 4;
-            let bytes = num.checked_mul(8)?;
-            time_data.get(pos..pos.checked_add(bytes)?)?;
-            let mut samples = Vec::with_capacity(num);
-            for i in 0..num {
-                samples.push(read_f64(time_data, pos + i * 8)?);
-            }
-            pos += bytes;
-            times.push(TimeSampling {
-                tpc,
-                times: samples,
-            });
-        }
-        if times.is_empty() {
-            return None;
-        }
-        Some(Self { data, top, times })
+        bytes.chunks_exact(28).map(|chunk| unpack(&chunk[..12], &chunk[12..])).collect()
     }
-
-    fn array_sample(
-        &self,
-        group: usize,
-        header: &PropertyHeader,
-        index: usize,
-    ) -> Option<Vec<f32>> {
-        if header.ptype != 2 || header.pod != 10 || header.extent == 0 {
-            return None;
-        }
-        let index = match header.changes {
-            Some((first, last)) if index < first || last == 0 => 0,
-            Some((first, last)) => index.min(last).checked_sub(first)?.checked_add(1)?,
-            None => index,
-        };
-        let sample = data_child(self.data, group, index.checked_mul(2)?)?;
-        let dims = data_child(self.data, group, index.checked_mul(2)?.checked_add(1)?)?;
-        if sample.len() < 16 {
-            return None;
-        }
-        let extent = header.extent as usize;
-        let count = if dims.len() >= 8 {
-            let rank = dims.len() / 8;
-            if !dims.len().is_multiple_of(8) {
-                return None;
-            }
-            let mut count = 1u64;
-            for i in 0..rank {
-                count = count.checked_mul(read_u64(dims, i * 8)?)?;
-            }
-            usize::try_from(count).ok()?
-        } else {
-            (sample.len() - 16) / (4 * extent)
-        };
-        let values = count.checked_mul(extent)?;
-        if sample.len() < 16usize.checked_add(values.checked_mul(4)?)? {
-            return None;
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(values).ok()?;
-        for i in 0..values {
-            out.push(read_f32_at(sample, 16 + i * 4, false)?);
-        }
-        Some(out)
-    }
-
-    fn positions_at(
-        &self,
-        group: usize,
-        header: &PropertyHeader,
-        time: f64,
-        interpolate: bool,
-    ) -> Option<Vec<[f32; 3]>> {
-        if header.samples == 0 || header.extent != 3 {
-            return None;
-        }
-        let sampling = self.times.get(header.time_sampling)?;
-        let n = header.samples;
-        let last = n - 1;
-        let (floor, ceil, weight) = if n == 1 {
-            (0, 0, 0.0)
-        } else {
-            let t0 = sampling.sample_time(0)?;
-            let tlast = sampling.sample_time(last)?;
-            if time <= t0 {
-                (0, 0, 0.0)
-            } else if time >= tlast {
-                (last, last, 0.0)
-            } else {
-                let mut lo = 0usize;
-                let mut hi = last;
-                while hi - lo > 1 {
-                    let mid = lo + (hi - lo) / 2;
-                    if sampling.sample_time(mid)? <= time {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let tf = sampling.sample_time(lo)?;
-                let tc = sampling.sample_time(hi)?;
-                if (time - tf).abs() < 0.0001 {
-                    (lo, lo, 0.0)
-                } else if (time - tc).abs() < 0.0001 {
-                    (hi, hi, 0.0)
-                } else if tc > tf {
-                    (lo, hi, (time - tf) / (tc - tf))
-                } else {
-                    (lo, lo, 0.0)
-                }
-            }
-        };
-        let first = self.array_sample(group, header, floor)?;
-        let second = if interpolate && ceil != floor {
-            self.array_sample(group, header, ceil)
-                .filter(|second| second.len() == first.len())
-        } else {
-            None
-        };
-        let mut points: Vec<[f32; 3]> = if let Some(second) = second {
-            first
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(second.as_chunks::<3>().0)
-                .map(|(a, b)| {
-                    [
-                        a[0] + (b[0] - a[0]) * weight as f32,
-                        a[1] + (b[1] - a[1]) * weight as f32,
-                        a[2] + (b[2] - a[2]) * weight as f32,
-                    ]
-                })
-                .collect()
-        } else {
-            first.as_chunks::<3>().0.to_vec()
-        };
-        // Alembic is Y-up; Blender converts to Z-up.
-        for p in &mut points {
-            *p = [p[0], -p[2], p[1]];
-        }
-        Some(points)
-    }
-}
-
-/// Read cached PolyMesh \"P\" positions from an Ogawa Alembic archive at `time`.
-pub fn alembic_positions(
-    data: &[u8],
-    object_path: &str,
-    time: f64,
-    interpolate: bool,
-) -> Option<Vec<[f32; 3]>> {
-    if !time.is_finite() {
-        return None;
-    }
-    let abc = Abc::new(data)?;
-    let object = find_object(abc.data, abc.top, object_path)?;
-    let props_group = group_child(abc.data, object, 0)?;
-    let props = property_group(abc.data, props_group)?;
-    let geom_index = props.iter().position(|p| p.name == ".geom")?;
-    let geom_group = group_child(abc.data, props_group, geom_index)?;
-    let geom_props = property_group(abc.data, geom_group)?;
-    let p_index = geom_props.iter().rposition(|p| p.name == "P")?;
-    let p_header = &geom_props[p_index];
-    let p_group = group_child(abc.data, geom_group, p_index)?;
-    abc.positions_at(p_group, p_header, time, interpolate)
 }
 
 /// Axis conversion matrix for MeshCache forward/up axes (source to Y/Z).

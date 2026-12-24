@@ -1,0 +1,901 @@
+//! Blender's legacy curves, surfaces and text share the same Curve ID schema.
+use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+use ba_blend::{Endian, Value as Record};
+use glam::Vec3;
+use serde_json::{Value, json};
+
+const FONT: i64 = 4;
+const BEZIER: i64 = 1;
+const NURBS: i64 = 4;
+const MAX_POINTS: usize = 100_000;
+const TYPES: &[&str] = &["POLY", "BEZIER", "", "", "NURBS"];
+const HANDLES: &[&str] = &["FREE", "AUTO", "VECTOR", "ALIGNED"];
+
+pub(super) fn object_type(curve: Record<'_>) -> i64 {
+    match curve
+        .field("ob_type")
+        .or_else(|| curve.field("type"))
+        .map(|v| v.int(""))
+    {
+        Some(t @ (2 | 3 | 4)) => t,
+        _ => 2,
+    }
+}
+
+// Blender keeps the historical names in saved SDNA for these renamed members.
+fn saved_field(v: Record<'_>, saved: &'static str, current: &'static str) -> &'static str {
+    if v.field(saved).is_some() {
+        saved
+    } else {
+        current
+    }
+}
+
+pub(super) fn init_curve(e: &mut Edit<'_>, key: Key, kind: i64) -> Result<()> {
+    let dna = e.file.dna();
+    let schema = dna
+        .find("Curve")
+        .ok_or_else(|| ShimError::missing("Curve schema"))?;
+    let field = |saved: &'static str, current: &'static str| {
+        if dna.field(schema, saved).is_some() {
+            saved
+        } else {
+            current
+        }
+    };
+    let typ = field("type", "ob_type");
+    let tex_flag = field("texflag", "texspace_flag");
+    let tex_size = field("size", "texspace_size");
+    let offset = field("width", "offset");
+    e.int(key, typ, kind)?;
+    for (field, n) in [
+        (
+            "flag",
+            (1 << 6) | (1 << 12) | if kind == FONT { (1 << 1) | (1 << 2) } else { 0 },
+        ),
+        ("pathlen", 100),
+        ("bevresol", 4),
+        ("resolu", 12),
+        ("resolv", 12),
+        ("actnu", -1),
+        ("actvert", -1),
+        ("twist_mode", 3),
+    ] {
+        e.int(key, field, n)?;
+    }
+    e.int(key, tex_flag, 1)?;
+    e.floats(key, tex_size, &[1.; 3])?;
+    for (field, n) in [
+        ("spacing", 1.),
+        ("linedist", 1.),
+        ("fsize", 1.),
+        ("wordspace", 1.),
+        (offset, 1.),
+        ("smallcaps_scale", 0.75),
+        ("ulheight", 0.05),
+        ("bevfac2", 1.),
+    ] {
+        e.floats(key, field, &[n])?;
+    }
+    if kind == FONT {
+        let (font, users) = if let Some(font) = e.file.ids("VF").find(|v| {
+            matches!(v.string("filepath"), "<builtin>" | ".Bfont")
+                || matches!(v.string("name"), "<builtin>" | ".Bfont")
+        }) {
+            (Key::id(font.old()), font.int("id.us"))
+        } else {
+            let font = e.add_id(Kind::Font, "Bfont Regular")?;
+            super::media::write_path_in_edit(e, font, font.old, "VFont", "<builtin>")?;
+            (font, 0)
+        };
+        e.int(font, "id.us", users + 4)?;
+        for field in ["vfont", "vfontb", "vfonti", "vfontbi"] {
+            e.ptr(key, field, font.old)?;
+        }
+        let boxes = e.add(key.old, "TextBox", 1)?;
+        e.ptr(key, "tb", boxes.old)?;
+        e.int(key, "totbox", 1)?;
+        e.int(key, "actbox", 1)?;
+        write_body(e, key, "Text")?;
+    }
+    Ok(())
+}
+
+fn write_body(e: &mut Edit<'_>, key: Key, body: &str) -> Result<()> {
+    if body.contains('\0') || body.len() > 4 * 1024 * 1024 {
+        return Err(ShimError::value("invalid text body"));
+    }
+    let old = e.value(key).ok();
+    let old_string = old.map_or(0, |v| v.ptr("str"));
+    let old_info = old.map_or(0, |v| v.ptr("strinfo"));
+    let schema = e
+        .file
+        .dna()
+        .find("Curve")
+        .ok_or_else(|| ShimError::missing("Curve schema"))?;
+    let char_len = if e.file.dna().field(schema, "len_char32").is_some() {
+        "len_char32"
+    } else {
+        "len_wchar"
+    };
+    let mut bytes = body.as_bytes().to_vec();
+    bytes.push(0);
+    let count = body.chars().count();
+    let string = e.raw(key.old, &bytes)?;
+    let info = e.add(key.old, "CharInfo", count + 1)?;
+    e.ptr(key, "str", string.old)?;
+    e.ptr(key, "strinfo", info.old)?;
+    e.int(key, "len", body.len() as i64)?;
+    e.int(key, char_len, count as i64)?;
+    e.int(key, "pos", count as i64)?;
+    for old in [old_string, old_info] {
+        if old != 0 {
+            e.delete(Key::data(key.old, old))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Bool(&'static str, i64),
+    Int(&'static str, i64, i64),
+    Float(&'static str, f32, f32),
+    Enum(&'static str, &'static [&'static str]),
+    Count(&'static str),
+}
+
+fn property(record: Record<'_>, name: &str) -> Option<Field> {
+    use Field::*;
+    let kind = record.ty();
+    let font = kind == "Curve" && object_type(record) == FONT;
+    Some(match (kind, name) {
+        ("Curve", "resolution_u") => Int("resolu", 1, 1024),
+        ("Curve", "resolution_v") => Int("resolv", 1, 1024),
+        ("Curve", "render_resolution_u") => Int("resolu_ren", 0, 1024),
+        ("Curve", "render_resolution_v") => Int("resolv_ren", 0, 1024),
+        ("Curve", "bevel_resolution") => Int("bevresol", 0, 32),
+        ("Curve", "bevel_depth") => {
+            Float(saved_field(record, "ext2", "bevel_radius"), 0., f32::MAX)
+        }
+        ("Curve", "extrude") => Float(saved_field(record, "ext1", "extrude"), 0., f32::MAX),
+        ("Curve", "twist_mode") => Enum("twist_mode", &["Z_UP", "", "", "MINIMUM", "TANGENT"]),
+        ("Curve", "bevel_factor_start") => Float("bevfac1", 0., 1.),
+        ("Curve", "bevel_factor_end") => Float("bevfac2", 0., 1.),
+        ("Curve", "use_fill_caps") => Bool("flag", 1 << 14),
+        ("Curve", "use_path") => Bool("flag", 1 << 3),
+        ("Curve", "path_duration") => Int("pathlen", 1, i32::MAX as i64),
+        ("Curve", "eval_time") => Float("ctime", -f32::MAX, f32::MAX),
+        ("Curve", "size") if font => Float("fsize", 0.0001, f32::MAX),
+        ("Curve", "space_character") if font => Float("spacing", 0., 10.),
+        ("Curve", "space_word") if font => Float("wordspace", 0., 10.),
+        ("Curve", "space_line") if font => Float("linedist", 0., 10.),
+        ("Curve", "shear") if font => Float("shear", -1., 1.),
+        ("Curve", "offset_x") if font => Float("xof", -f32::MAX, f32::MAX),
+        ("Curve", "offset_y") if font => Float("yof", -f32::MAX, f32::MAX),
+        ("Curve", "align_x") if font => Enum(
+            "spacemode",
+            &["LEFT", "CENTER", "RIGHT", "JUSTIFY", "FLUSH"],
+        ),
+        ("Curve", "align_y") if font => Enum(
+            "align_y",
+            &["TOP_BASELINE", "TOP", "CENTER", "BOTTOM", "BOTTOM_BASELINE"],
+        ),
+        ("Nurb", "type") => Enum("type", TYPES),
+        ("Nurb", "point_count_u") => Count("pntsu"),
+        ("Nurb", "point_count_v") => Count("pntsv"),
+        ("Nurb", "material_index") => Int("mat_nr", 0, i16::MAX as i64),
+        ("Nurb", "resolution_u") => Int("resolu", 1, 1024),
+        ("Nurb", "resolution_v") => Int("resolv", 1, 1024),
+        ("Nurb", "order_u") => Int("orderu", 2, 64),
+        ("Nurb", "order_v") => Int("orderv", 2, 64),
+        ("Nurb", "use_smooth") => Bool("flag", 1),
+        ("Nurb", "use_cyclic_u") => Bool("flagu", 1),
+        ("Nurb", "use_cyclic_v") => Bool("flagv", 1),
+        ("Nurb", "use_endpoint_u") => Bool("flagu", 2),
+        ("Nurb", "use_endpoint_v") => Bool("flagv", 2),
+        ("Nurb", "use_bezier_u") => Bool("flagu", 4),
+        ("Nurb", "use_bezier_v") => Bool("flagv", 4),
+        _ => return None,
+    })
+}
+
+pub(super) fn get(v: Record<'_>, name: &str) -> Option<Value> {
+    Some(match (v.ty(), name) {
+        ("Curve", "dimensions") => json!(if v.int("flag") & 1 != 0 { "3D" } else { "2D" }),
+        ("Curve", "offset") => json!(v.float(saved_field(v, "width", "offset")) - 1.),
+        ("Curve", "fill_mode") => {
+            let options = if v.int("flag") & 1 != 0 {
+                ["FULL", "FRONT", "BACK", "HALF"]
+            } else {
+                ["NONE", "FRONT", "BACK", "BOTH"]
+            };
+            json!(options[((v.int("flag") >> 1) & 3) as usize])
+        }
+        ("Curve", "body") if object_type(v) == FONT => {
+            let body = v.data("str").unwrap_or_default();
+            let len = (v.int("len").max(0) as usize).min(body.len());
+            json!(String::from_utf8_lossy(&body[..len]))
+        }
+        _ => match property(v, name)? {
+            Field::Bool(f, mask) => json!(v.int(f) & mask != 0),
+            Field::Int(f, ..) | Field::Count(f) => json!(v.int(f)),
+            Field::Float(f, ..) => json!(v.float(f)),
+            Field::Enum(f, options) => json!(options.get(v.int(f) as usize).copied().unwrap_or("")),
+        },
+    })
+}
+
+fn enum_code(options: &[&str], value: &str) -> Result<i64> {
+    options
+        .iter()
+        .position(|s| !s.is_empty() && *s == value)
+        .map(|i| i as i64)
+        .ok_or_else(|| ShimError::value(format!("invalid curve enum value {value:?}")))
+}
+
+// Unlike Edit::value, field bytes include earlier writes in this transaction.
+fn staged_uint(e: &mut Edit<'_>, key: Key, field: &str) -> Result<u64> {
+    let endian = e.file.header().endian;
+    let bytes = e.field(key, field)?;
+    Ok(match endian {
+        Endian::Little => bytes.iter().rev().fold(0, |n, &b| (n << 8) | u64::from(b)),
+        Endian::Big => bytes.iter().fold(0, |n, &b| (n << 8) | u64::from(b)),
+    })
+}
+
+fn recalc_knots(e: &mut Edit<'_>, key: Key, dim: &str) -> Result<()> {
+    let (count, order, flag, ptr) = if dim == "u" {
+        ("pntsu", "orderu", "flagu", "knotsu")
+    } else {
+        ("pntsv", "orderv", "flagv", "knotsv")
+    };
+    let old = staged_uint(e, key, ptr)?;
+    let knots = if staged_uint(e, key, "type")? == NURBS as u64 {
+        ba_blend::curves::legacy_spline_knots(
+            staged_uint(e, key, count)? as usize,
+            staged_uint(e, key, order)? as i32,
+            staged_uint(e, key, flag)? as i64,
+        )
+    } else {
+        None
+    };
+    let new = if let Some(knots) = knots {
+        let endian = e.file.header().endian;
+        let data: Vec<_> = knots
+            .into_iter()
+            .flat_map(|v| floats_bytes(v, endian))
+            .collect();
+        e.raw(key.owner, &data)?.old
+    } else {
+        0
+    };
+    e.ptr(key, ptr, new)?;
+    if old != 0 {
+        e.delete(Key::data(key.owner, old))?;
+    }
+    Ok(())
+}
+
+pub(super) fn set(engine: &mut NativeEngine, h: Handle, name: &str, value: &Value) -> Result<bool> {
+    let v = engine.value(h)?;
+    let str_value = || {
+        value
+            .as_str()
+            .ok_or_else(|| ShimError::value("expected a string"))
+    };
+    let bool_value = || {
+        value
+            .as_bool()
+            .ok_or_else(|| ShimError::value("expected a boolean"))
+    };
+    if v.ty() == "Curve" {
+        match name {
+            "body" if object_type(v) == FONT => {
+                engine.edit(|e| write_body(e, h.key, str_value()?))?;
+                return Ok(true);
+            }
+            "offset" => {
+                let n = value
+                    .as_f64()
+                    .ok_or_else(|| ShimError::value("expected a number"))?
+                    as f32;
+                let field = saved_field(v, "width", "offset");
+                engine.edit(|e| e.floats(h.key, field, &[n + 1.]))?;
+                return Ok(true);
+            }
+            "fill_mode" => {
+                let flag = v.int("flag");
+                let options = if flag & 1 != 0 {
+                    ["FULL", "FRONT", "BACK", "HALF"]
+                } else {
+                    ["NONE", "FRONT", "BACK", "BOTH"]
+                };
+                let bits = enum_code(&options, str_value()?)? << 1;
+                engine.edit(|e| e.int(h.key, "flag", (flag & !6) | bits))?;
+                return Ok(true);
+            }
+            "dimensions" => {
+                let bit = enum_code(&["2D", "3D"], str_value()?)?;
+                let flag = v.int("flag");
+                engine.edit(|e| e.int(h.key, "flag", (flag & !1) | bit))?;
+                return Ok(true);
+            }
+            _ => (),
+        }
+    }
+    let Some(field) = property(v, name) else {
+        return Ok(false);
+    };
+    let nurb = v.ty() == "Nurb";
+    let key = h.key;
+    engine.edit(|e| {
+        match field {
+            Field::Count(_) => return Err(ShimError::read_only(name)),
+            Field::Bool(f, mask) => {
+                let old = e.value(key)?.int(f);
+                e.int(key, f, (old & !mask) | if bool_value()? { mask } else { 0 })?;
+                if nurb {
+                    match f {
+                        "flagu" => {
+                            recalc_knots(e, key, "u")?;
+                            recalc_handles(e, key)?;
+                        }
+                        "flagv" => recalc_knots(e, key, "v")?,
+                        _ => (),
+                    }
+                }
+            }
+            Field::Int(f, min, max) => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("expected an integer"))?;
+                let knot_dir = match f {
+                    "orderu" => Some(("u", "pntsu")),
+                    "orderv" => Some(("v", "pntsv")),
+                    _ => None,
+                };
+                let mut n = n.clamp(min, max);
+                if let Some((_, count)) = knot_dir {
+                    n = n.min(staged_uint(e, key, count)? as i64);
+                }
+                e.int(key, f, n)?;
+                if let Some((dir, _)) = knot_dir {
+                    recalc_knots(e, key, dir)?;
+                }
+            }
+            Field::Float(f, min, max) => {
+                let n = value
+                    .as_f64()
+                    .ok_or_else(|| ShimError::value("expected a number"))?
+                    as f32;
+                e.floats(key, f, &[n.clamp(min, max)])?;
+            }
+            Field::Enum(f, options) => {
+                let n = enum_code(options, str_value()?)?;
+                if nurb && f == "type" {
+                    convert_spline(e, key, n)?;
+                } else {
+                    e.int(key, f, n)?;
+                }
+            }
+        }
+        if !nurb && matches!(name, "resolution_u" | "resolution_v") {
+            let f = if name == "resolution_u" {
+                "resolu"
+            } else {
+                "resolv"
+            };
+            let res = staged_uint(e, key, f)? as i64;
+            let splines: Vec<_> = e.value(key)?.list("nurb").map(|v| v.old()).collect();
+            for old in splines {
+                e.int(Key::data(key.old, old), f, res)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+fn point_storage(is_bezier: bool) -> (&'static str, &'static str) {
+    if is_bezier {
+        ("bezt", "BezTriple")
+    } else {
+        ("bp", "BPoint")
+    }
+}
+
+fn floats_bytes(n: f32, endian: Endian) -> [u8; 4] {
+    match endian {
+        Endian::Little => n.to_le_bytes(),
+        Endian::Big => n.to_be_bytes(),
+    }
+}
+
+fn write_float(bytes: &mut [u8], offset: usize, n: f32, endian: Endian) {
+    bytes[offset..offset + 4].copy_from_slice(&floats_bytes(n, endian));
+}
+
+fn point_layout(e: &Edit<'_>, bezier: bool) -> Result<(usize, usize, usize)> {
+    let ty = point_storage(bezier).1;
+    let dna = e.file.dna();
+    let missing = || ShimError::missing(format!("missing {ty} spline point layout"));
+    let sdna = dna.find(ty).ok_or_else(missing)?;
+    Ok((
+        dna.structure(sdna).ok_or_else(missing)?.size,
+        dna.field(sdna, "vec").ok_or_else(missing)?.offset,
+        dna.field(sdna, "radius").ok_or_else(missing)?.offset,
+    ))
+}
+
+pub(super) fn recalc_handles(e: &mut Edit<'_>, spline: Key) -> Result<()> {
+    let count = staged_uint(e, spline, "pntsu")? as usize;
+    if staged_uint(e, spline, "type")? != BEZIER as u64 || count < 2 {
+        return Ok(());
+    }
+    let cyclic = staged_uint(e, spline, "flagu")? & 1 != 0;
+    let key = Key::data(spline.owner, staged_uint(e, spline, "bezt")?);
+    let dna = e.file.dna();
+    let sdna = dna
+        .find("BezTriple")
+        .ok_or_else(|| ShimError::missing("BezTriple schema"))?;
+    let (stride, vec, _) = point_layout(e, true)?;
+    let h1 = dna
+        .field(sdna, "h1")
+        .ok_or_else(|| ShimError::missing("BezTriple.h1"))?
+        .offset;
+    let h2 = dna
+        .field(sdna, "h2")
+        .ok_or_else(|| ShimError::missing("BezTriple.h2"))?
+        .offset;
+    let endian = e.file.header().endian;
+    let bytes = e.bytes_mut(key)?;
+    if count > bytes.len() / stride {
+        return Err(ShimError::range("invalid Bézier points"));
+    }
+    let co = |bytes: &[u8], i: usize, column: usize| {
+        let start = i * stride + vec + column * 12;
+        Vec3::from_array(std::array::from_fn(|axis| {
+            let raw: [u8; 4] = bytes[start + axis * 4..start + axis * 4 + 4]
+                .try_into()
+                .unwrap();
+            match endian {
+                Endian::Little => f32::from_le_bytes(raw),
+                Endian::Big => f32::from_be_bytes(raw),
+            }
+        }))
+    };
+    for i in 0..count {
+        let center = co(bytes, i, 1);
+        let left = if i > 0 {
+            center - co(bytes, i - 1, 1)
+        } else if cyclic {
+            center - co(bytes, count - 1, 1)
+        } else {
+            co(bytes, 1, 1) - center
+        };
+        let right = if i + 1 < count {
+            co(bytes, i + 1, 1) - center
+        } else if cyclic {
+            co(bytes, 0, 1) - center
+        } else {
+            left
+        };
+        let len = |v: Vec3| {
+            let n = v.length();
+            if n == 0. { 1. } else { n }
+        };
+        let (a, b) = (len(left), len(right));
+        let tangent = (left / a + right / b).normalize_or_zero() / 2.5614;
+        let settings = [bytes[i * stride + h1], bytes[i * stride + h2]];
+        for (column, result) in [
+            (
+                0,
+                match settings[0] {
+                    1 => Some(center - tangent * a.min(5. * b)),
+                    2 => Some(center - left / 3.),
+                    _ => None,
+                },
+            ),
+            (
+                2,
+                match settings[1] {
+                    1 => Some(center + tangent * b.min(5. * a)),
+                    2 => Some(center + right / 3.),
+                    _ => None,
+                },
+            ),
+        ] {
+            if let Some(result) = result {
+                for (axis, n) in result.to_array().into_iter().enumerate() {
+                    write_float(bytes, i * stride + vec + column * 12 + axis * 4, n, endian);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn convert_spline(e: &mut Edit<'_>, key: Key, kind: i64) -> Result<()> {
+    let v = e.value(key)?;
+    let old_kind = v.int("type");
+    if old_kind == kind {
+        return Ok(());
+    }
+    let count = v.int("pntsu") as usize;
+    let (old_field, _) = point_storage(old_kind == BEZIER);
+    let (field, ty) = point_storage(kind == BEZIER);
+    if old_field != field {
+        if v.int("pntsv") != 1 || count > MAX_POINTS {
+            return Err(ShimError::value("cannot convert this spline to Bézier"));
+        }
+        let old = Key::data(key.owner, v.ptr(old_field));
+        let points: Vec<_> = v
+            .array(old_field)
+            .take(count)
+            .map(|v| {
+                let vec = if old_kind == BEZIER {
+                    let a = v.floats::<9>("vec");
+                    [a[3], a[4], a[5]]
+                } else {
+                    let a = v.floats::<4>("vec");
+                    [a[0], a[1], a[2]]
+                };
+                (vec, v.float("radius"), v.float("tilt"), v.float("weight"))
+            })
+            .collect();
+        if points.len() != count || count == 0 {
+            return Err(ShimError::value("invalid spline point storage"));
+        }
+        let new = e.add(key.owner, ty, count)?;
+        let (stride, vec, radius) = point_layout(e, kind == BEZIER)?;
+        let dna = e.file.dna();
+        let sdna = dna.find(ty).unwrap();
+        let tilt = dna.field(sdna, "tilt").map(|v| v.offset);
+        let weight = dna.field(sdna, "weight").map(|v| v.offset);
+        let handles = ["h1", "h2"].map(|f| dna.field(sdna, f).map(|v| v.offset));
+        let endian = e.file.header().endian;
+        for (bytes, (co, r, t, w)) in e.bytes_mut(new)?.chunks_exact_mut(stride).zip(points) {
+            let columns = if kind == BEZIER { 3 } else { 1 };
+            for column in 0..columns {
+                for (axis, n) in co.into_iter().enumerate() {
+                    write_float(bytes, vec + column * 12 + axis * 4, n, endian);
+                }
+            }
+            if kind != BEZIER {
+                write_float(bytes, vec + 12, 1., endian);
+            }
+            for (offset, n) in [(Some(radius), r), (tilt, t), (weight, w)] {
+                if let Some(offset) = offset {
+                    write_float(bytes, offset, n, endian);
+                }
+            }
+            for offset in handles.into_iter().flatten() {
+                bytes[offset] = 1;
+            }
+        }
+        e.ptr(key, field, new.old)?;
+        e.ptr(key, old_field, 0)?;
+        e.delete(old)?;
+    }
+    e.int(key, "type", kind)?;
+    recalc_knots(e, key, "u")?;
+    recalc_knots(e, key, "v")?;
+    recalc_handles(e, key)
+}
+
+fn delete_spline(e: &mut Edit<'_>, curve: Key, key: Key) -> Result<()> {
+    let n = e.value(key)?;
+    let data = ["bp", "bezt", "knotsu", "knotsv"].map(|f| n.ptr(f));
+    e.unlink(curve, "nurb", key)?;
+    for old in data.into_iter().filter(|p| *p != 0) {
+        e.delete(Key::data(key.owner, old))?;
+    }
+    e.delete(key)
+}
+
+#[derive(Clone, Copy)]
+enum PointField {
+    Vector(usize, usize),
+    Float(&'static str),
+    Handle(&'static str),
+    Bit(&'static str),
+    Hidden,
+}
+
+fn point_field(bezier: bool, name: &str) -> Result<PointField> {
+    use PointField::*;
+    Ok(match name {
+        "co" => {
+            if bezier {
+                Vector(3, 3)
+            } else {
+                Vector(0, 4)
+            }
+        }
+        "handle_left" if bezier => Vector(0, 3),
+        "handle_right" if bezier => Vector(6, 3),
+        "handle_left_type" if bezier => Handle("h1"),
+        "handle_right_type" if bezier => Handle("h2"),
+        "select_left_handle" if bezier => Bit("f1"),
+        "select_right_handle" if bezier => Bit("f3"),
+        "select_control_point" if bezier => Bit("f2"),
+        "select" if !bezier => Bit("f1"),
+        "radius" => Float("radius"),
+        "tilt" => Float("tilt"),
+        "weight_softbody" => Float("weight"),
+        "weight" if !bezier => Vector(3, 1),
+        "hide" => Hidden,
+        _ => return Err(ShimError::missing(name)),
+    })
+}
+
+impl NativeEngine {
+    pub fn legacy_curve_new(&mut self, name: &str, kind: &str) -> Result<Handle> {
+        let kind = match kind {
+            "CURVE" => 2,
+            "SURFACE" => 3,
+            "FONT" => FONT,
+            _ => return Err(ShimError::value("curve type is CURVE, SURFACE or FONT")),
+        };
+        let key = self.edit(|e| {
+            let name = super::unique_name(e.file, Kind::Curve, name)?;
+            let key = e.add_id(Kind::Curve, &name)?;
+            init_curve(e, key, kind)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn legacy_spline_new(&mut self, curve: Handle, kind: &str) -> Result<Handle> {
+        self.writable(curve)?;
+        let v = self.value(curve)?;
+        if v.ty() != "Curve" {
+            return Err(ShimError::value("expected a Curve"));
+        }
+        let kind = enum_code(TYPES, kind)?;
+        let (ru, rv) = (v.int("resolu"), v.int("resolv"));
+        let key = self.edit(|e| {
+            let n = e.add(curve.old(), "Nurb", 1)?;
+            for (f, code) in [
+                ("type", kind),
+                ("pntsu", 1),
+                ("pntsv", 1),
+                ("orderu", 4),
+                ("orderv", 4),
+                ("resolu", ru),
+                ("resolv", rv),
+                ("flag", 1),
+            ] {
+                e.int(n, f, code)?;
+            }
+            let (field, ty) = point_storage(kind == BEZIER);
+            let point = e.add(curve.old(), ty, 1)?;
+            e.floats(point, "radius", &[1.])?;
+            e.ptr(n, field, point.old)?;
+            e.push(curve.key, "nurb", n)?;
+            Ok(n)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn legacy_spline_remove(&mut self, curve: Handle, spline: Handle) -> Result<()> {
+        self.writable(curve)?;
+        if !self.collection_items(curve, "splines")?.contains(&spline) {
+            return Err(ShimError::value("spline does not belong to this curve"));
+        }
+        self.edit(|e| delete_spline(e, curve.key, spline.key))
+    }
+
+    pub fn legacy_spline_clear(&mut self, curve: Handle) -> Result<()> {
+        self.writable(curve)?;
+        let splines = self.collection_items(curve, "splines")?;
+        self.edit(|e| {
+            for spline in splines {
+                delete_spline(e, curve.key, spline.key)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn legacy_spline_length(&self, spline: Handle, resolution: i32) -> Result<f32> {
+        let v = self.value(spline)?;
+        if v.ty() != "Nurb" || !(0..=1024).contains(&resolution) {
+            return Err(ShimError::value("invalid spline length resolution"));
+        }
+        ba_blend::curves::spline_length(v, resolution)
+            .ok_or_else(|| ShimError::range("spline length sample limit exceeded"))
+    }
+
+    pub fn legacy_point_count(&self, spline: Handle, bezier: bool) -> Result<usize> {
+        let v = self.value(spline)?;
+        if v.ty() != "Nurb" {
+            return Err(ShimError::value("expected a spline"));
+        }
+        if (v.int("type") == BEZIER) != bezier {
+            return Ok(0);
+        }
+        Ok((v.int("pntsu").max(0) as usize).saturating_mul(v.int("pntsv").max(0) as usize))
+    }
+
+    pub fn legacy_points_add(
+        &mut self,
+        spline: Handle,
+        bezier: bool,
+        additional: usize,
+    ) -> Result<()> {
+        self.writable(spline)?;
+        let n = self.value(spline)?;
+        let count = self.legacy_point_count(spline, bezier)?;
+        if (n.int("type") == BEZIER) != bezier || n.int("pntsv") != 1 {
+            return Err(ShimError::value(
+                "cannot add points to this spline collection",
+            ));
+        }
+        if additional == 0 {
+            return Ok(());
+        }
+        let size = count
+            .checked_add(additional)
+            .filter(|&n| n <= MAX_POINTS)
+            .ok_or_else(|| ShimError::range("too many spline points"))?;
+        let (field, ty) = point_storage(bezier);
+        let old = n.ptr(field);
+        self.edit(|e| {
+            let (stride, _, radius) = point_layout(e, bezier)?;
+            let old = Key::data(spline.owner(), old);
+            let record = e.add(spline.owner(), ty, size)?;
+            let bytes = e.bytes(old)?.to_vec();
+            if bytes.len() != stride * count {
+                return Err(ShimError::value("invalid spline point storage"));
+            }
+            let endian = e.file.header().endian;
+            let dst = e.bytes_mut(record)?;
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            for point in dst[bytes.len()..].chunks_exact_mut(stride) {
+                write_float(point, radius, 1., endian);
+            }
+            e.ptr(spline.key, field, record.old)?;
+            e.int(spline.key, "pntsu", size as i64)?;
+            e.delete(old)?;
+            recalc_knots(e, spline.key, "u")
+        })
+    }
+
+    pub fn legacy_point_get(
+        &self,
+        spline: Handle,
+        bezier: bool,
+        index: usize,
+        name: &str,
+    ) -> Result<Value> {
+        if index >= self.legacy_point_count(spline, bezier)? {
+            return Err(ShimError::range("spline point index out of range"));
+        }
+        let v = self
+            .value(spline)?
+            .array(point_storage(bezier).0)
+            .nth(index)
+            .ok_or_else(|| ShimError::missing("missing spline point"))?;
+        Ok(match point_field(bezier, name)? {
+            PointField::Vector(offset, len) => {
+                let mut vector = [0.0; 9];
+                if bezier {
+                    vector = v.floats::<9>("vec");
+                } else {
+                    vector[..4].copy_from_slice(&v.floats::<4>("vec"));
+                }
+                if len == 1 {
+                    json!(vector[offset])
+                } else {
+                    json!(&vector[offset..offset + len])
+                }
+            }
+            PointField::Float(f) => json!(v.float(f)),
+            PointField::Handle(f) => {
+                json!(HANDLES.get(v.int(f) as usize).copied().unwrap_or("ALIGNED"))
+            }
+            PointField::Bit(f) => json!(v.int(f) & 1 != 0),
+            PointField::Hidden => json!(v.int("hide") != 0),
+        })
+    }
+
+    pub fn legacy_point_set(
+        &mut self,
+        spline: Handle,
+        bezier: bool,
+        index: usize,
+        name: &str,
+        value: Value,
+    ) -> Result<()> {
+        self.writable(spline)?;
+        if index >= self.legacy_point_count(spline, bezier)? {
+            return Err(ShimError::range("spline point index out of range"));
+        }
+        let (field, ty) = point_storage(bezier);
+        let addr = self.value(spline)?.ptr(field);
+        let property = point_field(bezier, name)?;
+        self.edit(|e| {
+            let (stride, vec, _) = point_layout(e, bezier)?;
+            let key = Key::data(spline.owner(), addr);
+            let dna = e.file.dna();
+            let endian = e.file.header().endian;
+            let sdna = dna.find(ty).unwrap();
+            let scalar = |v: &Value| {
+                v.as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| ShimError::value("expected a finite number"))
+            };
+            match property {
+                PointField::Vector(offset, len) => {
+                    let bytes = e.bytes_mut(key)?;
+                    let start = index * stride + vec + offset * 4;
+                    if len == 1 {
+                        write_float(bytes, start, scalar(&value)?, endian);
+                    } else {
+                        let a = value
+                            .as_array()
+                            .filter(|v| v.len() == len)
+                            .ok_or_else(|| ShimError::value("wrong spline point vector length"))?;
+                        for (i, v) in a.iter().enumerate() {
+                            write_float(bytes, start + i * 4, scalar(v)?, endian);
+                        }
+                    }
+                }
+                PointField::Float(f) => {
+                    let offset = dna
+                        .field(sdna, f)
+                        .ok_or_else(|| ShimError::missing(name))?
+                        .offset;
+                    let n = scalar(&value)?;
+                    write_float(e.bytes_mut(key)?, index * stride + offset, n, endian);
+                }
+                PointField::Handle(f) => {
+                    let offset = dna
+                        .field(sdna, f)
+                        .ok_or_else(|| ShimError::missing(name))?
+                        .offset;
+                    let code = enum_code(HANDLES, value.as_str().unwrap_or_default())?;
+                    e.bytes_mut(key)?[index * stride + offset] = code as u8;
+                }
+                PointField::Bit(f) => {
+                    let offset = dna
+                        .field(sdna, f)
+                        .ok_or_else(|| ShimError::missing(name))?
+                        .offset;
+                    let bit = u8::from(
+                        value
+                            .as_bool()
+                            .ok_or_else(|| ShimError::value("expected a boolean"))?,
+                    );
+                    let byte = &mut e.bytes_mut(key)?[index * stride + offset];
+                    *byte = (*byte & !1) | bit;
+                }
+                PointField::Hidden => {
+                    let field = dna
+                        .field(sdna, "hide")
+                        .ok_or_else(|| ShimError::missing(name))?;
+                    let bit = u8::from(
+                        value
+                            .as_bool()
+                            .ok_or_else(|| ShimError::value("expected a boolean"))?,
+                    );
+                    let start = index * stride + field.offset;
+                    let bytes = &mut e.bytes_mut(key)?[start..start + field.size];
+                    bytes.fill(0);
+                    let i = if endian == Endian::Little {
+                        0
+                    } else {
+                        bytes.len() - 1
+                    };
+                    bytes[i] = bit;
+                }
+            }
+            if matches!(name, "co" | "handle_left_type" | "handle_right_type") {
+                recalc_handles(e, spline.key)?;
+            }
+            Ok(())
+        })
+    }
+}

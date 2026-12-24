@@ -5,17 +5,231 @@
 //! the caller rejects the whole stack rather than applying a partial match.
 
 use super::charge;
+use anyhow::{Context, Result, ensure};
+use ba_anim::constraints::rig_constraints::SurfaceSettings;
 use ba_blend::{
     Blend, Value,
     mesh::{CustomNormals, Mesh, MeshDomain},
     scene::{Object, ObjectType},
 };
 use glam::{Mat4, Vec3};
+use std::{cell::RefCell, collections::HashMap};
 
 const NEAREST_SURFACE: i64 = 0;
 const TARGET_PROJECT: i64 = 3;
 const ABOVE_SURFACE: i64 = 4;
 const INVERT_VGROUP: i64 = 1 << 6;
+
+/// The same evaluated polygon cage used by geometry-node Object Info.
+pub(in crate::blend_bridge) fn constraint_mesh(
+    file: &Blend<'_>,
+    target: u64,
+    frame: f32,
+    requesting_rig: Option<u64>,
+    world: &impl Fn(u64) -> Option<Mat4>,
+    rigs: &HashMap<u64, crate::blend_bridge::rigs::Pose>,
+) -> Result<Mesh> {
+    let raw = file.get(target).context("missing constraint target object")?;
+    let data = raw.follow("data").filter(|d| d.ty() == "Mesh").context("constraint target is not a Mesh")?;
+    if let Some(rig) = requesting_rig {
+        ensure!(!raw.list("modifiers").any(|m| m.ty() == "ArmatureModifierData"
+            && m.ptr("object") == rig), "constraint target mesh depends on its requesting rig");
+    }
+    if raw.ptr("modifiers.first") == 0 {
+        let mut mesh = file.mesh(data.old())?;
+        if data.ptr("key") != 0 {
+            mesh.positions = super::super::shapes::positions(file, &mesh, frame)?;
+            mesh.normals.clear();
+            mesh.custom_normals = None;
+        }
+        return Ok(mesh);
+    }
+    if super::nodes_mesh::saved_frame(file)? != frame {
+        ensure!(!raw.list("modifiers").any(|m| matches!(m.ty(),
+            "NodesModifierData" | "ArmatureModifierData" | "BuildModifierData" | "MeshSequenceCacheModifierData"))
+            && data.ptr("key") == 0, "constraint target has an unsupported off-frame modifier stack");
+    }
+    let _guard = ActiveTarget::enter(file, target)?;
+    let objects: Vec<_> = file.objects().collect();
+    let worlds = objects.iter().filter_map(|o| world(o.old).map(|m| (o.old, m))).collect();
+    let skins = HashMap::new();
+    let nodes = super::nodes_mesh::NodesContext::new(&objects, &skins, &worlds, rigs);
+    let mut remaining = usize::MAX;
+    super::target_mesh(file, target, &mut remaining, &nodes)
+}
+
+thread_local! {
+    static ACTIVE_CONSTRAINT_TARGETS: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveTarget;
+
+impl ActiveTarget {
+    fn enter(file: &Blend<'_>, target: u64) -> Result<Self> {
+        ACTIVE_CONSTRAINT_TARGETS.with(|active| {
+            let mut active = active.borrow_mut();
+            let key = (std::ptr::from_ref(file) as usize, target);
+            ensure!(!active.contains(&key), "cyclic constraint mesh dependency");
+            active.push(key);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for ActiveTarget {
+    fn drop(&mut self) {
+        ACTIVE_CONSTRAINT_TARGETS.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
+
+pub(in crate::blend_bridge) fn vertex_group(mut mesh: Mesh, name: &str, world: Mat4) -> Result<Mat4> {
+    let Some(group) = mesh.vertex_groups.iter().position(|g| g == name) else {
+        return Ok(world);
+    };
+    ensure!(world.determinant().abs() > 1e-20, "singular vertex group object transform");
+    if mesh.normals.len() != mesh.positions.len() {
+        constraint_normals(&mut mesh)?;
+    }
+    let mut co = Vec3::ZERO;
+    let mut normal = Vec3::ZERO;
+    let mut total = 0.;
+    for (i, weights) in mesh.weights.iter().enumerate().take(mesh.positions.len()) {
+        if let Some(&(_, weight)) = weights.iter().find(|&&(g, w)| g as usize == group && w > 0.) {
+            co += Vec3::from_array(mesh.positions[i]) * weight;
+            normal += Vec3::from_array(mesh.normals[i]) * weight;
+            total += weight;
+        }
+    }
+    if total == 0. {
+        return Ok(world);
+    }
+    let basis = world.inverse().transpose();
+    let normal = basis.transform_vector3(normal).normalize_or_zero();
+    let mut x = normal.cross(basis.y_axis.truncate());
+    if x.length_squared() < 1e-6 {
+        x = normal.cross(basis.x_axis.truncate());
+    }
+    x = x.normalize_or_zero();
+    let y = normal.cross(x).normalize_or_zero();
+    let mut matrix = if x == Vec3::ZERO { world } else {
+        Mat4::from_cols(x.extend(0.), y.extend(0.), normal.extend(0.), glam::Vec4::W)
+    };
+    matrix.w_axis = world.transform_point3(co / total).extend(1.);
+    Ok(matrix)
+}
+
+fn constraint_normals(mesh: &mut Mesh) -> Result<()> {
+    let mut smooth = mesh.clone();
+    smooth.sharp_face.clear();
+    smooth.sharp_edge.clear();
+    smooth.custom_normals = None;
+    mesh.normals = super::geometry::lower(&smooth, vec![[1; 16]])?.normals;
+    ensure!(mesh.normals.len() == mesh.positions.len(), "missing constraint vertex normals");
+    Ok(())
+}
+
+pub(in crate::blend_bridge) fn constraint_on_mesh(
+    data: SurfaceSettings, owner: Mat4, target: Mat4, mut mesh: Mesh,
+) -> Result<Mat4> {
+    let SurfaceSettings { kind, mode, flags, distance, .. } = data;
+    ensure!((0..=3).contains(&kind) && (0..=ABOVE_SURFACE).contains(&mode) && distance.is_finite(),
+        "invalid Shrinkwrap constraint settings");
+    ensure!(target.determinant().abs() > 1e-20, "singular Shrinkwrap target transform");
+    let to_target = target.inverse();
+    let query = to_target.transform_point3(owner.w_axis.truncate());
+    if kind == 2 {
+        let nearest = mesh.positions.iter().copied().map(Vec3::from_array)
+            .min_by(|a, b| a.distance_squared(query).total_cmp(&b.distance_squared(query)));
+        return Ok(match nearest {
+            Some(co) => {
+                let position = co + (query - co).normalize_or_zero() * distance;
+                Mat4 { w_axis: target.transform_point3(position).extend(1.), ..owner }
+            }
+            None => owner,
+        });
+    }
+    let track = flags & 4 != 0;
+    if (track || kind == TARGET_PROJECT || mode == ABOVE_SURFACE && distance != 0.)
+        && mesh.normals.len() != mesh.positions.len()
+    {
+        constraint_normals(&mut mesh)?;
+    }
+    let tris = collect_tris(&mesh).context("invalid Shrinkwrap surface")?;
+    if tris.is_empty() {
+        return Ok(owner);
+    }
+    let settings = Settings { shrink_type: kind, mode, keep_dist: distance, group: None, invert: false };
+    let hit = if kind == 1 {
+        let axis = data.project_axis;
+        ensure!((0..6).contains(&axis), "invalid Shrinkwrap projection axis");
+        let mut dir = Vec3::ZERO;
+        dir[axis as usize % 3] = if axis < 3 { 1. } else { -1. };
+        let dir = match data.project_space {
+            0 => dir,
+            1 => owner.transform_vector3(dir),
+            space => anyhow::bail!("unsupported Shrinkwrap projection space {space}"),
+        }.normalize_or_zero();
+        let dir = to_target.transform_vector3(dir).normalize_or_zero();
+        let limit = data.project_limit;
+        let max = if limit > 0. { limit } else { f32::MAX };
+        ray_hit(query, dir, &mesh, &tris, max, flags)
+    } else {
+        let bvh = Bvh::build(&tris, &mesh.positions);
+        search_bvh(query, &mesh, &tris, &bvh, &settings)
+    };
+    if hit.dist == f32::MAX {
+        return Ok(owner);
+    }
+    let position = target_snap(query, &hit, &mesh, &tris, &settings).context("invalid Shrinkwrap snap")?;
+    let out = Mat4 { w_axis: target.transform_point3(position).extend(1.), ..owner };
+    if !track {
+        return Ok(out);
+    }
+    let normal = smooth_normal(&mesh, &tris[hit.tri], hit.bary).context("invalid Shrinkwrap normal")?;
+    let normal = to_target.transpose().transform_vector3(normal).normalize_or_zero();
+    let settings = ba_blend::pose::Constraint {
+        kind: ba_blend::pose::DAMPED_TRACK,
+        track_axis: data.track_axis,
+        ..Default::default()
+    };
+    ba_anim::constraints::evaluate_unblended(&settings, out, Some(Mat4::from_translation(out.w_axis.truncate() + normal)))
+}
+
+fn ray_hit(query: Vec3, dir: Vec3, mesh: &Mesh, tris: &[Tri], limit: f32, flags: i64) -> Hit {
+    let mut hit = Hit::initial();
+    let mut bound = limit;
+    for opposite in [false, true] {
+        if opposite && flags & 1 == 0 {
+            break;
+        }
+        let ray = if opposite { -dir } else { dir };
+        let mut cull = flags & 24;
+        if opposite && flags & 2 != 0 && cull != 0 {
+            cull ^= 24;
+        }
+        for (i, tri) in tris.iter().enumerate() {
+            let [a, b, c] = tri.verts.map(|v| Vec3::from_array(mesh.positions[v]));
+            let (ab, ac) = (b - a, c - a);
+            let cross = ray.cross(ac);
+            let det = ab.dot(cross);
+            if det.abs() <= 1e-12 || cull & 8 != 0 && det > 0. || cull & 16 != 0 && det < 0. {
+                continue;
+            }
+            let dx = query - a;
+            let u = dx.dot(cross) / det;
+            let k = dx.cross(ab);
+            let v = ray.dot(k) / det;
+            let t = ac.dot(k) / det;
+            if u >= 0. && v >= 0. && u + v <= 1. && t >= 0. && t < bound {
+                bound = t;
+                hit = Hit { dist: t * t, tri: i, point: query + ray * t, bary: [1. - u - v, u, v], tp_no: None };
+            }
+        }
+    }
+    hit
+}
 
 struct Settings {
     shrink_type: i64,

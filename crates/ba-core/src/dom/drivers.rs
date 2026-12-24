@@ -16,6 +16,7 @@ use serde_json::{Value as JsonValue, json};
 use std::collections::HashSet;
 
 mod sampled;
+pub(super) use sampled::DriverState;
 
 type VariableParent = (u64, Key, Vec<String>, String);
 const MAX_EXPRESSION_BYTES: usize = 255;
@@ -781,6 +782,10 @@ struct DriverTargetInfo {
 
 impl NativeEngine {
     fn node_tree_path(&self, h: Handle) -> Result<Option<(Key, String)>> {
+        self.node_tree_path_with_indices(h, false)
+    }
+
+    fn node_tree_path_with_indices(&self, h: Handle, indexed: bool) -> Result<Option<(Key, String)>> {
         let value = self.value(h)?;
         let ty = value.ty();
         if !matches!(ty, "bNode" | "bNodeSocket") {
@@ -819,27 +824,16 @@ impl NativeEngine {
                 if ty != "bNodeSocket" {
                     continue;
                 }
-                if let Some(socket) = node.inputs.iter().find(|socket| socket.old == h.old()) {
-                    let name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
-                    return Ok(Some((
-                        target_key,
-                        format!("{node_prefix}.inputs[\"{}\"]", escape_rna_name(name)),
-                    )));
-                }
-                if let Some(socket) = node.outputs.iter().find(|socket| socket.old == h.old()) {
-                    let name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
-                    return Ok(Some((
-                        target_key,
-                        format!("{node_prefix}.outputs[\"{}\"]", escape_rna_name(name)),
-                    )));
+                for (section, sockets) in [("inputs", &node.inputs), ("outputs", &node.outputs)] {
+                    if let Some((i, socket)) = sockets.iter().enumerate().find(|(_, socket)| socket.old == h.old()) {
+                        let path = if indexed {
+                            format!("{node_prefix}.{section}[{i}]")
+                        } else {
+                            let name = if socket.identifier.is_empty() { &socket.name } else { &socket.identifier };
+                            format!("{node_prefix}.{section}[\"{}\"]", escape_rna_name(name))
+                        };
+                        return Ok(Some((target_key, path)));
+                    }
                 }
             }
         }
@@ -999,6 +993,25 @@ impl NativeEngine {
             return Ok(DriverTargetInfo {
                 namespace_owner: object_old,
                 target_key: Key::id(object_old),
+                full_path: join(&prefix),
+            });
+        }
+        if let Some(prefix) = self.document().get(h.owner())
+            .and_then(|owner| super::nested::vse::animation_path(owner, value))
+        {
+            return Ok(DriverTargetInfo {
+                namespace_owner: h.owner(),
+                target_key: Key::id(h.owner()),
+                full_path: join(&prefix),
+            });
+        }
+        if let Some(prefix) = self.document().get(h.owner())
+            .and_then(|owner| super::animation::object_child_animation_path(owner, value))
+            .filter(|_| matches!(ty, "GreasePencilDashModifierSegment" | "GreasePencilTimeModifierSegment"))
+        {
+            return Ok(DriverTargetInfo {
+                namespace_owner: h.owner(),
+                target_key: Key::id(h.owner()),
                 full_path: join(&prefix),
             });
         }
@@ -1368,7 +1381,7 @@ impl NativeEngine {
         let channel_key = self.driver_channel_key(curve)?;
         let names = Self::variable_names(channel_key.value(self.document())?);
         Self::validate_stored_expression(expression, &names)?;
-        self.edit(move |e| e.string(channel_key, "expression", expression))
+        self.write_driver_expression(channel_key, expression)
     }
 
     /// Convenience alias for setting an expression by F-Curve handle.
@@ -1376,19 +1389,41 @@ impl NativeEngine {
         self.driver_set_expression(curve, expression)
     }
 
-    /// Set a driver expression checking simple-expression syntax (allowing variable names
-    /// that may be bound before or after the expression is assigned).
-    pub fn driver_set_expression_syntax(&mut self, curve: Handle, expression: &str) -> Result<()> {
+    /// Store the RNA expression verbatim. The evaluator independently checks whether it
+    /// understands the expression and never runs arbitrary Python from the document.
+    pub fn driver_store_expression(&mut self, curve: Handle, expression: &str) -> Result<()> {
         self.writable(curve)?;
         let channel_key = self.driver_channel_key(curve)?;
-        validate_simple_expression_inner(expression, &[], true).map_err(|message| {
-            ShimError::new(
-                BA_ERR_DRIVER_UNSAFE,
-                RNA_VALUE,
-                format!("driver expression is not a simple expression: {message}"),
-            )
+        self.write_driver_expression(channel_key, expression)
+    }
+
+    fn write_driver_expression(&mut self, channel: Key, expression: &str) -> Result<()> {
+        const INVALID_OR_BLOCKED: i64 = (1 << 5) | 1;
+        self.edit(|e| {
+            e.string(channel, "expression", expression)?;
+            let flags = e.value(channel)?.int("flag");
+            e.int(channel, "flag", flags & !INVALID_OR_BLOCKED)
         })?;
-        self.edit(move |e| e.string(channel_key, "expression", expression))
+        self.doc.driver_state.clear_fault(channel.owner, channel.old);
+        Ok(())
+    }
+
+    pub fn driver_use_self(&self, curve: Handle) -> Result<bool> {
+        let channel = self.driver_channel_key(curve)?.value(self.document())?;
+        Ok(channel.int("flag") & (1 << 6) != 0)
+    }
+
+    pub fn driver_set_use_self(&mut self, curve: Handle, enabled: bool) -> Result<()> {
+        self.writable(curve)?;
+        let key = self.driver_channel_key(curve)?;
+        let flag = key.value(self.document())?.int("flag");
+        self.edit(|e| e.int(key, "flag", (flag & !(1 << 6)) | (i64::from(enabled) << 6)))
+    }
+
+    pub fn driver_is_simple(&self, curve: Handle) -> Result<bool> {
+        let channel = self.driver_channel_key(curve)?.value(self.document())?;
+        Ok(channel.int("type") == DRIVER_TYPE_SCRIPTED &&
+            driver_expression_is_simple(channel.string("expression"), &Self::variable_names(channel)))
     }
 
     pub fn driver_type_name(&self, curve: Handle) -> Result<&'static str> {
@@ -1421,17 +1456,18 @@ impl NativeEngine {
 
     pub fn driver_is_valid(&self, curve: Handle) -> Result<bool> {
         let channel = self.driver_channel_key(curve)?.value(self.document())?;
-        if channel.int("flag") & (1 << 5) != 0 {
+        if channel.int("flag") & ((1 << 5) | 1) != 0 || self.doc.driver_state.is_faulted(channel.old()) {
             return Ok(false);
         }
         if channel.int("type") != DRIVER_TYPE_SCRIPTED {
             return Ok(true);
         }
-        let names = Self::variable_names(channel);
-        Ok(driver_expression_is_simple(
-            channel.string("expression"),
-            &names,
-        ))
+        let owner = (channel.int("flag") & (1 << 6) != 0)
+            .then(|| self.document().get(curve.owner()))
+            .flatten();
+        let mut names = vec!["frame".to_owned()];
+        names.extend(Self::variable_names(channel));
+        Ok(ba_anim::driver::supports_expression(channel.string("expression"), &names, owner))
     }
 
     pub fn driver_variables(&self, curve: Handle) -> Result<Vec<Handle>> {
@@ -2177,19 +2213,19 @@ impl NativeEngine {
         Ok(None)
     }
 
-    fn active_action_name(&self, target_key: Key, data_path: &str, index: i32) -> Option<String> {
+    fn active_action(&self, target_key: Key) -> Option<(ba_blend::rig::Action, i32)> {
         let file = self.document();
-        let target = target_key.value(file).ok()?;
-        let data = ba_blend::rig::anim_data(target)?;
-        let action_old = data.action;
-        if action_old == 0 {
-            return None;
-        }
-        let action = file.actions().find(|action| action.old == action_old)?;
-        if !action_animates(&action, data.slot_handle, data_path, index) {
-            return None;
-        }
-        Some(action.name)
+        let data = ba_blend::rig::anim_data(target_key.value(file).ok()?)?;
+        let action = file.actions().find(|action| action.old == data.action)?;
+        Some((action, data.slot_handle))
+    }
+
+    /// Whether the property's owner uses the Action that RNA has just tagged.
+    pub fn animation_uses_action(&self, h: Handle, path: &str, action: u64) -> bool {
+        self.driver_full_path(h, path).ok()
+            .and_then(|target| target.target_key.value(self.document()).ok())
+            .and_then(ba_blend::rig::anim_data)
+            .is_some_and(|data| data.action == action)
     }
 
     fn id_label(&self, id_old: u64) -> String {
@@ -2224,16 +2260,16 @@ impl NativeEngine {
             Ok(target) => (target.target_key.owner, target.target_key, target.full_path),
             Err(_) => (h.owner(), Key::id(h.owner()), data_path.to_owned()),
         };
-        if self
-            .active_action_name(target_key, &full_path, index)
-            .is_none()
+        if !self.active_action(target_key)
+            .is_some_and(|(action, slot)| action_animates(&action, slot, &full_path, index))
         {
             return;
         }
         let guard = &mut self.doc.pending_writes;
-        if guard.iter().any(|entry| {
-            entry.target_key == target_key && entry.index == index && entry.data_path == full_path
+        if let Some(entry) = guard.iter_mut().find(|entry| {
+            entry.held && entry.target_key == target_key && entry.index == index && entry.data_path == full_path
         }) {
+            entry.reported = false;
             return;
         }
         guard.push(PendingAnimWrite {
@@ -2241,7 +2277,75 @@ impl NativeEngine {
             target_key,
             index,
             data_path: full_path,
+            held: true,
+            reported: false,
         });
+    }
+
+    /// Materialize a frame sample before keying. This is not a script write.
+    pub fn set_animated_sample_for_keyframe(
+        &mut self, h: Handle, path: &str, value: JsonValue,
+    ) -> Result<()> {
+        // Only a differing sample reaches this path, so there is no active
+        // whole-property hold to replace. Discard the setter's new write note.
+        let previous = self.doc.pending_writes.len();
+        let result = self.set_json(h, path, value);
+        self.doc.pending_writes.truncate(previous);
+        result
+    }
+
+    /// A key settles the general warning for its channel. The script layer
+    /// reports separately if frame evaluation replaced the value before keying.
+    pub(super) fn acknowledge_animated_write(&mut self, h: Handle, path: &str, index: i32) {
+        let Ok(target) = self.driver_full_path(h, path) else { return; };
+        for entry in &mut self.doc.pending_writes {
+            if entry.target_key == target.target_key && entry.data_path == target.full_path
+                && (index < 0 || index == entry.index)
+            {
+                entry.reported = true;
+            }
+        }
+    }
+
+    pub(super) fn world_matrix_with_held_animation(&self, object: Handle) -> Option<glam::Mat4> {
+        let is_transform = |path: &str| matches!(
+            path.strip_prefix("delta_").unwrap_or(path),
+            "location" | "rotation_euler" | "rotation_quaternion" | "rotation_axis_angle"
+                | "rotation_mode" | "scale"
+        );
+        let held = &self.doc.pending_writes;
+        if !held.iter().any(|write| write.held && is_transform(&write.data_path)
+            && self.document().get(write.owner_id).is_some_and(|id| id.ty() == "Object"))
+        {
+            return None;
+        }
+        let dir = self.doc.path.parent().filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        crate::blend_bridge::rna_world_with_holds(
+            self.document(),
+            dir,
+            self.doc.file.namespace(),
+            object.old(),
+            &|owner, path, index| held.iter().any(|write| {
+                write.held && write.target_key == Key::id(owner) && write.data_path == path
+                    && (write.index == -1 || write.index == index)
+            }),
+        )
+    }
+
+    /// Preserve an authored override until the scene evaluates another frame.
+    pub fn is_animated_write_held(&self, h: Handle, path: &str, index: i32) -> bool {
+        if self.doc.pending_writes.is_empty() {
+            return false;
+        }
+        let (key, path) = match self.driver_full_path(h, path) {
+            Ok(target) => (target.target_key, std::borrow::Cow::Owned(target.full_path)),
+            Err(_) => (Key::id(h.owner()), std::borrow::Cow::Borrowed(path)),
+        };
+        self.doc.pending_writes.iter().any(|entry| {
+            entry.held && entry.target_key == key && entry.data_path == path
+                && (entry.index == -1 || entry.index == index)
+        })
     }
 
     /// Report pending writes over F-Curve-animated properties in the format
@@ -2250,32 +2354,72 @@ impl NativeEngine {
     pub fn animated_writes(&self) -> Vec<JsonValue> {
         let mut out = Vec::new();
         for entry in &self.doc.pending_writes {
-            let Some(action) =
-                self.active_action_name(entry.target_key, &entry.data_path, entry.index)
-            else {
+            if entry.reported {
                 continue;
-            };
-            out.push(json!({
-                "id": self.id_label(entry.owner_id),
-                "data_path": entry.data_path,
-                "index": entry.index,
-                "action": action,
-            }));
+            }
+            let Some((action, slot)) = self.active_action(entry.target_key) else { continue };
+            let record = self.handle(entry.target_key).ok()
+                .and_then(|owner| self.resolve_record(owner, &entry.data_path).ok());
+            let display_path = record.as_ref().and_then(|(h, leaf)| {
+                let (tree, prefix) = self.node_tree_path_with_indices(*h, true).ok()??;
+                let embedded = if tree.is_data() { "node_tree." } else { "" };
+                Some(format!("{embedded}{}", join_rna_path(&prefix, leaf)))
+            });
+            let array = entry.index >= 0 || record.is_some_and(|(h, leaf)| {
+                self.get_json(h, &leaf).is_ok_and(|value| value.is_array())
+            });
+            let path = display_path.as_deref().unwrap_or(&entry.data_path);
+            let mut indices = action_slot_curves(&action, slot)
+                .filter(|curve| curve_matches(curve, &entry.data_path, entry.index))
+                .map(|curve| if array { curve.array_index } else { -1 })
+                .collect::<Vec<_>>();
+            indices.sort_unstable();
+            indices.dedup();
+            let id = self.id_label(entry.owner_id);
+            out.extend(indices.into_iter().map(|index| json!({
+                "id": id,
+                "data_path": path,
+                "index": index,
+                "action": action.name,
+            })));
         }
         out
     }
 
-    /// Take the pending animated-write report and clear it for this document.
+    /// Take the report without discarding the current frame's authored overrides.
     pub fn take_animated_writes(&mut self) -> Vec<JsonValue> {
         let report = self.animated_writes();
-        self.clear_animated_writes();
+        self.doc.pending_writes.retain(|entry| entry.held);
+        for entry in &mut self.doc.pending_writes {
+            entry.reported = true;
+        }
         report
     }
 
-    /// Clear pending animated-write entries (for example on a frame change
-    /// or at the end of a script run).
+    pub(super) fn expire_animated_writes(&mut self) {
+        self.doc.pending_writes.retain_mut(|entry| {
+            entry.held = false;
+            !entry.reported
+        });
+    }
+
     pub fn clear_animated_writes(&mut self) {
         self.doc.pending_writes.clear();
+    }
+
+    pub fn expire_action_writes(&mut self, action: u64) {
+        let mut writes = std::mem::take(&mut self.doc.pending_writes);
+        writes.retain_mut(|entry| {
+            if entry.held
+                && entry.target_key.value(self.document()).ok()
+                    .and_then(ba_blend::rig::anim_data)
+                    .is_some_and(|adt| adt.action == action)
+            {
+                entry.held = false;
+            }
+            entry.held || !entry.reported
+        });
+        self.doc.pending_writes = writes;
     }
 }
 
@@ -2298,41 +2442,26 @@ fn curve_matches(curve: &ba_blend::rig::FCurve, data_path: &str, index: i32) -> 
     index < 0 || curve.array_index == index
 }
 
-fn action_animates(
+fn action_slot_curves(
+    action: &ba_blend::rig::Action,
+    slot_handle: i32,
+) -> impl Iterator<Item = &ba_blend::rig::FCurve> {
+    action.fcurves.iter().filter(|_| action.layers.is_empty()).chain(
+        action.layers.iter().filter(|layer| layer.influence > 0.0)
+            .flat_map(|layer| &layer.strips).filter(|strip| strip.strip_type == 0)
+            .flat_map(|strip| &strip.channelbags)
+            .filter(move |bag| slot_handle == 0 || bag.slot_handle == slot_handle)
+            .flat_map(|bag| &bag.fcurves),
+    )
+}
+
+pub(super) fn action_animates(
     action: &ba_blend::rig::Action,
     slot_handle: i32,
     data_path: &str,
     index: i32,
 ) -> bool {
-    if action.layers.is_empty() {
-        return action
-            .fcurves
-            .iter()
-            .any(|curve| curve_matches(curve, data_path, index));
-    }
-    for layer in &action.layers {
-        if layer.influence <= 0.0 {
-            continue;
-        }
-        for strip in &layer.strips {
-            if strip.strip_type != 0 {
-                continue;
-            }
-            for bag in &strip.channelbags {
-                if slot_handle != 0 && bag.slot_handle != slot_handle {
-                    continue;
-                }
-                if bag
-                    .fcurves
-                    .iter()
-                    .any(|curve| curve_matches(curve, data_path, index))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    action_slot_curves(action, slot_handle).any(|curve| curve_matches(curve, data_path, index))
 }
 
 #[derive(Clone, Debug)]
@@ -2341,6 +2470,8 @@ pub(super) struct PendingAnimWrite {
     target_key: Key,
     data_path: String,
     index: i32,
+    held: bool,
+    reported: bool,
 }
 
 #[cfg(test)]
@@ -2767,7 +2898,7 @@ mod tests {
         assert_eq!(report.len(), 1, "{report:?}");
         assert_eq!(
             report[0]["data_path"],
-            json!("nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value")
+            json!("node_tree.nodes[\"Principled BSDF\"].inputs[0].default_value")
         );
     }
 

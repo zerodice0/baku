@@ -395,7 +395,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "view": view_schema(false),
                     "isolate":isolate_schema(),
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
-                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
+                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"], "description": "Output format override. Multilayer EXR includes the selected view layer's passes, or all enabled layers with all_view_layers."},
+                    "view_layer": {"type": "string", "minLength": 1, "description": "View layer to render. Defaults to the active view layer."},
+                    "all_view_layers": {"type": "boolean", "default": false, "description": "Render all enabled view layers; requires multilayer EXR and excludes view_layer."},
                     "bloom": bloom_schema(),
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
@@ -422,6 +424,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "description": "Samples rendered with (override, preset's, else the scene's); absent for Workbench in preset scene."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call; null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
+                    "view_layers": {"type": "array", "items": {"type": "string"}, "description": "View layers rendered, including layers used by the compositor."},
                     "camera": {"type": ["string", "null"], "description": "Camera object name, or null for an ad hoc view or no camera."},
                     "auto_camera":{"type":"string","description":"Scene camera selected by name for this render only."},
                     "fallback_engine":{"type":"string","enum":["CYCLES"],"description":"Implicit EEVEE rendered on CPU for this frame only."},
@@ -485,6 +488,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "layout":{"type":"string","enum":["grid","hero_top"],"description":"Optional tile arrangement: 'grid' (default) or 'hero_top' (tile 0 spans the top as a wide hero panel with remaining tiles in rows underneath)."},
                     "targets":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1},"description":"One temporary perspective per named scene object, framed on its evaluated world bounds at the current frame. Alternative to views, images, shots or frame selection."},
                     "stats_overlay":{"type":"boolean","default":false,"description":"With targets, label each tile with mesh triangle count and XYZ world bounds size."},
+                    "view_layer": {"type": "string", "minLength": 1, "description": "View layer to render in each tile. Defaults to the active view layer."},
                     "views": {
                         "type":"array","minItems":1,"maxItems":512,"items":view_schema(true),
                         "description":"Inspect custom 3D viewpoints in order without editing the scene or creating cameras yourself. Each entry: location + target (+ optional up), matrix_world or view_matrix; optionally lens or fov_v, clip_start, clip_end, label and frame. Defaults: current frame, 50 mm, label above each tile. Replaces shots, frames, labels and images."
@@ -668,6 +672,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "auto_bake":auto_bake_schema(),
                     "frame_start": {"type": "integer", "description": "First frame. Defaults to scene.frame_start."},
+                    "view_layer": {"type": "string", "minLength": 1, "description": "View layer to render in each frame. Defaults to the active view layer."},
                     "frame_end": {"type": "integer", "description": "Last frame. Defaults to scene.frame_end."},
                     "frame_step": {"type": "integer", "minimum": 1, "maximum": 1048574, "default": 1, "description": "Stride between rendered frames."},
                     "out_dir": {

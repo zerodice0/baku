@@ -1,0 +1,381 @@
+use super::*;
+
+#[test]
+fn a_blend_text_cannot_use_file_rna() {
+    let mut b = Bench::new();
+    let (_lib_dir, lib) = library();
+    b.result(&format!(
+        "D.libraries.load({}, {{objects: ['Cube'], link: true}});",
+        json!(lib)
+    ));
+    let path = b.scratch.path().join("fixture.txt");
+    std::fs::write(&path, "fixture").unwrap();
+    let fixture = slashes(&path);
+    let text = b.engine.create(Kind::Text, "ExternalText").unwrap();
+    b.engine.set_text_filepath(text, &fixture).unwrap();
+    b.engine.apidata_movieclip("Clip", &fixture).unwrap();
+    b.engine.create(Kind::CacheFile, "Cache").unwrap();
+    b.engine.create(Kind::Volume, "Volume").unwrap();
+    let scene = b.engine.active_scene().unwrap();
+    let editor = b.engine.vse_editor_create(scene).unwrap();
+    b.engine
+        .vse_new_strip(
+            editor,
+            ba_core::dom::vse::NewStrip {
+                name: "FixtureSound",
+                kind: "SOUND",
+                channel: 1,
+                start: 1,
+                length: 1,
+                path: &fixture,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let source = format!(
+        "const fixture = {}, libraryPath = {};\n{}",
+        json!(fixture),
+        json!(lib),
+        r#"
+const im = D.images.get('FileImage'), clip = D.movieclips.get('Clip');
+const tx = D.texts.get('ExternalText'), lib = D.libraries[0], snd = D.sounds[0];
+const linked = D.objects.values().find(o => o.library === lib);
+const strips = C.scene.sequence_editor.strips;
+const cases = {
+  'BlendDataFonts.load': () => D.fonts.load(fixture),
+  'BlendDataImages.load': () => D.images.load(fixture),
+  'BlendDataImages.load_ex': () => D.images.load_ex(fixture),
+  'BlendDataLibraries.load': () => D.libraries.load(libraryPath),
+  'BlendDataLibraries.write': () => D.libraries.write(fixture + '.blend', [C.scene]),
+  'BlendDataMovieClips.load': () => D.movieclips.load(fixture),
+  'BlendDataSounds.load': () => D.sounds.load(fixture),
+  'BlendDataTexts.load': () => D.texts.load(fixture),
+  'CacheFile.reload': () => D.cache_files.get('Cache').reload(),
+  'ID.asset_generate_preview': () => im.asset_generate_preview(),
+  'ID.make_local': () => linked.make_local(),
+  'Text.is_modified': () => tx.is_modified,
+  'Image.frame_duration': () => im.frame_duration,
+  'Image.pack': () => im.pack(),
+  'Image.reload': () => im.reload(),
+  'Image.save': () => im.save({filepath: fixture + '.png'}),
+  'Image.save_render': () => im.save_render(fixture + '.png'),
+  'Image.unpack': () => im.unpack(),
+  'Library.reload': () => lib.reload(),
+  'Library.unpack': () => lib.unpack(),
+  'MovieClip.fps': () => clip.fps,
+  'MovieClip.reload': () => clip.reload(),
+  'Sound.pack': () => snd.pack(),
+  'Sound.reload': () => snd.reload(),
+  'Strips.new_image': () => strips.new_image('Image', fixture, 2, 1),
+  'Strips.new_movie': () => strips.new_movie('Movie', fixture, 2, 1),
+  'Strips.new_sound': () => strips.new_sound('Sound', fixture, 2, 1),
+  'Text.write': () => tx.write('appended'),
+  'Volume.reload': () => D.volumes.get('Volume').reload()
+};
+const check = call => {
+  try { call(); return 'ran'; }
+  catch (e) { return String(e.message).includes('PERMISSION_DENIED') ? 'denied' : String(e); }
+};
+return {
+  rna: Object.fromEntries(Object.entries(cases).map(([name, call]) => [name, check(call)])),
+  pack_all: check(() => bpy.ops.file.pack_all()),
+  volume_import: check(() => bpy.ops.object.volume_import({filepath: fixture}))
+};
+"#
+    );
+    b.result(&format!(
+        "const im = D.images.new('FileImage', 1, 1); im.filepath = {}; im.source = 'MOVIE'; \
+         D.texts.new('file-policy').from_string({});",
+        json!(fixture),
+        json!(source),
+    ));
+    let blend = b.scratch.path().join("file-policy.blend");
+    b.engine.save(&blend).unwrap();
+    b.engine = NativeEngine::open(&blend).unwrap();
+
+    let policy = super::super::origin::FILE_RNA_FUNCTIONS;
+    for rollback in [false, true] {
+        let result = b
+            .request(json!({"text": "file-policy", "rollback": rollback}))
+            .unwrap();
+        let observed = result["result"]["rna"].as_object().unwrap();
+        assert_eq!(observed.len(), policy.len());
+        for (owner, member) in policy {
+            let name = format!("{owner}.{member}");
+            assert_eq!(observed[&name], "denied", "{name} (rollback={rollback})");
+        }
+        if !rollback {
+            assert_eq!(result["result"]["pack_all"], "denied");
+            assert_eq!(result["result"]["volume_import"], "denied");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "fixture");
+    assert!(!b.scratch.path().join("fixture.txt.blend").exists());
+    assert!(!b.scratch.path().join("fixture.txt.png").exists());
+}
+
+#[test]
+fn parity_apidata_text_and_image_stock() {
+    let mut b = Bench::new();
+    let actual=b.result(r#"
+const t=D.texts.new('ParityText'); t.from_string('ab\né猫c\nz');
+const before=[t.current_line_index,t.current_character,t.select_end_line_index,t.select_end_character,t.is_dirty,t.is_modified,t.is_in_memory];
+t.select_set(1,1,0,1);
+const region=[t.region_as_string(),t.region_as_string({range:[[1,0],[1,-1]]})];
+t.region_from_string('XY\nzz');
+const replaced=[t.as_string(),t.current_line_index,t.current_character,t.select_end_line_index,t.select_end_character];
+t.cursor_set(0,{character:1});t.write('Δ');
+const written=[t.as_string(),t.lines.map(l=>l.body),t.current_line_index,t.current_character];
+const im=D.images.new('ParityImage',3,2,{alpha:true});
+const img=[...im.size,...im.resolution,im.channels,im.depth,im.has_data,im.file_format,im.frame_duration,im.pixels.slice(0,4),im.render_slots.length,im.tiles.length];
+im.generated_type='COLOR_GRID';im.generated_width=4;
+const gen=[...im.size,...im.pixels.slice(0,4)];
+im.asset_generate_preview();
+const p=im.preview, previewSize=p.image_pixels.length;
+p.image_size=[1,1];p.image_pixels_float=[1,.5,0,1];
+const preview=[previewSize,p.image_pixels[0],p.is_image_custom];
+im.source='TILED';im.tiles.new(1012,'Second');
+const tiles=im.tiles.values().map(t=>[t.number,t.label,t.size,t.channels,t.is_generated_tile]);
+return {before,region,replaced,written,img,gen,tiles,preview};
+"#);
+    assert_eq!(actual["before"], json!([2, 1, 2, 1, true, false, true]));
+    assert_eq!(actual["region"], json!(["b\né", "é猫c"]));
+    assert_eq!(actual["replaced"], json!(["ab\nXY\nzz\nz", 2, 2, 2, 2]));
+    assert_eq!(
+        actual["written"],
+        json!(["aΔb\nXY\nzz\nz", ["aΔb", "XY", "zz", "z"], 3, 1])
+    );
+    assert_eq!(
+        actual["img"].as_array().unwrap()[4..],
+        json!([4, 32, true, "PNG", 1, [0, 0, 0, 1], 0, 1])
+            .as_array()
+            .unwrap()[..]
+    );
+    assert!((actual["img"][2].as_f64().unwrap() - 2834.645751953125).abs() < 1e-5);
+    assert_eq!(actual["preview"], json!([16384, -16744193, true]));
+    let grid = actual["gen"].as_array().unwrap();
+    for (a, e) in grid
+        .iter()
+        .zip([4., 2., 162. / 255., 137. / 255., 137. / 255., 1.])
+    {
+        assert!((a.as_f64().unwrap() - e).abs() < 1e-6, "{actual}");
+    }
+    assert_eq!(
+        actual["tiles"],
+        json!([
+            [1001, "1001", [4, 2], 4, true],
+            [1012, "Second", [0, 0], 0, false]
+        ])
+    );
+}
+
+#[test]
+fn parity_apidata_defaults_data_and_context_stock() {
+    let mut b = Bench::new();
+    let actual=b.result(r#"
+const sc=C.scene;
+sc.frame_float=12.25;
+const frames=[sc.frame_current,sc.frame_subframe,sc.frame_float,sc.frame_current_final];
+sc.render.filepath='//show/shot##_test';
+const paths=[sc.render.frame_path({frame:12}),sc.render.file_extension,sc.render.is_movie_format,sc.render.has_multiple_engines];
+const la=D.lattices.new('ParityLattice'),mb=D.metaballs.new('ParityMetaball'),el=mb.elements.new();
+const laOut=[la.points_u,la.points_v,la.points_w,la.interpolation_type_u,la.points.map(p=>Array.from(p.co))];
+const mbOut=[mb.resolution,mb.render_resolution,mb.threshold,el.type,el.radius,el.stiffness,el.size_x,el.size_y,el.size_z];
+el.co=[1,2,3];la.points[0].co_deform=[0,1,2];
+const sp=D.speakers.new('ParitySpeaker'),lp=D.lightprobes.new('ParityProbe','SPHERE');
+const simple=[sp.volume,sp.pitch,sp.distance_reference,lp.type,lp.influence_distance,lp.clip_start,lp.clip_end];
+const col=D.collections.new('ParityCollection'), sub=D.collections.new('ParityChild');sc.collection.children.link(col);col.children.link(sub);
+const e=D.objects.new('ParityEmpty',null);sub.objects.link(e);sub.objects.link(D.objects.Cube);D.objects.Cube.select_set(true);
+const lc=C.view_layer.layer_collection.children.get(col.name);
+const collections=[col.children_recursive.map(x=>x.name),col.all_objects.map(x=>x.name),lc.has_objects(),lc.visible_get(),lc.has_selected_objects(C.view_layer),col.collection_objects.length,col.collection_children.length];
+const original=C.object;
+const context=C.temp_override({active_object:e},()=>[C.object===e,C.copy().active_object===e,C.path_resolve('active_object.name')]);
+const graph=C.evaluated_depsgraph_get();
+return {frames,paths,laOut,mbOut,simple,collections,context,restored:C.object===original,graph:graph.object_instances.some(i=>i.object.original===e),blocks:D.all_ids.get('ParityMetaball')===mb};
+"#);
+    assert_eq!(actual["frames"], json!([12, 0.25, 12.25, 12.25]));
+    assert_eq!(
+        actual["paths"],
+        json!(["show/shot12_test.png", ".png", false, true])
+    );
+    let p = (-1..=1)
+        .step_by(2)
+        .flat_map(|z| {
+            (-1..=1).step_by(2).flat_map(move |y| {
+                (-1..=1)
+                    .step_by(2)
+                    .map(move |x| [f64::from(x) / 2., f64::from(y) / 2., f64::from(z) / 2.])
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual["laOut"], json!([2, 2, 2, "KEY_BSPLINE", p]));
+    assert_eq!(
+        actual["mbOut"].as_array().unwrap()[3..],
+        json!(["BALL", 2, 2, 1, 1, 1]).as_array().unwrap()[..]
+    );
+    for (a, e) in actual["mbOut"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([0.4, 0.2, 0.6])
+    {
+        assert!((a.as_f64().unwrap() - e).abs() < 1e-6);
+    }
+    assert_eq!(
+        actual["simple"],
+        json!([1, 1, 1, "SPHERE", 2.5, 0.800000011920929, 20])
+    );
+    assert_eq!(
+        actual["collections"],
+        json!([
+            ["ParityChild"],
+            ["ParityEmpty", "Cube"],
+            false,
+            true,
+            true,
+            0,
+            1
+        ])
+    );
+    assert_eq!(actual["context"], json!([true, true, "ParityEmpty"]));
+    for k in ["graph", "blocks", "restored"] {
+        assert_eq!(actual[k], true, "{actual}");
+    }
+    let reopen = NativeEngine::from_bytes(b.engine.exact_save()).unwrap();
+    assert_eq!(
+        reopen
+            .apidata_lattice_dims(reopen.find(Kind::Lattice, "ParityLattice").unwrap())
+            .unwrap(),
+        [2; 3]
+    );
+    assert_eq!(
+        reopen
+            .collection_items(
+                reopen.find(Kind::MetaBall, "ParityMetaball").unwrap(),
+                "elements"
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn parity_apidata_temp_data_keying_and_orientation() {
+    let mut b = Bench::new();
+    let actual=b.result(r#"
+const s=C.scene,o=D.objects.Cube;
+let escaped;
+const isolated=D.temp_data({filepath:'/isolated.blend'},tmp=>{
+  const empty=[tmp.filepath,tmp.all_ids.length,tmp.scenes.length,tmp.objects.length,D.objects.length,C.scene.name];
+  const me=tmp.meshes.new('Scratch'),ob=tmp.objects.new('Cube',me);
+  escaped=ob;
+  return [empty,tmp.objects.get('Cube')===ob,ob.data===me,D.objects.Cube===o];
+});
+let freed=false;try{escaped.name;}catch(err){freed=err.code==='RNA_REMOVED';}
+const set=s.keying_sets.new({idname:'P',name:'Position'});
+const path=set.paths.add({target_id:o,data_path:'location'});
+const result=[s.keying_sets.active===set,s.keying_sets.active_index,set.bl_idname,set.bl_label,set.is_path_absolute,set.paths.active===path,path.id===o,path.id_type,path.data_path,path.array_index,path.use_entire_array,path.group_method,s.keying_sets_all.get('Location').bl_label];
+set.paths.remove(path);
+const slots=s.transform_orientation_slots;
+const defaults=slots.map(x=>x.type);slots[1].type='LOCAL';
+return {isolated,freed,result,defaults,newType:slots[1].type,pathCount:set.paths.length,pref:C.preferences.filepaths.save_version};
+"#);
+    assert_eq!(
+        actual["isolated"],
+        json!([["/isolated.blend", 0, 0, 0, 3, "Scene"], true, true, true])
+    );
+    assert_eq!(actual["freed"], true);
+    assert_eq!(
+        actual["result"],
+        json!([
+            true,
+            0,
+            "P",
+            "Position",
+            true,
+            true,
+            true,
+            "OBJECT",
+            "location",
+            0,
+            true,
+            "KEYINGSET",
+            "Location"
+        ])
+    );
+    assert_eq!(
+        actual["defaults"],
+        json!(["GLOBAL", "DEFAULT", "DEFAULT", "DEFAULT"])
+    );
+    assert_eq!(actual["newType"], "LOCAL");
+    assert_eq!(actual["pathCount"], 0);
+    assert_eq!(actual["pref"], 1);
+}
+
+#[test]
+fn parity_apidata_lifecycle_nodes_and_textures_stock() {
+    let mut b = Bench::new();
+    let actual=b.result(r#"
+const me=D.meshes.new('ParityMesh'),ob=D.objects.new('ParityObject',me);C.scene.collection.objects.link(ob);
+const id=[me.name_full,me.original===me,me.is_embedded_data,me.is_evaluated,me.is_runtime_data,me.use_extra_user,ob.user_of_id(me),me.users,me.bl_rna.identifier];
+me.use_extra_user=true;const extra=[me.users,me.use_extra_user];me.use_extra_user=false;
+const other=D.meshes.new('Other');const rename=[other.rename('ParityMesh'),other.name,me.rename('Other'),me.rename(me.name)];
+me.user_remap(other);const remap=[ob.data.name,me.users,other.users,D.user_map({subset:[other]}).get(other).has(ob)];
+const nt=D.node_groups.new('ParityNodes','ShaderNodeTree'),n=nt.nodes.new('ShaderNodeValue'),o=nt.nodes.new('ShaderNodeOutputMaterial');
+const l=nt.links.new(n.outputs[0],o.inputs.get('Displacement'));
+const node=[nt.type,n.type,n.bl_label,n.bl_static_type,n.poll(nt),n.internal_links.length,n.outputs[0].node===n,l.is_valid,l.is_muted,l.is_hidden,nt.contains_tree(nt),nt.get_output_node('ALL').name];
+const tex={};for(const type of ['NONE','BLEND','CLOUDS','WOOD','MARBLE','MAGIC','STUCCI','MUSGRAVE','VORONOI','DISTORTED_NOISE']){
+ const t=D.textures.new(type,type);tex[type]=t.evaluate([.25,.75,.1]);
+}
+return {id,extra,rename,remap,node,tex};
+"#);
+    assert_eq!(
+        actual["id"],
+        json!(["ParityMesh", true, false, false, false, false, 1, 1, "Mesh"])
+    );
+    assert_eq!(actual["extra"], json!([1, true]));
+    assert_eq!(
+        actual["rename"],
+        json!([
+            "RENAMED_COLLISION_ADJUSTED",
+            "ParityMesh.001",
+            "RENAMED_NO_COLLISION",
+            "UNCHANGED"
+        ])
+    );
+    assert_eq!(actual["remap"], json!(["ParityMesh.001", 0, 1, true]));
+    assert_eq!(
+        actual["node"],
+        json!([
+            "SHADER",
+            "VALUE",
+            "Value",
+            "VALUE",
+            true,
+            0,
+            true,
+            true,
+            false,
+            false,
+            true,
+            "Material Output"
+        ])
+    );
+    for (name, value) in [
+        ("NONE", 0.),
+        ("BLEND", 0.625),
+        ("CLOUDS", 0.40937626361846924),
+        ("WOOD", 0.000004887580871582031),
+        ("MARBLE", 0.976607084274292),
+        ("MAGIC", 0.4648935794830322),
+        ("STUCCI", 0.3826979994773865),
+        ("MUSGRAVE", 0.559226393699646),
+        ("VORONOI", 0.3646494150161743),
+        ("DISTORTED_NOISE", 0.47412896156311035),
+    ] {
+        let got = actual["tex"][name][3].as_f64().unwrap_or(f64::NAN);
+        assert!((got - value).abs() < 1e-5, "{name} {got} != {value}");
+    }
+}

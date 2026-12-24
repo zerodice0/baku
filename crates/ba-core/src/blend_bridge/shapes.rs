@@ -5,7 +5,16 @@ use ba_anim::{action, binding, shape};
 use ba_blend::{Blend, mesh::Mesh};
 
 /// Evaluate a mesh's shape keys at `frame` and return vertex positions.
-pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Vec<[f32; 3]>> {
+pub(crate) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Vec<[f32; 3]>> {
+    positions_with_warnings(blend, mesh, frame, &mut Vec::new())
+}
+
+pub(super) fn positions_with_warnings(
+    blend: &Blend<'_>,
+    mesh: &Mesh,
+    frame: f32,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<[f32; 3]>> {
     ensure!(frame.is_finite(), "invalid shape key animation frame");
     let mesh_value = blend
         .get(mesh.old)
@@ -20,7 +29,7 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
         .context("missing shape key owner")?;
 
     let prepared = shape::prepare(&keys, mesh)?;
-    let coefficients = coefficients(blend, key, &keys, frame)?;
+    let coefficients = coefficients(blend, key, &keys, frame, warnings)?;
     let blended = shape::blend(&prepared, &coefficients)?;
     ensure!(
         blended.len() == mesh.positions.len(),
@@ -34,15 +43,20 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
 }
 
 pub(crate) fn coefficients(
-    blend: &Blend<'_>, key: ba_blend::Value<'_>, keys: &ba_blend::shape::ShapeKeys, frame: f32,
+    blend: &Blend<'_>,
+    key: ba_blend::Value<'_>,
+    keys: &ba_blend::shape::ShapeKeys,
+    frame: f32,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<f32>> {
     let mut weights: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
     let mut time = keys.time;
     if let Some(data) = action::anim_data(key) {
         let actions: Vec<_> = blend.actions().collect();
         let stacks = ba_anim::fmodifier::stacks(blend, &actions);
-        let mut values =
-            action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)?;
+        let mut values = action::evaluate_with_warnings(
+            &data, &actions, frame, &action::Values::new(), &stacks, warnings,
+        )?;
         if key.follow("adt").is_some_and(|a| a.ptr("drivers.first") != 0)
             && let Ok(drivers) = ba_anim::driver::Drivers::read_at(key, frame)
         {

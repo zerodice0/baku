@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 mod cutters;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operation {
+pub(super) enum Operation {
     Intersect,
     Union,
     Difference,
@@ -39,6 +39,18 @@ struct OperandMesh {
     matrix: Mat4,
     reflected: bool,
     material_remap: Vec<u32>,
+}
+
+pub(super) fn local_operand(operation: Operation, meshes: Vec<BlendMesh>, slots: usize) -> Operand {
+    Operand {
+        operation,
+        meshes: meshes.into_iter().map(|mesh| OperandMesh {
+            mesh,
+            matrix: Mat4::IDENTITY,
+            reflected: false,
+            material_remap: (0..slots as u32).collect(),
+        }).collect(),
+    }
 }
 
 struct FaceInfo {

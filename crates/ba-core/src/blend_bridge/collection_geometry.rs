@@ -464,7 +464,7 @@ fn hash_string(text: &str) -> u32 {
     hash
 }
 
-fn random_id(member: &str, indices: &[u32], root: &str, self_instance: bool) -> u32 {
+pub(in crate::blend_bridge) fn random_id(member: &str, indices: &[u32], root: &str, self_instance: bool) -> u32 {
     let mut id = hash_string(member);
     if indices.is_empty() {
         id = hash_int_2d(id, 0);

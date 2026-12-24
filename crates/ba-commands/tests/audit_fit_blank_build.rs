@@ -340,8 +340,8 @@ over.name = "Over";
 coords.name = "Coords";
 info.name = "Info";
 group.links.new(over.outputs[0], out.inputs[0]);
-group.links.new(coords.outputs.get("Normalized"), over.inputs[1]);
-group.links.new(info.outputs.get("Dimensions"), over.inputs[2]);
+group.links.new(coords.outputs.get("Normalized"), over.inputs.get("Background"));
+group.links.new(info.outputs.get("Dimensions"), over.inputs.get("Foreground"));
 C.scene.compositing_node_group = group;
 C.scene.render.use_compositing = true;
 return [rl.name, coords.name, info.name];"#,

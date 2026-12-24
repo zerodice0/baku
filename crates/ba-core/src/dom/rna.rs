@@ -31,7 +31,25 @@ impl RnaRef {
     }
     pub fn items(&self, engine: &NativeEngine) -> Result<Vec<Handle>> {
         match self {
-            Self::Ids(k) => Ok(engine.items(*k)),
+            Self::Ids(k) => {
+                let mut ids = engine.document().ids(k.code())
+                    .filter_map(|v| {
+                        let h = engine.handle(super::Key::id(v.old())).ok()?;
+                        let local_name = (v.ptr("id.lib") == 0).then(|| v.id_name());
+                        Some((local_name, h))
+                    })
+                    .collect::<Vec<_>>();
+                // Local IDs are sorted case-insensitively before linked IDs. Sorting
+                // linked IDs as equal preserves file order, including identical names.
+                ids.sort_by(|(a, _), (b, _)| match (a, b) {
+                    (Some(a), Some(b)) => a.bytes().map(|x| x.to_ascii_lowercase())
+                        .cmp(b.bytes().map(|x| x.to_ascii_lowercase())),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                });
+                Ok(ids.into_iter().map(|(_, h)| h).collect())
+            }
             Self::Children(h, key) => engine.collection_items(*h, key),
             Self::Selected => engine.selected_objects(),
             _ => Err(ShimError::invalid("not an RNA collection")),
@@ -44,21 +62,62 @@ impl RnaRef {
             .ok_or_else(|| ShimError::range("collection index out of bounds"))
     }
     pub fn named(&self, engine: &NativeEngine, name: &str) -> Result<Option<Handle>> {
-        let mut linked = None;
+        if let Self::Ids(kind) = self {
+            // Lookup needs only the exact name and the local-before-linked
+            // preference, not the sorted collection or every ID's handle.
+            let mut linked = None;
+            for id in engine.document().ids(kind.code()) {
+                let placeholder = id.ty() == "ID";
+                let label = if placeholder { id.string("name") } else { id.id_name() };
+                if label != name {
+                    continue;
+                }
+                let Ok(handle) = engine.handle(super::Key::id(id.old())) else {
+                    continue;
+                };
+                if placeholder || id.ptr("id.lib") == 0 {
+                    return Ok(Some(handle));
+                }
+                linked.get_or_insert(handle);
+            }
+            return Ok(linked);
+        }
+        let sockets = match self {
+            Self::Children(node, key) if matches!(key.as_str(), "inputs" | "outputs") => {
+                let value = engine.value(*node)?;
+                (value.ty() == "bNode").then(|| !matches!(
+                    value.string("idname"), "ShaderNodeMix" | "ShaderNodeMapRange"
+                ))
+            }
+            _ => None,
+        };
+        let mut fallback = None;
         for h in self.items(engine)? {
             let v = engine.value(h)?;
+            if let Some(by_identifier) = sockets {
+                if v.int("flag") & super::nested::geometry::SOCK_UNAVAILABLE != 0 {
+                    continue;
+                }
+                if by_identifier && v.string("identifier") == name {
+                    return Ok(Some(h));
+                }
+                if fallback.is_none() && v.string("name") == name {
+                    fallback = Some(h);
+                }
+                continue;
+            }
             let is_id = v.field("id.name").is_some();
-            let label = if is_id { v.id_name() } else { v.string("name") };
+            let label = if is_id { v.id_name() } else if super::vse::record_type(v)=="Strip" { super::vse::name(v) } else if (v.ty().starts_with("LineStyle") || v.field("modifier.persistent_uid").is_some()) && v.field("modifier.name").is_some() { v.string("modifier.name") } else { v.string("name") };
             if label == name {
                 if !is_id || v.ptr("id.lib") == 0 {
                     return Ok(Some(h));
                 }
-                if linked.is_none() {
-                    linked = Some(h);
+                if fallback.is_none() {
+                    fallback = Some(h);
                 }
             }
         }
-        Ok(linked)
+        Ok(fallback)
     }
     pub fn get(&self, engine: &NativeEngine, key: &str) -> Result<RnaValue> {
         use RnaValue::{Ref, Value as Json};
@@ -71,6 +130,7 @@ impl RnaRef {
                     "objects" => Kind::Object,
                     "meshes" => Kind::Mesh,
                     "materials" => Kind::Material,
+                    "linestyles" => Kind::LineStyle,
                     "node_groups" => Kind::ShaderNodeTree,
                     "cameras" => Kind::Camera,
                     "lights" => Kind::Light,
@@ -81,16 +141,24 @@ impl RnaRef {
                     "worlds" => Kind::World,
                     "texts" => Kind::Text,
                     "fonts" => Kind::Font,
+                    "sounds" => Kind::Sound,
+                    "movieclips" => Kind::MovieClip,
+                    "masks" => Kind::Mask,
                     "volumes" => Kind::Volume,
+                    "curves" => Kind::Curve,
                     "hair_curves" => Kind::Curves,
+                    "grease_pencils" => Kind::GreasePencil,
                     "shape_keys" => Kind::ShapeKey,
+                    "particles" => Kind::ParticleSettings,
+                    "textures" => Kind::Texture,
                     "libraries" => Kind::Library,
-                    _ => return Err(ShimError::missing(key)),
+                    "cache_files" => Kind::CacheFile,
+                    _ => super::ids::apidata::kind_for_collection(key).ok_or_else(|| ShimError::missing(key))?,
                 };
                 Ok(Ref(Self::Ids(kind)))
             }
             Self::Context => match key {
-                "scene" => Ok(ptr(Some(engine.active_scene()?))),
+                "scene" | "sequencer_scene" => Ok(ptr(Some(engine.active_scene()?))),
                 "view_layer" => Ok(ptr(Some(engine.view_layer()?))),
                 "tool_settings" => Ok(ptr(engine.ptr(engine.active_scene()?, "tool_settings")?)),
                 "object" | "active_object" => Ok(ptr(engine.active_object())),
@@ -108,10 +176,18 @@ impl RnaRef {
                 }
                 Ok(Json(engine.get_json(*h, key)?))
             }
+            Self::Children(owner, name) if name == "render.views" && key == "active_index" =>
+                Ok(Json(engine.get_json(*owner, "render.views.active_index")?)),
             _ => Err(ShimError::invalid("expected an RNA record")),
         }
     }
     pub fn set(&self, engine: &mut NativeEngine, key: &str, value: RnaValue) -> Result<()> {
+        if let Self::Children(owner, name) = self
+            && name == "render.views" && key == "active_index"
+        {
+            let RnaValue::Value(value) = value else { return Err(ShimError::value("expected an index")); };
+            return engine.set_json(*owner, "render.views.active_index", value);
+        }
         let Self::Record(owner) = self else {
             return Err(ShimError::read_only(key));
         };
@@ -158,13 +234,12 @@ impl NativeEngine {
         if size.contains(&0) || !aspect.iter().all(|v| v.is_finite() && *v > 0.) {
             return Err(ShimError::range("invalid camera viewport"));
         }
-        let graph = self.snapshot();
-        let id = self
-            .doc
-            .evaluated()
-            .object_id(self.value(object)?.id_name())
-            .ok_or_else(|| ShimError::missing("camera outside scene"))?;
-        let c = graph
+        let doc = self.doc.evaluation()?;
+        let id = doc.evaluated().object_key(object.old());
+        if doc.graph.entity(id).is_none() {
+            return Err(ShimError::missing("camera outside scene"));
+        }
+        let c = doc.graph
             .camera(id)
             .ok_or_else(|| ShimError::missing("object has no evaluated camera"))?;
         let ratio = (size[0] as f32 * aspect[0]) / (size[1] as f32 * aspect[1]);

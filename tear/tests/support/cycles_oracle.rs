@@ -185,7 +185,7 @@ fn wire_fixture_nodes(eng: &mut NativeEngine, fixture: &str) {
         let tex = eng
             .create_node(tree, "ShaderNodeTexImage", "Image Texture")
             .unwrap();
-        eng.create_node_storage(tex, "NodeTexImage", &[]).unwrap();
+        eng.set_node_storage(tex, "NodeTexImage", &[]).unwrap();
         eng.set_ptr(tex, "image", Some(image)).unwrap();
         eng.create_input_socket(tex, "NodeSocketVector", "Vector", "Vector")
             .unwrap();
@@ -205,7 +205,7 @@ fn wire_fixture_nodes(eng: &mut NativeEngine, fixture: &str) {
         let noise = eng
             .create_node(tree, "ShaderNodeTexNoise", "Noise Texture")
             .unwrap();
-        eng.create_node_storage(
+        eng.set_node_storage(
             noise,
             "NodeTexNoise",
             &[
@@ -253,7 +253,7 @@ fn wire_fixture_nodes(eng: &mut NativeEngine, fixture: &str) {
         let ramp = eng
             .create_node(tree, "ShaderNodeValToRGB", "Color Ramp")
             .unwrap();
-        eng.create_node_storage(
+        eng.set_node_storage(
             ramp,
             "ColorBand",
             &[

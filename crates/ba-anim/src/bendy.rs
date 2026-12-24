@@ -1,46 +1,23 @@
-//! Automatic, connected B-Bone handles and rest-space mapping.
+//! B-Bone spline evaluation and rest-space mapping.
 //! Expand a group weight into adjacent spline rings at bind time. The GPU
 //! consumes ordinary palette indices, without another vertex pass.
+mod apimesh;
 mod handles;
 use crate::rig::matrix::{invert_m4_m4, mul_m4_m4m4};
 use anyhow::{Context, Result, ensure};
 use ba_blend::rig::Armature;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 
 const CONNECTED: i32 = 1 << 4;
 
 pub(super) struct Segments {
     ranges: Vec<(usize, usize)>,
-    handles: std::collections::HashMap<usize, handles::Handles>,
+    settings: Vec<apimesh::Settings>,
+    mapping: std::collections::HashMap<usize, handles::Mapping>,
     rest: Vec<Mat4>,
     inverse: Vec<Mat4>,
 }
 
-// Keep sub-milliradian bends that a near-parallel arc shortcut would drop.
-fn align_y(axis: Vec3) -> Quat {
-    let q = Quat::from_xyzw(axis.z, 0., -axis.x, 1. + axis.y);
-    if q.length_squared() > 1e-12 {
-        q.normalize()
-    } else {
-        Quat::from_rotation_z(std::f32::consts::PI)
-    }
-}
-
-fn roll(m: Mat4, axis: Vec3) -> f32 {
-    let swing = align_y(axis);
-    // Extract twist after removing the tangent frame. Converting the
-    // whole sheared matrix to a quaternion first loses part of the roll.
-    let relative = Mat4::from_quat(swing.conjugate()) * m;
-    let mut q = relative.to_scale_rotation_translation().1;
-    if q.w < 0. {
-        q = -q;
-    }
-    2. * q.y.atan2(q.w)
-}
-
-// BKE ease_handle_axis fades towards the second derivative when the
-// handle is shorter than 10% of it. In particular zero ease does not
-// imply a straight joint when the opposite control point is off-axis.
 fn endpoint(first: Vec3, second: Vec3) -> Vec3 {
     let d = second.length_squared();
     let mut axis = first;
@@ -53,128 +30,21 @@ fn endpoint(first: Vec3, second: Vec3) -> Vec3 {
     axis.try_normalize().unwrap_or(Vec3::Y)
 }
 
-fn spline(
-    arm: &Armature,
-    pose: &[Mat4],
-    i: usize,
-    count: usize,
-    ease: [f32; 2],
-) -> Result<Vec<Mat4>> {
-    let b = &arm.bones[i];
-    let matrix = pose[i];
-    ensure!(
-        matrix.determinant().abs() > 1e-20 && b.length > 0.,
-        "singular bendy bone"
-    );
-    // A non-uniformly scaled pose is fitted in the normalized bone
-    // frame at the scaled length. Restore the scale on the right of
-    // every segment, including its endpoints (BKE armature.cc).
-    let size = Vec3::new(
-        matrix.x_axis.truncate().length(),
-        matrix.y_axis.truncate().length(),
-        matrix.z_axis.truncate().length(),
-    );
-    let scale = if (size.x - size.y).abs() > 1e-6 || (size.y - size.z).abs() > 1e-6 {
-        size
-    } else {
-        Vec3::ONE
-    };
-    let length = b.length * scale.y;
-    let frame = matrix * Mat4::from_scale(scale.recip());
-    let inv = frame.inverse();
-    let end = Vec3::Y * length;
-    let mut a = Vec3::Y;
-    let mut z = Vec3::Y;
-    let (mut r0, mut r1) = (0., 0.);
-    if b.flag & CONNECTED != 0
-        && let Some(parent) = b.parent
-    {
-        let prev = inv * pose[parent];
-        ensure!(prev.determinant().abs() > 1e-20, "singular previous handle");
-        let joint = arm.bones[parent].segments > 1;
-        a = ((if joint { end } else { Vec3::ZERO }) - prev.w_axis.truncate())
-            .try_normalize()
-            .unwrap_or(Vec3::Y);
-        if !joint {
-            r0 = roll(prev, a);
-        }
-    }
-    if let Some(&child) = b
-        .children
-        .iter()
-        .find(|&&j| arm.bones[j].flag & CONNECTED != 0)
-    {
-        let next = inv * pose[child];
-        ensure!(next.determinant().abs() > 1e-20, "singular next handle");
-        let c = &arm.bones[child];
-        let tail = next.transform_point3(Vec3::Y * c.length);
-        z = (tail - if c.segments > 1 { Vec3::ZERO } else { end })
-            .try_normalize()
-            .unwrap_or(Vec3::Y);
-        r1 = roll(next, z);
-    }
-    let cos = a.dot(z).clamp(-1., 1.);
-    let radius = length / (1.5 * (1. + ((1. + cos) * 0.5).sqrt()));
-    let p = a * (radius * ease[0]);
-    let q = end - z * (radius * ease[1]);
-    let eval = |t: f32| {
-        let mid = p.lerp(q, t);
-        let left = (p * t).lerp(mid, t);
-        let right = mid.lerp(q.lerp(end, t), t);
-        (
-            left.lerp(right, t),
-            (right - left).try_normalize().unwrap_or(Vec3::Y),
-        )
-    };
-    // Equal arc length with Blender's 32-subdivision reference polyline.
-    let mut distances = [0f32; 33];
-    let mut prev = Vec3::ZERO;
-    for j in 1..=32 {
-        let point = eval(j as f32 / 32.).0;
-        distances[j] = distances[j - 1] + point.distance(prev);
-        prev = point;
-    }
-    let mut out = Vec::with_capacity(count + 1);
-    for j in 0..=count {
-        let fraction = j as f32 / count as f32;
-        let d = distances[32] * fraction;
-        let hi = distances.partition_point(|&v| v < d).clamp(1, 32);
-        let span = distances[hi] - distances[hi - 1];
-        let t = (hi as f32 - (distances[hi] - d) / span.max(f32::MIN_POSITIVE)) / 32.;
-        let (point, axis) = if j == 0 {
-            (Vec3::ZERO, endpoint(p, q - 2. * p))
-        } else if j == count {
-            (end, endpoint(end - q, (q - p) - (end - q)))
-        } else {
-            eval(t)
-        };
-        let rotation = align_y(axis) * Quat::from_rotation_y(r0 + (r1 - r0) * fraction);
-        out.push(
-            frame * Mat4::from_rotation_translation(rotation, point) * Mat4::from_scale(scale),
-        );
-    }
-    ensure!(
-        out.iter().all(|m| m.is_finite()),
-        "invalid bendy bone transform"
-    );
-    Ok(out)
-}
-
 impl Segments {
     pub fn new(
         arm: &Armature,
         data: ba_blend::Value<'_>,
         owner: ba_blend::Value<'_>,
     ) -> Result<Self> {
-        let mut handles = std::collections::HashMap::new();
-        let mut channels = std::collections::HashMap::new();
-        if arm.bones.iter().any(|b| b.segments > 1)
-            && let Some(pose) = owner.follow("pose")
-        {
-            for channel in pose.list("chanbase") {
-                channels.insert(channel.string("name"), channel);
-            }
-        }
+        let mut mapping = std::collections::HashMap::new();
+        let settings = if arm.bones.iter().any(|b| b.segments > 1) {
+            let channels: std::collections::HashMap<_, _> = owner.follow("pose").into_iter()
+                .flat_map(|pose| pose.list("chanbase")).map(|ch| (ch.string("name"), ch)).collect();
+            arm.bones.iter().enumerate().map(|(i, b)| {
+                let bone = data.get(b.old).filter(|v| v.ty() == "Bone").context("missing B-Bone data")?;
+                Ok(apimesh::Settings::read(arm, i, bone, channels.get(b.name.as_str()).copied()))
+            }).collect::<Result<Vec<_>>>()?
+        } else { Vec::new() };
         let mut rest: Vec<_> = arm
             .bones
             .iter()
@@ -189,12 +59,14 @@ impl Segments {
                     .get(b.old)
                     .filter(|v| v.ty() == "Bone")
                     .context("missing B-Bone data")?;
-                let mut settings =
-                    handles::Handles::read(bone, channels.get(b.name.as_str()).copied(), &b.name)?;
-                let rings = spline(arm, &rest, i, n, settings.rest)?;
-                settings.bind(&rings)?;
-                handles.insert(i, settings);
+                let rings = apimesh::parameters(&settings, arm, &rest, i, None)?.joints(n);
+                let matrix = rest[i];
+                let rings = rings.into_iter().map(|ring| matrix * ring);
+                let start = rest.len();
                 rest.extend(rings);
+                if bone.int("bbone_mapping_mode") == 1 {
+                    mapping.insert(i, handles::Mapping::new(&rest[start..])?);
+                }
             } else {
                 ranges.push((i, 0))
             }
@@ -213,7 +85,8 @@ impl Segments {
             .collect();
         Ok(Self {
             ranges,
-            handles,
+            settings,
+            mapping,
             rest,
             inverse,
         })
@@ -225,6 +98,32 @@ impl Segments {
     pub fn rest(&self) -> &[Mat4] {
         &self.rest
     }
+    pub fn index(&self, arm: &Armature, i: usize, co: Vec3) -> Result<(usize, f32)> {
+        let (_, n) = self.ranges[i];
+        ensure!(n > 0, "bone '{}' is not a B-Bone", arm.bones[i].name);
+        let position = if let Some(mapping) = self.mapping.get(&i) {
+            mapping.index(co)
+        } else {
+            let y = self.inverse[i].transform_point3(co).y;
+            (y / arm.bones[i].length).clamp(0., 1.) * n as f32
+        };
+        let lower = (position as usize).min(n - 1);
+        Ok((lower, position - lower as f32))
+    }
+    pub fn joints(&self, arm: &Armature, pose: &[Mat4], i: usize, values: Option<&crate::action::Values>) -> Result<Vec<Mat4>> {
+        let (start, n) = self.ranges[i];
+        ensure!(n > 0, "bone '{}' is not a B-Bone", arm.bones[i].name);
+        if values.is_none() {
+            return Ok(self.rest[start..=start+n].iter().map(|&m| self.inverse[i] * m).collect());
+        }
+        Ok(apimesh::parameters(&self.settings, arm, pose, i, values)?.joints(n))
+    }
+    pub fn handle_vectors(&self, arm: &Armature, pose: &[Mat4], i: usize, values: Option<&crate::action::Values>, ease: bool, offsets: bool) -> Result<[(Vec3, f32);2]> {
+        ensure!(!self.settings.is_empty(), "bone '{}' has no B-Bone parameters", arm.bones[i].name);
+        let pose = if values.is_none() { &self.rest } else { pose };
+        Ok(apimesh::parameters(&self.settings, arm, pose, i, values)?.handles(ease, offsets))
+    }
+
     pub fn split(
         &self,
         arm: &Armature,
@@ -241,14 +140,7 @@ impl Segments {
                     out.push((i, w));
                     continue;
                 }
-                let index = if let Some(mapping) = &self.handles[&(i as usize)].mapping {
-                    mapping.index(co)
-                } else {
-                    let y = self.inverse[i as usize].transform_point3(co).y;
-                    (y / arm.bones[i as usize].length).clamp(0., 1.) * n as f32
-                };
-                let lower = (index as usize).min(n - 1);
-                let frac = index - lower as f32;
+                let (lower, frac) = self.index(arm, i as usize, co).expect("segmented bone");
                 out.push(((start + lower) as u32, w * (1. - frac)));
                 out.push(((start + lower + 1) as u32, w * frac));
             }
@@ -259,7 +151,7 @@ impl Segments {
         &self,
         arm: &Armature,
         bones: &[Mat4],
-        values: &crate::action::Values,
+        values: Option<&crate::action::Values>,
     ) -> Result<Vec<Mat4>> {
         let mut palette = Vec::with_capacity(self.rest.len());
         palette.extend(
@@ -273,13 +165,8 @@ impl Segments {
                 if n == 0 {
                     continue;
                 }
-                let segments = spline(arm, bones, i, n, self.handles[&i].sample(values))?;
-                palette.extend(
-                    segments
-                        .iter()
-                        .zip(&self.inverse[start..])
-                        .map(|(&m, &inv)| m * inv),
-                );
+                let segments = self.joints(arm, bones, i, values)?;
+                palette.extend(segments.into_iter().zip(&self.inverse[start..]).map(|(m, &inv)| bones[i] * m * inv));
             }
         }
         Ok(palette)

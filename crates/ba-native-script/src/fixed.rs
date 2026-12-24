@@ -55,24 +55,41 @@ fn rename(file: &mut Blend<'_>, old: u64, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn text(file: &mut Blend<'_>, old: u64, key: &str, value: &str) -> Result<()> {
+    let dst = field(file, old, key)?;
+    ensure!(value.len() < dst.len() && !value.contains('\0'), "invalid {key}");
+    dst.fill(0);
+    dst[..value.len()].copy_from_slice(value.as_bytes());
+    Ok(())
+}
+
 pub(crate) fn write(file: &mut Blend<'_>, studio: &Value) -> Result<()> {
-    if studio.is_null() {
-        return Ok(());
-    }
     ensure!(
         file.header().endian == Endian::Little,
         "unsupported writer layout"
     );
     let scene = &studio["scene"];
     let id = file.ids("SC").next().context("missing scene")?.old();
-    if let Some(view) = scene["view_settings"]["view_transform"].as_str() {
-        let dst = field(file, id, "view_settings.view_transform")?;
-        ensure!(
-            view.len() < dst.len() && !view.contains('\0'),
-            "invalid view transform"
-        );
-        dst.fill(0);
-        dst[..view.len()].copy_from_slice(view.as_bytes());
+    let engine = scene["render"]["engine"].as_str().unwrap_or("CYCLES");
+    ensure!(
+        matches!(engine, "CYCLES" | "BLENDER_EEVEE" | "BLENDER_WORKBENCH"),
+        "invalid render engine {engine:?}"
+    );
+    text(file, id, "r.engine", engine)?;
+    if studio.is_null() {
+        return Ok(());
+    }
+    let view = &scene["view_settings"];
+    for (src, dst) in [
+        ("view_transform", "view_settings.view_transform"),
+        ("look", "view_settings.look"),
+    ] {
+        if let Some(value) = view[src].as_str() {
+            text(file, id, dst, value)?;
+        }
+    }
+    if let Some(path) = scene["render"]["filepath"].as_str() {
+        text(file, id, "r.pic", path)?;
     }
     for (r, src, dst) in [
         (scene, "frame_current", "r.cfra"),
@@ -87,8 +104,15 @@ pub(crate) fn write(file: &mut Blend<'_>, studio: &Value) -> Result<()> {
             set(file, id, dst, n)?;
         }
     }
-    if !scene["render"]["fps_base"].is_null() {
-        float(file, id, "r.frs_sec_base", &scene["render"]["fps_base"])?;
+    for (value, key) in [
+        (&scene["render"]["fps_base"], "r.frs_sec_base"),
+        (&scene["render"]["dither_intensity"], "r.dither_intensity"),
+        (&view["exposure"], "view_settings.exposure"),
+        (&view["gamma"], "view_settings.gamma"),
+    ] {
+        if !value.is_null() {
+            float(file, id, key, value)?;
+        }
     }
     let mut object_addresses: HashMap<String, u64> = file
         .ids("OB")

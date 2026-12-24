@@ -338,7 +338,7 @@ mod native {
 
             // OBJ: every polygon, corner normal, corner UV and material group.
             let written = ops::obj::write(&source, "m.mtl");
-            let mtl = written.mtl.clone().unwrap();
+            let mtl = written.mtl;
             let read = ops::obj::read(&written.obj, "x", &|name| {
                 (name == "m.mtl").then(|| mtl.clone())
             })
@@ -515,17 +515,7 @@ mod native {
                 }
             }
             {
-                // No native writer: refused by name, and an over-budget glTF keeps the old file.
-                for name in ["scene.usdc", "scene.abc"] {
-                    let error = call(
-                        &mut a,
-                        "asset.export",
-                        json!({"path": text(&dir.join(name))}),
-                    )
-                    .unwrap_err();
-                    assert_eq!(error.code, ErrorCode::InvalidState);
-                    assert!(!dir.join(name).exists());
-                }
+                // An over-budget glTF keeps the old file.
                 let kept = dir.join("kept.glb");
                 std::fs::write(&kept, b"previous").unwrap();
                 let params = json!({"path": text(&kept), "budget": {"triangles": triangles - 1}});

@@ -266,12 +266,10 @@ return {status: status, names: [...C.scene.objects].map((o) => o.name), selected
     });
 }
 
-// --------------------------------------------------------------------------- //
-// M2b/M8: cycles.use_shading_nodes is strict about the active light
-// --------------------------------------------------------------------------- //
-
+// Blender 5.3's Cycles operator polls context.light, which is absent in the background
+// even when the active object is a light. An explicit override supplies the context.
 #[test]
-fn m2b_cycles_use_shading_nodes_needs_an_active_light() {
+fn m2b_cycles_use_shading_nodes_needs_a_light_context() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "m2b-shading");
         reset(&mut s);
@@ -308,24 +306,29 @@ const ob = D.objects.new('KeyLight', light);
 C.scene.collection.objects.link(ob);
 C.view_layer.objects.active = ob;
 ob.select_set(true);
-try { await bpy.ops.cycles.use_shading_nodes({use_nodes: true}); return 'ran'; }
+try { await bpy.ops.cycles.use_shading_nodes({use_nodes: true}, {light}); return 'ran'; }
 catch (e) { return String(e.message); }
 "#,
         );
         let kwargs = kwargs.as_str().unwrap_or_default();
         assert!(
-            kwargs.contains("not supported") || kwargs.contains("unexpected keyword"),
+            kwargs.contains("Unknown operator argument 'use_nodes'"),
             "an undeclared keyword must be refused: {kwargs}"
         );
 
-        // Only with an active light object does it succeed, and it touches that light.
+        // Light.use_nodes was deprecated in 5.1 and stays true even after a false assignment.
         let success = s.run(
             r#"
-const status = await bpy.ops.cycles.use_shading_nodes();
-return {status: status, nodes: D.lights['Key'].use_nodes};
+const light = D.lights['Key'];
+light.use_nodes = false;
+const op = bpy.ops.cycles.use_shading_nodes;
+const status = await op({}, {light});
+return {status, nodes: light.use_nodes, default_poll: op.poll(), overridden_poll: op.poll({light})};
 "#,
         );
         assert_eq!(success["nodes"], json!(true), "{success}");
+        assert_eq!(success["default_poll"], json!(false), "{success}");
+        assert_eq!(success["overridden_poll"], json!(true), "{success}");
         assert!(
             success["status"]
                 .as_array()
@@ -419,7 +422,7 @@ fn m3_text_block_authority_is_closed() {
             ),
             (
                 "AppSet",
-                "__rna.appset('tempdir', JSON.stringify('/tmp/other'));\nreturn 'ran';",
+                "bpy.app.tempdir = D.filepath;\nreturn 'ran';",
                 false,
             ),
             (
@@ -473,6 +476,8 @@ fn m3_text_block_authority_is_closed() {
                         || message.contains("may not")
                         || message.contains("no capability")
                         || message.contains("outside the closed")
+                        || (name == "AppSet" && (message.contains("read-only")
+                            || message.contains("only a getter") || message.contains("read only")))
                         || (name != "FitImage"
                             && name != "Bake"
                             && name != "Recover"
@@ -1286,7 +1291,7 @@ return {quarter: quarter, three_quarters: three_quarters};
         );
 
         for (frame, expected) in [(7i64, smoothstep(0.25)), (19, smoothstep(0.75))] {
-            let time = (frame - 1) as f64 / 24.0;
+            let time = stack.time_begin + (frame - 1) as f64 / 24.0;
             let evaluated =
                 ufbx::evaluate_scene(&loaded, &stack.anim, time, ufbx::EvaluateOpts::default())
                     .unwrap_or_else(|e| panic!("evaluate {frame}: {}", e.description));
@@ -1619,8 +1624,8 @@ fn m8_int32_min_and_public_schemas() {
             r#"
 const ob = D.objects.new('IntHost', null);
 C.scene.collection.objects.link(ob);
-__rna.idpsett(ob.__h, 'minint', 'int', -2147483648);
-__rna.idpsett(ob.__h, 'ints', 'int_array', JSON.stringify([-2147483648, 2147483647]));
+ob['minint'] = -2147483648;
+ob['ints'] = new Int32Array([-2147483648, 2147483647]);
 const host = D.objects['IntHost'];
 const array = Array.from(host['ints']);
 return {minint: host['minint'], ints: array};

@@ -385,6 +385,7 @@ mod pc23 {
                 flags: 0,
                 blend_in: 0.,
                 blend_out: 0.,
+                ..ba_blend::rig::NlaStrip::default()
             }],
         }];
         nla.action = 0;

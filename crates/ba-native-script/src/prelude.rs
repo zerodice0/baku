@@ -1,4 +1,4 @@
-use psychoscript::{CompiledModule, Diagnostic, Runtime};
+use psychoscript::{CompiledModule, Diagnostic, Limits, Runtime};
 
 pub(crate) fn compile(runtime: &Runtime) -> Result<CompiledModule, Diagnostic> {
     // Reuse the daemon's math implementation, including its Blender pole conventions.
@@ -22,10 +22,19 @@ pub(crate) fn compile(runtime: &Runtime) -> Result<CompiledModule, Diagnostic> {
         include_str!("node_api.js"),
         include_str!("timeline.js"),
         include_str!("modifier_api.js"),
+        include_str!("mesh_edit.js"),
         include_str!("shape/api.js"),
         include_str!("api.js"),
         "})(); return {__bakuInit};",
     ]
     .join("\n");
-    runtime.compile_module(&source, "baku-prelude.js")
+    // The default source limit is meant for a user's program; this one is ours.
+    let limits = Limits {
+        max_source_bytes: Some(1 << 20),
+        ..Default::default()
+    };
+    runtime
+        .clone()
+        .limits(limits)
+        .compile_module(&source, "baku-prelude.js")
 }

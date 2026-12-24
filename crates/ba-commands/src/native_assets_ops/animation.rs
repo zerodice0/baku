@@ -1,12 +1,12 @@
 //! glTF skin nodes and sampled channels. Mesh positions are already in world
 //! space, so their nodes are either identity skins or relative object motion.
 use super::{deform::Deformations, gltf};
-use ba_core::dom::NativeEngine;
+use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_protocol::CommandError;
 use ba_scene_graph::Id;
 use glam::{DMat4, DQuat, DVec3, Mat4};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) type Affine = [f32; 12];
 type Trs = (DVec3, DQuat, DVec3);
@@ -204,7 +204,8 @@ impl Writer<'_> {
             if let Some(skin) = d.rig {
                 self.json["nodes"][index]["skin"] = json!(skin);
             }
-            let mesh = &mut self.json["meshes"][index];
+            let mesh_index = self.json["nodes"][index]["mesh"].as_u64().unwrap() as usize;
+            let mesh = &mut self.json["meshes"][mesh_index];
             // Importers that move a skinned mesh off its node name it by this.
             mesh["name"] = json!(d.name);
             if !d.morphs.is_empty() {
@@ -364,11 +365,31 @@ pub(super) fn write(
     let mut writer = Writer { json, bin };
     let axes = axes(y_up);
     let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
-    let mut animated = false;
+    let animated = append_take(engine, &mut writer, deform, mesh_nodes, node_ids, &rig_nodes,
+        samples, axes, "Animation", warnings)?;
+    if animated || !deform.rigs.is_empty() {
+        writer.finish();
+    }
+    Ok(animated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_take(
+    engine: &NativeEngine,
+    writer: &mut Writer<'_>,
+    deform: &Deformations,
+    mesh_nodes: &[(usize, Id)],
+    node_ids: &[Id],
+    rig_nodes: &[usize],
+    samples: &[Frame],
+    axes: DMat4,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<bool, CommandError> {
     if let Some(span) = deform.frames {
         let snapshot = engine.snapshot();
         let mut tracks = Tracks {
-            writer: &mut writer,
+            writer,
             span,
             fps: fps(engine)?,
             input: None,
@@ -387,7 +408,8 @@ pub(super) fn write(
             let name = node["name"].as_str().unwrap_or_default().to_owned();
             let camera = node["camera"].as_u64();
             let undo = if node.get("mesh").is_some() {
-                (axes * matrix(&rest)).inverse()
+                if deform.meshes.contains_key(&id) { (axes * matrix(&rest)).inverse() }
+                else { axes.transpose() }
             } else {
                 DMat4::IDENTITY
             };
@@ -407,7 +429,7 @@ pub(super) fn write(
                 tracks.camera_fov(camera, &values);
             }
         }
-        for (rig, index) in deform.rigs.iter().zip(rig_nodes) {
+        for (rig, &index) in deform.rigs.iter().zip(rig_nodes) {
             tracks.transform(
                 index,
                 &rig.name,
@@ -441,13 +463,123 @@ pub(super) fn write(
             }
         }
         if !tracks.channels.is_empty() {
-            writer.json["animations"] =
-                json!([{"name":"Animation","channels":tracks.channels,"samplers":tracks.samplers}]);
-            animated = true;
+            let animation = json!({"name":name,"channels":tracks.channels,"samplers":tracks.samplers});
+            push(writer.json, "animations", animation);
+            return Ok(true);
         }
     }
+    Ok(false)
+}
+
+struct NlaTake {
+    name: String,
+    tracks: Vec<Handle>,
+    span: (i64, i64),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_nla(
+    engine: &mut NativeEngine,
+    json: &mut Value,
+    bin: &mut Vec<u8>,
+    deform: &mut Deformations,
+    mesh_nodes: &[(usize, Id)],
+    node_ids: &[Id],
+    y_up: bool,
+    camera_fovs: bool,
+    warnings: &mut Vec<String>,
+) -> Result<bool, CommandError> {
+    let mut writer = Writer { json, bin };
+    let axes = axes(y_up);
+    let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
+    let mut takes = Vec::<NlaTake>::new();
+    let mut merge = BTreeMap::<String, usize>::new();
+    let mut owners = Vec::new();
+    let mut seen = HashSet::new();
+    let names: Vec<_> = writer.json["nodes"].as_array().into_iter().flatten().take(node_ids.len())
+        .filter_map(|node| node["name"].as_str()).collect();
+    for name in names.into_iter().chain(deform.rigs.iter().map(|rig| rig.name.as_str())) {
+        let Ok(object) = engine.find(Kind::Object, name) else { continue };
+        let data = engine.ptr(object, "data").ok().flatten();
+        let shape = data.and_then(|data| engine.ptr(data, "key").ok().flatten());
+        let optic = data.filter(|&data| camera_fovs && engine.kind(data).ok() == Some(Kind::Camera));
+        for owner in [Some(object), shape, optic].into_iter().flatten() {
+            if !seen.insert(owner) || engine.value(owner)?.ptr("adt") == 0 {
+                continue;
+            }
+            let Some(adt) = engine.ptr(owner, "adt")? else { continue };
+            let tracks = engine.collection_items(adt, "nla_tracks")?;
+            let mut stack = None::<NlaTake>;
+            for &track in &tracks {
+                let value = engine.value(track)?;
+                let mut strips = value.list("strips").peekable();
+                if strips.peek().is_none() {
+                    continue;
+                }
+                let mut span = (i64::MAX, i64::MIN);
+                let mut blends = false;
+                for strip in strips {
+                    span.0 = span.0.min(strip.float("start") as i64);
+                    span.1 = span.1.max(strip.float("end") as i64);
+                    blends |= strip.int("blendmode") != 0;
+                }
+                if !blends && let Some(former) = stack.take() {
+                    add_take(&mut takes, &mut merge, former);
+                }
+                let take = stack.get_or_insert_with(|| NlaTake {
+                    name: value.string("name").to_owned(), tracks: Vec::new(), span,
+                });
+                take.tracks.push(track);
+                take.span = (take.span.0.min(span.0), take.span.1.max(span.1));
+            }
+            if let Some(take) = stack {
+                add_take(&mut takes, &mut merge, take);
+            }
+            owners.push((owner, adt, tracks));
+        }
+    }
+    let checkpoint = engine.checkpoint();
+    let result = (|| {
+        let mut animated = false;
+        for take in takes {
+            let active: HashSet<_> = take.tracks.into_iter().collect();
+            for (owner, adt, tracks) in &owners {
+                engine.bind_action(*owner, None)?;
+                engine.set_json(*adt, "use_nla", json!(true))?;
+                for &track in tracks {
+                    if engine.get_json(track, "is_solo")? == json!(true) {
+                        engine.nla_track_solo(track, false)?;
+                    }
+                    engine.set_json(track, "mute", json!(!active.contains(&track)))?;
+                }
+            }
+            let samples = deform.sample(engine, take.span, camera_fovs, warnings)?;
+            animated |= append_take(engine, &mut writer, deform, mesh_nodes, node_ids, &rig_nodes,
+                &samples, axes, &take.name, warnings)?;
+            engine.restore(&checkpoint)?;
+        }
+        Ok::<_, CommandError>(animated)
+    })();
+    if result.is_err() {
+        engine.restore(&checkpoint)?;
+    }
+    let animated = result?;
     if animated || !deform.rigs.is_empty() {
         writer.finish();
     }
     Ok(animated)
+}
+
+fn add_take(takes: &mut Vec<NlaTake>, merge: &mut BTreeMap<String, usize>, take: NlaTake) {
+    let mergeable = !take.name.starts_with("NlaTrack") && !take.name.starts_with("[Action Stash]");
+    if mergeable {
+        if let Some(&index) = merge.get(&take.name) {
+            let existing = &mut takes[index];
+            existing.span = (existing.span.0.min(take.span.0), existing.span.1.max(take.span.1));
+            existing.tracks.extend(take.tracks);
+            return;
+        }
+        merge.insert(take.name.clone(), takes.len());
+    }
+    takes.push(take);
 }

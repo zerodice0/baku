@@ -11,13 +11,12 @@ use crate::handlers::assets::{Journal, SessionFiles};
 use crate::native_assets_ops::files::{FileHost, Output};
 #[cfg(feature = "script")]
 use crate::native_script_ops::HostIoCall;
-use ba_core::dom::{Kind, NativeEngine};
+use ba_core::dom::{Handle, NativeEngine};
 #[cfg(feature = "script")]
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::Value;
 #[cfg(feature = "script")]
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -147,41 +146,40 @@ pub(super) fn write_atomically(
 
 fn tile_path(base: &Path, mode: Mode, tiles: Tiles, tile: [i32; 2]) -> PathBuf {
     let ext = mode.extension();
-    let stem = base
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "uv".into());
-    let dir = base.parent().unwrap_or(Path::new("."));
-    match tiles {
-        Tiles::None => {
-            if base
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-            {
-                base.to_path_buf()
-            } else {
-                dir.join(format!("{stem}.{ext}"))
-            }
+    let filename = base.file_name().unwrap_or_default().to_string_lossy();
+    let mut stem = filename.as_ref();
+    for extension in [".svg", ".eps", ".png"] {
+        if let Some(without) = stem.strip_suffix(extension) {
+            stem = without;
+            break;
         }
-        Tiles::Udim => {
-            let udim = 1001 + tile[0] + tile[1] * 10;
-            dir.join(format!("{stem}.{udim}.{ext}"))
-        }
-        Tiles::Uv => dir.join(format!("{stem}_u{}_v{}.{ext}", tile[0] + 1, tile[1] + 1)),
     }
+    if let Some((name, suffix)) = stem.rsplit_once('.') {
+        let digits = |digits: &str| !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
+        if (tiles == Tiles::Udim && suffix.len() == 4 && digits(suffix))
+            || (tiles == Tiles::Uv && suffix.strip_prefix('u').and_then(|s| s.split_once("_v"))
+                .is_some_and(|(u, v)| digits(u) && digits(v)))
+        {
+            stem = name;
+        }
+    }
+    let filename = match tiles {
+        Tiles::None => format!("{stem}.{ext}"),
+        Tiles::Udim => format!("{stem}.{:04}.{ext}", 1001 + i64::from(tile[0]) + i64::from(tile[1]) * 10),
+        Tiles::Uv => format!("{stem}.u{}_v{}.{ext}", i64::from(tile[0]) + 1, i64::from(tile[1]) + 1),
+    };
+    base.with_file_name(filename)
 }
 
-fn collect_faces(engine: &NativeEngine, params: &Params) -> Result<Vec<Face>> {
-    let mut objects = engine.selected_objects().unwrap_or_default();
-    if let Some(active) = engine.active_object()
-        && !objects.contains(&active)
-    {
-        objects.push(active);
-    }
-    if objects.is_empty() {
-        objects = engine.items(Kind::Object);
-    }
+#[cfg(feature = "script")]
+pub(crate) fn poll(engine: &NativeEngine, active: Option<Handle>) -> bool {
+    active.and_then(|object| engine.ptr(object, "data").ok().flatten())
+        .is_some_and(|data| engine.value(data).is_ok_and(|value| value.ty() == "Mesh")
+            && engine.mesh_attributes(data).is_ok_and(|attrs| attrs.iter().any(|attr|
+                attr.domain == "CORNER" && attr.data_type == "FLOAT2")))
+}
+
+fn collect_faces(engine: &NativeEngine, params: &Params, objects: Vec<Handle>) -> Result<Vec<Face>> {
     let mut faces = Vec::new();
     for obj in objects {
         let Ok(Some(data)) = engine.ptr(obj, "data") else {
@@ -191,7 +189,7 @@ fn collect_faces(engine: &NativeEngine, params: &Params) -> Result<Vec<Face>> {
             continue;
         }
         let slot_colors: Vec<[f64; 3]> = engine
-            .material_slots(obj)
+            .material_slots(data)
             .unwrap_or_default()
             .into_iter()
             .map(|opt| {
@@ -203,32 +201,18 @@ fn collect_faces(engine: &NativeEngine, params: &Params) -> Result<Vec<Face>> {
             .collect();
         let default_color = [0.8, 0.8, 0.8];
 
-        if params.modified
-            && let Ok(name) = engine.value(obj).map(|v| v.id_name().to_owned())
-            && let Ok(em) = engine.evaluated_mesh_named(&name)
-            && !em.uvs.is_empty()
-            && em.uvs.len() == em.triangles.len() * 3
-        {
-            for (ti, _) in em.triangles.iter().enumerate() {
-                let uvs: Vec<[f64; 2]> = (0..3)
-                    .map(|k| {
-                        let uv = em.uvs[ti * 3 + k];
-                        [f64::from(uv[0]), f64::from(uv[1])]
-                    })
-                    .collect();
-                if uvs.iter().flatten().any(|v| !v.is_finite()) {
-                    return Err("non-finite UV coordinate".into());
-                }
-                let mat = em.tri_material.get(ti).copied().unwrap_or(0) as usize;
-                let color = slot_colors.get(mat).copied().unwrap_or(default_color);
-                faces.push(Face { uvs, color });
-            }
-            continue;
-        }
-
-        let Ok(mesh) = engine.mesh_read(obj) else {
-            continue;
+        let authored = engine.mesh_read(obj).map_err(|error| error.to_string())?;
+        let evaluated = if params.modified && !authored.uvs.is_empty() {
+            let mut warnings = Vec::new();
+            Some(engine.evaluated_polygon_mesh(obj, &mut warnings).map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    let name = engine.value(obj).map_or_else(|_| String::new(), |v| v.id_name().to_owned());
+                    format!("cannot evaluate UV layout for '{name}': {}", warnings.join("; "))
+                })?)
+        } else {
+            None
         };
+        let mesh = evaluated.as_ref().unwrap_or(&authored);
         let uv_slice: &[[f32; 2]] = if !mesh.uvs.is_empty() {
             &mesh.uvs
         } else if let Some(first) = mesh.uv_maps.first() {
@@ -240,7 +224,25 @@ fn collect_faces(engine: &NativeEngine, params: &Params) -> Result<Vec<Face>> {
             continue;
         }
         let face_count = mesh.face_offsets.len().saturating_sub(1);
+        let same_topology = evaluated.is_none()
+            || (mesh.face_offsets == authored.face_offsets && mesh.corner_verts == authored.corner_verts);
+        // The layout uses the actual material index, even if it points past the last slot.
+        let authored_materials = same_topology.then(|| engine.foreach_get_ints(data, "polygons", "material_index", 1))
+            .transpose().map_err(|e| e.to_string())?;
+        let materials = authored_materials.as_deref().unwrap_or(&mesh.material_indices);
+        let selection = if params.export_all {
+            None
+        } else {
+            let flags = engine.foreach_get_ints(data, "polygons", "select", 1).map_err(|e| e.to_string())?;
+            if flags.iter().all(|&flag| flag == 0) {
+                continue;
+            }
+            same_topology.then_some(flags)
+        };
         for f in 0..face_count {
+            if selection.as_ref().is_some_and(|flags| flags[f] == 0) {
+                continue;
+            }
             let start = mesh.face_offsets[f].max(0) as usize;
             let end = mesh.face_offsets[f + 1].max(0) as usize;
             if end < start + 3 || end > uv_slice.len() {
@@ -253,7 +255,7 @@ fn collect_faces(engine: &NativeEngine, params: &Params) -> Result<Vec<Face>> {
             if uvs.iter().flatten().any(|v| !v.is_finite()) {
                 return Err("non-finite UV coordinate".into());
             }
-            let mat = mesh.material_indices.get(f).copied().unwrap_or(0).max(0) as usize;
+            let mat = materials.get(f).copied().unwrap_or(0).max(0) as usize;
             let color = slot_colors.get(mat).copied().unwrap_or(default_color);
             faces.push(Face { uvs, color });
         }
@@ -263,28 +265,40 @@ fn collect_faces(engine: &NativeEngine, params: &Params) -> Result<Vec<Face>> {
 
 /// Export UV layout to disk using `engine` + `params`; returns list of written paths.
 pub fn export_direct(engine: &NativeEngine, params: &Params) -> Result<Vec<PathBuf>> {
-    let faces = collect_faces(engine, params)?;
-    let mut tiles: BTreeMap<[i32; 2], Vec<usize>> = BTreeMap::new();
+    export_objects(engine, params, engine.active_object(), None)
+}
+
+fn export_objects(
+    engine: &NativeEngine,
+    params: &Params,
+    active: Option<Handle>,
+    selection: Option<Vec<Handle>>,
+) -> Result<Vec<PathBuf>> {
+    let mut objects = selection.unwrap_or_else(|| engine.selected_objects().unwrap_or_default());
+    if let Some(active) = active && !objects.contains(&active) {
+        objects.push(active);
+    }
+    let faces = collect_faces(engine, params, objects)?;
+    let mut tiles = std::collections::BTreeSet::new();
     match params.export_tiles {
         Tiles::None => {
-            tiles.insert([0, 0], (0..faces.len()).collect());
+            tiles.insert([0, 0]);
         }
         Tiles::Udim | Tiles::Uv => {
-            for (fi, face) in faces.iter().enumerate() {
-                let mut seen = std::collections::BTreeSet::new();
+            for face in &faces {
                 for &[u, v] in &face.uvs {
-                    let tx = u.floor() as i32;
-                    let ty = v.floor() as i32;
-                    if params.export_tiles == Tiles::Udim && !(0..10).contains(&tx) {
-                        continue;
+                    let tile = |v: f64| {
+                        let i = v.floor() as i32;
+                        if i > 0 && v < f64::from(i) + 1e-6 { i - 1 } else { i }
+                    };
+                    let (tx, ty) = (tile(u), tile(v));
+                    if params.export_tiles == Tiles::Udim && tx >= 10 && ty >= 0 {
+                        return Err(format!("UDIM tile column u={} exceeds the 10-column range", i64::from(tx) + 1));
                     }
-                    if tx >= 0 && ty >= 0 && seen.insert([tx, ty]) {
-                        tiles.entry([tx, ty]).or_default().push(fi);
+                    if tx >= 0 && ty >= 0 {
+                        tiles.insert([tx, ty]);
                     }
                 }
-            }
-            if tiles.is_empty() {
-                tiles.insert([0, 0], Vec::new());
             }
         }
     }
@@ -301,27 +315,23 @@ pub fn export_direct(engine: &NativeEngine, params: &Params) -> Result<Vec<PathB
     {
         return Err("uv.export_layout PNG pixel budget exceeded".into());
     }
-    let total_shapes: usize = tiles.values().map(Vec::len).sum();
+    // The UVs determine which tiles are written, not which polygons each file contains.
+    // Each writer receives the full layout and translates its origin to the requested tile.
+    let total_shapes = faces.len().saturating_mul(tiles.len());
     if params.mode != Mode::Png && total_shapes > MAX_LAYOUT_SHAPES {
         return Err("uv.export_layout shape budget exceeded".into());
     }
     let base = PathBuf::from(&params.filepath);
     let blend_path = engine.file_path();
     let mut written = Vec::with_capacity(tiles.len());
-    for (tile, indices) in tiles {
-        let tile_faces: Vec<Face> = indices
-            .into_iter()
-            .map(|i| Face {
-                uvs: faces[i].uvs.clone(),
-                color: faces[i].color,
-            })
-            .collect();
+    let colors = if params.mode == Mode::Eps { fmt::distinct_colors(&faces) } else { Vec::new() };
+    for tile in tiles {
         let out_path = tile_path(&base, params.mode, params.export_tiles, tile);
         match params.mode {
             Mode::Png => png::write(
                 &out_path,
                 tile,
-                &tile_faces,
+                &faces,
                 params.width,
                 params.height,
                 params.opacity,
@@ -329,18 +339,17 @@ pub fn export_direct(engine: &NativeEngine, params: &Params) -> Result<Vec<PathB
             Mode::Svg => svg::write(
                 &out_path,
                 tile,
-                &tile_faces,
+                &faces,
                 params.width,
                 params.height,
                 params.opacity,
                 &blend_path,
             )?,
             Mode::Eps => {
-                let colors = fmt::distinct_colors(&tile_faces);
                 eps::write(
                     &out_path,
                     tile,
-                    &tile_faces,
+                    &faces,
                     &colors,
                     params.width,
                     params.height,
@@ -370,7 +379,7 @@ pub fn export(call: &mut HostIoCall<'_>) -> std::result::Result<Value, CommandEr
             .unwrap_or_else(|| std::ffi::OsStr::new("uv.png")),
     );
     params.filepath = stage_base.to_string_lossy().into_owned();
-    let staged_files = export_direct(call.engine, &params)
+    let staged_files = export_objects(call.engine, &params, call.active_object, call.selected_objects.take())
         .map_err(|e| CommandError::new(ErrorCode::BlenderError, format!("Operator 'uv.export_layout': {e}")))?;
     let dest_dir = dest.parent().unwrap_or(Path::new("."));
     let mut outputs = Vec::with_capacity(staged_files.len());

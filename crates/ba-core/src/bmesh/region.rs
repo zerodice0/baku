@@ -31,7 +31,6 @@ fn miter(v: Vec3, even: bool) -> Vec3 {
 }
 impl Mesh {
     pub(super) fn region(&mut self, op: &Value, sel: &Selection) -> Result<()> {
-        let extrude = op["op"] == "extrude";
         let delta = vector(op, "offset", Vec3::ZERO)?;
         let scale = number(op, "scale", 1.);
         if sel.domain != Domain::Face {
@@ -98,7 +97,8 @@ impl Mesh {
                         self.faces.push(quad);
                         self.attrs.push_face(&f_attr, &[ea.clone(), eb.clone(), eb, ea]);
                     } else {
-                        self.faces.push(Face::new([a, b, copies[&b], copies[&a]]));
+                        // Without a neighboring face, Blender reverses the input wire edge.
+                        self.faces.push(Face::new([b, a, copies[&a], copies[&b]]));
                         let df = self.attrs.default_face();
                         let dc = self.attrs.default_corner();
                         self.attrs
@@ -108,7 +108,7 @@ impl Mesh {
             }
             return Ok(());
         }
-        let individual = !extrude && flag(op, "individual", false);
+        let individual = flag(op, "individual", false);
         let mut all = BTreeMap::<Edge, usize>::new();
         for f in &self.faces {
             for (a, b) in f.pairs() {
@@ -152,7 +152,11 @@ impl Mesh {
         all: &BTreeMap<Edge, usize>,
     ) -> Result<()> {
         let extrude = op["op"] == "extrude";
-        let delta = vector(op, "offset", Vec3::ZERO)?;
+        let mut delta = vector(op, "offset", Vec3::ZERO)?;
+        if extrude && op.get("normal_offset").is_some() {
+            let normal = ids.iter().map(|&i| self.faces[i].area(&self.positions)).sum::<Vec3>();
+            delta += normal.normalize_or_zero() * number(op, "normal_offset", 0.);
+        }
         let mut uses = BTreeMap::<Edge, usize>::new();
         let mut normals = BTreeMap::<usize, Vec3>::new();
         for &i in ids {
@@ -182,7 +186,8 @@ impl Mesh {
             }
         }
         let cap = extrude
-            && !border.is_empty()
+            && !flag(op, "no_base", false)
+            && !flag(op, "individual", false)
             && border
                 .iter()
                 .all(|(_, _, a, b)| all[&key(a.vertex, b.vertex)] == 1);
@@ -209,26 +214,44 @@ impl Mesh {
             };
             copy.insert(v, next);
         }
+        if extrude && !self.attrs.edge_attrs.is_empty() {
+            for &i in ids {
+                for (a,b) in self.faces[i].pairs() {
+                    let source=key(a.vertex,b.vertex);
+                    let target=key(copy[&a.vertex],copy[&b.vertex]);
+                    if source==target { continue; }
+                    for attr in &mut self.attrs.edge_attrs {
+                        if let Some(&value)=attr.values.get(&source) {
+                            attr.values.insert(target,value);
+                        }
+                    }
+                }
+            }
+        }
         let mut orig_corners_ca: BTreeMap<usize, Vec<Vec<attrs::AttrElem>>> = BTreeMap::new();
         for &i in ids {
             let fc = self.attrs.capture_face_corners(i, self.faces[i].corners.len());
             orig_corners_ca.insert(i, fc);
         }
+        let mut tops = BTreeMap::new();
+        let select = self.attrs.face_attrs.iter().position(|a| a.name==".select_poly");
         for &i in ids {
-            let f_attr = self.attrs.capture_face(i);
             let orig_ca = &orig_corners_ca[&i];
-            if cap {
-                let mut bottom = self.faces[i].clone();
-                bottom.corners.reverse();
-                let mut bottom_ca = orig_ca.clone();
-                bottom_ca.reverse();
-                self.faces.push(bottom);
-                self.attrs.push_face(&f_attr, &bottom_ca);
-            }
-            let source = self.faces[i].corners.clone();
+            let target = if cap {
+                let f_attr = self.attrs.capture_face(i);
+                let target = self.faces.len();
+                self.faces.push(self.faces[i].clone());
+                self.attrs.push_face(&f_attr,orig_ca);
+                self.faces[i].corners[1..].reverse();
+                for attr in &mut self.attrs.corner_attrs { attr.values[i][1..].reverse(); }
+                if let Some(j)=select { self.attrs.face_attrs[j].values[i]=attrs::AttrElem::Bool(false); }
+                target
+            } else { i };
+            tops.insert(i,target);
+            let source = self.faces[target].corners.clone();
             let n = source.len();
             let mut updated_ca = orig_ca.clone();
-            for (j, c) in self.faces[i].corners.iter_mut().enumerate() {
+            for (j, c) in self.faces[target].corners.iter_mut().enumerate() {
                 let v = copy[&c.vertex];
                 if !extrude && v != c.vertex {
                     let diff = self.positions[v] - self.positions[c.vertex];
@@ -249,7 +272,7 @@ impl Mesh {
                 c.vertex = v;
             }
             for (k, attr) in self.attrs.corner_attrs.iter_mut().enumerate() {
-                if let Some(row) = attr.values.get_mut(i) {
+                if let Some(row) = attr.values.get_mut(target) {
                     for (j, slot) in row.iter_mut().enumerate() {
                         *slot = updated_ca[j][k];
                     }
@@ -257,13 +280,15 @@ impl Mesh {
             }
         }
         for (i, j, a, b) in border {
-            let face = &self.faces[i];
+            let target=tops[&i];
+            let face = &self.faces[target];
             let ring = &face.corners;
             let nj = (j + 1) % ring.len();
             let quad = face.child([a, b, ring[nj], ring[j]]);
-            let f_attr = self.attrs.capture_face(i);
+            let mut f_attr = self.attrs.capture_face(target);
+            if extrude && let Some(k)=select { f_attr[k]=attrs::AttrElem::Bool(false); }
             let orig_ca = &orig_corners_ca[&i];
-            let cur_ca = self.attrs.capture_face_corners(i, ring.len());
+            let cur_ca = self.attrs.capture_face_corners(target, ring.len());
             self.faces.push(quad);
             self.attrs.push_face(
                 &f_attr,

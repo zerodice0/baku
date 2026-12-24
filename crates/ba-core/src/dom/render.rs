@@ -1,22 +1,89 @@
 //! Both preview and production rendering consume the published graph. A
 //! renderer subscribes to that same store and survives ordinary edits.
 use super::{NativeEngine, Result, ShimError};
+pub(crate) mod grease_pencil;
+pub(crate) use grease_pencil::warnings as grease_pencil_warnings;
 use crate::{
     bmesh::{Corner, Face, Mesh},
     cycles_live::{LiveConfig, LiveFrame, LiveRenderer},
     preview_raster::{self, Camera, Projection},
     schema_oracle,
 };
+pub mod freestyle;
 use ba_scene_graph::Snapshot;
 use glam::{Vec2, Vec3};
 use serde_json::{Value, json};
 use std::{
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+
+/// A Blender flag and the pass it registers with Cycles.
+pub struct LayerPass {
+    pub property: &'static str,
+    pub flag: i64,
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub channels: &'static str,
+    pub data: bool,
+}
+
+macro_rules! pass {
+    ($property:literal, $bit:literal, $name:literal, $kind:literal, $channels:literal, $data:literal) => {
+        LayerPass { property: concat!("use_pass_", $property), flag: 1 << $bit,
+            name: $name, kind: $kind, channels: $channels, data: $data }
+    };
+}
+pub const LAYER_PASSES: &[LayerPass] = &[
+    pass!("combined", 0, "Combined", "combined", "RGBA", false),
+    pass!("z", 1, "Depth", "depth", "Z", true),
+    pass!("mist", 14, "Mist", "mist", "Z", true),
+    pass!("position", 7, "Position", "position", "XYZ", true),
+    pass!("normal", 8, "Normal", "normal", "XYZ", true),
+    pass!("vector", 9, "Vector", "vector", "XYZW", true),
+    pass!("uv", 12, "UV", "uv", "UVA", true),
+    pass!("object_index", 11, "Object Index", "object_index", "X", true),
+    pass!("material_index", 18, "Material Index", "material_index", "X", true),
+    pass!("diffuse_direct", 19, "Diffuse Direct", "diffuse_direct", "RGB", false),
+    pass!("diffuse_indirect", 20, "Diffuse Indirect", "diffuse_indirect", "RGB", false),
+    pass!("diffuse_color", 21, "Diffuse Color", "diffuse_color", "RGB", false),
+    pass!("glossy_direct", 22, "Glossy Direct", "glossy_direct", "RGB", false),
+    pass!("glossy_indirect", 23, "Glossy Indirect", "glossy_indirect", "RGB", false),
+    pass!("glossy_color", 24, "Glossy Color", "glossy_color", "RGB", false),
+    pass!("transmission_direct", 25, "Transmission Direct", "transmission_direct", "RGB", false),
+    pass!("transmission_indirect", 26, "Transmission Indirect", "transmission_indirect", "RGB", false),
+    pass!("transmission_color", 27, "Transmission Color", "transmission_color", "RGB", false),
+    pass!("emit", 16, "Emission", "emission", "RGB", false),
+    pass!("environment", 17, "Environment", "environment", "RGB", false),
+    pass!("ambient_occlusion", 6, "Ambient Occlusion", "ao", "RGB", false),
+];
+
+pub(super) fn layer_shadow_catcher(engine: &NativeEngine, layer: super::Handle) -> bool {
+    engine.scene_cycles_setting(layer, "use_pass_shadow_catcher").ok().flatten().is_some_and(|p| {
+        p.as_bool().unwrap_or_else(|| p.as_i64().is_some_and(|v| v != 0))
+    })
+}
+
+/// A pass in one render-layer request. The worker writes numbered EXR planes,
+/// and the caller publishes the corresponding layer, pass and channel names.
+#[derive(serde::Serialize)]
+pub struct CyclesRenderPass<'a> {
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub channels: &'a str,
+}
+
+pub struct CyclesPassFrame {
+    pub exr: Vec<u8>,
+    pub frame: i32,
+    pub revision: u64,
+    pub samples: u32,
+    pub elapsed_ms: f64,
+}
 
 /// Sendable job-cancellation token. A cancellation affects only calls already
 /// in flight on this engine, including the interval between progressive frames.
@@ -166,22 +233,23 @@ impl RenderOutput {
 
 fn preview_frame_with_sidecar(
     snapshot: &Snapshot,
-    sidecar: Option<&crate::blend_bridge::BlendSidecar>,
+    sidecar: Option<(&crate::blend_bridge::BlendSidecar, &NativeEngine)>,
     settings: preview_raster::Settings,
+    view_layer: &str,
 ) -> Result<preview_raster::Frame> {
     let camera = snapshot_camera(snapshot, settings.width as u32, settings.height as u32)?;
-    Ok(preview_raster::render(
-        &preview_mesh_inner(snapshot, sidecar)?,
-        camera,
-        settings,
-    )?)
+    let mut frame = preview_raster::render(&preview_mesh_inner(snapshot, sidecar.map(|(side,_)|side))?, camera, settings)?;
+    if let Some((sidecar, engine)) = sidecar {
+        grease_pencil::preview(engine, sidecar, snapshot, camera, &mut frame, view_layer)?;
+    }
+    Ok(frame)
 }
 
 fn preview_frame(
     snapshot: &Snapshot,
     settings: preview_raster::Settings,
 ) -> Result<preview_raster::Frame> {
-    preview_frame_with_sidecar(snapshot, None, settings)
+    preview_frame_with_sidecar(snapshot, None, settings, "")
 }
 
 fn parse_preview_mode(mode: &str) -> Result<preview_raster::Preset> {
@@ -286,7 +354,7 @@ impl NativeEngine {
         crate::blend_bridge::extract_color_settings(self.doc.file.blend())
     }
 
-    fn preview_snapshot_and_sidecar(
+    pub(super) fn preview_snapshot_and_sidecar(
         &self,
     ) -> (Arc<Snapshot>, Arc<crate::blend_bridge::BlendSidecar>) {
         if self.doc.dirty
@@ -306,6 +374,45 @@ impl NativeEngine {
         (self.snapshot(), sidecar)
     }
 
+    /// Scene geometry for an interactive viewport, including evaluated polygon boundaries.
+    pub fn viewport_geometry(&self) -> Result<(Arc<Snapshot>, crate::blend_bridge::PreviewPolygonMap)> {
+        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
+        let evaluated = sidecar.blend();
+        let differs = evaluated.ids("OB").any(|ob| {
+            ob.list("modifiers").any(|modifier| {
+                let mode = modifier.int("modifier.mode") & 3;
+                matches!(mode, 1 | 2)
+                    || (mode == 3 && match modifier.ty() {
+                        "SubsurfModifierData" => modifier.int("levels") != modifier.int("renderLevels"),
+                        "MultiresModifierData" => modifier.int("lvl") != modifier.int("renderlvl"),
+                        _ => false,
+                    })
+            })
+        });
+        if !differs {
+            return Ok((snapshot, sidecar.polygons_map()));
+        }
+        let file = ba_blend::Blend::parse(evaluated.as_bytes())?
+            .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+        let path = &self.doc.path;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let (snapshot, _, polygons) = crate::blend_bridge::lower_existing_blend_cached_with_polygons_rev(
+            &file,
+            dir,
+            path.file_stem(),
+            sidecar.namespace(),
+            sidecar.document_id(),
+            None,
+            None,
+        )?;
+        Ok((snapshot, polygons))
+    }
+
+    /// Canonical entity key of an object's SDNA address, independent of its display name.
+    pub fn object_entity_key(&self, address: u64) -> ba_scene_graph::Id {
+        self.doc.file.object_key(address)
+    }
+
     /// Build the world-space preview mesh preserving authored/evaluated polygon
     /// boundaries (quads and n-gons) so wireframe inking never draws internal
     /// triangulation diagonals.
@@ -319,7 +426,8 @@ impl NativeEngine {
         settings: preview_raster::Settings,
     ) -> Result<preview_raster::Frame> {
         let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
-        preview_frame_with_sidecar(&snapshot, Some(&sidecar), settings)
+        let layer = self.view_layer().ok().and_then(|h| self.value(h).ok());
+        preview_frame_with_sidecar(&snapshot, Some((&sidecar,self)), settings, layer.map_or("", |v| v.string("name")))
     }
     /// Preview with the output metadata and helpers needed by render.frame.
     pub fn render_preview_output(
@@ -329,7 +437,8 @@ impl NativeEngine {
         let started = Instant::now();
         let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
         let preset = settings.preset;
-        let frame = preview_frame_with_sidecar(&snapshot, Some(&sidecar), settings)?;
+        let layer = self.view_layer().ok().and_then(|h| self.value(h).ok());
+        let frame = preview_frame_with_sidecar(&snapshot, Some((&sidecar,self)), settings, layer.map_or("", |v| v.string("name")))?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_preview(
             frame, &snapshot, preset, elapsed_ms,
@@ -465,61 +574,87 @@ impl NativeEngine {
     ) -> Result<RenderOutput> {
         self.render_cycles_output_cancellable(config, timeout, || false, progress)
     }
-    /// Like [`Self::render_cycles_output`], also polling `cancelled` on each wait slice.
-    /// Render one-shot Cycles AOV passes via `ba-cycles-worker --aovs` and
-    /// return the raw OpenEXR bytes containing all requested pass channels.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_cycles_aov_exr(
+    /// Render Combined and all requested auxiliary planes in a single Cycles run.
+    pub fn render_cycles_passes(
         &self,
-        worker: &std::path::Path,
-        width: u32,
-        height: u32,
-        samples: u32,
-        device: &str,
-        denoise: bool,
-        aovs: &[&str],
-    ) -> Result<Vec<u8>> {
-        if aovs.is_empty() {
-            return Err(ShimError::invalid("at least one AOV pass is required"));
+        config: &LiveConfig,
+        passes: &[CyclesRenderPass<'_>],
+        timeout: Duration,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<CyclesPassFrame> {
+        if !self.gpu && !config.device.eq_ignore_ascii_case("CPU") {
+            return Err(ShimError::invalid("GPU rendering is disabled for this session"));
         }
-        if !self.gpu && !device.eq_ignore_ascii_case("CPU") {
-            return Err(ShimError::invalid(
-                "GPU rendering is disabled for this session",
-            ));
-        }
+        let started = Instant::now();
         let snapshot = self.snapshot();
         let mut scene = crate::scene::rebuild(&snapshot)?;
-        scene.render.width = width;
-        scene.render.height = height;
-        scene.render.samples = samples.max(1);
-        let built = scene
-            .build()
-            .map_err(|e| ShimError::value(format!("AOV snapshot build failed: {e}")))?;
-        let staged = crate::cycles_live::StagedInput::create(&built)?;
-        let dir = tempfile::tempdir()?;
-        let out_exr = dir.path().join("aovs.exr");
-        let mut cmd = std::process::Command::new(worker);
-        cmd.arg("--scene")
-            .arg(&staged.bsg)
-            .arg("--arena")
-            .arg(&staged.arena)
-            .args(["--device", device, "--aovs", &aovs.join(",")])
-            .arg("--out-exr")
-            .arg(&out_exr);
-        if denoise {
-            cmd.arg("--oidn");
+        scene.render.width = config.width;
+        scene.render.height = config.height;
+        let samples = config.samples.last().copied()
+            .ok_or_else(|| ShimError::value("missing sample milestone"))?;
+        scene.render.samples = samples;
+        if passes.iter().any(|pass| pass.kind == "vector") {
+            let source = self.file_path();
+            let base = std::path::Path::new(&source).parent().unwrap_or_else(|| std::path::Path::new("."));
+            crate::blend_bridge::stage_vector_motion(self.document(), &mut scene, base)?;
         }
-        let output = cmd.output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ShimError::value(format!(
-                "ba-cycles-worker --aovs failed: {}",
-                stderr.trim()
-            )));
+        let built = scene.build()
+            .map_err(|e| ShimError::value(format!("pass snapshot build failed: {e}")))?;
+        let layer = self.value(self.view_layer()?)?;
+        let wants_group = passes.iter().any(|pass| pass.kind == "lightgroup");
+        let wants_object_index = passes.iter().any(|pass| pass.kind == "object_index");
+        let wants_material_index = passes.iter().any(|pass| pass.kind == "material_index");
+        let mut objects = serde_json::Map::new();
+        if wants_group || wants_object_index {
+            for object in self.document().ids("OB") {
+                let group = if wants_group {
+                    object.follow("lightgroup").map_or("", |v| v.string("name"))
+                } else { "" };
+                let index = if wants_object_index { object.int("index") } else { 0 };
+                if index != 0 || !group.is_empty() {
+                    objects.insert(object.id_name().to_owned(), json!([index, group]));
+                }
+            }
         }
-        Ok(std::fs::read(&out_exr)?)
+        let mut materials = serde_json::Map::new();
+        if wants_material_index {
+            for material in self.items(super::Kind::Material) {
+                let index = self.value(material)?.int("index");
+                if index != 0 && let Some(id) = self.material_frame_id(material)? {
+                    let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+                    materials.insert(name, json!(index));
+                }
+            }
+        }
+        let world = self.value(self.active_scene()?)?.follow("world");
+        let world_lightgroup = world.and_then(|v| v.follow("lightgroup")).map_or("", |v| v.string("name"));
+        let mist = world.map(|v| [v.float("miststa"), v.float("mistdist"), v.int("mistype") as f32]);
+        let exr = crate::cycles_live::render_passes_v1(
+            &built,
+            config,
+            &json!({
+                "version": 1,
+                "passes": passes,
+                "alpha_threshold": layer.float("pass_alpha_threshold"),
+                "objects": objects,
+                "materials": materials,
+                "world_lightgroup": if wants_group { world_lightgroup } else { "" },
+                "mist": mist,
+            }),
+            timeout,
+            {
+                let token = self.cancel_token();
+                let start = token.counter();
+                move || start != token.counter() || cancelled()
+            },
+        )?;
+        Ok(CyclesPassFrame {
+            exr, frame: snapshot.root_record().frame, revision: snapshot.revision(),
+            samples, elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
+    /// Like [`Self::render_cycles_output`], also polling `cancelled` on each wait slice.
     pub fn render_cycles_output_cancellable(
         &mut self,
         config: LiveConfig,
@@ -807,6 +942,11 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
             .next()
             .ok_or_else(|| ShimError::value("The scene has no active camera"))?
     };
+    snapshot_camera_by_id(snapshot,camera_id,width,height)
+}
+
+fn snapshot_camera_by_id(snapshot: &Snapshot, camera_id: ba_scene_graph::Id, width:u32,height:u32) -> Result<Camera> {
+    let settings=snapshot.render_settings();
     let camera = snapshot
         .camera(camera_id)
         .ok_or_else(|| ShimError::value("The scene has no active camera"))?;

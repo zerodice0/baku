@@ -12,7 +12,7 @@ use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 #[test]
-fn new_boolean_modifiers_default_to_manifold() {
+fn new_boolean_modifiers_default_to_exact() {
     shared_engine(|engine| {
         let mut s = Session::new(engine, "boolean-default");
         let result = s.run(
@@ -34,7 +34,7 @@ fn new_boolean_modifiers_default_to_manifold() {
         );
         assert_eq!(
             result,
-            json!(["MANIFOLD", "EXACT", "FLOAT", "MANIFOLD", "MANIFOLD"])
+            json!(["EXACT", "EXACT", "FLOAT", "EXACT", "EXACT"])
         );
     });
 }
@@ -521,7 +521,9 @@ fn animated_writes_warn_and_are_kept() {
             "#}),
         );
         assert_eq!(out["result"].as_f64(), Some(3.0), "{out}");
-        assert_eq!(warnings(&out), Vec::<String>::new());
+        let named = warnings(&out);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].starts_with("Object 'Roll' location[0] "), "{named:?}");
     });
 }
 /// #10: NaN and Infinity never reach a property, an array, a custom property or foreach_set, and
@@ -618,8 +620,9 @@ fn bpy_struct_members_beyond_properties() {
 
             const data = ob.path_resolve("data");
             const loc = ob.path_resolve("location");
-            const self = ob.path_resolve("location", false);
-            const paths = [data === null ? null : data.name, loc.length, Math.round(loc[2]), self === null ? null : self.name];
+            const raw = ob.path_resolve("location", false);
+            raw[2] = 4;
+            const paths = [data === null ? null : data.name, [...loc].length, Math.round(loc[2]), raw.length, typeof raw.normalized];
 
             const py = D.meshes.new("py_me");
             py.from_pydata([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [], [[0, 1, 2, 3]]);
@@ -668,7 +671,7 @@ fn bpy_struct_members_beyond_properties() {
         assert_eq!(out["set_after"], json!([true, true]), "{out}");
         assert_eq!(
             out["paths"],
-            json!(["members_me", 3, 3, "members"]),
+            json!(["members_me", 3, 4, 3, "undefined"]),
             "{out}"
         );
         assert_eq!(out["from_pydata"]["counts"], json!([4, 4, 1, 4]), "{out}");

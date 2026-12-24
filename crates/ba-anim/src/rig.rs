@@ -67,15 +67,11 @@ impl Scope {
                 // F-Curve addresses key the stacks and are only unique in
                 // one file. Linked actions must not share one.
                 for curve in action.all_fcurves() {
-                    let stack = crate::fmodifier::noise_stack(source.file(), curve);
                     let fresh = self.curves.insert(curve.old);
                     ensure!(
-                        fresh || stack.is_none() && !self.stacks.contains_key(&curve.old),
+                        self.stacks.add_curve(source.file(), curve, fresh),
                         "ambiguous F-Modifier owner"
                     );
-                    if let Some(stack) = stack {
-                        self.stacks.insert(curve.old, stack);
-                    }
                 }
                 self.actions.push(action);
             }
@@ -86,6 +82,9 @@ impl Scope {
 
 struct Object {
     id: u64,
+    old: u64,
+    needs_evaluated_world: bool,
+    from_source_file: bool,
     parent: u64,
     parent_inverse: Mat4,
     base: Transform,
@@ -118,21 +117,20 @@ fn transform(v: Value<'_>, delta: bool) -> Transform {
 
 impl Object {
     fn local(&self, values: &Values) -> Result<Mat4> {
-        let mut t = binding::object_transform(values, self.base)?;
-        t.location += self.delta.location;
-        t.scale *= self.delta.scale;
-        let delta = Transform {
-            location: Vec3::ZERO,
-            scale: Vec3::ONE,
-            ..self.delta
-        }
-        .matrix()?;
-        let m = t.matrix()?;
-        Ok(Mat4 {
-            w_axis: m.w_axis,
-            ..delta * m
-        })
+        object_matrix(binding::object_transform(values, self.base)?, self.delta)
     }
+}
+
+pub(crate) fn object_matrix(mut base: Transform, delta: Transform) -> Result<Mat4> {
+    base.location += delta.location;
+    base.scale *= delta.scale;
+    let delta = Transform {
+        location: Vec3::ZERO,
+        scale: Vec3::ONE,
+        ..delta
+    }.matrix()?;
+    let matrix = base.matrix()?;
+    Ok(Mat4 { w_axis: matrix.w_axis, ..delta * matrix })
 }
 
 /// Immutable deformation streams in mesh coordinates.
@@ -373,6 +371,7 @@ impl Skin {
         actions: &[Action],
         stacks: &crate::fmodifier::Stacks,
         frame: f32,
+        warnings: &mut Vec<String>,
     ) -> Result<Vec<f32>> {
         let Some(keys) = &self.keys else {
             return Ok(Vec::new());
@@ -380,7 +379,9 @@ impl Skin {
         let mut weights: Vec<_> = keys.blocks.iter().map(|k| k.value).collect();
         let mut time = keys.time;
         if let Some(data) = &self.animation {
-            let values = action::evaluate_with(data, actions, frame, &Values::new(), stacks)?;
+            let values = action::evaluate_with_warnings(
+                data, actions, frame, &Values::new(), stacks, warnings,
+            )?;
             binding::apply_shapes(&values, keys, &mut weights, &mut time)?;
         }
         shape::coefficients(keys, &weights, time)
@@ -400,6 +401,8 @@ pub struct Rig {
     skins: Vec<Skin>,
     /// Scene frame the file was saved at, when the file has a scene.
     saved_frame: Option<f32>,
+    saved_pose_reason: Option<String>,
+    rest_position: bool,
     drivers_failed: bool,
 }
 
@@ -415,7 +418,11 @@ pub struct Frame {
     pub world: Mat4,
     /// Matrices indexed like `Rig::pose().armature().bones`, in armature space.
     pub bones: Vec<Mat4>,
+    pub deform_palette: Vec<Mat4>,
     pub skins: Vec<SkinFrame>,
+    /// Animated non-transform channels used by the B-Bone evaluator.
+    bone_values: Values,
+    pub warnings: Vec<String>,
 }
 
 impl Rig {
@@ -537,7 +544,7 @@ impl Rig {
             .armatures()
             .find(|a| a.old == data.old())
             .context("missing armature data")?;
-        let source = ba_blend::pose::pose(owner)?.context("missing pose")?;
+        let source = ba_blend::pose::pose(owner)?.unwrap_or_default();
         let saved = crate::pose_order::Saved::read(owner, &source, |old| {
             owner
                 .file()
@@ -603,32 +610,68 @@ impl Rig {
             }
             let mut required = vec![owner];
             let mut external = external::Sources::default();
+            let mut paths = HashMap::new();
             for channel in &mut source.channels {
                 for c in &mut channel.constraints {
                     if c.flags & ((1 << 2) | (1 << 9)) != 0 {
                         continue;
                     }
-                    if c.target != 0 && !c.subtarget.is_empty() && allow_external {
-                        let obj =
-                            resolve(owner.file().get(c.target).context("missing target ID")?)?;
-                        let target = scope.id(obj);
-                        if target != id {
-                            c.target = target;
+                    use crate::constraints::rig_constraints as extra;
+                    let target = |old| resolve(owner.file().get(old).context("missing target ID")?);
+                    if c.target != 0 {
+                        let obj = target(c.target)?;
+                        c.target = scope.id(obj);
+                        if matches!(c.kind, extra::FOLLOW_PATH | extra::CLAMP_TO | extra::SPLINE_IK) {
+                            if let std::collections::hash_map::Entry::Vacant(slot) = paths.entry(c.target) {
+                                slot.insert(extra::CurvePath::read(obj)?);
+                            }
+                        }
+                        if obj.int("type") == 1 && !c.subtarget.is_empty() {
+                            c.target = external.bind_group(c.target, obj.old(), &c.subtarget, c.target_space);
+                            c.subtarget.clear();
+                            required.push(obj);
+                        } else if c.target != id && !c.subtarget.is_empty() && allow_external {
                             external.bind(obj, c, resolve)?;
-                            continue;
+                        } else {
+                            required.push(obj);
                         }
                     }
-                    for target in [&mut c.target, &mut c.pole_target] {
-                        if *target == 0 {
+                    for (old, name) in [
+                        (&mut c.pole_target, &mut c.pole_subtarget),
+                        (&mut c.space_object, &mut c.space_subtarget),
+                    ] {
+                        if *old == 0 {
                             continue;
                         }
-                        let obj = resolve(owner.file().get(*target).context("missing target ID")?)?;
-                        *target = scope.id(obj);
-                        required.push(obj);
+                        let obj = target(*old)?;
+                        *old = scope.id(obj);
+                        if obj.int("type") == 1 && !name.is_empty() {
+                            *old = external.bind_group(*old, obj.old(), name, 0);
+                            name.clear();
+                            required.push(obj);
+                        } else if *old != id && !name.is_empty() && allow_external {
+                            *old = external.bind_target(obj, *old, name, 0, 0., false, resolve)?;
+                            name.clear();
+                        } else {
+                            required.push(obj);
+                        }
+                    }
+                    for binding in &mut c.targets {
+                        if binding.weight <= 0. || binding.subtarget.is_empty() || binding.object == 0 {
+                            binding.object = 0;
+                            continue;
+                        }
+                        let obj = target(binding.object)?;
+                        binding.object = scope.id(obj);
+                        if binding.object != id && allow_external {
+                            binding.object = external.bind_target(obj, binding.object,
+                                &binding.subtarget, 0, 0., true, resolve)?;
+                            binding.subtarget.clear();
+                        }
                     }
                 }
             }
-            let pose = PosePlan::new_with_decoded(
+            let mut pose = PosePlan::new_with_decoded(
                 armature.clone(),
                 id,
                 &source,
@@ -637,11 +680,15 @@ impl Rig {
                 Some((extras, constraint_actions)),
                 saved.as_ref(),
             )?;
+            pose.set_paths(paths);
+            pose.set_ik_joints(owner);
             Ok((pose, external, required))
         })();
+        let mut saved_pose_reason = None;
         let (pose, external, mut required) = match bound {
             Ok(bound) => bound,
             Err(error) => {
+                saved_pose_reason = Some(format!("{error:#}"));
                 let saved = saved.as_ref().ok_or_else(|| anyhow::anyhow!("{error:#}"))?;
                 (
                     PosePlan::from_saved(armature, &source, saved)
@@ -694,6 +741,10 @@ impl Rig {
                 };
                 path.push(Object {
                     id: object_id,
+                    old: v.old(),
+                    needs_evaluated_world: v.ptr("parent") != 0 && v.int("partype") & 15 == 7
+                        || v.list("constraints").any(|c| c.int("flag") & ((1 << 2) | (1 << 9)) == 0),
+                    from_source_file: std::ptr::eq(v.file(), file),
                     parent: current.map_or(0, |parent| scope.id(parent)),
                     parent_inverse: Mat4::from_cols_array(&v.floats("parentinv")),
                     base: transform(v, false),
@@ -771,6 +822,8 @@ impl Rig {
             dense,
             drivers,
             saved_frame,
+            saved_pose_reason,
+            rest_position: data.int("flag") & 1 != 0,
             drivers_failed,
         })
     }
@@ -783,8 +836,29 @@ impl Rig {
         &self.pose
     }
     /// Palette order includes deformation rings for segmented bones.
+    pub fn bbone_joints(&self, frame: &Frame, i: usize, rest: bool) -> Result<Vec<Mat4>> {
+        self.segments.joints(self.pose.armature(), &frame.bones, i,
+            if rest || self.rest_position { None } else { Some(&frame.bone_values) })
+    }
+    pub fn bbone_index(&self, i: usize, co: Vec3) -> Result<(usize, f32)> {
+        self.segments.index(self.pose.armature(), i, co)
+    }
+    pub fn bbone_handles(&self, frame: &Frame, i: usize, rest: bool, ease: bool, offsets: bool) -> Result<[(Vec3, f32);2]> {
+        self.segments.handle_vectors(self.pose.armature(), &frame.bones, i,
+            if rest || self.rest_position { None } else { Some(&frame.bone_values) }, ease, offsets)
+    }
+
     pub fn palette_rest(&self) -> &[Mat4] {
         self.segments.rest()
+    }
+    pub fn deformation_palette(&self, frame: &Frame) -> Result<Vec<Mat4>> {
+        self.segments.matrices(self.pose.armature(), &frame.bones,
+            (!self.rest_position).then_some(&frame.bone_values))
+    }
+    pub fn split_armature_weights(&self, points: &[Vec3], weights: &mut [Vec<(u32, f32)>]) {
+        if self.segments.enabled() {
+            self.segments.split(self.pose.armature(), Mat4::IDENTITY, points, weights);
+        }
     }
     pub fn skins(&self) -> &[Skin] {
         &self.skins
@@ -800,11 +874,21 @@ impl Rig {
         positions: &[Vec3],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         let skin = self.skins.get(index).context("missing skin")?;
+        self.bind_point_weights(skin.bind,groups,weights,positions)
+    }
+
+    /// Bind a point geometry stream that did not originate in a Mesh ID.
+    pub fn bind_point_weights(
+        &self,
+        to_armature: Mat4,
+        groups: &[String],
+        weights: &[Vec<(u32, f32)>],
+        positions: &[Vec3],
+    ) -> Result<Vec<Vec<(u32,f32)>>> {
         ensure!(weights.len() <= positions.len(), "vertex weight count");
         let mut out = bone_weights(&self.pose, groups, weights, positions.len())?;
         if self.segments.enabled() {
-            self.segments
-                .split(self.pose.armature(), skin.bind, positions, &mut out);
+            self.segments.split(self.pose.armature(),to_armature,positions,&mut out);
         }
         Ok(out)
     }
@@ -814,10 +898,19 @@ impl Rig {
 
     /// Local quaternion overrides are applied after action sampling and before constraints.
     pub fn evaluate_pose(&self, frame: f32, rotations: &[(usize, Quat)]) -> Result<Frame> {
+        self.evaluate_pose_with_geometry(frame, rotations, None)
+    }
+
+    /// Sample the rig with access to the scene's evaluated constraint target geometry.
+    pub fn evaluate_pose_with_geometry(
+        &self, frame: f32, rotations: &[(usize, Quat)],
+        geometry: Option<&crate::constraints::rig_constraints::GeometryQuery<'_>>,
+    ) -> Result<Frame> {
         ensure!(frame.is_finite(), "invalid frame");
         let mut objects = HashMap::<u64, ObjectSpace>::with_capacity(self.objects.len());
         let mut rig_values = Values::new();
         let mut channels = self.pose.channels().to_vec();
+        let mut warnings = Vec::new();
         for obj in &self.objects {
             let mut values = if obj.id == self.id
                 && self
@@ -827,7 +920,9 @@ impl Rig {
             {
                 Values::new()
             } else if let Some(data) = &obj.animation {
-                action::evaluate_with(data, &self.actions, frame, &Values::new(), &self.stacks)?
+                action::evaluate_with_warnings(
+                    data, &self.actions, frame, &Values::new(), &self.stacks, &mut warnings,
+                )?
             } else {
                 Values::new()
             };
@@ -852,11 +947,18 @@ impl Rig {
             if obj.id == self.id {
                 rig_values = values;
             }
-            let world = if obj.parent == 0 {
-                local
+            let parent_basis = if obj.parent == 0 {
+                None
             } else {
                 let parent = objects.get(&obj.parent).context("missing parent")?.world;
-                matrix::mul_m4_m4m4(matrix::mul_m4_m4m4(parent, obj.parent_inverse), local)
+                Some(matrix::mul_m4_m4m4(parent, obj.parent_inverse))
+            };
+            let world = if obj.needs_evaluated_world {
+                ensure!(obj.from_source_file, "unsupported linked constrained rig object");
+                let request = crate::constraints::rig_constraints::GeometryRequest::ObjectWorld { object: obj.old };
+                geometry.context("a constrained rig object requires scene transform evaluation")?(request)?
+            } else {
+                parent_basis.map_or(local, |basis| matrix::mul_m4_m4m4(basis, local))
             };
             ensure!(world.is_finite(), "invalid object transform");
             // Blender defines LOCAL for an unparented object relative to
@@ -872,6 +974,9 @@ impl Rig {
                 } else {
                     local
                 }
+            } else if obj.needs_evaluated_world {
+                matrix::mul_m4_m4m4(matrix::invert_m4_m4(parent_basis.unwrap())
+                    .context("singular constrained object parent")?, world)
             } else {
                 local
             };
@@ -886,7 +991,6 @@ impl Rig {
                 channel.rotation_quaternion = q;
             }
         }
-        self.external.sample(frame, &mut objects)?;
         let world = objects.get(&self.id).context("missing rig")?.world;
         // A saved pose matrix is the pose at the saved frame as long as no
         // channel moved away from the authored value since it was stored.
@@ -896,24 +1000,33 @@ impl Rig {
                 .iter()
                 .zip(self.pose.channels())
                 .all(|(now, stored)| same_channel(now, stored));
-        let bones = if self.pose.saved_only() {
-            ensure!(saved_ready, "saved pose is stale");
+        let bones = if self.rest_position {
+            self.pose.armature().bones.iter().map(|bone| Mat4::from_cols_array_2d(&bone.rest)).collect()
+        } else if self.pose.saved_only() {
+            let reason = self.saved_pose_reason.as_deref().unwrap_or("unresolved pose");
+            ensure!(saved_ready, "saved pose is stale: {reason}");
+            warnings.push(format!("using the saved pose: {reason}"));
             self.pose
                 .saved_matrices()
                 .context("missing saved pose")?
                 .to_vec()
         } else {
-            match self.pose.evaluate(&channels, world, &objects, &rig_values) {
+            let solved = self.external.sample(frame, &mut objects, geometry, &mut warnings)
+                .and_then(|()| self.pose.evaluate_at(&channels, world, &objects, &rig_values, frame, geometry));
+            match solved {
                 Ok(bones) => bones,
                 Err(error) => match self.pose.saved_matrices() {
-                    Some(saved) if saved_ready => saved.to_vec(),
+                    Some(saved) if saved_ready => {
+                        warnings.push(format!("using the saved pose: {error:#}"));
+                        saved.to_vec()
+                    }
                     _ => return Err(error),
                 },
             }
         };
         let deform = self
             .segments
-            .matrices(self.pose.armature(), &bones, &rig_values)?;
+            .matrices(self.pose.armature(), &bones, (!self.rest_position).then_some(&rig_values))?;
         let mut skins = Vec::with_capacity(self.skins.len());
         for skin in &self.skins {
             let mesh = objects.get(&skin.object).context("missing skin")?.world;
@@ -928,13 +1041,16 @@ impl Rig {
                 to_armature: pre,
                 to_mesh: post,
                 palette: deform.clone(),
-                coefficients: skin.coefficients(&self.actions, &self.stacks, frame)?,
+                coefficients: skin.coefficients(&self.actions, &self.stacks, frame, &mut warnings)?,
             });
         }
         Ok(Frame {
             world,
             bones,
+            deform_palette:deform,
             skins,
+            bone_values: rig_values,
+            warnings,
         })
     }
 }

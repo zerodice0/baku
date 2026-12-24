@@ -536,6 +536,7 @@ pub(super) fn collect(
         return Ok(result);
     }
     let mut bind = engine.evaluate_export_bind(&disabled, &keys, &capture)?;
+    scene::append_warnings(warnings, std::mem::take(&mut bind.warnings));
     let mut users = HashMap::<Id, usize>::new();
     for candidate in &chosen {
         if let Some(entity) = bind.scene.entities.get(&candidate.id) {
@@ -617,7 +618,7 @@ pub(super) fn collect(
         let mut key_indices = Vec::new();
         let mut saved_keys = None;
         if let Some((key, mut authored)) = key {
-            let coefficients = engine.evaluated_shape_weights(&authored)?;
+            let coefficients = engine.evaluated_shape_weights(&authored, warnings)?;
             let mut active = keys.clone();
             if let Some(slot) = active
                 .iter()
@@ -629,6 +630,7 @@ pub(super) fn collect(
                     }
                     active[slot].1 = Some(index);
                     let sampled = engine.evaluate_export_bind(&disabled, &active, &[])?;
+                    scene::append_warnings(warnings, sampled.warnings);
                     let Some(target) = mesh_in(&sampled.scene, id).filter(|target| {
                         target.positions.len() == base.positions.len()
                             && same_faces(&base.indices, &target.indices)
@@ -730,10 +732,22 @@ impl Deformations {
         let first = to_frame(span.0)?;
         let last = to_frame(span.1)?;
         let checkpoint = engine.checkpoint();
+        for rig in &mut self.rigs {
+            rig.frames.clear();
+            for joint in &mut rig.joints {
+                joint.frames.clear();
+            }
+        }
+        for mesh in self.meshes.values_mut() {
+            for morph in &mut mesh.morphs {
+                morph.weights.clear();
+            }
+        }
         let mut transforms = Vec::new();
         let mut relative_motion = HashSet::new();
         let sampled = (first..=last).try_for_each(|frame| {
             engine.frame_set(frame)?;
+            scene::append_warnings(warnings, engine.warnings());
             let sample = animation::Frame::capture(engine, camera_fovs);
             for (&armature, rig) in self.armatures.iter().zip(&mut self.rigs) {
                 let pose = engine.evaluated_bone_matrices(armature)?;
@@ -768,7 +782,7 @@ impl Deformations {
                     relative_motion.insert(*id);
                 }
                 if let Some(keys) = &mesh.keys {
-                    let values = engine.evaluated_shape_weights(keys)?;
+                    let values = engine.evaluated_shape_weights(keys, warnings)?;
                     for (&i, morph) in mesh.key_indices.iter().zip(&mut mesh.morphs) {
                         morph.weights.push(values[i]);
                     }

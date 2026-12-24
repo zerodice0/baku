@@ -168,9 +168,18 @@ fn read(doc: &Value, bin: &[u8], index: usize) -> Option<Read> {
     ))
 }
 /// Drops the removed views and re-packs the surviving ranges at the front of `bin`.
-fn compact(root: &mut Value, bin: &mut Vec<u8>, drop: &HashSet<usize>) -> Result<()> {
+pub(super) fn compact(root: &mut Value, bin: &mut Vec<u8>, drop: &HashSet<usize>) -> Result<()> {
+    fn relocate(range: &mut Value, bin: &[u8], packed: &mut Vec<u8>) -> Result<()> {
+        let start = u64_at(range, "byteOffset").unwrap_or(0);
+        let length = range["byteLength"].as_u64().ok_or("no byteLength")? as usize;
+        let end = start.checked_add(length).filter(|end| *end <= bin.len()).ok_or("view range")?;
+        packed.resize(packed.len().next_multiple_of(4), 0);
+        range["byteOffset"] = json!(packed.len());
+        packed.extend_from_slice(&bin[start..end]);
+        Ok(())
+    }
     let views = root["bufferViews"].as_array_mut().ok_or("no bufferViews")?;
-    let mut packed = Vec::with_capacity(bin.len());
+    let mut packed = Vec::new();
     let mut remap = vec![None; views.len()];
     let mut next = 0;
     for (index, view) in views.iter_mut().enumerate() {
@@ -179,15 +188,14 @@ fn compact(root: &mut Value, bin: &mut Vec<u8>, drop: &HashSet<usize>) -> Result
         }
         remap[index] = Some(next);
         next += 1;
-        let start = u64_at(view, "byteOffset").unwrap_or(0);
-        let length = view["byteLength"].as_u64().ok_or("no byteLength")? as usize;
-        let end = start
-            .checked_add(length)
-            .filter(|end| *end <= bin.len())
-            .ok_or("view range")?;
-        packed.resize(packed.len().div_ceil(4) * 4, 0);
-        view["byteOffset"] = Value::from(packed.len() as u64);
-        packed.extend_from_slice(&bin[start..end]);
+        if view["buffer"].as_u64().unwrap_or(0) == 0 {
+            relocate(view, bin, &mut packed)?;
+        }
+        if let Some(codec) = view.get_mut("extensions").and_then(|e| e.get_mut("EXT_meshopt_compression"))
+            && codec["buffer"].as_u64() == Some(0)
+        {
+            relocate(codec, bin, &mut packed)?;
+        }
     }
     let mut index = 0;
     views.retain(|_| {

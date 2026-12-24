@@ -817,14 +817,14 @@ fn p0_audit16_ply_obj_mtl_multiframe_ascii_stl_and_usda_round_trip() {
     mat.emissive_texture = Some(2);
     obj_model.materials.push(mat);
     let written = obj::write(&obj_model, "quad.mtl");
-    let mtl_str = String::from_utf8(written.mtl.clone().unwrap()).unwrap();
+    let mtl_str = std::str::from_utf8(&written.mtl).unwrap();
     assert!(mtl_str.contains("map_Kd albedo.png"), "{mtl_str}");
     assert!(mtl_str.contains("map_Bump -bm 1 normal.png"), "{mtl_str}");
     assert!(mtl_str.contains("map_Ke emit.png"), "{mtl_str}");
     assert_eq!(written.textures.len(), 3);
     let obj_back = obj::read(&written.obj, "Quad", &|name| {
         if name == "quad.mtl" {
-            written.mtl.clone()
+            Some(written.mtl.clone())
         } else {
             written
                 .textures
@@ -847,9 +847,9 @@ fn p0_audit16_ply_obj_mtl_multiframe_ascii_stl_and_usda_round_trip() {
     )
     .unwrap();
     assert_eq!(seq_res["files"].as_array().unwrap().len(), 3);
-    assert!(dir.path().join("anim_0001.obj").exists());
-    assert!(dir.path().join("anim_0002.obj").exists());
-    assert!(dir.path().join("anim_0003.obj").exists());
+    assert!(dir.path().join("anim0001.obj").exists());
+    assert!(dir.path().join("anim0002.obj").exists());
+    assert!(dir.path().join("anim0003.obj").exists());
 
     // 5. USDA / USD scene export & re-import!
     let usd_path = dir.path().join("scene.usda");

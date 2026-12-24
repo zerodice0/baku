@@ -506,6 +506,41 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
     })
 }
 
+/// Knot storage for a valid legacy NURBS direction, including Blender's spare last float.
+pub fn legacy_spline_knots(points: usize, order: i32, flags: i64) -> Option<Vec<f32>> {
+    let count = usize::try_from(order).ok()?;
+    if !(2..=64).contains(&count) || points < count || points > 1_000_000 {
+        return None;
+    }
+    let cyclic = flags & CU_NURB_CYCLIC != 0;
+    if flags & CU_NURB_BEZIER != 0
+        && (cyclic && points % (count - 1) != 0
+            || !cyclic && flags & CU_NURB_ENDPOINT == 0 && points == count)
+    {
+        return None;
+    }
+    let mut knots = vec![0.0; points + count + if cyclic { count } else { 1 }];
+    calc_knots(&mut knots, points, order, flags);
+    Some(knots)
+}
+
+/// Control polygon or sampled curve length used by Blender's Spline.calc_length.
+pub fn spline_length(nurb: Value<'_>, resolution: i32) -> Option<f32> {
+    if nurb.int("pntsu") < 2 || nurb.int("type") == CU_NURBS && nurb.int("pntsv") != 1 {
+        return Some(0.0);
+    }
+    let Some(spec) = read_nurb(nurb, i64::from(resolution)) else { return Some(0.0); };
+    let sample_count = spec.pntsu.checked_mul(spec.resolution as usize)?;
+    if sample_count > 1_000_000 { return None; }
+    let mut segment = wire_displist(&spec)??.verts;
+    if spec.cyclic && let Some(&first) = segment.first() {
+        segment.push(first);
+    }
+    Some(segment.windows(2).map(|v| {
+        (0..3).map(|axis| (v[1][axis] - v[0][axis]).powi(2)).sum::<f32>().sqrt()
+    }).sum())
+}
+
 fn calc_knots(knots: &mut [f32], pnts: usize, order: i32, flag: i64) {
     let cyclic = flag & CU_NURB_CYCLIC != 0;
     let bezier = flag & CU_NURB_BEZIER != 0;
@@ -2488,6 +2523,8 @@ fn disp_to_mesh(disp: Vec<DispList>) -> Option<Mesh> {
         material_indices,
         sharp_face,
         sharp_edge: Vec::new(),
+        crease_edges: Vec::new(),
+        crease_vertices: Vec::new(),
         vertex_groups: Vec::new(),
         weights: Vec::new(),
         custom_normals: None,
@@ -2566,13 +2603,20 @@ pub struct DeformPath {
 
 impl DeformPath {
     pub fn read(file: &Blend<'_>, object: u64) -> Option<Self> {
+        if file.get(object)?.follow("data")?.ptr("adt") != 0 {
+            return None;
+        }
+        Self::read_for_constraints(file, object)
+    }
+
+    /// The evaluated path shape when only its evaluation time is animated.
+    pub fn read_for_constraints(file: &Blend<'_>, object: u64) -> Option<Self> {
         let ob = file.get(object)?;
         let cu = ob.follow("data")?;
         if ob.ty() != "Object"
             || ob.int("type") != 2
             || cu.ty() != "Curve"
             || cu.ptr("key") != 0
-            || cu.ptr("adt") != 0
             || ob.list("modifiers").next().is_some()
         {
             return None;
@@ -2622,11 +2666,80 @@ impl DeformPath {
         *self.ends.last().unwrap()
     }
 
-    pub fn sample(&self, mut t: f32) -> Option<([f32; 3], [f32; 4], f32)> {
+    pub fn is_cyclic(&self) -> bool {
+        self.cyclic
+    }
+
+    /// First chord of the given length ending after `from`, for fixed-length spline IK.
+    pub fn chord_end(&self, from: f32, radius: f32) -> Option<f32> {
+        let center = self.sample(from)?.0;
+        if radius <= 0. {
+            return Some(from);
+        }
+        let length = self.length();
+        let start = from * length;
+        let first = self.ends.partition_point(|&d| d <= start);
+        for i in first.min(self.ends.len() - 1)..self.ends.len() {
+            let a = self.points[i].vec;
+            let b = self.points[(i + 1) % self.points.len()].vec;
+            let d = v_sub(b, a);
+            let q = v_sub(a, center);
+            let qa = v_dot(d, d);
+            let qb = v_dot(q, d);
+            let qc = v_dot(q, q) - radius * radius;
+            let disc = qb * qb - qa * qc;
+            if disc < 0. {
+                continue;
+            }
+            let u = (-qb + disc.sqrt()) / qa;
+            let lo = if i == 0 { 0. } else { self.ends[i - 1] };
+            let cut = lo + u * (self.ends[i] - lo);
+            if cut >= start && (u <= 1. || i + 1 == self.ends.len()) {
+                return Some(cut / length);
+            }
+        }
+        None
+    }
+
+    /// Clamp To uses the control bounds of all splines, including radius and handles.
+    pub fn constraint_bounds(curve: Value<'_>) -> Option<([f32; 3], [f32; 3])> {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        let mut extend = |point: [f32; 3], radius: f32| {
+            for i in 0..3 {
+                min[i] = min[i].min(point[i] - radius.abs());
+                max[i] = max[i].max(point[i] + radius.abs());
+            }
+        };
+        for spline in curve.list("nurb") {
+            let count = usize::try_from(spline.int("pntsu")).ok()?;
+            let rows = usize::try_from(spline.int("pntsv")).ok()?;
+            if spline.int("type") & 7 == CU_BEZIER {
+                for p in spline.array("bezt").take(count) {
+                    let v = p.floats::<9>("vec");
+                    extend([v[0], v[1], v[2]], 0.);
+                    extend([v[3], v[4], v[5]], p.float("radius"));
+                    extend([v[6], v[7], v[8]], 0.);
+                }
+            } else {
+                for p in spline.array("bp").take(count.checked_mul(rows)?) {
+                    let v = p.floats::<4>("vec");
+                    extend([v[0], v[1], v[2]], if rows == 1 { p.float("radius") } else { 0. });
+                }
+            }
+        }
+        min.iter().chain(&max).all(|x| x.is_finite()).then_some((min, max))
+    }
+
+    pub fn sample(&self, t: f32) -> Option<([f32; 3], [f32; 4], f32)> {
+        self.sample_radius(t, self.radius)
+    }
+
+    pub fn sample_radius(&self, mut t: f32, radius: bool) -> Option<([f32; 3], [f32; 4], f32)> {
         if !t.is_finite() {
             return None;
         }
-        if self.cyclic {
+        if self.cyclic && !(0. ..=1.).contains(&t) {
             t = t.rem_euclid(1.);
         }
         let distance = t * self.length();
@@ -2640,7 +2753,7 @@ impl DeformPath {
         let b = &self.points[(i + 1) % self.points.len()];
         let point = v_add(v_mul(a.vec, 1. - u), v_mul(b.vec, u));
         let clamped = u.clamp(0., 1.);
-        let radius = if self.radius {
+        let radius = if radius {
             a.radius * (1. - clamped) + b.radius * clamped
         } else {
             1.

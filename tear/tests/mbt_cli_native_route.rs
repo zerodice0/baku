@@ -155,7 +155,7 @@ fn native_commit_and_fail_closed_replay() {
     let out = dir.join("sentinel.glb");
     std::fs::write(&out, b"unchanged").unwrap();
     for access in [
-        "bpy.ops.object.modifier_add({type:'BOOLEAN'})",
+        "bpy.ops.object.modifier_add({type:'CLOTH'})",
         "bpy['ops']['ri'+'g']",
         "C.object.modifiers.new('Ocean','OCEAN')",
         "bpy.data.worlds = []",
@@ -429,7 +429,7 @@ fn inspect_and_snapshots_report_mesh_counts() {
             .unwrap())
     };
     let counts = |name: &str| {
-        let scene = call("scene.inspect", json!({}));
+        let scene = call("scene.inspect", json!({"type_filter":"MESH","name_prefix":name}));
         let part = scene["objects"].as_array().unwrap().iter().find(|o| o["name"] == name).unwrap();
         json!([part["vertices"], part["triangles"]])
     };

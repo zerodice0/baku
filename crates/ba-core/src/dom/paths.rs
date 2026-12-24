@@ -12,6 +12,18 @@ use ba_blend::{Blend, Value};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
 
+mod render;
+mod vse;
+mod freestyle;
+mod modifiers;
+mod geometry;
+mod mesh_edit;
+mod apidata;
+mod animation;
+mod library;
+mod particles;
+mod rigid;
+
 /* FileGlobal.fileflags bit G_FILE_AUTOPACK from Blender's BKE_blender.h. */
 const G_FILE_AUTOPACK: i64 = 1 << 1;
 
@@ -20,12 +32,13 @@ const DATA_COLLECTIONS: &[(&str, &str, Option<Kind>)] = &[
     ("scenes", "SC", Some(Kind::Scene)),
     ("objects", "OB", Some(Kind::Object)),
     ("meshes", "ME", Some(Kind::Mesh)),
-    ("curves", "CU", None),
+    ("curves", "CU", Some(Kind::Curve)),
     ("hair_curves", "CV", None),
+    ("grease_pencils", "GP", None),
     ("metaballs", "MB", None),
     ("lights", "LA", Some(Kind::Light)),
     ("cameras", "CA", Some(Kind::Camera)),
-    ("textures", "TE", None),
+    ("textures", "TE", Some(Kind::Texture)),
     ("images", "IM", Some(Kind::Image)),
     ("brushes", "BR", None),
     ("lattices", "LT", None),
@@ -42,11 +55,11 @@ const DATA_COLLECTIONS: &[(&str, &str, Option<Kind>)] = &[
     ("cache_files", "CF", None),
     ("texts", "TX", Some(Kind::Text)),
     ("sounds", "SO", None),
-    ("speakers", "SP", None),
+    ("speakers", "SK", None),
     ("movieclips", "MC", None),
     ("masks", "MS", None),
-    ("freestyle_lines", "LS", None),
-    ("particles", "PS", None),
+    ("linestyles", "LS", Some(Kind::LineStyle)),
+    ("particles", "PA", Some(Kind::ParticleSettings)),
     ("lightprobes", "LP", None),
     ("grease_pencils", "GP", None),
     ("volumes", "VO", Some(Kind::Volume)),
@@ -66,7 +79,7 @@ const NODE_KINDS: &[Kind] = &[Kind::Node];
 const BONE_KINDS: &[Kind] = &[Kind::Bone];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Step {
+pub(super) enum Step {
     Field(String),
     Index(i64),
     Key(String),
@@ -100,7 +113,7 @@ struct PointerWrite {
     parent_cycle: bool,
 }
 
-fn parse_path(path: &str) -> Result<Vec<Step>> {
+pub(super) fn parse_path(path: &str) -> Result<Vec<Step>> {
     let bytes = path.as_bytes();
     let mut steps = Vec::new();
     let mut i = 0usize;
@@ -303,15 +316,20 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
     let ty = v.ty();
     let mut out = Vec::new();
     match (ty, key) {
+        (_, "asset_data") if v.field("id.asset_data").is_some() => push_candidate(&mut out, "id.asset_data"),
         ("Scene", "collection") => push_candidate(&mut out, "master_collection"),
-        ("Scene", "node_tree") => push_candidate(&mut out, "nodetree"),
         ("Scene", "tool_settings") => push_candidate(&mut out, "toolsettings"),
         ("Object", "soft_body") => push_candidate(&mut out, "soft"),
         ("Key", "reference_key") => push_candidate(&mut out, "refkey"),
         ("Key", "user") => push_candidate(&mut out, "from"),
         ("Material", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Curve", "font") => push_candidate(&mut out, "vfont"),
+        ("Curve", "font_bold") => push_candidate(&mut out, "vfontb"),
+        ("Curve", "font_italic") => push_candidate(&mut out, "vfonti"),
+        ("Curve", "font_bold_italic") => push_candidate(&mut out, "vfontbi"),
         ("Lamp", "node_tree") => push_candidate(&mut out, "nodetree"),
         ("World", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Library", "packed_file") => push_candidate(&mut out, "packedfile"),
         ("Camera", "focus_object") => push_candidate(&mut out, "dof.focus_object"),
         ("bNode", "image") => push_candidate(&mut out, "id"),
         ("bNode", "object") => push_candidate(&mut out, "id"),
@@ -319,7 +337,6 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
         _ => {}
     }
     match key {
-        "animation_data" => push_candidate(&mut out, "adt"),
         "node_tree" => {
             push_candidate(&mut out, "nodetree");
             push_candidate(&mut out, "node_tree");
@@ -334,9 +351,6 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
         "focus_object" => {
             push_candidate(&mut out, "dof.focus_object");
         }
-        "mirror_object" => push_candidate(&mut out, "mirror_ob"),
-        "offset_object" => push_candidate(&mut out, "offset_ob"),
-        "curve_object" => push_candidate(&mut out, "curve_ob"),
         "receiver_collection" => {
             push_candidate(&mut out, "receiver_collection");
             push_candidate(&mut out, "light_linking.receiver_collection");
@@ -346,9 +360,6 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
             push_candidate(&mut out, "light_linking.blocker_collection");
         }
         "object" if v.ty() == "bNode" => push_candidate(&mut out, "id"),
-        "render.bake.cage_object" if v.ty() == "Scene" => {
-            push_candidate(&mut out, "r.bake.cage_object");
-        }
         _ => {}
     }
     push_candidate(&mut out, key);
@@ -356,64 +367,54 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
 }
 
 fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
+    // Legacy Scene.nodetree remains in saved DNA but isn't in Blender 5.3 RNA.
+    if v.ty() == "Scene" && key == "node_tree" { return None; }
+    if let Some(field) = render::pointer_field(v, key)
+        .or_else(|| freestyle::pointer_field(v, key))
+        .or_else(|| modifiers::pointer_field(v, key))
+        .or_else(|| geometry::pointer_field(v, key))
+        .or_else(|| mesh_edit::pointer_field(v, key))
+        .or_else(|| animation::pointer_field(v, key))
+        .or_else(|| library::pointer_field(v, key))
+        .or_else(|| vse::pointer_field(v, key))
+        .or_else(|| particles::pointer_field(v, key))
+        .or_else(|| rigid::pointer_field(v, key))
+        .or_else(|| apidata::pointer(v.ty(), key).map(|(field, _)| field.to_owned()))
+    {
+        return Some(field);
+    }
     if v.ty() == "bNodeSocket" && key == "default_value" {
         return None;
     }
-    if v.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
-        let data_field = if key == "pole_target" {
-            "poletar"
-        } else {
-            "tar"
-        };
-        let data_old = v.ptr("data");
-        if data_old != 0
-            && let Some(data) = v.get(data_old)
-            && data
-                .field(data_field)
-                .is_some_and(|field| field.ty() == "Object")
-        {
-            return Some(key.to_owned());
-        }
-        return None;
-    }
-    if v.ty() == "Object"
-        && matches!(key, "receiver_collection" | "blocker_collection")
-        && v.field(key).is_none()
-        && v.field("light_linking").is_some()
-    {
-        return Some(key.to_owned());
-    }
-    let pointer_size = v.header().pointer_size;
-    for candidate in pointer_candidates(v, key) {
-        let Some(field) = v.field(&candidate) else {
-            continue;
-        };
-        let (prefix, leaf) = candidate
-            .rsplit_once('.')
-            .unwrap_or(("", candidate.as_str()));
-        let dna = v.file().dna();
-        let pointer = v
-            .field(prefix)
-            .and_then(|parent| dna.find(parent.ty()))
-            .and_then(|ty| dna.field(ty, leaf))
-            .is_some_and(|f| f.pointer && f.count == 1);
-        if pointer && field.bytes().len() == pointer_size && !is_scalar_ty(field.ty()) {
-            return Some(candidate);
-        }
-    }
-    None
+    pointer_candidates(v, key)
+        .into_iter()
+        .find(|candidate| is_pointer_field(v, candidate))
+}
+
+fn is_pointer_field(v: Value<'_>, candidate: &str) -> bool {
+    let Some(field) = v.field(candidate) else {
+        return false;
+    };
+    let (prefix, leaf) = candidate.rsplit_once('.').unwrap_or(("", candidate));
+    let dna = v.file().dna();
+    let pointer = v
+        .field(prefix)
+        .and_then(|parent| dna.find(parent.ty()))
+        .and_then(|ty| dna.field(ty, leaf))
+        .is_some_and(|f| f.pointer && f.count == 1);
+    pointer && field.bytes().len() == v.header().pointer_size && !is_scalar_ty(field.ty())
 }
 
 fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
     let kinds = |kinds: &'static [Kind]| Some((TargetCheck::Kinds(kinds), false));
     match ty {
+        "Tex" if key == "image" => kinds(&[Kind::Image]),
+        "Speaker" if key == "sound" => kinds(&[Kind::Sound]),
         "Scene" => match key {
             "camera" => kinds(OBJECT_KINDS),
             "world" => kinds(WORLD_KINDS),
             "collection" | "master_collection" => None,
             "set" => kinds(SCENE_KINDS),
-            "compositing_node_group" | "node_tree" | "nodetree" => kinds(NODE_TREE_KINDS),
-            "render.bake.cage_object" | "r.bake.cage_object" => kinds(OBJECT_KINDS),
             _ => None,
         },
         "Object" => match key {
@@ -422,10 +423,6 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
             "instance_collection" => kinds(COLLECTION_KINDS),
             "proxy" | "proxy_group" | "track" => kinds(OBJECT_KINDS),
             "poselib" => kinds(ACTION_KINDS),
-            "receiver_collection"
-            | "blocker_collection"
-            | "light_linking.receiver_collection"
-            | "light_linking.blocker_collection" => kinds(COLLECTION_KINDS),
             _ => None,
         },
         "Camera" => match key {
@@ -448,38 +445,6 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
             "parent" => Some((TargetCheck::Kinds(NODE_KINDS), true)),
             _ => None,
         },
-        "AnimData" => match key {
-            "action" | "tmpact" => kinds(ACTION_KINDS),
-            _ => None,
-        },
-        "NlaStrip" => match key {
-            "act" | "action" => kinds(ACTION_KINDS),
-            _ => None,
-        },
-        "Bone" => match key {
-            "parent" => Some((TargetCheck::Kinds(BONE_KINDS), true)),
-            _ => None,
-        },
-        _ if ty.ends_with("ModifierData") => match key {
-            "object" | "target" => kinds(OBJECT_KINDS),
-            "mirror_object" | "mirror_ob" => kinds(OBJECT_KINDS),
-            "offset_object" | "offset_ob" => kinds(OBJECT_KINDS),
-            "start_cap" | "end_cap" | "curve_object" | "curve_ob" | "cage_object" => {
-                kinds(OBJECT_KINDS)
-            }
-            "node_group" => kinds(NODE_TREE_KINDS),
-            "cache_file" => Some((TargetCheck::Kinds(&[Kind::CacheFile]), false)),
-            _ => None,
-        },
-        _ if ty == "bConstraint" => match key {
-            "space_object" => kinds(OBJECT_KINDS),
-            "target" | "pole_target" => kinds(OBJECT_KINDS),
-            _ => None,
-        },
-        "LightLinking" => match key {
-            "receiver_collection" | "blocker_collection" => kinds(COLLECTION_KINDS),
-            _ => None,
-        },
         "TimeMarker" => match key {
             "camera" => kinds(OBJECT_KINDS),
             _ => None,
@@ -490,6 +455,15 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
         },
         _ => None,
     }
+    .or_else(|| render::pointer_check(ty, key))
+    .or_else(|| freestyle::pointer_check(ty, key))
+    .or_else(|| modifiers::pointer_check(ty, key))
+    .or_else(|| geometry::pointer_check(ty, key))
+    .or_else(|| mesh_edit::pointer_check(ty, key))
+    .or_else(|| animation::pointer_check(ty, key))
+    .or_else(|| library::pointer_check(ty, key))
+    .or_else(|| particles::pointer_check(ty, key))
+    .or_else(|| rigid::pointer_check(ty, key))
 }
 
 fn pointer_write_spec(v: Value<'_>, key: &str) -> Option<PointerWrite> {
@@ -598,6 +572,7 @@ fn kind_from_code(code: &str) -> Option<Kind> {
         Kind::World,
         Kind::Text,
         Kind::Font,
+        Kind::Curve,
         Kind::Volume,
         Kind::Library,
     ];
@@ -663,13 +638,13 @@ fn fold_set(value: &mut Json, steps: &[Step], new_value: Json) -> Result<()> {
 
 fn object_data_code(object_type: i64) -> Result<&'static str> {
     match object_type {
-        0 => Err(ShimError::value("Empty objects have no data-block")),
+        0 => Ok("IM"),
         1 => Ok("ME"),
         2..=4 => Ok("CU"),
         5 => Ok("MB"),
         10 => Ok("LA"),
         11 => Ok("CA"),
-        12 => Ok("SP"),
+        12 => Ok("SK"),
         13 => Ok("LP"),
         22 => Ok("LT"),
         25 => Ok("AR"),
@@ -855,12 +830,40 @@ impl NativeEngine {
     /// Follow a pointer property from a handle; a null pointer is None.
     pub fn ptr(&self, h: Handle, key: &str) -> Result<Option<Handle>> {
         let value = self.value(h)?;
-        if value.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
-            let data_field = if key == "pole_target" {
-                "poletar"
-            } else {
-                "tar"
-            };
+        let physics = match (value.ty(), key) {
+            ("Object", "collision") => Some(if value.int("type") == 1 { value.follow("pd") } else { None }),
+            ("CollisionModifierData", "settings") => {
+                Some(self.value(self.handle(Key::id(h.owner()))?)?.follow("pd"))
+            }
+            ("SoftbodyModifierData", "settings" | "point_cache") => {
+                let soft = self.value(self.handle(Key::id(h.owner()))?)?.follow("soft");
+                Some(if key == "settings" { soft } else {
+                    soft.and_then(|soft| soft.follow("shared").and_then(|shared| shared.follow("pointcache"))
+                        .or_else(|| soft.follow("pointcache")))
+                })
+            }
+            _ => None,
+        };
+        if let Some(target) = physics {
+            return target.map(|v| self.paths_owned_data_handle(h.owner(), v.old())).transpose();
+        }
+        if let Some(target) = vse::pointer(self, h, value, key)? {
+            return Ok(target);
+        }
+        if let Some(target) = particles::computed_pointer(self, h, value, key)? {
+            return Ok(target);
+        }
+        if value.ty() == "RigidBodyWorld" && key == "point_cache" {
+            let cache = value.follow("shared").and_then(|s| s.follow("pointcache"))
+                .or_else(|| value.follow("pointcache"));
+            return cache.map(|cache| self.paths_pointer_target_handle(h.owner(), cache.old())).transpose();
+        }
+        if matches!(value.ty(), "bNodeSocket" | "NodesModifierData" | "bNodeTreeInterfaceSocket")
+            && let Some(target) = geometry::get_pointer(self, h, key)?
+        {
+            return Ok(target);
+        }
+        if let Some(data_field) = animation::constraint_target_field(value, key) {
             let data_old = value.ptr("data");
             if data_old == 0 {
                 return Ok(None);
@@ -895,13 +898,19 @@ impl NativeEngine {
                 .paths_pointer_target_handle(h.owner(), address)
                 .map(Some);
         }
-        let Some(field) = pointer_field_name(value, key) else {
+        let direct = || pointer_field_name(value, key).map(|field| value.ptr(&field));
+        let generated = || super::generated_rna::pointer(value, h.owner(), key);
+        let address = if value.ty() == "bNode" {
+            generated().or_else(direct)
+        } else {
+            direct().or_else(generated)
+        };
+        let Some(address) = address else {
             return Err(ShimError::missing(format!(
                 "{} has no pointer property '{key}'",
                 value.ty()
             )));
         };
-        let address = value.ptr(&field);
         if address == 0 {
             return Ok(None);
         }
@@ -911,14 +920,79 @@ impl NativeEngine {
 
     /// Set or clear a pointer property with type, cycle, linked and driver checks.
     pub fn set_ptr(&mut self, h: Handle, key: &str, target: Option<Handle>) -> Result<()> {
-        let spec = {
-            let value = self.value(h)?;
-            pointer_write_spec(value, key).ok_or_else(|| {
-                ShimError::read_only(format!(
-                    "{}.{key} is not a writable pointer property",
-                    value.ty()
-                ))
-            })?
+        if animation::set_apimesh_pointer(self, h, key, target)? {
+            return Ok(());
+        }
+        if matches!(super::vse::record_type(self.value(h)?), "Editing" | "Strip" | "SequencerCompositorModifierData")
+            || matches!(key, "input_mask_strip" | "input_mask_id")
+        {
+            if self.vse_set_link(h, key, target)? {
+                return Ok(());
+            }
+        }
+        if matches!(
+            self.value(h)?.ty(),
+            "bNodeSocket" | "NodesModifierData" | "bNodeTreeInterfaceSocket"
+        ) {
+            self.writable(h)?;
+            self.check_driven(h, key)?;
+            if geometry::set_pointer(self, h, key, target)? {
+                return Ok(());
+            }
+        }
+        let record = self.value(h)?;
+        if record.ty() == "ParticleSettings" && key == "active_texture" {
+            return particles::set_active_texture(self, h, target);
+        }
+        if record.ty() == "ParticleInstanceModifierData" && key == "particle_system" {
+            return particles::set_instance_system(self, h, target);
+        }
+        if let Some(target) = target {
+            let needs_type = match (record.ty(), key) {
+                ("ArrayModifierData", "curve") => Some(2),
+                ("MaskModifierData", "armature") => Some(25),
+                ("ShrinkwrapModifierData" | "GreasePencilShrinkwrapModifierData", "auxiliary_target") => Some(1),
+                ("ParticleInstanceModifierData", "object") => Some(1),
+                _ => None,
+            };
+            if let Some(kind) = needs_type {
+                let object = self.value(target)?;
+                if object.ty() != "Object" || object.int("type") != kind || target.old() == h.owner() {
+                    return Err(ShimError::value("invalid modifier target type"));
+                }
+            }
+            if key == "material_filter" && record.ty().starts_with("GreasePencil") && record.ty().ends_with("ModifierData") {
+                let assigned = self.document().object(h.owner()).is_some_and(|object| {
+                    object.material_slots.iter().any(|slot| slot.material == target.old())
+                });
+                if !assigned {
+                    return Err(ShimError::value("material filter must use an object material"));
+                }
+            }
+        }
+        if record.ty() == "Scene" && key == "background_set" {
+            let mut cursor = target;
+            let mut visited = HashSet::new();
+            while let Some(scene) = cursor {
+                if self.value(scene)?.ty() != "Scene" {
+                    return Err(ShimError::value("background_set expects a Scene"));
+                }
+                if scene == h || !visited.insert(scene.old()) {
+                    return Ok(());
+                }
+                cursor = self.ptr(scene, "background_set")?;
+            }
+        }
+        let generated_first = self.value(h)?.ty() == "bNode" && key != "node_tree";
+        if generated_first && self.set_generated_rna_pointer(h, key, target)? {
+            return Ok(());
+        }
+        let Some(spec) = pointer_write_spec(self.value(h)?, key) else {
+            return if !generated_first && self.set_generated_rna_pointer(h, key, target)? {
+                Ok(())
+            } else {
+                Err(ShimError::read_only(format!("{}.{key} is not a writable pointer property", self.value(h)?.ty())))
+            };
         };
         self.writable(h)?;
         self.check_driven(h, key)?;
@@ -933,6 +1007,20 @@ impl NativeEngine {
             }
         }
         let value_ty = self.value(h)?.ty().to_owned();
+        if matches!(value_ty.as_str(), "RigidBodyWorld" | "EffectorWeights") {
+            return self.rigid_collection_set(h, &spec.field, target);
+        }
+        if value_ty == "PartDeflect" && key == "texture" {
+            return self.rigid_field_texture_set(h, target);
+        }
+        if value_ty == "bNode" && key == "node_tree" && let Some(target) = target {
+            self.validate_node_group(h, target)?;
+        }
+        if key == "action"
+            && self.value(h)?.follow("data").is_some_and(|data| data.ty() == "bActionConstraint")
+        {
+            return self.action_binding_set(h, target, false);
+        }
         if target.is_none()
             && matches!(spec.check, TargetCheck::ObjectData)
             && self.value(h)?.int("type") != 0
@@ -942,21 +1030,15 @@ impl NativeEngine {
         let direct_collection = value_ty == "Object"
             && matches!(key, "receiver_collection" | "blocker_collection")
             && self.value(h)?.field(key).is_none();
-        let constraint_data =
-            if value_ty == "bConstraint" && matches!(key, "target" | "pole_target") {
-                let data_old = self.value(h)?.ptr("data");
-                if data_old == 0 {
-                    return Err(ShimError::missing("constraint has no typed data"));
-                }
-                let data_field = if key == "pole_target" {
-                    "poletar"
-                } else {
-                    "tar"
-                };
-                Some((Key::data(h.owner(), data_old), data_field))
-            } else {
-                None
-            };
+        let constraint_data = if let Some(data_field) = animation::constraint_target_field(self.value(h)?, key) {
+            let data_old = self.value(h)?.ptr("data");
+            if data_old == 0 {
+                return Err(ShimError::missing("constraint has no typed data"));
+            }
+            Some((Key::data(h.owner(), data_old), data_field))
+        } else {
+            None
+        };
         let new_mesh = if value_ty == "Object" && key == "data" {
             match target {
                 Some(target) if self.value(target)?.ty() == "Mesh" => Some(target.old()),
@@ -992,8 +1074,18 @@ impl NativeEngine {
         let old_address = self.value(h)?.ptr(&field);
         let update_object_data_users =
             matches!(spec.check, TargetCheck::ObjectData) && old_address != address;
+        // Assigning a hook's object binds it at the current transforms.
+        let hook_bind = if value_ty == "HookModifierData" && field == "object" && address != 0 {
+            let bone = self.value(h)?.string("subtarget");
+            Some(self.hook_bind(h, address, bone)?)
+        } else {
+            None
+        };
         self.edit(move |e| {
             e.ptr(key_owner, &field, address)?;
+            if let Some(bind) = hook_bind {
+                e.floats(key_owner, "parentinv", &bind)?;
+            }
             if update_object_data_users {
                 if old_address != 0 {
                     let old_key = Key::id(old_address);
@@ -1020,8 +1112,44 @@ impl NativeEngine {
             }
             Ok(())
         })?;
-        if value_ty == "bNode" && key == "node_tree" && target.is_some() {
+        if value_ty == "bNode" && key == "node_tree" {
             self.sync_group_node_sockets(h, target)?;
+        }
+        Ok(())
+    }
+
+    /// A group node takes a tree of its own type that does not contain the node's tree.
+    fn validate_node_group(&self, node: Handle, group: Handle) -> Result<()> {
+        let expected = match self.value(node)?.string("idname") {
+            "ShaderNodeGroup" => "ShaderNodeTree",
+            "GeometryNodeGroup" => "GeometryNodeTree",
+            "CompositorNodeGroup" => "CompositorNodeTree",
+            "TextureNodeGroup" => "TextureNodeTree",
+            _ => return Ok(()),
+        };
+        let actual = self.value(group)?.string("idname");
+        if actual != expected {
+            return Err(ShimError::value(format!(
+                "a group node of this tree takes a {expected}, not a {actual}"
+            )));
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![group.old()];
+        while let Some(tree) = stack.pop() {
+            if tree == node.owner() {
+                return Err(ShimError::value("a node group cannot contain itself"));
+            }
+            if seen.insert(tree)
+                && let Ok(tree) = self.handle(Key::id(tree))
+            {
+                stack.extend(
+                    self.value(tree)?
+                        .list("nodes")
+                        .filter(|n| n.string("idname").ends_with("NodeGroup"))
+                        .map(|n| n.ptr("id"))
+                        .filter(|id| *id != 0),
+                );
+            }
         }
         Ok(())
     }
@@ -1160,7 +1288,7 @@ impl NativeEngine {
                                 let value_ty = self.value(handle)?.ty();
                                 let is_slot_list = (key == "material_slots"
                                     && value_ty == "Object")
-                                    || (key == "materials" && value_ty == "Mesh");
+                                    || (key == "materials" && matches!(value_ty, "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall"));
                                 if is_slot_list
                                     && matches!(
                                         steps.get(pos + 1),
@@ -1305,6 +1433,9 @@ impl NativeEngine {
             .is_some_and(|block| block.code != *b"DATA");
         if is_id && value.id_name() == wanted {
             return Ok(true);
+        }
+        if super::vse::record_type(value) == "Strip" {
+            return Ok(super::vse::name(value) == wanted);
         }
         for field in ["name", "identifier", "idname", "modifier.name", "id.name"] {
             if value.field(field).is_some() && value.string(field) == wanted {
@@ -2014,45 +2145,48 @@ impl NativeEngine {
     fn paths_collection_items_opt(&self, h: Handle, key: &str) -> Result<Option<Vec<Handle>>> {
         let ty = self.value(h)?.ty();
         let items = match (ty, key) {
+            ("GreasePencilDashModifierData" | "GreasePencilTimeModifierData", "segments")
+            | ("bNode", "panel_states") => {
+                let field = if key == "segments" { "segments_array" } else { "panel_states_array" };
+                let record = self.value(h)?;
+                if record.ptr(field) == 0 {
+                    Some(Vec::new())
+                } else {
+                    let array = self.handle(Key::data(h.owner(), record.ptr(field)))?;
+                    Some(record.array(field).enumerate().map(|(row, _)| Handle {
+                        row: Some(row), ..array
+                    }).collect())
+                }
+            }
             ("Scene", "objects") => Some(self.paths_scene_objects(h)?),
-            ("Scene", "view_layers") => Some(self.paths_list_handles(h, "view_layers")?),
+            ("AssetMetaData", "tags") => Some(self.paths_list_handles(h, "tags")?),
+            ("Curve", "splines") => Some(self.paths_list_handles(h, "nurb")?),
             ("Scene", "markers" | "timeline_markers") => {
                 Some(self.paths_list_handles(h, "markers")?)
             }
+            ("Scene", "render.views") => Some(self.paths_list_handles(h, "r.views")?),
+            ("Scene", "render.stereo_views") => Some(self.value(h)?.list("r.views")
+                .filter(|view| matches!(view.string("name"), "left" | "right"))
+                .map(|view| self.paths_owned_data_handle(h.owner(), view.old()))
+                .collect::<Result<Vec<_>>>()?),
             ("Collection" | "Group", "objects") => Some(self.paths_collection_objects(h)?),
             ("Collection" | "Group", "all_objects") => {
                 Some(self.paths_collection_tree_objects(self.value(h)?)?)
             }
             ("Collection" | "Group", "children") => Some(self.paths_collection_children(h)?),
-            ("Object", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
-            ("Object" | "bPoseChannel", "constraints") => {
-                Some(self.paths_list_handles(h, "constraints")?)
-            }
-            ("Object", "vertex_groups") => {
-                let defbase = self.paths_list_handles(h, "defbase")?;
-                if !defbase.is_empty() {
-                    Some(defbase)
-                } else if let Some(data) = self
-                    .value(h)?
-                    .follow("data")
-                    .filter(|d| d.ty() == "Mesh" && d.field("vertex_group_names").is_some())
-                {
-                    let mesh_h = self.handle(Key::id(data.old()))?;
-                    Some(self.paths_list_handles(mesh_h, "vertex_group_names")?)
-                } else {
-                    Some(defbase)
-                }
-            }
-            ("Object", "particles_systems" | "particlesystem") => {
+            ("bScreen", "areas") => Some(self.paths_list_handles(h, "areabase")?),
+            ("ScrArea", "spaces") => Some(self.paths_list_handles(h, "spacedata")?),
+            ("wmWindowManager", "windows") => Some(self.paths_list_handles(h, "windows")?),
+            ("Collection", "collection_objects") => Some(self.paths_list_handles(h, "gobject")?),
+            ("Collection", "collection_children") => Some(self.paths_list_handles(h, "children")?),
+            ("Object", "particle_systems" | "particles_systems" | "particlesystem") => {
                 Some(self.paths_list_handles(h, "particlesystem")?)
             }
             ("Object", "hooks") => Some(self.paths_list_handles(h, "hooks")?),
+            ("DynamicPaintCanvasSettings", "canvas_surfaces") => Some(self.paths_list_handles(h, "surfaces")?),
             ("Object", "children") => Some(self.paths_object_children(h)?),
-            ("Object", "material_slots") | ("Mesh" | "Curves" | "Volume", "materials") => {
+            ("Object", "material_slots") | ("Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall", "materials") => {
                 Some(self.paths_material_slot_handles(h)?)
-            }
-            ("Mesh", "vertex_group_names") => {
-                Some(self.paths_list_handles(h, "vertex_group_names")?)
             }
             ("bNodeTree", "nodes") => Some(self.paths_list_handles(h, "nodes")?),
             ("bNodeTree", "links") => Some(self.paths_list_handles(h, "links")?),
@@ -2060,38 +2194,49 @@ impl NativeEngine {
             ("bNodeTree", "outputs") => Some(self.paths_list_handles(h, "outputs")?),
             ("bNode", "inputs") => Some(self.paths_list_handles(h, "inputs")?),
             ("bNode", "outputs") => Some(self.paths_list_handles(h, "outputs")?),
-            ("bAction", "fcurves") => Some(self.paths_action_fcurves(h)?),
-            ("bAction", "slots") => {
-                Some(self.paths_pointer_array_handles(h, "slot_array", "slot_array_num")?)
+            ("bNodeSocket", "links") => {
+                let socket = self.value(h)?;
+                let owner = self.value(self.handle(Key::id(h.owner()))?)?;
+                let tree = if owner.ty() == "bNodeTree" { Some(owner) } else { owner.follow("nodetree") };
+                let mut links: Vec<_> = tree.into_iter().flat_map(|tree| tree.list("links"))
+                    .filter(|link| link.ptr("fromsock") == h.old() || link.ptr("tosock") == h.old())
+                    .collect();
+                if socket.int("in_out") == 1 {
+                    links.sort_by_key(|link| std::cmp::Reverse(super::nested::link_sort_id(*link)));
+                }
+                Some(links.into_iter().map(|link| self.paths_owned_data_handle(h.owner(), link.old()))
+                    .collect::<Result<Vec<_>>>()?)
             }
-            ("bAction", "layers") => {
-                Some(self.paths_pointer_array_handles(h, "layer_array", "layer_array_num")?)
+            _ => {
+                if let Some(items) = render::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = freestyle::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = modifiers::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = geometry::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = mesh_edit::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = animation::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = vse::items(self, h, ty, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = particles::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                if let Some(items) = library::items(self, h, key)? {
+                    return Ok(Some(items));
+                }
+                return apidata::items(self, h, key);
             }
-            ("bAction", "strips") => Some(self.paths_action_strips(h)?),
-            ("bAction", "channelbags") => Some(self.paths_action_channelbags(h)?),
-            ("ActionLayer", "strips") => {
-                Some(self.paths_pointer_array_handles(h, "strip_array", "strip_array_num")?)
-            }
-            ("ActionStrip", "channelbags") => Some(self.paths_action_strip_channelbags(h)?),
-            ("ActionChannelBag", "fcurves") => {
-                Some(self.paths_pointer_array_handles(h, "fcurve_array", "fcurve_array_num")?)
-            }
-            ("ActionChannelBag", "groups") => {
-                Some(self.paths_pointer_array_handles(h, "group_array", "group_array_num")?)
-            }
-            ("FCurve", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
-            ("AnimData", "drivers") => Some(self.paths_list_handles(h, "drivers")?),
-            ("AnimData", "nla_tracks") => Some(self.paths_list_handles(h, "nla_tracks")?),
-            ("NlaTrack", "strips") => Some(self.paths_list_handles(h, "strips")?),
-            ("NlaStrip", "fcurves") => Some(self.paths_list_handles(h, "fcurves")?),
-            ("NlaStrip", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
-            ("NlaStrip", "strips") => Some(self.paths_list_handles(h, "strips")?),
-            ("bPose", "bones" | "chanbase") => Some(self.paths_list_handles(h, "chanbase")?),
-            ("bArmature", "bonebase") => Some(self.paths_list_handles(h, "bonebase")?),
-            ("bArmature", "bones" | "edit_bones") => Some(self.paths_all_bones(h)?),
-            ("Bone", "childbase" | "children") => Some(self.paths_list_handles(h, "childbase")?),
-            ("Key", "key_blocks" | "block") => Some(self.paths_list_handles(h, "block")?),
-            _ => None,
         };
         Ok(items)
     }
@@ -2147,7 +2292,7 @@ impl NativeEngine {
         Ok(out)
     }
 
-    fn paths_scene_objects(&self, h: Handle) -> Result<Vec<Handle>> {
+    pub(super) fn paths_scene_objects(&self, h: Handle) -> Result<Vec<Handle>> {
         let value = self.value(h)?;
         let master = value.ptr("master_collection");
         if master == 0 {

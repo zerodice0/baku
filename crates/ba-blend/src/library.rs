@@ -549,15 +549,19 @@ impl FileLibraryProvider {
 impl LibraryProvider for FileLibraryProvider {
     fn load(&mut self, request: &LibraryRequest<'_>) -> ProviderResult {
         let resolved = Path::new(&request.resolved_path);
-        if !request.raw_path.starts_with("//")
-            || !request.raw_path.ends_with(".blend")
-            || !resolved
-                .components()
-                .all(|p| matches!(p, Component::Normal(_)))
-        {
+        if !request.raw_path.ends_with(".blend") {
             return Ok(None);
         }
-        let Ok(path) = self.root.join(resolved).canonicalize() else {
+        let candidate = if resolved.is_absolute() {
+            resolved.to_owned()
+        } else if request.raw_path.starts_with("//")
+            && resolved.components().all(|p| matches!(p, Component::Normal(_)))
+        {
+            self.root.join(resolved)
+        } else {
+            return Ok(None);
+        };
+        let Ok(path) = candidate.canonicalize() else {
             return Ok(None);
         };
         if !path.starts_with(&self.root) || !path.is_file() {

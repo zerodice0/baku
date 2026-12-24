@@ -204,6 +204,10 @@ fn encode_mp4_matches_stock_blenders_movie() {
             .collect();
         decoded.push(frames);
     }
+    assert_ne!(
+        decoded[0][0], decoded[0][5],
+        "the movie's frames do not change"
+    );
     for (frame, (a, b)) in decoded[0].iter().zip(&decoded[1]).enumerate() {
         let diffs = a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
         assert_eq!(
@@ -213,9 +217,5 @@ fn encode_mp4_matches_stock_blenders_movie() {
             frame + 1
         );
     }
-    assert_ne!(
-        decoded[0][0], decoded[0][5],
-        "the movie's frames do not change"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

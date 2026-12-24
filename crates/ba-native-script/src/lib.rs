@@ -84,6 +84,16 @@ struct Document {
     studio: Arc<Value>,
     #[serde(skip)]
     bulk: Arc<storage::Bulk>,
+    #[serde(skip)]
+    warnings: Vec<String>,
+}
+
+impl Document {
+    pub(crate) fn warn(&mut self, text: String) {
+        if self.warnings.len() < 20 && !self.warnings.contains(&text) {
+            self.warnings.push(text);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -276,13 +286,14 @@ pub fn open(directory: &Path) -> Result<Staged> {
     Ok(staged)
 }
 
-/// [`open`] when the document has an armature, which only its `.blend` form
-/// holds. A read-only snapshot has none: it is one evaluated frame.
+/// [`open`] when GLB needs the full `.blend` form for armatures or imported data.
+/// A read-only snapshot holds only one evaluated frame.
 pub fn open_rigged(directory: &Path) -> Result<Option<Staged>> {
     let staged = Staged::load(directory, None, false)?;
     let rigged = match &staged.head {
         storage::Head::Editable(editable) => {
             editable.doc.studio["armatures"].as_array().is_some_and(|list| !list.is_empty())
+                || crate::shape::blend_import::is_rich(&editable.doc)
         }
         storage::Head::Header(..) | storage::Head::Pinned(_) => false,
     };
@@ -469,23 +480,31 @@ impl Staged {
             return Err(snapshot::read_only("session.save"));
         };
         let evaluated = studio::evaluated(&editable.doc)?;
-        let file = export::blend_document(&evaluated)?;
+        let file = export::encode_blend_document(&evaluated)?;
         let mut report = export::blend_stats(&evaluated, file.as_bytes().len());
+        report["revision"] = json!(editable.doc.revision);
+        Ok((file, report))
+    }
+
+    /// Export the authored document with serializable modifier stacks intact.
+    pub fn blend_document_with_stacks_raw(&mut self) -> Result<(RawBlendDocument, Value)> {
+        self.hydrate()?;
+        let storage::Head::Editable(editable) = &self.head else {
+            return Err(snapshot::read_only("session.save"));
+        };
+        let (file, mut report) = export::blend_document(&editable.doc)?;
         report["revision"] = json!(editable.doc.revision);
         Ok((file, report))
     }
 
     /// Export to a private path owned by the caller. The caller publishes it.
     pub fn save_blend(&mut self, path: &Path) -> Result<Value> {
-        self.hydrate()?;
-        let storage::Head::Editable(editable) = &self.head else {
-            return Err(snapshot::read_only("session.save"));
-        };
-        let evaluated = studio::evaluated(&editable.doc)?;
         let path = std::path::absolute(path)?;
-        let (bytes, mut report) = export::blend_output(&evaluated, &path)?;
-        fs::write(path, bytes)?;
-        report["revision"] = json!(editable.doc.revision);
+        let (file, mut report) = self.blend_document_with_stacks_raw()?;
+        let bytes = file.into_bytes(ba_blend::Compression::Zstd)?;
+        fs::write(&path, &bytes)?;
+        report["path"] = json!(path);
+        report["bytes"] = json!(bytes.len());
         Ok(report)
     }
 

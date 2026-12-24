@@ -158,7 +158,7 @@ impl Data {
         }
     }
 
-    fn append(&mut self, other: &Data) {
+    pub(super) fn append(&mut self, other: &Data) {
         match (self, other) {
             (Data::Bool(a), Data::Bool(b)) => a.extend_from_slice(b),
             (Data::Int(a), Data::Int(b)) => a.extend_from_slice(b),
@@ -425,6 +425,20 @@ pub(super) struct Geo {
     pub cloud: bool,
     /// An instances component without mesh data.
     pub instances: Option<Instances>,
+    /// Curve control points with no mesh topology. Face-domain storage on
+    /// this component refers to splines, not polygons.
+    pub curves: Option<CurveLayout>,
+    /// An OpenVDB archive, shared unchanged between bake frames and copies.
+    pub volume: Option<Rc<[u8]>>,
+    pub layers: Option<Rc<super::nodes_mesh::Layers>>,
+    /// Other real components of the same GeometrySet, each with its own points and attributes.
+    pub components: Vec<Rc<Geo>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CurveLayout {
+    pub ends: Vec<usize>,
+    pub cyclic: Vec<bool>,
 }
 
 impl Geo {
@@ -453,7 +467,7 @@ impl Geo {
         match domain {
             Domain::Point => self.positions.len(),
             Domain::Edge => self.edges.len(),
-            Domain::Face => self.face_count(),
+            Domain::Face => self.curves.as_ref().map_or_else(||self.face_count(),|c|c.ends.len()),
             Domain::Corner => self.corner_verts.len(),
         }
     }
@@ -529,6 +543,20 @@ impl Geo {
                     && self.corner_edges.is_empty()
                     && self.face_offsets.is_empty(),
                 "point cloud with mesh topology"
+            );
+        }
+        if let Some(curves) = &self.curves {
+            ensure!(
+                !self.cloud
+                    && self.instances.is_none()
+                    && self.edges.is_empty()
+                    && self.face_offsets.is_empty()
+                    && self.corner_verts.is_empty()
+                    && curves.ends.len() == curves.cyclic.len()
+                    && curves.ends.first().is_none_or(|&n| n > 0)
+                    && curves.ends.windows(2).all(|pair| pair[0] < pair[1])
+                    && curves.ends.last().copied().unwrap_or(0) == self.positions.len(),
+                "invalid curve component"
             );
         }
         if let Some(instances) = &self.instances {
@@ -903,8 +931,18 @@ impl Geo {
     pub(super) fn to_mesh(&self, materials: &[u64], slots: &[u64]) -> Result<BlendMesh> {
         ensure!(!self.cloud, "point cloud lowered to mesh");
         ensure!(self.instances.is_none(), "instances lowered to mesh");
+        ensure!(self.curves.is_none(), "curves lowered to mesh without Curve to Mesh");
+        ensure!(self.volume.is_none(),"volume lowered to mesh without conversion");
+        ensure!(self.layers.is_none(),"Grease Pencil lowered to mesh without conversion");
         self.check()?;
         let faces = self.face_count();
+        let slot_index = |id: &u64| {
+            if *id == 0 && slots.is_empty() {
+                Some(0)
+            } else {
+                slots.iter().position(|slot| slot == id)
+            }
+        };
         let material_indices = match self.attr("material_index") {
             Some(Attr {
                 domain: Domain::Face,
@@ -913,7 +951,7 @@ impl Geo {
             }) => {
                 let map: Vec<Option<i32>> = materials
                     .iter()
-                    .map(|id| slots.iter().position(|slot| slot == id).map(|i| i as i32))
+                    .map(|id| slot_index(id).map(|i| i as i32))
                     .collect();
                 let last = materials.len().saturating_sub(1) as i32;
                 indices
@@ -930,9 +968,7 @@ impl Geo {
             Some(_) => bail!("unsupported material index attribute"),
             None => {
                 let slot = match materials.first() {
-                    Some(id) if faces > 0 => slots
-                        .iter()
-                        .position(|slot| slot == id)
+                    Some(id) if faces > 0 => slot_index(id)
                         .context("geometry-nodes material slot is not bound")?,
                     _ => 0,
                 };
@@ -1010,7 +1046,6 @@ impl Geo {
         }
         for attr in &self.attrs {
             if attr.name.starts_with('.')
-                || attr.domain == Domain::Edge
                 || matches!(
                     attr.name.as_str(),
                     "position" | "material_index" | "sharp_face" | "sharp_edge"
@@ -1282,6 +1317,19 @@ impl Geo {
         if from == to {
             return Ok(data.clone());
         }
+        if let Some(curves)=&self.curves {
+            return match (from,to) {
+                (Domain::Point,Domain::Face)=>{
+                    let indices:Vec<_>=(0..self.positions.len()).collect();
+                    Ok(data.mix_groups(curves.ends.len(),BoolRule::All,|i|&indices[(if i==0{0}else{curves.ends[i-1]})..curves.ends[i]]))
+                }
+                (Domain::Face,Domain::Point)=>{
+                    let indices:Vec<_>=curves.ends.iter().enumerate().flat_map(|(i,&end)|std::iter::repeat_n(i,end-if i==0{0}else{curves.ends[i-1]})).collect();
+                    Ok(data.gather(&indices))
+                }
+                _=>Ok(Data::zeros(data.kind(),self.domain_size(to))),
+            };
+        }
         let faces = self.face_count();
         let verts = || -> Vec<usize> { self.corner_verts.iter().map(|&v| v as usize).collect() };
         Ok(match (from, to) {
@@ -1378,6 +1426,17 @@ impl Geo {
         domain: Domain,
         budget: &mut usize,
     ) -> Result<Kept> {
+        self.copy_selection_with_loose(selection, domain, false, false, budget)
+    }
+
+    pub(super) fn copy_selection_with_loose(
+        &self,
+        selection: &[bool],
+        domain: Domain,
+        keep_points: bool,
+        keep_edges: bool,
+        budget: &mut usize,
+    ) -> Result<Kept> {
         let faces = self.face_count();
         let mut keep_vert = vec![false; self.positions.len()];
         let mut keep_edge = vec![false; self.edges.len()];
@@ -1419,6 +1478,8 @@ impl Geo {
             }
             Domain::Corner => bail!("unsupported selection domain"),
         }
+        if keep_points { keep_vert.fill(true); }
+        if keep_edges { keep_edge.fill(true); }
         let indices = |keep: &[bool]| -> Vec<usize> {
             keep.iter()
                 .enumerate()
@@ -1504,6 +1565,224 @@ impl Geo {
         Ok(Kept::Part(Box::new(out)))
     }
 
+    fn extrusion_masks(
+        &mut self,
+        top: (&str, Domain, std::ops::Range<usize>),
+        side: (&str, Domain, std::ops::Range<usize>),
+    ) {
+        for (name, domain, range) in [top, side] {
+            let mut values = vec![false; self.domain_size(domain)];
+            values[range].fill(true);
+            self.set_attr(name, domain, Data::Bool(values), Storage::Array);
+        }
+    }
+
+    pub(super) fn extrude_vertices(
+        &mut self,
+        selection: &[bool],
+        offsets: &[[f32; 3]],
+        top: &str,
+        side: &str,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let vertices: Vec<_> = selection.iter().enumerate()
+            .filter_map(|(i, &selected)| selected.then_some(i)).collect();
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        super::charge(budget, vertices.len())?;
+        let v0 = self.positions.len();
+        let e0 = self.edges.len();
+        let connects = self.attrs.iter().any(|a| a.domain == Domain::Edge).then(|| {
+            Groups::build(v0, self.edges.iter().enumerate()
+                .flat_map(|(i, &[a,b])| [(a as usize, i), (b as usize, i)]))
+        });
+        for (i, &v) in vertices.iter().enumerate() {
+            self.positions.push(add(self.positions[v], offsets[v]));
+            self.edges.push([v as i32, (v0 + i) as i32]);
+            if !self.weights.is_empty() {
+                self.weights.push(self.weights[v].clone());
+            }
+        }
+        for attr in &mut self.attrs {
+            let appended = match attr.domain {
+                Domain::Point => attr.data.gather(&vertices),
+                Domain::Edge => {
+                    let connects = connects.as_ref().expect("edge attribute adjacency");
+                    attr.data.mix_indices(vertices.len(), |i| connects.get(vertices[i]))
+                }
+                _ => continue,
+            };
+            attr.data.append(&appended);
+            attr.storage = Storage::Array;
+        }
+        self.source = false;
+        self.extrusion_masks(
+            (top, Domain::Point, v0..self.positions.len()),
+            (side, Domain::Edge, e0..self.edges.len()),
+        );
+        self.check()
+    }
+
+    pub(super) fn extrude_edges(
+        &mut self,
+        selection: &[bool],
+        offsets: &[[f32; 3]],
+        top: &str,
+        side: &str,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let selected: Vec<_> = selection.iter().enumerate()
+            .filter_map(|(i, &selected)| selected.then_some(i)).collect();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let (v0, e0, f0) = (self.positions.len(), self.edges.len(), self.face_count());
+        let connects = Groups::build(v0, selected.iter()
+            .flat_map(|&i| self.edges[i].map(|v| (v as usize, i))));
+        let vertices: Vec<_> = (0..v0).filter(|&v| !connects.get(v).is_empty()).collect();
+        super::charge(budget, 4 * selected.len() + vertices.len())?;
+        let by_edge = Groups::build(e0, (0..f0).flat_map(|f| {
+            self.face(f).map(move |c| (c, f))
+        }).map(|(c,f)| (self.corner_edges[c] as usize,f)));
+        let mut vert_map = vec![0; v0];
+        for (i, &v) in vertices.iter().enumerate() {
+            let group = connects.get(v);
+            let offset = group.iter().fold([0.0;3], |p, &e| add(p, scale(offsets[e], 1.0 / group.len() as f32)));
+            let next = (v0+i) as i32;
+            self.positions.push(add(self.positions[v], offset));
+            self.edges.push([v as i32, next]);
+            vert_map[v] = next;
+            if !self.weights.is_empty() { self.weights.push(self.weights[v].clone()); }
+        }
+        let dup = self.edges.len();
+        let build_corner_groups = self.attrs.iter().any(|a| a.domain == Domain::Corner);
+        let mut corner_groups = Vec::new();
+        if self.face_offsets.is_empty() { self.face_offsets.push(0); }
+        for (i, &e) in selected.iter().enumerate() {
+            let [a,b] = self.edges[e];
+            let (a2,b2) = (vert_map[a as usize], vert_map[b as usize]);
+            let [ea, eb] = [a2,b2].map(|v| (e0 + v as usize - v0) as i32);
+            let parallel = (dup+i) as i32;
+            self.edges.push([a2,b2]);
+            let attached = by_edge.get(e);
+            let match_winding = if let [f] = attached {
+                self.face(*f).find(|&c| self.corner_edges[c] == e as i32)
+                    .is_none_or(|c| self.corner_verts[c] == a)
+            } else {
+                true
+            };
+            let (verts, edges, sources) = if match_winding {
+                ([a,a2,b2,b],[ea,parallel,eb,e as i32],[a,a,b,b])
+            } else {
+                ([a,b,b2,a2],[e as i32,eb,parallel,ea],[a,b,b,a])
+            };
+            self.corner_verts.extend(verts);
+            self.corner_edges.extend(edges);
+            self.face_offsets.push(self.corner_verts.len() as i32);
+            if build_corner_groups {
+                corner_groups.extend(sources.map(|vertex| attached.iter().flat_map(|&f| {
+                    self.face(f).filter(|&c| self.corner_verts[c] == vertex)
+                }).collect::<Vec<_>>()));
+            }
+        }
+        for attr in &mut self.attrs {
+            let appended = match attr.domain {
+                Domain::Point => attr.data.gather(&vertices),
+                Domain::Edge => {
+                    let mut connecting = attr.data.mix_indices(vertices.len(), |i| connects.get(vertices[i]));
+                    connecting.append(&attr.data.gather(&selected));
+                    connecting
+                }
+                Domain::Face => attr.data.mix_indices(selected.len(), |i| by_edge.get(selected[i])),
+                Domain::Corner => attr.data.mix_indices(corner_groups.len(), |i| &corner_groups[i]),
+            };
+            attr.data.append(&appended);
+            attr.storage = Storage::Array;
+        }
+        self.source = false;
+        self.extrusion_masks(
+            (top, Domain::Edge, dup..self.edges.len()),
+            (side, Domain::Face, f0..self.face_count()),
+        );
+        self.check()
+    }
+
+    pub(super) fn extrude_individual_faces(
+        &mut self,
+        selection: &[bool],
+        offsets: &[[f32; 3]],
+        top: &str,
+        side: &str,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let (v0, e0, f0) = (self.positions.len(), self.edges.len(), self.face_count());
+        let count: usize = selection.iter().enumerate().filter(|&(_, &s)| s)
+            .map(|(f,_)| self.face(f).len()).sum();
+        if count == 0 { return Ok(()); }
+        super::charge(budget, count * 4)?;
+        let mut vertices = Vec::with_capacity(count);
+        let mut duplicates = Vec::with_capacity(count);
+        let mut faces = Vec::with_capacity(count);
+        let mut corners = Vec::with_capacity(count*4);
+        let mut neighbors = Vec::with_capacity(count);
+        let mut side_edges = Vec::with_capacity(count);
+        for (f, &selected) in selection.iter().enumerate() {
+            if !selected { continue; }
+            let range = self.face(f);
+            let start = vertices.len();
+            for c in range.clone() {
+                let v = self.corner_verts[c];
+                let pos = vertices.len();
+                vertices.push(v as usize);
+                duplicates.push(self.corner_edges[c] as usize);
+                self.edges.push([v, (v0 + pos) as i32]);
+                self.positions.push(add(self.positions[v as usize], offsets[f]));
+                if !self.weights.is_empty() { self.weights.push(self.weights[v as usize].clone()); }
+                self.corner_verts[c] = (v0 + pos) as i32;
+                self.corner_edges[c] = (e0 + count + pos) as i32;
+            }
+            for c in range.clone() {
+                let i = start + c - range.start;
+                let cn = if c+1 == range.end { range.start } else { c+1 };
+                let j = start + cn - range.start;
+                let prev = if c==range.start {range.end-1} else {c-1};
+                let prev = start + prev - range.start;
+                neighbors.push([duplicates[prev], duplicates[i]]);
+                let [a,b] = [i,j].map(|k| (v0+k) as i32);
+                let old = duplicates[i] as i32;
+                let rim = (e0 + count + i) as i32;
+                side_edges.push([a,b]);
+                self.corner_verts.extend([b,a,vertices[i] as i32,vertices[j] as i32]);
+                self.corner_edges.extend([rim,(e0+i) as i32,old,(e0+j) as i32]);
+                self.face_offsets.push(self.corner_verts.len() as i32);
+                faces.push(f);
+                corners.extend([cn,c,c,cn]);
+            }
+        }
+        self.edges.extend(side_edges);
+        for attr in &mut self.attrs {
+            let appended = match attr.domain {
+                Domain::Point => attr.data.gather(&vertices),
+                Domain::Edge => {
+                    let mut connecting = attr.data.mix_indices(count, |i| &neighbors[i]);
+                    connecting.append(&attr.data.gather(&duplicates));
+                    connecting
+                }
+                Domain::Face => attr.data.gather(&faces),
+                Domain::Corner => attr.data.gather(&corners),
+            };
+            attr.data.append(&appended);
+            attr.storage = Storage::Array;
+        }
+        self.source = false;
+        self.extrusion_masks((top, Domain::Face, 0..0), (side, Domain::Face, f0..self.face_count()));
+        let mut mask = vec![false; self.face_count()];
+        mask[..f0].copy_from_slice(selection);
+        self.set_attr(top, Domain::Face, Data::Bool(mask), Storage::Array);
+        self.check()
+    }
+
     /// `extrude_mesh_face_regions`. `offsets` holds one vector per face;
     /// `single` says they come from a constant field. `top` and `side` name
     /// the boolean face attributes to store for the node outputs.
@@ -1520,10 +1799,6 @@ impl Geo {
         let orig_edges = self.edges.len();
         let orig_faces = self.face_count();
         let orig_corners = self.corner_verts.len();
-        ensure!(
-            self.attrs.iter().all(|a| a.domain != Domain::Corner),
-            "unsupported corner attribute extrusion"
-        );
         if !selection.contains(&true) {
             return Ok(());
         }
@@ -1662,6 +1937,7 @@ impl Geo {
         if !boundary_edges.is_empty() && self.face_offsets.is_empty() {
             self.face_offsets.push(0);
         }
+        let mut side_corners = Vec::new();
         for (i, &orig_edge) in boundary_edges.iter().enumerate() {
             let [new_1, new_2] = self.edges[boundary_start + i];
             let extrude_1 = new_1 as usize - orig_verts;
@@ -1686,6 +1962,13 @@ impl Geo {
                     [boundary, connect_2, orig_edge as i32, connect_1],
                 )
             };
+            if self.attrs.iter().any(|a| a.domain == Domain::Corner) {
+                let c1 = range.clone().find(|&c| self.corner_verts[c] == new_1)
+                    .context("missing extruded boundary corner")?;
+                let c2 = range.clone().find(|&c| self.corner_verts[c] == new_2)
+                    .context("missing extruded boundary corner")?;
+                side_corners.extend(if start_with_connecting { [c1,c1,c2,c2] } else { [c1,c2,c2,c1] });
+            }
             self.corner_verts.extend(verts);
             self.corner_edges.extend(edges);
             self.face_offsets.push(self.corner_verts.len() as i32);
@@ -1723,7 +2006,10 @@ impl Geo {
                     attr.data.append(&inner);
                     debug_assert_eq!(attr.data.len(), edge_total);
                 }
-                Domain::Corner => {}
+                Domain::Corner => {
+                    let copied = attr.data.gather(&side_corners);
+                    attr.data.append(&copied);
+                }
             }
             attr.storage = Storage::Unsure;
         }
@@ -1860,7 +2146,15 @@ impl Geo {
         ];
         super::charge(budget, totals[0].max(totals[1]).max(totals[3]))?;
         let mut columns: Vec<Data> = names.iter().map(|n| Data::zeros(n.2, 0)).collect();
+        if parts.iter().all(|g|g.curves.is_some()){
+            out.curves=Some(CurveLayout{ends:Vec::new(),cyclic:Vec::new()});
+        }
+        out.cloud=parts.iter().all(|g|g.cloud);
         for part in parts {
+            if let (Some(dst),Some(src))=(&mut out.curves,&part.curves) {
+                dst.ends.extend(src.ends.iter().map(|&end|end+out.positions.len()));
+                dst.cyclic.extend_from_slice(&src.cyclic);
+            }
             let vert_offset = out.positions.len() as i32;
             let edge_offset = out.edges.len() as i32;
             let corner_offset = out.corner_verts.len() as i32;
@@ -1943,6 +2237,7 @@ impl Geo {
                 } else {
                     match part.attr(name) {
                         Some(attr) => attr.data.convert(*kind),
+                        None if out.curves.is_some() => super::nodes_mesh::default_spline_attr(name,*kind,count),
                         None => Data::zeros(*kind, count),
                     }
                 };
@@ -1969,7 +2264,7 @@ impl Geo {
 /// and `interp_weights_tri_v3`.
 #[derive(Debug)]
 pub(super) struct SurfaceTree {
-    positions: Vec<[f32; 3]>,
+    geometry: Rc<Geo>,
     tris: Vec<[u32; 3]>,
     order: Vec<u32>,
     nodes: Vec<SurfaceNode>,
@@ -2008,14 +2303,65 @@ fn box_distance_sq(min: [f32; 3], max: [f32; 3], p: [f32; 3]) -> f32 {
 }
 
 impl SurfaceTree {
-    pub(super) fn from_triangles(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> Option<Self> {
+    pub(super) fn raycast(&self, source: [f32; 3], direction: [f32; 3], length: f32) -> Option<ClosestPoint> {
+        let origin=glam::Vec3::from_array(source);
+        let dir=glam::Vec3::from_array(direction).normalize_or_zero();
+        if dir==glam::Vec3::ZERO||!origin.is_finite()||length<0.0||length.is_nan() {return None;}
+        let mut best=None;
+        let mut bound=length;
+        let mut pending=vec![0u32];
+        while let Some(index)=pending.pop() {
+            let node=&self.nodes[index as usize];
+            let mut lo=0.0f32;
+            let mut hi=bound;
+            for axis in 0..3 {
+                if dir[axis]==0.0 {
+                    if origin[axis]<node.min[axis]||origin[axis]>node.max[axis] {hi=-1.0;break;}
+                    continue;
+                }
+                let a=(node.min[axis]-origin[axis])/dir[axis];
+                let b=(node.max[axis]-origin[axis])/dir[axis];
+                lo=lo.max(a.min(b)); hi=hi.min(a.max(b));
+            }
+            if hi<lo {continue;}
+            if node.left!=u32::MAX {
+                pending.extend([node.right,node.left]);
+                continue;
+            }
+            for &i in &self.order[node.start as usize..node.end as usize] {
+                let [a,b,c]=self.tris[i as usize].map(|p|glam::Vec3::from_array(self.geometry.positions[p as usize]));
+                let ab=b-a;
+                let ac=c-a;
+                let p=dir.cross(ac);
+                let det=ab.dot(p);
+                if det==0.0 {continue;}
+                let delta=origin-a;
+                let u=delta.dot(p)/det;
+                let q=delta.cross(ab);
+                let v=dir.dot(q)/det;
+                let t=ac.dot(q)/det;
+                if u<0.0||v<0.0||u+v>1.0||!(0.0..=bound).contains(&t) {continue;}
+                if t==bound && best.as_ref().is_some_and(|hit:&ClosestPoint|hit.tri<i as usize) {continue;}
+                bound=t;
+                best=Some(ClosestPoint {position:(origin+dir*t).to_array(),distance:t,tri:i as usize,bary:[1.0-u-v,u,v]});
+            }
+        }
+        best
+    }
+
+    pub(super) fn triangle_normal(&self, index: usize) -> [f32; 3] {
+        let [a,b,c]=self.tris[index].map(|p|glam::Vec3::from_array(self.geometry.positions[p as usize]));
+        (b-a).cross(c-a).normalize_or_zero().to_array()
+    }
+
+    pub(super) fn from_triangles(geometry: Rc<Geo>, tris: Vec<[u32; 3]>) -> Option<Self> {
+        let positions = &geometry.positions;
         if tris.is_empty() {
             return None;
         }
         let mut order: Vec<u32> = (0..u32::try_from(tris.len()).ok()?).collect();
         let mut nodes = Vec::new();
         let mut stack = vec![(0usize, order.len(), u32::MAX, false)];
-        let mut built: Vec<(u32, usize, usize)> = Vec::new();
         while let Some((start, end, parent, right)) = stack.pop() {
             let mut min = [f32::INFINITY; 3];
             let mut max = [f32::NEG_INFINITY; 3];
@@ -2044,7 +2390,6 @@ impl SurfaceTree {
                     nodes[parent as usize].left = index;
                 }
             }
-            built.push((index, start, end));
             if end - start > 8 {
                 let mut extent = [0.0f32; 3];
                 for axis in 0..3 {
@@ -2071,15 +2416,18 @@ impl SurfaceTree {
             }
         }
         Some(Self {
-            positions,
+            geometry,
             tris,
             order,
             nodes,
         })
     }
 
-    pub(super) fn triangle(&self, tri: usize) -> [u32; 3] {
-        self.tris[tri]
+    pub(super) fn nearest_corner(&self, hit: &ClosestPoint) -> usize {
+        let p = glam::Vec3::from_array(hit.position);
+        let vertices = self.tris[hit.tri].map(|v| glam::Vec3::from_array(self.geometry.positions[v as usize]));
+        let distances = vertices.map(|v| p.distance_squared(v));
+        (0..3).min_by(|&a, &b| distances[a].total_cmp(&distances[b])).unwrap_or(0)
     }
 
     pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
@@ -2094,9 +2442,9 @@ impl SurfaceTree {
             if node.left == u32::MAX {
                 for &ti in &self.order[node.start as usize..node.end as usize] {
                     let tri = self.tris[ti as usize];
-                    let v1 = self.positions[tri[0] as usize];
-                    let v2 = self.positions[tri[1] as usize];
-                    let v3 = self.positions[tri[2] as usize];
+                    let v1 = self.geometry.positions[tri[0] as usize];
+                    let v2 = self.geometry.positions[tri[1] as usize];
+                    let v3 = self.geometry.positions[tri[2] as usize];
                     let (position, bary) = closest_on_tri(p, v1, v2, v3);
                     let d = sub(p, position);
                     let d2 = dot(d, d);
@@ -2355,6 +2703,7 @@ pub(super) fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Geo {
         corner_verts,
         corner_edges,
         face_offsets,
+        complete: true,
         ..Geo::default()
     };
     geo.set_attr(

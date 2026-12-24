@@ -56,12 +56,12 @@ const KEEPS_FACES: &[&str] = &[
     "SURFACE_DEFORM",
     "UV_PROJECT",
     "UV_WARP",
+    "VERTEX_WEIGHT_EDIT",
+    "VERTEX_WEIGHT_MIX",
+    "VERTEX_WEIGHT_PROXIMITY",
     "WARP",
     "WAVE",
     "WEIGHTED_NORMAL",
-    "WEIGHT_VG_EDIT",
-    "WEIGHT_VG_MIX",
-    "WEIGHT_VG_PROXIMITY",
 ];
 /// `BevelModifierData.flags`: harden normals.
 const BEVEL_HARDEN: i64 = 1 << 15;
@@ -436,7 +436,7 @@ fn viewport_stack(
         stack.keeps_faces &= KEEPS_FACES.contains(&kind);
         match kind {
             "SUBSURF" | "MULTIRES" => stack.custom_normals = false,
-            "WEIGHTED_NORMAL" => stack.custom_normals = true,
+            "NORMAL_EDIT" | "WEIGHTED_NORMAL" => stack.custom_normals = true,
             "BEVEL" if m.int("flags") & BEVEL_HARDEN != 0 => stack.custom_normals = true,
             _ => {}
         }
@@ -449,19 +449,25 @@ fn viewport_stack(
 /// polygons; a generated one reports the evaluated triangles.
 fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
     let object = mesh_object(engine, name)?;
-    // Where the scene's evaluator gives up on a stack the scene holds the authored mesh,
-    // which is not the evaluated one. An object disabled in viewports and renders is not
-    // evaluated in the scene at all: its mesh there is the authored one.
+    // A snapshot can hold a partially evaluated stack or the authored mesh.
+    // Neither is an exact evaluated mesh when an active modifier was skipped.
     if let Some(StackDecline::Modifier {
         name: modifier,
         kind,
         index,
     }) = engine.mesh_stack_decline(object).map_err(shim)?
     {
-        return Err(invalid_state(format!(
+        let prefix = format!("Object '{name}': unsupported modifier '{modifier}' ({kind}):");
+        let cause = engine.warnings().iter().find_map(|warning| warning.strip_prefix(&prefix));
+        let description = format!(
             "{name}: the modifier stack cannot be evaluated: the BLENDER solver stops at {kind} modifier '{modifier}'"
-        ))
-        .with_hint("The evaluator supports the modifiers before this one and not this one as it is set, and it evaluates a stack whole or not at all. Apply or remove the modifier or change its settings, or pass solver GPU where the GPU evaluates the stack.")
+        );
+        let description = match cause {
+            Some(cause) => format!("{description}:{cause}"),
+            None => description,
+        };
+        return Err(invalid_state(description)
+        .with_hint("The scene evaluator skipped this modifier or could not finish the stack. Apply or remove the modifier or change its settings, or pass solver GPU where the GPU evaluates the stack.")
         .with_details(json!({
             "object": name,
             "modifier": modifier,
@@ -478,9 +484,10 @@ fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
         .filter(|_| stack.keeps_faces)
         .and_then(|base| triangle_faces(&surface, base));
     let positions: Vec<[f32; 3]> = surface.local_positions.iter().map(|&p| narrow(p)).collect();
+    let mut warnings = Vec::new();
     let faces: Vec<Vec<u32>> = match (&base, &tri_face) {
         (Some(base), Some(_)) => polygons(base),
-        _ => match engine.evaluated_polygon_mesh(object) {
+        _ => match engine.evaluated_polygon_mesh(object, &mut warnings) {
             Ok(Some(poly_mesh))
                 if poly_mesh.positions.len() == positions.len()
                     && poly_mesh.face_offsets.len() > 1 =>
@@ -535,7 +542,15 @@ fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
         normals,
         faces,
         corner_normals,
-        fallback: None,
+        fallback: {
+            let prefix = format!("Object '{name}':");
+            for warning in engine.warnings().iter().filter(|warning| warning.starts_with(&prefix)) {
+                if !warnings.contains(warning) {
+                    warnings.push(warning.clone());
+                }
+            }
+            (!warnings.is_empty()).then(|| warnings.join("; "))
+        },
     })
 }
 
@@ -1124,7 +1139,7 @@ fn geometry_pointers(kind: &str, modifier: ba_blend::Value<'_>) -> &'static [&'s
         "CURVE" | "LATTICE" | "MESH_DEFORM" => &["object"],
         "SURFACE_DEFORM" => &["target"],
         "DATA_TRANSFER" => &["ob_source"],
-        "WEIGHT_VG_PROXIMITY" => &["proximity_ob_target"],
+        "VERTEX_WEIGHT_PROXIMITY" => &["proximity_ob_target"],
         _ => &[],
     }
 }
@@ -1209,6 +1224,9 @@ fn viewport_edits(
                     .with_hint("Set the modifier's render level to its viewport level."));
                 }
                 edits.push((handle, "render_levels", json!(viewport)));
+            }
+            if kind == "SCREW" && m.int("steps") != m.int("render_steps") {
+                edits.push((handle, "render_steps", json!(m.int("steps"))));
             }
             for address in stack_addresses(kind, m) {
                 if !seen.insert(address) {
@@ -1402,7 +1420,12 @@ fn evaluate(
                                 error
                             })?;
                             row.frame = frame;
-                            row.fallback = fallback.clone();
+                            if let Some(reason) = &fallback {
+                                row.fallback = Some(match row.fallback.take() {
+                                    Some(warning) => format!("{reason}; {warning}"),
+                                    None => reason.clone(),
+                                });
+                            }
                             charge(&row)?;
                             rows.push(row);
                             Ok(())
@@ -2024,6 +2047,20 @@ mod tests {
             json!({"a": "Cube", "b": "Twin", "resolution": 8}),
         );
         assert_eq!(compared["summary"]["symmetric_mm"]["max"], 0.0);
+    }
+
+    #[test]
+    fn screw_uses_its_viewport_steps_without_editing_the_authored_render_steps() {
+        let mut h = Harness::factory();
+        let cube = author::object_handle(&h.engine, "Cube").unwrap();
+        let screw = h.engine.create_modifier(cube, "SCREW", "Screw").unwrap();
+        h.engine.set_json(screw, "steps", json!(8)).unwrap();
+        h.engine.set_json(screw, "render_steps", json!(12)).unwrap();
+        let out = h.ok("mesh.evaluate", json!({"objects": ["Cube"], "solver": "BLENDER"}));
+        let row = &out["results"][0];
+        assert_eq!(positions(row).len(), 64);
+        assert_eq!(faces(row).len(), 96);
+        assert_eq!(h.engine.get_json(screw, "render_steps").unwrap(), json!(12));
     }
 
     #[test]
@@ -2955,11 +2992,11 @@ mod tests {
         h.engine
             .create_modifier(cube, "SUBSURF", "Subdivision")
             .unwrap();
-        h.engine.create_modifier(cube, "SCREW", "Lathe").unwrap();
+        h.engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint").unwrap();
         let before = h.engine.exact_save().to_vec();
         let objects = capture::objects(&h.engine).unwrap().len();
-        // The scene holds the authored cube for such a stack: that is not the evaluated mesh.
-        let stopped = "Cube: the modifier stack cannot be evaluated: the BLENDER solver stops at SCREW modifier 'Lathe'";
+        // A partially evaluated scene mesh must not be returned or applied as an exact result.
+        let stopped = "Cube: the modifier stack cannot be evaluated: the BLENDER solver stops at DYNAMIC_PAINT modifier 'Paint'";
         for request in [
             json!({"objects": ["Cube"], "solver": "BLENDER"}),
             json!({"objects": ["Cube"], "solver": "BLENDER", "frames": [1, 2]}),
@@ -2967,13 +3004,13 @@ mod tests {
         ] {
             let refused = h.err("mesh.evaluate", request);
             assert_eq!(refused.code, ErrorCode::InvalidState);
-            assert_eq!(refused.message, stopped);
+            assert!(refused.message.starts_with(stopped), "{}", refused.message);
             assert_eq!(
                 refused.details,
                 Some(json!({
                     "object": "Cube",
-                    "modifier": "Lathe",
-                    "kind": "SCREW",
+                    "modifier": "Paint",
+                    "kind": "DYNAMIC_PAINT",
                     "index": 1,
                     "solver": "BLENDER",
                 }))
@@ -2983,21 +3020,22 @@ mod tests {
         // AUTO has tried the GPU first and says why that did not evaluate the stack either.
         let refused = h.err("mesh.evaluate", json!({"objects": ["Cube"]}));
         assert_eq!(refused.code, ErrorCode::InvalidState);
-        let gpu = "unsupported SCREW modifier: Lathe";
-        assert_eq!(refused.message, format!("{stopped}; the GPU solver: {gpu}"));
+        let gpu = "unsupported DYNAMIC_PAINT modifier: Paint";
+        assert!(refused.message.starts_with(stopped), "{}", refused.message);
+        assert!(refused.message.ends_with(&format!("; the GPU solver: {gpu}")), "{}", refused.message);
         let details = refused.details.unwrap();
         assert_eq!(
             (&details["modifier"], &details["gpu"]),
-            (&json!("Lathe"), &json!(gpu))
+            (&json!("Paint"), &json!(gpu))
         );
         assert_eq!(h.engine.exact_save(), before.as_slice());
         assert_eq!(capture::objects(&h.engine).unwrap().len(), objects);
         assert_eq!(h.engine.frame(), 1);
 
         // Hidden from viewports, the modifier is not part of the mesh that is asked for.
-        let lathe = h.engine.find_modifier(cube, "Lathe").unwrap();
+        let paint = h.engine.find_modifier(cube, "Paint").unwrap();
         h.engine
-            .set_json(lathe, "show_viewport", json!(false))
+            .set_json(paint, "show_viewport", json!(false))
             .unwrap();
         let out = h.ok(
             "mesh.evaluate",

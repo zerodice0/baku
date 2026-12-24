@@ -16,6 +16,7 @@
 #include "session/session.h"
 #include "util/log.h"
 #include "util/path.h"
+#include "blender_passes.h"
 
 #include <OpenImageIO/sysutil.h>
 
@@ -292,7 +293,7 @@ void apply_profile(Scene &scene, const CyclesProfile &profile)
   scene.background->tag_update(&scene);
 }
 
-void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
+void configure(Scene &scene, const Settings &job, const AovPlan *aovs, bool blender_passes = false)
 {
   auto *integrator = scene.integrator;
   integrator->set_seed(job.seed);
@@ -304,7 +305,7 @@ void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
   integrator->set_use_denoise(job.denoise);
   if (aovs) {
     add_aov_passes(scene, *aovs);
-  } else {
+  } else if (!blender_passes) {
     auto *pass = scene.create_node<Pass>();
     pass->set_type(PASS_COMBINED);
     pass->set_name(ustring("Combined"));
@@ -323,6 +324,7 @@ int run(int argc, char **argv)
     std::cout << R"(ba-cycles-worker --scene FILE --arena FILE [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI]
   --validate | --out-exr FILE [--out-png FILE] | --out-png FILE
   --oidn (alias --denoise)
+  --blender-passes-v1 FILE --out-exr FILE
   --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
     [--transparent-film | --holdout-object HEX_ID] [--depth-bg 0..65504]
   --bake-object HEX_ID --bake-type TYPE [--bake-margin PX] [--bake-pass-filter CSV]
@@ -350,7 +352,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     if (want_version)
       std::cout << "ba-cycles-worker BSG1 Cycles 5.3.0\n";
     if (want_features)
-      std::cout << "features=aovs,bake,bake_corners,serve,motion,hair,"
+      std::cout << "features=aovs,bake,bake_corners,serve,motion,hair,blender_passes_v1,"
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
@@ -410,6 +412,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     require(i + 1 < argc && (arg == "--scene" || arg == "--arena" || arg == "--out-exr" ||
                              arg == "--out-png" || arg == "--device" || arg == "--serve" ||
                              arg == "--aovs" || arg == "--holdout-object" ||
+                             arg == "--blender-passes-v1" ||
                              arg == "--depth-bg" || arg == "--bake-object" ||
                              arg == "--bake-type" || arg == "--bake-margin" ||
                              arg == "--bake-margin-type" || arg == "--bake-pass-filter" ||
@@ -460,6 +463,10 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
           "(--validate | --out-exr FILE | --out-png FILE | both outputs)");
 
   const bool aov_mode = options.contains("--aovs");
+  const bool blender_passes = options.contains("--blender-passes-v1");
+  require(!blender_passes || (!live && !validate && !baking && !leased && !aov_mode &&
+                             !exr.empty() && png.empty()),
+          "Blender pass protocol v1 requires a one-shot EXR render");
   require(!aov_mode || (!live && !validate && !baking && !exr.empty()),
           "--aovs requires a one-shot --out-exr render");
   AovPlan aovs;
@@ -544,7 +551,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   if (holdout)
     sync.target(options.at("--holdout-object")).node->set_use_holdout(true);
   settings.denoise = denoise;
-  configure(*session.scene, settings, aov_mode ? &aovs : nullptr);
+  configure(*session.scene, settings, aov_mode ? &aovs : nullptr, blender_passes);
   if (baking) {
     auto *target = sync.target(options.at("--bake-object")).node;
     BakeOptions bake_opts;
@@ -646,7 +653,13 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   buffer.height = buffer.full_height = settings.height;
   AovDriver *aov_result = nullptr;
   Combined *combined_result = nullptr;
-  if (aov_mode) {
+  BlenderPasses *blender_result = nullptr;
+  if (blender_passes) {
+    auto driver = std::make_unique<BlenderPasses>(options.at("--blender-passes-v1"),
+                                                 sync, *session.scene, settings.width, settings.height);
+    blender_result = driver.get();
+    session.set_output_driver(std::move(driver));
+  } else if (aov_mode) {
     auto driver = std::make_unique<AovDriver>(aovs, size_t(settings.width) * settings.height, holdout, depth_bg);
     aov_result = driver.get();
     session.set_output_driver(std::move(driver));
@@ -662,7 +675,9 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     throw std::runtime_error(session.progress.get_error_message());
   require(!session.progress.get_cancel() && !session.device->have_error(),
           "incomplete Cycles render");
-  if (aov_mode) {
+  if (blender_result) {
+    blender_result->write(exr);
+  } else if (aov_mode) {
     require(aov_result->complete(), "incomplete Cycles AOV render");
     if (leased)
       std::cout << lease.stats() << '\n';

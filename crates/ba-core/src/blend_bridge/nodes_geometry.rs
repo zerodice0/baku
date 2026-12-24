@@ -1169,7 +1169,7 @@ fn decode_modifier(file: &Blend<'_>, modifier: u64) -> Option<Decoded> {
     decode_tree(file, &tree)
 }
 
-fn build_input(engine: &Engine, mesh: &BlendMesh, slot_count: usize) -> Result<GeoMesh> {
+pub(super) fn build_input(engine: &Engine, mesh: &BlendMesh, slot_count: usize) -> Result<GeoMesh> {
     ensure!(
         mesh.positions
             .iter()
@@ -1279,7 +1279,7 @@ fn graph_uses_input(graph: &NodeGraph) -> bool {
     })
 }
 
-fn lower_output(engine: &Engine, mesh: &GeoMesh) -> Result<BlendMesh> {
+pub(super) fn lower_output(engine: &Engine, mesh: &GeoMesh) -> Result<BlendMesh> {
     mesh.validate()?;
     let positions = engine.download(&mesh.positions)?;
     let uvs = engine.download(&mesh.uvs)?;
@@ -1561,9 +1561,7 @@ pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
             .iter()
             .filter(|m| m.show_render && m.kind == "NODES")
         {
-            if let Some(decoded) = decode_modifier(file, modifier.old) {
-                required.extend(decoded.materials);
-            } else if let Some(materials) = super::nodes_mesh::materials(file, modifier.old) {
+            if let Some(materials) = super::nodes_mesh::materials(file, modifier.old) {
                 required.extend(materials);
             }
         }
@@ -1766,6 +1764,69 @@ mod tests {
                 false,
             )],
         )
+    }
+
+    fn parity_mesh(tree: NodeTree, storage: HashMap<(u64, &'static str), i64>) -> Result<super::super::mesh_nodes::Geo> {
+        let bytes = writer::Scene::default().encode(Compression::Raw)?;
+        let file = Blend::parse(&bytes)?;
+        let group = tree.old;
+        let synthetic = super::super::nodes_mesh::Synthetic {
+            trees: HashMap::from([(group, tree)]),
+            storage,
+        };
+        super::super::nodes_mesh::evaluate_group(
+            &file, Some(&synthetic), group, Default::default(), &mut 10_000,
+        )
+    }
+
+    #[test]
+    fn parity_geometry_switch_leaves_unselected_node_unevaluated() {
+        let geo = |old, name, input|socket(old, name, SOCK_GEOMETRY, SocketValue::None, input);
+        let switch = node(
+            3, "GeometryNodeSwitch",
+            vec![socket(301, "Switch", 4, SocketValue::Bool(false), true),
+                geo(302, "False", true), geo(303, "True", true)],
+            vec![geo(304, "Output", false)],
+        );
+        let graph = tree(vec![
+            grid_2x2(1, 101, 105),
+            node(2, "GeometryNodeVolumeToMesh", vec![], vec![geo(201, "Mesh", false)]),
+            switch,
+            node(4, "NodeGroupOutput", vec![geo(401, "Geometry", true)], vec![]),
+        ], vec![
+            link(502, 2, 201, 3, 303, 0),
+            link(501, 1, 105, 3, 302, 0),
+            link(503, 3, 304, 4, 401, 0),
+        ]);
+        let mesh = parity_mesh(graph, HashMap::new()).unwrap();
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.face_count(), 1);
+    }
+
+    #[test]
+    fn parity_geometry_repeat_carries_geometry_between_iterations() {
+        let geo = |old, name, input|socket(old, name, SOCK_GEOMETRY, SocketValue::None, input);
+        for iterations in [0, 3] {
+            let graph = tree(vec![
+                grid_2x2(1, 101, 105),
+                node(2, "GeometryNodeRepeatInput",
+                    vec![socket(201, "Iterations", 6, SocketValue::Int(iterations), true), geo(202, "Item_0", true)],
+                    vec![socket(203, "Iteration", 6, SocketValue::None, false), geo(204, "Item_0", false)]),
+                node(3, "GeometryNodeSetPosition",
+                    vec![geo(301, "Geometry", true), socket(302, "Selection", 4, SocketValue::Bool(true), true),
+                        socket(303, "Position", 1, SocketValue::None, true),
+                        socket(304, "Offset", 1, SocketValue::Vector([0.0, 0.0, 1.0, 0.0]), true)],
+                    vec![geo(305, "Geometry", false)]),
+                node(4, "GeometryNodeRepeatOutput", vec![geo(401, "Item_0", true)], vec![geo(402, "Item_0", false)]),
+                node(5, "NodeGroupOutput", vec![geo(501, "Geometry", true)], vec![]),
+            ], vec![
+                link(601, 1, 105, 2, 202, 0), link(602, 2, 204, 3, 301, 0),
+                link(603, 3, 305, 4, 401, 0), link(604, 4, 402, 5, 501, 0),
+            ]);
+            let mesh=parity_mesh(graph, HashMap::from([((2, "output_node_id"), 4)])).unwrap();
+            assert_eq!(mesh.positions.len(), 4);
+            assert!(mesh.positions.iter().all(|v| v[2] == iterations as f32));
+        }
     }
 
     #[test]

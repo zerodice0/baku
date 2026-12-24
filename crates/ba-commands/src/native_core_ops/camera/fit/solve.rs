@@ -358,6 +358,16 @@ pub(super) fn handle_fit_reference(
         let centers = grid_centers(r.width, r.height, cols, rows, REFERENCE_PATCH);
         let pixels: Vec<[f64; 2]> = centers.iter().flat_map(|c| candidates_of(*c)).collect();
         let points = cast(&pixels);
+        let depth = |p| -transform_point(&cam.view, p)[2];
+        let median_depth = if index == 0 && !finest {
+            let mut depths: Vec<f64> = points.chunks_exact(offsets.len())
+                .filter_map(|patch| patch[0].map(depth))
+                .collect();
+            let middle = depths.len() / 2;
+            (!depths.is_empty()).then(|| *depths.select_nth_unstable_by(middle, f64::total_cmp).1)
+        } else {
+            None
+        };
         let fallback;
         let predicted: Vec<Option<[f64; 2]>> = if index == 0 {
             let gross = align::coarse_shift(&r, &b);
@@ -400,9 +410,9 @@ pub(super) fn handle_fit_reference(
         let mut shifts = Vec::new();
         for (i, m) in matches.iter().enumerate() {
             let pts = &points[i * offsets.len()..(i + 1) * offsets.len()];
-            if m.response <= 0.0 || pts[0].is_none() {
+            let Some(center) = pts[0].filter(|_| m.response > 0.0) else {
                 continue;
-            }
+            };
             let candidates: Vec<pose::Pair> = pts
                 .iter()
                 .zip(&offsets)
@@ -416,10 +426,13 @@ pub(super) fn handle_fit_reference(
                     })
                 })
                 .collect();
-            cells.push(pose::Cell {
-                candidates,
-                weight: m.response,
+            // Perspective translation's image-space leverage grows as 1/depth.
+            // At the coarse level a foreground patch can match a different surface
+            // across an occlusion; keep its leverage comparable to the wider scene.
+            let weight = median_depth.map_or(m.response, |median| {
+                m.response * (depth(center) / median).min(1.0).powi(2)
             });
+            cells.push(pose::Cell { candidates, weight });
             shifts.push(m.shift[0].hypot(m.shift[1]) * to_image);
         }
         // The lens trades off against the distance; the few cells of a coarse level do not

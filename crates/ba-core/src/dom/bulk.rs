@@ -161,7 +161,7 @@ fn put_i16(endian: Endian, dst: &mut [u8], value: i16) {
     dst[..2].copy_from_slice(&bytes);
 }
 
-fn put_i32(endian: Endian, dst: &mut [u8], value: i32) {
+pub(super) fn put_i32(endian: Endian, dst: &mut [u8], value: i32) {
     let bytes = match endian {
         Endian::Little => value.to_le_bytes(),
         Endian::Big => value.to_be_bytes(),
@@ -181,7 +181,7 @@ fn put_f32(endian: Endian, dst: &mut [u8], value: f32) {
     put_i32(endian, dst, value.to_bits() as i32);
 }
 
-fn put_ptr(endian: Endian, pointer_size: usize, dst: &mut [u8], value: u64) -> Result<()> {
+pub(super) fn put_ptr(endian: Endian, pointer_size: usize, dst: &mut [u8], value: u64) -> Result<()> {
     match pointer_size {
         4 => {
             let v = u32::try_from(value).map_err(|_| ShimError::range("pointer out of range"))?;
@@ -1281,6 +1281,22 @@ fn read_floats(
     }
 }
 
+fn mesh_flag_column(collection: &str, name: &str, count: &MeshCounts) -> Option<(&'static str, i64, usize)> {
+    Some(match (collection, name) {
+        ("vertex" | "vertices", "select") => (".select_vert", DOMAIN_POINT, count.verts),
+        ("edges" | "edge", "select") => (".select_edge", DOMAIN_EDGE, count.edges),
+        ("polygons" | "polygon", "select") => (".select_poly", DOMAIN_FACE, count.faces),
+        ("vertex" | "vertices", "hide") => (".hide_vert", DOMAIN_POINT, count.verts),
+        ("edges" | "edge", "hide") => (".hide_edge", DOMAIN_EDGE, count.edges),
+        ("polygons" | "polygon", "hide") => (".hide_poly", DOMAIN_FACE, count.faces),
+        ("edges" | "edge", "use_seam") => ("uv_seam", DOMAIN_EDGE, count.edges),
+        ("edges" | "edge", "use_freestyle_mark") => ("freestyle_edge", DOMAIN_EDGE, count.edges),
+        ("polygons" | "polygon", "use_freestyle_mark") => ("freestyle_face", DOMAIN_FACE, count.faces),
+        ("edges" | "edge", "use_edge_sharp" | "sharp_edge") => ("sharp_edge", DOMAIN_EDGE, count.edges),
+        _ => return None,
+    })
+}
+
 fn read_ints(
     mesh: Value<'_>,
     object: Option<Value<'_>>,
@@ -1316,7 +1332,28 @@ fn read_ints(
         ("polygons", "face_sizes") | ("polygons", "face_size") => "loop_total",
         (_, other) => other,
     };
+    if let Some((name, domain, count)) = mesh_flag_column(collection, attribute, &counts) {
+        if width != 1 { return Err(ShimError::value("mesh flags have width 1")); }
+        let attr = find_attr(&attrs, name, Some(domain), Some(DT_BOOL)).or_else(|| {
+            (name == "uv_seam").then(|| find_attr(&attrs, ".uv_seam", Some(domain), Some(DT_BOOL))).flatten()
+        });
+        return match attr {
+            Some(attr) => read_attr_ints(mesh, &attr, Some(count), 1),
+            None => Ok(vec![0; count]),
+        };
+    }
     match collection {
+        "vertices" | "vertex" if attribute == "index" && width == 1 => Ok((0..counts.verts as i32).collect()),
+        "edges" | "edge" if attribute == "index" && width == 1 => Ok((0..counts.edges as i32).collect()),
+        "edges" | "edge" if attribute == "vertices" && width == 2 => {
+            if let Some(attr) = find_attr(&attrs, ".edge_verts", Some(DOMAIN_EDGE), None) {
+                read_attr_ints(mesh,&attr,Some(counts.edges),2)
+            } else if counts.edges==0 {
+                Ok(Vec::new())
+            } else {
+                Err(ShimError::unsupported("edge vertices require a current mesh attribute buffer"))
+            }
+        }
         "loops" | "loop" => match attribute {
             "vertex_index" | "vertex_vert" => {
                 if width != 1 {
@@ -1625,6 +1662,24 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
         ("polygons", "face_sizes") | ("polygons", "face_size") => "loop_total",
         (_, other) => other,
     };
+    if let Some((name, domain, count)) = mesh_flag_column(collection, attribute, &counts) {
+        if let Some(attr) = find_attr(&attrs, name, Some(domain), Some(DT_BOOL)) {
+            return existing_attr_plan(&attr, Some(count), endian, false);
+        }
+        if attr_name_exists(&attrs, name) {
+            return Err(ShimError::value(format!("attribute name conflict: {name}")));
+        }
+        return Ok(TargetPlan {
+            count,
+            width: 1,
+            scalar: Scalar::Int,
+            encoding: Encoding::U8Bool,
+            endian,
+            single: false,
+            invert_bool: false,
+            location: Location::Create { name: name.into(), domain, data_type: DT_BOOL, uv_active: false },
+        });
+    }
     if let Some(candidates) = attribute_candidates(collection, attribute)? {
         return generic_attribute_plan(&attrs, collection, attribute, endian).map_err(|err| {
             if candidates.is_empty() {
@@ -2896,7 +2951,11 @@ fn builtin_attribute(name: &str) -> Result<Option<(MeshAttributeDomain, MeshAttr
         )),
         "material_index" => Ok(Some((MeshAttributeDomain::Face, MeshAttributeType::Int))),
         "sharp_face" => Ok(Some((MeshAttributeDomain::Face, MeshAttributeType::Bool))),
-        "sharp_edge" => Ok(Some((MeshAttributeDomain::Edge, MeshAttributeType::Bool))),
+        "sharp_edge" | "uv_seam" | ".select_edge" | ".hide_edge" => {
+            Ok(Some((MeshAttributeDomain::Edge, MeshAttributeType::Bool)))
+        }
+        ".select_vert" | ".hide_vert" => Ok(Some((MeshAttributeDomain::Point, MeshAttributeType::Bool))),
+        ".select_poly" | ".hide_poly" => Ok(Some((MeshAttributeDomain::Face, MeshAttributeType::Bool))),
         _ => Ok(None),
     }
 }
@@ -3159,6 +3218,31 @@ impl NativeEngine {
         }
         let (mesh, object) = self.mesh_and_object(h)?;
         read_ints(mesh, object, collection, attribute, width)
+    }
+
+    /// The scalar type to use for an untyped sequence passed to `foreach_set`.
+    pub fn mesh_column_is_integer(
+        &self,
+        h: Handle,
+        collection: &str,
+        attribute: &str,
+        write: bool,
+    ) -> Result<bool> {
+        if group_request(collection, attribute)?.is_some() {
+            return Ok(false);
+        }
+        let (mesh, _) = self.mesh_and_object(h)?;
+        if !write {
+            match (collection, attribute) {
+                ("vertices" | "edges" | "loops" | "polygons", "index")
+                | ("polygons", "loop_total" | "loop_start" | "face_sizes" | "face_size") => return Ok(true),
+                ("vertices", "normal" | "undeformed_co")
+                | ("loops", "normal")
+                | ("polygons", "normal" | "center" | "area") => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(resolve_write_target(mesh, collection, attribute)?.scalar == Scalar::Int)
     }
 
     /// `collection.foreach_set(attr, buffer)` for float mesh collections.

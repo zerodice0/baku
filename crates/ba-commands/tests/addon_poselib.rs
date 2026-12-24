@@ -1744,7 +1744,7 @@ fn copy_as_asset_file_is_isolated_and_reopens_in_stock() {
     let secret_image = dir.join("secret.png");
     std::fs::write(&secret_image, PNG_1X1).unwrap();
     let secret_image = secret_image.to_string_lossy().into_owned();
-    let path = shared_engine(move |eng| {
+    let (path, _session) = shared_engine(move |eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-poselib-isolated");
@@ -1807,7 +1807,7 @@ return {path: path, packed: packed, actions: Array.from(D.actions, (a) => a.name
             name.starts_with("poselib_copy_") && name != "copied_asset.blend",
             "the copy has its own isolated name: {name}"
         );
-        path
+        (path, state)
     });
     let script = dir.join("reopen.py");
     std::fs::write(

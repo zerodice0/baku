@@ -1,11 +1,12 @@
-//! FBX through the vendored writer and the `ufbx` reader. Geometry is written
-//! in world space, Y up, in centimetres as FBX tools expect, and read back
-//! into Z-up metres whatever the file's own axes and units are. Cameras and
+//! FBX through the vendored writer and the `ufbx` reader. Geometry uses
+//! centimetres and Y-up node transforms, and reads back into Z-up metres
+//! whatever the file's own axes and units are. Cameras and
 //! lights are nodes of their own; motion is one animation stack per
 //! animation, keyed or baked once a frame.
 use super::model::{
-    BoneMotion, Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model, Morph, MorphMotion,
-    MorphTarget, Motion, Projection, Rig, Skin, Target, Texture, Weights, matrix, z_up_to_y_up,
+    ArmatureMotion, BoneMotion, Camera, IDENTITY, Joint, Light, LightKind, Material, Mesh, Model,
+    Morph, MorphMotion, MorphTarget, Motion, Projection, Rig, Skin, Target, Texture, Weights, matrix,
+    rows, take_frames, z_up_to_y_up,
 };
 use glam::{DMat4, Mat4};
 use std::collections::HashMap;
@@ -77,6 +78,21 @@ fn pose(m: DMat4) -> Option<[Vec3; 3]> {
         vec3(glam::DVec3::new(x, y, z).map(f64::to_degrees)),
         vec3(scale),
     ])
+}
+
+fn pose_matrix([t, r, s]: [Vec3; 3]) -> DMat4 {
+    let rotation = glam::DQuat::from_euler(
+        glam::EulerRot::ZYX, r.z.to_radians(), r.y.to_radians(), r.x.to_radians(),
+    );
+    DMat4::from_scale_rotation_translation(
+        glam::DVec3::new(s.x, s.y, s.z), rotation, glam::DVec3::new(t.x, t.y, t.z) / 100.,
+    )
+}
+
+fn matrix_matches(a: DMat4, b: DMat4) -> bool {
+    a.to_cols_array().iter().zip(b.to_cols_array()).all(|(&a, b)| {
+        (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.)
+    })
 }
 
 fn place(fbx: &mut Scene, node: Node, m: DMat4) -> Result<(), String> {
@@ -310,7 +326,7 @@ fn write_morphs<'a>(
         return Ok(());
     }
     let deformer = fbx.create_blend_deformer(data, "");
-    let transform = to_centimetres * mesh.matrix();
+    let transform = to_centimetres;
     let (mut indices, mut offsets) = (Vec::new(), Vec::new());
     for morph in &mesh.morphs {
         indices.clear();
@@ -510,6 +526,7 @@ fn write_motions(
     fbx: &mut Scene,
     model: &Model,
     nodes: &HashMap<Target, Node>,
+    residuals: &HashMap<Target, DMat4>,
     rig_nodes: &[RigNodes],
     morphs: &[(BlendChannel, &Morph)],
     fps: f64,
@@ -538,22 +555,24 @@ fn write_motions(
             let Some(&node) = nodes.get(&motion.target) else {
                 continue;
             };
-            // A mesh's vertices are already where its rest transform puts
-            // them: its node carries only the motion away from there.
             let frame_matrix = |transform: &[f32; 12]| match motion.target {
-                Target::Mesh(mesh) => {
-                    let rest = y_up(model.meshes[mesh].matrix());
-                    y_up(matrix(transform)) * rest.inverse()
-                }
+                Target::Mesh(_) => y_up(matrix(transform)),
                 Target::Camera(_) => y_up(matrix(transform)) * camera_axes(),
                 Target::Light(_) => y_up(matrix(transform)) * light_axes(),
             };
+            let residual = residuals.get(&motion.target).copied().unwrap_or(DMat4::IDENTITY);
+            let inverse = residual.inverse();
             let poses = motion
                 .transforms
                 .iter()
                 .map(|transform| {
-                    pose(frame_matrix(transform))
-                        .ok_or("an animated object has a non-finite transform")
+                    let original = frame_matrix(transform);
+                    let trs = pose(original * inverse)
+                        .ok_or("an animated object has a singular or non-finite transform")?;
+                    if matches!(motion.target, Target::Mesh(_)) && !matrix_matches(pose_matrix(trs) * residual, original) {
+                        return Err("an animated mesh has changing shear that FBX cannot store as node transform keys");
+                    }
+                    Ok(trs)
                 })
                 .collect::<Result<_, _>>()?;
             write_node_motion(fbx, &mut timeline, node, motion.first_frame, poses, None)?;
@@ -576,6 +595,22 @@ fn write_motions(
     }
     Ok(())
 }
+pub(super) fn texture_name(texture: &Texture) -> String {
+    let extension = image::guess_format(&texture.bytes).ok()
+        .and_then(|format| format.extensions_str().first().copied()).unwrap_or("png");
+    let name = texture.name.rsplit(['/', '\\']).next().unwrap_or(&texture.name);
+    let name: String = name.chars().map(|c| {
+        if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }
+    }).collect();
+    let name = name.trim_matches([' ', '.']);
+    let name = if name.is_empty() { "Image" } else { name };
+    if name.rsplit_once('.').is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(extension)) {
+        name.to_owned()
+    } else {
+        format!("{name}.{extension}")
+    }
+}
+
 /// Write the model's meshes, cameras, lights, rigs and motions.
 /// Returns the file's size in bytes.
 pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
@@ -584,6 +619,12 @@ pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
 
 /// [`write`], with the frame rate the model's motions are keyed at.
 pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
+    write_at_with_textures(model, path, fps, &[])
+}
+
+pub(super) fn write_at_with_textures(
+    model: &Model, path: &Path, fps: f64, files: &[Option<String>],
+) -> Result<u64, String> {
     if !(fps.is_finite() && fps > 0.) {
         return Err("the frame rate is not positive".into());
     }
@@ -610,27 +651,23 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
         fbx.set_custom_frame_rate(fps);
     }
     fbx.set_save_info("", "Baku", "Baku", "5.3.0")?;
-    // Each image is embedded once, under a file name its bytes can be saved as.
     let mut videos = Vec::with_capacity(model.textures.len());
-    for texture in &model.textures {
-        let extension = match image::guess_format(&texture.bytes) {
-            Ok(format) => format.extensions_str().first().copied().unwrap_or("png"),
-            Err(_) => "png",
-        };
-        let file = if texture
-            .name
-            .to_ascii_lowercase()
-            .ends_with(&format!(".{extension}"))
-        {
-            texture.name.clone()
+    for (i, texture) in model.textures.iter().enumerate() {
+        let external = files.get(i).and_then(Option::as_deref);
+        let embedded_name;
+        let file = if let Some(external) = external {
+            external
         } else {
-            format!("{}.{extension}", texture.name)
+            embedded_name = texture_name(texture);
+            &embedded_name
         };
         let video = fbx.create_video(&texture.name);
-        fbx.video_set_filename(video, &file);
-        fbx.video_set_relative_filename(video, &file);
-        fbx.video_set_content(video, &texture.bytes);
-        videos.push((video, file));
+        fbx.video_set_filename(video, file);
+        fbx.video_set_relative_filename(video, file);
+        if external.is_none() {
+            fbx.video_set_content(video, &texture.bytes);
+        }
+        videos.push((video, file.to_owned()));
     }
     let mut materials = Vec::with_capacity(model.materials.len());
     for material in &model.materials {
@@ -655,6 +692,7 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
     let mut neutral = None;
     let to_centimetres = Mat4::from_scale(glam::Vec3::splat(100.0)) * z_up_to_y_up();
     let mut nodes: HashMap<Target, Node> = HashMap::new();
+    let mut residuals = HashMap::new();
     let rig_nodes = model
         .rigs
         .iter()
@@ -666,7 +704,6 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
             continue;
         }
         let mut mesh = Mesh {
-            transform: source.transform,
             positions: source.positions.clone(),
             face_offsets: source.face_offsets.clone(),
             corners: source.corners.clone(),
@@ -676,9 +713,29 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
             colors: source.colors.clone(),
             ..Mesh::named("")
         };
-        mesh.bake();
-        mesh.apply(to_centimetres);
         let node = fbx.create_node(&source.name);
+        let geometry_transform = if source.rig.is_some() {
+            to_centimetres * source.matrix()
+        } else {
+            let world = y_up(source.matrix());
+            if !world.is_finite() {
+                return Err(format!("mesh '{}' has a non-finite transform", source.name));
+            }
+            let residual = if let Some(trs) = pose(world) {
+                let reconstructed = pose_matrix(trs);
+                place_pose(&mut fbx, node, trs);
+                if matrix_matches(reconstructed, world) { DMat4::IDENTITY }
+                else { reconstructed.inverse() * world }
+            } else {
+                // A singular static transform can still be baked into the polygon data.
+                world
+            };
+            if residual != DMat4::IDENTITY {
+                residuals.insert(Target::Mesh(index), residual);
+            }
+            Mat4::from_scale(glam::Vec3::splat(100.)) * residual.as_mat4()
+        };
+        mesh.apply(geometry_transform);
         let data = fbx.create_mesh(&source.name);
         let vec3 = |p: &[f32; 3]| Vec3 {
             x: f64::from(p[0]),
@@ -786,7 +843,7 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
         } else {
             nodes.insert(Target::Mesh(index), node);
         }
-        write_morphs(&mut fbx, source, data, to_centimetres, &mut morphs)?;
+        write_morphs(&mut fbx, source, data, geometry_transform, &mut morphs)?;
     }
     for (index, camera) in model.cameras.iter().enumerate() {
         nodes.insert(Target::Camera(index), write_camera(&mut fbx, camera)?);
@@ -794,7 +851,7 @@ pub fn write_at(model: &Model, path: &Path, fps: f64) -> Result<u64, String> {
     for (index, light) in model.lights.iter().enumerate() {
         nodes.insert(Target::Light(index), write_light(&mut fbx, light)?);
     }
-    write_motions(&mut fbx, model, &nodes, &rig_nodes, &morphs, fps)?;
+    write_motions(&mut fbx, model, &nodes, &residuals, &rig_nodes, &morphs, fps)?;
     fbx.prepare(false);
     let errors = fbx.take_errors();
     if let Some(error) = fbx.fatal_error().or_else(|| errors.into_iter().next()) {
@@ -879,10 +936,8 @@ fn dmat(m: &ufbx::Matrix) -> DMat4 {
     ])
 }
 
-/// Move a skinned mesh's vertices and normals to where the bind pose holds
-/// them in the world, by the weighted sum of its bones' bind matrices, and
-/// leave the mesh no transform of its own. A vertex no bone holds stays where
-/// `unheld`, the mesh node's transform, puts it.
+/// Move positions and normals to the armature's local bind space. A vertex
+/// without weights still follows the bound mesh object.
 fn bind(mesh: &mut Mesh, bound: &[DMat4], unheld: DMat4) -> Result<(), String> {
     let mut blends = Vec::with_capacity(mesh.weights.len());
     for held in &mesh.weights {
@@ -907,7 +962,8 @@ fn bind(mesh: &mut Mesh, bound: &[DMat4], unheld: DMat4) -> Result<(), String> {
     }
     for (normal, &corner) in mesh.normals.iter_mut().zip(&mesh.corners) {
         let blend = blends[corner as usize];
-        let turned = blend.transform_vector3(glam::DVec3::from(normal.map(f64::from)));
+        let turned = blend.inverse().transpose()
+            .transform_vector3(glam::DVec3::from(normal.map(f64::from)));
         *normal = turned.normalize_or_zero().as_vec3().to_array();
     }
     for target in &mut mesh.morph_targets {
@@ -922,251 +978,318 @@ fn bind(mesh: &mut Mesh, bound: &[DMat4], unheld: DMat4) -> Result<(), String> {
     Ok(())
 }
 
-/// The deformer's bones at their bind pose as a [`Skin`], each vertex's
-/// joints and weights, and each bone's matrix from the geometry to the world
-/// at the bind pose.
+struct RigSource {
+    armature: Option<usize>,
+    bones: Vec<usize>,
+    /// Convert source parent-relative matrices with Blender's rigid edit-bone rest.
+    pose_corrections: Vec<DMat4>,
+}
+
+fn node_index(node: &ufbx::Node) -> usize {
+    node.element.typed_id as usize
+}
+
+fn parent_pose(
+    scene: &ufbx::Scene,
+    source: &RigSource,
+    skin: &Skin,
+    joint: usize,
+) -> Result<DMat4, String> {
+    let get = |index: usize| scene.nodes.get(index).map(|node| dmat(&node.node_to_world))
+        .ok_or("an animated FBX scene lost a bone");
+    let parent = skin.joints[joint].parent.map(|p| source.bones[p]).or(source.armature);
+    let parent = parent.map(get).transpose()?.unwrap_or(DMat4::IDENTITY);
+    let pose = source.pose_corrections[joint] * parent.inverse() * get(source.bones[joint])?;
+    if !pose.is_finite() {
+        return Err(format!("bone '{}' has a non-finite pose", skin.joints[joint].name));
+    }
+    Ok(pose)
+}
+
+/// FBX stores a cluster's mesh bind relative to its bone, not in world space.
 fn read_skin(
+    scene: &ufbx::Scene,
     name: &str,
     deformer: &ufbx::SkinDeformer,
     vertices: usize,
-) -> Result<(Skin, Weights, Vec<DMat4>), String> {
-    let clusters: Vec<_> = deformer
-        .clusters
-        .iter()
+) -> Result<(Skin, Weights, Vec<DMat4>, RigSource), String> {
+    let clusters: Vec<_> = deformer.clusters.iter()
         .filter_map(|cluster| cluster.bone_node.as_ref().map(|bone| (cluster, bone)))
         .collect();
-    let slot_of = |id: u32| {
-        clusters
-            .iter()
-            .position(|(_, bone)| bone.element.element_id == id)
-    };
-    let head = |slot: usize| {
-        let m = &clusters[slot].0.bind_to_world;
-        glam::DVec3::new(m.m03, m.m13, m.m23)
-    };
-    let mut parents = Vec::with_capacity(clusters.len());
-    for (_, bone) in &clusters {
-        // The nearest ancestor that is a bone of this skin.
-        let mut ancestor = bone.parent.as_ref();
-        let mut parent = None;
-        while let Some(node) = ancestor {
-            if let Some(slot) = slot_of(node.element.element_id) {
-                parent = Some(slot);
+    if deformer.clusters.iter().any(|cluster| cluster.bone_node.is_none() && cluster.num_weights != 0) {
+        return Err(format!("skin '{name}' has a weighted cluster without a bone"));
+    }
+    let mut bones: Vec<_> = clusters.iter().map(|(_, bone)| node_index(bone)).collect();
+    let cluster_count = bones.len();
+    let mut slots: HashMap<_, _> = bones.iter().copied().enumerate().map(|(i, n)| (n, i)).collect();
+    if slots.len() != cluster_count {
+        return Err(format!("skin '{name}' binds more than one cluster to the same bone"));
+    }
+    let armature_of = |node: &ufbx::Node| {
+        let mut parent = node.parent.as_ref();
+        while let Some(p) = parent {
+            if p.is_root {
                 break;
             }
-            ancestor = node.parent.as_ref();
-        }
-        parents.push(parent);
-    }
-    let mut joints = Vec::with_capacity(clusters.len());
-    for (slot, (cluster, bone)) in clusters.iter().enumerate() {
-        let start = head(slot);
-        let children: Vec<usize> = (0..clusters.len())
-            .filter(|&other| parents[other] == Some(slot))
-            .collect();
-        // A bone reaches its only child; otherwise it runs along its own Y
-        // for as far as its parent is away.
-        let tail = match children[..] {
-            [child] if head(child).distance(start) > 1e-4 => head(child),
-            _ => {
-                let reach = parents[slot]
-                    .map(|parent| head(parent).distance(start))
-                    .filter(|reach| *reach > 1e-4)
-                    .unwrap_or(0.1);
-                let m = &cluster.bind_to_world;
-                let along = glam::DVec3::new(m.m01, m.m11, m.m21).normalize_or_zero();
-                let along = if along == glam::DVec3::ZERO {
-                    glam::DVec3::Z
-                } else {
-                    along
-                };
-                start + along * reach
+            if p.bone.is_none() && !slots.contains_key(&node_index(p)) {
+                return Some(node_index(p));
             }
-        };
-        if !(start.is_finite() && tail.is_finite()) {
-            return Err(format!("the skin of '{name}' has a non-finite bone"));
+            parent = p.parent.as_ref();
         }
-        let label: &str = bone.element.name.as_ref();
-        joints.push(Joint {
-            name: if label.is_empty() {
-                format!("Bone_{slot}")
-            } else {
-                label.to_owned()
-            },
-            head: start.as_vec3().to_array(),
-            tail: tail.as_vec3().to_array(),
-            parent: parents[slot],
-        });
+        None
+    };
+    let mut roots = clusters.iter().map(|(_, bone)| armature_of(bone));
+    let candidate = roots.next().flatten();
+    let armature = candidate.filter(|&root| roots.all(|other| other == Some(root)));
+    let armature_node = armature.map(|i| &scene.nodes[i]);
+    let armature_world = armature_node
+        .map_or(DMat4::IDENTITY, |node| dmat(&node.node_to_world));
+    let mut bind_pose = HashMap::new();
+    for pose in scene.poses.iter().filter(|pose| pose.is_bind_pose) {
+        for bone in pose.bone_poses.iter() {
+            bind_pose.entry(node_index(&bone.bone_node)).or_insert_with(|| dmat(&bone.bone_to_world));
+        }
+    }
+    // Cluster TransformLink overrides the corresponding entry in a bind Pose.
+    for (cluster, bone) in &clusters {
+        bind_pose.insert(node_index(bone), dmat(&cluster.bind_to_world));
+    }
+    let armature_bind = armature.and_then(|i| bind_pose.get(&i).copied()).unwrap_or(armature_world);
+    let armature_inverse = armature_bind.inverse();
+    if !armature_inverse.is_finite() {
+        return Err(format!("skin '{name}' has a singular armature bind"));
+    }
+    // The cluster list may omit unweighted limbs and hierarchy nodes.
+    for slot in 0..cluster_count {
+        let mut node = scene.nodes[bones[slot]].parent.as_ref();
+        while let Some(parent) = node.filter(|p| !p.is_root && Some(node_index(p)) != armature) {
+            let id = node_index(parent);
+            if slots.contains_key(&id) {
+                break;
+            }
+            slots.insert(id, bones.len());
+            bones.push(id);
+            node = parent.parent.as_ref();
+        }
+    }
+    let mut next = 0;
+    while next < bones.len() {
+        let node = &scene.nodes[bones[next]];
+        for child in node.children.iter().filter(|child| child.bone.is_some()) {
+            let id = node_index(child);
+            if let std::collections::hash_map::Entry::Vacant(slot) = slots.entry(id) {
+                slot.insert(bones.len());
+                bones.push(id);
+            }
+        }
+        next += 1;
+    }
+    let parents: Vec<_> = bones.iter().map(|&idx| {
+        scene.nodes[idx].parent.as_ref().and_then(|p| slots.get(&node_index(p)).copied())
+    }).collect();
+    let mut children = vec![Vec::new(); bones.len()];
+    let mut pending = Vec::new();
+    for (joint, &parent) in parents.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[parent].push(joint);
+        } else {
+            pending.push(joint);
+        }
+    }
+    let mut bind = vec![DMat4::IDENTITY; bones.len()];
+    let mut local_bind = vec![DMat4::IDENTITY; bones.len()];
+    let mut rest = vec![DMat4::IDENTITY; bones.len()];
+    let mut pose_corrections = vec![DMat4::IDENTITY; bones.len()];
+    let mut order = Vec::with_capacity(bones.len());
+    while let Some(joint) = pending.pop() {
+        let idx = bones[joint];
+        let parent = parents[joint];
+        let parent_bind = parent.map_or(armature_bind, |p| bind[p]);
+        bind[joint] = bind_pose.get(&idx).copied()
+            .unwrap_or_else(|| parent_bind * dmat(&scene.nodes[idx].node_to_parent));
+        let local = parent_bind.inverse() * bind[joint];
+        let (_, rotation, translation) = local.to_scale_rotation_translation();
+        if !rotation.is_finite() || !translation.is_finite() || !local.inverse().is_finite() {
+            return Err(format!("skin '{name}' has a singular bone bind"));
+        }
+        let rigid = DMat4::from_rotation_translation(rotation.normalize(), translation);
+        local_bind[joint] = local;
+        rest[joint] = parent.map_or(rigid, |p| rest[p] * rigid);
+        pose_corrections[joint] = rigid * local.inverse();
+        order.push(joint);
+        pending.extend(children[joint].iter().copied());
+    }
+    let mut lengths = vec![0.1_f64; bones.len()];
+    for joint in order {
+        lengths[joint] = if children[joint].is_empty() {
+            parents[joint].map_or(0.1, |p| lengths[p])
+        } else {
+            let total: f64 = children[joint].iter()
+                .map(|&child| local_bind[child].w_axis.truncate().length()).sum();
+            (total / children[joint].len() as f64).max(0.0001)
+        };
+    }
+    let mut skin = Skin {
+        name: format!("{name}_Armature"),
+        joints: bones.iter().enumerate().map(|(joint, &node)| {
+            let label: &str = scene.nodes[node].element.name.as_ref();
+            let label = if label.is_empty() { format!("Bone_{joint}") } else { label.to_owned() };
+            Joint::from_rest(label, parents[joint], rest[joint].as_mat4(), lengths[joint] as f32, Mat4::IDENTITY)
+        }).collect(),
+        transform: armature_node.map_or(Mat4::IDENTITY, |node| dmat(&node.node_to_parent).as_mat4()),
+        parent: None,
+        motions: Vec::new(),
+    };
+    let source = RigSource { armature, bones, pose_corrections };
+    for joint in 0..skin.joints.len() {
+        let local = parent_pose(scene, &source, &skin, joint)?;
+        skin.joints[joint].pose_local = local.as_mat4();
     }
     let mut weights = vec![Vec::new(); vertices];
     for (slot, (cluster, _)) in clusters.iter().enumerate() {
         for (&vertex, &weight) in cluster.vertices.iter().zip(cluster.weights.iter()) {
-            let held = weights
-                .get_mut(vertex as usize)
+            let held = weights.get_mut(vertex as usize)
                 .ok_or_else(|| format!("the skin of '{name}' weights a vertex it has not got"))?;
             if weight.is_finite() && weight > 0. {
                 held.push((slot as u32, weight.min(1.) as f32));
             }
         }
     }
-    let skin = Skin {
-        name: format!("{name}_Armature"),
-        joints,
-    };
-    // Where each bone held the geometry when it was bound.
-    let bound = clusters
-        .iter()
-        .map(|(cluster, _)| dmat(&cluster.bind_to_world) * dmat(&cluster.geometry_to_bone))
-        .collect();
-    Ok((skin, weights, bound))
+    let bound = clusters.iter().map(|(cluster, _)| {
+        armature_inverse * dmat(&cluster.bind_to_world) * dmat(&cluster.geometry_to_bone)
+    }).collect();
+    Ok((skin, weights, bound, source))
 }
-/// Bake each animation stack to the world transform of every object, bone and morph channel it moves,
-/// once a frame.
+/// Bake each animation stack to the transforms and morph channels it moves.
 #[allow(clippy::too_many_arguments)]
 fn read_motions(
     scene: &ufbx::Scene,
     placed: &[(usize, Target)],
-    bone_refs: &[(u32, usize, usize)],
-    morph_refs: &[(u32, usize, usize)],
+    rigs: &[RigSource],
+    import_parents: &std::collections::BTreeMap<usize, usize>,
+    morph_refs: &[(usize, usize, usize)],
     fps: f64,
+    offset: f64,
     model: &mut Model,
 ) -> Result<(), String> {
-    // Map element_id -> index in scene.nodes and scene.blend_channels
-    let node_by_id: HashMap<u32, usize> = scene
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.element.element_id, i))
-        .collect();
-    let chan_by_id: HashMap<u32, usize> = scene
-        .blend_channels
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.element.element_id, i))
-        .collect();
-    let resolved_bones: Vec<(usize, usize, usize)> = bone_refs
-        .iter()
-        .filter_map(|&(eid, skin, joint)| node_by_id.get(&eid).map(|&ni| (ni, skin, joint)))
-        .collect();
-    let resolved_morphs: Vec<(usize, usize, usize)> = morph_refs
-        .iter()
-        .filter_map(|&(eid, mesh, target)| chan_by_id.get(&eid).map(|&ci| (ci, mesh, target)))
-        .collect();
-
+    fn changed<const N: usize>(base: &[f32; N], samples: &[[f32; N]]) -> bool {
+        samples.iter().any(|sample| base.iter().zip(sample).any(|(a, b)| {
+            (a - b).abs() > 2e-7 * a.abs().max(1.)
+        }))
+    }
+    let bone_refs: Vec<_> = rigs.iter().enumerate().flat_map(|(skin, rig)| {
+        (0..rig.bones.len()).map(move |joint| (skin, joint))
+    }).collect();
+    let transform = |target: &Target, node: &ufbx::Node| affine(match target {
+        Target::Mesh(_) => &node.geometry_to_world,
+        Target::Camera(_) | Target::Light(_) => &node.node_to_world,
+    });
     for stack in scene.anim_stacks.iter() {
         let name: &str = stack.element.name.as_ref();
+        if stack.layers.len() > 1 {
+            model.warnings.push(format!("FBX take '{name}' imports its animation layers as one mixed action"));
+        }
         let (begin, end) = (stack.time_begin, stack.time_end);
         if !(begin.is_finite() && end.is_finite() && end >= begin) {
-            continue;
+            return Err(format!("FBX take '{name}' has an invalid time span"));
         }
-        let first = (begin * fps + 1e-3).floor() as i64;
-        let last = ((end * fps - 1e-3).ceil() as i64).max(first);
-        let first_frame = i32::try_from(first)
-            .map_err(|_| format!("animation '{name}' starts outside the frame range"))?;
-        i32::try_from(last)
-            .map_err(|_| format!("animation '{name}' ends outside the frame range"))?;
-        let mut series: Vec<Vec<[f32; 12]>> = vec![Vec::new(); placed.len()];
-        let mut bone_series: Vec<Vec<[f32; 12]>> = vec![Vec::new(); resolved_bones.len()];
-        let mut morph_series: Vec<Vec<f32>> = vec![Vec::new(); resolved_morphs.len()];
-        for frame in first..=last {
-            let pose = ufbx::evaluate_scene(
-                scene,
-                &stack.anim,
-                frame as f64 / fps,
-                ufbx::EvaluateOpts::default(),
-            )
-            .map_err(|e| {
-                format!(
-                    "cannot evaluate animation '{name}': {}",
-                    e.description.as_ref() as &str
-                )
-            })?;
-            for ((node, target), transforms) in placed.iter().zip(&mut series) {
-                let node = pose
-                    .nodes
-                    .get(*node)
-                    .ok_or("an animated FBX scene lost a node")?;
-                transforms.push(affine(match target {
-                    Target::Mesh(_) => &node.geometry_to_world,
-                    Target::Camera(_) | Target::Light(_) => &node.node_to_world,
-                }));
-            }
-            for (&(node_idx, _, _), transforms) in resolved_bones.iter().zip(&mut bone_series) {
-                if let Some(node) = pose.nodes.get(node_idx) {
-                    transforms.push(affine(&node.node_to_world));
-                }
-            }
-            for (&(chan_idx, _, _), weights) in resolved_morphs.iter().zip(&mut morph_series) {
-                if let Some(ch) = pose.blend_channels.get(chan_idx) {
-                    weights.push(ch.weight as f32);
-                }
-            }
-        }
+        let key_times = || stack.layers.iter()
+            .flat_map(|layer| layer.anim_values.iter())
+            .flat_map(|value| value.curves.iter().flatten())
+            .flat_map(|curve| curve.keyframes.iter().map(move |key| key.time * fps + offset));
+        let (first, last) = key_times().fold(
+            (begin * fps + offset, end * fps + offset),
+            |(first, last), time| (first.min(time), last.max(time)),
+        );
+        let frames = take_frames(first, last, key_times())
+            .map_err(|e| format!("FBX take '{name}': {e}"))?;
+        let first = frames[0].floor() as i32;
         let index = model.animations.len();
-        let mut moved = false;
-        for ((_, target), transforms) in placed.iter().zip(series) {
-            if transforms.iter().flatten().any(|v| !v.is_finite()) {
-                return Err(format!("animation '{name}' has a non-finite transform"));
+        let motion_before = (model.motions.len(), model.bone_motions.len(), model.morph_motions.len());
+        let keyed: std::collections::HashSet<u32> = stack.layers.iter()
+            .flat_map(|layer| layer.anim_props.iter().map(|prop| prop.element.element_id))
+            .collect();
+        let mut series = vec![Vec::new(); placed.len()];
+        let mut bone_series = vec![Vec::new(); bone_refs.len()];
+        let mut rig_series = vec![Vec::new(); rigs.len()];
+        let mut parent_series: Vec<_> = import_parents.iter()
+            .map(|(&node, &parent)| (node, parent, Vec::new())).collect();
+        let mut morph_series = vec![Vec::new(); morph_refs.len()];
+        for &frame in &frames {
+            let time = (f64::from(frame) - offset) / fps;
+            let pose = ufbx::evaluate_scene(scene, &stack.anim, time, ufbx::EvaluateOpts::default())
+                .map_err(|e| format!("cannot evaluate FBX take '{name}': {}", e.description.as_ref() as &str))?;
+            for ((node, target), transforms) in placed.iter().zip(&mut series) {
+                let node = pose.nodes.get(*node).ok_or("an animated FBX scene lost a node")?;
+                transforms.push(transform(target, node));
             }
-            let still = transforms.windows(2).all(|pair| {
-                pair[0]
-                    .iter()
-                    .zip(pair[1])
-                    .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.))
-            });
-            if !still {
-                moved = true;
-                model.motions.push(Motion {
-                    animation: index,
-                    target: *target,
-                    first_frame,
-                    transforms,
-                });
+            for (&(skin, joint), transforms) in bone_refs.iter().zip(&mut bone_series) {
+                transforms.push(rows(parent_pose(&pose, &rigs[skin], &model.skins[skin], joint)?.as_mat4()));
+            }
+            for (source, transforms) in rigs.iter().zip(&mut rig_series) {
+                if let Some(node) = source.armature {
+                    let node = pose.nodes.get(node).ok_or("an animated FBX scene lost an armature")?;
+                    transforms.push(affine(&node.node_to_parent));
+                }
+            }
+            for (node, _, transforms) in &mut parent_series {
+                let node = pose.nodes.get(*node).ok_or("an animated FBX scene lost an armature parent")?;
+                transforms.push(affine(&node.node_to_parent));
+            }
+            for (&(channel, _, _), weights) in morph_refs.iter().zip(&mut morph_series) {
+                let channel = pose.blend_channels.get(channel).ok_or("an animated FBX scene lost a blend shape")?;
+                weights.push(channel.weight as f32);
             }
         }
-        for (&(_, skin, joint), transforms) in resolved_bones.iter().zip(bone_series) {
-            if transforms.len() < 2 || transforms.iter().flatten().any(|v| !v.is_finite()) {
-                continue;
+        if series.iter().chain(&bone_series).chain(&rig_series)
+            .chain(parent_series.iter().map(|(_, _, transforms)| transforms))
+            .flat_map(|t| t.iter().flatten()).chain(morph_series.iter().flatten()).any(|v| !v.is_finite())
+        {
+            return Err(format!("FBX take '{name}' has non-finite animation"));
+        }
+        for ((node, target), transforms) in placed.iter().zip(series) {
+            let node = &scene.nodes[*node];
+            if keyed.contains(&node.element.element_id) || changed(&transform(target, node), &transforms) {
+                model.motions.push(Motion { animation: index, target: *target, first_frame: first, transforms });
             }
-            let still = transforms.windows(2).all(|pair| {
-                pair[0]
-                    .iter()
-                    .zip(pair[1])
-                    .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.))
-            });
-            if !still {
-                moved = true;
+        }
+        for (&(skin, joint), transforms) in bone_refs.iter().zip(bone_series) {
+            let node = &scene.nodes[rigs[skin].bones[joint]];
+            let base = rows(model.skins[skin].joints[joint].pose_local);
+            if keyed.contains(&node.element.element_id) || changed(&base, &transforms) {
                 model.bone_motions.push(BoneMotion {
-                    animation: index,
-                    skin,
-                    joint,
-                    first_frame,
-                    transforms,
+                    animation: index, skin, joint, first_frame: first, transforms,
                 });
             }
         }
-        for (&(_, mesh, target), weights) in resolved_morphs.iter().zip(morph_series) {
-            if weights.len() < 2 || weights.iter().any(|v| !v.is_finite()) {
-                continue;
-            }
-            let still = weights.windows(2).all(|pair| (pair[0] - pair[1]).abs() <= 1e-5);
-            if !still {
-                moved = true;
-                model.morph_motions.push(MorphMotion {
-                    animation: index,
-                    mesh,
-                    target,
-                    first_frame,
-                    weights,
-                });
+        let mut moved_armature = false;
+        for ((skin, transforms), source) in model.skins.iter_mut().zip(rig_series).zip(rigs) {
+            if let Some(node) = source.armature
+                && (keyed.contains(&scene.nodes[node].element.element_id)
+                    || changed(&rows(skin.transform), &transforms))
+            {
+                skin.motions.push(ArmatureMotion { animation: index, first_frame: first, transforms });
+                moved_armature = true;
             }
         }
-        if moved {
-            model.animations.push(if name.is_empty() {
-                format!("Animation_{index}")
-            } else {
-                name.to_owned()
-            });
+        for (node, parent, transforms) in parent_series {
+            let source = &mut model.import_parents[parent];
+            if keyed.contains(&scene.nodes[node].element.element_id) || changed(&rows(source.transform), &transforms) {
+                source.motions.push(ArmatureMotion { animation: index, first_frame: first, transforms });
+                moved_armature = true;
+            }
+        }
+        for (&(channel, mesh, target), weights) in morph_refs.iter().zip(morph_series) {
+            let source = &scene.blend_channels[channel];
+            if keyed.contains(&source.element.element_id)
+                || weights.iter().any(|w| (f64::from(*w) - source.weight).abs() > 2e-7)
+            {
+                model.morph_motions.push(MorphMotion { animation: index, mesh, target, first_frame: first, weights });
+            }
+        }
+        if moved_armature || motion_before != (model.motions.len(), model.bone_motions.len(), model.morph_motions.len()) {
+            model.animations.push(if name.is_empty() { format!("Animation_{index}") } else { name.to_owned() });
+            model.import_frames.push(frames);
         }
     }
     Ok(())
@@ -1186,6 +1309,25 @@ pub fn read_at(bytes: &[u8], fps: f64) -> Result<Model, String> {
 pub fn read_at_with(
     bytes: &[u8],
     fps: f64,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Model, String> {
+    decode(bytes, Some(fps), 0., true, load)
+}
+
+pub(super) fn read_for_scene(
+    bytes: &[u8],
+    offset: f64,
+    use_anim: bool,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Model, String> {
+    decode(bytes, None, offset, use_anim, load)
+}
+
+fn decode(
+    bytes: &[u8],
+    bake_fps: Option<f64>,
+    offset: f64,
+    use_anim: bool,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Model, String> {
     // Blender's camera and light look down -Z with +Y up.
@@ -1319,12 +1461,14 @@ pub fn read_at_with(
             .position(|other| other.element.element_id == material.element.element_id)
     };
     let mut placed: Vec<(usize, Target)> = Vec::new();
-    let mut bone_refs: Vec<(u32, usize, usize)> = Vec::new();
-    let mut morph_refs: Vec<(u32, usize, usize)> = Vec::new();
-    let mut skins_by_bones: HashMap<Vec<u32>, usize> = HashMap::new();
-    for (node_index, node) in scene.nodes.iter().enumerate() {
-        if let Some(target) = read_optics(node, node_index, &mut model) {
-            placed.push((node_index, target));
+    let mut rigs: Vec<RigSource> = Vec::new();
+    let mut import_parents = std::collections::BTreeMap::new();
+    let parent = |node: usize| scene.nodes[node].parent.as_ref()
+        .filter(|node| !node.is_root).map(|node| node_index(node));
+    let mut morph_refs: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, node) in scene.nodes.iter().enumerate() {
+        if let Some(target) = read_optics(node, index, &mut model) {
+            placed.push((index, target));
         }
         let Some(source) = node.mesh.as_ref() else {
             continue;
@@ -1440,18 +1584,24 @@ pub fn read_at_with(
                 let Some(shape) = chan.target_shape.as_ref() else {
                     continue;
                 };
+                if chan.keyframes.len() > 1 {
+                    return Err(format!("mesh '{}': FBX in-between blend shapes are not supported", mesh.name));
+                }
                 let mut deltas = vec![[0.0f32; 3]; mesh.positions.len()];
-                for (&vi, off) in shape.offset_vertices.iter().zip(shape.position_offsets.iter()) {
-                    if let Some(slot) = deltas.get_mut(vi as usize) {
-                        *slot = [off.x as f32, off.y as f32, off.z as f32];
-                    }
+                for (index, (&vi, off)) in shape.offset_vertices.iter().zip(shape.position_offsets.iter()).enumerate() {
+                    let slot = deltas.get_mut(vi as usize).ok_or_else(|| {
+                        format!("mesh '{}': a blend shape indexes a missing vertex", mesh.name)
+                    })?;
+                    // Blender stores optional per-vertex shape group weights in FullWeights.
+                    let weight = shape.offset_weights.get(index).copied().unwrap_or(1.);
+                    *slot = [(off.x * weight) as f32, (off.y * weight) as f32, (off.z * weight) as f32];
                 }
                 let cname: &str = chan.element.name.as_ref();
                 let sname: &str = shape.element.name.as_ref();
-                let name = if !cname.is_empty() {
-                    cname.to_owned()
-                } else if !sname.is_empty() {
+                let name = if !sname.is_empty() {
                     sname.to_owned()
+                } else if !cname.is_empty() {
+                    cname.to_owned()
                 } else {
                     format!("Key_{}", mesh.morph_targets.len())
                 };
@@ -1461,36 +1611,52 @@ pub fn read_at_with(
                     deltas,
                     default_weight: chan.weight as f32,
                 });
-                morph_refs.push((chan.element.element_id, model_mesh_idx, target_idx));
+                morph_refs.push((chan.element.typed_id as usize, model_mesh_idx, target_idx));
             }
         }
-        if let Some(deformer) = source.skin_deformers.iter().next()
-            && deformer.clusters.iter().any(|c| c.bone_node.is_some())
-        {
-            let (skin, weights, bound) = read_skin(&mesh.name, deformer, mesh.positions.len())?;
-            // Deduplicate shared armatures across multiple skinned meshes!
-            let bone_ids: Vec<u32> = deformer
-                .clusters
-                .iter()
-                .filter_map(|c| c.bone_node.as_ref().map(|b| b.element.element_id))
-                .collect();
-            let skin_idx = if let Some(&existing) = skins_by_bones.get(&bone_ids) {
-                existing
-            } else {
+        let mut deformers = source.skin_deformers.iter()
+            .filter(|deformer| deformer.clusters.iter().any(|cluster| cluster.bone_node.is_some()));
+        if let Some(deformer) = deformers.next() {
+            if deformers.next().is_some() {
+                return Err(format!("mesh '{}': multiple FBX skin deformers are not supported", mesh.name));
+            }
+            if !matches!(deformer.skinning_method, ufbx::SkinningMethod::Linear | ufbx::SkinningMethod::Rigid) {
+                model.warnings.push(format!("mesh '{}': FBX dual-quaternion skinning is imported as linear", mesh.name));
+            }
+            let (mut skin, weights, bound, rig) = read_skin(&scene, &mesh.name, deformer, mesh.positions.len())?;
+            if let Some(source) = rig.armature.and_then(parent) {
+                skin.parent = Some(model.import_parent(source, &mut import_parents, |index| {
+                    let node = &scene.nodes[index];
+                    let name: &str = node.element.name.as_ref();
+                    (name.to_owned(), dmat(&node.node_to_parent).as_mat4(), parent(index))
+                }));
+            }
+            // Share only the same source skeleton and bind data, not look-alike names.
+            let skin_idx = rigs.iter().zip(&model.skins).position(|(other, candidate)| {
+                rig.armature == other.armature && rig.bones == other.bones
+                    && skin.joints == candidate.joints
+            }).unwrap_or_else(|| {
                 let idx = model.skins.len();
-                for (ji, &eid) in bone_ids.iter().enumerate() {
-                    bone_refs.push((eid, idx, ji));
-                }
                 model.skins.push(skin);
-                skins_by_bones.insert(bone_ids, idx);
+                rigs.push(rig);
                 idx
-            };
+            });
             mesh.skin = Some(skin_idx);
             mesh.weights = weights;
-            bind(&mut mesh, &bound, dmat(&node.geometry_to_world))?;
+            let mesh_bind = bound[0];
+            if bound.iter().skip(1).any(|other| {
+                other.to_cols_array().into_iter().zip(mesh_bind.to_cols_array())
+                    .any(|(a, b)| (a - b).abs() > 1e-6 * a.abs().max(1.))
+            }) {
+                model.warnings.push(format!(
+                    "mesh '{}': FBX clusters disagree on its bind transform; the weighted bind is approximate",
+                    mesh.name
+                ));
+            }
+            bind(&mut mesh, &bound, mesh_bind)?;
         } else {
             // A skinned mesh is placed by its joints, not by its node.
-            placed.push((node_index, Target::Mesh(model_mesh_idx)));
+            placed.push((index, Target::Mesh(model_mesh_idx)));
         }
         model.meshes.push(mesh);
     }
@@ -1523,9 +1689,76 @@ pub fn read_at_with(
     if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
         return Err("the FBX file has no polygon mesh, camera or light".into());
     }
-    if !(fps.is_finite() && fps > 0.) {
-        return Err("the frame rate to bake the animation at is not positive".into());
+    if use_anim && !scene.anim_stacks.is_empty() {
+        let source_rate = scene.settings.frames_per_second;
+        let fps = bake_fps.unwrap_or_else(|| source_rate.round());
+        if !(fps.is_finite() && fps > 0.) {
+            return Err("the frame rate to bake the animation at is not positive".into());
+        }
+        read_motions(&scene, &placed, &rigs, &import_parents, &morph_refs, fps, offset, &mut model)?;
+        if bake_fps.is_none() && !model.animations.is_empty() {
+            model.import_fps = Some(source_rate);
+        }
     }
-    read_motions(&scene, &placed, &bone_refs, &morph_refs, fps, &mut model)?;
     Ok(model)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::native_assets_ops::scene;
+    use ba_core::dom::NativeEngine;
+    use glam::Vec3 as Point;
+
+    #[test]
+    fn parity_library_fbx_take_offset_and_centimetre_bind() {
+        let mut fbx = Scene::new(true).unwrap();
+        fbx.set_unit_scale_factor(1.);
+        fbx.set_time_mode(ufbx_write::TimeMode::Fps30);
+        let armature = fbx.create_node("ArmatureRoot");
+        let limb = fbx.create_node("SkinBox");
+        fbx.node_set_parent(limb, armature);
+        fbx.create_bone(BoneType::LimbNode, limb, "SkinBox");
+        let surface = fbx.create_node("SkinBox");
+        let mesh = fbx.create_mesh("Triangle");
+        let v = |x, y, z| Vec3 { x, y, z };
+        fbx.mesh_set_vertices(mesh, &[v(0., 0., 0.), v(100., 0., 0.), v(0., 100., 0.)]);
+        fbx.mesh_set_polygons(mesh, &[0, 1, 2], &[0, 3]).unwrap();
+        fbx.mesh_add_instance(mesh, surface);
+        let skin = fbx.create_skin_deformer(mesh, "Skin");
+        let cluster = fbx.create_skin_cluster(skin, limb, "Cluster");
+        fbx.skin_cluster_set_weights(cluster, &[0, 1, 2], &[1.; 3]).unwrap();
+        fbx.skin_cluster_set_link_transform(cluster, Matrix::IDENTITY);
+        fbx.skin_cluster_set_transform(cluster, Matrix::IDENTITY);
+
+        let take = fbx.create_anim_stack("Take");
+        let layer = fbx.create_anim_layer(take, "BaseLayer");
+        let translate = fbx.node_animate_translation(armature, layer).unwrap();
+        let begin = ufbx_write::KTIME_SECOND / 20;
+        let end = 3 * begin;
+        fbx.anim_add_keyframe_vec3(translate, begin, v(25., 0., 0.), KEYFRAME_LINEAR);
+        fbx.anim_add_keyframe_vec3(translate, end, v(115., 0., 0.), KEYFRAME_LINEAR);
+        fbx.anim_finish_keyframes(translate);
+        fbx.anim_stack_set_time_range(take, begin, end);
+        fbx.set_active_anim_stack(take);
+        fbx.prepare(true);
+        let bytes = fbx.save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR)).unwrap();
+
+        let model = read_for_scene(&bytes, 2.25, true, &|_| None).unwrap();
+        let mut engine = NativeEngine::new().unwrap();
+        scene::build(
+            &mut engine,
+            &model,
+            &scene::BuildOptions { merge_vertices: false, merge_material_slots: false },
+        ).unwrap();
+        // At 30 fps an offset of 2.25 puts the keys at 3.75 and 6.75.
+        // The first vertex is at 62.5 cm on frame 5, in scene metres.
+        engine.frame_set(5).unwrap();
+        let mesh = engine.evaluated_mesh_named("SkinBox").unwrap();
+        let world = matrix(&mesh.transform);
+        let minimum = mesh.positions.iter()
+            .map(|p| world.transform_point3(Point::from_array(*p)).x)
+            .fold(f32::INFINITY, f32::min);
+        assert!((minimum - 0.625).abs() < 1e-5, "world x = {minimum}");
+    }
 }

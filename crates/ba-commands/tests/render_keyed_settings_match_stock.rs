@@ -221,10 +221,11 @@ fn keyed_render_settings_match_stock_blender() {
             ));
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         failures.is_empty(),
-        "keyed render settings differ from stock:\n{}",
+        "keyed render settings differ from stock ({}):\n{}",
+        dir.display(),
         failures.join("\n")
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }

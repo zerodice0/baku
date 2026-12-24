@@ -4352,7 +4352,7 @@ fn execute_action(
                     action.trace_id,
                     cur_rev(),
                     "INVALID_OP",
-                    format!("unknown anim.keys.edit operation '{operation}'"),
+                    format!("unknown animation key edit operation '{operation}'"),
                 )
             } else {
                 let (r_tx, r_rx) = mpsc::channel();

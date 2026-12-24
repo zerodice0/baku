@@ -11,7 +11,30 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// bpy's JavaScript side over the `__rna` host functions.
-const BPY: &str = include_str!("bpy.js");
+const BPY: &str = concat!(
+    include_str!("bpy.js"),
+    "\n",
+    include_str!("bpy/render.js"),
+    "\n",
+    include_str!("bpy/freestyle.js"),
+    "\n",
+    include_str!("bpy/modifiers.js"),
+    "\n",
+    include_str!("bpy/geometry.js"),
+    "\n",
+    include_str!("bpy/mesh_edit.js"),
+    "\n",
+    include_str!("bpy/apimesh.js"),
+    "\n",
+    include_str!("bpy/animation.js"),
+    "\n",
+    include_str!("bpy/library.js"),
+    "\n",
+    include_str!("bpy/vse.js"),
+    include_str!("bpy/particles.js"),
+    include_str!("bpy/grease_pencil.js"),
+    include_str!("bpy/apidata.js"),
+);
 
 /// The builtin module "mathutils": Vector, Matrix, Euler, Quaternion and Color.
 const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
@@ -19,10 +42,10 @@ const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
 /// The builtin module "bpy_extras.object_utils": world_to_camera_view.
 const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_object_utils.js");
 
-/// "bl_ops" as a program imports it: the operator table's module with `call` and `poll` going
-/// through the checks of bpy.ops. The table itself is bpy's, bound once per run.
-const BL_OPS_PROGRAM: &str = r#"import { __table_call as call, __table_poll as poll } from "bpy";
-import { has, register, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings } from "bl_ops";
+/// "bl_ops" as a program imports it: the same native and scripted operators as bpy.ops.
+/// The underlying JS table is bpy's, bound once per run.
+const BL_OPS_PROGRAM: &str = r#"import { __table_has as has, __table_call as call, __table_poll as poll } from "bpy";
+import { register, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings } from "bl_ops";
 function bind() { throw new Error("bl_ops.bind: the operator table is bound to this run's bpy"); }
 export { bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings };
 "#;

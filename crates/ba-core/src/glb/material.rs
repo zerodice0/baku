@@ -68,6 +68,7 @@ impl Default for SamplerNote {
 #[derive(Clone, Debug, Default)]
 pub struct TextureNote {
     pub bytes: Option<Arc<[u8]>>,
+    pub name: Option<String>,
     /// Index of the mesh's TEXCOORD_n set (0 when omitted).
     pub tex_coord: u32,
     pub transform: Option<TextureTransform>,
@@ -346,6 +347,9 @@ impl Document {
         let Some((image_idx, mime)) = self.noted_image(bytes)? else {
             return Ok(None);
         };
+        if let Some(name) = &note.name && self.images[image_idx].get("name").is_none() {
+            self.images[image_idx]["name"] = json!(name);
+        }
         let index = self.texture_for(image_idx, mime, note.sampler);
         let mut info = json!({"index": index});
         if note.tex_coord != 0 {

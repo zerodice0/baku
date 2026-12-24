@@ -1,12 +1,15 @@
 //! A byte-preserving block index. Payloads stay in file order; SDNA is
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
+#[path = "clean_paths.rs"]
+mod clean_paths;
+
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, atomic::{AtomicU64, Ordering}},
 };
 
 /// Parsed SDNA payloads are reused across edits of the same document. The
@@ -44,160 +47,28 @@ fn dna_payload_cached(dna: &Arc<Dna>) -> Option<Arc<[u8]>> {
     None
 }
 
-/// Indexed ID names and per-stem suffixes for O(1) datablock naming. Shared by
-/// the revisions of one document and updated incrementally by edits.
+/// The warm indexes of one ID layout. Checkpoints, edits and evaluators may
+/// share the cache storage but may never read each other's index entries.
 #[derive(Default)]
-pub struct NameIndex {
-    inner: Mutex<NameInner>,
-}
-
-#[derive(Default)]
-struct NameInner {
-    built: HashSet<[u8; 2]>,
+struct Indexes {
+    revision: u64,
+    ids: HashMap<[u8; 4], Vec<u64>>,
     names: HashMap<[u8; 2], HashSet<String>>,
     hints: HashMap<([u8; 2], String), usize>,
 }
 
-fn code_pair(code: &str) -> Option<[u8; 2]> {
-    let bytes = code.as_bytes();
-    (bytes.len() == 2).then(|| [bytes[0], bytes[1]])
+pub enum IdIndexEdit {
+    Add([u8; 4], u64, Option<String>),
+    Remove([u8; 4], u64, Option<String>),
+    Rename([u8; 4], String, String),
+    Reset,
 }
 
-impl NameIndex {
-    pub fn reset(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.built.clear();
-        inner.names.clear();
-        inner.hints.clear();
-    }
-
-    fn ensure(inner: &mut NameInner, file: &Blend<'_>, key: [u8; 2]) {
-        if inner.built.contains(&key) {
-            return;
-        }
-        let mut names = HashSet::new();
-        if let Ok(code) = std::str::from_utf8(&key) {
-            for value in file.ids(code) {
-                names.insert(value.id_name().to_owned());
-            }
-        }
-        inner.names.insert(key, names);
-        inner.built.insert(key);
-    }
-
-    /// Return `name` if free for `code`, or the first free numeric suffix.
-    pub fn unique_name(
-        &self,
-        file: &Blend<'_>,
-        code: &str,
-        name: &str,
-        max: usize,
-    ) -> Option<String> {
-        let key = code_pair(code)?;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure(&mut inner, file, key);
-        let used = inner.names.get(&key).unwrap();
-        if !used.contains(name) {
-            return Some(name.to_owned());
-        }
-        let stem = name
-            .rsplit_once('.')
-            .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-            .map_or(name, |(s, _)| s);
-        let hint_key = (key, stem.to_owned());
-        let start = inner.hints.get(&hint_key).copied().unwrap_or(1);
-        let limit = used.len() + 1;
-        let mut i = start.min(limit).max(1);
-        while i <= limit {
-            let suffix = format!(".{i:03}");
-            let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
-            let candidate = format!("{}{suffix}", &stem[..end]);
-            if !used.contains(candidate.as_str()) {
-                inner.hints.insert(hint_key, i + 1);
-                return Some(candidate);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub fn add(&self, code: &str, name: &str) {
-        let Some(key) = code_pair(code) else {
-            return;
-        };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.built.contains(&key)
-            && let Some(names) = inner.names.get_mut(&key)
-        {
-            names.insert(name.to_owned());
-        }
-    }
-
-    pub fn remove(&self, code: &str, name: &str) {
-        let Some(key) = code_pair(code) else {
-            return;
-        };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.built.contains(&key)
-            && let Some(names) = inner.names.get_mut(&key)
-        {
+impl Indexes {
+    fn remove_name(&mut self, code: [u8; 2], name: &str) {
+        if let Some(names) = self.names.get_mut(&code) {
             names.remove(name);
-            inner.hints.retain(|(code, _), _| *code != key);
-        }
-    }
-}
-
-/// Indexed ID block addresses by four-byte block code. Built lazily once per
-/// code and appended/removed incrementally by edits.
-#[derive(Default)]
-pub struct IdIndex {
-    inner: Mutex<HashMap<[u8; 4], Vec<u64>>>,
-}
-
-impl IdIndex {
-    pub fn reset(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-
-    fn get(&self, code: [u8; 4]) -> Option<Vec<u64>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&code)
-            .cloned()
-    }
-
-    fn put(&self, code: [u8; 4], list: Vec<u64>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(code)
-            .or_insert(list);
-    }
-
-    pub fn insert(&self, code: [u8; 4], old: u64) {
-        if let Some(list) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&code)
-            && !list.contains(&old)
-        {
-            list.push(old);
-        }
-    }
-
-    pub fn remove(&self, code: [u8; 4], old: u64) {
-        if let Some(list) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&code)
-        {
-            list.retain(|v| *v != old);
+            self.hints.retain(|(kind, _), _| *kind != code);
         }
     }
 }
@@ -212,8 +83,8 @@ pub struct Blend<'a> {
     scoped: HashMap<(usize, u64), usize>,
     owners: Vec<usize>,
     dna: Arc<Dna>,
-    names: Arc<NameIndex>,
-    ids: Arc<IdIndex>,
+    indexes: Arc<Mutex<Indexes>>,
+    index_revision: u64,
     evaluation: crate::scene::InstanceMode,
     root_bound: Option<PathBuf>,
 }
@@ -250,21 +121,19 @@ impl<'a> Blend<'a> {
             scoped: self.scoped.clone(),
             owners: self.owners.clone(),
             dna: Arc::clone(&self.dna),
-            names: Arc::clone(&self.names),
-            ids: Arc::clone(&self.ids),
+            indexes: Arc::clone(&self.indexes),
+            index_revision: self.index_revision,
             evaluation: self.evaluation,
             root_bound: self.root_bound.clone(),
         })
     }
 
-    /// Parse owned raw bytes of an edit, sharing the cached DNA, name index
-    /// and ID index with the document it was edited from.
+    /// Parse owned raw bytes of an edit, sharing the cached DNA.
     pub fn from_edit_bytes(bytes: Vec<u8>, previous: &Blend<'_>) -> Result<Self> {
         Self::from_indexed(
             Cow::Owned(bytes),
             Some(Arc::clone(&previous.dna)),
-            Some(Arc::clone(&previous.names)),
-            Some(Arc::clone(&previous.ids)),
+            None,
             true,
             previous.blocks.len() + 8,
         )
@@ -274,6 +143,8 @@ impl<'a> Blend<'a> {
     /// stream, reusing the previous revision's maps instead of reparsing every
     /// block header. `old_to_new` maps previous block indices to the new list;
     /// `added` lists (block address, new index) for blocks the edit appended.
+    /// Call `update_id_indexes` before looking up names or enumerating IDs
+    /// if the edit changed ID membership, names or library ownership.
     pub fn from_edit_parts(
         previous: &Blend<'_>,
         bytes: Vec<u8>,
@@ -286,8 +157,7 @@ impl<'a> Blend<'a> {
             return Self::from_indexed(
                 Cow::Owned(bytes),
                 Some(Arc::clone(&previous.dna)),
-                Some(Arc::clone(&previous.names)),
-                Some(Arc::clone(&previous.ids)),
+                Some((Arc::clone(&previous.indexes), previous.index_revision)),
                 true,
                 blocks.len() + 8,
             );
@@ -346,23 +216,22 @@ impl<'a> Blend<'a> {
             scoped,
             owners,
             dna: Arc::clone(&previous.dna),
-            names: Arc::clone(&previous.names),
-            ids: Arc::clone(&previous.ids),
+            indexes: Arc::clone(&previous.indexes),
+            index_revision: previous.index_revision,
             evaluation: previous.evaluation,
             root_bound: previous.root_bound.clone(),
         })
     }
 
     fn index(bytes: Cow<'a, [u8]>, pre_dna: Option<Arc<Dna>>) -> Result<Self> {
-        Self::from_indexed(bytes, pre_dna, None, None, false, 16)
+        Self::from_indexed(bytes, pre_dna, None, false, 16)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn from_indexed(
         bytes: Cow<'a, [u8]>,
         mut pre_dna: Option<Arc<Dna>>,
-        names: Option<Arc<NameIndex>>,
-        ids: Option<Arc<IdIndex>>,
+        indexes: Option<(Arc<Mutex<Indexes>>, u64)>,
         trusted: bool,
         reserve_hint: usize,
     ) -> Result<Self> {
@@ -459,6 +328,7 @@ impl<'a> Blend<'a> {
                 }
             }
         }
+        let (indexes, index_revision) = indexes.unwrap_or_default();
         Ok(Self {
             header,
             bytes,
@@ -468,8 +338,8 @@ impl<'a> Blend<'a> {
             scoped,
             owners,
             dna,
-            names: names.unwrap_or_default(),
-            ids: ids.unwrap_or_default(),
+            indexes,
+            index_revision,
             evaluation: crate::scene::InstanceMode::Render,
             root_bound: None,
         })
@@ -506,31 +376,95 @@ impl<'a> Blend<'a> {
     pub fn dna_arc(&self) -> Arc<Dna> {
         Arc::clone(&self.dna)
     }
+    fn indexes(&self) -> MutexGuard<'_, Indexes> {
+        let mut state = self.indexes.lock().unwrap_or_else(|e| e.into_inner());
+        if state.revision != self.index_revision {
+            *state = Indexes { revision: self.index_revision, ..Indexes::default() };
+        }
+        state
+    }
+
     /// First free datablock name for `code`, from the shared name index.
     pub fn unique_name(&self, code: &str, name: &str, max: usize) -> Option<String> {
-        self.names.unique_name(self, code, name, max)
+        let key: [u8; 2] = code.as_bytes().try_into().ok()?;
+        let mut state = self.indexes();
+        let Indexes { ids, names, hints, .. } = &mut *state;
+        let used = names.entry(key).or_insert_with(|| {
+            let code = [key[0], key[1], 0, 0];
+            ids.entry(code).or_insert_with(|| self.scan_olds(code)).iter()
+                .filter_map(|&old| self.get(old))
+                .filter(|value| value.ty() != "ID" && value.ptr("id.lib") == 0)
+                .map(|value| value.id_name().to_owned())
+                .collect()
+        });
+        if !used.contains(name) {
+            return Some(name.to_owned());
+        }
+        let stem = name.rsplit_once('.')
+            .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            .map_or(name, |(s, _)| s);
+        let hint = hints.entry((key, stem.to_owned()));
+        let limit = used.len() + 1;
+        let start = match &hint {
+            Entry::Occupied(hint) => *hint.get(),
+            Entry::Vacant(_) => 1,
+        };
+        for i in start.clamp(1, limit)..=limit {
+            let suffix = format!(".{i:03}");
+            let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
+            let candidate = format!("{}{suffix}", &stem[..end]);
+            if !used.contains(&candidate) {
+                hint.insert_entry(i + 1);
+                return Some(candidate);
+            }
+        }
+        None
     }
+
     pub fn reset_indexes(&self) {
-        self.names.reset();
-        self.ids.reset();
+        *self.indexes() = Indexes { revision: self.index_revision, ..Indexes::default() };
     }
-    pub fn note_id_added(&self, code: [u8; 4], old: u64, name: &str) {
-        if let Ok(code) = std::str::from_utf8(&code[..2]) {
-            self.names.add(code, name);
+
+    pub fn update_id_indexes(&mut self, edits: Vec<IdIndexEdit>) {
+        if edits.is_empty() {
+            return;
         }
-        self.ids.insert(code, old);
-    }
-    pub fn note_id_removed(&self, code: [u8; 4], old: u64, name: &str) {
-        if let Ok(code) = std::str::from_utf8(&code[..2]) {
-            self.names.remove(code, name);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let revision = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.indexes();
+        for edit in edits {
+            match edit {
+                IdIndexEdit::Add(code, old, name) => {
+                    if let Some(list) = state.ids.get_mut(&code) {
+                        list.push(old);
+                    }
+                    if let Some(name) = name
+                        && let Some(names) = state.names.get_mut(&[code[0], code[1]])
+                    {
+                        names.insert(name);
+                    }
+                }
+                IdIndexEdit::Remove(code, old, name) => {
+                    if let Some(list) = state.ids.get_mut(&code) {
+                        list.retain(|&id| id != old);
+                    }
+                    if let Some(name) = name {
+                        state.remove_name([code[0], code[1]], &name);
+                    }
+                }
+                IdIndexEdit::Rename(code, old, new) => {
+                    let key = [code[0], code[1]];
+                    state.remove_name(key, &old);
+                    if let Some(names) = state.names.get_mut(&key) {
+                        names.insert(new);
+                    }
+                }
+                IdIndexEdit::Reset => *state = Indexes::default(),
+            }
         }
-        self.ids.remove(code, old);
-    }
-    pub fn note_id_renamed(&self, code: [u8; 4], old_name: &str, new_name: &str) {
-        if let Ok(code) = std::str::from_utf8(&code[..2]) {
-            self.names.remove(code, old_name);
-            self.names.add(code, new_name);
-        }
+        state.revision = revision;
+        drop(state);
+        self.index_revision = revision;
     }
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
@@ -612,18 +546,8 @@ impl<'a> Blend<'a> {
         }
         Ok(())
     }
-    fn id_olds(&self, key: [u8; 4]) -> Vec<u64> {
-        if let Some(list) = self.ids.get(key) {
-            return list;
-        }
-        let mut list = Vec::new();
-        for block in &self.blocks {
-            if block.code == key {
-                list.push(block.old);
-            }
-        }
-        self.ids.put(key, list.clone());
-        list
+    fn scan_olds(&self, key: [u8; 4]) -> Vec<u64> {
+        self.blocks.iter().filter(|block| block.code == key).map(|block| block.old).collect()
     }
     /// Iterate ID blocks, e.g. `ids("OB")`. Embedded IDs reside in DATA blocks.
     pub fn ids(&self, code: &str) -> impl Iterator<Item = Value<'_>> {
@@ -634,7 +558,11 @@ impl<'a> Blend<'a> {
         {
             dst.copy_from_slice(code.as_bytes())
         }
-        let olds: Vec<u64> = if valid { self.id_olds(key) } else { Vec::new() };
+        let olds = if valid {
+            self.indexes().ids.entry(key).or_insert_with(|| self.scan_olds(key)).clone()
+        } else {
+            Vec::new()
+        };
         olds.into_iter().filter_map(move |old| self.get(old))
     }
     pub fn get(&self, old: u64) -> Option<Value<'_>> {
@@ -676,7 +604,7 @@ impl Blend<'static> {
     pub(crate) fn from_writer(bytes: Vec<u8>, dna: Arc<Dna>, block_count: usize) -> Result<Self> {
         // The emitter generated both the BHeads and their records from this
         // exact schema; only the address indexes still need to be built.
-        Self::from_indexed(Cow::Owned(bytes), Some(dna), None, None, true, block_count)
+        Self::from_indexed(Cow::Owned(bytes), Some(dna), None, true, block_count)
     }
 
     /// Stream from a file or buffered source, retaining only the decoded

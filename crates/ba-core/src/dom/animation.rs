@@ -10,6 +10,14 @@ use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, unique_nam
 use ba_blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
+#[path = "animation_author.rs"]
+pub(super) mod author;
+#[path = "animation_bake.rs"]
+mod bake;
+mod bvh;
+mod apimesh;
+mod pose_action;
+
 const DEFAULT_FRAME_START: f32 = -1_048_574.0;
 const DEFAULT_FRAME_END: f32 = 1_048_574.0;
 
@@ -25,6 +33,7 @@ struct KeyData {
     f1: u8,
     f2: u8,
     f3: u8,
+    key_type: u8,
     easing: u8,
     back: f32,
     amplitude: f32,
@@ -44,14 +53,15 @@ impl KeyData {
             f1: 1,
             f2: 1,
             f3: 1,
+            key_type: 0,
             easing: 0,
-            back: 0.0,
-            amplitude: 0.0,
-            period: 0.0,
+            back: 1.70158,
+            amplitude: 0.8,
+            period: 4.1,
         }
     }
 
-    fn from_keyframe(key: &ba_blend::rig::Keyframe) -> Self {
+    fn from_keyframe(key: &ba_blend::rig::Keyframe, point: Option<Value<'_>>) -> Self {
         Self {
             frame: key.frame,
             value: key.value,
@@ -60,9 +70,10 @@ impl KeyData {
             interpolation: key.interpolation,
             handle_left_type: key.handle_left_type,
             handle_right_type: key.handle_right_type,
-            f1: 1,
-            f2: 1,
-            f3: 1,
+            f1: point.map_or(1, |p| p.int("f1") as u8),
+            f2: point.map_or(1, |p| p.int("f2") as u8),
+            f3: point.map_or(1, |p| p.int("f3") as u8),
+            key_type: point.map_or(0, |p| p.int("hide") as u8),
             easing: key.easing,
             back: key.back,
             amplitude: key.amplitude,
@@ -105,6 +116,7 @@ struct AnimOwner {
     action_old: u64,
     slot_handle: i32,
     action_path: String,
+    bind_datablock: bool,
 }
 
 #[derive(Clone)]
@@ -313,6 +325,11 @@ struct FieldOffset {
     size: usize,
 }
 
+fn decoded_keys<'a>(raw: Option<Value<'a>>, curve: &'a ba_blend::rig::FCurve) -> impl Iterator<Item = KeyData> + 'a {
+    let mut points = raw.into_iter().flat_map(|v| v.array("bezt"));
+    curve.keyframes.iter().map(move |key| KeyData::from_keyframe(key, points.next()))
+}
+
 struct BezLayout {
     size: usize,
     vec: FieldOffset,
@@ -322,6 +339,7 @@ struct BezLayout {
     f1: Option<FieldOffset>,
     f2: Option<FieldOffset>,
     f3: Option<FieldOffset>,
+    key_type: Option<FieldOffset>,
     easing: Option<FieldOffset>,
     back: Option<FieldOffset>,
     amplitude: Option<FieldOffset>,
@@ -355,6 +373,7 @@ fn bez_layout(file: &Blend<'_>) -> Result<BezLayout> {
         f1: get("f1"),
         f2: get("f2"),
         f3: get("f3"),
+        key_type: get("hide"),
         easing: get("easing"),
         back: get("back"),
         amplitude: get("amplitude"),
@@ -563,6 +582,7 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
         put_optional_uint(bytes, base, layout.f1, u64::from(key.f1), endian)?;
         put_optional_uint(bytes, base, layout.f2, u64::from(key.f2), endian)?;
         put_optional_uint(bytes, base, layout.f3, u64::from(key.f3), endian)?;
+        put_optional_uint(bytes, base, layout.key_type, u64::from(key.key_type), endian)?;
         put_optional_uint(bytes, base, layout.easing, u64::from(key.easing), endian)?;
         if let Some(field) = layout.back {
             put_f32(bytes, base + field.offset, key.back, endian)?;
@@ -577,6 +597,16 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
     Ok(block)
 }
 
+fn render_curve_flags(path: &str) -> i64 {
+    const INTEGER: i64 = 1 << 11;
+    const DISCRETE: i64 = 1 << 12;
+    match path {
+        "render.motion_blur_position" => INTEGER | DISCRETE,
+        "cycles.samples" => INTEGER,
+        _ => 0,
+    }
+}
+
 fn create_fcurve(
     e: &mut Edit<'_>,
     namespace_owner: u64,
@@ -585,14 +615,14 @@ fn create_fcurve(
     keys: &[KeyData],
 ) -> Result<NewCurve> {
     let path_field = fcurve_path_field(e.file)?;
-    let bezt = create_bezts(e, namespace_owner, keys)?;
+    let bezt_old = if keys.is_empty() { 0 } else { create_bezts(e, namespace_owner, keys)?.old };
     let curve = e.add(namespace_owner, "FCurve", 1)?;
     let path_old = write_text_field(e, namespace_owner, curve, "FCurve", path_field, path)?;
-    e.ptr(curve, "bezt", bezt.old)?;
+    e.ptr(curve, "bezt", bezt_old)?;
     e.int(curve, "totvert", keys.len() as i64)?;
     e.int(curve, "array_index", i64::from(array_index))?;
     if has_field(e.file, "FCurve", "flag") {
-        e.int(curve, "flag", 7)?;
+        e.int(curve, "flag", 7 | render_curve_flags(path))?;
     }
     if has_field(e.file, "FCurve", "auto_smoothing") {
         e.int(curve, "auto_smoothing", 1)?;
@@ -600,7 +630,7 @@ fn create_fcurve(
     Ok(NewCurve {
         key: curve,
         path_old,
-        bezt_old: bezt.old,
+        bezt_old,
     })
 }
 
@@ -645,6 +675,12 @@ fn upsert_curve(
         let mut curve = container.curves[index].clone();
         insert_key(&mut curve.keys, frame, value);
         update_fcurve(e, container.namespace_owner, &mut curve)?;
+        let flags = render_curve_flags(path);
+        if flags != 0 {
+            let key = Key::data(container.namespace_owner, curve.addr);
+            let old = e.value(key)?.int("flag");
+            e.int(key, "flag", old | flags)?;
+        }
         container.curves[index] = curve;
     } else {
         let keys = vec![KeyData::new(frame, value)];
@@ -672,12 +708,21 @@ fn upsert_curve_keys(
     path: &str,
     array_index: i32,
     keys: &[(f32, f32)],
+    discrete: bool,
 ) -> Result<()> {
-    // BEZT_IPO_LIN: a sampled motion is not eased between its samples.
-    let linear = |&(frame, value): &(f32, f32)| KeyData {
-        interpolation: 1,
+    insert_curve_keys(e, container, path, array_index, keys.iter().map(|&(frame, value)| KeyData {
+        interpolation: u8::from(!discrete),
         ..KeyData::new(frame, value)
-    };
+    }).collect())
+}
+
+fn insert_curve_keys(
+    e: &mut Edit<'_>,
+    container: &mut Container,
+    path: &str,
+    array_index: i32,
+    keys: Vec<KeyData>,
+) -> Result<()> {
     if let Some(index) = container
         .curves
         .iter()
@@ -686,13 +731,12 @@ fn upsert_curve_keys(
         let mut curve = container.curves[index].clone();
         curve
             .keys
-            .retain(|old| !keys.iter().any(|(frame, _)| *frame == old.frame));
-        curve.keys.extend(keys.iter().map(linear));
+            .retain(|old| !keys.iter().any(|key| key.frame == old.frame));
+        curve.keys.extend(keys);
         curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
         update_fcurve(e, container.namespace_owner, &mut curve)?;
         container.curves[index] = curve;
     } else {
-        let keys: Vec<KeyData> = keys.iter().map(linear).collect();
         let curve = create_fcurve(e, container.namespace_owner, path, array_index, &keys)?;
         if !container.layered {
             e.push(container.owner_key, "curves", curve.key)?;
@@ -800,15 +844,9 @@ fn delete_curve_children(e: &mut Edit<'_>, namespace_owner: u64, key: Key) -> Re
     if fpt != 0 {
         let _ = e.delete(Key::data(namespace_owner, fpt));
     }
-    let modifiers: Vec<(u64, u64)> = value
-        .list("modifiers")
-        .map(|modifier| (modifier.old(), modifier.ptr("data")))
-        .collect();
-    for (modifier_old, data_old) in modifiers {
-        if data_old != 0 {
-            let _ = e.delete(Key::data(namespace_owner, data_old));
-        }
-        let _ = e.delete(Key::data(namespace_owner, modifier_old));
+    let modifiers: Vec<_> = value.list("modifiers").map(Value::old).collect();
+    for modifier_old in modifiers {
+        author::delete_modifier(e, Key::data(namespace_owner, modifier_old))?;
     }
     Ok(())
 }
@@ -921,7 +959,7 @@ fn curve_spec_from_file(
         bezt_old,
         path: curve.rna_path.clone(),
         array_index: curve.array_index,
-        keys: curve.keyframes.iter().map(KeyData::from_keyframe).collect(),
+        keys: decoded_keys(action_value.get(curve.old), curve).collect(),
     }
 }
 
@@ -1107,6 +1145,38 @@ fn join_rna_path(prefix: &str, path: &str) -> String {
     }
 }
 
+pub(super) fn object_child_animation_path(owner: Value<'_>, child: Value<'_>) -> Option<String> {
+    if owner.ty() != "Object" {
+        return None;
+    }
+    match child.ty() {
+        "RigidBodyOb" if owner.ptr("rigidbody_object") == child.old() => return Some("rigid_body".into()),
+        "RigidBodyCon" if owner.ptr("rigidbody_constraint") == child.old() => return Some("rigid_body_constraint".into()),
+        "PartDeflect" if owner.ptr("pd") == child.old() => return Some("field".into()),
+        _ => {}
+    }
+    let item = |list: &str, name: &str| format!("{list}[\"{}\"]", escape_rna_name(name));
+    if matches!(child.ty(), "GreasePencilDashModifierSegment" | "GreasePencilTimeModifierSegment") {
+        let modifier = owner.list("modifiers").find(|m| m.ptr("segments_array") == child.old())?;
+        return Some(format!("{}.{}", item("modifiers", modifier.string("modifier.name")),
+            item("segments", child.string("name"))));
+    }
+    if child.ty().ends_with("ModifierData") {
+        return owner.list("modifiers").find(|m| m.old() == child.old())
+            .map(|m| item("modifiers", m.string("modifier.name")));
+    }
+    if child.ty() != "bConstraint" {
+        return None;
+    }
+    let name = item("constraints", child.string("name"));
+    if owner.list("constraints").any(|c| c.old() == child.old()) {
+        return Some(name);
+    }
+    let bone = owner.follow("pose")?.list("chanbase")
+        .find(|bone| bone.list("constraints").any(|c| c.old() == child.old()))?;
+    Some(format!("{}.{}", item("pose.bones", bone.string("name")), name))
+}
+
 impl NativeEngine {
     fn animation_owner(&self, h: Handle, path: &str) -> Result<AnimOwner> {
         let value = self.value(h)?;
@@ -1152,6 +1222,18 @@ impl NativeEngine {
                     &action_path,
                 );
             }
+        } else if let Some((scene, prefix)) = file.get(h.key.owner).and_then(|owner| {
+            super::nested::vse::animation_path(owner, value).map(|prefix| (owner, prefix))
+        }) {
+            target = scene;
+            action_path = join_rna_path(&prefix, &action_path);
+        } else if matches!(ty, "bConstraint" | "RigidBodyOb" | "RigidBodyCon"
+            | "GreasePencilDashModifierSegment" | "GreasePencilTimeModifierSegment") || ty.ends_with("ModifierData") {
+            target = file.get(h.key.owner).filter(|owner| owner.ty() == "Object")
+                .ok_or_else(|| ShimError::missing("no object owning this animated property"))?;
+            let prefix = object_child_animation_path(target, value)
+                .ok_or_else(|| ShimError::missing("property owner is no longer on this object"))?;
+            action_path = join_rna_path(&prefix, &action_path);
         } else if ty == "KeyBlock" {
             let key = file
                 .get(h.key.owner)
@@ -1321,6 +1403,7 @@ impl NativeEngine {
             action_old,
             slot_handle,
             action_path,
+            bind_datablock: true,
         })
     }
 
@@ -1638,6 +1721,10 @@ impl NativeEngine {
         self.writable(h)?;
         self.check_driven(h, path)?;
         let frame = self.frame_f32(frame)?;
+        if self.value(h)?.ty() == "NlaStrip" {
+            if !matches!(index, -1 | 0) { return Err(ShimError::range("NLA control is scalar")); }
+            return self.nla_control_key(h, path, frame);
+        }
         let targets = self.read_property_components(h, path, index)?;
         let owner = self.animation_owner(h, path)?;
         let action_path = owner.action_path.clone();
@@ -1648,10 +1735,12 @@ impl NativeEngine {
             }
             finalize_container(e, &container)?;
             Ok(())
-        })
+        })?;
+        self.acknowledge_animated_write(h, path, index);
+        Ok(())
     }
 
-    /// Key a property at many frames in one edit, with linear interpolation.
+    /// Key a property at many frames in one edit, holding boolean values and interpolating numbers.
     /// Each entry is a frame and every component of the property there;
     /// frames rise strictly.
     pub fn keyframes_insert(
@@ -1689,6 +1778,7 @@ impl NativeEngine {
         if frames.is_empty() {
             return Ok(());
         }
+        let discrete = self.get_json(h, path).is_ok_and(|value| value.is_boolean());
         let owner = self.animation_owner(h, path)?;
         let action_path = owner.action_path.clone();
         let components: Vec<Vec<(f32, f32)>> = (0..width)
@@ -1703,12 +1793,52 @@ impl NativeEngine {
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
             for (array_index, keys) in components.iter().enumerate() {
-                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys)?;
+                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys, discrete)?;
             }
             finalize_container(e, &container)?;
             Ok(())
         })
     }
+    /// Insert cubic Hermite vector keys with derivatives per frame.
+    pub fn cubic_vector_keys(
+        &mut self,
+        h: Handle,
+        path: &str,
+        keys: &[(f32, [[f32; 3]; 3])],
+    ) -> Result<()> {
+        self.writable(h)?;
+        self.check_driven(h, path)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || keys.iter().any(|(frame, values)| !frame.is_finite() || values.iter().flatten().any(|v| !v.is_finite()))
+            || self.property_values(h, path)?.len() != 3
+        {
+            return Err(ShimError::value("invalid cubic vector keys"));
+        }
+        let owner = self.animation_owner(h, path)?;
+        let action_path = owner.action_path.clone();
+        self.edit(move |e| {
+            let mut container = prepared_container(e, &owner)?;
+            for axis in 0..3 {
+                let component = keys.iter().enumerate().map(|(i, &(frame, [incoming, value, outgoing]))| {
+                    let left = (frame - keys[i.saturating_sub(1)].0) / 3.;
+                    let right = (keys[(i + 1).min(keys.len() - 1)].0 - frame) / 3.;
+                    KeyData {
+                        handle_left: [frame - left, value[axis] - incoming[axis] * left],
+                        handle_right: [frame + right, value[axis] + outgoing[axis] * right],
+                        handle_left_type: 0,
+                        handle_right_type: 0,
+                        ..KeyData::new(frame, value[axis])
+                    }
+                }).collect();
+                insert_curve_keys(e, &mut container, &action_path, axis as i32, component)?;
+            }
+            finalize_container(e, &container)
+        })
+    }
+
     /// Key multiple properties on the same owner at a single frame in ONE `Edit` pass.
     pub fn keyframes_insert_frame_batch(
         &mut self,
@@ -1822,10 +1952,9 @@ impl NativeEngine {
         let array_index = index.max(0);
         self.writable(action)?;
         let mut owner = self.animation_owner(datablock, path)?;
-        let bind_datablock = owner.action_old == action.old();
+        owner.bind_datablock = owner.action_old == action.old();
         owner.action_old = action.old();
-        if !bind_datablock {
-            owner.adt_old = 0;
+        if !owner.bind_datablock {
             owner.slot_handle = 0;
         } else {
             self.writable(datablock)?;
@@ -1833,23 +1962,7 @@ impl NativeEngine {
         let action_path = owner.action_path.clone();
         let action_owner = action.old();
         let curve_old = self.edit(move |e| {
-            let mut container = if bind_datablock {
-                prepared_container(e, &owner)?
-            } else {
-                let temp = owner;
-                // Do not bind datablock.adt when datablock plays another action: prepare container on action directly.
-                let saved_target = temp.target_key;
-                let saved_adt = e.value(saved_target).map(|v| v.ptr("adt")).unwrap_or(0);
-                let c = prepared_container(e, &temp)?;
-                if saved_adt == 0
-                    && let Ok(now_adt) = e.value(saved_target).map(|v| v.ptr("adt"))
-                    && now_adt != 0
-                {
-                    let _ = e.ptr(saved_target, "adt", 0);
-                    let _ = e.delete(Key::data(temp.namespace_owner, now_adt));
-                }
-                c
-            };
+            let mut container = prepared_container(e, &owner)?;
             if let Some(found) = container
                 .curves
                 .iter()
@@ -1857,25 +1970,9 @@ impl NativeEngine {
             {
                 return Ok(found.addr);
             }
-            let path_field = fcurve_path_field(e.file)?;
-            let curve = e.add(container.namespace_owner, "FCurve", 1)?;
-            let path_old = write_text_field(
-                e,
-                container.namespace_owner,
-                curve,
-                "FCurve",
-                path_field,
-                &action_path,
-            )?;
-            e.ptr(curve, "bezt", 0)?;
-            e.int(curve, "totvert", 0)?;
-            e.int(curve, "array_index", i64::from(array_index))?;
-            if has_field(e.file, "FCurve", "flag") {
-                e.int(curve, "flag", 7)?;
-            }
-            if has_field(e.file, "FCurve", "auto_smoothing") {
-                e.int(curve, "auto_smoothing", 1)?;
-            }
+            let new = create_fcurve(e, container.namespace_owner, &action_path, array_index, &[])?;
+            let curve = new.key;
+            let path_old = new.path_old;
             if !container.layered {
                 e.push(container.owner_key, "curves", curve)?;
             }
@@ -1898,7 +1995,7 @@ impl NativeEngine {
         if v.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
-        Ok(usize::try_from(v.int("totvert").max(0)).unwrap_or(0))
+        Ok(if v.ptr("fpt") != 0 { 0 } else { usize::try_from(v.int("totvert").max(0)).unwrap_or(0) })
     }
 
     pub fn fcurve_keyframe_points_add(&mut self, curve: Handle, count: usize) -> Result<()> {
@@ -1907,6 +2004,7 @@ impl NativeEngine {
             return Err(ShimError::invalid("expected an FCurve"));
         }
         self.writable(curve)?;
+        if v.ptr("fpt") != 0 { return Err(ShimError::value("cannot add keys to a sampled F-Curve")); }
         if count == 0 {
             return Ok(());
         }
@@ -2074,14 +2172,11 @@ impl NativeEngine {
         }
         self.writable(curve)?;
         let total = usize::try_from(v.int("totvert").max(0)).unwrap_or(0);
-        if total <= 1 {
-            return Ok(());
-        }
         let bezt_old = v.ptr("bezt");
-        if bezt_old == 0 {
+        let owner = curve.owner();
+        if total <= 1 || bezt_old == 0 {
             return Ok(());
         }
-        let owner = curve.owner();
         let bezt_key = Key::data(owner, bezt_old);
         self.edit(move |e| {
             let layout = bez_layout(e.file)?;
@@ -2128,7 +2223,9 @@ impl NativeEngine {
                 }
             }
             Ok(())
-        })
+        })?;
+        // Blender tags the Action, not just the edited F-Curve, for animation evaluation.
+        Ok(())
     }
 }
 
@@ -2226,8 +2323,12 @@ fn simple_property_values(file: &Blend<'_>, value: Value<'_>, path: &str) -> Opt
         return None;
     }
     let ty = value.ty();
-    if ty == "Scene" && path == "render.compositor_device" {
-        return read_field_floats(file, value, "r.compositor_device");
+    if ty == "Scene" {
+        match path {
+            "render.compositor_device" => return read_field_floats(file, value, "r.compositor_device"),
+            "render.motion_blur_position" => return read_field_floats(file, value, "r.motion_blur_position"),
+            _ => {}
+        }
     }
     if ty == "Object" {
         match path {
@@ -2323,6 +2424,7 @@ fn attach_adt(
     action_old: u64,
     slot_handle: i32,
 ) -> Result<()> {
+    if !owner.bind_datablock { return Ok(()); }
     let new_adt = owner.adt_old == 0;
     let adt_key = if owner.adt_old != 0 {
         Key::data(owner.namespace_owner, owner.adt_old)
@@ -2331,6 +2433,11 @@ fn attach_adt(
         e.ptr(owner.target_key, "adt", adt.old)?;
         adt
     };
+    let previous = if new_adt { 0 } else { read_edit_ptr(e, adt_key, "action")? };
+    if previous != action_old {
+        author::action_users(e, previous, -1)?;
+        author::action_users(e, action_old, 1)?;
+    }
     e.ptr(adt_key, "action", action_old)?;
     let slot_field = if has_field(e.file, "AnimData", "slot_handle") {
         "slot_handle"
@@ -2343,16 +2450,12 @@ fn attach_adt(
     if new_adt && has_field(e.file, "AnimData", "act_influence") {
         e.floats(adt_key, "act_influence", &[1.0])?;
     }
-    if has_field(e.file, "AnimData", "slot_name") {
-        let slot_name = format!("{}{}", owner.code, owner.owner_name);
-        let _ = write_text_field(
-            e,
-            owner.namespace_owner,
-            adt_key,
-            "AnimData",
-            "slot_name",
-            &slot_name,
-        );
+    let identifier_field = ["last_slot_identifier", "slot_name"].into_iter().find(|f| has_field(e.file, "AnimData", f));
+    if slot_handle != 0 && let Some(field) = identifier_field {
+        let slot_name = e.file.get(action_old).and_then(|action| action.pointers("slot_array")
+            .filter_map(|old| action.get(old)).find(|slot| slot.int("handle") == i64::from(slot_handle)))
+            .map_or_else(|| format!("{}{}", owner.code, owner.owner_name), |s| s.string(slot_name_field(s.file())).to_owned());
+        write_text_field(e, owner.namespace_owner, adt_key, "AnimData", field, &slot_name)?;
     }
     Ok(())
 }
@@ -2857,6 +2960,104 @@ mod tests {
     }
 
     #[test]
+    fn parity_animation_authored_slots_modifiers_and_collection_round_trip() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Probe", None)?;
+        let action = engine.create(Kind::Action, "Shared")?;
+        let other = engine.action_slot_new(action, "OBJECT", "Other")?;
+        let slot = engine.action_slot_new(action, "OBJECT", "Probe")?;
+        let layer = engine.action_layer_new(action, "Layer")?;
+        let strip = engine.action_strip_new(layer, "KEYFRAME")?;
+        let a = engine.action_channelbag(strip, other, true)?.unwrap();
+        let b = engine.action_channelbag(strip, slot, true)?.unwrap();
+        let first = engine.action_channelbag_fcurve_new(a, "location", 0)?;
+        let second = engine.action_channelbag_fcurve_new(b, "location", 0)?;
+        engine.fcurve_insert_key(first, 5., 25.)?;
+        engine.fcurve_insert_key(second, 5., 1.)?;
+        engine.fcurve_point_set(second, 0, "type", &json!("EXTREME"))?;
+        engine.fcurve_point_set(second, 0, "select_control_point", &json!(false))?;
+        engine.fcurve_insert_key(second, 15., 2.)?;
+        let modifier = engine.fmodifier_new(second, "GENERATOR")?;
+        engine.set_json(modifier, "coefficients", json!([2., 0.66]))?;
+        let adt = engine.animation_data_create(object)?;
+        engine.action_binding_set(adt, Some(action), false)?;
+        assert_eq!(engine.action_binding_get(adt, true)?, Some(slot));
+        let arm = engine.create(Kind::Armature, "Rig")?;
+        let joint = engine.create_bone(arm, "Joint", [0., 0., 0.], [0., 1., 0.], None)?;
+        let root = engine.bone_collection_new(arm, "Root", None)?;
+        let child = engine.bone_collection_new(arm, "Controls", Some(root))?;
+        assert!(engine.bone_collection_assign(child, joint, true)?);
+        engine.frame_set(10)?;
+        let mut reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let object = reopened.find(Kind::Object, "Probe")?;
+        let adt = reopened.ptr(object, "animation_data")?.unwrap();
+        let slot = reopened.action_binding_get(adt, true)?.unwrap();
+        assert_eq!(reopened.get_json(slot, "identifier")?, json!("OBProbe"));
+        let action = reopened.find(Kind::Action, "Shared")?;
+        let layer = reopened.collection_items(action, "layers")?[0];
+        let strip = reopened.collection_items(layer, "strips")?[0];
+        let bag = reopened.action_channelbag(strip, slot, false)?.unwrap();
+        let curve = reopened.collection_items(bag, "fcurves")?[0];
+        assert_eq!(reopened.fcurve_point_get(curve, 0, "type")?, json!("EXTREME"));
+        assert_eq!(reopened.fcurve_point_get(curve, 0, "select_control_point")?, json!(false));
+        for (frame, value) in [(5., 5.30), (15., 11.90)] {
+            assert!((reopened.fcurve_evaluate(curve, frame)? - value).abs() < 2e-5);
+            reopened.frame_set(frame as i32)?;
+            let matrix = reopened.get_json(object, "matrix_world")?;
+            assert!((matrix[12].as_f64().unwrap() - f64::from(value)).abs() < 2e-5);
+        }
+        let arm = reopened.find(Kind::Armature, "Rig")?;
+        let roots = reopened.bone_collection_items(arm, "collections")?;
+        let children = reopened.bone_collection_items(roots[0], "children")?;
+        assert_eq!(reopened.bone_collection_parent(children[0])?, Some(roots[0]));
+        let bones = reopened.bone_collection_items(children[0], "bones")?;
+        assert_eq!(bones, vec![reopened.find_bone(arm, "Joint")?]);
+        let other = reopened.collection_items(action, "slots")?[0];
+        reopened.action_slot_remove(action, other)?;
+        assert!(reopened.action_channelbag(strip, other, false).is_err());
+        assert_eq!(reopened.action_channelbag(strip, slot, false)?, Some(bag));
+        reopened.action_strip_remove(layer, strip)?;
+        assert!(reopened.value(curve).is_err());
+        let replacement = reopened.action_strip_new(layer, "KEYFRAME")?;
+        assert!(reopened.action_channelbag(replacement, slot, true)?.is_some());
+        reopened.action_layer_remove(action, layer)?;
+        assert!(reopened.value(replacement).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parity_animation_authored_nla_controls_survive_reopen() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let a = engine.create_object("Influence", None)?;
+        let b = engine.create_object("Timing", None)?;
+        engine.keyframes_insert(a, "location", &[(1., vec![3., 0., 0.]), (19., vec![12., 0., 0.])])?;
+        let adt = engine.ptr(a, "animation_data")?.unwrap();
+        let action = engine.action_binding_get(adt, false)?.unwrap();
+        engine.action_binding_set(adt, None, false)?;
+        for (object, path, range) in [(a, "influence", [0.1, 1.]), (b, "strip_time", [19., 1.])] {
+            let adt = engine.animation_data_create(object)?;
+            let track = engine.nla_track_new(adt, None)?;
+            let clip = engine.nla_strip_new(track, "Clip", 1, action)?;
+            for (frame, value) in [1.0, 19.0].into_iter().zip(range) {
+                engine.set_json(clip, path, json!(value))?;
+                engine.keyframe_insert(clip, path, -1, Some(frame))?;
+            }
+        }
+        engine.frame_set(10)?;
+        let mut reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let influence = reopened.find(Kind::Object, "Influence")?;
+        let timing = reopened.find(Kind::Object, "Timing")?;
+        for (frame, x, y) in [(5, 1.06790, 10.86420), (15, 8.86420, 4.13580)] {
+            reopened.frame_set(frame)?;
+            let x_out = reopened.get_json(influence, "matrix_world")?[12].as_f64().unwrap();
+            let y_out = reopened.get_json(timing, "matrix_world")?[12].as_f64().unwrap();
+            assert!((x_out - x).abs() < 2e-5, "influence at {frame}: {x_out}");
+            assert!((y_out - y).abs() < 2e-5, "strip time at {frame}: {y_out}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn layered_keyframes_insert_update_and_evaluate_bsg1() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let object = engine.create_object("Cube", None)?;
@@ -3208,9 +3409,13 @@ mod tests {
         let modifier = engine.create_modifier(object, "SUBSURF", "Subsurf")?;
         engine.set_json(modifier, "levels", json!(2))?;
         engine.keyframe_insert(object, "modifiers[\"Subsurf\"].levels", -1, Some(1.0))?;
+        engine.set_json(modifier, "levels", json!(3))?;
+        engine.keyframe_insert(modifier, "levels", -1, Some(7.0))?;
         let constraint = engine.create_constraint(object, "COPY_LOCATION", "Copy")?;
         engine.set_json(constraint, "influence", json!(0.5))?;
         engine.keyframe_insert(object, "constraints[\"Copy\"].influence", -1, Some(1.0))?;
+        engine.set_json(constraint, "influence", json!(0.75))?;
+        engine.keyframe_insert(constraint, "influence", -1, Some(7.0))?;
         engine.idprop_set(object, "grp", json!({"x": 3.0}))?;
         engine.keyframe_insert(object, "[\"grp\"][\"x\"]", -1, Some(1.0))?;
         engine.idprop_set(object, "a\"b", json!(4.0))?;
@@ -3236,9 +3441,18 @@ mod tests {
             .flat_map(|action| action.all_fcurves())
             .map(|curve| curve.rna_path.clone())
             .collect();
+        for (path, values) in [
+            ("modifiers[\"Subsurf\"].levels", [2., 3.]),
+            ("constraints[\"Copy\"].influence", [0.5, 0.75]),
+        ] {
+            let mut curves = actions.iter().flat_map(|action| action.all_fcurves())
+                .filter(|curve| curve.rna_path == path);
+            let curve = curves.next().expect(path);
+            assert!(curves.next().is_none(), "duplicate channel for {path}");
+            let keys: Vec<_> = curve.keyframes.iter().map(|key| (key.frame, key.value)).collect();
+            assert_eq!(keys, [(1., values[0]), (7., values[1])], "{path}");
+        }
         for expected in [
-            "modifiers[\"Subsurf\"].levels",
-            "constraints[\"Copy\"].influence",
             "[\"grp\"][\"x\"]",
             "[\"a\\\"b\"]",
             "[\"c\\\\d\"]",

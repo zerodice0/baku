@@ -4371,15 +4371,50 @@ mod cases {
     mod p_pc_51_world_instances {
         use super::super::super::*;
         use crate::blend_bridge::surface;
-        use ba_anim::{
-            action, fcurve,
-            fmodifier::{self, Noise},
-        };
-        use ba_blend::rig::{Action, AnimData, FCurve, Keyframe};
+        use ba_anim::{action, fcurve, fmodifier};
+        use ba_blend::rig::{Action, AnimData, CurveModifier, FCurve, Keyframe, ModifierData};
         use ba_scene_graph::{Entity, Scene, shader::Value};
         const TRIALS: usize = 1024;
         const RANGE: i32 = 1 << 4;
         const INFLUENCE: i32 = 1 << 5;
+        #[derive(Debug, Clone, Copy)]
+        struct Noise {
+            flag: i32,
+            influence: f32,
+            sfra: f32,
+            efra: f32,
+            blendin: f32,
+            blendout: f32,
+            size: f32,
+            strength: f32,
+            phase: f32,
+            offset: f32,
+            roughness: f32,
+            lacunarity: f32,
+            depth: i16,
+            modification: i16,
+        }
+
+        fn noise_modifier(m: &Noise, legacy: bool) -> CurveModifier {
+            CurveModifier {
+                flag: m.flag,
+                influence: m.influence,
+                range: [m.sfra, m.efra],
+                blend: [m.blendin, m.blendout],
+                data: ModifierData::Noise {
+                    size: m.size,
+                    strength: m.strength,
+                    phase: m.phase,
+                    offset: m.offset,
+                    roughness: m.roughness,
+                    lacunarity: m.lacunarity,
+                    depth: m.depth,
+                    mode: m.modification,
+                    legacy,
+                },
+            }
+        }
+
 
         fn rng(seed: usize) -> impl FnMut() -> u32 {
             let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -4603,15 +4638,14 @@ mod cases {
             // Blender's own results pin the float widths, bit for bit.
             for &(frame, base, expected, rows) in BLENDER {
                 let (frame, base) = (f32::from_bits(frame), f32::from_bits(base));
-                let stack = stack(rows);
-                let direct = fmodifier::evaluate_value(&stack, base, frame);
-                let curve = fcurve::evaluate_with(&constant(base, 0), frame, &stack);
+                let mut curve = constant(base, 0);
+                curve.modifiers = stack(rows).iter().map(|m| noise_modifier(m, false)).collect();
+                let value = fcurve::evaluate(&curve, frame);
                 if f32::from_bits(expected).is_nan() {
-                    assert!(direct.is_nan() && curve.is_err(), "{rows:?}");
+                    assert!(value.is_err(), "{rows:?}");
                     continue;
                 }
-                assert_eq!(direct.to_bits(), expected, "{rows:?}");
-                assert_eq!(curve?.to_bits(), expected);
+                assert_eq!(value?.to_bits(), expected, "{rows:?}");
             }
             let mut wrapped = 0;
             for seed in 0..TRIALS {
@@ -4643,8 +4677,10 @@ mod cases {
                 wrapped += usize::from(stack.iter().any(|m| {
                     m.size != 0. && ((time - m.offset) / m.size).abs().max(m.phase.abs()) >= 1e5
                 }));
-                let curve = constant(base, 0);
-                let native = fcurve::evaluate_with(&curve, time, &stack)?;
+                let mut curve = constant(base, 0);
+                assert_eq!(fcurve::evaluate(&curve, time)?, base);
+                curve.modifiers = stack.iter().map(|m| noise_modifier(m, false)).collect();
+                let native = fcurve::evaluate(&curve, time)?;
                 let expected = model(&stack, base, time);
                 assert!(
                     (f64::from(native) - expected).abs() <= 2e-5 * expected.abs().max(1.),
@@ -4658,14 +4694,12 @@ mod cases {
                     assert_eq!(native, base);
                 }
                 // FCURVE_MOD_OFF skips the stack; integer curves round after it.
-                assert_eq!(
-                    fcurve::evaluate_with(&constant(base, 1 << 6), time, &stack)?,
-                    base
-                );
-                let rounded = fcurve::evaluate_with(&constant(base, 1 << 11), time, &stack)?;
-                assert_eq!(rounded, (native + 0.5).floor());
+                curve.flag = 1 << 6;
                 assert_eq!(fcurve::evaluate(&curve, time)?, base);
-                // The action evaluator finds the stack by F-Curve address in the slot's channel bag.
+                curve.flag = 1 << 11;
+                assert_eq!(fcurve::evaluate(&curve, time)?, (native + 0.5).floor());
+                curve.flag = 0;
+                // Only the slot's curve owns the stack, even if other files reuse its address.
                 let animated = Action {
                     old: 0x51,
                     name: String::new(),
@@ -4711,13 +4745,11 @@ mod cases {
                 };
                 let key = ("location".to_owned(), 0);
                 let none = action::Values::new();
-                let stacks = fmodifier::Stacks::from([(curve.old, stack.clone())]);
-                let actions = [animated];
-                let with = action::evaluate_with(&data, &actions, time, &none, &stacks)?;
-                assert_eq!(with[&key], native);
-                let other = fmodifier::Stacks::from([(curve.old + 1, stack)]);
-                let without = action::evaluate_with(&data, &actions, time, &none, &other)?;
-                assert_eq!(without[&key], base);
+                let mut actions = [animated];
+                assert_eq!(action::evaluate(&data, &actions, time, &none)?[&key], native);
+                let stripped = &mut actions[0].layers[0].strips[0].channelbags[0].fcurves[0];
+                stripped.modifiers.clear();
+                assert_eq!(stripped.old, curve.old);
                 assert_eq!(action::evaluate(&data, &actions, time, &none)?[&key], base);
             }
             assert!(wrapped >= TRIALS / 4, "{wrapped}");
@@ -4741,9 +4773,18 @@ mod cases {
             (floats.map(f32::to_bits), m.flag, m.depth, m.modification)
         }
 
-        // A stack is read from the file's `FCurve`, `FModifier` and
-        // `FMod_Noise` blocks, however long the list: every entry a
-        // non-legacy Noise, or no stack at all. `fcm_noise_evaluate` then
+        fn read_noise(m: &CurveModifier) -> Option<(Noise, bool)> {
+            let ModifierData::Noise { size, strength, phase, offset, roughness, lacunarity,
+                depth, mode, legacy } = m.data else { return None };
+            Some((Noise {
+                flag: m.flag, influence: m.influence, sfra: m.range[0], efra: m.range[1],
+                blendin: m.blend[0], blendout: m.blend[1], size, strength, phase, offset,
+                roughness, lacunarity, depth, modification: mode,
+            }, legacy))
+        }
+
+        // Decode each record from its curve without dropping valid neighbors
+        // of an unsupported record. `fcm_noise_evaluate` then
         // runs `0..=depth` octaves for whatever the short holds and never
         // checks its floats: a negative depth divides zero by zero, an
         // infinite size freezes the coordinate. A value that is not finite
@@ -4837,6 +4878,7 @@ mod cases {
                         set(&mut file, CURVE, end, &modifier(i).to_le_bytes())?;
                     }
                 }
+                let mut poisoned_type = None;
                 for (i, m) in spec.iter().enumerate() {
                     let (block, settings) = (modifier(i), modifier(i) + 8);
                     let hit = |kind| poison == kind && i == at;
@@ -4849,6 +4891,7 @@ mod cases {
                     } else {
                         5
                     };
+                    if hit(3) { poisoned_type = Some(ty); }
                     set(&mut file, block, "type", &ty.to_le_bytes())?;
                     set(&mut file, block, "flag", &(m.flag as i16).to_le_bytes())?;
                     for (name, value) in [
@@ -4885,17 +4928,33 @@ mod cases {
                 }
                 let base = 6. * unit(&mut next) - 3.;
                 let time = (next() % 256) as f32 * 0.25 - 12.;
+                let old = if poison == 5 { modifier(at) } else { CURVE };
+                let decoded = file.get(old).and_then(ba_blend::rig::driver_curve);
+                if poison == 5 {
+                    assert!(decoded.is_none(), "seed {seed}: non-curve record decoded");
+                    refused += 1;
+                    continue;
+                }
+                let decoded = decoded.context("decode stored curve")?;
+                assert_eq!(decoded.array_index, index);
+                assert_eq!(decoded.modifiers.len(), count - usize::from(poisoned_type == Some(0)));
+                let mut records = decoded.modifiers.iter();
+                for (i, m) in spec.iter().enumerate() {
+                    if i == at && poisoned_type == Some(0) { continue; }
+                    let record = records.next().unwrap();
+                    if i == at && matches!(poison, 1..=3) {
+                        assert!(matches!(record.data, ModifierData::Unsupported(_)), "seed {seed}");
+                    } else {
+                        let (parsed, legacy) = read_noise(record).context("decode stored noise")?;
+                        assert_eq!(legacy, poison == 4 && i == at);
+                        assert_eq!(raw(&parsed), raw(m), "seed {seed} modifier {i}");
+                    }
+                }
+                if matches!(poison, 1..=4) { refused += 1; }
                 let mut curve = constant(base, 0);
-                curve.old = if poison == 5 { modifier(at) } else { CURVE };
-                curve.array_index = if poison == 6 { index + 1 } else { index };
-                let wanted = (count > 0 && poison == 0).then(|| spec.iter().map(raw).collect());
-                let decoded = fmodifier::noise_stack(&file, &curve);
-                let read = |s: &Vec<Noise>| s.iter().map(raw).collect::<Vec<_>>();
-                assert_eq!(
-                    decoded.as_ref().map(read),
-                    wanted,
-                    "seed {seed} poison {poison}"
-                );
+                curve.old = decoded.old;
+                curve.array_index = decoded.array_index;
+                curve.modifiers = decoded.modifiers;
                 let action = Action {
                     old: 0x51,
                     name: String::new(),
@@ -4907,40 +4966,31 @@ mod cases {
                     layers: Vec::new(),
                 };
                 let found = fmodifier::stacks(&file, [&action]);
-                assert_eq!(found.len(), usize::from(wanted.is_some()), "seed {seed}");
-                assert_eq!(found.get(&curve.old).map(read), wanted, "seed {seed}");
-                let Some(stack) = decoded else {
-                    refused += 1;
+                assert_eq!(found.is_empty(), curve.modifiers.is_empty(), "seed {seed}");
+                if poison == 4 {
+                    // Legacy is decoded above; the modern Perlin oracle is not a legacy-noise model.
                     continue;
-                };
-                let native = fmodifier::evaluate_value(&stack, base, time);
+                }
+                if matches!(poison, 1..=3) { spec.remove(at); }
                 let expected = model(&spec, base, time);
-                assert_eq!(
-                    native.is_finite(),
-                    expected.is_finite(),
-                    "seed {seed}: {:?}",
-                    spec[0]
-                );
-                let value = fcurve::evaluate_with(&curve, time, &stack);
-                if native.is_finite() {
+                let value = fcurve::evaluate(&curve, time);
+                assert_eq!(value.is_ok(), expected.is_finite(), "seed {seed}: {spec:?}");
+                // No octave at all leaves nothing to normalize.
+                if spec.iter().any(|m| m.depth < 0 &&
+                    (m.flag & RANGE == 0 || m.sfra <= time && time <= m.efra))
+                {
+                    assert!(value.is_err(), "seed {seed}");
+                }
+                if let Ok(native) = value {
                     assert!(
                         (f64::from(native) - expected).abs() <= 2e-5 * expected.abs().max(1.),
-                        "seed {seed}: {native} vs {expected} for {count} from {:?}",
-                        spec[0]
+                        "seed {seed}: {native} vs {expected} for {count} from {spec:?}"
                     );
-                    assert_eq!(value?, native);
                     finite += 1;
                     deep += usize::from(depth > 8);
                     long += usize::from(count > 1_024);
                 } else {
-                    assert!(value.is_err(), "seed {seed}");
                     invalid += 1;
-                }
-                // No octave at all leaves nothing to normalize.
-                if spec.iter().any(|m| {
-                    m.depth < 0 && !(m.flag & RANGE != 0 && !(m.sfra <= time && m.efra >= time))
-                }) {
-                    assert!(native.is_nan(), "seed {seed}");
                 }
             }
             assert!(
@@ -5636,7 +5686,9 @@ mod cases {
             const MUTED: i32 = 1 << 9;
             let (mut settled, mut declined, mut earlier, mut gated, mut muted_cycles) =
                 (0, 0, 0, 0, 0);
-            for seed in 0..8 * TRIALS {
+            // Only an actual enabled cycle uses the settled schedule now.
+            // Keep the original coverage floors over the smaller population.
+            for seed in 0..24 * TRIALS {
                 let mut next = rng(seed);
                 // The last bone is a root nothing depends on.
                 let count = 3 + next() as usize % 5;
@@ -5667,7 +5719,7 @@ mod cases {
                 };
                 let mut enabled = select(false);
                 let (cyclic, through_parent) = cycles(&parents, &select(true));
-                let ported = cycles(&parents, &enabled).0.contains(&true) || gate == 1;
+                let ported = cycles(&parents, &enabled).0.contains(&true);
                 let any_cycle = cyclic.contains(&true);
                 let checked = ported && any_cycle;
                 // 0 keeps the pose settled. 1 saves another matrix for a
@@ -5854,11 +5906,19 @@ mod cases {
                 };
                 if !ported {
                     let result = result.unwrap();
-                    assert_eq!(result, before.unwrap(), "seed {seed}");
+                    if gate == 1 {
+                        assert!(before.is_err(), "seed {seed}: raw plan lacks Floor data");
+                    } else {
+                        assert_eq!(result, before.unwrap(), "seed {seed}");
+                    }
                     for (got, expected) in result.iter().zip(direct()) {
                         assert!(close(*got, expected, 1e-4), "seed {seed}");
                     }
-                    earlier += 1;
+                    if gate == 1 {
+                        gated += 1;
+                    } else {
+                        earlier += 1;
+                    }
                     continue;
                 }
                 assert!(before.is_err(), "seed {seed}");
@@ -5879,13 +5939,7 @@ mod cases {
                     }
                 };
                 assert_eq!(variant, 0, "seed {seed}");
-                if !checked {
-                    for (got, expected) in result.iter().zip(direct()) {
-                        assert!(close(*got, expected, 1e-4), "seed {seed}");
-                    }
-                    gated += 1;
-                    continue;
-                }
+                assert!(checked, "seed {seed}: active cycle must be checked");
                 settled += 1;
                 muted_cycles += usize::from(gate == 1 && links.iter().flatten().any(|l| l.1));
                 let result: Vec<DMat4> = result.iter().map(|m| m.as_dmat4()).collect();
@@ -6658,6 +6712,9 @@ mod cases {
                 let mut pose = Pose {
                     world: rig_world,
                     bones: HashMap::new(),
+                    rest: HashMap::new(),
+                    local: HashMap::new(),
+                    special_bones: HashMap::new(),
                 };
                 let mut rests = Vec::new();
                 for (index, bone) in BONES.into_iter().enumerate() {
@@ -6668,7 +6725,10 @@ mod cases {
                     fixture.floats(bone, 0, "length", &[length])?;
                     fixture.int(bone, "flag", if relative { 1 << 23 } else { 0 })?;
                     let matrix = transform(&mut next, true);
-                    pose.bones.insert(format!("b{index}"), (matrix, length));
+                    let name = format!("b{index}");
+                    pose.bones.insert(name.clone(), (matrix, length));
+                    pose.rest.insert(name.clone(), rest);
+                    pose.local.insert(name, rest.inverse() * matrix);
                     rests.push((rest, length, relative, matrix));
                 }
                 // The lattice object: unparented, or parented to a bone.

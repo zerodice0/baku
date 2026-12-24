@@ -3,15 +3,14 @@
 use super::diag;
 use crate::{Draft, Geometry, Transform};
 use anyhow::{Context, Result, bail, ensure};
-use ba_blend::{Blend, scene::ObjectType};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn resolve_confined(draft: &Draft, raw: &str) -> Result<PathBuf> {
+pub(super) fn resolve_confined(draft: &Draft, raw: &str) -> Result<PathBuf> {
     let p = Path::new(raw);
     if let Some(root) = &draft.root {
         let base = fs::canonicalize(root)
@@ -34,11 +33,12 @@ struct ImportedMesh {
     name: String,
     positions: Vec<[f32; 3]>,
     indices: Vec<[u32; 3]>,
-    mat: ImportedMat,
+    uv: Vec<[f32; 2]>,
+    material: Option<usize>,
 }
 
-#[derive(Clone)]
 struct ImportedMat {
+    name: String,
     base_color: [f32; 4],
     metallic: f32,
     roughness: f32,
@@ -50,7 +50,8 @@ struct ImportedMat {
 impl Default for ImportedMat {
     fn default() -> Self {
         Self {
-            base_color: [0.8, 0.8, 0.8, 1.0],
+            name: "Imported Material".into(),
+            base_color: [1.; 4],
             metallic: 0.0,
             roughness: 0.5,
             emission: [0.0; 3],
@@ -60,72 +61,45 @@ impl Default for ImportedMat {
     }
 }
 
-fn load_blend(path: &Path) -> Result<Vec<ImportedMesh>> {
-    let bytes = fs::read(path).with_context(|| format!("read '{}'", path.display()))?;
-    let blend = Blend::parse(&bytes).map_err(|e| anyhow::anyhow!("parse .blend '{}': {e}", path.display()))?;
-    let mut mats: HashMap<String, ImportedMat> = HashMap::new();
-    for m in blend.materials() {
-        let mut im = ImportedMat {
-            base_color: [m.r, m.g, m.b, m.a],
-            metallic: m.metallic,
-            roughness: m.roughness,
-            ..ImportedMat::default()
-        };
-        if let Some(tree) = &m.node_tree
-            && let Some(bsdf) = tree.principled().and_then(|n| n.principled())
-        {
-            im.base_color = bsdf.base_color;
-            im.metallic = bsdf.metallic;
-            im.roughness = bsdf.roughness;
-            im.emission = [bsdf.emission_color[0], bsdf.emission_color[1], bsdf.emission_color[2]];
-            im.emission_strength = bsdf.emission_strength;
-            im.transmission = bsdf.transmission_weight;
-        }
-        mats.insert(m.name.clone(), im);
+#[derive(Clone, Copy)]
+pub(super) struct ImportPlacement {
+    pub scale: f32,
+    pub at: [f32; 3],
+}
+
+impl ImportPlacement {
+    fn from_options(p: &Value) -> Result<Self> {
+        let scale = if p["scale"].is_null() { 1. } else { super::num(&p["scale"], "import scale")? };
+        ensure!(scale.is_normal(), "error[BA302]: import scale must be nonzero");
+        let at = p.get("at").or_else(|| p.get("offset")).filter(|v| !v.is_null())
+            .map(|v| super::point(v, "import at").map(|v| v.to_array())).transpose()?.unwrap_or_default();
+        Ok(Self { scale, at })
     }
-    let meshes: HashMap<u64, _> = blend
-        .meshes()
-        .filter_map(Result::ok)
-        .map(|m| (m.old, m))
-        .collect();
-    let mut out = Vec::new();
-    for obj in blend.objects() {
-        if obj.ty != ObjectType::Mesh {
-            continue;
-        }
-        let Some(mesh) = meshes.get(&obj.data) else { continue };
-        let mat4 = Mat4::from_cols_array_2d(&obj.matrix_world);
-        let positions: Vec<[f32; 3]> = mesh
-            .positions
-            .iter()
-            .map(|&p| mat4.transform_point3(Vec3::from_array(p)).to_array())
-            .collect();
-        let flip = mat4.determinant() < 0.0;
-        let mut indices = Vec::new();
-        for w in mesh.face_offsets.windows(2) {
-            let a = w[0].max(0) as usize;
-            let b = (w[1].max(0) as usize).min(mesh.corner_verts.len());
-            if b.saturating_sub(a) < 3 { continue; }
-            let v0 = mesh.corner_verts[a] as u32;
-            for k in (a + 1)..(b - 1) {
-                let v1 = mesh.corner_verts[k] as u32;
-                let v2 = mesh.corner_verts[k + 1] as u32;
-                if (v0 as usize) < positions.len() && (v1 as usize) < positions.len() && (v2 as usize) < positions.len() {
-                    indices.push(if flip { [v0, v2, v1] } else { [v0, v1, v2] });
-                }
-            }
-        }
-        if positions.is_empty() || indices.is_empty() { continue; }
-        let mat = obj
-            .material_slots
-            .first()
-            .filter(|slot| !slot.is_empty())
-            .and_then(|slot| mats.get(&slot.name))
-            .cloned()
-            .unwrap_or_default();
-        out.push(ImportedMesh { name: obj.name.clone(), positions, indices, mat });
+
+    pub fn matrix(self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(Vec3::splat(self.scale), Quat::IDENTITY, self.at.into())
     }
-    Ok(out)
+}
+
+pub(super) fn import_name(prefix: &str, name: &str, used: &mut HashSet<String>, replace: bool) -> String {
+    let stem = format!("{prefix}{name}").replace('\0', "");
+    let stem = if stem.is_empty() { "Imported" } else { &stem };
+    let name = &stem[..stem.floor_char_boundary(stem.len().min(63))];
+    if used.insert(name.to_owned()) || replace {
+        return name.to_owned();
+    }
+    let base = stem.rsplit_once('.')
+        .filter(|(_, n)| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem, |(base, _)| base);
+    for i in 1.. {
+        let suffix = format!(".{i:03}");
+        let n = base.floor_char_boundary(base.len().min(63 - suffix.len()));
+        let candidate = format!("{}{suffix}", &base[..n]);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 fn read_le_u32(b: &[u8], off: usize) -> Option<u32> {
@@ -138,7 +112,7 @@ fn read_le_f32(b: &[u8], off: usize) -> Option<f32> {
     Some(f32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
-fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
+fn load_gltf(path: &Path, warnings: &mut Vec<String>) -> Result<(Vec<ImportedMesh>, Vec<ImportedMat>)> {
     let bytes = fs::read(path).with_context(|| format!("read '{}'", path.display()))?;
     let (root, glb_bin): (Value, Option<Vec<u8>>) = if bytes.starts_with(b"glTF") {
         ensure!(bytes.len() >= 12, "truncated GLB header");
@@ -184,6 +158,7 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
     let accessors = root["accessors"].as_array().cloned().unwrap_or_default();
     let slice_accessor = |idx: usize, expected_elem: usize| -> Option<(&[u8], usize, usize, u64)> {
         let acc = accessors.get(idx)?;
+        if !acc["sparse"].is_null() { return None; }
         let bv = views.get(acc["bufferView"].as_u64()? as usize)?;
         let buf = buffers.get(bv["buffer"].as_u64()? as usize)?;
         let boff = usize::try_from(bv["byteOffset"].as_u64().unwrap_or(0)).ok()?
@@ -207,10 +182,16 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
         Some((&buf[boff..], count, stride, comp))
     };
 
+    for (key, feature) in [("animations", "actions"), ("skins", "armatures"), ("images", "image textures and samplers")] {
+        if root[key].as_array().is_some_and(|a| !a.is_empty()) {
+            warnings.push(format!("glTF {feature} omitted by the shape mesh reader; use asset.import to retain them"));
+        }
+    }
     let mut mats = Vec::new();
     for m in root["materials"].as_array().into_iter().flatten() {
         let pbr = &m["pbrMetallicRoughness"];
         let mut im = ImportedMat::default();
+        if let Some(name) = m["name"].as_str() { im.name = name.to_owned(); }
         if let Some(bc) = pbr["baseColorFactor"].as_array().filter(|a| a.len() == 4) {
             im.base_color = [bc[0].as_f64().unwrap_or(1.0) as f32, bc[1].as_f64().unwrap_or(1.0) as f32, bc[2].as_f64().unwrap_or(1.0) as f32, bc[3].as_f64().unwrap_or(1.0) as f32];
         }
@@ -219,6 +200,16 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
         if let Some(ef) = m["emissiveFactor"].as_array().filter(|a| a.len() == 3) {
             im.emission = [ef[0].as_f64().unwrap_or(0.0) as f32, ef[1].as_f64().unwrap_or(0.0) as f32, ef[2].as_f64().unwrap_or(0.0) as f32];
             if im.emission.iter().any(|&v| v > 0.0) { im.emission_strength = 1.0; }
+        }
+        let extensions = &m["extensions"];
+        im.transmission = extensions["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap_or(0.) as f32;
+        if let Some(strength) = extensions["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64() {
+            im.emission_strength = strength as f32;
+        }
+        for extension in extensions.as_object().into_iter().flatten().map(|(name, _)| name) {
+            if !matches!(extension.as_str(), "KHR_materials_transmission" | "KHR_materials_emissive_strength") {
+                warnings.push(format!("material '{}': glTF extension {extension} omitted", im.name));
+            }
         }
         mats.push(im);
     }
@@ -260,9 +251,39 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
             let base_name = n["name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("Imported");
             let prims = m["primitives"].as_array().cloned().unwrap_or_default();
             for (pi, prim) in prims.iter().enumerate() {
-                if prim["mode"].as_u64().unwrap_or(4) != 4 { continue; }
+                if prim["mode"].as_u64().unwrap_or(4) != 4 {
+                    warnings.push(format!("glTF '{base_name}' primitive {pi}: non-triangle mesh omitted"));
+                    continue;
+                }
+                if prim["targets"].as_array().is_some_and(|targets| !targets.is_empty()) {
+                    warnings.push(format!("glTF '{base_name}' primitive {pi}: shape keys omitted"));
+                }
+                for attribute in prim["attributes"].as_object().into_iter().flatten().map(|(key, _)| key) {
+                    if !matches!(attribute.as_str(), "POSITION" | "TEXCOORD_0" | "JOINTS_0" | "WEIGHTS_0") {
+                        warnings.push(format!("glTF '{base_name}' primitive {pi}: attribute {attribute} omitted"));
+                    }
+                }
                 let Some(pos_idx) = prim["attributes"]["POSITION"].as_u64() else { continue };
-                let Some((pbuf, pcnt, pstride, 5126)) = slice_accessor(pos_idx as usize, 3) else { continue };
+                let Some((pbuf, pcnt, pstride, 5126)) = slice_accessor(pos_idx as usize, 3) else {
+                    bail!("glTF '{base_name}' primitive {pi}: unreadable POSITION accessor");
+                };
+                let texcoords = prim["attributes"]["TEXCOORD_0"].as_u64().map(|uv| {
+                    let (bytes, count, stride, component) = slice_accessor(uv as usize, 2)
+                        .with_context(|| format!("glTF '{base_name}' primitive {pi}: unreadable TEXCOORD_0 accessor"))?;
+                    ensure!(count == pcnt, "glTF TEXCOORD_0 count does not match POSITION");
+                    let normalized = accessors[uv as usize]["normalized"] == true;
+                    (0..count).map(|i| {
+                        let offset = i * stride;
+                        let [u, v] = match component {
+                            5126 => [read_le_f32(bytes, offset).unwrap(), read_le_f32(bytes, offset + 4).unwrap()],
+                            5121 if normalized => [bytes[offset] as f32 / 255., bytes[offset + 1] as f32 / 255.],
+                            5123 if normalized => [read_le_u16(bytes, offset).unwrap() as f32 / 65535., read_le_u16(bytes, offset + 2).unwrap() as f32 / 65535.],
+                            _ => bail!("unsupported glTF TEXCOORD_0 component type"),
+                        };
+                        ensure!(u.is_finite() && v.is_finite(), "non-finite glTF texture coordinate");
+                        Ok([u, 1. - v])
+                    }).collect::<Result<Vec<_>>>()
+                }).transpose()?;
                 // Exact bit-canonical weld (collapsing -0.0 -> 0.0) so UV/normal-split glTF vertices stay watertight for QA & CSG.
                 let mut weld: HashMap<[u32; 3], u32> = HashMap::with_capacity(pcnt);
                 let mut remap = Vec::with_capacity(pcnt);
@@ -289,9 +310,10 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
                     remap.push(id);
                 }
                 if !ok_pos { continue; }
-                let raw_idx: Vec<u32> = if let Some(ii) = prim["indices"].as_u64()
-                    && let Some((ibuf, icnt, istride, icomp)) = slice_accessor(ii as usize, 1)
-                {
+                let raw_idx: Vec<u32> = if let Some(ii) = prim["indices"].as_u64() {
+                    let (ibuf, icnt, istride, icomp) = slice_accessor(ii as usize, 1)
+                        .with_context(|| format!("glTF '{base_name}' primitive {pi}: unreadable index accessor"))?;
+                    ensure!(matches!(icomp, 5121 | 5123 | 5125), "unsupported glTF index component type");
                     (0..icnt).filter_map(|k| {
                         let o = k * istride;
                         match icomp {
@@ -304,18 +326,27 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
                 } else {
                     (0..pcnt as u32).collect()
                 };
+                ensure!(raw_idx.len().is_multiple_of(3) && raw_idx.iter().all(|&i| (i as usize) < pcnt),
+                    "glTF '{base_name}' primitive {pi}: invalid triangle indices");
                 let mut indices = Vec::with_capacity(raw_idx.len() / 3);
+                let mut uv = Vec::new();
+                if texcoords.is_some() { uv.reserve_exact(raw_idx.len()); }
                 for tri in raw_idx.as_chunks::<3>().0 {
                     if let (Some(&a), Some(&b), Some(&c)) = (remap.get(tri[0] as usize), remap.get(tri[1] as usize), remap.get(tri[2] as usize))
                         && a != b && b != c && a != c
                     {
                         indices.push(if flip { [a, c, b] } else { [a, b, c] });
+                        if let Some(texcoords) = &texcoords {
+                            let mut indices = *tri;
+                            if flip { indices.swap(1, 2); }
+                            uv.extend(indices.map(|i| texcoords[i as usize]));
+                        }
                     }
                 }
                 if indices.is_empty() { continue; }
-                let mat = prim["material"].as_u64().and_then(|i| mats.get(i as usize)).cloned().unwrap_or_default();
+                let material = prim["material"].as_u64().map(|i| i as usize);
                 let name = if prims.len() > 1 { format!("{base_name}_{pi}") } else { base_name.to_owned() };
-                out.push(ImportedMesh { name, positions, indices, mat });
+                out.push(ImportedMesh { name, positions, indices, uv, material });
             }
         }
         for c in n["children"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
@@ -324,15 +355,16 @@ fn load_gltf(path: &Path) -> Result<Vec<ImportedMesh>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, mats))
 }
 
-fn load_obj(path: &Path) -> Result<Vec<ImportedMesh>> {
+fn load_obj(path: &Path, warnings: &mut Vec<String>) -> Result<Vec<ImportedMesh>> {
     let text = fs::read_to_string(path).with_context(|| format!("read '{}'", path.display()))?;
     let mut all_v: Vec<[f32; 3]> = Vec::new();
     let mut groups: Vec<(String, Vec<[u32; 3]>)> = Vec::new();
     let mut cur_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported").to_owned();
     let mut cur_tris: Vec<[u32; 3]> = Vec::new();
+    let mut omitted = [false; 3];
     for line in text.lines() {
         let s = line.trim();
         if let Some(rest) = s.strip_prefix("v ") {
@@ -344,6 +376,12 @@ fn load_obj(path: &Path) -> Result<Vec<ImportedMesh>> {
             }
             let n = rest.trim();
             if !n.is_empty() { cur_name = n.to_owned(); }
+        } else if s.starts_with("vt ") {
+            omitted[0] = true;
+        } else if s.starts_with("vn ") {
+            omitted[1] = true;
+        } else if s.starts_with("mtllib ") || s.starts_with("usemtl ") {
+            omitted[2] = true;
         } else if let Some(rest) = s.strip_prefix("f ") {
             let idxs: Vec<u32> = rest.split_whitespace().filter_map(|tok| {
                 let raw: i64 = tok.split('/').next()?.parse().ok()?;
@@ -374,7 +412,10 @@ fn load_obj(path: &Path) -> Result<Vec<ImportedMesh>> {
             }
             indices.push(nt);
         }
-        out.push(ImportedMesh { name, positions, indices, mat: ImportedMat::default() });
+        out.push(ImportedMesh { name, positions, indices, uv: Vec::new(), material: None });
+    }
+    for (present, feature) in omitted.into_iter().zip(["UVs", "custom normals", "material library and face slots"]) {
+        if present { warnings.push(format!("OBJ {feature} omitted by the shape mesh reader; use asset.import to retain them")); }
     }
     Ok(out)
 }
@@ -396,7 +437,7 @@ fn load_stl(path: &Path) -> Result<Vec<ImportedMesh>> {
                 }
                 indices.push([base, base + 1, base + 2]);
             }
-            return Ok(vec![ImportedMesh { name, positions, indices, mat: ImportedMat::default() }]);
+            return Ok(vec![ImportedMesh { name, positions, indices, uv: Vec::new(), material: None }]);
         }
     }
     let text = String::from_utf8_lossy(&bytes);
@@ -413,43 +454,55 @@ fn load_stl(path: &Path) -> Result<Vec<ImportedMesh>> {
             }
         }
     }
-    Ok(vec![ImportedMesh { name, positions, indices, mat: ImportedMat::default() }])
+    Ok(vec![ImportedMesh { name, positions, indices, uv: Vec::new(), material: None }])
 }
 
 pub(super) fn import_file(draft: &mut Draft, p: &Value) -> Result<Value> {
     let raw = p["path"].as_str().ok_or_else(|| diag::err("BA301", "import() requires a file path", None, "doc.import('model.glb')", None))?;
     let path = resolve_confined(draft, raw)?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let loaded = match ext.as_str() {
-        "blend" => load_blend(&path)?,
-        "glb" | "gltf" => load_gltf(&path)?,
-        "obj" => load_obj(&path)?,
-        "stl" => load_stl(&path)?,
+    let placement = ImportPlacement::from_options(p)?;
+    if ext == "blend" {
+        return super::blend_import::import(draft, &path, p, placement);
+    }
+    let mut warnings = Vec::new();
+    let (loaded, material_data) = match ext.as_str() {
+        "glb" | "gltf" => load_gltf(&path, &mut warnings)?,
+        "obj" => (load_obj(&path, &mut warnings)?, Vec::new()),
+        "stl" => (load_stl(&path)?, Vec::new()),
         other => bail!("error[BA404]: unsupported import format '.{other}' (supported: .blend, .glb, .gltf, .obj, .stl)"),
     };
     let prefix = p["prefix"].as_str().unwrap_or("");
     let replace = p["replace"].as_bool().unwrap_or(false);
-    let scale = p["scale"].as_f64().unwrap_or(1.0) as f32;
-    let offset = p["at"].as_array().or_else(|| p["offset"].as_array()).filter(|a| a.len() == 3).map(|a| {
-        [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32]
-    }).unwrap_or([0.0; 3]);
-
+    let transform = placement.matrix();
+    let mut used: HashSet<String> = draft.doc.meshes.iter().map(|o| o.name.clone()).collect();
+    used.extend(draft.doc.studio["objects"].as_array().into_iter().flatten()
+        .filter_map(|o| o["name"].as_str()).map(str::to_owned));
+    used.extend(["Camera".into(), "Light".into()]);
+    let mut assigned = HashSet::new();
     let mut imported = Vec::new();
+    let mut used_materials: HashSet<_> = draft.doc.materials.iter().map(|m| m.name.clone()).collect();
+    let mut names_by_material = HashMap::new();
+    let mut materials = Vec::new();
     for mut item in loaded {
-        if scale != 1.0 || offset != [0.0; 3] {
+        if transform != Mat4::IDENTITY {
             for pt in &mut item.positions {
-                pt[0] = pt[0] * scale + offset[0];
-                pt[1] = pt[1] * scale + offset[1];
-                pt[2] = pt[2] * scale + offset[2];
+                *pt = transform.transform_point3((*pt).into()).to_array();
             }
         }
-        let mut name = if prefix.is_empty() { item.name.clone() } else { format!("{prefix}{}", item.name) };
-        if name.is_empty() { name = "Imported".into(); }
-        if name.len() >= 64 { name.truncate(63); }
+        if placement.scale < 0. {
+            for tri in &mut item.indices { tri.swap(1, 2); }
+            for uv in item.uv.as_chunks_mut::<3>().0 { uv.swap(1, 2); }
+        }
+        let requested = import_name(prefix, &item.name, &mut HashSet::new(), false);
+        let replacing = replace && !assigned.contains(&requested)
+            && draft.doc.meshes.iter().any(|o| o.name == requested);
+        let name = import_name(prefix, &item.name, &mut used, replacing);
+        assigned.insert(name.clone());
         let vcount = item.positions.len();
         let tcount = item.indices.len();
         let geom = Geometry { positions: item.positions, indices: item.indices };
-        let final_name = if replace && let Some(ex) = draft.doc.meshes.iter_mut().find(|m| m.name == name) {
+        let final_name = if replacing && let Some(ex) = draft.doc.meshes.iter_mut().find(|m| m.name == name) {
             ex.geometry = geom.into();
             ex.transform = Transform::default();
             draft.dirty = true;
@@ -459,26 +512,28 @@ pub(super) fn import_file(draft: &mut Draft, p: &Value) -> Result<Value> {
             draft.dirty = true;
             res["object"].as_str().unwrap_or(&name).to_owned()
         };
-        imported.push(json!({
-            "name": final_name,
-            "vertices": vcount,
-            "triangles": tcount,
-            "mat": {
-                "base_color": item.mat.base_color,
-                "metallic": item.mat.metallic,
-                "roughness": item.mat.roughness,
-                "emission": item.mat.emission,
-                "emission_strength": item.mat.emission_strength,
-                "transmission": item.mat.transmission,
-            },
-        }));
+        let material = item.material.map(|i| {
+            let m = material_data.get(i).context("glTF primitive material index is out of range")?;
+            let name = names_by_material.entry(i).or_insert_with(|| {
+                let name = import_name(prefix, &m.name, &mut used_materials, false);
+                materials.push(json!({"name":name,"diffuse_color":m.base_color,
+                    "metallic":m.metallic,"roughness":m.roughness,"emission_color":m.emission,
+                    "emission_strength":m.emission_strength,"transmission":m.transmission,"use_nodes":false}));
+                name
+            });
+            Ok::<_, anyhow::Error>(name.clone())
+        }).transpose()?;
+        imported.push(json!({"name":final_name,"vertices":vcount,"triangles":tcount,"material":material,"uv":item.uv}));
     }
+    for warning in &warnings { draft.doc.warn(warning.clone()); }
     Ok(json!({
         "ok": true,
         "path": path,
         "format": ext,
         "count": imported.len(),
         "parts": imported,
+        "materials": materials,
+        "warnings": warnings,
     }))
 }
 

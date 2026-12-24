@@ -5,7 +5,6 @@
 use super::edit::{Edit, Key};
 use super::{Handle, Kind, NativeEngine, Result, ShimError, unique_name};
 use ba_blend::{Endian, Value as Record};
-use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -64,7 +63,7 @@ fn read_uint_slice(endian: Endian, src: &[u8]) -> u64 {
     }
 }
 
-fn write_array_elem_uint(
+pub(super) fn write_array_elem_uint(
     e: &mut Edit<'_>,
     key: Key,
     ty: &str,
@@ -161,8 +160,8 @@ impl NativeEngine {
     // ---- Timeline markers ----
 
     pub fn timeline_marker_new(&mut self, scene: Handle, name: &str, frame: i32) -> Result<Handle> {
-        if self.value(scene)?.ty() != "Scene" {
-            return Err(ShimError::invalid("expected a Scene"));
+        if !matches!(self.value(scene)?.ty(), "Scene" | "bAction") {
+            return Err(ShimError::invalid("expected a Scene or Action"));
         }
         if name.contains('\0') || name.len() >= 64 {
             return Err(ShimError::value("marker name must be < 64 UTF-8 bytes without NUL"));
@@ -182,15 +181,17 @@ impl NativeEngine {
     }
 
     pub fn timeline_marker_remove(&mut self, scene: Handle, marker: Handle) -> Result<()> {
-        if self.value(scene)?.ty() != "Scene" {
-            return Err(ShimError::invalid("expected a Scene"));
-        }
+        let collection = match self.value(scene)?.ty() {
+            "Scene" => "timeline_markers",
+            "bAction" => "pose_markers",
+            _ => return Err(ShimError::invalid("expected a Scene or Action")),
+        };
         if self.value(marker)?.ty() != "TimeMarker" {
             return Err(ShimError::invalid("expected a TimelineMarker"));
         }
         self.writable(scene)?;
-        if !self.collection_items(scene, "timeline_markers")?.contains(&marker) {
-            return Err(ShimError::missing("marker does not belong to this scene"));
+        if !self.collection_items(scene, collection)?.contains(&marker) {
+            return Err(ShimError::missing("marker does not belong to this data-block"));
         }
         let scene_key = scene.key;
         let marker_key = marker.key;
@@ -750,15 +751,68 @@ impl NativeEngine {
             _ => return Err(ShimError::unsupported("unsupported Curves float width")),
         };
         let dom_id: u64 = if domain == "CURVE" { 4 } else { 0 };
-        self.writable(curves)?;
         let endian = self.document().header().endian;
         let raw_bytes = write_f32_bytes(endian, values);
+        self.curves_attribute_write(curves, attr_name, dtype, dom_id, elem_count, raw_bytes)
+    }
+
+    /// Make every curve a polyline, closed or open.
+    pub fn curves_set_polyline_shape(&mut self, curves: Handle, cyclic: bool) -> Result<()> {
+        self.curves_set_kind(curves, 1, cyclic)
+    }
+
+    pub fn curves_set_kind(&mut self, curves: Handle, kind: u8, cyclic: bool) -> Result<()> {
+        let count = self.curves_curve_count(curves)?;
+        self.curves_attribute_set_i8(curves, "curve_type", true, vec![kind; count])?;
+        self.curves_attribute_write(curves, "cyclic", 0, 4, count, vec![u8::from(cyclic); count])
+    }
+
+    pub fn curves_attribute_set_i8(
+        &mut self, curves: Handle, name: &str, per_curve: bool, values: Vec<u8>,
+    ) -> Result<()> {
+        let (domain, count) = if per_curve { (4, self.curves_curve_count(curves)?) }
+            else { (0, self.curves_point_count(curves)?) };
+        if values.len() != count {
+            return Err(ShimError::value(format!("Curves attribute '{name}' has the wrong length")));
+        }
+        self.curves_attribute_write(curves, name, 1, domain, count, values)
+    }
+
+    /// Write Blender's flattened custom NURBS knot data.
+    pub fn curves_set_custom_knots(&mut self, curves: Handle, knots: &[f32]) -> Result<()> {
+        self.writable(curves)?;
+        let value = self.value(curves)?;
+        if value.ty() != "Curves" || knots.is_empty() || knots.len() > i32::MAX as usize
+            || knots.iter().any(|v| !v.is_finite()) {
+            return Err(ShimError::value("invalid Curves custom knot array"));
+        }
+        let existing = value.ptr("geometry.custom_knots");
+        let bytes = write_f32_bytes(self.document().header().endian, knots);
+        self.edit(|e| {
+            let data = e.raw(curves.old(), &bytes)?;
+            e.ptr(curves.key, "geometry.custom_knots", data.old)?;
+            e.int(curves.key, "geometry.custom_knot_num", knots.len() as i64)?;
+            if existing != 0 { e.delete(Key::data(curves.old(), existing))?; }
+            Ok(())
+        })
+    }
+
+    pub(super) fn curves_attribute_write(
+        &mut self,
+        curves: Handle,
+        attr_name: &str,
+        dtype: u64,
+        dom_id: u64,
+        elem_count: usize,
+        raw_bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.writable(curves)?;
         let cv_key = curves.key;
         let owner = curves.old();
         let name_owned = attr_name.to_owned();
 
         self.edit(move |e| {
-            let (existing_idx, old_ptr, old_num, existing_arr) = {
+            let (existing_idx, old_ptr, old_num, existing_arr, single) = {
                 let cv = e.value(cv_key)?;
                 let num = usize::try_from(
                     cv.int("geometry.attribute_storage.dna_attributes_num")
@@ -768,6 +822,7 @@ impl NativeEngine {
                 let ptr = cv.ptr("geometry.attribute_storage.dna_attributes");
                 let mut found = None;
                 let mut arr_ptr = 0;
+                let mut single = false;
                 for (i, a) in cv
                     .array("geometry.attribute_storage.dna_attributes")
                     .take(num)
@@ -776,10 +831,11 @@ impl NativeEngine {
                     if a.string("name") == name_owned {
                         found = Some(i);
                         arr_ptr = a.ptr("data");
+                        single = a.int("storage_type") == 1;
                         break;
                     }
                 }
-                (found, ptr, num, arr_ptr)
+                (found, ptr, num, arr_ptr, single)
             };
             let data_k = if raw_bytes.is_empty() {
                 0
@@ -790,11 +846,17 @@ impl NativeEngine {
                 && existing_arr != 0
                 && old_ptr != 0
             {
-                let ak = Key::data(owner, existing_arr);
+                let old = Key::data(owner, existing_arr);
+                let ak = if single {e.add(owner, "AttributeArray", 1)?} else {old};
                 e.ptr(ak, "data", data_k)?;
                 e.int(ak, "size", elem_count as i64)?;
                 e.int(ak, "is_single", 0)?;
                 let attrs_k = Key::data(owner, old_ptr);
+                if single {
+                    write_array_elem_uint(e, attrs_k, "Attribute", idx, "storage_type", 0)?;
+                    write_array_elem_uint(e, attrs_k, "Attribute", idx, "data", ak.old)?;
+                    e.delete(old)?;
+                }
                 write_array_elem_uint(e, attrs_k, "Attribute", idx, "data_type", dtype)?;
                 write_array_elem_uint(e, attrs_k, "Attribute", idx, "domain", dom_id)?;
                 return Ok(());
@@ -921,23 +983,42 @@ impl NativeEngine {
             return Err(ShimError::value("expected a Scene"));
         }
         self.writable(scene)?;
-        let has_tree = self.value(scene)?.ptr("nodetree") != 0;
-        if has_tree {
-            if self.value(scene)?.field("use_nodes").is_some() {
-                let key = scene.key;
-                self.edit(move |e| e.int(key, "use_nodes", 1))?;
+        let record = self.value(scene)?;
+        let modern = record.field("compositing_node_group").is_some();
+        let has_tree = record.ptr(if modern { "compositing_node_group" } else { "nodetree" }) != 0;
+        self.transaction(|engine| {
+            if !has_tree {
+                let tree = if modern {
+                    engine.create_node_group("Compositing Nodetree", "CompositorNodeTree")?
+                } else {
+                    engine.ensure_node_tree(scene, "Compositing Nodetree")?
+                };
+                let rl = engine.create_node_at(tree, "CompositorNodeRLayers", "Render Layers", [-200.0, 200.0])?;
+                engine.set_ptr(rl, "scene", Some(scene))?;
+                engine.refresh_compositor_render_layer(rl)?;
+                let image = engine.find_socket(rl, "Image")?;
+                let out = if modern {
+                    let (id, ..) = engine.tree_interface_new_socket(tree, "Image", "OUTPUT", "NodeSocketColor", "")?;
+                    let output = engine.create_node_at(tree, "NodeGroupOutput", "Group Output", [200.0, 200.0])?;
+                    engine.create_input_socket(output, "NodeSocketColor", &id, "Image")?;
+                    engine.set_bool(output, "is_active_output", true)?;
+                    output
+                } else {
+                    let output = engine.create_node_at(tree, "CompositorNodeComposite", "Composite", [200.0, 200.0])?;
+                    engine.create_input_socket(output, "NodeSocketColor", "Image", "Image")?;
+                    output
+                };
+                let target = engine.find_socket(out, "Image")?;
+                engine.create_link(tree, rl, image, out, target)?;
+                if modern {
+                    engine.set_ptr(scene, "compositing_node_group", Some(tree))?;
+                }
             }
-            return Ok(());
-        }
-        let tree = self.ensure_node_tree(scene, "Compositing Nodetree")?;
-        let rl = self.create_node_at(tree, "CompositorNodeRLayers", "Render Layers", [-200.0, 200.0])?;
-        let rl_img = self.create_output_socket(rl, "NodeSocketColor", "Image", "Image")?;
-        self.create_output_socket(rl, "NodeSocketFloat", "Alpha", "Alpha")?;
-        let comp = self.create_node_at(tree, "CompositorNodeComposite", "Composite", [200.0, 200.0])?;
-        let comp_img = self.create_input_socket(comp, "NodeSocketColor", "Image", "Image")?;
-        self.create_input_socket(comp, "NodeSocketFloat", "Alpha", "Alpha")?;
-        self.create_link(tree, rl, rl_img, comp, comp_img)?;
-        Ok(())
+            if engine.value(scene)?.field("use_nodes").is_some() {
+                engine.edit(|e| e.int(scene.key, "use_nodes", 1))?;
+            }
+            engine.set_bool(scene, "render.use_compositing", true)
+        })
     }
 
     pub fn node_tree_active_get(&self, tree: Handle) -> Result<Option<Handle>> {
@@ -982,12 +1063,12 @@ impl NativeEngine {
                 if is_target {
                     f |= (1 << 4) | 1;
                     if target_is_tex {
-                        f |= 1 << 5;
+                        f |= 1 << 14;
                     }
                 } else {
                     f &= !(1 << 4);
                     if target_is_tex {
-                        f &= !(1 << 5);
+                        f &= !(1 << 14);
                     }
                 }
                 e.int(nk, "flag", f)?;
@@ -1037,11 +1118,16 @@ impl NativeEngine {
         {
             return Ok(mesh.positions);
         }
-        if let Some(data) = ob.follow("data")
-            && data.ty() == "Mesh"
-        {
-            let mh = self.handle(Key::id(data.old()))?;
-            return Ok(self.mesh_read(mh)?.positions);
+        if let Some(data) = ob.follow("data") {
+            if data.ty() == "Mesh" {
+                let mh = self.handle(Key::id(data.old()))?;
+                return Ok(self.mesh_read(mh)?.positions);
+            }
+            if let Some(mesh) = crate::blend_bridge::conversion_mesh(
+                self.document(), data.old(), ob.int("type"),
+            ) {
+                return Ok(mesh.positions);
+            }
         }
         Ok(Vec::new())
     }
@@ -1089,103 +1175,16 @@ impl NativeEngine {
         } else {
             flat = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         }
-        // `get_json("matrix_world")` is row-major [r0c0, r0c1, r0c2, r0c3, r1c0, ...].
+        // `matrix_world` is flattened by columns.
         let col_len = |c: usize| -> f32 {
-            (flat[c] * flat[c] + flat[4 + c] * flat[4 + c] + flat[8 + c] * flat[8 + c]).sqrt()
+            let c = c * 4;
+            (flat[c] * flat[c] + flat[c + 1] * flat[c + 1] + flat[c + 2] * flat[c + 2]).sqrt()
         };
         Ok([
             local[0] * col_len(0),
             local[1] * col_len(1),
             local[2] * col_len(2),
         ])
-    }
-
-    pub fn object_ray_cast(
-        &self,
-        object: Handle,
-        origin: [f32; 3],
-        direction: [f32; 3],
-        distance: f32,
-        evaluated: bool,
-    ) -> Result<(bool, [f32; 3], [f32; 3], i32)> {
-        let ob = self.value(object)?;
-        if ob.ty() != "Object" {
-            return Err(ShimError::invalid("expected an Object"));
-        }
-        let orig = Vec3::from(origin);
-        let dir_raw = Vec3::from(direction);
-        let dir_len = dir_raw.length();
-        if !dir_len.is_finite() || dir_len < 1e-12 {
-            return Ok((false, [0.0; 3], [0.0; 3], -1));
-        }
-        let dir = dir_raw / dir_len;
-        let max_t = distance * dir_len;
-
-        let mut best_t = f32::INFINITY;
-        let mut best_n = Vec3::ZERO;
-        let mut best_face = -1i32;
-
-        let test_tri = |a: Vec3, b: Vec3, c: Vec3, face_idx: i32, best_t: &mut f32, best_n: &mut Vec3, best_face: &mut i32| {
-            let e1 = b - a;
-            let e2 = c - a;
-            let h = dir.cross(e2);
-            let det = e1.dot(h);
-            if det.abs() < 1e-9 {
-                return;
-            }
-            let inv = 1.0 / det;
-            let s = orig - a;
-            let u = inv * s.dot(h);
-            if !(0.0..=1.0).contains(&u) {
-                return;
-            }
-            let q = s.cross(e1);
-            let v = inv * dir.dot(q);
-            if v < 0.0 || u + v > 1.0 {
-                return;
-            }
-            let t = inv * e2.dot(q);
-            if t >= 0.0 && t <= max_t && t < *best_t {
-                let n = e1.cross(e2).normalize_or_zero();
-                *best_t = t;
-                *best_n = n;
-                *best_face = face_idx;
-            }
-        };
-
-        if evaluated
-            && let Ok(mesh) = self.evaluated_mesh_named(ob.id_name())
-        {
-            for (fi, tri) in mesh.triangles.iter().enumerate() {
-                let a = Vec3::from(mesh.positions[tri[0] as usize]);
-                let b = Vec3::from(mesh.positions[tri[1] as usize]);
-                let c = Vec3::from(mesh.positions[tri[2] as usize]);
-                test_tri(a, b, c, fi as i32, &mut best_t, &mut best_n, &mut best_face);
-            }
-        } else if let Some(data) = ob.follow("data").filter(|d| d.ty() == "Mesh") {
-            let mh = self.handle(Key::id(data.old()))?;
-            let mesh = self.mesh_read(mh)?;
-            for fi in 0..mesh.face_count() {
-                let start = mesh.face_offsets[fi] as usize;
-                let end = mesh.face_offsets[fi + 1] as usize;
-                if end - start < 3 {
-                    continue;
-                }
-                let v0 = Vec3::from(mesh.positions[mesh.corner_verts[start] as usize]);
-                for k in (start + 1)..(end - 1) {
-                    let v1 = Vec3::from(mesh.positions[mesh.corner_verts[k] as usize]);
-                    let v2 = Vec3::from(mesh.positions[mesh.corner_verts[k + 1] as usize]);
-                    test_tri(v0, v1, v2, fi as i32, &mut best_t, &mut best_n, &mut best_face);
-                }
-            }
-        }
-        let _ = Mat4::IDENTITY;
-        if best_face >= 0 {
-            let hit = orig + dir * best_t;
-            Ok((true, hit.to_array(), best_n.to_array(), best_face))
-        } else {
-            Ok((false, [0.0; 3], [0.0; 3], -1))
-        }
     }
 
     // ---- Image dirty / ephemeral-packed state & scaling ----

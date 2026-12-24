@@ -7,6 +7,7 @@
 //! the ported set is an error, so the caller keeps its fallback.
 
 use super::charge;
+use super::gn_drivers::{self, ModifierInputs};
 use super::mesh_nodes::{self, Data, Domain, Geo, Kind, Storage, SurfaceTree};
 use super::mesh_subdiv;
 use anyhow::{Context, Result, bail, ensure};
@@ -16,13 +17,37 @@ use ba_blend::{
     mesh::{AttributeValues, Mesh as BlendMesh},
     scene::Object,
 };
-use glam::{Mat4, Quat};
+use glam::{Mat4, Quat, Vec3};
+
+#[path = "gn_curves.rs"]
+mod gn_curves;
+#[path = "gn_primitives.rs"]
+mod gn_primitives;
+#[path = "gn_topology.rs"]
+mod gn_topology;
+#[path = "simzone.rs"]
+pub(crate) mod simzone;
+#[path = "simzone_components.rs"]
+mod simzone_components;
+#[path = "simzone_foreach.rs"]
+mod simzone_foreach;
+#[path = "simzone_values.rs"]
+mod simzone_values;
+#[path = "simzone_realize.rs"]
+mod simzone_realize;
+#[path = "simzone_splines.rs"]
+mod simzone_splines;
+pub(super) use simzone_splines::default_spline_attr;
+#[path = "simzone_layers.rs"]
+mod simzone_layers;
+pub(super) use simzone_layers::Layers;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
 };
 
+const NODE_DO_OUTPUT: i32 = 1 << 6;
 const NODE_MUTED: i32 = 512;
 const SOCK_UNAVAIL: i32 = 8;
 
@@ -142,6 +167,10 @@ pub(super) enum Field {
     Normal,
     Index,
     Attribute(String, Kind),
+    AttributeExists(String),
+    FloatCurve(Rc<ba_blend::hair::curve::Curve>, Rc<Field>, Rc<Field>),
+    ColorRamp(Rc<super::super::ramp::Evaluator>, Rc<Field>, bool),
+    Color(Rc<Field>, Rc<Field>),
     Convert(Kind, Rc<Field>),
     Math(i32, bool, Vec<Rc<Field>>),
     VectorMath(i32, Vec<Rc<Field>>),
@@ -166,26 +195,29 @@ pub(super) enum Field {
         clamp: bool,
     },
     RotateVector(Quat, Rc<Field>),
-    MixVector {
+    Mix {
+        kind: Kind,
         factor: Rc<Field>,
         a: Rc<Field>,
         b: Rc<Field>,
+        clamp_factor: bool,
+        clamp_result: bool,
     },
     Proximity {
         tree: Option<Rc<SurfaceTree>>,
         position: Rc<Field>,
-        distance: bool,
+        output: ProximityOutput,
     },
     SampleNearest {
         tree: Option<Rc<PointTree>>,
         position: Rc<Field>,
     },
-    SampleNearestSurface {
+    SampleSurface {
         tree: Rc<SurfaceTree>,
-        target: Rc<Geo>,
-        value: Rc<Field>,
-        domain: Domain,
+        corners: Option<Rc<Vec<[usize; 3]>>>,
+        output: SurfaceOutput,
         position: Rc<Field>,
+        ray: Option<(Rc<Field>, Rc<Field>)>,
     },
     IdOrIndex,
     RandomValue {
@@ -228,10 +260,18 @@ pub(super) enum Field {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ProximityOutput { Position, Distance, Valid }
+
+pub(super) enum SurfaceOutput {
+    Attribute(Rc<Data>, bool),
+    Position, Normal, Distance, Valid,
+}
+
 impl Field {
     pub(super) fn kind(&self) -> Kind {
         match self {
-            Field::Const(Scalar::Bool(_)) | Field::Compare { .. } | Field::BoolMath(..) => {
+            Field::Const(Scalar::Bool(_)) | Field::Compare { .. } | Field::BoolMath(..) | Field::AttributeExists(_) => {
                 Kind::Bool
             }
             Field::Const(Scalar::Int(_)) | Field::Index => Kind::Int,
@@ -239,23 +279,28 @@ impl Field {
             | Field::Math(..)
             | Field::Separate(..)
             | Field::MapRange { .. }
-            | Field::Clamp(..) => Kind::Float,
+            | Field::Clamp(..) | Field::FloatCurve(..) => Kind::Float,
             Field::Const(Scalar::Vector(_))
             | Field::Position
             | Field::Normal
-            | Field::Combine(_) => Kind::Vector,
+            | Field::Combine(_) | Field::Color(..) => Kind::Vector,
             Field::Attribute(_, kind) | Field::Convert(kind, _) => *kind,
             Field::SampleIndex { values, .. } => values.kind(),
-            Field::RotateVector(_, _) | Field::MixVector { .. } => Kind::Vector,
+            Field::RotateVector(_, _) => Kind::Vector,
+            Field::Mix { kind, .. } => *kind,
+            Field::ColorRamp(_, _, alpha) => if *alpha {Kind::Float}else{Kind::Vector},
             Field::SampleNearest { .. } => Kind::Int,
-            Field::SampleNearestSurface { value, .. } => value.kind(),
-            Field::Proximity { distance, .. } => {
-                if *distance {
-                    Kind::Float
-                } else {
-                    Kind::Vector
-                }
-            }
+            Field::SampleSurface { output, .. } => match output {
+                SurfaceOutput::Attribute(data, _) => data.kind(),
+                SurfaceOutput::Position | SurfaceOutput::Normal => Kind::Vector,
+                SurfaceOutput::Distance => Kind::Float,
+                SurfaceOutput::Valid => Kind::Bool,
+            },
+            Field::Proximity { output, .. } => match output {
+                ProximityOutput::Position => Kind::Vector,
+                ProximityOutput::Distance => Kind::Float,
+                ProximityOutput::Valid => Kind::Bool,
+            },
             Field::IdOrIndex => Kind::Int,
             Field::RandomValue { kind, .. } => *kind,
             Field::Noise { .. } => Kind::Float,
@@ -278,8 +323,9 @@ impl Field {
             | Field::Position
             | Field::Normal
             | Field::Index
-            | Field::Attribute(..) => Vec::new(),
+            | Field::Attribute(..) | Field::AttributeExists(_) => Vec::new(),
             Field::Convert(_, a) | Field::Separate(_, a) => vec![a],
+            Field::Color(rgb,alpha)=>vec![rgb,alpha],
             Field::Math(_, _, args) | Field::VectorMath(_, args) => args.iter().collect(),
             Field::Combine(args) | Field::Compare { args, .. } | Field::Clamp(_, args) => {
                 args.iter().collect()
@@ -288,10 +334,15 @@ impl Field {
             Field::MapRange { args, .. } => args.iter().collect(),
             Field::SampleIndex { index, .. } => vec![index],
             Field::RotateVector(_, v) => vec![v],
-            Field::MixVector { factor, a, b } => vec![factor, a, b],
+            Field::Mix { factor, a, b, .. } => vec![factor, a, b],
+            Field::FloatCurve(_, factor, value) => vec![factor, value],
+            Field::ColorRamp(_, value, _) => vec![value],
             Field::Proximity { position, .. } => vec![position],
             Field::SampleNearest { position, .. } => vec![position],
-            Field::SampleNearestSurface { position, .. } => vec![position],
+            Field::SampleSurface { position, ray, .. } => match ray {
+                Some((dir, length)) => vec![position, dir, length],
+                None => vec![position],
+            },
             Field::IdOrIndex => Vec::new(),
             Field::RandomValue {
                 min, max, id, seed, ..
@@ -338,8 +389,33 @@ fn rotate_vector(q: Quat, v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn tree_tri(tree: &SurfaceTree, tri: usize) -> [u32; 3] {
-    tree.triangle(tri)
+fn surface_attribute(data: &Data, corners: &[[usize; 3]], hits: &[Option<mesh_nodes::ClosestPoint>], nearest: Option<&SurfaceTree>) -> Data {
+    let sample = |i: usize| {
+        let hit=hits[i].as_ref()?;
+        let mut weights=hit.bary;
+        if let Some(tree)=nearest {
+            weights=[0.0;3];
+            weights[tree.nearest_corner(hit)]=1.0;
+        }
+        Some((corners[hit.tri],weights))
+    };
+    macro_rules! mix {
+        ($variant:ident,$values:ident,$zero:expr,$blend:expr) => {
+            Data::$variant((0..hits.len()).map(|i|sample(i).map_or($zero,|(indices,w)|{
+                let [a,b,c]=indices.map(|j|$values[j]);
+                ($blend)(a,b,c,w)
+            })).collect())
+        };
+    }
+    let weighted=|a:f32,b:f32,c:f32,w:[f32;3]|a*w[0]+b*w[1]+c*w[2];
+    match data {
+        Data::Float(v)=>mix!(Float,v,0.0,weighted),
+        Data::Vector(v)=>mix!(Vector,v,[0.0;3],|a:[f32;3],b:[f32;3],c:[f32;3],w|std::array::from_fn(|i|weighted(a[i],b[i],c[i],w))),
+        Data::Int(v)=>mix!(Int,v,0,|a:i32,b:i32,c:i32,w:[f32;3]|{
+            (f64::from(a)*f64::from(w[0])+f64::from(b)*f64::from(w[1])+f64::from(c)*f64::from(w[2])).round() as i32
+        }),
+        Data::Bool(v)=>mix!(Bool,v,false,|a,b,c,w|weighted(u8::from(a) as f32,u8::from(b) as f32,u8::from(c) as f32,w)>=0.5),
+    }
 }
 
 fn safe_divide(a: f32, b: f32) -> f32 {
@@ -380,6 +456,10 @@ fn math(op: i32, a: f32, b: f32, c: f32) -> Option<f32> {
         3 => safe_divide(a, b),
         4 => a.sin(),
         5 => a.cos(),
+        6 => a.tan(),
+        7 => a.clamp(-1.0, 1.0).asin(),
+        8 => a.clamp(-1.0, 1.0).acos(),
+        9 => a.atan(),
         10 => {
             if a < 0.0 && b != (b as i32) as f32 {
                 0.0
@@ -387,6 +467,7 @@ fn math(op: i32, a: f32, b: f32, c: f32) -> Option<f32> {
                 a.powf(b)
             }
         }
+        11 => if a > 0.0 && b > 0.0 { safe_divide(a.ln(), b.ln()) } else { 0.0 },
         12 => {
             if b < a {
                 b
@@ -401,11 +482,15 @@ fn math(op: i32, a: f32, b: f32, c: f32) -> Option<f32> {
                 a
             }
         }
+        14 => (a + 0.5).floor(),
         15 => f32::from(u8::from(a < b)),
         16 => f32::from(u8::from(a > b)),
+        17 => if b == 0.0 { 0.0 } else { a % b },
         18 => a.abs(),
+        19 => a.atan2(b),
         20 => a.floor(),
         21 => a.ceil(),
+        22 => a - a.floor(),
         23 => {
             if a > 0.0 {
                 a.sqrt()
@@ -413,17 +498,39 @@ fn math(op: i32, a: f32, b: f32, c: f32) -> Option<f32> {
                 0.0
             }
         }
+        24 => if a > 0.0 { a.sqrt().recip() } else { 0.0 },
+        25 => if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 },
+        26 => a.exp(),
+        27 => a.to_radians(),
+        28 => a.to_degrees(),
+        29 => a.sinh(),
+        30 => a.cosh(),
+        31 => a.tanh(),
+        32 => a.trunc(),
+        33 => safe_divide(a, b).floor() * b,
+        34 => if b == c { c } else { a - ((a - c) / (b - c)).floor() * (b - c) },
         35 => f32::from(u8::from(a == b || (a - b).abs() <= c.max(f32::EPSILON))),
         36 => a * b + c,
+        37 => if b == 0.0 { 0.0 } else {
+            let scale = b.abs();
+            scale - (a.rem_euclid(2.0 * scale) - scale).abs()
+        },
+        38 | 39 => {
+            let (a, b) = if op == 39 { (-a, -b) } else { (a, b) };
+            let h = if c > 0.0 { (c - (a - b).abs()).max(0.0) / c } else { 0.0 };
+            let min = a.min(b) - h * h * h * c / 6.0;
+            if op == 39 { -min } else { min }
+        }
+        40 => if b == 0.0 { 0.0 } else { a - (a / b).floor() * b },
         _ => return None,
     })
 }
 
 fn math_arity(op: i32) -> Option<usize> {
     Some(match op {
-        0..=3 | 10 | 12 | 13 | 15 | 16 => 2,
-        4 | 5 | 18 | 20 | 21 | 23 => 1,
-        35 | 36 => 3,
+        0..=3 | 10..=13 | 15..=17 | 19 | 33 | 37 | 40 => 2,
+        4..=9 | 14 | 18 | 20..=32 => 1,
+        34..=36 | 38 | 39 => 3,
         _ => return None,
     })
 }
@@ -611,6 +718,10 @@ impl<'g> FieldEval<'g> {
 
     /// The values of a field whose operands are evaluated.
     fn compute(&mut self, field: &Field) -> Result<Rc<Data>> {
+        if let Field::Color(rgb,_) = field {
+            self.stored.insert(field as *const Field,self.storage(rgb));
+            return self.eval(rgb);
+        }
         if let (Field::Normal, Some((shared, normals))) = (field, self.normals.as_mut()) {
             let key = (Rc::as_ptr(shared), self.domain);
             if let Some(entry) = normals.cache.get(&key) {
@@ -671,6 +782,34 @@ impl<'g> FieldEval<'g> {
                     self.hold(part)?;
                 }
                 Data::Vector(normal_values(geo, self.domain)?)
+            }
+            Field::AttributeExists(name) => {
+                let exists = name == "position"
+                    || geo.attr(name).is_some()
+                    || geo.groups.contains(name)
+                    || geo.unmodeled.contains(name);
+                ensure!(exists || geo.complete || name.is_empty(), "unknown attribute {name}");
+                Data::Bool(vec![exists; count])
+            }
+            Field::FloatCurve(curve, factor, input) => {
+                let factor=self.eval(factor)?;
+                let input=self.eval(input)?;
+                Data::Float(floats(&factor)?.iter().zip(floats(&input)?).map(|(&f,&v)| {
+                    (1.0-f)*v+f*curve.eval(v)
+                }).collect())
+            }
+            Field::Color(..)=>unreachable!("color vector resolved without copying"),
+            Field::ColorRamp(ramp, input, alpha) => {
+                let input=self.eval(input)?;
+                let values=floats(&input)?;
+                if *alpha {
+                    Data::Float(values.iter().map(|&t|ramp.sample(t)[3]).collect())
+                } else {
+                    Data::Vector(values.iter().map(|&t|{
+                        let [r,g,b,_]=ramp.sample(t);
+                        [r,g,b]
+                    }).collect())
+                }
             }
             Field::Attribute(name, kind) => {
                 let data = if let Some(attr) = geo.attr(name) {
@@ -932,51 +1071,36 @@ impl<'g> FieldEval<'g> {
                 let q = rotation;
                 Data::Vector(values.iter().map(|v| rotate_vector(*q, *v)).collect())
             }
-            Field::MixVector { factor, a, b } => {
-                let factor = self.eval(factor)?;
-                let a = self.eval(a)?;
-                let b = self.eval(b)?;
-                let f = floats(&factor)?;
-                let (a, b) = (vectors(&a)?, vectors(&b)?);
-                Data::Vector(
-                    (0..count)
-                        .map(|i| {
-                            let omf = 1.0f32 - f[i];
-                            let mix = |k: usize| omf * a[i][k] + f[i] * b[i][k];
-                            [mix(0), mix(1), mix(2)]
-                        })
-                        .collect(),
-                )
-            }
-            Field::Proximity {
-                tree,
-                position,
-                distance,
-            } => {
-                let values = self.eval(position)?;
-                let values = vectors(&values)?;
-                if *distance {
-                    Data::Float(
-                        values
-                            .iter()
-                            .map(|p| {
-                                tree.as_ref()
-                                    .and_then(|tree| tree.nearest(*p))
-                                    .map_or(0.0, |hit| hit.distance)
-                            })
-                            .collect(),
-                    )
+            Field::Mix { kind, factor, a, b, clamp_factor, clamp_result } => {
+                let factor=self.eval(factor)?;
+                let a=self.eval(a)?;
+                let b=self.eval(b)?;
+                let mix=|f:f32,a:f32,b:f32| {
+                    let f=if *clamp_factor {f.clamp(0.0,1.0)} else {f};
+                    let v=(1.0-f)*a+f*b;
+                    if *clamp_result {v.clamp(0.0,1.0)}else{v}
+                };
+                if *kind==Kind::Float {
+                    let f=floats(&factor)?;
+                    let (a,b)=(floats(&a)?,floats(&b)?);
+                    Data::Float((0..count).map(|i|mix(f[i],a[i],b[i])).collect())
                 } else {
-                    Data::Vector(
-                        values
-                            .iter()
-                            .map(|p| {
-                                tree.as_ref()
-                                    .and_then(|tree| tree.nearest(*p))
-                                    .map_or([0.0; 3], |hit| hit.position)
-                            })
-                            .collect(),
-                    )
+                    let (a,b)=(vectors(&a)?,vectors(&b)?);
+                    Data::Vector(match &*factor {
+                        Data::Vector(f)=>(0..count).map(|i|std::array::from_fn(|j|mix(f[i][j],a[i][j],b[i][j]))).collect(),
+                        Data::Float(f)=>(0..count).map(|i|std::array::from_fn(|j|mix(f[i],a[i][j],b[i][j]))).collect(),
+                        _=>bail!("unsupported Mix factor type"),
+                    })
+                }
+            }
+            Field::Proximity { tree, position, output } => {
+                let values=self.eval(position)?;
+                let positions=vectors(&values)?;
+                let sample=|p|tree.as_ref().and_then(|t|t.nearest(p));
+                match output {
+                    ProximityOutput::Valid=>Data::Bool(vec![tree.is_some();count]),
+                    ProximityOutput::Distance=>Data::Float(positions.iter().map(|&p|sample(p).map_or(0.0,|h|h.distance)).collect()),
+                    ProximityOutput::Position=>Data::Vector(positions.iter().map(|&p|sample(p).map_or([0.0;3],|h|h.position)).collect()),
                 }
             }
             Field::SampleNearest { tree, position } => {
@@ -989,66 +1113,30 @@ impl<'g> FieldEval<'g> {
                         .collect(),
                 )
             }
-            Field::SampleNearestSurface {
-                tree,
-                target,
-                value,
-                domain,
-                position,
-            } => {
-                let positions = self.eval(position)?;
-                let positions = vectors(&positions)?;
-                let mut source = FieldEval::new(target, *domain, self.budget);
-                let data = source.eval(value)?;
-                drop(source);
-                let hits: Vec<Option<mesh_nodes::ClosestPoint>> =
-                    positions.iter().map(|p| tree.nearest(*p)).collect();
-                match (&*data, domain) {
-                    (Data::Vector(values), Domain::Point) => Data::Vector(
-                        hits.iter()
-                            .map(|hit| match hit.as_ref() {
-                                Some(hit) => {
-                                    let tri = tree_tri(tree, hit.tri);
-                                    let (a, b, c) = (
-                                        values[tri[0] as usize],
-                                        values[tri[1] as usize],
-                                        values[tri[2] as usize],
-                                    );
-                                    let bary = hit.bary;
-                                    [
-                                        bary[0] * a[0] + bary[1] * b[0] + bary[2] * c[0],
-                                        bary[0] * a[1] + bary[1] * b[1] + bary[2] * c[1],
-                                        bary[0] * a[2] + bary[1] * b[2] + bary[2] * c[2],
-                                    ]
-                                }
-                                None => [0.0; 3],
-                            })
-                            .collect(),
-                    ),
-                    (Data::Float(values), Domain::Point) => Data::Float(
-                        hits.iter()
-                            .map(|hit| match hit.as_ref() {
-                                Some(hit) => {
-                                    let tri = tree_tri(tree, hit.tri);
-                                    hit.bary[0] * values[tri[0] as usize]
-                                        + hit.bary[1] * values[tri[1] as usize]
-                                        + hit.bary[2] * values[tri[2] as usize]
-                                }
-                                None => 0.0,
-                            })
-                            .collect(),
-                    ),
-                    (Data::Vector(values), Domain::Face) => Data::Vector(
-                        hits.iter()
-                            .map(|hit| hit.as_ref().map_or([0.0; 3], |hit| values[hit.tri]))
-                            .collect(),
-                    ),
-                    (Data::Float(values), Domain::Face) => Data::Float(
-                        hits.iter()
-                            .map(|hit| hit.as_ref().map_or(0.0, |hit| values[hit.tri]))
-                            .collect(),
-                    ),
-                    _ => bail!("unsupported surface sample type"),
+            Field::SampleSurface { tree, corners, position, ray, output } => {
+                let values=self.eval(position)?;
+                let positions=vectors(&values)?;
+                let lengths;
+                let hits:Vec<_>=if let Some((direction,length))=ray {
+                    let direction=self.eval(direction)?;
+                    lengths=Some(self.eval(length)?);
+                    let directions=vectors(&direction)?;
+                    let distances=floats(lengths.as_ref().unwrap())?;
+                    positions.iter().zip(directions).zip(distances)
+                        .map(|((&p,&d),&len)|tree.raycast(p,d,len)).collect()
+                } else {
+                    lengths=None;
+                    positions.iter().map(|&p|tree.nearest(p)).collect()
+                };
+                match output {
+                    SurfaceOutput::Attribute(data, nearest) => surface_attribute(data,corners.as_deref().context("missing surface corners")?,&hits,nearest.then_some(tree.as_ref())),
+                    SurfaceOutput::Valid=>Data::Bool(hits.iter().map(Option::is_some).collect()),
+                    SurfaceOutput::Position=>Data::Vector(hits.iter().map(|h|h.as_ref().map_or([0.0;3],|h|h.position)).collect()),
+                    SurfaceOutput::Normal=>Data::Vector(hits.iter().map(|h|h.as_ref().map_or([0.0;3],|h|tree.triangle_normal(h.tri))).collect()),
+                    SurfaceOutput::Distance=>{
+                        let lengths=lengths.as_ref().map(|len|floats(len)).transpose()?;
+                        Data::Float(hits.iter().enumerate().map(|(i,h)|h.as_ref().map_or_else(||lengths.map_or(0.0,|ls|ls[i]),|h|h.distance)).collect())
+                    }
                 }
             }
             Field::IdOrIndex => {
@@ -1363,7 +1451,7 @@ impl<'g> FieldEval<'g> {
 fn normal_work(geo: &Geo, domain: Domain) -> [usize; 3] {
     let corners = geo.corner_verts.len();
     match domain {
-        Domain::Point => [geo.positions.len(), geo.face_count(), corners],
+        Domain::Point | Domain::Corner => [geo.positions.len(), geo.face_count(), corners],
         _ => [corners, 0, 0],
     }
 }
@@ -1375,7 +1463,23 @@ fn normal_values(geo: &Geo, domain: Domain) -> Result<Vec<[f32; 3]>> {
     match domain {
         Domain::Point => Ok(geo.vert_normals()),
         Domain::Face => Ok(geo.face_normals()),
-        _ => bail!("unsupported normal field domain"),
+        Domain::Corner => {
+            let sharp_edges=geo.attr("sharp_edge").map(|a|&a.data);
+            let sharp_faces=geo.attr("sharp_face").map(|a|&a.data);
+            if let Some(Data::Bool(sharp))=sharp_faces && sharp.iter().all(|&value|value) {
+                let normals=geo.face_normals();
+                return Ok((0..geo.face_count()).flat_map(|f|std::iter::repeat_n(normals[f],geo.face(f).len())).collect());
+            }
+            ensure!(![sharp_edges,sharp_faces].into_iter().flatten().any(|a| {
+                !matches!(a, Data::Bool(v) if !v.contains(&true))
+            }),"unsupported split corner normals");
+            let normals=geo.vert_normals();
+            Ok(geo.corner_verts.iter().map(|&v|normals[v as usize]).collect())
+        }
+        other => match geo.adapt(&Data::Vector(geo.vert_normals()), Domain::Point, other)? {
+            Data::Vector(v) => Ok(v.into_iter().map(mesh_nodes::normalize).collect()),
+            _ => unreachable!("normal vectors"),
+        },
     }
 }
 
@@ -1395,8 +1499,140 @@ enum Value {
     Field(Rc<Field>),
     Material(u64),
     Object(u64),
+    Collection(u64),
+    Font(u64),
     Text(String),
     Rotation(Quat),
+    Color([f32;4]),
+    Matrix(Mat4),
+    Bundle(Rc<simzone_values::Bundle>),
+}
+
+fn literal(scalar: Scalar) -> Value {
+    Value::Field(Rc::new(Field::Const(scalar)))
+}
+
+fn euler(v: [f32; 3]) -> Quat {
+    Quat::from_euler(glam::EulerRot::XYZEx, v[0], v[1], v[2])
+}
+
+fn socket_default(
+    socket: &Socket,
+    raw: Option<ba_blend::Value<'_>>,
+    interface: bool,
+) -> Result<Value> {
+    if let Some(raw) = raw {
+        match raw.ty() {
+            "bNodeSocketValueFloat" => return Ok(literal(Scalar::Float(raw.float("value")))),
+            "bNodeSocketValueInt" | "bNodeSocketValueMenu" => {
+                return Ok(literal(Scalar::Int(raw.int("value") as i32)));
+            }
+            "bNodeSocketValueBoolean" => return Ok(literal(Scalar::Bool(raw.int("value") != 0))),
+            "bNodeSocketValueVector" | "bNodeSocketValueRGBA" => {
+                return Ok(literal(Scalar::Vector(raw.floats::<3>("value"))));
+            }
+            "bNodeSocketValueMaterial" => return Ok(Value::Material(raw.ptr("value"))),
+            "bNodeSocketValueObject" => return Ok(Value::Object(raw.ptr("value"))),
+            "bNodeSocketValueCollection" => return Ok(Value::Collection(raw.ptr("value"))),
+            "bNodeSocketValueFont" => return Ok(Value::Font(raw.ptr("value"))),
+            "bNodeSocketValueString" => return Ok(Value::Text(raw.string("value").to_owned())),
+            "bNodeSocketValueRotation" => {
+                return Ok(Value::Rotation(euler(raw.floats::<3>("value_euler"))));
+            }
+            _ => {}
+        }
+    }
+    if !interface {
+        match &socket.default {
+            SocketValue::Float(v) => return Ok(literal(Scalar::Float(*v))),
+            SocketValue::Int(v) | SocketValue::Menu(v) => return Ok(literal(Scalar::Int(*v))),
+            SocketValue::Bool(v) => return Ok(literal(Scalar::Bool(*v))),
+            SocketValue::Vector(v) | SocketValue::Color(v) => return Ok(literal(Scalar::Vector([v[0], v[1], v[2]]))),
+            SocketValue::Material(id) => return Ok(Value::Material(*id)),
+            SocketValue::Object(id) => return Ok(Value::Object(*id)),
+            SocketValue::Collection(id) => return Ok(Value::Collection(*id)),
+            SocketValue::String(text) => return Ok(Value::Text(text.clone())),
+            _ => {}
+        }
+    }
+    default_value(socket)
+}
+
+fn default_value(socket: &Socket) -> Result<Value> {
+    Ok(match socket.type_code {
+        0 => literal(Scalar::Float(0.0)),
+        1 | 2 => literal(Scalar::Vector([0.0; 3])),
+        4 => literal(Scalar::Bool(false)),
+        6 | 15 => literal(Scalar::Int(0)),
+        7 => Value::Text(String::new()),
+        8 => Value::Object(0),
+        11 => Value::Collection(0),
+        13 => Value::Material(0),
+        14 => Value::Rotation(Quat::IDENTITY),
+        16 => Value::Matrix(Mat4::IDENTITY),
+        17 => Value::Bundle(Rc::default()),
+        19 => Value::Font(0),
+        _ if is_geometry(socket) => Value::Geo(None),
+        _ => bail!("unsupported socket type {}", socket.idname),
+    })
+}
+
+fn property_value(socket: &Socket, prop: ba_blend::Value<'_>) -> Result<Value> {
+    let number = || gn_drivers::number(prop).context("expected numeric modifier input");
+    let id = || {
+        ensure!(prop.int("type") == 7, "expected modifier input ID");
+        Ok(prop.ptr("data.pointer"))
+    };
+    Ok(match socket.type_code {
+        0 => literal(Scalar::Float(number()? as f32)),
+        1 => literal(Scalar::Vector(
+            gn_drivers::vector(prop).context("expected modifier input vector")?,
+        )),
+        2 => {
+            let [r,g,b,_] = gn_drivers::vector(prop).context("expected modifier input color")?;
+            literal(Scalar::Vector([r,g,b]))
+        }
+        4 => literal(Scalar::Bool(number()? != 0.0)),
+        6 | 15 => literal(Scalar::Int(number()? as i32)),
+        7 if prop.int("type") == 0 => Value::Text(prop.string("data.pointer").to_owned()),
+        8 => Value::Object(id()?),
+        11 => Value::Collection(id()?),
+        13 => Value::Material(id()?),
+        14 => Value::Rotation(euler(
+            gn_drivers::vector(prop).context("expected modifier input rotation")?,
+        )),
+        19 => Value::Font(id()?),
+        _ => bail!("unsupported modifier input type {}", socket.idname),
+    })
+}
+
+/// Interface items use an ordered array; traverse panels without reordering inputs.
+fn interface_inputs<'a>(group: ba_blend::Value<'a>) -> Vec<ba_blend::Value<'a>> {
+    let Some(root) = group.field("tree_interface.root_panel") else {
+        return Vec::new();
+    };
+    let mut pending: Vec<_> = root.pointers("items_array").collect();
+    pending.reverse();
+    let mut seen = HashSet::new();
+    let mut inputs = Vec::new();
+    while let Some(address) = pending.pop() {
+        if !seen.insert(address) {
+            continue;
+        }
+        let Some(item) = group.get(address) else {
+            continue;
+        };
+        match item.ty() {
+            "bNodeTreeInterfacePanel" => {
+                let start = pending.len();
+                pending.extend(item.pointers("items_array"));
+                pending[start..].reverse();
+            }
+            "bNodeTreeInterfaceSocket" if item.int("flag") & 1 != 0 => inputs.push(item),
+            _ => {}
+        }
+    }
+    inputs
 }
 
 pub(crate) struct NodesContext<'a> {
@@ -1406,6 +1642,7 @@ pub(crate) struct NodesContext<'a> {
     pub poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
     pub cache_meshes:
         Option<&'a HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>>,
+    pub(super) simzone_dir: Option<&'a std::path::Path>,
     pub active: RefCell<Vec<u64>>,
     pub(super) target_cache: std::cell::RefCell<
         std::collections::HashMap<u64, Option<std::sync::Arc<ba_blend::mesh::Mesh>>>,
@@ -1425,9 +1662,15 @@ impl<'a> NodesContext<'a> {
             worlds,
             poses,
             cache_meshes: None,
+            simzone_dir: None,
             active: Default::default(),
             target_cache: Default::default(),
         }
+    }
+
+    pub(in crate::blend_bridge) fn with_simzone_dir(mut self, dir: &'a std::path::Path) -> Self {
+        self.simzone_dir = Some(dir);
+        self
     }
 
     pub(in crate::blend_bridge) fn with_cache_meshes(
@@ -1455,14 +1698,21 @@ struct Frame {
     depth: usize,
     tree: Rc<Tree>,
     parent: Option<(Rc<Frame>, usize)>,
+    repeat: Option<(Rc<Frame>, usize)>,
+}
+
+struct RepeatState {
+    iteration: i32,
+    values: HashMap<String, Value>,
+    body_frame: Option<Rc<Frame>>,
 }
 
 fn socket_kind(socket: &Socket) -> Option<Kind> {
     match socket.type_code {
         0 => Some(Kind::Float),
-        1 => Some(Kind::Vector),
+        1 | 2 => Some(Kind::Vector),
         4 => Some(Kind::Bool),
-        6 => Some(Kind::Int),
+        6 | 15 => Some(Kind::Int),
         _ => None,
     }
 }
@@ -1496,68 +1746,27 @@ fn convert(field: Rc<Field>, kind: Kind) -> Rc<Field> {
     }
 }
 
-/// Node kinds the interpreter evaluates. `bind` uses the list to leave
-/// objects with other graphs untouched.
-const SUPPORTED: &[&str] = &[
-    "NodeGroupInput",
-    "NodeGroupOutput",
-    "NodeReroute",
-    "NodeFrame",
-    "GeometryNodeGroup",
-    "GeometryNodeInputPosition",
-    "GeometryNodeInputNormal",
-    "GeometryNodeInputIndex",
-    "GeometryNodeInputNamedAttribute",
-    "ShaderNodeMath",
-    "ShaderNodeVectorMath",
-    "ShaderNodeSeparateXYZ",
-    "ShaderNodeCombineXYZ",
-    "ShaderNodeMapRange",
-    "ShaderNodeClamp",
-    "FunctionNodeCompare",
-    "FunctionNodeBooleanMath",
-    "GeometryNodeObjectInfo",
-    "GeometryNodeSampleIndex",
-    "GeometryNodeSetPosition",
-    "GeometryNodeStoreNamedAttribute",
-    "GeometryNodeSeparateGeometry",
-    "GeometryNodeDeleteGeometry",
-    "GeometryNodeSubdivideMesh",
-    "GeometryNodeExtrudeMesh",
-    "GeometryNodeSetShadeSmooth",
-    "GeometryNodeSetMaterial",
-    "GeometryNodeJoinGeometry",
-    "GeometryNodeProximity",
-    "GeometryNodeSampleNearest",
-    "GeometryNodeSampleNearestSurface",
-    "FunctionNodeRotateVector",
-    "ShaderNodeMix",
-    "FunctionNodeRandomValue",
-    "ShaderNodeTexNoise",
-    "GeometryNodeSwitch",
-    "GeometryNodeIndexSwitch",
-    "GeometryNodeFlipFaces",
-    "GeometryNodeMeshUVSphere",
-    "GeometryNodeDistributePointsOnFaces",
-    "GeometryNodeInstanceOnPoints",
-    "GeometryNodeRealizeInstances",
-    "GeometryNodeBlurAttribute",
-    "GeometryNodeMergeByDistance",
-];
+
+type SurfaceLookup = (Rc<SurfaceTree>, Option<Rc<Vec<[usize; 3]>>>);
 
 struct Interp<'f, 'a> {
     file: &'f Blend<'a>,
     trees: HashMap<u64, Rc<Tree>>,
     frames: HashMap<(usize, usize), Rc<Frame>>,
     frame_count: usize,
+    repeats: HashMap<(usize, usize), RepeatState>,
+    foreach: HashMap<(usize, usize), simzone_foreach::ElementLoop>,
     memo: HashMap<(usize, u64), Value>,
     visiting: HashSet<(usize, u64)>,
     input: Option<Rc<Geo>>,
+    modifier_inputs: Option<ModifierInputs<'f>>,
+    interfaces: HashMap<u64, Vec<ba_blend::Value<'f>>>,
     /// The modifier stack's work budget. Node runs, group frames, links
     /// read by a join, geometry and sampled values are charged for good;
     /// field buffers and normals for as long as they are kept.
     remaining: &'f mut usize,
     normals: Normals,
+    surfaces: HashMap<(*const Geo, i64, bool), SurfaceLookup>,
     /// Height of every field a socket produced, with the field kept alive.
     heights: HashMap<*const Field, (usize, bool, Rc<Field>)>,
     /// Sockets a node asked for before they had a value.
@@ -1565,6 +1774,7 @@ struct Interp<'f, 'a> {
     synthetic: Option<&'f Synthetic>,
     context: Option<&'f NodesContext<'f>>,
     self_object: u64,
+    simulation: Option<simzone::Step>,
 }
 
 /// An output socket to evaluate: its frame, node index and socket address.
@@ -1600,30 +1810,40 @@ impl Drop for Interp<'_, '_> {
 }
 
 impl<'f, 'a> Interp<'f, 'a> {
-    fn surface_tree(&mut self, geo: &Rc<Geo>) -> Result<Rc<SurfaceTree>> {
-        ensure!(!geo.positions.is_empty(), "empty surface target");
-        let mut tris = Vec::with_capacity(geo.face_count());
-        let mut face_tris = Vec::new();
-        for face in 0..geo.face_count() {
-            let range = geo.face(face);
-            let verts = &geo.corner_verts[range];
-            if verts.len() == 3 {
-                tris.push([verts[0] as u32, verts[1] as u32, verts[2] as u32]);
-            } else {
-                crate::triangulate::triangles(
-                    verts.len(),
-                    |i| geo.positions[verts[i] as usize],
-                    &mut face_tris,
-                )?;
-                for &[a, b, c] in &face_tris {
-                    tris.push([verts[a] as u32, verts[b] as u32, verts[c] as u32]);
+    fn surface_tree(&mut self, geo: &Rc<Geo>, element: i64, need_corners: bool) -> Result<Option<SurfaceLookup>> {
+        ensure!(geo.curves.is_none()&&geo.instances.is_none(),"unsupported surface target component");
+        let key=(Rc::as_ptr(geo),element,need_corners);
+        if let Some(lookup)=self.surfaces.get(&key) {return Ok(Some(lookup.clone()));}
+        let mut tris=Vec::new();
+        let mut corners=need_corners.then(Vec::new);
+        match element {
+            0=>tris.extend((0..geo.positions.len() as u32).map(|v|[v;3])),
+            1=>tris.extend(geo.edges.iter().map(|&[a,b]|[a as u32,b as u32,b as u32])),
+            2=>{
+                let mut face_tris=Vec::new();
+                for face in 0..geo.face_count() {
+                    let range=geo.face(face);
+                    let verts=&geo.corner_verts[range.clone()];
+                    if verts.len()==3 {
+                        face_tris.clear();
+                        face_tris.push([0,1,2]);
+                    } else {
+                        crate::triangulate::triangles(verts.len(),|i|geo.positions[verts[i] as usize],&mut face_tris)?;
+                    }
+                    tris.extend(face_tris.iter().map(|t|t.map(|i|verts[i] as u32)));
+                    if let Some(corners)=&mut corners {
+                        corners.extend(face_tris.iter().map(|t|t.map(|i|i+range.start)));
+                    }
                 }
             }
+            _=>bail!("unsupported proximity target type"),
         }
-        charge(self.remaining, tris.len())?;
-        let tree = SurfaceTree::from_triangles(geo.positions.clone(), tris)
-            .context("missing surface target")?;
-        Ok(Rc::new(tree))
+        if tris.is_empty() {return Ok(None);}
+        charge(self.remaining,tris.len())?;
+        let tree=SurfaceTree::from_triangles(geo.clone(),tris).context("invalid surface topology")?;
+        let lookup=(Rc::new(tree),corners.map(Rc::new));
+        self.surfaces.insert(key,lookup.clone());
+        Ok(Some(lookup))
     }
 
     fn tree(&mut self, old: u64) -> Result<Rc<Tree>> {
@@ -1720,13 +1940,17 @@ impl<'f, 'a> Interp<'f, 'a> {
             .enumerate()
             .filter_map(|(i, node)| (node.idname == "NodeGroupOutput").then_some(i))
             .collect();
-        ensure!(outputs.len() <= 1, "several group outputs");
+        let output = outputs
+            .iter()
+            .copied()
+            .find(|&i| tree.nodes[i].flag & NODE_DO_OUTPUT != 0)
+            .or_else(|| outputs.first().copied());
         let tree = Rc::new(Tree {
             old,
             nodes: tree.nodes,
             by_old,
             links_to,
-            output: outputs.first().copied(),
+            output,
         });
         self.trees.insert(old, tree.clone());
         Ok(tree)
@@ -1741,6 +1965,7 @@ impl<'f, 'a> Interp<'f, 'a> {
             | Field::Normal
             | Field::Index
             | Field::Attribute(..)
+            | Field::AttributeExists(_)
             | Field::IdOrIndex => false,
             _ => field
                 .children()
@@ -1792,33 +2017,61 @@ impl<'f, 'a> Interp<'f, 'a> {
         Ok(geo.clone())
     }
 
-    /// The `default_input` of a group interface socket: nonzero when an
-    /// unlinked Group node input means an implicit field, not its value.
-    fn interface_default_input(&self, tree: u64, identifier: &str) -> Result<i64> {
-        if self.synthetic.is_some_and(|s| s.trees.contains_key(&tree)) {
-            return Ok(0);
+    fn interface(&mut self, tree: u64) -> &[ba_blend::Value<'f>] {
+        let file = self.file;
+        self.interfaces
+            .entry(tree)
+            .or_insert_with(|| file.get(tree).map_or_else(Vec::new, interface_inputs))
+    }
+
+    fn implicit_input(&self, interface: ba_blend::Value<'_>) -> Result<Option<Value>> {
+        let field = |value| Ok(Some(Value::Field(Rc::new(value))));
+        match interface.int("default_input") {
+            0 => Ok(None),
+            1 => field(Field::Index),
+            2 => field(Field::IdOrIndex),
+            3 => field(Field::Normal),
+            4 => field(Field::Position),
+            8 => field(Field::Const(Scalar::Float(saved_frame(self.file)?))),
+            10 => Ok(Some(Value::Object(self.self_object))),
+            input => bail!("unsupported implicit group input {input}"),
         }
-        let root = self
-            .file
-            .get(tree)
-            .and_then(|group| group.field("tree_interface"))
-            .and_then(|interface| interface.field("root_panel"))
-            .context("missing group interface")?;
-        let mut pending: Vec<u64> = root.pointers("items_array").collect();
-        let mut seen = HashSet::new();
-        while let Some(item) = pending.pop() {
-            ensure!(seen.insert(item), "cyclic group interface");
-            let item = self.file.get(item).context("missing interface item")?;
-            match item.ty() {
-                "bNodeTreeInterfacePanel" => pending.extend(item.pointers("items_array")),
-                "bNodeTreeInterfaceSocket" if item.string("identifier") == identifier => {
-                    return Ok(item.int("default_input"));
-                }
-                "bNodeTreeInterfaceSocket" => {}
-                _ => bail!("unsupported interface item"),
+    }
+
+    fn root_input(&mut self, tree: u64, out: &Socket, first_output: bool) -> Result<Value> {
+        let inputs = self.interface(tree);
+        let first = inputs.first().is_some_and(|s| s.string("identifier") == out.identifier);
+        let interface = inputs
+            .iter()
+            .copied()
+            .find(|s| s.string("identifier") == out.identifier);
+        if is_geometry(out) {
+            let first = first || (interface.is_none() && first_output);
+            return Ok(Value::Geo(if first { self.input.clone() } else { None }));
+        }
+        if let Some(overrides) = self.modifier_inputs {
+            let (value, attribute, unsupported) = overrides.socket(&out.identifier);
+            ensure!(!unsupported, "unsupported input mode for {}", out.identifier);
+            if let Some(attribute) = attribute {
+                let kind = socket_kind(out).context("unsupported modifier input attribute type")?;
+                return Ok(Value::Field(Rc::new(Field::Attribute(attribute, kind))));
+            }
+            if let Some(value) = value {
+                return property_value(out, value);
             }
         }
-        bail!("missing group interface socket")
+        if let Some(interface) = interface {
+            let attribute = interface.string("default_attribute_name");
+            if !attribute.is_empty() {
+                let kind = socket_kind(out).context("unsupported modifier input attribute type")?;
+                return Ok(Value::Field(Rc::new(Field::Attribute(attribute.to_owned(), kind))));
+            }
+            if let Some(value) = self.implicit_input(interface)? {
+                return Ok(value);
+            }
+            return socket_default(out, interface.follow("socket_data"), true);
+        }
+        socket_default(out, None, false)
     }
 
     /// The value entering an input socket: its link, or its stored default.
@@ -1830,28 +2083,25 @@ impl<'f, 'a> Interp<'f, 'a> {
             .map_or(&[][..], Vec::as_slice);
         ensure!(links.len() <= 1, "several links into a single input");
         let Some(link) = links.first() else {
-            return Ok(match &socket.default {
-                SocketValue::Float(v) => Value::Field(Rc::new(Field::Const(Scalar::Float(*v)))),
-                SocketValue::Int(v) if socket.type_code == 6 => {
-                    Value::Field(Rc::new(Field::Const(Scalar::Int(*v))))
-                }
-                SocketValue::Bool(v) => Value::Field(Rc::new(Field::Const(Scalar::Bool(*v)))),
-                SocketValue::Vector(v) if socket.type_code == 1 => {
-                    Value::Field(Rc::new(Field::Const(Scalar::Vector([v[0], v[1], v[2]]))))
-                }
-                SocketValue::Material(id) => Value::Material(*id),
-                SocketValue::Object(id) => Value::Object(*id),
-                SocketValue::String(text) => Value::Text(text.clone()),
-                SocketValue::None if is_geometry(socket) => Value::Geo(None),
-                SocketValue::None if socket.type_code == 13 => Value::Material(0),
-                SocketValue::None if socket.type_code == 14 => Value::Rotation(Quat::IDENTITY),
-                _ => bail!("unsupported socket default on {}", tree.nodes[node].idname),
-            });
+            let raw = self.file.get(socket.old).and_then(|s| s.follow("default_value"));
+            if let Some(color)=simzone_values::socket_color(&tree.nodes[node],socket,raw) {return Ok(color);}
+            return socket_default(socket, raw, false);
         };
         ensure!(link.to_node == tree.nodes[node].old, "inconsistent link");
         let from = *tree.by_old.get(&link.from_node).context("dangling link")?;
         let value = self.output(frame, from, link.from_socket)?;
+        let value = match value {
+            Value::Color(rgba)=>simzone_values::link_color(&tree.nodes[node],socket,rgba),
+            Value::Field(f) if socket.type_code!=2 && matches!(&*f,Field::Color(..))=>{
+                let Field::Color(rgb,_)=&*f else{unreachable!()};
+                Value::Field(rgb.clone())
+            }
+            value=>value,
+        };
         Ok(match (value, socket_kind(socket)) {
+            (value @ Value::Color(_), _) if socket.type_code == 2 => value,
+            (value @ Value::Matrix(_), None) if socket.type_code == 16 => value,
+            (value @ Value::Bundle(_), None) if socket.type_code == 17 => value,
             (Value::Field(field), Some(kind)) => {
                 let field = convert(field, kind);
                 self.register(&field);
@@ -1861,7 +2111,9 @@ impl<'f, 'a> Interp<'f, 'a> {
             (value @ Value::Material(_), None) if socket.type_code == 13 => value,
             (value @ Value::Text(_), None) if socket.type_code == 7 => value,
             (value @ Value::Object(_), None) if socket.type_code == 8 => value,
+            (value @ Value::Collection(_), None) if socket.type_code == 11 => value,
             (value @ Value::Rotation(_), None) if socket.type_code == 14 => value,
+            (value @ Value::Font(_), None) if socket.type_code == 19 => value,
             _ => bail!("unsupported link conversion"),
         })
     }
@@ -1979,13 +2231,71 @@ impl<'f, 'a> Interp<'f, 'a> {
                     }
                     Err(error) => {
                         if self.missing.is_empty() {
-                            return Err(error);
+                            let node = &frame.tree.nodes[node];
+                            return Err(error.context(format!("{} ({}): evaluation failed", node.name, node.idname)));
                         }
                         stack.extend(self.missing.drain(..).rev().map(|task| (task, false)));
                     }
                 }
             }
         }
+    }
+
+    fn group_frame(&mut self,frame:&Rc<Frame>,index:usize)->Result<Rc<Frame>> {
+        if let Some(child)=self.frames.get(&(frame.id,index)) {return Ok(child.clone());}
+        let node=&frame.tree.nodes[index];
+        ensure!(node.id != 0, "empty group node");
+        let inner=self.tree(node.id)?;
+        ensure!(frame.depth+1<self.trees.len(),"recursive node group");
+        charge(self.remaining,1)?;
+        self.frame_count+=1;
+        let child=Rc::new(Frame {id:self.frame_count,depth:frame.depth+1,tree:inner,parent:Some((frame.clone(),index)),repeat:None});
+        self.frames.insert((frame.id,index),child.clone());
+        Ok(child)
+    }
+
+    fn repeat_output(&mut self, frame: &Rc<Frame>, index: usize, output: &Socket) -> Result<Value> {
+        let node=&frame.tree.nodes[index];
+        let input=frame.tree.nodes.iter().position(|n|n.idname=="GeometryNodeRepeatInput"
+            && self.storage_int(n,"NodeGeometryRepeatInput","output_node_id").ok()==Some(i64::from(node.identifier)))
+            .context("unpaired repeat output")?;
+        let input_node=&frame.tree.nodes[input];
+        let key=(frame.id,input);
+        let iterations=self.int_input(frame,input,"Iterations")?.max(0);
+        ensure!(iterations<=4096,"repeat iteration limit");
+        if !self.repeats.contains_key(&key) {
+            let mut values=HashMap::new();
+            for socket in input_node.inputs.iter().filter(|s|s.identifier!="Iterations"&&s.identifier!="__extend__") {
+                values.insert(socket.identifier.clone(),self.input(frame,input,socket)?);
+            }
+            self.repeats.insert(key,RepeatState {iteration:0,values,body_frame:None});
+        }
+        while self.repeats[&key].iteration<iterations {
+            let body=if let Some(child)=self.repeats[&key].body_frame.clone() {
+                child
+            } else {
+                charge(self.remaining,1)?;
+                self.frame_count+=1;
+                let child=Rc::new(Frame {
+                    id:self.frame_count,
+                    depth:frame.depth,
+                    tree:frame.tree.clone(),
+                    parent:frame.parent.clone(),
+                    repeat:Some((frame.clone(),input)),
+                });
+                self.repeats.get_mut(&key).expect("repeat state").body_frame=Some(child.clone());
+                child
+            };
+            let mut updated=HashMap::new();
+            for socket in node.inputs.iter().filter(|s|s.identifier!="__extend__") {
+                updated.insert(socket.identifier.clone(),self.input(&body,index,socket)?);
+            }
+            let state=self.repeats.get_mut(&key).expect("repeat state");
+            state.iteration+=1;
+            state.values=updated;
+            state.body_frame=None;
+        }
+        self.repeats[&key].values.get(&output.identifier).cloned().context("missing repeat output item")
     }
 
     fn compute(&mut self, frame: &Rc<Frame>, index: usize, socket: u64) -> Result<Value> {
@@ -2000,6 +2310,29 @@ impl<'f, 'a> Interp<'f, 'a> {
         ensure!(out.flag & SOCK_UNAVAIL == 0, "unavailable output socket");
         let field = |f: Field| Ok(Value::Field(Rc::new(f)));
         match node.idname.as_str() {
+            "GeometryNodeSimulationInput" | "GeometryNodeSimulationOutput" | "GeometryNodeBake" => {
+                self.stateful_node(frame, index, out)
+            }
+            "GeometryNodeRepeatInput" => {
+                let mut scope=Some(frame);
+                while let Some(body)=scope {
+                    let Some((parent,input))=&body.repeat else {break;};
+                    if *input==index {
+                        let state=self.repeats.get(&(parent.id,index)).context("missing repeat state")?;
+                        return if named(out,"Iteration") {
+                            Ok(literal(Scalar::Int(state.iteration)))
+                        } else {
+                            state.values.get(&out.identifier).cloned().context("missing repeat input item")
+                        };
+                    }
+                    scope=Some(parent);
+                }
+                bail!("repeat input used outside its zone");
+            }
+            "GeometryNodeRepeatOutput" => self.repeat_output(frame,index,out),
+            "ShaderNodeRGB" | "NodeCombineBundle" | "NodeSeparateBundle" | "FunctionNodeCombineTransform" | "FunctionNodeSeparateTransform" | "FunctionNodeStringLength" =>
+                self.state_value_node(frame,index,out),
+            "GeometryNodeForeachGeometryElementInput" | "GeometryNodeForeachGeometryElementOutput" => self.foreach_node(frame,index,out),
             "NodeGroupInput" => match &frame.parent {
                 Some((parent, group)) => {
                     let outer = parent.tree.clone();
@@ -2008,26 +2341,20 @@ impl<'f, 'a> Interp<'f, 'a> {
                         .iter()
                         .find(|s| s.identifier == out.identifier)
                         .context("missing group input")?;
-                    // An unlinked input whose interface names an implicit
-                    // field (position, normal, index, ...) does not read
-                    // the socket value; that case is not evaluated here.
-                    ensure!(
-                        outer
-                            .links_to
-                            .get(&target.old)
-                            .is_some_and(|l| !l.is_empty())
-                            || self.interface_default_input(tree.old, &out.identifier)? == 0,
-                        "unsupported implicit group input"
-                    );
+                    if outer.links_to.get(&target.old).is_none_or(Vec::is_empty)
+                        && let Some(interface) = self.interface(tree.old).iter().copied()
+                            .find(|s| s.string("identifier") == out.identifier)
+                        && let Some(value) = self.implicit_input(interface)?
+                    {
+                        return Ok(value);
+                    }
                     self.input(parent, *group, target)
                 }
-                None => {
-                    ensure!(
-                        is_geometry(out) && node.outputs.first().map(|s| s.old) == Some(socket),
-                        "unsupported modifier input"
-                    );
-                    Ok(Value::Geo(self.input.clone()))
-                }
+                None => self.root_input(
+                    tree.old,
+                    out,
+                    node.outputs.first().is_some_and(|s| s.old == socket),
+                ),
             },
             "NodeReroute" => {
                 let input = node.inputs.first().context("reroute input")?;
@@ -2039,28 +2366,7 @@ impl<'f, 'a> Interp<'f, 'a> {
                 self.input(frame, index, input)
             }
             "GeometryNodeGroup" => {
-                ensure!(node.id != 0, "empty group node");
-                let child = match self.frames.get(&(frame.id, index)) {
-                    Some(child) => child.clone(),
-                    None => {
-                        let inner = self.tree(node.id)?;
-                        // Blender refuses a group inside itself. The trees
-                        // from the modifier's down to this one are all
-                        // loaded, so more of them than trees loaded means
-                        // one repeats.
-                        ensure!(frame.depth + 1 < self.trees.len(), "recursive node group");
-                        charge(self.remaining, 1)?;
-                        self.frame_count += 1;
-                        let child = Rc::new(Frame {
-                            id: self.frame_count,
-                            depth: frame.depth + 1,
-                            tree: inner,
-                            parent: Some((frame.clone(), index)),
-                        });
-                        self.frames.insert((frame.id, index), child.clone());
-                        child
-                    }
-                };
+                let child = self.group_frame(frame,index)?;
                 let inner = child.tree.clone();
                 let output = inner.output.context("group without output")?;
                 ensure!(
@@ -2081,9 +2387,17 @@ impl<'f, 'a> Interp<'f, 'a> {
             }
             "GeometryNodeInputIndex" => field(Field::Index),
             "GeometryNodeInputNamedAttribute" => {
+                if named(out,"Exists") {
+                    return field(Field::AttributeExists(self.text(frame,index,"Name")?));
+                }
                 ensure!(named(out, "Attribute"), "unsupported attribute output");
                 let kind =
                     match self.storage_int(node, "NodeGeometryInputNamedAttribute", "data_type")? {
+                        47 | 6 => {
+                            let name=self.text(frame,index,"Name")?;
+                            ensure!(!name.starts_with('.'),"unsupported color attribute name");
+                            return field(simzone_values::color_attribute(&name));
+                        }
                         10 => Kind::Float,
                         11 => Kind::Int,
                         48 => Kind::Vector,
@@ -2234,16 +2548,59 @@ impl<'f, 'a> Interp<'f, 'a> {
                 ))
             }
             "ShaderNodeMix" => {
-                ensure!(
-                    self.storage_int(node, "NodeShaderMix", "data_type")? == 1
-                        && (named(out, "Result") || named(out, "Result_Vector")),
-                    "unsupported mix type"
-                );
-                let a = self.field(frame, index, &["A_Vector"])?;
-                let b = self.field(frame, index, &["B_Vector"])?;
-                let factor = self.field(frame, index, &["Factor_Float"])?;
-                field(Field::MixVector { factor, a, b })
+                let ty="NodeShaderMix";
+                let (kind,a,b)=match self.storage_int(node,ty,"data_type")? {
+                    0=>(Kind::Float,"A_Float","B_Float"),
+                    1=>(Kind::Vector,"A_Vector","B_Vector"),
+                    2=>{
+                        ensure!(self.storage_int(node,ty,"blend_type")?==0,"unsupported color Mix blend mode");
+                        (Kind::Vector,"A_Color","B_Color")
+                    }
+                    _=>bail!("unsupported Mix type"),
+                };
+                let factor = if a == "A_Vector" && self.storage_int(node, ty, "factor_mode")? == 1 {
+                    "Factor_Vector"
+                } else {
+                    "Factor_Float"
+                };
+                field(Field::Mix {
+                    kind,
+                    factor:self.field(frame,index,&[factor,"Factor"])?,
+                    a:self.field(frame,index,&[a,"A"])?,
+                    b:self.field(frame,index,&[b,"B"])?,
+                    clamp_factor:self.storage_int(node,ty,"clamp_factor")?!=0,
+                    clamp_result:self.storage_int(node,ty,"clamp_result")?!=0,
+                })
             }
+            "ShaderNodeFloatCurve" => {
+                let map=self.file.get(node.old).and_then(|n|n.follow("storage"))
+                    .filter(|m|m.ty()=="CurveMapping").context("missing Float Curve mapping")?;
+                let curve=ba_blend::hair::curve::read(map).context("invalid Float Curve mapping")?;
+                field(Field::FloatCurve(Rc::new(curve),self.field(frame,index,&["Factor"])?,self.field(frame,index,&["Value"])?))
+            }
+            "ShaderNodeValToRGB" => {
+                let ramp=node.color_ramp().context("missing color ramp")?;
+                let factor=self.field(frame,index,&["Fac","Factor"])?;
+                let ramp=Rc::new(super::super::ramp::Evaluator::new(ramp)?);
+                if named(out,"Alpha"){field(Field::ColorRamp(ramp,factor,true))}
+                else{field(Field::Color(Rc::new(Field::ColorRamp(ramp.clone(),factor.clone(),false)),
+                    Rc::new(Field::ColorRamp(ramp,factor,true))))}
+            }
+            "FunctionNodeEulerToRotation" => Ok(Value::Rotation(euler(self.vector_input(frame,index,"Euler")?.to_array()))),
+            "FunctionNodeRotationToEuler" => {
+                let (x,y,z)=self.rotation_input(frame,index,"Rotation")?.to_euler(glam::EulerRot::XYZEx);
+                Ok(literal(Scalar::Vector([x,y,z])))
+            }
+            "FunctionNodeAxisAngleToRotation" => {
+                let axis=self.vector_input(frame,index,"Axis")?.normalize_or_zero();
+                let angle=self.float_input(frame,index,"Angle")?;
+                Ok(Value::Rotation(if axis==Vec3::ZERO {Quat::IDENTITY}else{Quat::from_axis_angle(axis,angle)}))
+            }
+            "FunctionNodeRotationToAxisAngle" => {
+                let (axis,angle)=self.rotation_input(frame,index,"Rotation")?.to_axis_angle();
+                Ok(literal(if named(out,"Angle"){Scalar::Float(angle)}else{Scalar::Vector(axis.to_array())}))
+            }
+            "FunctionNodeInvertRotation" => Ok(Value::Rotation(self.rotation_input(frame,index,"Rotation")?.inverse())),
             "FunctionNodeRandomValue" => {
                 let kind = match self.storage_int(node, "NodeRandomValue", "data_type")? {
                     10 => Kind::Float,
@@ -2333,69 +2690,56 @@ impl<'f, 'a> Interp<'f, 'a> {
                 })
             }
             "GeometryNodeSwitch" => {
-                let input_type = self.storage_int(node, "NodeSwitch", "input_type")?;
                 let condition = self.field(frame, index, &["Switch"])?;
-                if is_geometry(out) {
-                    ensure!(input_type == 10, "switch type mismatch");
+                if self.is_const(&condition) {
                     let Scalar::Bool(condition) = self.constant(&condition)? else {
                         bail!("expected a boolean switch");
                     };
-                    let id = if condition { "True" } else { "False" };
-                    let socket = find_input(node, &[id])?;
-                    match self.input(frame, index, socket)? {
-                        value @ Value::Geo(_) => Ok(value),
-                        _ => bail!("expected a geometry switch"),
-                    }
-                } else {
-                    let kind = socket_kind(out).context("unsupported switch output")?;
-                    let if_false = self.field(frame, index, &["False"])?;
-                    let if_true = self.field(frame, index, &["True"])?;
-                    field(Field::Switch {
-                        kind,
-                        condition,
-                        if_false,
-                        if_true,
-                    })
+                    let socket = find_input(node, &[if condition { "True" } else { "False" }])?;
+                    return self.input(frame, index, socket);
                 }
+                let kind = socket_kind(out).context("switch condition cannot be a field for this socket type")?;
+                field(Field::Switch {
+                    kind,
+                    condition,
+                    if_false: self.field(frame, index, &["False"])?,
+                    if_true: self.field(frame, index, &["True"])?,
+                })
             }
             "GeometryNodeIndexSwitch" => {
                 ensure!(named(out, "Output"), "unsupported index switch output");
-                let data_type = self.storage_int(node, "NodeIndexSwitch", "data_type")?;
-                let items: Vec<&str> = node
-                    .inputs
-                    .iter()
-                    .filter(|s| s.identifier.starts_with("Item_"))
-                    .map(|s| s.identifier.as_str())
-                    .collect();
-                ensure!(!items.is_empty(), "empty index switch");
+                let items = node.inputs.iter().filter(|s| {
+                    s.flag & SOCK_UNAVAIL == 0 && s.identifier.starts_with("Item_")
+                });
                 let index_field = self.field(frame, index, &["Index"])?;
-                if data_type == 10 {
-                    let index_value = self.constant(&index_field)?;
-                    let Scalar::Int(switch_index) = index_value else {
+                if self.is_const(&index_field) {
+                    let Scalar::Int(selected) = self.constant(&index_field)? else {
                         bail!("expected an integer switch index");
                     };
-                    let Some(&item) = usize::try_from(switch_index)
-                        .ok()
-                        .and_then(|i| items.get(i))
-                    else {
-                        return Ok(Value::Geo(None));
+                    return match usize::try_from(selected).ok().and_then(|i| items.clone().nth(i)) {
+                        Some(socket) => self.input(frame, index, socket),
+                        None => default_value(out),
                     };
-                    let socket = find_input(node, &[item])?;
-                    match self.input(frame, index, socket)? {
-                        value @ Value::Geo(_) => Ok(value),
-                        _ => bail!("expected a geometry switch"),
-                    }
-                } else {
-                    let kind = socket_kind(out).context("unsupported index switch type")?;
-                    let mut fields = Vec::with_capacity(items.len());
-                    for item in &items {
-                        fields.push(self.field(frame, index, &[item])?);
-                    }
-                    field(Field::IndexSwitch {
-                        kind,
-                        index: index_field,
-                        items: fields,
-                    })
+                }
+                let kind = socket_kind(out).context("switch index cannot be a field for this socket type")?;
+                let fields = items.map(|item| match self.input(frame, index, item)? {
+                    Value::Field(field) => Ok(field),
+                    _ => bail!("expected an index switch field"),
+                }).collect::<Result<Vec<_>>>()?;
+                field(Field::IndexSwitch { kind, index: index_field, items: fields })
+            }
+            "GeometryNodeMenuSwitch" => {
+                let menu = self.field(frame, index, &["Menu"])?;
+                let Scalar::Int(selected) = self.constant(&menu)? else {
+                    bail!("expected a constant menu item");
+                };
+                let item_id = format!("Item_{selected}");
+                if out.type_code == 4 && !named(out, "Output") {
+                    return Ok(literal(Scalar::Bool(out.identifier == item_id)));
+                }
+                match node.inputs.iter().find(|s| s.identifier == item_id && s.flag & SOCK_UNAVAIL == 0) {
+                    Some(socket) => self.input(frame, index, socket),
+                    None => default_value(out),
                 }
             }
             "GeometryNodeBlurAttribute" => {
@@ -2423,6 +2767,15 @@ impl<'f, 'a> Interp<'f, 'a> {
         }
     }
 
+    fn require_ungrouped(&mut self, frame: &Rc<Frame>, index: usize) -> Result<()> {
+        for id in ["Group ID","Sample Group ID"] {
+            if frame.tree.nodes[index].input(id).is_some() {
+                ensure!(self.int_input(frame,index,id)?==0,"unsupported surface sample group");
+            }
+        }
+        Ok(())
+    }
+
     fn text(&mut self, frame: &Rc<Frame>, node: usize, id: &str) -> Result<String> {
         let tree = frame.tree.clone();
         let socket = find_input(&tree.nodes[node], &[id])?;
@@ -2432,12 +2785,411 @@ impl<'f, 'a> Interp<'f, 'a> {
         }
     }
 
+    fn int_input(&mut self, frame: &Rc<Frame>, node: usize, id: &str) -> Result<i32> {
+        let field = self.field(frame, node, &[id])?;
+        match self.constant(&field)? {
+            Scalar::Int(n) => Ok(n),
+            _ => bail!("expected integer input {id}"),
+        }
+    }
+
+    fn float_input(&mut self, frame: &Rc<Frame>, node: usize, id: &str) -> Result<f32> {
+        let field = self.field(frame, node, &[id])?;
+        match self.constant(&field)? {
+            Scalar::Float(n) => Ok(n),
+            _ => bail!("expected float input {id}"),
+        }
+    }
+
+    fn bool_input(&mut self, frame: &Rc<Frame>, node: usize, id: &str) -> Result<bool> {
+        let field = self.field(frame, node, &[id])?;
+        match self.constant(&field)? {
+            Scalar::Bool(v) => Ok(v),
+            _ => bail!("expected boolean input {id}"),
+        }
+    }
+
+    fn rotation_input(&mut self, frame: &Rc<Frame>, index: usize, id: &str) -> Result<Quat> {
+        let tree = frame.tree.clone();
+        match self.input(frame, index, find_input(&tree.nodes[index], &[id])?)? {
+            Value::Rotation(q) => Ok(q),
+            _ => bail!("expected rotation input {id}"),
+        }
+    }
+
+    fn vector_input(&mut self, frame: &Rc<Frame>, node: usize, id: &str) -> Result<Vec3> {
+        let field = self.field(frame, node, &[id])?;
+        match self.constant(&field)? {
+            Scalar::Vector(v) => Ok(Vec3::from_array(v)),
+            _ => bail!("expected vector input {id}"),
+        }
+    }
+
+    fn world(&mut self, object: u64) -> Result<Mat4> {
+        let base=self.context
+            .and_then(|ctx| ctx.worlds.get(&object).copied())
+            .or_else(|| self.file.object_world(object).map(|m|Mat4::from_cols_array_2d(&m)))
+            .context("missing object transform")?;
+        if self.simulation.is_none(){return Ok(base);}
+        self.simulation_world(object,base)
+    }
+
+    fn geometry_of_object(&mut self, object: u64) -> Result<Option<Rc<Geo>>> {
+        if object == 0 { return Ok(None); }
+        let value = self.file.get(object).filter(|value|value.ty()=="Object").context("missing object")?;
+        if value.int("type") == 0 {
+            ensure!(value.ptr("instance_collection")==0,"collection instance object is unsupported");
+            return Ok(None);
+        }
+        let file = self.file;
+        let context=self.context;
+        if value.int("type")==29 && value.ptr("modifiers.first")==0 {
+            let volume=value.follow("data").context("missing Volume data")?;
+            let path = if volume.ptr("packedfile") != 0 {
+                std::path::Path::new("")
+            } else {
+                ensure!(simzone::external_reads_allowed(), "external OpenVDB access is disabled in file scripts");
+                context.and_then(|ctx| ctx.simzone_dir).context("external OpenVDB requires a saved scene directory")?
+            };
+            let frame = self.simulation.as_ref().map_or_else(|| saved_frame(file), |s| Ok(s.frame))?;
+            let limit = simzone::volume_limit(*self.remaining);
+            let bytes = super::super::surface::volume_bytes(path, volume, frame.floor() as i32, limit)
+                .with_context(||format!("cannot read OpenVDB grids on '{}'",value.id_name()))?;
+            charge(self.remaining,bytes.len().div_ceil(12))?;
+            let materials=volume.pointers("mat").take(volume.int("totcol").clamp(0,32767) as usize).collect();
+            return Ok(Some(Rc::new(Geo{volume:Some(bytes.into()),materials,complete:true,..Geo::default()})));
+        }
+        if value.int("type")==30 && value.ptr("modifiers.first")==0 {
+            let data=value.follow("data").context("missing Grease Pencil data")?;
+            let frame=self.simulation.as_ref().map(|s|s.frame).unwrap_or(saved_frame(file)?);
+            return Ok(Some(Rc::new(simzone_layers::read_layers(data,frame.floor() as i32,self.remaining)?)));
+        }
+        let geometry = if let Some(context)=context {
+            let target=context.objects.iter().find(|o|o.old==object);
+            let authored=target.is_some_and(|o|!o.modifiers.iter().any(|m|m.show_render));
+            if value.int("type")==1 {
+                let mut mesh=super::target_mesh(file,object,self.remaining,context)?;
+                super::stack_geometry::edges(&mut mesh)?;
+                let materials=target.map_or_else(Vec::new,|o|o.material_slots.iter().map(|m|m.material).collect());
+                Geo::from_mesh(file,&mesh,&materials,authored)?
+            } else {
+                geo_from_render(&super::target_geometry(file,object,self.remaining,context)?,None)?
+            }
+        } else {
+            ensure!(value.int("type")==1&&value.ptr("modifiers.first")==0,"missing target evaluation context");
+            let mut mesh=file.mesh(value.ptr("data"))?;
+            if file.get(mesh.old).is_some_and(|data|data.ptr("key")!=0) {
+                mesh.positions=super::super::shapes::positions(file,&mesh,saved_frame(file)?)?;
+            }
+            super::stack_geometry::edges(&mut mesh)?;
+            Geo::from_mesh(file,&mesh,&mesh_materials(file,mesh.old)?,true)?
+        };
+        charge(self.remaining,geometry.size())?;
+        Ok(Some(Rc::new(geometry)))
+    }
+
+    fn collection_instances(
+        &mut self, collection: u64, relative: Option<Mat4>, reset: bool, stack: &mut Vec<u64>,
+    ) -> Result<mesh_nodes::Instances> {
+        ensure!(stack.len()<64&&!stack.contains(&collection),"cyclic collection");
+        stack.push(collection);
+        let value=self.file.get(collection).filter(|v|v.ty()=="Collection").context("missing collection")?;
+        let origin=Vec3::from_array(value.floats::<3>("instance_offset"));
+        let mut members:Vec<_>=value.list("children").filter_map(|item|item.follow("collection")).map(|v|(true,v)).collect();
+        members.extend(value.list("gobject").filter_map(|item|item.follow("ob")).map(|v|(false,v)));
+        members.sort_by(|a,b|natural_name_order(a.1.id_name(), b.1.id_name()));
+        charge(self.remaining,members.len())?;
+        let mut instances=mesh_nodes::Instances {
+            handles:Vec::with_capacity(members.len()),
+            transforms:Vec::with_capacity(members.len()),
+            references:Vec::with_capacity(members.len()),
+            attrs:Vec::new(),
+        };
+        for (is_collection, child) in members {
+            let (geometry, world)=if is_collection {
+                let child_instances=self.collection_instances(child.old(),None,false,stack)?;
+                (Some(Rc::new(Geo {
+                    instances:Some(child_instances), complete:true,..Geo::default()
+                })),Mat4::from_translation(Vec3::from_array(child.floats::<3>("instance_offset"))))
+            } else {
+                (self.geometry_of_object(child.old())?,self.world(child.old())?)
+            };
+            let transform=if reset { Mat4::IDENTITY }
+                else if let Some(relative)=relative {relative*world}
+                else {Mat4::from_translation(-origin)*world};
+            instances.handles.push(instances.references.len() as i32);
+            instances.references.push(geometry);
+            instances.transforms.push(transform);
+        }
+        stack.pop();
+        Ok(instances)
+    }
+
     fn geometry_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
         let tree = frame.tree.clone();
         let node = &tree.nodes[index];
         let anonymous = |name: &str| format!(".anon.{}.{:x}.{name}", frame.id, node.old);
         let done = |geo: Geo| -> Result<Value> { Ok(Value::Geo(Some(Rc::new(geo)))) };
         match node.idname.as_str() {
+            "GeometryNodeTransform" => {
+                let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                let transform=if node.input("Mode").is_some() && self.int_input(frame,index,"Mode")?==1 {
+                    let Value::Matrix(transform)=self.input(frame,index,find_input(node,&["Transform"])?)? else {bail!("expected transform matrix");};
+                    transform
+                } else {
+                    let translation = self.vector_input(frame, index, "Translation")?;
+                    let rotation = self.rotation_input(frame, index, "Rotation")?;
+                    let scale = self.vector_input(frame, index, "Scale")?;
+                    Mat4::from_scale_rotation_translation(scale, rotation, translation)
+                };
+                ensure!(transform.is_finite(), "non-finite geometry transform");
+                done(simzone_components::transform_geometry(&geo,transform,self.remaining)?)
+            }
+            "GeometryNodeInputSceneTime" => {
+                let value = self.simulation.as_ref().map_or_else(|| saved_frame(self.file), |step| Ok(step.frame))?;
+                if named(out, "Frame") {
+                    return Ok(literal(Scalar::Float(value)));
+                }
+                ensure!(named(out, "Seconds"), "unsupported scene time output");
+                let scene = scene_record(self.file)?;
+                let fps = scene.int("r.frs_sec") as f32;
+                ensure!(fps > 0.0, "invalid frame rate");
+                Ok(literal(Scalar::Float(value * scene.float("r.frs_sec_base") / fps)))
+            }
+            "GeometryNodeSelfObject" => Ok(Value::Object(self.self_object)),
+            "GeometryNodeBoundBox" => {
+                let geo = self.geo(frame, index, &["Geometry"])?;
+                let radius = node.input("Use Radius").is_some()
+                    && self.bool_input(frame, index, "Use Radius")?;
+                let Some(geo) = geo.filter(|g| !g.positions.is_empty() || g.instances.is_some()) else {
+                    return default_value(out);
+                };
+                ensure!(geo.instances.is_none(), "instance bounds are unsupported");
+                let radius = if radius && (geo.cloud || geo.curves.is_some()) {
+                    geo.attr("radius").map(|a|match &a.data {
+                        Data::Float(v) if a.domain==Domain::Point=>Ok(v.as_slice()),
+                        _=>bail!("unsupported bounding radius attribute"),
+                    }).transpose()?
+                } else {None};
+                let (min, max) = geo.positions.iter().enumerate()
+                    .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                        |(min,max), (i,p)| {
+                            let p=Vec3::from_array(*p);
+                            let r=Vec3::splat(radius.map_or(0.0,|v|v[i]));
+                            (min.min(p-r),max.max(p+r))
+                        });
+                if named(out, "Min") { return Ok(literal(Scalar::Vector(min.to_array()))); }
+                if named(out, "Max") { return Ok(literal(Scalar::Vector(max.to_array()))); }
+                let mut mesh = gn_primitives::cube([2;3],(max-min).to_array(),None,self.remaining)?;
+                let center = (min+max)*0.5;
+                for p in &mut mesh.positions { *p = (Vec3::from_array(*p)+center).to_array(); }
+                done(mesh)
+            }
+            "GeometryNodePointsToVertices" => self.points_to_vertices(frame, index),
+            "GeometryNodeSeparateComponents" => self.separate_components(frame,index,out),
+            "GeometryNodeGeometryToInstance" => self.geometry_to_instance(frame,index),
+            "GeometryNodeMeshToCurve" | "GeometryNodeMeshToPoints" => {
+                let Some(geo) = self.geo(frame, index, &["Mesh"])? else {
+                    return Ok(Value::Geo(None));
+                };
+                if geo.cloud || geo.curves.is_some() { return Ok(Value::Geo(None)); }
+                ensure!(geo.instances.is_none(), "mesh conversion requires realized geometry");
+                let to_curve = node.idname == "GeometryNodeMeshToCurve";
+                let domain = if to_curve {
+                    match node.custom1 {
+                        0 => Domain::Edge,
+                        1 => Domain::Face,
+                        _ => bail!("unsupported Mesh to Curve mode"),
+                    }
+                } else {
+                    match self.storage_int(node, "NodeGeometryMeshToPoints", "mode")? {
+                        0 => Domain::Point,
+                        1 => Domain::Edge,
+                        2 => Domain::Face,
+                        3 => Domain::Corner,
+                        _ => bail!("unsupported Mesh to Points mode"),
+                    }
+                };
+                let selection = self.field(frame, index, &["Selection"])?;
+                let position = if to_curve { None }
+                    else { Some(self.field_or(frame, index, "Position", Field::Position)?) };
+                let radius = if to_curve { None } else { Some(self.field(frame, index, &["Radius"])?) };
+                let mut eval = FieldEval::shared(&geo, domain, self.remaining, &mut self.normals);
+                let selection = eval.bools(&selection)?;
+                if to_curve {
+                    drop(eval);
+                    return done(gn_curves::mesh_to_curve(&geo,&selection,domain==Domain::Face,self.remaining)?);
+                }
+                let positions = eval.eval(&position.expect("point position input"))?;
+                let radii = eval.eval(&radius.expect("point radius input"))?;
+                drop(eval);
+                let indices: Vec<_> = selection.iter().enumerate().filter_map(|(i,&s)| s.then_some(i)).collect();
+                if indices.is_empty() { return Ok(Value::Geo(None)); }
+                charge(self.remaining, indices.len())?;
+                let positions = vectors(&positions)?;
+                let mut points = Geo {
+                    positions: indices.iter().map(|&i| positions[i]).collect(),
+                    complete: geo.complete,
+                    cloud: true,
+                    ..Geo::default()
+                };
+                points.set_attr("radius",Domain::Point,radii.gather(&indices),Storage::Array);
+                for attr in &geo.attrs {
+                    if matches!(attr.name.as_str(),"radius"|"material_index"|"sharp_face"|"sharp_edge") || attr.name.starts_with(".ba_") { continue; }
+                    let (data, storage) = geo.read_attr(attr,domain)?;
+                    points.set_attr(&attr.name,Domain::Point,data.gather(&indices),storage);
+                }
+                done(points)
+            }
+            "GeometryNodeCurvePrimitiveLine" => {
+                let start = self.vector_input(frame,index,"Start")?;
+                let end = match self.storage_int(node,"NodeGeometryCurvePrimitiveLine","mode")? {
+                    0 => self.vector_input(frame,index,"End")?,
+                    1 => start + self.vector_input(frame,index,"Direction")?.normalize_or_zero()
+                        * self.float_input(frame,index,"Length")?,
+                    _ => bail!("unsupported curve line mode"),
+                };
+                charge(self.remaining,2)?;
+                done(gn_curves::poly(vec![start.to_array(),end.to_array()],false))
+            }
+            "GeometryNodeCurvePrimitiveBezierSegment"=>self.bezier_segment(frame,index),
+            "GeometryNodeCurveSplineType"=>self.spline_type(frame,index),
+            "GeometryNodeGreasePencilToCurves"=>self.grease_to_curves(frame,index),
+            "GeometryNodeCurvePrimitiveCircle" => {
+                let count = self.int_input(frame,index,"Resolution")?.max(3) as usize;
+                let mode = self.storage_int(node,"NodeGeometryCurvePrimitiveCircle","mode")?;
+                let (origin, x, y, radius) = if mode == 1 {
+                    (Vec3::ZERO,Vec3::X,Vec3::Y,self.float_input(frame,index,"Radius")?)
+                } else {
+                    ensure!(mode==0,"unsupported curve circle mode");
+                    let a=self.vector_input(frame,index,"Point 1")?;
+                    let b=self.vector_input(frame,index,"Point 2")?-a;
+                    let c=self.vector_input(frame,index,"Point 3")?-a;
+                    let n=b.cross(c);
+                    ensure!(n.length_squared()>0.0,"collinear curve circle points");
+                    let offset=(c.cross(n)*b.length_squared()+n.cross(b)*c.length_squared())/(2.0*n.length_squared());
+                    let x=-offset.normalize_or_zero();
+                    (a+offset,x,n.normalize().cross(x),offset.length())
+                };
+                if named(out,"Center") { return Ok(literal(Scalar::Vector(origin.to_array()))); }
+                charge(self.remaining,count)?;
+                let positions=gn_primitives::circle_coords(count,radius)
+                    .map(|[a,b,_]|(origin+x*a+y*b).to_array()).collect();
+                done(gn_curves::poly(positions,true))
+            }
+            "GeometryNodeResampleCurve" | "GeometryNodeCurveToPoints"
+            | "GeometryNodeTrimCurve" | "GeometryNodeFilletCurve" => {
+                let to_points=node.idname=="GeometryNodeCurveToPoints";
+                if to_points && !is_geometry(out) {
+                    ensure!(out.type_code == 1, "curve point rotation fields are unsupported");
+                    return Ok(Value::Field(Rc::new(Field::Attribute(anonymous(&out.identifier),Kind::Vector))));
+                }
+                let Some(geo)=self.geo(frame,index,&["Curve"])? else {return Ok(Value::Geo(None));};
+                if geo.curves.is_none() { return Ok(Value::Geo(if to_points {None} else {Some(geo)})); }
+                let mode = match node.idname.as_str() {
+                    "GeometryNodeFilletCurve" => {
+                        ensure!(self.int_input(frame,index,"Mode")?==1,"unsupported Bézier fillet mode");
+                        Some(gn_curves::Rebuild::Fillet {
+                            radius:self.float_input(frame,index,"Radius")?,
+                            count:self.int_input(frame,index,"Count")?,
+                            limit:self.bool_input(frame,index,"Limit Radius")?,
+                        })
+                    }
+                    "GeometryNodeTrimCurve" => {
+                        let factor=self.storage_int(node,"NodeGeometryCurveTrim","mode")?==0;
+                        Some(gn_curves::Rebuild::Trim {
+                            start:self.float_input(frame,index,if factor{"Start"}else{"Start_001"})?,
+                            end:self.float_input(frame,index,if factor{"End"}else{"End_001"})?,
+                            factor,
+                        })
+                    }
+                    _ => {
+                        let mode=if to_points { self.storage_int(node,"NodeGeometryCurveToPoints","mode")? }
+                            else { i64::from(self.int_input(frame,index,"Mode")?) };
+                        match mode {
+                            0=>Some(gn_curves::Rebuild::Count(self.int_input(frame,index,"Count")?)),
+                            1=>Some(gn_curves::Rebuild::Length(self.float_input(frame,index,"Length")?)),
+                            2=>None,
+                            _=>bail!("unsupported curve resampling mode"),
+                        }
+                    }
+                };
+                if node.input("Selection").is_some() && !self.bool_input(frame,index,"Selection")? {
+                    return Ok(Value::Geo(Some(geo)));
+                }
+                let result=if let Some(mode)=mode {
+                    let evaluated=simzone_splines::evaluated(&geo,self.remaining)?;
+                    gn_curves::rebuild(&evaluated,None,mode,self.remaining)?
+                } else if to_points {
+                    simzone_splines::evaluated(&geo,self.remaining)?.into_owned()
+                } else {
+                    return Ok(Value::Geo(Some(geo)));
+                };
+                if to_points {
+                    done(gn_curves::to_points(result,&anonymous("Tangent"),&anonymous("Normal"))?)
+                } else {
+                    done(result)
+                }
+            }
+            "GeometryNodeSetCurveRadius" | "GeometryNodeSetCurveTilt" => {
+                let Some(geo)=self.geo(frame,index,&["Curve"])? else {return Ok(Value::Geo(None));};
+                if geo.curves.is_none() { return Ok(Value::Geo(Some(geo))); }
+                let (label, name) = if node.idname=="GeometryNodeSetCurveRadius" {("Radius","radius")}else{("Tilt","tilt")};
+                let selection=self.field(frame,index,&["Selection"])?;
+                let value=self.field(frame,index,&[label])?;
+                let mut eval=FieldEval::shared(&geo,Domain::Point,self.remaining,&mut self.normals);
+                let selected=eval.bools(&selection)?;
+                let value=eval.eval(&value)?;
+                drop(eval);
+                let mut out=self.copy(&geo)?;
+                let old=geo.attr(name).map_or_else(||Data::Float(vec![if name=="radius"{1.0}else{0.0};geo.positions.len()]),|a|a.data.clone());
+                out.set_attr(name,Domain::Point,select(&selected,&value,&old),Storage::Array);
+                done(out)
+            }
+            "GeometryNodeStringToCurves" => {
+                let align = [self.int_input(frame, index, "Align X")?, self.int_input(frame, index, "Align Y")?];
+                let overflow = self.int_input(frame, index, "Overflow")?;
+                ensure!(overflow == 0, "unsupported String to Curves overflow mode");
+                ensure!(self.float_input(frame, index, "Text Box Width")? == 0.0, "unsupported String to Curves text wrapping");
+                if named(out, "Remainder") {
+                    return Ok(Value::Text(String::new()));
+                }
+                ensure!(named(out, "Curve Instances"), "unsupported String to Curves attribute output");
+                let font = find_input(node, &["Font"])?;
+                let Value::Font(font) = self.input(frame, index, font)? else {
+                    bail!("expected a font input");
+                };
+                if font == 0 {
+                    return Ok(Value::Geo(None));
+                }
+                ensure!(self.file.get(font).is_some_and(|v| {
+                    matches!(v.string("filepath"), "<builtin>" | ".Bfont")
+                        || matches!(v.string("name"), "<builtin>" | ".Bfont")
+                }), "unsupported external String to Curves font");
+                let text = self.text(frame, index, "String")?;
+                let size = self.float_input(frame, index, "Size")?;
+                let spacing = [
+                    self.float_input(frame, index, "Character Spacing")?,
+                    self.float_input(frame, index, "Word Spacing")?,
+                    self.float_input(frame, index, "Line Spacing")?,
+                ];
+                let instances = gn_curves::string_to_curves(&text, size, align, spacing, self.remaining)?;
+                done(Geo { instances: Some(instances), complete: true, ..Geo::default() })
+            }
+            "GeometryNodeCurveToMesh" => {
+                let Some(curve)=self.geo(frame,index,&["Curve"])? else {return Ok(Value::Geo(None));};
+                if curve.curves.is_none() { return Ok(Value::Geo(None)); }
+                let profile=self.geo(frame,index,&["Profile Curve"])?;
+                let scale=self.field(frame,index,&["Scale"])?;
+                let caps=self.bool_input(frame,index,"Fill Caps")?;
+                if node.input("Miter Scale").is_some() {
+                    ensure!(!self.bool_input(frame,index,"Miter Scale")?,"unsupported curve miter scale");
+                }
+                let scale=FieldEval::shared(&curve,Domain::Point,self.remaining,&mut self.normals).eval(&scale)?;
+                done(gn_curves::sweep(&curve,profile.as_deref().filter(|p|p.curves.is_some()),floats(&scale)?,caps,self.remaining)?)
+            }
             "GeometryNodeSetPosition" => {
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
                     return Ok(Value::Geo(None));
@@ -2445,25 +3197,108 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let selection = self.field(frame, index, &["Selection"])?;
                 let position = self.field_or(frame, index, "Position", Field::Position)?;
                 let offset = self.field(frame, index, &["Offset"])?;
-                let mut eval =
-                    FieldEval::shared(&geo, Domain::Point, self.remaining, &mut self.normals);
-                let selection = eval.eval(&selection)?;
-                let position = eval.eval(&position)?;
-                let offset = eval.eval(&offset)?;
-                let (selection, position, offset) =
-                    (bools(&selection)?, vectors(&position)?, vectors(&offset)?);
+                done(self.set_positions(&geo,&selection,&position,&offset)?)
+            }
+            "GeometryNodeSetMaterialIndex" => {
+                let Some(geo)=self.geo(frame,index,&["Geometry"])? else {return Ok(Value::Geo(None));};
+                ensure!(geo.instances.is_none()&&geo.curves.is_none(),"unsupported material index component");
+                let selection=self.field(frame,index,&["Selection"])?;
+                let value=self.field(frame,index,&["Material Index"])?;
+                let mut eval=FieldEval::shared(&geo,Domain::Face,self.remaining,&mut self.normals);
+                let chosen=eval.bools(&selection)?;
+                let value=eval.eval(&value)?;
                 drop(eval);
-                let mut geo = self.copy(&geo)?;
-                for (i, p) in geo.positions.iter_mut().enumerate() {
-                    if selection[i] {
-                        *p = mesh_nodes::add(position[i], offset[i]);
+                if !chosen.contains(&true) { return Ok(Value::Geo(Some(geo))); }
+                let mut dst=self.copy(&geo)?;
+                let mut indices=geo.attr("material_index").map_or_else(||vec![0;geo.face_count()],|a|match &a.data {
+                    Data::Int(v)=>v.clone(),_=>vec![0;geo.face_count()],
+                });
+                let Data::Int(source)=&*value else {bail!("expected material index field");};
+                for (i,idx) in indices.iter_mut().enumerate() {
+                    if chosen[i] {*idx=source[i];}
+                }
+                dst.set_attr("material_index",Domain::Face,Data::Int(indices),Storage::Array);
+                done(dst)
+            }
+            "GeometryNodeRemoveAttribute" => {
+                let Some(geo)=self.geo(frame,index,&["Geometry"])? else {return Ok(Value::Geo(None));};
+                let name=self.text(frame,index,"Name")?;
+                if node.input("Pattern Mode").is_some() {
+                    ensure!(self.int_input(frame,index,"Pattern Mode")?==0,"unsupported attribute name pattern");
+                }
+                ensure!(!matches!(name.as_str(),"position"|".edge_verts"|".corner_vert"|".corner_edge"), "cannot remove required attribute");
+                let mut output=self.copy(&geo)?;
+                output.attrs.retain(|a| a.name!=name && ![".ba_uv.",".ba_f2.",".ba_col_rgb.",".ba_col_a."].iter()
+                    .any(|prefix|a.name.strip_prefix(prefix)==Some(name.as_str())));
+                if let Some(group)=output.groups.iter().position(|g|g==&name) {
+                    output.groups.remove(group);
+                    for weights in &mut output.weights {
+                        weights.retain(|&(i,_)| i as usize!=group);
+                        for (i,_) in weights {
+                            if *i as usize>group {*i-=1;}
+                        }
                     }
                 }
-                ensure!(
-                    geo.positions.iter().flatten().all(|v| v.is_finite()),
-                    "non-finite position"
-                );
-                done(geo)
+                output.unmodeled.retain(|n|n!=&name);
+                if output.active_uv.as_ref()==Some(&name) {output.active_uv=None;}
+                done(output)
+            }
+            "GeometryNodeCaptureAttribute" => {
+                if !is_geometry(out) {
+                    let kind=socket_kind(out).context("unsupported captured socket type")?;
+                    return Ok(Value::Field(Rc::new(Field::Attribute(anonymous(&out.identifier),kind))));
+                }
+                let Some(geo)=self.geo(frame,index,&["Geometry"])? else {return Ok(Value::Geo(None));};
+                let domain=attribute_domain(self.storage_int(node,"NodeGeometryAttributeCapture","domain")?)?;
+                ensure!(geo.instances.is_none()&&geo.curves.is_none(),"unsupported capture component");
+                let mut items=Vec::new();
+                for (input, output) in node.inputs.iter().zip(&node.outputs) {
+                    if is_geometry(output)||output.identifier=="__extend__"||input.flag&SOCK_UNAVAIL!=0 {continue;}
+                    if !tree.links_to.values().flatten().any(|l|l.from_socket==output.old) {continue;}
+                    let kind=socket_kind(output).context("unsupported captured field type")?;
+                    let Value::Field(value)=self.input(frame,index,input)? else {bail!("expected captured field");};
+                    items.push((anonymous(&output.identifier),convert(value,kind),named(output,"Selection")));
+                }
+                if items.is_empty() {return Ok(Value::Geo(Some(geo)));}
+                let mut result=self.copy(&geo)?;
+                let selection=node.input("Selection").map(|s|self.input(frame,index,s)).transpose()?;
+                let mut eval=FieldEval::shared(&geo,domain,self.remaining,&mut self.normals);
+                let selection=match selection {
+                    Some(Value::Field(f))=>Some(eval.bools(&f)?),
+                    None=>None,
+                    _=>bail!("invalid capture selection"),
+                };
+                for (name,field,is_selection) in items {
+                    let values=eval.eval(&field)?;
+                    let data=if let Some(selection)=selection.as_ref().filter(|s|!is_selection&&s.contains(&false)){
+                        select(selection,&values,&Data::zeros(values.kind(),values.len()))
+                    }else{(*values).clone()};
+                    result.set_attr(&name,domain,data,Storage::Array);
+                }
+                done(result)
+            }
+            "GeometryNodeAttributeStatistic" => {
+                let Some(geo)=self.geo(frame,index,&["Geometry"])? else {return default_value(out);};
+                let domain=attribute_domain(i64::from(node.custom2))?;
+                let selection=self.field(frame,index,&["Selection"])?;
+                let attribute=self.field(frame,index,&["Attribute"])?;
+                let mut eval=FieldEval::shared(&geo,domain,self.remaining,&mut self.normals);
+                let selected=eval.bools(&selection)?;
+                let values=eval.eval(&attribute)?;
+                let kind=values.kind();
+                let value=match &*values {
+                    Data::Float(v)=>Scalar::Float(statistic(&out.identifier,
+                        v.iter().zip(&selected).filter_map(|(&v,&s)|s.then_some(v)).collect())?),
+                    Data::Vector(v)=>{
+                        let mut output=[0.0;3];
+                        for (i,c) in output.iter_mut().enumerate() {
+                            *c=statistic(&out.identifier,v.iter().zip(&selected).filter_map(|(v,&s)|s.then_some(v[i])).collect())?;
+                        }
+                        Scalar::Vector(output)
+                    }
+                    _=>bail!("unsupported attribute statistic {kind:?}"),
+                };
+                Ok(literal(value))
             }
             "GeometryNodeStoreNamedAttribute" => {
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
@@ -2471,13 +3306,18 @@ impl<'f, 'a> Interp<'f, 'a> {
                 };
                 let ty = "NodeGeometryStoreNamedAttribute";
                 let kind = match self.storage_int(node, ty, "data_type")? {
+                    47 => return self.store_color(frame,index,&geo),
                     10 => Kind::Float,
                     11 => Kind::Int,
                     48 => Kind::Vector,
                     50 => Kind::Bool,
                     _ => bail!("unsupported attribute type"),
                 };
-                let domain = match self.storage_int(node, ty, "domain")? {
+                let raw_domain=self.storage_int(node,ty,"domain")?;
+                if matches!(raw_domain,4..=6){
+                    return self.store_extended_attribute(frame,index,&geo,kind,raw_domain);
+                }
+                let domain = match raw_domain {
                     0 => Domain::Point,
                     1 => Domain::Edge,
                     2 => Domain::Face,
@@ -2547,14 +3387,12 @@ impl<'f, 'a> Interp<'f, 'a> {
             }
             "GeometryNodeSeparateGeometry" | "GeometryNodeDeleteGeometry" => {
                 let delete = node.idname == "GeometryNodeDeleteGeometry";
-                let ty = if delete {
-                    ensure!(
-                        self.storage_int(node, "NodeGeometryDeleteGeometry", "mode")? == 0,
-                        "unsupported delete mode"
-                    );
-                    "NodeGeometryDeleteGeometry"
+                let (ty,mode) = if delete {
+                    let mode=self.storage_int(node,"NodeGeometryDeleteGeometry","mode")?;
+                    ensure!(matches!(mode,0..=2),"unsupported delete mode");
+                    ("NodeGeometryDeleteGeometry",mode)
                 } else {
-                    "NodeGeometrySeparateGeometry"
+                    ("NodeGeometrySeparateGeometry",0)
                 };
                 let domain = match self.storage_int(node, ty, "domain")? {
                     0 => Domain::Point,
@@ -2574,13 +3412,14 @@ impl<'f, 'a> Interp<'f, 'a> {
                     return Ok(Value::Geo(None));
                 };
                 let selection = self.field(frame, index, &["Selection"])?;
+                ensure!(geo.instances.is_none()&&geo.curves.is_none(),"unsupported selection component");
                 // `mesh_copy_selection` leaves the mesh alone on an empty
                 // domain or a constant true selection and removes it on a
                 // constant false one, loose elements included.
                 if geo.domain_size(domain) == 0 {
                     return Ok(Value::Geo(Some(geo)));
                 }
-                if self.is_const(&selection) {
+                if mode==0 && self.is_const(&selection) {
                     let Scalar::Bool(keep) = self.constant(&selection)? else {
                         bail!("expected a boolean selection");
                     };
@@ -2595,15 +3434,23 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let stored = eval.storage(&selection);
                 drop(eval);
                 let mut selection = values;
-                if stored == Storage::Single {
+                if mode==0 && stored == Storage::Single {
                     let keep = selection.first().copied().unwrap_or(false);
                     return Ok(Value::Geo((keep != invert).then_some(geo)));
                 }
                 if invert {
                     selection.iter_mut().for_each(|s| *s = !*s);
                 }
-                let whole = stored == Storage::Unsure && !selection.contains(&false);
-                match geo.copy_selection(&selection, domain, self.remaining)? {
+                if mode!=0 && !selection.contains(&false) {
+                    return Ok(Value::Geo(Some(geo)));
+                }
+                let whole = mode==0 && stored == Storage::Unsure && !selection.contains(&false);
+                let kept=if mode==0 || geo.cloud {
+                    geo.copy_selection(&selection,domain,self.remaining)?
+                } else {
+                    geo.copy_selection_with_loose(&selection,domain,true,mode==2,self.remaining)?
+                };
+                match kept {
                     // One value would have kept the loose elements too.
                     mesh_nodes::Kept::Part(_) if whole => bail!("unsupported attribute storage"),
                     mesh_nodes::Kept::Part(part) => done(*part),
@@ -2611,140 +3458,59 @@ impl<'f, 'a> Interp<'f, 'a> {
                     mesh_nodes::Kept::Nothing => Ok(Value::Geo(None)),
                 }
             }
+            "GeometryNodeCollectionInfo" => {
+                let Value::Collection(collection) = self.input(frame,index,find_input(node,&["Collection"])?)? else {
+                    bail!("expected collection input");
+                };
+                if collection==0 {return Ok(Value::Geo(None));}
+                let separate=self.bool_input(frame,index,"Separate Children")?;
+                let reset=separate&&self.bool_input(frame,index,"Reset Children")?;
+                let space=self.storage_int(node,"NodeGeometryCollectionInfo","transform_space")?;
+                ensure!(matches!(space,0|1),"unsupported collection info transform space");
+                let relative=if space==1 {Some(self.world(self.self_object)?.inverse())}else{None};
+                let mut instances=self.collection_instances(collection,relative.filter(|_|separate),reset,&mut Vec::new())?;
+                if !separate {
+                    let transform=if let Some(matrix)=relative {
+                        let origin=self.file.get(collection).context("missing collection")?.floats::<3>("instance_offset");
+                        matrix*Mat4::from_translation(Vec3::from_array(origin))
+                    } else {Mat4::IDENTITY};
+                    instances=mesh_nodes::Instances {
+                        references:vec![Some(Rc::new(Geo {instances:Some(instances),complete:true,..Geo::default()}))],
+                        handles:vec![0],transforms:vec![transform],attrs:Vec::new(),
+                    };
+                }
+                done(Geo {instances:Some(instances),complete:true,..Geo::default()})
+            }
             "GeometryNodeObjectInfo" => {
-                let as_instance = self.field(frame, index, &["As Instance", "As_Instance"])?;
-                ensure!(
-                    self.constant(&as_instance)? == Scalar::Bool(false),
-                    "unsupported object info instance"
-                );
                 let space = self.storage_int(node, "NodeGeometryObjectInfo", "transform_space")?;
                 ensure!(matches!(space, 0 | 1), "unsupported object info space");
                 let socket = find_input(node, &["Object"])?;
                 let Value::Object(object) = self.input(frame, index, socket)? else {
                     bail!("expected an object input");
                 };
+                let transform = if object == 0 { Mat4::IDENTITY }
+                    else if space == 1 { self.world(self.self_object)?.inverse() * self.world(object)? }
+                    else { self.world(object)? };
                 if is_geometry(out) {
-                    if object == 0 {
-                        return Ok(Value::Geo(None));
+                    let as_instance = self.bool_input(frame,index,"As Instance")?;
+                    let target = self.geometry_of_object(object)?;
+                    if as_instance && object != 0 {
+                        return done(Geo {
+                            complete:true,
+                            instances:Some(mesh_nodes::Instances {
+                                handles:vec![0],
+                                references:vec![target],
+                                transforms:vec![if space==1 {transform}else{Mat4::IDENTITY}],
+                                attrs:Vec::new(),
+                            }),
+                            ..Geo::default()
+                        });
                     }
-                    let target_object = self
-                        .context
-                        .and_then(|ctx| ctx.objects.iter().find(|o| o.old == object));
-                    let target = self
-                        .file
-                        .get(object)
-                        .filter(|value| value.ty() == "Object" && value.int("type") == 1)
-                        .context("unsupported object info target")?;
-                    let has_modifiers =
-                        target_object.is_some_and(|o| o.modifiers.iter().any(|m| m.show_render));
-                    if self.context.is_none()
-                        && space == 0
-                        && !has_modifiers
-                        && target.ptr("modifiers.first") == 0
-                    {
-                        let mut mesh = self.file.mesh(target.ptr("data"))?;
-                        ensure!(
-                            target.int("totcol") == 0
-                                && self
-                                    .file
-                                    .get(mesh.old)
-                                    .is_some_and(|data| data.int("totcol") == 0)
-                                && mesh.uvs.is_empty()
-                                && mesh.uv_maps.is_empty()
-                                && mesh.float2_attributes.is_empty()
-                                && mesh.colors.is_empty(),
-                            "unsupported object info target data"
-                        );
-                        if self
-                            .file
-                            .get(mesh.old)
-                            .is_some_and(|data| data.ptr("key") != 0)
-                        {
-                            mesh.positions = super::super::shapes::positions(
-                                self.file,
-                                &mesh,
-                                saved_frame(self.file)?,
-                            )?;
-                        }
-                        let geo = Geo::from_mesh(self.file, &mesh, &[], true)?;
-                        charge(&mut *self.remaining, geo.size())?;
-                        return done(geo);
+                    if space == 1 && let Some(target)=target.as_ref() {
+                        return done(simzone_components::transform_geometry(target,transform,self.remaining)?);
                     }
-                    let context = self.context.context("missing node context")?;
-                    let transform = if space == 1 {
-                        let worlds = context.worlds;
-                        let self_world = worlds
-                            .get(&self.self_object)
-                            .context("missing modifier object transform")?;
-                        let target_world = worlds
-                            .get(&object)
-                            .context("missing object info transform")?;
-                        Some(self_world.inverse() * *target_world)
-                    } else {
-                        None
-                    };
-                    let geo = if let Ok(mut cage) =
-                        super::target_mesh(self.file, object, self.remaining, context)
-                        && super::stack_geometry::edges(&mut cage).is_ok()
-                        && let target_mats = target_object
-                            .map(|o| {
-                                o.material_slots
-                                    .iter()
-                                    .map(|s| s.material)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
-                        && let Ok(mut g) =
-                            Geo::from_mesh(self.file, &cage, &target_mats, !has_modifiers)
-                    {
-                        if let Some(m) = transform {
-                            for p in &mut g.positions {
-                                let tp = m.transform_point3(glam::Vec3::from_array(*p)).to_array();
-                                ensure!(
-                                    tp.iter().all(|v| v.is_finite()),
-                                    "non-finite object info transformed position"
-                                );
-                                *p = tp;
-                            }
-                            if m.determinant() < 0.0 {
-                                // Reflection is handled if needed, or custom normals invalidated.
-                                g.custom_normals = false;
-                            }
-                        }
-                        g
-                    } else {
-                        let mesh =
-                            super::target_geometry(self.file, object, self.remaining, context)?;
-                        geo_from_render(&mesh, transform)?
-                    };
-                    charge(&mut *self.remaining, geo.size())?;
-                    return done(geo);
+                    return Ok(Value::Geo(target));
                 }
-                let transform = match object {
-                    0 => Mat4::IDENTITY,
-                    _ => {
-                        let target_world = self
-                            .context
-                            .and_then(|ctx| ctx.worlds.get(&object).copied())
-                            .or_else(|| {
-                                self.file.get(object).and_then(|_| {
-                                    self.file
-                                        .object_world(object)
-                                        .map(|m| Mat4::from_cols_array_2d(&m))
-                                })
-                            })
-                            .context("missing object info transform")?;
-                        if space == 1 {
-                            let self_world = self
-                                .context
-                                .and_then(|ctx| ctx.worlds.get(&self.self_object).copied())
-                                .context("missing modifier object transform")?;
-                            self_world.inverse() * target_world
-                        } else {
-                            target_world
-                        }
-                    }
-                };
                 let columns = [
                     transform.x_axis.truncate(),
                     transform.y_axis.truncate(),
@@ -2816,39 +3582,16 @@ impl<'f, 'a> Interp<'f, 'a> {
                 })))
             }
             "GeometryNodeProximity" => {
-                ensure!(
-                    self.storage_int(node, "NodeGeometryProximity", "target_element")? == 2,
-                    "unsupported proximity target type"
-                );
-                for id in ["Group ID", "Sample Group ID"] {
-                    if let Ok(socket) = find_input(node, &[id]) {
-                        ensure!(
-                            tree.links_to.get(&socket.old).is_none_or(Vec::is_empty),
-                            "unsupported proximity group"
-                        );
-                    }
-                }
-                let target = self.geo(frame, index, &["Target", "Geometry"])?;
-                let tree = match target {
-                    Some(geo) => Some(self.surface_tree(&geo)?),
-                    None => None,
-                };
-                if tree.is_some() {
-                    charge(self.remaining, 1)?;
-                }
-                let position = self.field_or(frame, index, "Source Position", Field::Position)?;
-                let distance = if named(out, "Distance") {
-                    true
-                } else if named(out, "Position") {
-                    false
-                } else {
-                    bail!("unsupported proximity output");
-                };
-                Ok(Value::Field(Rc::new(Field::Proximity {
-                    tree,
-                    position,
-                    distance,
-                })))
+                let element=self.storage_int(node,"NodeGeometryProximity","target_element")?;
+                self.require_ungrouped(frame,index)?;
+                let target=self.geo(frame,index,&["Target","Geometry"])?;
+                let position=convert(self.field_or(frame,index,"Source Position",Field::Position)?,Kind::Vector);
+                let output=if named(out,"Distance"){ProximityOutput::Distance}
+                    else if named(out,"Position"){ProximityOutput::Position}
+                    else if named(out,"Is Valid"){ProximityOutput::Valid}
+                    else {bail!("unsupported proximity output");};
+                let tree=if let Some(geo)=target { self.surface_tree(&geo,element,false)?.map(|(tree,_)|tree) }else{None};
+                Ok(Value::Field(Rc::new(Field::Proximity {tree,position,output})))
             }
             "GeometryNodeSampleNearest" => {
                 ensure!(named(out, "Index"), "unsupported sample nearest output");
@@ -2884,40 +3627,123 @@ impl<'f, 'a> Interp<'f, 'a> {
                     position,
                 })))
             }
-            "GeometryNodeSampleNearestSurface" => {
-                ensure!(named(out, "Value"), "unsupported sample output");
-                for id in ["Group ID", "Sample Group ID"] {
-                    if let Ok(socket) = find_input(node, &[id]) {
-                        ensure!(
-                            tree.links_to.get(&socket.old).is_none_or(Vec::is_empty),
-                            "unsupported surface sample group"
-                        );
-                    }
-                }
-                let target = self
-                    .geo(frame, index, &["Mesh"])?
-                    .context("missing sample surface")?;
-                let value = self.field(frame, index, &["Value"])?;
-                ensure!(
-                    matches!(&*value, Field::Normal),
-                    "unsupported sampled field"
-                );
-                ensure!(
-                    geo_normals_are_point(&target),
-                    "unsupported target normals domain"
-                );
-                let surface = self.surface_tree(&target)?;
-                let position = self.field_or(frame, index, "Sample Position", Field::Position)?;
-                charge(self.remaining, 1)?;
-                Ok(Value::Field(Rc::new(Field::SampleNearestSurface {
-                    tree: surface,
-                    target,
-                    value,
-                    domain: Domain::Point,
-                    position,
-                })))
+            "GeometryNodeSampleNearestSurface" | "GeometryNodeRaycast" => {
+                let raycast=node.idname=="GeometryNodeRaycast";
+                if !raycast {self.require_ungrouped(frame,index)?;}
+                let Some(target)=self.geo(frame,index,&["Mesh","Target Geometry"])? else {return default_value(out);};
+                if target.face_count()==0 {return default_value(out);}
+                let position=convert(self.field_or(frame,index,if raycast {"Source Position"}else{"Sample Position"},Field::Position)?,Kind::Vector);
+                let ray=if raycast {
+                    Some((convert(self.field(frame,index,&["Ray Direction"])?,Kind::Vector),
+                        convert(self.field(frame,index,&["Ray Length"])?,Kind::Float)))
+                }else{None};
+                let output=if named(out,"Value")||named(out,"Attribute") {
+                    let input=self.field(frame,index,&[if raycast {"Attribute"}else{"Value"}])?;
+                    // Evaluate on Blender's corner domain before barycentric interpolation.
+                    let data=FieldEval::shared(&target,Domain::Corner,self.remaining,&mut self.normals).eval(&input)?;
+                    charge(self.remaining,data.len())?;
+                    let nearest=if raycast {
+                        let mode=if node.input("Interpolation").is_some() {
+                            self.int_input(frame,index,"Interpolation")?
+                        } else {
+                            self.storage_int(node,"NodeGeometryRaycast","mapping")? as i32
+                        };
+                        ensure!(matches!(mode,0|1),"unsupported raycast interpolation");
+                        mode==1
+                    }else{false};
+                    SurfaceOutput::Attribute(data,nearest)
+                }else if named(out,"Is Hit")||named(out,"Is Valid"){SurfaceOutput::Valid}
+                else if named(out,"Hit Position"){SurfaceOutput::Position}
+                else if named(out,"Hit Normal"){SurfaceOutput::Normal}
+                else if named(out,"Hit Distance"){SurfaceOutput::Distance}
+                else {bail!("unsupported surface sample output");};
+                let Some((tree,corners))=self.surface_tree(&target,2,matches!(&output,SurfaceOutput::Attribute(..)))? else {
+                    return default_value(out);
+                };
+                Ok(Value::Field(Rc::new(Field::SampleSurface {tree,corners,output,position,ray})))
             }
 
+            "GeometryNodeTriangulate" | "GeometryNodeSplitEdges" | "GeometryNodeDualMesh"
+            | "GeometryNodeSubdivisionSurface" | "GeometryNodeConvexHull" => {
+                let Some(geo)=self.geo(frame,index,&["Mesh","Geometry"])? else {return Ok(Value::Geo(None));};
+                ensure!(geo.instances.is_none(),"unsupported topology on instances");
+                if node.idname!="GeometryNodeConvexHull" {
+                    ensure!(geo.curves.is_none()&&!geo.cloud,"expected a mesh");
+                }
+                match node.idname.as_str() {
+                    "GeometryNodeTriangulate" | "GeometryNodeSplitEdges" => {
+                        let split=node.idname=="GeometryNodeSplitEdges";
+                        let selected=self.field(frame,index,&["Selection"])?;
+                        let domain=if split {Domain::Edge}else{Domain::Face};
+                        let selection=FieldEval::shared(&geo,domain,self.remaining,&mut self.normals).bools(&selected)?;
+                        if !selection.contains(&true) { return Ok(Value::Geo(Some(geo))); }
+                        if split {
+                            done(gn_topology::split_edges(&geo,&selection,self.remaining)?)
+                        } else {
+                            let quad=self.int_input(frame,index,"Quad Method")?;
+                            let ngon=self.int_input(frame,index,"N-gon Method")?;
+                            done(gn_topology::triangulate(&geo,&selection,quad,ngon,self.remaining)?)
+                        }
+                    }
+                    "GeometryNodeDualMesh" => {
+                        let boundaries=self.bool_input(frame,index,"Keep Boundaries")?;
+                        done(gn_topology::dual(&geo,boundaries,self.remaining)?)
+                    }
+                    "GeometryNodeConvexHull" => done(gn_topology::hull(&geo,self.remaining)?),
+                    _ => {
+                        let levels=self.int_input(frame,index,"Level")?.clamp(0,6) as u32;
+                        if levels==0 {return Ok(Value::Geo(Some(geo)));}
+                        let edge=self.float_input(frame,index,"Edge Crease")?;
+                        let vert=self.float_input(frame,index,"Vertex Crease")?;
+                        ensure!(edge==0.0&&vert==0.0,"unsupported subdivision creases");
+                        let limit=self.bool_input(frame,index,"Limit Surface")?;
+                        let quality=self.int_input(frame,index,"Quality")?.max(1) as u32;
+                        let uv=self.int_input(frame,index,"UV Smooth")? as u8;
+                        let boundary=self.int_input(frame,index,"Boundary Smooth")?;
+                        ensure!(boundary==0,"unsupported subdivision boundary mode");
+                        done(gn_topology::subsurf(self.file,&geo,levels,quality,limit,uv,self.remaining)?)
+                    }
+                }
+            }
+            "GeometryNodeMeshBoolean" => {
+                ensure!(is_geometry(out),"unsupported Boolean intersecting-edge field");
+                ensure!(node.custom2!=1,"unsupported floating-point Boolean solver");
+                if node.custom2==0 {
+                    ensure!(!self.bool_input(frame,index,"Self Intersection")?
+                        && !self.bool_input(frame,index,"Hole Tolerant")?, "unsupported Boolean solver options");
+                }
+                let operation=match node.custom1 {
+                    0=>super::boolean::Operation::Intersect,
+                    1=>super::boolean::Operation::Union,
+                    2=>super::boolean::Operation::Difference,
+                    _=>bail!("unsupported Boolean operation"),
+                };
+                let base=if operation==super::boolean::Operation::Difference {
+                    self.geo(frame,index,&["Mesh 1"])?
+                } else {None};
+                let socket=find_input(node,&["Mesh 2","Mesh"])?;
+                let mut operands=Vec::new();
+                let mut unresolved=false;
+                if let Some(links)=tree.links_to.get(&socket.old) {
+                    for link in links {
+                        let from=*tree.by_old.get(&link.from_node).context("dangling Boolean link")?;
+                        match self.output(frame,from,link.from_socket) {
+                            Ok(Value::Geo(Some(mesh)))=>operands.push(mesh),
+                            Ok(Value::Geo(None))=>{},
+                            Ok(_)=>bail!("expected Boolean operand mesh"),
+                            Err(_)=>unresolved=true,
+                        }
+                    }
+                }
+                ensure!(!unresolved,"Boolean inputs not evaluated yet");
+                let mut parts=operands.iter().map(Rc::as_ref);
+                let first=if operation==super::boolean::Operation::Difference {base.as_deref()}else{parts.next()};
+                let operands:Vec<_>=parts.collect();
+                if first.is_none() {
+                    return Ok(Value::Geo(None));
+                }
+                done(gn_topology::boolean_mesh(self.file,first,&operands,operation,self.remaining)?)
+            }
             "GeometryNodeSubdivideMesh" => {
                 let geo = self.geo(frame, index, &["Mesh"])?;
                 let level = self.field(frame, index, &["Level"])?;
@@ -2926,6 +3752,7 @@ impl<'f, 'a> Interp<'f, 'a> {
                 };
                 match geo {
                     Some(geo) if level > 0 => {
+                        ensure!(geo.curves.is_none()&&geo.instances.is_none()&&!geo.cloud,"subdivision requires a mesh");
                         ensure!(level <= 15, "unsupported subdivision level");
                         done(mesh_subdiv::subdivide(
                             &geo,
@@ -2937,15 +3764,6 @@ impl<'f, 'a> Interp<'f, 'a> {
                 }
             }
             "GeometryNodeExtrudeMesh" => {
-                ensure!(
-                    self.storage_int(node, "NodeGeometryExtrudeMesh", "mode")? == 2,
-                    "unsupported extrude mode"
-                );
-                let individual = self.field(frame, index, &["Individual"])?;
-                ensure!(
-                    self.constant(&individual)? == Scalar::Bool(false),
-                    "unsupported individual extrusion"
-                );
                 let (top, side) = (anonymous("Top"), anonymous("Side"));
                 if !is_geometry(out) {
                     let name = if named(out, "Top") {
@@ -2959,13 +3777,29 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let Some(geo) = self.geo(frame, index, &["Mesh"])? else {
                     return Ok(Value::Geo(None));
                 };
+                ensure!(!geo.cloud && geo.instances.is_none() && geo.curves.is_none(), "extrusion requires a mesh");
+                let mode = self.storage_int(node, "NodeGeometryExtrudeMesh", "mode")?;
+                let domain = match mode {
+                    0 => Domain::Point,
+                    1 => Domain::Edge,
+                    2 => Domain::Face,
+                    _ => bail!("unsupported extrude mode {mode}"),
+                };
+                let individual = if domain == Domain::Face {
+                    let input = self.field(frame, index, &["Individual"])?;
+                    self.constant(&input)? == Scalar::Bool(true)
+                } else {
+                    false
+                };
                 let selection = self.field(frame, index, &["Selection"])?;
                 let offset = self.field_or(frame, index, "Offset", Field::Normal)?;
                 let scale = self.field(frame, index, &["Offset Scale", "Offset_Scale"])?;
                 let single = self.is_const(&offset) && self.is_const(&scale);
-                let mut eval =
-                    FieldEval::shared(&geo, Domain::Face, self.remaining, &mut self.normals);
+                let mut eval = FieldEval::shared(&geo, domain, self.remaining, &mut self.normals);
                 let selection = eval.bools(&selection)?;
+                if !selection.contains(&true) {
+                    return Ok(Value::Geo(Some(geo.clone())));
+                }
                 let offset = eval.eval(&offset)?;
                 let scale = eval.eval(&scale)?;
                 let offsets: Vec<[f32; 3]> = vectors(&offset)?
@@ -2975,14 +3809,17 @@ impl<'f, 'a> Interp<'f, 'a> {
                     .collect();
                 drop(eval);
                 let mut geo = self.copy(&geo)?;
-                geo.extrude_face_regions(
-                    &selection,
-                    &offsets,
-                    single,
-                    Some(&top),
-                    Some(&side),
-                    &mut *self.remaining,
-                )?;
+                match domain {
+                    Domain::Point => geo.extrude_vertices(&selection, &offsets, &top, &side, self.remaining)?,
+                    Domain::Edge => geo.extrude_edges(&selection, &offsets, &top, &side, self.remaining)?,
+                    Domain::Face if individual => {
+                        geo.extrude_individual_faces(&selection, &offsets, &top, &side, self.remaining)?;
+                    }
+                    Domain::Face => geo.extrude_face_regions(
+                        &selection, &offsets, single, Some(&top), Some(&side), self.remaining,
+                    )?,
+                    Domain::Corner => unreachable!(),
+                }
                 ensure!(
                     geo.positions.iter().flatten().all(|v| v.is_finite()),
                     "non-finite position"
@@ -3103,16 +3940,32 @@ impl<'f, 'a> Interp<'f, 'a> {
                 if let [only] = parts.as_slice() {
                     return Ok(Value::Geo(Some(only.clone())));
                 }
+                if parts.iter().any(|part|!part.components.is_empty() || part.curves.is_some() || part.volume.is_some() || part.layers.is_some()) ||
+                    parts.iter().any(|part|part.instances.is_some()) && parts.iter().any(|part|simzone_components::has_component(part)) ||
+                    parts.iter().any(|part|part.curves.is_some()) && parts.iter().any(|part|part.curves.is_none()) ||
+                    parts.iter().any(|part|part.cloud) && parts.iter().any(|part|!part.cloud)
+                {
+                    return Ok(Value::Geo(simzone_components::join_parts(&parts,self.remaining)?));
+                }
+                if parts.iter().any(|part|part.instances.is_some()) {
+                    let sources:Vec<_>=parts.iter().filter_map(|part|part.instances.as_ref()).collect();
+                    let instances=super::gn_instances::join(&sources,self.remaining)?;
+                    return done(Geo {instances:Some(instances),complete:true,..Geo::default()});
+                }
                 // Several meshes are realized, which leaves out those
                 // without vertices (`gather_meshes_to_realize`); a single
                 // one left is copied as it is.
+                let all_curves=parts.iter().all(|part|part.curves.is_some());
+                let all_clouds=parts.iter().all(|part|part.cloud);
+                ensure!(all_curves||parts.iter().all(|part|part.curves.is_none()),"joining mixed curves and meshes is unsupported");
+                ensure!(all_clouds||parts.iter().all(|part|!part.cloud),"joining mixed point clouds and meshes is unsupported");
                 let mut realized = parts.iter().filter(|part| !part.positions.is_empty());
                 match (realized.next(), realized.next()) {
                     (None, _) => Ok(Value::Geo(None)),
                     (Some(only), None) => Ok(Value::Geo(Some(only.clone()))),
                     _ => {
                         let refs: Vec<&Geo> = parts.iter().map(|p| &**p).collect();
-                        done(Geo::join(&refs, &mut *self.remaining)?)
+                        done(Geo::join(&refs,self.remaining)?)
                     }
                 }
             }
@@ -3178,6 +4031,99 @@ impl<'f, 'a> Interp<'f, 'a> {
                 geo.check()?;
                 done(geo)
             }
+            "GeometryNodeMeshCube" | "GeometryNodeMeshGrid" => {
+                let name = anonymous("UV Map");
+                if !is_geometry(out) {
+                    ensure!(named(out, "UV Map"), "unsupported primitive output");
+                    return Ok(Value::Field(Rc::new(Field::Attribute(name, Kind::Vector))));
+                }
+                let uv = tree.links_to.values().flatten().any(|link| {
+                    link.from_node == node.old && link.from_socket_identifier == "UV Map"
+                }).then_some(name.as_str());
+                let nx = self.int_input(frame, index, "Vertices X")?;
+                let ny = self.int_input(frame, index, "Vertices Y")?;
+                if node.idname == "GeometryNodeMeshCube" {
+                    let nz = self.int_input(frame, index, "Vertices Z")?;
+                    let size = self.vector_input(frame, index, "Size")?.to_array();
+                    done(gn_primitives::cube([nx, ny, nz], size, uv, self.remaining)?)
+                } else {
+                    if nx < 1 || ny < 1 {
+                        return Ok(Value::Geo(None));
+                    }
+                    let x = self.float_input(frame, index, "Size X")?;
+                    let y = self.float_input(frame, index, "Size Y")?;
+                    done(gn_primitives::grid([nx, ny], [x, y], uv, self.remaining)?)
+                }
+            }
+            "GeometryNodeMeshIcoSphere" => {
+                ensure!(is_geometry(out), "unsupported icosphere UV output");
+                let radius = self.float_input(frame, index, "Radius")?;
+                let level = self.int_input(frame, index, "Subdivisions")?;
+                done(gn_primitives::ico(level, radius, self.remaining)?)
+            }
+            "GeometryNodeMeshCircle" => {
+                let n = self.int_input(frame, index, "Vertices")?;
+                let r = self.float_input(frame, index, "Radius")?;
+                let fill = self.storage_int(node, "NodeGeometryMeshCircle", "fill_type")?;
+                done(gn_primitives::circle(n, r, fill, self.remaining)?)
+            }
+            "GeometryNodeMeshLine" => {
+                let start = self.vector_input(frame, index, "Start Location")?;
+                let offset = self.vector_input(frame, index, "Offset")?;
+                let mode = self.storage_int(node, "NodeGeometryMeshLine", "mode")?;
+                let (count, delta) = match mode {
+                    0 => {
+                        let total = offset - start;
+                        match self.storage_int(node, "NodeGeometryMeshLine", "count_mode")? {
+                            0 => {
+                                let count = self.int_input(frame, index, "Count")?;
+                                (count, total / count.saturating_sub(1).max(1) as f32)
+                            }
+                            1 => {
+                                let resolution = self.float_input(frame, index, "Resolution")?.max(0.0001);
+                                ((total.length() / resolution) as i32, total.normalize_or_zero() * resolution)
+                            }
+                            _ => bail!("unsupported mesh line count mode"),
+                        }
+                    }
+                    1 => (self.int_input(frame, index, "Count")?, offset),
+                    _ => bail!("unsupported mesh line mode"),
+                };
+                let count = if mode == 0 && self.storage_int(node, "NodeGeometryMeshLine", "count_mode")? == 1 {
+                    count.checked_add(1).context("mesh line count overflow")?
+                } else {
+                    count
+                };
+                done(gn_primitives::line(count, start, delta, self.remaining)?)
+            }
+            "GeometryNodeMeshCylinder" | "GeometryNodeMeshCone" => {
+                let names = ["Top", "Bottom", "Side"].map(anonymous);
+                if !is_geometry(out) {
+                    let i = ["Top", "Bottom", "Side"].iter().position(|name| named(out, name))
+                        .context("unsupported cone or cylinder UV output")?;
+                    return Ok(Value::Field(Rc::new(Field::Attribute(names[i].clone(), Kind::Bool))));
+                }
+                let n = self.int_input(frame, index, "Vertices")?;
+                let sides = self.int_input(frame, index, "Side Segments")?;
+                let depth = self.float_input(frame, index, "Depth")?;
+                let centered = node.idname == "GeometryNodeMeshCylinder";
+                let (top, bottom, storage) = if centered {
+                    let radius = self.float_input(frame, index, "Radius")?;
+                    (radius, radius, "NodeGeometryMeshCylinder")
+                } else {
+                    (
+                        self.float_input(frame, index, "Radius Top")?,
+                        self.float_input(frame, index, "Radius Bottom")?,
+                        "NodeGeometryMeshCone",
+                    )
+                };
+                let fill = self.storage_int(node, storage, "fill_type")?;
+                let caps = if fill != 0 { self.int_input(frame, index, "Fill Segments")? } else { 1 };
+                done(gn_primitives::cone(
+                    n, sides, caps, top, bottom, depth, centered, fill,
+                    names.each_ref().map(|name| Some(name.as_str())), self.remaining,
+                )?)
+            }
             "GeometryNodeMeshUVSphere" => {
                 ensure!(named(out, "Mesh"), "unsupported sphere output");
                 let segments = self.field(frame, index, &["Segments"])?;
@@ -3227,9 +4173,10 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let sample = if method == 0 {
                     let density_field = self.field(frame, index, &["Density"])?;
                     if self.is_const(&selection) && self.is_const(&density_field) {
-                        let Scalar::Bool(_) = self.constant(&selection)? else {
+                        let Scalar::Bool(selected) = self.constant(&selection)? else {
                             bail!("expected a boolean selection");
                         };
+                        if !selected { return Ok(Value::Geo(None)); }
                         let Scalar::Float(d) = self.constant(&density_field)? else {
                             bail!("expected a float density");
                         };
@@ -3386,59 +4333,65 @@ impl<'f, 'a> Interp<'f, 'a> {
                 }
                 done(result)
             }
-            "GeometryNodeRealizeInstances" => {
-                ensure!(named(out, "Geometry"), "unsupported realize output");
-                let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
-                    return Ok(Value::Geo(None));
+            "GeometryNodeTranslateInstances" | "GeometryNodeRotateInstances" | "GeometryNodeScaleInstances" => {
+                let Some(geo) = self.geo(frame,index,&["Instances"])? else {return Ok(Value::Geo(None));};
+                let Some(instances)=geo.instances.as_ref() else {return Ok(Value::Geo(Some(geo)));};
+                let selection=self.field(frame,index,&["Selection"])?;
+                let local=self.field(frame,index,&["Local Space"])?;
+                let translating=node.idname=="GeometryNodeTranslateInstances";
+                let rotating=node.idname=="GeometryNodeRotateInstances";
+                let parameter=self.field(frame,index,&[if translating {"Translation"}else if rotating {"Pivot Point"}else{"Scale"}])?;
+                let center=if translating||rotating {None}else{Some(self.field(frame,index,&["Center"])?)};
+                let rotation=if rotating {Some(self.rotation_input(frame,index,"Rotation")?)} else {None};
+                charge(self.remaining,instances.handles.len())?;
+                let points=Geo {
+                    positions:instances.transforms.iter().map(|m|m.w_axis.truncate().to_array()).collect(),
+                    attrs:instances.attrs.clone(), complete:true, ..Geo::default()
                 };
-                let Some(instances) = geo.instances.as_ref() else {
-                    return Ok(Value::Geo(Some(geo)));
-                };
-                let selection = self.field(frame, index, &["Selection"])?;
-                let Scalar::Bool(selection) = self.constant(&selection)? else {
-                    bail!("unsupported realize selection");
-                };
-                let realize_all = self.field(frame, index, &["Realize All"])?;
-                let Scalar::Bool(realize_all) = self.constant(&realize_all)? else {
-                    bail!("unsupported realize all field");
-                };
-                let depth = self.field(frame, index, &["Depth"])?;
-                let Scalar::Int(depth) = self.constant(&depth)? else {
-                    bail!("unsupported realize depth field");
-                };
-                let preserve = self.field(frame, index, &["Preserve Normals"])?;
-                let Scalar::Bool(preserve) = self.constant(&preserve)? else {
-                    bail!("unsupported preserve normals field");
-                };
-                ensure!(
-                    selection && (realize_all || depth > 0),
-                    "unsupported partial realization"
-                );
-                ensure!(!preserve, "unsupported preserve normals");
-                let result = super::gn_instances::realize_instances(instances)?;
-                if result.positions.is_empty() && result.attrs.is_empty() {
-                    return Ok(Value::Geo(None));
+                let mut eval=FieldEval::new(&points,Domain::Point,self.remaining);
+                let selection=eval.bools(&selection)?;
+                let local=eval.bools(&local)?;
+                let parameter=eval.eval(&parameter)?;
+                let center=center.map(|field|eval.eval(&field)).transpose()?;
+                drop(eval);
+                let vector=vectors(&parameter)?;
+                let centers=center.as_deref().map(vectors).transpose()?;
+                let mut output=self.copy(&geo)?;
+                let target=output.instances.as_mut().expect("instance component present");
+                for (i, matrix) in target.transforms.iter_mut().enumerate() {
+                    if !selection[i] {continue;}
+                    let v=Vec3::from_array(vector[i]);
+                    if let Some(rotation)=rotation {
+                        let (rotation,pivot)=if local[i] {
+                            let (rx,ry,rz)=rotation.to_euler(glam::EulerRot::XYZEx);
+                            let axis=|v:Vec3,angle| {
+                                let v=v.normalize_or_zero();
+                                if v==Vec3::ZERO {Quat::IDENTITY}else{Quat::from_axis_angle(v,angle)}
+                            };
+                            (axis(matrix.z_axis.truncate(),rz)*axis(matrix.y_axis.truncate(),ry)*axis(matrix.x_axis.truncate(),rx),matrix.transform_point3(v))
+                        } else {(rotation,v)};
+                        *matrix=Mat4::from_translation(pivot)*Mat4::from_quat(rotation)*Mat4::from_translation(-pivot)* *matrix;
+                    } else {
+                        let delta=if translating {Mat4::from_translation(v)} else {
+                            let pivot=Vec3::from_array(centers.expect("scale center")[i]);
+                            Mat4::from_translation(pivot)*Mat4::from_scale(v)*Mat4::from_translation(-pivot)
+                        };
+                        *matrix=if local[i] {*matrix*delta}else{delta* *matrix};
+                    }
                 }
-                done(result)
+                done(output)
             }
+            "GeometryNodeRealizeInstances" => self.realize_node(frame,index),
             "GeometryNodeMergeByDistance" => {
                 ensure!(named(out, "Geometry"), "unsupported merge output");
                 let Some(geo) = self.geo(frame, index, &["Geometry"])? else {
                     return Ok(Value::Geo(None));
                 };
-                ensure!(geo.instances.is_none(), "unsupported merge input");
-                let mode_socket = find_input(node, &["Mode"])?;
-                ensure!(
-                    tree.links_to
-                        .get(&mode_socket.old)
-                        .is_none_or(Vec::is_empty),
-                    "linked merge mode"
-                );
-                let mode = match &mode_socket.default {
-                    SocketValue::Menu(v) => *v,
-                    _ => bail!("missing merge mode"),
-                };
-                ensure!(mode == 0, "unsupported merge mode");
+                ensure!(geo.instances.is_none()&&geo.curves.is_none(), "unsupported merge input");
+                let mode = if node.input("Mode").is_some() {
+                    self.int_input(frame,index,"Mode")?
+                }else{self.storage_int(node,"NodeGeometryMergeByDistance","mode")? as i32};
+                ensure!(matches!(mode,0|1),"unsupported merge mode");
                 let distance_field = self.field(frame, index, &["Distance"])?;
                 let Scalar::Float(distance) = self.constant(&distance_field)? else {
                     bail!("unsupported merge distance");
@@ -3457,8 +4410,12 @@ impl<'f, 'a> Interp<'f, 'a> {
                     drop(eval);
                     result?
                 };
-                let Some(result) =
-                    super::gn_merge::merge_by_distance_all(&geo, &selection, distance)?
+                let result=if mode==0||geo.cloud {
+                    super::gn_merge::merge_by_distance_all(&geo,&selection,distance)?
+                }else{
+                    super::gn_merge::merge_by_distance_connected(&geo,&selection,distance)?
+                };
+                let Some(result)=result
                 else {
                     return Ok(Value::Geo(Some(geo)));
                 };
@@ -3467,18 +4424,6 @@ impl<'f, 'a> Interp<'f, 'a> {
             other => bail!("unsupported node {other}"),
         }
     }
-}
-
-fn geo_normals_are_point(geo: &Geo) -> bool {
-    let sharp_faces = geo.attr("sharp_face").is_some_and(|attr| match &attr.data {
-        Data::Bool(v) => v.iter().any(|&b| b),
-        _ => true,
-    });
-    let sharp_edges = geo.attr("sharp_edge").is_some_and(|attr| match &attr.data {
-        Data::Bool(v) => v.iter().any(|&b| b),
-        _ => true,
-    });
-    !sharp_faces && !sharp_edges
 }
 
 fn geo_from_render(mesh: &super::RenderMesh, transform: Option<Mat4>) -> Result<Geo> {
@@ -3566,6 +4511,64 @@ fn captured(
     }
 }
 
+fn natural_name_order(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
+    let mut zeros = Ordering::Equal;
+    while let (Some(&c), Some(&d)) = (x.first(), y.first()) {
+        if c.is_ascii_digit() && d.is_ascii_digit() {
+            let nx = x.iter().take_while(|c| c.is_ascii_digit()).count();
+            let ny = y.iter().take_while(|c| c.is_ascii_digit()).count();
+            let zx = x[..nx].iter().take_while(|&&c| c == b'0').count();
+            let zy = y[..ny].iter().take_while(|&&c| c == b'0').count();
+            let order = (nx-zx).cmp(&(ny-zy)).then_with(|| x[zx..nx].cmp(&y[zy..ny]));
+            if order != Ordering::Equal { return order; }
+            zeros = zeros.then(zx.cmp(&zy));
+            (x,y)=(&x[nx..],&y[ny..]);
+        } else {
+            let order = (c != b'.').cmp(&(d != b'.'))
+                .then_with(|| c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase()));
+            if order != Ordering::Equal { return order; }
+            (x,y)=(&x[1..],&y[1..]);
+        }
+    }
+    zeros.then_with(|| a.cmp(b))
+}
+
+fn attribute_domain(value:i64) -> Result<Domain> {
+    match value {
+        0=>Ok(Domain::Point),1=>Ok(Domain::Edge),2=>Ok(Domain::Face),3=>Ok(Domain::Corner),
+        _=>bail!("unsupported attribute domain {value}"),
+    }
+}
+
+fn statistic(output:&str,mut samples:Vec<f32>)->Result<f32> {
+    let n=samples.len();
+    if n==0 {return Ok(0.0);}
+    let sum=||samples.iter().copied().sum::<f32>();
+    let result=match output {
+        "Sum"=>sum(),
+        "Mean"=>sum()/n as f32,
+        "Median"=>{
+            samples.sort_unstable_by(f32::total_cmp);
+            if n%2==0 {(samples[n/2-1]+samples[n/2])*0.5}else{samples[n/2]}
+        }
+        "Min"=>samples.iter().copied().fold(f32::INFINITY,f32::min),
+        "Max"=>samples.iter().copied().fold(f32::NEG_INFINITY,f32::max),
+        "Range"=>{
+            let (min,max)=samples.iter().fold((f32::INFINITY,f32::NEG_INFINITY),|(a,b),&v|(a.min(v),b.max(v)));
+            max-min
+        }
+        "Variance"|"Standard Deviation"=>{
+            let mean=sum()/n as f32;
+            let variance=samples.iter().map(|v|(v-mean)*(v-mean)).sum::<f32>()/n as f32;
+            if output=="Variance"{variance}else{variance.sqrt()}
+        }
+        _=>bail!("unsupported statistic output {output}"),
+    };
+    Ok(result)
+}
+
 fn select(selection: &[bool], new: &Data, old: &Data) -> Data {
     fn pick<T: Copy>(selection: &[bool], new: &[T], old: &[T]) -> Vec<T> {
         selection
@@ -3583,14 +4586,18 @@ fn select(selection: &[bool], new: &Data, old: &Data) -> Data {
     }
 }
 
-pub(super) fn saved_frame(file: &Blend<'_>) -> Result<f32> {
-    let scene = file
+fn scene_record<'a>(file: &'a Blend<'_>) -> Result<ba_blend::Value<'a>> {
+    file
         .ids("GLOB")
         .next()
         .and_then(|value| value.follow("curscene"))
         .filter(|value| value.ty() == "Scene")
         .or_else(|| file.ids("SC").next())
-        .context("missing scene")?;
+        .context("missing scene")
+}
+
+pub(super) fn saved_frame(file: &Blend<'_>) -> Result<f32> {
+    let scene = scene_record(file)?;
     Ok(scene.int("r.cfra") as i32 as f32 + scene.float("r.subframe"))
 }
 
@@ -3600,7 +4607,7 @@ fn modifier_group(file: &Blend<'_>, modifier: u64) -> Option<u64> {
 }
 
 /// The materials in a mesh data-block's own slots (`Mesh.mat`).
-fn mesh_materials(file: &Blend<'_>, mesh: u64) -> Result<Vec<u64>> {
+pub(super) fn mesh_materials(file: &Blend<'_>, mesh: u64) -> Result<Vec<u64>> {
     let data = file
         .get(mesh)
         .filter(|value| value.ty() == "Mesh")
@@ -3678,12 +4685,21 @@ pub(super) fn evaluate<'a>(
                     "unsupported input material slots"
                 );
                 let mut geo = Geo::from_mesh(file, mesh, &materials, authored)?;
+                if file.get(self_object).is_some_and(|o|o.int("modifier_flag")&1!=0) {
+                    let positions=if let Some(stored)=stored {
+                        ensure!(mesh.positions.len()==stored.positions.len() && mesh.corner_verts==stored.corner_verts,
+                            "rest_position through topology-changing input modifiers");
+                        stored.positions.clone()
+                    } else {mesh.positions.clone()};
+                    geo.set_attr("rest_position",Domain::Point,Data::Vector(positions),Storage::Array);
+                }
                 geo.source = true;
                 geo
             }
             Input::Geo(geo) => *geo,
         };
-        evaluate_group_in(file, None, group, input, remaining, context, self_object)
+        let inputs = file.get(modifier).and_then(ModifierInputs::read);
+        evaluate_group_with_inputs(file, None, group, input, remaining, context, self_object, inputs, modifier)
     };
     Some(run())
 }
@@ -3711,22 +4727,59 @@ pub(super) fn evaluate_group_in<'f, 'c>(
     context: Option<&'f NodesContext<'c>>,
     self_object: u64,
 ) -> Result<Geo> {
+    evaluate_group_with_inputs(file, synthetic, group, input, remaining, context, self_object, None, 0)
+}
+
+fn evaluate_group_with_inputs<'f, 'c>(
+    file: &'f Blend<'_>,
+    synthetic: Option<&'f Synthetic>,
+    group: u64,
+    input: Geo,
+    remaining: &mut usize,
+    context: Option<&'f NodesContext<'c>>,
+    self_object: u64,
+    modifier_inputs: Option<ModifierInputs<'f>>,
+    modifier: u64,
+) -> Result<Geo> {
+    let (geo, _) = simzone::evaluate(
+        file, synthetic, group, input, remaining, context, self_object, modifier_inputs, modifier,
+    )?;
+    Ok(geo)
+}
+
+fn evaluate_group_step<'f, 'c>(
+    file: &'f Blend<'_>,
+    synthetic: Option<&'f Synthetic>,
+    group: u64,
+    input: Rc<Geo>,
+    remaining: &mut usize,
+    context: Option<&'f NodesContext<'c>>,
+    self_object: u64,
+    modifier_inputs: Option<ModifierInputs<'f>>,
+    simulation: Option<simzone::Step>,
+) -> Result<(Option<Rc<Geo>>, Option<simzone::Step>)> {
     charge(remaining, input.size())?;
     let mut interp = Interp {
         file,
         trees: HashMap::new(),
         frames: HashMap::new(),
         frame_count: 0,
+        repeats: HashMap::new(),
+        foreach: HashMap::new(),
         memo: HashMap::new(),
         visiting: HashSet::new(),
-        input: Some(Rc::new(input)),
+        input: Some(input),
+        modifier_inputs,
+        interfaces: HashMap::new(),
         remaining: &mut *remaining,
         normals: Normals::default(),
+        surfaces: HashMap::new(),
         heights: HashMap::new(),
         missing: Vec::new(),
         synthetic,
         context,
         self_object,
+        simulation,
     };
     let tree = interp.tree(group)?;
     let output = tree.output.context("group without output")?;
@@ -3752,24 +4805,13 @@ pub(super) fn evaluate_group_in<'f, 'c>(
         depth: 0,
         tree,
         parent: None,
+        repeat: None,
     });
     let Value::Geo(geo) = interp.drive(|interp| interp.input(&root, output, &socket))? else {
         bail!("group output without geometry");
     };
-    // Once the interpreter lets go, a result nothing else shares is taken
-    // as it is; only a shared one is copied, and charged.
-    drop(interp);
-    drop(root);
-    let mut geo = match geo.map(Rc::try_unwrap) {
-        Some(Ok(geo)) => geo,
-        Some(Err(shared)) => {
-            charge(remaining, shared.size())?;
-            (*shared).clone()
-        }
-        None => Geo::default(),
-    };
-    geo.attrs.retain(|attr| !attr.name.starts_with(".anon."));
-    Ok(geo)
+    interp.drive_bake_targets(&root)?;
+    Ok((geo, interp.simulation.take()))
 }
 
 /// Lower an evaluated geometry to the stack mesh. Attributes of `source`
@@ -3791,6 +4833,7 @@ pub(super) fn lower(
         .iter()
         .map(|slot| (slot.linked_to_object, slot.material))
         .collect();
+    ensure!(geo.components.is_empty(), "mixed Geometry Nodes output requires Separate Components before polygon lowering");
     let mut mesh = geo.to_mesh(&slot_materials(&geo.materials, &own), &slots)?;
     mesh.old = source.old;
     mesh.name = source.name.clone();
@@ -3818,73 +4861,127 @@ pub(super) fn lower(
     Ok(mesh)
 }
 
-/// Materials that Set Material nodes of a supported graph can assign, for the
-/// object's slot table. `None` when the graph has a node outside the ported
-/// set.
-pub(super) fn materials(file: &Blend<'_>, modifier: u64) -> Option<Vec<u64>> {
-    let mut pending = vec![modifier_group(file, modifier)?];
-    let mut seen = HashSet::new();
-    let mut seen_objects = HashSet::new();
-    let mut out = Vec::new();
-    let push_mat = |out: &mut Vec<u64>, id: u64| {
-        if !out.contains(&id) {
-            out.push(id);
-        }
+/// Geometry inputs can reference an object directly or through an entire
+/// collection. Include nested groups and modifier overrides in that walk.
+pub(in crate::blend_bridge) fn dependency_ids(
+    file: &Blend<'_>,
+    modifier: ba_blend::Value<'_>,
+    ids: &mut Vec<u64>,
+) {
+    let root = modifier.ptr("node_group");
+    if root == 0 {
+        return;
+    }
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    let overrides = ModifierInputs::read(modifier);
+    let socket = |value: ba_blend::Value<'_>| match value.ty() {
+        "bNodeSocketValueObject" | "bNodeSocketValueCollection" => value.ptr("value"),
+        _ => 0,
     };
     while let Some(old) = pending.pop() {
-        if !seen.insert(old) {
+        if old == 0 || !visited.insert(old) {
             continue;
         }
-        let group = file.get(old).filter(|v| v.ty() == "bNodeTree")?;
-        let tree = NodeTree::from_value(group);
-        if tree.tree_type != 3 {
-            return None;
-        }
-        for node in &tree.nodes {
-            if !SUPPORTED.contains(&node.idname.as_str()) {
-                return None;
+        ids.push(old);
+        let Some(value) = file.get(old) else { continue };
+        match value.ty() {
+            "Collection" => {
+                pending.extend(value.list("gobject").map(|member| member.ptr("ob")));
+                pending.extend(value.list("children").map(|child| child.ptr("collection")));
             }
-            match node.idname.as_str() {
-                "GeometryNodeGroup" if node.id != 0 => pending.push(node.id),
-                "GeometryNodeGroup"
-                | "GeometryNodeSetMaterial"
-                | "GeometryNodeObjectInfo"
-                | "GeometryNodeSwitch"
-                | "GeometryNodeIndexSwitch" => {}
-                _ => continue,
-            }
-            for socket in &node.inputs {
-                match socket.default {
-                    SocketValue::Material(id) if id != 0 => push_mat(&mut out, id),
-                    SocketValue::Object(obj_id) if obj_id != 0 && seen_objects.insert(obj_id) => {
-                        if let Some(target) = file
-                            .get(obj_id)
-                            .filter(|v| v.ty() == "Object" && v.int("type") == 1)
-                        {
-                            push_mat(&mut out, 0);
-                            for id in target.pointers("mat") {
-                                if id != 0 {
-                                    push_mat(&mut out, id);
-                                }
-                            }
-                            if let Some(data) = target.follow("data") {
-                                for id in data.pointers("mat") {
-                                    if id != 0 {
-                                        push_mat(&mut out, id);
-                                    }
-                                }
-                            }
-                            for m in target.list("modifiers") {
-                                let ng = m.ptr("node_group");
-                                if ng != 0 {
-                                    pending.push(ng);
-                                }
-                            }
-                        }
+            "bNodeTree" => {
+                for input in interface_inputs(value) {
+                    let Some(default) = input.follow("socket_data") else { continue };
+                    if !matches!(default.ty(), "bNodeSocketValueObject" | "bNodeSocketValueCollection") {
+                        continue;
                     }
-                    _ => {}
+                    let override_id = (old == root)
+                        .then_some(overrides)
+                        .flatten()
+                        .and_then(|inputs| {
+                            let (prop, attribute, unsupported) = inputs.socket(input.string("identifier"));
+                            prop.filter(|p| attribute.is_none() && !unsupported && p.int("type") == 7)
+                                .map(|p| p.ptr("data.pointer"))
+                        });
+                    pending.push(override_id.unwrap_or_else(|| socket(default)));
+                }
+                for node in value.list("nodes") {
+                    if node.string("idname") == "GeometryNodeGroup" {
+                        pending.push(node.ptr("id"));
+                    }
+                    pending.extend(node.list("inputs").filter_map(|input| {
+                        input.follow("default_value").map(socket).filter(|&id| id != 0)
+                    }));
                 }
             }
+            _ => {}
+        }
+    }
+}
+
+/// Discover IDs reachable through sockets without demanding their nodes.
+pub(super) fn materials(file: &Blend<'_>, modifier: u64) -> Option<Vec<u64>> {
+    let root=modifier_group(file,modifier)?;
+    let mut pending=vec![root];
+    let overrides=file.get(modifier).and_then(ModifierInputs::read);
+    let mut seen=HashSet::new();
+    let mut material_ids=HashSet::new();
+    let mut out=Vec::new();
+    let push=|pending:&mut Vec<u64>,id:u64|{if id!=0 {pending.push(id);}};
+    let material=|seen:&mut HashSet<_>,out:&mut Vec<_>,id|{if seen.insert(id){out.push(id);}};
+    while let Some(old)=pending.pop() {
+        if !seen.insert(old) {continue;}
+        if seen.len()>1_000_000 {return None;}
+        let Some(value)=file.get(old) else {continue;};
+        match value.ty() {
+            "Material"=>material(&mut material_ids,&mut out,old),
+            "Object"=>{
+                material(&mut material_ids,&mut out,0);
+                pending.extend(value.pointers("mat").filter(|&id|id!=0));
+                if let Some(data)=value.follow("data") {
+                    pending.extend(data.pointers("mat").filter(|&id|id!=0));
+                }
+                for modifier in value.list("modifiers") {
+                    push(&mut pending,modifier.ptr("node_group"));
+                }
+            }
+            "Collection"=>{
+                for object in value.list("gobject") {push(&mut pending,object.ptr("ob"));}
+                for child in value.list("children") {push(&mut pending,child.ptr("collection"));}
+            }
+            "bNodeTree"=>{
+                let tree=NodeTree::from_value(value);
+                if tree.tree_type!=3 {continue;}
+                for socket in interface_inputs(value) {
+                    if let Some(default)=socket.follow("socket_data")
+                        && matches!(default.ty(),"bNodeSocketValueMaterial"|"bNodeSocketValueObject"|"bNodeSocketValueCollection")
+                    {
+                        push(&mut pending,default.ptr("value"));
+                    } else {continue;}
+                    if old==root && let Some(overrides)=overrides {
+                        let (prop,attr,unsupported)=overrides.socket(socket.string("identifier"));
+                        if let Some(prop)=prop && attr.is_none()&&!unsupported&&prop.int("type")==7 {
+                            push(&mut pending,prop.ptr("data.pointer"));
+                        }
+                    }
+                }
+                for node in &tree.nodes {
+                    if node.idname=="GeometryNodeGroup" {push(&mut pending,node.id);}
+                    if matches!(node.idname.as_str(),"GeometryNodeMeshCube"|"GeometryNodeMeshGrid"|
+                        "GeometryNodeMeshIcoSphere"|"GeometryNodeMeshUVSphere"|"GeometryNodeMeshCone"|
+                        "GeometryNodeMeshCylinder"|"GeometryNodeMeshCircle"|"GeometryNodeBoundBox") {
+                        material(&mut material_ids,&mut out,0);
+                    }
+                    for socket in &node.inputs {
+                        match socket.default {
+                            SocketValue::Material(id)|SocketValue::Object(id)|SocketValue::Collection(id)=>push(&mut pending,id),
+                            _=>{}
+                        }
+                    }
+                }
+            }
+            _=>{}
         }
     }
     Some(out)

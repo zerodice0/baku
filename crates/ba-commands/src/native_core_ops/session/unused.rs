@@ -6,7 +6,7 @@
 //! does, and snapshots and checkpoints copy them. Nothing maintains the stored user counts, so
 //! use is read from the pointers the document holds: a datablock is used when a block of
 //! another datablock, or of the file's globals, points at it. A pointer Blender does not count
-//! as a user keeps its target too, so nothing written points at a datablock that was left out.
+//! as a user generally keeps its target too. Weak override item references do not.
 
 use ba_blend::{Blend, Block, Dna, Endian};
 use std::borrow::Cow;
@@ -72,7 +72,10 @@ fn flatten(
         };
         if field.pointer {
             // A shape key points back at the datablock it shapes; that is not a use of it.
-            if structure.name == "Key" && name == "*from" {
+            if (structure.name == "Key" && name == "*from")
+                || (structure.name == "IDOverrideLibraryPropertyOperation"
+                    && matches!(name, "*subitem_reference_id" | "*subitem_local_id"))
+            {
                 continue;
             }
             let array = name.starts_with("**");
@@ -223,6 +226,7 @@ struct Datablock {
     library: u64,
     is_library: bool,
     fake_user: bool,
+    runtime: bool,
     always_written: bool,
     /// For a shape key, the datablock it shapes: it is written with that one.
     shapes: u64,
@@ -252,6 +256,7 @@ fn datablock(file: &Blend<'_>, head: &Block) -> Option<Datablock> {
         library,
         is_library: code == b"LI",
         fake_user: id.int(&field("flag")) & ID_FLAG_FAKEUSER != 0,
+        runtime: id.int(&field("tag")) & (1 << 2) != 0,
         always_written: ALWAYS_WRITTEN.iter().any(|kept| kept.as_slice() == code),
         shapes: if code == b"KE" { id.ptr("from") } else { 0 },
         users_at,
@@ -291,12 +296,13 @@ fn decide(
         }
     }
     for (&group, datablock) in info {
-        if !datablock.linked
-            && !datablock.is_library
-            && !datablock.always_written
-            && !datablock.fake_user
-            && datablock.shapes == 0
-            && !pointed_at.contains_key(&address(group))
+        if datablock.runtime
+            || !datablock.linked
+                && !datablock.is_library
+                && !datablock.always_written
+                && !datablock.fake_user
+                && datablock.shapes == 0
+                && !pointed_at.contains_key(&address(group))
         {
             mark(&mut left_out, group);
         }
@@ -474,8 +480,36 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
         return out.map_or(Cow::Borrowed(bytes), Cow::Owned);
     }
 
-    // Close the gaps the left-out datablocks leave, front to back.
     let mut out = out.unwrap_or_else(|| bytes.to_vec());
+    // These are weak selectors, not users. Preserve the name and index in
+    // the override operation but clear pointers to IDs absent from the file.
+    if let Some(sdna) = file.dna().find("IDOverrideLibraryPropertyOperation") {
+        let stride = file.dna().structure(sdna).map_or(0, |s| s.size);
+        let width = file.header().pointer_size;
+        if stride >= width {
+            for field in ["subitem_reference_id", "subitem_local_id"] {
+                let Some(field) = file.dna().field(sdna, field) else { continue };
+                for block in blocks.iter().filter(|b| b.sdna == sdna) {
+                    for (i, element) in file.payload(block).chunks_exact(stride).take(block.count).enumerate() {
+                        let Some(slot) = element.get(field.offset..field.offset + width) else { continue };
+                        let address = match slot.try_into() {
+                            Ok(bytes) => endian.u64(bytes),
+                            Err(_) => match slot.try_into() {
+                                Ok(bytes) => u64::from(endian.u32(bytes)),
+                                Err(_) => continue,
+                            },
+                        };
+                        if ids.get(&address).is_some_and(|&group| marked(&written.left_out, group)) {
+                            let at = block.start + i * stride + field.offset;
+                            out[at..at + width].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Close the gaps the left-out datablocks leave, front to back.
     let block_size = file.header().block_size();
     let (mut read, mut write) = (0, 0);
     for group in groups

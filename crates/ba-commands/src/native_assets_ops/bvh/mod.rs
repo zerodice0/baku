@@ -1,5 +1,7 @@
 //! Native Blender 5.3 `import_anim.bvh` and `export_anim.bvh` over `NativeEngine`.
 
+mod export;
+
 #[cfg(feature = "script")]
 use crate::handlers::assets::{Journal, SessionFiles};
 #[cfg(feature = "script")]
@@ -8,12 +10,10 @@ use crate::native_assets_ops::files::{FileHost, Output};
 use crate::native_script_ops::HostIoCall;
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot, Mat4, Vec3};
+use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot, Mat3, Vec3};
 #[cfg(feature = "script")]
 use serde_json::Value;
 use serde_json::json;
-use std::collections::HashMap;
-use std::fmt::Write as _;
 #[cfg(feature = "script")]
 use std::path::Path;
 
@@ -75,7 +75,7 @@ struct BvhNode {
 #[derive(Clone, Debug)]
 struct BvhFile {
     nodes: Vec<BvhNode>,
-    frame_time: f64,
+    frame_time: Option<f64>,
     frames: Vec<Vec<f64>>,
 }
 
@@ -107,6 +107,7 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
 
     expect(&mut pos, "HIERARCHY")?;
     let mut nodes: Vec<BvhNode> = Vec::new();
+    let mut names = std::collections::HashSet::new();
     let mut stack: Vec<usize> = Vec::new();
     let mut total_channels = 0usize;
 
@@ -118,8 +119,18 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
         }
         if kw.eq_ignore_ascii_case("ROOT") || kw.eq_ignore_ascii_case("JOINT") {
             pos += 1;
-            let name = next(&mut pos)?.to_owned();
+            let mut name = next(&mut pos)?.to_owned();
+            while tokens.get(pos).is_some_and(|&word| word != "{") {
+                name.push('_');
+                name.push_str(next(&mut pos)?);
+            }
             expect(&mut pos, "{")?;
+            if !names.insert(name.clone()) {
+                name = (1..)
+                    .map(|i| format!("{name}.{i:03}"))
+                    .find(|name| names.insert(name.clone()))
+                    .expect("finite BVH names");
+            }
             let parent = stack.last().copied();
             let idx = nodes.len();
             nodes.push(BvhNode {
@@ -184,7 +195,7 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
     }
     // Parse MOTION header
     let mut frame_count = 0usize;
-    let mut frame_time = 1.0 / 24.0;
+    let mut frame_time = None;
     if pos < tokens.len() {
         let tok = next(&mut pos)?;
         if tok.eq_ignore_ascii_case("Frames:") {
@@ -199,10 +210,15 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
         pos += 1;
         let tok = next(&mut pos)?;
         if tok.eq_ignore_ascii_case("Time:") {
-            frame_time = parse_f64(&mut pos)?;
+            frame_time = Some(parse_f64(&mut pos)?);
         }
     }
-    let mut frames = Vec::with_capacity(frame_count);
+    if frame_count > 1_000_000 || frame_count.saturating_mul(total_channels) > 32_000_000 {
+        return Err("BVH: motion sample limit exceeded".into());
+    }
+    let mut frames = Vec::with_capacity(frame_count.min(
+        tokens.len().saturating_sub(pos) / total_channels.max(1)
+    ));
     for _ in 0..frame_count {
         if pos + total_channels > tokens.len() {
             break;
@@ -220,29 +236,58 @@ fn parse_bvh(text: &str) -> Result<BvhFile, String> {
     })
 }
 
-fn channel_rotation_matrix(channels: &[Channel], values: &[f64]) -> (DVec3, DMat3) {
-    let mut t = DVec3::ZERO;
-    let mut rot = DMat3::IDENTITY;
-    for (&ch, &val) in channels.iter().zip(values) {
-        match ch {
-            Channel::XPos => t.x = val,
-            Channel::YPos => t.y = val,
-            Channel::ZPos => t.z = val,
-            Channel::XRot => rot *= DMat3::from_rotation_x(val.to_radians()),
-            Channel::YRot => rot *= DMat3::from_rotation_y(val.to_radians()),
-            Channel::ZRot => rot *= DMat3::from_rotation_z(val.to_radians()),
-        }
+impl BvhNode {
+    fn rotation_order(&self) -> String {
+        let order: String = self.channels.iter().filter_map(|channel| Some(match channel {
+            Channel::XRot => 'X',
+            Channel::YRot => 'Y',
+            Channel::ZRot => 'Z',
+            _ => return None,
+        })).collect();
+        if export::euler_order(&order).is_some() { order } else { "XYZ".into() }
     }
-    (t, rot)
+
+    fn has_location(&self) -> bool {
+        self.channels.iter().any(|c| matches!(c, Channel::XPos | Channel::YPos | Channel::ZPos))
+    }
+
+    fn has_rotation(&self) -> bool {
+        self.channels.iter().any(|c| matches!(c, Channel::XRot | Channel::YRot | Channel::ZRot))
+    }
+
+    fn motion(&self, samples: &[f64], scale: f32) -> (Vec3, Vec3, DMat3) {
+        let mut location = Vec3::ZERO;
+        let mut euler = Vec3::ZERO;
+        let mut rotation = DMat3::IDENTITY;
+        for (&channel, &sample) in self.channels.iter().zip(samples) {
+            let angle = sample.to_radians() as f32;
+            match channel {
+                Channel::XPos => location.x = sample as f32 * scale,
+                Channel::YPos => location.y = sample as f32 * scale,
+                Channel::ZPos => location.z = sample as f32 * scale,
+                Channel::XRot => { euler.x = angle; rotation *= DMat3::from_rotation_x(f64::from(angle)); }
+                Channel::YRot => { euler.y = angle; rotation *= DMat3::from_rotation_y(f64::from(angle)); }
+                Channel::ZRot => { euler.z = angle; rotation *= DMat3::from_rotation_z(f64::from(angle)); }
+            }
+        }
+        (location, euler, rotation)
+    }
 }
 
-fn rest_bone_matrix(head: DVec3, tail: DVec3) -> DMat4 {
-    let y = (tail - head).normalize_or_zero();
-    let y = if y.length_squared() < 1e-10 { DVec3::Y } else { y };
-    let ref_axis = if y.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
-    let x = y.cross(ref_axis).normalize_or_zero();
-    let z = x.cross(y).normalize_or_zero();
-    DMat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), head.extend(1.0))
+struct ImportOptions<'a> {
+    scale: f32,
+    frame_start: i32,
+    forward: &'a str,
+    up: &'a str,
+    rotate_mode: &'a str,
+    target: &'a str,
+    scale_fps: bool,
+    update_fps: bool,
+    extend_scene: bool,
+}
+
+fn bone_orientation(vector: Vec3) -> Mat3 {
+    Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(vector.to_array(), 0.0))
 }
 
 /// Import BVH text directly into `engine` as a rigged, animated Armature.
@@ -258,180 +303,249 @@ pub fn import_bvh_str(
     update_scene_fps: bool,
     update_scene_duration: bool,
 ) -> Result<String, CommandError> {
+    let options = ImportOptions {
+        scale: global_scale as f32,
+        frame_start,
+        forward: axis_forward,
+        up: axis_up,
+        rotate_mode: "NATIVE",
+        target: "ARMATURE",
+        scale_fps: false,
+        update_fps: update_scene_fps,
+        extend_scene: update_scene_duration,
+    };
+    import_clip(engine, text, name, options).map(|mut names| names.remove(0))
+}
+
+fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: ImportOptions<'_>) -> Result<Vec<String>, CommandError> {
     let bvh = parse_bvh(text).map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
-    let conv = axis_conversion(axis_forward, axis_up)
+    let axis = axis_conversion(options.forward, options.up)
         .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
-    let conv3 = DMat3::from_mat4(conv);
-
-    // Compute world-space rest heads & tails in Blender Z-up space
-    let n = bvh.nodes.len();
-    let mut rest_heads = vec![DVec3::ZERO; n];
-    for i in 0..n {
-        let off = conv3 * (bvh.nodes[i].offset * global_scale);
-        rest_heads[i] = bvh.nodes[i].parent.map_or(off, |p| rest_heads[p] + off);
+    let (x, y, z) = DQuat::from_mat4(&axis).to_euler(EulerRot::XYZ);
+    let convert = Mat3::from_euler(EulerRot::XYZ, x as f32, y as f32, z as f32);
+    if !options.scale.is_finite() || options.scale <= 0.0 {
+        return Err(CommandError::new(ErrorCode::ValidationError, "BVH requires a positive global scale"));
     }
-    let mut rest_tails = vec![DVec3::ZERO; n];
-    for i in 0..n {
-        let node = &bvh.nodes[i];
-        let head = rest_heads[i];
-        let tail = if let Some(end) = node.end_site {
-            head + conv3 * (end * global_scale)
-        } else if !node.children.is_empty() {
-            node.children
-                .iter()
-                .fold(DVec3::ZERO, |acc, &c| acc + rest_heads[c])
-                / node.children.len() as f64
-        } else {
-            head + DVec3::new(0.0, 0.1 * global_scale.max(0.1), 0.0)
-        };
-        rest_tails[i] = if (tail - head).length() < 1e-5 {
-            head + DVec3::new(0.0, 0.05, 0.0)
-        } else {
-            tail
-        };
-    }
-
-    // Channel offsets per node
-    let mut ch_offsets = Vec::with_capacity(n);
-    let mut cursor = 0usize;
+    let mut heads = Vec::with_capacity(bvh.nodes.len());
+    let mut tails = Vec::with_capacity(bvh.nodes.len());
+    let mut local_tails = Vec::with_capacity(bvh.nodes.len());
+    let mut offsets = Vec::with_capacity(bvh.nodes.len());
+    let mut columns = 0;
     for node in &bvh.nodes {
-        ch_offsets.push(cursor);
-        cursor += node.channels.len();
+        let offset = node.offset.as_vec3() * options.scale;
+        heads.push(node.parent.map_or(offset, |parent| heads[parent] + offset));
+        offsets.push(columns);
+        columns += node.channels.len();
+    }
+    for (i, node) in bvh.nodes.iter().enumerate() {
+        let head = heads[i];
+        let local_head = node.offset.as_vec3() * options.scale;
+        let (mut tail, mut local_tail) = if let Some(end) = node.end_site {
+            let relative = end.as_vec3() * options.scale;
+            (head + relative, local_head + relative)
+        } else if node.children.is_empty() {
+            (head, local_head)
+        } else {
+            let inverse = (1.0 / node.children.len() as f64) as f32;
+            let world = node.children.iter().map(|&c| heads[c]).sum::<Vec3>() * inverse;
+            let local = node.children.iter()
+                .map(|&c| bvh.nodes[c].offset.as_vec3() * options.scale).sum::<Vec3>() * inverse;
+            (world, local_head + local)
+        };
+        if (local_tail - local_head).length() <= 0.001 * options.scale {
+            tail.y += options.scale / 10.0;
+            local_tail.y += options.scale / 10.0;
+        }
+        tails.push(tail);
+        local_tails.push(local_tail);
     }
 
-    let rest_mats: Vec<DMat4> = (0..n)
-        .map(|i| rest_bone_matrix(rest_heads[i], rest_tails[i]))
-        .collect();
-
-    engine
-        .transaction(|engine| {
-            let arm_data = engine.create(Kind::Armature, name)?;
-            let arm_obj = engine.create_object(name, Some(arm_data))?;
-            let mut bone_handles: Vec<Option<Handle>> = vec![None; n];
-            let mut bone_names: Vec<String> = Vec::with_capacity(n);
-            for i in 0..n {
-                let parent_h = bvh.nodes[i].parent.and_then(|p| bone_handles[p]);
-                let bh = engine.create_bone(
-                    arm_data,
-                    &bvh.nodes[i].name,
-                    rest_heads[i].as_vec3().to_array(),
-                    rest_tails[i].as_vec3().to_array(),
-                    parent_h,
-                )?;
-                bone_handles[i] = Some(bh);
-                bone_names.push(engine.value(bh)?.string("name").to_owned());
+    engine.transaction(|engine| {
+        let scene = engine.active_scene()?;
+        let integer_fps = engine.get_json(scene, "render.fps")?.as_f64().unwrap_or(24.0);
+        let mut rate = integer_fps / engine.get_json(scene, "render.fps_base")?.as_f64().unwrap_or(1.0);
+        let dt = bvh.frame_time.unwrap_or(1.0 / rate);
+        if options.update_fps && dt > 0.0 {
+            rate = dt.recip();
+            let rounded = rate.round_ties_even().clamp(1.0, 32767.0);
+            engine.set_json(scene, "render.fps", json!(rounded as i64))?;
+            engine.set_json(scene, "render.fps_base", json!(rounded / rate))?;
+        }
+        let scaled = options.scale_fps && !options.update_fps && bvh.frame_time.is_some();
+        let len = bvh.frames.len() as f64;
+        if options.extend_scene && len > 0.0 {
+            let end = f64::from(options.frame_start) - 1.0 + if scaled { (len * dt * rate).ceil() } else { len };
+            let before = engine.get_json(scene, "frame_end")?.as_f64().unwrap_or(250.0);
+            if end > before { engine.set_json(scene, "frame_end", json!(end as i64))?; }
+        }
+        let result = if options.target == "OBJECT" {
+            import_objects(engine, &bvh, &heads, &tails, &offsets, &options)?
+        } else {
+            let data = engine.create(Kind::Armature, name)?;
+            let object = engine.create_object(name, Some(data))?;
+            let mut bones = Vec::with_capacity(heads.len());
+            let mut rest = Vec::with_capacity(heads.len());
+            let mut short = vec![false; heads.len()];
+            let (length_sum, count) = bvh.nodes.iter().zip(&local_tails)
+                .map(|(node, &tail)| (tail - node.offset.as_vec3() * options.scale).length())
+                .filter(|&length| length > 0.0)
+                .fold((0.0, 0), |(sum, count), length| (sum + f64::from(length), count + 1));
+            let average = if count == 0 { 0.1 } else { (length_sum / f64::from(count)) as f32 };
+            for (i, node) in bvh.nodes.iter().enumerate() {
+                let mut source_head = heads[i];
+                let mut source_tail = tails[i];
+                if (source_tail - source_head).length() < 0.001 {
+                    short[i] = true;
+                    let parent_axis = node.parent.map_or(Vec3::ZERO, |p| {
+                        local_tails[p] - bvh.nodes[p].offset.as_vec3() * options.scale
+                    });
+                    source_tail += if parent_axis.length_squared() > 0.0 {
+                        parent_axis
+                    } else {
+                        Vec3::Y * average
+                    };
+                }
+                let connected = !node.has_location() && node.parent.is_some_and(|p| {
+                    !short[p] && local_tails[p] == node.offset.as_vec3() * options.scale
+                });
+                if connected {
+                    source_head = tails[node.parent.unwrap()];
+                }
+                let head = convert * source_head;
+                let tail = convert * source_tail;
+                let original = bone_orientation(source_tail - source_head);
+                let relative = bone_orientation(tail - head).transpose() * convert * original;
+                let roll = relative.z_axis.x.atan2(relative.z_axis.z);
+                let bone = engine.create_bone_with_roll(data, &node.name, head.to_array(), tail.to_array(),
+                    node.parent.map(|p| bones[p]), roll)?;
+                if connected {
+                    engine.set_edit_bone_use_connect(bone, true)?;
+                }
+                bones.push(bone);
+                rest.push(original.as_dmat3());
             }
-            let _ = engine.ensure_object_pose(arm_obj);
-
-            if update_scene_fps && bvh.frame_time > 1e-6 {
-                let scene = engine.active_scene()?;
-                let fps = (1.0 / bvh.frame_time).round().clamp(1.0, 240.0) as i64;
-                let _ = engine.set_json(scene, "render.fps", json!(fps));
-            }
-            if update_scene_duration && !bvh.frames.is_empty() {
-                let scene = engine.active_scene()?;
-                let _ = engine.set_json(scene, "frame_start", json!(frame_start));
-                let _ = engine.set_json(
-                    scene,
-                    "frame_end",
-                    json!(frame_start + bvh.frames.len() as i32 - 1),
-                );
-            }
-
-            // Keyframe each bone's pose across frames
-            if !bvh.frames.is_empty() {
-                let mut per_bone_locs: Vec<Vec<(f64, Vec<f32>)>> =
-                    vec![Vec::with_capacity(bvh.frames.len()); n];
-                let mut per_bone_rots: Vec<Vec<(f64, Vec<f32>)>> =
-                    vec![Vec::with_capacity(bvh.frames.len()); n];
-                let mut prev_quats: Vec<Option<DQuat>> = vec![None; n];
-
-                for (fi, row) in bvh.frames.iter().enumerate() {
-                    let frame = f64::from(frame_start) + fi as f64;
-                    let mut world_pose = vec![DMat4::IDENTITY; n];
-                    for i in 0..n {
-                        let c0 = ch_offsets[i];
-                        let clen = bvh.nodes[i].channels.len();
-                        let (t_raw, r_raw) = if c0 + clen <= row.len() {
-                            channel_rotation_matrix(&bvh.nodes[i].channels, &row[c0..c0 + clen])
+            let pose = engine.ensure_object_pose(object)?.ok_or_else(|| ShimError::missing("missing BVH pose"))?;
+            let channels = engine.collection_items(pose, "bones")?;
+            let action = engine.create(Kind::Action, name)?;
+            let slot = engine.action_slot_new(action, "OBJECT", "Slot")?;
+            let layer = engine.action_layer_new(action, "Layer")?;
+            let strip = engine.action_strip_new(layer, "KEYFRAME")?;
+            let bag = engine.action_channelbag(strip, slot, true)?.ok_or_else(|| ShimError::missing("missing BVH channel bag"))?;
+            let adt = engine.animation_data_create(object)?;
+            engine.action_binding_set(adt, Some(action), false)?;
+            engine.action_binding_set(adt, Some(slot), true)?;
+            let step = if scaled && dt > 0.0 { integer_fps * dt } else { 1.0 };
+            for (i, (node, &bone)) in bvh.nodes.iter().zip(&bones).enumerate() {
+                let bone_name = engine.value(bone)?.string("name").to_owned();
+                let native = node.rotation_order();
+                let mode = if options.rotate_mode == "NATIVE" { &native } else { options.rotate_mode };
+                engine.set_json(channels[i], "rotation_mode", json!(mode))?;
+                let mut locations = Vec::new();
+                let mut rotations = Vec::new();
+                let mut prev = DVec3::ZERO;
+                let order: String = mode.chars().rev().collect();
+                let euler = export::euler_order(&order);
+                for (frame, row) in bvh.frames.iter().enumerate() {
+                    let time = f64::from(options.frame_start.max(1)) + frame as f64 * step;
+                    let (loc, _, rotation) = node.motion(&row[offsets[i]..], options.scale);
+                    if node.has_location() {
+                        let offset = node.offset.as_vec3() * options.scale;
+                        let delta = rest[i].transpose() * (loc - offset).as_dvec3();
+                        locations.push((time, delta.as_vec3().to_array().to_vec()));
+                    }
+                    if node.has_rotation() {
+                        let matrix = rest[i].transpose() * rotation * rest[i];
+                        let values = if let Some(euler) = euler {
+                            // Blender Euler modes are extrinsic; Glam takes the reverse
+                            // intrinsic order and returns angles in that order.
+                            prev = export::compatible_euler(matrix, euler, prev);
+                            xyz(&order, prev).to_vec()
                         } else {
-                            (DVec3::ZERO, DMat3::IDENTITY)
+                            let q = DQuat::from_mat3(&matrix).normalize();
+                            let q = if q.w < 0.0 { -q } else { q };
+                            vec![q.w as f32, q.x as f32, q.y as f32, q.z as f32]
                         };
-                        let has_pos = bvh.nodes[i]
-                            .channels
-                            .iter()
-                            .any(|c| matches!(c, Channel::XPos | Channel::YPos | Channel::ZPos));
-                        let off_bl = conv3
-                            * ((if has_pos { t_raw } else { bvh.nodes[i].offset }) * global_scale);
-                        let rot_bl = conv3 * r_raw * conv3.transpose();
-                        let local_bvh = DMat4::from_mat3_translation(rot_bl, off_bl);
-                        let parent_w = bvh.nodes[i].parent.map_or(DMat4::IDENTITY, |p| world_pose[p]);
-                        // In BVH, parent_w has parent's BVH orientation + translation;
-                        // combine into world pose in Blender space:
-                        world_pose[i] = parent_w * local_bvh;
-
-                        // Convert BVH world pose to Blender PoseBone basis relative to rest_mats[i]
-                        let rest_local = bvh.nodes[i]
-                            .parent
-                            .map_or(rest_mats[i], |p| rest_mats[p].inverse() * rest_mats[i]);
-                        let parent_rest_rot = bvh.nodes[i]
-                            .parent
-                            .map_or(DMat3::IDENTITY, |p| DMat3::from_mat4(rest_mats[p]));
-                        let bone_rest_rot = DMat3::from_mat4(rest_mats[i]);
-                        // Express pose bone rotation in bone's rest frame
-                        let pose_rot_world = DMat3::from_mat4(world_pose[i]) * bone_rest_rot;
-                        let pose_world_bl = DMat4::from_mat3_translation(
-                            pose_rot_world,
-                            world_pose[i].w_axis.truncate(),
-                        );
-                        let parent_world_bl = bvh.nodes[i].parent.map_or(DMat4::IDENTITY, |p| {
-                            let pr = DMat3::from_mat4(world_pose[p]) * parent_rest_rot;
-                            DMat4::from_mat3_translation(pr, world_pose[p].w_axis.truncate())
-                        });
-                        let basis = rest_local.inverse() * (parent_world_bl.inverse() * pose_world_bl);
-                        let (_, mut q, trans) = basis.to_scale_rotation_translation();
-                        if !q.is_finite() {
-                            q = DQuat::IDENTITY;
-                        } else {
-                            q = q.normalize();
-                        }
-                        if let Some(pq) = prev_quats[i]
-                            && q.dot(pq) < 0.0
-                        {
-                            q = -q;
-                        }
-                        prev_quats[i] = Some(q);
-                        if has_pos {
-                            per_bone_locs[i].push((frame, trans.as_vec3().to_array().to_vec()));
-                        }
-                        per_bone_rots[i].push((
-                            frame,
-                            vec![q.w as f32, q.x as f32, q.y as f32, q.z as f32],
-                        ));
+                        rotations.push((time, values));
                     }
                 }
-                for i in 0..n {
-                    let escaped = bone_names[i].replace('"', r#"\""#);
-                    if !per_bone_locs[i].is_empty() {
-                        let _ = engine.keyframes_insert(
-                            arm_obj,
-                            &format!(r#"pose.bones["{escaped}"].location"#),
-                            &per_bone_locs[i],
-                        );
-                    }
-                    if !per_bone_rots[i].is_empty() {
-                        let _ = engine.keyframes_insert(
-                            arm_obj,
-                            &format!(r#"pose.bones["{escaped}"].rotation_quaternion"#),
-                            &per_bone_rots[i],
-                        );
-                    }
+                let path = format!("pose.bones[{}]", serde_json::to_string(&bone_name).unwrap());
+                let position_path = format!("{path}.location");
+                let rotation_path = format!("{path}.{}", if euler.is_none() { "rotation_quaternion" } else { "rotation_euler" });
+                if !locations.is_empty() || !rotations.is_empty() {
+                    engine.action_channelbag_append_linear_group(bag, &node.name,
+                        &[(&position_path, &locations), (&rotation_path, &rotations)])?;
                 }
             }
-            engine.select(&[arm_obj], Some(arm_obj))?;
-            Ok(engine.value(arm_obj)?.id_name().to_owned())
-        })
-        .map_err(|e| e.command_error())
+            engine.select(&[object], Some(object))?;
+            vec![engine.value(object)?.id_name().to_owned()]
+        };
+        engine.frame_set_subframe(engine.frame(), engine.subframe())?;
+        Ok(result)
+    }).map_err(ShimError::command_error)
+}
+
+fn xyz(order: &str, angles: DVec3) -> [f32; 3] {
+    let mut xyz = [0.0; 3];
+    for (axis, angle) in order.bytes().zip(angles.to_array()) {
+        xyz[usize::from(axis - b'X')] = angle as f32;
+    }
+    xyz
+}
+
+fn import_objects(
+    engine: &mut NativeEngine,
+    bvh: &BvhFile,
+    heads: &[Vec3],
+    tails: &[Vec3],
+    offsets: &[usize],
+    options: &ImportOptions<'_>,
+) -> ba_core::dom::Result<Vec<String>> {
+    let active = engine.active_object();
+    let mut objects = Vec::with_capacity(bvh.nodes.len());
+    let display = |engine: &mut NativeEngine, object| {
+        engine.set_json(object, "empty_display_type", json!("CUBE"))?;
+        engine.set_json(object, "empty_display_size", json!(0.1))
+    };
+    for node in &bvh.nodes {
+        let object = engine.create_object(&node.name, None)?;
+        display(engine, object)?;
+        let rotation: String = node.rotation_order().chars().rev().collect();
+        engine.set_json(object, "rotation_mode", json!(rotation))?;
+        objects.push(object);
+    }
+    for (i, node) in bvh.nodes.iter().enumerate() {
+        let object = objects[i];
+        if let Some(p) = node.parent { engine.set_ptr(object, "parent", Some(objects[p]))?; }
+        engine.set_json(object, "location", json!((node.offset.as_vec3() * options.scale).to_array()))?;
+        if node.children.is_empty() {
+            let tail = engine.create_object(&format!("{}_end", node.name), None)?;
+            display(engine, tail)?;
+            engine.set_ptr(tail, "parent", Some(object))?;
+            engine.set_json(tail, "location", json!((tails[i] - heads[i]).to_array()))?;
+            objects.push(tail);
+        }
+    }
+    for (i, node) in bvh.nodes.iter().enumerate() {
+        let mut location = Vec::new();
+        let mut rotation = Vec::new();
+        // The object importer includes the synthetic rest sample before the first motion row.
+        for (j, row) in std::iter::once(None).chain(bvh.frames.iter().map(Some)).enumerate() {
+            let time = f64::from(options.frame_start.max(1)) + j as f64;
+            let (loc, euler, _) = row.map_or((Vec3::ZERO, Vec3::ZERO, DMat3::IDENTITY),
+                |row| node.motion(&row[offsets[i]..], options.scale));
+            if node.has_location() { location.push((time, (loc - heads[i]).to_array().to_vec())); }
+            if node.has_rotation() { rotation.push((time, euler.to_array().to_vec())); }
+        }
+        if !location.is_empty() { engine.keyframes_insert(objects[i], "delta_location", &location)?; }
+        if !rotation.is_empty() { engine.keyframes_insert(objects[i], "delta_rotation_euler", &rotation)?; }
+    }
+    engine.select(&objects, active)?;
+    objects.into_iter().map(|object| Ok(engine.value(object)?.id_name().to_owned())).collect()
+}
+
+pub(crate) fn poll(engine: &NativeEngine, active: Option<Handle>) -> bool {
+    active.and_then(|object| engine.ptr(object, "data").ok().flatten())
+        .is_some_and(|data| engine.value(data).is_ok_and(|value| value.ty() == "bArmature"))
 }
 
 /// Export the active Armature object in `engine` as a BVH string.
@@ -443,234 +557,16 @@ pub fn export_bvh_str(
     global_scale: f64,
     root_transform_only: bool,
 ) -> Result<String, CommandError> {
-    let arm_obj = engine
-        .active_object()
-        .filter(|&o| {
-            engine
-                .ptr(o, "data")
-                .ok()
-                .flatten()
-                .is_some_and(|d| engine.value(d).is_ok_and(|v| v.ty() == "bArmature"))
-        })
-        .or_else(|| {
-            engine.items(Kind::Object).into_iter().find(|&o| {
-                engine
-                    .ptr(o, "data")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|d| engine.value(d).is_ok_and(|v| v.ty() == "bArmature"))
-            })
-        })
-        .ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::ValidationError,
-                "export_anim.bvh requires an active Armature object",
-            )
-        })?;
-    let arm_data = engine
-        .ptr(arm_obj, "data")
-        .map_err(ShimError::command_error)?
-        .ok_or_else(|| CommandError::new(ErrorCode::ValidationError, "Armature has no data"))?;
-    let bone_handles = engine.bones(arm_data).map_err(ShimError::command_error)?;
-    if bone_handles.is_empty() {
-        return Err(CommandError::new(
-            ErrorCode::ValidationError,
-            "Armature has no bones",
-        ));
-    }
-
-    struct ExpBone {
-        name: String,
-        head: DVec3,
-        tail: DVec3,
-        parent: Option<usize>,
-        children: Vec<usize>,
-        rest_mat: DMat4,
-    }
-    let mut bones: Vec<ExpBone> = Vec::with_capacity(bone_handles.len());
-    for &bh in &bone_handles {
-        let (head, tail, _, _, _, parent) =
-            engine.edit_bone_info(bh).map_err(ShimError::command_error)?;
-        let name = engine
-            .value(bh)
-            .map(|v| v.string("name").to_owned())
-            .unwrap_or_else(|_| "Bone".into());
-        let p_idx = parent.and_then(|ph| bone_handles.iter().position(|&x| x.old() == ph.old()));
-        let h = DVec3::from_array(head.map(f64::from));
-        let t = DVec3::from_array(tail.map(f64::from));
-        bones.push(ExpBone {
-            name,
-            head: h,
-            tail: t,
-            parent: p_idx,
-            children: Vec::new(),
-            rest_mat: rest_bone_matrix(h, t),
-        });
-    }
-    for i in 0..bones.len() {
-        if let Some(p) = bones[i].parent {
-            bones[p].children.push(i);
-        }
-    }
-    let roots: Vec<usize> = (0..bones.len())
-        .filter(|&i| bones[i].parent.is_none())
-        .collect();
-
-    // Blender Z-up -> BVH Y-up: (x, y, z) -> (x, z, -y)
-    let to_bvh = DMat3::from_cols(
-        DVec3::new(1.0, 0.0, 0.0),
-        DVec3::new(0.0, 0.0, -1.0),
-        DVec3::new(0.0, 1.0, 0.0),
-    );
-    let mut order: Vec<usize> = Vec::new();
-    let mut out = String::from("HIERARCHY\n");
-
-    fn emit_joint(
-        bones: &[ExpBone],
-        idx: usize,
-        depth: usize,
-        is_root: bool,
-        to_bvh: DMat3,
-        scale: f64,
-        root_transform_only: bool,
-        order: &mut Vec<usize>,
-        out: &mut String,
-    ) {
-        order.push(idx);
-        let indent = "\t".repeat(depth);
-        let b = &bones[idx];
-        let kw = if is_root { "ROOT" } else { "JOINT" };
-        let _ = writeln!(out, "{indent}{kw} {}", b.name.replace(' ', "_"));
-        let _ = writeln!(out, "{indent}{{");
-        let off = b
-            .parent
-            .map_or(b.head, |p| b.head - bones[p].head);
-        let off_bvh = to_bvh * (off * scale);
-        let _ = writeln!(
-            out,
-            "{indent}\tOFFSET {:.6} {:.6} {:.6}",
-            off_bvh.x, off_bvh.y, off_bvh.z
-        );
-        if is_root || !root_transform_only {
-            let _ = writeln!(
-                out,
-                "{indent}\tCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{indent}\tCHANNELS 3 Zrotation Xrotation Yrotation"
-            );
-        }
-        if b.children.is_empty() {
-            let end_bvh = to_bvh * ((b.tail - b.head) * scale);
-            let _ = writeln!(out, "{indent}\tEnd Site");
-            let _ = writeln!(out, "{indent}\t{{");
-            let _ = writeln!(
-                out,
-                "{indent}\t\tOFFSET {:.6} {:.6} {:.6}",
-                end_bvh.x, end_bvh.y, end_bvh.z
-            );
-            let _ = writeln!(out, "{indent}\t}}");
-        } else {
-            for &ch in &b.children {
-                emit_joint(
-                    bones,
-                    ch,
-                    depth + 1,
-                    false,
-                    to_bvh,
-                    scale,
-                    root_transform_only,
-                    order,
-                    out,
-                );
-            }
-        }
-        let _ = writeln!(out, "{indent}}}");
-    }
-
-    for &r in &roots {
-        emit_joint(
-            &bones,
-            r,
-            0,
-            true,
-            to_bvh,
-            global_scale,
-            root_transform_only,
-            &mut order,
-            &mut out,
-        );
-    }
-
-    let scene = engine.active_scene().map_err(ShimError::command_error)?;
-    let fps = engine
-        .get_json(scene, "render.fps")
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(24.0)
-        / engine
-            .get_json(scene, "render.fps_base")
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0);
-    let num_frames = (frame_end - frame_start + 1).max(1) as usize;
-    let _ = writeln!(out, "MOTION");
-    let _ = writeln!(out, "Frames: {num_frames}");
-    let _ = writeln!(out, "Frame Time: {:.6}", 1.0 / fps.max(1e-6));
-
-    let checkpoint = engine.checkpoint();
-    let sample_res: Result<(), CommandError> = (frame_start..=frame_end).try_for_each(|f| {
-        engine.frame_set(f).map_err(ShimError::command_error)?;
-        let pose = engine
-            .evaluated_bone_matrices(arm_obj)
-            .map_err(ShimError::command_error)?;
-        let mut by_name: HashMap<String, DMat4> = HashMap::new();
-        for eb in pose.bones {
-            by_name.insert(eb.name, eb.matrix.as_dmat4());
-        }
-        let mut vals = Vec::new();
-        for &idx in &order {
-            let b = &bones[idx];
-            let is_root = b.parent.is_none();
-            let cur_w = by_name.get(&b.name).copied().unwrap_or(b.rest_mat);
-            let parent_w = b
-                .parent
-                .map_or(DMat4::IDENTITY, |p| by_name.get(&bones[p].name).copied().unwrap_or(bones[p].rest_mat));
-            let cur_rot = DMat3::from_mat4(cur_w) * DMat3::from_mat4(b.rest_mat).transpose();
-            let parent_rot = b.parent.map_or(DMat3::IDENTITY, |p| {
-                DMat3::from_mat4(parent_w) * DMat3::from_mat4(bones[p].rest_mat).transpose()
-            });
-            let local_rot_bl = parent_rot.transpose() * cur_rot;
-            let local_rot_bvh = to_bvh * local_rot_bl * to_bvh.transpose();
-            let (rz, rx, ry) = DQuat::from_mat3(&local_rot_bvh)
-                .normalize()
-                .to_euler(EulerRot::ZXY);
-            if is_root || !root_transform_only {
-                let pos_bl = b.parent.map_or(cur_w.w_axis.truncate(), |_p| {
-                    parent_rot.transpose() * (cur_w.w_axis.truncate() - parent_w.w_axis.truncate())
-                });
-                let pos_bvh = to_bvh * (pos_bl * global_scale);
-                vals.push(format!(
-                    "{:.6} {:.6} {:.6}",
-                    pos_bvh.x, pos_bvh.y, pos_bvh.z
-                ));
-            }
-            vals.push(format!(
-                "{:.6} {:.6} {:.6}",
-                rz.to_degrees(),
-                rx.to_degrees(),
-                ry.to_degrees()
-            ));
-        }
-        let _ = writeln!(out, "{}", vals.join(" "));
-        Ok(())
-    });
-    let _ = engine.restore(&checkpoint);
-    sample_res?;
-    let _ = (Mat4::IDENTITY, Vec3::ZERO);
-    Ok(out)
+    let object = engine.active_object().filter(|&object| poll(engine, Some(object)))
+        .ok_or_else(|| CommandError::new(ErrorCode::ValidationError,
+            "export_anim.bvh requires an active Armature object"))?;
+    export::write(engine, object, export::Options {
+        frames: frame_start..=frame_end,
+        scale: global_scale as f32,
+        root_transform_only,
+        rotate_mode: "NATIVE",
+        sort_children: false,
+    })
 }
 
 /// Host I/O binding for `bpy.ops.import_anim.bvh`.
@@ -727,21 +623,21 @@ pub fn import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "BVH".into());
-    let arm_name = import_bvh_str(
-        call.engine,
-        &text,
-        &name,
-        global_scale,
+    let objects = import_clip(call.engine, &text, &name, ImportOptions {
+        scale: global_scale as f32,
         frame_start,
-        axis_forward,
-        axis_up,
-        update_scene_fps,
-        update_scene_duration,
-    )?;
+        forward: axis_forward,
+        up: axis_up,
+        rotate_mode: call.kwargs.get("rotate_mode").and_then(Value::as_str).unwrap_or("NATIVE"),
+        target: call.kwargs.get("target").and_then(Value::as_str).unwrap_or("ARMATURE"),
+        scale_fps: call.kwargs.get("use_fps_scale").and_then(Value::as_bool).unwrap_or(false),
+        update_fps: update_scene_fps,
+        extend_scene: update_scene_duration,
+    })?;
     Ok(json!({
         "status": "FINISHED",
         "path": source.to_string_lossy(),
-        "objects": [arm_name],
+        "objects": objects,
     }))
 }
 
@@ -772,18 +668,12 @@ pub fn export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
         .ok()
         .and_then(|v| v.as_i64())
         .unwrap_or(default_start as i64) as i32;
-    let frame_start = call
-        .kwargs
-        .get("frame_start")
-        .and_then(Value::as_i64)
-        .map(|v| v as i32)
-        .unwrap_or(default_start);
-    let frame_end = call
-        .kwargs
-        .get("frame_end")
-        .and_then(Value::as_i64)
-        .map(|v| v as i32)
-        .unwrap_or(default_end);
+    let mut frame_start = call.kwargs.get("frame_start").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let mut frame_end = call.kwargs.get("frame_end").and_then(Value::as_i64).unwrap_or(0) as i32;
+    if frame_start == 0 && frame_end == 0 {
+        frame_start = default_start;
+        frame_end = default_end;
+    }
     let global_scale = call
         .kwargs
         .get("global_scale")
@@ -798,13 +688,15 @@ pub fn export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     let expanded = crate::expand_path(raw, &call.engine.file_path())?;
     let mut files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
     let dest = files.destination(Path::new(&expanded))?;
-    let text = export_bvh_str(
-        call.engine,
-        frame_start,
-        frame_end,
-        global_scale,
+    let object = call.active_object.ok_or_else(|| CommandError::new(
+        ErrorCode::ValidationError, "export_anim.bvh requires an active Armature object"))?;
+    let text = export::write(call.engine, object, export::Options {
+        frames: frame_start..=frame_end,
+        scale: global_scale as f32,
         root_transform_only,
-    )?;
+        rotate_mode: call.kwargs.get("rotate_mode").and_then(Value::as_str).unwrap_or("NATIVE"),
+        sort_children: call.kwargs.get("sort_children_by_names").and_then(Value::as_bool).unwrap_or(false),
+    })?;
     let bytes = text.into_bytes();
     let len = bytes.len() as u64;
     files.publish(vec![Output::bytes(dest.clone(), bytes)])?;

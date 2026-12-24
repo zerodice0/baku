@@ -185,6 +185,7 @@ pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Resu
         }
         if !state.3 {
             state.0.doc = base.as_ref().clone();
+            state.0.doc.warnings.clear();
             state.3 = true;
         }
         let bulk = cmd.starts_with("bulk.");
@@ -301,6 +302,10 @@ pub(crate) fn run_on(draft: &mut Draft, base: &Arc<Document>, p: &Value) -> Resu
     fs_state.lock().unwrap_or_else(|e| e.into_inner()).commit();
     *draft = std::mem::take(&mut state.0);
     let mut out = json!({"result":result,"logs":outcome.log_lines(),"truncated":outcome.truncated,"summary":{"elapsed_ms":start.elapsed().as_secs_f64()*1000.}});
+    let warnings = std::mem::take(&mut draft.doc.warnings);
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
     if state.2.used
         && let Ok(qa) = state.2.qa(draft, &json!({}))
     {

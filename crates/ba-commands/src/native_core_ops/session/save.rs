@@ -44,7 +44,11 @@ pub(super) fn handle_save(
         .then(|| Path::new(&old_path).parent())
         .flatten()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(std::path::PathBuf::from);
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            (old_path.is_empty() && ctx.engine.document().libraries().any(|lib| lib.path.starts_with("//")))
+                .then(std::env::current_dir).and_then(|cwd| cwd.ok())
+        });
     let new_dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -110,11 +114,22 @@ pub(super) fn handle_save(
 /// session.
 fn encode_scene(engine: &NativeEngine, compress: bool) -> Result<Cow<'_, [u8]>, ShimError> {
     let stream = unused::written_stream(engine.document());
-    if !compress && matches!(stream, Cow::Borrowed(_)) {
-        return Ok(stream);
+    let parsed;
+    let file = if matches!(stream, Cow::Borrowed(_)) {
+        engine.document()
+    } else {
+        parsed = Blend::parse(&stream)?;
+        &parsed
+    };
+    let linked = ba_blend::linked::serialize_library_references(file)?;
+    if let Cow::Owned(linked) = linked {
+        let validated = Blend::parse(&linked)?;
+        return Ok(Cow::Owned(if compress {
+            validated.to_bytes(Compression::Zstd)?
+        } else {
+            linked
+        }));
     }
-    // Read back first: a stream that is not a scene never replaces a file.
-    let file = Blend::parse(&stream)?;
     if compress {
         return Ok(Cow::Owned(file.to_bytes(Compression::Zstd)?));
     }
@@ -596,13 +611,17 @@ mod tests {
             .expect("link the master");
 
         // The linked Cube, its mesh and the override in the scene, by where they come from.
-        let linked = |engine: &NativeEngine, code: &str, from_library: bool| {
-            engine
-                .document()
-                .ids(code)
-                .find(|id| id.id_name() == "Cube" && (id.ptr("id.lib") != 0) == from_library)
-                .map(|id| id.int("id.us"))
-                .unwrap_or_else(|| panic!("{code} Cube, linked: {from_library}"))
+        let linked = |file: &Blend<'_>, code: &str, from_library: bool| {
+            if from_library {
+                let old = file.linked_ids()
+                    .find(|id| id.code == code && id.name == "Cube")
+                    .unwrap_or_else(|| panic!("linked {code} Cube")).old;
+                let id = file.get(old).unwrap();
+                id.int(if id.ty() == "ID" { "us" } else { "id.us" })
+            } else {
+                file.ids(code).find(|id| id.id_name() == "Cube" && id.ptr("id.lib") == 0)
+                    .unwrap_or_else(|| panic!("local {code} Cube")).int("id.us")
+            }
         };
         // Counts as a file from elsewhere may store them: wrong both ways.
         let document = h.engine.document();
@@ -619,28 +638,117 @@ mod tests {
         }
         std::fs::write(&scene, &bytes).unwrap();
         h.ok("session.open", json!({"path": scene}));
-        assert_eq!(linked(&h.engine, "OB", true), 77);
+        assert_eq!(linked(h.engine.document(), "OB", true), 77);
 
         h.ok("session.save", json!({"path": scene}));
         assert_eq!(
-            linked(&h.engine, "OB", true),
+            linked(h.engine.document(), "OB", true),
             77,
             "the session's document is not rewritten"
         );
-        h.ok("session.reset", json!({}));
-        h.ok("session.open", json!({"path": scene}));
-        // The override refers to the linked object, both hold the linked mesh, and the scene
-        // holds the override.
-        assert_eq!(linked(&h.engine, "OB", true), 1);
-        assert_eq!(linked(&h.engine, "ME", true), 2);
-        assert!(linked(&h.engine, "OB", false) >= 1);
-        let library = h.engine.document().ids("LI").next().expect("the library");
+        // Only local references are stored in the placeholders. Reopening resolves
+        // the placeholders, so inspect the actual file before the library is loaded.
+        let written = std::fs::read(&scene).unwrap();
+        let file = Blend::parse(&written).unwrap();
+        assert_eq!(linked(&file, "OB", true), 1);
+        assert_eq!(linked(&file, "ME", true), 1);
+        assert!(linked(&file, "OB", false) >= 1);
+        let library = file.ids("LI").next().expect("the library");
         assert_eq!(library.int("id.us"), 2, "the datablocks written from it");
         // Saved again, the file is the same: the counts it stores are its own.
-        let written = std::fs::read(&scene).unwrap();
+        h.ok("session.reset", json!({}));
+        h.ok("session.open", json!({"path": scene}));
         h.ok("session.save", json!({"path": scene}));
         assert_eq!(std::fs::read(&scene).unwrap(), written);
     }
+    #[test]
+    fn parity_library_failed_validation_leaves_previous_file_intact() {
+        let mut h = Harness::factory();
+        let library = h.path("master.blend");
+        let target = h.path("shot.blend");
+        h.ok("session.save", json!({"path": library, "copy": true}));
+        h.ok("session.save", json!({"path": target}));
+        let before = std::fs::read(&target).unwrap();
+
+        let response = h.engine.library_json("load", &json!({
+            "path": library, "link": true, "datablocks": {"objects": ["Camera", "Cube"]},
+        }).to_string()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        let camera = h.engine.library_id(response["addresses"]["objects"][0].as_str().unwrap()).unwrap();
+        let cube = h.engine.library_id(response["addresses"]["objects"][1].as_str().unwrap()).unwrap();
+        let scene = h.engine.active_scene().unwrap();
+        let collection = h.engine.ptr(scene, "collection").unwrap().unwrap();
+        h.engine.link_object(collection, camera).unwrap();
+        h.engine.link_object(collection, cube).unwrap();
+
+        let file = h.engine.document();
+        let record = h.engine.value(camera).unwrap();
+        let name = record.field("id.name").unwrap();
+        let offset = file.block(camera.old()).unwrap().start + name.offset();
+        let mut invalid = file.as_bytes().to_vec();
+        invalid[offset..offset + name.bytes().len()].fill(0);
+        invalid[offset..offset + 6].copy_from_slice(b"OBCube");
+        let draft = h.path("invalid-draft.blend");
+        std::fs::write(&draft, invalid).unwrap();
+        h.ok("session.open", json!({"path": draft}));
+        let error = h.err("session.save", json!({"path": target}));
+        assert!(error.message.contains("duplicate linked ID name"), "{error:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn parity_library_shape_key_links_and_overrides_write_only_legal_placeholders() {
+        let mut h = Harness::factory();
+        let master = h.path("master.blend");
+        let target = h.path("shot.blend");
+        let source = include_bytes!("../../../../ba-core/tests/fixtures/eval/eval.blend");
+        std::fs::write(&master, source).unwrap();
+        h.ok("session.save", json!({"path": target}));
+        for (link, override_, expected_shape_keys) in [(true, false, 0), (true, true, 0), (false, false, 1)] {
+            h.ok("session.open", json!({"path": target}));
+            let got = h.engine.library_json("load", &json!({
+                "path": "//master.blend", "relative": true, "link": link,
+                "override": override_, "datablocks": {"objects": ["Skin"]},
+            }).to_string()).unwrap();
+            let got: Value = serde_json::from_str(&got).unwrap();
+            let root = h.engine.library_id(got["addresses"]["objects"][0].as_str().unwrap()).unwrap();
+            if !override_ {
+                let collection = h.engine.ptr(h.engine.active_scene().unwrap(), "collection")
+                    .unwrap().unwrap();
+                h.engine.link_object(collection, root).unwrap();
+            } else {
+                h.engine.set_vec(root, "location", &[2.75, 0., 0.]).unwrap();
+            }
+            let path = h.path(&format!("case-{link}-{override_}.blend"));
+            h.ok("session.save", json!({"path": path, "copy": true, "compress": override_}));
+            let written = std::fs::read(&path).unwrap();
+            let file = Blend::parse(&written).unwrap();
+            assert_eq!(file.ids("KE").count(), expected_shape_keys);
+            assert_eq!(file.libraries().count(), usize::from(link));
+            assert!(file.linked_ids().all(|id| file.get(id.old).unwrap().ty() == "ID" && id.code != "KE"));
+            if link {
+                let lib = file.libraries().next().unwrap();
+                assert_eq!(lib.path, "//master.blend");
+                let lib_head = file.block(lib.old).unwrap().start;
+                assert!(file.linked_ids_from(lib.old).all(|id| file.block(id.old).unwrap().start > lib_head));
+            }
+            if override_ {
+                let raw = file.get(root.old()).unwrap();
+                assert_eq!(raw.floats::<3>("loc"), [2.75, 0., 0.]);
+                let over = raw.follow("id.override_library").unwrap();
+                let loc = over.list("properties").find(|prop| prop.string("rna_path") == "location").unwrap();
+                assert_eq!(loc.int("rna_prop_type"), 2);
+                assert_eq!(loc.list("operations").next().unwrap().int("operation"), 1);
+            }
+            if link {
+                let before = std::fs::read(&path).unwrap();
+                h.ok("session.open", json!({"path": path}));
+                h.ok("session.save", json!({"path": path, "copy": true, "compress": override_}));
+                assert!(std::fs::read(&path).unwrap() == before, "copy changed the linked file");
+            }
+        }
+    }
+
     #[test]
     fn a_save_ends_the_previous_files_access() {
         let mut h = Harness::factory();

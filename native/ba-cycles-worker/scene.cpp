@@ -268,7 +268,11 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   cam->set_viewplane_right(offset.x + extent.x);
   cam->set_viewplane_bottom(offset.y - extent.y);
   cam->set_viewplane_top(offset.y + extent.y);
-  cam->set_fov(2 * atanf((.5f * sensor) / c.lens / ratio));
+  const float fov = 2 * atanf((.5f * sensor) / c.lens / ratio);
+  cam->set_fov(fov);
+  // Motion passes project the previous and next poses using their own FOVs.
+  cam->set_fov_pre(fov);
+  cam->set_fov_post(fov);
   if (c.fstop > 0) {
     const float fstop = std::max(c.fstop, 1e-5f);
     const float aperture = ortho ? 1.0f / (2.0f * fstop) : (c.lens * 1e-3f) / (2.0f * fstop);

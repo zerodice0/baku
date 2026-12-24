@@ -143,6 +143,9 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
     require(!mapped.empty() && config && config->getColorSpace(mapped.c_str()),
             "unsupported texture space");
     node.set(s, ustring(mapped.c_str()));
+  } else if (tag == 8 && type == S::STRING && name == "name" &&
+             node.type->name == ustring("aov_output")) {
+    node.set(s, ustring(strings.at(value.u32()).c_str()));
   } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
     const auto &label = strings.at(value.u32());
     node.set(s, label.empty() ? ustring() : ustring(("ba:" + label).c_str()));
@@ -237,8 +240,13 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     require(fingerprint == registry_hash(), "shader registry mismatch");
   auto strings = read_strings(store.get(r.hash(), 14));
   const auto count = r.u32(), links = r.u32();
-  require(count && links && r.hash() == Hash{},
-          "unsupported graph size or options");
+  const auto options = r.hash();
+  Hash aov_options{};
+  aov_options[0] = 1;
+  require(count && (links || options == aov_options) &&
+              (options == Hash{} || options == aov_options),
+          "unsupported shader graph options version");
+  bool has_aov = false;
   auto g = std::make_unique<ShaderGraph>();
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
@@ -253,6 +261,10 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     auto name = strings.at(r.u32());
     if (name == "bsdf_toon")
       name = "toon_bsdf";
+    if (name == "aov_output") {
+      require(options == aov_options, "AOV shader graph requires options v1");
+      has_aov = true;
+    }
     const NodeType *type = NodeType::find(ustring(name.c_str()));
     require(type && type->type == NodeType::SHADER && type->create, "unsupported shader node");
     auto &v = nodes.emplace(id, Vertex{g->create_node(type), {}, {}}).first->second;
@@ -413,7 +425,12 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     b.dependencies.push_back(&a);
   }
   r.end();
+  require(has_aov == (options == aov_options), "AOV shader options without AOV output");
   nodes.at(0).visit();
+  for (auto &[_, vertex] : nodes) {
+    if (std::string_view(vertex.node->type->name.c_str()) == "aov_output")
+      vertex.visit();
+  }
   for (auto &entry : nodes) {
     auto &v = entry.second;
     require(v.state == Vertex::Done, "unreachable shader node");

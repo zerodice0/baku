@@ -302,7 +302,8 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         "render.contact_sheet",
         json!({"targets":["Cube"],"stats_overlay":true,"tile_width":128,"tile_height":128,"path":dir.join("target.png")}),
     );
-    assert_eq!(report["labels"], json!(["Cube 48 tri 2x2x2"]));
+    // At frame 1.5 Blender evaluates the 1→3 scale animation to 2 on each axis.
+    assert_eq!(report["labels"], json!(["Cube 48 tri 4x4x4"]));
     let after = ok(
         "script.run",
         json!({"code":r#"

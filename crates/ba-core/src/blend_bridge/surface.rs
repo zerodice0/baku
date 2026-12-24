@@ -24,6 +24,7 @@ mod sky;
 pub(super) mod spectral;
 #[path = "volume_grid.rs"]
 mod volume_grid;
+pub(super) use volume_grid::volume_bytes;
 #[path = "world_settings.rs"]
 pub(super) mod world_settings;
 #[path = "world_view.rs"]
@@ -367,11 +368,22 @@ fn describe_with_sources(
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
             let old = n.image().map_or(n.id, |i| i.image_old);
             let (source, base, old) = libraries.image(file, old).unwrap_or((file, dir, old));
-            let hash = match super::image::texture(source, base, old, &mut scene.assets) {
-                Ok(hash) => hash,
-                Err(_) => super::image::missing(&mut scene.assets)?,
-            };
             let image = source.get(old);
+            let hash = if let Some(movie) = image.filter(|record| record.int("source") == 3) {
+                let Ok(hash) = super::image::movie_texture(
+                    movie, base, file.get(n.old), scene.frame, &mut scene.assets,
+                ) else {
+                    // The caller reports an unsupported connected shader instead
+                    // of replacing a movie with a silent still.
+                    return Ok(None);
+                };
+                hash
+            } else {
+                match super::image::texture(source, base, old, &mut scene.assets) {
+                    Ok(hash) => hash,
+                    Err(_) => super::image::missing(&mut scene.assets)?,
+                }
+            };
             let storage = file.get(n.old).and_then(|v| v.follow("storage"));
             Some(texture_definition(
                 n.idname == "ShaderNodeTexEnvironment",
@@ -566,6 +578,12 @@ fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
     Some(())
 }
 
+/// Motion vectors sample the adjacent frames, independently of beauty shutter blur.
+pub(crate) fn stage_vector_motion(file: &Blend<'_>, scene: &mut Scene, base: &Path) -> Result<()> {
+    scene.render.shutter = [-1., 1.];
+    motion_samples::import(file, scene, base)
+}
+
 pub(super) fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
     if !scene.provenance.contains("\ncycles-v1 ") {
         world_settings::apply(file, scene)?;
@@ -574,7 +592,6 @@ pub(super) fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Resul
         shader_hair::stage(file, scene);
         hair_shape::stage(file, scene);
         shader_normals::stage(file, scene);
-        super::camera_light::stage_camera(file, scene);
         world_view::stage(file, scene);
         linked_material::stage(file, scene, dir)?;
         linked_shading::stage(file, dir, scene);
@@ -670,6 +687,9 @@ fn graph_with_context(
             }
             return Ok(sky::material(owner.0, node));
         }
+        if node.idname == "ShaderNodeOutputAOV" {
+            return Ok(shader_attributes::aov_output(owner.0, node));
+        }
         describe_with_sources(owner.0, node, scene, owner.1, owner.2, worlds)
     };
     let sources = Sources {
@@ -733,7 +753,7 @@ fn graph_with_context(
     {
         warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Volume");
     }
-    let mut lower = |root: Option<(&BlenderNode, &Socket)>,
+    let mut lower = |root: Option<(&BlenderNode, Option<&Socket>)>,
                      inlet: &'static str,
                      method: &'static str,
                      volume_context: bool|
@@ -748,42 +768,32 @@ fn graph_with_context(
         } else {
             "Surface"
         };
-        let pointiness = shader_attributes::pointiness_socket(root, &socket.identifier);
+        let pointiness = socket.is_some_and(|s| shader_attributes::pointiness_socket(root, &s.identifier));
         let def = if pointiness {
             Some(shader_attributes::curvature())
         } else {
             definition(root, scene)?
         };
         let Some(def) = def else {
-            warn_unsupported(
-                warnings,
-                &mut warned_nodes,
-                context,
-                root,
-                &active.name,
-                target_socket,
-            );
-            return Ok(None);
-        };
-        let Some(out) = def.outlet(root, socket) else {
-            let message = format!(
-                "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
-                root.name, root.idname, socket.name, active.name, target_socket
-            );
-            if !warnings.contains(&message) {
-                warnings.push(message);
+            if socket.is_some() {
+                warn_unsupported(warnings, &mut warned_nodes, context, root, &active.name, target_socket);
             }
             return Ok(None);
         };
-        let mut graph = MaterialGraph {
-            nodes: BTreeMap::new(),
-            links: vec![Link {
-                src: 1,
-                out,
-                dst: 0,
-                inlet,
-            }],
-        };
+        let mut graph = MaterialGraph { nodes: BTreeMap::new(), links: Vec::new() };
+        if let Some(socket) = socket {
+            let Some(out) = def.outlet(root, socket) else {
+                let message = format!(
+                    "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                    root.name, root.idname, socket.name, active.name, target_socket
+                );
+                if !warnings.contains(&message) {
+                    warnings.push(message);
+                }
+                return Ok(None);
+            };
+            graph.links.push(Link { src: 1, out, dst: 0, inlet });
+        }
         // Keep definitions, not just node IDs: one node can feed several
         // distinct outputs to different sockets in the same DAG.
         let mut ids = HashMap::from([((root.old, pointiness), 1u32)]);
@@ -975,20 +985,20 @@ fn graph_with_context(
         Ok((emit_numeric(&mut graph).is_some() && graph.encode().is_ok()).then_some(graph))
     };
     let surface = lower(
-        surface_root.filter(|(node, _)| !is_volume(node)),
+        surface_root.filter(|(node, _)| !is_volume(node)).map(|(node, socket)| (node, Some(socket))),
         "surface",
         "bump",
         false,
     )?;
     let volume = match volume_root {
         Some((node, socket)) if volume_tree(node) => {
-            lower(Some((node, socket)), "surface", "bump", true)?
+            lower(Some((node, Some(socket))), "surface", "bump", true)?
         }
         _ => None,
     };
     let displacement = if output_type == "ShaderNodeOutputMaterial" {
         lower(
-            root("Displacement"),
+            root("Displacement").map(|(node, socket)| (node, Some(socket))),
             "displacement",
             displacement_method,
             false,
@@ -1043,6 +1053,20 @@ fn graph_with_context(
         let mut candidate = result.clone();
         if shader_closure::displacement(&mut candidate, displacement).is_some() {
             result = candidate;
+        }
+    }
+    if output_type == "ShaderNodeOutputMaterial" {
+        for sink in tree.nodes.iter().filter(|n| n.idname == "ShaderNodeOutputAOV" && n.flag & (1 << 9) == 0) {
+            let Some(mut graph) = lower(Some((sink, None)), "aov", "bump", false)? else {
+                continue;
+            };
+            let offset = result.nodes.last_key_value().map_or(0, |(&id, _)| id);
+            result.nodes.extend(std::mem::take(&mut graph.nodes).into_iter().map(|(id, node)| (id + offset, node)));
+            result.links.extend(graph.links.into_iter().map(|mut link| {
+                link.src += offset;
+                link.dst += offset;
+                link
+            }));
         }
     }
     // Only commit procedural assets reachable from the final validated DAG.

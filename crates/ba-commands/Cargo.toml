@@ -62,6 +62,7 @@ ba-eval-gpu = { path = "../ba-eval-gpu" }
 rayon = "1.12"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
+rustfft = "6.4.1"
 ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
@@ -73,6 +74,7 @@ oxc_ast = "0.159"
 oxc_parser = { version = "0.159", default-features = false }
 oxc_span = "0.159"
 ba-blend = { path = "../ba-blend" }
+ba-alembic = { path = "../ba-alembic" }
 ba-anim = { path = "../ba-anim" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
@@ -96,6 +98,8 @@ glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils", "KHR_lights_punctual", "KHR_texture_transform", "allow_empty_texture", "extras"] }
 ufbx-write = { path = "../ufbx-write" }
 ufbx = "0.11.7"
+# USD crate files (USDC) and layer composition.
+openusd = "0.9.0"
 ruzstd = "0.9.1"
 meshopt-pure = "1.3.0"
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }

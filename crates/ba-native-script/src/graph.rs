@@ -345,7 +345,7 @@ fn scene_with_export(
             prepared.push((geometry_id, key.prepare(&object.geometry)?));
             scene.meshes.insert(geometry_id, bsg::Mesh { slots, ..Default::default() });
         } else if let Some(export) = export.as_deref_mut() {
-            export.insert(geometry_id, crate::export::model_mesh(&object.geometry, key)?);
+            export.insert(geometry_id, crate::export::model_mesh(&object.geometry, key, meta)?);
             scene.meshes.insert(geometry_id, bsg::Mesh { slots, ..Default::default() });
         } else {
             scene.meshes.insert(geometry_id, key.build(&object.geometry, slots)?);
@@ -594,6 +594,7 @@ mod tests {
     #[test]
     fn projects_mesh_material_camera_and_light() {
         let doc = Document {
+            warnings: Vec::new(),
             active: None,
             revision: 9,
             bulk: Default::default(),

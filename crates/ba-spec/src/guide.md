@@ -160,6 +160,20 @@ Blender 5.3 itself
   ID props: JS 0.0 === 0 makes an IDP_INT; start a float control non-integer.
   Geometry Nodes inputs: mod.properties.inputs[sock.identifier].value; mod['Socket_2'] is gone.
 
+What evaluates natively
+  Nothing here needs a Blender install; a feature outside this list stays authored in the .blend and
+  is named in the result's warnings, never dropped silently. Read warnings after a render.
+  modeling     bpy.ops.mesh and ba mesh.bmesh_ops (extrude, bevel, inset, loop_cut, bridge_loops, bisect, weld),
+               UV unwrap and pack, common modifiers, curves, text, metaballs, boolean, remesh, decimate
+  animation    drivers, constraints, IK, NLA, simple Python driver expressions, simulation zones
+  physics      rigid.solve and bake.physics with solver CPU (joints, forces, exact replay), cloth and soft
+               body on the GPU, particles and hair. Bake before rendering a frame range
+  2D and edit  Grease Pencil, Line Art, Freestyle, compositor, masks, the video sequencer
+  files        asset.import / asset.export: gltf, usd, abc, fbx, obj, ply, stl
+  Not evaluated: about two thirds of the Geometry Nodes, several Generate and Deform modifiers, custom
+  Python nodes and handlers. Before relying on a node group, render one low-sample frame and read
+  its warnings: "unsupported node X" means the object rendered without that modifier.
+
 bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   coll.get(name)    for keys that clash with collection methods (keys, get, find, new, length),
                     which win; a missing key is null. coll.items() gives [name, item]

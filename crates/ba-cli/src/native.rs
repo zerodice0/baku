@@ -421,11 +421,35 @@ pub fn bake_spec() -> ba_spec::CommandSpec {
     spec
 }
 
+fn draft_query(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "camera.project"
+            | "mesh.evaluate"
+            | "mesh.compare"
+            | "mesh.inspect"
+            | "scene.inspect"
+            | "scene.object_inspect"
+            | "scene.validate"
+            | "scene.lint"
+    )
+}
+
+fn usd_asset_io(cmd: &str, p: &Value) -> bool {
+    matches!(cmd, "asset.import" | "asset.export")
+        && p["path"].as_str().and_then(|path| Path::new(path).extension()).is_some_and(|ext| {
+            ["usd", "usda", "usdc", "usdz"].iter().any(|name| ext.eq_ignore_ascii_case(name))
+        })
+}
+
 fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
     if p["background"] == true || p.get("job_name").is_some() {
         return Err(fallback(format!(
             "{cmd}: background jobs require ba-daemon"
         )));
+    }
+    if usd_asset_io(cmd, p) {
+        return Err(fallback("USD asset exchange requires ba-daemon"));
     }
     if matches!(cmd, "session.save" | "session.open")
         && let Some(path) = p["path"].as_str()
@@ -441,7 +465,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         "session.shutdown" | "cloth.presets" | "fluid.presets" => Requirement::Control,
         "script.run" => Requirement::PureScript,
         "mesh.boolean" => Requirement::SampledGeometry,
-        "mesh.from_buffers" | "mesh.compare" => Requirement::MeshStack,
+        "mesh.from_buffers" | "mesh.compare" | "mesh.evaluate" => Requirement::MeshStack,
         "mesh.inspect"
         | "scene.lint"
         | "scene.inspect"
@@ -456,7 +480,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             Requirement::NativeSnapshot
         }
         "asset.import" => Requirement::AssetReader,
-        "export.glb" => Requirement::AssetWriter,
+        "asset.export" | "export.glb" => Requirement::AssetWriter,
         "render.frame" | "render.sequence" | "render.contact_sheet" => Requirement::CyclesJob,
         "cloth.solve" | "fluid.solve" | "rigid.solve" => Requirement::NativeSolver,
         "bake" => Requirement::NativeBake,
@@ -507,21 +531,8 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             document::close(dir)?;
             Ok(json!({"bye":true,"exited":true}))
         }
-        "scene.lint" => {
-            for (key, value) in p.as_object().context("missing lint parameters")? {
-                match key.as_str() {
-                    "top" | "profile" | "include_static" | "near_gap_mm" | "fail_on" => (),
-                    "frames" if value == 1 || value == "1" || *value == json!([1]) => (),
-                    _ => {
-                        return Err(fallback(format!(
-                            "scene.lint option {key} requires ba-daemon"
-                        )));
-                    }
-                }
-            }
-            let blend = document::checkpoint(dir)?;
-            ba_core::lint::lint(&blend, p)
-        }
+        "asset.export" => document::asset_export(dir, p),
+        cmd if draft_query(cmd) => document::query(dir, cmd, p),
         "bake" => {
             let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
             let blend = document::checkpoint(dir)?;
@@ -537,12 +548,12 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             }
             ba_core::lightmap::bake(&binary, &blend, &params)
         }
-        "render.frame" | "render.sequence" => {
+        "render.frame" => document::render_frame(dir, p),
+        "render.sequence" => {
             let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
             let (blend, params, camera) = document::render_job(dir, cmd, p)?;
             let mut value = warm::run(dir, &binary, &blend, cmd, params, camera)?;
-            if cmd == "render.sequence"
-                && p["detail"] != true
+            if p["detail"] != true
                 && let Some(more) = value.get_mut("more")
             {
                 let mut detail_params = p.clone();
@@ -551,15 +562,10 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             }
             Ok(value)
         }
-        "scene.inspect"
-        | "scene.object_inspect"
-        | "scene.validate"
-        | "scene.overlaps"
+        "scene.overlaps"
         | "spatial.clearance"
         | "spatial.lasso"
-        | "mesh.compare"
         | "camera.fit"
-        | "camera.project"
         | "snapshot.save"
         | "snapshot.diff"
         | "snapshot.restore"
@@ -876,7 +882,7 @@ fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn reserved(g: &Globals) -> Result<bool> {
+pub(crate) fn reserved(g: &Globals) -> Result<bool> {
     reserved_at(&session::runtime_root(g), &g.session_name())
 }
 
@@ -1383,10 +1389,10 @@ fn route(
             let Some(f) = e.downcast_ref::<FallbackRequired>() else {
                 return Err(e);
             };
-            resident::require_local()?;
             if g.native_strict {
                 return Err(e);
             }
+            resident::require_local()?;
             if g.native {
                 eprintln!("ba: {cmd}: {}. Using ba-daemon.", f.reason);
             }
@@ -1513,6 +1519,14 @@ pub fn dispatch(
                 let mapped = session::map_sup_err(
                     error.downcast::<ba_supervisor::SupervisorError>().unwrap(),
                 );
+                output::print_error(&mapped, g.pretty);
+                return mapped.exit;
+            }
+            if let Some(err) = error.downcast_ref::<ba_protocol::CommandError>() {
+                let body = err.to_body();
+                let mut mapped = CliError::new(body.code.as_str(), body.message);
+                mapped.fix_hint = body.fix_hint;
+                mapped.details = body.details;
                 output::print_error(&mapped, g.pretty);
                 return mapped.exit;
             }

@@ -84,35 +84,44 @@ impl Membership {
     }
 }
 
-pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
+fn scene_and_layer<'a>(file: &'a Blend<'_>) -> Option<(Value<'a>, u64)> {
     let glob = file.ids("GLOB").next();
-    let Some(scene) = glob
+    let scene = glob
         .and_then(|g| g.follow("curscene"))
         .filter(|v| v.ty() == "Scene")
-        .or_else(|| file.ids("SC").next())
-    else {
-        return;
-    };
-    let active = glob.map(|g| g.ptr("cur_view_layer")).unwrap_or(0);
+        .or_else(|| file.ids("SC").next())?;
+    Some((scene, glob.map_or(0, |g| g.ptr("cur_view_layer"))))
+}
+
+fn layer_members(scene: Value<'_>, active: u64) -> Option<Membership> {
     let view_layer = scene
         .list("view_layers")
         .find(|layer| active != 0 && layer.old() == active)
         .or_else(|| scene.list("view_layers").next());
+    let roots: Vec<_> = view_layer?.list("layer_collections").collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let mut members = Membership::default();
+    members.visit(roots)?;
+    Some(members)
+}
+
+pub(in crate::blend_bridge) fn holdout_objects(file: &Blend<'_>) -> HashSet<u64> {
+    if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+        return HashSet::new();
+    }
+    scene_and_layer(file).and_then(|(scene, active)| layer_members(scene, active))
+        .map_or_else(HashSet::new, |members| members.holdout)
+}
+
+pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
+    let Some((scene, active)) = scene_and_layer(file) else { return; };
     if scene.field("view_layers").is_none() {
         legacy_layers(file, &scene, objects);
         return;
     }
-    let Some(view_layer) = view_layer else {
-        return;
-    };
-    let roots: Vec<_> = view_layer.list("layer_collections").collect();
-    if roots.is_empty() {
-        return;
-    }
-    let mut members = Membership::default();
-    if members.visit(roots).is_none() {
-        return;
-    }
+    let Some(members) = layer_members(scene, active) else { return; };
     for object in objects {
         // A collection instance can use objects outside the active scene.
         // Layer exclusion never disables the original prototype.

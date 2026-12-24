@@ -407,18 +407,20 @@ def Xform "root"
             1: [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
             2: [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)],
         }
+        color3f[] primvars:Cd (
+            interpolation = "vertex"
+        )
         color3f[] primvars:Cd.timeSamples = {
             1: [(1, 0, 0), (1, 0, 0), (1, 0, 0)],
             2: [(0, 0.2, 1), (0, 0.2, 1), (0, 0.2, 1), (0, 0.2, 1)],
-        } (
+        }
+        float[] primvars:vein_glow (
             interpolation = "vertex"
         )
         float[] primvars:vein_glow.timeSamples = {
             1: [0.25, 0.25, 0.25],
             2: [0.85, 0.85, 0.85, 0.85],
-        } (
-            interpolation = "vertex"
-        )
+        }
     }
 }
 "#,

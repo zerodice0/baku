@@ -63,13 +63,13 @@ fn finite_field(vol: Value<'_>, name: &str, default: f32) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
-fn packed(vol: Value<'_>) -> Option<Vec<u8>> {
+fn packed(vol: Value<'_>, limit: usize) -> Option<Vec<u8>> {
     let pf = vol.follow("packedfile")?;
     if pf.ty() != "PackedFile" {
         return None;
     }
     let size = usize::try_from(pf.int("size")).ok()?;
-    if size == 0 {
+    if size == 0 || size > limit {
         return None;
     }
     Some(pf.data("data")?.get(..size)?.to_vec())
@@ -83,19 +83,24 @@ fn is_vdb_extension(path: &Path) -> bool {
 
 /// Read a regular OpenVDB file. Anything missing, unreadable or without the
 /// OpenVDB magic number is not a volume grid.
-fn read_vdb(path: &Path) -> Option<Vec<u8>> {
+fn read_vdb(path: &Path, limit: usize) -> Option<Vec<u8>> {
     if !path.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() >= 8 && bytes.starts_with(b" BDV")).then_some(bytes)
+    let mut file = std::fs::File::open(path).ok()?;
+    if limit == usize::MAX {
+        file.read_to_end(&mut bytes).ok()?;
+    } else {
+        if file.metadata().ok()?.len() > limit as u64 {
+            return None;
+        }
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    }
+    (bytes.len() >= 8 && bytes.len() <= limit && bytes.starts_with(b" BDV")).then_some(bytes)
 }
 
-fn resolve_vdb_bytes(base: &Path, filepath: &str) -> Option<Vec<u8>> {
+fn resolve_vdb_bytes(base: &Path, filepath: &str, limit: usize) -> Option<Vec<u8>> {
     if filepath.is_empty() || filepath.contains('\0') {
         return None;
     }
@@ -112,14 +117,14 @@ fn resolve_vdb_bytes(base: &Path, filepath: &str) -> Option<Vec<u8>> {
         if !path.starts_with(&root) {
             return None;
         }
-        return read_vdb(&path);
+        return read_vdb(&path, limit);
     }
     let path = Path::new(filepath);
     if path.is_absolute() {
         if !is_vdb_extension(path) {
             return None;
         }
-        return read_vdb(path);
+        return read_vdb(path, limit);
     }
     // Relative paths without the blend-relative marker are tried against the
     // blend folder first, then as given.
@@ -128,17 +133,17 @@ fn resolve_vdb_bytes(base: &Path, filepath: &str) -> Option<Vec<u8>> {
         .components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
-        if let Some(bytes) = read_vdb(&candidate) {
+        if let Some(bytes) = read_vdb(&candidate, limit) {
             return Some(bytes);
         }
     } else if let (Some(root), Some(confined)) =
         (base.canonicalize().ok(), candidate.canonicalize().ok())
         && confined.starts_with(&root)
-        && let Some(bytes) = read_vdb(&confined)
+        && let Some(bytes) = read_vdb(&confined, limit)
     {
         return Some(bytes);
     }
-    read_vdb(path)
+    read_vdb(path, limit)
 }
 
 /// Blender's volume_sequence_frame: the cycle/clip/extend/ping-pong rule,
@@ -191,9 +196,14 @@ fn sequence_filepath(filepath: &str, frame: u32) -> Option<String> {
     ))
 }
 
-fn volume_bytes(base: &Path, vol: Value<'_>, scene_frame: i32) -> Option<Vec<u8>> {
+pub(in crate::blend_bridge) fn volume_bytes(
+    base: &Path,
+    vol: Value<'_>,
+    scene_frame: i32,
+    limit: usize,
+) -> Option<Vec<u8>> {
     let bytes = if vol.ptr("packedfile") != 0 {
-        packed(vol)?
+        packed(vol, limit)?
     } else {
         let filepath = vol.string("filepath");
         let resolved = if vol.int("is_sequence") != 0 {
@@ -208,7 +218,7 @@ fn volume_bytes(base: &Path, vol: Value<'_>, scene_frame: i32) -> Option<Vec<u8>
         } else {
             filepath.to_owned()
         };
-        resolve_vdb_bytes(base, &resolved)?
+        resolve_vdb_bytes(base, &resolved, limit)?
     };
     if bytes.len() < 8 || !bytes.starts_with(b" BDV") {
         return None;
@@ -228,7 +238,7 @@ struct GridData {
 }
 
 fn volume_data(base: &Path, vol: Value<'_>, scene_frame: i32) -> Option<GridData> {
-    let bytes = volume_bytes(base, vol, scene_frame)?;
+    let bytes = volume_bytes(base, vol, scene_frame, usize::MAX)?;
     let clipping = finite_field(vol, "render.clipping", 0.001)?;
     let step_size = finite_field(vol, "render.step_size", 0.0)?;
     if clipping < 0.0 || step_size < 0.0 {
@@ -408,21 +418,21 @@ mod tests {
         let bytes = vdb_bytes(1);
         std::fs::write(&file, &bytes).unwrap();
         assert_eq!(
-            resolve_vdb_bytes(blend.path(), &file.to_string_lossy()),
+            resolve_vdb_bytes(blend.path(), &file.to_string_lossy(), usize::MAX),
             Some(bytes)
         );
 
         let wrong_extension = cache.path().join("frame_0001.bin");
         std::fs::write(&wrong_extension, vdb_bytes(2)).unwrap();
         assert_eq!(
-            resolve_vdb_bytes(blend.path(), &wrong_extension.to_string_lossy()),
+            resolve_vdb_bytes(blend.path(), &wrong_extension.to_string_lossy(), usize::MAX),
             None
         );
 
         let bad_magic = cache.path().join("bad.vdb");
         std::fs::write(&bad_magic, b"not a volume").unwrap();
         assert_eq!(
-            resolve_vdb_bytes(blend.path(), &bad_magic.to_string_lossy()),
+            resolve_vdb_bytes(blend.path(), &bad_magic.to_string_lossy(), usize::MAX),
             None
         );
     }
@@ -448,7 +458,7 @@ mod tests {
                 path.ends_with(&format!("frame_{expected_frame}.vdb")),
                 "{path}"
             );
-            let bytes = resolve_vdb_bytes(root.path(), &path).unwrap();
+            let bytes = resolve_vdb_bytes(root.path(), &path, usize::MAX).unwrap();
             assert_eq!(bytes.last(), Some(&expected_tag));
         }
     }

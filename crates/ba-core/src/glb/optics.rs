@@ -346,7 +346,7 @@ fn round_near(value: f64, target: f64) -> f64 {
 /// Convert a Blender row-major affine to glTF +Y up (or keep +Z up when
 /// `y_up` is false) and write its TRS, or an explicit matrix when the affine
 /// cannot be decomposed without shear loss.
-fn transform(node: &mut Value, affine: [f32; 12], y_up: bool) -> Result<()> {
+pub(super) fn transform(node: &mut Value, affine: [f32; 12], y_up: bool) -> Result<()> {
     let t = affine.map(f64::from);
     ensure!(t.iter().all(|v| v.is_finite()), "non-finite GLB transform");
     // Affine rows are [a b c x; d e f y; g h i z]. Applying [x,z,-y] to

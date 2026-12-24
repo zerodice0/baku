@@ -10,6 +10,9 @@ use glam::{Mat4, Vec3};
 use serde_json::Value;
 use std::collections::HashMap;
 
+mod persist;
+pub(crate) use persist::{keeps_stack, write_stacks};
+
 const MAX_ELEMENTS: usize = u32::MAX as usize;
 const MAX_COORD: f64 = 1.0e30;
 
@@ -29,6 +32,9 @@ const COMMON_KEYS: &[&str] = &[
     "node_group",
     "use_pin_to_last",
     "is_override_data",
+    "_apply_to_original",
+    "_report",
+    "_merge_customdata",
 ];
 
 const BOOLEAN_KEYS: &[&str] = &[
@@ -244,10 +250,80 @@ pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<()> {
     }
     if kind == "BOOLEAN" {
         validate_input(&doc.meshes[index].geometry)?;
-        return apply_boolean(doc, index, m);
+        apply_boolean(doc, index, m)?;
+    } else {
+        let plan = mesh_plan(doc, index, m)?;
+        apply_plan(doc, index, plan)?;
     }
-    let plan = mesh_plan(doc, index, m)?;
-    apply_plan(doc, index, plan)
+    report_bake(doc, name, m);
+    Ok(())
+}
+
+/// Record the report only after the authored mesh was successfully changed.
+pub(crate) fn report_bake(doc: &mut Document, name: &str, m: &Value) {
+    if m["_apply_to_original"] != true { return; }
+    let stack = crate::studio::named(&doc.studio["objects"], name)
+        .and_then(|record| record["modifiers"].as_array());
+    let non_first = stack.and_then(|mods| mods.iter().position(|item| item["name"] == m["name"]))
+        .is_some_and(|index| index > 0);
+    if non_first {
+        doc.warn("Applied modifier was not first, result may not be as expected".into());
+    } else if m["_report"] == true {
+        if let Some(name) = m["name"].as_str() {
+            doc.warn(format!("Applied modifier: {name}"));
+        }
+    }
+}
+
+pub(crate) fn triangulate_polygons(
+    doc: &Document,
+    name: &str,
+    m: &Value,
+    faces: &[Vec<u32>],
+    uvs: &[[f32; 2]],
+) -> Result<ba_core::bmesh::Mesh> {
+    use ba_core::bmesh::{Corner, Face, Mesh};
+    let index = object_index(doc, name)?;
+    let base = &doc.meshes[index].geometry;
+    let Plan::Triangulate = mesh_plan(doc, index, m)? else {
+        bail!("expected a triangulate modifier");
+    };
+    let min = m["min_vertices"].as_f64().unwrap_or(4.0) as usize;
+    let mut selected = Vec::new();
+    let mut values = uvs.iter();
+    let mut cage = Mesh {
+        positions: base.positions.iter().copied().map(Vec3::from_array).collect(),
+        faces: faces.iter().enumerate().map(|(i, f)| {
+            if f.len() >= min { selected.push(i); }
+            Face {
+                corners: f.iter().map(|&vertex| Corner {
+                    vertex: vertex as usize,
+                    uv: values.next().copied().map(glam::Vec2::from_array).unwrap_or_default(),
+                }).collect(),
+                material: 0,
+                smooth: false,
+            }
+        }).collect(),
+        ..Default::default()
+    };
+    if !selected.is_empty() {
+        let quad = match m["quad_method"].as_str() {
+            Some("SHORTEST_DIAGONAL") => "SHORT_EDGE",
+            Some("LONGEST_DIAGONAL") => "LONG_EDGE",
+            Some("FIXED_ALTERNATE") => "ALTERNATE",
+            Some(method) => method,
+            None => "BEAUTY",
+        };
+        let ngon = match m["ngon_method"].as_str() {
+            Some("CLIP" | "EAR_CLIP") => "EAR_CLIP",
+            Some(method) => method,
+            None => "BEAUTY",
+        };
+        cage = cage.apply(&[serde_json::json!({
+            "op": "triangulate", "selection": {"faces": selected}, "quad_method": quad, "ngon_method": ngon,
+        })])?;
+    }
+    Ok(cage)
 }
 
 fn mesh_plan(doc: &Document, index: usize, m: &Value) -> Result<Plan> {
@@ -1443,7 +1519,7 @@ fn parse_triangulate(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<P
     let quad = string_prop(m, "quad_method", "BEAUTY")?.to_ascii_uppercase();
     if !matches!(
         quad.as_str(),
-        "BEAUTY" | "FIXED" | "ALTERNATE" | "SHORTEST_DIAGONAL" | "SHORT_EDGE" | "LONG_EDGE"
+        "BEAUTY" | "FIXED" | "ALTERNATE" | "FIXED_ALTERNATE" | "SHORTEST_DIAGONAL" | "LONGEST_DIAGONAL" | "SHORT_EDGE" | "LONG_EDGE"
     ) {
         return Err(fallback(format!(
             "TRIANGULATE quad_method '{quad}' is not supported"
@@ -1482,7 +1558,7 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         return Err(fallback("BOOLEAN collection operands are not supported"));
     }
     let solver = string_prop(m, "solver", "EXACT")?.to_ascii_uppercase();
-    if !matches!(solver.as_str(), "EXACT" | "FAST" | "MANIFOLD") {
+    if !matches!(solver.as_str(), "EXACT" | "FLOAT" | "FAST" | "MANIFOLD") {
         return Err(fallback(format!(
             "BOOLEAN solver '{solver}' is not supported"
         )));
@@ -1493,8 +1569,13 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
     if bool_prop(m, "use_hole_tolerant", false)? {
         return Err(fallback("BOOLEAN use_hole_tolerant is not supported"));
     }
-    let _ = float_prop(m, "double_threshold", 0.0)?;
-    let _ = string_prop(m, "material_mode", "INDEX")?;
+    let threshold = float_prop(m, "double_threshold", 0.000_001)?;
+    if solver == "FLOAT" || solver == "FAST" {
+        ensure!(threshold == 0.000_001, "BOOLEAN: custom overlap thresholds are unsupported");
+    }
+    if string_prop(m, "material_mode", "INDEX")? != "INDEX" {
+        return Err(fallback("BOOLEAN material transfer is unsupported"));
+    }
     let operation = string_prop(m, "operation", "DIFFERENCE")?.to_ascii_uppercase();
     let operation = match operation.as_str() {
         "DIFFERENCE" => "difference",
@@ -1798,6 +1879,62 @@ mod tests {
             material: None,
         });
         doc
+    }
+
+    #[test]
+    fn parity_modifiers_direct_apply_keeps_authored_cage_and_remaining_stack() -> Result<()> {
+        let mut draft = crate::Draft::default();
+        let response = crate::vm::run(&mut draft, &json!({"code": r#"
+            ba.mesh.from_buffers({name:"Offset",
+                positions:[[1,-1,-1],[3,-1,-1],[3,1,-1],[1,1,-1],[1,-1,1],[3,-1,1],[3,1,1],[1,1,1]],
+                faces:[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]});
+            const o=C.object;
+            const copies=o.modifiers.new("Copies","ARRAY");
+            const reflect=o.modifiers.new("Reflect","MIRROR");
+            o.modifiers.move(1,0);
+            o.modifiers.active=copies;
+            const result=bpy.ops.object.modifier_apply({modifier:"Copies"},{object:o});
+            reflect.use_pin_to_last=true;
+            return [result,o.modifiers.active===reflect,o.modifiers.keys()];
+        "#}))?;
+        assert_eq!(response["result"], json!([["FINISHED"], true, ["Reflect"]]));
+        assert_eq!(response["warnings"], json!(["Applied modifier was not first, result may not be as expected"]));
+        let cage = &draft.doc.meshes[0].geometry;
+        let bounds = bounds_of(cage);
+        assert_eq!(cage.positions.len(), 16);
+        assert_eq!((bounds.min[0], bounds.max[0]), (1.0, 5.0));
+        let faces = crate::polygons::faces(&draft.doc, "Offset")?.unwrap();
+        assert_eq!(faces.len(), 12);
+        assert!(faces.iter().all(|face| face.len() == 4));
+        assert_eq!(draft.doc.studio["objects"][0]["modifiers"][0]["name"], "Reflect");
+        let evaluated = crate::studio::evaluated(&draft.doc)?;
+        let bounds = bounds_of(&evaluated.meshes[0].geometry);
+        assert_eq!((bounds.min[0], bounds.max[0]), (-5.0, 5.0));
+        let (saved, _) = crate::export::blend_document(&draft.doc)?;
+        assert_saved_stack(&saved, "Offset", "Reflect", 16)?;
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("offset.blend");
+        std::fs::write(&archive, saved.as_bytes())?;
+        crate::vm::run(&mut draft, &json!({"root": temp.path(), "code": r#"
+            ba.shape.import("offset.blend", {prefix:"Imported_"});
+            ba.session.save({path:"combined.blend"});
+        "#}))?;
+        let (_, bytes, _) = draft.writes.last().context("missing staged session.save output")?;
+        let saved = ba_blend::Blend::from_reader(bytes.as_slice(), 16 * 1024 * 1024)?;
+        assert_saved_stack(&saved, "Offset", "Reflect", 16)?;
+        assert_saved_stack(&saved, "Imported_Offset", "Reflect", 16)?;
+        Ok(())
+    }
+
+    fn assert_saved_stack(file: &ba_blend::Blend<'_>, name: &str, modifier: &str, vertices: usize) -> Result<()> {
+        let object = file.objects().find(|o| o.name == name).with_context(|| format!("saved object '{name}'"))?;
+        assert_eq!(object.modifiers.len(), 1, "{name}");
+        assert_eq!((object.modifiers[0].name.as_str(), object.modifiers[0].kind.as_str()), (modifier, "MIRROR"));
+        let authored = file.get(object.old).context("saved object record")?;
+        let flags = authored.list("modifiers").next().context("saved modifier record")?.int("modifier.flag");
+        assert_eq!(flags & ((1 << 2) | (1 << 4)), (1 << 2) | (1 << 4));
+        assert_eq!(file.mesh(object.data)?.positions.len(), vertices, "{name}");
+        Ok(())
     }
 
     fn bounds_of(geometry: &Geometry) -> Bounds {

@@ -1,0 +1,534 @@
+use super::*;
+use ba_blend::{Endian, Value as Record};
+use glam::{Mat3, Quat};
+use serde_json::{Value, json};
+
+fn f32_at(bytes: &[u8], offset: usize, endian: Endian) -> f32 {
+    f32::from_bits(endian.u32(bytes[offset..offset + 4].try_into().unwrap()))
+}
+
+fn put_f32(bytes: &mut [u8], offset: usize, value: f32, endian: Endian) {
+    bytes[offset..offset + 4].copy_from_slice(&match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    });
+}
+
+fn transform_point(bytes: &mut [u8], offset: usize, matrix: Mat4, endian: Endian) {
+    let value = Vec3::from_array(std::array::from_fn(|i| {
+        f32_at(bytes, offset + 4 * i, endian)
+    }));
+    for (i, v) in matrix
+        .transform_point3(value)
+        .to_array()
+        .into_iter()
+        .enumerate()
+    {
+        put_f32(bytes, offset + 4 * i, v, endian);
+    }
+}
+
+fn field_layout(doc: &ba_blend::Blend<'_>, ty: &str, field: &str) -> Result<(usize, usize, usize)> {
+    let dna = doc.dna();
+    let type_index = dna.find(ty).ok_or_else(|| ShimError::missing(ty))?;
+    let stride = dna
+        .structure(type_index)
+        .ok_or_else(|| ShimError::missing(ty))?
+        .size;
+    let f = dna
+        .field(type_index, field)
+        .ok_or_else(|| ShimError::missing(field))?;
+    Ok((stride, f.offset, f.size))
+}
+
+fn curve_rows(curve: Record<'_>) -> Vec<(u64, bool, usize)> {
+    curve
+        .list("nurb")
+        .map(|spline| {
+            let bezier = spline.int("type") == 1;
+            let (field, v) = if bezier {
+                ("bezt", 1)
+            } else {
+                ("bp", spline.int("pntsv").max(0) as usize)
+            };
+            let count = (spline.int("pntsu").max(0) as usize).saturating_mul(v);
+            (spline.ptr(field), bezier, count)
+        })
+        .collect()
+}
+
+pub(in crate::dom) fn curve_texspace(v: Record<'_>) -> ([f32; 3], [f32; 3]) {
+    if v.int("texflag") & 1 == 0 || v.int("texflag") & 2 != 0 {
+        return (v.floats("loc"), v.floats("size"));
+    }
+    let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(-f32::MAX));
+    for spline in v.list("nurb") {
+        let bezier = spline.int("type") == 1;
+        let array = if bezier { "bezt" } else { "bp" };
+        let count = (spline.int("pntsu").max(0) as usize).saturating_mul(if bezier {
+            1
+        } else {
+            spline.int("pntsv").max(0) as usize
+        });
+        for point in spline.array(array).take(count) {
+            let xyz = point.floats::<9>("vec");
+            let offset = if bezier { 3 } else { 0 };
+            let p = Vec3::new(xyz[offset], xyz[offset + 1], xyz[offset + 2]);
+            let r = Vec3::splat(point.float("radius"));
+            min = min.min(p - r).min(p + r);
+            max = max.max(p - r).max(p + r);
+            if bezier {
+                let a = Vec3::new(xyz[0], xyz[1], xyz[2]);
+                let b = Vec3::new(xyz[6], xyz[7], xyz[8]);
+                min = min.min(a).min(b);
+                max = max.max(a).max(b);
+            }
+        }
+    }
+    if v.int("type") == 4
+        && min.x > max.x
+        && let Some(splines) = ba_blend::font::builtin_text_splines(v)
+    {
+        for p in splines.iter().flatten().flat_map(|p| p.vectors) {
+            let p = Vec3::from_array(p);
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    if min.x > max.x {
+        min = Vec3::splat(-f32::MAX);
+        max = min;
+    }
+    let size = ((max - min) * 0.5)
+        .to_array()
+        .map(|s| if s == 0. { 1. } else { s.max(1e-5) });
+    (((max + min) * 0.5).to_array(), size)
+}
+
+impl NativeEngine {
+    pub fn api_legacy_transform(
+        &mut self,
+        h: Handle,
+        matrix: Mat4,
+        shape_keys: bool,
+    ) -> Result<()> {
+        self.writable(h)?;
+        if !matrix.is_finite() {
+            return Err(ShimError::value("matrix must be finite"));
+        }
+        let v = self.value(h)?;
+        let scale = matrix
+            .transform_vector3(Vec3::splat(1. / 3.0f32.sqrt()))
+            .length();
+        let endian = v.header().endian;
+        match v.ty() {
+            "MetaBall" => {
+                let (_, _, _, rotation, _) =
+                    super::super::properties::decompose_matrix(&matrix, 1)?;
+                let elems: Vec<_> = v
+                    .list("elems")
+                    .map(|m| {
+                        let pos = matrix.transform_point3(Vec3::new(
+                            m.float("x"),
+                            m.float("y"),
+                            m.float("z"),
+                        ));
+                        let [w, x, y, z] = m.floats::<4>("quat");
+                        let rotation = rotation * Quat::from_xyzw(x, y, z, w);
+                        let dimension_scale = if m.int("type") == 6 {
+                            scale.sqrt()
+                        } else {
+                            scale
+                        };
+                        (
+                            Key::data(h.owner(), m.old()),
+                            pos,
+                            rotation,
+                            m.float("rad") * scale,
+                            [m.float("expx"), m.float("expy"), m.float("expz")]
+                                .map(|s| s * dimension_scale),
+                        )
+                    })
+                    .collect();
+                self.edit(|edit| {
+                    for (key, pos, rot, radius, size) in elems {
+                        for (axis, value) in ["x", "y", "z"].into_iter().zip(pos.to_array()) {
+                            edit.floats(key, axis, &[value])?;
+                        }
+                        edit.floats(key, "quat", &[rot.w, rot.x, rot.y, rot.z])?;
+                        edit.floats(key, "rad", &[radius])?;
+                        for (axis, value) in ["expx", "expy", "expz"].into_iter().zip(size) {
+                            edit.floats(key, axis, &[value])?;
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            "Curve" | "Lattice" => {
+                let curve = v.ty() == "Curve";
+                let rows = if curve {
+                    curve_rows(v)
+                } else {
+                    let count =
+                        ["pntsu", "pntsv", "pntsw"]
+                            .into_iter()
+                            .try_fold(1usize, |n, field| {
+                                n.checked_mul(v.int(field).max(0) as usize)
+                                    .ok_or_else(|| ShimError::range("lattice point count"))
+                            })?;
+                    vec![(v.ptr("def"), false, count)]
+                };
+                let keys: Vec<_> = if shape_keys {
+                    v.follow("key")
+                        .into_iter()
+                        .flat_map(|k| k.list("block"))
+                        .map(|k| (k.ptr("data"), k.int("totelem").max(0) as usize))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let basis = Mat3::from_mat4(matrix);
+                let norm = basis.x_axis.length_squared();
+                let uniform = [
+                    basis.y_axis,
+                    basis.z_axis,
+                    basis.row(0),
+                    basis.row(1),
+                    basis.row(2),
+                ]
+                .iter()
+                .all(|axis| (axis.length_squared() - norm).abs() <= 1e-7);
+                let bezier_splines: Vec<_> = if curve {
+                    v.list("nurb")
+                        .filter(|spline| spline.int("type") == 1)
+                        .map(|spline| Key::data(h.owner(), spline.old()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.edit(|e| {
+                    for &(old, bezier, count) in &rows {
+                        if count == 0 {
+                            continue;
+                        }
+                        let ty = if bezier { "BezTriple" } else { "BPoint" };
+                        let (stride, vec_offset, _) = field_layout(e.file, ty, "vec")?;
+                        let (_, rad_offset, _) = field_layout(e.file, ty, "radius")?;
+                        let handles = if bezier && !uniform {
+                            Some([
+                                field_layout(e.file, ty, "h1")?.1,
+                                field_layout(e.file, ty, "h2")?.1,
+                            ])
+                        } else {
+                            None
+                        };
+                        let data = e.bytes_mut(Key::data(h.owner(), old))?;
+                        if count > data.len() / stride {
+                            return Err(ShimError::invalid("truncated legacy curve points"));
+                        }
+                        for row in data.chunks_exact_mut(stride).take(count) {
+                            let n = if bezier { 3 } else { 1 };
+                            for i in 0..n {
+                                transform_point(row, vec_offset + i * 12, matrix, endian);
+                            }
+                            if curve {
+                                let radius = f32_at(row, rad_offset, endian) * scale;
+                                put_f32(row, rad_offset, radius, endian);
+                            }
+                            if let Some([a, b]) = handles
+                                && (matches!(row[a], 1 | 4) || matches!(row[b], 1 | 4))
+                            {
+                                row[a] = 3;
+                                row[b] = 3;
+                            }
+                        }
+                    }
+                    for spline in bezier_splines {
+                        super::super::legacy_curves::recalc_handles(e, spline)?;
+                    }
+                    for (old, mut entries) in keys {
+                        if entries == 0 {
+                            continue;
+                        }
+                        let bytes = e.bytes_mut(Key::data(h.owner(), old))?;
+                        if !curve {
+                            if entries > bytes.len() / 12 {
+                                return Err(ShimError::invalid("truncated lattice shape key"));
+                            }
+                            for row in bytes.chunks_exact_mut(12).take(entries) {
+                                transform_point(row, 0, matrix, endian);
+                            }
+                            continue;
+                        }
+                        let mut at = 0;
+                        for &(_, bezier, count) in &rows {
+                            let (step, offset) = if bezier { (4, 10) } else { (2, 4) };
+                            let n = count.min(entries / step);
+                            entries -= n * step;
+                            for _ in 0..n {
+                                let row = bytes.get_mut(at..at + 12 * step).ok_or_else(|| {
+                                    ShimError::invalid("truncated curve shape key")
+                                })?;
+                                for i in 0..if bezier { 3 } else { 1 } {
+                                    transform_point(row, i * 12, matrix, endian);
+                                }
+                                let r = f32_at(row, offset * 4, endian);
+                                put_f32(row, offset * 4, r * scale, endian);
+                                at += 12 * step;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            _ => Err(ShimError::value("expected a Curve, MetaBall, or Lattice")),
+        }
+    }
+
+    pub fn api_validate_material_indices(&mut self, h: Handle) -> Result<bool> {
+        self.writable(h)?;
+        let v = self.value(h)?;
+        let slots = v.int("totcol").max(0);
+        match v.ty() {
+            "Mesh" => {
+                let mut materials = self.mesh_read(h)?.material_indices;
+                let limit = slots.max(1) as i32;
+                let mut changed = false;
+                for m in &mut materials {
+                    if !(0..limit).contains(m) {
+                        *m = 0;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.mesh_attribute_set(
+                        h,
+                        "material_index",
+                        Domain::Face,
+                        Type::Int,
+                        MeshAttributeValues::Ints(&materials),
+                    )?;
+                }
+                Ok(changed)
+            }
+            "Curve" if v.int("type") != 4 => {
+                let limit = (slots - 1).max(0);
+                let invalid: Vec<_> = v
+                    .list("nurb")
+                    .filter(|r| r.int("mat_nr") > limit)
+                    .map(|r| Key::data(h.owner(), r.old()))
+                    .collect();
+                if invalid.is_empty() {
+                    return Ok(false);
+                }
+                self.edit(|e| {
+                    for k in invalid {
+                        e.int(k, "mat_nr", 0)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(true)
+            }
+            "Curve" => {
+                let count = v.int("len_wchar").max(0) as usize;
+                let (stride, offset, width) = field_layout(self.document(), "CharInfo", "mat_nr")?;
+                let invalid: Vec<_> = v
+                    .array("strinfo")
+                    .take(count)
+                    .enumerate()
+                    .filter_map(|(i, row)| (row.int("mat_nr") > slots).then_some(i))
+                    .collect();
+                if invalid.is_empty() {
+                    return Ok(false);
+                }
+                let key = Key::data(h.owner(), v.ptr("strinfo"));
+                self.edit(|e| {
+                    let bytes = e.bytes_mut(key)?;
+                    for i in invalid {
+                        let at = i * stride + offset;
+                        bytes[at..at + width].fill(0);
+                    }
+                    Ok(())
+                })?;
+                Ok(true)
+            }
+            _ => Err(ShimError::value("expected a Curve or Mesh")),
+        }
+    }
+
+    pub(in crate::dom) fn api_curve_set_bevel_mode(&mut self, h: Handle, mode: i64) -> Result<()> {
+        self.writable(h)?;
+        let v = self.value(h)?;
+        let build = mode == 2 && v.ptr("bevel_profile") == 0;
+        let segments = v.int("bevresol") + 1;
+        if !build {
+            return self.edit(|e| e.int(h.key, "bevel_mode", mode));
+        }
+        let (stride, x_at, _) = field_layout(self.document(), "CurveProfilePoint", "x")?;
+        let (_, y_at, _) = field_layout(self.document(), "CurveProfilePoint", "y")?;
+        let (_, h1, _) = field_layout(self.document(), "CurveProfilePoint", "h1")?;
+        let (_, h2, _) = field_layout(self.document(), "CurveProfilePoint", "h2")?;
+        let endian = v.header().endian;
+        self.edit(|e| {
+            e.int(h.key, "bevel_mode", mode)?;
+            let profile = e.add(h.owner(), "CurveProfile", 1)?;
+            let path = e.add(h.owner(), "CurveProfilePoint", 2)?;
+            e.ptr(profile, "path", path.old)?;
+            e.int(profile, "path_len", 2)?;
+            e.int(profile, "segments_len", segments)?;
+            e.int(profile, "flag", 1)?;
+            for rect in ["view_rect", "clip_rect"] {
+                e.floats(profile, &format!("{rect}.xmax"), &[1.])?;
+                e.floats(profile, &format!("{rect}.ymax"), &[1.])?;
+            }
+            let bytes = e.bytes_mut(path)?;
+            put_f32(bytes, x_at, 1., endian);
+            put_f32(bytes, stride + y_at, 1., endian);
+            for i in [h1, h2, stride + h1, stride + h2] {
+                bytes[i] = 1;
+            }
+            e.ptr(h.key, "bevel_profile", profile.old)
+        })
+    }
+
+    pub fn api_motion_path_len(&self, h: Handle) -> Result<usize> {
+        let path = self.value(h)?;
+        if path.ty() != "bMotionPath" {
+            return Err(ShimError::value("expected a MotionPath"));
+        }
+        Ok(path.int("length").max(0) as usize)
+    }
+
+    pub fn api_motion_path_point(
+        &mut self,
+        h: Handle,
+        i: usize,
+        property: &str,
+        value: Option<Value>,
+    ) -> Result<Value> {
+        if i >= self.api_motion_path_len(h)? {
+            return Err(ShimError::range("motion path point index"));
+        }
+        if let Some(value) = value {
+            self.writable(h)?;
+            let key = Key::data(h.owner(), self.value(h)?.ptr("points"));
+            self.edit(|e| {
+                let row = e
+                    .value(h.key)?
+                    .array("points")
+                    .nth(i)
+                    .ok_or_else(|| ShimError::missing("motion path point"))?;
+                super::super::generated_rna::write_inline(
+                    e,
+                    key,
+                    "bMotionPathVert",
+                    i,
+                    "",
+                    row,
+                    property,
+                    &value,
+                )
+            })?;
+            return Ok(Value::Null);
+        }
+        let row = self
+            .value(h)?
+            .array("points")
+            .nth(i)
+            .ok_or_else(|| ShimError::missing("motion path point"))?;
+        super::super::generated_rna::get(row, h.owner(), property)
+            .unwrap_or_else(|| Err(ShimError::missing(property)))
+    }
+
+    pub fn api_text_format_len(&self, h: Handle, name: &str) -> Result<usize> {
+        let v = self.value(h)?;
+        Ok(match name {
+            "text_boxes" => v.int("totbox").max(0) as usize,
+            "body_format" => v.int("len_wchar").max(0) as usize,
+            _ => return Err(ShimError::missing(name)),
+        })
+    }
+
+    pub fn api_text_format(
+        &mut self,
+        h: Handle,
+        name: &str,
+        index: usize,
+        path: &str,
+        set: Option<Value>,
+    ) -> Result<Value> {
+        let v = self.value(h)?;
+        let (ty, field, inline) = match name {
+            "text_boxes" => ("TextBox", "tb", false),
+            "body_format" => ("CharInfo", "strinfo", false),
+            "edit_format" => ("CharInfo", "curinfo", true),
+            _ => return Err(ShimError::missing(name)),
+        };
+        let row = if inline {
+            v.field(field)
+        } else if index < self.api_text_format_len(h, name)? {
+            v.array(field).nth(index)
+        } else {
+            None
+        }
+        .ok_or_else(|| ShimError::missing("text format record"))?;
+        if path == "material_index" && ty == "CharInfo" {
+            if let Some(value) = set {
+                self.writable(h)?;
+                let m = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("expected integer material index"))?
+                    .clamp(0, v.int("totcol").saturating_sub(1).max(0))
+                    + 1;
+                let (stride, offset, width) = field_layout(self.document(), ty, "mat_nr")?;
+                let at = index * stride + offset;
+                let endian = v.header().endian;
+                let key = Key::data(h.owner(), v.ptr(field));
+                self.edit(|e| {
+                    if inline {
+                        e.int(h.key, "curinfo.mat_nr", m)
+                    } else {
+                        let dest = e
+                            .bytes_mut(key)?
+                            .get_mut(at..at + width)
+                            .ok_or_else(|| ShimError::invalid("truncated text format"))?;
+                        super::super::generated_rna::store(dest, m as u64, endian);
+                        Ok(())
+                    }
+                })?;
+                return Ok(Value::Null);
+            }
+            return Ok(json!((row.int("mat_nr") - 1).max(0)));
+        }
+        if let Some(value) = set {
+            self.writable(h)?;
+            let key = if inline {
+                h.key
+            } else {
+                Key::data(h.owner(), v.ptr(field))
+            };
+            self.edit(|e| {
+                let owner = e.value(h.key)?;
+                let row = if inline {
+                    owner.field(field)
+                } else {
+                    owner.array(field).nth(index)
+                }
+                .ok_or_else(|| ShimError::missing("text format record"))?;
+                super::super::generated_rna::write_inline(
+                    e,
+                    key,
+                    if inline { "Curve" } else { ty },
+                    index,
+                    if inline { "curinfo" } else { "" },
+                    row,
+                    path,
+                    &value,
+                )
+            })?;
+            return Ok(Value::Null);
+        }
+        super::super::generated_rna::get(row, h.owner(), path)
+            .unwrap_or_else(|| Err(ShimError::missing(path)))
+    }
+}

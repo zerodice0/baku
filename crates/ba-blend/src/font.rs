@@ -12,6 +12,8 @@ use std::collections::HashMap;
 mod bfont;
 mod builtin;
 
+pub use bfont::{builtin_glyph_outline,builtin_text_splines};
+
 const FLATNESS_EM: f64 = 0.00025;
 
 #[derive(Clone, Copy)]

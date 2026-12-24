@@ -625,7 +625,7 @@ impl<'a> Builder<'a> {
         self.add_out(n, "NodeSocketFloat", "Fac", "Fac")?;
         self.add_out(n, "NodeSocketColor", "Color", "Color")?;
         self.engine
-            .create_node_storage(
+            .set_node_storage(
                 n,
                 "NodeTexNoise",
                 &[

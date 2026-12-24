@@ -1,0 +1,528 @@
+/* Mesh RNA members, elements and evaluated objects. */
+function __meshEditMembers(p, type) {
+  if (type === "Object") {
+    __method(p, "evaluated_get", function (graph) {
+      graph = graph?.depsgraph ?? graph ?? __C.view_layer.depsgraph;
+      __adRequireGraph(graph);
+      return __adEvaluated(this, graph);
+    });
+    __method(p, "to_mesh", function (options) {
+      const opts = options || {};
+      for (const k of Object.keys(opts)) if (!["preserve_all_data_layers","depsgraph"].includes(k)) {
+        throw __err(TypeError, "to_mesh(): unknown argument '" + k + "'", "RNA_TYPE");
+      }
+      if (opts.preserve_all_data_layers && !opts.depsgraph) {
+        throw __err(TypeError, "to_mesh(): preserve_all_data_layers requires a depsgraph", "RNA_TYPE");
+      }
+      __meshClearTemporary(this, "object.to_mesh()");
+      const raw = __host.objectmeshsnapshot(this.__h, this.__eval === true);
+      if (raw === null) return null;
+      const temporary = __meshSnapshot(raw);
+      __meshTemporaryObjects().set(this, temporary);
+      return temporary.mesh;
+    });
+    __method(p, "to_mesh_clear", function () {
+      __meshClearTemporary(this, "object.to_mesh_clear()");
+    });
+    __method(p, "update_from_editmode", function () { return this.mode === "EDIT"; });
+  } else if (type === "Mesh") __mesh_members(p);
+  else if (type === "VertexGroup") __vg_members(p);
+  else if (type === "Scene") {
+    __method(p, "ray_cast", function (depsgraph, origin, direction, options) {
+      if (depsgraph?.depsgraph !== undefined) {
+        options = depsgraph; depsgraph = options.depsgraph;
+        origin = options.origin; direction = options.direction;
+      }
+      __adRequireGraph(depsgraph);
+      const [hit, location, normal, index, object, matrix] = __host.sceneray(this.__h,
+        __unwrap(origin), __unwrap(direction), __ray_options(options), __unwrap(depsgraph.view_layer));
+      return [hit, __Vector(location), __Vector(normal), index, __wrap(object), __Matrix(matrix)];
+    });
+  }
+}
+
+function __meshEditCollection(p, info) {
+  if (info.of === "Mesh") __mesh_data_install(p);
+  else if (info.of === "vertex_groups") __vgs_install(p);
+}
+
+function __mesh_members(p) {
+  for (const name of ["vertices", "edges", "polygons", "loops"]) {
+    __member(p, name, function () {
+      const h = this.__h, collection = __elements(this, name);
+      if (name === "polygons") __member(collection, "active", () => __host.meshactface(h), (i) => __host.meshactface(h, i));
+      return collection;
+    });
+  }
+  __member(p, "selection_history", function () { return __host.meshselhistory(this.__h); });
+  __member(p, "active_element", function () {
+    const rows = this.selection_history, row = rows[rows.length-1];
+    return row ? this[["vertices","edges","polygons"][row[0]]][row[1]] : null;
+  });
+  __member(p, "uv_layers", function () {
+    const mesh = this;
+    const names = __host.uvnames(mesh.__h);
+    /* An array of the maps, so it iterates, indexes and maps as one; a map is also found by its name. */
+    const layers = __array_collection(names.map(function (name) {
+      const coll = "uv_layers." + name;
+      const p = {};
+      __member(p, "length", function () { return __host.mlen(mesh.__h, "loops"); });
+      __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, false); });
+      __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, true); });
+      const o = __indexed_view(p, () => __host.mlen(mesh.__h, "loops"), (i) => {
+        const el = {};
+        const vec = () => __custom_vec(2, "v", () => __host.mget(mesh.__h, coll, "uv", i), (a) => __host.mset(mesh.__h, coll, "uv", i, a));
+        __member(el, "uv", vec, function (v) { __host.mset(mesh.__h, coll, "uv", i, __unwrap(v)); });
+        __member(el, "vector", vec, function (v) { __host.mset(mesh.__h, coll, "uv", i, __unwrap(v)); });
+        for (const [prop, attr] of [["pin_uv",".pn."+name], ["select",".uv_select_vert"], ["select_edge",".uv_select_edge"]]) {
+          __member(el, prop, () => __host.uvflag(mesh.__h, attr, i), v => __host.uvflag(mesh.__h, attr, i, !!v));
+        }
+        return el;
+      });
+      const layer = { name, uv: o, data: o };
+      const flags = {};
+      const count = () => __host.mlen(mesh.__h, "loops");
+      __member(flags, "length", count);
+      __member(layer, "pin", () => __indexed_view(Object.create(flags), count, (i) => {
+        const p = {};
+        __member(p, "value", () => __host.uvflag(mesh.__h, ".pn."+name, i), v => __host.uvflag(mesh.__h, ".pn."+name, i, !!v));
+        return p;
+      }));
+      __member(layer, "active", function () { const cur = __host.get(mesh.__h, "active_uv_map_attribute"); return (cur ? cur : names[0]) === name; }, function (on) { if (on) __host.set(mesh.__h, "active_uv_map_attribute", name); });
+      __member(layer, "active_render", function () { const cur = __host.get(mesh.__h, "default_uv_map_attribute"); return (cur ? cur : names[0]) === name; }, function (on) { if (on) __host.set(mesh.__h, "default_uv_map_attribute", name); });
+      return layer;
+    }));
+    const active_idx = function () { if (layers.length === 0) return -1; const cur = __host.get(mesh.__h, "active_uv_map_attribute"); const idx = cur ? names.indexOf(cur) : 0; return idx < 0 ? 0 : idx; };
+    __member(layers, "active", function () { const i = active_idx(); return i < 0 ? null : layers[i]; }, function (l) { __host.set(mesh.__h, "active_uv_map_attribute", l === null ? "" : String(l.name)); });
+    __member(layers, "active_index", active_idx, function (i) { const n = +i; if (Number.isInteger(n) && n >= 0 && n < names.length) __host.set(mesh.__h, "active_uv_map_attribute", names[n]); });
+    for (const l of layers) { if (!(l.name in layers)) { __hidden(layers, l.name, l); } }
+    __method(layers, "new", function (...args) {
+      const [name, do_init] = __attr_args("uv_layers", args, ["name", "do_init"]);
+      const made = __host.attrnew(mesh.__h, __attr_name("uv_layers", name, "UVMap"), "FLOAT2", "CORNER", do_init === undefined || do_init === null ? true : !!do_init);
+      return mesh.uv_layers.get(made);
+    });
+    __method(layers, "remove", function (layer) {
+      let name;
+      if (typeof layer === "string") {
+        name = layer;
+      } else if (layer !== null && typeof layer === "object" && typeof layer.name === "string") {
+        name = layer.name;
+      } else {
+        throw __err(TypeError, "Mesh.uv_layers.remove(layer): expected a MeshUVLoopLayer or layer name", "RNA_TYPE");
+      }
+      __host.attrrem(mesh.__h, name);
+    });
+    return layers;
+  });
+  for (const mode of ["clone", "stencil"]) {
+    const field=mode+"_uv_map_attribute", key="uv_layer_"+mode;
+    __member(p,key,function () {
+      const name=__host.get(this.__h,field);
+      return name ? this.uv_layers.get(name) ?? null : null;
+    },function (layer) {
+      if (layer !== null && typeof layer?.name !== "string") throw new TypeError("expected a UV layer or null");
+      __host.set(this.__h,field,layer?.name ?? "");
+    });
+    __member(p,key+"_index",function () {
+      return Math.max(0,__host.uvnames(this.__h).indexOf(__host.get(this.__h,field)));
+    },function (index) {
+      if (!Number.isSafeInteger(index)) throw new TypeError("UV layer index must be an integer");
+      const names=__host.uvnames(this.__h);
+      __host.set(this.__h,field,names[Math.max(0,Math.min(names.length-1,index))] ?? "");
+    });
+  }
+  __member(p, "attributes", function () {
+    const mesh = this;
+    return __attribute_list(mesh, "attributes", () => true, function (...args) {
+      const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
+      return __host.attrnew(mesh.__h, __attr_name("attributes", name, undefined), __attr_choice("attributes", "type", type, ["FLOAT", "INT", "FLOAT_VECTOR", "FLOAT_COLOR", "BYTE_COLOR", "BOOLEAN", "FLOAT2", "QUATERNION"]), __attr_choice("attributes", "domain", domain, ["POINT", "EDGE", "FACE", "CORNER"]), false);
+    });
+  });
+  __member(p, "color_attributes", function () {
+    const mesh = this;
+    return __color_list(mesh, "color_attributes", __is_color, function (...args) {
+      const [name, type, domain] = __attr_args("color_attributes", args, ["name", "type", "domain"]);
+      return __host.attrnew(mesh.__h, __attr_name("color_attributes", name, undefined), __attr_choice("color_attributes", "type", type, __COLOR_TYPES), __attr_choice("color_attributes", "domain", domain, __COLOR_DOMAINS), false);
+    });
+  });
+  /* The byte colours on face corners, by their old name. */
+  __member(p, "vertex_colors", function () {
+    const mesh = this;
+    return __color_list(mesh, "vertex_colors", (row) => row[2] === "BYTE_COLOR" && row[1] === "CORNER", function (...args) {
+      const [name] = __attr_args("vertex_colors", args, ["name", "do_init"]);
+      return __host.attrnew(mesh.__h, __attr_name("vertex_colors", name, "Col"), "BYTE_COLOR", "CORNER", false);
+    });
+  });
+  __method(p, "from_pydata", function (vertices, edges, faces, shade_flat = true) {
+    const verts = vertices === undefined || vertices === null ? [] : vertices;
+    const edge_list = edges === undefined || edges === null ? [] : edges;
+    const face_list = faces === undefined || faces === null ? [] : faces;
+    const co = new Float32Array(verts.length * 3);
+    for (let i = 0; i < verts.length; i++) { const v = __unwrap(verts[i]); if (!v || v.length !== 3) { throw __pydata("vertices[" + i + "] must be [x, y, z]"); } co[i * 3] = v[0]; co[i * 3 + 1] = v[1]; co[i * 3 + 2] = v[2]; }
+    const pairs = new Int32Array(edge_list.length * 2);
+    for (let i = 0; i < edge_list.length; i++) { const e = edge_list[i]; if (!e || e.length !== 2) { throw __pydata("edges[" + i + "] must be [v0, v1]"); } pairs[i * 2] = e[0]; pairs[i * 2 + 1] = e[1]; }
+    const sizes = new Int32Array(face_list.length); let total = 0;
+    for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; if (!f || f.length < 3) { throw __pydata("faces[" + i + "] needs at least three vertices"); } sizes[i] = f.length; total += f.length; }
+    const corners = new Int32Array(total); let at = 0;
+    for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; for (let j = 0; j < f.length; j++) { corners[at++] = f[j]; } }
+    __host.pydata(this.__h, co, corners, sizes, pairs, shade_flat);
+  });
+  __method(p, "update", function () {});
+  __method(p, "validate", function () { return false; });
+  __method(p, "shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
+  __method(p, "shade_smooth", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n).fill(1)); } });
+}
+
+function __mesh_data_install(meshes) {
+  __method(meshes, "new_from_object", function (object, preserve, depsgraph) {
+    let target = object, keep = false, dep = depsgraph;
+    if (target !== null && typeof target === "object" && target.__h === undefined) {
+      const opts = target;
+      if (opts.object === undefined || opts.object === null || opts.object.__h === undefined) {
+        throw __err(TypeError, "D.meshes.new_from_object(object, ...): expected an Object", "RNA_TYPE");
+      }
+      for (const key of Object.keys(opts)) {
+        if (!["object", "preserve_all_data_layers", "depsgraph"].includes(key)) {
+          throw __err(TypeError, "D.meshes.new_from_object(): unknown argument '" + key + "'", "RNA_TYPE");
+        }
+      }
+      target = opts.object;
+      if (opts.preserve_all_data_layers !== undefined) keep = !!opts.preserve_all_data_layers;
+      if (opts.depsgraph !== undefined) dep = opts.depsgraph;
+    } else if (preserve !== undefined && preserve !== null && typeof preserve === "object" && !Array.isArray(preserve) && preserve.__h === undefined && preserve.constructor === Object) {
+      const opts = preserve;
+      if (opts.preserve_all_data_layers !== undefined) keep = !!opts.preserve_all_data_layers;
+      if (opts.depsgraph !== undefined) dep = opts.depsgraph;
+    } else {
+      keep = !!preserve;
+    }
+    if (target === null || target === undefined || target.__h === undefined) {
+      throw __err(TypeError, "D.meshes.new_from_object(object, ...): expected an Object", "RNA_TYPE");
+    }
+    const deps = dep !== null && typeof dep === "object" && dep.__h !== undefined ? dep.__h : undefined;
+    if (keep && !dep) throw __err(TypeError, "D.meshes.new_from_object(): preserve_all_data_layers requires a depsgraph", "RNA_TYPE");
+    return __wrap(__host.meshnewfromobject(target.__h, target.__eval === true, deps));
+  });
+}
+
+function __vg_members(p) {
+  __member(p, "index", function () { return __host.vgidx(this.__h); });
+  __method(p, "add", function (index, weight, type) {
+    let idx = index, w = weight, t = type;
+    if (index !== null && typeof index === "object" && !Array.isArray(index) && !ArrayBuffer.isView(index)) { idx = index.index; w = index.weight; t = index.type; }
+    __host.vgadd(this.__h, __unwrap(idx), w === undefined ? 1.0 : w, t === undefined ? "REPLACE" : String(t));
+  });
+  __method(p, "remove", function (index) {
+    const idx = index !== null && typeof index === "object" && !Array.isArray(index) && !ArrayBuffer.isView(index) ? index.index : index;
+    __host.vgrem(this.__h, __unwrap(idx));
+  });
+  __method(p, "weight", function (index) {
+    const idx = index !== null && typeof index === "object" ? index.index : index;
+    return __host.vgw(this.__h, idx);
+  });
+}
+
+function __vgs_install(coll) {
+  __member(coll, "active_index", function () { return __host.vgact(this.__h); }, function (i) { __host.vgact(this.__h, i); });
+  __member(coll, "active", function () { const i = __host.vgact(this.__h); return i < 0 ? null : this.get(i); }, function (vg) { if (vg && vg.__h !== undefined) __host.vgact(this.__h, vg.index); });
+}
+
+function __meshEvaluationState() {
+  return __meshEvaluationState.state ??= {frame: {}, graphs: new WeakMap(), order: 0};
+}
+function __meshGraphLease(graph) {
+  const {graphs} = __meshEvaluationState();
+  let lease = graphs.get(graph);
+  if (!lease) { lease = {}; graphs.set(graph, lease); }
+  return lease;
+}
+function __meshInvalidateEvaluation(call, graph) {
+  const state = __meshEvaluationState();
+  const lease = graph ? state.graphs.get(graph) : state.frame;
+  if (!lease) return;
+  lease.removed = {call, order: state.order++};
+  if (graph) state.graphs.delete(graph);
+  else state.frame = {};
+}
+
+function __evaluatedObject(h, graph) {
+  const base = __wrap(h);
+  const eo = Object.create(Object.getPrototypeOf(base));
+  __hidden(eo, "__h", h);
+  __hidden(eo, "__eval", true);
+  __member(eo, "original", () => base);
+  __member(eo, "is_evaluated", () => true);
+  let evaluated, evaluatedFrame, evaluatedGraph;
+  __member(eo, "data", function () {
+    if (base.type !== "MESH") return base.data;
+    const frame = __meshEvaluationState().frame, lease = __meshGraphLease(graph);
+    if (evaluatedFrame !== frame || evaluatedGraph !== lease) {
+      const raw = __host.objectmeshsnapshot(h, true);
+      evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease).mesh;
+      evaluatedFrame = frame;
+      evaluatedGraph = lease;
+    }
+    return evaluated;
+  });
+  __member(eo, "dimensions", function () { return __custom_vec(3, "v", () => __host.obdim(h, true)); });
+  __member(eo, "bound_box", function () { return __host.obbb(h, true); });
+  return __host.hi(eo, __RG, __RS, __RD);
+}
+
+function __meshTemporaryObjects() {
+  /* The VM installs only functions before it initializes the bpy module. */
+  if (!__meshTemporaryObjects.map) __hidden(__meshTemporaryObjects, "map", new WeakMap());
+  return __meshTemporaryObjects.map;
+}
+
+function __meshClearTemporary(object, call) {
+  const map = __meshTemporaryObjects(), temporary = map.get(object);
+  if (temporary) { temporary.clear(call); map.delete(object); }
+}
+
+function __meshSnapshot(raw, frame, graph) {
+  let data = raw, freedBy;
+  const live = (type) => {
+    if (freedBy) throw __err(ReferenceError,
+      `${freedBy} freed this mesh from ob.to_mesh(); call ob.to_mesh() again or read D.meshes[...]`, "RNA_REMOVED");
+    const a = frame?.removed, b = graph?.removed;
+    const invalidated = a && (!b || a.order < b.order) ? a : b;
+    if (invalidated) {
+      data = null;
+      const message = type
+        ? `${invalidated.call} invalidated the evaluated mesh this ${type} belongs to; reacquire it via ob.evaluated_get(depsgraph).data or read D.meshes[...]`
+        : `${invalidated.call} invalidated this evaluated mesh; reacquire it via ob.evaluated_get(depsgraph) or read D.meshes[...]`;
+      throw __err(ReferenceError, message, "RNA_REMOVED");
+    }
+    return data;
+  };
+  const elem = (props, writable = {}, type) => {
+    const p = {};
+    for (const [key, get] of Object.entries(props)) __member(p, key, () => { live(type); return get(); }, writable[key]);
+    return p;
+  };
+  const vector = (at, width, onWrite, type) => {
+    const get = () => at(live(type));
+    const set = (value) => {
+      const v = __unwrap(value);
+      if (!Array.isArray(v) || v.length !== width || !v.every(Number.isFinite)) {
+        throw __err(TypeError, "expected a finite vector of length " + width, "RNA_TYPE");
+      }
+      const target = get();
+      const components = v.map(Math.fround);
+      if (!components.every(Number.isFinite)) throw __err(RangeError, "mesh coordinate is outside float32 range", "RNA_RANGE");
+      for (let i = 0; i < width; i++) target[i] = components[i];
+      if (onWrite) onWrite();
+    };
+    return [() => __custom_vec(width, "v", get, set), set];
+  };
+  let pointNormals,epoch=0;
+  const invalidateNormals=()=>{pointNormals=undefined;epoch++;};
+  const list = (count, entry) => {
+    const p = {};
+    __member(p, "length", () => count(live()));
+    __method(p, "foreach_get", function (attribute, out) {
+      const n = count(live());
+      let at = 0;
+      for (let i = 0; i < n; i++) {
+        const value = entry(i)[attribute];
+        if (value === undefined) throw __err(TypeError,"unsupported mesh column '" + attribute + "'","RNA_TYPE");
+        if (typeof value === "object") {
+          for (const v of __unwrap(value)) {
+            if (at >= out.length) throw new RangeError("mesh column buffer is too small");
+            out[at++] = v;
+          }
+        } else {
+          if (at >= out.length) throw new RangeError("mesh column buffer is too small");
+          out[at++] = value;
+        }
+      }
+      if (at !== out.length) throw new RangeError("mesh column buffer length does not match");
+    });
+    return __indexed_view(p, () => count(live()), entry);
+  };
+  const mesh = {};
+  __hidden(mesh, "__temporary_mesh", true);
+  const attrs=new Map();
+  const attrValues=new WeakMap();
+  const domainCount={POINT:d=>d.positions.length,EDGE:d=>d.edges.length,FACE:d=>Math.max(0,d.offsets.length-1),CORNER:d=>d.corners.length};
+  function attr(name,type,domain,values) {
+    const view=list(d=>domainCount[domain](d),i=>{
+      const get=()=>values[i],set=v=>{values[i]=__unwrap(v);};
+      const key=type==="FLOAT_COLOR"||type==="BYTE_COLOR"?"color":
+        type==="FLOAT_VECTOR"||type==="FLOAT2"?"vector":"value";
+      return Array.isArray(values[i])?elem({[key]:()=>__custom_vec(values[i].length,"v",get,set)},{[key]:set}):elem({[key]:get},{[key]:set});
+    });
+    const layer={name,data_type:type,domain,data:view};
+    attrValues.set(layer,values);
+    return layer;
+  }
+  for (const row of raw.attrs??[]) attrs.set(row[0],attr(...row));
+  for (const [name,values] of raw.uvs) attrs.set(name,attr(name,"FLOAT2","CORNER",values));
+  if (raw.restPosition) attrs.set("rest_position",attr("rest_position","FLOAT_VECTOR","POINT",raw.restPosition));
+  function geometry(op,...args) {
+    const d=live();
+    if (op==="selection") return [0,0,0];
+    if (op==="snapshot") return {...d,attrs:Array.from(attrs.values())
+      .filter(a=>!d.uvs.some(([n])=>a.name===n))
+      .map(a=>[a.name,a.data_type,a.domain,attrValues.get(a)])};
+    if (op==="epoch") return epoch;
+    if (op==="weights") return d.weights;
+    if (op==="undeformed") return d.restPosition?.[args[0]] ?? d.positions[args[0]];
+    if (op==="loose_edges") {
+      const loose=d.edges.map(()=>true);
+      for (const edge of d.cornerEdges) loose[edge]=false;
+      return loose;
+    }
+    if (op==="clear") {
+      d.positions=[];d.edges=[];d.corners=[];d.cornerEdges=[];d.offsets=[0];d.sharpEdges=[];d.sharpFaces=[];
+      d.materialIndices=[];d.normals=[];d.uvs=[];d.customNormals=null;d.weights=[];d.restPosition=null;
+      attrs.clear();invalidateNormals();return;
+    }
+    if (op==="flip") {
+      const reversed=[d.corners,d.customNormals,...Array.from(attrs.values()).filter(a=>a.domain==="CORNER").map(a=>attrValues.get(a))];
+      for (let i=0;i+1<d.offsets.length;i++) {
+        if (args[0]!==undefined && args[0]!==i) continue;
+        const a=d.offsets[i],b=d.offsets[i+1];
+        for (const xs of reversed) {
+          if (!xs) continue;
+          for (let j=a+1,k=b-1;j<k;j++,k--) [xs[j],xs[k]]=[xs[k],xs[j]];
+        }
+        for (let j=a,k=b-1;j<k;j++,k--) [d.cornerEdges[j],d.cornerEdges[k]]=[d.cornerEdges[k],d.cornerEdges[j]];
+      }
+      invalidateNormals();return;
+    }
+    if (op==="transform") {
+      const m=__Matrix(args[0]);
+      for (const p of d.positions) {
+        const a=m.matmul(__Vector(p)).toArray();for (let i=0;i<3;i++)p[i]=Math.fround(a[i]);
+      }
+      invalidateNormals();return;
+    }
+    if (op==="sharp_from_angle") {
+      [d.sharpEdges,d.sharpFaces]=__host.apimeshSnapshot(d,op,...args);
+      invalidateNormals();return;
+    }
+    if (op==="split") {
+      const result=__host.apimeshSnapshot(d,op);
+      if (!result) return;
+      const [vertices,edges,sources,corners,cornerEdges]=result;
+      for (const values of [d.positions,d.restPosition,d.weights]) {
+        if (!values?.length) continue;
+        for (const i of vertices) values.push(values[i].slice());
+      }
+      for (const layer of attrs.values()) {
+        const values=attrValues.get(layer);
+        if (layer.domain==="POINT" && values!==d.restPosition) {
+          for (const i of vertices) values.push(Array.isArray(values[i])?values[i].slice():values[i]);
+        } else if (layer.domain==="EDGE") {
+          const remapped=sources.map(i=>Array.isArray(values[i])?values[i].slice():values[i]);
+          values.length=remapped.length;
+          for (let i=0;i<remapped.length;i++) values[i]=remapped[i];
+        }
+      }
+      d.edges=edges;d.corners=corners;d.cornerEdges=cornerEdges;
+      if (d.sharpEdges.length) d.sharpEdges=sources.map(i=>d.sharpEdges[i]);
+      invalidateNormals();return;
+    }
+    if (op==="set_normals") {
+      [d.customNormals,d.sharpEdges]=__host.apimeshSnapshot(d,op,...args);invalidateNormals();return;
+    }
+    if (op==="texspace" || op==="texspace_set") {
+      if (!d.texspace) d.texspace={auto_texspace:true,texspace_location:[0,0,0],texspace_size:[1,1,1]};
+      if (op==="texspace_set") {d.texspace[args[0]]=args[0]==="auto_texspace"?!!args[1][0]:args[1];return;}
+      if (d.texspace.auto_texspace && args[0]!=="auto_texspace") {
+        if (d.positions.length===0) return args[0]==="texspace_location"?[0,0,0]:[1,1,1];
+        const min=d.positions[0].slice(),max=min.slice();
+        for (const point of d.positions) for (let i=0;i<3;i++) {min[i]=Math.min(min[i],point[i]);max[i]=Math.max(max[i],point[i]);}
+        return min.map((v,i)=>args[0]==="texspace_location"?(v+max[i])/2:(max[i]-v)/2||1);
+      }
+      return d.texspace[args[0]];
+    }
+    return __host.apimeshSnapshot(d,op,...args);
+  }
+  __hidden(mesh,"__h",geometry);
+  __apiAuthoredMeshMembers(mesh);
+  __member(mesh,"attributes",()=>{
+    live();
+    const items=__array_collection(Array.from(attrs.values()));
+    __method(items,"new",(name,type,domain)=>{
+      const widths={FLOAT_VECTOR:3,FLOAT2:2,FLOAT_COLOR:4};
+      const values=Array.from({length:domainCount[domain](live())},()=>widths[type]?Array(widths[type]).fill(0):type==="BOOLEAN"?false:0);
+      const layer=attr(name,type,domain,values);attrs.set(name,layer);return layer;
+    });
+    __method(items,"remove",entry=>{live();attrs.delete(entry.name);});
+    return items;
+  });
+  __member(mesh, "name", () => live().name);
+  const views = {
+    vertices: list(d => d.positions.length, i => {
+      const [get, set] = vector(d => d.positions[i], 3, invalidateNormals, "MeshVertex");
+      const pt=elem({ index:()=>i, co:get,
+        normal:()=>__Vector((pointNormals ??= geometry("normals","POINT"))[i] || [0,0,0]),select:()=>false }, {co:set}, "MeshVertex");
+      __apiMeshElement(pt,geometry,"vertices",i);return pt;
+    }),
+    edges: list(d => d.edges.length, i => {
+      const edge=elem({ index:()=>i, vertices:()=>__meshIndexArray(live().edges[i].slice()),use_edge_sharp:()=>!!live().sharpEdges[i],select:()=>false }, {}, "MeshEdge");
+      __apiMeshElement(edge,(...args)=>{live("MeshEdge");return geometry(...args);},"edges",i);return edge;
+    }),
+    polygons: list(d => Math.max(d.offsets.length - 1,0), i => {
+      const face=elem({index:()=>i,vertices:()=>__meshIndexArray(live().corners.slice(live().offsets[i],live().offsets[i+1])),
+        loop_start:()=>live().offsets[i],loop_total:()=>live().offsets[i+1]-live().offsets[i],
+        material_index:()=>live().materialIndices[i] || 0,use_smooth:()=>!live().sharpFaces[i],select:()=>false}, {}, "MeshPolygon");
+      __apiMeshElement(face,(...args)=>{live("MeshPolygon");return geometry(...args);},"polygons",i);return face;
+    }),
+    loops: list(d => d.corners.length, i => {
+      const loop=elem({index:()=>i,vertex_index:()=>live().corners[i],edge_index:()=>live().cornerEdges[i]}, {}, "MeshLoop");
+      __apiMeshElement(loop,(...args)=>{live("MeshLoop");return geometry(...args);},"loops",i);return loop;
+    }),
+  };
+  for (const [key,view] of Object.entries(views)) __member(mesh,key,()=>{live();return view;});
+  __member(mesh,"materials",()=>live().materials.map(h=>h===null?null:__wrap(h)));
+  __member(mesh,"uv_layers",()=>{
+    const layers = __array_collection(live().uvs.map(([name],j)=>{
+      const view=list(d=>d.uvs[j][1].length,i=>{
+        const [get, set] = vector(d => d.uvs[j][1][i], 2);
+        return elem({uv:get,vector:get}, {uv:set,vector:set});
+      });
+      return {name,data:view,uv:view};
+    }));
+    __member(layers,"active",()=>layers.get(live().activeUV)??layers[0]??null);
+    return layers;
+  });
+  return {mesh,clear(call){freedBy=call;data=null;__apiTangents.delete(geometry);}};
+}
+
+function __meshIndexArray(values) {
+  Object.defineProperty(values, "toArray", { value: Array.prototype.slice });
+  return values;
+}
+
+function __meshEditElement(e, h, name, i) {
+  if (name !== "loops") for (const flag of ["select","hide"]) {
+    __member(e, flag, () => __host.mget(h, name, flag, i), v => __host.mset(h, name, flag, i, !!v));
+  }
+  if (name === "vertices") {
+    __member(e, "co", function () { return __custom_vec(3, "v", () => __host.mget(h, "vertices", "co", i), (a) => __host.mset(h, "vertices", "co", i, a)); }, function (v) { __host.mset(h, "vertices", "co", i, __unwrap(v)); });
+    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "vertices", "normal", i), (a) => __host.mset(h, "vertices", "normal", i, a)); }, function (v) { __host.mset(h, "vertices", "normal", i, __unwrap(v)); });
+  } else if (name === "polygons") {
+    __member(e, "material_index", function () { return __host.mget(h, "polygons", "material_index", i); }, function (v) { __host.mset(h, "polygons", "material_index", i, v); });
+    __member(e, "use_smooth", function () { return __host.mget(h, "polygons", "use_smooth", i); }, function (v) { __host.mset(h, "polygons", "use_smooth", i, !!v); });
+    __freestyleMark(e, h, name, i);
+    __member(e, "loop_start", function () { return __host.mget(h, "polygons", "loop_start", i); });
+    __member(e, "loop_total", function () { return __host.mget(h, "polygons", "loop_total", i); });
+    __member(e, "loop_indices", function () { const s = __host.mget(h, "polygons", "loop_start", i), n = __host.mget(h, "polygons", "loop_total", i), out = []; for (let k = 0; k < n; k++) out.push(s + k); return out; });
+    __member(e, "vertices", function () { return __meshIndexArray(__host.mget(h, "polygons", "vertices", i)); });
+    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "normal", i), () => { throw __err(TypeError, "MeshPolygon.normal is read-only", "RNA_READ_ONLY"); }); });
+    __member(e, "center", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "center", i), () => { throw __err(TypeError, "MeshPolygon.center is read-only", "RNA_READ_ONLY"); }); });
+    __member(e, "area", function () { return __host.mget(h, "polygons", "area", i); });
+  } else if (name === "edges") {
+    __member(e, "vertices", function () { return __meshIndexArray(__host.mget(h, "edges", "vertices", i)); });
+    __member(e, "use_seam", function () { return __host.mget(h, "edges", "use_seam", i); }, function (v) { __host.mset(h, "edges", "use_seam", i, !!v); });
+    __freestyleMark(e, h, name, i);
+    __member(e, "use_edge_sharp", function () { return __host.mget(h, "edges", "use_edge_sharp", i); }, function (v) { __host.mset(h, "edges", "use_edge_sharp", i, !!v); });
+  } else if (name === "loops") {
+    __member(e, "vertex_index", function () { return __host.mget(h, "loops", "vertex_index", i); });
+    __member(e, "edge_index", function () { return __host.mget(h, "loops", "edge_index", i); });
+  }
+}

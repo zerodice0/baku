@@ -258,12 +258,11 @@ struct PendingSkin {
 
 fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Result<(Value, Vec<u8>)> {
     let scene_handle = engine.active_scene().map_err(|e| e.to_string())?;
-    let (start, end, include_skin, subframe, fps, members, initial_tracks, initial_optics, can_skip_scene_seek, rig_specs, pending_skins, mute_objects) = {
+    let (start, end, include_skin, fps, members, initial_tracks, initial_optics, can_skip_scene_seek, rig_specs, pending_skins, mute_objects) = {
         let scene = engine.value(scene_handle).map_err(|e| e.to_string())?;
         let (start, end, skin) = range
             .resolve(scene.int("r.sfra") as i32, scene.int("r.efra") as i32)
             .ok_or("invalid playback range")?;
-        let subframe = scene.float("r.subframe");
         let fps_num = f64::from(scene.int("r.frs_sec").max(1) as i32);
         let fps_base = {
             let b = f64::from(scene.float("r.frs_sec_base"));
@@ -395,7 +394,6 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
             start,
             end,
             skin,
-            subframe,
             fps_num / fps_base,
             members,
             tracks,
@@ -442,7 +440,7 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
     let mut skins = Vec::new();
     let mut total_vertices = 0usize;
     if include_skin && !pending_skins.is_empty() {
-        let graph = engine.snapshot();
+        let (graph, _) = engine.viewport_geometry().map_err(|e| e.to_string())?;
         let evaluated = ba_core::dom::eval::evaluated_meshes(&graph).map_err(|e| e.to_string())?;
         let eval_by_name: BTreeMap<&str, &ba_core::dom::eval::EvaluatedMesh> =
             evaluated.iter().map(|m| (m.name.as_str(), m)).collect();
@@ -509,7 +507,7 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
     }
 
     if !skins.is_empty() {
-        let rest_graph = engine.snapshot();
+        let (rest_graph, _) = engine.viewport_geometry().map_err(|e| e.to_string())?;
         let rest_evaluated =
             ba_core::dom::eval::evaluated_meshes(&rest_graph).map_err(|e| e.to_string())?;
         let rest_by_name: BTreeMap<&str, &ba_core::dom::eval::EvaluatedMesh> =
@@ -605,7 +603,7 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
         let mut static_worlds = true;
         for frame in start..=end {
             check_cancel()?;
-            let sample_frame = frame as f32 + subframe;
+            let sample_frame = frame as f32;
             for rig in &rigs {
                 let Some(eval) = &rig.eval else {
                     static_worlds = false;
@@ -669,7 +667,7 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
                     t.lenses.push(optics.unwrap_or([50.0, 6.0]));
                 }
             }
-            let sample_frame = frame as f32 + subframe;
+            let sample_frame = frame as f32;
             for rig in &rigs {
                 if let Some(eval) = &rig.eval
                     && let Ok(posed) = eval.evaluate(sample_frame)
@@ -1200,7 +1198,7 @@ fn capture_rest_skins_inner(
         }
     }
 
-    let rest_graph = engine.snapshot();
+    let (rest_graph, _) = engine.viewport_geometry().map_err(|e| e.to_string())?;
     let rest_evaluated =
         ba_core::dom::eval::evaluated_meshes(&rest_graph).map_err(|e| e.to_string())?;
     let rest_by_name: BTreeMap<&str, &ba_core::dom::eval::EvaluatedMesh> =

@@ -1,0 +1,555 @@
+//! Geometry group interface and its mirrors on group nodes.
+
+use super::{EncodedField, RecordData, SocketDecl, node_tree, sync_sockets};
+use crate::dom::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+use ba_blend::Value as Record;
+use std::collections::HashSet;
+
+const INPUT: i64 = 1;
+const OUTPUT: i64 = 2;
+
+fn root(tree: Record<'_>) -> Result<Record<'_>> {
+    tree.field("tree_interface.root_panel")
+        .ok_or_else(|| ShimError::missing("missing group interface"))
+}
+
+fn item_rank(item: Record<'_>) -> u8 {
+    if item.ty() == "bNodeTreeInterfacePanel" {
+        2
+    } else if item.int("flag") & OUTPUT != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn children(panel: Record<'_>) -> Vec<u64> {
+    panel
+        .pointers("items_array")
+        .take(panel.int("items_num").max(0) as usize)
+        .collect()
+}
+
+fn walk(tree: Record<'_>) -> Result<Vec<(Option<u64>, u64)>> {
+    let mut out = Vec::new();
+    let mut pending = children(root(tree)?)
+        .into_iter()
+        .rev()
+        .map(|addr| (None, addr))
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    while let Some((parent, addr)) = pending.pop() {
+        if !seen.insert(addr) {
+            return Err(ShimError::invalid(
+                "cyclic or repeated group interface item",
+            ));
+        }
+        let item = tree
+            .get(addr)
+            .ok_or_else(|| ShimError::removed("missing group interface item"))?;
+        if item.ty() == "bNodeTreeInterfacePanel" {
+            pending.extend(children(item).into_iter().rev().map(|c| (Some(addr), c)));
+        }
+        out.push((parent, addr));
+    }
+    Ok(out)
+}
+
+fn panel<'a>(tree: Record<'a>, parent: Option<u64>) -> Result<Record<'a>> {
+    if let Some(addr) = parent {
+        tree.get(addr)
+            .filter(|p| p.ty() == "bNodeTreeInterfacePanel")
+            .ok_or_else(|| ShimError::value("expected a parent interface panel"))
+    } else {
+        root(tree)
+    }
+}
+
+fn replace_array(
+    e: &mut Edit<'_>,
+    tree: Key,
+    parent: Option<u64>,
+    old: u64,
+    children: &[u64],
+) -> Result<()> {
+    let new = if children.is_empty() {
+        0
+    } else {
+        let bytes: Vec<u8> = children.iter().flat_map(|a| a.to_le_bytes()).collect();
+        e.raw(tree.owner, &bytes)?.old
+    };
+    if let Some(parent) = parent {
+        let key = Key::data(tree.owner, parent);
+        e.ptr(key, "items_array", new)?;
+        e.int(key, "items_num", children.len() as i64)?;
+    } else {
+        e.ptr(tree, "tree_interface.root_panel.items_array", new)?;
+        e.int(
+            tree,
+            "tree_interface.root_panel.items_num",
+            children.len() as i64,
+        )?;
+    }
+    if old != 0 {
+        e.delete(Key::data(tree.owner, old))?;
+    }
+    Ok(())
+}
+
+pub(in crate::dom) fn set_text(
+    e: &mut Edit<'_>,
+    key: Key,
+    field: &str,
+    text: &str,
+    old: u64,
+) -> Result<()> {
+    if text.contains('\0') {
+        return Err(ShimError::value(format!(
+            "group interface {field} contains NUL"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+    let ptr = e.raw(key.owner, &bytes)?.old;
+    e.ptr(key, field, ptr)?;
+    if old != 0 {
+        e.delete(Key::data(key.owner, old))?;
+    }
+    Ok(())
+}
+
+pub(in crate::dom) fn socket_type(idname: &str) -> Result<i16> {
+    Ok(match idname {
+        "NodeSocketVirtual" => -1,
+        "NodeSocketFont" => 19,
+        "NodeSocketScene" => 20,
+        "NodeSocketText" => 21,
+        "NodeSocketMask" => 22,
+        "NodeSocketSound" => 23,
+        "NodeSocketIntVector"
+        | "NodeSocketIntVectorXYZ"
+        | "NodeSocketIntVector2D"
+        | "NodeSocketIntVector3D" => 24,
+        "NodeSocketVector2D" | "NodeSocketVector4D" => 1,
+        _ => super::super::socket_type_from_idname(idname)?,
+    })
+}
+
+pub(in crate::dom) fn socket_value_type(code: i16) -> Option<&'static str> {
+    super::socket_default_type(code).or(match code {
+        19 => Some("bNodeSocketValueFont"),
+        20 => Some("bNodeSocketValueScene"),
+        21 => Some("bNodeSocketValueText"),
+        22 => Some("bNodeSocketValueMask"),
+        23 => Some("bNodeSocketValueSound"),
+        24 => Some("bNodeSocketValueIntVector"),
+        _ => None,
+    })
+}
+
+pub(in crate::dom) fn new_value(e: &mut Edit<'_>, owner: u64, code: i16) -> Result<u64> {
+    let Some(ty) = socket_value_type(code) else {
+        return Ok(0);
+    };
+    let value = e.add(owner, ty, 1)?;
+    super::super::init_socket_value(e, value, code)?;
+    if code == 15 {
+        e.int(value, "value", -1)?;
+    }
+    if code == 24 {
+        e.int(value, "dimensions", 3)?;
+        e.int(value, "min", i64::from(i32::MIN))?;
+        e.int(value, "max", i64::from(i32::MAX))?;
+    }
+    Ok(value.old)
+}
+
+pub(in crate::dom) fn simple_socket(
+    idname: &str,
+    identifier: &str,
+    name: &str,
+    input: bool,
+) -> Result<SocketDecl> {
+    Ok(SocketDecl {
+        idname: idname.to_owned(),
+        identifier: identifier.to_owned(),
+        name: name.to_owned(),
+        code: socket_type(idname)?,
+        flag: 64,
+        limit: if input { 1 } else { 4095 },
+        default: None,
+        id_value: None,
+    })
+}
+
+fn socket_decl(socket: Record<'_>, input: bool) -> Result<SocketDecl> {
+    let mut decl = simple_socket(
+        socket.string("socket_type"),
+        socket.string("identifier"),
+        socket.string("name"),
+        input,
+    )?;
+    if let Some(value) = socket.follow("socket_data") {
+        let fields = [
+            "subtype",
+            "value",
+            "value_euler",
+            "min",
+            "max",
+            "dimensions",
+        ]
+        .into_iter()
+        .filter(|&p| !(p == "value" && super::id_socket_type(value.ty()).is_some()))
+        .filter_map(|p| {
+            value.field(p).map(|f| {
+                (
+                    p.to_owned(),
+                    EncodedField::Bytes(f.bytes().iter().map(|b| format!("{b:02x}")).collect()),
+                )
+            })
+        })
+        .collect();
+        decl.default = Some(RecordData(value.ty().to_owned(), vec![fields]));
+        if super::id_socket_type(value.ty()).is_some() {
+            decl.id_value = Some(value.ptr("value"));
+        }
+    }
+    Ok(decl)
+}
+
+impl NativeEngine {
+    pub fn geometry_interface_items(&self, tree: Handle) -> Result<Vec<Handle>> {
+        walk(self.value(tree)?)?
+            .into_iter()
+            .map(|(_, addr)| self.handle(Key::data(tree.owner(), addr)))
+            .collect()
+    }
+
+    pub fn geometry_interface_parent(&self, item: Handle) -> Result<Option<Handle>> {
+        let tree = self.handle(Key::id(item.owner()))?;
+        let v = self.value(tree)?;
+        let (parent, _) = walk(v)?
+            .into_iter()
+            .find(|(_, addr)| *addr == item.old())
+            .ok_or_else(|| ShimError::missing("interface item not in this tree"))?;
+        parent
+            .map(|p| self.handle(Key::data(tree.owner(), p)))
+            .transpose()
+    }
+
+    /// Add a socket when `socket` is Some((idname, output)), or a panel otherwise.
+    pub fn geometry_interface_new(
+        &mut self,
+        tree: Handle,
+        parent: Option<Handle>,
+        name: &str,
+        description: &str,
+        socket: Option<(&str, bool)>,
+        collapsed: bool,
+    ) -> Result<Handle> {
+        self.writable(tree)?;
+        let view = self.value(tree)?;
+        if view.string("idname") != "GeometryNodeTree" {
+            return Err(ShimError::value("expected a GeometryNodeTree"));
+        }
+        let items = walk(view)?;
+        let parent = checked_parent(tree, parent, &items)?;
+        let panel = panel(view, parent)?;
+        let addr = panel.ptr("items_array");
+        let mut kids = children(panel);
+        let uid = view.int("tree_interface.next_uid").max(0);
+        let uid = (uid..i64::from(i32::MAX))
+            .find(|i| {
+                items.iter().all(|&(_, item)| {
+                    view.get(item).is_some_and(|v| match v.ty() {
+                        "bNodeTreeInterfaceSocket" => {
+                            v.string("identifier") != format!("Socket_{i}")
+                        }
+                        "bNodeTreeInterfacePanel" => v.int("identifier") != *i,
+                        _ => true,
+                    })
+                })
+            })
+            .ok_or_else(|| ShimError::range("group interface identifier space exhausted"))?;
+        let rank = socket.map_or(2, |(_, output)| u8::from(!output));
+        let pos = kids
+            .iter()
+            .position(|&id| view.get(id).is_some_and(|v| item_rank(v) > rank))
+            .unwrap_or(kids.len());
+        self.transaction(|e| {
+            let key = e.edit(|edit| {
+                let key = edit.add(
+                    tree.owner(),
+                    if socket.is_some() {
+                        "bNodeTreeInterfaceSocket"
+                    } else {
+                        "bNodeTreeInterfacePanel"
+                    },
+                    1,
+                )?;
+                set_text(edit, key, "name", name, 0)?;
+                if !description.is_empty() {
+                    set_text(edit, key, "description", description, 0)?;
+                }
+                if let Some((idname, output)) = socket {
+                    if !matches!(
+                        idname,
+                        "NodeSocketFloat"
+                            | "NodeSocketInt"
+                            | "NodeSocketBool"
+                            | "NodeSocketVector"
+                            | "NodeSocketColor"
+                            | "NodeSocketRotation"
+                            | "NodeSocketMatrix"
+                            | "NodeSocketString"
+                            | "NodeSocketMenu"
+                            | "NodeSocketGeometry"
+                            | "NodeSocketObject"
+                            | "NodeSocketCollection"
+                            | "NodeSocketImage"
+                            | "NodeSocketMaterial"
+                            | "NodeSocketFont"
+                            | "NodeSocketSound"
+                            | "NodeSocketBundle"
+                            | "NodeSocketClosure"
+                    ) {
+                        return Err(ShimError::value(format!(
+                            "invalid geometry group socket type {idname:?}"
+                        )));
+                    }
+                    let code = socket_type(idname)?;
+                    edit.int(key, "item.item_type", 1)?;
+                    set_text(edit, key, "identifier", &format!("Socket_{uid}"), 0)?;
+                    set_text(edit, key, "socket_type", idname, 0)?;
+                    edit.int(key, "flag", if output { OUTPUT } else { INPUT })?;
+                    let value = new_value(edit, tree.owner(), code)?;
+                    edit.ptr(key, "socket_data", value)?;
+                } else {
+                    edit.int(key, "item.item_type", 0)?;
+                    edit.int(key, "identifier", uid)?;
+                    edit.int(key, "flag", i64::from(collapsed))?;
+                }
+                kids.insert(pos, key.old);
+                replace_array(edit, tree.key, parent, addr, &kids)?;
+                edit.int(tree.key, "tree_interface.next_uid", uid + 1)?;
+                Ok(key)
+            })?;
+            e.refresh_geometry_interface(tree)?;
+            e.handle(key)
+        })
+    }
+
+    pub fn geometry_interface_move(
+        &mut self,
+        tree: Handle,
+        item: Handle,
+        parent: Option<Handle>,
+        position: usize,
+    ) -> Result<()> {
+        self.writable(tree)?;
+        let view = self.value(tree)?;
+        let items = walk(view)?;
+        let prev = checked_item(tree, item, &items)?;
+        let next = checked_parent(tree, parent, &items)?;
+        let mut ancestor = next;
+        while let Some(old) = ancestor {
+            if old == item.old() {
+                return Err(ShimError::value("an interface panel cannot contain itself"));
+            }
+            ancestor = items
+                .iter()
+                .find(|&&(_, item)| item == old)
+                .and_then(|&(p, _)| p);
+        }
+        let from = panel(view, prev)?;
+        let to = panel(view, next)?;
+        let (from_array, to_array) = (from.ptr("items_array"), to.ptr("items_array"));
+        let mut src = children(from);
+        src.retain(|&addr| addr != item.old());
+        let mut dst = if prev == next {
+            src.clone()
+        } else {
+            children(to)
+        };
+        let rank = item_rank(self.value(item)?);
+        let first = dst
+            .iter()
+            .position(|&addr| view.get(addr).is_some_and(|v| item_rank(v) >= rank))
+            .unwrap_or(dst.len());
+        let last = dst
+            .iter()
+            .position(|&addr| view.get(addr).is_some_and(|v| item_rank(v) > rank))
+            .unwrap_or(dst.len());
+        let pos = position.clamp(first, last);
+        dst.insert(pos, item.old());
+        self.transaction(|e| {
+            e.edit(|edit| {
+                if prev != next {
+                    replace_array(edit, tree.key, prev, from_array, &src)?;
+                }
+                replace_array(edit, tree.key, next, to_array, &dst)
+            })?;
+            e.refresh_geometry_interface(tree)
+        })
+    }
+
+    pub fn geometry_interface_remove(
+        &mut self,
+        tree: Handle,
+        item: Handle,
+        move_contents: bool,
+    ) -> Result<()> {
+        self.writable(tree)?;
+        let view = self.value(tree)?;
+        let items = walk(view)?;
+        let parent = checked_item(tree, item, &items)?;
+        let p = panel(view, parent)?;
+        let removed = self.value(item)?;
+        let mut siblings = children(p);
+        let at = siblings
+            .iter()
+            .position(|&addr| addr == item.old())
+            .ok_or_else(|| ShimError::missing("missing interface item"))?;
+        let mut doomed = vec![removed];
+        siblings.remove(at);
+        if removed.ty() == "bNodeTreeInterfacePanel" {
+            if move_contents {
+                siblings.splice(at..at, children(removed));
+                siblings.sort_by_key(|&addr| view.get(addr).map_or(u8::MAX, item_rank));
+            } else {
+                let mut pending = children(removed);
+                while let Some(addr) = pending.pop() {
+                    let v = view
+                        .get(addr)
+                        .ok_or_else(|| ShimError::missing("missing interface item"))?;
+                    if v.ty() == "bNodeTreeInterfacePanel" {
+                        pending.extend(children(v));
+                    }
+                    doomed.push(v);
+                }
+            }
+        }
+        let array = p.ptr("items_array");
+        let mut delete = Vec::new();
+        for v in doomed {
+            for f in [
+                "name",
+                "description",
+                "identifier",
+                "socket_type",
+                "default_attribute_name",
+                "socket_data",
+                "items_array",
+            ] {
+                let addr = v.ptr(f);
+                if addr != 0 {
+                    delete.push(Key::data(tree.owner(), addr));
+                }
+            }
+            delete.push(Key::data(tree.owner(), v.old()));
+        }
+        self.transaction(|e| {
+            e.edit(|edit| {
+                replace_array(edit, tree.key, parent, array, &siblings)?;
+                for key in delete {
+                    edit.delete(key)?;
+                }
+                Ok(())
+            })?;
+            e.refresh_geometry_interface(tree)
+        })
+    }
+
+    /// Reconcile sockets by interface identifier, dropping links only when a socket is removed.
+    pub fn sync_group_node_sockets(&mut self, node: Handle, tree: Option<Handle>) -> Result<()> {
+        let host = node_tree(self, node)?;
+        let idname = self.value(node)?.string("idname");
+        let group_io = matches!(idname, "NodeGroupInput" | "NodeGroupOutput");
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        if let Some(tree) = tree {
+            for h in self.geometry_interface_items(tree)? {
+                let item = self.value(h)?;
+                if item.ty() != "bNodeTreeInterfaceSocket" {
+                    continue;
+                }
+                let is_out = item.int("flag") & OUTPUT != 0;
+                match idname {
+                    "NodeGroupInput" if !is_out => outputs.push(socket_decl(item, false)?),
+                    "NodeGroupOutput" if is_out => inputs.push(socket_decl(item, true)?),
+                    "NodeGroupInput" | "NodeGroupOutput" => {}
+                    _ if is_out => outputs.push(socket_decl(item, false)?),
+                    _ => inputs.push(socket_decl(item, true)?),
+                }
+            }
+        }
+        if group_io {
+            let input = idname == "NodeGroupInput";
+            let view = self.value(node)?;
+            let legacy_type = if input { 7 } else { 8 };
+            if view.int("type") != legacy_type {
+                let mut flags = view.int("flag") & !(1 << 4);
+                if !input {
+                    let active_elsewhere = self.value(host)?.list("nodes").any(|v| {
+                        v.old() != node.old()
+                            && v.string("idname") == "NodeGroupOutput"
+                            && v.int("flag") & 64 != 0
+                    });
+                    if !active_elsewhere {
+                        flags |= 64;
+                    }
+                }
+                self.edit(|edit| {
+                    edit.int(node.key, "type", legacy_type)?;
+                    edit.int(node.key, "flag", flags)
+                })?;
+            }
+            if input {
+                outputs.push(simple_socket("NodeSocketVirtual", "__extend__", "", false)?);
+            } else {
+                inputs.push(simple_socket("NodeSocketVirtual", "__extend__", "", true)?);
+            }
+        }
+        sync_sockets(self, host, node, [&inputs, &outputs])
+    }
+
+    pub(in crate::dom) fn refresh_geometry_interface(&mut self, tree: Handle) -> Result<()> {
+        for candidate in self.items(Kind::ShaderNodeTree) {
+            if self.value(candidate)?.string("idname") != "GeometryNodeTree" {
+                continue;
+            }
+            for node in self.nodes(candidate)? {
+                let value = self.value(node)?;
+                if (candidate == tree
+                    && matches!(value.string("idname"), "NodeGroupInput" | "NodeGroupOutput"))
+                    || (value.string("idname") == "GeometryNodeGroup"
+                        && value.ptr("id") == tree.old())
+                {
+                    self.sync_group_node_sockets(node, Some(tree))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn checked_item(tree: Handle, h: Handle, items: &[(Option<u64>, u64)]) -> Result<Option<u64>> {
+    if h.owner() == tree.owner() {
+        if let Some(&(parent, _)) = items.iter().find(|(_, addr)| *addr == h.old()) {
+            return Ok(parent);
+        }
+    }
+    Err(ShimError::value(
+        "interface item does not belong to this tree",
+    ))
+}
+
+fn checked_parent(
+    tree: Handle,
+    h: Option<Handle>,
+    items: &[(Option<u64>, u64)],
+) -> Result<Option<u64>> {
+    h.map(|h| checked_item(tree, h, items).map(|_| h.old()))
+        .transpose()
+}

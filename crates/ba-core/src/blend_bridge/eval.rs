@@ -1,6 +1,6 @@
 //! Evaluate on the authored polygon cage. Triangulating first would turn
 //! every quad diagonal into a subdivision edge and split UV seams into cracks.
-//! Unsupported stacks keep the authored mesh, never a partial stack.
+//! A reporting caller can keep the evaluated prefix when a stage is unsupported.
 #[path = "adjacent_geometry.rs"]
 mod adjacent_geometry;
 #[path = "arc_geometry.rs"]
@@ -16,7 +16,7 @@ pub(super) mod cap_geometry;
 #[path = "cast_geometry.rs"]
 mod cast_geometry;
 #[path = "clouds.rs"]
-mod clouds;
+pub(super) mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
 #[path = "data_transfer.rs"]
@@ -65,8 +65,12 @@ mod noise_geometry;
 pub(super) mod nonmesh;
 #[path = "osd_limit.rs"]
 mod osd_limit;
+#[path = "alembic_subd.rs"]
+mod alembic_subd;
 #[path = "particle_geometry.rs"]
 mod particle_geometry;
+pub(crate) mod particles;
+mod particle_points;
 #[path = "particle_hair.rs"]
 pub(super) mod particle_hair;
 #[path = "selective_bevel.rs"]
@@ -74,7 +78,7 @@ mod selective_bevel;
 #[path = "shell_order.rs"]
 mod shell_order;
 #[path = "shrinkwrap_geometry.rs"]
-mod shrinkwrap_geometry;
+pub(super) mod shrinkwrap_geometry;
 #[path = "skin_geometry.rs"]
 mod skin_geometry;
 #[path = "smooth_geometry.rs"]
@@ -83,6 +87,8 @@ mod smooth_geometry;
 mod smooth_modifier;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
+#[path = "stack_ops/mod.rs"]
+mod stack_ops;
 #[path = "subdiv_order.rs"]
 mod subdiv_order;
 #[path = "subdivision.rs"]
@@ -107,6 +113,9 @@ use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Solidify, Topology};
 use ba_scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
 pub(super) use nodes_mesh::NodesContext;
+pub use nodes_mesh::simzone::without_external_reads;
+pub(super) use nodes_mesh::simzone::external_reads_allowed;
+pub(crate) use nodes_mesh::simzone::{Files as SimzoneFiles, capture_simzone_frame, disk_dir as simzone_disk_dir, forget_simzone, simzone_scene_range};
 use selective_bevel::{BevelLimit, bevel_geometry::BevelGeometryOptions};
 
 impl super::LoadedBlend {
@@ -240,16 +249,10 @@ enum Step {
     QualityShell(Solidify, bool, bool),
     Clouds(clouds::Clouds),
     VectorNoise(noise_geometry::Displacement),
-    Triangulate {
-        min: usize,
-        quad: i64,
-        ngon: i64,
-    },
     Boolean(boolean::Operand),
 }
 
-// A Triangulate modifier changes the cage seen by *subsequent* modifiers.
-// Preserve face ownership and gather UVs by loop, never by vertex ID.
+// Preserve corner data by loop, never by vertex ID.
 struct ExtraLayers {
     uv_maps: Vec<(String, bool, Vec<[f32; 2]>)>,
     float2_attrs: Vec<(String, ba_blend::mesh::MeshDomain, Vec<[f32; 2]>)>,
@@ -322,40 +325,6 @@ impl ExtraLayers {
         self.float2_attrs.clear();
         self.colors.clear();
         self.weights.clear();
-    }
-
-    fn gather_corners(&mut self, gather: &[usize]) {
-        for (_, active, vals) in &mut self.uv_maps {
-            if !*active {
-                *vals = gather.iter().map(|&c| vals[c]).collect();
-            }
-        }
-        for (_, domain, vals) in &mut self.float2_attrs {
-            if *domain == ba_blend::mesh::MeshDomain::Corner {
-                *vals = gather.iter().map(|&c| vals[c]).collect();
-            }
-        }
-        for c in &mut self.colors {
-            if c.domain == ba_blend::mesh::MeshDomain::Corner {
-                c.values = gather.iter().map(|&idx| c.values[idx]).collect();
-            }
-        }
-    }
-
-    fn gather_faces(&mut self, owners: &[u32]) {
-        for (_, domain, vals) in &mut self.float2_attrs {
-            if *domain == ba_blend::mesh::MeshDomain::Face {
-                *vals = owners.iter().map(|&face| vals[face as usize]).collect();
-            }
-        }
-        for c in &mut self.colors {
-            if c.domain == ba_blend::mesh::MeshDomain::Face {
-                c.values = owners
-                    .iter()
-                    .map(|&face| c.values[face as usize])
-                    .collect();
-            }
-        }
     }
 
     fn extend_mirrored(
@@ -561,79 +530,6 @@ impl ExtraLayers {
     }
 }
 
-fn triangulate(
-    engine: &Engine,
-    cage: &Cage,
-    uv: &mut Vec<[f32; 2]>,
-    extra: &mut ExtraLayers,
-    min: usize,
-    quad: i64,
-    ngon: i64,
-) -> Result<Cage> {
-    let mut topo = Topology::default();
-    let mut loop_uv = Vec::new();
-    let mut gather = Vec::new();
-    let mut owners = Vec::new();
-    let mut triangles = Vec::new();
-    let positions = cage.positions.cpu()?;
-    for (i, face) in cage.topology.faces().enumerate() {
-        let start = cage.topology.face_offsets[i] as usize;
-        if face.len() < min {
-            topo.push(face);
-            owners.push(i as u32);
-            gather.extend(start..start + face.len());
-            if !uv.is_empty() {
-                loop_uv.extend_from_slice(&uv[start..start + face.len()]);
-            }
-            continue;
-        }
-        let point = |j: usize| positions[face[j] as usize].truncate();
-        if face.len() == 4 {
-            let a = point(0).distance_squared(point(2));
-            let b = point(1).distance_squared(point(3));
-            let fixed = match quad {
-                1 => true,
-                2 => false,
-                3 => a < b,
-                4 => a > b,
-                _ => anyhow::bail!("unsupported quad beauty split"),
-            };
-            triangles.clear();
-            triangles.extend(if fixed {
-                [[0, 1, 2], [0, 2, 3]]
-            } else {
-                [[1, 2, 3], [1, 3, 0]]
-            });
-        } else {
-            ensure!(ngon == 1, "unsupported n-gon beauty split");
-            crate::triangulate::checked_triangles(
-                face.len(),
-                |j| point(j).to_array(),
-                &mut triangles,
-            )?;
-        }
-        for triangle in &triangles {
-            topo.push(&triangle.map(|j| face[j]));
-            owners.push(i as u32);
-            gather.extend(triangle.map(|j| start + j));
-            if !uv.is_empty() {
-                loop_uv.extend(triangle.map(|j| uv[start + j]));
-            }
-        }
-    }
-    *uv = loop_uv;
-    extra.gather_corners(&gather);
-    extra.gather_faces(&owners);
-    Cage::from_parts(
-        engine,
-        cage.positions.clone(),
-        cage.uvs.clone(),
-        topo,
-        ba_geonodes_gpu::gather(engine, &cage.materials, &owners)?,
-        ba_geonodes_gpu::gather(engine, &cage.smooth, &owners)?,
-    )
-}
-
 // Unlike array welding, a mirror can merge only a vertex with its own
 // reflection. Even two arbitrarily close vertices on a seam stay distinct.
 #[allow(clippy::too_many_arguments)]
@@ -833,22 +729,6 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 )?;
                 cage.validate()?;
             }
-            Step::Triangulate { min, quad, ngon } => {
-                let corners = cage
-                    .topology
-                    .faces()
-                    .map(|f| {
-                        if f.len() < *min {
-                            f.len()
-                        } else {
-                            3 * (f.len() - 2)
-                        }
-                    })
-                    .sum::<usize>();
-                charge(remaining, corners.max(cage.vertex_count()))?;
-                cage = triangulate(&engine, &cage, &mut uv, &mut extra, *min, *quad, *ngon)?;
-                continue;
-            }
             Step::Boolean(operand) => {
                 extra.clear_all();
                 cage = boolean::apply(&engine, &cage, &mut uv, operand, remaining)?;
@@ -1000,7 +880,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 }
                 let subsurf_uv = match step {
                     Step::Subdivision(_, quality) => Some((0, *quality)),
-                    Step::SubdivisionUv(_, quality, uv_smooth) => Some((*uv_smooth, *quality)),
+                    Step::SubdivisionUv(_, quality, uv_smooth) => Some((uv_smooth & 7, *quality)),
                     _ => None,
                 };
                 let mut next = op.apply(&engine, &cage)?;
@@ -1014,7 +894,12 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         }
                         _ => None,
                     };
-                    subdivision::project(&engine, &mut next, corners)?;
+                    let creased = if let Step::SubdivisionUv(_, quality, flags) = step {
+                        alembic_subd::project(&engine, mesh, &cage, &mut next, s.levels, *quality, *flags)?
+                    } else { false };
+                    if !creased {
+                        subdivision::project(&engine, &mut next, corners)?;
+                    }
                 }
                 next.validate()?;
                 if !uv.is_empty() {
@@ -1105,6 +990,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
     Ok(result)
 }
 
+pub(super) fn modifier_visible(file: &Blend<'_>, modifier: &ba_blend::scene::ModifierSummary) -> bool {
+    match file.evaluation() {
+        ba_blend::scene::InstanceMode::Viewport => modifier.show_viewport,
+        ba_blend::scene::InstanceMode::Render => modifier.show_render,
+    }
+}
+
 pub(super) fn lower(
     file: &Blend<'_>,
     mesh: &mut Mesh,
@@ -1117,7 +1009,7 @@ pub(super) fn lower(
         let mut single = object
             .modifiers
             .iter()
-            .filter(|m| m.show_render && m.kind != "COLLISION")
+            .filter(|m| modifier_visible(file, m) && m.kind != "COLLISION")
             .peekable();
         if let Some(&m) = single.peek()
             && m.kind == "PARTICLE_SYSTEM"
@@ -1222,6 +1114,34 @@ pub(super) fn lower_in_with_cage_warnings(
     )
 }
 
+/// Whether an armature modifier leaves every vertex where it is: it has no armature, or no bone
+/// of it reaches the mesh through a vertex group or an envelope.
+fn armature_moves_nothing(
+    file: &Blend<'_>,
+    mesh: &Mesh,
+    modifier: &ba_blend::scene::ModifierSummary,
+) -> bool {
+    fn reaches(bone: ba_blend::Value<'_>, groups: Option<&[String]>) -> bool {
+        groups.is_none_or(|groups| groups.iter().any(|group| group == bone.string("name")))
+            || bone.list("childbase").any(|child| reaches(child, groups))
+    }
+    let Some(target) = modifier.target else {
+        return true;
+    };
+    let (Some(record), Some(armature)) = (
+        file.get(modifier.old),
+        file.get(target).and_then(|target| target.follow("data")),
+    ) else {
+        return false;
+    };
+    let by = record.int("deformflag");
+    armature.ty() == "bArmature"
+        && (by & 3 == 0
+            || !armature
+                .list("bonebase")
+                .any(|bone| reaches(bone, (by & 2 == 0).then_some(&mesh.vertex_groups))))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_in_with_cage_impl(
     file: &Blend<'_>,
@@ -1246,7 +1166,7 @@ fn lower_in_with_cage_impl(
     let mut single = object
         .modifiers
         .iter()
-        .filter(|m| m.show_render && m.kind != "COLLISION")
+        .filter(|m| modifier_visible(file, m) && m.kind != "COLLISION")
         .peekable();
     if let Some(&m) = single.peek()
         && m.kind == "PARTICLE_SYSTEM"
@@ -1269,7 +1189,7 @@ fn lower_in_with_cage_impl(
     let mut active_modifiers: Vec<_> = object
         .modifiers
         .iter()
-        .filter(|m| m.show_render && !skip_in_stack(&m.kind))
+        .filter(|m| modifier_visible(&file, m) && !skip_in_stack(&m.kind))
         .collect();
     if partial_on_unsupported
         && skin.is_none()
@@ -1278,10 +1198,12 @@ fn lower_in_with_cage_impl(
             .is_some_and(|m| m.kind == "ARMATURE")
     {
         let skipped = active_modifiers.remove(0);
-        warnings.push(format!(
-            "Object '{}': unsupported modifier '{}' (ARMATURE): unsupported armature settings (e.g. bone envelopes)",
-            object.name, skipped.name
-        ));
+        if !armature_moves_nothing(file, mesh, skipped) {
+            warnings.push(format!(
+                "Object '{}': unsupported modifier '{}' (ARMATURE): unsupported armature settings (e.g. bone envelopes)",
+                object.name, skipped.name
+            ));
+        }
     }
     let mut active = active_modifiers.into_iter().peekable();
     let armature = skin.is_some() && active.peek().is_some_and(|m| m.kind == "ARMATURE");
@@ -1341,7 +1263,7 @@ fn lower_in_with_cage_impl(
             slots,
             remaining,
             nodes,
-            None,
+            StackEnd::Render,
             Some(&mut cage_slot),
             warnings,
             partial_on_unsupported,
@@ -1367,7 +1289,7 @@ fn lower_in_with_cage_impl(
             slots,
             remaining,
             nodes,
-            None,
+            StackEnd::Render,
             evaluated_cage.as_deref_mut(),
             warnings,
             partial_on_unsupported,
@@ -1385,7 +1307,7 @@ fn lower_in_with_cage_impl(
             slots,
             remaining,
             nodes,
-            None,
+            StackEnd::Render,
             evaluated_cage,
             warnings,
             partial_on_unsupported,
@@ -1402,19 +1324,93 @@ enum StackResult {
     Mesh(Mesh),
 }
 
+#[derive(Clone, Copy)]
+enum StackEnd {
+    Render,
+    Cage,
+    Before(u64),
+}
+
+/// Evaluate just the named modifier on the object's authored polygon cage.
+///
+/// Apply ignores the viewport toggle and does not bake earlier stages of the
+/// retained stack. The result may be empty, loose, or surface geometry.
+pub(crate) fn apply_modifier_cage(
+    file: &Blend<'_>,
+    object_old: u64,
+    modifier_old: u64,
+    prepare: impl FnOnce(&mut Mesh),
+) -> Result<Mesh> {
+    modifier_cage(file, object_old, modifier_old, false, prepare)
+}
+
+pub(crate) fn decimate_face_count(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<usize> {
+    Ok(modifier_cage(file, object_old, modifier_old, true, |_| {})?.face_count())
+}
+
+fn modifier_cage(
+    file: &Blend<'_>,
+    object_old: u64,
+    modifier_old: u64,
+    include_prefix: bool,
+    prepare: impl FnOnce(&mut Mesh),
+) -> Result<Mesh> {
+    let file = Blend::parse(file.as_bytes())?.with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+    let mut objects: Vec<_> = file.objects().collect();
+    let frame = nodes_mesh::saved_frame(&file)?;
+    super::animation::sample(&file, &mut objects, frame);
+    let object = objects.iter().find(|o| o.old == object_old).context("missing modifier owner")?;
+    let modifier = object.modifiers.iter().find(|m| m.old == modifier_old).context("modifier is not on the owner")?;
+    ensure!(!skip_in_stack(&modifier.kind), "modifier is not a mesh operation");
+    let mut source = file.mesh(object.data)?;
+    if include_prefix && file.get(source.old).is_some_and(|v| v.ptr("key") != 0) {
+        source.positions = super::shapes::positions(&file, &source, frame)?;
+        source.normals.clear();
+        source.custom_normals = None;
+    }
+    prepare(&mut source);
+    let worlds = objects.iter().map(|o| (o.old, glam::Mat4::from_cols_array_2d(&o.matrix_world))).collect();
+    let active = object.modifiers.iter().take_while(|m| m.old != modifier_old)
+        .filter(|m| include_prefix && modifier_visible(&file, m) && !skip_in_stack(&m.kind))
+        .chain(std::iter::once(modifier));
+    let sample = if active.clone().any(|m| matches!(m.kind.as_str(), "ARMATURE" | "HOOK" | "LATTICE" | "UV_WARP")) {
+        super::rigs::evaluate_pose(&file, std::path::Path::new("."), &objects, frame)
+    } else {
+        super::rigs::Sample::default()
+    };
+    let nodes = NodesContext::new(&objects, &sample.skins, &worlds, &sample.poses);
+    let slots = vec![[0; 16]; object.material_slots.len().max(1)];
+    let mut warnings = Vec::new();
+    nodes.active.borrow_mut().push(object.old);
+    match run_stack(
+        &file, object, &source, active, &slots, &mut 64_000_000,
+        &nodes, StackEnd::Cage, None, &mut warnings, false,
+    )? {
+        StackResult::Mesh(mut mesh) => {
+            ensure!(warnings.is_empty(), "modifier application warning: {}", warnings.join("; "));
+            stack_geometry::edges(&mut mesh)?;
+            mesh.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
+            Ok(mesh)
+        }
+        StackResult::Render(_) => unreachable!("polygon-only evaluation"),
+    }
+}
+
 pub(super) fn skip_in_stack(kind: &str) -> bool {
     matches!(kind, "COLLISION" | "PARTICLE_SYSTEM")
 }
 
 pub(super) fn particle_instances(
     file: &Blend<'_>,
+    dir: &std::path::Path,
     scene: &mut ba_scene_graph::Scene,
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &[Object],
     remaining: &mut usize,
     dupli_order: &mut std::collections::HashMap<u64, Vec<Id>>,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
-    particle_geometry::instances(file, scene, key, objects, remaining, dupli_order)
+    particle_geometry::instances(file, dir, scene, key, objects, remaining, dupli_order, warnings)
 }
 
 /// Evaluate the emitter mesh at the particle system modifier's position.
@@ -1455,7 +1451,7 @@ pub(super) fn emitter_mesh(
         &[],
         remaining,
         &nodes,
-        Some(modifier_old),
+        StackEnd::Before(modifier_old),
         None,
         &mut warnings,
         false,
@@ -1490,14 +1486,16 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
                 | "SHRINKWRAP"
                 | "DATA_TRANSFER"
                 | "VERTEX_WEIGHT_MIX"
-                | "WEIGHT_VG_MIX"
+                | "VERTEX_WEIGHT_EDIT"
+                | "VERTEX_WEIGHT_PROXIMITY"
+                | "HOOK"
         ) || cache_geometry::is_cache_modifier(kind)
     };
     let prefix: Vec<_> = object
         .modifiers
         .iter()
         .take_while(|m| m.old != modifier_old)
-        .filter(|m| m.show_render && !skip_in_stack(&m.kind))
+        .filter(|m| modifier_visible(&file, m) && !skip_in_stack(&m.kind))
         .filter(|m| use_modifier_stack || is_deform_only(&m.kind))
         .collect();
     if prefix.is_empty() {
@@ -1549,7 +1547,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
         &[],
         remaining,
         nodes,
-        Some(modifier_old),
+        StackEnd::Before(modifier_old),
         None,
         &mut warnings,
         false,
@@ -1580,10 +1578,6 @@ pub(super) fn target_mesh(
             .context("cached unsupported target mesh");
     }
     let result = (|| -> Result<Mesh> {
-        ensure!(
-            file.get(object_old).is_some_and(|v| v.ptr("id.lib") == 0),
-            "linked object info target"
-        );
         let object = nodes
             .objects
             .iter()
@@ -1603,7 +1597,7 @@ pub(super) fn target_mesh(
         if !object
             .modifiers
             .iter()
-            .any(|m| m.show_render && !skip_in_stack(&m.kind))
+            .any(|m| modifier_visible(&file, m) && !skip_in_stack(&m.kind))
         {
             return Ok(mesh);
         }
@@ -1654,10 +1648,6 @@ pub(super) fn target_geometry(
         !nodes.active.borrow().contains(&object_old),
         "cyclic object info dependency"
     );
-    ensure!(
-        file.libraries().next().is_none(),
-        "linked object info target"
-    );
     let object = nodes
         .objects
         .iter()
@@ -1698,7 +1688,7 @@ fn run_stack<'a>(
     slots: &[Id],
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
-    stop: Option<u64>,
+    end: StackEnd,
     mut evaluated_cage: Option<&mut Option<Mesh>>,
     warnings: &mut Vec<String>,
     partial_on_unsupported: bool,
@@ -1707,7 +1697,8 @@ fn run_stack<'a>(
     let has_nodes = active.iter().any(|m| m.kind == "NODES");
     let has_bevel = active.iter().any(|m| m.kind == "BEVEL");
     let mut enriched_source: Option<Mesh> = None;
-    if has_nodes
+    let has_polygon_kernel = active.iter().any(|m| stack_ops::lookup(&m.kind).is_some());
+    if (has_nodes || has_polygon_kernel)
         && !has_bevel
         && source.old != 0
         && !source.colors.iter().any(|c| c.name.starts_with(".ba_p"))
@@ -1715,37 +1706,59 @@ fn run_stack<'a>(
     {
         let mut extra_cols = Vec::new();
         for ga in gattrs {
-            if ga.name.starts_with('.') || ga.domain != ba_blend::mesh::MeshDomain::Point {
+            if !has_polygon_kernel && (ga.name.starts_with('.') || ga.domain != ba_blend::mesh::MeshDomain::Point) {
                 continue;
             }
+            let domain = ga.domain;
+            let size = match domain {
+                ba_blend::mesh::MeshDomain::Point => source.positions.len(),
+                ba_blend::mesh::MeshDomain::Edge => source.edges.len(),
+                ba_blend::mesh::MeshDomain::Face => source.face_count(),
+                ba_blend::mesh::MeshDomain::Corner => source.corner_verts.len(),
+                ba_blend::mesh::MeshDomain::Other => continue,
+            };
             match ga.values {
-                ba_blend::mesh::AttributeValues::Float(f) if f.len() == source.positions.len() => {
+                ba_blend::mesh::AttributeValues::Float(f) if f.len() == size => {
                     extra_cols.push(ba_blend::mesh::ColorAttribute {
                         name: format!(".ba_pf.{}", ga.name),
-                        domain: ba_blend::mesh::MeshDomain::Point,
+                        domain,
                         values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
                     });
                     if !source.colors.iter().any(|c| c.name == ga.name) {
                         extra_cols.push(ba_blend::mesh::ColorAttribute {
                             name: ga.name,
-                            domain: ba_blend::mesh::MeshDomain::Point,
+                            domain,
                             values: f.into_iter().map(|v| [v, v, v, 1.0]).collect(),
                         });
                     }
                 }
-                ba_blend::mesh::AttributeValues::Vector(v) if v.len() == source.positions.len() => {
+                ba_blend::mesh::AttributeValues::Vector(v) if v.len() == size => {
                     extra_cols.push(ba_blend::mesh::ColorAttribute {
                         name: format!(".ba_pv.{}", ga.name),
-                        domain: ba_blend::mesh::MeshDomain::Point,
+                        domain,
                         values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
                     });
                     if !source.colors.iter().any(|c| c.name == ga.name) {
                         extra_cols.push(ba_blend::mesh::ColorAttribute {
                             name: ga.name,
-                            domain: ba_blend::mesh::MeshDomain::Point,
+                            domain,
                             values: v.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
                         });
                     }
+                }
+                ba_blend::mesh::AttributeValues::Bool(values) if values.len() == size => {
+                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pb.{}", ga.name),
+                        domain,
+                        values: values.into_iter().map(|v| [if v { 1. } else { 0. }, 0., 0., 1.]).collect(),
+                    });
+                }
+                ba_blend::mesh::AttributeValues::Int(values) if values.len() == size => {
+                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pi.{}", ga.name),
+                        domain,
+                        values: values.into_iter().map(|v| [f32::from_bits(v as u32), 0., 0., 1.]).collect(),
+                    });
                 }
                 _ => {}
             }
@@ -1755,6 +1768,16 @@ fn run_stack<'a>(
             cloned.colors.extend(extra_cols);
             enriched_source = Some(cloned);
         }
+    }
+    if active.iter().skip(1).any(|m| {
+        m.kind == "HOOK" && file.get(m.old).is_some_and(|v| v.ptr("indexar") != 0)
+    }) {
+        let carrier = ba_blend::mesh::ColorAttribute {
+            name: stack_ops::ORIGINAL_POINT.into(),
+            domain: ba_blend::mesh::MeshDomain::Point,
+            values: (0..source.positions.len()).map(stack_ops::original_point).collect(),
+        };
+        enriched_source.get_or_insert_with(|| source.clone()).colors.push(carrier);
     }
     let source = enriched_source.as_ref().unwrap_or(source);
     let mut current: Option<Mesh> = None;
@@ -1776,7 +1799,7 @@ fn run_stack<'a>(
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
-        if stop == Some(m.old) {
+        if matches!(end, StackEnd::Before(old) if old == m.old) {
             let mesh = if stack.is_empty() {
                 current.take().unwrap_or_else(|| source.clone())
             } else {
@@ -1897,6 +1920,26 @@ fn run_stack<'a>(
                 stack.clear(); flushed_this_step = true;
                 return Ok(StepFlow::Continue);
             }
+        }
+        if let Some(kernel) = stack_ops::lookup(&m.kind) {
+            if !stack.is_empty() {
+                current = Some(evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?);
+                stack.clear();
+                flushed_this_step = true;
+                after_ordered = false;
+            }
+            let mesh = current.as_ref().unwrap_or(source);
+            let output = kernel(file, object, m, mesh, nodes, remaining, current.is_none())?;
+            if m.kind == "HOOK"
+                && let Some(mut geo) = carried
+                && geo.positions.len() == output.positions.len()
+            {
+                geo.positions.clone_from(&output.positions);
+                carry = Some(geo);
+            }
+            ordered_current = m.kind != "HOOK" || after_ordered || current.is_none();
+            current = Some(output);
+            return Ok(StepFlow::Continue);
         }
         // A topology planner has no provenance for custom split fans.
         // Edge Split remaps them; Weighted Normal replaces them.
@@ -2046,7 +2089,9 @@ fn run_stack<'a>(
                                     | "WARP"
                                     | "CURVE"
                                     | "VERTEX_WEIGHT_MIX"
-                                    | "WEIGHT_VG_MIX"
+                                    | "VERTEX_WEIGHT_EDIT"
+                                    | "VERTEX_WEIGHT_PROXIMITY"
+                                    | "HOOK"
                                     | "SIMPLE_DEFORM"
                             )
                         });
@@ -2138,7 +2183,7 @@ fn run_stack<'a>(
                 return Ok(StepFlow::Continue);
             }
             let output = stage.evaluate(mesh, render, remaining)?;
-            if active.peek().is_none() {
+            if active.peek().is_none() && matches!(end, StackEnd::Render) {
                 // The subdivision planner has already checked its 3M
                 // corner limit. Stream the final cage straight to BSG1.
                 store_cage(&mut evaluated_cage, &output);
@@ -2283,16 +2328,22 @@ fn run_stack<'a>(
             };
             // The attribute-carrying interpreter follows Blender's element
             // order; graphs outside it fall to the constant-chain decoder.
-            if !unweighted
-                && trusted
-                && let Some(Ok(geo)) =
+            let mut first_error = None;
+            if !unweighted && trusted
+                && let Some(result) =
                     nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
-                && let Ok(generated) = nodes_mesh::lower(file, &geo, object, mesh)
             {
-                current = Some(generated);
-                ordered_current = true;
-                carry = Some(geo);
-                return Ok(StepFlow::Continue);
+                match result.and_then(|geo| {
+                    nodes_mesh::lower(file, &geo, object, mesh).map(|mesh| (mesh, geo))
+                }) {
+                    Ok((generated, geo)) => {
+                        current = Some(generated);
+                        ordered_current = true;
+                        carry = Some(geo);
+                        return Ok(StepFlow::Continue);
+                    }
+                    Err(error) => first_error = Some(error),
+                }
             }
             if let Some(generated) =
                 surface_geometry::evaluate(file, object, m.old, mesh, remaining)
@@ -2302,20 +2353,29 @@ fn run_stack<'a>(
             }
             if let Some(generated) = nodes_geometry::evaluate(file, object, m.old, mesh, remaining)
             {
-                current = Some(generated?);
-                return Ok(StepFlow::Continue);
+                match generated {
+                    Ok(generated) => {
+                        current = Some(generated);
+                        return Ok(StepFlow::Continue);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
-            ensure!(
-                index == 0 && active.peek().is_none(),
-                "unsupported geometry nodes stack"
-            );
-            let (mut generated, material) = node_curve::evaluate(file, m.old, remaining)
-                .context("unsupported geometry nodes")?;
-            let slot = object
-                .material_slots
-                .iter()
-                .position(|s| s.material == material)
-                .context("missing generated material")?;
+            if index != 0 || active.peek().is_some() {
+                return Err(first_error.unwrap_or_else(|| anyhow::anyhow!(
+                    "unsupported geometry nodes stack"
+                )));
+            }
+            let (mut generated, slot) = node_curve::evaluate(file, m.old, remaining)
+                .context("unsupported geometry nodes")
+                .and_then(|(mesh, material)| {
+                    let slot = object.material_slots.iter().position(|s| s.material == material)
+                        .context("missing generated material")?;
+                    Ok((mesh, slot))
+                })
+                .map_err(|error| first_error.unwrap_or(error))?;
             generated.material_indices = vec![slot as i32; generated.face_count()];
             current = Some(generated);
             return Ok(StepFlow::Continue);
@@ -2361,16 +2421,6 @@ fn run_stack<'a>(
             stack.clear(); flushed_this_step = true;
         }
         let mesh = current.as_ref().unwrap_or(source);
-        if m.kind == "TRIANGULATE" {
-            let v = file.get(m.old).context("missing triangulate")?;
-            ensure!(v.int("flag") & 2 == 0, "keep custom normals");
-            stack.push(Step::Triangulate {
-                min: v.int("min_vertices").max(4) as usize,
-                quad: v.int("quad_method"),
-                ngon: v.int("ngon_method"),
-            });
-            return Ok(StepFlow::Continue);
-        }
         if m.kind == "BOOLEAN" {
             let operand =
                 boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
@@ -2565,7 +2615,8 @@ fn run_stack<'a>(
                 stack.push(Step::SubdivisionUv(
                     op,
                     quality.clamp(1, 10) as u32,
-                    uv_smooth,
+                    uv_smooth | (u8::from(raw.int("flags") & 16 != 0) * alembic_subd::USE_CREASES)
+                        | (u8::from(raw.int("boundary_smooth") == 1) * alembic_subd::PRESERVE_BOUNDARY_CORNERS),
                 ));
                 ordered_current = after_ordered;
                 // A following Mirror compacts the source and copy in
@@ -2614,6 +2665,14 @@ fn run_stack<'a>(
                 ));
             }
         }
+    }
+    if matches!(end, StackEnd::Cage) {
+        let mesh = if stack.is_empty() {
+            current.unwrap_or_else(|| source.clone())
+        } else {
+            evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
+        };
+        return Ok(StackResult::Mesh(mesh));
     }
     if stack.is_empty()
         && let Some(mesh) = current
@@ -2775,6 +2834,7 @@ fn lower_cage(mesh: &Mesh, slots: &[Id]) -> Result<RenderMesh> {
 fn store_cage(evaluated: &mut Option<&mut Option<Mesh>>, mesh: &Mesh) {
     if let Some(out) = evaluated {
         let mut cage = mesh.clone();
+        cage.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
         let _ = stack_geometry::edges(&mut cage);
         **out = Some(cage);
     }
@@ -2899,6 +2959,14 @@ fn compact_polygon_domain(mesh: &mut Mesh) -> Option<()> {
 }
 
 fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
+    if mesh.corner_verts.is_empty() && mesh.edges.is_empty()
+        && stack.iter().all(|s| matches!(s,
+            Step::Subdivision(..) | Step::SubdivisionUv(..) | Step::Geometry(Modifier::Subsurf(_), _)
+        ))
+    {
+        charge(remaining, mesh.positions.len())?;
+        return Ok(mesh.clone());
+    }
     if mesh.corner_verts.is_empty()
         && (mesh.positions.is_empty()
             || stack.iter().all(|s| {
@@ -2976,6 +3044,30 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parity_modifiers_geometry_nodes_report_the_first_decoder_error() -> anyhow::Result<()> {
+        use crate::dom::{Kind, NativeEngine, ResetSpec};
+
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let tree = engine.create_node_group("Unsupported graph", "GeometryNodeTree")?;
+        engine.tree_interface_new_socket(tree, "Geometry", "OUTPUT", "NodeSocketGeometry", "")?;
+        let unknown = engine.create_node(tree, "GeometryNodeVolumeToMesh", "Volume to Mesh")?;
+        let geometry = engine.create_output_socket(unknown, "NodeSocketGeometry", "Mesh", "Mesh")?;
+        let output = engine.create_node(tree, "NodeGroupOutput", "Group Output")?;
+        let target = engine.create_input_socket(output, "NodeSocketGeometry", "Geometry", "Geometry")?;
+        engine.create_link(tree, unknown, geometry, output, target)?;
+        let modifier = engine.create_modifier(cube, "NODES", "Nodes")?;
+        engine.set_ptr(modifier, "node_group", Some(tree))?;
+        engine.depsgraph_update()?;
+
+        assert!(engine.warnings().iter().any(|warning| {
+            warning.contains("'Nodes' (NODES)") && warning.contains("unsupported node GeometryNodeVolumeToMesh")
+        }), "{:?}", engine.warnings());
+        Ok(())
+    }
+
     use super::*;
 
     #[test]
@@ -3117,26 +3209,16 @@ mod tests {
             uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into(),
             ..Mesh::default()
         };
-        let steps = [
-            Step::Triangulate {
-                min: 4,
-                quad: 3,
-                ngon: 0,
-            },
-            Step::Geometry(
-                Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
-                    levels: 1,
-                    simple: true,
-                }),
-                None,
-            ),
-        ];
-        let mut budget = 29;
-        assert!(polygon_mesh(&mesh, &steps, &mut budget).is_err());
-        assert_eq!(budget, 19);
-        let mut budget = 34;
+        let mut budget = 100;
+        let mesh = stack_ops::triangulate::construct(&mesh, 4, 3, 0, false, &mut budget)?;
+        let steps = [Step::Geometry(
+            Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
+                levels: 1,
+                simple: true,
+            }),
+            None,
+        )];
         let output = polygon_mesh(&mesh, &steps, &mut budget)?;
-        assert_eq!(budget, 0);
         assert_eq!(output.face_count(), 6);
         assert_eq!(output.material_indices, [3; 6]);
         assert_eq!(output.sharp_face, [true; 6]);

@@ -118,6 +118,8 @@ pub struct Mesh {
     pub sharp_face: Vec<bool>,
     /// Per-edge sharp flag.
     pub sharp_edge: Vec<bool>,
+    pub crease_edges: Vec<f32>,
+    pub crease_vertices: Vec<f32>,
     /// Vertex-group names in group-index order.
     pub vertex_groups: Vec<String>,
     /// Per-vertex `(group index, weight)` pairs, in stored order.
@@ -132,6 +134,28 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    pub fn decode_corner_normals(&mut self) -> Result<()> {
+        split::resolve(self)
+    }
+
+    pub fn auto_corner_normals(&self) -> Result<Vec<[f32; 3]>> {
+        let mut normals = vec![[0.; 3]; self.corner_verts.len()];
+        split::visit_fans(self, |fan, _, n, _, _, _| {
+            for &i in fan {
+                normals[i] = n;
+            }
+        })?;
+        Ok(normals)
+    }
+
+    pub fn encode_corner_normals(
+        &self,
+        input: &[[f32; 3]],
+        from_vertices: bool,
+    ) -> Result<(Vec<[i16; 2]>, Vec<bool>)> {
+        split::encode_normals(self, input, from_vertices)
+    }
+
     /// Coordinates of a named UV/float2 layer.
     #[must_use]
     pub fn uv_map(&self, name: &str) -> Option<&Float2Attribute> {
@@ -453,6 +477,8 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let material_indices = extract_material_indices(&attrs, raw_faces_count)?;
     let sharp_face = extract_sharp_faces(&attrs, raw_faces_count)?;
     let sharp_edge = extract_sharp_edges(&attrs, edges.len())?;
+    let crease_edges = extract_crease(&attrs, "crease_edge", 1, edges.len())?;
+    let crease_vertices = extract_crease(&attrs, "crease_vert", 0, positions.len())?;
 
     let mut float2_attributes: Vec<Float2Attribute> = Vec::new();
     for attr in &attrs {
@@ -539,6 +565,8 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         material_indices,
         sharp_face,
         sharp_edge,
+        crease_edges,
+        crease_vertices,
         vertex_groups,
         weights,
         normals,
@@ -748,6 +776,13 @@ fn extract_sharp_edges(attrs: &[RawAttr<'_>], edges: usize) -> Result<Vec<bool>>
         });
     }
     filled_vec(false, edges)
+}
+
+fn extract_crease(attrs: &[RawAttr<'_>], name: &str, domain: i8, count: usize) -> Result<Vec<f32>> {
+    if let Some(attr) = attrs.iter().find(|a| a.name == name && a.domain == domain && a.data_type == DT_FLOAT) {
+        return decode_attr(attr, Some(count), |bytes| f32_at(bytes, 0));
+    }
+    Ok(Vec::new())
 }
 
 fn extract_colors(
@@ -999,7 +1034,7 @@ fn corner_angle(dot: f32) -> f32 {
 
 /// Accumulate once per corner, avoiding a per-vertex adjacency allocation
 /// and quadratic searches for high-valence vertices and large polygons.
-pub(crate) fn vertex_normals(
+pub fn vertex_normals(
     positions: &[[f32; 3]],
     corners: &[i32],
     offsets: &[i32],
@@ -1043,7 +1078,7 @@ pub(crate) fn vertex_normals(
     Ok(sums)
 }
 
-pub(crate) fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {
+pub fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {
     let mut n = [0.; 3];
     let mut a = position_at(positions, verts[verts.len() - 1])?;
     for &v in verts {

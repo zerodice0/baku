@@ -148,8 +148,9 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
                     s.ends_with(".bsg1") || s.to_ascii_lowercase().ends_with(".blend")
                 })
         }
-        EvaluatedScene => p["rig"] == true,
-        CyclesJob => {
+        // A still has an in-process full pipeline even when the live worker
+        // cannot serve its preset, compositor, or output options.
+        CyclesJob if request.cmd != "render.frame" => {
             (!p["engine"].is_null() && p["engine"] != "CYCLES")
                 || (!p["preset"].is_null() && p["preset"] != "scene")
                 || p["compositor"] == true
@@ -212,8 +213,7 @@ mod tests {
                 NativeDocument,
             ),
             ("session.info", json!({"digest":true}), Lifecycle),
-            ("scene.lint", json!({"rig":true}), EvaluatedScene),
-            ("render.frame", json!({"engine":"BLENDER_EEVEE"}), CyclesJob),
+            ("render.sequence", json!({"engine":"BLENDER_EEVEE"}), CyclesJob),
             ("mesh.bmesh_ops", json!({}), BlenderEdit),
         ] {
             let req = Request::new(name, params);
@@ -227,7 +227,7 @@ mod tests {
                 Ok(Route::CompilerFallback { reason })
             );
         }
-        let req = Request::new("render.frame", json!({"engine":"CYCLES"}));
+        let req = Request::new("render.frame", json!({"engine":"CYCLES","reference":"target.png"}));
         assert_eq!(
             classify(&req, &Capabilities::default()),
             Ok(Route::CompilerFallback { reason: CyclesJob })

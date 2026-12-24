@@ -14,9 +14,13 @@
 //!   pipeline compression of the private staging files with subsequent frames.
 
 mod bloom;
+mod compositor;
 mod denoise;
 mod isolate;
 pub mod metal_watchdog;
+mod passes;
+mod vse;
+mod freestyle;
 mod pipeline;
 pub(super) mod views;
 pub mod window;
@@ -71,7 +75,7 @@ const SAMPLES_MAX: i32 = 16_777_216;
 const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
 /// render.frame's formats: PNG and JPEG are read back for stats and the preview; OPEN_EXR keeps
 /// linear float data, its stats and preview come from the render result it was written from.
-const ALLOWED_FORMATS: &[&str] = &["PNG", "JPEG", "OPEN_EXR"];
+const ALLOWED_FORMATS: &[&str] = &["PNG", "JPEG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"];
 const PREVIEW_MODES: &[&str] = &["workbench", "wireframe", "eevee_fast", "eevee_full"];
 /// Render-call simplify_subdiv that turns Simplify off for the call (eevee_full); -1 keeps the
 /// scene's own Simplify settings and >= 0 turns it on at that subdivision level.
@@ -108,6 +112,7 @@ fn cancelled_render() -> CommandError {
 /// Append the engine's current lowering warnings (including cache and Python script
 /// warnings), keeping each distinct message once.
 fn extend_engine_warnings(engine: &NativeEngine, warnings: &mut Vec<String>) {
+    passes::append_warnings(warnings);
     for warning in engine.warnings() {
         if !warnings.iter().any(|seen| seen == warning) {
             warnings.push(warning.clone());
@@ -248,7 +253,9 @@ fn discover_cycles_worker() -> Result<PathBuf, CommandError> {
 }
 
 fn ensure_render_device(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandError> {
-    admit_render(eng, engine)?;
+    if !vse::enabled(eng) {
+        admit_render(eng, engine)?;
+    }
     crate::phases::start();
     Ok(())
 }
@@ -1134,11 +1141,9 @@ impl Drop for CameraOverride {
     }
 }
 
-struct CpuCompositor;
-impl CpuCompositor {
-    fn apply(_eng: &NativeEngine, _engine: Option<&str>) -> Result<Option<Self>, CommandError> {
-        Ok(None)
-    }
+/// Whether the native-session fast path must use the full frame pipeline.
+pub fn requires_full_frame_pipeline(engine: &NativeEngine) -> bool {
+    passes::requires_full_pipeline(engine)
 }
 
 struct DeviceOverride {
@@ -1262,17 +1267,12 @@ fn activate_cycles_gpu_device(eng: &mut NativeEngine) -> Result<String, CommandE
 }
 
 fn first_scene_camera(eng: &NativeEngine) -> Result<Option<String>, CommandError> {
-    let mut names = Vec::new();
-    for handle in eng.items(Kind::Object) {
-        let Ok(v) = eng.value(handle) else { continue };
-        if matches!(
-            ObjectType::from_raw(v.int("type") as i16),
-            ObjectType::Camera
-        ) {
-            names.push(v.id_name().to_owned());
-        }
-    }
-    Ok(names.into_iter().min())
+    let scene = eng.active_scene().map_err(map_err)?;
+    let objects = eng.collection_items(scene, "objects").map_err(map_err)?;
+    Ok(objects.into_iter().filter_map(|h| {
+        let v = eng.value(h).ok()?;
+        (ObjectType::from_raw(v.int("type") as i16) == ObjectType::Camera).then(|| v.id_name())
+    }).min().map(str::to_owned))
 }
 
 fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
@@ -1478,6 +1478,26 @@ fn native_render_one_with(
     device_override: Option<&str>,
     restore_frame: bool,
 ) -> Result<RenderOutput, CommandError> {
+    native_render_products(
+        eng, engine, frame, width, height, percentage, samples, simplify_subdiv,
+        device_override, restore_frame, false,
+    ).map(|products| products.image)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_render_products(
+    eng: &mut NativeEngine,
+    engine: Option<&str>,
+    frame: Option<i32>,
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    device_override: Option<&str>,
+    restore_frame: bool,
+    export: bool,
+) -> Result<passes::Products, CommandError> {
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
@@ -1504,16 +1524,26 @@ fn native_render_one_with(
         None
     };
     let target_frame = frame.unwrap_or_else(|| eng.frame());
+    if vse::enabled(eng) {
+        if !restore_frame && eng.frame() != target_frame {
+            eng.frame_set_for_render(target_frame).map_err(render_err)?;
+        }
+        let mut products = vse::render(eng, target_frame, w, h, samples, device_override, export)?;
+        if let Some(rect) = crop_rect {
+            products.image = crop_render_output(products.image, rect)?;
+        }
+        return Ok(products);
+    }
     let changed_frame = eng.frame() != target_frame;
     let mut frame_cp = if changed_frame && restore_frame {
         let cp = eng.checkpoint();
-        eng.frame_set(target_frame).map_err(render_err)?;
+        eng.frame_set_for_render(target_frame).map_err(render_err)?;
         Some(cp)
     } else {
         None
     };
     if changed_frame && !restore_frame {
-        eng.frame_set(target_frame).map_err(render_err)?;
+        eng.frame_set_for_render(target_frame).map_err(render_err)?;
     }
     // Apply per-call `simplify_subdiv` override matching Blender 5.3:
     // >= 0 forces Simplify on with `simplify_subdivision_render = simplify_subdiv`;
@@ -1560,7 +1590,36 @@ fn native_render_one_with(
         }
     }
     let (display_view, wb_active) = scene_display_view(eng);
-    let outcome = if effective == "BLENDER_WORKBENCH" {
+    let outcome = (|| {
+    let config = if effective == "BLENDER_WORKBENCH" {
+        None
+    } else {
+        let worker = discover_cycles_worker()?;
+        let spp = if samples > 0 {
+            samples as u32
+        } else if effective == "BLENDER_EEVEE" {
+            rna_i32(eng, "scene.eevee.taa_render_samples").filter(|n| *n > 0).unwrap_or(16) as u32
+        } else {
+            let scene = eng.active_scene().map_err(render_err)?;
+            eng.render_cycles_samples(scene).map_err(render_err)?
+        };
+        let backend = device_override.map(str::to_owned).unwrap_or_else(|| effective_cycles_backend(eng));
+        let denoise = effective_denoise(eng);
+        if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
+            render_console::note_cycles_denoiser_fallback();
+        }
+        Some(LiveConfig::new(worker, w, h, vec![spp.clamp(1, 16_777_216)])
+            .with_device(backend)
+            .with_denoise(denoise))
+    };
+    let result = passes::render(eng, config.as_ref(), [w, h], CYCLES_RENDER_TIMEOUT, export, |eng| {
+        if let Some(config) = &config {
+            let token = eng.cancel_token();
+            super::jobs::install_render_cancel(move || token.cancel());
+            return eng
+                .render_cycles_output_cancellable(config.clone(), CYCLES_RENDER_TIMEOUT, super::jobs::cancel_check(), |_| {})
+                .map_err(render_err);
+        }
         let preset = if WIREFRAME_MODE.get() {
             preview_raster::Preset::Wireframe
         } else {
@@ -1579,70 +1638,36 @@ fn native_render_one_with(
             ..Default::default()
         };
         eng.render_preview_output(settings).map_err(render_err)
-    } else {
-        let worker = discover_cycles_worker()?;
-        let spp = if samples > 0 {
-            samples as u32
-        } else if effective == "BLENDER_EEVEE" {
-            rna_i32(eng, "scene.eevee.taa_render_samples")
-                .filter(|n| *n > 0)
-                .unwrap_or(16) as u32
-        } else {
-            rna_i32(eng, "scene.cycles.samples")
-                .filter(|n| *n > 0)
-                .unwrap_or(64) as u32
-        };
-        let spp = spp.clamp(1, 16_777_216);
-        let backend = device_override
-            .map(str::to_owned)
-            .unwrap_or_else(|| effective_cycles_backend(eng));
-        let denoise = effective_denoise(eng);
-        if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
-            render_console::note_cycles_denoiser_fallback();
-        }
-        let config = LiveConfig::new(worker, w, h, vec![spp])
-            .with_device(backend.clone())
-            .with_denoise(denoise);
-        let token = eng.cancel_token();
-        super::jobs::install_render_cancel(move || token.cancel());
-        let cancel_check = super::jobs::cancel_check();
-        let res = eng
-            .render_cycles_output_cancellable(config, CYCLES_RENDER_TIMEOUT, cancel_check, |_| {})
-            .map_err(render_err);
-        if res.is_ok() && backend != "CPU" {
-            KERNELS_READY.store(true, Ordering::Release);
-        }
-        res
-    };
+    });
+    if result.is_ok() && config.as_ref().is_some_and(|c| c.device != "CPU") {
+        KERNELS_READY.store(true, Ordering::Release);
+    }
+    result
+    })();
     if let Some(cp) = frame_cp {
         let _ = eng.restore(&cp);
     }
-    let mut outcome = match (outcome, crop_rect) {
-        (Ok(out), Some(rect)) => crop_render_output(out, rect),
-        (other, _) => other,
-    };
-    if let Ok(out) = &mut outcome {
-        if bloom::is_active() {
-            bloom::process(out, &display_view);
-        } else if wb_active && out.linear.len() == (out.width as usize) * (out.height as usize) {
-            let mut flat: Vec<f32> = Vec::with_capacity(out.linear.len() * 4);
-            for px in &out.linear {
-                flat.extend_from_slice(px);
-            }
-            display_view.apply_rgba(&mut flat, true);
-            for (i, px) in flat.as_chunks::<4>().0.iter().enumerate() {
-                for ch in 0..4 {
-                    let v = px[ch];
-                    out.rgba[i * 4 + ch] = if v.is_nan() {
-                        0
-                    } else {
-                        (v.clamp(0.0, 1.0) * 255.0).round() as u8
-                    };
-                }
-            }
-        }
+    let mut products = outcome?;
+    let out = &mut products.image;
+    if bloom::is_active() {
+        bloom::process(out, &display_view);
+    } else if (out.rgba.is_empty() || wb_active) && out.linear.len() == out.pixel_count() {
+        display_linear(out, &display_view);
     }
-    outcome
+    if let Some(rect) = crop_rect {
+        products.image = crop_render_output(products.image, rect)?;
+    }
+    passes::note_layers(&products.layers);
+    Ok(products)
+}
+
+fn display_linear(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView) {
+    let mut flat = out.linear.as_flattened().to_vec();
+    view.apply_rgba(&mut flat, true);
+    out.rgba.clear();
+    out.rgba.extend(flat.into_iter().map(|v| if v.is_nan() { 0 } else {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }));
 }
 
 fn crop_render_output(
@@ -1723,7 +1748,6 @@ fn srgb_to_linear(u: u8) -> f32 {
     }
 }
 
-type ExrLayerPass = (String, Vec<(String, Vec<f32>)>);
 
 struct EncodeSettings<'a> {
     format: &'a str,
@@ -1737,7 +1761,6 @@ struct EncodeSettings<'a> {
     /// inside full-canvas `displayWindow = [0, 0, out.width-1, out.height-1]`.
     uncropped_exr_border: Option<[u32; 4]>,
     display_view: &'a ba_imaging::view::DisplayView,
-    extra_exr_passes: &'a [ExrLayerPass],
 }
 
 fn slice_linear_rect(
@@ -1750,16 +1773,6 @@ fn slice_linear_rect(
     for row in y as usize..(y + ch) as usize {
         let start = row * fw + x as usize;
         out.extend_from_slice(&linear[start..start + cw as usize]);
-    }
-    out
-}
-
-fn slice_scalar_rect(vals: &[f32], full_w: u32, [x, y, cw, ch]: [u32; 4]) -> Vec<f32> {
-    let fw = full_w as usize;
-    let mut out = Vec::with_capacity((cw as usize) * (ch as usize));
-    for row in y as usize..(y + ch) as usize {
-        let start = row * fw + x as usize;
-        out.extend_from_slice(&vals[start..start + cw as usize]);
     }
     out
 }
@@ -1867,7 +1880,7 @@ fn encode_render_output(
             .map_err(|e| io_err(format!("JPEG encode: {e}"), ""))?;
             Ok(buf)
         }
-        "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => {
+        "OPEN_EXR" => {
             let full_linear: Vec<[f32; 4]> = if out.linear.len() == count {
                 out.linear.clone()
             } else {
@@ -1903,74 +1916,10 @@ fn encode_render_output(
             } else {
                 (ba_imaging::ExrWindow::full(w, h), full_linear)
             };
-            if settings.format == "OPEN_EXR_MULTILAYER" || !settings.extra_exr_passes.is_empty() {
-                let mut combined_channels: Vec<(&str, Vec<f32>)> = Vec::new();
-                match exr_channels {
-                    ba_imaging::ExrChannels::Grey => {
-                        combined_channels.push((
-                            "Y",
-                            cropped_linear
-                                .iter()
-                                .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2])
-                                .collect(),
-                        ));
-                    }
-                    ba_imaging::ExrChannels::Rgb => {
-                        combined_channels
-                            .push(("R", cropped_linear.iter().map(|p| p[0]).collect()));
-                        combined_channels
-                            .push(("G", cropped_linear.iter().map(|p| p[1]).collect()));
-                        combined_channels
-                            .push(("B", cropped_linear.iter().map(|p| p[2]).collect()));
-                    }
-                    ba_imaging::ExrChannels::Rgba => {
-                        combined_channels
-                            .push(("R", cropped_linear.iter().map(|p| p[0]).collect()));
-                        combined_channels
-                            .push(("G", cropped_linear.iter().map(|p| p[1]).collect()));
-                        combined_channels
-                            .push(("B", cropped_linear.iter().map(|p| p[2]).collect()));
-                        combined_channels
-                            .push(("A", cropped_linear.iter().map(|p| p[3]).collect()));
-                    }
-                }
-                let mut passes: Vec<ba_imaging::ExrPass<'_>> =
-                    Vec::with_capacity(1 + settings.extra_exr_passes.len());
-                passes.push(ba_imaging::ExrPass {
-                    name: "ViewLayer.Combined",
-                    channels: combined_channels,
-                });
-                for (layer_name, chans) in settings.extra_exr_passes {
-                    let sliced: Vec<(&str, Vec<f32>)> = chans
-                        .iter()
-                        .map(|(ch, vals)| {
-                            let data = if let Some(rect) = settings.uncropped_exr_border {
-                                slice_scalar_rect(vals, w, rect)
-                            } else {
-                                vals.clone()
-                            };
-                            (ch.as_str(), data)
-                        })
-                        .collect();
-                    passes.push(ba_imaging::ExrPass {
-                        name: layer_name.as_str(),
-                        channels: sliced,
-                    });
-                }
-                ba_imaging::encode_exr_multilayer(&passes, depth, codec, window)
-                    .map_err(|e| io_err(format!("EXR encode: {e}"), ""))
-            } else {
-                ba_imaging::encode_exr_single(
-                    &cropped_linear,
-                    ba_imaging::ExrOptions {
-                        depth,
-                        channels: exr_channels,
-                        codec,
-                        window,
-                    },
-                )
-                .map_err(|e| io_err(format!("EXR encode: {e}"), ""))
-            }
+            ba_imaging::encode_exr_single(
+                &cropped_linear,
+                ba_imaging::ExrOptions { depth, channels: exr_channels, codec, window },
+            ).map_err(|e| io_err(format!("EXR encode: {e}"), ""))
         }
         other => Err(invalid(
             format!("Unsupported file_format '{other}'"),
@@ -1979,48 +1928,6 @@ fn encode_render_output(
     }
 }
 
-/// Inspect the active ViewLayer's `passflag` for non-Combined AOV passes.
-fn active_view_layer_aov_passes(eng: &NativeEngine) -> (String, Vec<(&'static str, &'static str)>) {
-    let Ok(scene) = eng.active_scene() else {
-        return ("ViewLayer".to_owned(), Vec::new());
-    };
-    let Ok(sc) = eng.value(scene) else {
-        return ("ViewLayer".to_owned(), Vec::new());
-    };
-    let Some(vl) = sc.list("view_layers").next() else {
-        return ("ViewLayer".to_owned(), Vec::new());
-    };
-    let vl_name = {
-        let s = vl.string("name");
-        if s.is_empty() {
-            "ViewLayer".to_owned()
-        } else {
-            s.to_owned()
-        }
-    };
-    let passflag = vl.int("passflag");
-    let mut passes = Vec::new();
-    // Blender SCE_PASS_* bitmasks (DNA_scene_enums.h):
-    if passflag & (1 << 1) != 0 {
-        passes.push(("depth", "Depth"));
-    }
-    if passflag & (1 << 8) != 0 {
-        passes.push(("normal", "Normal"));
-    }
-    if passflag & (1 << 11) != 0 {
-        passes.push(("emission", "Emit"));
-    }
-    if passflag & (1 << 16) != 0 {
-        passes.push(("diffuse_direct", "DiffDir"));
-    }
-    if passflag & (1 << 18) != 0 {
-        passes.push(("albedo", "DiffCol"));
-    }
-    if passflag & (1 << 19) != 0 {
-        passes.push(("glossy_direct", "GlossDir"));
-    }
-    (vl_name, passes)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn render_frame_raw(
@@ -2070,122 +1977,38 @@ fn render_frame_raw(
         None
     };
     let (display_view, _) = scene_display_view(eng);
-    let out = denoise::render(eng, engine, |eng| {
-        native_render_one_with(
-            eng,
-            engine,
-            Some(frame),
-            width,
-            height,
-            percentage,
-            samples,
-            simplify_subdiv,
-            None,
-            true,
+    let multilayer = format == "OPEN_EXR_MULTILAYER";
+    let products = denoise::render(eng, engine, |eng| {
+        native_render_products(
+            eng, engine, Some(frame), width, height, percentage, samples, simplify_subdiv,
+            None, true, multilayer,
         )
     })?;
-    let mut extra_exr_passes: Vec<ExrLayerPass> = Vec::new();
-    if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
-        let (vl_name, requested) = active_view_layer_aov_passes(eng);
-        let pixel_count = (out.width as usize) * (out.height as usize);
-        if !requested.is_empty() {
-            if out.engine != "CYCLES" {
-                if requested.iter().any(|(aov, _)| *aov == "depth")
-                    && out.depth.len() == pixel_count
-                {
-                    extra_exr_passes.push((
-                        format!("{vl_name}.Depth"),
-                        vec![("Z".to_owned(), out.depth.clone())],
-                    ));
-                }
-            } else {
-                let worker = discover_cycles_worker()?;
-                let aov_names: Vec<&str> = requested.iter().map(|(aov, _)| *aov).collect();
-                let backend = effective_cycles_backend(eng);
-                let denoise = effective_denoise(eng);
-                let spp = if samples > 0 {
-                    samples as u32
-                } else {
-                    rna_i32(eng, "scene.cycles.samples")
-                        .filter(|n| *n > 0)
-                        .unwrap_or(64) as u32
-                };
-                let aov_bytes = eng
-                    .render_cycles_aov_exr(
-                        &worker,
-                        w,
-                        h,
-                        spp.clamp(1, 16_777_216),
-                        &backend,
-                        denoise,
-                        &aov_names,
-                    )
-                    .map_err(render_err)?;
-                let img = {
-                    use exr::prelude::{ReadChannels, ReadLayers};
-                    exr::prelude::read()
-                        .no_deep_data()
-                        .largest_resolution_level()
-                        .all_channels()
-                        .first_valid_layer()
-                        .all_attributes()
-                        .from_buffered(std::io::Cursor::new(&aov_bytes))
-                        .map_err(|e| io_err(format!("AOV EXR decode: {e}"), ""))?
-                };
-                let mut by_pass: std::collections::BTreeMap<String, Vec<(String, Vec<f32>)>> =
-                    std::collections::BTreeMap::new();
-                for ch in &img.layer_data.channel_data.list {
-                    let full = ch.name.to_string();
-                    let vals: Vec<f32> = ch.sample_data.values_as_f32().collect();
-                    let full_vals = if crop
-                        && let Some(bounds) = window::border(eng)
-                        && let Ok(rect) = window::render_window([w, h], bounds)
-                        && rect != [0, 0, w, h]
-                    {
-                        slice_scalar_rect(&vals, w, rect)
-                    } else {
-                        vals
-                    };
-                    if full_vals.len() != pixel_count {
-                        continue;
-                    }
-                    if let Some((prefix, suffix)) = full.split_once('.') {
-                        if let Some((_, layer_label)) =
-                            requested.iter().find(|(aov, _)| *aov == prefix)
-                        {
-                            by_pass
-                                .entry(format!("{vl_name}.{layer_label}"))
-                                .or_default()
-                                .push((suffix.to_owned(), full_vals));
-                        }
-                    } else if let Some((_, layer_label)) =
-                        requested.iter().find(|(aov, _)| *aov == full)
-                    {
-                        let ch_name = if full == "depth" { "Z" } else { "V" };
-                        by_pass
-                            .entry(format!("{vl_name}.{layer_label}"))
-                            .or_default()
-                            .push((ch_name.to_owned(), full_vals));
-                    }
-                }
-                extra_exr_passes.extend(by_pass);
-            }
-        }
-    }
-    let bytes = encode_render_output(
-        &out,
-        &EncodeSettings {
-            format: &format,
-            color_mode: &color_mode,
-            color_depth: &color_depth,
-            jpeg_quality: quality,
-            png_compression: compression,
-            exr_codec: &exr_codec,
-            uncropped_exr_border,
-            display_view: &display_view,
-            extra_exr_passes: &extra_exr_passes,
-        },
-    )?;
+    let out = products.image;
+    let bytes = if multilayer {
+        let cropped_window = if crop {
+            window::border(eng).map(|bounds| window::render_window([w, h], bounds))
+                .transpose().map_err(|err| io_err(format!("Invalid EXR crop: {err}"), ""))?
+        } else { None };
+        let codec = ba_imaging::ExrCodec::parse(&exr_codec)
+            .map_err(|err| io_err(format!("EXR encode: {err}"), ""))?;
+        passes::encode_exr(products.exr_passes, [w, h], cropped_window, uncropped_exr_border,
+            ba_imaging::ExrDepth::from_color_depth(&color_depth), codec)?
+    } else {
+        encode_render_output(
+            &out,
+            &EncodeSettings {
+                format: &format,
+                color_mode: &color_mode,
+                color_depth: &color_depth,
+                jpeg_quality: quality,
+                png_compression: compression,
+                exr_codec: &exr_codec,
+                uncropped_exr_border,
+                display_view: &display_view,
+            },
+        )?
+    };
     write_bytes(path, &bytes)?;
     LAST_DISPLAY_RGBA.with(|slot| {
         *slot.borrow_mut() = Some((out.rgba, out.width, out.height));
@@ -2228,6 +2051,7 @@ fn render_sequence_run_with(
     let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
     let (display_view, _) = scene_display_view(eng);
     let pipeline_size = (uncached
+        && !vse::enabled(eng)
         && frames.len() > 1
         && frames.first().copied().unwrap_or(-1) >= 0
         && eng.gpu_enabled())
@@ -2269,7 +2093,6 @@ fn render_sequence_run_with(
                     exr_codec: "ZIP",
                     uncropped_exr_border: None,
                     display_view: &display_view,
-                    extra_exr_passes: &[],
                 },
             )?;
             write_bytes(&frame_png_path(stage, frame), &png)?;
@@ -2343,7 +2166,7 @@ fn ensure_parent(path: &Path) -> Result<(), CommandError> {
 fn extension_for(format: &str) -> &'static str {
     match format {
         "JPEG" => ".jpg",
-        "OPEN_EXR" => ".exr",
+        "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => ".exr",
         _ => ".png",
     }
 }
@@ -3108,7 +2931,7 @@ fn rounded(v: f64, digits: i32) -> f64 {
 /// 0.1, scale to 1e-4, degrees to 0.01, luma and RGB to 0.001) and the 4 x 4 grid as row-major
 /// columns (shift and edge distance to whole px, a cell's match being accurate to about a
 /// quarter pixel; luma difference to 0.01).
-fn reference_json(r: &ba_imaging::align::ReferenceComparison) -> Value {
+pub fn reference_json(r: &ba_imaging::align::ReferenceComparison) -> Value {
     use ba_imaging::align::{Geometry, Residual};
 
     let px = |p: [f64; 2]| json!([rounded(p[0], 1), rounded(p[1], 1)]);
@@ -3335,7 +3158,7 @@ struct FrameFiles {
 /// PNG is written literally by Rust. Blender's still writer can expand
 /// frame markers in JPEG and EXR paths, bypassing our file identity check.
 pub fn check_still_path(out: &Path, format: &str) -> Result<(), CommandError> {
-    if matches!(format, "JPEG" | "OPEN_EXR") && out.as_os_str().as_encoded_bytes().contains(&b'#') {
+    if matches!(format, "JPEG" | "OPEN_EXR" | "OPEN_EXR_MULTILAYER") && out.as_os_str().as_encoded_bytes().contains(&b'#') {
         return Err(invalid(
             "JPEG and EXR still paths cannot contain '#'.",
             "Use a literal frame number or render.sequence.",
@@ -3401,37 +3224,7 @@ fn frame_files(
     check_still_path(&out, &format)?;
     let reference = get_str(params, "reference")?.map(abs_path);
     if let Some(path) = &reference {
-        // Creating a missing `dir` can make `dir/../target` a live alias
-        // after the check. Only traverse `..` through existing directories.
-        if out
-            .ancestors()
-            .any(|dir| dir.ends_with("..") && !dir.is_dir())
-        {
-            return Err(invalid(
-                "Cannot check the reference through an unresolved '..' in the output path.",
-                "Use a direct path to a different output file.",
-            ));
-        }
-        let missing = |error: String| {
-            CommandError::new(ErrorCode::NotFound, format!("reference: {error}"))
-                .with_hint("Pass the path of a PNG or JPEG image to compare the render with.")
-        };
-        if path == &out
-            || (out
-                .try_exists()
-                .map_err(|e| io_err(e.to_string(), "Check the output path."))?
-                && ba_supervisor::liveness::locked_at(
-                    &std::fs::File::open(path)
-                        .map_err(|e| missing(format!("{}: {e}", path.display())))?,
-                    &out,
-                ))
-        {
-            return Err(invalid(
-                "The render output would overwrite its reference image.",
-                "Choose a different output path.",
-            ));
-        }
-        ba_imaging::image_dimensions(path).map_err(missing)?;
+        check_reference_output(path, &out)?;
     }
     Ok(FrameFiles {
         frame,
@@ -3439,6 +3232,44 @@ fn frame_files(
         out,
         reference,
     })
+}
+
+/// Reject aliases and unreadable reference images before publishing a render.
+pub fn check_reference_output(reference: &Path, output: &Path) -> Result<(), CommandError> {
+    // Creating a missing directory can turn dir/../reference into a live alias.
+    if output.ancestors().any(|p| p.ends_with("..") && !p.is_dir()) {
+        return Err(invalid(
+            "Cannot check the reference through an unresolved '..' in the output path.",
+            "Use a direct path to a different output file.",
+        ));
+    }
+    let missing = |error: String| {
+        CommandError::new(ErrorCode::NotFound, format!("reference: {error}"))
+            .with_hint("Pass the path of a PNG or JPEG image to compare the render with.")
+    };
+    if reference == output
+        || (output.try_exists().map_err(|e| io_err(e.to_string(), "Check the output path."))?
+            && ba_supervisor::liveness::locked_at(
+                &std::fs::File::open(reference).map_err(|e| missing(format!("{}: {e}", reference.display())))?,
+                output,
+            ))
+    {
+        return Err(invalid(
+            "The render output would overwrite its reference image.",
+            "Choose a different output path.",
+        ));
+    }
+    ba_imaging::image_dimensions(reference).map_err(missing)?;
+    Ok(())
+}
+
+/// Compare already-rendered display pixels without reopening the output file.
+pub fn compare_reference(
+    width: u32, height: u32, rgba: &[u8], alpha: bool, reference: &Path, preview: bool,
+) -> Result<ba_imaging::align::ReferenceComparison, CommandError> {
+    ba_imaging::align::compare_with_reference(width, height, rgba, alpha, reference, preview)
+        .map_err(|e| CommandError::new(ErrorCode::ValidationError, format!("reference: {e}"))
+            .with_hint("Pass a PNG or JPEG image."))
 }
 
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
@@ -3567,7 +3398,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     } else {
         camera_used(ctx.engine, params, frame)?
     };
-    let auto_camera = camera_source.is_none();
+    let auto_camera = camera_source.is_none() && !vse::enabled(ctx.engine);
     let camera = if auto_camera {
         let name = first_scene_camera(ctx.engine)?.ok_or_else(|| {
             CommandError::new(ErrorCode::InvalidState, "The scene has no camera")
@@ -3581,7 +3412,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         CameraOverride::apply(ctx.engine, params)?
     };
     let _bloom = bloom::Bloom::apply(params)?;
-    let _compositor = CpuCompositor::apply(ctx.engine, engine)?;
+    let _layers = passes::SelectionGuard::apply(params, format == "OPEN_EXR_MULTILAYER")?;
     let film = FilmOverride::apply(ctx.engine, params)?;
     let _wireframe = WireframeGuard::apply(preset == "wireframe");
     let channels = match rna_str(ctx.engine, "scene.render.image_settings.color_mode").as_deref() {
@@ -3674,7 +3505,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             ctx.engine, engine, frame, width, height, percentage, samples, simplify, -1, &temp.0,
         )
         .map_err(|error| rebase_path_in_error(error, &temp.0, &out))?;
-        if format == "OPEN_EXR" {
+        if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
             let canvas =
                 [width, height].map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
             exr_receipt =
@@ -3682,7 +3513,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                     io_err(format!("EXR receipt: {e}"), "Check the render border.")
                 })?);
         }
-        let display = if matches!(format.as_str(), "OPEN_EXR" | "PNG") {
+        let display = if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER" | "PNG") {
             let (rgba, w, h) = LAST_DISPLAY_RGBA
                 .with(|slot| slot.borrow_mut().take())
                 .ok_or_else(|| io_err("Missing EXR display pixels", ""))?;
@@ -3731,7 +3562,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let (width_px, height_px) = (image.width, image.height);
     let channels = match format.as_str() {
         "JPEG" => ba_imaging::PngChannels::Rgb,
-        "OPEN_EXR" if channels == ba_imaging::PngChannels::Grey => ba_imaging::PngChannels::Rgb,
+        "OPEN_EXR" | "OPEN_EXR_MULTILAYER" if channels == ba_imaging::PngChannels::Grey => ba_imaging::PngChannels::Rgb,
         _ => channels,
     };
     let alpha = channels == ba_imaging::PngChannels::Rgba;
@@ -3739,18 +3570,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let compared = reference
         .as_deref()
         .map(|path| {
-            ba_imaging::align::compare_with_reference(
-                width_px,
-                height_px,
-                &image.data,
-                alpha,
-                path,
-                attach == "full",
-            )
-            .map_err(|e| {
-                CommandError::new(ErrorCode::ValidationError, format!("reference: {e}"))
-                    .with_hint("Pass a PNG or JPEG image.")
-            })
+            compare_reference(width_px, height_px, &image.data, alpha, path, attach == "full")
         })
         .transpose()?;
     let edge = if attach == "small" {
@@ -3819,7 +3639,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     drop(_wireframe);
     drop(_denoise_param);
     film.restore(ctx.engine);
-    let _ = (_compositor, _bloom);
+    drop(_bloom);
     if let Some(camera) = camera {
         camera.restore(ctx.engine);
     }
@@ -3852,6 +3672,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "first_render_in_session": first_render_in_session,
         "elapsed_ms": ms_since(started),
         "file_format": format,
+        "view_layers": passes::rendered_layers(),
         "preset": preset,
         "engine": engine_name,
         "device": device_used,
@@ -4086,7 +3907,7 @@ fn handle_contact_sheet_scene(
     };
     // Held until the call ends: every tile renders on the requested device.
     let device_guard = DeviceOverride::apply(ctx, params, engine.as_deref(), &engine_source)?;
-    let _compositor = CpuCompositor::apply(ctx.engine, engine.as_deref())?;
+    let _layers = passes::SelectionGuard::apply(params, false)?;
     let view_camera = views.map(|_| ViewCamera::new(ctx.engine)).transpose()?;
     let _wireframe = WireframeGuard::apply(mode == "wireframe");
     // With shots, cached tiles are reused and only the others rendered.
@@ -4109,7 +3930,8 @@ fn handle_contact_sheet_scene(
             ctx,
             plan,
             &tile_options,
-            !external && isolation.is_none() && get_bool(params, "cache")?.unwrap_or(true),
+            !external && isolation.is_none() && params["view_layer"].is_null()
+                && !passes::has_compositor(ctx.engine) && get_bool(params, "cache")?.unwrap_or(true),
         )),
         None => None,
     };
@@ -4134,7 +3956,8 @@ fn handle_contact_sheet_scene(
     let mut farm_report = farm::Report::default();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm && !external && views.is_none() && isolation.is_none() {
+    let farm_render = if ctx.config.farm && !external && views.is_none() && isolation.is_none()
+        && params["view_layer"].is_null() && !passes::has_compositor(ctx.engine) {
         farm::run_sheet(
             ctx,
             mode,
@@ -5822,6 +5645,7 @@ fn encode_mp4(
     rate: (i32, f32),
     audio: Option<&Path>,
     video: &Path,
+    sequencer: Option<&NativeEngine>,
 ) -> Result<(), CommandError> {
     if let Some(audio_path) = audio
         && !audio_path.is_file()
@@ -5875,7 +5699,8 @@ fn encode_mp4(
     let target_len = (samples.max(1) as usize) * 2;
     let mut pcm = match audio {
         Some(audio_path) => ba_edit::decode_audio_48k_stereo(audio_path).map_err(movie_err)?,
-        None => Vec::new(),
+        None => sequencer.map(|e| vse::mix(e, frames, rate, samples.max(1) as usize))
+            .transpose().map_err(movie_err)?.flatten().unwrap_or_default(),
     };
     pcm.resize(target_len, 0.0);
     let audio_packets = ba_edit::codec::audio(&pcm).map_err(movie_err)?;
@@ -6206,7 +6031,7 @@ fn preflight_farm_sequence_inner(
         )
     };
     let _bloom = bloom::Bloom::apply(params)?;
-    let _compositor = CpuCompositor::apply(ctx.engine, None)?;
+    let _layers = passes::SelectionGuard::apply(params, false)?;
     let engine_name = rna_str(ctx.engine, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {
         if value != 0 {
@@ -6398,10 +6223,15 @@ fn render_sequence_inner(
         ));
     }
     let out_dir = abs_path(out_dir_raw);
-    // Checked before rendering: audio is muxed into encode_mp4's video.
+    let sequencer = vse::enabled(ctx.engine);
+    let video = get_str(params, "encode_mp4")?.or_else(|| {
+        (sequencer && rna_str(ctx.engine, "scene.render.image_settings.file_format").as_deref() == Some("FFMPEG"))
+            .then_some("sequencer.mp4")
+    });
+    // Checked before rendering: audio is muxed into the video.
     let audio = match get_str(params, "audio")? {
         None => None,
-        Some(_) if get_str(params, "encode_mp4")?.is_none_or(str::is_empty) => {
+        Some(_) if video.is_none_or(str::is_empty) => {
             return Err(invalid(
                 "'audio' is muxed into the encode_mp4 video, which is not requested",
                 "Pass encode_mp4 too, e.g. {\"encode_mp4\": \"shot.mp4\", \"audio\": \"music.wav\"}.",
@@ -6461,7 +6291,7 @@ fn render_sequence_inner(
     let device_guard = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
     let _denoise_param = DenoiseParamGuard::apply(get_bool(params, "denoise")?);
     let _bloom = bloom::Bloom::apply(params)?;
-    let _compositor = CpuCompositor::apply(ctx.engine, None)?;
+    let _layers = passes::SelectionGuard::apply(params, false)?;
 
     let engine_name = rna_str(ctx.engine, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {
@@ -6512,16 +6342,20 @@ fn render_sequence_inner(
         )
         .with_details(json!({"reason":"farm_unavailable","available_workers":["home"]})));
     }
+    let layer_pipeline = !params["view_layer"].is_null() || passes::has_compositor(ctx.engine);
     #[cfg(feature = "farm")]
-    let mut farm = farm::prepare_sequence(
-        ctx,
-        &frames,
-        resolution,
-        effective_samples,
-        audio.as_deref(),
-        worker,
-        &mut farm_report,
-    )?;
+    let mut farm = if layer_pipeline || sequencer {
+        if worker.is_some_and(|name| !matches!(name, "home" | "local")) {
+            let reason = if sequencer { "Sequencer renders" } else { "View-layer and compositor renders" };
+            return Err(invalid(format!("{reason} are not supported by remote farm workers."),
+                "Render locally or use the native daemon renderer."));
+        }
+        None
+    } else {
+        farm::prepare_sequence(
+            ctx, &frames, resolution, effective_samples, audio.as_deref(), worker, &mut farm_report,
+        )?
+    };
     #[cfg(feature = "farm")]
     let local_fluids = if farm.is_none() {
         crate::render_export::fluids::Local::discover(ctx.engine).map_err(|e| {
@@ -6549,13 +6383,15 @@ fn render_sequence_inner(
     #[cfg(not(feature = "farm"))]
     let sealed = None;
     // An explicit lane promises newly rendered pixels, even on a full cache hit.
-    let store = if external || worker.is_some() {
+    let store = if external || worker.is_some() || layer_pipeline || sequencer {
         None
     } else {
         ba_frames::Store::from_env()
     };
     let mut cache_off = match (&store, size) {
         _ if worker.is_some() => Some("single_worker".to_owned()),
+        _ if layer_pipeline => Some("view_layer_or_compositor".to_owned()),
+        _ if sequencer => Some("sequencer_media".to_owned()),
         _ if external => Some("external_fluid".to_owned()),
         (None, _) => Some("frame_store_disabled".to_owned()),
         (_, None) => Some("cropped_border".to_owned()),
@@ -6878,7 +6714,7 @@ fn render_sequence_inner(
         })
         .collect();
 
-    let video_path = match get_str(params, "encode_mp4")? {
+    let video_path = match video {
         None => Value::Null,
         Some(raw) => {
             if raw.is_empty() {
@@ -6907,7 +6743,7 @@ fn render_sequence_inner(
                 #[cfg(not(feature = "farm"))]
                 let (target, soundtrack) = (video.clone(), audio.as_deref());
                 super::jobs::stage(ENCODE_STAGE);
-                let encoded = encode_mp4(source, &frames, size, rate, soundtrack, &target);
+                let encoded = encode_mp4(source, &frames, size, rate, soundtrack, &target, sequencer.then_some(&*ctx.engine));
                 super::jobs::stage(ENCODED_STAGE);
                 encoded?;
                 json!(video.to_string_lossy())
@@ -6936,6 +6772,7 @@ fn render_sequence_inner(
 
     #[cfg(feature = "farm")]
     warnings.extend(farm_report.warnings);
+    extend_engine_warnings(ctx.engine, &mut warnings);
     if let Some(g) = device_guard {
         g.restore(ctx.engine);
     }
@@ -8102,7 +7939,6 @@ mod tests {
                 exr_codec: "ZIP",
                 uncropped_exr_border: None,
                 display_view: &view,
-                extra_exr_passes: &[],
             },
         )
         .unwrap();
@@ -8134,7 +7970,6 @@ mod tests {
                 exr_codec: "PIZ",
                 uncropped_exr_border: Some([10, 0, 100, 2]),
                 display_view: &view,
-                extra_exr_passes: &[],
             },
         )
         .unwrap();

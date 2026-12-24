@@ -4,12 +4,11 @@
  * image_as_planes, geometry_nodes}.py, ported one-to-one onto the RNA runtime. Comments name the
  * stock function each block follows.
  *
- * Stock edits the edit-mode bmesh; a script's RNA reaches the same geometry as the Mesh datablock,
- * so a port leaves edit mode first (the bmesh flushes into the mesh), works on the mesh, and
- * returns to edit mode, which rebuilds the bmesh from the result.
+ * The edit mesh is backed by the Mesh datablock, so its RNA buffers can be read and written
+ * without leaving edit mode or changing the selection history.
  */
 
-/* --- shared: leaving edit mode, the unique-data object list and the mesh view ---------- */
+/* --- shared: the unique-data object list and the mesh view ----------------------------- */
 
 /* bpy's context.objects_in_mode_unique_data: the objects in edit mode, one per mesh datablock. */
 function __bl2_objects_in_mode_unique_data(C) {
@@ -31,33 +30,13 @@ function __bl2_objects_in_mode_unique_data(C) {
   return out;
 }
 
-/* Leave edit mode, remembering what to restore. Stock's bmesh edits flush when it does the same. */
-function __bl2_leave_edit(C) {
-  if (C.mode !== "EDIT_MESH") {
-    return null;
+function __bl2_mesh_flag(attributes, name, count) {
+  const values = new Uint8Array(count);
+  const flag = attributes.get(name);
+  if (flag !== null && flag !== undefined) {
+    flag.data.foreach_get("value", values);
   }
-  const state = {
-    active: C.view_layer.objects.active,
-    selected: __bl_selected(C),
-  };
-  __bl_bpy_().ops.object.mode_set({ mode: "OBJECT", toggle: false });
-  return state;
-}
-
-function __bl2_return_edit(C, state) {
-  if (state === null) {
-    return;
-  }
-  __bl_deselect_all(C);
-  for (const ob of state.selected) {
-    try {
-      ob.select_set(true);
-    } catch (error) {
-      /* Not selectable in this view layer, as bpy's own select_set. */
-    }
-  }
-  C.view_layer.objects.active = state.active;
-  __bl_bpy_().ops.object.mode_set({ mode: "EDIT", toggle: false });
+  return values;
 }
 
 /* The loop after l inside its face, as l.link_loop_next. */
@@ -73,6 +52,7 @@ function __bl2_mesh(me) {
   const nl = me.loops.length;
   const np = me.polygons.length;
   const ne = me.edges.length;
+  const attributes = me.attributes;
   const co = new Float32Array(nv * 3);
   me.vertices.foreach_get("co", co);
   const loop_vert = new Int32Array(nl);
@@ -81,20 +61,16 @@ function __bl2_mesh(me) {
   me.polygons.foreach_get("loop_start", pstart);
   const ptotal = new Int32Array(np);
   me.polygons.foreach_get("loop_total", ptotal);
-  const pselect = new Uint8Array(np);
-  me.polygons.foreach_get("select", pselect);
-  const phide = new Uint8Array(np);
-  me.polygons.foreach_get("hide", phide);
+  const pselect = __bl2_mesh_flag(attributes, ".select_poly", np);
+  const phide = __bl2_mesh_flag(attributes, ".hide_poly", np);
   const pnormal = new Float32Array(np * 3);
   me.polygons.foreach_get("normal", pnormal);
   const parea = new Float32Array(np);
   me.polygons.foreach_get("area", parea);
   const edge_verts = new Int32Array(ne * 2);
   me.edges.foreach_get("vertices", edge_verts);
-  const eselect = new Uint8Array(ne);
-  me.edges.foreach_get("select", eselect);
-  const eseam = new Uint8Array(ne);
-  me.edges.foreach_get("use_seam", eseam);
+  const eselect = __bl2_mesh_flag(attributes, ".select_edge", ne);
+  const eseam = __bl2_mesh_flag(attributes, attributes.get("uv_seam") ? "uv_seam" : ".uv_seam", ne);
 
   const v = {
     nv: nv,
@@ -112,6 +88,9 @@ function __bl2_mesh(me) {
     edge_verts: edge_verts,
     eselect: eselect,
     eseam: eseam,
+    uvselect: __bl2_mesh_flag(attributes, ".uv_select_face", np),
+    uvedge: __bl2_mesh_flag(attributes, ".uv_select_edge", nl),
+    uvpin: null,
     loop_edge: new Int32Array(nl),
     edge_loops: new Array(ne),
     radial: new Int32Array(nl).fill(-1),
@@ -163,6 +142,7 @@ function __bl2_mesh(me) {
       uvs[l] = [flat[l * 2], flat[l * 2 + 1]];
     }
     v.uvs = uvs;
+    v.uvpin = __bl2_mesh_flag(attributes, ".pn." + uv_layer.name, nl);
   }
   return v;
 }
@@ -171,8 +151,9 @@ function __bl2_mesh(me) {
 function __bl2_write_uvs(me, v, uvs) {
   const flat = new Float32Array(v.nl * 2);
   for (let l = 0; l < v.nl; l++) {
-    flat[l * 2] = uvs[l][0];
-    flat[l * 2 + 1] = uvs[l][1];
+    const uv = v.uvpin && v.uvpin[l] ? v.uvs[l] : uvs[l];
+    flat[l * 2] = uv[0];
+    flat[l * 2 + 1] = uv[1];
   }
   me.uv_layers.active.data.foreach_set("uv", flat);
   me.update();
@@ -200,7 +181,19 @@ function __bl2_face_uv_selected(C, v, f, any_edge) {
     }
     return false;
   }
-  /* Without sync the UV-space flags stand alone, and a script's mesh RNA has none set. */
+  if (!v.pselect[f]) {
+    return false;
+  }
+  if (v.uvselect[f]) {
+    return true;
+  }
+  if (any_edge) {
+    for (let k = 0; k < v.ptotal[f]; k++) {
+      if (v.uvedge[v.pstart[f] + k]) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -210,7 +203,7 @@ function __bl2_loop_uv_edge_selected(C, v, l) {
     return false;
   }
   if (!C.scene.tool_settings.use_uv_select_sync) {
-    return false;
+    return v.pselect[v.lface[l]] !== 0 && v.uvedge[l] !== 0;
   }
   const e = v.loop_edge[l];
   return e >= 0 && v.eselect[e] !== 0;
@@ -308,9 +301,11 @@ function __bl2_follow_apply_uv(v, uvs, mode, l_prev, edge_lengths) {
   }
   let fac = 1.0;
   if (mode === "LENGTH_AVERAGE") {
-    const d1 = edge_lengths[v.loop_edge[l_a[1]]][0];
-    const d2 = edge_lengths[v.loop_edge[l_b[2]]][0];
-    fac = d1 === 0.0 ? 1.0 : Math.fround(d2 / d1);
+    const d1 = edge_lengths[v.loop_edge[l_a[1]]];
+    const d2 = edge_lengths[v.loop_edge[l_b[2]]];
+    if (d1 && d2 && d1[0] !== 0.0) {
+      fac = Math.fround(d2[0] / d1[0]);
+    }
   } else if (mode === "LENGTH") {
     const a0 = v.loop_vert[l_a[3]];
     const b0 = v.loop_vert[l_a[0]];
@@ -319,7 +314,8 @@ function __bl2_follow_apply_uv(v, uvs, mode, l_prev, edge_lengths) {
     const b1 = v.loop_vert[l_a[1]];
     const c1 = v.loop_vert[l_b[2]];
     const len = function (x, y) {
-      return __bl2_edge_length(v, v.edge_by_key.get((x < y ? x : y) + ":" + (x < y ? y : x)));
+      const edge = v.edge_by_key.get((x < y ? x : y) + ":" + (x < y ? y : x));
+      return edge === undefined ? 0.0 : __bl2_edge_length(v, edge);
     };
     const d1 = Math.fround(len(a0, b0) + len(a1, b1));
     const d2 = Math.fround(len(b0, c0) + len(b1, c1));
@@ -373,11 +369,11 @@ function __bl2_follow_walk(v, faces, f_act) {
 function __bl2_follow_active_extend(C, ob, mode, use_uv_selection) {
   const me = ob.data;
   const v = __bl2_mesh(me);
-  let f_act = me.polygons.active;
+  const f_act = me.polygons.active;
   if (v.np === 0 || f_act === undefined || f_act === null || f_act < 0) {
     return __BL2_ERR_ACTIVE_FACE;
   }
-  if (!v.pselect[f_act]) {
+  if (!v.pselect[f_act] || v.phide[f_act]) {
     return __BL2_ERR_NOT_SELECTED;
   }
   if (v.ptotal[f_act] !== 4) {
@@ -388,11 +384,11 @@ function __bl2_follow_active_extend(C, ob, mode, use_uv_selection) {
   }
   const faces = [];
   for (let f = 0; f < v.np; f++) {
-    if (v.pselect[f] && v.ptotal[f] === 4 && (!use_uv_selection || __bl2_face_uv_selected(C, v, f, false))) {
+    if (v.pselect[f] && !v.phide[f] && v.ptotal[f] === 4 && (!use_uv_selection || __bl2_face_uv_selected(C, v, f, false))) {
       faces.push(f);
     }
   }
-  if (faces.length === 0) {
+  if (!faces.includes(f_act)) {
     return __BL2_ERR_NO_FACES_SELECTED;
   }
 
@@ -421,9 +417,15 @@ function __bl2_follow_active_extend(C, ob, mode, use_uv_selection) {
     }
   }
 
-  const uvs = v.uvs.map((uv) => [uv[0], uv[1]]);
-  for (const trip of __bl2_follow_walk(v, faces, f_act)) {
-    __bl2_follow_apply_uv(v, uvs, mode, trip[0], edge_lengths);
+  const uvs = v.uvs.slice();
+  for (const [loop, face] of __bl2_follow_walk(v, faces, f_act)) {
+    __bl2_follow_apply_uv(v, uvs, mode, loop, edge_lengths);
+    for (let k = 0; k < 4; k++) {
+      const l = v.pstart[face] + k;
+      if (v.uvpin[l]) {
+        uvs[l] = v.uvs[l];
+      }
+    }
   }
   __bl2_write_uvs(me, v, uvs);
   return __BL2_STATUS_OK;
@@ -434,18 +436,17 @@ __bl_register("uv.follow_active_quads", {
     return C.mode === "EDIT_MESH";
   },
   exec: function (C, D, p) {
-    /* Stock ignores UV selection when called from a 3D viewport, which a headless run never has. */
     const use_uv_selection = !(C.space_data && C.space_data.type === "VIEW_3D");
-    const objects = __bl2_objects_in_mode_unique_data(C);
-    const state = __bl2_leave_edit(C);
-    try {
-      for (const ob of objects) {
-        __bl2_follow_active_extend(C, ob, p.mode, use_uv_selection);
-      }
-    } finally {
-      __bl2_return_edit(C, state);
+    let status = 0;
+    for (const ob of __bl2_objects_in_mode_unique_data(C)) {
+      status |= __bl2_follow_active_extend(C, ob, p.mode, use_uv_selection);
     }
-    return ["FINISHED"];
+    if (status & __BL2_STATUS_OK) return ["FINISHED"];
+    if (status & __BL2_ERR_NOT_QUAD) throw new Error("Active face must be a quad");
+    if (status & __BL2_ERR_NOT_SELECTED) throw new Error("Active face not selected");
+    if (status & __BL2_ERR_NO_FACES_SELECTED) throw new Error("No selected faces");
+    if (status & __BL2_ERR_MISSING_UV_LAYER) throw new Error("No UV layers");
+    throw new Error("No active face");
   },
 });
 
@@ -1131,69 +1132,37 @@ __bl_register("paint.vertex_color_dirt", {
 
 /* --- uv.align_rotation and uv.randomize_uv_transform (uvcalc_transform.py) ------------ */
 
-/* Every face touching each vertex, as v.link_faces. */
-function __bl2_vertex_faces(v) {
-  const faces = new Array(v.nv);
-  for (let i = 0; i < v.nv; i++) {
-    faces[i] = [];
+/* Connected selected faces across uncut edges with matching UV endpoints. */
+function __bl2_uv_islands(C, v, any_edge) {
+  const islands = [];
+  const eligible = new Uint8Array(v.np);
+  for (let f = 0; f < v.np; f++) {
+    eligible[f] = Number(v.pselect[f] && __bl2_face_uv_selected(C, v, f, any_edge));
   }
-  for (let p = 0; p < v.np; p++) {
-    const start = v.pstart[p];
-    const total = v.ptotal[p];
-    for (let k = 0; k < total; k++) {
-      faces[v.loop_vert[start + k]].push(p);
-    }
-  }
-  return faces;
-}
-
-/* bpy_extras.bmesh_utils.bmesh_linked_uv_islands, over the mesh's loops. */
-function __bl2_uv_islands(v) {
-  const vertex_faces = __bl2_vertex_faces(v);
-  const result = [];
-  const used = new Uint8Array(v.np);
+  const equal = (a, b) => v.uvs[a][0] === v.uvs[b][0] && v.uvs[a][1] === v.uvs[b][1];
   for (let seed = 0; seed < v.np; seed++) {
-    if (used[seed]) {
-      continue;
-    }
-    used[seed] = 1;
+    if (!eligible[seed]) continue;
+    eligible[seed] = 0;
     const island = [seed];
-    const stack = [seed];
-    while (stack.length > 0) {
-      const face = stack.pop();
-      const start = v.pstart[face];
-      const total = v.ptotal[face];
-      for (let k = 0; k < total; k++) {
-        const loop = start + k;
-        const vert = v.loop_vert[loop];
-        const uv = v.uvs[loop];
-        for (const other of vertex_faces[vert]) {
-          if (other === face || used[other]) {
-            continue;
-          }
-          let matched = false;
-          const other_start = v.pstart[other];
-          const other_total = v.ptotal[other];
-          for (let m = 0; m < other_total; m++) {
-            const other_loop = other_start + m;
-            if (v.loop_vert[other_loop] === vert) {
-              const other_uv = v.uvs[other_loop];
-              matched = other_uv[0] === uv[0] && other_uv[1] === uv[1];
-              break;
-            }
-          }
-          if (!matched) {
-            continue;
-          }
-          used[other] = 1;
-          island.push(other);
-          stack.push(other);
-        }
+    for (let i = 0; i < island.length; i++) {
+      const face = island[i];
+      for (let k = 0; k < v.ptotal[face]; k++) {
+        const a = v.pstart[face] + k;
+        const other = v.radial[a];
+        if (other < 0 || v.eseam[v.loop_edge[a]]) continue;
+        const neighbor = v.lface[other];
+        if (!eligible[neighbor]) continue;
+        const b = __bl2_loop_next(v, a);
+        const next = __bl2_loop_next(v, other);
+        const same_order = v.loop_vert[a] === v.loop_vert[other];
+        if (!equal(a, same_order ? other : next) || !equal(b, same_order ? next : other)) continue;
+        eligible[neighbor] = 0;
+        island.push(neighbor);
       }
     }
-    result.push(island);
+    islands.push(island);
   }
-  return result;
+  return islands;
 }
 
 function __bl2_island_uv_bounds(island, uvs, v) {
@@ -1217,14 +1186,6 @@ function __bl2_island_uv_bounds_center(island, uvs, v) {
   return [(minmax[0] + minmax[2]) / 2.0, (minmax[1] + minmax[3]) / 2.0];
 }
 
-function __bl2_is_island_uv_selected(C, island, any_edge, v) {
-  for (const face of island) {
-    if (__bl2_face_uv_selected(C, v, face, any_edge)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function __bl2_find_rotation_auto(island, uvs, v, aspect_y) {
   let sum_u = 0.0;
@@ -1436,30 +1397,21 @@ __bl_register("uv.align_rotation", {
   },
   exec: function (C, D, p) {
     const aspect_y = p.correct_aspect ? __bl2_aspect_y(C) : 1.0;
-    const objects = __bl2_objects_in_mode_unique_data(C);
-    const state = __bl2_leave_edit(C);
-    try {
-      for (const ob of objects) {
-        const v = __bl2_mesh(ob.data);
-        if (v.uvs === null) {
-          continue;
-        }
-        const uvs = v.uvs.map((uv) => [uv[0], uv[1]]);
-        let changed = false;
-        for (const island of __bl2_uv_islands(v)) {
-          if (!__bl2_is_island_uv_selected(C, island, p.method === "EDGE", v)) {
-            continue;
-          }
-          if (__bl2_align_uv_rotation_island(C, island, uvs, v, p.method, p.axis, aspect_y)) {
-            changed = true;
-          }
-        }
-        if (changed) {
-          __bl2_write_uvs(ob.data, v, uvs);
+    for (const ob of __bl2_objects_in_mode_unique_data(C)) {
+      const v = __bl2_mesh(ob.data);
+      if (v.uvs === null) {
+        continue;
+      }
+      const uvs = v.uvs.slice();
+      let changed = false;
+      for (const island of __bl2_uv_islands(C, v, p.method === "EDGE")) {
+        if (__bl2_align_uv_rotation_island(C, island, uvs, v, p.method, p.axis, aspect_y)) {
+          changed = true;
         }
       }
-    } finally {
-      __bl2_return_edit(C, state);
+      if (changed) {
+        __bl2_write_uvs(ob.data, v, uvs);
+      }
     }
     return ["FINISHED"];
   },
@@ -1477,28 +1429,17 @@ __bl_register("uv.randomize_uv_transform", {
       p.use_scale ? p.scale : null,
       p.scale_even,
     ];
-    const objects = __bl2_objects_in_mode_unique_data(C);
-    const state = __bl2_leave_edit(C);
-    try {
-      for (const ob of objects) {
-        const me = ob.data;
-        const v = __bl2_mesh(me);
-        if (v.uvs === null) {
-          /* bm.loops.layers.uv.verify() makes the layer in the bmesh only: the mesh keeps none
-             when the edit session ends, so the operator leaves such an object untouched. */
-          continue;
-        }
-        const uvs = v.uvs.map((uv) => [uv[0], uv[1]]);
-        for (const island of __bl2_uv_islands(v)) {
-          if (!__bl2_is_island_uv_selected(C, island, false, v)) {
-            continue;
-          }
-          __bl2_randomize_uv_transform_island(island, uvs, v, transform_params);
-        }
-        __bl2_write_uvs(me, v, uvs);
+    for (const ob of __bl2_objects_in_mode_unique_data(C)) {
+      const me = ob.data;
+      const v = __bl2_mesh(me);
+      if (v.uvs === null) {
+        continue;
       }
-    } finally {
-      __bl2_return_edit(C, state);
+      const uvs = v.uvs.slice();
+      for (const island of __bl2_uv_islands(C, v, false)) {
+        __bl2_randomize_uv_transform_island(island, uvs, v, transform_params);
+      }
+      __bl2_write_uvs(me, v, uvs);
     }
     return ["FINISHED"];
   },
@@ -2110,7 +2051,7 @@ function __bl2_lightmap_uvpack(meshes, PREF_SEL_ONLY, PREF_NEW_UVLAYER, PREF_PAC
   for (const md of mds) {
     const faces = [];
     for (let poly = 0; poly < md.v.np; poly++) {
-      if (PREF_SEL_ONLY && !md.v.pselect[poly]) {
+      if (PREF_SEL_ONLY && (!md.v.pselect[poly] || md.v.phide[poly])) {
         continue;
       }
       faces.push({ md: md, poly: poly });
@@ -2416,44 +2357,34 @@ __bl_register("uv.lightmap_pack", {
     } else {
       throw new Error("invalid context");
     }
-    const margin_div = Math.trunc(1.0 / (p.PREF_MARGIN_DIV / 100.0));
+    const margin_div = Math.trunc(1.0 / (Math.fround(p.PREF_MARGIN_DIV) / 100.0));
 
-    const state = __bl2_leave_edit(C);
-    let result = ["FINISHED"];
-    try {
-      const objects = state === null ? __bl_selected(C) : state.selected;
-      const meshes = [];
-      const seen = new Set();
-      for (const ob of objects) {
-        if (ob.type !== "MESH") {
-          continue;
-        }
-        const me = ob.data;
-        if (me.polygons.length === 0 || !me.is_editable) {
-          continue;
-        }
-        if (seen.has(me.__h)) {
-          continue;
-        }
-        seen.add(me.__h);
-        meshes.push(me);
+    const objects = is_editmode ? __bl2_objects_in_mode_unique_data(C) : __bl_selected(C);
+    const meshes = [];
+    const seen = new Set();
+    for (const ob of objects) {
+      if (ob.type !== "MESH") {
+        continue;
       }
-      if (meshes.length === 0) {
-        result = ["CANCELLED"];
-      } else {
-        __bl2_lightmap_uvpack(
-          meshes,
-          pref_sel_only,
-          p.PREF_NEW_UVLAYER,
-          p.PREF_PACK_IN_ONE,
-          p.PREF_BOX_DIV,
-          margin_div,
-        );
+      const me = ob.data;
+      if (me.polygons.length === 0 || !me.is_editable || seen.has(me.__h)) {
+        continue;
       }
-    } finally {
-      __bl2_return_edit(C, state);
+      seen.add(me.__h);
+      meshes.push(me);
     }
-    return result;
+    if (meshes.length === 0) {
+      return ["CANCELLED"];
+    }
+    __bl2_lightmap_uvpack(
+      meshes,
+      pref_sel_only,
+      p.PREF_NEW_UVLAYER,
+      p.PREF_PACK_IN_ONE,
+      p.PREF_BOX_DIV,
+      margin_div,
+    );
+    return ["FINISHED"];
   },
 });
 

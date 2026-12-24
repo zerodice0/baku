@@ -160,8 +160,9 @@ fn material_uses_staged_attributes(graph: &MaterialGraph) -> bool {
 fn object_constraint_targets(raw: Value<'_>, out: &mut Vec<u64>) {
     if raw.ptr("constraints.first") != 0 {
         for con in raw.list("constraints") {
+            out.extend(Some(con.ptr("space_object")).filter(|p| *p != 0));
             if let Some(data) = con.follow("data") {
-                for field in ["tar", "subtar", "target"] {
+                for field in ["tar", "target"] {
                     let p = data.ptr(field);
                     if p != 0 {
                         out.push(p);
@@ -182,8 +183,9 @@ fn object_constraint_targets(raw: Value<'_>, out: &mut Vec<u64>) {
                 continue;
             }
             for con in chan.list("constraints") {
+                out.extend(Some(con.ptr("space_object")).filter(|p| *p != 0));
                 if let Some(data) = con.follow("data") {
-                    for field in ["tar", "pole_tar", "target"] {
+                    for field in ["tar", "poletar", "target"] {
                         let p = data.ptr(field);
                         if p != 0 {
                             out.push(p);
@@ -257,6 +259,7 @@ impl DependencyPlan {
         // Collect all IDs with `adt` for fast `compute_channel_patches`.
         let mut adt_owners = Vec::new();
         for (code_str, pair) in [
+            ("SC", *b"SC"),
             ("OB", *b"OB"),
             ("CA", *b"CA"),
             ("LA", *b"LA"),
@@ -338,13 +341,21 @@ impl DependencyPlan {
                 dyn_xform_obs.insert(o.old);
             }
             if let Some(raw) = raw {
+                crate::dom::eval::visit_foreign_modifier_targets(raw, |target| {
+                    dyn_geom_obs.insert(target);
+                });
                 let p = raw.ptr("parent");
                 if p != 0 {
                     parent_info.insert(o.old, (p, raw.int("partype") & 15));
                 }
+                let transform_cache = raw.ptr("constraints.first") != 0
+                    && raw.list("constraints").any(|constraint| constraint.int("type") == 29);
+                if transform_cache {
+                    dyn_xform_obs.insert(o.old);
+                }
                 let mut ct = Vec::new();
                 object_constraint_targets(raw, &mut ct);
-                if !ct.is_empty() {
+                if transform_cache || !ct.is_empty() {
                     ct.sort_unstable();
                     ct.dedup();
                     con_targets.insert(o.old, ct);
@@ -635,7 +646,8 @@ impl DependencyPlan {
             con_targets.contains_key(old)
                 || by_old
                     .get(old)
-                    .is_some_and(|o| o.ty == ObjectType::Armature)
+                    .is_some_and(|o| o.ty == ObjectType::Armature
+                        || o.modifiers.iter().any(|m| m.show_render && m.kind == "MESH_SEQUENCE_CACHE"))
                 || parent_info
                     .get(old)
                     .is_some_and(|&(_, pt)| matches!(pt, 5..=7))
@@ -659,6 +671,7 @@ impl DependencyPlan {
         let can_incremental = !has_motion_blur
             && !has_linked_libs
             && !has_volumes
+            && !super::image::has_movies(blend)
             && !has_scene_adt
             && !has_collection_instances
             && !has_particles
@@ -715,7 +728,7 @@ pub(super) fn lower_frame_incremental(
     }
 
     let source = source_scene(blend);
-    if source.map_or(0, |s| s.old()) != plan.scene_old {
+    if super::rigid::has_world(source) || source.map_or(0, |s| s.old()) != plan.scene_old {
         return Ok(None);
     }
 
@@ -746,13 +759,19 @@ pub(super) fn lower_frame_incremental(
         return Ok(Some((next, warnings, Arc::clone(&cached.polygons))));
     }
 
+    // An earlier sample's diagnostics may no longer apply at this frame.
+    // Re-lower with the per-mesh cache instead of carrying stale warnings
+    // forward for objects or stacks that will be resampled.
+    if !cached.warnings.is_empty() {
+        return Ok(None);
+    }
     let mut patch = SnapshotPatch {
         document_id: Some(document_id),
         frame: Some(frame_i32),
         subframe: Some(subframe),
         ..SnapshotPatch::default()
     };
-    let mut warnings = cached.warnings.clone();
+    let mut warnings = Vec::new();
 
     // 1) Decode ONLY objects in `plan.dyn_closure_obs`!
     let mut dyn_objects: Vec<Object> = Vec::with_capacity(plan.dyn_closure_obs.len());
@@ -764,13 +783,13 @@ pub(super) fn lower_frame_incremental(
     }
 
     // 2) Sample actions & evaluate rigs ONLY on `dyn_objects`!
-    let influences = animation::sample(blend, &mut dyn_objects, frame);
+    let influences = animation::sample_with_warnings(blend, &mut dyn_objects, frame, &mut warnings);
     let rigs::Sample {
         skins,
         poses,
         linked,
         cache_meshes,
-        cache_warnings: _,
+        cache_warnings,
     } = if plan.dyn_has_constraints_or_rigs {
         rigs::evaluate(blend, dir, &dyn_objects, frame)
     } else {
@@ -779,6 +798,7 @@ pub(super) fn lower_frame_incremental(
     if !linked.is_empty() || !cache_meshes.is_empty() {
         return Ok(None);
     }
+    warnings.extend(cache_warnings);
 
     // 3) Build initial Entity records for `dyn_objects` in a tiny local `Scene`
     //    so `constraints::solve` can run identically on the dynamic closure.
@@ -868,9 +888,9 @@ pub(super) fn lower_frame_incremental(
     }
 
     if plan.dyn_has_constraints_or_rigs {
-        constraints::solve(blend, &mut local_scene, &poses, &influences, &|old| {
+        constraints::solve(blend, dir, &mut local_scene, &poses, &influences, &|old| {
             key(b"OB", old)
-        });
+        }, &mut warnings);
     }
 
     // Build combined worlds map: only allocate a merged view if needed by materials or modifiers/vertex parenting.
@@ -1014,7 +1034,7 @@ pub(super) fn lower_frame_incremental(
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     if !dyn_bindings.is_empty() {
         let worlds_ref = merged_worlds.as_ref().unwrap();
-        let nodes_context = eval::NodesContext::new(&dyn_objects, &skins, worlds_ref, &poses);
+        let nodes_context = eval::NodesContext::new(&dyn_objects, &skins, worlds_ref, &poses).with_simzone_dir(dir);
         let mut remaining = usize::MAX;
         // Temporary scene to intern color attribute streams for dynamic meshes.
         let mut mesh_res_scene = Scene::default();
@@ -1029,7 +1049,7 @@ pub(super) fn lower_frame_incremental(
                         .is_some_and(|&idx| skins.contains_key(&dyn_objects[idx].old))
                 })
             {
-                match shapes::positions(blend, &mesh, frame) {
+                match shapes::positions_with_warnings(blend, &mesh, frame, &mut warnings) {
                     Ok(positions) => {
                         mesh.positions = positions;
                         mesh.normals.clear();
@@ -1278,6 +1298,8 @@ pub(super) fn lower_frame_incremental(
     if let Some(plan_mut) = cached.plan.as_mut() {
         plan_mut.dyn_asset_ids = new_dyn_asset_ids;
     }
+    let warnings = super::unique_warnings(warnings);
+    cached.warnings.clone_from(&warnings);
     Ok(Some((next, warnings, Arc::clone(&cached.polygons))))
 }
 

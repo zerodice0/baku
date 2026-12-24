@@ -60,6 +60,43 @@ fn resolve_still_path(raw: Option<&str>, frame: i32, exr: bool) -> Result<PathBu
     }
 }
 
+pub(super) fn check_options(cmd: &str, p: &Value, camera: Option<&CameraMeta>) -> Result<()> {
+    let sequence = cmd == "render.sequence";
+    for (key, v) in p.as_object().context("expected render parameters")? {
+        let supported = match key.as_str() {
+            "width" | "height" | "percentage" | "samples" | "auto_bake" => true,
+            "device" => v.as_str().is_some_and(|device| {
+                matches!(
+                    device.trim().to_ascii_uppercase().as_str(),
+                    "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
+                )
+            }),
+            "frame" | "path" => !sequence,
+            // Image attachments use the full pipeline's preview store.
+            "reference" => !sequence && p["attach"] == "none" && v.is_string(),
+            "attach" => !sequence && matches!(v.as_str(), Some("full" | "small" | "none")),
+            "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail"
+            | "chunk_size" => sequence,
+            "camera" => {
+                !sequence
+                    && v.as_str()
+                        .is_some_and(|c| c == camera.map_or("Camera", |m| m.name.as_str()))
+            }
+            "file_format" => !sequence && (v == "OPEN_EXR" || v == "PNG"),
+            "engine" => !sequence && v == "CYCLES",
+            "preset" => !sequence && v == "scene",
+            "background" | "bloom" | "strict_warnings" => v == false,
+            "film_transparent" => !sequence && v == false,
+            "denoise" => v.is_boolean(),
+            _ => false,
+        };
+        if !supported {
+            return Err(fallback(format!("unsupported {cmd} option {key}={v}")));
+        }
+    }
+    Ok(())
+}
+
 impl Renderer {
     pub(super) fn run(
         &mut self,
@@ -69,37 +106,8 @@ impl Renderer {
         p: &Value,
         camera: Option<&CameraMeta>,
     ) -> Result<Value> {
+        check_options(cmd, p, camera)?;
         let sequence = cmd == "render.sequence";
-        for (key, v) in p.as_object().context("expected render parameters")? {
-            let supported = match key.as_str() {
-                "width" | "height" | "percentage" | "samples" | "auto_bake" => true,
-                "device" => v.as_str().is_some_and(|device| {
-                    matches!(
-                        device.trim().to_ascii_uppercase().as_str(),
-                        "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
-                    )
-                }),
-                "frame" | "path" => !sequence,
-                "attach" => !sequence && matches!(v.as_str(), Some("full" | "small" | "none")),
-                "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail"
-                | "chunk_size" => sequence,
-                "camera" => {
-                    !sequence
-                        && v.as_str()
-                            .is_some_and(|c| c == camera.map_or("Camera", |m| m.name.as_str()))
-                }
-                "file_format" => !sequence && (v == "OPEN_EXR" || v == "PNG"),
-                "engine" => !sequence && v == "CYCLES",
-                "preset" => !sequence && v == "scene",
-                "background" | "bloom" | "strict_warnings" => v == false,
-                "film_transparent" => !sequence && v == false,
-                "denoise" => v.is_boolean(),
-                _ => false,
-            };
-            if !supported {
-                return Err(fallback(format!("unsupported {cmd} option {key}={v}")));
-            }
-        }
         let start = Instant::now();
         let number = |k: &str, default: i64| p[k].as_i64().unwrap_or(default);
         let raw_w = u32::try_from(number("width", 1920))?;
@@ -145,21 +153,32 @@ impl Renderer {
             );
         }
         let dir = Path::new(p["out_dir"].as_str().unwrap_or("."));
+        let reference = p["reference"].as_str().map(Path::new);
+        let still_path = if sequence {
+            None
+        } else {
+            let path = resolve_still_path(p["path"].as_str(), first, exr)?;
+            ensure!(
+                !exr || !path.as_os_str().as_encoded_bytes().contains(&b'#'),
+                "JPEG and EXR still paths cannot contain '#'."
+            );
+            if let Some(reference) = reference {
+                ba_commands::handlers::render::check_reference_output(reference, &path)?;
+            }
+            Some(path)
+        };
         self.studio.load_at(blend, Some(first), config)?;
         let mut frames = Vec::new();
         let mut blank_frames = Vec::new();
         let mut timings = Vec::new();
         let mut mark = start;
         for frame in (first..=last).step_by(step) {
-            let path = if sequence {
-                dir.join(format!("frame_{frame:04}.png"))
+            let frame_path;
+            let path = if let Some(path) = &still_path {
+                path.as_path()
             } else {
-                let path = resolve_still_path(p["path"].as_str(), frame, exr)?;
-                ensure!(
-                    !exr || !path.as_os_str().as_encoded_bytes().contains(&b'#'),
-                    "JPEG and EXR still paths cannot contain '#'."
-                );
-                path
+                frame_path = dir.join(format!("frame_{frame:04}.png"));
+                &frame_path
             };
             let image = self.studio.next_frame_at(Some(frame), frame != first)?;
             ensure!(
@@ -173,8 +192,11 @@ impl Renderer {
                 ba_imaging::PngChannels::Rgba,
             )
             .map_err(anyhow::Error::msg)?;
+            let compared = reference.map(|path| {
+                ba_commands::handlers::render::compare_reference(w, h, &image.rgba8, true, path, false)
+            }).transpose()?;
             let render_ms = round2(image.elapsed_ms);
-            let (bytes, sha256) = publish(&path, image, exr)?;
+            let (bytes, sha256) = publish(path, image, exr)?;
             let now = Instant::now();
             let interval_ms = now.saturating_duration_since(mark).as_secs_f64() * 1000.0;
             mark = now;
@@ -203,7 +225,7 @@ impl Renderer {
                         frame,
                         panels: vec![panel],
                     };
-                    ba_core::cam_sidecar::write_cam_sidecar(&path, &sidecar);
+                    ba_core::cam_sidecar::write_cam_sidecar(path, &sidecar);
                 }
                 let mut result = json!({
                     "path": path,
@@ -226,6 +248,9 @@ impl Renderer {
                 });
                 if auto_cam {
                     result["auto_camera"] = json!(cam_name);
+                }
+                if let Some(compared) = compared {
+                    result["reference"] = ba_commands::handlers::render::reference_json(&compared);
                 }
                 if let Some(sha256) = sha256 {
                     let bounds = [0, 0, i64::from(w) - 1, i64::from(h) - 1];
@@ -533,6 +558,41 @@ fn main() {
             mcp_errs.is_empty(),
             "{cmd} result violated MCP outputSchema: {mcp_errs:?}\nstructured: {structured}"
         );
+    }
+
+    #[test]
+    fn parity_session_fast_frame_measures_reference_before_publish() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let binary = build_fake_worker(tmp.path());
+        let blend = studio_blend(tmp.path());
+        let reference = tmp.path().join("reference.png");
+        let output = tmp.path().join("result.png");
+        let mut renderer = Renderer::default();
+        let mut params = json!({
+            "path":reference,"width":16,"height":8,"samples":1,"frame":1,
+            "device":"CPU","attach":"none"
+        });
+        renderer.run(&binary, &blend, "render.frame", &params, None)?;
+        let original = fs::read(&reference)?;
+        params["reference"] = json!(reference);
+        let err = renderer.run(&binary, &blend, "render.frame", &params, None).unwrap_err();
+        assert!(err.to_string().contains("overwrite its reference image"));
+        assert_eq!(original, fs::read(&reference)?);
+
+        params["path"] = json!(output);
+        let result = renderer.run(&binary, &blend, "render.frame", &params, None)?;
+        assert_matches_schemas("render.frame", &result);
+        assert_eq!(result["reference"]["crop"], json!([0,0,16,8]));
+        // The worker changes pixels each frame. Check that the score is for the
+        // published frame, not a replay of the reference or an earlier render.
+        let pixels = image::open(&output)?.to_rgba8();
+        let compared = ba_commands::handlers::render::compare_reference(
+            pixels.width(), pixels.height(), pixels.as_raw(), true, &reference, false,
+        )?;
+        let expected = ba_commands::handlers::render::reference_json(&compared);
+        assert_eq!(result["reference"], expected);
+        assert!(result["reference"]["guide"]["mae8"].as_f64().unwrap() > 0.0);
+        Ok(())
     }
 
     #[test]

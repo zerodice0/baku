@@ -126,7 +126,9 @@ fn sample_frame(
         }
         scene.entities.insert(id, entity);
     }
-    constraints::apply(file, &mut scene, &poses, &influences, temp_id);
+    scene.frame = frame.floor() as i32;
+    scene.subframe = frame - scene.frame as f32;
+    constraints::apply(file, dir, &mut scene, &poses, &influences, temp_id);
     let mut transforms = HashMap::new();
     let mut deform = HashMap::new();
     for object in &objects {

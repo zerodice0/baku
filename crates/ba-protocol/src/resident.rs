@@ -144,6 +144,10 @@ fn select(argv: &[String]) -> Option<Selection<'_>> {
     {
         return None;
     }
+    select_args(argv)
+}
+
+fn select_args(argv: &[String]) -> Option<Selection<'_>> {
     let mut tokens = argv.iter().map(String::as_str);
     let (mut command, mut runtime, mut session) = (None, None, None);
     let mut subcommand = None;
@@ -184,7 +188,8 @@ fn select(argv: &[String]) -> Option<Selection<'_>> {
         return None;
     }
     if !(matches!(command, "run" | "script" | "script.run" | "export.glb" | "session.save"
-        | "session.open" | "session.reset" | "session.info" | "asset.import" | "render.frame"
+        | "session.open" | "session.reset" | "session.info" | "asset.import" | "asset.export"
+        | "render.frame"
         | "render.contact_sheet" | "bake")
         || command == "render.sequence" && !argv.iter().any(|arg| {
             matches!(arg.split('=').next(), Some("--provider" | "--invite" | "--cloud-only"
@@ -550,5 +555,21 @@ pub fn capture_file() -> io::Result<File> {
         return Ok(File::from(fd));
     }
     tempfile::tempfile()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_session_asset_export_uses_named_resident() {
+        let argv = ["--session", "shape", "asset.export", "--path", "result.glb"].map(str::to_owned);
+        let selection = select_args(&argv).expect("asset export supports the resident");
+        assert_eq!(selection.command, "asset.export");
+        assert_eq!(selection.session, "shape");
+        assert!(selection.explicit);
+        let daemon = ["--daemon", "--session", "shape", "asset.export"].map(str::to_owned);
+        assert!(select_args(&daemon).is_none());
+    }
 }
 

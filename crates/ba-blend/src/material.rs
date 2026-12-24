@@ -38,6 +38,8 @@ pub enum SocketValue {
     Image(u64),
     /// An object ID pointer.
     Object(u64),
+    /// A collection ID pointer.
+    Collection(u64),
     /// A material ID pointer.
     Material(u64),
     /// A texture ID pointer.
@@ -1047,6 +1049,7 @@ fn read_socket_value(value: Value<'_>) -> SocketValue {
         "bNodeSocketValueMenu" => SocketValue::Menu(block.int("value") as i32),
         "bNodeSocketValueImage" => SocketValue::Image(block.ptr("value")),
         "bNodeSocketValueObject" => SocketValue::Object(block.ptr("value")),
+        "bNodeSocketValueCollection" => SocketValue::Collection(block.ptr("value")),
         "bNodeSocketValueMaterial" => SocketValue::Material(block.ptr("value")),
         "bNodeSocketValueTexture" => SocketValue::Texture(block.ptr("value")),
         _ => SocketValue::None,

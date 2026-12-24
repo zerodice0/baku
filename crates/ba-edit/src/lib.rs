@@ -46,6 +46,8 @@ pub use takes::{
     DiskTake, PathOp, discover_takes, frame_lock, mark_delivery, register_render, render_lock,
 };
 pub mod time;
+pub mod vse_audio;
+pub mod vse_text;
 mod window;
 
 pub use asset::{Asset, AssetIndex, MediaKind};

@@ -32,6 +32,8 @@ fn object_summary() -> Value {
         "properties": {
             "name": {"type": "string"},
             "type": {"type": "string", "description": "Blender object type: MESH, LIGHT, CAMERA, EMPTY, CURVE, ARMATURE, ..."},
+            "vertices": {"type": "integer", "description": "Vertex count of an evaluated mesh."},
+            "triangles": {"type": "integer", "description": "Triangle count of an evaluated mesh."},
             "location": vec3(),
             "rotation_euler": vec3(),
             "scale": vec3(),
@@ -277,12 +279,12 @@ fn issue() -> Value {
             },
             "driver_blocked": {
                 "type": "object",
-                "description": "Present on an invalid_driver issue whose driver this build cannot evaluate: the expression is Python, and Baku's lib has no interpreter, so Blender's native evaluator marks the driver blocked and it evaluates to 0 until the expression is rewritten as a simple one.",
+                "description": "Present when a driver uses an expression outside Baku's safe native grammar. It is not evaluated.",
                 "properties": {
                     "reason": {"type": "string", "enum": ["python_blocked"], "description": "Why the driver is blocked. python_blocked: the expression needs Python."},
-                    "evaluates_to": {"type": "number", "description": "What the blocked driver contributes now: 0."}
+                    "evaluated": {"type": "boolean", "const": false, "description": "The blocked driver leaves its channel unchanged."}
                 },
-                "required": ["reason", "evaluates_to"],
+                "required": ["reason", "evaluated"],
                 "additionalProperties": false
             }
         },
@@ -846,7 +848,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.validate".into(),
             category: "scene".into(),
             summary: "Runs read-only scene health checks (drivers, dependency cycles, missing images or materials, zero scale, render settings); targets add support/light evidence.".into(),
-            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nA driver whose expression is Python is reported as invalid_driver with driver_blocked {reason: python_blocked, evaluates_to: 0}: this build runs no interpreter, so the driver is blocked rather than wrong, and fix_hint says how to rewrite it.\nHealth facts cover drivers, dependency cycles, missing images, missing materials and zero scale.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.\ntargets: each {subject, support[, tolerance]} or {subject, light} returns geometric evidence in targets, or state unknown with reasons; evaluated meshes at the current frame, 9×9 ray grids, one object at a time.\nSupport: vertical (world −Z) clearance from the subject's bottom to the nearest support surface at or below it, over a grid plus rays from the bottom 5% of each connected part (thin legs count; loose vertices ignored); negative where a support surface passes between the subject's top and bottom; a subject whose top is inside a closed support with no surface crossing it (a hollow room made of one box, or buried in a block) is unknown (inside_support); a closed support above it (a ceiling) is ignored; not box distance. resting within tolerance (default 0.001), floating or penetrating.\nUnpaired rays (an open subject such as a lidless cup, or an open support above the subject) are left out; all unpaired: unknown (open_mesh). Vertical rays meet no vertical wall: an open tube's walls are not sampled.\nLight: rays from a point, spot or area light's origin (an area light's size is not sampled) or along a sun's direction; blockers are what the camera sees in a render between a sample and the light.\nOnly rendering objects take part; an object that emits instances, or over 4M triangles, is unknown.\nNot evaluated: light linking, transmission (glass blocks), indirect, world and emissive light, an elliptical (unevenly scaled) spot cone, shading. Field meanings: --full --json.".into(),
+            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nA driver outside the safe native expression grammar is reported as invalid_driver with driver_blocked {reason: python_blocked, evaluated: false}. Its channel is left unchanged, and fix_hint says how to rewrite it.\nHealth facts cover drivers, dependency cycles, missing images, missing materials and zero scale.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.\ntargets: each {subject, support[, tolerance]} or {subject, light} returns geometric evidence in targets, or state unknown with reasons; evaluated meshes at the current frame, 9×9 ray grids, one object at a time.\nSupport: vertical (world −Z) clearance from the subject's bottom to the nearest support surface at or below it, over a grid plus rays from the bottom 5% of each connected part (thin legs count; loose vertices ignored); negative where a support surface passes between the subject's top and bottom; a subject whose top is inside a closed support with no surface crossing it (a hollow room made of one box, or buried in a block) is unknown (inside_support); a closed support above it (a ceiling) is ignored; not box distance. resting within tolerance (default 0.001), floating or penetrating.\nUnpaired rays (an open subject such as a lidless cup, or an open support above the subject) are left out; all unpaired: unknown (open_mesh). Vertical rays meet no vertical wall: an open tube's walls are not sampled.\nLight: rays from a point, spot or area light's origin (an area light's size is not sampled) or along a sun's direction; blockers are what the camera sees in a render between a sample and the light.\nOnly rendering objects take part; an object that emits instances, or over 4M triangles, is unknown.\nNot evaluated: light linking, transmission (glass blocks), indirect, world and emissive light, an elliptical (unevenly scaled) spot cone, shading. Field meanings: --full --json.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; grows with drivers, F-curves and objects. Each target reads its objects' evaluated meshes.".into(),
             params_schema: json!({"type": "object", "properties": {

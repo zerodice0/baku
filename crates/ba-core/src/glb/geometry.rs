@@ -15,6 +15,7 @@ pub(super) struct Accessor {
 
 pub(super) struct Primitive {
     pub slot: usize,
+    pub lines: bool,
     pub uv: bool,
     pub bytes: Range<usize>,
     pub accessors: Vec<Accessor>,
@@ -297,7 +298,7 @@ impl Input<'_> {
             out.bytes.extend_from_slice(&i.to_le_bytes());
         }
         accessors.push(Accessor { name: None, morph: false, len: size_of_val(indices.as_slice()), json: json!({"bufferView":0,"componentType":5125,"count":indices.len(),"type":"SCALAR"}) });
-        Ok(Primitive { slot, uv: !uvs_out.is_empty(), bytes: start..out.bytes.len(), accessors })
+        Ok(Primitive { slot, lines: false, uv: !uvs_out.is_empty(), bytes: start..out.bytes.len(), accessors })
     }
 }
 
@@ -310,11 +311,16 @@ pub(super) fn prepare(
     ensure!(mesh.uv.is_empty() || mesh.uv.len() == corners, "invalid corner UV count");
     ensure!(mesh.normals.is_empty() || mesh.normals.len() == if mesh.corner_normals { corners } else { mesh.positions.len() }, "invalid normal count");
     ensure!(mesh.tri_material.is_empty() || mesh.tri_material.len() == triangles, "invalid triangle material count");
+    let fallback_uv;
     let layers = Layers {
         uv: if !options.texcoords { Vec::new() }
             else if let Some(note) = note.filter(|n| !n.uv_layers.is_empty()) {
                 note.uv_layers.iter().filter(|l| l.len() == corners).map(Vec::as_slice).collect()
-            } else if !mesh.uv.is_empty() { vec![mesh.uv.as_slice()] } else { Vec::new() },
+            } else if !mesh.uv.is_empty() { vec![mesh.uv.as_slice()] }
+            else if slots.iter().any(|id| notes.get(id).is_some_and(|note| note.textured())) {
+                fallback_uv = vec![[0.; 2]; corners];
+                vec![fallback_uv.as_slice()]
+            } else { Vec::new() },
         colors: note.into_iter().flat_map(|n| &n.colors).filter(|l| l.len() == corners).map(Vec::as_slice).collect(),
         custom: note.into_iter().flat_map(|n| &n.custom).filter(|a| {
             (1..=4).contains(&a.width) && a.values.len() == corners.saturating_mul(a.width) && !a.name.is_empty()
@@ -364,7 +370,7 @@ pub(super) fn prepare(
         (texture.is_some_and(|texture| texture.bytes.is_some()), texture.map(|t| t.tex_coord as usize).filter(|&i| i < input.layers.uv.len()).unwrap_or(0))
     };
     let mut error = None;
-    if single {
+    if triangles > 0 && single {
         let s = single_slot as usize;
         let (has_normal_texture, uv) = tangent(s);
         match input.primitive(&mut out, weld.as_mut(), s, 0..triangles, has_normal_texture, uv) {
@@ -380,6 +386,23 @@ pub(super) fn prepare(
                 Err(e) => { error = Some(e); break; }
             }
         }
+    }
+    if let Some(lines) = note.and_then(|m| m.lines.as_ref()) {
+        let start = out.bytes.len();
+        let transform = &input.transform;
+        let positions = attribute(
+            &mut out.bytes, Some("POSITION".into()), lines.positions.iter().flat_map(|p| {
+                (transform.linear * DVec3::from_array(p.map(f64::from)) + transform.translation).as_vec3().to_array()
+            }), lines.positions.len(), "VEC3", true,
+        )?;
+        let count = lines.edges.len() * 2;
+        for &i in lines.edges.iter().flatten() {
+            ensure!((i as usize) < lines.positions.len(), "invalid line vertex index");
+            out.bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        let indices = Accessor { name: None, morph: false, len: count * 4,
+            json: json!({"bufferView":0,"componentType":5125,"count":count,"type":"SCALAR"}) };
+        out.primitives.push(Primitive { slot: 0, lines: true, uv: false, bytes: start..out.bytes.len(), accessors: vec![positions, indices] });
     }
     if let Some(weld) = weld { out.stats.node(weld); }
     Ok(Work { geometry: out, error })

@@ -1,24 +1,43 @@
 //! Authoring and evaluated data have different lifetimes. The original SDNA
 //! document stays here, never in the BSG1 lease or on the UI wire.
 mod animation;
+pub(crate) use animation::rna_world_with_holds;
 mod camera_light;
 mod closures;
 mod constraints;
+pub mod alembic;
+mod alembic_particles;
+pub use alembic_particles::{AlembicParticle, particle_export};
 mod coordinates;
 mod corner_uv;
+pub use corner_uv::remap_corners_uv;
 mod eval;
+pub(crate) use eval::particles;
+pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
+pub(crate) use eval::lattice_geometry::hook_falloff;
+pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
+pub use eval::without_external_reads;
+pub(crate) use eval::{SimzoneFiles, capture_simzone_frame, forget_simzone, simzone_disk_dir, simzone_scene_range};
 mod eval_plan;
 mod generated;
 mod geometry;
+pub(crate) use geometry::corner_tris::corner_tris as apimesh_corner_tris;
 mod groups;
 mod image;
 pub use image::texture;
+pub(crate) use image::exr_find_text;
 pub use geometry::smooth_by_angle;
+pub(crate) use surface::stage_vector_motion;
+pub(crate) use surface::spectral::blackbody_rgb as light_temperature_rgb;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
-mod ramp;
-mod rigs;
+pub(crate) mod ramp;
+mod apidata;
+pub(crate) use apidata::{apidata_colorband, instance_random_id};
+pub(crate) mod rigs;
+mod rigid;
+mod rigid_solver;
 pub(crate) mod shapes;
 mod smooth;
 mod surface;
@@ -139,6 +158,9 @@ impl BlendSidecar {
     pub(crate) fn into_blend(self) -> Arc<Blend<'static>> {
         self.blend
     }
+    pub(crate) fn gp_object_id(&self, old: u64) -> Id {
+        key(self.namespace, b"OB", old)
+    }
     pub fn namespace(&self) -> Id {
         self.namespace
     }
@@ -151,6 +173,10 @@ impl BlendSidecar {
     pub(crate) fn original(&self) -> &Arc<Snapshot> {
         &self.original
     }
+    pub(crate) fn object_key(&self, old: u64) -> Id {
+        key(self.namespace, b"OB", old)
+    }
+
     pub fn object_id(&self, name: &str) -> Option<Id> {
         self.blend
             .objects()
@@ -239,6 +265,7 @@ pub(crate) fn install_blend(
         document_id,
         namespace,
         dir,
+        path.file_stem(),
         None,
         None,
         false,
@@ -259,6 +286,54 @@ pub(crate) fn install_blend(
             warnings,
             polygons,
         },
+    })
+}
+
+pub const STATIC_GLB_ANIMATION_WARNING: &str =
+    "animation is not exported: export.glb and ba run --out write the current frame; use asset.export --export_animations true";
+
+/// Animation on the object, its parent chain, skin rig, or shape keys.
+pub fn object_has_export_animation(blend: &Blend<'_>, old: u64) -> bool {
+    fn animated(owner: ba_blend::Value<'_>) -> bool {
+        owner.follow("adt").is_some_and(|adt| {
+            adt.ptr("action") != 0 || adt.ptr("nla_tracks.first") != 0 || adt.ptr("drivers.first") != 0
+        })
+    }
+    let mut pending = vec![old];
+    let mut visited = HashSet::new();
+    while let Some(old) = pending.pop() {
+        if !visited.insert(old) {
+            continue;
+        }
+        let Some(object) = blend.get(old).filter(|v| v.ty() == "Object") else {
+            continue;
+        };
+        if animated(object)
+            || object.follow("data").is_some_and(|data| {
+                animated(data) || data.follow("key").is_some_and(animated)
+            })
+        {
+            return true;
+        }
+        let parent = object.ptr("parent");
+        if parent != 0 {
+            pending.push(parent);
+        }
+        pending.extend(object.list("modifiers").filter_map(|m| {
+            (m.ty() == "ArmatureModifierData" && m.int("modifier.mode") & 3 != 0)
+                .then(|| m.ptr("object"))
+                .filter(|&target| target != 0)
+        }));
+    }
+    false
+}
+
+/// Whether exporting the active scene as a single frame drops animation.
+pub fn scene_has_export_animation(blend: &Blend<'_>) -> bool {
+    let membership = source_scene(blend).and_then(members);
+    blend.ids("OB").any(|object| {
+        membership.as_ref().is_none_or(|ids| ids.contains(&object.old()))
+            && object_has_export_animation(blend, object.old())
     })
 }
 
@@ -608,6 +683,7 @@ struct CachedMesh {
     input_hash: u64,
     mesh: graph::Mesh,
     reusable: bool,
+    warnings: Vec<String>,
 }
 
 fn shrink_cached_mesh(mut mesh: graph::Mesh) -> graph::Mesh {
@@ -630,6 +706,7 @@ struct CachedLower {
     world_hash: [u8; 32],
     scene_struct_hash: [u8; 32],
     dir: std::path::PathBuf,
+    source_stem: Option<std::ffi::OsString>,
     namespace: Id,
     document_id: Id,
     frame_bits: u32,
@@ -646,6 +723,8 @@ struct CachedLower {
     polygons: PreviewPolygonMap,
     cages: HashMap<Id, Vec<[f32; 3]>>,
     axes: HashMap<Id, usize>,
+    world_warnings: Vec<String>,
+    material_warnings: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -661,6 +740,7 @@ impl CachedLower {
         world_hash: [u8; 32],
         scene_struct_hash: [u8; 32],
         dir: &Path,
+        source_stem: Option<&std::ffi::OsStr>,
         namespace: Id,
         document_id: Id,
         frame_bits: u32,
@@ -673,6 +753,9 @@ impl CachedLower {
             worlds_hash,
             has_time_mods,
             mesh_meta,
+            mut mesh_warnings,
+            world_warnings,
+            material_warnings,
             mut polygons,
             cage_updates,
             axes,
@@ -690,6 +773,7 @@ impl CachedLower {
                         input_hash,
                         mesh: shrink_cached_mesh(mesh),
                         reusable,
+                        warnings: mesh_warnings.remove(&id).unwrap_or_default(),
                     },
                 )
             })
@@ -708,6 +792,7 @@ impl CachedLower {
             world_hash,
             scene_struct_hash,
             dir: dir.to_path_buf(),
+            source_stem: source_stem.map(std::ffi::OsStr::to_os_string),
             namespace,
             document_id,
             frame_bits,
@@ -723,6 +808,8 @@ impl CachedLower {
             polygons: Arc::new(polygons),
             cages,
             axes: axes.unwrap_or_default(),
+            world_warnings,
+            material_warnings,
             warnings,
         }
     }
@@ -742,6 +829,8 @@ struct CachedReuse<'a> {
     polygons: &'a HashMap<Id, Arc<PreviewPolygons>>,
     cages: &'a HashMap<Id, Vec<[f32; 3]>>,
     axes: &'a HashMap<Id, usize>,
+    world_warnings: &'a [String],
+    material_warnings: &'a [String],
 }
 
 struct LoweredScene {
@@ -750,6 +839,9 @@ struct LoweredScene {
     worlds_hash: [u8; 32],
     has_time_mods: bool,
     mesh_meta: HashMap<Id, (u64, bool)>,
+    mesh_warnings: HashMap<Id, Vec<String>>,
+    world_warnings: Vec<String>,
+    material_warnings: Vec<String>,
     polygons: HashMap<Id, Arc<PreviewPolygons>>,
     cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)>,
     axes: Option<HashMap<Id, usize>>,
@@ -946,7 +1038,7 @@ fn scene_has_time_mods(
     {
         return true;
     }
-    if scene_has_animated_shaders(blend) {
+    if scene_has_animated_shaders(blend) || image::has_movies(blend) {
         return true;
     }
     if blend.ids("VO").any(|vol| vol.int("is_sequence") != 0) {
@@ -1069,7 +1161,7 @@ fn object_mesh_data_old(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> 
 }
 
 fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<u64> {
-    const FIELDS: [&str; 12] = [
+    const FIELDS: [&str; 20] = [
         "object",
         "target",
         "auxTarget",
@@ -1082,6 +1174,14 @@ fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<
         "texture",
         "tar",
         "origin_ob",
+        "ob_axis",
+        "object_src",
+        "object_dst",
+        "map_object",
+        "proximity_ob_target",
+        "mask_tex_map_obj",
+        "mask_texture",
+        "ob_source",
     ];
     let mut targets = Vec::new();
     for modifier in &object.modifiers {
@@ -1096,6 +1196,12 @@ fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<
             if target != 0 {
                 targets.push(target);
             }
+        }
+        if let Some(projectors) = raw.field("projectors") {
+            targets.extend((0..10).filter_map(|i| Some(projectors.at(i)?.ptr(""))).filter(|p| *p != 0));
+        }
+        if modifier.kind == "NODES" {
+            eval::nodes_mesh::dependency_ids(blend, raw, &mut targets);
         }
     }
     targets.sort_unstable();
@@ -1135,15 +1241,18 @@ fn dep_state_hash(
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     poses: &HashMap<u64, rigs::Pose>,
     visited: &mut HashSet<u64>,
+    authored: &mut HashSet<u64>,
     hasher: &mut blake3::Hasher,
 ) {
     if !visited.insert(old) {
         return;
     }
     hasher.update(&old.to_le_bytes());
+    hash_id_and_owned_data(hasher, blend, old, authored);
     let Some(object) = objects.get(&old) else {
         return;
     };
+    hash_id_and_owned_data(hasher, blend, object.data, authored);
     if let Some(world) = worlds.get(&old) {
         hash_mat4(hasher, *world);
     } else {
@@ -1165,13 +1274,9 @@ fn dep_state_hash(
         hasher.update(&0u64.to_le_bytes());
     }
     for target in modifier_targets(blend, object) {
-        if objects.contains_key(&target) {
-            dep_state_hash(
-                blend, target, objects, worlds, skins, poses, visited, hasher,
-            );
-        } else {
-            hasher.update(&target.to_le_bytes());
-        }
+        dep_state_hash(
+            blend, target, objects, worlds, skins, poses, visited, authored, hasher,
+        );
     }
 }
 
@@ -1309,6 +1414,7 @@ fn mesh_input_hash(
             skins,
             poses,
             &mut visited,
+            &mut seen,
             &mut hasher,
         );
         // Visibility changes decide whether the evaluator runs the stack at all.
@@ -1349,7 +1455,7 @@ fn tree_has_object_tex_coord(tree: &ba_blend::material::NodeTree) -> bool {
 }
 
 fn materials_frame_stable(blend: &Blend<'_>) -> bool {
-    if blend.ids("VO").next().is_some() {
+    if blend.ids("VO").next().is_some() || image::has_movies(blend) {
         return false;
     }
     if ["MA", "NT"]
@@ -1381,57 +1487,22 @@ fn scene_pose(
     namespace: Id,
     frame: f32,
 ) -> ([u8; 32], [u8; 32], bool) {
-    let key = |domain: &[u8], address| key(namespace, domain, address);
-    let source = source_scene(blend);
-    let membership = source.and_then(members);
-    let mut objects: Vec<_> = blend.objects().collect();
-    let influences = animation::sample(blend, &mut objects, frame);
-    let rigs::Sample {
-        skins,
-        poses,
-        linked,
-        cache_meshes,
-        ..
-    } = rigs::evaluate(blend, dir, &objects, frame);
-    let mut probe = Scene::default();
-    for object in &objects {
-        if membership
-            .as_ref()
-            .is_some_and(|ids| !ids.contains(&object.old))
-        {
-            continue;
-        }
-        let id = key(b"OB", object.old);
-        let mut entity = Entity::new(id);
-        entity.visibility = visibility(object);
-        entity.transform = world_transform(object);
-        if matrix(entity.transform).determinant() == 0. {
-            entity.visibility = 0;
-            entity.transform = graph::IDENTITY;
-            for i in 0..3 {
-                entity.transform[i * 4 + 3] = object.matrix_world[3][i];
-            }
-        } else if entity.visibility == 0 {
-            entity.flags |= Entity::AUTHORED_HIDDEN;
-        }
-        probe.entities.insert(id, entity);
-    }
-    constraints::solve(blend, &mut probe, &poses, &influences, &|old| {
-        key(b"OB", old)
-    });
+    let key = |address| key(namespace, b"OB", address);
+    let (probe, objects, rigs::Sample { skins, poses, linked, cache_meshes, cache_warnings }, warnings) =
+        animation::posed_scene(blend, dir, frame, key, None);
     let worlds: HashMap<u64, Mat4> = objects
         .iter()
         .filter_map(|object| {
             probe
                 .entities
-                .get(&key(b"OB", object.old))
+                .get(&key(object.old))
                 .map(|entity| (object.old, matrix(entity.transform)))
         })
         .collect();
     (
         hash_worlds(&worlds, &probe.entities, &objects, namespace),
         hash_skins(&skins, &poses),
-        !linked.is_empty() || !cache_meshes.is_empty(),
+        !linked.is_empty() || !cache_meshes.is_empty() || !warnings.is_empty() || !cache_warnings.is_empty(),
     )
 }
 
@@ -1872,7 +1943,7 @@ fn attach_object_attributes(
 }
 
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
-    Ok(lower_impl(blend, document_id, namespace, dir, None, None, false, false, None)?.scene)
+    Ok(lower_impl(blend, document_id, namespace, dir, None, None, None, false, false, None)?.scene)
 }
 
 pub(crate) type VertexGroups = (Vec<String>, Vec<Vec<(u32, f32)>>);
@@ -1886,13 +1957,13 @@ pub(crate) fn lower_for_export(
     namespace: Id,
     document_id: Id,
     objects: &HashSet<u64>,
-) -> Result<(Scene, HashMap<Id, VertexGroups>)> {
+) -> Result<(Scene, HashMap<Id, VertexGroups>, Vec<String>)> {
     let mut weights = HashMap::new();
     let lowered = lower_impl(
-        blend, document_id, namespace, dir, None, None, false, false,
+        blend, document_id, namespace, dir, None, None, None, false, false,
         Some((objects, &mut weights)),
     )?;
-    Ok((lowered.scene, weights))
+    Ok((lowered.scene, weights, lowered.warnings))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1901,6 +1972,7 @@ fn lower_impl(
     document_id: Id,
     namespace: Id,
     dir: &Path,
+    source_stem: Option<&std::ffi::OsStr>,
     reuse: Option<&CachedReuse<'_>>,
     seed: Option<Scene>,
     preserve_materials: bool,
@@ -1910,6 +1982,7 @@ fn lower_impl(
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
     let mut warnings = Vec::new();
+    let mut mesh_warnings = HashMap::new();
     let mut scene = match seed {
         Some(mut scene) => {
             scene.document_id = document_id;
@@ -1979,7 +2052,7 @@ fn lower_impl(
     let frame = scene.frame as f32 + scene.subframe;
     let world_animated = world_is_animated(blend);
     let mut objects: Vec<_> = blend.objects().collect();
-    let influences = animation::sample(blend, &mut objects, frame);
+    let influences = animation::sample_with_warnings(blend, &mut objects, frame, &mut warnings);
     let rigs::Sample {
         skins,
         poses,
@@ -2052,7 +2125,7 @@ fn lower_impl(
                         .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                 }
                 // Object-linked slots can differ for users of the same mesh.
-                entity.geometry = if o.modifiers.iter().any(|m| m.show_render) {
+                entity.geometry = if o.modifiers.iter().any(|m| eval::modifier_visible(blend, m)) {
                     let id = key(b"evaluated", o.old);
                     evaluated.insert(id, o);
                     id
@@ -2076,13 +2149,22 @@ fn lower_impl(
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
             }
+            ObjectType::GreasePencil if o.data != 0 => {
+                crate::dom::render::grease_pencil_warnings(blend, o, frame.floor() as i32, &mut warnings);
+            }
+            ObjectType::Surface | ObjectType::GreasePencilLegacy
+                if o.data != 0 =>
+            {
+                warnings.push(format!("Object '{}': unsupported object type {}", o.name, o.ty.as_str()));
+            }
             _ => {}
         }
         scene.entities.insert(id, entity);
     }
-    let unposed = constraints::solve(blend, &mut scene, &poses, &influences, &|old| {
+    let unposed = constraints::solve(blend, dir, &mut scene, &poses, &influences, &|old| {
         key(b"OB", old)
-    });
+    }, &mut warnings);
+    rigid::apply(blend, dir, source_stem, source, &objects, &mut scene, &|old| key(b"OB", old), &mut warnings);
     let worlds: HashMap<u64, Mat4> = objects
         .iter()
         .filter_map(|o| {
@@ -2092,11 +2174,15 @@ fn lower_impl(
                 .map(|e| (o.old, matrix(e.transform)))
         })
         .collect();
-    if (!seeded || world_animated || !preserve_materials)
-        && let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none())
-    {
-        background(blend, &w, frame, &mut scene, dir, &mut warnings)?;
+    let mut world_warnings = Vec::new();
+    if !seeded || world_animated || !preserve_materials {
+        if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
+            background(blend, &w, frame, &mut scene, dir, &mut world_warnings)?;
+        }
+    } else if let Some(cached) = reuse {
+        world_warnings.extend_from_slice(cached.world_warnings);
     }
+    warnings.extend_from_slice(&world_warnings);
     for (id, c) in camera_objects {
         let focus = c
             .focus_object
@@ -2112,10 +2198,11 @@ fn lower_impl(
         scene.lights.insert(id, l);
     }
     let nodes_context =
-        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes);
+        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes).with_simzone_dir(dir);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;
+    let mut material_warnings = Vec::new();
     if recompute_axes {
         for m in &authored_materials {
             let mut m = m.clone();
@@ -2129,7 +2216,7 @@ fn lower_impl(
                 dir,
                 Some(&worlds),
                 true,
-                &mut warnings,
+                &mut material_warnings,
             )
             .with_context(|| format!("material {}", m.name))?;
             let id = key(b"MA", m.old);
@@ -2140,7 +2227,9 @@ fn lower_impl(
         }
     } else if let Some(cached) = reuse {
         axes = cached.axes.clone();
+        material_warnings.extend_from_slice(cached.material_warnings);
     }
+    warnings.extend_from_slice(&material_warnings);
     surface::settings(blend, &mut scene, dir)?;
     apply_light_settings(blend, &mut scene, &|old| key(b"OB", old));
     let mut materials = std::mem::take(&mut scene.materials);
@@ -2203,7 +2292,7 @@ fn lower_impl(
         (
             hash_worlds(&worlds, &scene.entities, &objects, namespace),
             hash_skins(&skins, &poses),
-            scene_has_time_mods(blend, &objects, !linked.is_empty()),
+            rigid::has_world(source) || scene_has_time_mods(blend, &objects, !linked.is_empty()),
         )
     } else {
         ([0; 32], [0; 32], false)
@@ -2274,8 +2363,12 @@ fn lower_impl(
                 if let Some(poly) = cached.polygons.get(&binding_id) {
                     polygons.insert(binding_id, Arc::clone(poly));
                 }
+                warnings.extend_from_slice(&cached_mesh.warnings);
                 if collect_cache {
                     mesh_meta.insert(binding_id, (input_hash, true));
+                    if !cached_mesh.warnings.is_empty() {
+                        mesh_warnings.insert(binding_id, cached_mesh.warnings.clone());
+                    }
                 }
                 used_meshes.insert(binding_id);
                 reused_mesh_ids.insert(binding_id);
@@ -2297,7 +2390,7 @@ fn lower_impl(
                 .iter()
                 .any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
         {
-            match shapes::positions(blend, &mesh, frame) {
+            match shapes::positions_with_warnings(blend, &mesh, frame, &mut warnings) {
                 Ok(positions) => {
                     mesh.positions = positions;
                     mesh.normals.clear();
@@ -2313,6 +2406,7 @@ fn lower_impl(
             let mut eval_cage = None;
             let mut cacheable = true;
             let mut lowered_result = None;
+            let first_warning = warnings.len();
             if let Some(owner_object) = evaluated.get(&id) {
                 match eval::lower_in_with_cage_warnings(
                     blend,
@@ -2430,6 +2524,9 @@ fn lower_impl(
                     (0, false)
                 };
                 mesh_meta.insert(id, (hash, reusable));
+                if reusable && warnings.len() != first_warning {
+                    mesh_warnings.insert(id, warnings[first_warning..].to_vec());
+                }
                 if reusable && owner.is_some() {
                     cage_updates.push((
                         binding_id,
@@ -2512,11 +2609,13 @@ fn lower_impl(
     let mut dupli_order: HashMap<u64, Vec<Id>> = HashMap::new();
     eval::particle_instances(
         blend,
+        dir,
         &mut scene,
         &key,
         &objects,
         &mut remaining,
         &mut dupli_order,
+        &mut warnings,
     )?;
     eval::nonmesh::render_instances_ordered(
         blend,
@@ -2534,6 +2633,7 @@ fn lower_impl(
         frame,
         &mut remaining,
         &nodes_context,
+        &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
@@ -2621,13 +2721,28 @@ fn lower_impl(
         worlds_hash,
         has_time_mods,
         mesh_meta,
+        mesh_warnings,
+        world_warnings,
+        material_warnings,
         polygons,
         cage_updates,
         axes: recompute_axes.then_some(axes),
         plan,
         reused_mesh_ids,
-        warnings,
+        warnings: unique_warnings(warnings),
     })
+}
+
+fn unique_warnings(mut warnings: Vec<String>) -> Vec<String> {
+    let mut next = 0;
+    while next < warnings.len() {
+        if warnings[..next].contains(&warnings[next]) {
+            warnings.remove(next);
+        } else {
+            next += 1;
+        }
+    }
+    warnings
 }
 
 fn build_snapshot_reusing(
@@ -2663,11 +2778,12 @@ fn lower_cached_snapshot(
     document_id: Id,
     namespace: Id,
     dir: &Path,
+    source_stem: Option<&std::ffi::OsStr>,
     cache: Option<&EvalCache>,
     authored_rev: Option<u64>,
 ) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
     let Some(cache) = cache else {
-        let lowered = lower_impl(blend, document_id, namespace, dir, None, None, false, false, None)?;
+        let lowered = lower_impl(blend, document_id, namespace, dir, source_stem, None, None, false, false, None)?;
         return Ok((
             Arc::new(lowered.scene.build()?),
             lowered.warnings,
@@ -2684,6 +2800,7 @@ fn lower_cached_snapshot(
         && let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut)
         && cached.authored_rev == authored_rev
         && cached.dir.as_path() == dir
+        && cached.source_stem.as_deref() == source_stem
         && cached.namespace == namespace
         && cached.document_id == document_id
         && cached.evaluation == evaluation
@@ -2717,6 +2834,7 @@ fn lower_cached_snapshot(
     let identity_matches = |last: &CachedLower| {
         last.scene_struct_hash == scene_struct
             && last.dir.as_path() == dir
+            && last.source_stem.as_deref() == source_stem
             && last.namespace == namespace
             && last.document_id == document_id
             && last.evaluation == evaluation
@@ -2746,12 +2864,15 @@ fn lower_cached_snapshot(
                     polygons: &last.polygons,
                     cages: &last.cages,
                     axes: &last.axes,
+                    world_warnings: &last.world_warnings,
+                    material_warnings: &last.material_warnings,
                 };
                 lower_impl(
                     blend,
                     document_id,
                     namespace,
                     dir,
+                    source_stem,
                     Some(&reuse),
                     None,
                     false,
@@ -2759,7 +2880,7 @@ fn lower_cached_snapshot(
                     None,
                 )?
             }
-            _ => lower_impl(blend, document_id, namespace, dir, None, None, false, true, None)?,
+            _ => lower_impl(blend, document_id, namespace, dir, source_stem, None, None, false, true, None)?,
         };
         drop(previous);
         guard.last = None;
@@ -2774,6 +2895,7 @@ fn lower_cached_snapshot(
             world,
             scene_struct,
             dir,
+            source_stem,
             namespace,
             document_id,
             frame_bits,
@@ -2820,7 +2942,7 @@ fn lower_cached_snapshot(
             guard.hits += 1;
             return Ok((snap, warnings, polygons));
         }
-        if !last.has_time_mods {
+        if !last.has_time_mods && last.warnings.is_empty() {
             let (frame, subframe) = scene_frame(blend);
             let (worlds_hash, skins_hash, linked) =
                 scene_pose(blend, dir, namespace, frame as f32 + subframe);
@@ -2874,15 +2996,6 @@ fn lower_cached_snapshot(
             .last
             .as_ref()
             .is_some_and(|last| last.materials_hash == materials);
-    let preserved_warnings = if preserve_materials {
-        guard
-            .last
-            .as_ref()
-            .map(|last| last.warnings.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     let prev_snapshot = guard.last.as_ref().and_then(|l| l.snapshot.clone());
     let result = {
         let cached = guard
@@ -2896,12 +3009,15 @@ fn lower_cached_snapshot(
             polygons: &cached.polygons,
             cages: &cached.cages,
             axes: &cached.axes,
+            world_warnings: &cached.world_warnings,
+            material_warnings: &cached.material_warnings,
         };
         lower_impl(
             blend,
             document_id,
             namespace,
             dir,
+            source_stem,
             Some(&reuse),
             Some(seed),
             preserve_materials,
@@ -2916,12 +3032,7 @@ fn lower_cached_snapshot(
             return Err(error);
         }
     };
-    let mut warnings = preserved_warnings;
-    for warning in &lowered.warnings {
-        if !warnings.contains(warning) {
-            warnings.push(warning.clone());
-        }
-    }
+    let warnings = std::mem::take(&mut lowered.warnings);
     let reused_mesh_ids = std::mem::take(&mut lowered.reused_mesh_ids);
     let cached = guard
         .last
@@ -2939,6 +3050,7 @@ fn lower_cached_snapshot(
                     input_hash,
                     mesh: shrink_cached_mesh(mesh),
                     reusable,
+                    warnings: lowered.mesh_warnings.remove(&id).unwrap_or_default(),
                 },
             )
         })
@@ -2958,6 +3070,8 @@ fn lower_cached_snapshot(
     cached.worlds_hash = lowered.worlds_hash;
     cached.has_time_mods = lowered.has_time_mods;
     cached.warnings = warnings.clone();
+    cached.world_warnings = lowered.world_warnings;
+    cached.material_warnings = lowered.material_warnings;
     for (id, cage) in lowered.cage_updates {
         match cage {
             Some(cage) => {
@@ -2990,19 +3104,20 @@ pub fn lower_existing_blend_cached(
     cache: Option<&EvalCache>,
 ) -> Result<(Arc<Snapshot>, Vec<String>)> {
     let (snap, warnings, _polygons) =
-        lower_cached_snapshot(blend, document_id, namespace, dir, cache, None)?;
+        lower_cached_snapshot(blend, document_id, namespace, dir, None, cache, None)?;
     Ok((snap, warnings))
 }
 
 pub(crate) fn lower_existing_blend_cached_with_polygons_rev(
     blend: &Blend<'_>,
     dir: &Path,
+    source_stem: Option<&std::ffi::OsStr>,
     namespace: Id,
     document_id: Id,
     cache: Option<&EvalCache>,
     authored_rev: Option<u64>,
 ) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
-    lower_cached_snapshot(blend, document_id, namespace, dir, cache, authored_rev)
+    lower_cached_snapshot(blend, document_id, namespace, dir, source_stem, cache, authored_rev)
 }
 
 #[allow(dead_code)]
@@ -3013,7 +3128,7 @@ pub(crate) fn lower_existing_blend_cached_with_polygons(
     document_id: Id,
     cache: Option<&EvalCache>,
 ) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
-    lower_cached_snapshot(blend, document_id, namespace, dir, cache, None)
+    lower_cached_snapshot(blend, document_id, namespace, dir, None, cache, None)
 }
 
 pub fn load_blend_bytes_cached(
@@ -3024,22 +3139,13 @@ pub fn load_blend_bytes_cached(
     cache: Option<&EvalCache>,
 ) -> Result<LoadedBlend> {
     let blend = Blend::from_reader(bytes, usize::MAX)?;
-    load_blend_cached_rev(blend, dir, namespace, document_id, cache, None)
-}
-
-pub(crate) fn load_blend_cached(
-    blend: Blend<'static>,
-    dir: &Path,
-    namespace: Option<Id>,
-    document_id: Option<Id>,
-    cache: Option<&EvalCache>,
-) -> Result<LoadedBlend> {
-    load_blend_cached_rev(blend, dir, namespace, document_id, cache, None)
+    load_blend_cached_rev(blend, dir, None, namespace, document_id, cache, None)
 }
 
 pub(crate) fn load_blend_cached_rev(
     blend: Blend<'static>,
     dir: &Path,
+    source_stem: Option<&std::ffi::OsStr>,
     namespace: Option<Id>,
     document_id: Option<Id>,
     cache: Option<&EvalCache>,
@@ -3049,6 +3155,7 @@ pub(crate) fn load_blend_cached_rev(
     let (original, warnings, polygons) = lower_existing_blend_cached_with_polygons_rev(
         &blend,
         dir,
+        source_stem,
         namespace,
         document_id,
         cache,
@@ -3563,49 +3670,106 @@ pub fn evaluate_polygon_mesh(
     blend: &Blend<'_>,
     dir: &Path,
     object_old: u64,
+    warnings: &mut Vec<String>,
+) -> Option<ba_blend::mesh::Mesh> {
+    evaluate_polygon_mesh_filtered(blend,dir,object_old,warnings,true, |_| true)
+}
+
+pub(crate) fn evaluate_polygon_mesh_filtered(
+    blend: &Blend<'_>,
+    dir: &Path,
+    object_old: u64,
+    warnings: &mut Vec<String>,
+    shapes: bool,
+    filter: impl Fn(&ba_blend::scene::ModifierSummary) -> bool,
 ) -> Option<ba_blend::mesh::Mesh> {
     let source = source_scene(blend);
     let frame = source
         .and_then(|sc| sc.field("r"))
         .map_or(1.0, |r| r.int("cfra") as f32 + r.float("subframe"));
+    evaluate_polygon_mesh_at(blend, dir, object_old, frame, false, warnings, shapes, filter, None)
+}
+
+pub(crate) fn evaluate_polygon_mesh_with_slots(
+    blend: &Blend<'_>,
+    dir: &Path,
+    object_old: u64,
+    warnings: &mut Vec<String>,
+    slots: &mut Vec<u64>,
+) -> Option<ba_blend::mesh::Mesh> {
+    let frame = source_scene(blend).and_then(|sc| sc.field("r"))
+        .map_or(1.0, |r| r.int("cfra") as f32 + r.float("subframe"));
+    evaluate_polygon_mesh_at(blend, dir, object_old, frame, false, warnings, true, |_| true, Some(slots))
+}
+
+fn evaluate_polygon_mesh_at(
+    blend: &Blend<'_>,
+    dir: &Path,
+    object_old: u64,
+    frame: f32,
+    deform_only: bool,
+    warnings: &mut Vec<String>,
+    shapes: bool,
+    filter: impl Fn(&ba_blend::scene::ModifierSummary) -> bool,
+    output_slots: Option<&mut Vec<u64>>,
+) -> Option<ba_blend::mesh::Mesh> {
     let mut objects: Vec<_> = blend.objects().collect();
-    let _ = animation::sample(blend, &mut objects, frame);
+    if let Some(owner) = objects.iter_mut().find(|ob|ob.old==object_old) {
+        owner.modifiers.retain(|m|filter(m));
+    }
+    animation::sample_with_warnings(blend, &mut objects, frame, warnings);
+    if deform_only && let Some(owner) = objects.iter_mut().find(|o| o.old == object_old)
+        && let Some(first_constructive) = owner.modifiers.iter().position(|m| eval::modifier_visible(blend, m)
+            && !rigid::deform_only(&m.kind) && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
+    {
+        owner.modifiers.truncate(first_constructive);
+    }
     let rigs::Sample {
         skins,
         poses,
+        cache_meshes,
+        cache_warnings,
         ..
     } = rigs::evaluate(blend, dir, &objects, frame);
+    warnings.extend(cache_warnings);
     let mut worlds: HashMap<u64, Mat4> = HashMap::with_capacity(objects.len());
     for o in &objects {
         worlds.insert(o.old, matrix(world_transform(o)));
     }
+    eval::nodes_geometry::bind(blend, &mut objects);
     let owner = objects.iter().find(|o| o.old == object_old)?;
     if owner.ty != ObjectType::Mesh || owner.data == 0 {
         return None;
     }
     let mut mesh = blend.mesh(owner.data).ok()?;
-    let skin = skins.get(&owner.old).cloned();
-    if skin.is_none()
-        && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-        && let Ok(positions) = shapes::positions(blend, &mesh, frame)
-    {
-        mesh.positions = positions;
-        mesh.normals.clear();
-        mesh.custom_normals = None;
+    let skin = (shapes || owner.modifiers.iter().any(|m| m.kind=="ARMATURE")).then(||skins.get(&owner.old).cloned()).flatten();
+    if shapes && skin.is_none() && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+        match shapes::positions_with_warnings(blend, &mesh, frame, warnings) {
+            Ok(positions) => {
+                mesh.positions = positions;
+                mesh.normals.clear();
+                mesh.custom_normals = None;
+            }
+            Err(error) => warnings.push(format!("Mesh '{}': shape keys failed: {error:#}", mesh.name)),
+        }
+    }
+    if let Some(output) = output_slots {
+        output.extend(owner.material_slots.iter().map(|slot| slot.material));
     }
     let has_active = owner
         .modifiers
         .iter()
-        .any(|m| m.show_render && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM");
+        .any(|m| eval::modifier_visible(blend, m) && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM");
     if !has_active {
         return Some(mesh);
     }
     let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
-    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
+        .with_simzone_dir(dir)
+        .with_cache_meshes(&cache_meshes);
     let mut remaining = 64_000_000usize;
     let mut eval_cage = None;
-    let mut warnings = Vec::new();
-    let _ = eval::lower_in_with_cage_warnings(
+    if let Err(error) = eval::lower_in_with_cage_warnings(
         blend,
         &mut mesh,
         owner,
@@ -3614,9 +3778,11 @@ pub fn evaluate_polygon_mesh(
         &mut remaining,
         &nodes,
         Some(&mut eval_cage),
-        &mut warnings,
-    )
-    .ok()?;
+        warnings,
+    ) {
+        warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
+        return None;
+    }
     eval_cage
 }
 

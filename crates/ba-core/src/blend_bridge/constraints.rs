@@ -4,29 +4,31 @@
 use super::animation;
 use super::rigs::Pose;
 use super::{Id, Scene, matrix};
+use ba_anim::constraints::{self as kernel, rig_constraints as extra};
 use ba_blend::pose::Constraint;
 use ba_blend::{Blend, Value};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use std::collections::{HashMap, HashSet};
 
-const KIND_DIST_LIMIT: i32 = 14;
-const KIND_FLOOR: i32 = 16;
 const KIND_TRANSFORM: i32 = 19;
+const KIND_SHRINKWRAP: i32 = 20;
+const KIND_ARMATURE: i32 = 30;
 const SPACE_WORLD: i32 = 0;
 const SPACE_LOCAL: i32 = 1;
 const SPACE_POSE: i32 = 2;
 const CONSTRAINT_DISABLE: i32 = 1 << 2;
 const CONSTRAINT_OFF: i32 = 1 << 9;
-const LIMITDIST_USESOFT: i32 = 1 << 0;
 
 pub(super) fn apply(
     blend: &Blend<'_>,
+    dir: &std::path::Path,
     scene: &mut Scene,
     rigs: &HashMap<u64, Pose>,
     sampled: &animation::Influences,
     id: impl Fn(u64) -> Id,
 ) {
-    let unposed = solve(blend, scene, rigs, sampled, &id);
+    let unposed = solve(blend, dir, scene, rigs, sampled, &id, &mut Vec::new());
     // Collection copies take the poses their Empty and prototype have after
     // this stage. An unresolved stack leaves no evaluated pose to copy.
     super::eval::nonmesh::instances(blend, scene, &id, |old| !unposed.contains(&old));
@@ -35,10 +37,12 @@ pub(super) fn apply(
 /// Evaluate the stacks in place and return the objects left authored.
 pub(super) fn solve(
     blend: &Blend<'_>,
+    dir: &std::path::Path,
     scene: &mut Scene,
     rigs: &HashMap<u64, Pose>,
     sampled: &animation::Influences,
     id: &impl Fn(u64) -> Id,
+    warnings: &mut Vec<String>,
 ) -> HashSet<u64> {
     let mut parent_of = HashMap::new();
     let mut targets = HashMap::new();
@@ -79,11 +83,7 @@ pub(super) fn solve(
         {
             targets.insert(old, list);
         }
-        // Camera Track-To uses `camera_light::stage_camera` (`BACAM001`) so
-        // its `constraint.cc::vectomat` rounding stays bit-identical.
-        if object.int("type") != 11
-            && (scene.entities.contains_key(&id(old)) || instancers.contains(&old))
-        {
+        if scene.entities.contains_key(&id(old)) || instancers.contains(&old) {
             active.insert(old);
         }
     }
@@ -275,7 +275,12 @@ pub(super) fn solve(
         let mut ok = true;
         if object.ptr("constraints.first") != 0 {
             match ba_blend::pose::constraints(object) {
-                Err(_) => ok = false,
+                Err(error) => {
+                    warnings.push(format!(
+                        "Object '{}': constraint stack failed: {error:#}", object.id_name()
+                    ));
+                    ok = false;
+                }
                 Ok(constraints) => {
                     let raw: Vec<_> = object.list("constraints").collect();
                     if raw.len() != constraints.len() {
@@ -292,26 +297,21 @@ pub(super) fn solve(
                             bone_parented,
                         );
                         let rot_order = i32::try_from(object.int("rotmode")).unwrap_or(1);
-                        let resolve = |c: &Constraint, raw: Value<'_>| {
-                            let (target, subtarget, head_tail) = if matches!(
-                                c.kind,
-                                KIND_DIST_LIMIT | KIND_FLOOR | KIND_TRANSFORM
-                            ) {
-                                let data = raw.follow("data")?;
-                                (data.ptr("tar"), data.string("subtarget"), c.head_tail)
-                            } else {
-                                (c.target, c.subtarget.as_str(), c.head_tail)
-                            };
-                            resolve_target_in_space(
-                                blend,
-                                scene,
-                                rigs,
-                                id,
-                                &parent_of,
-                                &initial,
-                                &valid,
-                                (target, subtarget, head_tail, c.target_space),
-                            )
+                        let resolve = |target, subtarget: &str, tail, space, use_bbone| {
+                            if use_bbone && rigs.get(&target).and_then(|r| r.special_bones.get(subtarget))
+                                .is_some_and(|&(bendy, _)| bendy)
+                            {
+                                return None;
+                            }
+                            resolve_target_in_space(blend, scene, rigs, id, &parent_of, &initial,
+                                &valid, (target, subtarget, tail, space))
+                        };
+                        let surface = |data: Value<'_>, owner: Mat4, target: Mat4| {
+                            let target_old = data.ptr("target");
+                            let world = |old| scene.entities.get(&id(old)).map(|e| matrix(e.transform));
+                            use super::eval::shrinkwrap_geometry as mesh;
+                            let mesh = mesh::constraint_mesh(blend, target_old, scene.frame as f32 + scene.subframe, None, &world, rigs)?;
+                            mesh::constraint_on_mesh(extra::SurfaceSettings::read(data)?, owner, target, mesh)
                         };
                         match evaluate(
                             &constraints,
@@ -320,18 +320,43 @@ pub(super) fn solve(
                             pose,
                             owner_basis,
                             rot_order,
+                            scene.frame as f32 + scene.subframe,
+                            |raw| {
+                                let parent = if parent == 0 { None } else { Some(owner_basis.context("missing Transform Cache parent basis")?) };
+                                super::alembic::transform_cache(blend, dir, object, raw, f64::from(scene.frame) + f64::from(scene.subframe), parent)
+                            },
                             resolve,
+                            surface,
+                            |target, subtarget| {
+                                if rigs.get(&target).is_some_and(|r| r.special_bones.contains_key(subtarget)) {
+                                    bail!("unsupported Armature B-Bone deformation or envelope");
+                                }
+                                Ok((|| {
+                                    let rig = rigs.get(&target)?;
+                                    let (&(bone, _), rest) = (rig.bones.get(subtarget)?, rig.rest.get(subtarget)?);
+                                    let world = scene.entities.get(&id(target)).map(|e| matrix(e.transform))?;
+                                    let world_rest = world * *rest;
+                                    (world_rest.determinant().abs() > 1e-20)
+                                        .then(|| world * bone * world_rest.inverse())
+                                })())
+                            },
                         ) {
-                            Some(solved) if solved.is_finite() && solved.determinant() != 0. => {
+                            Ok(solved) if solved.is_finite() => {
                                 pose = solved;
                             }
-                            _ => ok = false,
+                            Ok(_) => ok = false,
+                            Err(error) => {
+                                warnings.push(format!(
+                                    "Object '{}': constraint stack skipped: {error:#}", object.id_name()
+                                ));
+                                ok = false;
+                            }
                         }
                     }
                 }
             }
         }
-        let solved = ok && pose.is_finite() && pose.determinant() != 0.;
+        let solved = ok && pose.is_finite();
         if solved && pose != original {
             let cols = pose.to_cols_array_2d();
             scene.entities.get_mut(&key).unwrap().transform =
@@ -339,29 +364,91 @@ pub(super) fn solve(
         }
         valid.insert(old, solved);
     }
+    let mut cyclic: Vec<_> = active.iter().filter(|old| !valid.contains_key(old)).copied().collect();
+    cyclic.sort_unstable();
+    for old in cyclic {
+        if let Some(object) = blend.get(old) {
+            warnings.push(format!("Object '{}': cyclic parent or constraint dependency", object.id_name()));
+        }
+    }
     active.retain(|old| valid.get(old) != Some(&true));
     active
 }
 
-fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
-    let constraints = ba_blend::pose::constraints(object).ok()?;
-    let raw: Vec<_> = object.list("constraints").collect();
-    if raw.len() != constraints.len() {
-        return None;
+/// Resolve the parent as the constraint would at this frame, then store its inverse.
+pub(crate) fn child_of_inverse(
+    file: &Blend<'_>,
+    dir: &std::path::Path,
+    frame: f32,
+    owner: u64,
+    bone: bool,
+    constraint: &Constraint,
+) -> Result<Mat4> {
+    let mut objects: Vec<_> = file.objects().collect();
+    let controls = animation::sample(file, &mut objects, frame);
+    let rig_targets = [
+        (!constraint.subtarget.is_empty()).then_some(constraint.target),
+        (!constraint.space_subtarget.is_empty()).then_some(constraint.space_object),
+    ];
+    let rigs = super::rigs::evaluate_pose_with_targets(file, dir, &objects, frame,
+        rig_targets.into_iter().flatten()).poses;
+    let id = |old: u64| u128::from(old).to_le_bytes();
+    let mut scene = Scene { frame: frame.floor() as i32, subframe: frame - frame.floor(), ..Default::default() };
+    let mut initial = HashMap::new();
+    let mut parent_of = HashMap::new();
+    for object in &objects {
+        let mut entity = ba_scene_graph::Entity::new(id(object.old));
+        entity.transform = super::world_transform(object);
+        initial.insert(object.old, matrix(entity.transform));
+        scene.entities.insert(id(object.old), entity);
+        let parent = file.get(object.old).map_or(0, |o| o.ptr("parent"));
+        if parent != 0 {
+            parent_of.insert(object.old, parent);
+        }
     }
-    Some(
-        constraints
-            .iter()
-            .zip(raw)
-            .map(|(c, raw)| {
-                if matches!(c.kind, KIND_DIST_LIMIT | KIND_FLOOR | KIND_TRANSFORM) {
-                    raw.follow("data").map_or(0, |data| data.ptr("tar"))
-                } else {
-                    c.target
-                }
-            })
-            .collect(),
-    )
+    let invalid = solve(file, dir, &mut scene, &rigs, &controls, &id, &mut Vec::new());
+    let valid = initial.keys().map(|&old| (old, !invalid.contains(&old))).collect();
+    let resolve = |target, subtarget: &str, tail, space| {
+        resolve_target_in_space(file, &scene, &rigs, &id, &parent_of, &initial,
+            &valid, (target, subtarget, tail, space)).flatten()
+    };
+    ensure!(constraint.flags & (1 << 10) == 0
+        || !rigs.get(&constraint.target).and_then(|r| r.special_bones.get(&constraint.subtarget))
+            .is_some_and(|&(bendy, _)| bendy), "unsupported B-Bone target shape");
+    let mut target = resolve(constraint.target, &constraint.subtarget, constraint.head_tail,
+        if constraint.target_space == 5 { SPACE_WORLD } else { constraint.target_space })
+        .context("cannot evaluate the Child Of target")?;
+    if constraint.target_space == 5 && constraint.space_object != 0 {
+        let custom = resolve(constraint.space_object, &constraint.space_subtarget, 0., SPACE_WORLD)
+            .context("cannot evaluate Child Of custom space")?;
+        ensure!(custom.determinant().abs() > 1e-20, "singular Child Of custom space");
+        target = custom.inverse() * target;
+    }
+    let world = if bone {
+        ensure!(!invalid.contains(&owner), "cannot evaluate the Child Of armature object");
+        scene.entities.get(&id(owner)).map(|e| matrix(e.transform)).context("missing Child Of armature")?
+    } else {
+        Mat4::IDENTITY
+    };
+    kernel::child_of_inverse(constraint, target, world)
+}
+
+fn constraint_targets(object: Value<'_>) -> Option<Vec<u64>> {
+    let mut targets = Vec::new();
+    for raw in object.list("constraints") {
+        if raw.int("flag") as i32 & (CONSTRAINT_DISABLE | CONSTRAINT_OFF) != 0 {
+            continue;
+        }
+        if raw.int("ownspace") == 5 || raw.int("tarspace") == 5 {
+            targets.push(raw.ptr("space_object"));
+        }
+        if let Some(data) = raw.follow("data") {
+            targets.push(data.ptr("tar").max(data.ptr("target")));
+            targets.extend(data.list("targets").filter(|t| t.float("weight") > 0.).map(|t| t.ptr("tar")));
+        }
+    }
+    targets.retain(|&target| target != 0);
+    Some(targets)
 }
 
 pub(super) fn bone_parented_initial(
@@ -381,6 +468,7 @@ pub(super) fn bone_parented_initial(
 /// Resolve a constraint target to world space. `None` fails closed when a
 /// referenced object or bone cannot be evaluated in its authored space.
 fn resolve_target(
+    blend: &Blend<'_>,
     scene: &Scene,
     rigs: &HashMap<u64, Pose>,
     id: &impl Fn(u64) -> Id,
@@ -395,6 +483,12 @@ fn resolve_target(
         return None;
     }
     if !subtarget.is_empty() {
+        if blend.get(target).is_some_and(|o| o.int("type") == 1) {
+            use super::eval::shrinkwrap_geometry as mesh;
+            let world = |old| scene.entities.get(&id(old)).map(|e| matrix(e.transform));
+            let cage = mesh::constraint_mesh(blend, target, scene.frame as f32 + scene.subframe, None, &world, rigs).ok()?;
+            return mesh::vertex_group(cage, subtarget, world(target)?).ok().map(Some);
+        }
         let rig = rigs.get(&target)?;
         let (bone, length) = rig.bones.get(subtarget)?;
         let mut local = *bone;
@@ -477,19 +571,25 @@ fn resolve_target_in_space(
     if target == 0 {
         return Some(None);
     }
-    if !subtarget.is_empty() && target_space == SPACE_POSE {
+    if !subtarget.is_empty() && matches!(target_space, SPACE_LOCAL | SPACE_POSE | 3)
+        && let Some(rig) = rigs.get(&target)
+    {
         if valid.get(&target) != Some(&true) {
             return None;
         }
-        let rig = rigs.get(&target)?;
         let (bone, length) = rig.bones.get(subtarget)?;
-        let mut local = *bone;
+        let mut local = match target_space {
+            SPACE_LOCAL => *rig.local.get(subtarget)?,
+            SPACE_POSE => *bone,
+            _ => rig.rest.get(subtarget)?.inverse() * *bone,
+        };
         if head_tail != 0. {
             local *= Mat4::from_translation(Vec3::new(0., *length * head_tail, 0.));
         }
         return local.is_finite().then_some(Some(local));
     }
     let world = resolve_target(
+        blend,
         scene,
         rigs,
         id,
@@ -499,7 +599,7 @@ fn resolve_target_in_space(
     )??;
     match target_space {
         SPACE_WORLD => Some(Some(world)),
-        SPACE_LOCAL if subtarget.is_empty() => {
+        SPACE_LOCAL => {
             let target_ob = blend.get(target)?;
             let bone_par = parent_of.get(&target).copied().unwrap_or(0) != 0
                 && target_ob.int("partype") & 15 == 7
@@ -512,201 +612,133 @@ fn resolve_target_in_space(
     }
 }
 
-fn floor_constraint(
-    c: &Constraint,
-    raw: &Value<'_>,
-    owner: Mat4,
-    target: Option<Mat4>,
-) -> Option<Mat4> {
-    let Some(target) = target else {
-        return Some(owner);
-    };
-    let data = raw.follow("data")?;
-    let axis = i32::try_from(data.int("minmaxflag")).ok()?;
-    let offset = data.float("offset");
-    let flag = i32::try_from(data.int("flag")).ok()?;
-    if !offset.is_finite() {
-        return None;
-    }
-    let floor = ba_anim::constraints::rig_constraints::Data::Floor { axis, offset, flag };
-    let dummy_owner = ba_anim::constraints::rig_constraints::Owner {
-        name: "",
-        rotation_mode: 1,
-        connected: false,
-    };
-    let solved = floor
-        .evaluate(&[], &dummy_owner, owner, Some(target))
-        .ok()?;
-    if c.influence < 1.0 {
-        let mut c_blend = c.clone();
-        c_blend.kind = ba_blend::pose::COPY_TRANSFORMS;
-        c_blend.data_flags = 0;
-        ba_anim::constraints::apply(&c_blend, owner, Some(solved)).ok()
-    } else {
-        Some(solved)
-    }
-}
-
 fn evaluate(
     constraints: &[Constraint],
     raw: &[Value<'_>],
-    influences: &HashMap<String, f32>,
+    controls: &HashMap<String, animation::ConstraintControls>,
     mut pose: Mat4,
     owner_basis: Option<Mat4>,
     owner_rotation_order: i32,
-    resolve: impl Fn(&Constraint, Value<'_>) -> Option<Option<Mat4>>,
-) -> Option<Mat4> {
+    frame: f32,
+    transform_cache: impl Fn(Value<'_>) -> Result<Mat4>,
+    resolve: impl Fn(u64, &str, f32, i32, bool) -> Option<Option<Mat4>>,
+    surface: impl Fn(Value<'_>, Mat4, Mat4) -> Result<Mat4>,
+    deform: impl Fn(u64, &str) -> Result<Option<Mat4>>,
+) -> Result<Mat4> {
+    let mut actions = Vec::new();
     for (mut c, raw) in constraints.iter().cloned().zip(raw.iter().copied()) {
-        if let Some(&influence) = influences.get(&c.name) {
-            if !influence.is_finite() || !(0.0..=1.0).contains(&influence) {
-                return None;
-            }
+        let control = controls.get(&c.name);
+        if let Some(influence) = control.and_then(|v| v.influence) {
+            ensure!((0.0..=1.0).contains(&influence), "invalid influence for '{}'", c.name);
             c.influence = influence;
         }
         if c.flags & (CONSTRAINT_DISABLE | CONSTRAINT_OFF) != 0 || c.influence <= 0.0 {
             continue;
         }
-        if !c.influence.is_finite() || c.influence > 1.0 {
-            return None;
-        }
-        let owner_in_space = match c.owner_space {
-            SPACE_WORLD => pose,
-            SPACE_LOCAL => {
-                let basis = owner_basis?;
-                basis.inverse() * pose
+        pose = (|| -> Result<Mat4> {
+            if c.kind == 29 {
+                let target = transform_cache(raw).context("Transform Cache")?;
+                return Ok(if c.influence < 1. { kernel::interp_m4_m4m4(pose, target, c.influence) } else { target });
             }
-            _ => return None,
-        };
-        let target = resolve(&c, raw)?;
-        let solved_in_space = if c.kind == KIND_DIST_LIMIT {
-            distance_limit(&c, &raw, owner_in_space, target)?
-        } else if c.kind == KIND_FLOOR {
-            floor_constraint(&c, &raw, owner_in_space, target)?
-        } else if c.kind == KIND_TRANSFORM {
-            let decoded =
-                ba_anim::constraints::transform_constraint::decode_constraint(raw, &c).ok()?;
-            ba_anim::constraints::apply_with_transform(
-                &c,
-                owner_in_space,
-                target,
-                Some(&decoded.transform),
-                owner_rotation_order,
-            )
-            .ok()?
-        } else {
-            ba_anim::constraints::apply(&c, owner_in_space, target).ok()?
-        };
-        pose = match c.owner_space {
-            SPACE_WORLD => solved_in_space,
-            SPACE_LOCAL => owner_basis? * solved_in_space,
-            _ => return None,
-        };
-        if !pose.is_finite() {
-            return None;
-        }
-    }
-    Some(pose)
-}
-
-fn distance_limit(
-    c: &Constraint,
-    raw: &Value<'_>,
-    pose: Mat4,
-    target: Option<Mat4>,
-) -> Option<Mat4> {
-    let data = raw.follow("data")?;
-    apply_distance_limit(
-        pose,
-        target,
-        data.int("flag"),
-        data.int("mode"),
-        data.float("dist"),
-        data.float("soft"),
-        c.influence,
-    )
-}
-
-fn apply_distance_limit(
-    pose: Mat4,
-    target: Option<Mat4>,
-    flags: i64,
-    mode: i64,
-    distance: f32,
-    soft: f32,
-    influence: f32,
-) -> Option<Mat4> {
-    if !(0..=2).contains(&mode)
-        || !distance.is_finite()
-        || distance < 0.0
-        || !soft.is_finite()
-        || soft < 0.0
-        || !influence.is_finite()
-        || !(0.0..=1.0).contains(&influence)
-    {
-        return None;
-    }
-    let Some(target) = target else {
-        return Some(pose);
-    };
-    let center = target.w_axis.truncate();
-    let offset = pose.w_axis.truncate() - center;
-    let dist = offset.length();
-    if distance == 0.0 {
-        return Some(pose);
-    }
-    let mut sfac = 1.0f32;
-    let mut clamp = false;
-    match mode {
-        0 => {
-            if dist >= distance {
-                clamp = true;
-                if dist != 0.0 {
-                    sfac = distance / dist;
+            let custom = if c.owner_space == 5 || c.target_space == 5 {
+                resolve(raw.ptr("space_object"), raw.string("space_subtarget"), 0., SPACE_WORLD, false)
+                    .context("unresolved custom space")?.unwrap_or(Mat4::IDENTITY)
+            } else {
+                Mat4::IDENTITY
+            };
+            let basis = match c.owner_space {
+                SPACE_WORLD => Mat4::IDENTITY,
+                SPACE_LOCAL => owner_basis.context("missing local basis")?,
+                5 => custom,
+                _ => bail!("unsupported owner space {}", c.owner_space),
+            };
+            ensure!(basis.is_finite() && basis.determinant().abs() > 1e-20, "singular owner space");
+            let owner = if c.owner_space == SPACE_WORLD { pose } else { basis.inverse() * pose };
+            let data = raw.follow("data");
+            let target_old = c.target;
+            let subtarget = c.subtarget.as_str();
+            let world_target = matches!(c.kind, extra::FOLLOW_PATH | extra::CLAMP_TO | KIND_SHRINKWRAP);
+            let target_space = if world_target || c.target_space == 5 { SPACE_WORLD } else { c.target_space };
+            let target = resolve(target_old, subtarget, c.head_tail, target_space, c.flags & (1 << 10) != 0)
+                .context("unresolved target or unsupported B-Bone target shape")?;
+            let target = if c.target_space == 5 && !world_target {
+                ensure!(custom.determinant().abs() > 1e-20, "singular custom space");
+                target.map(|m| custom.inverse() * m)
+            } else {
+                target
+            };
+            let solved = if let Some(mut extra) = extra::decode_object(raw, c.kind, &mut actions)? {
+                if let (extra::Data::Action(action), Some(time)) = (&mut extra.data, control.and_then(|v| v.eval_time)) {
+                    action.eval_time = time;
                 }
-            } else if soft > 0.0
-                && flags & i64::from(LIMITDIST_USESOFT) != 0
-                && dist >= distance - soft
-            {
-                sfac = soft * (1.0 - (-(dist - distance) / soft).exp()) + distance;
-                if dist != 0.0 {
-                    sfac /= dist;
+                extra.data.evaluate(&actions, &extra::Owner { name: "", rotation_mode: owner_rotation_order,
+                    connected: false }, owner, target)?
+            } else if let Some(curve) = extra::CurveConstraint::read(c.kind, raw)? {
+                if let Some(target) = target {
+                    let path = extra::CurvePath::read(raw.get(target_old).context("missing target curve")?)?;
+                    curve.evaluate(&path, frame, owner, target)?
+                } else {
+                    owner
                 }
-                clamp = true;
-            }
-        }
-        1 => {
-            if dist <= distance {
-                clamp = true;
-                if dist != 0.0 {
-                    sfac = distance / dist;
+            } else if c.kind == KIND_SHRINKWRAP {
+                if let Some(target) = target {
+                    surface(data.context("missing Shrinkwrap data")?, owner, target)?
+                } else {
+                    owner
                 }
-            }
-        }
-        _ => {
-            if dist != distance {
-                clamp = true;
-                if dist != 0.0 {
-                    sfac = distance / dist;
+            } else if c.kind == KIND_ARMATURE {
+                let targets = c.targets.iter().map(|t| {
+                    Ok((t.weight, if t.weight > 0. { deform(t.object, &t.subtarget)? } else { None }))
+                }).collect::<Result<Vec<_>>>()?;
+                extra::armature(i64::from(c.data_flags), owner, targets)?
+            } else {
+                let transform = if c.kind == KIND_TRANSFORM {
+                    Some(kernel::transform_constraint::decode_constraint(raw, &c)?.transform)
+                } else {
+                    None
+                };
+                let stretch = if c.kind == kernel::stretch_to::KIND {
+                    let d = data.context("missing Stretch To data")?;
+                    Some(kernel::stretch_to::StretchTo { flag: d.int("flag") as i32,
+                        volmode: d.int("volmode") as i32, plane: d.int("plane") as i32,
+                        orglength: d.float("orglength"), bulge: d.float("bulge"),
+                        bulge_min: d.float("bulge_min"), bulge_max: d.float("bulge_max"),
+                        bulge_smooth: d.float("bulge_smooth") })
+                } else {
+                    None
+                };
+                if c.euler_order == 0 && matches!(c.kind, ba_blend::pose::COPY_ROTATION | ba_blend::pose::LIMIT_ROTATION)
+                    && (1..=6).contains(&owner_rotation_order)
+                {
+                    c.euler_order = owner_rotation_order;
                 }
-            }
-        }
+                if matches!(c.kind, ba_blend::pose::IK | 22)
+                    || (c.kind == kernel::stretch_to::KIND && target.is_none())
+                {
+                    owner
+                } else {
+                    kernel::evaluate_bone(&c, owner, target, transform.as_ref(), stretch.as_ref(), owner_rotation_order)?
+                }
+            };
+            let solved = if solved == owner {
+                pose
+            } else if c.kind == ba_blend::pose::CHILD_OF && target.is_some() {
+                solved
+            } else {
+                basis * solved
+            };
+            ensure!(solved.is_finite(), "non-finite transform");
+            Ok(if solved != pose && c.influence < 1. {
+                kernel::interp_m4_m4m4(pose, solved, c.influence)
+            } else {
+                solved
+            })
+        })().with_context(|| {
+            let kind = raw.follow("data").map_or("unknown type", |data| data.ty());
+            format!("constraint '{}' ({kind})", c.name)
+        })?;
     }
-    let mut solved = pose;
-    if clamp {
-        let location = center + offset * sfac;
-        solved.w_axis = location.extend(pose.w_axis.w);
-    }
-    if influence < 1.0 {
-        let location = pose
-            .w_axis
-            .truncate()
-            .lerp(solved.w_axis.truncate(), influence);
-        let mut blended = pose;
-        blended.w_axis = location.extend(pose.w_axis.w);
-        Some(blended)
-    } else {
-        Some(solved)
-    }
+    Ok(pose)
 }
 
 #[cfg(test)]
@@ -728,6 +760,27 @@ mod tests {
         Mat4::from_cols_array_2d(&std::array::from_fn(|c| {
             std::array::from_fn(|r| rows[r][c])
         }))
+    }
+
+    #[test]
+    fn parity_animation_skipped_object_constraint_warns() -> anyhow::Result<()> {
+        use crate::dom::{Kind, NativeEngine, ResetSpec};
+
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        assert!(engine.warnings().is_empty());
+        let constraint = engine.create_constraint(cube, "TRANSFORM_CACHE", "Cache")?;
+        engine.depsgraph_update()?;
+        assert!(engine.warnings().iter().any(|warning| {
+            warning.contains("Object 'Cube': constraint stack skipped")
+                && warning.contains("'Cache'")
+        }), "{:?}", engine.warnings());
+
+        engine.remove_constraint(cube, constraint)?;
+        engine.depsgraph_update()?;
+        assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+        Ok(())
     }
 
     #[test]
@@ -772,20 +825,6 @@ mod tests {
         };
         let actual = ba_anim::constraints::apply(&constraint, pose, Some(target)).unwrap();
         assert!(actual.w_axis.truncate().distance(Vec3::new(3., 2., 3.)) < 1e-5);
-    }
-
-    #[test]
-    fn distance_limit_modes_and_influence_match_blender() {
-        let center = Mat4::from_translation(Vec3::new(2., 3., 4.));
-        let pose = Mat4::from_translation(Vec3::new(5., 3., 4.));
-        let inside = apply_distance_limit(pose, Some(center), 0, 0, 1.0, 0.0, 1.0).unwrap();
-        assert!(inside.w_axis.truncate().distance(Vec3::new(3., 3., 4.)) < 1e-5);
-        let half = apply_distance_limit(pose, Some(center), 0, 0, 1.0, 0.0, 0.5).unwrap();
-        assert!(half.w_axis.truncate().distance(Vec3::new(4., 3., 4.)) < 1e-5);
-        let outside = apply_distance_limit(pose, Some(center), 0, 1, 5.0, 0.0, 1.0).unwrap();
-        assert!(outside.w_axis.truncate().distance(Vec3::new(7., 3., 4.)) < 1e-5);
-        let inside_kept = apply_distance_limit(pose, Some(center), 0, 0, 5.0, 0.0, 1.0).unwrap();
-        assert_eq!(inside_kept, pose);
     }
 
     #[test]

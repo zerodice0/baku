@@ -602,6 +602,38 @@ fn id_properties_by_subscript() {
     });
 }
 
+#[test]
+fn vertices_add_preserves_point_attributes_shape_keys_and_weights() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let result = s.run(r#"
+            const mesh = D.meshes.new("Point Domain");
+            mesh.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
+            const ob = D.objects.new("Point Domain", mesh);
+            C.scene.collection.objects.link(ob);
+            const shape = ob.shape_key_add("Basis", false);
+            const group = ob.vertex_groups.new("Weighted");
+            group.add([1], 0.5, "REPLACE");
+            const attr = mesh.attributes.new("Scalar", "FLOAT", "POINT");
+            attr.data.foreach_set("value", [3,0,0]);
+            mesh.vertices[0].select = false;
+            mesh.vertices.add(2);
+            const values = new Float32Array(5);
+            mesh.attributes.get("Scalar").data.foreach_get("value", values);
+            return {
+              count: mesh.vertices.length, faces: mesh.polygons.length, keys: shape.data.length,
+              selected: [0,3,4].map(i=>mesh.vertices[i].select),
+              values: [...values], point: mesh.vertices[4].co.toArray(),
+              weight: group.weight(1), added_weights: mesh.vertices[4].groups.length,
+            };
+        "#);
+        assert_eq!(result, json!({
+            "count":5, "faces":1, "keys":3, "selected":[false,true,true],
+            "values":[3,0,0,0,0], "point":[0,0,0], "weight":0.5, "added_weights":0
+        }));
+    });
+}
+
 /// New objects stay valid where Blender reuses the addresses of freed data (evaluated meshes made and cleared
 /// in between): IDs are told apart by session_uid, not by address.
 #[test]
@@ -1019,7 +1051,8 @@ fn runtime_registered_structs_resolve_like_any_other() {
             const dupes = {};
             const probe = (label, o) => {
               groups[label] = String(o);
-              const names = JSON.parse(__rna.type(o.__h % 65536)).props.map((d) => d[0]);
+              const names = o.bl_rna.properties.map(p => p.identifier);
+              if (!names.includes("name")) throw Error("missing inherited PropertyGroup.name on " + label);
               const twice = names.filter((n, i) => names.indexOf(n) !== i);
               if (twice.length > 0) { dupes[label] = twice; }
             };
@@ -1298,6 +1331,7 @@ fn near_names_are_refused_for_dot_access_only() {
         assert_eq!(details["line"], json!(3), "{err:?}");
         assert_eq!(details["file"], json!("<program>"), "{err:?}");
         assert!(err.message.starts_with("<program>:3:"), "{err:?}");
+        assert!(err.message.contains("did you mean 'name'?"), "{err:?}");
         let stack = details["stack"].as_array().cloned().unwrap_or_default();
         assert!(
             stack
@@ -1543,10 +1577,9 @@ fn sparse_updates_reach_dependents_and_retain_hidden_work() {
                 if (i===6) rest[1].parent = root;
                 if (i===12) D.objects.remove(rest[0],{do_unlink:true});
                 C.view_layer.update();
-                if (child.matrix_world[0][3] !== i+1 ||
-                    follower.matrix_world[0][3] !== i+1 ||
-                    driven.matrix_world[0][3] !== (i+1)*1.5)
-                    throw Error('stale world transform at '+i);
+                const got = [child.matrix_world[0][3], follower.matrix_world[0][3], driven.matrix_world[0][3]];
+                if (got[0] !== i+1 || got[1] !== i+1 || got[2] !== (i+1)*1.5)
+                    throw Error('stale world transform at '+i+': child/follower/driven = '+got);
             }
             leaf.hide_viewport = false;
             for (let i=1;i<rest.length;i++) rest[i].location.z=i;
@@ -1696,6 +1729,7 @@ fn sparse_graph_matches_fresh_full_evaluation() {
             const graph=C.evaluated_depsgraph_get(), result={};
             for(const name of ['Target','Cut','Wrap','Skin','Bent','Shape','Object','Collection','Instance','Linked','Emitter','Child']){
                 const ob=D.objects.get(name);
+                if(!ob)throw Error('missing fixture object '+name);
                 if(!ob.visible_get()){result[name]=null;continue;}
                 const ev=ob.evaluated_get(graph);
                 let hash=0, count=0;
@@ -1739,11 +1773,11 @@ fn sparse_graph_matches_fresh_full_evaluation() {
                 "frame":if step%5==0 {1+step/5} else {0}
             });
             let path = dir.join(format!("sample-{step}.blend"));
-            let got = s.ok(
+            let response = s.ok(
                 "script.run",
                 json!({"code":format!("{edit}{read}"),"params":params}),
-            )["result"]
-                .clone();
+            );
+            let got = response["result"].clone();
             s.ok("session.save", json!({"path":path,"copy":true}));
             assert_eq!(
                 got["Child"].is_null(),

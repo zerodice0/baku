@@ -1,10 +1,8 @@
 //! A particle system emits a second surface, not an edit to the emitter's
 //! polygon cage. Merge only after both surfaces are in triangle space.
 //!
-//! Saved hair paths and saved object/collection particle instances are
-//! evaluated from the ParticleSystem/ParticleSettings/ParticleData records
-//! stored in the blend. Missing simulation caches are not regenerated and
-//! child particles are not synthesized.
+//! Legacy hair and emitter instances use the same SDNA settings as Blender.
+//! Emitter states come from baked frames or the native particle solver.
 use super::{Mesh, RenderMesh, geometry};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, Value, scene::Object};
@@ -1347,6 +1345,7 @@ fn emit_instance(
     serial: u64,
     proto: &InstanceProto,
     world: Mat4,
+    motion: Option<(Vec3,f32)>,
     emitted: &mut Vec<Id>,
 ) -> Result<()> {
     if !world.is_finite() {
@@ -1357,6 +1356,9 @@ fn emit_instance(
     entity.geometry = proto.geometry;
     entity.visibility = proto.visibility;
     entity.transform = affine(world);
+    if let Some((velocity,timestep)) = motion {
+        super::particle_points::set_motion(scene,&mut entity,velocity,timestep)?;
+    }
     let id = entity.id;
     scene.entities.entry(id).or_insert(entity);
     emitted.push(id);
@@ -1365,11 +1367,13 @@ fn emit_instance(
 
 pub(super) fn instances(
     file: &Blend<'_>,
+    dir: &std::path::Path,
     scene: &mut Scene,
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &[Object],
     remaining: &mut usize,
     dupli_order: &mut HashMap<u64, Vec<Id>>,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
     if file.evaluation() != ba_blend::scene::InstanceMode::Render {
         return Ok(());
@@ -1402,32 +1406,59 @@ pub(super) fn instances(
             {
                 continue;
             }
-            if system.int("flag") & (PSYS_DISABLED | PSYS_DELETE | PSYS_HAIR_DYNAMICS) != 0 {
+            if system.int("flag") & (PSYS_DISABLED | PSYS_DELETE) != 0 {
                 continue;
             }
             let draw = part.int("draw");
             let ren_as = part.int("ren_as");
             let kind = part.int("type");
+            let scope = super::super::key(owner_key, b"psys", modifier.old);
+            let mut simulated = if kind == PART_EMITTER && ren_as != 0 && ren_as!=6 {
+                match super::particles::render_states(file, dir, owner, system, part, scene.frame as f32 + scene.subframe, warnings) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        warnings.push(format!("Object '{}': particle system '{}': {error:#}",owner.name,system.string("name")));
+                        continue;
+                    }
+                }
+            } else { None };
+            if kind == PART_EMITTER && matches!(ren_as,1|5) {
+                if let Some(states) = &simulated {
+                    super::particle_points::render(scene,owner,scope,part,states,remaining,key)?;
+                }
+                continue;
+            }
             if !matches!(ren_as, PART_DRAW_OB | PART_DRAW_GR)
                 || !matches!(kind, PART_HAIR | PART_EMITTER)
             {
                 continue;
             }
-            let Ok(totpart) = usize::try_from(system.int("totpart")) else {
-                continue;
+            let child_percent = if part.int("childtype")==0 {0}else{render_child_percent(part)};
+            let mut start=0;
+            if let Some(states)=&mut simulated {
+                let first_notice=warnings.len();
+                let parent_count=super::particles::paths::append_children(
+                    states,system,part,child_percent.max(0) as usize,scene.frame as f32+scene.subframe,warnings)?;
+                for reason in &mut warnings[first_notice..] {
+                    *reason=format!("Object '{}': particle system '{}': {reason}",owner.name,system.string("name"));
+                }
+                if child_percent>0 && draw&(1<<8)==0 {
+                    start=parent_count;
+                }
+            } else if kind==PART_EMITTER && child_percent>0 {
+                warnings.push(format!("Object '{}': stored emitter particle snapshots do not include evaluated child instances",owner.name));
+            }
+            let totpart = if let Some(states) = &simulated { states.len() } else {
+                let count = if kind == PART_HAIR && system.ptr("particles") == 0 {
+                    part.int("totpart")
+                } else { system.int("totpart") };
+                let Ok(count) = usize::try_from(count) else { continue; };
+                count
             };
             if totpart == 0 {
                 continue;
             }
-            let child_percent = if part.int("childtype") == 0 {
-                0
-            } else {
-                render_child_percent(part)
-            };
-            let totchild = totpart.saturating_mul(usize::try_from(child_percent).unwrap_or(0));
-            if totchild > 0 {
-                continue;
-            }
+            let totchild = if kind==PART_HAIR {totpart.saturating_mul(child_percent.max(0) as usize)}else{0};
             let whole = draw & PART_DRAW_WHOLE_GR != 0;
             let use_count = draw & PART_DRAW_COUNT_GR != 0 && !whole;
             let collection_offset = instance_collection(part).map(|v| {
@@ -1531,10 +1562,9 @@ pub(super) fn instances(
                     m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM")
                 });
             let mut rng = Rng::new_srandom(31415926u32.wrapping_add(system.int("seed") as u32));
-            let scope = super::super::key(owner_key, b"psys", modifier.old);
             let owner_emitted = dupli_order.entry(owner.old).or_default();
 
-            if kind == PART_HAIR && has_prior_mods {
+            if kind == PART_HAIR && (has_prior_mods || totchild > 0 || system.ptr("particles") == 0) {
                 let empty_objs = [];
                 let empty_skins = HashMap::new();
                 let empty_worlds = HashMap::new();
@@ -1574,6 +1604,9 @@ pub(super) fn instances(
                     emitter.y_axis.truncate().to_array(),
                     emitter.z_axis.truncate().to_array(),
                 ];
+                let mapping=super::particles::influences::Influences::new(part,&emit_mesh,warnings);
+                let sampler=|face,weights:&[f32;4],length|mapping.hair(&emit_mesh,emitter,face,weights,length);
+                let sampler_opt:Option<ba_blend::hair::HairTexSampler<'_>>=mapping.has_hair().then_some(&sampler);
                 let Some(strands) = ba_blend::hair::particle_dupli_strands(
                     mv,
                     &emit_mesh,
@@ -1582,8 +1615,15 @@ pub(super) fn instances(
                     simplify_child,
                     use_simplify,
                     &obmat_rot,
-                    None,
+                    sampler_opt,
+                    (system.int("flag") & PSYS_HAIR_DYNAMICS!=0).then(||ba_blend::hair::HairFrame {
+                        frame:scene.frame as f32+scene.subframe,
+                        world_to_local:emitter.inverse().to_cols_array_2d(),
+                    }),
                 ) else {
+                    if system.int("flag")&PSYS_HAIR_DYNAMICS!=0 {
+                        warnings.push(format!("Object '{}': particle system '{}': hair dynamics require an embedded cloth bake",owner.name,system.string("name")));
+                    }
                     continue;
                 };
                 let rotmode = part.int("rotmode");
@@ -1690,6 +1730,7 @@ pub(super) fn instances(
                                 ds.particle_index as u64,
                                 proto,
                                 world,
+                                None,
                                 owner_emitted,
                             )?;
                         }
@@ -1716,6 +1757,7 @@ pub(super) fn instances(
                             ds.particle_index as u64,
                             proto,
                             world,
+                            None,
                             owner_emitted,
                         )?;
                     }
@@ -1739,23 +1781,26 @@ pub(super) fn instances(
                 None
             };
             let mut records = system.array("particles");
-            for index in 0..totpart {
-                let pa = records
-                    .next()
-                    .filter(|v| v.ty() == "ParticleData")
-                    .context("invalid particle records")?;
-                if pa.int("flag") & 1 != 0
-                    || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
-                {
-                    continue;
-                }
-                let size = pa.float("size");
-                if !size.is_finite() {
-                    continue;
-                }
-                let (pamat, path_scale) = if kind == PART_HAIR {
+            let timestep = part.float("timetweak") * 0.04;
+            for index in start..totpart {
+                let motion = simulated.as_ref().map(|states| (states[index].velocity,timestep));
+                let (pa, size) = if let Some(states) = &simulated {
+                    let p = states[index];
+                    if !p.alive.visible(part.int("flag")) || !p.size.is_finite() { continue; }
+                    (None,p.size)
+                } else {
+                    let pa = records.next().filter(|v| v.ty() == "ParticleData").context("invalid particle records")?;
+                    if pa.int("flag") & 1 != 0
+                        || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
+                        || !pa.float("size").is_finite() { continue; }
+                    (Some(pa),pa.float("size"))
+                };
+                let (pamat, path_scale) = if let Some(states) = &simulated {
+                    let p = states[index];
+                    (Mat4::from_rotation_translation(p.rotation,p.position),1.)
+                } else if kind == PART_HAIR {
                     match hair_particle_world(
-                        pa,
+                        pa.expect("stored hair particle"),
                         &emitter_mesh,
                         part,
                         &emitter,
@@ -1767,6 +1812,7 @@ pub(super) fn instances(
                         None => continue,
                     }
                 } else {
+                    let pa = pa.expect("stored emitter particle");
                     let co = pa.floats::<3>("state.co");
                     let rot = pa.floats::<4>("state.rot");
                     if !co.iter().all(|v| v.is_finite()) {
@@ -1795,14 +1841,7 @@ pub(super) fn instances(
                             path_scale,
                             collection_offset,
                         );
-                        emit_instance(
-                            scene,
-                            super::super::key(scope, b"PR", old),
-                            index as u64,
-                            proto,
-                            world,
-                            owner_emitted,
-                        )?;
+                        emit_instance(scene,super::super::key(scope,b"PR",old),index as u64,proto,world,motion,owner_emitted)?;
                     }
                 } else {
                     let pick = member_pick(draw, index, oblist.len(), &mut rng);
@@ -1821,14 +1860,7 @@ pub(super) fn instances(
                         path_scale,
                         collection_offset,
                     );
-                    emit_instance(
-                        scene,
-                        super::super::key(scope, b"PR", old),
-                        index as u64,
-                        proto,
-                        world,
-                        owner_emitted,
-                    )?;
+                    emit_instance(scene,super::super::key(scope,b"PR",old),index as u64,proto,world,motion,owner_emitted)?;
                 }
             }
         }

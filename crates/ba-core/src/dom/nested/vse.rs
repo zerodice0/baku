@@ -1,0 +1,1703 @@
+//! Blender 5.3 sequencer records, owned by their Scene.
+use super::{Edit, Handle, Key, NativeEngine, Result, ShimError};
+use crate::dom::Kind;
+use ba_blend::Value;
+use std::collections::HashSet;
+
+mod curves;
+mod mask;
+
+pub(crate) const TYPES: &[(&str, i64)] = &[
+    ("IMAGE", 0),
+    ("META", 1),
+    ("SCENE", 2),
+    ("MOVIE", 3),
+    ("SOUND", 4),
+    ("MOVIECLIP", 6),
+    ("MASK", 7),
+    ("CROSS", 8),
+    ("ADD", 9),
+    ("SUBTRACT", 10),
+    ("ALPHA_OVER", 11),
+    ("ALPHA_UNDER", 12),
+    ("GAMMA_CROSS", 13),
+    ("MULTIPLY", 14),
+    ("OVER_DROP", 15),
+    ("COMPOSITOR", 16),
+    ("WIPE", 25),
+    ("GLOW", 26),
+    ("TRANSFORM", 27),
+    ("COLOR", 28),
+    ("SPEED", 29),
+    ("MULTICAM", 30),
+    ("ADJUSTMENT", 31),
+    ("GAUSSIAN_BLUR", 40),
+    ("TEXT", 41),
+    ("COLORMIX", 42),
+];
+pub(crate) const BLENDS: &[(&str, i64)] = &[
+    ("REPLACE", 0),
+    ("CROSS", 8),
+    ("ADD", 9),
+    ("SUBTRACT", 10),
+    ("ALPHA_OVER", 11),
+    ("ALPHA_UNDER", 12),
+    ("GAMMA_CROSS", 13),
+    ("MULTIPLY", 14),
+    ("OVER_DROP", 15),
+    ("SCREEN", 43),
+    ("LIGHTEN", 44),
+    ("DODGE", 45),
+    ("DARKEN", 46),
+    ("COLOR_BURN", 47),
+    ("LINEAR_BURN", 48),
+    ("OVERLAY", 49),
+    ("HARD_LIGHT", 50),
+    ("SOFT_LIGHT", 51),
+    ("PIN_LIGHT", 52),
+    ("LINEAR_LIGHT", 53),
+    ("VIVID_LIGHT", 54),
+    ("HUE", 55),
+    ("SATURATION", 56),
+    ("VALUE", 57),
+    ("COLOR", 58),
+    ("DIFFERENCE", 59),
+    ("EXCLUSION", 60),
+];
+pub(crate) const MODS: &[(&str, i64, &str)] = &[
+    ("COLOR_BALANCE", 1, "ColorBalanceModifierData"),
+    ("CURVES", 2, "CurvesModifierData"),
+    ("HUE_CORRECT", 3, "HueCorrectModifierData"),
+    ("BRIGHT_CONTRAST", 4, "BrightContrastModifierData"),
+    ("MASK", 5, "SequencerMaskModifierData"),
+    ("WHITE_BALANCE", 6, "WhiteBalanceModifierData"),
+    ("TONEMAP", 7, "SequencerTonemapModifierData"),
+    ("SOUND_EQUALIZER", 8, "SoundEqualizerModifierData"),
+    ("COMPOSITOR", 9, "SequencerCompositorModifierData"),
+    ("PITCH", 10, "PitchModifierData"),
+    ("ECHO", 11, "EchoModifierData"),
+];
+pub(crate) const MAX_CHANNEL: i32 = 128;
+const VALID_FRAME: std::ops::RangeInclusive<i32> = -1_048_574..=1_048_574;
+
+pub fn record_type(value: Value<'_>) -> &str {
+    value.file().dna().vse_rna_type(value.ty())
+}
+
+pub fn name(strip: Value<'_>) -> &str {
+    strip.string("name").get(2..).unwrap_or("")
+}
+pub fn fps(scene: Value<'_>) -> f64 {
+    let base = f64::from(scene.float("r.frs_sec_base"));
+    if base > 0.0 {
+        scene.int("r.frs_sec").max(1) as f64 / base
+    } else {
+        24.0
+    }
+}
+pub fn rate(strip: Value<'_>, fps: f64) -> f64 {
+    let mut rate = f64::from(strip.float("speed_factor"));
+    let media = f64::from(strip.float("media_playback_rate"));
+    if strip.int("flag") & (1 << 17) != 0 && media > 0.0 {
+        rate *= media / fps;
+    }
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        1.0
+    }
+}
+pub fn content_length(strip: Value<'_>, fps: f64) -> i32 {
+    let count = strip.int("retiming_keys_num");
+    let rate = rate(strip, fps);
+    if (2..=16384).contains(&count)
+        && let Some(last) = strip.array("retiming_keys").nth(count as usize - 1)
+    {
+        return (retiming_index(last) / rate).round() as i32;
+    }
+    (strip.int("len") as f64 / rate) as i32
+}
+pub fn bounds(strip: Value<'_>, fps: f64) -> [i32; 2] {
+    bounds_inner(strip, fps, 0)
+}
+fn bounds_inner(strip: Value<'_>, fps: f64, depth: u8) -> [i32; 2] {
+    if depth < 64
+        && let Some(a) = strip.follow("input1")
+    {
+        let [l, r] = bounds_inner(a, fps, depth + 1);
+        if let Some(b) = strip.follow("input2") {
+            let [s, t] = bounds_inner(b, fps, depth + 1);
+            return [l.max(s), r.min(t)];
+        }
+        return [l, r];
+    }
+    if strip.ptr("input1") != 0 || strip.ptr("input2") != 0 {
+        return [strip.int("startdisp") as i32, strip.int("enddisp") as i32];
+    }
+    let start = strip.float("start");
+    [
+        (start + strip.float("startofs")) as i32,
+        (start + content_length(strip, fps) as f32 - strip.float("endofs")) as i32,
+    ]
+}
+
+pub(crate) fn input_count(ty: i64) -> usize {
+    match ty {
+        8..=15 | 25 | 42 => 2,
+        26 | 27 | 29 | 40 => 1,
+        _ => 0,
+    }
+}
+
+pub(crate) fn tree<'a>(parent: Value<'a>) -> Vec<(Value<'a>, Value<'a>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    fn visit<'a>(
+        parent: Value<'a>,
+        out: &mut Vec<(Value<'a>, Value<'a>)>,
+        seen: &mut HashSet<u64>,
+        depth: u8,
+    ) {
+        if depth >= 64 {
+            return;
+        }
+        for strip in parent
+            .list("seqbase")
+            .filter(|s| record_type(*s) == "Strip")
+        {
+            if !seen.insert(strip.old()) {
+                break;
+            }
+            out.push((parent, strip));
+            if strip.int("type") == 1 {
+                visit(strip, out, seen, depth + 1);
+            }
+        }
+    }
+    visit(parent, &mut out, &mut seen, 0);
+    out
+}
+
+#[derive(Default)]
+pub struct NewStrip<'a> {
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub channel: i32,
+    pub start: i32,
+    pub length: i32,
+    pub path: &'a str,
+    pub dimensions: [u32; 2],
+    pub source_fps: f32,
+    pub fit: &'a str,
+    pub stream: i32,
+    pub source: Option<Handle>,
+    pub inputs: [Option<Handle>; 2],
+}
+
+fn channels(e: &mut Edit<'_>, parent: Key) -> Result<()> {
+    for i in 0..=MAX_CHANNEL {
+        let ch = e.add(parent.owner, "SeqTimelineChannel", 1)?;
+        e.int(ch, "index", i.into())?;
+        e.string(ch, "name", &format!("Channel {i}"))?;
+        e.push(parent, "channels", ch)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn text(e: &mut Edit<'_>, key: Key, value: &str) -> Result<()> {
+    if value.len() > 1 << 20 || value.contains('\0') {
+        return Err(ShimError::range("invalid text strip length"));
+    }
+    let mut bytes = Vec::with_capacity(value.len() + 1);
+    bytes.extend_from_slice(value.as_bytes());
+    bytes.push(0);
+    let raw = e.raw(key.owner, &bytes)?;
+    e.ptr(key, "text_ptr", raw.old)?;
+    e.int(key, "text_len_bytes", value.len() as i64)?;
+    e.int(key, "cursor_offset", value.chars().count() as i64)?;
+    let mut n = value.len().min(511);
+    while !value.is_char_boundary(n) {
+        n -= 1;
+    }
+    e.string(key, "text_legacy", &value[..n])
+}
+
+fn effect(e: &mut Edit<'_>, strip: Key, ty: i64) -> Result<()> {
+    let data = match ty {
+        16 => "CompositorEffectVars",
+        25 => "WipeVars",
+        26 => "GlowVars",
+        27 => "TransformVarsLegacy",
+        28 => "SolidColorVars",
+        29 => "SpeedControlVars",
+        40 => "GaussianBlurVars",
+        41 => "TextVars",
+        42 => "ColorMixVars",
+        _ => return Ok(()),
+    };
+    let data = e.add(strip.owner, e.file.dna().vse_disk_type(data), 1)?;
+    e.ptr(strip, "effectdata", data.old)?;
+    let f = |e: &mut Edit<'_>, key, value| e.floats(data, key, &[value]);
+    match ty {
+        26 => {
+            for (k, v) in [
+                ("fMini", 0.25),
+                ("fClamp", 1.0),
+                ("fBoost", 0.5),
+                ("dDist", 3.0),
+            ] {
+                f(e, k, v)?;
+            }
+            e.int(data, "dQuality", 3)?;
+        }
+        27 => {
+            f(e, "ScalexIni", 1.0)?;
+            f(e, "ScaleyIni", 1.0)?;
+        }
+        28 => {
+            e.floats(data, "col", &[0.5; 3])?;
+            e.int(data, "width", 1)?;
+            e.int(data, "height", 1)?;
+        }
+        29 => {
+            f(e, "speed_fader", 1.0)?;
+            f(e, "speed_fader_length", 100.0)?;
+        }
+        40 => {
+            f(e, "size_x", 9.0)?;
+            f(e, "size_y", 9.0)?;
+        }
+        41 => {
+            e.int(data, "text_blf_id", -1)?;
+            for (k, v) in [
+                ("text_size", 60.0),
+                ("space_line", 1.0),
+                ("abs_space_line", 60.0),
+                ("shadow_angle", 65.0_f32.to_radians()),
+                ("shadow_offset", 0.04),
+                ("box_margin", 0.01),
+                ("outline_width", 0.05),
+                ("wrap_width", 1.0),
+            ] {
+                f(e, k, v)?;
+            }
+            for (k, v) in [
+                ("color", [1.0; 4]),
+                ("shadow_color", [0.0, 0.0, 0.0, 0.7]),
+                ("box_color", [0.2, 0.2, 0.2, 0.7]),
+                ("outline_color", [0.0, 0.0, 0.0, 0.7]),
+            ] {
+                e.floats(data, k, &v)?;
+            }
+            e.floats(data, "loc", &[0.5; 2])?;
+            for field in ["anchor_x", "anchor_y", "align"] {
+                e.int(data, field, 1)?;
+            }
+            text(e, data, "Text")?;
+        }
+        42 => {
+            e.int(data, "blend_effect", 49)?;
+            f(e, "factor", 1.0)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once(['/', '\\'])
+        .map_or(("", path), |(directory, file)| {
+            (&path[..directory.len() + 1], file)
+        })
+}
+
+fn strip_key(owner: u64, strip: Value<'_>) -> Key {
+    Key::data(owner, strip.old())
+}
+
+impl NativeEngine {
+    pub fn vse_editor_create(&mut self, scene: Handle) -> Result<Handle> {
+        self.writable(scene)?;
+        let value = self.value(scene)?;
+        if value.ty() != "Scene" {
+            return Err(ShimError::value("expected a Scene"));
+        }
+        if let Some(ed) = value.follow("ed") {
+            return self.handle(strip_key(scene.owner(), ed));
+        }
+        let ed = self.edit(|e| {
+            let ed = e.add(scene.owner(), "Editing", 1)?;
+            e.int(ed, "cache_flag", (1 << 10) | (1 << 3) | 1)?;
+            e.int(ed, "show_missing_media_flag", 1)?;
+            e.ptr(scene.key, "ed", ed.old)?;
+            channels(e, ed)?;
+            Ok(ed)
+        })?;
+        self.handle(ed)
+    }
+
+    pub fn vse_editor_clear(&mut self, scene: Handle) -> Result<()> {
+        self.writable(scene)?;
+        let doc = self.doc.clone();
+        let Some(ed) = scene.key.value(doc.blend())?.follow("ed") else {
+            return Ok(());
+        };
+        let children = tree(ed);
+        let owned = children
+            .iter()
+            .flat_map(|(_, s)| owned_aux(*s))
+            .chain(ed.list("channels"))
+            .chain(ed.list("metastack"))
+            .chain(std::iter::once(ed))
+            .map(|v| strip_key(scene.owner(), v))
+            .collect::<HashSet<_>>();
+        let raw = children
+            .iter()
+            .flat_map(|(_, s)| owned_raw(*s))
+            .collect::<Vec<_>>();
+        let refs = children
+            .iter()
+            .flat_map(|(_, s)| id_references(*s))
+            .collect::<Vec<_>>();
+        self.edit(|e| {
+            e.ptr(scene.key, "ed", 0)?;
+            for k in owned {
+                e.delete(k)?;
+            }
+            for old in raw {
+                e.delete(Key::data(scene.owner(), old))?;
+            }
+            for id in refs {
+                adjust_user(e, id, -1)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn vse_new_strip(&mut self, parent: Handle, spec: NewStrip<'_>) -> Result<Handle> {
+        self.writable(parent)?;
+        let doc = self.doc.clone();
+        let parent_value = parent.key.value(doc.blend())?;
+        if !(parent_value.ty() == "Editing"
+            || record_type(parent_value) == "Strip" && parent_value.int("type") == 1)
+        {
+            return Err(ShimError::value("expected a sequencer or meta strip"));
+        }
+        let ty = TYPES
+            .iter()
+            .find(|(k, _)| *k == spec.kind)
+            .map(|(_, v)| *v)
+            .ok_or_else(|| ShimError::value("unknown strip type"))?;
+        if !(1..=MAX_CHANNEL).contains(&spec.channel)
+            || !VALID_FRAME.contains(&spec.start)
+            || !(1..=2_097_148).contains(&spec.length)
+        {
+            return Err(ShimError::range("invalid strip range or channel"));
+        }
+        let scene = doc
+            .blend()
+            .get(parent.owner())
+            .ok_or_else(|| ShimError::removed("missing Scene"))?;
+        let ed = scene
+            .follow("ed")
+            .ok_or_else(|| ShimError::removed("missing sequence editor"))?;
+        let scene_fps = fps(scene);
+        let rows = tree(ed);
+        let used = rows.iter().map(|(_, s)| name(*s)).collect::<HashSet<_>>();
+        let title = unique_name(spec.name, &used)?;
+        let mut inputs = [None, None];
+        for (i, input) in spec.inputs.into_iter().enumerate() {
+            if let Some(h) = input {
+                if h.owner() != parent.owner()
+                    || !parent_value.list("seqbase").any(|s| s.old() == h.old())
+                {
+                    return Err(ShimError::value("effect inputs must be sibling strips"));
+                }
+                self.value(h)?;
+                inputs[i] = Some(h.key.value(doc.blend())?);
+                if inputs[i].is_some_and(|s| s.int("type") == 4) {
+                    return Err(ShimError::value(
+                        "a sound strip cannot be a video effect input",
+                    ));
+                }
+            }
+        }
+        let needed = input_count(ty);
+        if inputs.iter().flatten().count() < needed
+            || needed > 0 && inputs[..needed].iter().any(Option::is_none)
+        {
+            return Err(ShimError::value("missing effect input strips"));
+        }
+        let source = spec
+            .source
+            .map(|h| {
+                self.value(h)?;
+                h.key.value(doc.blend())
+            })
+            .transpose()?;
+        let len = match ty {
+            0 | 1 | 28 | 30 | 31 | 41 => 1,
+            2 => {
+                let s = source
+                    .filter(|s| s.ty() == "Scene" && s.old() != parent.owner())
+                    .ok_or_else(|| ShimError::value("scene strips require a different Scene"))?;
+                (s.int("r.efra") - s.int("r.sfra") + 1).clamp(1, 2_097_148) as i32
+            }
+            6 | 7 => {
+                let s = source
+                    .filter(|s| s.ty() == if ty == 6 { "MovieClip" } else { "Mask" })
+                    .ok_or_else(|| ShimError::value("incorrect clip or mask source"))?;
+                if ty == 6 {
+                    s.int("len")
+                } else {
+                    s.int("sfra").abs_diff(s.int("efra")) as i64 + 1
+                }
+                .clamp(1, 2_097_148) as i32
+            }
+            _ if ty >= 8 && inputs[0].is_none() => 1,
+            _ => spec.length,
+        };
+        let [directory, file] = match split_path(spec.path) {
+            (dir, file) => [dir, file],
+        };
+        let fit = match spec.fit {
+            "" | "ORIGINAL" => [1.0; 2],
+            "FIT" | "FILL" | "STRETCH" if spec.dimensions.iter().all(|&d| d > 0) => {
+                let [w, h] = spec.dimensions;
+                let x = scene.int("r.xsch") as f32 / w as f32;
+                let y = scene.int("r.ysch") as f32 / h as f32;
+                match spec.fit {
+                    "FIT" => [x.min(y); 2],
+                    "FILL" => [x.max(y); 2],
+                    _ => [x, y],
+                }
+            }
+            _ => return Err(ShimError::value("invalid strip fit method")),
+        };
+        let start = spec.start;
+        let [left, right] = if let Some(a) = inputs[0] {
+            let [l, r] = bounds(a, scene_fps);
+            if let Some(b) = inputs[1] {
+                let [s, t] = bounds(b, scene_fps);
+                [l.max(s), r.min(t)]
+            } else {
+                [l, r]
+            }
+        } else {
+            [
+                start,
+                start
+                    + if ty == 2 || ty == 6 || ty == 7 {
+                        len
+                    } else {
+                        spec.length
+                    },
+            ]
+        };
+        let mut flags = 1;
+        if ty == 4 {
+            flags |= (1 << 27) | (1_u32 << 31);
+        }
+        if ty >= 8 {
+            flags |= 1 << 22;
+        }
+        if ty == 0 || ty >= 8 && inputs[0].is_none() {
+            flags |= 1 << 18;
+        }
+        let key = self.edit(|e| {
+            let strip = e.add(parent.owner(), e.file.dna().vse_disk_type("Strip"), 1)?;
+            let data = e.add(parent.owner(), e.file.dna().vse_disk_type("StripData"), 1)?;
+            e.push(parent.key, "seqbase", strip)?;
+            e.ptr(strip, "data", data.old)?;
+            e.string(strip, "name", &format!("SQ{title}"))?;
+            for (k, v) in [
+                ("type", ty),
+                ("flag", flags.into()),
+                (
+                    "len",
+                    i64::from(if inputs[0].is_some() {
+                        (right - left).max(0)
+                    } else {
+                        len
+                    }),
+                ),
+                ("channel", spec.channel.into()),
+                ("startdisp", left.into()),
+                ("enddisp", right.into()),
+                (
+                    "blend_mode",
+                    if ty == 31 {
+                        8
+                    } else if needed == 1 {
+                        inputs[0].map_or(11, |s| s.int("blend_mode"))
+                    } else {
+                        11
+                    },
+                ),
+                ("color_tag", -1),
+                ("streamindex", spec.stream.into()),
+            ] {
+                e.int(strip, k, v)?;
+            }
+            for (k, v) in [
+                ("start", left as f32),
+                (
+                    "endofs",
+                    if inputs[0].is_some() {
+                        0.0
+                    } else {
+                        (left + len - right) as f32
+                    },
+                ),
+                ("sat", 1.0),
+                ("mul", 1.0),
+                (
+                    "blend_opacity",
+                    if needed == 1 {
+                        inputs[0].map_or(100.0, |s| s.float("blend_opacity"))
+                    } else {
+                        100.0
+                    },
+                ),
+                ("volume", 1.0),
+                ("effect_fader", 1.0),
+                ("speed_factor", 1.0),
+                ("strobe", 1.0),
+                ("media_playback_rate", spec.source_fps),
+            ] {
+                e.floats(strip, k, &[v])?;
+            }
+            if ty != 4 {
+                let tr = e.add(parent.owner(), "StripTransform", 1)?;
+                e.floats(tr, "scale_x", &[fit[0]])?;
+                e.floats(tr, "scale_y", &[fit[1]])?;
+                e.floats(tr, "origin", &[0.5; 2])?;
+                e.int(tr, "filter", -1)?;
+                let crop = e.add(parent.owner(), "StripCrop", 1)?;
+                e.ptr(data, "transform", tr.old)?;
+                e.ptr(data, "crop", crop.old)?;
+            }
+            if let Some(a) = inputs[0] {
+                e.ptr(strip, "input1", a.old())?;
+            }
+            if let Some(b) = inputs[1] {
+                e.ptr(strip, "input2", b.old())?;
+            }
+            if let Some(s) = source {
+                let field = match ty {
+                    2 => "scene",
+                    6 => "clip",
+                    7 => "mask",
+                    _ => return Err(ShimError::value("unexpected strip source")),
+                };
+                e.ptr(strip, field, s.old())?;
+                if ty == 2 {
+                    let layer = s
+                        .list("view_layers")
+                        .next()
+                        .map_or("ViewLayer", |l| l.string("name"));
+                    let raw = e.raw(parent.owner(), &[layer.as_bytes(), &[0]].concat())?;
+                    e.ptr(strip, "scene_view_layer_name", raw.old)?;
+                }
+                if s.int("id.us") == 0 {
+                    adjust_user(e, s.old(), 1)?;
+                }
+            }
+            if matches!(ty, 0 | 3 | 4) {
+                let element = e.add(parent.owner(), "StripElem", 1)?;
+                e.string(data, "dirpath", directory)?;
+                e.string(element, "filename", file)?;
+                e.int(element, "orig_width", spec.dimensions[0].into())?;
+                e.int(element, "orig_height", spec.dimensions[1].into())?;
+                e.floats(element, "orig_fps", &[spec.source_fps])?;
+                e.int(data, "stripdata_num", 1)?;
+                e.ptr(data, "stripdata", element.old)?;
+                if ty == 4 {
+                    let sound = e.add_id(
+                        Kind::Sound,
+                        &unique_name(file, &e.file.ids("SO").map(|s| s.id_name()).collect())?,
+                    )?;
+                    e.int(sound, "id.us", 1)?;
+                    e.string(sound, "filepath", spec.path)?;
+                    e.int(sound, "stream_index", spec.stream.into())?;
+                    e.ptr(strip, "sound", sound.old)?;
+                } else {
+                    e.string(data, "colorspace_settings.name", "sRGB")?;
+                }
+            }
+            if ty == 1 {
+                channels(e, strip)?;
+            }
+            if ty >= 8 {
+                effect(e, strip, ty)?;
+            }
+            Ok(strip)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn vse_remove_strip(&mut self, parent: Handle, strip: Handle) -> Result<()> {
+        self.writable(parent)?;
+        self.writable(strip)?;
+        let doc = self.doc.clone();
+        let container = parent.key.value(doc.blend())?;
+        if parent.owner() != strip.owner()
+            || !container.list("seqbase").any(|s| s.old() == strip.old())
+        {
+            return Err(ShimError::value("strip is not in this collection"));
+        }
+        let ed = doc
+            .blend()
+            .get(parent.owner())
+            .and_then(|s| s.follow("ed"))
+            .ok_or_else(|| ShimError::missing("sequence editor"))?;
+        let root = strip.key.value(doc.blend())?;
+        let all = tree(ed);
+        let mut removed = tree(root)
+            .into_iter()
+            .map(|(_, s)| s.old())
+            .collect::<HashSet<_>>();
+        removed.insert(root.old());
+        loop {
+            let size = removed.len();
+            for (_, s) in &all {
+                if removed.contains(&s.ptr("input1")) || removed.contains(&s.ptr("input2")) {
+                    removed.insert(s.old());
+                }
+            }
+            if size == removed.len() {
+                break;
+            }
+        }
+        let doomed = all
+            .iter()
+            .copied()
+            .filter(|(_, s)| removed.contains(&s.old()))
+            .collect::<Vec<_>>();
+        let owner = parent.owner();
+        self.edit(|e| {
+            if removed.contains(&ed.ptr("act_strip")) {
+                e.ptr(strip_key(owner, ed), "act_strip", 0)?;
+            }
+            if removed.contains(&ed.ptr("current_meta_strip")) {
+                e.ptr(strip_key(owner, ed), "current_meta_strip", 0)?;
+            }
+            for (p, s) in &doomed {
+                if !removed.contains(&p.old()) {
+                    e.unlink(strip_key(owner, *p), "seqbase", strip_key(owner, *s))?;
+                }
+            }
+            for (_, s) in &doomed {
+                for md in s.list("modifiers") {
+                    curves::drop_aux(e, owner, md)?;
+                }
+                for aux in owned_aux(*s) {
+                    e.delete(strip_key(owner, aux))?;
+                }
+                for old in owned_raw(*s) {
+                    e.delete(Key::data(owner, old))?;
+                }
+                for id in id_references(*s) {
+                    adjust_user(e, id, -1)?;
+                }
+            }
+            for (_, s) in all.iter().filter(|(_, s)| !removed.contains(&s.old())) {
+                for md in s.list("modifiers") {
+                    let field = if md.field("modifier").is_some() {
+                        "modifier.mask_strip"
+                    } else {
+                        "mask_strip"
+                    };
+                    if removed.contains(&md.ptr(field)) {
+                        e.ptr(strip_key(owner, md), field, 0)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn vse_move_to_meta(&mut self, strip: Handle, parent: Handle) -> Result<()> {
+        self.writable(strip)?;
+        self.writable(parent)?;
+        if strip.owner() != parent.owner() || strip == parent {
+            return Err(ShimError::value("invalid meta destination"));
+        }
+        let doc = self.doc.clone();
+        let dst = parent.key.value(doc.blend())?;
+        if dst.ty() != "Editing" && !(record_type(dst) == "Strip" && dst.int("type") == 1) {
+            return Err(ShimError::value("expected a meta strip"));
+        }
+        let src = strip.key.value(doc.blend())?;
+        if tree(src).iter().any(|(_, s)| s.old() == parent.old()) {
+            return Err(ShimError::value("cyclic meta membership"));
+        }
+        let scene = doc
+            .blend()
+            .get(strip.owner())
+            .ok_or_else(|| ShimError::removed("missing Scene"))?;
+        let ed = scene
+            .follow("ed")
+            .ok_or_else(|| ShimError::missing("sequence editor"))?;
+        let old = tree(ed)
+            .into_iter()
+            .find_map(|(p, s)| (s.old() == strip.old()).then_some(p))
+            .ok_or_else(|| ShimError::value("unowned strip"))?;
+        if old.old() == dst.old() {
+            return Ok(());
+        }
+        let fps = fps(scene);
+        let range = dst
+            .list("seqbase")
+            .chain(std::iter::once(src))
+            .map(|s| bounds(s, fps))
+            .reduce(|[l, r], [a, b]| [l.min(a), r.max(b)])
+            .unwrap();
+        self.edit(|e| {
+            e.unlink(strip_key(strip.owner(), old), "seqbase", strip.key)?;
+            e.push(parent.key, "seqbase", strip.key)?;
+            if record_type(dst) == "Strip" {
+                e.floats(parent.key, "start", &[range[0] as f32])?;
+                e.int(parent.key, "len", i64::from(range[1] - range[0]))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn vse_set_link(&mut self, from: Handle, prop: &str, to: Option<Handle>) -> Result<bool> {
+        self.writable(from)?;
+        let doc = self.doc.clone();
+        let value = from.key.value(doc.blend())?;
+        let (target, field, expected, owned) = match (record_type(value), prop) {
+            ("Editing", "active_strip") => (value, "act_strip", "Strip", true),
+            ("Strip", "input_1") => (value, "input1", "Strip", true),
+            ("Strip", "input_2") => (value, "input2", "Strip", true),
+            ("Strip", "scene_camera") => (value, "scene_camera", "Object", false),
+            ("Strip", "scene") => (value, "scene", "Scene", false),
+            ("Strip", "font") if value.int("type") == 41 => (
+                value
+                    .follow("effectdata")
+                    .ok_or_else(|| ShimError::missing("effect data"))?,
+                "text_font",
+                "VFont",
+                false,
+            ),
+            ("Strip", "node_group") if value.int("type") == 16 => (
+                value
+                    .follow("effectdata")
+                    .ok_or_else(|| ShimError::missing("effect data"))?,
+                "node_group",
+                "bNodeTree",
+                false,
+            ),
+            ("SequencerCompositorModifierData", "node_group") => {
+                (value, "node_group", "bNodeTree", false)
+            }
+            (ty, "input_mask_strip") if MODS.iter().any(|x| x.2 == ty) => {
+                (value, "modifier.mask_strip", "Strip", true)
+            }
+            (ty, "input_mask_id") if MODS.iter().any(|x| x.2 == ty) => {
+                (value, "modifier.mask_id", "Mask", false)
+            }
+            _ => return Ok(false),
+        };
+        let new = if let Some(h) = to {
+            let v = self.value(h)?;
+            if record_type(v) != expected
+                || owned && h.owner() != from.owner()
+                || prop == "scene" && h.old() == from.owner()
+                || h == from
+            {
+                return Err(ShimError::value("incompatible strip pointer"));
+            }
+            if prop.starts_with("input_") && expected == "Strip" && reaches(v, from.old(), 0) {
+                return Err(ShimError::value("cyclic effect inputs"));
+            }
+            h.old()
+        } else {
+            0
+        };
+        let old = target.ptr(field);
+        if old == new {
+            return Ok(true);
+        }
+        self.edit(|e| {
+            e.ptr(strip_key(from.owner(), target), field, new)?;
+            if !owned && matches!(prop, "font" | "node_group" | "input_mask_id") {
+                if old != 0 {
+                    adjust_user(e, old, -1)?;
+                }
+                if new != 0 {
+                    adjust_user(e, new, 1)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    pub fn vse_modifier_new(&mut self, strip: Handle, name: &str, kind: &str) -> Result<Handle> {
+        self.writable(strip)?;
+        let v = self.value(strip)?;
+        if record_type(v) != "Strip" {
+            return Err(ShimError::value("expected strip"));
+        }
+        let (_, ty, sdna) = MODS
+            .iter()
+            .copied()
+            .find(|m| m.0 == kind)
+            .ok_or_else(|| ShimError::value("unknown strip modifier"))?;
+        if (v.int("type") == 4) != matches!(ty, 8 | 10 | 11) {
+            return Err(ShimError::value("strip modifier incompatible with source"));
+        }
+        let name = unique_name(
+            name,
+            &v.list("modifiers")
+                .map(|m| m.string("modifier.name"))
+                .collect(),
+        )?;
+        let uid = v
+            .list("modifiers")
+            .map(|m| m.int("modifier.persistent_uid"))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let key = self.edit(|e| {
+            let key = e.add(strip.owner(), sdna, 1)?;
+            e.push(strip.key, "modifiers", key)?;
+            e.string(key, "modifier.name", &name)?;
+            e.int(key, "modifier.type", ty)?;
+            e.int(key, "modifier.flag", 2 | 4 | 8)?;
+            e.int(key, "modifier.persistent_uid", uid)?;
+            match ty {
+                1 => {
+                    for field in [
+                        "color_balance.lift",
+                        "color_balance.gamma",
+                        "color_balance.gain",
+                        "color_balance.slope",
+                        "color_balance.offset",
+                        "color_balance.power",
+                    ] {
+                        e.floats(key, field, &[1.0; 3])?;
+                    }
+                    e.floats(key, "color_multiply", &[1.0])?;
+                }
+                2 | 3 => curves::init_curves(e, key, ty == 3)?,
+                6 => e.floats(key, "white_value", &[1.0; 3])?,
+                7 => {
+                    for (f, n) in [
+                        ("key", 0.18),
+                        ("offset", 1.0),
+                        ("gamma", 1.0),
+                        ("adaptation", 1.0),
+                    ] {
+                        e.floats(key, f, &[n])?;
+                    }
+                    e.int(key, "type", 1)?;
+                }
+                8 => {
+                    curves::add_eq(e, key, 30., 20_000.)?;
+                }
+                10 => e.floats(key, "ratio", &[1.0])?,
+                11 => {
+                    for (f, n) in [("delay", 0.3), ("feedback", 0.5), ("mix", 0.5)] {
+                        e.floats(key, f, &[n])?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn vse_modifier_remove(&mut self, strip: Handle, modifier: Handle) -> Result<()> {
+        self.writable(strip)?;
+        let v = self.value(strip)?;
+        if modifier.owner() != strip.owner()
+            || !v.list("modifiers").any(|v| v.old() == modifier.old())
+        {
+            return Err(ShimError::value("modifier is not on this strip"));
+        }
+        self.value(modifier)?;
+        let doc = self.doc.clone();
+        let md = modifier.key.value(doc.blend())?;
+        self.edit(|e| {
+            e.unlink(strip.key, "modifiers", modifier.key)?;
+            curves::drop_aux(e, strip.owner(), md)?;
+            for f in ["node_group", "modifier.mask_id"] {
+                let id = md.ptr(f);
+                if id != 0 {
+                    adjust_user(e, id, -1)?;
+                }
+            }
+            e.delete(modifier.key)
+        })
+    }
+}
+
+fn reaches(strip: Value<'_>, old: u64, depth: usize) -> bool {
+    depth > 64
+        || strip.old() == old
+        || ["input1", "input2"]
+            .iter()
+            .any(|f| strip.follow(f).is_some_and(|s| reaches(s, old, depth + 1)))
+}
+
+pub(crate) fn unique_name(raw: &str, used: &HashSet<&str>) -> Result<String> {
+    if raw.contains('\0') {
+        return Err(ShimError::value("strip name contains a null byte"));
+    }
+    let raw = if raw.is_empty() { "Strip" } else { raw };
+    let truncate = |s: &str, n: usize| {
+        let mut len = s.len().min(n);
+        while !s.is_char_boundary(len) {
+            len -= 1;
+        }
+        len
+    };
+    let raw = &raw[..truncate(raw, 61)];
+    if !used.contains(raw) {
+        return Ok(raw.into());
+    }
+    let (stem, first) = raw
+        .rsplit_once('.')
+        .and_then(|(s, n)| n.parse::<u32>().ok().map(|n| (s, n.saturating_add(1))))
+        .unwrap_or((raw, 1));
+    for i in first..first.saturating_add(1_000_000) {
+        let num = format!(".{i:03}");
+        let s = format!("{}{num}", &stem[..truncate(stem, 61 - num.len())]);
+        if !used.contains(s.as_str()) {
+            return Ok(s);
+        }
+    }
+    Err(ShimError::range("strip name collision"))
+}
+
+fn adjust_user(e: &mut Edit<'_>, old: u64, by: i64) -> Result<()> {
+    let key = Key::id(old);
+    if e.file.get(old).is_some_and(|s| s.ptr("id.lib") == 0) {
+        let endian = e.file.header().endian;
+        let dst = e.field(key, "id.us")?;
+        let count = endian.u32(
+            dst.try_into()
+                .map_err(|_| ShimError::value("invalid ID user count"))?,
+        ) as i64;
+        e.int(key, "id.us", (count + by).clamp(0, i64::from(i32::MAX)))?;
+    }
+    Ok(())
+}
+fn owned_aux(s: Value<'_>) -> impl Iterator<Item = Value<'_>> {
+    let data = s.follow("data");
+    let aux = [
+        data,
+        s.follow("effectdata"),
+        s.follow("stereo3d_format"),
+        s.follow("retiming_keys"),
+        data.and_then(|d| d.follow("stripdata")),
+        data.and_then(|d| d.follow("transform")),
+        data.and_then(|d| d.follow("crop")),
+        data.and_then(|d| d.follow("proxy")),
+        data.and_then(|d| d.follow("color_balance_legacy")),
+    ];
+    std::iter::once(s)
+        .chain(aux.into_iter().flatten())
+        .chain(s.list("channels"))
+        .chain(s.list("modifiers"))
+        .chain(s.list("connections"))
+}
+fn owned_raw(s: Value<'_>) -> impl Iterator<Item = u64> {
+    [
+        s.ptr("scene_view_layer_name"),
+        s.follow("effectdata").map_or(0, |d| d.ptr("text_ptr")),
+    ]
+    .into_iter()
+    .filter(|&p| p != 0)
+}
+fn id_references(s: Value<'_>) -> impl Iterator<Item = u64> {
+    [
+        s.ptr("sound"),
+        s.follow("effectdata").map_or(0, |d| d.ptr("text_font")),
+    ]
+    .into_iter()
+    .filter(|&p| p != 0)
+}
+
+pub(crate) fn animation_path(owner: Value<'_>, child: Value<'_>) -> Option<String> {
+    if owner.ty() != "Scene"
+        || !matches!(
+            record_type(child),
+            "Strip"
+                | "StripTransform"
+                | "StripCrop"
+                | "TextVars"
+                | "SpeedControlVars"
+                | "SolidColorVars"
+                | "WipeVars"
+                | "GlowVars"
+                | "GaussianBlurVars"
+                | "ColorMixVars"
+        ) && !MODS.iter().any(|m| m.2 == child.ty())
+    {
+        return None;
+    }
+    let base = |s| {
+        format!(
+            "sequence_editor.strips_all[{}]",
+            serde_json::to_string(name(s)).unwrap()
+        )
+    };
+    if record_type(child) == "Strip" {
+        return Some(base(child));
+    }
+    for (_, s) in tree(owner.follow("ed")?) {
+        if s.ptr("effectdata") == child.old() {
+            return Some(base(s));
+        }
+        if let Some(data) = s.follow("data") {
+            for f in ["transform", "crop"] {
+                if data.ptr(f) == child.old() {
+                    return Some(format!("{}.{f}", base(s)));
+                }
+            }
+        }
+        if let Some(m) = s.list("modifiers").find(|m| m.old() == child.old()) {
+            return Some(format!(
+                "{}.modifiers[{}]",
+                base(s),
+                serde_json::to_string(m.string("modifier.name")).unwrap()
+            ));
+        }
+    }
+    None
+}
+
+fn copy_data(e: &mut Edit<'_>, owner: u64, value: Value<'_>, list: bool) -> Result<Key> {
+    let block = value
+        .block(value.old())
+        .ok_or_else(|| ShimError::missing("strip record payload"))?;
+    let data = value.file().payload(block);
+    let count = block.count;
+    if count == 0 || count > 16384 || data.len() > 16 * 1024 * 1024 {
+        return Err(ShimError::range("oversized strip record"));
+    }
+    let key = e.add(owner, value.ty(), count)?;
+    let width = e.file.header().pointer_size;
+    let dst = e.bytes_mut(key)?;
+    if dst.len() != data.len() {
+        return Err(ShimError::value("invalid strip record length"));
+    }
+    dst.copy_from_slice(data);
+    if list {
+        dst[..2 * width].fill(0);
+    }
+    Ok(key)
+}
+
+fn retiming_index(key: Value<'_>) -> f64 {
+    key.field("strip_frame_index")
+        .and_then(|p| p.bytes().try_into().ok())
+        .map(f64::from_le_bytes)
+        .unwrap_or(0.0)
+}
+
+fn retiming_value(strip: Value<'_>, frame: f64) -> Option<f64> {
+    let count = strip.int("retiming_keys_num");
+    if !(2..=16384).contains(&count) {
+        return None;
+    }
+    let mut keys = strip.array("retiming_keys").take(count as usize).peekable();
+    let xy = |key: Value<'_>| [retiming_index(key), f64::from(key.float("retiming_factor"))];
+    let mut previous: Option<[f64; 2]> = None;
+    let mut start = keys.next()?;
+    while let Some(end) = keys.next() {
+        let [x, y] = xy(start);
+        let [r, v] = xy(end);
+        if r > frame {
+            let step = (v - y) / (r - x).max(f64::EPSILON);
+            let linear = y + step * (frame - x).max(0.0);
+            if start.int("flag") & 1 != 0
+                && let Some([p, u]) = previous
+                && let Some(&next) = keys.peek()
+            {
+                let [q, w] = xy(next);
+                let left = (y - u) / (x - p).max(f64::EPSILON);
+                let right = (w - v) / (q - r).max(f64::EPSILON);
+                if (left - right).abs() * (strip.int("len") as f64) < 0.01 {
+                    return Some((y + left * (frame - x)).min(1.0));
+                }
+                // Intersect normals at the two transition endpoints, then sample their
+                // tangent circular arc. Degenerate or broken data keeps the linear segment.
+                let dy = (r - x + left * (y - v)) / (right - left);
+                let cx = x - left * dy;
+                let cy = y + dy;
+                let rad2 = (x - cx).mul_add(x - cx, (y - cy) * (y - cy));
+                let h2 = rad2 - (frame - cx) * (frame - cx);
+                if h2.is_finite() && h2 >= 0.0 {
+                    return Some((cy + h2.sqrt().copysign(y - cy)).min(1.0));
+                }
+            }
+            return Some(linear.min(1.0));
+        }
+        previous = Some([x, y]);
+        start = end;
+    }
+    Some(xy(start)[1].min(1.0))
+}
+
+pub fn source_frame(strip: Value<'_>, fps: f64, timeline: f64) -> f64 {
+    let start = f64::from(strip.float("start"));
+    let len = strip.int("len").max(1) as f64;
+    let delta = if strip.int("flag") & (1 << 7) != 0 {
+        start + f64::from(content_length(strip, fps)) - 1.0 - timeline
+    } else {
+        timeline - start
+    };
+    let index = delta.max(0.0) * rate(strip, fps);
+    let mut t = retiming_value(strip, index)
+        .map_or(index, |f| f * len)
+        .clamp(0.0, len - 1.0);
+    let strobe = f64::from(strip.float("strobe"));
+    if strobe > 1.0 {
+        t -= t % strobe;
+    }
+    t + strip.int("anim_startofs") as f64
+}
+
+impl NativeEngine {
+    /// Temporarily switch the render document to a scene strip's camera input.
+    /// Its caller owns a checkpoint and restores it regardless of render outcome.
+    pub fn vse_activate_scene(&mut self, old: u64, layer: &str, camera: u64) -> Result<()> {
+        let file = self.document();
+        let scene = file
+            .get(old)
+            .filter(|s| s.ty() == "Scene")
+            .ok_or_else(|| ShimError::missing("source scene"))?;
+        let global = file
+            .ids("GLOB")
+            .next()
+            .ok_or_else(|| ShimError::missing("active scene selector"))?
+            .old();
+        let view = scene
+            .list("view_layers")
+            .find(|l| l.string("name") == layer)
+            .or_else(|| scene.list("view_layers").next())
+            .map_or(0, |l| l.old());
+        let flag = scene.int("r.scemode") & !1;
+        if camera != 0
+            && !file
+                .get(camera)
+                .is_some_and(|ob| ob.ty() == "Object" && ob.int("type") == 11)
+        {
+            return Err(ShimError::value(
+                "scene strip camera is not a camera object",
+            ));
+        }
+        self.edit(|e| {
+            e.ptr(Key::id(global), "curscene", old)?;
+            e.ptr(Key::id(global), "cur_view_layer", view)?;
+            e.int(Key::id(old), "r.scemode", flag)?;
+            if camera != 0 {
+                e.ptr(Key::id(old), "camera", camera)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn vse_refresh_ranges(&mut self, owner: u64) -> Result<()> {
+        let doc = self.doc.clone();
+        let Some(scene) = doc.blend().get(owner) else {
+            return Ok(());
+        };
+        let Some(ed) = scene.follow("ed") else {
+            return Ok(());
+        };
+        let fps = fps(scene);
+        let changes = tree(ed)
+            .into_iter()
+            .filter_map(|(_, s)| {
+                if s.ptr("input1") == 0 && s.ptr("input2") == 0 {
+                    return None;
+                }
+                let [l, r] = bounds(s, fps);
+                let n = (r - l).max(0);
+                (s.int("startdisp") != i64::from(l) || s.int("enddisp") != i64::from(r))
+                    .then_some((Key::data(owner, s.old()), l, r, n))
+            })
+            .collect::<Vec<_>>();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.edit(|e| {
+            for (key, l, r, n) in changes {
+                e.int(key, "startdisp", l.into())?;
+                e.int(key, "enddisp", r.into())?;
+                e.int(key, "len", n.into())?;
+                e.floats(key, "start", &[l as f32])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn vse_duplicate(&mut self, h: Handle) -> Result<Handle> {
+        self.writable(h)?;
+        let parent = self.vse_parent(h)?;
+        let doc = self.doc.clone();
+        let source = h.key.value(doc.blend())?;
+        let owner = h.owner();
+        let ed = doc
+            .blend()
+            .get(owner)
+            .and_then(|s| s.follow("ed"))
+            .ok_or_else(|| ShimError::missing("sequence editor"))?;
+        let mut used = tree(ed)
+            .iter()
+            .map(|(_, s)| name(*s).to_owned())
+            .collect::<HashSet<_>>();
+        let dest = self.edit(|e| {
+            let mut remap = std::collections::HashMap::new();
+            let mut pending = Vec::new();
+            fn duplicate(
+                e: &mut Edit<'_>,
+                s: Value<'_>,
+                parent: Key,
+                used: &mut HashSet<String>,
+                remap: &mut std::collections::HashMap<u64, Key>,
+                pending: &mut Vec<(Key, u64, &'static str)>,
+                depth: u8,
+            ) -> Result<Key> {
+                if depth >= 64 {
+                    return Err(ShimError::range("meta nesting exceeds 64 levels"));
+                }
+                let key = copy_data(e, parent.owner, s, true)?;
+                remap.insert(s.old(), key);
+                let label = unique_name(name(s), &used.iter().map(String::as_str).collect())?;
+                used.insert(label.clone());
+                e.string(key, "name", &format!("SQ{label}"))?;
+                e.ptr(key, "runtime", 0)?;
+                for list in ["seqbase", "channels", "connections", "modifiers"] {
+                    for tail in ["first", "last"] {
+                        e.ptr(key, &format!("{list}.{tail}"), 0)?;
+                    }
+                }
+                e.push(parent, "seqbase", key)?;
+                if let Some(data) = s.follow("data") {
+                    let d = copy_data(e, key.owner, data, true)?;
+                    e.ptr(key, "data", d.old)?;
+                    for f in [
+                        "stripdata",
+                        "crop",
+                        "transform",
+                        "proxy",
+                        "color_balance_legacy",
+                    ] {
+                        if let Some(v) = data.follow(f) {
+                            let v = copy_data(e, key.owner, v, false)?;
+                            e.ptr(d, f, v.old)?;
+                        }
+                    }
+                }
+                if let Some(data) = s.follow("effectdata") {
+                    let d = copy_data(e, key.owner, data, false)?;
+                    e.ptr(key, "effectdata", d.old)?;
+                    if let Some(text) = data.data("text_ptr") {
+                        let p = e.raw(key.owner, text)?;
+                        e.ptr(d, "text_ptr", p.old)?;
+                    }
+                    for (f, ty) in [("runtime", "TextVars"), ("frameMap", "SpeedControlVars")] {
+                        if data.ty() == ty {
+                            e.ptr(d, f, 0)?;
+                        }
+                    }
+                }
+                if let Some(raw) = s.data("scene_view_layer_name") {
+                    let p = e.raw(key.owner, raw)?;
+                    e.ptr(key, "scene_view_layer_name", p.old)?;
+                }
+                for f in ["stereo3d_format", "retiming_keys"] {
+                    if let Some(v) = s.follow(f) {
+                        let v = copy_data(e, key.owner, v, false)?;
+                        e.ptr(key, f, v.old)?;
+                    }
+                }
+                for f in ["input1", "input2"] {
+                    if s.ptr(f) != 0 {
+                        pending.push((key, s.ptr(f), f));
+                    }
+                }
+                for c in s.list("channels") {
+                    let c = copy_data(e, key.owner, c, true)?;
+                    e.push(key, "channels", c)?;
+                }
+                for md in s.list("modifiers") {
+                    let m = copy_data(e, key.owner, md, true)?;
+                    e.ptr(m, "modifier.runtime", 0)?;
+                    curves::copy_aux(e, m, md)?;
+                    e.push(key, "modifiers", m)?;
+                    if md.ptr("modifier.mask_strip") != 0 {
+                        pending.push((m, md.ptr("modifier.mask_strip"), "modifier.mask_strip"));
+                    }
+                    for f in ["modifier.mask_id", "node_group"] {
+                        let id = md.ptr(f);
+                        if id != 0 {
+                            adjust_user(e, id, 1)?;
+                        }
+                    }
+                }
+                for id in id_references(s) {
+                    adjust_user(e, id, 1)?;
+                }
+                for child in s.list("seqbase") {
+                    duplicate(e, child, key, used, remap, pending, depth + 1)?;
+                }
+                Ok(key)
+            }
+            let root = duplicate(
+                e,
+                source,
+                parent.key,
+                &mut used,
+                &mut remap,
+                &mut pending,
+                0,
+            )?;
+            for (from, old, field) in pending {
+                if let Some(target) = remap.get(&old) {
+                    e.ptr(from, field, target.old)?;
+                }
+            }
+            Ok(root)
+        })?;
+        self.handle(dest)
+    }
+
+    pub fn vse_parent(&self, strip: Handle) -> Result<Handle> {
+        self.value(strip)?;
+        let ed = self
+            .document()
+            .get(strip.owner())
+            .and_then(|s| s.follow("ed"))
+            .ok_or_else(|| ShimError::missing("sequence editor"))?;
+        tree(ed)
+            .into_iter()
+            .find_map(|(p, s)| (s.old() == strip.old()).then_some(p))
+            .ok_or_else(|| ShimError::missing("strip parent"))
+            .and_then(|v| self.handle(strip_key(strip.owner(), v)))
+    }
+
+    pub fn vse_array(&self, strip: Handle, what: &str) -> Result<Vec<serde_json::Value>> {
+        use serde_json::json;
+        let s = self.value(strip)?;
+        Ok(match what {
+            "elements"=>s.follow("data").into_iter().flat_map(|d|d.array("stripdata").take(d.int("stripdata_num").clamp(0,16384) as usize)).map(|s|json!({"filename":s.string("filename"),"orig_width":s.int("orig_width"),"orig_height":s.int("orig_height"),"orig_fps":s.float("orig_fps")})).collect(),
+            "retiming_keys"=> {
+                let fps=s.file().get(strip.owner()).map_or(24.0,fps);
+                let rate=rate(s,fps);
+                s.array("retiming_keys").take(s.int("retiming_keys_num").clamp(0,16384) as usize).map(|k|json!({"timeline_frame":(f64::from(s.float("start"))+retiming_index(k)/rate).round() as i32,"retiming_factor":k.float("retiming_factor"),"flag":k.int("flag")})).collect()
+            }
+            _=>return Err(ShimError::missing("unknown strip array")),
+        })
+    }
+
+    pub fn vse_retime(&mut self, h: Handle, action: &str, frame: i32, amount: f64) -> Result<()> {
+        self.writable(h)?;
+        let s = self.value(h)?;
+        if !matches!(s.int("type"), 0 | 2 | 3 | 4 | 6) {
+            return Err(ShimError::value("strip cannot be retimed"));
+        }
+        let fps = s.file().get(h.owner()).map_or(24.0, fps);
+        let rate = rate(s, fps);
+        let len = s.int("len").max(1) as f64;
+        let at = (f64::from(frame) - f64::from(s.float("start"))) * rate;
+        let old = s.ptr("retiming_keys");
+        let mut keys = s
+            .array("retiming_keys")
+            .take(s.int("retiming_keys_num").clamp(0, 16384) as usize)
+            .map(|k| {
+                (
+                    retiming_index(k),
+                    k.float("retiming_factor"),
+                    k.int("flag"),
+                    k.field("original_strip_frame_index")
+                        .and_then(|f| f.bytes().try_into().ok())
+                        .map(f64::from_le_bytes)
+                        .unwrap_or(0.0),
+                    k.float("original_retiming_factor"),
+                )
+            })
+            .collect::<Vec<_>>();
+        if keys.is_empty() && action != "reset" {
+            keys.extend([(0.0, 0.0, 0, 0.0, 0.0), (len, 1.0, 0, 0.0, 0.0)]);
+        }
+        let index = keys.partition_point(|k| k.0 < at - 0.001);
+        match action {
+            "reset" => keys.clear(),
+            "add" | "freeze" | "transition" if at > 0.0 && index > 0 && index < keys.len() => {
+                if keys.len() >= 16382 {
+                    return Err(ShimError::range("too many retiming keys"));
+                }
+                let a = keys[index - 1];
+                let b = keys[index];
+                let fac = a.1 + (b.1 - a.1) * ((at - a.0) / (b.0 - a.0)) as f32;
+                if (b.0 - at).abs() > 0.001 {
+                    keys.insert(index, (at, fac, 0, 0.0, 0.0));
+                }
+                if action == "freeze" {
+                    let time = amount.max(1.0) * rate;
+                    keys[index].2 = 4;
+                    let fac = keys[index].1;
+                    for k in &mut keys[index + 1..] {
+                        k.0 += time;
+                    }
+                    keys.insert(index + 1, (at + time, fac, 8, 0.0, 0.0));
+                } else if action == "transition" {
+                    if (a.2 | keys[index].2) & 15 != 0 {
+                        return Err(ShimError::value(
+                            "speed transition overlaps another transition or freeze",
+                        ));
+                    }
+                    let cap = (at - a.0).min(keys.get(index + 1).map_or(0.0, |k| k.0 - at));
+                    let dist = (amount * rate).min(cap - rate);
+                    if dist > 0.0 {
+                        let c = keys[index + 1];
+                        keys[index] = (
+                            at - dist,
+                            fac + (a.1 - fac) * (dist / (at - a.0)) as f32,
+                            1,
+                            at,
+                            fac,
+                        );
+                        keys.insert(
+                            index + 1,
+                            (
+                                at + dist,
+                                fac + (c.1 - fac) * (dist / (c.0 - at)) as f32,
+                                2,
+                                0.0,
+                                0.0,
+                            ),
+                        );
+                    }
+                }
+            }
+            "remove"
+                if index > 0
+                    && index + 1 < keys.len()
+                    && (keys[index].0 - at).abs() < 0.51 * rate =>
+            {
+                let flags = keys[index].2;
+                let first = index - usize::from(flags & 2 != 0);
+                if keys[first].2 & 1 != 0 && keys.get(first + 1).is_some_and(|k| k.2 & 2 != 0) {
+                    let (_, _, _, frame, factor) = keys[first];
+                    keys[first] = (frame, factor, 0, 0., 0.);
+                    keys.remove(first + 1);
+                } else {
+                    keys.remove(index);
+                }
+            }
+            "speed" if index > 0 && index < keys.len() && amount.is_finite() && amount > 0.0 => {
+                let previous = keys[index - 1];
+                let desired =
+                    (f64::from(keys[index].1 - previous.1) * len / (amount / 100.0)).max(1.0);
+                let delta = previous.0 + desired - keys[index].0;
+                for k in &mut keys[index..] {
+                    k.0 += delta;
+                }
+            }
+            "move" if index > 0 && index < keys.len() && amount.is_finite() => {
+                let next = keys.get(index + 1).map_or(2_097_148.0, |k| k.0 - 1.0);
+                keys[index].0 = ((amount - f64::from(s.float("start"))) * rate)
+                    .clamp(keys[index - 1].0 + 1.0, next.max(keys[index - 1].0 + 1.0));
+            }
+            _ => {
+                return Err(ShimError::value(
+                    "retiming action requires an editable key or interior frame",
+                ));
+            }
+        }
+        self.edit(|e| {
+            if old != 0 {
+                e.delete(Key::data(h.owner(), old))?;
+            }
+            e.int(h.key, "retiming_keys_num", keys.len() as i64)?;
+            if keys.is_empty() {
+                return e.ptr(h.key, "retiming_keys", 0);
+            }
+            let ty = e.file.dna().vse_disk_type("SeqRetimingKey");
+            let key = e.add(h.owner(), ty, keys.len())?;
+            e.ptr(h.key, "retiming_keys", key.old)?;
+            let dna = e.file.dna();
+            let id = dna
+                .find(ty)
+                .ok_or_else(|| ShimError::missing("retiming DNA"))?;
+            let stride = dna.structure(id).unwrap().size;
+            let field = |f| {
+                dna.field(id, f)
+                    .map(|f| f.offset)
+                    .ok_or_else(|| ShimError::missing("retiming key field"))
+            };
+            let offsets = [
+                field("strip_frame_index")?,
+                field("retiming_factor")?,
+                field("flag")?,
+                field("original_strip_frame_index")?,
+                field("original_retiming_factor")?,
+            ];
+            let bytes = e.bytes_mut(key)?;
+            for (row, (position, factor, flag, origin, orig_factor)) in
+                bytes.chunks_exact_mut(stride).zip(keys)
+            {
+                for (o, data) in offsets.into_iter().zip([
+                    position.to_le_bytes().as_slice(),
+                    factor.to_le_bytes().as_slice(),
+                    (flag as u32).to_le_bytes().as_slice(),
+                    origin.to_le_bytes().as_slice(),
+                    orig_factor.to_le_bytes().as_slice(),
+                ]) {
+                    row[o..o + data.len()].copy_from_slice(data);
+                }
+            }
+            Ok(())
+        })?;
+        self.vse_refresh_ranges(h.owner())
+    }
+
+    /// Change the physical image sequence without losing its content trim or display offsets.
+    pub fn vse_edit_elements(
+        &mut self,
+        h: Handle,
+        append: &[&str],
+        pop: Option<i32>,
+    ) -> Result<()> {
+        self.writable(h)?;
+        let doc = self.doc.clone();
+        let s = h.key.value(doc.blend())?;
+        if record_type(s) != "Strip" || s.int("type") != 0 {
+            return Err(ShimError::value("expected an image strip"));
+        }
+        let d = s
+            .follow("data")
+            .ok_or_else(|| ShimError::missing("strip data"))?;
+        let count = d.int("stripdata_num");
+        let physical = count + append.len() as i64 - i64::from(pop.is_some());
+        if !(1..=16384).contains(&count)
+            || !(1..=16384).contains(&physical)
+            || append.iter().any(|n| n.len() >= 256 || n.contains('\0'))
+        {
+            return Err(ShimError::range(
+                "invalid image sequence element count or filename",
+            ));
+        }
+        let remove = pop.map(|i| {
+            if i < 0 {
+                count + i64::from(i)
+            } else {
+                i64::from(i)
+            }
+        });
+        if remove.is_some_and(|i| !(0..count).contains(&i)) {
+            return Err(ShimError::range("image sequence element index"));
+        }
+        let (mut len, mut start, mut end) =
+            (s.int("len"), s.int("anim_startofs"), s.int("anim_endofs"));
+        if let Some(i) = remove {
+            if i < start {
+                start -= 1;
+            } else if i < start + len {
+                if len <= 1 {
+                    return Err(ShimError::range("cannot pop the last visible image"));
+                }
+                len -= 1;
+            } else {
+                end -= 1;
+            }
+        }
+        len += append.len() as i64;
+        let old = d.ptr("stripdata");
+        let bytes = d
+            .data("stripdata")
+            .ok_or_else(|| ShimError::missing("strip elements"))?;
+        let dna = d.file().dna();
+        let st = dna
+            .find("StripElem")
+            .ok_or_else(|| ShimError::missing("StripElem"))?;
+        let size = dna
+            .structure(st)
+            .ok_or_else(|| ShimError::missing("StripElem layout"))?
+            .size;
+        let filename = dna
+            .field(st, "filename")
+            .ok_or_else(|| ShimError::missing("StripElem filename"))?;
+        if bytes.len() != count as usize * size
+            || filename.size < 256
+            || filename.offset + filename.size > size
+        {
+            return Err(ShimError::value("invalid image sequence element layout"));
+        }
+        self.edit(|e| {
+            let elems = e.add(h.owner(), "StripElem", physical as usize)?;
+            let target = e.bytes_mut(elems)?;
+            let offset = if let Some(i) = remove {
+                let offset = i as usize * size;
+                target[..offset].copy_from_slice(&bytes[..offset]);
+                target[offset..bytes.len() - size].copy_from_slice(&bytes[offset + size..]);
+                bytes.len() - size
+            } else {
+                target[..bytes.len()].copy_from_slice(bytes);
+                bytes.len()
+            };
+            for (slot, name) in target[offset..].chunks_exact_mut(size).zip(append) {
+                slot[filename.offset..filename.offset + name.len()]
+                    .copy_from_slice(name.as_bytes());
+            }
+            let data = strip_key(h.owner(), d);
+            e.ptr(data, "stripdata", elems.old)?;
+            e.int(data, "stripdata_num", physical)?;
+            e.int(h.key, "len", len)?;
+            e.int(h.key, "anim_startofs", start)?;
+            e.int(h.key, "anim_endofs", end)?;
+            let flag = if len == 1 {
+                s.int("flag") | (1 << 18)
+            } else {
+                s.int("flag") & !(1 << 18)
+            };
+            e.int(h.key, "flag", flag)?;
+            e.delete(Key::data(h.owner(), old))
+        })?;
+        self.vse_refresh_ranges(h.owner())
+    }
+
+    pub fn vse_element_set(&mut self, h: Handle, index: usize, name: &str) -> Result<()> {
+        self.writable(h)?;
+        let s = self.value(h)?;
+        let d = s
+            .follow("data")
+            .ok_or_else(|| ShimError::missing("strip data"))?;
+        let elem = d
+            .array("stripdata")
+            .nth(index.min(16384))
+            .filter(|_| index < 16384)
+            .ok_or_else(|| ShimError::range("strip element"))?;
+        let count = d.int("stripdata_num").clamp(0, 16384) as usize;
+        if index >= count || name.len() >= 256 || name.contains('\0') {
+            return Err(ShimError::value("invalid strip element"));
+        }
+        let key = Key::data(h.owner(), elem.old());
+        self.edit(|e| {
+            let dna = e.file.dna();
+            let sdna = dna
+                .find("StripElem")
+                .ok_or_else(|| ShimError::missing("StripElem"))?;
+            let off = dna.structure(sdna).unwrap().size * index
+                + dna.field(sdna, "filename").unwrap().offset;
+            let field = e
+                .bytes_mut(key)?
+                .get_mut(off..off + 256)
+                .ok_or_else(|| ShimError::range("strip element address"))?;
+            field.fill(0);
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            Ok(())
+        })
+    }
+}

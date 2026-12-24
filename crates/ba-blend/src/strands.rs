@@ -946,6 +946,9 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
         .into_iter()
         .map(|t| if (0..=3).contains(&t) { t } else { 0 })
         .collect();
+    if curve_types.iter().any(|&t| matches!(t, 2 | 3)) {
+        return alembic::advanced(id, positions, radii, &offsets, &storage, proxy, max_work);
+    }
     if proxy {
         tessellate_ribbon(&positions, &radii, &offsets, &cyclic)
     } else {
@@ -1123,6 +1126,74 @@ pub fn render_proxy(file: &crate::Blend<'_>, old: u64) -> Option<crate::mesh::Me
         "Curves" => read_curves(id, usize::MAX, true),
         _ => None,
     }
+}
+
+pub mod alembic;
+
+/// Authored centers and radii of a regular point cloud, before tessellation.
+pub fn point_cloud_points(file: &crate::Blend<'_>, old: u64) -> Option<(Vec<[f32; 3]>, Vec<f32>)> {
+    let id = file.get(old)?;
+    if id.ty() != "PointCloud" || id.field("type").is_some_and(|_| id.int("type") != 0) {
+        return None;
+    }
+    let count = usize::try_from(int_field(&id, &["totpoint"])?).ok()?;
+    let storage = read_storage_attrs(file, id.field("attribute_storage")?)?;
+    position_and_radius(file, &storage, count)
+}
+
+/// Authored polygon curves whose cyclic flag is uniform across the data block.
+pub struct Polylines {
+    pub positions: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub counts: Vec<i32>,
+    pub cyclic: bool,
+}
+
+pub fn polylines(file: &crate::Blend<'_>, old: u64) -> Option<Polylines> {
+    let id = file.get(old)?;
+    if id.ty() != "Curves" { return None; }
+    let points = usize::try_from(int_field(&id, &["geometry.point_num", "geometry.point_size"])?).ok()?;
+    let curves = usize::try_from(int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?).ok()?;
+    if curves == 0 || points < curves { return None; }
+    let endian = file.header().endian;
+    let offsets = id.data("geometry.curve_offsets")?.get(..curves.checked_add(1)?.checked_mul(4)?)?;
+    let mut offsets = offsets.as_chunks::<4>().0.iter().map(|&bytes| endian.u32(bytes) as i32);
+    let mut previous = offsets.next()?;
+    if previous != 0 { return None; }
+    let mut counts = Vec::with_capacity(curves);
+    for next in offsets {
+        let count = next.checked_sub(previous)?;
+        if count < 2 { return None; }
+        counts.push(count);
+        previous = next;
+    }
+    if usize::try_from(previous).ok()? != points { return None; }
+    let storage = read_storage_attrs(file, id.field("geometry.attribute_storage")?)?;
+    let kinds = find_attr(&storage, "curve_type", DOMAIN_CURVE)?;
+    if decode_i8(kinds, curves)?.iter().any(|&kind| kind != 1) { return None; }
+    let cyclic = match find_attr(&storage, "cyclic", DOMAIN_CURVE) {
+        Some(attr) => {
+            let flags = decode_bool(attr, curves)?;
+            let first = *flags.first()?;
+            if flags.iter().any(|&flag| flag != first) { return None; }
+            first
+        }
+        None => false,
+    };
+    let (positions, radii) = position_and_radius(file, &storage, points)?;
+    Some(Polylines { positions, radii, counts, cyclic })
+}
+
+fn position_and_radius(
+    file: &crate::Blend<'_>, storage: &[NamedAttr<'_>], count: usize,
+) -> Option<(Vec<[f32; 3]>, Vec<f32>)> {
+    let endian = file.header().endian;
+    let positions = decode_f32x3(find_attr(storage, "position", DOMAIN_POINT)?, count, endian)?;
+    let radii = match find_attr(storage, "radius", DOMAIN_POINT) {
+        Some(attr) => decode_f32(attr, count, endian)?,
+        None => vec![DEFAULT_RADIUS; count],
+    };
+    radii.iter().all(|r| r.is_finite() && *r >= 0.).then_some((positions, radii))
 }
 
 /// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`

@@ -16,6 +16,8 @@ pub struct HostIoCall<'a> {
     pub files: &'a mut dyn FileTracking,
     pub kwargs: &'a Map<String, Value>,
     pub overrides: Value,
+    pub active_object: Option<ba_core::dom::Handle>,
+    pub selected_objects: Option<Vec<ba_core::dom::Handle>>,
 }
 
 /// An entry point: it reads and writes under the jail, journals what it writes, and returns
@@ -105,6 +107,42 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         crate::handlers::asset_operators::export_scene_gltf,
     ),
     bound(
+        "wm.link",
+        "asset.load",
+        "Use D.libraries.load with link: true.",
+        crate::handlers::asset_operators::wm_link,
+    ),
+    bound(
+        "wm.append",
+        "asset.load",
+        "Use D.libraries.load.",
+        crate::handlers::asset_operators::wm_append,
+    ),
+    bound(
+        "wm.lib_reload",
+        "Library.reload",
+        "Call reload() on the library data-block.",
+        crate::handlers::asset_operators::wm_lib_reload,
+    ),
+    bound(
+        "object.make_override_library",
+        "ID.override_hierarchy_create",
+        "Use override_hierarchy_create on the linked data-block.",
+        crate::handlers::asset_operators::object_make_override,
+    ),
+    bound(
+        "file.pack_libraries",
+        "library::pack",
+        "Use file.pack_libraries() to pack external blend libraries.",
+        crate::handlers::asset_operators::file_pack_libraries,
+    ),
+    bound(
+        "file.unpack_libraries",
+        "Library.unpack",
+        "Call unpack() on the library data-block.",
+        crate::handlers::asset_operators::file_unpack_libraries,
+    ),
+    bound(
         "wm.ply_import",
         "asset.import",
         "Call ba.asset.import with the .ply path.",
@@ -153,15 +191,27 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         crate::handlers::asset_operators::wm_fbx_export,
     ),
     bound(
+        "wm.alembic_import",
+        "asset.import",
+        "Call ba.asset.import with the .abc path.",
+        crate::handlers::asset_operators::wm_alembic_import,
+    ),
+    bound(
+        "wm.alembic_export",
+        "asset.export",
+        "Call ba.asset.export with the .abc path.",
+        crate::handlers::asset_operators::wm_alembic_export,
+    ),
+    bound(
         "wm.usd_import",
         "asset.import",
-        "Call ba.asset.import with the .usd/.usda path.",
+        "Call ba.asset.import with the .usd, .usda, .usdc or .usdz path.",
         crate::handlers::asset_operators::wm_usd_import,
     ),
     bound(
         "wm.usd_export",
         "asset.export",
-        "Call ba.asset.export with the .usd/.usda path.",
+        "Call ba.asset.export with the .usd, .usda, .usdc or .usdz path.",
         crate::handlers::asset_operators::wm_usd_export,
     ),
     bound(
@@ -176,6 +226,11 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         "Call ba bake or bake into an image with a native renderer.",
         crate::render_bake::bpy_bake_image,
     ),
+    bound("object.simulation_nodes_cache_bake", "simulation cache", "Use ba.bake.physics with GEONODES.", crate::native_physics_bake_ops::simzone::bpy_bake),
+    bound("object.simulation_nodes_cache_calculate_to_frame", "simulation cache", "Set the scene frame to evaluate a simulation.", crate::native_physics_bake_ops::simzone::bpy_calculate),
+    bound("object.simulation_nodes_cache_delete", "simulation cache", "Use ba.bake.clear with GEONODES.", crate::native_physics_bake_ops::simzone::bpy_delete),
+    bound("object.geometry_node_bake_single", "simulation cache", "Bake a single Geometry Nodes state.", crate::native_physics_bake_ops::simzone::bpy_bake_single),
+    bound("object.geometry_node_bake_delete_single", "simulation cache", "Free a single Geometry Nodes state.", crate::native_physics_bake_ops::simzone::bpy_delete_single),
     unbound(
         "cycles.denoise_animation",
         "the render commands",
@@ -185,11 +240,6 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         "cycles.merge_images",
         "the render commands",
         "Render the passes in one ba.render.frame call.",
-    ),
-    unbound(
-        "cycles.use_shading_nodes",
-        "a light's node tree",
-        "Set use_nodes = true on the light's data.",
     ),
 ];
 

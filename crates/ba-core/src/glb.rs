@@ -23,7 +23,7 @@ use std::{
 };
 
 /// A user mesh attribute expanded to the BSG1 triangle corners.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CustomAttributeNote {
     /// glTF attribute semantic (e.g. `_WEIGHT`).
     pub name: String,
@@ -33,8 +33,10 @@ pub struct CustomAttributeNote {
 }
 
 /// What the authored document adds to one evaluated mesh.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshNote {
+    pub name: Option<String>,
+    pub lines: Option<LineNote>,
     /// UV layers in authored `mesh.uv_maps` order, per BSG1 triangle corner.
     pub uv_layers: Vec<Vec<[f32; 2]>>,
     /// Linear RGBA vertex color layers, per BSG1 triangle corner.
@@ -44,8 +46,14 @@ pub struct MeshNote {
     pub deformation: MeshDeformationNote,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineNote {
+    pub positions: Vec<[f32; 3]>,
+    pub edges: Vec<[u32; 2]>,
+}
+
 /// Skin weights and relative position deltas, indexed by source position.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshDeformationNote {
     pub influences: Vec<Vec<(u32, f32)>>,
     pub morphs: Vec<Vec<[f32; 3]>>,
@@ -69,6 +77,8 @@ pub type EntityNotes = BTreeMap<Id, EntityNote>;
 /// Options for the glTF writer beyond geometry and material notes.
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
+    /// Authoring exports leave ordinary mesh geometry local, allowing instances to share it.
+    pub local_meshes: bool,
     /// Default true: +Y up. False writes Blender's +Z up unconverted.
     pub y_up: bool,
     pub cameras: bool,
@@ -85,6 +95,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            local_meshes: false,
             y_up: true,
             cameras: true,
             lights: true,
@@ -358,19 +369,25 @@ impl Document {
             }
             self.bin.mesh(&geometry, primitive.bytes.clone())?;
             let mut value = json!({"attributes":attributes,"indices":indices});
+            if primitive.lines {
+                value["mode"] = json!(1);
+            }
             if !targets.is_empty() {
                 value["targets"] = json!(targets);
             }
-            if self.options.materials && let Some(&id) = slots.get(primitive.slot) {
+            if self.options.materials && !primitive.lines && let Some(&id) = slots.get(primitive.slot) {
                 value["material"] = json!(self.material(scene, id, primitive.uv)?);
             }
             primitives.push(value);
         }
         let mut value = json!({"primitives":primitives});
-        if let Some(extras) = self.entities.get(&entity.id)
-            .and_then(|note| note.mesh.as_ref()).and_then(|mesh| mesh.extras.as_ref())
-        {
-            value["extras"] = extras.clone();
+        if let Some(note) = self.entities.get(&entity.id).and_then(|note| note.mesh.as_ref()) {
+            if let Some(name) = &note.name {
+                value["name"] = json!(name);
+            }
+            if let Some(extras) = &note.extras {
+                value["extras"] = extras.clone();
+            }
         }
         if let Some(stats) = &mut self.stats {
             stats.merge(&geometry.stats);
@@ -511,6 +528,11 @@ fn cached_geometry(
 
 type Job<'a> = (&'a Entity, Option<&'a Mesh>, Option<&'a Arc<Mesh>>);
 
+fn local_mesh(doc: &Document, entity: &Entity) -> bool {
+    doc.options.local_meshes && doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref())
+        .is_none_or(|note| note.deformation.influences.is_empty() && note.deformation.morphs.is_empty())
+}
+
 fn build_job<'a>(scene: &'a Scene, doc: &Document, &(entity, record, raw): &Job<'a>) -> Result<(&'a [Id], BuiltMesh)> {
     let record = record.context("missing entity mesh")?;
     let slots = mesh_slots(scene, entity, record)?;
@@ -518,6 +540,13 @@ fn build_job<'a>(scene: &'a Scene, doc: &Document, &(entity, record, raw): &Job<
         cached_geometry(entity, raw, slots, doc)?
     } else {
         let note = doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref());
+        let local;
+        let entity = if local_mesh(doc, entity) {
+            local = Entity { transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.], ..entity.clone() };
+            &local
+        } else {
+            entity
+        };
         BuiltMesh::Fresh(geometry::prepare(entity, record, slots, note, &doc.options, &doc.notes, doc.stats.is_some())?)
     };
     Ok((slots, built))
@@ -683,31 +712,68 @@ fn assemble(
         .filter_map(|entity| {
             let raw = shared.and_then(|map| map.get(&entity.geometry));
             let record = scene.meshes.get(&entity.geometry);
-            if raw.map(Arc::as_ref).or(record).is_some_and(|mesh| mesh.indices.is_empty()) {
+            if raw.map(Arc::as_ref).or(record).is_some_and(|mesh| mesh.indices.is_empty())
+                && !doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref()).is_some_and(|m| m.lines.is_some())
+            {
                 None
             } else {
                 Some((entity, record, raw))
             }
         }).collect();
-    // Bound temporary storage even when exporting large instanced scenes.
-    for batch in jobs.chunks(8) {
-        let mut prepared = (parallel && batch.len() > 1 && batch.iter().any(|&(_, mesh, raw)| {
-            raw.map(Arc::as_ref).or(mesh).is_some_and(|m| m.indices.len() >= 1024)
-        })).then(|| batch.par_iter().map(|job| build_job(scene, &doc, job)).collect::<Vec<_>>().into_iter());
-        for job @ (entity, record, _) in batch {
-            record.context("missing entity mesh")?;
-            let mut node = json!({"mesh":meshes.len()});
+    let mut shared_nodes = BTreeMap::<Id, Vec<(usize, &[Id], Id)>>::new();
+    // Assign mesh indices first so parallel preparation skips repeated instances.
+    const BATCH_SIZE: usize = 8;
+    for batch in jobs.chunks(BATCH_SIZE) {
+        let mut plan = [(0, false, false); BATCH_SIZE];
+        let mut next_mesh = meshes.len();
+        let mut large = false;
+        for (p, &(entity, record, raw)) in plan.iter_mut().zip(batch) {
+            let local = local_mesh(&doc, entity);
+            if local {
+                let slots = mesh_slots(scene, entity, record.context("missing entity mesh")?)?;
+                let note_for = |id: &Id| doc.entities.get(id).and_then(|note| note.mesh.as_ref());
+                let known = shared_nodes.entry(entity.geometry).or_default();
+                if let Some(&(index, _, _)) = known.iter().find(|&&(_, former_slots, former)| {
+                    former_slots == slots && note_for(&former) == note_for(&entity.id)
+                }) {
+                    *p = (index, true, false);
+                    continue;
+                }
+                known.push((next_mesh, slots, entity.id));
+            }
+            *p = (next_mesh, local, true);
+            next_mesh += 1;
+            large |= raw.map(Arc::as_ref).or(record).is_some_and(|m| m.indices.len() >= 1024);
+        }
+        let mut prepared = (parallel && large && next_mesh - meshes.len() > 1).then(|| {
+            batch.par_iter().zip(&plan[..batch.len()])
+                .map(|(job, &(_, _, build))| build.then(|| build_job(scene, &doc, job)))
+                .collect::<Vec<_>>().into_iter().flatten()
+        });
+        for (job @ (entity, _, _), &(mesh, local, build)) in batch.iter().zip(&plan) {
+            let mut node = json!({"mesh":mesh});
+            if local {
+                let [a,b,c,x,d,e,f,y,g,h,i,z] = entity.transform;
+                let matrix = if doc.options.y_up {
+                    [a,c,-b,x,g,i,-h,z,-d,-f,e,-y]
+                } else {
+                    entity.transform
+                };
+                optics::transform(&mut node, matrix, false)?;
+            }
             if let Some(name) = name(scene, entity)? {
                 node["name"] = json!(name);
             }
             if let Some(note) = doc.entities.get(&entity.id) && let Some(extras) = &note.node_extras {
                 node["extras"] = extras.clone();
             }
-            let (slots, built) = match &mut prepared {
-                Some(results) => results.next().unwrap()?,
-                None => build_job(scene, &doc, job)?,
-            };
-            meshes.push(doc.mesh(scene, entity, slots, built)?);
+            if build {
+                let (slots, built) = match &mut prepared {
+                    Some(results) => results.next().unwrap()?,
+                    None => build_job(scene, &doc, job)?,
+                };
+                meshes.push(doc.mesh(scene, entity, slots, built)?);
+            }
             nodes.push(node);
         }
     }

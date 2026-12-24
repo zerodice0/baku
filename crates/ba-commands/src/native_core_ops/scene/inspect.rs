@@ -263,6 +263,7 @@ fn correct_rows(
 ) -> Result<(), CommandError> {
     // The rows and the scene's objects are both in the document's order.
     let infos = capture::objects(engine)?;
+    let snapshot = engine.snapshot();
     for (index, row) in rows.iter_mut().enumerate() {
         let Some(row) = row.as_object_mut() else {
             continue;
@@ -283,6 +284,13 @@ fn correct_rows(
         };
         if row.contains_key("matrix_world") {
             row.insert("matrix_world".into(), matrix_rows(&info.matrix_world));
+        }
+        if info.kind == "MESH"
+            && let Some(entity) = engine.object_entity_id(&info.name).and_then(|id| snapshot.entity(id))
+            && let Some(mesh) = snapshot.mesh(entity.geometry)
+        {
+            row.insert("vertices".into(), json!(mesh.vertices));
+            row.insert("triangles".into(), json!(mesh.triangles));
         }
         if include_bounds && let Some(bbox) = world_bbox(info) {
             row.insert("world_bbox".into(), bbox);
@@ -358,6 +366,9 @@ fn handle_inspect(
         overview::sections(engine, obj, &rows, false)?;
     }
     obj.insert("objects".into(), Value::Array(rows));
+    if !engine.warnings().is_empty() {
+        obj.insert("warnings".into(), json!(engine.warnings()));
+    }
     Ok(out)
 }
 
@@ -474,6 +485,9 @@ fn object_detail(engine: &NativeEngine, name: &str) -> Result<Value, CommandErro
         &["value", "slider_min", "slider_max"],
     );
     require_numbers(obj.get_mut("constraints"), &["influence"]);
+    if !engine.warnings().is_empty() {
+        obj.insert("warnings".into(), json!(engine.warnings()));
+    }
     round_json_value(&mut out);
     Ok(out)
 }
@@ -1287,7 +1301,7 @@ mod tests {
         assert_eq!(target["is_valid"], true);
         assert!(target.get("data_path").is_none());
 
-        // An expression that needs an interpreter cannot run here, and is not a simple one.
+        // An extended native expression is valid without becoming a Blender simple expression.
         fn turn_expression<'a>(file: &'a Blend<'static>) -> &'a [u8] {
             let (_, _, driver) = drivers::drivers(object_record(file, "Cube"))
                 .nth(1)
@@ -1296,7 +1310,7 @@ mod tests {
         }
         patch(&mut h, turn_expression, b"len([1, 2])\0");
         let out = h.ok("scene.object_inspect", json!({"name": "Cube"}));
-        assert_eq!(out["drivers"][1]["is_valid"], false);
+        assert_eq!(out["drivers"][1]["is_valid"], true);
         assert_eq!(out["drivers"][1]["is_simple_expression"], false);
         assert_eq!(out["drivers"][1]["expression"], "len([1, 2])");
     }

@@ -43,8 +43,8 @@ fn material_name(name: &str) -> String {
 
 pub struct Written {
     pub obj: Vec<u8>,
-    /// The material library, when any mesh has a material.
-    pub mtl: Option<Vec<u8>>,
+    /// The referenced material library, with just its header when there are no materials.
+    pub mtl: Vec<u8>,
     /// Sidecar texture files referenced by the .mtl (filename, bytes).
     pub textures: Vec<(String, Vec<u8>)>,
 }
@@ -52,15 +52,9 @@ pub struct Written {
 /// World-space geometry of every mesh; `mtl_name` is the library's file name.
 pub fn write(model: &Model, mtl_name: &str) -> Written {
     let mut out = String::from("# Baku OBJ\n");
-    let used = model
-        .meshes
-        .iter()
-        .any(|m| m.slots.iter().any(Option::is_some));
-    if used {
-        // A name the line cannot hold is written as near as a line gets; the
-        // caller reports that readers will not find the library.
-        let _ = writeln!(out, "mtllib {}", line_name(mtl_name));
-    }
+    // A name the line cannot hold is written as near as a line gets; the
+    // caller reports that readers will not find the library.
+    let _ = writeln!(out, "mtllib {}", line_name(mtl_name));
     let (mut v0, mut vt0, mut vn0) = (1usize, 1usize, 1usize);
     let mut current: Option<usize> = None;
     for source in &model.meshes {
@@ -135,7 +129,7 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
         tex_names.insert(idx, unique.clone());
         Some(unique)
     };
-    let mtl = used.then(|| {
+    let mtl = {
         let mut text = String::from("# Baku MTL\n");
         for material in &model.materials {
             let [r, g, b, a] = material.base_color;
@@ -186,7 +180,7 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
             }
         }
         text.into_bytes()
-    });
+    };
     Written {
         obj: out.into_bytes(),
         mtl,

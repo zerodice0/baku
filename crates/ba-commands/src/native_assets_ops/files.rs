@@ -195,10 +195,8 @@ impl FileHost for DirectFiles {
     fn destination(&self, path: &Path) -> Result<PathBuf, CommandError> {
         let path = resolve_leaf(absolute(path)?)?;
         if path.exists() && !path.is_file() {
-            return Err(invalid(
-                format!("'{}' is not a regular file", path.display()),
-                "Pass a file path, not a directory.",
-            ));
+            return Err(failed(format!("Cannot write '{}': not a regular file", path.display()))
+                .with_hint("Pass a file path, not a directory."));
         }
         Ok(path)
     }

@@ -6,17 +6,23 @@ license.workspace = true
 publish = false
 
 [dependencies]
+bevy_mikktspace = "1"
 anyhow.workspace = true
+flate2.workspace = true
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
+ba-alembic = { path = "../ba-alembic" }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
+ba-edit = { path = "../ba-edit" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
+ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
 ba-protocol = { path = "../ba-protocol" }
 blake3.workspace = true
 getrandom.workspace = true
 glam = "0.30"
+parry3d = "0.28"
 memmap2 = "0.9"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 rayon = "1.12"
@@ -37,8 +43,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes", "Win32_System_Threading",
 ] }
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 ba-spec = { path = "../ba-spec" }
+ruzstd = "0.9.1"
+tar = { version = "0.4", default-features = false }
 
 [features]
 default = ["standalone-mbt"]

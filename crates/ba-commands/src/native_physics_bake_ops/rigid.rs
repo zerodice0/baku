@@ -41,6 +41,11 @@ const FLAG_START_DEACTIVATED: i64 = 1 << 4;
 const FLAG_DISABLED: i64 = 1 << 5;
 const CACHE_BAKED: i64 = 1 << 0;
 
+#[path = "rigid_cpu.rs"]
+mod cpu;
+pub(super) use cpu::run as run_cpu;
+pub(crate) use cpu::keyframes as bake_keyframes;
+
 /// Rigid-body quality presets: name, substeps, iterations.
 const PRESET_TABLE: [(&str, u32, u32); 3] =
     [("preview", 3, 2), ("balanced", 6, 4), ("quality", 10, 8)];
@@ -192,7 +197,7 @@ fn members(engine: &NativeEngine, collection: Option<Handle>) -> Result<Vec<Hand
         return Ok(Vec::new());
     };
     engine
-        .collection_items(collection, "objects")
+        .collection_items(collection, "all_objects")
         .map_err(|error| scene::shim("reading the rigid-body collection", error))
 }
 
@@ -460,72 +465,26 @@ fn shape_for_body(
 /// Finish the keyed bodies: make their keys linear, take each out of the rigid-body world's
 /// collection and clear its rigid-body pointer, so nothing simulates over the keys. A body
 /// whose only link into the scene was that collection stays in the scene.
-fn release_bodies(ctx: &mut NativeContext<'_>, objects: &[String], frames: &[i64]) -> Result<()> {
+fn release_bodies(engine: &mut NativeEngine, objects: &[String], frames: &[i64]) -> Result<()> {
     let hint =
         "Rigid bodies could not be removed, so the keys would be overridden by a later simulation.";
-    let collection = world(ctx.engine)?.and_then(|world| world.collection);
-    if let Some(collection) = collection {
-        let collection_name = scene::name(ctx.engine, collection)?;
-        for name in objects {
-            let run = |engine: &mut NativeEngine| -> ba_core::dom::Result<()> {
-                let collection = engine.find(Kind::Collection, &collection_name)?;
-                let object = engine.find(Kind::Object, name)?;
-                if !engine
-                    .collection_items(collection, "objects")?
-                    .contains(&object)
-                {
-                    return Ok(());
-                }
-                let in_scene = scene::scene_collections(engine)?;
-                let mut elsewhere = false;
-                for &other in in_scene.iter().filter(|&&other| other != collection) {
-                    elsewhere |= engine.collection_items(other, "objects")?.contains(&object);
-                }
-                if !elsewhere && in_scene.contains(&collection) {
-                    engine.link_object(in_scene[0], object)?;
-                }
-                let collection = engine.find(Kind::Collection, &collection_name)?;
-                let object = engine.find(Kind::Object, name)?;
-                engine.unlink_object(collection, object)
-            };
-            run(ctx.engine).map_err(|error| {
-                scene::shim(&format!("removing the rigid body of '{name}'"), error).with_hint(hint)
-            })?;
-        }
-    }
-    let mut patches = ctx.engine.field_edits();
-    let scene = ctx.engine.value(ctx.engine.active_scene()?)?;
-    if let Some(world) = scene.follow("rigidbody_world")
-        && let Some(cache) = world
-            .follow("shared")
-            .and_then(|shared| shared.follow("pointcache"))
-            .or_else(|| world.follow("pointcache"))
-        && let Some(flag) = cache.field("flag")
-    {
-        // Removing even one member invalidates the world's shared simulation.
-        patches.int(flag, (cache.int("flag") & !(CACHE_BAKED | 4)) | 2)?;
-    }
+    let mut patches = engine.field_edits();
     for name in objects {
-        let handle = scene::object(ctx.engine, name)?;
-        let rotation = scene::rotation_path(&scene::rotation_mode(ctx.engine, handle));
-        scene::shape_keys(
-            ctx.engine,
-            &mut patches,
-            name,
-            &["location", rotation],
-            scene::KeyShape::Linear(frames),
-        )?;
-        let value = ctx
-            .engine
-            .value(scene::object(ctx.engine, name)?)
-            .map_err(|error| scene::shim("reading a rigid body", error))?;
-        if let Some(pointer) = value.field("rigidbody_object") {
-            patches.detach(pointer)?;
-        }
+        let handle = scene::object(engine, name)?;
+        let rotation = scene::rotation_path(&scene::rotation_mode(engine, handle));
+        scene::shape_keys(engine, &mut patches, name, &["location", rotation], scene::KeyShape::Linear(frames))?;
     }
-    ctx.engine
-        .apply_fields(patches)
-        .map_err(|error| error.command_error().with_hint(hint))
+    engine.apply_fields(patches)?;
+    for name in objects {
+        let object = scene::object(engine, name)?;
+        engine.rigid_member_remove(object, false).map_err(|error| error.command_error().with_hint(hint))?;
+    }
+    Ok(())
+}
+
+/// A subrange bake holds the authored pose before its first sample, within the scene range.
+fn holding_frame(engine: &NativeEngine, first: i64) -> Option<i64> {
+    (first > scene::frame_range(engine).0).then_some(first - 1)
 }
 
 /// Solve the rigid-body world on the GPU and key `keyed_objects` from the result.
@@ -756,9 +715,10 @@ pub(crate) fn run(
     }
     let mutated =
         |error: CommandError| error.with_details(json!({"mutated": true, "gpu_rigid": true}));
-    let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved)
+    let hold = holding_frame(ctx.engine, frames[0]);
+    let keys = scene::write_transform_keys(ctx.engine, keyed_objects, &frames, &solved, hold)
         .map_err(mutated)?;
-    release_bodies(ctx, keyed_objects, &frames).map_err(mutated)?;
+    release_bodies(ctx.engine, keyed_objects, &frames).map_err(mutated)?;
 
     Ok(json!({
         "count": 1,
@@ -835,7 +795,7 @@ mod tests {
         if !testing::gpu() {
             return;
         }
-        let params = json!({"frame_start": 1, "frame_end": 12, "rigid_preset": "preview"});
+        let params = json!({"frame_start": 1, "frame_end": 12, "rigid_preset": "preview", "solver": "GPU"});
         let mut session = Session::new(testing::fixture("rigid"));
         let start = height(&mut session.engine, "Ball", 1);
         let result = session.run("rigid.solve", params.clone()).unwrap();
@@ -945,10 +905,10 @@ mod tests {
         let before = session.engine.exact_save().to_vec();
         for (params, code) in [
             (json!({"solver": "BULLET"}), ErrorCode::InvalidState),
-            (json!({"to_keyframes": false}), ErrorCode::InvalidState),
+            (json!({"to_keyframes": false, "solver": "GPU"}), ErrorCode::InvalidState),
             (json!({"objects": ["Floor"]}), ErrorCode::InvalidState),
             (json!({"rigid_preset": "ultra"}), ErrorCode::ValidationError),
-            (json!({"solver": "CPU"}), ErrorCode::ValidationError),
+            (json!({"solver": "UNKNOWN"}), ErrorCode::ValidationError),
             (
                 json!({"frame_start": 9, "frame_end": 3}),
                 ErrorCode::ValidationError,
@@ -1094,6 +1054,54 @@ mod tests {
         );
         assert!((height(&mut session.engine, "BoxA", 1) - rest).abs() < 1e-4);
     }
+    #[test]
+    fn only_command_bakes_hold_channels_without_earlier_keys() {
+        for command in [true, false] {
+            let mut session = Session::new(testing::fixture("rigid"));
+            let object = scene::object(&session.engine, "BoxA").unwrap();
+            session
+                .engine
+                .keyframe_insert(object, "location", 0, Some(3.))
+                .unwrap();
+            if command {
+                let result = session
+                    .run(
+                        "bake.physics",
+                        json!({
+                            "kind": "RIGIDBODY", "objects": ["BoxA"], "to_keyframes": true,
+                            "frame_start": 4, "frame_end": 6, "frame_step": 2
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(result["keys_inserted"], 12);
+            } else {
+                bake_keyframes(&mut session.engine, &[4, 6], &["BoxA".into()]).unwrap();
+            }
+
+            let raw = session.engine.value(object).unwrap();
+            let action = ba_blend::rig::action(raw.follow("adt").unwrap().follow("action").unwrap())
+                .unwrap();
+            let keys = |axis| {
+                action
+                    .all_fcurves()
+                    .find(|curve| curve.path() == "location" && curve.array_index == axis)
+                    .unwrap()
+                    .keys()
+                    .iter()
+                    .map(|key| (key.frame, key.interpolation))
+                    .collect::<Vec<_>>()
+            };
+            // The pre-existing key at the holding frame keeps its interpolation.
+            assert_eq!(keys(0), [(3., 2), (4., 1), (6., 1)]);
+            if command {
+                assert_eq!(keys(2), [(3., 1), (4., 1), (6., 1)]);
+                assert!((height(&mut session.engine, "BoxA", 3) - 2.).abs() < 1e-5);
+            } else {
+                assert_eq!(keys(2), [(4., 1), (6., 1)]);
+            }
+        }
+    }
+
     #[test]
     fn axis_angle_and_existing_keys_are_scoped_to_the_baked_range() {
         if !testing::gpu() {

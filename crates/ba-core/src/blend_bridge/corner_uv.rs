@@ -29,7 +29,7 @@ pub(super) fn remap_corners<const N: usize>(
     remap_corners_uv(op, before, after, uv, None)
 }
 
-pub(super) fn remap_corners_uv<const N: usize>(
+pub fn remap_corners_uv<const N: usize>(
     op: &Modifier,
     before: &Mesh,
     after: &Mesh,

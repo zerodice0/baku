@@ -373,7 +373,7 @@ fn direction_bisect(position: Vec3, next: Vec3, other_dir: &mut Vec3, is_equal: 
     tangent / length
 }
 
-fn open_tangents(positions: &[Vec3]) -> Option<Vec<Vec3>> {
+pub(super) fn open_tangents(positions: &[Vec3]) -> Option<Vec<Vec3>> {
     let count = positions.len();
     if count < 2 {
         return None;
@@ -438,7 +438,7 @@ fn next_normal(last_normal: Vec3, last_tangent: Vec3, current_tangent: Vec3) -> 
     last_normal
 }
 
-fn open_normals_minimum(tangents: &[Vec3]) -> Vec<Vec3> {
+pub(super) fn open_normals_minimum(tangents: &[Vec3]) -> Vec<Vec3> {
     let mut normals = vec![Vec3::ZERO; tangents.len()];
     if normals.is_empty() {
         return normals;

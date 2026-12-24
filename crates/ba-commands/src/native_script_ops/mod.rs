@@ -151,9 +151,15 @@ pub trait CommandHost {
         params: Value,
     ) -> Result<Value, CommandError>;
 
+    /// A successful probe reverted an authored edit; invalidate observations of the probe.
+    fn rolled_back_write(&mut self) {}
+
     /// The session's file journal. The program's `fs.write` goes through it, and so do the
     /// tracked writes of the commands it calls.
     fn files(&mut self) -> &mut dyn FileTracking;
+
+    fn private_tempdir(&self) -> Option<&Path> { None }
+    fn clipboard(&mut self) -> Option<&mut String> { None }
 
     /// `post.save`: a `session.save` of a copy, after the run committed. `params.path` is a
     /// private name beside `published`, and `publish` checks the file the save wrote, links it

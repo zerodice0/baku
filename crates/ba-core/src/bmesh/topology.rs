@@ -13,7 +13,10 @@ impl Mesh {
         for &i in self.edges.iter().flatten() {
             keep[i] = true;
         }
-        let mut map = vec![0; keep.len()];
+        for f in &self.faces {
+            for c in &f.corners { keep[c.vertex] = true; }
+        }
+        let mut map = vec![usize::MAX; keep.len()];
         let mut n = 0;
         for (i, &k) in keep.iter().enumerate() {
             if k {
@@ -115,13 +118,18 @@ impl Mesh {
                 }
             }
         }
+        self.weld_map(&map, keep);
+        Ok(())
+    }
+
+    pub(super) fn weld_map(&mut self, map: &[usize], keep: Vec<bool>) {
         // Polygon edges of collapsed faces must not become loose wires.
         let old = self
             .face_edges()
             .into_iter()
             .map(|[a, b]| key(map[a], map[b]))
             .collect();
-        self.remap(&map);
+        self.remap(map);
         self.edges.retain(|[a, b]| a != b);
         let old_faces = std::mem::take(&mut self.faces);
         let old_face_attrs: Vec<_> = (0..old_faces.len())
@@ -156,7 +164,6 @@ impl Mesh {
         }
         self.rebuild(&old);
         self.remove_unused(keep);
-        Ok(())
     }
 
     pub(super) fn triangulate(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {

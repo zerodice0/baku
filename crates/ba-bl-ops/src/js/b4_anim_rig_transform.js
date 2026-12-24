@@ -23,7 +23,7 @@ function __b4_active_pose_bone(C) {
 
 function __b4_active_edit_bone(C) {
   const ob = C.object;
-  if (!ob || ob.type !== "ARMATURE" || ob.mode !== "EDIT_ARMATURE") {
+  if (!ob || ob.type !== "ARMATURE" || C.mode !== "EDIT_ARMATURE") {
     return null;
   }
   const bones = ob.data.edit_bones;
@@ -77,7 +77,7 @@ function __b4_visible_pose_bones(C) {
 
 function __b4_selected_bones(C) {
   const ob = C.object;
-  if (!ob || ob.type !== "ARMATURE" || ob.mode !== "EDIT_ARMATURE") {
+  if (!ob || ob.type !== "ARMATURE" || C.mode !== "EDIT_ARMATURE") {
     return [];
   }
   const out = [];

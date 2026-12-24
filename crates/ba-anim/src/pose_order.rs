@@ -286,7 +286,8 @@ pub(crate) fn schedule(
                     && c.flags & CONSTRAINT_BBONE_SHAPE == 0
                     && c.owner_space != CUSTOM_SPACE
                     && c.target_space != CUSTOM_SPACE,
-                "{CYCLIC}"
+                "{CYCLIC}: bone '{}', constraint '{}' (type {})",
+                pchan.name, c.name, c.kind
             );
         }
         graph.add(INIT, local(b), true);

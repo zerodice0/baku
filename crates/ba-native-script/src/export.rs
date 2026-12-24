@@ -3,8 +3,10 @@
 use crate::{Document, Light, Object, Transform};
 use anyhow::Result;
 use anyhow::ensure;
+#[cfg(test)]
+use ba_blend::Compression;
 use ba_blend::{
-    Blend, Compression, Endian,
+    Blend, Endian,
     writer::{Geometry as BlendGeometry, MeshObject, PreparedGeometry, Scene, Shader, Transform as BlendTransform},
 };
 use glam::{DVec3, Mat4, Quat, Vec3};
@@ -53,6 +55,7 @@ struct BlendKey {
     slot: Option<usize>,
     material_count: usize,
     faces: Option<Value>,
+    polygon_uv: Option<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -73,7 +76,18 @@ pub(crate) fn split_normals_cached(mesh: &crate::mesh::Mesh, angle: u32) -> Resu
     Ok(cache.normals.get(|key| *key == angle).unwrap_or_else(|| cache.normals.insert(angle, built, bytes)))
 }
 
-pub(crate) fn model_mesh(mesh: &crate::mesh::Mesh, key: crate::graph::MeshKey) -> Result<Arc<ba_scene_graph::Mesh>> {
+pub(crate) fn model_mesh(
+    mesh: &crate::mesh::Mesh,
+    mut key: crate::graph::MeshKey,
+    record: Option<&Value>,
+) -> Result<Arc<ba_scene_graph::Mesh>> {
+    if let Some(uv) = authored_triangle_uvs(mesh, record)? {
+        // These UVs belong to the object record, not the shared geometry.
+        key.uv = crate::studio::Uv::None;
+        let mut built = key.build(mesh, Vec::new())?;
+        built.uv = uv;
+        return Ok(Arc::new(built));
+    }
     if let Some(cached) = mesh.derived().export.lock().unwrap().glb.get(|previous| *previous == key) {
         return Ok(cached);
     }
@@ -140,28 +154,58 @@ pub(crate) fn shader(m: &crate::Material, raw: Option<&Value>) -> Result<Shader>
     Ok(shader)
 }
 
-pub(crate) fn blend_output(doc: &Document, path: &Path) -> Result<(Vec<u8>, Value)> {
-    let (bytes, mut report) = blend_report(doc, Compression::Zstd)?;
-    report["path"] = json!(path);
-    Ok((bytes, report))
-}
-
-fn blend_report(doc: &Document, compression: Compression) -> Result<(Vec<u8>, Value)> {
-    let bytes = blend(doc, compression)?;
-    let report = blend_stats(doc, bytes.len());
-    Ok((bytes, report))
-}
-
 pub(crate) fn blend_stats(doc: &Document, bytes: usize) -> Value {
     let triangles: usize = doc.meshes.iter().map(|mesh| mesh.geometry.indices.len()).sum();
     json!({ "bytes": bytes, "objects": doc.meshes.len(), "triangles": triangles })
 }
 
+#[cfg(test)]
 pub(crate) fn blend(doc: &Document, compression: Compression) -> Result<Vec<u8>> {
-    Ok(blend_document(doc)?.into_bytes(compression)?)
+    Ok(blend_document(doc)?.0.into_bytes(compression)?)
 }
 
-pub(crate) fn blend_document(doc: &Document) -> Result<Blend<'static>> {
+/// Build a checkpoint with the authored cage and any retained modifier stack.
+pub(crate) fn blend_document(doc: &Document) -> Result<(Blend<'static>, Value)> {
+    let prepared = crate::studio::for_blend(doc)?;
+    let file = crate::modifiers::write_stacks(encode_blend_document(&prepared)?, doc)?;
+    let mut report = blend_stats(&prepared, file.as_bytes().len());
+    if !prepared.warnings.is_empty() {
+        report["warnings"] = json!(prepared.warnings);
+    }
+    Ok((file, report))
+}
+
+/// Encode already prepared geometry; render and export use this to avoid evaluating a stack twice.
+pub(crate) fn encode_blend_document(doc: &Document) -> Result<Blend<'static>> {
+    if !crate::shape::blend_import::is_rich(doc) {
+        return blend_base(doc);
+    }
+    let mut base = doc.clone();
+    let imported = doc.studio["objects"].as_array().into_iter().flatten()
+        .filter(|o| o["shape_import"].is_object())
+        .filter_map(|o| o["name"].as_str()).collect::<std::collections::HashSet<_>>();
+    base.meshes.retain(|m| !imported.contains(m.name.as_str()));
+    let base_studio = Arc::make_mut(&mut base.studio);
+    if let Some(objects) = base_studio["objects"].as_array_mut() {
+        objects.retain(|o| !o["shape_import"].is_object());
+    }
+    let objects = crate::studio::index(&doc.studio["objects"]);
+    let referenced: std::collections::HashSet<_> = doc.meshes.iter().filter_map(|m| {
+        let name = m.material.as_deref()?;
+        let original = objects.get(m.name.as_str()).and_then(|r| r["material_slots"].get(0)).and_then(Value::as_str);
+        (!imported.contains(m.name.as_str()) || original != Some(name)).then_some(name)
+    }).collect();
+    let preview = crate::studio::index(&doc.studio["materials"]);
+    base.materials.retain(|m| referenced.contains(m.name.as_str()) ||
+        !preview.get(m.name.as_str()).is_some_and(|r| r["shape_import_preview"].is_string()));
+    // Source actions travel with their owners; newly authored curves are
+    // added after restoring those owners and can then target them by name.
+    base_studio["curves"] = Value::Null;
+    let file = crate::shape_blend::restore_imports(blend_base(&base)?, doc)?;
+    crate::action_blocks::write(file, &doc.studio["curves"])
+}
+
+fn blend_base(doc: &Document) -> Result<Blend<'static>> {
     let material_meta = crate::studio::index(&doc.studio["materials"]);
     let objects = crate::studio::index(&doc.studio["objects"]);
     let materials: Vec<Shader> = doc
@@ -205,21 +249,23 @@ pub(crate) fn blend_document(doc: &Document) -> Result<Blend<'static>> {
         let hit = cache.as_ref().is_some_and(|cache| cache.get().is_some());
         let mut geometry = if hit { BlendGeometry::default() } else { blend_geometry(object, slot)? };
         if !hit {
-            geometry.uvs = uv.get(&object.geometry).to_vec();
+            let authored = polygon_uv_record(record);
             if let Some(faces) = crate::polygons::object_faces(&object.geometry, record)? {
                 geometry.face_offsets.clear();
                 geometry.face_offsets.push(0);
                 geometry.corner_verts.clear();
                 geometry.material_indices.truncate(faces.len());
-                if !geometry.uvs.is_empty() {
-                    geometry.uvs = vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-                }
+                geometry.uvs = polygon_uvs(&faces, authored, uv != crate::studio::Uv::None)?;
                 for face in faces {
                     for i in face {
                         geometry.corner_verts.push(i32::try_from(i)?);
                     }
                     geometry.face_offsets.push(i32::try_from(geometry.corner_verts.len())?);
                 }
+            } else if let Some(explicit) = authored.filter(|v| v.as_array().is_some_and(|a| a.len() == geometry.corner_verts.len())) {
+                geometry.uvs = serde::Deserialize::deserialize(explicit)?;
+            } else {
+                geometry.uvs = uv.get(&object.geometry).to_vec();
             }
         }
         prepared.push(cache);
@@ -291,11 +337,86 @@ pub(crate) fn blend_document(doc: &Document) -> Result<Blend<'static>> {
     }
     crate::fixed::write(&mut file, &doc.studio)?;
     crate::studio::visibility(&mut file, &doc.studio)?;
+    let mut file = ba_core::dom::init_studio_cycles(file, &doc.studio["scene"]["cycles"])?;
     if let Some(raw) = crate::action_blocks::nodes::write(&file, &doc.studio)? {
         file = Blend::from_raw(raw)?;
     }
     file = crate::action_blocks::rig::write(file, &doc.studio)?;
     crate::action_blocks::write(file, &doc.studio["curves"])
+}
+
+fn polygon_uv_record(record: Option<&Value>) -> Option<&Value> {
+    record.and_then(|r| r.get("uv")).filter(|uv| uv.is_array())
+}
+
+fn polygon_uvs(faces: &[Vec<u32>], authored: Option<&Value>, generated: bool) -> Result<Vec<[f32; 2]>> {
+    let loops = faces.iter().map(Vec::len).sum::<usize>();
+    if let Some(uv) = authored.filter(|v| v.as_array().is_some_and(|a| a.len() == loops)) {
+        return Ok(serde::Deserialize::deserialize(uv)?);
+    }
+    if !generated {
+        return Ok(Vec::new());
+    }
+    let mut uv = Vec::with_capacity(loops);
+    for face in faces {
+        match face.len() {
+            3 => uv.extend([[0., 0.], [1., 0.], [1., 1.]]),
+            4 => uv.extend([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]),
+            n => uv.extend((0..n).map(|i| {
+                let (y, x) = (std::f32::consts::TAU * i as f32 / n as f32).sin_cos();
+                [x.mul_add(0.5, 0.5), y.mul_add(0.5, 0.5)]
+            })),
+        }
+    }
+    Ok(uv)
+}
+
+fn authored_triangle_uvs(mesh: &crate::Geometry, record: Option<&Value>) -> Result<Option<Vec<[f32; 2]>>> {
+    let Some(authored) = polygon_uv_record(record) else { return Ok(None); };
+    let count = authored.as_array().unwrap().len();
+    if count == 0 { return Ok(None); }
+    let Some(faces) = crate::polygons::object_faces(mesh, record)? else {
+        if count == mesh.indices.len().saturating_mul(3) {
+            return Ok(Some(serde::Deserialize::deserialize(authored)?));
+        }
+        return Ok(None);
+    };
+    if count != faces.iter().map(Vec::len).sum::<usize>() {
+        return Ok(None);
+    }
+    let polygon_uvs: Vec<[f32; 2]> = serde::Deserialize::deserialize(authored)?;
+    let mut uv = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut triangles = mesh.indices.iter();
+    let mut corner = 0;
+    for face in faces {
+        let polygon = &polygon_uvs[corner..corner + face.len()];
+        for triangle in triangles.by_ref().take(face.len() - 2) {
+            for vertex in triangle {
+                let j = face.iter().position(|v| v == vertex)
+                    .ok_or_else(|| anyhow::anyhow!("triangle does not match its authored polygon"))?;
+                uv.push(polygon[j]);
+            }
+        }
+        corner += face.len();
+    }
+    Ok(Some(uv))
+}
+
+#[test]
+fn parity_session_polygon_uvs_keep_authored_loops() -> Result<()> {
+    let faces = vec![vec![0, 1, 2, 3], vec![3, 2, 4]];
+    let original = [[0.2, 0.1], [0.3, 0.1], [0.3, 0.2], [0.2, 0.2], [0.5, 0.5], [0.6, 0.5], [0.6, 0.6]];
+    assert_eq!(polygon_uvs(&faces, Some(&json!(original)), true)?, original);
+    let generated = polygon_uvs(&faces, Some(&json!(original[..4])), true)?;
+    assert_eq!(generated, [[0., 0.], [1., 0.], [1., 1.], [0., 1.], [0., 0.], [1., 0.], [1., 1.]]);
+    let mesh = crate::Geometry {
+        positions: vec![[0.; 3]; 5],
+        indices: vec![[0, 1, 2], [0, 2, 3], [3, 2, 4]],
+    };
+    let object = json!({"faces": faces, "uv": original});
+    assert_eq!(authored_triangle_uvs(&mesh, Some(&object))?.unwrap(),
+        [0, 1, 2, 0, 2, 3, 4, 5, 6].map(|i| original[i]));
+    Ok(())
 }
 
 fn blend_mesh_cache(
@@ -304,9 +425,11 @@ fn blend_mesh_cache(
 ) -> Option<Arc<OnceLock<PreparedGeometry>>> {
     let mesh = &object.geometry;
     let faces = record.and_then(|record| record.get("faces")).filter(|faces| !faces.is_null());
+    let polygon_uv = polygon_uv_record(record);
     let mut cache = mesh.derived().export.lock().unwrap();
     if let Some(payload) = cache.blend.get(|key| {
-        (key.uv, key.slot, key.material_count, key.faces.as_ref()) == (uv, slot, material_count, faces)
+        (key.uv, key.slot, key.material_count, key.faces.as_ref(), key.polygon_uv.as_ref())
+            == (uv, slot, material_count, faces, polygon_uv)
     }) {
         return Some(payload);
     }
@@ -323,10 +446,13 @@ fn blend_mesh_cache(
             }
         }
     }
+    if let Some(uv) = polygon_uv.and_then(Value::as_array) {
+        bytes = bytes.saturating_add(uv.len().saturating_mul(3 * size_of::<Value>()));
+    }
     if bytes > MAX_MESH_EXPORT_BYTES {
         return None;
     }
-    let key = BlendKey { uv, slot, material_count, faces: faces.cloned() };
+    let key = BlendKey { uv, slot, material_count, faces: faces.cloned(), polygon_uv: polygon_uv.cloned() };
     Some(cache.blend.insert(key, Arc::new(OnceLock::new()), bytes))
 }
 
@@ -519,6 +645,40 @@ fn apply_transform(node: &mut Value, transform: &Transform) -> Result<()> {
 }
 
 pub(crate) fn glb_model(doc: &Document, path: &Path) -> Result<(Vec<u8>, Value)> {
+    if crate::shape::blend_import::is_rich(doc) {
+        let file = encode_blend_document(doc)?;
+        let mut engine = ba_core::dom::NativeEngine::from_bytes(file.as_bytes())?;
+        for name in ["Camera", "Light"] {
+            let authored = crate::studio::named(&doc.studio["objects"], name)
+                .is_some_and(|o| o["linked"] == true && matches!(o["type"].as_str(), Some("CAMERA" | "LIGHT")));
+            if !authored && let Ok(handle) = engine.find(ba_core::dom::Kind::Object, name) {
+                engine.remove_object_unlinking(handle)?;
+            }
+        }
+        for record in doc.studio["objects"].as_array().into_iter().flatten() {
+            if record["studioRig"] == true
+                && let Some(name) = record["name"].as_str()
+                && let Ok(handle) = engine.find(ba_core::dom::Kind::Object, name)
+            {
+                engine.remove_object_unlinking(handle)?;
+            }
+        }
+        let scene = ba_core::scene::rebuild(&engine.snapshot())?;
+        let (bytes, mut report) = ba_core::glb::export_shared(&scene, &Default::default(), path)?;
+        // The script-level model export is a current-frame export. The
+        // checkpoint asset writer supplies authored hierarchy and animation.
+        let mut warnings = engine.warnings().to_vec();
+        warnings.push("script GLB does not carry Blender collection membership or authored parenting; use .blend for collections and asset.export for a glTF hierarchy".into());
+        if engine.document().ids("AR").next().is_some() || engine.document().ids("KE").next().is_some()
+            || engine.document().ids("AC").next().is_some()
+        {
+            warnings.push("script GLB exports the current frame; use asset.export for skins, shape keys and actions".into());
+        }
+        if !warnings.is_empty() {
+            report["warnings"] = json!(warnings);
+        }
+        return Ok((bytes, report));
+    }
     let (scene, meshes) = crate::graph::model_shared(doc)?;
     ba_core::glb::export_shared(&scene, &meshes, path)
 }
@@ -928,6 +1088,7 @@ mod tests {
 
     fn sample(light_kind: &str) -> Document {
         Document {
+            warnings: Vec::new(),
             studio: serde_json::Value::Null.into(),
             bulk: Default::default(),
             active: None,

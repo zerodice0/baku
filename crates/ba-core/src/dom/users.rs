@@ -84,6 +84,11 @@ fn count_collection_links(
 }
 
 fn count_modifiers(object: Value<'_>, known: &HashSet<u64>, counts: &mut HashMap<u64, i64>) {
+    for constraint in object.list("constraints") {
+        if let Some(data) = constraint.follow("data").filter(|data| data.ty() == "bTransformCacheConstraint") {
+            bump(counts, known, data.ptr("cache_file"));
+        }
+    }
     for modifier in object.list("modifiers") {
         if modifier.field("cache_file").is_some() {
             bump(counts, known, modifier.ptr("cache_file"));
@@ -134,6 +139,9 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         for psys in ob.list("particlesystem") {
             bump(&mut counts, &known, psys.ptr("part"));
         }
+        if let Some(field) = ob.follow("pd") {
+            bump(&mut counts, &known, field.ptr("tex"));
+        }
     }
 
     // Data datablocks with material slots and/or animation data.
@@ -162,6 +170,7 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
             count_collection_links(master, &known, &mut counts);
         }
         bump(&mut counts, &known, sc.ptr("world"));
+        bump(&mut counts, &known, sc.ptr("clip"));
         if sc.field("compositing_node_group").is_some() {
             bump(&mut counts, &known, sc.ptr("compositing_node_group"));
         }
@@ -190,9 +199,32 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         count_node_tree(nt, &known, &mut counts);
     }
 
+    for part in file.ids("PA") {
+        count_anim_data(part, &known, &mut counts);
+        bump(&mut counts, &known, part.ptr("instance_collection"));
+        if let Some(weights) = part.follow("effector_weights") {
+            bump(&mut counts, &known, weights.ptr("group"));
+        }
+        for name in ["pd", "pd2"] {
+            if let Some(field) = part.follow(name) {
+                bump(&mut counts, &known, field.ptr("tex"));
+            }
+        }
+        if let Some(slots) = part.field("mtex") {
+            for slot in (0..).map_while(|i| slots.at(i)) {
+                if let Some(mapping) = slot.follow("") {
+                    bump(&mut counts, &known, mapping.ptr("tex"));
+                }
+            }
+        }
+    }
+
     // Cameras, Armatures, ShapeKeys, CacheFiles, Speakers, LightProbes, Lattices.
-    for code in ["CA", "AR", "KE", "CF", "SP", "LP", "LT", "PA"] {
+    for code in ["CA", "AR", "KE", "CF", "SK", "LP", "LT", "PA"] {
         for v in file.ids(code) {
+            if code == "CA" {
+                bump(&mut counts, &known, v.ptr("custom_shader"));
+            }
             count_anim_data(v, &known, &mut counts);
         }
     }
@@ -219,15 +251,25 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         let Some(v) = file.get(old) else {
             continue;
         };
-        let (flag, lib, stored_us, is_stub) = if v.ty() == "ID" {
-            (v.int("flag"), v.ptr("lib"), v.int("us"), true)
+        let (flag, tag, lib, stored_us, is_stub) = if v.ty() == "ID" {
+            (v.int("flag"), v.int("tag"), v.ptr("lib"), v.int("us"), true)
         } else if let Some(id) = v.field("id").filter(|id| id.ty() == "ID") {
-            (id.int("flag"), id.ptr("lib"), id.int("us"), false)
+            (
+                id.int("flag"),
+                id.int("tag"),
+                id.ptr("lib"),
+                id.int("us"),
+                false,
+            )
         } else {
             continue;
         };
-        if flag & ID_FLAG_FAKEUSER != 0 {
-            *counts.entry(old).or_insert(0) += 1;
+        let fake = i64::from(flag & ID_FLAG_FAKEUSER != 0);
+        if tag & (1 << 4) != 0 {
+            let count = counts.entry(old).or_insert(0);
+            *count = (*count).max(1) + fake;
+        } else if fake != 0 {
+            *counts.entry(old).or_insert(0) += fake;
         }
         if lib != 0 && code != *b"LI" {
             bump(&mut counts, &known, lib);

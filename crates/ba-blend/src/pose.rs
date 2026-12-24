@@ -108,6 +108,11 @@ pub struct Constraint {
     pub owner_space: i32,
     /// Raw `bConstraint.tarspace` (`eBConstraint_SpaceTypes`).
     pub target_space: i32,
+    /// Custom space object, with optional bone or vertex group.
+    pub space_object: u64,
+    pub space_subtarget: String,
+    /// Inputs for Armature deformation constraints.
+    pub targets: Vec<WeightedTarget>,
     /// Serialized target Object address (`data->tar`), or 0.
     pub target: u64,
     /// Target bone or vertex-group name (`data->subtarget`), or empty.
@@ -145,6 +150,13 @@ pub struct Constraint {
     pub power: f32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeightedTarget {
+    pub object: u64,
+    pub subtarget: String,
+    pub weight: f32,
+}
+
 impl Default for Constraint {
     fn default() -> Self {
         Self {
@@ -154,6 +166,9 @@ impl Default for Constraint {
             influence: 1.0,
             owner_space: 0,
             target_space: 0,
+            space_object: 0,
+            space_subtarget: String::new(),
+            targets: Vec::new(),
             target: 0,
             subtarget: String::new(),
             head_tail: 0.0,
@@ -299,13 +314,36 @@ fn parse_constraint(value: Value<'_>) -> Result<Constraint> {
         influence,
         owner_space,
         target_space,
+        space_object: value.ptr("space_object"),
+        space_subtarget: value.string("space_subtarget").to_owned(),
         head_tail,
         ..Constraint::default()
     };
 
     let Some(expected_ty) = data_type(kind) else {
-        if data_old != 0 && value.get(data_old).is_none() {
-            return Err(Error::Invalid("missing constraint data"));
+        if data_old != 0 {
+            let data = value.get(data_old).ok_or(Error::Invalid("missing constraint data"))?;
+            out.target = match data.ty() {
+                "bShrinkwrapConstraint" => data.ptr("target"),
+                _ => data.ptr("tar"),
+            };
+            out.subtarget = data.string("subtarget").to_owned();
+            if data.ty() == "bSplineIKConstraint" {
+                out.chain_length = usize_field(data, &["chainlen"], "invalid Spline IK length")?;
+            }
+            if data.ty() == "bArmatureConstraint" {
+                out.data_flags = i32_field(data, &["flag"], "invalid Armature flags")?;
+                for target in data.list("targets") {
+                    if target.ty() != "bConstraintTarget" {
+                        return Err(Error::Invalid("invalid Armature target record"));
+                    }
+                    out.targets.push(WeightedTarget {
+                        object: target.ptr("tar"),
+                        subtarget: target.string("subtarget").to_owned(),
+                        weight: floats_field::<1>(target, &["weight"], "invalid Armature target weight")?[0],
+                    });
+                }
+            }
         }
         return Ok(out);
     };
@@ -1308,16 +1346,17 @@ mod tests {
     fn unsupported_kinds_keep_common_fields() {
         let mut s = sample();
         let constraint = s.constraint;
-        s.fx.patch_i32(constraint, "bConstraint", "type", 15);
+        s.fx.patch_i32(constraint, "bConstraint", "type", 11);
         let raw = parse_sample(&s);
         let file = Blend::parse(&raw).unwrap();
         let parsed = pose(file.get(s.object).unwrap()).unwrap().unwrap();
         let c = &parsed.channels[0].constraints[0];
-        assert_eq!(c.kind, 15);
+        assert_eq!(c.kind, 11);
         assert_eq!(c.name, "Follow");
         assert_eq!(c.influence, 1.0);
-        assert_eq!(c.target, 0);
-        assert!(c.subtarget.is_empty());
+        // The target still counts as a dependency of the owner.
+        assert_eq!(c.target, 0xBEEF);
+        assert_eq!(c.subtarget, "Target");
         assert_eq!(c.data_flags, 0);
     }
 

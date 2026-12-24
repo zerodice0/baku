@@ -45,6 +45,7 @@ pub(super) fn lower_blend_rev(
     let loaded = blend_bridge::load_blend_cached_rev(
         blend,
         dir,
+        path.file_stem(),
         namespace,
         document_id,
         cache,
@@ -67,6 +68,7 @@ pub(super) fn lower_existing_sidecar_rev(
     let (snapshot, warnings, polygons) = blend_bridge::lower_existing_blend_cached_with_polygons_rev(
         sidecar.blend(),
         dir,
+        path.file_stem(),
         sidecar.namespace(),
         sidecar.document_id(),
         cache,
@@ -175,11 +177,141 @@ pub fn evaluated_mesh(snapshot: &Snapshot, entity: Id) -> Result<EvaluatedMesh> 
 }
 
 impl NativeEngine {
+    /// Extract the object-local polygon cage used by Object.to_mesh and conversion.
+    pub fn object_polygon_mesh(&self, object: Handle, evaluated: bool, warnings: &mut Vec<String>) -> Result<Option<ba_blend::mesh::Mesh>> {
+        self.object_polygon_mesh_and_slots(object, evaluated, warnings, None)
+    }
+
+    pub fn object_polygon_mesh_and_slots(
+        &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
+        slots: Option<&mut Vec<Option<Handle>>>,
+    ) -> Result<Option<ba_blend::mesh::Mesh>> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" { return Err(ShimError::value("expected an Object")); }
+        let ty = value.int("type");
+        let data = value.ptr("data");
+        match ty {
+            1 if evaluated => {
+                // Subdivision has no effect on an isolated point mesh. Avoid
+                // preparing an entire dependency context for this cage.
+                if value.follow("data").is_some_and(|mesh| {
+                    mesh.int("edges_num").max(mesh.int("totedge")) == 0
+                        && mesh.int("faces_num").max(mesh.int("totpoly")) == 0
+                        && mesh.ptr("key") == 0
+                }) && value.list("modifiers").all(|md| {
+                    matches!(md.ty(), "SubsurfModifierData" | "CollisionModifierData" | "ParticleSystemModifierData")
+                }) {
+                    if let Some(slots) = slots {
+                        *slots = self.object_conversion_materials(object)?;
+                    }
+                    return Ok(Some(self.mesh_read(object)?));
+                }
+                let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let authored = self.document();
+                let file = match compute_channel_patches_blend(authored, None, Some(&self.doc.driver_state))? {
+                    Some(sampled) => sampled,
+                    None => authored.with_in_place_bytes(authored.as_bytes().to_vec())?,
+                }
+                .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+                if let Some(slots) = slots {
+                    let mut ids = Vec::new();
+                    let mesh = blend_bridge::evaluate_polygon_mesh_with_slots(&file, dir, object.old(), warnings, &mut ids);
+                    slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
+                    return Ok(mesh);
+                }
+                Ok(blend_bridge::evaluate_polygon_mesh(&file,dir,object.old(),warnings))
+            }
+            1 => {
+                if let Some(slots) = slots {
+                    *slots = self.object_conversion_materials(object)?;
+                }
+                Ok(Some(self.mesh_read(object)?))
+            }
+            2..=5 => {
+                if evaluated && self.modifiers(object)?.iter().any(|m| self.value(*m).is_ok_and(|v| v.int("mode") & 1 != 0)) {
+                    warnings.push(format!("{}: converting the legacy geometry without its modifiers",value.id_name()));
+                }
+                let mesh = blend_bridge::conversion_mesh(self.document(),data,ty);
+                if let Some(slots) = slots
+                    && (!matches!(ty, 2 | 3) || mesh.as_ref().is_some_and(|m| m.face_count() != 0))
+                {
+                    *slots = self.object_conversion_materials(object)?;
+                }
+                Ok(mesh)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn object_conversion_materials(&self, object: Handle) -> Result<Vec<Option<Handle>>> {
+        let Some(data) = self.value(object)?.follow("data") else { return Ok(Vec::new()); };
+        if data.ty()=="Mesh" {
+            return self.material_slots(self.handle(Key::id(data.old()))?);
+        }
+        let count = data.int("totcol").max(0) as usize;
+        let mut materials: Vec<_> = data.pointers("mat").take(count)
+            .map(|address| self.handle(Key::id(address)).ok()).collect();
+        materials.resize(count,None);
+        Ok(materials)
+    }
+
+    /// A type-changing data assignment for object conversion; Object.type remains read-only in RNA.
+    pub fn object_replace_geometry(&mut self, object: Handle, data: Handle) -> Result<()> {
+        let ty=match self.value(data)?.ty() {
+            "Mesh" => 1,
+            "Curve" => 2,
+            "Curves" => 27,
+            "GreasePencil" => 30,
+            _ => return Err(ShimError::value("unsupported converted geometry type")),
+        };
+        self.writable(object)?;
+        if self.value(object)?.ty()!="Object" { return Err(ShimError::value("expected an Object")); }
+        self.transaction(|e| e.defer_evaluation(|e| {
+            if e.value(object)?.int("type")!=ty {
+                e.edit(|edit| edit.int(object.key,"type",ty))?;
+            }
+            e.set_ptr(object,"data",Some(data))
+        }))
+    }
+
+    pub fn object_copy_linked(&mut self, source: Handle) -> Result<Handle> {
+        let mut collections = self.items(super::Kind::Collection);
+        if let Some(master) = self.ptr(self.active_scene()?,"collection")? {
+            collections.push(master);
+        }
+        let mut seen = HashSet::new();
+        let mut linked = Vec::new();
+        for collection in collections {
+            if seen.insert(collection) && self.collection_items(collection,"objects")?.contains(&source) {
+                linked.push(collection);
+            }
+        }
+        let copy = self.copy_id(source)?;
+        let v = self.value(copy)?;
+        let data = v.ptr("data");
+        let mut references: Vec<_> = v.pointers("mat").zip(v.data("matbits").unwrap_or_default())
+            .filter_map(|(id,&bit)| (id!=0 && bit!=0).then_some(id)).collect();
+        if data!=0 { references.push(data); }
+        if !references.is_empty() {
+            self.edit(|edit| {
+                for address in references {
+                    let key=Key::id(address);
+                    let count=edit.value(key)?.int("id.us");
+                    edit.int(key,"id.us",count+1)?;
+                }
+                Ok(())
+            })?;
+        }
+        for coll in linked { self.link_object(coll,copy)?; }
+        Ok(copy)
+    }
+
     /// Evaluate a mesh object's active modifier stack and return its evaluated
     /// polygon mesh (preserving quads/ngons and attributes before triangulation).
     pub fn evaluated_polygon_mesh(
         &self,
         object: super::Handle,
+        warnings: &mut Vec<String>,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
         let value = self.value(object)?;
         if value.ty() != "Object" || value.int("type") != 1 {
@@ -195,6 +327,7 @@ impl NativeEngine {
             self.document(),
             dir,
             object.old(),
+            warnings,
         ))
     }
 }
@@ -592,6 +725,7 @@ fn derived_id(
 pub struct ExportBindGeometry {
     pub scene: Scene,
     pub groups: HashMap<Id, (Vec<String>, Vec<Vec<(u32, f32)>>)>,
+    pub warnings: Vec<String>,
 }
 
 impl NativeEngine {
@@ -643,18 +777,22 @@ impl NativeEngine {
         let dir = self.doc.path.parent()
             .filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let objects: HashSet<_> = weighted_objects.iter().map(|object| object.old()).collect();
-        let (scene, groups) = blend_bridge::lower_for_export(
+        let (scene, groups, warnings) = blend_bridge::lower_for_export(
             &staged, dir, self.doc.file.namespace(), self.doc.file.document_id(), &objects,
         )?;
-        Ok(ExportBindGeometry { scene, groups })
+        Ok(ExportBindGeometry { scene, groups, warnings })
     }
 
     /// The authored-key coefficients the evaluator uses at the current frame.
-    pub fn evaluated_shape_weights(&self, keys: &ba_blend::shape::ShapeKeys) -> Result<Vec<f32>> {
+    pub fn evaluated_shape_weights(
+        &self,
+        keys: &ba_blend::shape::ShapeKeys,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<f32>> {
         let file = self.document();
         let key = file.get(keys.old).ok_or_else(|| ShimError::missing("shape key"))?;
         let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
-        blend_bridge::shapes::coefficients(file, key, keys, frame).map_err(ShimError::from)
+        blend_bridge::shapes::coefficients(file, key, keys, frame, warnings).map_err(ShimError::from)
     }
 
     /// Evaluate the current document at the current frame without publishing
@@ -871,12 +1009,12 @@ fn node_socket_patch(
         }
         "bNodeSocketValueInt" if matches!(index, 0 | -1) => {
             let slot = default_val.field("value")?.at(0)?;
-            let bytes = int_bytes(value.round() as i32, slot.bytes().len(), endian)?;
+            let bytes = int_bytes(value as i32, slot.bytes().len(), endian)?;
             (slot, bytes)
         }
         "bNodeSocketValueBoolean" if matches!(index, 0 | -1) => {
             let slot = default_val.field("value")?.at(0)?;
-            let b = i32::from(value != 0.0);
+            let b = i32::from(value > 1.0 - f32::EPSILON);
             let bytes = int_bytes(b, slot.bytes().len(), endian)?;
             (slot, bytes)
         }
@@ -901,9 +1039,118 @@ fn visibility_bit(path: &str) -> Option<u8> {
     }
 }
 
-/// Whether an object's animation can show or hide it: an action that keys a visibility
-/// flag, or NLA strips, which name actions of their own.
-fn keys_visibility(file: &ba_blend::Blend<'_>, data: &ba_blend::rig::AnimData) -> bool {
+fn needs_object_patch(path: &str) -> bool {
+    visibility_bit(path).is_some() || path.contains("modifiers[")
+}
+
+enum ModifierChannel {
+    Field(String),
+    NodeInput(String),
+}
+
+fn object_modifier_path<'a>(
+    mut owner: ba_blend::Value<'a>,
+    path: &str,
+) -> Option<(ba_blend::Value<'a>, ba_blend::Value<'a>, ModifierChannel)> {
+    use super::paths::Step;
+
+    if !path.contains("modifiers[") {
+        return None;
+    }
+    let steps = super::paths::parse_path(path).ok()?;
+    let mut steps = steps.as_slice();
+    while let [Step::Field(parent), rest @ ..] = steps {
+        if parent != "parent" {
+            break;
+        }
+        owner = owner.follow("parent")?;
+        steps = rest;
+    }
+    let [Step::Field(list), Step::Key(name), channel @ ..] = steps else {
+        return None;
+    };
+    if list != "modifiers" {
+        return None;
+    }
+    let modifier = owner.list("modifiers").find(|record| record.string("modifier.name") == name)?;
+    let channel = match channel {
+        [Step::Field(field)] => ModifierChannel::Field(field.clone()),
+        [Step::Field(section), Step::Field(inputs), Step::Field(id) | Step::Key(id), Step::Field(value) | Step::Key(value)]
+            if section == "properties" && inputs == "inputs" && value == "value"
+                && modifier.ty() == "NodesModifierData" => ModifierChannel::NodeInput(id.clone()),
+        _ => return None,
+    };
+    Some((owner, modifier, channel))
+}
+
+fn object_modifier_patch(
+    owner: ba_blend::Value<'_>,
+    path: &str,
+    index: i32,
+    value: f32,
+    endian: ba_blend::Endian,
+) -> Option<(Key, usize, Vec<u8>)> {
+    if !value.is_finite() {
+        return None;
+    }
+    let (owner, modifier, channel) = object_modifier_path(owner, path)?;
+    let property = match channel {
+        ModifierChannel::Field(property) => property,
+        ModifierChannel::NodeInput(id) => {
+            return modifier_input_patch(owner.old(), modifier, &id, index, value, endian);
+        }
+    };
+    let (slot, value) = super::properties::modifier_animation_field(modifier, &property, index, value)?;
+    let bytes = if slot.ty() == "float" && slot.bytes().len() == 4 {
+        float_bytes(value, endian).to_vec()
+    } else {
+        int_bytes(value as i32, slot.bytes().len(), endian)?
+    };
+    (slot.bytes() != bytes).then(|| (
+        Key::data(owner.old(), modifier.old()), slot.offset(), bytes,
+    ))
+}
+
+/// Objects whose modifier channels are animated by an action or driver on another object.
+pub(crate) fn visit_foreign_modifier_targets(
+    owner: ba_blend::Value<'_>,
+    mut visit: impl FnMut(u64),
+) {
+    let Some(adt) = owner.follow("adt") else { return; };
+    let mut path = |path: &str| {
+        if path.starts_with("parent.")
+            && let Some((target, _, _)) = object_modifier_path(owner, path)
+        {
+            visit(target.old());
+        }
+    };
+    if let Some(data) = ba_anim::action::anim_data(owner) {
+        let actions = std::iter::once(data.action).chain(
+            data.tracks.iter().flat_map(|track| track.strips.iter().map(|strip| strip.action)),
+        );
+        for action in actions.filter_map(|id| owner.file().get(id).and_then(ba_blend::rig::action)) {
+            for curve in action.all_fcurves().filter(|curve| curve.flag & (1 << 4) == 0) {
+                path(curve.path());
+            }
+        }
+    }
+    for curve in adt.list("drivers").filter(|curve| curve.int("flag") & ((1 << 4) | (1 << 10)) == 0) {
+        path(curve.string("rna_path"));
+    }
+}
+
+impl NativeEngine {
+    pub fn has_foreign_modifier_animation(&self) -> bool {
+        self.document().ids("OB").any(|owner| {
+            let mut found = false;
+            visit_foreign_modifier_targets(owner, |_| found = true);
+            found
+        })
+    }
+}
+
+/// Whether an object's animation can mutate its geometry or visibility beyond its transform.
+fn keys_object_patch(file: &ba_blend::Blend<'_>, data: &ba_blend::rig::AnimData) -> bool {
     !data.tracks.is_empty()
         || file
             .get(data.action)
@@ -911,13 +1158,12 @@ fn keys_visibility(file: &ba_blend::Blend<'_>, data: &ba_blend::rig::AnimData) -
             .is_some_and(|action| {
                 action
                     .all_fcurves()
-                    .any(|curve| visibility_bit(curve.path()).is_some())
+                    .any(|curve| needs_object_patch(curve.path()))
             })
 }
 
 /// The object's address, the byte of its visibility flags that holds `bit` and whether to
-/// set it, when sampled `value` differs from what is stored. Animation writes a boolean as
-/// the integer part of the value.
+/// set it, when sampled `value` differs from what is stored.
 fn visibility_patch(
     id: ba_blend::Value<'_>,
     bit: u8,
@@ -936,7 +1182,7 @@ fn visibility_patch(
         id.bytes().len(),
         endian,
     )?;
-    let hidden = value.is_finite() && value as i32 != 0;
+    let hidden = value.is_finite() && value > 1.0 - f32::EPSILON;
     if (id.bytes()[low] & bit != 0) == hidden {
         return None;
     }
@@ -963,7 +1209,7 @@ fn field_bit_patch(
         id.bytes().len(),
         endian,
     )?;
-    let on = value.is_finite() && value as i32 != 0;
+    let on = value.is_finite() && value > 1.0 - f32::EPSILON;
     if (id.bytes()[low] & bit != 0) == on {
         return None;
     }
@@ -994,11 +1240,12 @@ pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 /// an owned patched `Blend<'static>` sharing parsed indexes/DNA when any
 /// channel differs from the authored value. When `adt_owners` is provided from
 /// a verified `DependencyPlan`, only IDs that actually carry `adt` are visited.
-pub(crate) fn compute_channel_patches_blend(
+pub(super) fn compute_channel_patches_blend(
     file: &ba_blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
+    driver_state: Option<&super::drivers::DriverState>,
 ) -> Result<Option<ba_blend::Blend<'static>>> {
-    let Some((flags, patches)) = collect_channel_patches(file, adt_owners) else {
+    let Some((flags, patches)) = collect_channel_patches(file, adt_owners, driver_state) else {
         return Ok(None);
     };
     let mut bytes = file.as_bytes().to_vec();
@@ -1045,17 +1292,65 @@ pub(crate) fn compute_channel_patches_blend(
     Ok(Some(file.with_in_place_bytes(bytes)?))
 }
 
-/// Sample animated channels and drivers on the authored stream and return
-/// the patched bytes when any channel differs from the authored value.
-pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result<Option<Vec<u8>>> {
-    Ok(compute_channel_patches_blend(file, None)?.map(|b| b.as_bytes().to_vec()))
-}
-
 type ChannelPatchSet = (Vec<(u64, usize, u8, bool)>, Vec<(super::Key, usize, Vec<u8>)>);
+
+fn modifier_input_patch(
+    owner: u64,
+    modifier: ba_blend::Value<'_>,
+    id: &str,
+    index: i32,
+    value: f32,
+    endian: ba_blend::Endian,
+) -> Option<(Key, usize, Vec<u8>)> {
+    use super::nested::geometry::modifier::{group_input, member};
+    let prop = member(group_input(modifier, id)?, "value")?;
+    let encode_f64 = |value: f64| match endian {
+        ba_blend::Endian::Little => value.to_le_bytes().to_vec(),
+        ba_blend::Endian::Big => {
+            let b = value.to_be_bytes();
+            [&b[4..], &b[..4]].concat()
+        }
+    };
+    let tag = prop.int("type");
+    let (key, offset, bytes) = if tag == 5 {
+        let index = usize::try_from(index).ok()?;
+        if index >= prop.int("len") as usize { return None; }
+        let (width, bytes) = match prop.int("subtype") {
+            2 => (4, float_bytes(value, endian).to_vec()),
+            8 => (8, match endian {
+                ba_blend::Endian::Little => f64::from(value).to_le_bytes().to_vec(),
+                ba_blend::Endian::Big => f64::from(value).to_be_bytes().to_vec(),
+            }),
+            _ => return None,
+        };
+        let offset = index.checked_mul(width)?;
+        let current = prop.data("data.pointer")?.get(offset..offset.checked_add(width)?)?;
+        if current == bytes {
+            return None;
+        }
+        (Key::data(owner, prop.ptr("data.pointer")), offset, bytes)
+    } else {
+        if index > 0 { return None; }
+        let bytes = match tag {
+            1 => int_bytes(value as i32, 4, endian)?,
+            2 => float_bytes(value, endian).to_vec(),
+            8 => encode_f64(f64::from(value)),
+            10 => int_bytes(i32::from(value != 0.0), 4, endian)?,
+            _ => return None,
+        };
+        let offset = prop.field("data.val")?.offset();
+        if prop.bytes().get(offset..offset.checked_add(bytes.len())?)? == bytes {
+            return None;
+        }
+        (Key::data(owner, prop.old()), offset, bytes)
+    };
+    Some((key, offset, bytes))
+}
 
 fn collect_channel_patches(
     file: &ba_blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
+    driver_state: Option<&super::drivers::DriverState>,
 ) -> Option<ChannelPatchSet> {
     if let Some(owners) = adt_owners
         && owners.is_empty()
@@ -1068,12 +1363,14 @@ fn collect_channel_patches(
     let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
     let mut flags = Vec::new();
 
+    let transient_drivers = super::drivers::DriverState::default();
+    let driver_state = driver_state.unwrap_or(&transient_drivers);
     let eval_adt =
         |owner: ba_blend::Value<'_>,
          sample_action: bool,
-         only_visibility: bool,
+         only_object_patches: bool,
          cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
-         -> Option<(ba_anim::action::Values, ba_anim::action::Values)> {
+         -> Option<(ba_anim::action::Values, Option<Arc<ba_anim::action::Values>>)> {
             let adt = owner.follow("adt")?;
             let mut action_vals = ba_anim::action::Values::new();
             if sample_action
@@ -1092,28 +1389,14 @@ fn collect_channel_patches(
                     &ba_anim::action::Values::new(),
                     stacks,
                 ) {
-                    if only_visibility {
-                        sampled.retain(|(path, _), _| visibility_bit(path).is_some());
+                    if only_object_patches {
+                        sampled.retain(|(path, _), _| needs_object_patch(path));
                     }
                     action_vals = sampled;
                 }
             }
-            let mut driver_vals = ba_anim::action::Values::new();
-            // An existing file can contain non-simple drivers, and a
-            // simple one can divide by zero. Those channels keep their
-            // authored value; there is no interpreter fallback.
-            if adt.ptr("drivers.first") != 0
-                && let Ok(drivers) = ba_anim::driver::Drivers::read_at(owner, frame)
-            {
-                let mut driven = action_vals.clone();
-                if drivers.evaluate(frame, &mut driven).is_ok() {
-                    for (dpath, dindex) in drivers.driven_channels() {
-                        if let Some(&val) = driven.get(&(dpath.to_owned(), dindex)) {
-                            driver_vals.insert((dpath.to_owned(), dindex), val);
-                        }
-                    }
-                }
-            }
+            let driver_vals = (adt.ptr("drivers.first") != 0)
+                .then(|| driver_state.sample(owner, frame, &action_vals));
             Some((action_vals, driver_vals))
         };
 
@@ -1122,32 +1405,33 @@ fn collect_channel_patches(
                 if let Some((action_vals, driver_vals)) =
                     eval_adt(id, true, false, &mut actions_cache)
                 {
-                    for values in [action_vals, driver_vals] {
-                        for ((path, index), value) in values {
-                            if let Some(patch) =
-                                node_socket_patch(id.old(), id, &path, index, value, endian)
-                            {
-                                patches.push(patch);
-                            }
+                    for ((path, index), &value) in action_vals.iter().chain(driver_vals.iter().flat_map(|v| v.iter())) {
+                        if let Some(patch) = node_socket_patch(id.old(), id, path, *index, value, endian) {
+                            patches.push(patch);
                         }
                     }
                 }
                 return;
             }
             let sample_action = code != "OB"
-                || ba_anim::action::anim_data(id).is_some_and(|data| keys_visibility(file, &data));
+                || ba_anim::action::anim_data(id).is_some_and(|data| keys_object_patch(file, &data));
             if let Some((action_vals, driver_vals)) =
                 eval_adt(id, sample_action, code == "OB", &mut actions_cache)
             {
                 let embedded_tree = matches!(code, "MA" | "WO" | "LA")
                     .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
                     .flatten();
-                for values in [action_vals, driver_vals] {
-                    for ((path, index), value) in values {
+                for ((path, index), &value) in action_vals.iter().chain(driver_vals.iter().flat_map(|v| v.iter())) {
                         if code == "OB"
-                            && let Some(bit) = visibility_bit(&path)
+                            && let Some(bit) = visibility_bit(path)
                         {
                             flags.extend(visibility_patch(id, bit, value, endian));
+                            continue;
+                        }
+                        if code == "OB"
+                            && let Some(patch) = object_modifier_patch(id, path, *index, value, endian)
+                        {
+                            patches.push(patch);
                             continue;
                         }
                         if code == "CA" && path == "dof.use_dof" {
@@ -1156,12 +1440,24 @@ fn collect_channel_patches(
                         }
                         if let Some(tree) = embedded_tree
                             && let Some(patch) =
-                                node_socket_patch(id.old(), tree, &path, index, value, endian)
+                                node_socket_patch(id.old(), tree, path, *index, value, endian)
                         {
                             patches.push(patch);
                             continue;
                         }
-                        let Some(field) = channel_field(id, &path, index) else {
+                        if code == "SC" && path == "cycles.samples" {
+                            if let Some(prop) = super::properties::scene_cycles_member(id, "samples")
+                                && prop.int("type") == 1
+                                && let Some(slot) = prop.field("data.val")
+                                && value.is_finite()
+                                && let Some(bytes) = int_bytes(value.max(1.) as i32, slot.bytes().len(), endian)
+                                && slot.bytes() != bytes.as_slice()
+                            {
+                                patches.push((super::Key::data(id.old(), prop.old()), slot.offset(), bytes));
+                            }
+                            continue;
+                        }
+                        let Some(field) = channel_field(id, path, *index) else {
                             continue;
                         };
                         let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
@@ -1183,7 +1479,7 @@ fn collect_channel_patches(
                                 "int" | "short" | "ushort" | "char" | "uchar" | "bool"
                             )
                             && let Some(bytes) = int_bytes(
-                                value.clamp(min, max).round() as i32,
+                                value.clamp(min, max) as i32,
                                 slot.bytes().len(),
                                 endian,
                             )
@@ -1196,20 +1492,15 @@ fn collect_channel_patches(
                             ));
                         }
                     }
-                }
             }
             if matches!(code, "MA" | "WO" | "LA")
                 && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
                 && let Some((action_vals, driver_vals)) =
                     eval_adt(tree, true, false, &mut actions_cache)
             {
-                for values in [action_vals, driver_vals] {
-                    for ((path, index), value) in values {
-                        if let Some(patch) =
-                            node_socket_patch(id.old(), tree, &path, index, value, endian)
-                        {
-                            patches.push(patch);
-                        }
+                for ((path, index), &value) in action_vals.iter().chain(driver_vals.iter().flat_map(|v| v.iter())) {
+                    if let Some(patch) = node_socket_patch(id.old(), tree, path, *index, value, endian) {
+                        patches.push(patch);
                     }
                 }
             }
@@ -1224,7 +1515,7 @@ fn collect_channel_patches(
             }
         }
     } else {
-        for code in ["OB", "CA", "LA", "MA", "WO", "NT"] {
+        for code in ["SC", "OB", "CA", "LA", "MA", "WO", "NT"] {
             for id in file.ids(code) {
                 process_id(code, id);
             }
@@ -1239,53 +1530,8 @@ fn collect_channel_patches(
 impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
-        let mut doc = self.clone();
         self.eval_cache.clear();
-        let bytes = self.file.blend().as_bytes();
-        let authored = ba_blend::Blend::from_reader(bytes, usize::MAX)?;
-        let namespace = self.file.namespace();
-        let document_id = self.file.document_id();
-        match compute_channel_patches(&authored)? {
-            Some(patched) => {
-                let (sampled, graph) = lower_in_memory(
-                    &patched,
-                    &self.path,
-                    Some(namespace),
-                    Some(document_id),
-                    Some(&self.eval_cache),
-                )?;
-                let original = Arc::clone(sampled.original());
-                doc.file = Arc::new(BlendSidecar::unlowered(
-                    authored,
-                    namespace,
-                    document_id,
-                    original,
-                ));
-                doc.evaluated = Some(sampled);
-                doc.graph = graph;
-            }
-            None => {
-                let dir = self
-                    .path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                let loaded = blend_bridge::load_blend_cached(
-                    authored,
-                    dir,
-                    Some(namespace),
-                    Some(document_id),
-                    Some(&self.eval_cache),
-                )?;
-                let sidecar = Arc::new(loaded.sidecar);
-                let graph = Arc::clone(sidecar.original());
-                doc.file = sidecar;
-                doc.evaluated = None;
-                doc.graph = graph;
-            }
-        }
-        doc.apply_stacks_only()?;
-        Ok(doc)
+        self.lower_document()
     }
 
     pub(super) fn evaluated(&self) -> &BlendSidecar {
@@ -1334,14 +1580,7 @@ impl NativeEngine {
                 doc.stacks.remove(&object.key);
             }
         }
-        let doc = doc.reevaluated()?;
-        if self.in_transaction {
-            self.doc = doc;
-            Ok(())
-        } else {
-            let graph = (*doc.graph).clone();
-            self.publish(doc, graph)
-        }
+        self.publish_evaluation(doc.reevaluated()?)
     }
 }
 
@@ -1779,6 +2018,42 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn keyed_render_time_preserves_authored_shutter_and_samples_evaluated_scene() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let scene = engine.active_scene()?;
+        for (frame, shutter, position, samples) in [(1., 0.05, "START", 1), (5., 1.5, "END", 16)] {
+            engine.set_json(scene, "render.motion_blur_shutter", serde_json::json!(shutter))?;
+            engine.set_json(scene, "render.motion_blur_position", serde_json::json!(position))?;
+            engine.set_json(scene, "cycles.samples", serde_json::json!(samples))?;
+            for path in ["render.motion_blur_shutter", "render.motion_blur_position", "cycles.samples"] {
+                engine.keyframe_insert(scene, path, -1, Some(frame))?;
+            }
+        }
+        let shutter = |engine: &NativeEngine| -> Result<(f32, i64)> {
+            let value = engine.value(scene)?;
+            Ok((value.float("r.blurfac"), value.int("r.motion_blur_position")))
+        };
+        engine.frame_set(1)?;
+        assert_eq!(shutter(&engine)?, (0.05, 1));
+        assert_eq!(engine.render_cycles_samples(scene)?, 1);
+
+        engine.frame_set_for_render(5)?;
+        assert_eq!(shutter(&engine)?, (0.05, 1));
+        assert_eq!(engine.render_cycles_samples(scene)?, 16);
+
+        engine.frame_set(5)?;
+        assert_eq!(shutter(&engine)?, (1.5, 2));
+        engine.frame_set(3)?;
+        let (width, position) = shutter(&engine)?;
+        assert!((width - 0.775).abs() < 1e-6);
+        assert_eq!(position, 1);
+        assert_eq!(engine.render_cycles_samples(scene)?, 9);
         Ok(())
     }
 

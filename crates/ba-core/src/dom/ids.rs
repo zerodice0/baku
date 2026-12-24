@@ -1,10 +1,12 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, edit::CacheOp};
 use std::collections::HashSet;
 
+mod grease_pencil;
+pub(super) mod apidata;
 mod unlink;
+pub(super) mod view_layers;
 
-const BASE_FLAG: i64 = 727;
-const BASE_FLAG_FROM_COLLECTION: i64 = 214;
+use view_layers::{add_bases_to_views, create_lc_tree};
 
 fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
     let dna = e.file.dna();
@@ -411,41 +413,6 @@ fn coll_info_objects(info: &CollInfo, out: &mut HashSet<u64>) {
     }
 }
 
-fn create_lc_tree(e: &mut Edit<'_>, scene_owner: u64, parent: Key, info: &CollInfo) -> Result<()> {
-    let lc = e.add(scene_owner, "LayerCollection", 1)?;
-    e.ptr(lc, "collection", info.old)?;
-    e.int(lc, "local_collections_bits", -1)?;
-    e.push(parent, "layer_collections", lc)?;
-    for child in &info.children {
-        create_lc_tree(e, scene_owner, lc, child)?;
-    }
-    Ok(())
-}
-
-fn add_bases_to_views(
-    e: &mut Edit<'_>,
-    scene_owner: u64,
-    view_layers: &[Key],
-    objects: &HashSet<u64>,
-) -> Result<()> {
-    for &view_layer in view_layers {
-        let existing = e.view_data(view_layer)?;
-        let mut ordered: Vec<u64> = objects.iter().copied().collect();
-        ordered.sort_unstable();
-        for object in ordered {
-            if existing.contains_object(object) {
-                continue;
-            }
-            let base = e.add(scene_owner, "Base", 1)?;
-            e.ptr(base, "object", object)?;
-            e.int(base, "flag", BASE_FLAG)?;
-            e.int(base, "flag_from_collection", BASE_FLAG_FROM_COLLECTION)?;
-            e.push(view_layer, "object_bases", base)?;
-            e.note_view_base_added(view_layer, base.old(), object);
-        }
-    }
-    Ok(())
-}
 
 fn remove_bases_from_scene(
     e: &mut Edit<'_>,
@@ -552,25 +519,58 @@ fn scan_pointer_struct(
     None
 }
 
+// View3D camera and lock targets are weak UI references, including the
+// separate View3D record used by Local View.
+fn clear_view3d_object_links(e: &mut Edit<'_>, target: u64) -> Result<()> {
+    let file = e.file;
+    let Some(view3d) = file.dna().find("View3D") else {
+        return Ok(());
+    };
+    let mut owner = 0;
+    for block in file.blocks() {
+        if block.code != *b"DATA" {
+            owner = block.old;
+        }
+        if block.sdna != view3d || block.code != *b"DATA" {
+            continue;
+        }
+        let key = Key::data(owner, block.old);
+        let view = e.value(key)?;
+        let camera = view.ptr("camera") == target;
+        let center = view.ptr("ob_center") == target;
+        let center_bone = center && view.field("ob_center_bone").is_some();
+        if camera {
+            e.ptr(key, "camera", 0)?;
+        }
+        if center {
+            e.ptr(key, "ob_center", 0)?;
+            if center_bone {
+                e.string(key, "ob_center_bone", "")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn find_pointer_reference(
-    file: &ba_blend::Blend<'_>,
+    e: &Edit<'_>,
     target: u64,
     skip_owner: u64,
     skip_entries: &HashSet<(u64, u64)>,
 ) -> Result<Option<String>> {
+    let file = e.file;
     let dna = file.dna();
     let header = file.header();
     let mut owner = 0u64;
     for block in file.blocks() {
-        if block.code == *b"DATA" {
-            if owner == skip_owner || skip_entries.contains(&(owner, block.old)) {
-                continue;
-            }
+        let key = if block.code == *b"DATA" {
+            Key::data(owner, block.old)
         } else {
             owner = block.old;
-            if owner == skip_owner || skip_entries.contains(&(block.old, block.old)) {
-                continue;
-            }
+            Key::id(block.old)
+        };
+        if owner == skip_owner || skip_entries.contains(&(owner, block.old)) {
+            continue;
         }
         if block.sdna == 0 {
             continue;
@@ -581,7 +581,7 @@ fn find_pointer_reference(
         if structure.size == 0 || block.count == 0 {
             continue;
         }
-        let payload = file.payload(block);
+        let payload = e.bytes(key).unwrap_or_else(|_| file.payload(block));
         for index in 0..block.count {
             let Some(start) = index.checked_mul(structure.size) else {
                 break;
@@ -607,6 +607,11 @@ fn find_pointer_reference(
 }
 
 fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<String> {
+    for value in file.ids("GP") {
+        if value.pointers("material_array").take(value.int("material_array_size").clamp(0,i16::MAX as i64) as usize).any(|old| old==target) {
+            return Some(format!("GreasePencil '{}' material slot",value.id_name()));
+        }
+    }
     let header = file.header();
     let pointer_size = header.pointer_size;
     for code in ["OB", "ME"] {
@@ -661,6 +666,7 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     e.int(key, "rotmode", 1)?;
     e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
     e.floats(key, "empty_drawsize", &[1.0])?;
+    floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
     e.int(key, "empty_drawtype", 1)?;
     int_if(e, key, "Object", "dt", 5)?;
     int_if(e, key, "Object", "duplicator_visibility_flag", 3)?;
@@ -680,21 +686,7 @@ fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
     e.int(master, "color_tag", -1)?;
     e.ptr(scene, "master_collection", master.old())?;
 
-    let view_layer = e.add(owner, "ViewLayer", 1)?;
-    e.string(view_layer, "name", "ViewLayer")?;
-    e.int(view_layer, "flag", 5)?;
-    e.int(view_layer, "layflag", 32767)?;
-    e.int(view_layer, "passflag", 1)?;
-    e.floats(view_layer, "pass_alpha_threshold", &[0.5])?;
-    e.int(view_layer, "cryptomatte_flag", 8)?;
-    e.int(view_layer, "cryptomatte_levels", 6)?;
-
-    let layer_collection = e.add(owner, "LayerCollection", 1)?;
-    e.ptr(layer_collection, "collection", master.old())?;
-    e.int(layer_collection, "local_collections_bits", -1)?;
-    e.push(view_layer, "layer_collections", layer_collection)?;
-    e.ptr(view_layer, "active_collection", layer_collection.old())?;
-    e.push(scene, "view_layers", view_layer)?;
+    view_layers::init_empty(e, scene, master)?;
 
     let tools = e.add(owner, "ToolSettings", 1)?;
     e.ptr(scene, "toolsettings", tools.old())?;
@@ -704,8 +696,12 @@ fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
 fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()> {
     match kind {
         Kind::Object => set_object_defaults(e, key)?,
+        Kind::ParticleSettings => super::nested::particles::defaults(e, key)?,
+        Kind::Texture => super::nested::particles::texture_defaults(e, key)?,
+        Kind::GreasePencil => grease_pencil::defaults(e, key)?,
         Kind::Mesh => {
             e.int(key, "act_face", -1)?;
+            e.int(key, "texflag", 1)?;
             e.floats(key, "size", &[1.0, 1.0, 1.0])?;
             e.floats(key, "smoothresh", &[std::f32::consts::FRAC_PI_6])?;
             e.floats(key, "remesh_voxel_size", &[0.1])?;
@@ -741,7 +737,7 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.int(key, "flag", 4)?;
             e.floats(key, "passepartalpha", &[0.5])?;
             e.floats(key, "clipsta", &[0.1])?;
-            e.floats(key, "clipend", &[100.0])?;
+            e.floats(key, "clipend", &[1000.0])?;
             e.floats(key, "lens", &[50.0])?;
             e.floats(key, "ortho_scale", &[6.0])?;
             e.floats(key, "drawsize", &[1.0])?;
@@ -799,7 +795,16 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "axes_position", &[1.0])?;
         }
         Kind::Action => {}
+        Kind::LineStyle => super::nested::freestyle::style_defaults(e, key)?,
         Kind::Image => {
+            if has_field(e, "Image", "tiles") {
+                let tile = e.add(key.old, "ImageTile", 1)?;
+                e.int(tile, "tile_number", 1001)?;
+                e.int(tile, "gen_x", 1024)?;
+                e.int(tile, "gen_y", 1024)?;
+                e.int(tile, "gen_type", 1)?; // IMA_GENTYPE_GRID
+                e.push(key, "tiles", tile)?;
+            }
             e.int(key, "source", 4)?;
             e.int(key, "gen_x", 1024)?;
             e.int(key, "gen_y", 1024)?;
@@ -827,7 +832,9 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             floats_if(e, key, "World", "sun_shadow_maximum_resolution", &[0.001])?;
             floats_if(e, key, "World", "sun_shadow_filter_radius", &[1.0])?;
         }
-        Kind::Text | Kind::Font => {}
+        Kind::Text => apidata::init_text(e,key)?,
+        Kind::Font => {}
+        Kind::Curve => super::legacy_curves::init_curve(e, key, 2)?,
         Kind::Volume => {
             int_if(e, key, "Volume", "frame_start", 1)?;
             int_if(e, key, "Volume", "frame_duration", 1)?;
@@ -874,13 +881,13 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             }
             init_scene(e, key)?;
         }
-        _ => {}
+        _ => apidata::defaults(e, kind, key)?,
     }
     Ok(())
 }
 
 fn creatable(kind: Kind) -> bool {
-    matches!(
+    apidata::creatable(kind) || matches!(
         kind,
         Kind::Scene
             | Kind::Object
@@ -898,16 +905,20 @@ fn creatable(kind: Kind) -> bool {
             | Kind::Font
             | Kind::Volume
             | Kind::CacheFile
+            | Kind::Curve
             | Kind::Curves
+            | Kind::GreasePencil
             | Kind::PointCloud
             | Kind::Library
+            | Kind::LineStyle
+            | Kind::ParticleSettings
+            | Kind::Texture
     )
 }
 
 fn object_type_for_ty(ty: &str) -> Option<i64> {
     match ty {
         "Mesh" => Some(1),
-        "Curve" => Some(2),
         "Surface" => Some(3),
         "Font" => Some(4),
         "Metaball" => Some(5),
@@ -918,6 +929,7 @@ fn object_type_for_ty(ty: &str) -> Option<i64> {
         "Lattice" => Some(22),
         "bArmature" => Some(25),
         "Curves" => Some(27),
+        "GreasePencil" => Some(30),
         "PointCloud" => Some(28),
         "Volume" => Some(29),
         _ => None,
@@ -942,13 +954,14 @@ impl NativeEngine {
     }
 
     pub fn create_unlinked_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
-        let scene = self.active_scene()?;
-        self.writable(scene)?;
         let (object_type, data_old) = if let Some(data) = data {
             let value = self.value(data)?;
             let ty = value.ty();
-            let object_type = object_type_for_ty(ty)
-                .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
+            let object_type = if ty == "Curve" {
+                super::legacy_curves::object_type(value)
+            } else {
+                object_type_for_ty(ty).ok_or_else(|| fail(format!("cannot use {ty} as object data")))?
+            };
             (object_type, data.old())
         } else {
             (0, 0)
@@ -984,8 +997,11 @@ impl NativeEngine {
         let (object_type, data_old) = if let Some(data) = data {
             let value = self.value(data)?;
             let ty = value.ty();
-            let object_type = object_type_for_ty(ty)
-                .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
+            let object_type = if ty == "Curve" {
+                super::legacy_curves::object_type(value)
+            } else {
+                object_type_for_ty(ty).ok_or_else(|| fail(format!("cannot use {ty} as object data")))?
+            };
             (object_type, data.old())
         } else {
             (0, 0)
@@ -1022,6 +1038,7 @@ impl NativeEngine {
                     scene_key.owner,
                     &view_layers,
                     &HashSet::from([object.old()]),
+                    true,
                 )?;
             }
             Ok(object)
@@ -1060,6 +1077,7 @@ impl NativeEngine {
                 scene.owner,
                 &view_layers,
                 &HashSet::from([object]),
+                true,
             )?;
             Ok(())
         });
@@ -1190,12 +1208,13 @@ impl NativeEngine {
             let empty_removed: HashSet<u64> = HashSet::new();
             let objects = HashSet::from([object_old]);
             for scene in scene_infos(e)? {
+                super::nested::rigid::linked_object(e, scene.scene, collection_key, object.key)?;
                 let Some(master) = scene.master else {
                     continue;
                 };
                 let collections = scene_collections(e, master, &empty_removed)?;
                 if collections.contains(&collection_key.old) {
-                    add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &objects)?;
+                    add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &objects, false)?;
                 }
             }
             Ok(())
@@ -1311,7 +1330,7 @@ impl NativeEngine {
                         create_lc_tree(e, scene.scene.owner, parent_lc, &child_info)?;
                     }
                 }
-                add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &child_objects)?;
+                add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &child_objects, false)?;
             }
             Ok(())
         })
@@ -1398,6 +1417,7 @@ impl NativeEngine {
             Kind::Scene
                 | Kind::Object
                 | Kind::Mesh
+                | Kind::GreasePencil
                 | Kind::Material
                 | Kind::ShaderNodeTree
                 | Kind::Camera
@@ -1412,7 +1432,7 @@ impl NativeEngine {
                 | Kind::Volume
                 | Kind::Library
         );
-        if !supported {
+        if !supported && !apidata::creatable(kind) && !matches!(kind, Kind::Curve | Kind::Curves | Kind::PointCloud | Kind::ParticleSettings | Kind::Mask | Kind::CacheFile | Kind::LineStyle | Kind::Sound | Kind::PaintCurve) {
             return Err(ShimError::unsupported(format!(
                 "cannot remove {}",
                 kind.sdna()
@@ -1481,6 +1501,7 @@ impl NativeEngine {
                             skip_entries.insert((base.owner, base.old));
                         }
                     }
+                    clear_view3d_object_links(e, old)?;
                     e.note_object_deleted(old);
                 }
                 Kind::Collection => {
@@ -1550,7 +1571,7 @@ impl NativeEngine {
                     "cannot remove material: still used by {slot}"
                 )));
             }
-            if let Some(reference) = find_pointer_reference(e.file, old, key.owner, &skip_entries)?
+            if let Some(reference) = find_pointer_reference(e, old, key.owner, &skip_entries)?
             {
                 return Err(fail(format!(
                     "cannot remove {}: still referenced by {reference}",
@@ -1641,6 +1662,14 @@ mod tests {
         let value = engine.value(image).unwrap();
         assert_eq!(value.ty(), "Image");
         assert_eq!(value.int("gen_x"), 1024);
+        let mut tiles = value.list("tiles");
+        let tile = tiles.next().unwrap();
+        assert_eq!(tile.int("tile_number"), 1001);
+        assert_eq!(tile.int("gen_x"), 1024);
+        assert_eq!(tile.int("gen_y"), 1024);
+        assert_eq!(tile.int("gen_type"), 1);
+        assert!(tiles.next().is_none());
+        drop(tiles);
 
         let text = engine.create(Kind::Text, "Notes").unwrap();
         assert_eq!(engine.value(text).unwrap().ty(), "Text");

@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "tests/freestyle.rs"]
+mod freestyle;
+mod apidata;
+
 fn factory() -> NativeEngine {
     static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let bytes = BYTES.get_or_init(|| {
@@ -44,7 +48,7 @@ struct Recorder {
     scratch: PathBuf,
     review: Option<PathBuf>,
     extensions: Option<PathBuf>,
-    /// `mesh.from_buffers` runs the session's own handler.
+    /// The mesh commands run the session's own handlers.
     native: bool,
 }
 
@@ -68,6 +72,8 @@ impl CommandHost for Recorder {
             "test.cancel",
             "session.reset",
             "mesh.from_buffers",
+            "mesh.decimate",
+            "mesh.sculpt_strokes",
             "test.nested",
         ]
         .map(String::from)
@@ -75,7 +81,7 @@ impl CommandHost for Recorder {
     }
 
     fn writes_scene(&self, cmd: &str, _params: &Value) -> bool {
-        cmd == "scene.touch"
+        matches!(cmd, "scene.touch" | "mesh.decimate" | "mesh.sculpt_strokes")
     }
 
     fn admit(&self, cmd: &str, params: &Value) -> Result<(), CommandError> {
@@ -142,7 +148,7 @@ impl CommandHost for Recorder {
                 Ok(json!({"path": path}))
             }
             // The session's own handler, as its dispatch reaches it.
-            "mesh.from_buffers" if self.native => {
+            "mesh.from_buffers" | "mesh.decimate" | "mesh.sculpt_strokes" if self.native => {
                 let mut state =
                     crate::SessionState::new(format!("script-host-test-{}", std::process::id()));
                 let mut config = BaConfig::default();
@@ -223,6 +229,11 @@ impl CommandHost for Recorder {
         self.extensions.clone()
     }
 }
+
+#[path = "vse_tests.rs"]
+mod vse;
+#[path = "rigid_tests.rs"]
+mod rigid_tests;
 
 struct Bench {
     engine: NativeEngine,
@@ -311,11 +322,11 @@ fn data_and_context_read_the_document() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("return [D.objects.keys(), D.meshes.length, C.scene.name, C.scene.frame_current, C.object.name, D.filepath, typeof globalThis.D, C.mode];"),
-        json!([["Camera", "Light", "Cube"], 1, "Scene", 1, "Camera", "", "object", "OBJECT"])
+        json!([["Camera", "Cube", "Light"], 1, "Scene", 1, "Camera", "", "object", "OBJECT"])
     );
     assert_eq!(
         bench.result("const ob = D.objects.get('Cube'); return [ob === D.objects['Cube'], ob === C.scene.objects.get('Cube'), ob.type, ob.data.name, D.objects.get('Nope'), D.objects.get('Nope', 3), D.objects['Nope'] === undefined, D.objects.find('Cube'), [...D.objects].length];"),
-        json!([true, true, "MESH", "Cube", null, 3, true, 2, 3])
+        json!([true, true, "MESH", "Cube", null, 3, true, 1, 3])
     );
     // A read changes nothing, so the result reports no change.
     assert!(
@@ -390,7 +401,7 @@ fn a_bad_write_fails_loud_with_its_code_and_changes_nothing() {
     let linked = format!(
         "const r = D.libraries.load('{lib}', {{objects: ['Cube'], link: true}}); const ob = r.objects[0]; try {{ ob.location = [1, 2, 3]; }} catch (e) {{ return [e.code, ob.library.name, D.libraries.length]; }}"
     );
-    assert_eq!(bench.result(&linked), json!(["RNA_LINKED", "lib", 1]));
+    assert_eq!(bench.result(&linked), json!(["RNA_LINKED", "lib.blend", 1]));
 }
 
 #[test]
@@ -402,11 +413,9 @@ fn custom_properties_are_bracket_keys() {
     );
     let cube = bench.engine.find(Kind::Object, "Cube").unwrap();
     assert_eq!(bench.engine.idprop_get(cube, "tag").unwrap(), json!(7));
-    let error = bench.fails("D.objects.get('Cube')['ref'] = D.objects.get('Camera');");
-    assert!(
-        error.message.contains("custom property"),
-        "{}",
-        error.message
+    assert_eq!(
+        bench.result("const ob = D.objects.get('Cube'); const camera = D.objects.get('Camera'); ob['ref'] = camera; return ob['ref'] === camera;"),
+        json!(true)
     );
     let error = bench.fails("delete D.objects.get('Cube')['missing'];");
     assert!(error.message.contains("KeyError"), "{}", error.message);
@@ -460,7 +469,11 @@ fn libraries_load_lists_appends_links_and_overrides() {
     );
     assert_eq!(
         bench.result(&format!("const r = D.libraries.load('{lib}', {{objects: ['Camera'], link: true, override: true}}); const ob = r.objects[0]; ob.location = [1, 2, 3]; return [ob.library, ob.location.toArray(), r.override, D.libraries.keys()];")),
-        json!([null, [1, 2, 3], true, ["lib"]])
+        json!([null, [1, 2, 3], true, ["lib.blend"]])
+    );
+    assert_eq!(
+        bench.result(&format!("const r = D.libraries.load('{lib}', {{link:true}}, (src,dst) => {{ dst.objects = src.objects.filter((n) => n === 'Camera'); }}); return [r.objects[0].name, r.objects[0].library.name];")),
+        json!(["Camera", "lib.blend"])
     );
     for (code, needle) in [
         (
@@ -472,14 +485,10 @@ fn libraries_load_lists_appends_links_and_overrides() {
             "nothing to load",
         ),
         (
-            format!("D.libraries.load('{lib}', {{link: true}});"),
-            "nothing to load",
-        ),
-        (
             "D.libraries.load('/no/such/file.blend');".to_owned(),
             "D.libraries",
         ),
-        ("D.libraries.new('x');".to_owned(), "D.libraries.load"),
+        ("D.libraries.new('x');".to_owned(), "not a function"),
     ] {
         let before = bench.engine.exact_save().to_vec();
         let error = bench.fails(&code);
@@ -620,6 +629,11 @@ fn operators_run_natively_or_in_bl_ops() {
         bench.result("const before = [C.scene.render.resolution_x, C.scene.render.resolution_y]; bpy.ops.render.swap_dimensions(); bpy.ops.object.select_camera(); return [bpy.ops.render.swap_dimensions.poll(), before, [C.scene.render.resolution_x, C.scene.render.resolution_y], C.selected_objects.map((o) => o.name)];"),
         json!([true, [1920, 1080], [1080, 1920], ["Camera"]])
     );
+    // A primitive added in edit mode joins the edited mesh.
+    assert_eq!(
+        bench.result("const count = D.objects.length; bpy.ops.mesh.primitive_cube_add({enter_editmode: true}); const ob = C.object; const mode = ob.mode; bpy.ops.mesh.primitive_cube_add({location: [4, 0, 0]}); bpy.ops.object.mode_set({mode: 'OBJECT'}); return [mode, D.objects.length - count, C.object === ob, ob.data.vertices.length];"),
+        json!(["EDIT", 1, true, 16])
+    );
     for (code, needle) in [
         (
             "bpy.ops.mesh.primitive_cube_add({sizee: 1});",
@@ -630,8 +644,8 @@ fn operators_run_natively_or_in_bl_ops() {
             "'size' is outside",
         ),
         (
-            "bpy.ops.mesh.primitive_cube_add({enter_editmode: true});",
-            "no edit mode",
+            "bpy.ops.mesh.primitive_cube_add({enter_editmode: 1});",
+            "'enter_editmode' expects a boolean",
         ),
         (
             "bpy.ops.mesh.primitive_uv_sphere_add({segments: 100000, ring_count: 100000});",
@@ -812,7 +826,7 @@ fn mesh_columns_read_and_write_in_place() {
         ),
         (
             "const me = D.objects.get('Cube').data; me.vertices.foreach_get('co', [1, 2, 3]);",
-            "takes a Float32Array",
+            "not a multiple",
         ),
         (
             "const me = D.objects.get('Cube').data; me.vertices.foreach_set('co', new Float32Array(24).fill(NaN));",
@@ -878,6 +892,218 @@ fn a_throw_puts_the_document_and_the_files_back() {
         std::fs::read_to_string(root.join("kept.txt")).unwrap(),
         "after"
     );
+}
+
+#[test]
+fn a_mesh_edit_rollback_keeps_the_original_id_visible() {
+    let mut bench = Bench::new();
+    bench.host.native = true;
+    let probe = "const data = D.objects.get('Cube').data; return [D.meshes.get('Cube') === data, D.meshes.keys(), data.vertices.length, data.polygons.length];";
+    let expected = json!([true, ["Cube"], 8, 6]);
+    assert_eq!(bench.result(probe), expected);
+    let before = bench.engine.checkpoint();
+    // Decimate, remesh and boolean share the mesh swap routine. The latter two
+    // need a compute device before they can reach that routine.
+    let decimate = "const out = await ba.mesh.decimate({object:'Cube',ratio:0.5,preserve_sharp:false,preserve_uv_seams:false}); if (out.triangles >= 12) throw Error('decimation did not replace the mesh');";
+    for edit in [
+        decimate,
+        "const out = await ba.mesh.sculpt_strokes({object:'Cube',strokes:[{op:'inflate',at:[1,1,1],radius:2,strength:0.1}]}); if (!out.vertices_affected) throw Error('sculpt did not change a vertex');",
+        "const cube = D.objects.get('Cube'); C.view_layer.objects.active = cube; cube.modifiers.new('Tri','TRIANGULATE'); if (bpy.ops.object.modifier_apply({modifier:'Tri'})[0] !== 'FINISHED' || cube.data.polygons.length !== 12) throw Error('modifier did not apply');",
+        "bulk.mesh_upload({object:'Cube',positions:new Float32Array([0,0,0,1,0,0,0,1,0]),face_vertices:new Int32Array([0,1,2]),face_sizes:new Int32Array([3])}); if (D.objects.get('Cube').data.polygons.length !== 1) throw Error('upload did not change the mesh');",
+    ] {
+        let error = bench.fails(&format!("{edit}\nthrow Error('rollback mesh');"));
+        assert!(error.message.ends_with("Error: rollback mesh"), "{edit}: {error:?}");
+        assert_eq!(error.details.unwrap()["rolled_back"], true, "{edit}");
+        assert_eq!(bench.engine.exact_save(), before.exact_save(), "{edit}");
+        assert_eq!(bench.result(probe), expected, "{edit}");
+    }
+
+    // A retained checkpoint and the committed scene must also keep their own
+    // index entries when read in either order, with different IDs of one name.
+    bench.result(decimate);
+    let current = bench.engine.find(Kind::Mesh, "Cube").unwrap().old();
+    let original = before.document().ids("ME").next().unwrap().old();
+    assert_ne!(current, original);
+    assert_eq!(bench.engine.find(Kind::Mesh, "Cube").unwrap().old(), current);
+    assert_eq!(before.document().ids("ME").next().unwrap().old(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_loading_cleans_paths_but_atomic_rollback_preserves_them() {
+    let mut bench = Bench::new();
+    bench.result(r#"
+D.texts.new("Note").filepath = "//scripts\\note.txt";
+C.scene.render.filepath = "//out\\frame_";
+"#);
+    let probe = "return [D.texts.get('Note').filepath, C.scene.render.filepath];";
+    let original = bench.result(probe);
+    assert_eq!(original, json!([r"//scripts\note.txt", r"//out\frame_"]));
+    let error = bench.fails("C.scene.render.filepath = '//changed/'; throw Error('undo');");
+    assert_eq!(error.details.unwrap()["rolled_back"], true);
+    assert_eq!(bench.result(probe), original);
+
+    let path = bench.scratch.path().join("path-separators.blend");
+    bench.engine.file_save_exact(&path).unwrap();
+    let before = crate::blend_digest::digest_blend_ids(bench.engine.exact_save()).unwrap();
+    bench.engine.file_open_copy(&path).unwrap();
+    assert_eq!(bench.result(probe), json!(["//scripts/note.txt", "//out/frame_"]));
+    assert_eq!(
+        crate::blend_digest::digest_blend_ids(bench.engine.exact_save()).unwrap(),
+        before,
+    );
+}
+
+#[test]
+fn generated_node_storage_keeps_an_ies_source_and_resets_osl_state() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result(r#"
+const nt = D.node_groups.new('Lights', 'ShaderNodeTree');
+const ies = nt.nodes.new('ShaderNodeTexIES');
+const source = D.texts.new('Library source'); source.filepath = '//lights/probe.ies';
+ies.ies = source;
+ies.mode = 'INTERNAL';
+const kept = ies.ies === source;
+ies.mode = 'EXTERNAL';
+const osl = nt.nodes.new('ShaderNodeScript');
+osl.bytecode = 'stored source';
+const compiled = osl.bytecode;
+osl.bytecode_hash = 'old';
+osl.use_auto_update = true;
+osl.mode = 'EXTERNAL';
+const texture = D.node_groups.new('Procedural', 'TextureNodeTree');
+const math = texture.nodes.new('TextureNodeMath');
+math.operation = 'INVERSE_SQRT';
+const geo = D.node_groups.new('Geometry', 'GeometryNodeTree');
+const vector = geo.nodes.new('FunctionNodeInputVector');
+vector.vector_dimensions = 4;
+vector.vector = [1, 2, 3, 4];
+const full = Array.from(vector.vector);
+vector.vector_dimensions = 2;
+return [kept, ies.ies === null, ies.filepath, compiled, osl.bytecode, osl.bytecode_hash,
+        osl.use_auto_update, texture.bl_idname, math.operation, full, Array.from(vector.vector)];
+"#),
+        json!([true, true, "lights/probe.ies", "stored source", "", "", false,
+               "TextureNodeTree", "INVERSE_SQRT", [1, 2, 3, 4], [1, 2]])
+    );
+}
+
+#[test]
+fn cryptomatte_source_only_exposes_its_matching_id() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result(r#"
+const tree = D.node_groups.new('Mattes', 'CompositorNodeTree');
+const node = tree.nodes.new('CompositorNodeCryptomatteV2');
+const image = D.images.new('Matte', 2, 2);
+node.image = image;
+const renderSource = node.scene === C.scene && node.image === null;
+node.source = 'IMAGE';
+const detached = node.scene === null && node.image === null;
+node.image = image;
+node.scene = C.scene;
+const imageSource = node.image === image && node.scene === null;
+node.source = 'RENDER';
+return [renderSource, detached, imageSource, node.scene === null];
+"#),
+        json!([true, true, true, true])
+    );
+}
+
+#[test]
+fn physics_modifier_settings_survive_copy_and_reject_stale_handles() {
+    let mut bench = Bench::new();
+    let result = bench.result(r#"
+bpy.ops.mesh.primitive_plane_add();
+const src = C.object;
+const dst = D.objects.new('Copy', src.data);
+C.scene.collection.objects.link(dst);
+dst.select_set(true);
+const cloth = src.modifiers.new('Cloth', 'CLOTH');
+cloth.settings.mass = 0.45;
+bpy.ops.object.modifier_copy_to_selected({modifier:'Cloth'});
+const copy = dst.modifiers.get('Cloth');
+cloth.settings.mass = 0.7;
+const fluid = src.modifiers.new('Fluid', 'FLUID');
+fluid.fluid_type = 'DOMAIN';
+const domain = fluid.domain_settings;
+domain.cache_directory = '//different';
+fluid.fluid_type = 'FLOW';
+let deadDomain = false; try { void domain.cache_directory; } catch (_) { deadDomain = true; }
+fluid.flow_settings.flow_type = 'LIQUID';
+bpy.ops.object.modifier_copy_to_selected({modifier:'Fluid'});
+const flow = dst.modifiers.get('Fluid').flow_settings;
+const copyFlow = [flow.flow_type, flow.surface_distance];
+const paint = src.modifiers.new('Paint', 'DYNAMIC_PAINT');
+bpy.ops.dpaint.type_toggle({type:'CANVAS'});
+const surface = paint.canvas_settings.canvas_surfaces[0];
+const canvas = [surface.name, surface.point_cache.frame_end];
+bpy.ops.dpaint.type_toggle({type:'CANVAS'});
+let deadSurface = false; try { void surface.name; } catch (_) { deadSurface = true; }
+paint.ui_type = 'BRUSH';
+bpy.ops.dpaint.type_toggle({type:'BRUSH'});
+src.modifiers.new('Particles', 'PARTICLE_SYSTEM');
+paint.brush_settings.paint_source = 'PARTICLE_SYSTEM';
+paint.brush_settings.particle_system = src.particle_systems[0];
+paint.brush_settings.paint_wetness = 0.4;
+bpy.ops.object.modifier_copy_to_selected({modifier:'Paint'});
+const paintCopy = dst.modifiers.get('Paint').brush_settings;
+const copiedEmission = paintCopy.particle_system === dst.particle_systems[0]
+  && paintCopy.particle_system !== src.particle_systems[0];
+src.modifiers.remove(paint);
+const collision = src.modifiers.new('Collider', 'COLLISION');
+const bothCollision = [src.collision.use, collision.settings.use];
+src.modifiers.remove(collision);
+const noCollision = src.collision.use;
+const soft = src.modifiers.new('Soft', 'SOFT_BODY');
+soft.settings.mass = 2.5;
+soft.settings.use_goal = false;
+bpy.ops.object.modifier_copy_to_selected({modifier:'Soft'});
+const copiedSoft = dst.modifiers.get('Soft');
+src.modifiers.remove(soft);
+const duplicated = dst.copy();
+return [copy.settings.mass.toFixed(2), copy.point_cache.frame_end, deadDomain, copyFlow, canvas,
+        deadSurface, paintCopy.paint_wetness.toFixed(1), copiedEmission, bothCollision, noCollision,
+        copiedSoft.settings.mass, copiedSoft.point_cache.frame_start, duplicated.modifiers.get('Soft').settings.use_goal];
+"#);
+    assert_eq!(result, json!(["0.45", 250, true, ["LIQUID", 0], ["Surface", 250], true, "0.4",
+        true, [true, true], false, 2.5, 1, false]));
+}
+
+#[test]
+fn pose_apply_action_respects_selection_and_preserves_the_timeline() {
+    let mut bench = Bench::new();
+    // Blender 5.3.1: selecting A updates only A; no selection updates both.
+    // Neither apply changes the current scene frame or the active Action.
+    let result = bench.result(r#"
+const rig = D.objects.new("Rig", D.armatures.new("Arm"));
+C.scene.collection.objects.link(rig);
+C.view_layer.objects.active = rig;
+rig.select_set(true);
+bpy.ops.object.mode_set({mode: "EDIT"});
+for (const name of ["A", "B"]) rig.data.edit_bones.new(name).tail = [0, 1, 0];
+bpy.ops.object.mode_set({mode: "POSE"});
+for (const bone of rig.pose.bones) {
+  bone.location = [1, 1, 1];
+  bone.keyframe_insert("location", {frame: 2});
+  bone.location = [2, 3, 4];
+  bone.keyframe_insert("location", {frame: 7});
+}
+const action = rig.animation_data.action;
+rig.animation_data.action = null;
+const snapshot = () => Array.from(rig.pose.bones, bone => Array.from(bone.location));
+for (const bone of rig.pose.bones) {
+  bone.location = [0, 0, 0];
+  bone.select = bone.name === "A";
+}
+rig.pose.apply_pose_from_action(action, {evaluation_time: 7});
+const selected = snapshot();
+for (const bone of rig.pose.bones) bone.select = false;
+rig.pose.apply_pose_from_action({action, evaluation_time: 7});
+return [selected, snapshot(), C.scene.frame_current, rig.animation_data.action];
+"#);
+    assert_eq!(result, json!([[[2, 3, 4], [0, 0, 0]], [[2, 3, 4], [2, 3, 4]], 1, null]));
 }
 
 #[test]
@@ -1681,6 +1907,9 @@ fn the_module_names_no_other_engine() {
     let mut files = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
         let source = std::fs::read_to_string(&path).unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         files += 1;
@@ -1883,7 +2112,7 @@ fn an_operator_override_names_its_objects() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("for (const name of ['KeepA', 'KeepB', 'DeleteMe']) { const ob = D.objects.new(name, null); C.scene.collection.objects.link(ob); } bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('KeepA').select_set(true); D.objects.get('KeepB').select_set(true); const status = bpy.ops.object.delete({}, {selected_objects: [D.objects.get('DeleteMe')], active_object: D.objects.get('DeleteMe')}); let refused; try { bpy.ops.object.delete({}, {area: 'VIEW_3D'}); } catch (e) { refused = e.message; } return [status, D.objects.keys(), C.selected_objects.map((o) => o.name), refused];"),
-        json!([["FINISHED"], ["Camera", "Light", "Cube", "KeepA", "KeepB"], ["KeepA", "KeepB"], "bpy.ops.object.delete: context override 'area': this operator takes selected_objects, active_object and object"])
+        json!([["FINISHED"], ["Camera", "Cube", "KeepA", "KeepB", "Light"], ["KeepA", "KeepB"], "bpy.ops.object.delete: context_override.area: expected selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"])
     );
     // A deleted parent lets its children go, and so does everything else that pointed at a
     // deleted object: the scene's camera, a constraint's target, a modifier's object.
@@ -1908,7 +2137,7 @@ fn an_operator_override_names_its_objects() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("try { bpy.ops.mesh.primitive_cube_add({location: [1, 2]}); } catch (e) {} const fan = bpy.ops.mesh.primitive_cylinder_add({vertices: 5, end_fill_type: 'TRIFAN'}); const cyl = C.object.data; bpy.ops.mesh.primitive_cone_add({vertices: 5, radius1: 0, radius2: 1}); const cone = C.object.data; return [D.meshes.keys(), cyl.vertices.length, cyl.polygons.length, cone.vertices.length, cone.polygons.length, bpy.ops.wm.save_mainfile.poll(), bpy.ops.object.delete.poll(), bpy.ops.render.swap_dimensions.poll()];"),
-        json!([["Cube", "Cylinder", "Cone"], 12, 15, 6, 6, false, true, true])
+        json!([["Cone", "Cube", "Cylinder"], 12, 15, 6, 6, false, true, true])
     );
     let out = bench.run("bpy.ops.mesh.primitive_plane_add(); bpy.ops.mesh.primitive_plane_add({calc_uvs: false});").unwrap();
     assert_eq!(out["warnings"].as_array().unwrap().len(), 1);
@@ -2289,8 +2518,8 @@ fn a_rollback_says_what_it_did_not_undo() {
 fn records_describe_themselves() {
     let mut bench = Bench::new();
     assert_eq!(
-        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } let group; try { D.node_groups.new('G', 'TextureNodeTree'); } catch (e) { group = e.code; } let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group, bad, D.node_groups.length];"),
-        json!(["SUBSURF", "location", 6, true, "RNA_VALUE", ["Light"], "RNA_ERROR", "RNA_VALUE", 0])
+        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } const group = D.node_groups.new('G', 'TextureNodeTree'); let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group.bl_idname, bad, D.node_groups.length];"),
+        json!(["SUBSURF", "location", 6, true, "RNA_TYPE", ["Light"], "TextureNodeTree", "RNA_TYPE", 1])
     );
     assert_eq!(
         bench.result("const me = D.meshes.get('Cube'); const maps = me.uv_layers; const seen = []; for (const map of maps) { seen.push(map.name); } const made = maps.new({name: 'B'}); return [seen, Array.from(maps).map((m) => m.name), [...maps].length, maps[0].name, maps['UVMap'].name, maps.active.name, maps.get('UVMap') === maps[0], maps.items()[0][0], D.meshes.new('Bare').uv_layers.active, made.name, me.uv_layers.keys()];"),
@@ -2316,7 +2545,7 @@ fn records_describe_themselves() {
         "{}",
         out[1]
     );
-    // A data function that touches a file: not here for the caller, not allowed for the file.
+    // A data function that touches a file is blocked for a file-carried program.
     bench.result("D.texts.new('loads').from_string(\"const out = []; for (const f of [() => D.images.load('/a.png'), () => D.texts.load('/a.txt'), () => D.libraries.write('/a.blend', []), () => D.texts.get('loads').write('x')]) { try { f(); out.push('ran'); } catch (e) { out.push(String(e.message).includes('PERMISSION_DENIED') ? 'denied' : e.code); } } return out;\");");
     assert_eq!(
         bench.request(json!({"text": "loads"})).unwrap()["result"],
@@ -2324,7 +2553,7 @@ fn records_describe_themselves() {
     );
     assert_eq!(
         bench.result("const out = []; for (const f of [() => D.images.load('/a.png'), () => D.libraries.write('/a.blend', [])]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return out;"),
-        json!(["RNA_ERROR", "RNA_ERROR"])
+        json!(["RNA_ERROR", "RNA_VALUE"])
     );
 }
 
@@ -2333,7 +2562,7 @@ fn the_operator_table_is_a_module_under_the_run_s_policy() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("import * as bl_ops from 'bl_ops'; const again = await import('bl_ops'); const before = C.scene.render.resolution_x; const status = bl_ops.call('render.swap_dimensions', C, D, {}); let bound; try { bl_ops.bind({}); } catch (e) { bound = e.message; } return [again.call === bl_ops.call, bl_ops.has('render.swap_dimensions'), bl_ops.has('mesh.primitive_cube_add'), bl_ops.has('no.such'), bl_ops.poll('render.swap_dimensions', C, D), status, before, C.scene.render.resolution_x, Array.isArray(bl_ops.warnings()), bound, bpy.ops.render.swap_dimensions()];"),
-        json!([true, true, false, false, true, ["FINISHED"], 1920, 1080, true, "bl_ops.bind: the operator table is bound to this run's bpy", ["FINISHED"]])
+        json!([true, true, true, false, true, ["FINISHED"], 1920, 1080, true, "bl_ops.bind: the operator table is bound to this run's bpy", ["FINISHED"]])
     );
     // The module's call is bpy.ops' call: a file's program and a probe are refused the same.
     bench.result("D.texts.new('direct').from_string(\"import { call, poll } from 'bl_ops'; const polled = poll('render.swap_dimensions', C, D); try { call('render.swap_dimensions', C, D, {}); } catch (e) { return [polled, e.message]; }\");");
@@ -2371,13 +2600,13 @@ fn an_operator_works_on_the_object_it_is_given() {
     // The linked cube is named by what it is: the local Cube of the same name is not the target.
     assert_eq!(
         bench.result("const local = D.objects.values().find((o) => o.name === 'Cube' && o.library === null); const linked = D.objects.values().find((o) => o.name === 'Cube' && o.library !== null); let outcome; try { outcome = bpy.ops.object.delete({}, {object: linked, selected_objects: [linked, linked]}); } catch (e) { outcome = e.code; } const removed = []; for (const f of [() => bpy.ops.object.delete({}, {object: D.meshes.get('Cube')}), () => bpy.ops.object.delete(3), () => bpy.ops.object.delete({}, 'Cube'), () => bpy.ops.mesh.primitive_cube_add({size: NaN}), () => bpy.ops.mesh.primitive_cube_add({size: null}), () => bpy.ops.object.empty_add({radius: Infinity})]) { try { f(); removed.push('ran'); } catch (e) { removed.push(e.code); } } return [D.objects.values().includes(local), local.name, removed, D.objects.length];"),
-        json!([true, "Cube", ["RNA_VALUE", "RNA_TYPE", "RNA_TYPE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE"], bench.engine.items(Kind::Object).len()])
+        json!([true, "Cube", ["VALIDATION_ERROR", "RNA_TYPE", "RNA_TYPE", "RNA_VALUE", "RNA_VALUE", "RNA_VALUE"], bench.engine.items(Kind::Object).len()])
     );
     // A parent and its child go together.
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("const p = D.objects.new('P', null), c = D.objects.new('K', null); for (const ob of [p, c]) { C.scene.collection.objects.link(ob); } c.parent = p; return [bpy.ops.object.delete({}, {selected_objects: [p, c]}), D.objects.keys()];"),
-        json!([["FINISHED"], ["Camera", "Light", "Cube"]])
+        json!([["FINISHED"], ["Camera", "Cube", "Light"]])
     );
 }
 
@@ -2497,10 +2726,28 @@ fn owned_records_are_found_and_written() {
 #[test]
 fn half_done_work_is_not_left_behind() {
     let mut bench = Bench::new();
-    // An operator with a script body that fails part way leaves nothing of itself.
+    // Fail after the script body has created both a modifier and a node group.
     assert_eq!(
-        bench.result("import * as bl_ops from 'bl_ops'; C.view_layer.objects.active = D.objects.get('Cube'); const failed = []; for (const f of [() => bpy.ops.node.new_geometry_nodes_modifier(), () => bl_ops.call('mesh.primitive_torus_add', C, D, {align: 'CURSOR'})]) { try { f(); failed.push('ran'); } catch (e) { failed.push('threw'); } } return [failed, D.objects.get('Cube').modifiers.length, D.meshes.keys(), D.node_groups.length];"),
-        json!([["threw", "threw"], 0, ["Cube"], 0])
+        bench.result(r#"
+            import * as bl_ops from 'bl_ops';
+            const ob = D.objects.get('Cube');
+            C.view_layer.objects.active = ob;
+            let partial;
+            const data = {node_groups: {new(name, type) {
+                D.node_groups.new(name, type);
+                partial = [ob.modifiers.length, D.node_groups.length];
+                throw new Error('group initialization failed');
+            }}};
+            const failed = [];
+            for (const f of [
+                () => bl_ops.call('node.new_geometry_nodes_modifier', C, data),
+                () => bl_ops.call('mesh.primitive_torus_add', C, D, {align: 'CURSOR'}),
+            ]) {
+                try { f(); failed.push('ran'); } catch (e) { failed.push('threw'); }
+            }
+            return [partial, failed, ob.modifiers.length, D.meshes.keys(), D.node_groups.length];
+        "#),
+        json!([[1, 1], ["threw", "threw"], 0, ["Cube"], 0])
     );
     // A slot takes a material or null, nothing else; the active slot is the object's own.
     assert_eq!(

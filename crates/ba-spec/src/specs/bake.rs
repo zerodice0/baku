@@ -21,9 +21,9 @@ const BAKE_KINDS: &[&str] = &[
 ];
 
 /// Backends accepted by bake.physics: fluid backends plus rigid-body backends.
-const BAKE_SOLVERS: &[&str] = &["AUTO", "MANTAFLOW", "BULLET", "GPU", "BLENDER"];
+const BAKE_SOLVERS: &[&str] = &["AUTO", "MANTAFLOW", "BULLET", "GPU", "BLENDER", "CPU"];
 /// Backends accepted by rigid.solve.
-const RIGID_SOLVERS: &[&str] = &["AUTO", "BULLET", "GPU"];
+const RIGID_SOLVERS: &[&str] = &["AUTO", "BULLET", "GPU", "CPU"];
 /// Rigid-body solver quality presets.
 const RIGID_PRESETS: &[&str] = &["preview", "balanced", "quality"];
 
@@ -50,7 +50,7 @@ pub(crate) fn rigid_solver_schema() -> Value {
         "type": "string",
         "enum": RIGID_SOLVERS,
         "default": "AUTO",
-        "description": "Rigid-body backend. AUTO (default): GPU for supported keyframe bakes on GPU daemons; BULLET for native caches and unsupported scenes. BULLET: Blender's rigid-body engine. GPU: Baku WGSL rigid-body solver; requires to_keyframes:true."
+        "description": "Rigid-body backend. AUTO (default) and CPU replay the authored world (including joints) and bake to an embedded point cache or keyframes. GPU selects the separate rigid-body GPU solver for supported keyframe bakes. BULLET is not linked."
     })
 }
 
@@ -76,6 +76,7 @@ pub(crate) fn result_schema() -> Value {
                 }
             },
             "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake; when nothing baked or was skipped and this is non-empty the call fails with BLENDER_ERROR instead."},
+            "warnings": {"type": "array", "items": {"type": "string"}, "description": "Authored simulation features not evaluated by the selected solver."},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer", "description": "Last frame of the requested range, inclusive."},
             "frame_step": {"type": "integer", "minimum": 1},
@@ -84,13 +85,13 @@ pub(crate) fn result_schema() -> Value {
             "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families kind selected, as lowercase internal names."},
             "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
             "solver": {"type": "string", "enum": BAKE_SOLVERS},
-            "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Rigid-body solver preset applied; present when a rigid solve or bake used one (or the GPU solver)."},
+            "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Quality preset applied by the GPU rigid-body solver. The CPU solver uses the scene's rigid-body world settings."},
             "gpu_cloth": {"type":"object"},
             "gpu_softbody": {"type":"object"},
             "solver_used":{"type":"string","enum":["GPU","BLENDER"]},
             "fallback_reason":{"type":"string"},
             "gpu_fluid": {"type": "object"},
-            "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
+            "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes at the requested sample frames."},
             "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
             "keyed": {
                 "type": "array",
@@ -119,11 +120,15 @@ fn baked_item_schema() -> Value {
         "properties": {
             "object": {"type": "string", "description": "First owner of the cache."},
             "objects": {"type": "array", "items": {"type": "string"}, "description": "Every object this cache belongs to: the rigid-body world is one scene-level cache shared by all its bodies."},
+            "system": {"type": "string", "description": "Particle system that owns the baked cache, when applicable."},
             "kind": {"type": "string", "enum": BAKE_KINDS},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
             "frame_count": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES cache every frame of the range."},
-            "elapsed_ms": {"type": "number"}
+            "elapsed_ms": {"type": "number"},
+            "disk_cache": {"type": "object", "description": "The rigid-body point-cache folder, file stem and stack index when writing .bphys files.",
+                "properties": {"directory": {"type":"string"}, "name": {"type":"string"}, "index": {"type":"integer"}},
+                "required": ["directory","name","index"], "additionalProperties": false}
         },
         "required": ["object", "objects", "kind", "frame_start", "frame_end", "frame_count", "elapsed_ms"],
         "additionalProperties": false
@@ -165,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": BAKE_SOLVERS,
                         "default": "MANTAFLOW",
-                        "description": "Backend. kind=CLOTH: AUTO (default) uses GPU when supported, otherwise BLENDER. GPU replaces CLOTH with absolute keys in layer order. kind=SOFT_BODY: AUTO (default) uses GPU when supported, otherwise BLENDER; GPU or BLENDER forces that backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
+                        "description": "Backend. kind=CLOTH: AUTO (default) uses GPU when supported, otherwise BLENDER. GPU replaces CLOTH with absolute keys in layer order. kind=SOFT_BODY: AUTO (default) uses GPU when supported, otherwise BLENDER; GPU or BLENDER forces that backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default) and CPU bake to an embedded point cache or keyframes; GPU requires to_keyframes:true."
                     },
                     "gpu_cloth": cloth_options(),
                     "gpu_softbody": softbody_options(),

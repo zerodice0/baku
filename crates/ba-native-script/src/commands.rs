@@ -329,14 +329,16 @@ impl Draft {
     pub(crate) fn call(&mut self, cmd: &str, p: &Value) -> Result<Value> {
         let name = || p["object"].as_str().context("object name required");
         match cmd {
+            "object.evaluated_mesh" | "object.convert" => return self.studio_call(cmd, p),
             _ if cmd.starts_with("studio.") => return self.studio_call(cmd, p),
             "mesh.inspect" => {
                 only(p, &["object", "against", "gap_threshold_mm"])?;
-                let mut report = topology::inspect(&self.doc.meshes[self.doc.index(name()?)?])?;
+                let doc = crate::studio::evaluated(&self.doc)?;
+                let mut report = topology::inspect(&doc.meshes[doc.index(name()?)?])?;
                 if p.get("against").is_some() || p.get("gap_threshold_mm").is_some() {
                     let limit = f64::from(number(p, "gap_threshold_mm", 2.)?);
                     let distance =
-                        boolean::gap(&self.doc, &p["object"], &p["against"], limit / 1000.)?
+                        boolean::gap(&doc, &p["object"], &p["against"], limit / 1000.)?
                             * 1000.;
                     report["gap_threshold_mm"] = json!(limit);
                     report["gap_mm"] = if distance < limit {
@@ -602,10 +604,19 @@ impl Draft {
             self.writes.len() < 16 && self.writes.iter().all(|(dest, _, _)| *dest != path),
             "duplicate or excessive outputs"
         );
+        if blend {
+            let (file, mut report) = export::blend_document(&self.doc)?;
+            let bytes = file.into_bytes(ba_blend::Compression::Zstd)?;
+            for warning in report["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                self.doc.warn(warning.to_owned());
+            }
+            report["path"] = json!(path);
+            report["bytes"] = json!(bytes.len());
+            self.writes.push((path, bytes, p["overwrite"] != false));
+            return Ok(report);
+        }
         let evaluated = crate::studio::evaluated(&self.doc)?;
-        let (data, result) = if blend {
-            export::blend_output(&evaluated, &path)?
-        } else if evaluated.studio["objects"]
+        let (data, mut result) = if evaluated.studio["objects"]
             .as_array()
             .is_some_and(|objects| {
                 objects
@@ -619,6 +630,17 @@ impl Draft {
             let result = export::glb_stats(&evaluated, &path, data.len())?;
             (data, result)
         };
+        if evaluated.studio["curves"].as_array().is_some_and(|curves| {
+            curves.iter().any(|curve| {
+                curve["keys"].as_array().is_some_and(|keys| !keys.is_empty())
+                    && curve["owner"].as_str().is_some_and(|owner| {
+                        crate::studio::named(&evaluated.studio["objects"], owner)
+                            .is_some_and(|object| object["linked"] != false)
+                    })
+            })
+        }) {
+            result["warnings"] = json!([ba_core::blend_bridge::STATIC_GLB_ANIMATION_WARNING]);
+        }
         self.writes.push((path, data, p["overwrite"] != false));
         Ok(result)
     }

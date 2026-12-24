@@ -180,7 +180,7 @@ fn object_join_merges_geometry_transforms_uvs_attributes_and_materials() {
         assert!(
             out["nonMeshErr"]
                 .as_str()
-                .is_some_and(|m| m.contains("not a mesh")),
+                .is_some_and(|m| m.contains("poll() failed")),
             "{out}"
         );
     });

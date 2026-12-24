@@ -88,7 +88,7 @@ return true;"#}),
 }
 
 #[test]
-fn missing_scene_node_tree_points_to_blender_53_compositor() {
+fn scene_uses_the_blender_53_compositing_node_group() {
     if !crate::support::in_fresh_process() {
         return;
     }
@@ -97,24 +97,15 @@ fn missing_scene_node_tree_points_to_blender_53_compositor() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("scene-compositor-hint");
     let mut config = BaConfig::default();
-    for code in [
-        "C.scene.use_nodes=true; const t=C.scene.node_tree; return t.nodes;",
-        "return C.scene.path_resolve('node_tree');",
-    ] {
-        let error = handlers
-            .dispatch(
-                "script.run",
-                &json!({"code":code}),
-                &mut eng,
-                &mut state,
-                &mut config,
-                &specs,
-            )
-            .unwrap_err();
-        let hint = error.fix_hint.unwrap();
-        assert!(
-            hint.contains("scene.compositing_node_group") && hint.contains("bloom:true"),
-            "{hint}"
-        );
-    }
+    let result = handlers
+        .dispatch(
+            "script.run",
+            &json!({"code": "C.scene.use_nodes=true; return [C.scene.node_tree === undefined, C.scene.compositing_node_group.nodes.length > 0];"}),
+            &mut eng,
+            &mut state,
+            &mut config,
+            &specs,
+        )
+        .unwrap();
+    assert_eq!(result["result"], json!([true, true]));
 }

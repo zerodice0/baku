@@ -683,6 +683,24 @@ fn channel_basis(
     Ok(parts)
 }
 
+/// Convert using the caller's rest matrices, as RNA's Bone.convert_local_to_pose does.
+pub fn convert_bone_space(
+    bone: &Bone, incoming: Mat4, rest: Mat4, parent: Option<(Mat4, Mat4)>, invert: bool,
+) -> Result<Mat4> {
+    let (rot, loc, scale) = if let Some((pose, parent_rest)) = parent {
+        parent_transform(bone, parent_rest, parent_rest.inverse() * rest, pose)?
+    } else {
+        root_transform(bone, rest)
+    };
+    if invert {
+        ensure!(rot.determinant().abs() > 1e-20 && loc.determinant().abs() > 1e-20 && scale.abs().min_element() > 1e-20,
+                "singular local bone space");
+        Ok(apply_parent_transform(incoming, rot.inverse(), loc.inverse(), scale.recip()))
+    } else {
+        Ok(apply_parent_transform(incoming, rot, loc, scale))
+    }
+}
+
 /// Local location and orientation have distinct parent spaces. Aligned
 /// inheritance also applies a diagonal scale on the right of the rotation.
 pub(crate) fn convert_local(

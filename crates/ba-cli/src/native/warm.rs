@@ -47,6 +47,7 @@ enum Reply {
     Completed(Value),
     Unsupported(String),
     Failed(String),
+    CommandFailed(ba_protocol::ErrorBody),
 }
 
 fn connect(dir: &Path, binary: Option<&Path>) -> Option<transport::Stream> {
@@ -161,7 +162,7 @@ pub(super) fn run(
     mut params: Value,
     camera: Option<CameraMeta>,
 ) -> Result<Value> {
-    for key in ["path", "out_dir"] {
+    for key in ["path", "out_dir", "reference"] {
         if let Some(path) = params[key].as_str() {
             let dir_hint = key == "path" && (path.ends_with('/') || path.ends_with('\\'));
             let mut abs = std::path::absolute(path)?.into_os_string();
@@ -187,6 +188,12 @@ pub(super) fn run(
         Reply::Completed(value) => Ok(value),
         Reply::Unsupported(reason) => Err(fallback(reason)),
         Reply::Failed(message) => anyhow::bail!("{message}"),
+        Reply::CommandFailed(error) => Err(ba_protocol::CommandError {
+            code: error.code,
+            message: error.message,
+            fix_hint: error.fix_hint,
+            details: error.details,
+        }.into()),
     }
 }
 
@@ -249,7 +256,10 @@ pub(crate) fn serve(binary: &Path) -> Result<()> {
             Ok(v) => Reply::Completed(v),
             Err(e) => match e.downcast_ref::<FallbackRequired>() {
                 Some(f) => Reply::Unsupported(f.reason.clone()),
-                None => Reply::Failed(format!("{e:#}")),
+                None => match e.downcast_ref::<ba_protocol::CommandError>() {
+                    Some(error) => Reply::CommandFailed(error.to_body()),
+                    None => Reply::Failed(format!("{e:#}")),
+                },
             },
         };
         let _ = write_frame(&mut stream, &reply);

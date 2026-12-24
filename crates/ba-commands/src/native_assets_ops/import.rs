@@ -4,12 +4,12 @@ use super::{
     scene::{self, BuildOptions},
     stl, usd,
 };
-use ba_protocol::{CommandError, ErrorCode};
+use ba_protocol::CommandError;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-const EXTENSIONS: &str = ".glb, .gltf, .obj, .stl, .ply, .fbx, .usd or .usda";
+const EXTENSIONS: &str = ".glb, .gltf, .obj, .stl, .ply, .fbx, .usd, .usda, .usdc, .usdz or .abc";
 
 /// A resource a file names beside itself: a file in the asset's directory or
 /// below it, also after every link on the way is followed.
@@ -48,17 +48,8 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         .unwrap_or_default()
         .to_ascii_lowercase();
     match extension.as_str() {
-        "glb" | "gltf" | "obj" | "stl" | "ply" | "fbx" | "usd" | "usda" => {}
-        "usdc" | "usdz" | "abc" => {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "{} import is not available: this build has no native reader for .{extension}",
-                    if extension == "abc" { "Alembic" } else { "Binary USD" }
-                ),
-            )
-            .with_hint(format!("Convert the file to {EXTENSIONS} first.")));
-        }
+        "glb" | "gltf" | "obj" | "stl" | "ply" | "fbx" | "usd" | "usda" | "usdc" | "usdz" => {}
+        "abc" => return super::alembic::import(ctx, path, params),
         _ => {
             return Err(invalid(
                 format!(
@@ -68,6 +59,12 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
                 "For a .blend library use asset.load with datablocks.",
             ));
         }
+    }
+    if extension != "fbx"
+        && (params.get("anim_offset").is_some_and(|value| value.as_f64() != Some(0.))
+            || params.get("use_anim").is_some_and(|value| value.as_bool() != Some(true)))
+    {
+        return Err(invalid("anim_offset and use_anim are FBX import options", "Remove those options for other formats."));
     }
     let options = BuildOptions {
         merge_vertices: flag(params, "merge_vertices", false)?,
@@ -91,7 +88,8 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             let stored = ctx.engine.get_json(scene, key).ok();
             stored.and_then(|v| v.as_f64()).unwrap_or(fallback)
         };
-        (number("render.fps", 24.) / number("render.fps_base", 1.)) as f32
+        // Blender's glTF importer uses this product when mapping seconds to keys.
+        (number("render.fps", 24.) * number("render.fps_base", 1.)) as f32
     };
     let files = &*ctx.files;
     let load = |relative: &str| -> Result<Vec<u8>, String> {
@@ -104,14 +102,27 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         "obj" => obj::read(&bytes, &stem, &|relative| load(relative).ok()),
         "stl" => stl::read(&bytes, &stem),
         "ply" => ply::read(&bytes, &stem),
-        "usd" | "usda" => usd::read(&bytes),
-        _ => fbx::read_at_with(&bytes, f64::from(fps), &|relative| load(relative).ok()),
+        "usd" | "usda" | "usdc" | "usdz" => {
+            let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("stage.usd"));
+            let usd_fps = super::animation::fps(ctx.engine)? as f32;
+            usd::read(bytes, dir.join(name), &load, usd_fps)
+        }
+        _ => {
+            let offset = match params.get("anim_offset") {
+                None => 0.,
+                Some(value) => value.as_f64().filter(|offset| offset.is_finite()).ok_or_else(|| {
+                    invalid("anim_offset must be a finite frame offset", "Use 0 for the FBX take's original timing.")
+                })?,
+            };
+            let use_anim = flag(params, "use_anim", true)?;
+            fbx::read_for_scene(&bytes, offset, use_anim, &|relative| load(relative).ok())
+        }
     }
     .map_err(|e| {
         failed(format!("Cannot import '{}': {e}", path.display()))
             .with_hint("Nothing was added to the scene.")
     })?;
-    if pointcloud {
+    if pointcloud && !matches!(extension.as_str(), "usd" | "usda" | "usdc" | "usdz") {
         model
             .warnings
             .push("point clouds are imported as mesh vertices".into());
@@ -122,7 +133,7 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         );
     }
     let built = scene::build(ctx.engine, &model, &options)?;
-    let loaded: usize = built.datablocks.values().map(Vec::len).sum();
+    let loaded = built.objects.len();
     let mut warnings = model.warnings;
     warnings.extend(built.warnings);
     let mut result = json!({

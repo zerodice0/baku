@@ -6,13 +6,39 @@ use super::origin::canonical_operator;
 use super::rna::{not_serving, refused, thrown};
 use super::scope::{Run, with_run};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, mesh::MeshGeometry};
-use ba_protocol::CommandError;
-use psychoscript::HostValue;
+use ba_protocol::{CommandError, ErrorCode};
+use psychoscript::{HostError, HostValue};
 use serde_json::{Map, Value, json};
 use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
+mod animation;
+mod grease_pencil;
+mod mesh_edit;
+mod uv;
+mod modifiers;
+mod render;
+mod simzone;
+mod vse;
+mod freestyle;
+mod particles;
+mod rigid;
+
 type Rna<T> = Result<T, ShimError>;
+
+struct Op {
+    id: &'static str,
+    keys: &'static [&'static str],
+    poll: fn(&NativeEngine, &Targets, &str) -> bool,
+    run: fn(&mut NativeEngine, &Map<String, Value>, &Targets, &mut Vec<String>) -> Rna<&'static str>,
+}
+
+fn extension(id: &str) -> Option<&'static Op> {
+    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, rigid::OPS]
+        .into_iter()
+        .flatten()
+        .find(|op| op.id == id)
+}
 
 /// The operators with a native body, each with the keywords it takes.
 const NATIVE: &[(&str, &[&str])] = &[
@@ -57,24 +83,22 @@ const NATIVE: &[(&str, &[&str])] = &[
     ),
     ("mesh.primitive_monkey_add", &["size"]),
     ("object.empty_add", &["type", "radius"]),
-    ("object.armature_add", &["radius"]),
-    ("object.camera_add", &[]),
-    ("object.light_add", &["type", "radius"]),
+    ("object.text_add", &["size"]),
     ("object.volume_import", &["filepath", "relative_path", "use_sequence_detection"]),
     ("object.mode_set", &["mode", "toggle"]),
     ("object.select_all", &["action"]),
     ("object.delete", &["use_global", "confirm"]),
-    ("object.join", &[]),
-    ("object.shade_smooth", &["keep_sharp_edges"]),
-    ("object.shade_flat", &["keep_sharp_edges"]),
+    ("object.duplicate", &["linked"]),
+    ("object.transform_apply", &["location", "rotation", "scale", "properties", "corrective_flip_normals", "isolate_users"]),
     ("image.new", &["name", "width", "height", "color", "alpha", "generated_type", "float", "use_stereo_3d", "tiled"]),
+    ("cachefile.open", &["filepath", "relative_path"]),
     ("file.make_paths_relative", &[]),
     ("file.make_paths_absolute", &[]),
     ("file.pack_all", &[]),
     ("outliner.orphans_purge", &["num_deleted", "do_local_ids", "do_linked_ids", "do_recursive"]),
 ];
 
-/// The keywords every operator that adds an object takes.
+/// Shared keywords accepted by the existing primitive, empty, camera and light operators.
 const PLACEMENT: &[&str] = &[
     "location",
     "rotation",
@@ -84,11 +108,36 @@ const PLACEMENT: &[&str] = &[
     "calc_uvs",
 ];
 
-fn spec(canonical: &str) -> Option<&'static [&'static str]> {
+fn accepts_placement(id: &str) -> bool {
+    matches!(
+        id,
+        "mesh.primitive_plane_add"
+            | "mesh.primitive_cube_add"
+            | "mesh.primitive_uv_sphere_add"
+            | "mesh.primitive_cylinder_add"
+            | "mesh.primitive_cone_add"
+            | "mesh.primitive_grid_add"
+            | "mesh.primitive_circle_add"
+            | "mesh.primitive_ico_sphere_add"
+            | "mesh.primitive_torus_add"
+            | "mesh.primitive_monkey_add"
+            | "object.empty_add"
+            | "object.text_add"
+            | "object.effector_add"
+            | "object.camera_add"
+            | "object.light_add"
+            | "object.grease_pencil_add"
+    )
+}
+
+fn spec(canonical: &str) -> Option<(&'static [&'static str], Option<&'static Op>)> {
+    if let Some(op) = extension(canonical) {
+        return Some((op.keys, Some(op)));
+    }
     NATIVE
         .iter()
         .find(|(id, _)| *id == canonical)
-        .map(|(_, keys)| *keys)
+        .map(|(_, keys)| (*keys, None))
 }
 
 fn name_of(args: &[HostValue]) -> Option<String> {
@@ -101,7 +150,10 @@ fn name_of(args: &[HostValue]) -> Option<String> {
 /// `__rna.hasop(id)`: whether the host has a native body for the operator.
 pub(super) fn has(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
     Ok(HostValue::Bool(
-        name_of(&args).is_some_and(|id| spec(&id).is_some()),
+        name_of(&args).is_some_and(|id| {
+            spec(&id).is_some()
+                || super::host_io::binding(&id).is_some_and(|binding| binding.bound.is_some())
+        }),
     ))
 }
 
@@ -254,7 +306,10 @@ fn cube(size: f32) -> Shape {
     Shape {
         positions,
         faces,
-        edges: Vec::new(),
+        edges: vec![
+            [2, 0], [0, 1], [1, 3], [3, 2], [6, 2], [3, 7],
+            [7, 6], [4, 6], [7, 5], [5, 4], [0, 4], [5, 1],
+        ],
         uvs,
     }
 }
@@ -409,13 +464,20 @@ fn grid(xs: usize, ys: usize, size: f32) -> Shape {
         }
     }
     let at = |x: usize, y: usize| (y * (xs + 1) + x) as i32;
+    let mut edges = Vec::with_capacity(xs * (ys + 1) + ys * (xs + 1));
     let mut faces = Vec::with_capacity(xs * ys);
     let mut uvs = Vec::with_capacity(xs * ys * 4);
     let xf = xs as f32;
     let yf = ys as f32;
     for y in 0..ys {
         for x in 0..xs {
-            faces.push(vec![at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)]);
+            let corners = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)];
+            let [a, b, c, d] = corners;
+            // BM_edges_from_verts_ensure visits the closing edge first.
+            if x == 0 { edges.push([d, a]); }
+            if y == 0 { edges.push([a, b]); }
+            edges.extend([[b, c], [c, d]]);
+            faces.push(corners.to_vec());
             let u0 = x as f32 / xf;
             let u1 = (x + 1) as f32 / xf;
             let v0 = y as f32 / yf;
@@ -423,12 +485,7 @@ fn grid(xs: usize, ys: usize, size: f32) -> Shape {
             uvs.extend([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
         }
     }
-    Shape {
-        positions,
-        faces,
-        edges: Vec::new(),
-        uvs,
-    }
+    Shape { positions, faces, edges, uvs }
 }
 
 fn circle(vertices: usize, radius: f32, fill: &str) -> Shape {
@@ -733,15 +790,11 @@ struct Placement {
     location: Option<Value>,
     rotation: Option<Value>,
     scale: Option<Value>,
+    enter_editmode: bool,
 }
 
 impl Placement {
     fn of(kwargs: &Map<String, Value>) -> Rna<Self> {
-        if kwargs.get("enter_editmode") == Some(&Value::Bool(true)) {
-            return Err(ShimError::unsupported(
-                "enter_editmode: this engine has no edit mode; edit the mesh data directly",
-            ));
-        }
         if let Some(align) = kwargs.get("align")
             && align != "WORLD"
         {
@@ -753,6 +806,11 @@ impl Placement {
             location: vector3(kwargs, "location")?,
             rotation: vector3(kwargs, "rotation")?,
             scale: vector3(kwargs, "scale")?,
+            enter_editmode: match kwargs.get("enter_editmode") {
+                None => false,
+                Some(Value::Bool(enter)) => *enter,
+                Some(_) => return Err(ShimError::value("'enter_editmode' expects a boolean")),
+            },
         })
     }
 }
@@ -775,6 +833,10 @@ fn add_object(
         }
     }
     engine.select(&[object], Some(object))?;
+    // Meshes and armatures have an edit mode here; Blender ignores the option for the rest.
+    if placement.enter_editmode && matches!(engine.value(object)?.int("type"), 1 | 25) {
+        engine.set_i32(object, "mode", 1)?;
+    }
     Ok(object)
 }
 
@@ -809,22 +871,34 @@ fn add_mesh(
         ..MeshGeometry::default()
     };
     engine.mesh_replace(mesh, &geometry)?;
+    mesh_edit::select_primitive(engine, mesh)?;
     add_object(engine, name, Some(mesh), placement)?;
     Ok(())
 }
 
 /// The objects an operator works on: the context override's when it names them, else the view
 /// layer's selection.
+#[derive(Default)]
 struct Targets {
     selected: Option<Vec<Handle>>,
     explicit_selected: bool,
-    active: Option<Handle>,
+    override_active: Option<Handle>,
+    constraint: Option<Handle>,
+    active_pose_bone: Option<Handle>,
+    light: Option<Handle>,
+    node_tree: Option<Handle>,
+    active_node: Option<Handle>,
+    freestyle_module: Option<Handle>,
+    freestyle_modifier: Option<Handle>,
+    point_cache: Option<Handle>,
+    particle_system: Option<Handle>,
 }
 
 impl Targets {
     /// The override an operator call may carry: `selected_objects`, `active_object` and
     /// `object`, each the object itself (the program's own reference to it) or a local
-    /// object's name. Any other member is refused rather than ignored.
+    /// object's name, plus `constraint` and `active_pose_bone` by reference. Any other member is
+    /// refused rather than ignored.
     fn of(run: &Run<'_>, overrides: &Map<String, Value>) -> Rna<Self> {
         let not_object = || ShimError::value("a context override names objects");
         let named = |value: &Value| -> Rna<Handle> {
@@ -843,8 +917,27 @@ impl Targets {
             }
             Ok(handle)
         };
+        let record = |key: &str, value: &Value, ty: &str| -> Rna<Handle> {
+            let wrong = || ShimError::value(format!("context override '{key}': expected a {ty} reference"));
+            let id = value.get("__r").and_then(Value::as_f64).ok_or_else(wrong)?;
+            let handle = run.refs.record(id)?;
+            if run.engine.value(handle)?.ty() != ty {
+                return Err(wrong());
+            }
+            Ok(handle)
+        };
         let mut selected: Option<Vec<Handle>> = None;
         let mut active = None;
+        let mut constraint = None;
+        let mut active_pose_bone = None;
+        let mut light = None;
+        let mut node_tree = None;
+        let mut active_node = None;
+        let mut freestyle_module = None;
+        let mut freestyle_modifier = None;
+        let mut point_cache = None;
+        let mut particle_system = None;
+        let mut particle_name = None;
         for (key, value) in overrides {
             match key.as_str() {
                 "selected_objects" | "selected_editable_objects" => {
@@ -861,11 +954,40 @@ impl Targets {
                     selected = Some(objects);
                 }
                 "active_object" | "object" => active = Some(named(value)?),
+                "constraint" => constraint = Some(record(key, value, "bConstraint")?),
+                "active_pose_bone" => active_pose_bone = Some(record(key, value, "bPoseChannel")?),
+                "light" if !value.is_null() => light = Some(record(key, value, "Lamp")?),
+                "light" => light = None,
+                "node_tree" => node_tree = Some(record(key, value, "bNodeTree")?),
+                "active_node" => active_node = Some(record(key, value, "bNode")?),
+                "freestyle_module" => freestyle_module = Some(record(key,value,"FreestyleModuleConfig")?),
+                "modifier" => {
+                    let id=value.get("__r").and_then(Value::as_f64).ok_or_else(||ShimError::value("expected a Freestyle modifier reference"))?;
+                    let handle=run.refs.record(id)?;
+                    if !run.engine.value(handle)?.ty().starts_with("LineStyle") {
+                        return Err(ShimError::value("expected a Freestyle modifier reference"));
+                    }
+                    freestyle_modifier=Some(handle);
+                }
+                "point_cache" => point_cache = Some(record(key, value, "PointCache")?),
+                "particle_system" => match value.as_str() {
+                    Some(name) => particle_name = Some(name),
+                    None => particle_system = Some(record(key, value, "ParticleSystem")?),
+                },
                 other => {
                     return Err(ShimError::unsupported(format!(
-                        "context override '{other}': this operator takes selected_objects, active_object and object"
+                        "context override '{other}': expected selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"
                     )));
                 }
+            }
+        }
+        if let Some(name) = particle_name {
+            let object = active.or_else(|| run.engine.active_object())
+                .ok_or_else(|| ShimError::missing("particle_system override requires an active object"))?;
+            particle_system = run.engine.collection_items(object, "particle_systems")?.into_iter()
+                .find(|&system| run.engine.value(system).is_ok_and(|v| v.string("name") == name));
+            if particle_system.is_none() {
+                return Err(ShimError::missing(format!("particle system '{name}' on the active object")));
             }
         }
         let explicit_selected = selected.is_some();
@@ -876,8 +998,21 @@ impl Targets {
         Ok(Self {
             selected,
             explicit_selected,
-            active,
+            override_active: active,
+            constraint,
+            active_pose_bone,
+            light,
+            node_tree,
+            active_node,
+            freestyle_module,
+            freestyle_modifier,
+            point_cache,
+            particle_system,
         })
+    }
+
+    fn active(&self, engine: &NativeEngine) -> Option<Handle> {
+        self.override_active.or_else(|| engine.active_object())
     }
 
     fn selected(&self, engine: &NativeEngine) -> Rna<Vec<Handle>> {
@@ -902,437 +1037,84 @@ fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
     Ok(())
 }
 
-fn object_world_dmat4(engine: &NativeEngine, handle: Handle) -> Rna<glam::DMat4> {
-    let raw = engine.get_json(handle, "matrix_world")?;
-    let arr = raw
-        .as_array()
-        .filter(|a| a.len() == 16)
-        .ok_or_else(|| ShimError::invalid("invalid object matrix_world"))?;
-    let mut cols = [0.0_f64; 16];
-    for (slot, item) in cols.iter_mut().zip(arr) {
-        *slot = item
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| ShimError::invalid("non-finite object matrix_world"))?;
-    }
-    Ok(glam::DMat4::from_cols_array(&cols))
-}
-
-fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static str> {
-    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
-    use std::collections::{HashMap, HashSet};
-
-    let active = targets
-        .active
-        .or_else(|| engine.active_object())
-        .ok_or_else(|| ShimError::invalid("object.join: no active mesh object to join into"))?;
-    let active_val = engine.value(active)?;
-    if active_val.int("type") != 1 {
-        return Err(ShimError::invalid(
-            "object.join: active object is not a mesh",
-        ));
-    }
-    let active_mesh_handle = engine
-        .ptr(active, "data")?
-        .ok_or_else(|| ShimError::invalid("object.join: active object has no mesh data"))?;
-
-    // If selected_objects was explicitly provided in context override, use it;
-    // otherwise use the scene's current selected objects (even if only `object` /
-    // `active_object` was overridden, matching Blender's temp_override).
-    let selected_raw = if targets.explicit_selected {
-        targets.selected(engine)?
-    } else {
-        engine.selected_objects()?
+fn duplicate(
+    engine: &mut NativeEngine,
+    kwargs: &Map<String, Value>,
+    targets: &Targets,
+) -> Rna<&'static str> {
+    let linked = match kwargs.get("linked") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(ShimError::value("'linked' expects a boolean")),
     };
-
-    let mut mesh_objects: Vec<Handle> = Vec::new();
-    let mut seen_objs: HashSet<Handle> = HashSet::new();
-    // Ensure active is first if it is in the selected set or if selected_objects was overridden
-    // without active, matching Blender: active must be selected (or explicit active_object).
-    let mut selected_meshes: Vec<Handle> = Vec::new();
-    for obj in selected_raw {
-        if seen_objs.insert(obj)
-            && engine.value(obj).is_ok_and(|v| v.int("type") == 1)
-            && engine.ptr(obj, "data")?.is_some()
-        {
-            selected_meshes.push(obj);
-        }
-    }
-    if selected_meshes.is_empty() {
+    let objects = targets.selected(engine)?;
+    if objects.is_empty() {
         return Ok("CANCELLED");
     }
-    if !selected_meshes.contains(&active) {
-        if targets.active.is_some() {
-            mesh_objects.push(active);
-        } else {
-            return Ok("CANCELLED");
-        }
+    let previous = if targets.explicit_selected || targets.override_active.is_some() {
+        Some((engine.selected_objects()?, engine.active_object()))
     } else {
-        mesh_objects.push(active);
-    }
-    for obj in selected_meshes {
-        if obj != active {
-            mesh_objects.push(obj);
-        }
-    }
-    if mesh_objects.len() == 1 {
-        return Ok("FINISHED");
-    }
-
-    let active_world = object_world_dmat4(engine, active)?;
-    let det = active_world.determinant();
-    if !det.is_finite() || det.abs() <= 1e-30 {
-        return Err(ShimError::value(
-            "object.join: active object transform is not invertible",
-        ));
-    }
-    let active_inv = active_world.inverse();
-
-    #[derive(Clone)]
-    enum AttrData {
-        Floats(Vec<f32>),
-        Ints(Vec<i32>),
-    }
-
-    struct SourceAttr {
-        name: String,
-        domain: MeshAttributeDomain,
-        ty: MeshAttributeType,
-        data: AttrData,
-    }
-
-    struct SourceSnapshot {
-        object: Handle,
-        rel: glam::DMat4,
-        mesh: ba_blend::mesh::Mesh,
-        materials: Vec<Option<Handle>>,
-        uv_layers: Vec<(String, Vec<[f32; 2]>)>,
-        attrs: Vec<SourceAttr>,
-    }
-
-    let active_mesh_val = engine.value(active_mesh_handle)?;
-    let active_uv_attr = active_mesh_val.string("active_uv_map_attribute").to_owned();
-    let default_uv_attr = active_mesh_val.string("default_uv_map_attribute").to_owned();
-    let active_color_attr = active_mesh_val.string("active_color_attribute").to_owned();
-    let default_color_attr = active_mesh_val.string("default_color_attribute").to_owned();
-
-    let mut snapshots: Vec<SourceSnapshot> = Vec::with_capacity(mesh_objects.len());
-    for &obj in &mesh_objects {
-        let world = object_world_dmat4(engine, obj)?;
-        let rel = if obj == active {
-            glam::DMat4::IDENTITY
-        } else {
-            active_inv * world
-        };
-        let mesh = engine.mesh_read(obj)?;
-        let materials = engine.material_slots(obj)?;
-        let uv_layers: Vec<(String, Vec<[f32; 2]>)> = mesh
-            .uv_maps
-            .iter()
-            .map(|u| (u.name.clone(), u.values.as_ref().to_vec()))
-            .collect();
-        let uv_names: HashSet<&str> = uv_layers.iter().map(|(n, _)| n.as_str()).collect();
-        let mut attrs = Vec::new();
-        for info in engine.mesh_attributes(obj)? {
-            let name = info.name.as_str();
-            if name.starts_with('.')
-                || matches!(
-                    name,
-                    "position" | "material_index" | "sharp_face" | "sharp_edge"
-                )
-                || uv_names.contains(name)
-            {
-                continue;
-            }
-            let Some(domain) = MeshAttributeDomain::from_name(info.domain) else {
-                continue;
-            };
-            let Some(ty) = MeshAttributeType::from_name(info.data_type) else {
-                continue;
-            };
-            let coll = format!("attributes.{name}");
-            let data = match ty {
-                MeshAttributeType::Int | MeshAttributeType::Bool => {
-                    AttrData::Ints(engine.foreach_get_ints(obj, &coll, "value", 1)?)
-                }
-                MeshAttributeType::Float => {
-                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", 1)?)
-                }
-                MeshAttributeType::Float2 => {
-                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "vector", 2)?)
-                }
-                MeshAttributeType::FloatVector => {
-                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "vector", 3)?)
-                }
-                MeshAttributeType::Quaternion => {
-                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", 4)?)
-                }
-                MeshAttributeType::FloatColor | MeshAttributeType::ByteColor => {
-                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "color", 4)?)
-                }
-            };
-            attrs.push(SourceAttr {
-                name: info.name,
-                domain,
-                ty,
-                data,
-            });
-        }
-        snapshots.push(SourceSnapshot {
-            object: obj,
-            rel,
-            mesh,
-            materials,
-            uv_layers,
-            attrs,
-        });
-    }
-
-    // Merge materials (preserve active's slots first, deduplicate joined materials).
-    let mut merged_materials: Vec<Option<Handle>> = snapshots[0].materials.clone();
-    let mut slot_remaps: Vec<Vec<i32>> = Vec::with_capacity(snapshots.len());
-    for (idx, snap) in snapshots.iter().enumerate() {
-        if idx == 0 {
-            slot_remaps.push((0..snap.materials.len() as i32).collect());
-            continue;
-        }
-        let mut remap = Vec::with_capacity(snap.materials.len());
-        for &mat_opt in &snap.materials {
-            if let Some(existing) = merged_materials.iter().position(|&m| m == mat_opt) {
-                remap.push(existing as i32);
-            } else {
-                let slot = merged_materials.len() as i32;
-                merged_materials.push(mat_opt);
-                remap.push(slot);
-            }
-        }
-        slot_remaps.push(remap);
-    }
-
-    // Merge geometry: positions, edges, polygons, corners, sharp flags, material_indices.
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut edges: Vec<[i32; 2]> = Vec::new();
-    let mut sharp_edge: Vec<bool> = Vec::new();
-    let mut corner_verts: Vec<i32> = Vec::new();
-    let mut face_offsets: Vec<i32> = Vec::new();
-    let mut material_indices: Vec<i32> = Vec::new();
-    let mut sharp_face: Vec<bool> = Vec::new();
-    let any_sharp_edge = snapshots.iter().any(|s| !s.mesh.sharp_edge.is_empty());
-    let any_sharp_face = snapshots.iter().any(|s| !s.mesh.sharp_face.is_empty());
-    let any_materials = !merged_materials.is_empty();
-
-    for (snap_idx, snap) in snapshots.iter().enumerate() {
-        let v_offset = i32::try_from(positions.len())
-            .map_err(|_| ShimError::range("object.join: too many vertices"))?;
-        for &p in &snap.mesh.positions {
-            let world_p = snap
-                .rel
-                .transform_point3(glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
-            positions.push([world_p.x as f32, world_p.y as f32, world_p.z as f32]);
-        }
-        for &[a, b] in &snap.mesh.edges {
-            edges.push([a + v_offset, b + v_offset]);
-        }
-        if any_sharp_edge {
-            if snap.mesh.sharp_edge.len() == snap.mesh.edges.len() {
-                sharp_edge.extend_from_slice(&snap.mesh.sharp_edge);
-            } else {
-                sharp_edge.resize(sharp_edge.len() + snap.mesh.edges.len(), false);
-            }
-        }
-        let nfaces = snap.mesh.face_count();
-        for face in 0..nfaces {
-            if face_offsets.is_empty() {
-                face_offsets.push(0);
-            }
-            let start = snap.mesh.face_offsets[face] as usize;
-            let end = snap.mesh.face_offsets[face + 1] as usize;
-            for &v in &snap.mesh.corner_verts[start..end] {
-                corner_verts.push(v + v_offset);
-            }
-            face_offsets.push(
-                i32::try_from(corner_verts.len())
-                    .map_err(|_| ShimError::range("object.join: too many corners"))?,
-            );
-            if any_materials {
-                let raw_mat = snap.mesh.material_indices.get(face).copied().unwrap_or(0);
-                let remapped = slot_remaps[snap_idx]
-                    .get(raw_mat.max(0) as usize)
-                    .copied()
-                    .unwrap_or(0);
-                material_indices.push(remapped);
-            }
-            if any_sharp_face {
-                sharp_face.push(snap.mesh.sharp_face.get(face).copied().unwrap_or(false));
-            }
-        }
-    }
-
-    // Collect union of UV layer names in order (active's first).
-    let mut uv_order: Vec<String> = Vec::new();
-    let mut uv_seen: HashSet<String> = HashSet::new();
-    for snap in &snapshots {
-        for (name, _) in &snap.uv_layers {
-            if uv_seen.insert(name.clone()) {
-                uv_order.push(name.clone());
-            }
-        }
-    }
-    let merged_uvs: Vec<(String, Vec<f32>)> = uv_order
-        .iter()
-        .map(|name| {
-            let mut flat = Vec::with_capacity(corner_verts.len() * 2);
-            for snap in &snapshots {
-                let ncorners = snap.mesh.corner_verts.len();
-                if let Some((_, vals)) = snap.uv_layers.iter().find(|(n, _)| n == name)
-                    && vals.len() == ncorners
-                {
-                    for &[u, v] in vals {
-                        flat.push(u);
-                        flat.push(v);
-                    }
-                } else {
-                    flat.resize(flat.len() + ncorners * 2, 0.0);
-                }
-            }
-            (name.clone(), flat)
-        })
-        .collect();
-
-    // Collect union of custom & color attributes by name (active's first).
-    let mut attr_order: Vec<(String, MeshAttributeDomain, MeshAttributeType)> = Vec::new();
-    let mut attr_index: HashMap<String, usize> = HashMap::new();
-    for snap in &snapshots {
-        for a in &snap.attrs {
-            if !attr_index.contains_key(&a.name) {
-                attr_index.insert(a.name.clone(), attr_order.len());
-                attr_order.push((a.name.clone(), a.domain, a.ty));
-            }
-        }
-    }
-
-    // Apply merged materials to active mesh BEFORE mesh_replace so material_indices validate cleanly.
-    if any_materials {
-        engine.clear_materials(active_mesh_handle)?;
-        for mat in merged_materials.iter().flatten() {
-            engine.append_material(active_mesh_handle, *mat)?;
-        }
-    }
-
-    // Replace geometry on active's mesh datablock.
-    let geometry = MeshGeometry {
-        positions,
-        edges,
-        corner_verts,
-        face_offsets,
-        uvs: Vec::new(),
-        material_indices,
-        sharp_face,
-        sharp_edge,
+        None
     };
-    engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?;
-
-    // Write merged UV layers.
-    for (name, flat) in &merged_uvs {
-        engine.mesh_attribute_set(
-            active_mesh_handle,
-            name,
-            MeshAttributeDomain::Corner,
-            MeshAttributeType::Float2,
-            MeshAttributeValues::Floats(flat),
-        )?;
-    }
-    if !active_uv_attr.is_empty() && uv_seen.contains(&active_uv_attr) {
-        let _ = engine.set_json(active_mesh_handle, "active_uv_map_attribute", json!(active_uv_attr));
-    }
-    if !default_uv_attr.is_empty() && uv_seen.contains(&default_uv_attr) {
-        let _ = engine.set_json(active_mesh_handle, "default_uv_map_attribute", json!(default_uv_attr));
-    }
-
-    // Write merged color & custom attributes across all domains.
-    for (name, domain, ty) in &attr_order {
-        let width = ty.width();
-        let count_of = |snap: &SourceSnapshot| match domain {
-            MeshAttributeDomain::Point => snap.mesh.positions.len(),
-            MeshAttributeDomain::Edge => snap.mesh.edges.len(),
-            MeshAttributeDomain::Face => snap.mesh.face_count(),
-            MeshAttributeDomain::Corner => snap.mesh.corner_verts.len(),
-        };
-        match ty {
-            MeshAttributeType::Int | MeshAttributeType::Bool => {
-                let mut merged = Vec::new();
-                for snap in &snapshots {
-                    let n = count_of(snap);
-                    if let Some(src) = snap.attrs.iter().find(|a| a.name == *name && a.domain == *domain) {
-                        match &src.data {
-                            AttrData::Ints(vals) if vals.len() == n => merged.extend_from_slice(vals),
-                            AttrData::Floats(vals) if vals.len() == n => {
-                                merged.extend(vals.iter().map(|&f| f as i32));
-                            }
-                            _ => merged.resize(merged.len() + n, 0),
-                        }
-                    } else {
-                        merged.resize(merged.len() + n, 0);
-                    }
-                }
-                engine.mesh_attribute_set(
-                    active_mesh_handle,
-                    name,
-                    *domain,
-                    *ty,
-                    MeshAttributeValues::Ints(&merged),
-                )?;
-            }
-            _ => {
-                let mut merged = Vec::new();
-                for snap in &snapshots {
-                    let n = count_of(snap) * width;
-                    if let Some(src) = snap.attrs.iter().find(|a| a.name == *name && a.domain == *domain) {
-                        match &src.data {
-                            AttrData::Floats(vals) if vals.len() == n => {
-                                merged.extend_from_slice(vals);
-                            }
-                            AttrData::Ints(vals) if vals.len() == n => {
-                                merged.extend(vals.iter().map(|&v| v as f32));
-                            }
-                            _ => merged.resize(merged.len() + n, 0.0),
-                        }
-                    } else {
-                        merged.resize(merged.len() + n, 0.0);
-                    }
-                }
-                engine.mesh_attribute_set(
-                    active_mesh_handle,
-                    name,
-                    *domain,
-                    *ty,
-                    MeshAttributeValues::Floats(&merged),
-                )?;
+    let master = engine.ptr(engine.active_scene()?, "collection")?;
+    let memberships = master
+        .into_iter()
+        .chain(engine.items(Kind::Collection))
+        .filter(|&collection| engine.value(collection).is_ok_and(|value| value.ptr("id.lib") == 0))
+        .map(|collection| Ok((collection, engine.collection_items(collection, "objects")?)))
+        .collect::<Rna<Vec<_>>>()?;
+    let mut copies = std::collections::HashMap::new();
+    let mut data_copies = std::collections::HashMap::new();
+    for &object in &objects {
+        let copy = engine.copy_id(object)?;
+        if !linked && let Some(data) = engine.ptr(object, "data")? {
+            let new_data = match data_copies.entry(data.old()) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(engine.copy_id(data)?),
+            };
+            engine.set_ptr(copy, "data", Some(new_data))?;
+        }
+        for (collection, members) in &memberships {
+            if members.contains(&object) {
+                engine.link_object(*collection, copy)?;
             }
         }
+        copies.insert(object.old(), copy);
     }
-    if !active_color_attr.is_empty() && attr_index.contains_key(&active_color_attr) {
-        let _ = engine.set_json(active_mesh_handle, "active_color_attribute", json!(active_color_attr));
+    for &object in &objects {
+        if let Some(parent) = engine.ptr(object, "parent")?
+            && let Some(&parent) = copies.get(&parent.old())
+        {
+            engine.set_ptr(copies[&object.old()], "parent", Some(parent))?;
+        }
     }
-    if !default_color_attr.is_empty() && attr_index.contains_key(&default_color_attr) {
-        let _ = engine.set_json(active_mesh_handle, "default_color_attribute", json!(default_color_attr));
+    if let Some((selected, active)) = previous {
+        engine.select(&selected, active)?;
+    } else {
+        let active = targets.active(engine).and_then(|object| copies.get(&object.old())).copied();
+        let selected: Vec<_> = objects.iter().map(|object| copies[&object.old()]).collect();
+        engine.select(&selected, active)?;
     }
-
-    // Remove consumed non-active source objects and leave active selected.
-    let consumed: Vec<Handle> = snapshots[1..].iter().map(|s| s.object).collect();
-    delete(engine, &consumed)?;
-    engine.select(&[active], Some(active))?;
     Ok("FINISHED")
+}
+
+fn extension_poll(op: &Op, run: &Run<'_>, targets: &Targets) -> bool {
+    let mode = targets.active(run.engine).map_or("OBJECT", |active| run.object_mode(active));
+    (op.poll)(run.engine, targets, mode)
 }
 
 /// Run one operator on a staged document: an operator that fails leaves nothing of itself.
 fn execute(
     engine: &mut NativeEngine,
     op: &str,
+    extension: Option<&Op>,
     kwargs: &Map<String, Value>,
     targets: &Targets,
     warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
+    if let Some(extension) = extension {
+        return (extension.run)(engine, kwargs, targets, warnings);
+    }
     const FILL: &[&str] = &["NOTHING", "NGON", "TRIFAN"];
     if op.starts_with("mesh.primitive_") {
         let placement = Placement::of(kwargs)?;
@@ -1437,10 +1219,27 @@ fn execute(
         if !calc_uvs {
             warnings.push("the new mesh has no UV map (calc_uvs is false)".into());
         }
+        // In edit mode the shape joins the edited mesh instead of making an object.
+        let editing = targets.active(engine).is_some_and(|object| {
+            engine.value(object).is_ok_and(|v| v.int("type") == 1 && v.int("mode") == 1)
+        });
+        if editing {
+            return mesh_edit::add_edit_primitive(engine, targets, shape, &placement, calc_uvs);
+        }
         add_mesh(engine, name, shape, &placement, calc_uvs)?;
         return Ok("FINISHED");
     }
     match op {
+        "object.text_add" => {
+            let placement = Placement::of(kwargs)?;
+            let size = number(kwargs, "size", 1., 0., SIZE_MAX)?;
+            let curve = engine.legacy_curve_new("Text", "FONT")?;
+            engine.set_json(curve, "size", json!(size))?;
+            let object = add_object(engine, "Text", Some(curve), &placement)?;
+            if placement.enter_editmode {
+                engine.set_i32(object, "mode", 1)?;
+            }
+        }
         "object.empty_add" => {
             let placement = Placement::of(kwargs)?;
             choice(kwargs, "type", "PLAIN_AXES", &["PLAIN_AXES"]).map_err(|_| {
@@ -1449,22 +1248,6 @@ fn execute(
             let size = number(kwargs, "radius", 1., 0.0001, 1000.)?;
             let object = add_object(engine, "Empty", None, &placement)?;
             engine.set_json(object, "empty_display_size", json!(size))?;
-        }
-        "object.armature_add" => {
-            let placement = Placement::of(kwargs)?;
-            let _radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
-            let arm = engine.create(Kind::Armature, "Armature")?;
-            engine.create_bone(arm, "Bone", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)?;
-            let ob = add_object(engine, "Armature", Some(arm), &placement)?;
-            let _ = engine.ensure_object_pose(ob)?;
-            if kwargs.get("enter_editmode") == Some(&Value::Bool(true)) {
-                // Caller mode map will also track if mode_set is used; single bone is ready.
-            }
-        }
-        "object.camera_add" => {
-            let placement = Placement::of(kwargs)?;
-            let camera = engine.create(Kind::Camera, "Camera")?;
-            add_object(engine, "Camera", Some(camera), &placement)?;
         }
         "object.volume_import" => {
             let placement = Placement::of(kwargs)?;
@@ -1520,6 +1303,16 @@ fn execute(
             if tiled {
                 engine.set_str(img, "source", "TILED")?;
             }
+        }
+        "cachefile.open" => {
+            let path = kwargs.get("filepath").and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| ShimError::value("No filepath given"))?;
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            engine.transaction(|engine| {
+                let handle = engine.create(Kind::CacheFile, name)?;
+                engine.set_json(handle, "filepath", json!(path))
+            })?;
         }
         "file.make_paths_relative" => {
             let blend_path = engine.file_path();
@@ -1636,23 +1429,6 @@ fn execute(
             let do_rec = kwargs.get("do_recursive").and_then(Value::as_bool).unwrap_or(false);
             engine.orphans_purge(do_local, do_linked, do_rec)?;
         }
-        "object.light_add" => {
-            let placement = Placement::of(kwargs)?;
-            let kind = choice(kwargs, "type", "POINT", &["POINT", "SUN", "SPOT", "AREA"])?;
-            let radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
-            let name = match kind {
-                "SUN" => "Sun",
-                "SPOT" => "Spot",
-                "AREA" => "Area",
-                _ => "Point",
-            };
-            let light = engine.create(Kind::Light, name)?;
-            engine.set_json(light, "type", json!(kind))?;
-            if kwargs.contains_key("radius") {
-                engine.set_json(light, "shadow_soft_size", json!(radius))?;
-            }
-            add_object(engine, name, Some(light), &placement)?;
-        }
         "object.select_all" => {
             let action = choice(
                 kwargs,
@@ -1675,44 +1451,34 @@ fn execute(
             let active = engine.active_object();
             engine.select(&next, active)?;
         }
+        "object.transform_apply" => {
+            let flag = |key, default| match kwargs.get(key) {
+                None => Ok(default),
+                Some(Value::Bool(value)) => Ok(*value),
+                _ => Err(ShimError::value(format!("'{key}' expects a boolean"))),
+            };
+            let (location, rotation, scale) = (flag("location", true)?, flag("rotation", true)?, flag("scale", true)?);
+            let _ = flag("properties", true)?;
+            let flip = flag("corrective_flip_normals", true)?;
+            let isolate = flag("isolate_users", false)?;
+            if !location && !rotation && !scale { return Ok("CANCELLED"); }
+            let mut changed = false;
+            for object in targets.selected(engine)? {
+                let kind = engine.value(object)?.int("type");
+                if kind == 0 { continue; }
+                if kind != 1 { return Err(ShimError::unsupported("transform_apply is implemented for mesh objects")); }
+                engine.apply_mesh_object_transform(object, location, rotation, scale, flip, isolate)?;
+                changed = true;
+            }
+            if !changed { return Ok("CANCELLED"); }
+        }
+        "object.duplicate" => return duplicate(engine, kwargs, targets),
         "object.delete" => {
             let doomed = targets.selected(engine)?;
             if doomed.is_empty() {
                 return Ok("CANCELLED");
             }
             delete(engine, &doomed)?;
-        }
-        "object.join" => {
-            return join_objects(engine, targets);
-        }
-        "object.shade_smooth" | "object.shade_flat" => {
-            let smooth = op == "object.shade_smooth";
-            let mut any = false;
-            for object in targets.selected(engine)? {
-                let (is_mesh, faces) = {
-                    let value = engine.value(object)?;
-                    let is_mesh = value.int("type") == 1;
-                    let faces = if is_mesh {
-                        engine.mesh_read(object)?.face_count()
-                    } else {
-                        0
-                    };
-                    (is_mesh, faces)
-                };
-                if is_mesh && faces > 0 {
-                    // By handle: a linked object may share the name.
-                    engine.foreach_set_ints(
-                        object,
-                        "polygons",
-                        "use_smooth",
-                        &vec![i32::from(smooth); faces],
-                    )?;
-                }
-                any |= is_mesh;
-            }
-            if !any {
-                return Ok("CANCELLED");
-            }
         }
         other => {
             return Err(ShimError::unsupported(format!(
@@ -1754,18 +1520,45 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             return Err(HostValue::Interrupt);
         }
         let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
-        let keys = spec(&op);
+        let registered = spec(&op);
         let host_io = super::host_io::binding(&op);
+        let library_targets = (op == "object.make_override_library").then(|| {
+            let targets = Targets::of(run, &overrides).ok()?;
+            let active = targets.active(run.engine)?;
+            let selected = targets.selected(run.engine).ok()?;
+            (run.object_mode(active) == "OBJECT" && selected.contains(&active)
+                && crate::handlers::asset_operators::object_make_override_poll(run.engine, Some(active)))
+                .then_some((active, selected))
+        }).flatten();
+        let export_targets = matches!(op.as_str(), "uv.export_layout" | "export_anim.bvh")
+            .then(|| Targets::of(run, &overrides).ok()).flatten();
+        let export_active = export_targets.as_ref().and_then(|t| t.active(run.engine));
+        let host_context_available = match op.as_str() {
+            "object.make_override_library" => library_targets.is_some(),
+            "uv.export_layout" => crate::native_assets_ops::uv_layout::poll(run.engine, export_active),
+            "export_anim.bvh" => crate::native_assets_ops::bvh::poll(run.engine, export_active),
+            _ => true,
+        };
         // A poll answers; it does not throw for an operator this run cannot call.
         if poll {
-            let served = keys.is_some() || host_io.is_some_and(|binding| binding.bound.is_some());
-            return Ok(HostValue::Bool(refusal.is_none() && served));
+            let served = refusal.is_none()
+                && host_context_available
+                && match registered {
+                    Some((_, extension)) => Targets::of(run, &overrides).is_ok_and(|targets| {
+                        extension.is_none_or(|entry| extension_poll(entry, run, &targets))
+                    }),
+                    None => host_io.is_some_and(|binding| binding.bound.is_some()),
+                };
+            return Ok(HostValue::Bool(served));
         }
         if let Some(error) = refusal {
             return Err(refused(run, error));
         }
         // An operator whose body is the session's file reader or writer.
         if let Some(binding) = host_io {
+            if !host_context_available {
+                return Err(thrown(&ShimError::invalid(format!("{name}: poll() failed, context is incorrect"))));
+            }
             let Some(entry) = binding.bound else {
                 return Err(thrown(&ShimError::unsupported(binding.unavailable())));
             };
@@ -1788,7 +1581,12 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                     _ => v.clone(),
                 }
             }
-            let resolved_overrides = if overrides.is_empty() {
+            let resolved_overrides = if let Some((active, selected)) = library_targets {
+                json!({
+                    "active": active.old().to_string(),
+                    "selected": selected.into_iter().map(|object| object.old().to_string()).collect::<Vec<_>>(),
+                })
+            } else if overrides.is_empty() {
                 Value::Null
             } else {
                 Value::Object(
@@ -1804,6 +1602,8 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 files: run.commands.files(),
                 kwargs: &kwargs,
                 overrides: resolved_overrides,
+                active_object: export_active,
+                selected_objects: export_targets.and_then(|t| t.selected),
             });
             run.stats.record(&name, &result, None, started);
             return match result {
@@ -1815,33 +1615,45 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 Err(error) => Err(super::rna::command_thrown(&name, &error)),
             };
         }
-        let Some(keys) = keys else {
-            let error = ShimError::unsupported(format!(
-                "{name} is not available: this engine runs the mesh primitives, object.select_all, object.delete, object.shade_smooth/shade_flat, object.empty_add, object.camera_add and object.light_add natively, and the operators of the bl_ops module; use D, C or a ba command for the rest"
-            ));
-            return Err(thrown(&error));
+        let Some((keys, extension)) = registered else {
+            let message = if op.starts_with("fluid.") {
+                format!("{name} is not available: the legacy MANTAFLOW solver is not supported")
+            } else {
+                format!("Operator not found: {name} is not available")
+            };
+            return Err(refused(run, CommandError::new(ErrorCode::NotFound, message)));
         };
-        let adds = op.starts_with("mesh.primitive_") || op.ends_with("_add");
+        let adds = accepts_placement(&op);
         if let Some(unknown) = kwargs.keys().find(|key| {
             !keys.contains(&key.as_str()) && !(adds && PLACEMENT.contains(&key.as_str()))
         }) {
-            let error =
-                ShimError::invalid(format!("{name}: Unknown operator argument '{unknown}'"));
-            return Err(thrown(&error));
+            let message = format!(
+                "{name}: Unknown operator argument '{unknown}' (unexpected keyword argument)"
+            );
+            return Err(HostValue::Error(Box::new(
+                HostError::named("TypeError", message).with_field("code", ba_core::dom::RNA_TYPE),
+            )));
         }
         let targets = match Targets::of(run, &overrides) {
             Ok(targets) => targets,
-            Err(mut error) => {
-                error.message = format!("{name}: {}", error.message);
-                return Err(thrown(&error));
+            Err(error) => {
+                let message = error.message
+                    .strip_prefix("context override '")
+                    .and_then(|s| s.split_once("': "))
+                    .map_or_else(|| error.message.clone(), |(key, why)| format!("context_override.{key}: {why}"));
+                return Err(refused(run, CommandError::new(ErrorCode::ValidationError, format!("{name}: {message}"))));
             }
         };
+        if extension.is_some_and(|entry| !extension_poll(entry, run, &targets)) {
+            return Err(thrown(&ShimError::invalid(format!(
+                "{name}: poll() failed, context is incorrect"
+            ))));
+        }
         if op == "object.mode_set" {
             let started = Instant::now();
             let step = (|| -> Rna<&'static str> {
                 let target = targets
-                    .active
-                    .or_else(|| run.engine.active_object())
+                    .active(run.engine)
                     .ok_or_else(|| ShimError::invalid("context has no active object"))?;
                 let requested = choice(
                     &kwargs,
@@ -1871,7 +1683,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 let ok = match next {
                     "OBJECT" => true,
                     "POSE" => ob_type == 25,
-                    "EDIT" => matches!(ob_type, 1 | 2 | 3 | 4 | 5 | 22 | 25),
+                    "EDIT" => matches!(ob_type, 1 | 2 | 3 | 4 | 5 | 22 | 25 | 30),
                     "SCULPT" | "VERTEX_PAINT" | "WEIGHT_PAINT" | "TEXTURE_PAINT" => ob_type == 1,
                     _ => false,
                 };
@@ -1911,6 +1723,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 }
                 for ob in affected {
                     if run.engine.value(ob).is_ok_and(|v| v.ptr("id.lib") == 0) {
+                        if next != "EDIT" && run.object_mode(ob) == "EDIT"
+                            && run.engine.value(ob).is_ok_and(|v| v.int("type") == 1)
+                        {
+                            run.engine.mesh_finish_edit_uv_selection(ob)?;
+                        }
                         let _ = run.engine.set_i32(ob, "mode", mode_bits);
                     }
                     if next == "OBJECT" {
@@ -1939,7 +1756,9 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         let mut warnings = Vec::new();
         let result = run
             .engine
-            .transaction(|engine| execute(engine, &op, &kwargs, &targets, &mut warnings))
+            .transaction(|engine| {
+                execute(engine, &op, extension, &kwargs, &targets, &mut warnings)
+            })
             .map_err(|mut error| {
                 error.message = format!("{name}: {}", error.message);
                 error

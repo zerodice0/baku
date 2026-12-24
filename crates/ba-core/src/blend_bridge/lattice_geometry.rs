@@ -12,6 +12,7 @@ use ba_blend::{
     scene::{ModifierSummary, Object},
 };
 use glam::{Mat3, Mat4, Vec3, Vec4};
+use crate::dom::render::grease_pencil::influence::Curve;
 
 const OB_LATTICE: i64 = 22;
 const LATTICE_INVERT_VGROUP: i64 = 1;
@@ -169,11 +170,8 @@ pub(in crate::blend_bridge) fn posed(
         }
         _ => return None,
     };
-    let hooks = Hooks {
-        rig,
-        pose,
-        world: lattice_world,
-    };
+    let resolve=|target,subtarget:&str| posed_hook_target(rig,pose,target,subtarget);
+    let hooks = Hooks { resolve:&resolve, world:lattice_world };
     *positions = deform(
         file,
         owner,
@@ -187,9 +185,11 @@ pub(in crate::blend_bridge) fn posed(
     Some(())
 }
 
+fn posed_hook_target(rig:u64,pose:&Pose,target:u64,bone:&str)->Option<Mat4> {
+    (rig==target).then(||pose.bones.get(bone).map_or(pose.world,|(m,_)|pose.world**m))
+}
 struct Hooks<'a> {
-    rig: u64,
-    pose: &'a Pose,
+    resolve: &'a dyn Fn(u64,&str)->Option<Mat4>,
     /// World matrix of the lattice object.
     world: Mat4,
 }
@@ -227,9 +227,6 @@ impl Hooks<'_> {
             if target == 0 {
                 continue;
             }
-            if target != self.rig {
-                return None;
-            }
             let flag = modifier.int("flag");
             let falloff_type = modifier.int("falloff_type");
             let force = modifier.float("force");
@@ -249,16 +246,13 @@ impl Hooks<'_> {
             }
             let falloff_sq = falloff * falloff;
             let use_falloff = falloff_sq != 0.0;
-            if use_falloff && falloff_type == HOOK_FALLOFF_CURVE {
-                return None;
-            }
+            let curve=if use_falloff&&falloff_type==HOOK_FALLOFF_CURVE {
+                Some(modifier.follow("curfalloff").and_then(Curve::read)?)
+            }else{None};
             let uniform = (flag & MOD_HOOK_UNIFORM_SPACE != 0).then(|| Mat3::from_mat4(parentinv));
             let center = uniform.map_or(cent, |m| m * cent);
             let subtarget = modifier.string("subtarget");
-            let target_world = match self.pose.bones.get(subtarget) {
-                Some((bone, _)) if !subtarget.is_empty() => self.pose.world * *bone,
-                _ => self.pose.world,
-            };
+            let target_world = (self.resolve)(target,subtarget)?;
             let matrix = invert(self.world)? * target_world * parentinv;
             if !matrix.is_finite() {
                 return None;
@@ -280,7 +274,9 @@ impl Hooks<'_> {
                 let co = Vec3::from_array(*control.get(j)?);
                 let mut fac = if use_falloff {
                     let len_sq = (center - uniform.map_or(co, |m| m * co)).length_squared();
-                    hook_falloff(falloff_type, falloff, falloff_sq, force, len_sq)
+                    if let Some(c)=&curve {
+                        if len_sq>falloff_sq{0.}else if len_sq<=0.{force}else{force*c.at(1.-len_sq.sqrt()/falloff)}
+                    }else{hook_falloff(falloff_type, falloff, falloff_sq, force, len_sq)}
                 } else {
                     force
                 };
@@ -409,7 +405,7 @@ fn vertex_weights(lattice: Value<'_>, points: usize) -> Option<Vec<Vec<(i64, f32
     (out.len() == points).then_some(out)
 }
 
-fn hook_falloff(falloff_type: i64, falloff: f32, falloff_sq: f32, force: f32, len_sq: f32) -> f32 {
+pub(crate) fn hook_falloff(falloff_type: i64, falloff: f32, falloff_sq: f32, force: f32, len_sq: f32) -> f32 {
     if len_sq > falloff_sq {
         return 0.0;
     }
@@ -476,11 +472,8 @@ pub(super) fn apply_in_stack(
 
     let positions = if let Some(rig) = armature_of(lattice_object) {
         let pose = nodes.poses.get(&rig)?;
-        let hooks = Hooks {
-            rig,
-            pose,
-            world: lattice_world,
-        };
+        let resolve=|target,subtarget:&str|posed_hook_target(rig,pose,target,subtarget);
+        let hooks=Hooks {resolve:&resolve,world:lattice_world};
         deform_with_owner_world(
             file,
             value,
@@ -600,6 +593,23 @@ fn deform(
     )
 }
 
+/// Use the same SDNA cage interpolation for Grease Pencil point geometry.
+pub(crate) fn grease_pencil_lattice(
+    modifier: Value<'_>,
+    target_world: Mat4,
+    cage_world: Mat4,
+    points: Vec<[f32; 3]>,
+    resolve: &dyn Fn(u64,&str)->Option<Mat4>,
+) -> Option<Vec<[f32; 3]>> {
+    let cage = modifier.follow("object")?;
+    if cage.int("type") != OB_LATTICE {
+        return None;
+    }
+    let hooks=Hooks {resolve,world:cage_world};
+    let mesh = Mesh { positions: points, ..Mesh::default() };
+    deform_with_owner_world(modifier.file(),modifier,cage,&mesh,&mesh.positions,target_world,cage_world,Some(&hooks))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deform_with_owner_world(
     file: &Blend<'_>,
@@ -625,7 +635,6 @@ fn deform_with_owner_world(
     if lattice.ptr("id.lib") != 0
         || lattice.ptr("adt") != 0
         || lattice.ptr("editlatt") != 0
-        || !lattice.string("vgroup").is_empty()
     {
         return None;
     }
@@ -761,6 +770,13 @@ fn deform_with_owner_world(
     }
     let use_mesh_weights = group_index.is_some();
     let invert = flags & LATTICE_INVERT_VGROUP != 0;
+    let cage_group=lattice.string("vgroup");
+    let cage_weights=if !cage_group.is_empty()&&lattice.ptr("dvert")!=0 {
+        let group=lattice.list("vertex_group_names").position(|v|v.string("name")==cage_group);
+        if let Some(i)=group {
+            Some(vertex_weights(lattice,total_points)?.into_iter().map(|row|row.into_iter().find(|&(g,_)|g==i as i64).map_or(0.,|(_,v)|v)).collect::<Vec<_>>())
+        }else{None}
+    }else{None};
     let grid = LatticeGrid {
         pntsu,
         pntsv,
@@ -776,6 +792,7 @@ fn deform_with_owner_world(
         typew,
         latmat,
         data: &lattice_data,
+        weights:cage_weights.as_deref(),
     };
 
     let mut deformed = Vec::with_capacity(positions.len());
@@ -823,6 +840,7 @@ struct LatticeGrid<'a> {
     typew: i64,
     latmat: Mat4,
     data: &'a [[f32; 3]],
+    weights:Option<&'a[f32]>,
 }
 
 impl LatticeGrid<'_> {
@@ -836,6 +854,7 @@ impl LatticeGrid<'_> {
         let idx_v_max = ((self.pntsv - 1) * self.pntsu) as i64;
         let idx_u_max = (self.pntsu - 1) as i64;
         let mut out = co;
+        let mut influence=0.;
         for (k_w, &tw_value) in tw.iter().enumerate() {
             let ww = wi - 1 + k_w as i64;
             let idx_w = (ww * w_stride).clamp(0, idx_w_max);
@@ -853,8 +872,12 @@ impl LatticeGrid<'_> {
                     out[0] += point[0] * u_weight;
                     out[1] += point[1] * u_weight;
                     out[2] += point[2] * u_weight;
+                    if let Some(weights)=self.weights {influence+=weights[idx]*u_weight;}
                 }
             }
+        }
+        if self.weights.is_some() {
+            out=Vec3::from_array(co).lerp(Vec3::from_array(out),influence).to_array();
         }
         Some(out)
     }

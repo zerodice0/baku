@@ -703,6 +703,12 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
         material_indices: mesh.material_indices.clone(),
         sharp_face: mesh.sharp_face.clone(),
         sharp_edge: new_sharp,
+        crease_edges: if mesh.crease_edges.is_empty() { Vec::new() } else {
+            remap_values(&mesh.crease_edges, MeshDomain::Edge, old, &vertices_orig, &edge_source)?
+        },
+        crease_vertices: if mesh.crease_vertices.is_empty() { Vec::new() } else {
+            remap_values(&mesh.crease_vertices, MeshDomain::Point, old, &vertices_orig, &edge_source)?
+        },
         vertex_groups: mesh.vertex_groups.clone(),
         weights,
         custom_normals,

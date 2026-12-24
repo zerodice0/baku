@@ -74,6 +74,7 @@ fn assert_socket_finite(socket: &ba_blend::material::Socket) {
         | SocketValue::String(_)
         | SocketValue::Image(_)
         | SocketValue::Object(_)
+        | SocketValue::Collection(_)
         | SocketValue::Material(_)
         | SocketValue::Texture(_)
         | SocketValue::Menu(_) => {}

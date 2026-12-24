@@ -10,21 +10,15 @@ use crate::action::Values;
 use anyhow::{Context, bail};
 use ba_blend::{Endian, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 // ChannelDriver.expression is char[256] in Blender DNA.
 const MAX_EXPRESSION_BYTES: usize = 255;
 
 const FCURVE_MUTED: i64 = 1 << 4;
-const FCURVE_MOD_OFF: i64 = 1 << 6;
 const FCURVE_DISABLED: i64 = 1 << 10;
-const FCURVE_INT_VALUES: i64 = 1 << 11;
+const DRIVER_FLAG_USE_SELF: i64 = 1 << 6;
 
-const FMODIFIER_TYPE_GENERATOR: i64 = 1;
-const FMODIFIER_FLAG_DISABLED: i64 = 1 << 0;
-const FMODIFIER_FLAG_MUTED: i64 = 1 << 3;
-const FMODIFIER_FLAG_RANGERESTRICT: i64 = 1 << 4;
-const FMODIFIER_FLAG_USEINFLUENCE: i64 = 1 << 5;
-const FCM_GENERATOR_ADDITIVE: i64 = 1 << 0;
 
 const IDP_INT: i32 = 1;
 const IDP_FLOAT: i32 = 2;
@@ -40,11 +34,54 @@ const DTAR_OPTION_USE_FALLBACK: i64 = 1;
 /// every simple expression; evaluation writes the resulting channel values.
 pub struct Drivers {
     drivers: Vec<Driver>,
+    failed: Vec<DriverFailure>,
     twists: Vec<Twist>,
     /// Animated channels a variable was read from in the file, with the
     /// value read. Blender only writes an animated value that differs from
     /// the stored one, so an equal value leaves the variable as read.
     guards: Vec<((String, i32), f32)>,
+}
+
+struct DriverFailure {
+    path: String,
+    index: i32,
+    warning: String,
+    value: Option<f32>,
+}
+
+#[derive(Clone)]
+pub struct DriverFault {
+    pub signature: u64,
+    pub value: f32,
+    pub warning: String,
+}
+
+pub type DriverFaults = HashMap<u64, DriverFault>;
+
+/// Driver configuration, not its current value or runtime error flags.
+pub fn driver_signature(driver: Value<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    driver.string("expression").hash(&mut hash);
+    driver.int("type").hash(&mut hash);
+    (driver.int("flag") & DRIVER_FLAG_USE_SELF).hash(&mut hash);
+    for variable in driver.list("variables") {
+        variable.bytes().hash(&mut hash);
+        if let Some(targets) = variable.field("targets") {
+            for target in (0..8).map_while(|i| targets.at(i)) {
+                target.string("rna_path").hash(&mut hash);
+            }
+        }
+    }
+    hash.finish()
+}
+
+#[derive(Default)]
+pub struct DriverSamples {
+    pub values: Values,
+    pub warnings: Vec<String>,
+    pub faults: DriverFaults,
+    pub failed_channels: Vec<(String, i32)>,
 }
 
 struct Twist {
@@ -58,11 +95,14 @@ struct Twist {
 struct Driver {
     path: String,
     index: i32,
-    remap: Option<ba_blend::rig::FCurve>,
-    generators: Option<Generators>,
+    remap: ba_blend::rig::FCurve,
     kind: DriverKind,
     vars: Vec<f64>,
     expr: Option<Expr>,
+    diagnostic: Option<String>,
+    source: Option<(u64, u64)>,
+    syntax_error: Option<&'static str>,
+    guards: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,18 +115,37 @@ enum DriverKind {
     Stored(f32),
 }
 
+#[derive(Default)]
+struct Dependencies<'a> {
+    visiting: HashSet<u64>,
+    previous: Option<&'a HashMap<u64, Arc<Values>>>,
+    faults: Option<&'a DriverFaults>,
+}
+
 impl Drivers {
     /// Read the drivers from `owner`'s AnimData. Muted or disabled driver curves
     /// are skipped as Blender does. Unsupported (non-simple) expressions are
     /// rejected rather than executed.
     pub fn read(owner: Value<'_>) -> anyhow::Result<Self> {
-        Self::read_inner(owner, None, &mut HashSet::new())
+        Self::read_inner(owner, None, &mut Dependencies::default())
     }
 
     /// Read the drivers from `owner`'s AnimData, evaluating property, transform,
     /// distance, rotation-difference and context variables at `frame`.
     pub fn read_at(owner: Value<'_>, frame: f32) -> anyhow::Result<Self> {
-        Self::read_inner(owner, Some(frame), &mut HashSet::new())
+        Self::read_inner(owner, Some(frame), &mut Dependencies::default())
+    }
+
+    /// Resolve dependencies with the same previous-frame samples as the owner.
+    pub fn read_at_with_previous(
+        owner: Value<'_>,
+        frame: f32,
+        previous: &HashMap<u64, Arc<Values>>,
+        faults: &DriverFaults,
+    ) -> anyhow::Result<Self> {
+        let mut deps = Dependencies { visiting: HashSet::new(), previous: Some(previous), faults: Some(faults) };
+        deps.visiting.insert(owner.old());
+        Self::read_inner(owner, Some(frame), &mut deps)
     }
 
     /// Yield the `(rna_path, array_index)` pair of every active driver channel.
@@ -99,35 +158,58 @@ impl Drivers {
     fn read_inner(
         owner: Value<'_>,
         frame: Option<f32>,
-        visited: &mut HashSet<u64>,
+        visited: &mut Dependencies<'_>,
     ) -> anyhow::Result<Self> {
         let Some(adt) = owner.follow("adt") else {
             return Ok(Self {
                 drivers: Vec::new(),
+                failed: Vec::new(),
                 twists: Vec::new(),
                 guards: Vec::new(),
             });
         };
         let curves = list_values(adt, "drivers")?;
         let mut drivers = Vec::new();
+        let mut failed = Vec::new();
         let mut twists = Vec::new();
         let mut guards = Vec::new();
         let mut budget = Budget::default();
-        for curve in curves {
+        'channel: for curve in curves {
+            let guard_start = guards.len();
+            let twist_start = twists.len();
             let flags = curve.int("flag");
             if flags & (FCURVE_MUTED | FCURVE_DISABLED) != 0 {
                 continue;
-            }
-            let some_driver = curve.follow("driver");
-            let driver = some_driver.context("driver FCurve is missing its ChannelDriver")?;
-            if driver.ty() != "ChannelDriver" {
-                bail!("driver FCurve references an invalid ChannelDriver");
             }
             let path = field_string(curve, &["rna_path", "rna_path_ptr"]);
             if path.is_empty() {
                 continue;
             }
-            let variables = list_values(driver, "variables")?;
+            let index = i32::try_from(curve.int("array_index")).unwrap_or(0);
+            let driver = curve.follow("driver").filter(|d| d.ty() == "ChannelDriver");
+            let text = driver.map_or("", |d| d.string("expression"));
+            let diagnostic = || format!("driver on '{}' at {path}[{index}]: {text:?}", owner.id_name());
+            let mut fail = |cause: &dyn std::fmt::Display| failed.push(DriverFailure {
+                path: path.clone(), index, warning: format!("{}: {cause}", diagnostic()), value: None,
+            });
+            let Some(driver) = driver else {
+                fail(&"missing or invalid ChannelDriver");
+                continue;
+            };
+            let signature = driver_signature(driver);
+            if let Some(fault) = visited.faults.and_then(|faults| faults.get(&driver.old()))
+                .filter(|fault| fault.signature == signature)
+            {
+                failed.push(DriverFailure { path, index, warning: fault.warning.clone(), value: Some(fault.value) });
+                continue;
+            }
+            let variables = match list_values(driver, "variables") {
+                Ok(variables) => variables,
+                Err(error) => {
+                    fail(&error);
+                    continue;
+                }
+            };
             let mut names = Vec::with_capacity(variables.len() + 1);
             names.push("frame".to_owned());
             let mut vars = Vec::with_capacity(variables.len());
@@ -154,7 +236,7 @@ impl Drivers {
                 }
                 let mut animated = Vec::new();
                 let mut indexed_guard = None;
-                let value = read_variable(
+                let value = match read_variable(
                     variable,
                     owner,
                     frame,
@@ -162,7 +244,15 @@ impl Drivers {
                     &mut animated,
                     &mut indexed_guard,
                     visited,
-                )?;
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        fail(&error);
+                        guards.truncate(guard_start);
+                        twists.truncate(twist_start);
+                        continue 'channel;
+                    }
+                };
                 guards.extend(animated.into_iter().map(|path| ((path, 0), value as f32)));
                 if let Some((gpath, gidx)) = indexed_guard {
                     guards.push(((gpath, gidx), value as f32));
@@ -177,44 +267,45 @@ impl Drivers {
                 4 => DriverKind::Max,
                 _ => DriverKind::Stored(driver.float("curval")),
             };
-            let expression = if matches!(&kind, DriverKind::Python) {
-                let text = driver.string("expression");
-                if text.is_empty() {
-                    None
-                } else {
-                    if text.len() > MAX_EXPRESSION_BYTES {
-                        bail!("driver expression exceeds the supported length");
+            let mut syntax_error = None;
+            let expression = if matches!(kind, DriverKind::Python) && !text.is_empty() {
+                let self_id = (driver.int("flag") & DRIVER_FLAG_USE_SELF != 0).then_some(owner);
+                match compile_expression(text, &names)
+                    .or_else(|_| compile_extended(text, &names, self_id))
+                {
+                    Ok(expr) => Some(expr),
+                    Err(error @ ("expected expression" | "unknown driver variable")) => {
+                        syntax_error = Some(error);
+                        None
                     }
-                    let compiled = compile_expression(text, &names)
-                        .map_err(|message| anyhow::anyhow!("{message}"))
-                        .with_context(|| format!("invalid simple driver expression: {text}"))?;
-                    Some(compiled)
+                    Err(error) => {
+                        fail(&error);
+                        guards.truncate(guard_start);
+                        twists.truncate(twist_start);
+                        continue;
+                    }
                 }
             } else {
                 None
             };
-            let index = i32::try_from(curve.int("array_index")).unwrap_or(0);
-            let generators = Generators::read(curve);
-            let remap = if curve.int("totvert") > 0 {
-                let mut remap =
-                    ba_blend::rig::driver_curve(curve).context("invalid driver remapping curve")?;
-                // evaluate_fcurve_ex rounds an integer curve once, after
-                // its modifiers.
-                if generators.is_some() {
-                    remap.flag &= !(FCURVE_INT_VALUES as i32);
-                }
-                Some(remap)
-            } else {
-                None
+            let Some(remap) = ba_blend::rig::driver_curve(curve) else {
+                fail(&"invalid driver remapping curve");
+                guards.truncate(guard_start);
+                twists.truncate(twist_start);
+                continue;
             };
+            let diagnostic = Some(diagnostic());
             drivers.push(Driver {
-                generators,
                 remap,
                 path,
                 index,
                 kind,
                 vars,
                 expr: expression,
+                diagnostic,
+                source: Some((driver.old(), signature)),
+                syntax_error,
+                guards: guard_start..guards.len(),
             });
         }
         // A driver targeting another driven bone needs a full dependency
@@ -229,16 +320,39 @@ impl Drivers {
             })
             .collect();
         twists.retain(|t| !driven.contains(&t.bone));
-        Ok(Self {
-            drivers,
-            twists,
-            guards,
-        })
+        Ok(Self { drivers, failed, twists, guards })
     }
 
     /// Evaluate all driver channels for `frame` and write them into `values`.
     pub fn evaluate(&self, frame: f32, values: &mut Values) -> anyhow::Result<()> {
         self.evaluate_with_pose(frame, values, None)
+    }
+
+    /// Sample driver channels independently. Blender errors write zero through
+    /// the F-Curve; expressions that require Python stay at their last sample.
+    pub fn evaluate_reported(
+        &self,
+        frame: f32,
+        action: &Values,
+        previous: Option<&Values>,
+    ) -> DriverSamples {
+        let mut sampled = DriverSamples::default();
+        self.sample(frame, action, None, |path, index, value, warning, fault| {
+            let key = (path.to_owned(), index);
+            if let Some(warning) = warning {
+                sampled.warnings.push(warning.to_owned());
+                if value.is_some() {
+                    sampled.failed_channels.push(key.clone());
+                }
+            }
+            if let Some(value) = value.or_else(|| previous?.get(&key).copied()) {
+                sampled.values.insert(key, value);
+            }
+            if let Some((driver, fault)) = fault {
+                sampled.faults.insert(driver, fault);
+            }
+        });
+        sampled
     }
 
     pub(crate) fn needs_pose(&self) -> bool {
@@ -256,17 +370,35 @@ impl Drivers {
         values: &mut Values,
         pose: Option<(&crate::pose::PosePlan, &[crate::armature::Transform])>,
     ) -> anyhow::Result<()> {
-        for (key, read) in &self.guards {
-            anyhow::ensure!(
-                values
-                    .get(key)
-                    .is_none_or(|value| (*value - *read).abs() <= 1e-4 * read.abs().max(1.0)),
-                "driver variable reads the animated pose bone property {}",
-                key.0
-            );
+        let mut sampled = Vec::new();
+        self.sample(frame, values, pose, |path, index, value, warning, _| {
+            if let Some(value) = value {
+                sampled.push(((path.to_owned(), index), value));
+            }
+            if let Some(warning) = warning {
+                eprintln!("warning: {warning}");
+            }
+        });
+        values.extend(sampled);
+        Ok(())
+    }
+
+    fn sample(
+        &self,
+        frame: f32,
+        action: &Values,
+        pose: Option<(&crate::pose::PosePlan, &[crate::armature::Transform])>,
+        mut report: impl FnMut(&str, i32, Option<f32>, Option<&str>, Option<(u64, DriverFault)>),
+    ) {
+        for failure in &self.failed {
+            report(&failure.path, failure.index, failure.value, Some(&failure.warning), None);
         }
         let mut targets = self.twists.iter().peekable();
-        for (index, driver) in self.drivers.iter().enumerate() {
+        'channel: for (index, driver) in self.drivers.iter().enumerate() {
+            let mut fail = |reason: &str| {
+                let warning = driver.diagnostic.as_ref().map(|label| format!("{label}: {reason}"));
+                report(&driver.path, driver.index, None, warning.as_deref(), None);
+            };
             let mut vars = std::borrow::Cow::Borrowed(driver.vars.as_slice());
             while let Some(t) = targets.next_if(|t| t.channel == index) {
                 if let Some((plan, local)) = pose
@@ -274,129 +406,58 @@ impl Drivers {
                     && (!t.constrained_space || plan.unconstrained(i))
                 {
                     let transform = local[i];
-                    let matrix = transform.matrix()?;
-                    let angles = crate::constraints::driver_rotation_channels(
-                        matrix,
-                        transform.rotation_mode,
-                        8 + t.axis as i32,
-                    )?;
-                    vars.to_mut()[t.variable] = f64::from(angles[t.axis]);
+                    let angles = transform.matrix().and_then(|matrix| crate::constraints::driver_rotation_channels(
+                        matrix, transform.rotation_mode, 8 + t.axis as i32,
+                    ));
+                    match angles {
+                        Ok(angles) => vars.to_mut()[t.variable] = f64::from(angles[t.axis]),
+                        Err(error) => {
+                            fail(&error.to_string());
+                            while targets.next_if(|t| t.channel == index).is_some() {}
+                            continue 'channel;
+                        }
+                    }
                 }
             }
-            let input = driver.evaluate(frame, &vars);
-            let value = input;
-            let mut value = if let Some(remap) = &driver.remap {
-                crate::fcurve::evaluate(remap, value)?
-            } else {
-                value
-            };
-            if let Some(generators) = &driver.generators {
-                value = generators.evaluate(input, value);
-            }
-            anyhow::ensure!(value.is_finite(), "nonfinite driver result");
-            values.insert((driver.path.clone(), driver.index), value);
-        }
-        Ok(())
-    }
-}
-
-/// Expanded-polynomial Generator F-Modifiers of a driver curve
-/// (`fcm_generator_evaluate`), applied to the curve value in stack order.
-struct Generators {
-    stack: Vec<Generator>,
-    integer: bool,
-}
-
-struct Generator {
-    coefficients: Vec<f32>,
-    additive: bool,
-    influence: f32,
-}
-
-impl Generators {
-    /// `None` unless every modifier of the curve is an unrestricted
-    /// polynomial Generator; other stacks keep the unmodified curve value.
-    fn read(curve: Value<'_>) -> Option<Self> {
-        if curve.int("flag") & FCURVE_MOD_OFF != 0 {
-            return None;
-        }
-        let mut stack = Vec::new();
-        for modifier in list_values(curve, "modifiers").ok()? {
-            let flag = modifier.int("flag");
-            if modifier.int("type") != FMODIFIER_TYPE_GENERATOR
-                || flag & FMODIFIER_FLAG_RANGERESTRICT != 0
-            {
-                return None;
-            }
-            if flag & (FMODIFIER_FLAG_DISABLED | FMODIFIER_FLAG_MUTED) != 0 {
+            if let Some((key, _)) = self.guards[driver.guards.clone()].iter().find(|(key, read)| {
+                action.get(key).is_some_and(|value| (*value - *read).abs() > 1e-4 * read.abs().max(1.0))
+            }) {
+                fail(&format!("variable reads the animated pose bone property {}", key.0));
                 continue;
             }
-            let data = modifier.follow("data")?;
-            if data.ty() != "FMod_Generator" || data.int("mode") != 0 {
-                return None;
-            }
-            let count = usize::try_from(data.int("arraysize")).ok()?;
-            let raw = data.data("coefficients").unwrap_or_default();
-            if raw.len() < count.checked_mul(4)? {
-                return None;
-            }
-            if data.int("poly_order") == 0 {
-                continue;
-            }
-            let endian = data.header().endian;
-            let coefficients: Vec<f32> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .take(count)
-                .map(|chunk| endian.f32(*chunk))
-                .collect();
-            let influence = if flag & FMODIFIER_FLAG_USEINFLUENCE != 0 {
-                modifier.float("influence")
-            } else {
-                1.0
-            };
-            if !influence.is_finite() || coefficients.iter().any(|c| !c.is_finite()) {
-                return None;
-            }
-            stack.push(Generator {
-                coefficients,
-                additive: data.int("flag") & FCM_GENERATOR_ADDITIVE != 0,
-                influence,
-            });
-        }
-        (!stack.is_empty()).then_some(Self {
-            stack,
-            integer: curve.int("flag") & FCURVE_INT_VALUES != 0,
-        })
-    }
-
-    fn evaluate(&self, evaltime: f32, mut value: f32) -> f32 {
-        for generator in &self.stack {
-            let mut power = 1.0f32;
-            let mut sum = 0.0f32;
-            for (i, coefficient) in generator.coefficients.iter().enumerate() {
-                if i != 0 {
-                    power *= evaltime;
+            let (input, reason) = match (driver.syntax_error, driver.evaluate(frame, &vars)) {
+                (Some(reason), _) => (0.0, Some(reason)),
+                (None, Ok(value)) if value.is_finite() => (value, None),
+                (None, Ok(_)) | (None, Err(EvalError::Math)) => (0.0, Some("division by zero or math domain error")),
+                (None, Err(EvalError::Limit)) => {
+                    fail("expression exceeds evaluator limits");
+                    continue;
                 }
-                sum += coefficient * power;
+            };
+            let seed = if driver.remap.modifiers.iter().any(|m| {
+                m.flag & (1 << 4) != 0 && !(m.range[0] <= input && input <= m.range[1])
+            }) { 0.0 } else { input };
+            match crate::fcurve::evaluate_seeded(&driver.remap, input, seed) {
+                Ok(value) if value.is_finite() => {
+                    let warning = reason.and_then(|reason| driver.diagnostic.as_ref().map(|label| format!("{label}: {reason}")));
+                    let fault = driver.source.zip(warning.as_ref()).map(|((id, signature), warning)| {
+                        (id, DriverFault { signature, value, warning: warning.clone() })
+                    });
+                    report(&driver.path, driver.index, Some(value), warning.as_deref(), fault);
+                }
+                _ => {
+                    fail("invalid F-curve remap");
+                }
             }
-            let next = if generator.additive { value + sum } else { sum };
-            // interpf(next, value, influence)
-            value = generator.influence * next + (1.0 - generator.influence) * value;
         }
-        if self.integer {
-            value = (value + 0.5).floor();
-        }
-        value
     }
 }
 
 impl Driver {
-    fn evaluate(&self, frame: f32, vars: &[f64]) -> f32 {
-        match self.kind {
+    fn evaluate(&self, frame: f32, vars: &[f64]) -> Result<f32, EvalError> {
+        let value = match self.kind {
             DriverKind::Python => match &self.expr {
-                Some(expr) => eval_expression(expr, f64::from(frame), vars),
+                Some(expr) => Evaluator { frame: f64::from(frame), vars }.eval(expr)? as f32,
                 None => 0.0,
             },
             DriverKind::Average => mode_sum(vars, true),
@@ -404,7 +465,8 @@ impl Driver {
             DriverKind::Min => mode_min_max(vars, false),
             DriverKind::Max => mode_min_max(vars, true),
             DriverKind::Stored(value) => value,
-        }
+        };
+        Ok(value)
     }
 }
 
@@ -489,8 +551,6 @@ struct PoseProperties {
     groups: HashMap<String, u64>,
     /// The actions of the ID's animation, each once.
     actions: Vec<(usize, u64)>,
-    /// Properties whose curves a variable has already asked for.
-    guarded: HashSet<Property>,
     /// Properties a driver of the ID writes.
     unsupported: HashSet<Property>,
 }
@@ -1143,7 +1203,7 @@ fn resolve_builtin_rna(id: Value<'_>, path: &str) -> Option<(f64, Option<(String
     }
 }
 
-fn sample_datablock_at(target: Value<'_>, frame: f32, visited: &mut HashSet<u64>) -> Values {
+fn sample_datablock_at(target: Value<'_>, frame: f32, visited: &mut Dependencies<'_>) -> Values {
     let mut out = Values::new();
     let file = target.file();
     if let Some(data) = crate::action::anim_data(target)
@@ -1160,15 +1220,14 @@ fn sample_datablock_at(target: Value<'_>, frame: f32, visited: &mut HashSet<u64>
     if target
         .follow("adt")
         .is_some_and(|adt| adt.ptr("drivers.first") != 0)
-        && visited.insert(target.old())
+        && visited.visiting.insert(target.old())
     {
         if let Ok(drivers) = Drivers::read_inner(target, Some(frame), visited) {
-            let mut driven = out.clone();
-            if drivers.evaluate(frame, &mut driven).is_ok() {
-                out = driven;
-            }
+            let previous = visited.previous.and_then(|p| p.get(&target.old())).map(Arc::as_ref);
+            let driven = drivers.evaluate_reported(frame, &out, previous);
+            out.extend(driven.values);
         }
-        visited.remove(&target.old());
+        visited.visiting.remove(&target.old());
     }
     out
 }
@@ -1196,7 +1255,7 @@ fn resolve_node_tree_value(
     tree_val: Value<'_>,
     rel_path: &str,
     frame: f32,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> Option<f64> {
     let (socket_path, comp) = split_trailing_component(rel_path);
     let (node_name, is_output, selector) =
@@ -1239,7 +1298,7 @@ fn resolve_node_tree_value(
 fn object_local_transform_at(
     ob: Value<'_>,
     frame: f32,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> Option<(crate::armature::Transform, glam::Mat4)> {
     let [w, x, y, z] = ob.floats::<4>("quat");
     let mut t = crate::armature::Transform {
@@ -1281,34 +1340,58 @@ fn object_local_transform_at(
 fn object_world_matrix_at(
     ob: Value<'_>,
     frame: f32,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
     chain: &mut HashSet<u64>,
 ) -> Option<glam::Mat4> {
     if !chain.insert(ob.old()) {
         return None;
     }
-    let (_, local) = object_local_transform_at(ob, frame, visited)?;
-    let out = if let Some(parent) = ob.follow("parent").filter(|p| p.ty() == "Object") {
-        let inv = ob.floats::<16>("parentinv");
-        let with_inv = if inv != [0.0; 16] {
-            glam::Mat4::from_cols_array(&inv) * local
+    let out = (|| {
+        let (trs, local) = object_local_transform_at(ob, frame, visited)?;
+        let parent_space = if let Some(parent) = ob.follow("parent").filter(|p| p.ty() == "Object") {
+            let inv = ob.floats::<16>("parentinv");
+            let world = object_world_matrix_at(parent, frame, visited, chain)?;
+            if inv == [0.0; 16] { world } else { world * glam::Mat4::from_cols_array(&inv) }
         } else {
-            local
+            glam::Mat4::IDENTITY
         };
-        let parent_world = object_world_matrix_at(parent, frame, visited, chain)?;
-        parent_world * with_inv
-    } else {
-        local
-    };
+        let mut world = parent_space * local;
+        if ob.ptr("constraints.first") != 0 {
+            for c in crate::constraints::constraints(ob).ok()? {
+                if c.flags & ((1 << 2) | (1 << 9)) != 0 || c.influence == 0.0 {
+                    continue;
+                }
+                let target = match ob.get(c.target) {
+                    Some(target) if c.subtarget.is_empty() => match c.target_space {
+                        0 => Some(object_world_matrix_at(target, frame, visited, chain)?),
+                        1 => Some(object_local_transform_at(target, frame, visited)?.1),
+                        _ => return None,
+                    },
+                    Some(_) => return None,
+                    None => None,
+                };
+                let base = match c.owner_space {
+                    0 => glam::Mat4::IDENTITY,
+                    1 => parent_space,
+                    _ => return None,
+                };
+                let owner = base.inverse() * world;
+                world = base * crate::constraints::apply_with_transform(
+                    &c, owner, target, None, trs.rotation_mode,
+                ).ok()?;
+            }
+        }
+        Some(world)
+    })();
     chain.remove(&ob.old());
-    Some(out)
+    out
 }
 
 fn bone_local_transform_at(
     ob: Value<'_>,
     bone_name: &str,
     frame: f32,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> Option<crate::armature::Transform> {
     let pose = ob.follow("pose")?;
     let chan = list_values(pose, "chanbase")
@@ -1344,7 +1427,7 @@ fn bone_local_transform_at(
 fn target_matrix_and_trs_at(
     target: Value<'_>,
     frame: f32,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> Option<(glam::Mat4, crate::armature::Transform, bool)> {
     let id = target.follow("id")?;
     if id.ty() != "Object" {
@@ -1384,7 +1467,7 @@ fn target_matrix_and_trs_at(
 fn eval_transform_var_at(
     variable: Value<'_>,
     frame: f32,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> Option<f64> {
     let target = variable.field("targets")?.at(0)?;
     let (mat, trs, raw_transform_space) = target_matrix_and_trs_at(target, frame, visited)?;
@@ -1456,7 +1539,7 @@ fn resolve_single_prop_at(
     path: &str,
     frame: f32,
     budget: &mut Budget,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> Option<f64> {
     if path.is_empty() {
         return None;
@@ -1612,7 +1695,7 @@ fn read_variable(
     budget: &mut Budget,
     animated: &mut Vec<String>,
     indexed_guard: &mut Option<(String, i32)>,
-    visited: &mut HashSet<u64>,
+    visited: &mut Dependencies<'_>,
 ) -> anyhow::Result<f64> {
     let owner = file_key(owner_val);
     let kind = i32::try_from(variable.int("type")).unwrap_or(-1);
@@ -1732,12 +1815,7 @@ fn read_variable(
         if unsupported || (animates && (target != owner || segments.len() != 4)) {
             bail!("driver variable reads the animated pose bone property {path}");
         }
-        // Every variable on a property reads the same value, so its
-        // curves are handed out once.
-        let first = budget
-            .pose_properties(id)?
-            .is_some_and(|p| animates && p.guarded.insert(property.clone()));
-        if first {
+        if animates {
             let paths: BTreeSet<&String> = budget.animation(target, &property).1.collect();
             animated.extend(paths.into_iter().cloned());
         }
@@ -1801,6 +1879,7 @@ fn mode_min_max(vars: &[f64], maximum: bool) -> f32 {
     value
 }
 
+#[cfg(test)]
 fn eval_expression(expr: &Expr, frame: f64, vars: &[f64]) -> f32 {
     let mut evaluator = Evaluator { frame, vars };
     match evaluator.eval(expr) {
@@ -1819,6 +1898,13 @@ enum Token {
     Eof,
     Number(f64),
     Ident(String),
+    Text(String),
+    Dot,
+    LBracket,
+    RBracket,
+    FloorDiv,
+    Modulo,
+    Power,
     Plus,
     Minus,
     Star,
@@ -1826,6 +1912,7 @@ enum Token {
     Comma,
     LParen,
     RParen,
+    Assign,
     Eq,
     Ne,
     Lt,
@@ -1842,13 +1929,15 @@ enum Token {
 struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
+    extended: bool,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(expression: &'a str) -> Self {
+    fn new(expression: &'a str, extended: bool) -> Self {
         Self {
             bytes: expression.as_bytes(),
             pos: 0,
+            extended,
         }
     }
 
@@ -1919,6 +2008,45 @@ impl<'a> Lexer<'a> {
                 _ => return Err("invalid operator"),
             });
         }
+        if self.extended {
+            let next = self.bytes.get(self.pos + 1);
+            let token = match (byte, next) {
+                (b'*', Some(b'*')) => Some((Token::Power, 2)),
+                (b'/', Some(b'/')) => Some((Token::FloorDiv, 2)),
+                (b'%', _) => Some((Token::Modulo, 1)),
+                (b'=', _) => Some((Token::Assign, 1)),
+                (b'.', _) => Some((Token::Dot, 1)),
+                (b'[', _) => Some((Token::LBracket, 1)),
+                (b']', _) => Some((Token::RBracket, 1)),
+                _ => None,
+            };
+            if let Some((token, width)) = token {
+                self.pos += width;
+                return Ok(token);
+            }
+            if matches!(byte, b'\'' | b'"') {
+                self.pos += 1;
+                let mut bytes = Vec::new();
+                while let Some(&ch) = self.bytes.get(self.pos) {
+                    self.pos += 1;
+                    if ch == byte {
+                        return String::from_utf8(bytes).map(Token::Text).map_err(|_| "invalid UTF-8 literal");
+                    }
+                    if ch == b'\\' {
+                        let next = *self.bytes.get(self.pos).ok_or("unterminated string")?;
+                        self.pos += 1;
+                        bytes.push(match next {
+                            b'n' => b'\n', b'r' => b'\r', b't' => b'\t',
+                            b'\\' | b'\'' | b'"' => next,
+                            _ => return Err("unsupported string escape"),
+                        });
+                    } else if ch == b'\n' || ch == b'\r' {
+                        return Err("unterminated string");
+                    } else { bytes.push(ch); }
+                }
+                return Err("unterminated string");
+            }
+        }
         match byte {
             b'+' => {
                 self.pos += 1;
@@ -1987,6 +2115,9 @@ enum BinaryOp {
     Sub,
     Mul,
     Div,
+    FloorDiv,
+    Modulo,
+    Power,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2070,13 +2201,34 @@ enum Expr {
     Func(Func, Vec<Expr>),
     Min(Vec<Expr>),
     Max(Vec<Expr>),
+    Text(String),
+    Sequence(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
+    Extended(String, Vec<Expr>),
 }
 
 fn compile_expression<'a>(expression: &'a str, names: &'a [String]) -> PResult<Expr> {
     if expression.len() > MAX_EXPRESSION_BYTES {
         return Err("expression exceeds length limit");
     }
-    let mut parser = Parser::new(expression, names)?;
+    parse_expression(expression, names, false, None)
+}
+
+/// Whether the expression is understood without executing Python or user code.
+pub fn supports_expression(expression: &str, names: &[String], self_owner: Option<Value<'_>>) -> bool {
+    expression.is_empty() || compile_expression(expression, names).is_ok()
+        || compile_extended(expression, names, self_owner).is_ok()
+}
+
+fn compile_extended<'a>(expression: &'a str, names: &'a [String], owner: Option<Value<'a>>) -> PResult<Expr> {
+    parse_expression(expression, names, true, owner)
+}
+
+fn parse_expression<'a>(expression: &'a str, names: &'a [String], extended: bool, owner: Option<Value<'a>>) -> PResult<Expr> {
+    if expression.len() > MAX_EXPRESSION_BYTES {
+        return Err("expression exceeds length limit");
+    }
+    let mut parser = Parser::new(expression, names, extended, owner)?;
     let expr = parser.parse_expr()?;
     if !matches!(&parser.token, Token::Eof) {
         return Err("unexpected trailing tokens");
@@ -2088,16 +2240,18 @@ struct Parser<'a> {
     lexer: Lexer<'a>,
     token: Token,
     names: &'a [String],
+    owner: Option<Value<'a>>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(expression: &'a str, names: &'a [String]) -> PResult<Self> {
-        let mut lexer = Lexer::new(expression);
+    fn new(expression: &'a str, names: &'a [String], extended: bool, owner: Option<Value<'a>>) -> PResult<Self> {
+        let mut lexer = Lexer::new(expression, extended);
         let token = lexer.next()?;
         Ok(Self {
             lexer,
             token,
             names,
+            owner,
         })
     }
 
@@ -2241,6 +2395,8 @@ impl<'a> Parser<'a> {
             let op = match &self.token {
                 Token::Star => BinaryOp::Mul,
                 Token::Slash => BinaryOp::Div,
+                Token::FloorDiv => BinaryOp::FloorDiv,
+                Token::Modulo => BinaryOp::Modulo,
                 _ => break,
             };
             self.advance()?;
@@ -2268,14 +2424,53 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_unary()?;
                 self.node(Expr::Neg(Box::new(inner)))
             }
+            _ => self.parse_power(),
+        }
+    }
+
+    fn parse_power(&mut self) -> PResult<Expr> {
+        let mut left = self.parse_atom()?;
+        while self.token == Token::LBracket {
+            self.advance()?;
+            let index = self.parse_expr()?;
+            if self.token != Token::RBracket { return Err("expected closing bracket"); }
+            self.advance()?;
+            left = Expr::Index(Box::new(left), Box::new(index));
+        }
+        if self.token == Token::Power {
+            self.advance()?;
+            let right = self.parse_unary()?;
+            left = Expr::Binary(BinaryOp::Power, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_atom(&mut self) -> PResult<Expr> {
+        match self.token.clone() {
             Token::LParen => {
                 self.advance()?;
-                let inner = self.parse_expr()?;
-                if !matches!(&self.token, Token::RParen) {
-                    return Err("expected closing parenthesis");
+                if self.lexer.extended && self.token == Token::RParen {
+                    self.advance()?;
+                    return Ok(Expr::Sequence(Vec::new()));
                 }
+                let inner = self.parse_expr()?;
+                if self.lexer.extended && self.token == Token::Comma {
+                    self.advance()?;
+                    let mut tuple = vec![inner];
+                    tuple.extend(self.parse_items(Token::RParen)?);
+                    return Ok(Expr::Sequence(tuple));
+                }
+                if self.token != Token::RParen { return Err("expected closing parenthesis"); }
                 self.advance()?;
                 Ok(inner)
+            }
+            Token::LBracket => {
+                self.advance()?;
+                Ok(Expr::Sequence(self.parse_items(Token::RBracket)?))
+            }
+            Token::Text(value) => {
+                self.advance()?;
+                Ok(Expr::Text(value))
             }
             Token::Number(value) => {
                 self.advance()?;
@@ -2299,8 +2494,24 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                         self.node(Expr::Const(0.0))
                     }
+                    "self" if self.lexer.extended => self.parse_self(),
+                    "noise" if self.lexer.extended => {
+                        self.advance()?;
+                        if self.token != Token::Dot { return Err("expected noise.noise"); }
+                        self.advance()?;
+                        if self.token != Token::Ident("noise".to_owned()) { return Err("unsupported noise function"); }
+                        let args = self.parse_call_args("noise.noise")?;
+                        self.make_function("noise.noise", args)
+                    }
+                    "e" | "tau" | "inf" | "nan" if self.lexer.extended => {
+                        self.advance()?;
+                        Ok(Expr::Const(match name.as_str() {
+                            "e" => std::f64::consts::E, "tau" => std::f64::consts::TAU,
+                            "inf" => f64::INFINITY, _ => f64::NAN,
+                        }))
+                    }
                     _ => {
-                        let args = self.parse_call_args()?;
+                        let args = self.parse_call_args(&name)?;
                         self.make_function(&name, args)
                     }
                 }
@@ -2309,12 +2520,121 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_call_args(&mut self) -> PResult<Vec<Expr>> {
+    fn parse_self(&mut self) -> PResult<Expr> {
+        let owner = self.owner.ok_or("self requires use_self on the driver")?;
         self.advance()?;
-        if !matches!(&self.token, Token::LParen) {
-            return Err("expected function arguments");
+        if self.token == Token::LBracket {
+            self.advance()?;
+            let Token::Text(key) = self.token.clone() else { return Err("self key must be a literal string"); };
+            self.advance()?;
+            if self.token != Token::RBracket { return Err("expected closing bracket"); }
+            self.advance()?;
+            let group = owner.follow("id.properties").or_else(|| owner.follow("properties")).ok_or("unknown self property")?;
+            let property = find_group_child(group, &key).ok_or("unknown self property")?;
+            if let Some(n) = property_number(property) { return Ok(Expr::Const(n)); }
+            if prop_type(property) == IDP_ARRAY {
+                let count = array_len(property).map_err(|_| "invalid self property array")?;
+                if count > 4096 { return Err("self property array exceeds limit"); }
+                let mut items = Vec::with_capacity(count);
+                for index in 0..count {
+                    let n = scalar_array_element(property, index).ok().flatten().ok_or("unsupported self property array")?;
+                    items.push(Expr::Const(n));
+                }
+                return Ok(Expr::Sequence(items));
+            }
+            return Err("unsupported self property");
+        }
+        if self.token != Token::Dot { return Err("expected self property"); }
+        self.advance()?;
+        let Token::Ident(field) = self.token.clone() else { return Err("expected self property"); };
+        self.advance()?;
+        // Whitelist typed RNA reads; never traverse Python attributes or call user code.
+        let width = match field.as_str() {
+            "location" | "rotation_euler" | "scale" if owner.ty() == "Object" => 3,
+            "rotation_quaternion" | "rotation_axis_angle" if owner.ty() == "Object" => 4,
+            "name" => return Ok(Expr::Text(owner.id_name().to_owned())),
+            _ => return Err("unsupported self RNA property"),
+        };
+        if self.token == Token::Dot {
+            self.advance()?;
+            let Token::Ident(axis) = self.token.clone() else { return Err("expected vector component"); };
+            self.advance()?;
+            let (n, _) = resolve_builtin_rna(owner, &format!("{field}.{axis}")).ok_or("unknown self vector component")?;
+            return Ok(Expr::Const(n));
+        }
+        let mut items = Vec::with_capacity(width);
+        for index in 0..width {
+            let (n, _) = resolve_builtin_rna(owner, &format!("{field}[{index}]")).ok_or("unknown self vector component")?;
+            items.push(Expr::Const(n));
+        }
+        Ok(Expr::Sequence(items))
+    }
+
+    fn parse_items(&mut self, end: Token) -> PResult<Vec<Expr>> {
+        let mut items = Vec::new();
+        while self.token != end {
+            items.push(self.parse_expr()?);
+            if self.token == end { break; }
+            if self.token != Token::Comma { return Err("expected comma"); }
+            self.advance()?;
         }
         self.advance()?;
+        Ok(items)
+    }
+
+    fn parse_call_args(&mut self, name: &str) -> PResult<Vec<Expr>> {
+        self.advance()?;
+        if !matches!(&self.token, Token::LParen) {
+            return Err(if matches!(self.token, Token::Dot | Token::LBracket) {
+                "unsupported driver expression"
+            } else {
+                "unknown driver variable"
+            });
+        }
+        self.advance()?;
+        if self.lexer.extended {
+            let (positional_limit, keywords): (usize, &[(&str, usize, f64)]) = match name {
+                "isclose" => (2, &[("rel_tol", 2, 1e-9), ("abs_tol", 3, 0.)]),
+                "nextafter" => (2, &[("steps", 2, 1.)]),
+                "prod" => (1, &[("start", 1, 1.)]),
+                "sum" => (2, &[("start", 1, 0.)]),
+                "int" => (2, &[("base", 1, 10.)]),
+                "round" => (2, &[("number", 0, 0.), ("ndigits", 1, 0.)]),
+                // The second noise argument is a basis string, not a number.
+                "noise.noise" => (2, &[("noise_basis", 1, 0.)]),
+                _ => return self.parse_items(Token::RParen),
+            };
+            let mut args = Vec::<Option<Expr>>::new();
+            let mut saw_keyword = false;
+            while self.token != Token::RParen {
+                let next = self.lexer.bytes[self.lexer.pos..].iter().copied().skip_while(u8::is_ascii_whitespace);
+                let mut next = next.peekable();
+                let assignment = next.next() == Some(b'=') && next.peek() != Some(&b'=');
+                let index = if let Token::Ident(key) = &self.token && assignment {
+                    let index = keywords.iter().find(|(k, _, _)| *k == key)
+                        .map(|(_, i, _)| *i).ok_or("unsupported keyword argument")?;
+                    saw_keyword = true;
+                    self.advance()?;
+                    if self.token != Token::Assign { return Err("expected keyword assignment"); }
+                    self.advance()?;
+                    index
+                } else {
+                    if saw_keyword || args.len() >= positional_limit { return Err("invalid positional argument"); }
+                    args.len()
+                };
+                if index >= args.len() { args.resize_with(index + 1, || None); }
+                if args[index].is_some() { return Err("duplicate argument"); }
+                args[index] = Some(self.parse_expr()?);
+                if self.token == Token::RParen { break; }
+                if self.token != Token::Comma { return Err("expected comma"); }
+                self.advance()?;
+            }
+            self.advance()?;
+            return args.into_iter().enumerate().map(|(i, arg)| {
+                arg.or_else(|| keywords.iter().find(|(_, j, _)| *j == i && i >= 2)
+                    .map(|(_, _, default)| Expr::Const(*default))).ok_or("missing positional argument")
+            }).collect();
+        }
         let mut args = Vec::new();
         loop {
             let arg = self.parse_expr()?;
@@ -2334,6 +2654,9 @@ impl<'a> Parser<'a> {
 
     fn make_function(&mut self, name: &str, args: Vec<Expr>) -> PResult<Expr> {
         let count = args.len();
+        if self.lexer.extended && extended_arity(name, count) {
+            return Ok(Expr::Extended(name.to_owned(), args));
+        }
         if name == "min" && count > 0 {
             return self.node(Expr::Min(args));
         }
@@ -2384,12 +2707,33 @@ struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     fn eval(&mut self, expr: &Expr) -> Result<f64, EvalError> {
-        self.eval_inner(expr)
+        self.value(expr)?.number()
     }
 
-    fn eval_inner(&mut self, expr: &Expr) -> Result<f64, EvalError> {
-        match expr {
+    fn value<'e>(&mut self, expr: &'e Expr) -> Result<Scalar<'e>, EvalError> {
+        use Scalar::{Number, Sequence, Text};
+        let n = match expr {
             Expr::Const(value) => Ok(*value),
+            Expr::Text(s) => return Ok(Text(std::borrow::Cow::Borrowed(s))),
+            Expr::Sequence(items) => {
+                return items.iter().map(|item| self.value(item)).collect::<Result<_, _>>().map(Sequence);
+            }
+            Expr::Index(base, index) => {
+                let index = exact_integer(self.eval(index)?)?;
+                return match self.value(base)? {
+                    Sequence(items) => {
+                        let index = sequence_index(index, items.len())?;
+                        items.into_iter().nth(index).ok_or(EvalError::Math)
+                    }
+                    Text(s) => {
+                        let index = sequence_index(index, s.chars().count())?;
+                        let ch = s.chars().nth(index).ok_or(EvalError::Math)?;
+                        Ok(Text(std::borrow::Cow::Owned(ch.to_string())))
+                    }
+                    _ => Err(EvalError::Math),
+                };
+            }
+            Expr::Extended(name, args) => return self.call_extended(name, args),
             Expr::Param(index) => Ok(if *index == 0 {
                 self.frame
             } else {
@@ -2407,60 +2751,56 @@ impl<'a> Evaluator<'a> {
                     BinaryOp::Sub => sub(a, b),
                     BinaryOp::Mul => mul(a, b),
                     BinaryOp::Div => div(a, b),
+                    BinaryOp::FloorDiv => div(a, b).map(f64::floor),
+                    BinaryOp::Modulo => {
+                        let rem = fmod_op(a, b)?;
+                        Ok(if rem == 0.0 { 0.0_f64.copysign(b) }
+                        else if rem.is_sign_negative() != b.is_sign_negative() { rem + b }
+                        else { rem })
+                    }
+                    BinaryOp::Power => eval_func(Func::Pow, &[a, b]),
                 }
             }
             Expr::Compare(ops, operands) => {
                 let mut iter = operands.iter();
                 let first = iter.next().ok_or(EvalError::Limit)?;
-                let mut left = self.eval(first)?;
+                let mut left = self.value(first)?;
                 for (op, operand) in ops.iter().zip(iter) {
-                    let right = self.eval(operand)?;
+                    let right = self.value(operand)?;
                     let ok = match op {
                         CmpOp::Eq => left == right,
                         CmpOp::Ne => left != right,
-                        CmpOp::Lt => left < right,
-                        CmpOp::Le => left <= right,
-                        CmpOp::Gt => left > right,
-                        CmpOp::Ge => left >= right,
+                        CmpOp::Lt => left.compare(&right)?.is_some_and(|c| c.is_lt()),
+                        CmpOp::Le => left.compare(&right)?.is_some_and(|c| c.is_le()),
+                        CmpOp::Gt => left.compare(&right)?.is_some_and(|c| c.is_gt()),
+                        CmpOp::Ge => left.compare(&right)?.is_some_and(|c| c.is_ge()),
                     };
                     if !ok {
-                        return Ok(0.0);
+                        return Ok(Number(0.0));
                     }
                     left = right;
                 }
                 Ok(1.0)
             }
-            Expr::Not(inner) => {
-                let value = self.eval(inner)?;
-                Ok(if value == 0.0 { 1.0 } else { 0.0 })
-            }
+            Expr::Not(inner) => Ok(f64::from(!self.value(inner)?.truth())),
             Expr::And(left, right) => {
-                let value = self.eval(left)?;
-                if value == 0.0 {
-                    Ok(value)
-                } else {
-                    self.eval(right)
-                }
+                let value = self.value(left)?;
+                return if value.truth() { self.value(right) } else { Ok(value) };
             }
             Expr::Or(left, right) => {
-                let value = self.eval(left)?;
-                if value != 0.0 {
-                    Ok(value)
-                } else {
-                    self.eval(right)
-                }
+                let value = self.value(left)?;
+                return if value.truth() { Ok(value) } else { self.value(right) };
             }
             Expr::Cond {
                 condition,
                 then_expr,
                 else_expr,
             } => {
-                let cond = self.eval(condition)?;
-                if cond != 0.0 {
-                    self.eval(then_expr)
+                return if self.value(condition)?.truth() {
+                    self.value(then_expr)
                 } else {
-                    self.eval(else_expr)
-                }
+                    self.value(else_expr)
+                };
             }
             Expr::Min(args) => {
                 let mut iter = args.iter();
@@ -2496,8 +2836,315 @@ impl<'a> Evaluator<'a> {
                 }
                 eval_func(*func, &values)
             }
+        }?;
+        Ok(Number(n))
+    }
+
+    fn call_extended<'e>(&mut self, name: &str, args: &'e [Expr]) -> Result<Scalar<'e>, EvalError> {
+        let values = args.iter().map(|arg| self.value(arg)).collect::<Result<Vec<_>, _>>()?;
+        extended_call(name, values)
+    }
+}
+
+#[derive(PartialEq)]
+enum Scalar<'a> {
+    Number(f64),
+    Text(std::borrow::Cow<'a, str>),
+    Sequence(Vec<Scalar<'a>>),
+}
+
+impl Scalar<'_> {
+    fn number(&self) -> Result<f64, EvalError> {
+        match self { Self::Number(n) => Ok(*n), _ => Err(EvalError::Math) }
+    }
+
+    fn truth(&self) -> bool {
+        match self {
+            Self::Number(n) => *n != 0.0,
+            Self::Text(s) => !s.is_empty(),
+            Self::Sequence(s) => !s.is_empty(),
         }
     }
+
+    fn items(&self) -> Result<&[Self], EvalError> {
+        match self { Self::Sequence(s) => Ok(s), _ => Err(EvalError::Math) }
+    }
+
+    fn compare(&self, other: &Self) -> Result<Option<std::cmp::Ordering>, EvalError> {
+        use std::cmp::Ordering;
+        Ok(match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.partial_cmp(b),
+            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+            (Self::Sequence(a), Self::Sequence(b)) => {
+                for (x, y) in a.iter().zip(b) {
+                    if *x == *y { continue; }
+                    match x.compare(y)? {
+                        Some(Ordering::Equal) => (),
+                        c => return Ok(c),
+                    }
+                }
+                Some(a.len().cmp(&b.len()))
+            }
+            _ => return Err(EvalError::Math),
+        })
+    }
+}
+
+fn exact_integer(n: f64) -> Result<i64, EvalError> {
+    if n.fract() == 0.0 && n >= i64::MIN as f64 && n < -(i64::MIN as f64) {
+        Ok(n as i64)
+    } else {
+        Err(EvalError::Math)
+    }
+}
+
+fn sequence_index(index: i64, len: usize) -> Result<usize, EvalError> {
+    let i = if index < 0 { len as i64 + index } else { index };
+    usize::try_from(i).ok().filter(|&i| i < len).ok_or(EvalError::Math)
+}
+
+fn extended_arity(name: &str, argc: usize) -> bool {
+    match name {
+        "bool" | "float" => argc <= 1,
+        "int" => argc <= 2,
+        "noise.noise" => (1..=2).contains(&argc),
+        "isclose" => (2..=4).contains(&argc),
+        "nextafter" => (2..=3).contains(&argc),
+        "round" | "sum" | "prod" | "perm" => (1..=2).contains(&argc),
+        "min" | "max" => argc > 0,
+        "hypot" | "gcd" | "lcm" => true,
+        "acosh" | "asinh" | "atanh" | "cbrt" | "cosh" | "erf" | "erfc" | "exp2" |
+        "expm1" | "factorial" | "frexp" | "fsum" | "gamma" | "isfinite" | "isinf" |
+        "isnan" | "isnormal" | "issubnormal" | "isqrt" | "len" | "lgamma" | "log10" |
+        "log1p" | "log2" | "modf" | "sinh" | "signbit" | "tanh" | "ulp" => argc == 1,
+        "comb" | "copysign" | "dist" | "fmax" | "fmin" | "ldexp" |
+        "remainder" | "sumprod" => argc == 2,
+        "fma" => argc == 3,
+        _ => false,
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 { (a, b) = (b, a % b); }
+    a
+}
+
+fn compensated_sum(terms: impl Iterator<Item = Result<f64, EvalError>>) -> Result<f64, EvalError> {
+    let mut partials: Vec<f64> = Vec::new();
+    for term in terms {
+        let mut high = term?;
+        let mut used = 0;
+        for index in 0..partials.len() {
+            let mut low = partials[index];
+            if high.abs() < low.abs() { std::mem::swap(&mut high, &mut low); }
+            let joined = high + low;
+            let delta = low - (joined - high);
+            if delta != 0.0 {
+                partials[used] = delta;
+                used += 1;
+            }
+            high = joined;
+        }
+        partials.truncate(used);
+        partials.push(high);
+    }
+    Ok(partials.iter().rev().sum())
+}
+
+fn parse_int(text: &str, base: i64) -> Result<f64, EvalError> {
+    if base != 0 && !(2..=36).contains(&base) { return Err(EvalError::Math); }
+    let text = text.trim();
+    let (negative, text) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let prefix = match text.as_bytes().get(..2) {
+        Some(b"0b" | b"0B") => 2,
+        Some(b"0o" | b"0O") => 8,
+        Some(b"0x" | b"0X") => 16,
+        _ => 0,
+    };
+    let prefixed = prefix != 0 && (base == 0 || prefix == base);
+    let digits = if prefixed { text[2..].strip_prefix('_').unwrap_or(&text[2..]) } else { text };
+    let radix = if prefixed { prefix } else if base == 0 { 10 } else { base };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return Err(EvalError::Math);
+    }
+    let mut value = 0.0f64;
+    for ch in digits.chars().filter(|&ch| ch != '_') {
+        let digit = ch.to_digit(radix as u32).ok_or(EvalError::Math)?;
+        value = value.mul_add(radix as f64, f64::from(digit));
+    }
+    if !value.is_finite() || (base == 0 && !prefixed && digits.starts_with('0') && value != 0.0) {
+        return Err(EvalError::Math);
+    }
+    Ok(if negative { -value } else { value })
+}
+
+fn next_steps(x: f64, y: f64, steps: u64) -> f64 {
+    if steps == 0 { return x; }
+    if steps == 1 || x.is_nan() || y.is_nan() { return libm::nextafter(x, y); }
+    let rank = |f: f64| {
+        let bits = i128::from(f.to_bits() & !(1_u64 << 63));
+        if f.is_sign_negative() { -bits } else { bits }
+    };
+    let (a, b) = (rank(x), rank(y));
+    let distance = a.abs_diff(b);
+    if u128::from(steps) >= distance { return y; }
+    let step = if b < a { -i128::from(steps) } else { i128::from(steps) };
+    let result = a + step;
+    let negative = result < 0 || (result == 0 && x.is_sign_negative());
+    f64::from_bits(result.unsigned_abs() as u64 | (u64::from(negative) << 63))
+}
+
+fn extended_call<'a>(name: &str, mut args: Vec<Scalar<'a>>) -> Result<Scalar<'a>, EvalError> {
+    use Scalar::{Number, Sequence, Text};
+    let n = |i: usize| args.get(i).ok_or(EvalError::Math)?.number();
+    let nat = |i| u64::try_from(exact_integer(n(i)?)?).map_err(|_| EvalError::Math);
+    let pair = |a, b| Ok(Sequence(vec![Number(a), Number(b)]));
+    let num = |i, default| args.get(i).map_or(Ok(default), Scalar::number);
+    let result = match name {
+        "min" | "max" => {
+            if args.len() == 1 { args = match args.pop() {
+                Some(Sequence(items)) => items,
+                _ => return Err(EvalError::Math),
+            }; }
+            let mut items = args.into_iter();
+            let mut best = items.next().ok_or(EvalError::Math)?;
+            for item in items {
+                if item.compare(&best)?.is_some_and(|c| if name == "min" { c.is_lt() } else { c.is_gt() }) {
+                    best = item;
+                }
+            }
+            return Ok(best);
+        }
+        "len" => match &args[0] {
+            Sequence(items) => items.len() as f64,
+            Text(s) => s.chars().count() as f64,
+            _ => return Err(EvalError::Math),
+        },
+        "bool" => f64::from(args.first().is_some_and(Scalar::truth)),
+        "float" | "int" => {
+            let integer = name == "int";
+            let value = match args.first() {
+                Some(Text(s)) if integer => parse_int(s, exact_integer(num(1, 10.)?)?)?,
+                Some(Text(s)) => s.trim().parse::<f64>().map_err(|_| EvalError::Math)?,
+                Some(value) if args.len() == 1 => value.number()?,
+                Some(_) => return Err(EvalError::Math),
+                None => 0.0,
+            };
+            if integer {
+                if !value.is_finite() { return Err(EvalError::Math); }
+                value.trunc()
+            } else { value }
+        }
+        "round" => {
+            let x = n(0)?;
+            let precision = exact_integer(num(1, 0.0)?)?;
+            if precision > 308 { x }
+            else if precision < -308 { 0.0_f64.copysign(x) }
+            else if precision > 0 { format!("{:.*}", precision as usize, x).parse().map_err(|_| EvalError::Math)? }
+            else {
+                let scale = 10.0_f64.powi(-precision as i32);
+                (x / scale).round_ties_even() * scale
+            }
+        }
+        "sum" | "fsum" => {
+            let start = num(1, 0.0)?;
+            compensated_sum(std::iter::once(Ok(start)).chain(args[0].items()?.iter().map(Scalar::number)))?
+        }
+        "prod" => args[0].items()?.iter().try_fold(num(1, 1.0)?, |a, b| mul(a, b.number()?))?,
+        "sumprod" | "dist" => {
+            let (a, b) = (args[0].items()?, args[1].items()?);
+            if a.len() != b.len() { return Err(EvalError::Math); }
+            let mut terms = a.iter().zip(b).map(|(a, b)| {
+                if name == "dist" { sub(a.number()?, b.number()?) } else { mul(a.number()?, b.number()?) }
+            });
+            if name == "dist" { terms.try_fold(0.0_f64, |acc, term| Ok(acc.hypot(term?)))? }
+            else { compensated_sum(terms)? }
+        }
+        "hypot" => args.iter().try_fold(0.0_f64, |a, b| Ok(a.hypot(b.number()?)))?,
+        "noise.noise" => {
+            if args.get(1).is_some_and(|basis| !matches!(basis, Text(s) if s == "PERLIN_ORIGINAL")) {
+                return Err(EvalError::Math);
+            }
+            let [x, y, z] = args[0].items()? else { return Err(EvalError::Math); };
+            let position = [x.number()? as f32, y.number()? as f32, z.number()? as f32];
+            if !position.iter().all(|n| n.is_finite() && *n < 2.0e9 && *n > -9999.0) {
+                return Err(EvalError::Math);
+            }
+            let raw = ba_blend::noise::perlin_original(position);
+            f64::from(2.0 * (0.5 + 0.5 * raw) - 1.0)
+        }
+        "gcd" | "lcm" => {
+            let mut a = u64::from(name == "lcm");
+            for item in &args {
+                let b = exact_integer(item.number()?)?.unsigned_abs();
+                let d = gcd(a, b);
+                a = if name == "gcd" { d } else if d == 0 { 0 } else {
+                    (a / d).checked_mul(b).ok_or(EvalError::Limit)?
+                };
+            }
+            a as f64
+        }
+        "factorial" | "comb" | "perm" => {
+            let n = nat(0)?;
+            let mut k = if args.len() == 1 { n } else { nat(1)? };
+            if k > n { return Ok(Number(0.0)); }
+            if name == "comb" { k = k.min(n - k); }
+            if k > 1024 { return Err(EvalError::Limit); }
+            let mut product = 1.0_f64;
+            for index in 1..=k {
+                let factor = (n - k + index) as f64;
+                product = mul(product, if name == "comb" { factor / index as f64 } else { factor })?;
+            }
+            product
+        }
+        "isqrt" => nat(0)?.isqrt() as f64,
+        "frexp" => { let (a, b) = libm::frexp(n(0)?); return pair(a, f64::from(b)); }
+        "modf" => { let (a, b) = libm::modf(n(0)?); return pair(a, b); }
+        "copysign" => n(0)?.copysign(n(1)?),
+        "ldexp" => libm::ldexp(n(0)?, exact_integer(n(1)?)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        "nextafter" => next_steps(n(0)?, n(1)?, if args.len() == 2 { 1 } else { nat(2)? }),
+        "remainder" => libm::remainder(n(0)?, n(1)?),
+        "fma" => n(0)?.mul_add(n(1)?, n(2)?),
+        "fmax" => n(0)?.max(n(1)?),
+        "fmin" => n(0)?.min(n(1)?),
+        "isclose" => {
+            let (a, b) = (n(0)?, n(1)?);
+            let (rel, abs) = (num(2, 1e-9)?, num(3, 0.)?);
+            if rel < 0. || abs < 0. { return Err(EvalError::Math); }
+            let difference = (a - b).abs();
+            f64::from(a == b || (a.is_finite() && b.is_finite() &&
+                (difference <= rel * a.abs() || difference <= rel * b.abs() || difference <= abs)))
+        }
+        "isfinite" => f64::from(n(0)?.is_finite()),
+        "isinf" => f64::from(n(0)?.is_infinite()),
+        "isnan" => f64::from(n(0)?.is_nan()),
+        "isnormal" => f64::from(n(0)?.is_normal()),
+        "issubnormal" => f64::from(n(0)?.is_subnormal()),
+        "signbit" => f64::from(n(0)?.is_sign_negative()),
+        "ulp" => {
+            let x = n(0)?.abs();
+            let next = libm::nextafter(x, f64::INFINITY);
+            if x == f64::MAX { x - libm::nextafter(x, 0.0) }
+            else if x.is_finite() { next - x }
+            else { x }
+        }
+        _ => {
+            let x = n(0)?;
+            let f: fn(f64) -> f64 = match name {
+                "acosh" => f64::acosh, "asinh" => f64::asinh, "atanh" => f64::atanh, "cbrt" => f64::cbrt,
+                "cosh" => f64::cosh, "erf" => libm::erf, "erfc" => libm::erfc, "exp2" => f64::exp2,
+                "expm1" => f64::exp_m1, "gamma" => libm::tgamma, "lgamma" => libm::lgamma,
+                "log10" => f64::log10, "log1p" => f64::ln_1p, "log2" => f64::log2, "sinh" => f64::sinh,
+                "tanh" => f64::tanh, _ => return Err(EvalError::Limit),
+            };
+            finish(f(x), &[x])?
+        }
+    };
+    Ok(Number(result))
 }
 
 fn finish(result: f64, inputs: &[f64]) -> Result<f64, EvalError> {
@@ -2801,6 +3448,29 @@ mod tests {
     }
 
     #[test]
+    fn extended_math_and_short_circuiting_are_safe() {
+        let names = names(&[]);
+        for (expression, expected) in [
+            ("sum([2, frexp(8)[1], gamma(4)])", 12.0),
+            ("noise.noise((1,2,3)) + 4", 4.0),
+            ("-2**2 + 2**-2 + (-7 // 3) + (-7 % 3)", -4.75),
+            ("max((1, 3, 2)) if 'a' < '한글'[-1] else 1/0", 3.0),
+            ("int('2') if not [] and 0 < frame <= 2 else 0", 2.0),
+            ("len('한글') + hypot(3,4) - round(2.5, 0)", 5.0),
+            ("int('-0x_FF', base=0) + prod([2, 3], start=5)", -225.0),
+            ("isclose(1, 1.25, abs_tol=0.25) and not isclose(1, 1.25, rel_tol=0.1)", 1.0),
+            ("(nextafter(1, 2, steps=3) - 1) / ulp(1)", 3.0),
+            ("noise.noise((1,2,3), noise_basis='PERLIN_ORIGINAL')", 0.0),
+        ] {
+            let expr = compile_extended(expression, &names, None).unwrap();
+            assert_eq!(eval_expression(&expr, 2.0, &[]), expected, "{expression}");
+        }
+        for expression in ["__import__('os')", "open('x')", "self.__dict__", "[x for x in (1,)]", "('a').upper()"] {
+            assert!(compile_extended(expression, &names, None).is_err(), "{expression}");
+        }
+    }
+
+    #[test]
     fn limits_are_enforced() {
         let long = "1+".repeat(200) + "1";
         assert!(compile_expression(&long, &names(&[])).is_err());
@@ -2901,98 +3571,129 @@ mod tests {
     fn driver_modes_and_channels_write_values() {
         let expr = compile("x*3");
         let drivers = Drivers {
+            failed: Vec::new(),
             twists: Vec::new(),
             guards: Vec::new(),
             drivers: vec![
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "pose.bones[\"a\"].location".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
                     vars: vec![2.0],
                     expr: Some(expr),
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "sum".to_owned(),
                     index: 0,
                     kind: DriverKind::Sum,
                     vars: vec![1.0, 2.0, 3.0],
                     expr: None,
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "avg".to_owned(),
                     index: 1,
                     kind: DriverKind::Average,
                     vars: vec![2.0, 4.0],
                     expr: None,
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "min".to_owned(),
                     index: 0,
                     kind: DriverKind::Min,
                     vars: vec![3.0, 1.0, 2.0],
                     expr: None,
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "max".to_owned(),
                     index: 0,
                     kind: DriverKind::Max,
                     vars: vec![3.0, 1.0, 2.0],
                     expr: None,
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "stored".to_owned(),
                     index: 0,
                     kind: DriverKind::Stored(0.25),
                     vars: Vec::new(),
                     expr: None,
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "frame".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("frame*2")),
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "error".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("1/0")),
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "nonfinite".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("1e999")),
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
                 Driver {
-                    remap: None,
-                    generators: None,
+                    remap: Default::default(),
                     path: "empty".to_owned(),
                     index: 0,
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: None,
+                    diagnostic: None,
+                    source: None,
+                    syntax_error: None,
+                    guards: 0..0,
                 },
             ],
         };

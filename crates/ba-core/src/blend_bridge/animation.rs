@@ -1,16 +1,27 @@
 //! Sample action slots at the saved frame before constraint targets, camera
 //! focus and instance transforms are resolved. Keep the SDNA sidecar authored.
 #[path = "layer_geometry.rs"]
-mod layer_geometry;
+pub(in crate::blend_bridge) mod layer_geometry;
 use ba_anim::{action, armature::Transform, binding, fmodifier};
 use ba_blend::{Blend, Value, scene::Object};
+use ba_scene_graph::{self as graph, Entity, Id, Scene};
 use glam::{Mat4, Quat, Vec3};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
-// Store only animated influences, not the full sampled action for each object.
-pub(super) type Influences = HashMap<u64, HashMap<String, f32>>;
+#[derive(Default)]
+pub(super) struct ConstraintControls {
+    pub influence: Option<f32>,
+    pub eval_time: Option<f32>,
+}
 
-fn constraint_influence_name(path: &str) -> Option<String> {
+pub(super) type Influences = HashMap<u64, HashMap<String, ConstraintControls>>;
+
+enum ConstraintChannel {
+    Influence,
+    EvalTime,
+}
+
+fn constraint_channel(path: &str) -> Option<(String, ConstraintChannel)> {
     let mut input = path.strip_prefix("constraints[\"")?;
     let mut name = String::new();
     loop {
@@ -24,7 +35,12 @@ fn constraint_influence_name(path: &str) -> Option<String> {
             }
             '"' => {
                 let after = input[at + 1..].strip_prefix("].")?;
-                return (after == "influence").then_some(name);
+                let channel = match after {
+                    "influence" => ConstraintChannel::Influence,
+                    "eval_time" => ConstraintChannel::EvalTime,
+                    _ => return None,
+                };
+                return Some((name, channel));
             }
             _ => {
                 name.push(ch);
@@ -34,7 +50,7 @@ fn constraint_influence_name(path: &str) -> Option<String> {
     }
 }
 
-fn local_matrix(
+pub(super) fn local_matrix(
     raw: Value<'_>,
     o: &Object,
     values: Option<&action::Values>,
@@ -49,25 +65,30 @@ fn local_matrix(
         angle: raw.float("rotAngle"),
         scale: o.scale.into(),
     };
-    let mut changed = false;
-    if let Some(values) = values {
-        for ((name, index), &v) in values {
-            changed |= binding::apply_transform(&mut t, name, *index, v).ok()?;
-        }
-    }
     let [w, x, y, z] = raw.floats("dquat");
-    let delta = Transform {
+    let mut delta = Transform {
+        location: raw.floats::<3>("dloc").into(),
+        scale: if raw.field("dscale").is_some() {raw.floats::<3>("dscale").into()}else{Vec3::ONE},
         rotation_mode: t.rotation_mode,
         rotation_euler: raw.floats::<3>("drot").into(),
         rotation_quaternion: Quat::from_xyzw(x, y, z, w),
         axis: raw.floats::<3>("drotAxis").into(),
         angle: raw.float("drotAngle"),
-        ..Transform::default()
     };
-    t.location += Vec3::from(raw.floats::<3>("dloc"));
-    if raw.field("dscale").is_some() {
-        t.scale *= Vec3::from(raw.floats::<3>("dscale"));
+    let mut changed = false;
+    if let Some(values) = values {
+        for ((name, index), &v) in values {
+            if let Some(name)=name.strip_prefix("delta_") {
+                changed |= binding::apply_transform(&mut delta,name,*index,v).ok()?;
+            } else {
+                changed |= binding::apply_transform(&mut t,name,*index,v).ok()?;
+            }
+        }
     }
+    t.location += delta.location;
+    t.scale *= delta.scale;
+    delta.location=Vec3::ZERO;
+    delta.scale=Vec3::ONE;
     let m = t.matrix().ok()?;
     let local = Mat4 {
         w_axis: m.w_axis,
@@ -179,7 +200,28 @@ pub(super) fn sample_material(
 }
 
 pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
-    let influences = sample_actions(file, objects, frame);
+    sample_with_warnings(file, objects, frame, &mut Vec::new())
+}
+
+pub(super) fn sample_with_warnings(
+    file: &Blend<'_>,
+    objects: &mut [Object],
+    frame: f32,
+    warnings: &mut Vec<String>,
+) -> Influences {
+    sample_filtered(file, objects, frame, warnings, None)
+}
+
+type HeldChannel<'a> = dyn Fn(u64, &str, i32) -> bool + 'a;
+
+fn sample_filtered(
+    file: &Blend<'_>,
+    objects: &mut [Object],
+    frame: f32,
+    warnings: &mut Vec<String>,
+    held: Option<&HeldChannel<'_>>,
+) -> Influences {
+    let influences = sample_actions(file, objects, frame, warnings, held);
     if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
         for object in objects.iter_mut() {
             viewport_stack(object);
@@ -189,6 +231,57 @@ pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> In
     super::eval::surface_geometry::bind(file, objects);
     layer_geometry::apply(file, objects);
     influences
+}
+
+pub(super) fn posed_scene(
+    blend: &Blend<'_>,
+    dir: &Path,
+    frame: f32,
+    key: impl Fn(u64) -> Id,
+    held: Option<&HeldChannel<'_>>,
+) -> (Scene, Vec<Object>, super::rigs::Sample, Vec<String>) {
+    let membership = super::source_scene(blend).and_then(super::members);
+    let mut objects: Vec<_> = blend.objects().collect();
+    let mut warnings = Vec::new();
+    let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, held);
+    let rig = super::rigs::evaluate(blend, dir, &objects, frame);
+    let mut scene = Scene::default();
+    scene.frame = frame.floor() as i32;
+    scene.subframe = frame - scene.frame as f32;
+    for object in &objects {
+        if membership.as_ref().is_some_and(|ids| !ids.contains(&object.old)) {
+            continue;
+        }
+        let id = key(object.old);
+        let mut entity = Entity::new(id);
+        entity.visibility = super::visibility(object);
+        entity.transform = super::world_transform(object);
+        if super::matrix(entity.transform).determinant() == 0. {
+            entity.visibility = 0;
+            entity.transform = graph::IDENTITY;
+            for i in 0..3 {
+                entity.transform[i * 4 + 3] = object.matrix_world[3][i];
+            }
+        } else if entity.visibility == 0 {
+            entity.flags |= Entity::AUTHORED_HIDDEN;
+        }
+        scene.entities.insert(id, entity);
+    }
+    super::constraints::solve(blend, dir, &mut scene, &rig.poses, &influences, &key, &mut warnings);
+    (scene, objects, rig, warnings)
+}
+
+pub(crate) fn rna_world_with_holds(
+    blend: &Blend<'_>,
+    dir: &Path,
+    namespace: Id,
+    object: u64,
+    held: &HeldChannel<'_>,
+) -> Option<Mat4> {
+    let key = |old| super::key(namespace, b"OB", old);
+    let (frame, subframe) = super::scene_frame(blend);
+    let (scene, _, _, _) = posed_scene(blend, dir, frame as f32 + subframe, key, Some(held));
+    scene.entities.get(&key(object)).map(|entity| super::matrix(entity.transform))
 }
 
 // Bind the selected graph once on the sampled copy. This must happen
@@ -208,7 +301,13 @@ pub(super) fn viewport_stack(object: &mut Object) {
     }
 }
 
-fn sample_actions(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
+fn sample_actions(
+    file: &Blend<'_>,
+    objects: &mut [Object],
+    frame: f32,
+    warnings: &mut Vec<String>,
+    held: Option<&HeldChannel<'_>>,
+) -> Influences {
     let mut influences = Influences::new();
     let mut actions = None;
     let mut animated = HashMap::new();
@@ -225,17 +324,24 @@ fn sample_actions(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influ
             let stacks = fmodifier::stacks(file, &actions);
             (actions, stacks)
         });
-        let Ok(values) =
-            action::evaluate_with(&data, actions, frame, &action::Values::new(), stacks)
-        else {
+        let Ok(mut values) = action::evaluate_with_warnings(
+            &data, actions, frame, &action::Values::new(), stacks, warnings,
+        ) else {
             continue;
         };
+        if let Some(held) = held {
+            values.retain(|(path, index), _| !held(o.old, path, *index));
+        }
         if raw.ptr("constraints.first") != 0 {
             for ((path, index), &value) in &values {
                 if matches!(*index, 0 | -1)
-                    && let Some(name) = constraint_influence_name(path)
+                    && let Some((name, channel)) = constraint_channel(path)
                 {
-                    influences.entry(o.old).or_default().insert(name, value);
+                    let controls = influences.entry(o.old).or_default().entry(name).or_default();
+                    match channel {
+                        ConstraintChannel::Influence => controls.influence = Some(value),
+                        ConstraintChannel::EvalTime => controls.eval_time = Some(value),
+                    }
                 }
             }
         }
@@ -286,21 +392,11 @@ mod tests {
 
     #[test]
     fn constraint_influence_paths_unescape_quoted_names() {
-        assert_eq!(
-            constraint_influence_name("constraints[\"ChildOf_A\"].influence"),
-            Some("ChildOf_A".into())
-        );
-        assert_eq!(
-            constraint_influence_name("constraints[\"A\\\"B\"].influence"),
-            Some("A\"B".into())
-        );
-        assert_eq!(
-            constraint_influence_name("constraints[\"A\"].owner_space"),
-            None
-        );
-        assert_eq!(
-            constraint_influence_name("pose.bones[\"Bone\"].location"),
-            None
-        );
+        assert!(matches!(constraint_channel("constraints[\"ChildOf_A\"].influence"),
+            Some((name, ConstraintChannel::Influence)) if name == "ChildOf_A"));
+        assert!(matches!(constraint_channel("constraints[\"A\\\"B\"].eval_time"),
+            Some((name, ConstraintChannel::EvalTime)) if name == "A\"B"));
+        assert!(constraint_channel("constraints[\"A\"].owner_space").is_none());
+        assert!(constraint_channel("pose.bones[\"Bone\"].location").is_none());
     }
 }

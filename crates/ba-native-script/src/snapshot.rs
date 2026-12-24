@@ -40,7 +40,11 @@ pub(super) fn open(
     );
     let revision = revision.checked_add(1).context("revision exhausted")?;
     let mut store = SceneStore::new(Scene::default().build()?);
-    blend_bridge::load_blend_to_store(&source, &mut store)?;
+    let loaded = blend_bridge::load_blend_to_store(&source, &mut store)?;
+    let mut warnings = loaded.sidecar.warnings().to_vec();
+    if blend_bridge::scene_has_export_animation(loaded.sidecar.blend()) {
+        warnings.push(blend_bridge::STATIC_GLB_ANIMATION_WARNING.into());
+    }
     let snap = store.head();
     let count = scene::entities(&snap).count();
     let descriptor = snap.descriptor();
@@ -59,10 +63,12 @@ pub(super) fn open(
         out.flush()?;
     }
     tmp.as_file().sync_all()?;
-    Ok((
-        tmp,
-        json!({"revision":revision,"object_count":count,"path":source,"dirty":false,"read_only":true}),
-    ))
+    let mut result =
+        json!({"revision":revision,"object_count":count,"path":source,"dirty":false,"read_only":true});
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    Ok((tmp, result))
 }
 
 pub(super) fn execute(

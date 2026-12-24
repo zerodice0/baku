@@ -239,19 +239,35 @@ pub(super) fn interpolate(band: &ColorRamp) -> bool {
     band.interpolation != INTERP_CONSTANT
 }
 
+pub(crate) struct Evaluator {
+    stops: Vec<Stop>,
+    interpolation: u8,
+    hue_interpolation: u8,
+    color_mode: u8,
+}
+
+impl Evaluator {
+    pub(crate) fn new(band: &ColorRamp) -> Result<Self> {
+        ensure!(!band.stops.is_empty(), "empty color ramp");
+        Ok(Self {
+            stops: sorted_stops(band),
+            interpolation: band.interpolation,
+            hue_interpolation: band.hue_interpolation,
+            color_mode: band.color_mode,
+        })
+    }
+
+    pub(crate) fn sample(&self, x: f32) -> [f32; 4] {
+        eval(&self.stops, self.interpolation, self.hue_interpolation, self.color_mode, x)
+    }
+}
+
 pub(super) fn ramp(scene: &mut Scene, band: &ColorRamp) -> Result<Value> {
-    ensure!(!band.stops.is_empty(), "empty color ramp");
-    let stops = sorted_stops(band);
+    let evaluator = Evaluator::new(band)?;
     let mut bytes = Vec::with_capacity(257 * 16);
     for i in 0..=256 {
         let x = i as f32 / 256.0f32;
-        let eval = eval(
-            &stops,
-            band.interpolation,
-            band.hue_interpolation,
-            band.color_mode,
-            x,
-        );
+        let eval = evaluator.sample(x);
         for v in eval {
             let v = if v == 0.0 { 0.0 } else { v };
             bytes.extend_from_slice(&v.to_le_bytes());

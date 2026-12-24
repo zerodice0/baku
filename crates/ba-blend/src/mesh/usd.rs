@@ -11,6 +11,11 @@ use super::{
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod composed;
+mod stage;
+pub use composed::read_composed_mesh_local;
+pub use stage::with_stage;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsdInterpolation {
     Constant,
@@ -281,12 +286,25 @@ pub struct UsdMeshFrame {
 /// Read a USD (`.usd`, `.usda`, or `.usdc`) mesh primitive at `time` into a
 /// complete [`UsdMeshFrame`], including topology-changing frames and custom
 /// `primvars:*` attributes.
+/// Cache playback is object-local: the importer's root transform owns up-axis conversion.
+pub fn read_usd_mesh_local(
+    data: &[u8], object_path: &str, time: f64, interpolate: bool, scale: f32,
+) -> std::result::Result<UsdMeshFrame, String> {
+    read_mesh_sample(data, object_path, time, interpolate, scale, false)
+}
+
 pub fn read_usd_mesh(
     data: &[u8],
     object_path: &str,
     time: f64,
     interpolate: bool,
     scale: f32,
+) -> std::result::Result<UsdMeshFrame, String> {
+    read_mesh_sample(data, object_path, time, interpolate, scale, true)
+}
+
+fn read_mesh_sample(
+    data: &[u8], object_path: &str, time: f64, interpolate: bool, scale: f32, convert_axis: bool,
 ) -> std::result::Result<UsdMeshFrame, String> {
     let stage = if data.starts_with(b"PXR-USDC") {
         usdc::parse_usdc(data)?
@@ -315,7 +333,7 @@ pub fn read_usd_mesh(
         )
     })?;
 
-    build_mesh(prim, stage.up_axis.as_deref(), time, interpolate, scale)
+    build_mesh(prim, stage.up_axis.as_deref().filter(|_| convert_axis), time, interpolate, scale)
 }
 
 fn normalize_path(path: &str) -> String {
@@ -654,6 +672,8 @@ fn build_mesh(
         material_indices,
         sharp_face,
         sharp_edge: Vec::new(),
+        crease_edges: Vec::new(),
+        crease_vertices: Vec::new(),
         normals: Vec::new(),
         custom_normals: None,
         colors,

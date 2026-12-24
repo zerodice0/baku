@@ -101,6 +101,18 @@ impl SessionCommands<'_> {
 }
 
 impl CommandHost for SessionCommands<'_> {
+    fn rolled_back_write(&mut self) {
+        self.state.script_touch_epoch = self.state.script_touch_epoch.wrapping_add(1);
+    }
+
+    fn private_tempdir(&self) -> Option<&Path> {
+        Some(&self.state.scratch_dir)
+    }
+
+    fn clipboard(&mut self) -> Option<&mut String> {
+        Some(&mut self.state.clipboard)
+    }
+
     fn commands(&self) -> Vec<String> {
         let mut names = HandlerRegistry::shared().names();
         names.extend(physics::script_functions().map(str::to_string));

@@ -84,8 +84,10 @@ impl Mesh {
         Ok(())
     }
 }
+mod contour;
+pub use contour::{ContourMesh, ContourMode, contour_mesh};
 mod qem;
-pub use qem::{decimate, decimate_best_effort};
+pub use qem::{CollapseResult, decimate, decimate_best_effort, modifier_collapse};
 mod topology;
 pub use topology::check_closed;
 

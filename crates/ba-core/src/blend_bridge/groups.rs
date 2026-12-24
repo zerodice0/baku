@@ -12,14 +12,55 @@ pub(super) struct Flat {
     pub original: HashMap<u64, u64>,
 }
 
-fn reachable_groups(file: &Blend<'_>, tree: &NodeTree, roots: &[u64]) -> Vec<u64> {
-    let _ = file;
+fn group_instance(node: &ba_blend::material::Node) -> bool {
+    node.idname == "ShaderNodeGroup" && node.flag & (1 << 9) == 0
+}
+
+fn aov_sink(node: &ba_blend::material::Node) -> bool {
+    node.idname == "ShaderNodeOutputAOV" && node.flag & (1 << 9) == 0
+}
+
+// Mark the containing group IDs, including groups used only for writing a pass.
+fn aov_groups(file: &Blend<'_>, tree: &NodeTree) -> HashSet<u64> {
+    let mut pending: Vec<_> = tree.nodes.iter().filter(|n| group_instance(n)).map(|n| n.id).collect();
+    let mut seen = HashSet::new();
+    let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut sinks = Vec::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(group) = file.get(id).filter(|v| v.ty() == "bNodeTree") else {
+            continue;
+        };
+        for node in group.list("nodes").filter(|node| node.int("flag") & (1 << 9) == 0) {
+            if node.string("idname") == "ShaderNodeOutputAOV" {
+                sinks.push(id);
+            } else if node.string("idname") == "ShaderNodeGroup" {
+                let child = node.ptr("id");
+                parents.entry(child).or_default().push(id);
+                pending.push(child);
+            }
+        }
+    }
+    let mut groups = HashSet::new();
+    while let Some(id) = sinks.pop() {
+        if groups.insert(id) && let Some(parents) = parents.get(&id) {
+            sinks.extend(parents);
+        }
+    }
+    groups
+}
+
+fn reachable(tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>) -> HashSet<u64> {
     let mut inputs: HashMap<u64, Vec<u64>> = HashMap::new();
     for link in tree.links.iter().filter(|l| !l.muted) {
         inputs.entry(link.to_node).or_default().push(link.from_node);
     }
     let mut reachable = HashSet::new();
-    let mut pending = roots.to_vec();
+    let mut pending: Vec<_> = root.into_iter().chain(tree.nodes.iter()
+        .filter(|n| aov_sink(n) || (group_instance(n) && aovs.contains(&n.id)))
+        .map(|n| n.old)).collect();
     while let Some(id) = pending.pop() {
         if reachable.insert(id)
             && let Some(sources) = inputs.get(&id)
@@ -27,24 +68,19 @@ fn reachable_groups(file: &Blend<'_>, tree: &NodeTree, roots: &[u64]) -> Vec<u64
             pending.extend(sources);
         }
     }
-    tree.nodes
-        .iter()
-        .filter(|n| {
-            n.idname == "ShaderNodeGroup"
-                && n.flag & (1 << 9) == 0
-                && n.id != 0
-                && reachable.contains(&n.old)
-        })
-        .map(|n| n.id)
-        .collect()
+    reachable
 }
 
-fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64) -> bool {
+fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64, aovs: &HashSet<u64>) -> bool {
+    fn groups(tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>) -> Vec<(u64, bool)> {
+        let reachable = reachable(tree, root, aovs);
+        tree.nodes.iter()
+            .filter(|n| group_instance(n) && n.id != 0 && reachable.contains(&n.old))
+            .map(|n| (n.id, false))
+            .collect()
+    }
     let mut state = HashMap::<u64, u8>::new();
-    let mut stack: Vec<(u64, bool)> = reachable_groups(file, tree, &[root])
-        .into_iter()
-        .map(|id| (id, false))
-        .collect();
+    let mut stack = groups(tree, Some(root), aovs);
     while let Some((id, done)) = stack.pop() {
         if done {
             state.insert(id, 2);
@@ -59,26 +95,20 @@ fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64) -> bool {
         stack.push((id, true));
         if let Some(group) = file.get(id).filter(|v| v.ty() == "bNodeTree") {
             let inner = NodeTree::from_value(group);
-            let Some(output) = inner
-                .nodes
-                .iter()
-                .filter(|n| n.idname == "NodeGroupOutput")
-                .max_by_key(|n| n.flag & 0x40)
-            else {
-                continue;
-            };
-            for group_id in reachable_groups(file, &inner, &[output.old]) {
-                stack.push((group_id, false));
-            }
+            let output = inner.nodes.iter().filter(|n| n.idname == "NodeGroupOutput")
+                .max_by_key(|n| n.flag & 0x40).map(|n| n.old);
+            stack.extend(groups(&inner, output, aovs));
         }
     }
     false
 }
 
 pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Flat> {
-    if !tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup")
-        || has_group_cycle(file, tree, root)
-    {
+    if !tree.nodes.iter().any(group_instance) {
+        return None;
+    }
+    let aovs = aov_groups(file, tree);
+    if has_group_cycle(file, tree, root, &aovs) {
         return None;
     }
     let mut flat = Flat {
@@ -89,21 +119,9 @@ pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Fl
     loop {
         // A disconnected group may have no datablock or no output at all.
         // Never let such an instance invalidate an unrelated active path.
-        let mut inputs = HashMap::<u64, Vec<u64>>::new();
-        for link in flat.tree.links.iter().filter(|l| !l.muted) {
-            inputs.entry(link.to_node).or_default().push(link.from_node);
-        }
-        let mut reachable = HashSet::new();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            if reachable.insert(id)
-                && let Some(sources) = inputs.get(&id)
-            {
-                pending.extend(sources);
-            }
-        }
+        let reachable = reachable(&flat.tree, Some(root), &aovs);
         let Some(index) = flat.tree.nodes.iter().position(|n| {
-            n.idname == "ShaderNodeGroup" && n.flag & (1 << 9) == 0 && reachable.contains(&n.old)
+            group_instance(n) && reachable.contains(&n.old)
         }) else {
             return Some(flat);
         };
@@ -140,7 +158,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         .nodes
         .iter()
         .filter(|n| n.idname == "NodeGroupOutput")
-        .max_by_key(|n| n.flag & 0x40)?;
+        .max_by_key(|n| n.flag & 0x40);
     let mut remap = HashMap::new();
     for node in &inner.nodes {
         if !matches!(node.idname.as_str(), "NodeGroupInput" | "NodeGroupOutput") {
@@ -200,6 +218,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         }
     }
     for link in outgoing {
+        let output = output?;
         let external = group.outputs.iter().find(|s| s.old == link.from_socket)?;
         let socket = port(&output.inputs, &external.identifier)?;
         let src = match inner
@@ -245,4 +264,28 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         tree.links.push(link);
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::NativeEngine;
+
+    #[test]
+    fn parity_render_group_with_only_aov_output_is_inlined() -> crate::dom::Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let material = engine.create_node_group("Material", "ShaderNodeTree")?;
+        let group = engine.create_node_group("Pass Writer", "ShaderNodeTree")?;
+        let sink = engine.create_node(group, "ShaderNodeOutputAOV", "Scalar")?;
+        engine.set_str(sink, "aov_name", "Scalar")?;
+        let root = engine.create_node(material, "ShaderNodeBsdfPrincipled", "Surface")?;
+        let instance = engine.create_node(material, "ShaderNodeGroup", "Write Pass")?;
+        engine.set_ptr(instance, "node_tree", Some(group))?;
+        let tree = NodeTree::from_value(engine.value(material)?);
+        let flat = flatten(engine.document(), &tree, root.old()).unwrap();
+        let node = flat.tree.nodes.iter().find(|n| n.idname == "ShaderNodeOutputAOV").unwrap();
+        assert_eq!(flat.original.get(&node.old), Some(&sink.old()));
+        assert!(!flat.tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup"));
+        Ok(())
+    }
 }

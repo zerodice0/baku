@@ -17,7 +17,7 @@
 
 use crate::SessionState;
 use crate::state::{LoadedSource, SceneAccess};
-use ba_core::dom::NativeEngine;
+use ba_core::dom::{Kind, NativeEngine};
 use ba_supervisor::durable::{now_secs, sync_dir};
 use serde_json::{Map, Value, json};
 use std::fs::File;
@@ -123,8 +123,12 @@ fn save_into(
             scene_file.display()
         ));
     }
-    if engine.has_dirty_images() {
-        return Err("checkpoint: unsaved painted image cannot be parked".to_string());
+    if let Some(image) = engine.items(Kind::Image).into_iter().find(|&image| engine.image_is_dirty(image)) {
+        let image = engine.value(image).map_err(|error| error.message)?;
+        return Err(format!("checkpoint: image '{}' has unsaved pixels and cannot be parked", image.id_name()));
+    }
+    if let Some(library) = engine.document().ids("LI").find(|library| library.ptr("packedfile") == 0) {
+        return Err(format!("checkpoint: linked library '{}' must be packed before parking", library.id_name()));
     }
     if let Some(why) = super::snapshot::undigestible(engine.document()) {
         return Err(format!("checkpoint: {why}"));

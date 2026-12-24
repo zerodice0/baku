@@ -239,7 +239,8 @@ fn read_rotation(v: Value<'_>, delta: bool) -> Mat3 {
     }
 }
 
-pub(crate) fn local_matrix(v: Value<'_>) -> Mat4 {
+/// Location, rotation and scale of an object with their deltas, before parenting.
+pub fn local_matrix(v: Value<'_>) -> Mat4 {
     let loc = floats_or::<3>(v, "loc", [0.0; 3]);
     let dloc = floats_or::<3>(v, "dloc", [0.0; 3]);
     let scale = if v.field("scale").is_some() {
@@ -263,7 +264,8 @@ pub(crate) fn local_matrix(v: Value<'_>) -> Mat4 {
     local_from_parts(loc, scale, rot)
 }
 
-pub(crate) fn read_parent_inverse(v: Value<'_>) -> Mat4 {
+/// `Object.parentinv`, or identity where the file leaves it empty.
+pub fn read_parent_inverse(v: Value<'_>) -> Mat4 {
     let Some(f) = v.field("parentinv") else {
         return mat4_identity();
     };
@@ -637,9 +639,9 @@ fn modifier_kind(id: i32) -> &'static str {
         33 => "SOLIDIFY",
         34 => "SCREW",
         35 => "WARP",
-        36 => "WEIGHT_VG_EDIT",
-        37 => "WEIGHT_VG_MIX",
-        38 => "WEIGHT_VG_PROXIMITY",
+        36 => "VERTEX_WEIGHT_EDIT",
+        37 => "VERTEX_WEIGHT_MIX",
+        38 => "VERTEX_WEIGHT_PROXIMITY",
         39 => "OCEAN",
         40 => "DYNAMIC_PAINT",
         41 => "REMESH",
@@ -720,6 +722,9 @@ fn modifier_summary(v: Value<'_>) -> ModifierSummary {
     let error = base.string("error").to_string();
     let target = match kind.as_str() {
         "MIRROR" => modifier_ptr(v, "mirror_ob"),
+        "SCREW" => modifier_ptr(v, "ob_axis"),
+        "VERTEX_WEIGHT_PROXIMITY" => modifier_ptr(v, "proximity_ob_target"),
+        "NORMAL_EDIT" => modifier_ptr(v, "target"),
         "NODES" => None,
         _ => modifier_ptr(v, "object"),
     };

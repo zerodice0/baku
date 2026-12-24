@@ -3,11 +3,18 @@
 //! groups, shape/radius and Cycles curve attributes.
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
-mod curve;
+pub mod curve;
 mod math;
+pub mod apidata;
 mod noise;
+pub use noise::improved_turbulence;
 mod noise_tables;
+pub mod particle_birth;
+pub mod particle_emitter_children;
+mod particle_cloth_cache;
+pub mod particle_cloth_rest;
 mod rng;
+pub use particle_cloth_cache::HairFrame;
 
 use crate::Value;
 use crate::mesh::Mesh;
@@ -188,6 +195,10 @@ fn parse_settings(
             return None;
         }
     }
+    child_settings(part,simplify_child,use_simplify)
+}
+
+fn child_settings(part:Value<'_>,simplify_child:f32,use_simplify:bool)->Option<Settings> {
     let legacy = part.field("shape").is_none();
     let (shape, root, tip, scale, close_tip) = if legacy {
         (
@@ -514,28 +525,33 @@ fn sphere_child(rng: &mut Rng) -> [f32; 4] {
     }
 }
 
-fn simple_children(psys: Value<'_>, parents: usize, num: usize) -> Option<Vec<Child>> {
-    if num == 0 || parents == 0 {
-        return None;
-    }
+/// Stock simple children are distributed in rounds over all parent particles.
+pub fn simple_child_offsets(psys: Value<'_>) -> impl Iterator<Item = [f32; 4]> {
     let mut rng = Rng::from_random(
         (31415926u32)
             .wrapping_add(psys.int("seed") as u32)
             .wrapping_add(int_or(psys, "child_seed", 0) as u32),
     );
-    let mut out = Vec::with_capacity(parents.checked_mul(num)?);
-    for _ in 0..num {
-        for p in 0..parents {
-            out.push(Child {
-                parent: p,
+    std::iter::from_fn(move || Some(sphere_child(&mut rng)))
+}
+
+fn simple_children(psys: Value<'_>, parents: usize, num: usize) -> Option<Vec<Child>> {
+    if num == 0 || parents == 0 {
+        return None;
+    }
+    Some(
+        simple_child_offsets(psys)
+            .take(parents.checked_mul(num)?)
+            .enumerate()
+            .map(|(i, fuv)| Child {
+                parent: i % parents,
                 num: 0,
                 pa: [0; 4],
                 w: [0.; 4],
-                fuv: sphere_child(&mut rng),
-            });
-        }
-    }
-    Some(out)
+                fuv,
+            })
+            .collect(),
+    )
 }
 
 fn face_area(pos: &[[f32; 3]], f: &Face) -> f32 {
@@ -966,21 +982,24 @@ fn modifier_parameters(
     face: &Face,
     fuv: &[f32; 4],
     vg: &BTreeMap<usize, Vec<f32>>,
-    ptex_exist: f32,
-    ptex_length: f32,
-) -> Option<f32> {
+    sampler: Option<HairTexSampler<'_>>,
+    face_index: usize,
+) -> Option<HairTexture> {
     let i = child_index;
-    if ptex_exist < psys_frand(psys_seed, (i + 24) as u32) {
-        return None;
-    }
-    let mut length = ptex_length * (1. - s.randlength * psys_frand(psys_seed, (i + 26) as u32));
+    let mut length = 1. - s.randlength * psys_frand(psys_seed, (i + 26) as u32);
     if s.clength_thres < psys_frand(psys_seed, (i + 27) as u32) {
         length *= s.clength;
     }
-    if let Some(w) = vg.get(&VG_LENGTH) {
-        length *= interp_group(face, w, fuv);
+    let mut texture = sampler.map_or(HairTexture::new(length), |sample| {
+        sample(face_index, fuv, length)
+    });
+    if texture.exist < psys_frand(psys_seed, (i + 24) as u32) {
+        return None;
     }
-    Some(length)
+    if let Some(w) = vg.get(&VG_LENGTH) {
+        texture.length *= interp_group(face, w, fuv);
+    }
+    Some(texture)
 }
 
 fn do_kink_spiral_deform(
@@ -1028,12 +1047,18 @@ fn apply_child_modifiers(
     mat: &[V3; 3],
     orco: V3,
     par_orco: V3,
-    max_length: f32,
+    tex: HairTexture,
 ) -> usize {
     let totkeys = keys.len();
     let segments = totkeys - 1;
-    let ptex_len = max_length;
-    if s.twist != 0. {
+    let ptex_len = tex.length;
+    let twist = s.twist * tex.twist;
+    let kink_freq = s.kink_freq * tex.kink_freq;
+    let kink_amp = s.kink_amp * tex.kink_amp;
+    let rough1 = s.rough1 * tex.rough;
+    let rough2 = s.rough2 * tex.rough;
+    let rough_end = s.rough_end * tex.rough;
+    if twist != 0. {
         // do_twist is supported for simple children.
         if s.childtype == 1 {
             let axis_of = |time: f32| -> V3 {
@@ -1047,7 +1072,7 @@ fn apply_child_modifiers(
             for k in 0..totkeys {
                 let t = k as f32 / segments as f32;
                 let axis = axis_of(t);
-                let mut angle = s.twist;
+                let mut angle = twist;
                 if let Some(c) = &s.twist_curve {
                     let step = 1. / segments as f32;
                     let mut integral = 0f32;
@@ -1069,12 +1094,12 @@ fn apply_child_modifiers(
     }
     let orco_offset = sub(orco, par_orco);
     if s.kink == KINK_SPIRAL {
-        if max_length <= 0.0 {
+        if ptex_len <= 0.0 {
             return 0;
         }
         let extrakeys = s.kink_extra_steps;
         let seed = (child_seed as i32).wrapping_add(child_index as i32);
-        let kink_amp = s.kink_amp
+        let kink_amp = kink_amp
             * (1.0 - s.kink_amp_random * psys_frand(psys_seed, 93541u32.wrapping_add(seed as u32)));
         let cut_time = (totkeys - 1) as f32 * ptex_len.clamp(0.0, 1.0);
         let mut start_index = totkeys - 1;
@@ -1140,7 +1165,7 @@ fn apply_child_modifiers(
                     dir,
                     kink,
                     spiral_time,
-                    s.kink_freq,
+                    kink_freq,
                     s.kink_shape,
                     kink_amp,
                     spiral_start,
@@ -1155,29 +1180,29 @@ fn apply_child_modifiers(
             let _ = par_vel;
             let _ = par_rot_raw;
             let mut state = keys[k].co;
-            do_clump(&mut state, par_co, par_time, orco_offset, 1.0, s);
+            do_clump(&mut state, par_co, par_time, orco_offset, tex.clump, s);
             if let Some(curve) = &s.rough_curve {
-                let fac = s.rough1 * curve.eval(par_time).clamp(0., 1.);
+                let fac = rough1 * curve.eval(par_time).clamp(0., 1.);
                 do_rough(orco, mat, par_time, fac, s.rough1_size, 0., &mut state);
             } else {
-                if s.rough1 > 0. {
-                    do_rough(orco, mat, par_time, s.rough1, s.rough1_size, 0., &mut state);
+                if rough1 > 0. {
+                    do_rough(orco, mat, par_time, rough1, s.rough1_size, 0., &mut state);
                 }
-                if s.rough2 > 0. {
+                if rough2 > 0. {
                     let v = psys_frand_vec(psys_seed, (child_index + 27) as u32);
                     do_rough(
                         v,
                         mat,
                         par_time,
-                        s.rough2,
+                        rough2,
                         s.rough2_size,
                         s.rough2_thres,
                         &mut state,
                     );
                 }
-                if s.rough_end > 0. {
+                if rough_end > 0. {
                     let v = psys_frand_vec(psys_seed, (child_index + 27) as u32);
-                    do_rough_end(v, mat, par_time, s.rough_end, s.rough_end_shape, &mut state);
+                    do_rough_end(v, mat, par_time, rough_end, s.rough_end_shape, &mut state);
                 }
             }
             keys[k].co = state;
@@ -1193,16 +1218,16 @@ fn apply_child_modifiers(
             parent[0].rot
         };
         let mut state = keys[k].co;
-        let clump = do_clump(&mut state, par.co, t, orco_offset, 1., s);
-        if s.kink_freq != 0. {
-            let amp = s.kink_amp * (1. - s.kink_amp_clump * clump);
+        let clump = do_clump(&mut state, par.co, t, orco_offset, tex.clump, s);
+        if kink_freq != 0. {
+            let amp = kink_amp * (1. - s.kink_amp_clump * clump);
             do_kink(
                 &mut state,
                 par.co,
                 par.vel,
                 par_rot,
                 t,
-                s.kink_freq,
+                kink_freq,
                 s.kink_shape,
                 amp,
                 s.kink_flat,
@@ -1212,33 +1237,25 @@ fn apply_child_modifiers(
             );
         }
         if let Some(curve) = &s.rough_curve {
-            let fac = s.rough1 * curve.eval(t).clamp(0., 1.);
+            let fac = rough1 * curve.eval(t).clamp(0., 1.);
             do_rough(orco, mat, t, fac, s.rough1_size, 0., &mut state);
         } else {
-            if s.rough1 > 0. {
-                do_rough(orco, mat, t, s.rough1, s.rough1_size, 0., &mut state);
+            if rough1 > 0. {
+                do_rough(orco, mat, t, rough1, s.rough1_size, 0., &mut state);
             }
-            if s.rough2 > 0. {
+            if rough2 > 0. {
                 let v = psys_frand_vec(psys_seed, (child_index + 27) as u32);
-                do_rough(
-                    v,
-                    mat,
-                    t,
-                    s.rough2,
-                    s.rough2_size,
-                    s.rough2_thres,
-                    &mut state,
-                );
+                do_rough(v, mat, t, rough2, s.rough2_size, s.rough2_thres, &mut state);
             }
-            if s.rough_end > 0. {
+            if rough_end > 0. {
                 let v = psys_frand_vec(psys_seed, (child_index + 27) as u32);
-                do_rough_end(v, mat, t, s.rough_end, s.rough_end_shape, &mut state);
+                do_rough_end(v, mat, t, rough_end, s.rough_end_shape, &mut state);
             }
         }
         keys[k].co = state;
     }
     // Crop the strand at ptex length, exactly as psys_apply_child_modifiers.
-    if max_length <= 0. {
+    if ptex_len <= 0. {
         return 0;
     }
     let step_length = 1. / (totkeys - 1) as f32;
@@ -1303,11 +1320,35 @@ pub fn particle_strands_with_rest(
         use_simplify,
         &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         None,
+        None,
     )
 }
 
-/// Sampler returning `(exist, length)` particle texture multipliers for `(face, fuv)`.
-pub type HairTexSampler<'a> = &'a dyn Fn(usize, &[f32; 4]) -> (f32, f32);
+/// Scalar influence data sampled at the child's attachment point.
+#[derive(Clone, Copy)]
+pub struct HairTexture {
+    pub exist: f32,
+    pub length: f32,
+    pub clump: f32,
+    pub kink_freq: f32,
+    pub kink_amp: f32,
+    pub rough: f32,
+    pub twist: f32,
+}
+impl HairTexture {
+    fn new(length: f32) -> Self {
+        Self {
+            length,
+            exist: 1.,
+            clump: 1.,
+            kink_freq: 1.,
+            kink_amp: 1.,
+            rough: 1.,
+            twist: 1.,
+        }
+    }
+}
+pub type HairTexSampler<'a> = &'a dyn Fn(usize, &[f32; 4], f32) -> HairTexture;
 
 pub fn particle_strands_with_sampler(
     modifier: Value<'_>,
@@ -1318,6 +1359,7 @@ pub fn particle_strands_with_sampler(
     use_simplify: bool,
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
+    frame: Option<HairFrame>,
 ) -> Option<StrandSet> {
     eval_particle_strands(
         modifier,
@@ -1328,7 +1370,32 @@ pub fn particle_strands_with_sampler(
         use_simplify,
         obmat_rot,
         tex_sampler,
+        frame,
         false,
+        false,
+    )
+}
+
+/// Particle RNA paths include parents even when those parents are not rendered.
+pub fn particle_rna_strands(
+    modifier: Value<'_>,
+    mesh: &Mesh,
+    rotation: &[[f32; 3]; 3],
+    frame: HairFrame,
+    tex_sampler: Option<HairTexSampler<'_>>,
+) -> Option<StrandSet> {
+    eval_particle_strands(
+        modifier,
+        mesh,
+        mesh,
+        false,
+        1.,
+        false,
+        rotation,
+        tex_sampler,
+        Some(frame),
+        true,
+        true,
     )
 }
 
@@ -1341,6 +1408,7 @@ pub fn particle_dupli_strands(
     use_simplify: bool,
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
+    frame: Option<HairFrame>,
 ) -> Option<StrandSet> {
     eval_particle_strands(
         modifier,
@@ -1351,7 +1419,9 @@ pub fn particle_dupli_strands(
         use_simplify,
         obmat_rot,
         tex_sampler,
+        frame,
         true,
+        false,
     )
 }
 
@@ -1364,7 +1434,9 @@ fn eval_particle_strands(
     use_simplify: bool,
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
+    frame: Option<HairFrame>,
     for_dupli: bool,
+    keep_parents: bool,
 ) -> Option<StrandSet> {
     let system = modifier.follow("psys")?;
     let part = system.follow("part")?;
@@ -1378,22 +1450,22 @@ fn eval_particle_strands(
     if flag & (PSYS_GLOBAL_HAIR | PSYS_DISABLED) != 0 {
         return None;
     }
-    if flag & PSYS_HAIR_DYNAMICS != 0 {
-        const PTCACHE_BAKED: i64 = 1 << 0;
-        let ptcache = system.follow("pointcache")?;
-        let scene = system
-            .file()
-            .ids("GLOB")
-            .next()
-            .and_then(|g| g.follow("curscene"))
-            .or_else(|| system.file().ids("SC").next())?;
-        let cfra = scene.int("r.cfra");
-        let subframe = scene.float("r.subframe");
-        let startframe = ptcache.int("startframe");
-        if ptcache.int("flag") & PTCACHE_BAKED != 0 || cfra != startframe || subframe != 0.0 {
+    let cloth = if flag & PSYS_HAIR_DYNAMICS != 0 {
+        let frame = frame?;
+        let cache = system.follow("pointcache")?;
+        if cache.int("flag") & 5 != 0 && cache.ptr("mem_cache.first") != 0 {
+            Some((
+                particle_cloth_cache::ClothCache::read(cache, frame.frame)?,
+                frame,
+            ))
+        } else if frame.frame <= cache.int("startframe") as f32 {
+            None
+        } else {
             return None;
         }
-    }
+    } else {
+        None
+    };
     if system.ptr("effectors") != 0 || system.ptr("lattice_deform_data") != 0 {
         return None;
     }
@@ -1406,8 +1478,14 @@ fn eval_particle_strands(
         } else {
             pos
         };
-    let parent_n = usize::try_from(system.int("totpart")).ok()?;
-    if parent_n == 0 {
+    let stored = system.ptr("particles") != 0;
+    let parent_n = usize::try_from(if stored {
+        system.int("totpart")
+    } else {
+        part.int("totpart")
+    })
+    .ok()?;
+    if parent_n == 0 || parent_n > particle_birth::MAX_PARTICLES {
         return None;
     }
     let ren_step = usize::try_from(part.int("ren_step")).ok()?;
@@ -1416,9 +1494,21 @@ fn eval_particle_strands(
     }
     let segments = 1usize << ren_step;
     let keys_per_curve = segments + 1;
-    let mut parents = Vec::with_capacity(parent_n);
+    let child_count = usize::try_from(s.child_num.max(0)).ok()?;
+    if parent_n
+        .checked_mul(child_count.max(1))?
+        .checked_mul(keys_per_curve)?
+        > 4_000_000
+    {
+        return None;
+    }
+    let mut parents = if stored {
+        Vec::with_capacity(parent_n)
+    } else {
+        particle_birth::grow_hair(mesh, system, part, parent_n)?
+    };
     let mut arr = system.array("particles");
-    for _ in 0..parent_n {
+    for _ in 0..if stored { parent_n } else { 0 } {
         let pa = arr.next().filter(|p| p.ty() == "ParticleData")?;
         let face_i = if deformed_only || matches!(pa.int("num_dmcache"), -1 | -2) {
             pa.int("num")
@@ -1432,7 +1522,7 @@ fn eval_particle_strands(
             return None;
         }
         let totkey = usize::try_from(pa.int("totkey")).ok()?;
-        if totkey < 2 {
+        if !(2..=4096).contains(&totkey) {
             return None;
         }
         let mut keys = Vec::with_capacity(totkey);
@@ -1484,11 +1574,37 @@ fn eval_particle_strands(
             emission_mat(pos, f, &pa.fuv)
         })
         .collect();
+    let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let mut cloth_index = 0;
     let parent_paths: Vec<Vec<Key>> = parents
         .iter()
         .zip(&parents_emission)
-        .map(|(pa, (axes, origin))| parent_path(&pa.keys, axes, *origin, s.bspline, segments))
+        .map(|(pa, (axes, origin))| {
+            if let Some((cache, frame)) = &cloth
+                && pa.flag & 1 == 0
+            {
+                cloth_index += 1; // Blender inserts one virtual pinned root per strand.
+                let keys = pa
+                    .keys
+                    .iter()
+                    .map(|&(_, time)| {
+                        let co = frame.local(cache.position(cloth_index)?);
+                        cloth_index += 1;
+                        Some((co, time))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                parent_path(&keys, &identity, [0.; 3], s.bspline, segments)
+            } else {
+                parent_path(&pa.keys, axes, *origin, s.bspline, segments)
+            }
+        })
         .collect::<Option<Vec<_>>>()?;
+    if cloth
+        .as_ref()
+        .is_some_and(|(cache, _)| cloth_index != cache.len())
+    {
+        return None;
+    }
     let has_children = s.childtype != 0 && s.child_num > 0;
     let children = if has_children {
         let num = usize::try_from(s.child_num).ok()?;
@@ -1520,7 +1636,7 @@ fn eval_particle_strands(
     let mut dupli = Vec::new();
     let childsize = float_or(part, "childsize", 1.0);
     let childrandsize = float_or(part, "childrandsize", 0.0);
-    let draw_parent = part.int("draw") & (1 << 11) != 0;
+    let draw_parent = part.int("draw") & (1 << 8) != 0;
     let child_seed = int_or(system, "child_seed", 0);
     let mut push_curve = |pts: &[Key], max_k: isize, do_close: bool| -> Option<()> {
         if max_k <= 0 {
@@ -1570,7 +1686,7 @@ fn eval_particle_strands(
         Some(())
     };
     if let Some(children) = &children {
-        if for_dupli && draw_parent {
+        if keep_parents || draw_parent {
             for (p, path) in parent_paths.iter().enumerate() {
                 if parents[p].flag & 1 != 0 {
                     continue;
@@ -1607,21 +1723,19 @@ fn eval_particle_strands(
                     key.time = k as f32 / segments as f32;
                     keys.push(key);
                 }
-                let (ptex_exist, ptex_len) =
-                    tex_sampler.map_or((1.0, 1.0), |f| f(pdata.face, &pdata.fuv));
-                let Some(max_length) = modifier_parameters(
+                let Some(texture) = modifier_parameters(
                     &s,
                     psys_seed,
                     child_index,
                     parent_face,
                     &pdata.fuv,
                     &vg,
-                    ptex_exist,
-                    ptex_len,
+                    tex_sampler,
+                    pdata.face,
                 ) else {
                     continue;
                 };
-                if max_length <= 0.0 {
+                if texture.length <= 0.0 {
                     continue;
                 }
                 let max_k = apply_child_modifiers(
@@ -1635,7 +1749,7 @@ fn eval_particle_strands(
                     &axes,
                     orco,
                     par_orco,
-                    max_length,
+                    texture,
                 );
                 if max_k > 0 {
                     let mut csize = pdata.size * childsize;
@@ -1747,21 +1861,19 @@ fn eval_particle_strands(
                         rot: key_ptrs[0][k].rot,
                     });
                 }
-                let (ptex_exist, ptex_len) =
-                    tex_sampler.map_or((1.0, 1.0), |f| f(child_face, &child_fuv));
-                let Some(max_length) = modifier_parameters(
+                let Some(texture) = modifier_parameters(
                     &s,
                     psys_seed,
                     child_index,
                     cf,
                     &child_fuv,
                     &vg,
-                    ptex_exist,
-                    ptex_len,
+                    tex_sampler,
+                    child_face,
                 ) else {
                     continue;
                 };
-                if max_length <= 0.0 {
+                if texture.length <= 0.0 {
                     continue;
                 }
                 let par_idx = cpa.parent;
@@ -1780,7 +1892,7 @@ fn eval_particle_strands(
                     hairmat,
                     child_orco,
                     par_orco,
-                    max_length,
+                    texture,
                 );
                 if max_k > 0 {
                     let mut base_size = 0.0f32;

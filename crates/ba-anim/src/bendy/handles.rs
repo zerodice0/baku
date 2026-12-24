@@ -1,53 +1,7 @@
 //! B-Bone handle lengths and curved rest-space binding. Plane search and
 //! smoothing follow Blender BKE armature.cc (B-Bone vertex mapping, #110758).
-use crate::action::Values;
 use anyhow::{Result, ensure};
 use glam::{Mat4, Vec3};
-
-pub(super) struct Handles {
-    pub rest: [f32; 2],
-    offsets: [f32; 2],
-    paths: [(String, i32); 2],
-    curved: bool,
-    pub mapping: Option<Mapping>,
-}
-impl Handles {
-    pub fn read(
-        bone: ba_blend::Value<'_>,
-        channel: Option<ba_blend::Value<'_>>,
-        name: &str,
-    ) -> Result<Self> {
-        let rest = ["ease1", "ease2"].map(|key| bone.field(key).map_or(1., |v| v.float("")));
-        let offsets = ["ease1", "ease2"].map(|key| channel.map_or(0., |c| c.float(key)));
-        ensure!(
-            rest.into_iter().chain(offsets).all(f32::is_finite),
-            "invalid B-Bone ease"
-        );
-        Ok(Self {
-            rest,
-            offsets,
-            paths: ["easein", "easeout"]
-                .map(|key| (format!("pose.bones[{name:?}].bbone_{key}"), 0)),
-            curved: bone.int("bbone_mapping_mode") == 1,
-            mapping: None,
-        })
-    }
-    pub fn sample(&self, values: &Values) -> [f32; 2] {
-        std::array::from_fn(|i| {
-            self.rest[i]
-                + values
-                    .get(&self.paths[i])
-                    .copied()
-                    .unwrap_or(self.offsets[i])
-        })
-    }
-    pub fn bind(&mut self, rings: &[Mat4]) -> Result<()> {
-        if self.curved {
-            self.mapping = Some(Mapping::new(rings)?);
-        }
-        Ok(())
-    }
-}
 
 pub(super) struct Mapping {
     planes: Vec<(Vec3, f32)>,
@@ -55,7 +9,7 @@ pub(super) struct Mapping {
     widths: Vec<f32>,
 }
 impl Mapping {
-    fn new(rings: &[Mat4]) -> Result<Self> {
+    pub fn new(rings: &[Mat4]) -> Result<Self> {
         let n = rings.len() - 1;
         let points: Vec<_> = rings.iter().map(|m| m.w_axis.truncate()).collect();
         let length: f32 = points.windows(2).map(|p| p[0].distance(p[1])).sum();

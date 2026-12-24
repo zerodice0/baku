@@ -5,6 +5,10 @@ use glam::Vec3;
 use rayon::prelude::*;
 use std::sync::Arc;
 
+pub(crate) fn restore_imports(file: Blend<'static>, doc: &crate::Document) -> Result<Blend<'static>> {
+    crate::shape::blend_import::restore(file, doc)
+}
+
 // Use the writer's actual edge indices. Cutting smooth fans at sharp edges
 // keeps Blender and the native importer on the original welded topology.
 fn sharp_edges(mesh: MeshBuffers<'_>, g: &crate::Geometry, angle: f32) -> Result<Vec<u8>> {

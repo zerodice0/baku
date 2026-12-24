@@ -15,7 +15,6 @@ use ba_core::dom::NativeEngine;
 use ba_scene_graph::Entity;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
 
 /// Every datablock of the file, in file order.
 fn datablocks<'a>(file: &'a Blend<'a>) -> impl Iterator<Item = Record<'a>> {
@@ -135,18 +134,15 @@ fn push_driver_issues<'a>(
 /// How to repair a broken driver, given the path to the part at fault when the engine has
 /// one.
 fn describe_repair(issue: &mut Value, reason: &str, rna_path: Option<&str>) {
-    // An expression that needs an interpreter is not "wrong": this engine has none, so the
-    // driver is blocked and evaluates to 0. Say that, and how to fix it, rather than
-    // pointing at a repair that cannot work.
+    // The engine has no Python interpreter. A blocked driver does not replace its channel.
     if reason == "python_blocked" {
         let driver = rna_path.map_or("the driver".to_string(), str::to_string);
         issue["fix_hint"] = json!(format!(
-            "Rewrite {driver}'s expression as a simple expression Blender's native evaluator \
-             accepts (numbers, driver variables, + - * /, sin/min/max and the like): this \
-             build runs no Python, so the driver is blocked and evaluates to 0 until then. \
-             Then run scene.validate."
+            "Rewrite {driver}'s expression using supported math, driver variables, and basic \
+             scalar and collection expressions. This build does not execute Python, so the \
+             unsupported expression leaves the channel unchanged. Then run scene.validate."
         ));
-        issue["driver_blocked"] = json!({"reason": "python_blocked", "evaluates_to": 0});
+        issue["driver_blocked"] = json!({"reason": "python_blocked", "evaluated": false});
     } else if let Some(rna_path) = rna_path {
         issue["fix_hint"] = json!(format!(
             "Repair {rna_path} from script.run (the D/C binding), then run scene.validate."
@@ -523,102 +519,11 @@ fn push_zero_scales<'a>(paths: &Paths<'a>, issues: &mut Vec<Value>) {
 // Images
 // ---------------------------------------------------------------------------
 
-/// A file path as stored: the member is `filepath` in newer files and `name` in older ones.
-fn stored_path(id: Record<'_>) -> &str {
-    if id.field("filepath").is_some() {
-        id.string("filepath")
-    } else {
-        id.string("name")
-    }
-}
-
-/// `//` paths are relative to the folder of the file that owns the datablock.
-fn absolute(raw: &str, folder: Option<&Path>) -> PathBuf {
-    match (raw.strip_prefix("//"), folder) {
-        (Some(relative), Some(folder)) => folder.join(relative),
-        _ => PathBuf::from(raw),
-    }
-}
-
-fn missing_reason(path: &Path) -> Option<&'static str> {
-    match std::fs::metadata(path) {
-        Err(_) => Some("file_not_found"),
-        Ok(meta) if !meta.is_file() || meta.len() == 0 => Some("not_a_file"),
-        Ok(_) => None,
-    }
-}
-
-/// The file of one UDIM tile, when the path carries a tile token. Tiles are numbered from
-/// 1001, ten to a row; a number a file cannot hold on a real tile names no file.
-fn tile_path(path: &str, tile: i64) -> Option<String> {
-    const FIRST: i64 = 1001;
-    const LAST: i64 = 2000;
-    if !(FIRST..=LAST).contains(&tile) {
-        return None;
-    }
-    if path.contains("<UDIM>") {
-        return Some(path.replace("<UDIM>", &tile.to_string()));
-    }
-    let (u, v) = ((tile - FIRST) % 10 + 1, (tile - FIRST) / 10 + 1);
-    path.contains("<UVTILE>")
-        .then(|| path.replace("<UVTILE>", &format!("u{u}_v{v}")))
-}
-
-/// File-backed images whose file is missing. Packed, generated and viewer images are
-/// skipped, and no image is decoded: a corrupt file that exists is not detected.
+/// File-backed images that cannot be opened as regular nonempty files.
 fn push_missing_images(engine: &NativeEngine, issues: &mut Vec<Value>) {
-    const FILE: i64 = 1;
-    const SEQUENCE: i64 = 2;
-    const MOVIE: i64 = 3;
-    const TILED: i64 = 6;
-    let file = engine.document();
-    let session = engine.file_path();
-    let folder = (!session.is_empty())
-        .then(|| Path::new(&session).parent().map(Path::to_path_buf))
-        .flatten();
-    for image in file.ids("IM").filter(|image| image.ty() == "Image") {
-        let source = image.int("source");
-        if !matches!(source, FILE | SEQUENCE | MOVIE | TILED)
-            || image.ptr("packedfile") != 0
-            || image.ptr("packedfiles.first") != 0
-        {
-            continue;
-        }
-        let path = stored_path(image);
-        let reason = if path.is_empty() {
-            Some("no_filepath")
-        } else {
-            // A linked image's relative path starts at its library, not at this file.
-            let library = image
-                .follow("id.lib")
-                .map(|library| absolute(stored_path(library), folder.as_deref()));
-            let home = match &library {
-                Some(library) => library.parent(),
-                None => folder.as_deref(),
-            };
-            let tiles: Vec<String> = image
-                .list("tiles")
-                .filter_map(|tile| tile_path(path, tile.int("tile_number")))
-                .collect();
-            if source == TILED && !tiles.is_empty() {
-                // UDIM: every tile's file must exist.
-                tiles
-                    .iter()
-                    .find_map(|tile| missing_reason(&absolute(tile, home)))
-            } else {
-                missing_reason(&absolute(path, home))
-            }
-        };
-        if let Some(reason) = reason {
-            let name = image.id_name();
-            push_issue(
-                issues,
-                "warning",
-                "missing_image",
-                Some(name),
-                format!("Image '{name}' points to a missing file ({reason}): {path}"),
-            );
-        }
+    for entry in engine.missing_images(0) {
+        push_issue(issues, "warning", "missing_image", Some(entry.name),
+            format!("Image '{}' points to a missing file ({}): {}", entry.name, entry.reason, entry.path));
     }
 }
 
@@ -835,6 +740,10 @@ fn push_compositor(file: &Blend<'_>, scene: Option<Record<'_>>, issues: &mut Vec
     }
 }
 
+pub(super) fn zero_scale_issues(engine: &NativeEngine, issues: &mut Vec<Value>) {
+    push_zero_scales(&Paths::new(engine), issues);
+}
+
 /// The issues the health facts raise, in the order the checks run.
 pub(super) fn push_issues(engine: &NativeEngine, enabled: &Enabled, issues: &mut Vec<Value>) {
     let file = engine.document();
@@ -856,56 +765,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tile_tokens_name_each_tile_file() {
-        assert_eq!(
-            tile_path("//tex/skin.<UDIM>.png", 1012).as_deref(),
-            Some("//tex/skin.1012.png")
-        );
-        assert_eq!(
-            tile_path("skin_<UVTILE>.exr", 1012).as_deref(),
-            Some("skin_u2_v2.exr")
-        );
-        assert_eq!(tile_path("skin.1001.png", 1001), None);
-    }
-
-    #[test]
-    fn a_relative_path_starts_at_its_owner() {
-        let folder = Path::new("/shots/a");
-        assert_eq!(
-            absolute("//tex/a.png", Some(folder)),
-            Path::new("/shots/a/tex/a.png")
-        );
-        assert_eq!(
-            absolute("/abs/a.png", Some(folder)),
-            Path::new("/abs/a.png")
-        );
-        // An unsaved session has nowhere to start from.
-        assert_eq!(absolute("//a.png", None), Path::new("//a.png"));
-    }
-
-    #[test]
     fn only_transform_properties_feed_a_transform() {
         assert!(is_transform_path("location"));
         assert!(is_transform_path("delta_rotation_euler"));
         assert!(!is_transform_path("hide_render"));
         assert!(!is_transform_path("modifiers[\"Bend\"].angle"));
-    }
-
-    #[test]
-    fn a_tile_number_no_file_can_hold_names_no_tile() {
-        for tile in [i64::MIN, i64::MIN + 1000, -1, 0, 1000, 2001, i64::MAX] {
-            for path in ["skin_<UVTILE>.exr", "skin.<UDIM>.png", "skin.png"] {
-                assert_eq!(tile_path(path, tile), None, "{path} {tile}");
-            }
-        }
-        assert_eq!(
-            tile_path("skin_<UVTILE>.exr", 1001).as_deref(),
-            Some("skin_u1_v1.exr")
-        );
-        assert_eq!(
-            tile_path("skin_<UVTILE>.exr", 2000).as_deref(),
-            Some("skin_u10_v100.exr")
-        );
     }
 
     #[test]
@@ -915,7 +779,7 @@ mod tests {
             describe_repair(&mut issue, reason, path);
             issue
         };
-        let blocked = json!({"reason": "python_blocked", "evaluates_to": 0});
+        let blocked = json!({"reason": "python_blocked", "evaluated": false});
         let with = issue(
             "python_blocked",
             Some("objects[\"Cube\"].animation_data.drivers[0].driver"),

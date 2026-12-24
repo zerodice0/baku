@@ -1,7 +1,7 @@
 //! Saved-frame simulation and mesh cache application to authored positions.
 //!
-//! Only fixed-topology baked positions are supported. A missing sample
-//! causes the complete stack to fall back to its authored cage.
+//! Applies fixed-topology simulation caches and solves the unconstrained
+//! cloth case without a cache: uniform forces leave its rest shape intact.
 
 use ba_blend::{
     Blend, Value,
@@ -15,6 +15,8 @@ use ba_blend::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+const PTCACHE_BAKED: i64 = 1;
+const PTCACHE_DISK: i64 = 1 << 6;
 const PTCACHE_EXTERNAL: i64 = 1 << 9;
 
 /// Full per-frame evaluated mesh from a topology-changing cache (e.g. USD
@@ -33,7 +35,7 @@ pub(super) fn is_cache_modifier(kind: &str) -> bool {
 }
 
 /// Saved scene FPS (frs_sec / frs_sec_base), fallback 24.
-fn saved_fps(file: &Blend<'_>) -> f64 {
+pub(in crate::blend_bridge) fn saved_fps(file: &Blend<'_>) -> f64 {
     let Some(scene) = scene(file) else {
         return 24.0;
     };
@@ -57,7 +59,7 @@ fn scene<'a>(file: &'a Blend<'_>) -> Option<Value<'a>> {
         .or_else(|| file.ids("SC").next())
 }
 
-fn c_string(v: Value<'_>, name: &str) -> String {
+pub(in crate::blend_bridge) fn c_string(v: Value<'_>, name: &str) -> String {
     let Some(field) = v.field(name) else {
         return String::new();
     };
@@ -94,7 +96,7 @@ fn hex_name(name: &str) -> String {
 
 /// Resolve a `CacheFile.filepath` against the document directory (for `//...`
 /// Blender-relative paths) or as an absolute path on disk.
-fn resolve_cache_file_path(raw: &str, dir: &Path) -> Option<PathBuf> {
+pub(in crate::blend_bridge) fn resolve_cache_file_path(raw: &str, dir: &Path) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
@@ -112,7 +114,7 @@ fn resolve_cache_file_path(raw: &str, dir: &Path) -> Option<PathBuf> {
 
 /// Substitute an integer frame number into a file-sequence path such as
 /// `sim_####.usd` or `sim_0001.usd`.
-fn substitute_sequence_frame(raw: &str, frame: i32) -> String {
+pub(in crate::blend_bridge) fn substitute_sequence_frame(raw: &str, frame: i32) -> String {
     let Some(slash) = raw.rfind(['/', '\\']).map(|i| i + 1).or(Some(0)) else {
         return raw.to_owned();
     };
@@ -158,10 +160,11 @@ pub(in crate::blend_bridge) fn stage(
     cache_meshes: &mut HashMap<u64, StagedCache>,
     warnings: &mut Vec<String>,
 ) {
+    let active = |modifier| super::modifier_visible(file, modifier);
     if !objects.iter().any(|o| {
         o.modifiers
             .iter()
-            .any(|m| m.show_render && is_cache_modifier(&m.kind))
+            .any(|m| active(m) && is_cache_modifier(&m.kind))
     }) {
         return;
     }
@@ -178,28 +181,22 @@ pub(in crate::blend_bridge) fn stage(
         let Some(m) = object
             .modifiers
             .iter()
-            .find(|m| m.show_render && m.kind != "COLLISION")
+            .find(|m| active(m) && m.kind != "COLLISION")
         else {
             continue;
         };
         if !is_cache_modifier(&m.kind) {
             continue;
         }
-        let Some(raw) = file.get(object.data).filter(|x| x.ty() == "Mesh") else {
-            continue;
-        };
         let Some(value) = file.get(m.old) else {
             continue;
         };
         if m.kind == "MESH_SEQUENCE_CACHE" {
-            match stage_sequence_cache(object, &m.name, value, file, dir, frame, fps) {
-                SeqCacheOutcome::FullMesh(staged) => {
+            let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
+            match stage_sequence_cache(object, &m.name, value, dir, frame, fps, render) {
+                SeqCacheOutcome::FullMesh(staged, notices) => {
                     cache_meshes.insert(object.old, *staged);
-                }
-                SeqCacheOutcome::Positions(pts) => {
-                    if pts.iter().flatten().all(|c| c.is_finite()) {
-                        positions.insert(object.old, pts);
-                    }
+                    warnings.extend(notices);
                 }
                 SeqCacheOutcome::Warn(msg) => {
                     warnings.push(msg);
@@ -208,6 +205,9 @@ pub(in crate::blend_bridge) fn stage(
             }
             continue;
         }
+        let Some(raw) = file.get(object.data).filter(|x| x.ty() == "Mesh") else {
+            continue;
+        };
         let cost = raw
             .int("verts_num")
             .max(raw.int("totvert"))
@@ -216,9 +216,10 @@ pub(in crate::blend_bridge) fn stage(
         if cost <= 0 {
             continue;
         }
-        let Ok(mesh) = file.mesh(object.data) else {
+        let Ok(mut mesh) = file.mesh(object.data) else {
             continue;
         };
+        let vertex_count = mesh.positions.len();
         let sample = match m.kind.as_str() {
             "CLOTH" | "SOFT_BODY" => point_cache_positions(
                 file, object, &m.kind, value, &mesh, dir, frame,
@@ -233,12 +234,34 @@ pub(in crate::blend_bridge) fn stage(
                     *p = inverse.transform_point3((*p).into()).to_array();
                 }
                 Some(points)
+            })
+            .or_else(|| {
+                if m.kind != "CLOTH" {
+                    return None;
+                }
+                match free_cloth_offset(file, objects, members.as_ref(), object, value, raw, frame) {
+                    Some(offset) => {
+                        if offset != glam::Vec3::ZERO {
+                            for point in &mut mesh.positions {
+                                *point = (glam::Vec3::from_array(*point) + offset).to_array();
+                            }
+                        }
+                        Some(std::mem::take(&mut mesh.positions))
+                    }
+                    None => {
+                        warnings.push(format!(
+                            "Object '{}': Cloth '{}' requires a usable cache; live evaluation supports only unconstrained cloth with a static rest mesh and uniform gravity",
+                            object.name, m.name
+                        ));
+                        None
+                    }
+                }
             }),
             "MESH_CACHE" => mesh_cache_positions(value, &mesh, dir, frame, fps),
             _ => None,
         };
         if let Some(sample) = sample
-            && sample.len() == mesh.positions.len()
+            && sample.len() == vertex_count
             && sample.iter().flatten().all(|c| c.is_finite())
         {
             positions.insert(object.old, sample);
@@ -250,6 +273,121 @@ pub(in crate::blend_bridge) fn stage(
             ));
         }
     }
+}
+
+/// With no constraints, contact, prestrain or nonuniform loads, all vertices
+/// have the same acceleration and drag. The spring forces are exactly zero;
+/// solve the translational mode of Blender's implicit mass-spring step.
+fn free_cloth_offset(
+    file: &Blend<'_>,
+    objects: &[Object],
+    members: Option<&std::collections::HashSet<u64>>,
+    object: &Object,
+    modifier: Value<'_>,
+    raw_mesh: Value<'_>,
+    frame: f64,
+) -> Option<glam::Vec3> {
+    let cache = point_cache_value(file, object, "CLOTH", modifier)?;
+    let start = cache.int("startframe") as f64;
+    let end = cache.int("endframe") as f64;
+    if !frame.is_finite() || end < start {
+        return None;
+    }
+    if frame < start + 1.0 {
+        return Some(glam::Vec3::ZERO);
+    }
+    let sim = modifier.follow("sim_parms")?;
+    let collisions = modifier.follow("coll_parms")?.int("flags");
+    const NONUNIFORM: i64 = (1 << 4) | (1 << 5) | (1 << 14) | (1 << 15);
+    if cache.int("flag") & (PTCACHE_BAKED | PTCACHE_DISK | PTCACHE_EXTERNAL) != 0
+        || cache.list("mem_cache").next().is_some()
+        || sim.int("flags") & NONUNIFORM != 0
+        || sim.int("vgroup_mass") != 0
+        || sim.int("shapekey_rest") != 0
+        || sim.float("shrink_min") != 0.0
+        || (sim.int("vgroup_shrink") != 0 && sim.float("shrink_max") != 0.0)
+        || collisions & (1 << 2) != 0
+        || raw_mesh.ptr("key") != 0
+    {
+        return None;
+    }
+    let mut ancestor = file.get(object.old);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = ancestor {
+        if !seen.insert(id.old()) || id.ptr("adt") != 0 || id.ptr("constraints.first") != 0
+            || id.ptr("rigidbody_object") != 0
+        {
+            return None;
+        }
+        ancestor = id.follow("parent");
+    }
+    if objects.iter().any(|ob| {
+        members.is_none_or(|members| members.contains(&ob.old))
+            && (file.get(ob.old).and_then(|v| v.follow("pd")).is_some_and(|p| p.int("forcefield") != 0)
+                || (collisions & (1 << 1) != 0 && ob.old != object.old
+                    && ob.modifiers.iter().any(|m| m.kind == "COLLISION"
+                        && super::modifier_visible(file, m))))
+    }) {
+        return None;
+    }
+    let scene = scene(file)?;
+    let gravity = if scene.int("physics_settings.flag") & 1 != 0 {
+        let weight = sim.follow("effector_weights")?.float("global_gravity");
+        glam::Vec3::from_array(scene.floats("physics_settings.gravity")) * (weight * 0.001)
+    } else {
+        glam::Vec3::ZERO
+    };
+    let seconds = sim.float("time_scale") * scene.float("r.framelen");
+    let steps = sim.int("stepsPerFrame");
+    let mass = sim.float("mass");
+    let drag = sim.float("Cvi") * 0.01;
+    let active_frames = frame.min(end) - start;
+    if steps < 1
+        || (active_frames.ceil() as i64).checked_mul(steps)? > 50_000
+        || !mass.is_finite()
+        || mass <= 0.0
+        || !gravity.is_finite()
+        || !seconds.is_finite()
+        || seconds < 0.0
+        || !drag.is_finite()
+        || drag < 0.0
+    {
+        return None;
+    }
+    let dt = (1.0 / steps as f32) * seconds;
+    if dt == 0.0 || active_frames == 0.0 || gravity == glam::Vec3::ZERO {
+        return Some(glam::Vec3::ZERO);
+    }
+    let factor = 1.0 + dt * drag / mass;
+    let advance = |offset: &mut glam::Vec3, velocity: &mut glam::Vec3| {
+        let mut time = 0.0;
+        while time < seconds {
+            *velocity = (*velocity + gravity * dt) / factor;
+            *offset += *velocity * dt;
+            time += dt;
+        }
+    };
+    let mut velocity = glam::Vec3::ZERO;
+    let mut offset = glam::Vec3::ZERO;
+    for _ in 0..active_frames.floor() as i64 {
+        advance(&mut offset, &mut velocity);
+    }
+    let u = active_frames.fract() as f32;
+    if u != 0.0 {
+        let mut next = offset;
+        let tangent = velocity;
+        advance(&mut next, &mut velocity);
+        let u2 = u * u;
+        let u3 = u2 * u;
+        offset = offset * (2.0 * u3 - 3.0 * u2 + 1.0)
+            + tangent * (u3 - 2.0 * u2 + u)
+            + next * (3.0 * u2 - 2.0 * u3)
+            + velocity * (u3 - u2);
+    }
+    let local = glam::Mat4::from_cols_array_2d(&object.matrix_world)
+        .inverse()
+        .transform_vector3(offset);
+    local.is_finite().then_some(local)
 }
 
 fn point_cache_value<'a>(
@@ -375,7 +513,7 @@ fn read_point_cache_frame(
     dir: &Path,
     frame: i32,
 ) -> Option<Vec<[f32; 3]>> {
-    if cache_value.int("flag") & ((1 << 6) | PTCACHE_EXTERNAL) == 0 {
+    if cache_value.int("flag") & (PTCACHE_DISK | PTCACHE_EXTERNAL) == 0 {
         return embedded_positions(cache_value, frame);
     }
     let cache_kind = match kind {
@@ -580,8 +718,7 @@ fn mesh_cache_positions(
 }
 
 enum SeqCacheOutcome {
-    FullMesh(Box<StagedCache>),
-    Positions(Vec<[f32; 3]>),
+    FullMesh(Box<StagedCache>, Vec<String>),
     Warn(String),
     Disabled,
 }
@@ -593,6 +730,7 @@ fn is_usd_extension(path: &Path) -> bool {
             ext.eq_ignore_ascii_case("usd")
                 || ext.eq_ignore_ascii_case("usda")
                 || ext.eq_ignore_ascii_case("usdc")
+                || ext.eq_ignore_ascii_case("usdz")
         })
 }
 
@@ -600,10 +738,10 @@ fn stage_sequence_cache(
     object: &Object,
     mod_name: &str,
     value: Value<'_>,
-    file: &Blend<'_>,
     dir: &Path,
     frame: f64,
     fps: f64,
+    render: bool,
 ) -> SeqCacheOutcome {
     if value.ty() != "MeshSeqCacheModifierData" {
         return SeqCacheOutcome::Disabled;
@@ -628,19 +766,13 @@ fn stage_sequence_cache(
         ));
     }
     let sequence = cache_file.int("is_sequence") != 0;
-    let cache_frame = if cache_file.int("override_frame") != 0 {
-        f64::from(cache_file.float("frame"))
-    } else {
-        frame - f64::from(cache_file.float("frame_offset"))
-    };
+    let cache_frame = super::super::alembic::time(cache_file, frame, 1.);
     let effective_filepath = if sequence {
-        substitute_sequence_frame(&raw_filepath, cache_frame.round() as i32)
+        substitute_sequence_frame(&raw_filepath, cache_frame as i32)
     } else {
-        raw_filepath.clone()
+        raw_filepath
     };
-    let Some(path) = resolve_cache_file_path(&effective_filepath, dir)
-        .or_else(|| resolve_cache_file_path(&raw_filepath, dir))
-    else {
+    let Some(path) = resolve_cache_file_path(&effective_filepath, dir) else {
         return SeqCacheOutcome::Warn(format!(
             "Object '{}': MESH_SEQUENCE_CACHE '{}' references missing cache file '{}' — geometry will hold authored mesh",
             object.name, mod_name, effective_filepath
@@ -651,7 +783,7 @@ fn stage_sequence_cache(
     let object_path = c_string(value, "object_path");
     let interpolate = read_flag & (1 << 4) != 0;
 
-    // USD cache (CACHEFILE_TYPE_USD == 2, or inferred from .usd/.usda/.usdc extension).
+    // USD cache (CACHEFILE_TYPE_USD == 2, or inferred from the USD extension).
     if cf_type == 2 || (cf_type == 0 && is_usd_extension(&path)) {
         let Some(data) = cache::read_file_bounded(&path) else {
             return SeqCacheOutcome::Warn(format!(
@@ -662,11 +794,20 @@ fn stage_sequence_cache(
             ));
         };
         let scale = cache_file.float("scale");
-        return match usd::read_usd_mesh(&data, &object_path, cache_frame, interpolate, scale) {
+        let directory = path.parent().and_then(|p| p.canonicalize().ok());
+        let load = |relative: &str| -> Result<Vec<u8>, String> {
+            let root = directory.as_ref().ok_or("missing USD cache directory")?;
+            let child = root.join(relative).canonicalize().map_err(|e| e.to_string())?;
+            if !child.starts_with(root) {
+                return Err(format!("USD cache reference '{relative}' escapes the cache directory"));
+            }
+            cache::read_file_bounded(&child).ok_or_else(|| format!("cannot read USD cache reference '{relative}'"))
+        };
+        return match usd::read_composed_mesh_local(data, &path, &load, &object_path, cache_frame, interpolate, scale) {
             Ok(usd_frame) => SeqCacheOutcome::FullMesh(Box::new(StagedCache {
                 mesh: usd_frame.mesh,
                 generic_attributes: usd_frame.generic_attributes,
-            })),
+            }), Vec::new()),
             Err(err) => SeqCacheOutcome::Warn(format!(
                 "Object '{}': MESH_SEQUENCE_CACHE '{}' failed to evaluate USD '{}': {err} — geometry will hold authored mesh",
                 object.name,
@@ -691,36 +832,20 @@ fn stage_sequence_cache(
                 path.display()
             ));
         }
-        let time = if sequence {
-            cache_frame
-        } else if fps > 0.0 {
-            cache_frame / fps
-        } else {
-            return SeqCacheOutcome::Warn(format!(
-                "Object '{}': MESH_SEQUENCE_CACHE '{}' has invalid scene FPS",
-                object.name, mod_name
-            ));
+        let time = if sequence { f64::MIN } else { cache_frame / fps };
+        let velocity_name = c_string(cache_file, "velocity_name");
+        let velocity_scale = value.float("velocity_scale") * if cache_file.int("velocity_unit") == 0 { fps as f32 } else { 1. };
+        let velocity = (!velocity_name.is_empty()).then_some((velocity_name.as_str(), velocity_scale));
+        return match super::super::alembic::stage_geometry(&path, &object_path, time, read_flag, velocity, render) {
+            Ok((mesh, generic_attributes, warnings)) => SeqCacheOutcome::FullMesh(
+                Box::new(StagedCache { mesh, generic_attributes }),
+                warnings.into_iter().map(|warning| format!("Object '{}': MESH_SEQUENCE_CACHE '{}': {warning}", object.name, mod_name)).collect(),
+            ),
+            Err(err) => SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' failed to evaluate Alembic '{}': {err} — geometry will hold authored mesh",
+                object.name, mod_name, path.display()
+            )),
         };
-        let Ok(mesh) = file.mesh(object.data) else {
-            return SeqCacheOutcome::Warn(format!(
-                "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') cannot evaluate without a base mesh",
-                object.name,
-                mod_name,
-                path.display()
-            ));
-        };
-        if let Some(data) = cache::read_file_bounded(&path)
-            && let Some(positions) = cache::alembic_positions(&data, &object_path, time, interpolate)
-            && positions.len() == mesh.positions.len()
-        {
-            return SeqCacheOutcome::Positions(positions);
-        }
-        return SeqCacheOutcome::Warn(format!(
-            "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') is unsupported or topology-changing (only fixed-topology Alembic Ogawa and native USD .usd/.usda/.usdc caches are supported) — geometry will hold authored mesh",
-            object.name,
-            mod_name,
-            path.display()
-        ));
     }
 
     SeqCacheOutcome::Warn(format!(

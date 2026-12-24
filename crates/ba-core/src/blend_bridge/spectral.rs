@@ -21,7 +21,7 @@ pub(super) fn constant(n: &BlenderNode) -> Option<Definition> {
     )
 }
 
-pub(in crate::blend_bridge) fn blackbody_rgb(kelvin: f32) -> [f32; 3] {
+pub(crate) fn blackbody_rgb(kelvin: f32) -> [f32; 3] {
     blackbody(kelvin).map(|v| v.max(0.0))
 }
 

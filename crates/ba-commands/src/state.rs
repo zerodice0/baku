@@ -60,6 +60,7 @@ pub struct SessionState {
     pub session_id: String,
     pub started_at: Instant,
     pub scratch_dir: PathBuf,
+    pub(crate) clipboard: String,
     /// Staged post renders share a single review slot despite their fresh
     /// output names. Ordinary renders keep their own per-output slots.
     pub(crate) post_preview: Option<PathBuf>,
@@ -164,6 +165,7 @@ impl SessionState {
             staging_save: false,
             started_at: Instant::now(),
             scratch_dir,
+            clipboard: String::new(),
             post_preview: None,
             scratch_owner,
             producer_generation: std::hash::BuildHasher::hash_one(

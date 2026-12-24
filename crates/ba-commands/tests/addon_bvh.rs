@@ -1232,9 +1232,7 @@ fn adverse_run(engine: &mut NativeEngine) {
     }
 }
 
-/// `filter_glob` is declared by stock's ImportHelper and must be accepted; `use_cyclic: true` is
-/// a real behaviour in the port (stock 5.3 has a `pass` there) and adds one CYCLES modifier to
-/// every imported F-curve, for both import targets.
+/// Blender 5.3 accepts both flags, but neither changes the imported animation.
 #[test]
 fn filter_glob_and_cyclic_options() {
     crate::support::shared_engine(filter_glob_cyclic_run);
@@ -1333,11 +1331,7 @@ return out;"#;
         .unwrap_or_else(|e| panic!("{target} with cyclic: {e}"));
         let curves = on["curves"].as_u64().unwrap_or(0);
         assert!(curves > 0, "{target}: {on}");
-        assert_eq!(
-            on["cycles"],
-            json!(curves),
-            "{target}: every F-curve needs one CYCLES modifier: {on}"
-        );
+        assert_eq!(on, off, "{target}: the Loop flag does not alter imported F-curves");
     }
 }
 #[test]

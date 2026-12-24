@@ -20,6 +20,13 @@ use crate::{Blend, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// Turn the in-memory linked data cache into Blender's per-library ID references.
+/// The returned stream does not change addresses used by local data.
+pub fn serialize_library_references<'a>(blend: &'a Blend<'_>) -> crate::Result<std::borrow::Cow<'a, [u8]>> {
+    crate::linker::library_stream(blend)
+}
+
+
 /// Library flag: library is a virtual archive containing embedded IDs.
 pub const LIBRARY_FLAG_IS_ARCHIVE: u16 = 1 << 0;
 /// Library flag: library is a virtual external (non-blend) archive.

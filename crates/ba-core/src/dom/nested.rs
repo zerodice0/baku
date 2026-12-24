@@ -6,14 +6,30 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use std::collections::{HashMap, HashSet};
 
+pub(super) mod apidata;
+mod animation;
+pub(super) mod geometry;
+mod modifiers;
+pub(super) mod physics_modifiers;
+pub(super) mod particles;
+mod particle_cache;
+mod render;
+pub(crate) mod vse;
+pub(super) mod freestyle;
+pub(super) mod rigid;
+mod rigid_cache;
+
 const MAX_TEXT: usize = 63;
 const SOCK_COLLAPSED: i64 = 1 << 6;
 const SOCK_IS_LINKED: i64 = 1 << 2;
 const NODE_FLAG_DEFAULT: i64 = 65539;
 const NODE_FLAG_OUTPUT: i64 = 65619;
-const IDENTITY4: [f32; 16] = [
-    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-];
+
+pub(super) fn link_sort_id(link: ba_blend::Value<'_>) -> i64 {
+    link.field("multi_input_sort_id")
+        .or_else(|| link.field("multi_input_socket_index"))
+        .map_or(0, |field| field.int(""))
+}
 
 fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
     let dna = e.file.dna();
@@ -70,22 +86,6 @@ fn floats_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[f32]) 
     Ok(())
 }
 
-fn ints_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[i32]) -> Result<()> {
-    if has_field(e, ty, field) {
-        let endian = e.file.header().endian;
-        let dst = e.field(key, field)?;
-        if dst.len() != values.len() * 4 {
-            return Err(ShimError::value(format!("invalid {field} int array")));
-        }
-        for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            match endian {
-                ba_blend::Endian::Little => *chunk = v.to_le_bytes(),
-                ba_blend::Endian::Big => *chunk = v.to_be_bytes(),
-            }
-        }
-    }
-    Ok(())
-}
 
 fn ptr_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: u64) -> Result<()> {
     if has_field(e, ty, field) {
@@ -211,513 +211,8 @@ pub const SOCKET_MENU: i16 = 15;
 pub const SOCKET_MATRIX: i16 = 16;
 pub const SOCKET_BUNDLE: i16 = 17;
 pub const SOCKET_CLOSURE: i16 = 18;
+pub const SOCKET_INT_VECTOR: i16 = 24;
 
-#[derive(Clone, Copy)]
-struct ModifierSpec {
-    name: &'static str,
-    id: i32,
-    ty: &'static str,
-}
-
-const MODIFIER_SPECS: &[ModifierSpec] = &[
-    ModifierSpec {
-        name: "SUBSURF",
-        id: 1,
-        ty: "SubsurfModifierData",
-    },
-    ModifierSpec {
-        name: "LATTICE",
-        id: 2,
-        ty: "LatticeModifierData",
-    },
-    ModifierSpec {
-        name: "CURVE",
-        id: 3,
-        ty: "CurveModifierData",
-    },
-    ModifierSpec {
-        name: "BUILD",
-        id: 4,
-        ty: "BuildModifierData",
-    },
-    ModifierSpec {
-        name: "MIRROR",
-        id: 5,
-        ty: "MirrorModifierData",
-    },
-    ModifierSpec {
-        name: "DECIMATE",
-        id: 6,
-        ty: "DecimateModifierData",
-    },
-    ModifierSpec {
-        name: "WAVE",
-        id: 7,
-        ty: "WaveModifierData",
-    },
-    ModifierSpec {
-        name: "ARMATURE",
-        id: 8,
-        ty: "ArmatureModifierData",
-    },
-    ModifierSpec {
-        name: "HOOK",
-        id: 9,
-        ty: "HookModifierData",
-    },
-    ModifierSpec {
-        name: "SOFT_BODY",
-        id: 10,
-        ty: "SoftbodyModifierData",
-    },
-    ModifierSpec {
-        name: "BOOLEAN",
-        id: 11,
-        ty: "BooleanModifierData",
-    },
-    ModifierSpec {
-        name: "ARRAY",
-        id: 12,
-        ty: "ArrayModifierData",
-    },
-    ModifierSpec {
-        name: "EDGE_SPLIT",
-        id: 13,
-        ty: "EdgeSplitModifierData",
-    },
-    ModifierSpec {
-        name: "DISPLACE",
-        id: 14,
-        ty: "DisplaceModifierData",
-    },
-    ModifierSpec {
-        name: "UV_PROJECT",
-        id: 15,
-        ty: "UVProjectModifierData",
-    },
-    ModifierSpec {
-        name: "SMOOTH",
-        id: 16,
-        ty: "SmoothModifierData",
-    },
-    ModifierSpec {
-        name: "CAST",
-        id: 17,
-        ty: "CastModifierData",
-    },
-    ModifierSpec {
-        name: "MESH_DEFORM",
-        id: 18,
-        ty: "MeshDeformModifierData",
-    },
-    ModifierSpec {
-        name: "PARTICLE_SYSTEM",
-        id: 19,
-        ty: "ParticleSystemModifierData",
-    },
-    ModifierSpec {
-        name: "PARTICLE_INSTANCE",
-        id: 20,
-        ty: "ParticleInstanceModifierData",
-    },
-    ModifierSpec {
-        name: "EXPLODE",
-        id: 21,
-        ty: "ExplodeModifierData",
-    },
-    ModifierSpec {
-        name: "CLOTH",
-        id: 22,
-        ty: "ClothModifierData",
-    },
-    ModifierSpec {
-        name: "COLLISION",
-        id: 23,
-        ty: "CollisionModifierData",
-    },
-    ModifierSpec {
-        name: "BEVEL",
-        id: 24,
-        ty: "BevelModifierData",
-    },
-    ModifierSpec {
-        name: "SHRINKWRAP",
-        id: 25,
-        ty: "ShrinkwrapModifierData",
-    },
-    ModifierSpec {
-        name: "FLUID_SIM",
-        id: 26,
-        ty: "FluidsimModifierData",
-    },
-    ModifierSpec {
-        name: "MASK",
-        id: 27,
-        ty: "MaskModifierData",
-    },
-    ModifierSpec {
-        name: "SIMPLE_DEFORM",
-        id: 28,
-        ty: "SimpleDeformModifierData",
-    },
-    ModifierSpec {
-        name: "MULTIRES",
-        id: 29,
-        ty: "MultiresModifierData",
-    },
-    ModifierSpec {
-        name: "SURFACE",
-        id: 30,
-        ty: "SurfaceModifierData",
-    },
-    ModifierSpec {
-        name: "SHAPE_KEY",
-        id: 32,
-        ty: "ShapeKeyModifierData",
-    },
-    ModifierSpec {
-        name: "SOLIDIFY",
-        id: 33,
-        ty: "SolidifyModifierData",
-    },
-    ModifierSpec {
-        name: "SCREW",
-        id: 34,
-        ty: "ScrewModifierData",
-    },
-    ModifierSpec {
-        name: "WARP",
-        id: 35,
-        ty: "WarpModifierData",
-    },
-    ModifierSpec {
-        name: "WEIGHT_VG_EDIT",
-        id: 36,
-        ty: "WeightVGEditModifierData",
-    },
-    ModifierSpec {
-        name: "WEIGHT_VG_MIX",
-        id: 37,
-        ty: "WeightVGMixModifierData",
-    },
-    ModifierSpec {
-        name: "WEIGHT_VG_PROXIMITY",
-        id: 38,
-        ty: "WeightVGProximityModifierData",
-    },
-    ModifierSpec {
-        name: "OCEAN",
-        id: 39,
-        ty: "OceanModifierData",
-    },
-    ModifierSpec {
-        name: "DYNAMIC_PAINT",
-        id: 40,
-        ty: "DynamicPaintModifierData",
-    },
-    ModifierSpec {
-        name: "REMESH",
-        id: 41,
-        ty: "RemeshModifierData",
-    },
-    ModifierSpec {
-        name: "SKIN",
-        id: 42,
-        ty: "SkinModifierData",
-    },
-    ModifierSpec {
-        name: "LAPLACIAN_SMOOTH",
-        id: 43,
-        ty: "LaplacianSmoothModifierData",
-    },
-    ModifierSpec {
-        name: "TRIANGULATE",
-        id: 44,
-        ty: "TriangulateModifierData",
-    },
-    ModifierSpec {
-        name: "UV_WARP",
-        id: 45,
-        ty: "UVWarpModifierData",
-    },
-    ModifierSpec {
-        name: "MESH_CACHE",
-        id: 46,
-        ty: "MeshCacheModifierData",
-    },
-    ModifierSpec {
-        name: "LAPLACIAN_DEFORM",
-        id: 47,
-        ty: "LaplacianDeformModifierData",
-    },
-    ModifierSpec {
-        name: "WIREFRAME",
-        id: 48,
-        ty: "WireframeModifierData",
-    },
-    ModifierSpec {
-        name: "DATA_TRANSFER",
-        id: 49,
-        ty: "DataTransferModifierData",
-    },
-    ModifierSpec {
-        name: "NORMAL_EDIT",
-        id: 50,
-        ty: "NormalEditModifierData",
-    },
-    ModifierSpec {
-        name: "CORRECTIVE_SMOOTH",
-        id: 51,
-        ty: "CorrectiveSmoothModifierData",
-    },
-    ModifierSpec {
-        name: "MESH_SEQUENCE_CACHE",
-        id: 52,
-        ty: "MeshSeqCacheModifierData",
-    },
-    ModifierSpec {
-        name: "SURFACE_DEFORM",
-        id: 53,
-        ty: "SurfaceDeformModifierData",
-    },
-    ModifierSpec {
-        name: "WEIGHTED_NORMAL",
-        id: 54,
-        ty: "WeightedNormalModifierData",
-    },
-    ModifierSpec {
-        name: "WELD",
-        id: 55,
-        ty: "WeldModifierData",
-    },
-    ModifierSpec {
-        name: "FLUID",
-        id: 56,
-        ty: "FluidModifierData",
-    },
-    ModifierSpec {
-        name: "NODES",
-        id: 57,
-        ty: "NodesModifierData",
-    },
-    ModifierSpec {
-        name: "MESH_TO_VOLUME",
-        id: 58,
-        ty: "MeshToVolumeModifierData",
-    },
-    ModifierSpec {
-        name: "VOLUME_DISPLACE",
-        id: 59,
-        ty: "VolumeDisplaceModifierData",
-    },
-    ModifierSpec {
-        name: "VOLUME_TO_MESH",
-        id: 60,
-        ty: "VolumeToMeshModifierData",
-    },
-];
-
-fn modifier_spec(kind: &str) -> Result<ModifierSpec> {
-    let key = normalize_kind(kind);
-    MODIFIER_SPECS
-        .iter()
-        .find(|spec| spec.name == key)
-        .copied()
-        .ok_or_else(|| ShimError::unsupported(format!("unsupported modifier kind {kind:?}")))
-}
-
-fn modifier_kind_name(id: i32) -> &'static str {
-    MODIFIER_SPECS
-        .iter()
-        .find(|spec| spec.id == id)
-        .map_or("OTHER", |spec| spec.name)
-}
-
-#[derive(Clone, Copy)]
-struct ConstraintSpec {
-    name: &'static str,
-    id: i32,
-    ty: &'static str,
-}
-
-const CONSTRAINT_SPECS: &[ConstraintSpec] = &[
-    ConstraintSpec {
-        name: "CHILD_OF",
-        id: 1,
-        ty: "bChildOfConstraint",
-    },
-    ConstraintSpec {
-        name: "TRACK_TO",
-        id: 2,
-        ty: "bTrackToConstraint",
-    },
-    ConstraintSpec {
-        name: "IK",
-        id: 3,
-        ty: "bKinematicConstraint",
-    },
-    ConstraintSpec {
-        name: "FOLLOW_PATH",
-        id: 4,
-        ty: "bFollowPathConstraint",
-    },
-    ConstraintSpec {
-        name: "LIMIT_ROTATION",
-        id: 5,
-        ty: "bRotLimitConstraint",
-    },
-    ConstraintSpec {
-        name: "LIMIT_LOCATION",
-        id: 6,
-        ty: "bLocLimitConstraint",
-    },
-    ConstraintSpec {
-        name: "LIMIT_SCALE",
-        id: 7,
-        ty: "bSizeLimitConstraint",
-    },
-    ConstraintSpec {
-        name: "COPY_ROTATION",
-        id: 8,
-        ty: "bRotateLikeConstraint",
-    },
-    ConstraintSpec {
-        name: "COPY_LOCATION",
-        id: 9,
-        ty: "bLocateLikeConstraint",
-    },
-    ConstraintSpec {
-        name: "COPY_SCALE",
-        id: 10,
-        ty: "bSizeLikeConstraint",
-    },
-    ConstraintSpec {
-        name: "ACTION",
-        id: 12,
-        ty: "bActionConstraint",
-    },
-    ConstraintSpec {
-        name: "LOCKED_TRACK",
-        id: 13,
-        ty: "bLockTrackConstraint",
-    },
-    ConstraintSpec {
-        name: "LOCK_TRACK",
-        id: 13,
-        ty: "bLockTrackConstraint",
-    },
-    ConstraintSpec {
-        name: "LIMIT_DISTANCE",
-        id: 14,
-        ty: "bDistLimitConstraint",
-    },
-    ConstraintSpec {
-        name: "STRETCH_TO",
-        id: 15,
-        ty: "bStretchToConstraint",
-    },
-    ConstraintSpec {
-        name: "FLOOR",
-        id: 16,
-        ty: "bMinMaxConstraint",
-    },
-    ConstraintSpec {
-        name: "MIN_MAX",
-        id: 16,
-        ty: "bMinMaxConstraint",
-    },
-    ConstraintSpec {
-        name: "CLAMP_TO",
-        id: 18,
-        ty: "bClampToConstraint",
-    },
-    ConstraintSpec {
-        name: "TRANSFORM",
-        id: 19,
-        ty: "bTransformConstraint",
-    },
-    ConstraintSpec {
-        name: "SHRINKWRAP",
-        id: 20,
-        ty: "bShrinkwrapConstraint",
-    },
-    ConstraintSpec {
-        name: "DAMPED_TRACK",
-        id: 21,
-        ty: "bDampTrackConstraint",
-    },
-    ConstraintSpec {
-        name: "SPLINE_IK",
-        id: 22,
-        ty: "bSplineIKConstraint",
-    },
-    ConstraintSpec {
-        name: "COPY_TRANSFORMS",
-        id: 23,
-        ty: "bTransLikeConstraint",
-    },
-    ConstraintSpec {
-        name: "MAINTAIN_VOLUME",
-        id: 24,
-        ty: "bSameVolumeConstraint",
-    },
-    ConstraintSpec {
-        name: "SAME_VOLUME",
-        id: 24,
-        ty: "bSameVolumeConstraint",
-    },
-    ConstraintSpec {
-        name: "PIVOT",
-        id: 25,
-        ty: "bPivotConstraint",
-    },
-    ConstraintSpec {
-        name: "FOLLOW_TRACK",
-        id: 26,
-        ty: "bFollowTrackConstraint",
-    },
-    ConstraintSpec {
-        name: "CAMERA_SOLVER",
-        id: 27,
-        ty: "bCameraSolverConstraint",
-    },
-    ConstraintSpec {
-        name: "OBJECT_SOLVER",
-        id: 28,
-        ty: "bObjectSolverConstraint",
-    },
-    ConstraintSpec {
-        name: "TRANSFORM_CACHE",
-        id: 29,
-        ty: "bTransformCacheConstraint",
-    },
-    ConstraintSpec {
-        name: "ARMATURE",
-        id: 30,
-        ty: "bArmatureConstraint",
-    },
-    ConstraintSpec {
-        name: "GEOMETRY_ATTRIBUTE",
-        id: 31,
-        ty: "bGeometryAttributeConstraint",
-    },
-];
-
-fn constraint_spec(kind: &str) -> Result<ConstraintSpec> {
-    let key = normalize_kind(kind);
-    CONSTRAINT_SPECS
-        .iter()
-        .find(|spec| spec.name == key)
-        .copied()
-        .ok_or_else(|| ShimError::unsupported(format!("unsupported constraint kind {kind:?}")))
-}
-
-fn constraint_kind_name(id: i32) -> &'static str {
-    CONSTRAINT_SPECS
-        .iter()
-        .find(|spec| spec.id == id)
-        .map_or("OTHER", |spec| spec.name)
-}
 
 fn normalize_kind(kind: &str) -> String {
     kind.trim()
@@ -753,7 +248,7 @@ fn fit_prefix(value: &str, max: usize) -> &str {
     &value[..end]
 }
 
-fn unique_child_name(base: &str, max: usize, existing: &[String]) -> String {
+pub(super) fn unique_child_name(base: &str, max: usize, existing: &[String]) -> String {
     if !existing.iter().any(|name| name == base) {
         return base.to_owned();
     }
@@ -831,17 +326,6 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeMapRange" => 702,
         "ShaderNodeVertexColor" => 706,
         "ShaderNodeMix" => 712,
-        "CompositorNodeViewer" => 201,
-        "CompositorNodeRGB" => 202,
-        "CompositorNodeValue" => 203,
-        "CompositorNodeMixRGB" => 204,
-        "CompositorNodeAlphaOver" => 214,
-        "CompositorNodeBlur" => 218,
-        "CompositorNodeRLayers" => 221,
-        "CompositorNodeComposite" => 222,
-        "CompositorNodeGlare" => 301,
-        "CompositorNodeDenoise" => 332,
-        "CompositorNodeExposure" => 335,
         _ => 0,
     }
 }
@@ -886,6 +370,8 @@ fn socket_type_from_idname(idname: &str) -> Result<i16> {
     }
     if idname.starts_with("NodeSocketFloat") {
         Ok(SOCKET_FLOAT)
+    } else if idname.starts_with("NodeSocketIntVector") {
+        Ok(SOCKET_INT_VECTOR)
     } else if idname.starts_with("NodeSocketInt") {
         Ok(SOCKET_INT)
     } else if idname.starts_with("NodeSocketBool") {
@@ -993,146 +479,6 @@ fn init_socket_value(e: &mut Edit<'_>, key: Key, socket_type: i16) -> Result<()>
     Ok(())
 }
 
-fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
-    let ty = MODIFIER_SPECS
-        .iter()
-        .find(|spec| spec.id == kind_id)
-        .map_or("", |spec| spec.ty);
-    match kind_id {
-        52 => {
-            int_if(e, key, ty, "read_flag", 1 | 2 | 4 | 8 | 16)?;
-        }
-        1 => {
-            e.int(key, "subdivType", 0)?;
-            e.int(key, "levels", 1)?;
-            e.int(key, "renderLevels", 2)?;
-            e.int(key, "quality", 3)?;
-        }
-        5 => {
-            e.int(key, "axis", 1)?;
-            e.int(key, "flag", 1 << 3)?;
-            floats_if(e, key, ty, "tolerance", &[0.001_f32])?;
-        }
-        8 => {
-            int_if(e, key, ty, "deformflag", 1)?;
-        }
-        12 => {
-            e.int(key, "count", 2)?;
-            int_if(e, key, ty, "offset_type", 2)?;
-            floats_if(e, key, ty, "scale", &[1.0_f32, 0.0, 0.0])?;
-            floats_if(e, key, ty, "length", &[1.0_f32])?;
-            floats_if(e, key, ty, "merge_dist", &[0.01_f32])?;
-        }
-
-        24 => {
-            e.floats(key, "value", &[0.1_f32])?;
-            e.int(key, "res", 1)?;
-            int_if(e, key, ty, "mat", -1)?;
-            int_if(e, key, ty, "affect_type", 1)?;
-            int_if(e, key, ty, "lim_flags", 8)?;
-            floats_if(e, key, ty, "profile", &[0.5_f32])?;
-            floats_if(e, key, ty, "bevel_angle", &[std::f32::consts::FRAC_PI_6])?;
-        }
-        28 => {
-            int_if(e, key, ty, "mode", 1)?;
-            floats_if(e, key, ty, "factor", &[std::f32::consts::FRAC_PI_4])?;
-            floats_if(e, key, ty, "limit", &[0.0_f32, 1.0])?;
-        }
-        33 => {
-            floats_if(e, key, ty, "offset", &[0.01_f32])?;
-            floats_if(e, key, ty, "offset_fac", &[-1.0_f32])?;
-            int_if(e, key, ty, "flag", 1)?;
-        }
-        39 => {
-            int_if(e, key, ty, "resolution", 7)?;
-            int_if(e, key, ty, "viewport_resolution", 7)?;
-            int_if(e, key, ty, "spatial_size", 50)?;
-            floats_if(e, key, ty, "wind_velocity", &[30.0_f32])?;
-            floats_if(e, key, ty, "damp", &[0.5_f32])?;
-            floats_if(e, key, ty, "smallest_wave", &[0.01_f32])?;
-            floats_if(e, key, ty, "depth", &[200.0_f32])?;
-            floats_if(e, key, ty, "wave_scale", &[1.0_f32])?;
-            floats_if(e, key, ty, "chop_amount", &[1.0_f32])?;
-            floats_if(e, key, ty, "time", &[1.0_f32])?;
-            floats_if(e, key, ty, "fetch_jonswap", &[120.0_f32])?;
-            int_if(e, key, ty, "bakestart", 1)?;
-            int_if(e, key, ty, "bakeend", 250)?;
-            int_if(e, key, ty, "repeat_x", 1)?;
-            int_if(e, key, ty, "repeat_y", 1)?;
-            floats_if(e, key, ty, "size", &[1.0_f32])?;
-            floats_if(e, key, ty, "foam_fade", &[0.98_f32])?;
-        }
-        49 => {
-            int_if(e, key, ty, "vmap_mode", 0x0100_0110)?;
-            int_if(e, key, ty, "emap_mode", 0x0200_0120)?;
-            int_if(e, key, ty, "lmap_mode", 0x0400_0990)?;
-            int_if(e, key, ty, "pmap_mode", 0x0800_0180)?;
-            floats_if(e, key, ty, "map_max_distance", &[1.0_f32])?;
-            floats_if(e, key, ty, "map_ray_radius", &[0.0_f32])?;
-            floats_if(e, key, ty, "islands_precision", &[0.0_f32])?;
-            ints_if(e, key, ty, "layers_select_src", &[-2_i32; 5])?;
-            ints_if(e, key, ty, "layers_select_dst", &[-2_i32; 5])?;
-            int_if(e, key, ty, "mix_mode", 0)?;
-            floats_if(e, key, ty, "mix_factor", &[1.0_f32])?;
-            int_if(e, key, ty, "flags", 1)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
-    let ty = CONSTRAINT_SPECS
-        .iter()
-        .find(|spec| spec.id == kind_id)
-        .map_or("", |spec| spec.ty);
-    match kind_id {
-        1 => {
-            e.int(key, "flag", 511)?;
-            floats_if(e, key, ty, "invmat", &IDENTITY4)?;
-        }
-        2 => {
-            e.int(key, "reserved1", 4)?;
-            e.int(key, "reserved2", 1)?;
-        }
-        3 => {
-            e.int(key, "flag", 1 | 16 | 32)?;
-            e.int(key, "iterations", 500)?;
-            floats_if(e, key, ty, "weight", &[1.0_f32])?;
-            floats_if(e, key, ty, "orientweight", &[1.0_f32])?;
-            floats_if(e, key, ty, "dist", &[1.0_f32])?;
-        }
-        8..=10 => {
-            e.int(key, "flag", 7)?;
-            if kind_id == 10 {
-                floats_if(e, key, ty, "power", &[1.0_f32])?;
-            }
-        }
-        19 => {
-            if e.value(key)?.field("map").is_some() {
-                let dst = e.field(key, "map")?;
-                if dst.len() >= 3 {
-                    dst[0] = 0;
-                    dst[1] = 1;
-                    dst[2] = 2;
-                }
-            }
-            for f in [
-                "from_min_scale",
-                "from_max_scale",
-                "to_min_scale",
-                "to_max_scale",
-            ] {
-                floats_if(e, key, ty, f, &[1.0, 1.0, 1.0])?;
-            }
-        }
-        21 => {
-            e.int(key, "trackflag", 1)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
 
 #[derive(Clone, Copy)]
 struct LinkInfo {
@@ -1157,6 +503,9 @@ struct NodeRemovalPlan {
     data_delete: Vec<Key>,
     socket_updates: Vec<SocketUpdate>,
 }
+
+/// Marks a node tree or master collection that lives inside its owner.
+pub(super) const ID_FLAG_EMBEDDED_DATA: i64 = 1 << 10;
 
 impl NativeEngine {
     fn tree_link_infos(&self, tree: Handle) -> Result<Vec<LinkInfo>> {
@@ -1349,13 +698,17 @@ impl NativeEngine {
         let base = value
             .field("modifier")
             .ok_or_else(|| ShimError::invalid("expected a modifier record"))?;
-        Ok(modifier_kind_name(base.int("type") as i32))
+        Ok(modifiers::kind_name(base.int("type") as i32))
     }
 
     /// Create a real SDNA modifier record under an object and append it to
     /// `Object.modifiers`. Names are made unique within the object.
     pub fn create_modifier(&mut self, object: Handle, kind: &str, name: &str) -> Result<Handle> {
-        let spec = modifier_spec(kind)?;
+        self.create_modifier_record(object, kind, name, true)
+    }
+
+    pub(super) fn create_modifier_record(&mut self, object: Handle, kind: &str, name: &str, initialize: bool) -> Result<Handle> {
+        let spec = modifiers::spec(kind)?;
         text_arg(name, MAX_TEXT, "modifier name")?;
         if self.value(object)?.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
@@ -1376,7 +729,18 @@ impl NativeEngine {
             e.int(item, "modifier.type", i64::from(spec.id))?;
             e.int(item, "modifier.mode", 3)?;
             e.int(item, "modifier.flag", 0)?;
-            init_modifier_defaults(e, item, spec.id)?;
+            if initialize {
+                modifiers::init(e, item, spec.id)?;
+                if spec.ty == "ParticleSystemModifierData" {
+                    particles::attach(e, object_key, item, &unique)?;
+                } else if spec.ty == "CollisionModifierData" {
+                    let old = e.value(object_key)?.ptr("pd");
+                    let field = if old == 0 { particles::allocate_field(e, object_key)? } else { Key::data(owner, old) };
+                    e.int(field, "deflect", 1)?;
+                } else if spec.ty == "SoftbodyModifierData" {
+                    physics_modifiers::soft_body(e, object_key)?;
+                }
+            }
             e.push(object_key, "modifiers", item)?;
             Ok(item)
         })?;
@@ -1402,6 +766,15 @@ impl NativeEngine {
         let object_key = object.key;
         let modifier_key = modifier.key;
         self.edit(move |e| {
+            match e.value(modifier_key)?.ty() {
+                "ParticleSystemModifierData" => particles::detach(e, object_key, modifier_key)?,
+                "CollisionModifierData" => {
+                    let old = e.value(object_key)?.ptr("pd");
+                    if old != 0 { e.int(Key::data(object_key.owner, old), "deflect", 0)?; }
+                }
+                ty if ty.starts_with("GreasePencil") => modifiers::free_grease_data(e, modifier_key)?,
+                _ => physics_modifiers::free(e, object_key, modifier_key)?,
+            }
             e.unlink(object_key, "modifiers", modifier_key)?;
             e.delete(modifier_key)
         })
@@ -1432,7 +805,7 @@ impl NativeEngine {
         if value.ty() != "bConstraint" {
             return Err(ShimError::invalid("expected a constraint"));
         }
-        Ok(constraint_kind_name(value.int("type") as i32))
+        Ok(animation::kind_name(value.int("type") as i32))
     }
 
     /// Create a constraint and its real typed data block under an Object or
@@ -1443,13 +816,14 @@ impl NativeEngine {
         kind: &str,
         name: &str,
     ) -> Result<Handle> {
-        let spec = constraint_spec(kind)?;
+        let spec = animation::spec(kind)?;
         text_arg(name, MAX_TEXT, "constraint name")?;
         let owner_ty = self.value(owner_handle)?.ty();
         if !matches!(owner_ty, "Object" | "bPoseChannel") {
             return Err(ShimError::invalid("expected an Object or pose channel"));
         }
         self.writable(owner_handle)?;
+        let is_pose = owner_ty == "bPoseChannel";
         let id_owner = owner_handle.key.owner;
         let owner_key = owner_handle.key;
         let name = name.to_owned();
@@ -1471,7 +845,16 @@ impl NativeEngine {
             e.floats(constraint, "enforce", &[1.0_f32])?;
             e.floats(constraint, "headtail", &[0.0_f32])?;
             e.string(constraint, "name", &unique)?;
-            init_constraint_defaults(e, data, spec.id)?;
+            animation::init(e, data, spec.id)?;
+            // Blender starts these two on a bone in the space they are usually used in.
+            match spec.id {
+                1 if is_pose => e.int(constraint, "ownspace", 2)?,
+                12 if is_pose => {
+                    e.int(constraint, "ownspace", 1)?;
+                    e.int(data, "mix_mode", 5)?;
+                }
+                _ => {}
+            }
             e.push(owner_key, "constraints", constraint)?;
             Ok(constraint)
         })?;
@@ -1505,6 +888,7 @@ impl NativeEngine {
             if data_old != 0 {
                 let data_key = Key::data(id_owner, data_old);
                 if e.bytes(data_key).is_ok() {
+                    animation::delete_constraint_children(e, data_key)?;
                     e.delete(data_key)?;
                 }
             }
@@ -1521,59 +905,7 @@ impl NativeEngine {
         if let Some(existing) = self.ptr(object, "soft_body")? {
             return Ok(existing);
         }
-        let ob_key = object.key;
-        let owner_old = ob_key.owner;
-        let sb_key = self.edit(move |e| {
-            let sb = e.add(owner_old, "SoftBody", 1)?;
-            floats_if(e, sb, "SoftBody", "nodemass", &[1.0])?;
-            floats_if(e, sb, "SoftBody", "grav", &[9.8])?;
-            floats_if(e, sb, "SoftBody", "mediafrict", &[0.5])?;
-            floats_if(e, sb, "SoftBody", "rklimit", &[0.1])?;
-            floats_if(e, sb, "SoftBody", "physics_speed", &[1.0])?;
-            floats_if(e, sb, "SoftBody", "goalspring", &[0.5])?;
-            floats_if(e, sb, "SoftBody", "goalfrict", &[0.0])?;
-            floats_if(e, sb, "SoftBody", "mingoal", &[0.0])?;
-            floats_if(e, sb, "SoftBody", "maxgoal", &[1.0])?;
-            floats_if(e, sb, "SoftBody", "defgoal", &[0.7])?;
-            int_if(e, sb, "SoftBody", "fuzzyness", 1)?;
-            floats_if(e, sb, "SoftBody", "inspring", &[0.5])?;
-            floats_if(e, sb, "SoftBody", "infrict", &[0.5])?;
-            floats_if(e, sb, "SoftBody", "inpush", &[0.5])?;
-            floats_if(e, sb, "SoftBody", "shearstiff", &[1.0])?;
-            int_if(e, sb, "SoftBody", "solverflags", 2)?;
-            floats_if(e, sb, "SoftBody", "colball", &[0.49])?;
-            floats_if(e, sb, "SoftBody", "balldamp", &[0.5])?;
-            floats_if(e, sb, "SoftBody", "ballstiff", &[1.0])?;
-            int_if(e, sb, "SoftBody", "sbc_mode", 1)?;
-            int_if(e, sb, "SoftBody", "minloops", 10)?;
-            int_if(e, sb, "SoftBody", "maxloops", 300)?;
-            int_if(e, sb, "SoftBody", "choke", 3)?;
-            int_if(e, sb, "SoftBody", "last_frame", 1)?;
-            if e.file.dna().find("PointCache").is_some() {
-                let pt = e.add(owner_old, "PointCache", 1)?;
-                int_if(e, pt, "PointCache", "step", 1)?;
-                int_if(e, pt, "PointCache", "simframe", 1)?;
-                int_if(e, pt, "PointCache", "startframe", 1)?;
-                int_if(e, pt, "PointCache", "endframe", 250)?;
-                int_if(e, pt, "PointCache", "index", -1)?;
-                ptr_if(e, sb, "SoftBody", "pointcache", pt.old)?;
-                if e.file.dna().find("SoftBody_Shared").is_some() {
-                    let sh = e.add(owner_old, "SoftBody_Shared", 1)?;
-                    ptr_if(e, sh, "SoftBody_Shared", "pointcache", pt.old)?;
-                    e.push(sh, "ptcaches", pt)?;
-                    ptr_if(e, sb, "SoftBody", "shared", sh.old)?;
-                }
-            }
-            if e.file.dna().find("EffectorWeights").is_some() {
-                let ew = e.add(owner_old, "EffectorWeights", 1)?;
-                floats_if(e, ew, "EffectorWeights", "weight", &[1.0; 14])?;
-                floats_if(e, ew, "EffectorWeights", "global_gravity", &[1.0])?;
-                ptr_if(e, sb, "SoftBody", "effector_weights", ew.old)?;
-            }
-            e.ptr(ob_key, "soft", sb.old)?;
-            int_if(e, ob_key, "Object", "softflag", 6)?;
-            Ok(sb)
-        })?;
+        let sb_key = self.edit(|e| physics_modifiers::soft_body(e, object.key))?;
         self.handle(sb_key)
     }
 
@@ -1612,6 +944,7 @@ impl NativeEngine {
             let tree = e.add(id_owner, "bNodeTree", 1)?;
             e.string(tree, "id.name", &full_name)?;
             e.int(tree, "id.us", 1)?;
+            e.int(tree, "id.flag", ID_FLAG_EMBEDDED_DATA)?;
             e.string(tree, "idname", tree_idname)?;
             e.int(tree, "type", tree_type)?;
             int_if(e, tree, "bNodeTree", "next_node_identifier_seed", 1)?;
@@ -1632,11 +965,12 @@ impl NativeEngine {
         self.create_node_tree(owner, name)
     }
 
-    /// Create a top-level `bNodeTree` node group (`"ShaderNodeTree"`, `"CompositorNodeTree"`, or `"GeometryNodeTree"`).
+    /// Create a shader, compositor, texture, or geometry node group.
     pub fn create_node_group(&mut self, name: &str, tree_idname: &str) -> Result<Handle> {
         let tree_type = match tree_idname {
             "ShaderNodeTree" => 0,
             "CompositorNodeTree" => 1,
+            "TextureNodeTree" => 2,
             "GeometryNodeTree" => 3,
             _ => {
                 return Err(ShimError::unsupported(format!(
@@ -1754,7 +1088,9 @@ impl NativeEngine {
             let mut max_identifier = 0i64;
             let mut count = 0i64;
             let has_seed = view.field("next_node_identifier_seed").is_some();
+            let mut has_group_output = false;
             for item in view.list("nodes") {
+                has_group_output |= item.string("idname") == "NodeGroupOutput";
                 existing.push(item.string("name").to_owned());
                 max_identifier = max_identifier.max(item.int("identifier"));
                 count += 1;
@@ -1767,9 +1103,11 @@ impl NativeEngine {
             let node = e.add(owner, "bNode", 1)?;
             e.string(node, "name", &unique)?;
             e.string(node, "idname", &idname)?;
-            e.int(node, "type", i64::from(legacy_node_type(&idname)))?;
             int_if(e, node, "bNode", "identifier", identifier)?;
-            let flag = if idname.starts_with("ShaderNodeOutput") {
+            let flag = if idname.starts_with("ShaderNodeOutput")
+                || (idname == "NodeGroupOutput" && !has_group_output
+                    && view.string("idname") != "TextureNodeTree")
+            {
                 NODE_FLAG_OUTPUT
             } else {
                 NODE_FLAG_DEFAULT
@@ -1799,6 +1137,18 @@ impl NativeEngine {
                     identifier.saturating_add(1).min(i64::from(i32::MAX)),
                 )?;
             }
+            let tree_type = view.string("idname");
+            if tree_type == "GeometryNodeTree" && Self::geometry_node_name(&idname).is_some() {
+                if idname.starts_with("GeometryNode") || idname.starts_with("FunctionNode") {
+                    geometry::init_node(e, node, &idname)?;
+                }
+            } else if !super::generated_rna::init_node(e, node, tree_type, &idname, flag)? {
+                if tree_type == "GeometryNodeTree" {
+                    return Err(ShimError::rna_type(format!("node type {idname:?} is not registered for {tree_type}")));
+                }
+                e.int(node, "type", i64::from(legacy_node_type(&idname)))?;
+            }
+            super::generated_rna::init_node_resource(e, node, tree_type, &idname)?;
             e.push(tree_key, "nodes", node)?;
             Ok(node)
         })?;
@@ -1816,7 +1166,7 @@ impl NativeEngine {
         identifier: &str,
         name: &str,
     ) -> Result<Handle> {
-        if !(0..=SOCKET_CLOSURE).contains(&socket_type) || socket_type == 5 {
+        if (!(0..=SOCKET_CLOSURE).contains(&socket_type) && socket_type != SOCKET_INT_VECTOR) || socket_type == 5 {
             return Err(ShimError::value(format!(
                 "invalid socket type {socket_type}"
             )));
@@ -1849,10 +1199,22 @@ impl NativeEngine {
             e.int(socket, "flag", SOCK_COLLAPSED)?;
             e.int(socket, "limit", if input { 1 } else { 4095 })?;
             e.int(socket, "in_out", if input { 1 } else { 2 })?;
-            if let Some(value_ty) = socket_default_type(socket_type) {
-                let value = e.add(owner, value_ty, 1)?;
-                e.ptr(socket, "default_value", value.old)?;
+            let value = if socket_type == SOCKET_INT_VECTOR {
+                geometry::interface::new_value(e, owner, socket_type)?
+            } else if let Some(ty) = socket_default_type(socket_type) {
+                let value = e.add(owner, ty, 1)?;
                 init_socket_value(e, value, socket_type)?;
+                value.old
+            } else {
+                0
+            };
+            if value != 0 {
+                if matches!(socket_type, SOCKET_VECTOR | SOCKET_INT_VECTOR) && idname.ends_with("2D") {
+                    let value_key = Key::data(owner, value);
+                    let ty = if socket_type == SOCKET_VECTOR { "bNodeSocketValueVector" } else { "bNodeSocketValueIntVector" };
+                    int_if(e, value_key, ty, "dimensions", 2)?;
+                }
+                e.ptr(socket, "default_value", value)?;
             }
             e.push(node_key, list, socket)?;
             Ok(socket)
@@ -1906,7 +1268,13 @@ impl NativeEngine {
         if value.int("in_out") & 1 != 0
             && (value.int("flag") & SOCK_IS_LINKED != 0 || value.ptr("link") != 0)
         {
-            return Err(ShimError::linked("linked socket has no writable default"));
+            let owner = self.value(self.handle(Key::id(socket.owner()))?)?;
+            let tree = if owner.ty() == "bNodeTree" { Some(owner) } else { owner.follow("nodetree") };
+            if tree.is_some_and(|tree| tree.list("links")
+                .any(|link| link.ptr("tosock") == socket.old() && link.int("flag") & 16 == 0))
+            {
+                return Err(ShimError::linked("linked socket has no writable default"));
+            }
         }
         self.check_driven_indexed(socket, "default_value", index)?;
         let old = value.ptr("default_value");
@@ -2013,13 +1381,14 @@ impl NativeEngine {
     }
 
     pub fn set_socket_vector(&mut self, socket: Handle, value: [f32; 3]) -> Result<()> {
-        self.set_socket_vector_indexed(socket, value, None)
+        self.set_socket_vector_indexed(socket, &value, None)
     }
 
+    /// Write a vector socket's leading components; the stored ones past them stay.
     pub(super) fn set_socket_vector_indexed(
         &mut self,
         socket: Handle,
-        value: [f32; 3],
+        value: &[f32],
         index: Option<i32>,
     ) -> Result<()> {
         if !value.iter().all(|component| component.is_finite()) {
@@ -2027,20 +1396,15 @@ impl NativeEngine {
         }
         let key = self.socket_value_key_indexed(socket, "bNodeSocketValueVector", index)?;
         self.writable(socket)?;
-        self.edit(move |e| {
-            let width = e
-                .value(key)?
-                .field("value")
-                .map(|field| field.bytes().len())
-                .unwrap_or(0);
-            match width {
-                16 => {
-                    let w = e.value(key)?.floats::<4>("value")[3];
-                    e.floats(key, "value", &[value[0], value[1], value[2], w])
-                }
-                12 => e.floats(key, "value", &value),
-                _ => Err(ShimError::value("invalid vector socket value width")),
+        self.edit(|e| {
+            let view = e.value(key)?;
+            let slots = view.field("value").map_or(0, |field| field.bytes().len() / 4);
+            if !matches!(slots, 3 | 4) || value.len() > slots {
+                return Err(ShimError::value("invalid vector socket value width"));
             }
+            let mut stored = view.floats::<4>("value");
+            stored[..value.len()].copy_from_slice(value);
+            e.floats(key, "value", &stored[..slots])
         })?;
         self.note_animated_write(socket, "default_value", index.unwrap_or(-1));
         Ok(())
@@ -2152,8 +1516,34 @@ impl NativeEngine {
         if to_value.int("in_out") & 1 == 0 {
             return Err(ShimError::invalid("to socket is not an input"));
         }
+        if let Some((node, items, ty, name, source)) = self.simzone_extend_socket(from_node, from_socket, to_socket)?
+            .map(|(node,items,ty,name)|(node,items,ty,name,true))
+            .or(self.simzone_extend_socket(to_node,to_socket,from_socket)?
+                .map(|(node,items,ty,name)|(node,items,ty,name,false)))
+        {
+            return self.transaction(|engine| {
+                let item = engine.geometry_node_new_item(node,items,ty,&name)?;
+                let id = format!("Item_{}",item["identifier"]);
+                let (endpoint,list) = if source { (from_node,"outputs") } else { (to_node,"inputs") };
+                let socket = engine.collection_items(endpoint,list)?.into_iter()
+                    .find(|&h|engine.value(h).is_ok_and(|v|v.string("identifier")==id))
+                    .ok_or_else(||ShimError::missing("extended state socket"))?;
+                if source { engine.create_link(tree,from_node,socket,to_node,to_socket) }
+                else { engine.create_link(tree,from_node,from_socket,to_node,socket) }
+            });
+        }
         let from_flag = from_value.int("flag");
         let to_flag = to_value.int("flag");
+        let multi_input_index = if to_flag & geometry::SOCK_MULTI_INPUT != 0 {
+            self.value(tree)?
+                .list("links")
+                .filter(|link| link.ptr("tosock") == to_socket.key.old)
+                .map(|link| link_sort_id(link) + 1)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let tree_key = tree.key;
         let from_node_key = from_node.key;
         let to_node_key = to_node.key;
@@ -2166,7 +1556,14 @@ impl NativeEngine {
             e.ptr(link, "fromsock", from_socket_key.old)?;
             e.ptr(link, "tosock", to_socket_key.old)?;
             e.int(link, "flag", 2)?;
-            e.int(link, "multi_input_socket_index", 0)?;
+            let dna = e.file.dna();
+            let schema = dna.find("bNodeLink").ok_or_else(|| ShimError::missing("bNodeLink schema"))?;
+            let sort = if dna.field(schema, "multi_input_sort_id").is_some() {
+                "multi_input_sort_id"
+            } else {
+                "multi_input_socket_index"
+            };
+            e.int(link, sort, multi_input_index)?;
             e.push(tree_key, "links", link)?;
             e.int(from_socket_key, "flag", from_flag | SOCK_IS_LINKED)?;
             e.int(to_socket_key, "flag", to_flag | SOCK_IS_LINKED)?;
@@ -2374,6 +1771,31 @@ impl NativeEngine {
         self.collect_bone_tree(armature)
     }
 
+    pub fn armature_active_bone(&self, armature: Handle) -> Result<Option<Handle>> {
+        let old = self.value(armature)?.ptr("act_bone");
+        (old != 0).then(|| self.handle(Key::data(armature.owner(), old))).transpose()
+    }
+
+    pub fn armature_set_active_bone(&mut self, armature: Handle, bone: Option<Handle>) -> Result<()> {
+        self.writable(armature)?;
+        if let Some(bone) = bone {
+            if self.value(bone)?.ty() != "Bone" {
+                return Err(ShimError::rna_type("Armature.bones.active expects a Bone"));
+            }
+            if bone.owner() != armature.owner() {
+                // Blender leaves the active bone unchanged if the new bone belongs to another armature.
+                return Ok(());
+            }
+        }
+        self.edit(|edit| {
+            if let Some(bone) = bone {
+                let flag = edit.value(bone.key)?.int("flag");
+                edit.int(bone.key, "flag", flag | 1)?;
+            }
+            edit.ptr(armature.key, "act_bone", bone.map_or(0, |h| h.key.old))
+        })
+    }
+
     /// Direct child bones in `Bone.childbase` order.
     pub fn bone_children(&self, bone: Handle) -> Result<Vec<Handle>> {
         if self.value(bone)?.ty() != "Bone" {
@@ -2402,6 +1824,27 @@ impl NativeEngine {
         tail: [f32; 3],
         parent: Option<Handle>,
     ) -> Result<Handle> {
+        self.create_bone_with_roll(armature, name, head, tail, parent, 0.0)
+    }
+
+    /// The armature-space rest orientation (column-major) of a bone along `vec` with `roll`.
+    pub fn bone_rest_matrix(vec: [f32; 3], roll: f32) -> [f32; 9] {
+        vec_roll_to_mat3(vec, roll)
+    }
+
+    /// `create_bone` with a roll around the bone's axis, in armature space.
+    pub fn create_bone_with_roll(
+        &mut self,
+        armature: Handle,
+        name: &str,
+        head: [f32; 3],
+        tail: [f32; 3],
+        parent: Option<Handle>,
+        arm_roll: f32,
+    ) -> Result<Handle> {
+        if !arm_roll.is_finite() {
+            return Err(ShimError::value("non-finite bone roll"));
+        }
         text_arg(name, MAX_TEXT, "bone name")?;
         finite3(head, "bone head")?;
         finite3(tail, "bone tail")?;
@@ -2440,7 +1883,7 @@ impl NativeEngine {
         if length <= 1e-8 {
             return Err(ShimError::value("zero-length bone"));
         }
-        let arm_orientation = vec_roll_to_mat3(arm_vec, 0.0);
+        let arm_orientation = vec_roll_to_mat3(arm_vec, arm_roll);
         let (local_head, local_tail, local_orientation) = if let Some(parent_handle) = parent {
             let parent_value = self.value(parent_handle)?;
             let parent_tail = parent_value.floats::<3>("arm_tail");
@@ -2484,11 +1927,16 @@ impl NativeEngine {
             e.floats(bone, "roll", &[local_roll])?;
             e.floats(bone, "arm_head", &head)?;
             e.floats(bone, "arm_tail", &tail)?;
-            e.floats(bone, "arm_roll", &[0.0_f32])?;
+            e.floats(bone, "arm_roll", &[arm_roll])?;
             e.floats(bone, "length", &[length])?;
             e.floats(bone, "arm_mat", &arm_mat)?;
             e.floats(bone, "bone_mat", &bone_mat)?;
             e.int(bone, "segments", 1)?;
+            for (field, value) in [("weight",1.),("dist",0.25),("xwidth",0.1),("zwidth",0.1),("rad_head",0.1),("rad_tail",0.05),("ease1",1.),("ease2",1.)] {
+                e.floats(bone, field, &[value])?;
+            }
+            e.floats(bone, "scale_in", &[1.;3])?;
+            e.floats(bone, "scale_out", &[1.;3])?;
             e.int(bone, "inherit_scale_mode", 0)?;
             e.int(bone, "flag", 0)?;
             if let Some(parent_key) = parent_key {
@@ -2670,6 +2118,23 @@ impl NativeEngine {
         Ok(())
     }
 
+    pub(super) fn sync_edit_bone_radii(e: &mut Edit<'_>, bone: Key) -> Result<()> {
+        let v = e.value(bone)?;
+        let (head, tail) = (v.float("rad_head"), v.float("rad_tail"));
+        let parent = v.ptr("parent");
+        let connected = v.int("flag") & (1 << 4) != 0;
+        let children: Vec<_> = v.list("childbase")
+            .filter(|child| child.int("flag") & (1 << 4) != 0)
+            .map(|child| child.old()).collect();
+        if connected && parent != 0 {
+            e.floats(Key::data(bone.owner, parent), "rad_tail", &[head])?;
+        }
+        for child in children {
+            e.floats(Key::data(bone.owner, child), "rad_head", &[tail])?;
+        }
+        Ok(())
+    }
+
     pub fn set_edit_bone_geometry(
         &mut self,
         bone: Handle,
@@ -2693,6 +2158,15 @@ impl NativeEngine {
         let owner = bone.owner();
         let bone_key = bone.key;
         self.edit(move |e| {
+            Self::sync_edit_bone_radii(e, bone_key)?;
+            if parent_old != 0 && flag & (1 << 4) != 0 {
+                let parent = Key::data(owner, parent_old);
+                let v = e.value(parent)?;
+                if v.floats::<3>("arm_tail") != arm_head {
+                    let state = (v.floats("arm_head"), arm_head, v.float("arm_roll"), v.int("flag"), v.ptr("parent"));
+                    Self::recompute_bone_subtree(e, owner, parent, Some(state), None)?;
+                }
+            }
             Self::recompute_bone_subtree(
                 e,
                 owner,

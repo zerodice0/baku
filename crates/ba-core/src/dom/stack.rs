@@ -1,8 +1,10 @@
 //! Whether the scene's evaluator ran an object's modifier stack.
 //!
-//! The evaluator applies a stack whole or not at all: where it cannot evaluate a modifier it
-//! binds the object to its authored mesh. The binding tells which of the two a snapshot
-//! holds, and evaluating shorter stacks of the same object tells which modifier it stops at.
+//! A scene may keep a partially evaluated mesh for rendering. An exact mesh
+//! request must still be able to identify the first modifier that was skipped.
+
+mod apply;
+mod author;
 
 use super::edit::{Edit, Key};
 use super::eval::lower;
@@ -53,11 +55,10 @@ fn bound_to_evaluation(file: &BlendSidecar, graph: &Snapshot, object: u64) -> Re
 }
 
 impl NativeEngine {
-    /// `None` when the snapshot's mesh of mesh object `object` is its modifier stack
-    /// evaluated in full, or it has no stack; else why it is the authored mesh.
+    /// Return the first skipped modifier or explain why the object was not evaluated.
     ///
-    /// Naming the modifier evaluates the scene again with shorter stacks of the object, a
-    /// few times: ask when a mesh is about to be taken for evaluated, not for every object.
+    /// Whole-stack failures lacking an individual warning may require re-evaluating
+    /// shorter stacks of the object.
     pub fn mesh_stack_decline(&self, object: Handle) -> Result<Option<StackDecline>> {
         // By its type: the mesh data of a linked object is in another file.
         let value = self.value(object)?;
@@ -69,21 +70,43 @@ impl NativeEngine {
             return Ok(None);
         }
         let old = object.old();
-        let sidecar = self.doc.evaluated();
+        let doc = self.doc.evaluation()?;
+        let sidecar = doc.evaluated();
         let file = sidecar.blend();
         let record = file
             .object(old)
             .ok_or_else(|| ShimError::removed("unknown object"))?;
-        // Collision publishes a dependency and leaves the mesh alone.
+        // Collision and particle modifiers cannot change the emitter cage.
         let active: Vec<usize> = record
             .modifiers
             .iter()
             .enumerate()
-            .filter(|(_, modifier)| modifier.show_render && modifier.kind != "COLLISION")
+            .filter(|(_, modifier)| modifier.show_render && !matches!(modifier.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM"))
             .map(|(index, _)| index)
             .collect();
         if active.is_empty() {
             return Ok(None);
+        }
+        let decline = |index: usize| {
+            let modifier = &record.modifiers[index];
+            Some(StackDecline::Modifier {
+                name: modifier.name.clone(),
+                kind: modifier.kind.clone(),
+                index,
+            })
+        };
+        let prefix = format!("Object '{}': unsupported modifier '", record.name);
+        for &index in &active {
+            let modifier = &record.modifiers[index];
+            if self.warnings().iter().any(|warning| {
+                warning.strip_prefix(&prefix)
+                    .and_then(|warning| warning.strip_prefix(&modifier.name))
+                    .and_then(|warning| warning.strip_prefix("' ("))
+                    .and_then(|warning| warning.strip_prefix(&modifier.kind))
+                    .is_some_and(|warning| warning.starts_with("):"))
+            }) {
+                return Ok(decline(index));
+            }
         }
         // With a material slot on the object the evaluator binds a mesh of the object's
         // own either way; the same stack without such slots shows which it is.
@@ -95,7 +118,7 @@ impl NativeEngine {
         // Whether the first `count` active modifiers evaluate.
         let evaluates = |count: usize| -> Result<bool> {
             if count == active.len() && !linked {
-                return bound_to_evaluation(sidecar, &self.doc.graph, old);
+                return bound_to_evaluation(sidecar, &doc.graph, old);
             }
             let mut edit = Edit::new(file);
             for &index in &active[count..] {
@@ -126,13 +149,7 @@ impl NativeEngine {
                 declined = middle;
             }
         }
-        let index = active[declined - 1];
-        let modifier = &record.modifiers[index];
-        Ok(Some(StackDecline::Modifier {
-            name: modifier.name.clone(),
-            kind: modifier.kind.clone(),
-            index,
-        }))
+        Ok(decline(active[declined - 1]))
     }
 }
 
@@ -181,21 +198,21 @@ mod tests {
         let mut engine = factory()?;
         let cube = engine.find(Kind::Object, "Cube")?;
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
-        let screw = engine.create_modifier(cube, "SCREW", "Lathe")?;
+        let paint = engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
         engine.create_modifier(cube, "ARRAY", "Array")?;
         let before = engine.exact_save().to_vec();
         let revision = engine.snapshot().revision();
-        // The whole stack is given up: the snapshot holds the authored cube.
-        assert_eq!(engine.evaluated_mesh_named("Cube")?.positions.len(), 8);
+        // The scene still evaluates Subsurf and Array, but an exact query reports Paint.
+        assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Lathe", "SCREW", 1)
+            stopped_at("Paint", "DYNAMIC_PAINT", 1)
         );
         assert_eq!(engine.exact_save(), before);
         assert_eq!(engine.snapshot().revision(), revision);
         // Last in the stack, first in the stack, and after one that renders skip.
         let explode = engine.create_modifier(cube, "EXPLODE", "Explode")?;
-        engine.set_json(screw, "show_render", json!(false))?;
+        engine.set_json(paint, "show_render", json!(false))?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
             stopped_at("Explode", "EXPLODE", 3)
@@ -205,11 +222,11 @@ mod tests {
         assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         let mut engine = factory()?;
         let cube = engine.find(Kind::Object, "Cube")?;
-        engine.create_modifier(cube, "SCREW", "Lathe")?;
+        engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Lathe", "SCREW", 0)
+            stopped_at("Paint", "DYNAMIC_PAINT", 0)
         );
         Ok(())
     }
@@ -230,10 +247,10 @@ mod tests {
         assert!(slots[0].linked_to_object);
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
         assert_eq!(engine.mesh_stack_decline(cube)?, None);
-        engine.create_modifier(cube, "SCREW", "Lathe")?;
+        engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Lathe", "SCREW", 1)
+            stopped_at("Paint", "DYNAMIC_PAINT", 1)
         );
         Ok(())
     }

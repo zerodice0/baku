@@ -12,11 +12,11 @@
 //! (with proportional properties defaulting to 1.0 instead of 0.0).
 
 use crate::fcurve;
-use crate::fmodifier::Stacks;
+use crate::fmodifier::{self, Stacks};
 use anyhow::{Context, Result, ensure};
 use ba_blend::rig::{Action, ActionLayer, AnimData, FCurve, NlaStrip, NlaTrack};
 use std::collections::{BTreeMap, BTreeSet};
-use std::slice;
+use std::{slice, sync::Arc};
 
 /// Evaluated scalar animation channels keyed by RNA path and array index.
 pub type Values = BTreeMap<(String, i32), f32>;
@@ -40,6 +40,7 @@ const NLATRACK_DISABLED: i32 = 1 << 10;
 const NLASTRIP_FLAG_ACTIVE: i32 = 1 << 0;
 const NLASTRIP_FLAG_USR_INFLUENCE: i32 = 1 << 5;
 const NLASTRIP_FLAG_USR_TIME: i32 = 1 << 6;
+const NLASTRIP_FLAG_USR_TIME_CYCLIC: i32 = 1 << 7;
 const NLASTRIP_FLAG_SYNC_LENGTH: i32 = 1 << 9;
 const NLASTRIP_FLAG_REVERSE: i32 = 1 << 11;
 const NLASTRIP_FLAG_MUTED: i32 = 1 << 12;
@@ -85,7 +86,32 @@ pub fn evaluate_with(
     actions: &[Action],
     frame: f32,
     base: &Values,
-    stacks: &Stacks,
+    _stacks: &Stacks,
+) -> Result<Values> {
+    evaluate_inner(data, actions, frame, base, &mut CurveStacks { warnings: None })
+}
+
+pub fn evaluate_with_warnings(
+    data: &AnimData,
+    actions: &[Action],
+    frame: f32,
+    base: &Values,
+    _stacks: &Stacks,
+    warnings: &mut Vec<String>,
+) -> Result<Values> {
+    evaluate_inner(data, actions, frame, base, &mut CurveStacks { warnings: Some(warnings) })
+}
+
+struct CurveStacks<'a> {
+    warnings: Option<&'a mut Vec<String>>,
+}
+
+fn evaluate_inner(
+    data: &AnimData,
+    actions: &[Action],
+    frame: f32,
+    base: &Values,
+    stacks: &mut CurveStacks<'_>,
 ) -> Result<Values> {
     ensure!(frame.is_finite(), "non-finite animation frame");
 
@@ -120,7 +146,7 @@ pub fn evaluate_with(
 
 /// Evaluate one layered action slot at frame, overlaid on base.
 pub fn evaluate_action(action: &Action, slot: i32, frame: f32, base: &Values) -> Result<Values> {
-    action_values(action, slot, frame, base, &Stacks::new())
+    action_values(action, slot, frame, base, &mut CurveStacks { warnings: None })
 }
 
 fn action_values(
@@ -128,7 +154,7 @@ fn action_values(
     slot: i32,
     frame: f32,
     base: &Values,
-    stacks: &Stacks,
+    stacks: &mut CurveStacks<'_>,
 ) -> Result<Values> {
     ensure!(frame.is_finite(), "non-finite animation frame");
     ensure!(
@@ -161,18 +187,21 @@ fn equalf(a: f32, b: f32) -> bool {
 }
 
 fn evaluatable(curve: &FCurve) -> bool {
-    !curve.rna_path.is_empty() && !has_flag(curve.flag, FCURVE_MUTED) && !curve.keyframes.is_empty()
+    !curve.rna_path.is_empty() && !has_flag(curve.flag, FCURVE_MUTED) && fcurve::can_evaluate(curve)
 }
 
-fn curve_value(curve: &FCurve, frame: f32, stacks: &Stacks) -> Result<f32> {
-    fcurve::evaluate_with(
-        curve,
-        frame,
-        stacks.get(&curve.old).map_or(&[], Vec::as_slice),
-    )
+fn curve_value(curve: &FCurve, frame: f32, stacks: &mut CurveStacks<'_>) -> Result<f32> {
+    if let Some(warnings) = &mut stacks.warnings
+        && curve.flag & fmodifier::FCURVE_MOD_OFF == 0
+        && !curve.modifiers.is_empty()
+    {
+        let source = format!("F-curve {}[{}]", curve.rna_path, curve.array_index);
+        fmodifier::warnings(&curve.modifiers, &source, warnings);
+    }
+    fcurve::evaluate(curve, frame)
 }
 
-fn evaluate_fcurves(curves: &[FCurve], frame: f32, stacks: &Stacks) -> Result<Values> {
+fn evaluate_fcurves(curves: &[FCurve], frame: f32, stacks: &mut CurveStacks<'_>) -> Result<Values> {
     let mut values = Values::new();
     for curve in curves {
         if !evaluatable(curve) {
@@ -192,7 +221,7 @@ fn evaluate_fcurves(curves: &[FCurve], frame: f32, stacks: &Stacks) -> Result<Va
 /* Layered Actions                                                           */
 /* ------------------------------------------------------------------------- */
 
-fn evaluate_layers(action: &Action, slot: i32, frame: f32, stacks: &Stacks) -> Result<Values> {
+fn evaluate_layers(action: &Action, slot: i32, frame: f32, stacks: &mut CurveStacks<'_>) -> Result<Values> {
     if slot == 0 {
         return Ok(Values::new());
     }
@@ -215,7 +244,7 @@ fn evaluate_layers(action: &Action, slot: i32, frame: f32, stacks: &Stacks) -> R
     Ok(result)
 }
 
-fn evaluate_layer(layer: &ActionLayer, slot: i32, frame: f32, stacks: &Stacks) -> Result<Values> {
+fn evaluate_layer(layer: &ActionLayer, slot: i32, frame: f32, stacks: &mut CurveStacks<'_>) -> Result<Values> {
     let mut weak_result = Values::new();
     for strip in &layer.strips {
         if strip.strip_type != 0 {
@@ -280,6 +309,7 @@ struct SelectedStrip {
     blend_mode: i32,
     influence: f32,
     strip_time: f32,
+    modifiers: Arc<[ba_blend::rig::CurveModifier]>,
 }
 
 fn evaluate_nla(
@@ -287,7 +317,7 @@ fn evaluate_nla(
     actions: &[Action],
     frame: f32,
     base: &Values,
-    stacks: &Stacks,
+    stacks: &mut CurveStacks<'_>,
 ) -> Result<Values> {
     let tweaking = has_flag(data.flags, ADT_NLA_EDIT_ON);
     let tweaked_track = if tweaking {
@@ -311,11 +341,11 @@ fn evaluate_nla(
         }
         if is_tweaked {
             if let Some(tweaked) = tweaked_strip(data, actions, track)?
-                && let Some(strip) = select_strip(slice::from_ref(&tweaked), frame)
+                && let Some(strip) = select_strip(slice::from_ref(&tweaked), frame, stacks)?
             {
                 selected.push(strip);
             }
-        } else if let Some(strip) = select_strip(&track.strips, frame) {
+        } else if let Some(strip) = select_strip(&track.strips, frame, stacks)? {
             selected.push(strip);
         }
     }
@@ -345,8 +375,9 @@ fn evaluate_nla(
             flags: NLASTRIP_FLAG_USR_INFLUENCE | NLASTRIP_FLAG_NO_TIME_MAP,
             blend_in: 0.0,
             blend_out: 0.0,
+            ..NlaStrip::default()
         };
-        if let Some(strip) = select_strip(slice::from_ref(&action_strip), frame) {
+        if let Some(strip) = select_strip(slice::from_ref(&action_strip), frame, stacks)? {
             selected.push(strip);
         }
     }
@@ -358,11 +389,15 @@ fn evaluate_nla(
     for strip in &selected {
         let action = find_action(actions, strip.action)?;
         let mut upper = Values::new();
+        let (time, offset) = fmodifier::evaluate_time(&strip.modifiers, None, strip.strip_time);
         for curve in nla_slot_fcurves(action, strip.slot_handle) {
             if !evaluatable(curve) {
                 continue;
             }
-            let value = curve_value(curve, strip.strip_time, stacks)?;
+            let mut value = curve_value(curve, time, stacks)?;
+            if curve.flag & fmodifier::FCURVE_MOD_OFF == 0 {
+                value = fmodifier::evaluate_value(&strip.modifiers, curve, value, strip.strip_time, offset);
+            }
             upper.insert((curve.rna_path.clone(), curve.array_index), value);
         }
         if strip.blend_mode == NLASTRIP_MODE_COMBINE {
@@ -521,10 +556,7 @@ fn nla_slot_fcurves(action: &Action, slot: i32) -> &[FCurve] {
     &[]
 }
 
-fn select_strip(strips: &[NlaStrip], frame: f32) -> Option<SelectedStrip> {
-    if strips.is_empty() {
-        return None;
-    }
+fn select_strip(strips: &[NlaStrip], frame: f32, stacks: &mut CurveStacks<'_>) -> Result<Option<SelectedStrip>> {
 
     let mut chosen = None;
     for (index, strip) in strips.iter().enumerate() {
@@ -558,41 +590,63 @@ fn select_strip(strips: &[NlaStrip], frame: f32) -> Option<SelectedStrip> {
         }
     }
 
-    let (index, side) = chosen?;
+    let Some((index, side)) = chosen else { return Ok(None) };
     let strip = &strips[index];
     if has_flag(strip.flags, NLASTRIP_FLAG_MUTED) {
-        return None;
+        return Ok(None);
+    }
+    if strip.strip_type != 0 {
+        if let Some(warnings) = &mut stacks.warnings {
+            let warning = format!("skipped unsupported NLA strip type {}", strip.strip_type);
+            if !warnings.contains(&warning) { warnings.push(warning); }
+        }
+        return Ok(None);
     }
     let cframe = match side {
         Side::Within => frame,
         Side::Before => strip.start,
         Side::After => strip.end,
     };
-    let influence = if has_flag(strip.flags, NLASTRIP_FLAG_USR_INFLUENCE) {
-        strip.influence
-    } else {
-        nla_strip_influence(strip, cframe)
-    };
-    if influence <= 0.0 {
-        return None;
+    let mut influence = strip.influence;
+    let mut strip_time = strip.strip_time;
+    for curve in &*strip.fcurves {
+        if !evaluatable(curve) {
+            continue;
+        }
+        match curve.rna_path.as_str() {
+            "influence" if has_flag(strip.flags, NLASTRIP_FLAG_USR_INFLUENCE) => {
+                influence = curve_value(curve, cframe, stacks)?.clamp(0.0, 1.0);
+            }
+            "strip_time" if has_flag(strip.flags, NLASTRIP_FLAG_USR_TIME) => {
+                strip_time = curve_value(curve, cframe, stacks)?;
+            }
+            _ => {}
+        }
     }
-    let strip_time = if has_flag(strip.flags, NLASTRIP_FLAG_NO_TIME_MAP) {
-        cframe
-    } else {
-        /* Strip-local F-Curves and the stored strip_time field are not part of
-         * the snapshot, so time mapping is always analytic. */
-        nla_strip_time(strip, cframe)
-    };
-    if strip.action == 0 {
-        return None;
+    if !has_flag(strip.flags, NLASTRIP_FLAG_USR_INFLUENCE) {
+        influence = nla_strip_influence(strip, cframe);
     }
-    Some(SelectedStrip {
+    if influence <= 0.0 || strip.action == 0 {
+        return Ok(None);
+    }
+    if has_flag(strip.flags, NLASTRIP_FLAG_NO_TIME_MAP) {
+        strip_time = cframe;
+    } else if !has_flag(strip.flags, NLASTRIP_FLAG_USR_TIME) {
+        strip_time = nla_strip_time(strip, cframe);
+    } else if has_flag(strip.flags, NLASTRIP_FLAG_USR_TIME_CYCLIC) && strip.actend != strip.actstart {
+        strip_time = (strip_time - strip.actstart) % (strip.actend - strip.actstart);
+    }
+    if let Some(warnings) = &mut stacks.warnings {
+        fmodifier::warnings(&strip.modifiers, "NLA strip", warnings);
+    }
+    Ok(Some(SelectedStrip {
         action: strip.action,
         slot_handle: strip.slot_handle,
         blend_mode: strip.blend_mode,
         influence,
         strip_time,
-    })
+        modifiers: Arc::clone(&strip.modifiers),
+    }))
 }
 
 fn nla_strip_influence(strip: &NlaStrip, cframe: f32) -> f32 {
@@ -926,6 +980,32 @@ mod tests {
             flags: 0,
             blend_in: 0.0,
             blend_out: 0.0,
+            ..NlaStrip::default()
+        }
+    }
+
+    #[test]
+    fn parity_animation_nla_strip_controls_follow_scene_time() {
+        let action = action(1, 1, vec![linear("location", 0, &[(1., 3.), (19., 12.)])]);
+        let base = Values::new();
+        for (path, endpoints, flag, expected) in [
+            ("influence", [0.1, 1.0], NLASTRIP_FLAG_USR_INFLUENCE, [1.06790, 8.86420]),
+            ("strip_time", [19., 1.], NLASTRIP_FLAG_USR_TIME, [10.86420, 4.13580]),
+        ] {
+            let mut control = linear(path, 0, &[(1., endpoints[0]), (19., endpoints[1])]);
+            for k in &mut control.keyframes {
+                k.interpolation = 2;
+                k.handle_left = [k.frame - 6., k.value];
+                k.handle_right = [k.frame + 6., k.value];
+            }
+            let mut clip = nla_strip(1, 1, 1., 19., 1., 19.);
+            clip.fcurves = vec![control].into();
+            clip.flags = flag;
+            let data = anim_data(0, 0, vec![NlaTrack { flags: 0, strips: vec![clip] }]);
+            for (t, x) in [5., 15.].into_iter().zip(expected) {
+                let values = evaluate(&data, std::slice::from_ref(&action), t, &base).unwrap();
+                assert!((values[&("location".to_owned(), 0)] - x).abs() < 2e-5);
+            }
         }
     }
 

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const CACHE_PATH_KEYS: [&str; 5] = [
+pub(super) const CACHE_PATH_KEYS: [&str; 5] = [
     "baku_fluid_sequence_dir",
     "baku_fluid_path",
     "baku_fluid_bfluid_dir",

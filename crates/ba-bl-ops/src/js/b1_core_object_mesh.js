@@ -1183,7 +1183,7 @@ __bl_register("wm.blend_strings_utf8_validate", {
        ones and count them. The host does that natively (it can read the bytes RNA hands JS
        already decoded); no report list exists, so the count is the host's answer and a repair
        that could not be written back raises. */
-    const result = __rna.blendStringsUtf8Validate();
+    const result = __rna.utf8val();
     const repaired = result && Array.isArray(result.repaired) ? result.repaired : [];
     if (repaired.length > 0) {
       /* Stock's INFO report: "%d strings were fixed". */

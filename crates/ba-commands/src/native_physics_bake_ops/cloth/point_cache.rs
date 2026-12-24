@@ -285,9 +285,15 @@ pub(crate) struct Swap {
 }
 
 impl Swap {
-    fn announce(&mut self, host: &mut dyn Host, path: &Path) -> Result<()> {
+    pub(crate) fn announce(&mut self, host: &mut dyn Host, path: &Path) -> Result<()> {
         host.before_write(path)?;
         self.announced.push(path.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn create_folder(&mut self, path: &Path) -> Result<()> {
+        std::fs::create_dir(path).map_err(|error| io("Creating", path, error))?;
+        self.folder = Some(path.to_owned());
         Ok(())
     }
 
@@ -302,7 +308,7 @@ impl Swap {
     }
 
     /// Write `bytes` under a temporary name beside `target`.
-    fn stage(&mut self, target: &Path, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn stage(&mut self, target: &Path, bytes: &[u8]) -> Result<()> {
         let staged = Self::spare(target).map_err(|error| io("Writing", target, error))?;
         self.staged.push((staged.clone(), target.to_owned()));
         std::fs::write(&staged, bytes).map_err(|error| io("Writing", target, error))
@@ -324,7 +330,7 @@ impl Swap {
     }
 
     /// Give every staged frame its name, parking the file that has it now.
-    fn install(&mut self) -> Result<()> {
+    pub(crate) fn install(&mut self) -> Result<()> {
         for position in 0..self.staged.len() {
             let (staged, target) = self.staged[position].clone();
             if std::fs::symlink_metadata(&target).is_ok() {

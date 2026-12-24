@@ -11,6 +11,8 @@ use ba_blend::{Dna, Endian, Value as BlendValue};
 use serde_json::{Map, Number, Value as JsonValue};
 use std::collections::HashSet;
 
+mod apimesh;
+
 const IDP_STRING: u8 = 0;
 const IDP_INT: u8 = 1;
 const IDP_FLOAT: u8 = 2;
@@ -26,6 +28,36 @@ const IDP_STRING_SUB_BYTE: u8 = 1;
 
 const MAX_IDPROP_NAME_BYTES: usize = 64;
 const MAX_NESTING: usize = 64;
+
+// PropertySubType values are serialized in IDPropertyUIData.rna_subtype.
+const UI_SUBTYPES: &[(&str, i64)] = &[
+    ("NONE", 0), ("FILE_PATH", 1), ("DIR_PATH", 2), ("FILE_NAME", 3), ("BYTE_STRING", 4),
+    ("PASSWORD", 6), ("PIXEL", 12), ("UNSIGNED", 13), ("PERCENTAGE", 14), ("FACTOR", 15),
+    ("ANGLE", 16 | (5 << 16)), ("TIME", 17 | (6 << 16)),
+    ("TIME_ABSOLUTE", 17 | (7 << 16)), ("DISTANCE", 18 | (1 << 16)),
+    ("DISTANCE_CAMERA", 19 | (10 << 16)), ("COLOR", 20), ("TRANSLATION", 21 | (1 << 16)),
+    ("DIRECTION", 22), ("VELOCITY", 23 | (8 << 16)), ("ACCELERATION", 24 | (9 << 16)),
+    ("MATRIX", 25), ("EULER", 26 | (5 << 16)), ("QUATERNION", 27), ("AXISANGLE", 28),
+    ("XYZ", 29), ("XYZ_LENGTH", 29 | (1 << 16)), ("COLOR_GAMMA", 30), ("COORDINATES", 31),
+    ("LAYER", 40), ("LAYER_MEMBER", 41), ("POWER", 42 | (11 << 16)),
+    ("TEMPERATURE", 43 | (12 << 16)), ("WAVELENGTH", 44 | (13 << 16)),
+    ("COLOR_TEMPERATURE", 45 | (14 << 16)), ("FREQUENCY", 46 | (15 << 16)),
+    ("PIXEL_DIAMETER", 47), ("DISTANCE_DIAMETER", 48 | (1 << 16)), ("MASS", 49 | (4 << 16)),
+];
+
+fn ui_number(v: BlendValue<'_>, field: &str) -> f64 {
+    if let Some(bytes) = v.field(field).and_then(|f| f.bytes().first_chunk::<8>()) {
+        f64::from_bits(v.header().endian.u64(*bytes))
+    } else {
+        f64::from(v.float(field))
+    }
+}
+
+fn ui_text(v: BlendValue<'_>, field: &str) -> Option<String> {
+    let bytes = v.data(field)?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -121,7 +153,7 @@ fn field_span(dna: &Dna, root_ty: &str, path: &str) -> Result<(usize, usize)> {
 }
 
 fn id_properties_path(dna: &Dna, ty: &str) -> Option<&'static str> {
-    ["id.properties", "id_properties", "properties", "prop"]
+    ["id.properties", "id_properties", "properties", "prop", "export_properties"]
         .into_iter()
         .find(|path| field_span(dna, ty, path).is_ok())
 }
@@ -470,6 +502,14 @@ fn free_meta(
         IDP_STRING | IDP_ARRAY if meta.ptr != 0 => {
             delete_block_if_present(e, Key::data(owner, meta.ptr));
         }
+        IDP_ID if meta.ptr != 0 => {
+            let id = Key::id(meta.ptr);
+            if let Ok(value) = e.value(id) {
+                let minimum = value.int("id.flag") & 512;
+                let users = (value.int("id.us") - 1).max(i64::from(minimum != 0));
+                e.int(id, "id.us", users)?;
+            }
+        }
         IDP_IDPARRAY if meta.ptr != 0 => {
             let arr_key = Key::data(owner, meta.ptr);
             let count = if meta.len > 0 { meta.len as usize } else { 0 };
@@ -559,6 +599,13 @@ fn delete_property(
 ) -> Result<()> {
     clear_property(e, layout, header, owner, key)?;
     e.delete(key)
+}
+
+/// Free an owned IDProperty with everything under it.
+pub(super) fn delete_property_tree(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let header = e.file.header();
+    let layout = Layout::load(e.file.dna())?;
+    delete_property(e, &layout, header, key.owner, key)
 }
 
 fn number_to_f64(number: &Number) -> Result<f64> {
@@ -924,6 +971,39 @@ fn populate_property(
     Ok(())
 }
 
+/// Add an add-on settings group to a freshly generated ID.
+pub(super) fn init_system_group(
+    e: &mut Edit<'_>,
+    owner: u64,
+    name: &str,
+    settings: &JsonValue,
+) -> Result<()> {
+    let id = Key::id(owner);
+    let existing = e.value(id)?.follow("id.system_properties");
+    let (root, len) = if let Some(root) = existing {
+        if root.int("type") != i64::from(IDP_GROUP)
+            || root.list("data.group").any(|group| group.string("name") == name)
+        {
+            return Err(ShimError::invalid("expected a new system properties group"));
+        }
+        (Key::data(owner, root.old()), root.int("len"))
+    } else {
+        let root = e.add(owner, "IDProperty", 1)?;
+        e.string(root, "name", "system_properties")?;
+        e.int(root, "type", i64::from(IDP_GROUP))?;
+        e.int(root, "flag", 1 << 4)?;
+        e.ptr(id, "id.system_properties", root.old)?;
+        (root, 0)
+    };
+    let layout = Layout::load(e.file.dna())?;
+    let header = e.file.header();
+    let group = e.add(owner, "IDProperty", 1)?;
+    populate_property(e, &layout, header, owner, group, name, settings, None, 0)?;
+    e.int(group, "flag", 1 << 4)?;
+    e.push(root, "data.group", group)?;
+    e.int(root, "len", len + 1)
+}
+
 fn read_only_root<'a>(value: BlendValue<'a>) -> Result<Option<BlendValue<'a>>> {
     let Some(path) = id_properties_path(value.file().dna(), value.ty()) else {
         return Ok(None);
@@ -1040,7 +1120,7 @@ fn prop_array_to_json(prop: BlendValue<'_>, subtype: u8) -> Result<JsonValue> {
     Ok(JsonValue::Array(out))
 }
 
-fn prop_to_json(prop: BlendValue<'_>, depth: usize) -> Result<JsonValue> {
+pub(super) fn prop_to_json(prop: BlendValue<'_>, depth: usize) -> Result<JsonValue> {
     if depth > MAX_NESTING {
         return Err(depth_error());
     }
@@ -1160,6 +1240,140 @@ impl NativeEngine {
         read_only_root(value)
     }
 
+    /// Repair malformed UTF-8 in local text buffers and custom property strings.
+    pub fn repair_utf8(&mut self) -> Result<JsonValue> {
+        #[derive(Default)]
+        struct Repairs {
+            checked: usize,
+            edits: Vec<(Key, String, Vec<u8>)>,
+        }
+
+        impl Repairs {
+            fn check(&mut self, key: Key, text: &[u8], label: impl FnOnce() -> String) {
+                self.checked += 1;
+                if std::str::from_utf8(text).is_ok() {
+                    return;
+                }
+                // Preserve data block sizes and inline IDP_IDPARRAY elements.
+                let mut fixed = Vec::with_capacity(text.len());
+                for chunk in text.utf8_chunks() {
+                    fixed.extend_from_slice(chunk.valid().as_bytes());
+                    fixed.resize(fixed.len() + chunk.invalid().len(), b'?');
+                }
+                self.edits.push((key, label(), fixed));
+            }
+        }
+
+        fn collect(
+            prop: BlendValue<'_>, owner: u64, path: &mut String, depth: usize,
+            repairs: &mut Repairs,
+        ) -> Result<()> {
+            if depth > MAX_NESTING {
+                return Err(depth_error());
+            }
+            match prop_type(prop)? {
+                IDP_GROUP => {
+                    for child in prop.list("data.group") {
+                        let end = path.len();
+                        path.push_str(&format!("[{:?}]", child.string("name")));
+                        collect(child, owner, path, depth + 1, repairs)?;
+                        path.truncate(end);
+                    }
+                }
+                IDP_IDPARRAY => {
+                    let count = usize::try_from(prop.int("len"))
+                        .map_err(|_| ShimError::invalid("negative IDProperty array length"))?;
+                    for (i, child) in prop.array("data.pointer").take(count).enumerate() {
+                        let end = path.len();
+                        path.push_str(&format!("[{i}]"));
+                        collect(child, owner, path, depth + 1, repairs)?;
+                        path.truncate(end);
+                    }
+                }
+                IDP_STRING if prop.int("subtype") == i64::from(IDP_STRING_SUB_UTF8) => {
+                    let len = prop.int("len").max(0) as usize;
+                    let Some(bytes) = prop.data("data.pointer") else { return Ok(()) };
+                    let bytes = &bytes[..bytes.len().min(len)];
+                    let text = bytes.split(|b| *b == 0).next().unwrap_or_default();
+                    repairs.check(Key::data(owner, prop.ptr("data.pointer")), text, || path.clone());
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        let mut repairs = Repairs::default();
+        let file = self.document();
+        for block in file.blocks().iter().filter(|b| b.old != 0 && b.code[2] == 0) {
+            let Some(id) = file.get(block.old) else { continue };
+            if id.ptr("id.lib") != 0 {
+                continue;
+            }
+            if id.ty() == "Text" {
+                for (i, line) in id.list("lines").enumerate() {
+                    if let Ok(len) = usize::try_from(line.int("len"))
+                        && let Some(bytes) = line.data("line").and_then(|buf| buf.get(..len))
+                    {
+                        repairs.check(Key::data(block.old, line.ptr("line")), bytes,
+                            || format!("texts[{:?}].lines[{i}]", id.id_name()));
+                    }
+                }
+            }
+            let Some(root) = ["id.properties", "properties"].into_iter().find_map(|field| {
+                id.follow(field).filter(|value| value.ty() == "IDProperty")
+            }) else { continue };
+            let mut path = format!("{} {:?}", id.ty(), id.id_name());
+            collect(root, block.old, &mut path, 0, &mut repairs)?;
+        }
+        if !repairs.edits.is_empty() {
+            self.edit(|edit| {
+                for (key, _, bytes) in &repairs.edits {
+                    let destination = edit.bytes_mut(*key)?.get_mut(..bytes.len())
+                        .ok_or_else(|| ShimError::invalid("string data was truncated"))?;
+                    destination.copy_from_slice(bytes);
+                }
+                Ok(())
+            })?;
+        }
+        let paths: Vec<_> = repairs.edits.into_iter().map(|(_, path, _)| path).collect();
+        Ok(serde_json::json!({
+            "changed": paths.len(),
+            "checked": repairs.checked,
+            "repaired": paths,
+            "fixed": paths,
+        }))
+    }
+
+    /// Resolve the ID holding an AnimData, including embedded node trees.
+    pub fn animation_data_owner(&self, h: Handle) -> Result<Handle> {
+        self.value(h)?;
+        let key = Key::id(h.owner());
+        let id = key.value(self.document())?;
+        if id.ptr("adt") == h.old() {
+            return self.handle(key);
+        }
+        if let Some(tree) = id.follow("nodetree")
+            && tree.ptr("adt") == h.old()
+        {
+            return self.handle(Key::data(h.owner(), tree.old()));
+        }
+        Err(ShimError::invalid("AnimData has no owning ID"))
+    }
+
+    /// A pointer property, distinguishing null from a property of another type.
+    pub fn idprop_pointer(&self, h: Handle, key: &str) -> Result<Option<Option<Handle>>> {
+        let Some(root) = self.read_prop_root(h)? else {
+            return Ok(None);
+        };
+        let Some(child) = read_only_find_child(root, key)? else {
+            return Ok(None);
+        };
+        if child.int("type") != i64::from(IDP_ID) {
+            return Ok(None);
+        }
+        Ok(Some(self.handle(Key::id(child.ptr("data.pointer"))).ok()))
+    }
+
     /// Read one ID property as JSON. Groups become nested objects; integer,
     /// float, double, boolean and string scalars and their flat arrays map to
     /// the corresponding JSON values. A missing key is an error.
@@ -1170,6 +1384,39 @@ impl NativeEngine {
         let child = read_only_find_child(root, key)?
             .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
         prop_to_json(child, 0)
+    }
+
+    /// Read or change the library-override flag of a pure ID property.
+    pub fn property_overridable_library(
+        &mut self,
+        h: Handle,
+        path: &str,
+        set: Option<bool>,
+    ) -> Result<bool> {
+        use super::library::{IDP_FLAG_OVERRIDABLE_LIBRARY, supports_override_value};
+        use super::paths::{Step, parse_path};
+
+        if !path.starts_with('[') {
+            self.get_json(h, path)?;
+            return Ok(set.is_none() && supports_override_value(self.value(h)?.ty(), path));
+        }
+        let steps = parse_path(&format!("id{path}"))?;
+        let [Step::Field(_), Step::Key(name)] = steps.as_slice() else {
+            return Err(ShimError::value("expected a custom property path"));
+        };
+        let prop = self.idprop_ui_child(h, name)?;
+        let old = prop.int("flag");
+        if let Some(enabled) = set {
+            self.writable(h)?;
+            let mask = IDP_FLAG_OVERRIDABLE_LIBRARY | (1 << 4);
+            let new = if enabled { old | mask } else { old & !mask };
+            if old != new {
+                let key = Key::data(h.owner(), prop.old());
+                self.edit(|e| e.int(key, "flag", new))?;
+            }
+            return Ok(true);
+        }
+        Ok(old & IDP_FLAG_OVERRIDABLE_LIBRARY != 0)
     }
 
     /// The names of an ID's custom properties in group order.
@@ -1197,6 +1444,20 @@ impl NativeEngine {
     /// objects become recursive IDProperty groups; scalar arrays become typed
     /// IDProperty arrays; null stores an empty ID data-block pointer.
     pub fn idprop_set(&mut self, h: Handle, key: &str, value: JsonValue) -> Result<()> {
+        self.idprop_store(h, key, value, None)
+    }
+
+    /// Store an ID pointer with the same link and lifetime rules as other ID references.
+    pub fn idprop_set_pointer(&mut self, h: Handle, key: &str, target: Handle) -> Result<()> {
+        let id = self.value(target)?;
+        if target.old() != target.owner() || id.field("id.us").is_none() {
+            return Err(ShimError::new(super::BA_ERR_INVALID_ARG, super::RNA_TYPE,
+                "ID property requires a persistent data-block".into()));
+        }
+        self.idprop_store(h, key, JsonValue::Null, Some(target.key))
+    }
+
+    fn idprop_store(&mut self, h: Handle, key: &str, value: JsonValue, pointer: Option<Key>) -> Result<()> {
         self.writable(h)?;
         validate_key(key)?;
         let (props_path, root_old) = {
@@ -1229,7 +1490,7 @@ impl NativeEngine {
             if root_meta.ty != IDP_GROUP {
                 return Err(ShimError::invalid("ID properties root is not a group"));
             }
-            if let Some(child) =
+            let child = if let Some(child) =
                 find_child_edit(e, &layout, header, owner_old, root_key, &key_owned)?
             {
                 let old_meta = read_meta(e, &layout, header, child)?;
@@ -1254,6 +1515,7 @@ impl NativeEngine {
                 if compatible {
                     e.int(child, "flag", old_flag)?;
                 }
+                child
             } else {
                 let child = e.add(owner_old, "IDProperty", 1)?;
                 populate_property(
@@ -1262,6 +1524,12 @@ impl NativeEngine {
                 e.push(root_key, "data.group", child)?;
                 let len = root_meta.len.saturating_add(1);
                 e.int(root_key, "len", i64::from(len))?;
+                child
+            };
+            if let Some(target) = pointer {
+                let users = e.value(target)?.int("id.us");
+                e.ptr(child, "data.pointer", target.old)?;
+                e.int(target, "id.us", users + 1)?;
             }
             Ok(())
         })?;
@@ -1482,6 +1750,76 @@ impl NativeEngine {
         }
     }
 
+    fn idprop_ui_child(&self, h: Handle, key: &str) -> Result<BlendValue<'_>> {
+        let root = self.read_prop_root(h)?
+            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
+        read_only_find_child(root, key)?
+            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))
+    }
+
+    pub fn idprop_ui_dict(&self, h: Handle, key: &str) -> Result<JsonValue> {
+        use serde_json::json;
+        let child = self.idprop_ui_child(h, key)?;
+        let ty = prop_type(child)?;
+        let scalar = if ty == IDP_ARRAY { child.int("subtype") as u8 } else { ty };
+        let ui = child.follow("ui_data");
+        let mut out = Map::new();
+        let subtype = ui.map_or(0, |ui| ui.int("base.rna_subtype"));
+        out.insert("subtype".into(), json!(UI_SUBTYPES.iter().find(|&&(_, n)| n == subtype)
+            .map_or("NONE", |&(name, _)| name)));
+        if let Some(description) = ui.and_then(|ui| ui_text(ui, "base.description")) {
+            out.insert("description".into(), json!(description));
+        }
+        let default = match scalar {
+            IDP_FLOAT | IDP_DOUBLE => {
+                let max = f32::MAX as f64;
+                for (name, default) in [("min", -max), ("max", max), ("soft_min", -max), ("soft_max", max), ("step", 1.)] {
+                    out.insert(name.into(), json!(ui.map_or(default, |ui| ui_number(ui, name))));
+                }
+                out.insert("precision".into(), json!(ui.map_or(3, |ui| ui.int("precision"))));
+                json!(ui.map_or(0., |ui| ui_number(ui, "default_value")))
+            }
+            IDP_INT => {
+                for (name, default) in [("min", i32::MIN), ("max", i32::MAX), ("soft_min", i32::MIN), ("soft_max", i32::MAX), ("step", 1)] {
+                    out.insert(name.into(), json!(ui.map_or(i64::from(default), |ui| ui.int(name))));
+                }
+                json!(ui.map_or(0, |ui| ui.int("default_value")))
+            }
+            IDP_BOOLEAN => json!(ui.is_some_and(|ui| ui.int("default_value") != 0)),
+            IDP_STRING => json!(ui.and_then(|ui| ui_text(ui, "default_value")).unwrap_or_default()),
+            _ => return Err(ShimError::unsupported(format!("ID property '{key}' does not support UI data"))),
+        };
+        let default = if let Some(ui) = ui.filter(|_| ty == IDP_ARRAY)
+            && let Some(bytes) = ui.data("default_array")
+        {
+            let n = ui.int("default_array_len").max(0) as usize;
+            let endian = ui.header().endian;
+            JsonValue::Array(match scalar {
+                IDP_FLOAT | IDP_DOUBLE => bytes.as_chunks::<8>().0.iter().take(n)
+                    .map(|b| json!(f64::from_bits(endian.u64(*b)))).collect(),
+                IDP_INT => bytes.as_chunks::<4>().0.iter().take(n)
+                    .map(|b| json!(endian.u32(*b) as i32)).collect(),
+                IDP_BOOLEAN => bytes.iter().take(n).map(|b| json!(*b != 0)).collect(),
+                _ => unreachable!("non-numeric UI array"),
+            })
+        } else { default };
+        out.insert("default".into(), default);
+        Ok(JsonValue::Object(out))
+    }
+
+    pub fn idprop_ui_clear(&mut self, h: Handle, key: &str) -> Result<()> {
+        self.writable(h)?;
+        let child = self.idprop_ui_child(h, key)?;
+        let ui = child.ptr("ui_data");
+        if ui == 0 { return Ok(()); }
+        let owner = h.owner();
+        let child = Key::data(owner, child.old());
+        self.edit(|e| {
+            e.ptr(child, "ui_data", 0)?;
+            free_ui_data(e, e.file.header(), owner, ui)
+        })
+    }
+
     /// Update UI metadata (`IDPropertyUIData*`) on an existing custom property `key` of `h`
     /// (`ob.id_properties_ui(key).update({...})`).
     pub fn idprop_ui_update(
@@ -1510,14 +1848,13 @@ impl NativeEngine {
                 )));
             }
         }
-        let root = self
-            .read_prop_root(h)?
-            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
-        let child_val = read_only_find_child(root, key)?
-            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
+        let child_val = self.idprop_ui_child(h, key)?;
         let ty = prop_type(child_val)?;
         let subtype = child_val.int("subtype") as u8;
-        let current_val = prop_to_json(child_val, 0)?;
+        let rna_subtype = updates.get("subtype").map(|v| {
+            UI_SUBTYPES.iter().find(|&&(name, _)| v.as_str() == Some(name)).map(|&(_, code)| code)
+                .ok_or_else(|| ShimError::value("unknown ID property UI subtype"))
+        }).transpose()?;
         let is_float =
             ty == IDP_FLOAT || ty == IDP_DOUBLE || (ty == IDP_ARRAY && matches!(subtype, IDP_FLOAT | IDP_DOUBLE));
         let is_int = ty == IDP_INT || (ty == IDP_ARRAY && subtype == IDP_INT);
@@ -1565,21 +1902,25 @@ impl NativeEngine {
         let f_smax = if is_float { as_f64("soft_max")? } else { None };
         let f_step = if is_float { as_f64("step")? } else { None };
         let f_prec = if is_float { as_i32("precision")? } else { None };
-        let f_def = if is_float && ty != IDP_ARRAY {
-            as_f64("default")?
-        } else {
-            None
-        };
+        let defaults = updates.get("default");
+        let array = defaults.and_then(JsonValue::as_array);
+        if array.is_some() && ty != IDP_ARRAY {
+            return Err(ShimError::value("'default' expects a scalar"));
+        }
+        let f_def = if is_float && array.is_none() { as_f64("default")? } else { None };
         let i_min = if is_int { as_i32("min")? } else { None };
         let i_max = if is_int { as_i32("max")? } else { None };
         let i_smin = if is_int { as_i32("soft_min")? } else { None };
         let i_smax = if is_int { as_i32("soft_max")? } else { None };
         let i_step = if is_int { as_i32("step")? } else { None };
-        let i_def = if is_int && ty != IDP_ARRAY {
-            as_i32("default")?
-        } else {
-            None
-        };
+        let i_def = if is_int && array.is_none() { as_i32("default")? } else { None };
+        let b_def = if is_bool && array.is_none() {
+            defaults.map(|v| v.as_bool().ok_or_else(|| ShimError::value("'default' expects a boolean"))).transpose()?
+        } else { None };
+        let s_def = if is_str {
+            defaults.map(|v| v.as_str().filter(|s| !s.contains('\0'))
+                .ok_or_else(|| ShimError::new(super::BA_ERR_INVALID_ARG, super::RNA_TYPE, "'default' expects a string".into()))).transpose()?
+        } else { None };
 
         let root_old = {
             let info = self.id_value_with_props(h)?;
@@ -1618,27 +1959,57 @@ impl NativeEngine {
                     _ => Err(ShimError::unsupported("unexpected UI float width")),
                 }
             };
-            if fresh && is_float {
-                let def = current_val.as_f64().unwrap_or(0.0);
-                write_f64_field(e, "min", -10_000.0)?;
-                write_f64_field(e, "max", 10_000.0)?;
-                write_f64_field(e, "soft_min", -10_000.0)?;
-                write_f64_field(e, "soft_max", 10_000.0)?;
-                e.floats(ui_key, "step", &[1.0])?;
-                e.int(ui_key, "precision", 3)?;
-                if ty != IDP_ARRAY {
-                    write_f64_field(e, "default_value", def)?;
+            let bounds = |default_min: f64, default_max: f64, min: Option<f64>, max: Option<f64>,
+                          soft_min: Option<f64>, soft_max: Option<f64>| -> Result<[f64; 4]> {
+                let mut values = [default_min, default_max, default_min, default_max];
+                if !fresh {
+                    let ui = e.value(ui_key)?;
+                    for (i, field) in ["min", "max", "soft_min", "soft_max"].into_iter().enumerate() {
+                        values[i] = if is_float { ui_number(ui, field) } else { ui.int(field) as f64 };
+                    }
                 }
-            } else if fresh && is_int {
-                let def = current_val.as_i64().unwrap_or(0);
-                e.int(ui_key, "min", -10_000)?;
-                e.int(ui_key, "max", 10_000)?;
-                e.int(ui_key, "soft_min", -10_000)?;
-                e.int(ui_key, "soft_max", 10_000)?;
-                e.int(ui_key, "step", 1)?;
-                if ty != IDP_ARRAY {
-                    e.int(ui_key, "default_value", def)?;
+                let [mut lo, mut hi, mut soft_lo, mut soft_hi] = values;
+                if let Some(v) = min { lo = v; soft_lo = soft_lo.max(lo); hi = hi.max(lo); }
+                if let Some(v) = max { hi = v; soft_hi = soft_hi.min(hi); lo = lo.min(hi); }
+                if let Some(v) = soft_min { soft_lo = v.max(lo); soft_hi = soft_hi.max(soft_lo); }
+                if let Some(v) = soft_max { soft_hi = v.min(hi); soft_lo = soft_lo.min(soft_hi); }
+                Ok([lo, hi, soft_lo, soft_hi])
+            };
+            let limits = if is_float && (fresh || [f_min, f_max, f_smin, f_smax].iter().any(Option::is_some)) {
+                Some(bounds(-(f32::MAX as f64), f32::MAX as f64, f_min, f_max, f_smin, f_smax)?)
+            } else if is_int && (fresh || [i_min, i_max, i_smin, i_smax].iter().any(Option::is_some)) {
+                Some(bounds(i32::MIN as f64, i32::MAX as f64, i_min.map(f64::from),
+                    i_max.map(f64::from), i_smin.map(f64::from), i_smax.map(f64::from))?)
+            } else { None };
+            if let Some(limits) = limits {
+                for (field, value) in ["min", "max", "soft_min", "soft_max"].into_iter().zip(limits) {
+                    if is_float { write_f64_field(e, field, value)?; } else { e.int(ui_key, field, value as i64)?; }
                 }
+            }
+            if let Some(subtype) = rna_subtype { e.int(ui_key, "base.rna_subtype", subtype)?; }
+            if ty == IDP_ARRAY && defaults.is_some() {
+                let old_array = if fresh { 0 } else { e.value(ui_key)?.ptr("default_array") };
+                let mut bytes = Vec::new();
+                if let Some(array) = array {
+                    for v in array {
+                        if is_float {
+                            let n = v.as_f64().filter(|n| n.is_finite())
+                                .ok_or_else(|| ShimError::value("'default' expects finite numbers"))?;
+                            bytes.extend_from_slice(&endian_f64(n, header.endian));
+                        } else if is_int {
+                            let n = v.as_i64().and_then(|n| i32::try_from(n).ok())
+                                .ok_or_else(|| ShimError::value("'default' expects integers"))?;
+                            bytes.extend_from_slice(&endian_i32(n, header.endian));
+                        } else if is_bool {
+                            let n = v.as_bool().ok_or_else(|| ShimError::value("'default' expects booleans"))?;
+                            bytes.push(u8::from(n));
+                        }
+                    }
+                }
+                let address = if bytes.is_empty() { 0 } else { e.raw(owner_old, &bytes)?.old };
+                e.ptr(ui_key, "default_array", address)?;
+                e.int(ui_key, "default_array_len", array.map_or(0, |a| a.len() as i64))?;
+                if old_array != 0 { e.delete(Key::data(owner_old, old_array))?; }
             }
             if let Some(desc) = &description {
                 let old_desc = if fresh {
@@ -1660,58 +2031,21 @@ impl NativeEngine {
                 }
             }
             if is_float {
-                if let Some(v) = f_min {
-                    write_f64_field(e, "min", v)?;
-                    if f_smin.is_none() && fresh {
-                        write_f64_field(e, "soft_min", v)?;
-                    }
-                }
-                if let Some(v) = f_max {
-                    write_f64_field(e, "max", v)?;
-                    if f_smax.is_none() && fresh {
-                        write_f64_field(e, "soft_max", v)?;
-                    }
-                }
-                if let Some(v) = f_smin {
-                    write_f64_field(e, "soft_min", v)?;
-                }
-                if let Some(v) = f_smax {
-                    write_f64_field(e, "soft_max", v)?;
-                }
-                if let Some(v) = f_step {
-                    e.floats(ui_key, "step", &[v as f32])?;
-                }
-                if let Some(v) = f_prec {
-                    e.int(ui_key, "precision", i64::from(v))?;
-                }
-                if let Some(v) = f_def {
-                    write_f64_field(e, "default_value", v)?;
-                }
+                if let Some(v) = f_step.or(fresh.then_some(1.)) { e.floats(ui_key, "step", &[v as f32])?; }
+                if let Some(v) = f_prec.or(fresh.then_some(3)) { e.int(ui_key, "precision", i64::from(v))?; }
+                if let Some(v) = f_def { write_f64_field(e, "default_value", v)?; }
             } else if is_int {
-                if let Some(v) = i_min {
-                    e.int(ui_key, "min", i64::from(v))?;
-                    if i_smin.is_none() && fresh {
-                        e.int(ui_key, "soft_min", i64::from(v))?;
-                    }
-                }
-                if let Some(v) = i_max {
-                    e.int(ui_key, "max", i64::from(v))?;
-                    if i_smax.is_none() && fresh {
-                        e.int(ui_key, "soft_max", i64::from(v))?;
-                    }
-                }
-                if let Some(v) = i_smin {
-                    e.int(ui_key, "soft_min", i64::from(v))?;
-                }
-                if let Some(v) = i_smax {
-                    e.int(ui_key, "soft_max", i64::from(v))?;
-                }
-                if let Some(v) = i_step {
-                    e.int(ui_key, "step", i64::from(v))?;
-                }
-                if let Some(v) = i_def {
-                    e.int(ui_key, "default_value", i64::from(v))?;
-                }
+                if let Some(v) = i_step.or(fresh.then_some(1)) { e.int(ui_key, "step", i64::from(v))?; }
+                if let Some(v) = i_def { e.int(ui_key, "default_value", i64::from(v))?; }
+            } else if let Some(v) = b_def {
+                e.int(ui_key, "default_value", i64::from(v))?;
+            } else if let Some(v) = s_def {
+                let previous = if fresh { 0 } else { e.value(ui_key)?.ptr("default_value") };
+                let mut bytes = v.as_bytes().to_vec();
+                bytes.push(0);
+                let value = e.raw(owner_old, &bytes)?;
+                e.ptr(ui_key, "default_value", value.old)?;
+                if previous != 0 { e.delete(Key::data(owner_old, previous))?; }
             }
             Ok(())
         })

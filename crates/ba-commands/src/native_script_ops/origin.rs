@@ -121,6 +121,8 @@ pub fn canonical_operator(raw: &str) -> String {
 /// The operators that replace the open file or the preferences.
 const FILE_LIFECYCLE_OPS: &[&str] = &[
     "wm.open_mainfile",
+    "wm.recover_last_session",
+    "wm.recover_auto_save",
     "wm.read_factory_settings",
     "wm.read_factory_userpref",
     "wm.read_homefile",
@@ -140,17 +142,27 @@ const FILE_IO_OPS: &[&str] = &[
     "export_anim.bvh",
     "export_scene.fbx",
     "export_scene.gltf",
+    "file.pack_libraries",
+    "file.unpack_libraries",
     "image.import_as_mesh_planes",
     "import_anim.bvh",
     "import_curve.svg",
     "import_scene.fbx",
     "import_scene.gltf",
+    "object.make_override_library",
     "poselib.copy_as_asset",
     "poselib.paste_asset",
+    "sequencer.image_strip_add",
+    "sequencer.movie_strip_add",
+    "sequencer.sound_strip_add",
+    "sequencer.export_subtitles",
     "uv.export_layout",
     "wm.alembic_export",
     "wm.alembic_import",
+    "wm.append",
     "wm.fbx_import",
+    "wm.lib_reload",
+    "wm.link",
     "wm.obj_export",
     "wm.obj_import",
     "wm.stl_export",
@@ -160,7 +172,7 @@ const FILE_IO_OPS: &[&str] = &[
 ];
 
 /// The data functions that read or write a file: a program the .blend carries reaches none.
-const FILE_RNA_FUNCTIONS: &[(&str, &str)] = &[
+pub(super) const FILE_RNA_FUNCTIONS: &[(&str, &str)] = &[
     ("BlendDataFonts", "load"),
     ("BlendDataImages", "load"),
     ("BlendDataImages", "load_ex"),
@@ -170,6 +182,10 @@ const FILE_RNA_FUNCTIONS: &[(&str, &str)] = &[
     ("BlendDataSounds", "load"),
     ("BlendDataTexts", "load"),
     ("CacheFile", "reload"),
+    ("ID", "asset_generate_preview"),
+    ("ID", "make_local"),
+    ("Text", "is_modified"),
+    ("Image", "frame_duration"),
     ("Image", "pack"),
     ("Image", "reload"),
     ("Image", "save"),
@@ -177,9 +193,13 @@ const FILE_RNA_FUNCTIONS: &[(&str, &str)] = &[
     ("Image", "unpack"),
     ("Library", "reload"),
     ("Library", "unpack"),
+    ("MovieClip", "fps"),
     ("MovieClip", "reload"),
     ("Sound", "pack"),
     ("Sound", "reload"),
+    ("Strips", "new_image"),
+    ("Strips", "new_movie"),
+    ("Strips", "new_sound"),
     ("Text", "write"),
     ("Volume", "reload"),
 ];
@@ -189,8 +209,20 @@ fn denied_operator(canonical: &str) -> Option<&'static str> {
     if FILE_DENIED_OP_ROOTS.contains(&root) {
         return Some("it renders or bakes output, which runs the scene for a file it writes");
     }
+    if matches!(canonical, "grease_pencil.trace_image" | "file.pack_all") {
+        return Some("it can read image files named by the scene, not by a checked filepath");
+    }
+    if canonical == "object.volume_import" {
+        return Some("it opens an external volume file");
+    }
+    if matches!(canonical, "rigidbody.bake_to_keyframes" | "rigidbody.mass_calculate") {
+        return Some("it evaluates collision geometry, which may read external geometry caches");
+    }
     for prefix in [
         "object.bake",
+        "object.simulation_nodes_cache_",
+        "object.geometry_node_bake_",
+        "object.lineart_bake_strokes",
         "ptcache.bake",
         "ptcache.free",
         "particles.bake",
@@ -198,14 +230,6 @@ fn denied_operator(canonical: &str) -> Option<&'static str> {
         if canonical.starts_with(prefix) {
             return Some("it bakes output or frees a baked cache");
         }
-    }
-    if matches!(
-        canonical,
-        "wm.recover_last_session" | "wm.recover_auto_save"
-    ) {
-        return Some(
-            "it replaces the open session with a saved file, a file change outside the run",
-        );
     }
     None
 }
@@ -223,7 +247,9 @@ pub(crate) fn rollback_refused(capability: &str) -> CommandError {
 fn rollback_operator(op: &str) -> bool {
     matches!(
         op.split_once('.'),
-        Some(("mesh" | "curve" | "transform", _))
+        Some(("mesh" | "curve" | "transform" | "uv", _))
+            | Some(("dpaint", "type_toggle"))
+            | Some(("grease_pencil", "layer_add" | "layer_remove" | "layer_move" | "layer_duplicate" | "layer_mask_add" | "relative_layer_mask_add" | "layer_mask_remove" | "insert_blank_frame" | "set_material" | "stroke_simplify" | "stroke_smooth" | "stroke_subdivide" | "cyclical_set"))
             | Some((
                 "object",
                 "add"
@@ -231,6 +257,7 @@ fn rollback_operator(op: &str) -> bool {
                     | "camera_add"
                     | "light_add"
                     | "empty_add"
+                    | "grease_pencil_add"
                     | "convert"
                     | "join"
                     | "delete"
@@ -241,6 +268,13 @@ fn rollback_operator(op: &str) -> bool {
                     | "transform_apply"
                     | "modifier_add"
                     | "modifier_apply"
+                    | "modifier_apply_as_shapekey"
+                    | "modifier_remove"
+                    | "modifier_move_up"
+                    | "modifier_move_down"
+                    | "modifier_move_to_index"
+                    | "modifier_copy_to_selected"
+                    | "modifier_set_active"
                     | "shade_smooth"
                     | "shade_flat"
             ))
@@ -309,10 +343,21 @@ impl Policy {
     /// Why this run may not call the operator `canonical` (see [`canonical_operator`]) with a
     /// file argument `path`, if it may not.
     pub fn operator_refusal(&self, canonical: &str, path: Option<&str>) -> Option<CommandError> {
+        if matches!(canonical, "text.run_script" | "script.python_file_run" | "script.reload") {
+            let reason = "it runs Python, so Baku refuses it";
+            let call = format!("call bpy.ops.{canonical}");
+            return Some(if self.confined() {
+                denied(&call, self.origin, reason)
+            } else {
+                CommandError::new(ErrorCode::ScriptError, format!("Cannot {call}: {reason}"))
+            });
+        }
         if self.rollback && !rollback_operator(canonical) {
             return Some(rollback_refused(&format!("bpy.ops.{canonical}")));
         }
-        if !self.confined() {
+        if !self.confined()
+            && !matches!(canonical, "wm.recover_last_session" | "wm.recover_auto_save")
+        {
             return None;
         }
         let call = format!("call bpy.ops.{canonical}");
@@ -399,12 +444,6 @@ impl Policy {
     /// Why this run may not call the data function `ty.name`, if it may not.
     pub fn function_refusal(&self, ty: &str, name: &str) -> Option<CommandError> {
         let shown = format!("{ty}.{name}");
-        if self.rollback
-            && (matches!(name, "save" | "save_render" | "unpack" | "load")
-                || (name == "write" && ty != "Text"))
-        {
-            return Some(rollback_refused(&shown));
-        }
         if self.confined() && FILE_RNA_FUNCTIONS.contains(&(ty, name)) {
             return Some(denied(
                 &format!("call {shown}"),
@@ -412,7 +451,37 @@ impl Policy {
                 "it reads or writes a file, which a program the .blend carries may not do",
             ));
         }
-        None
+        if self.rollback
+            && (matches!(name, "save" | "save_render" | "unpack" | "load" | "load_ex" | "reload")
+                || (name == "write" && ty != "Text"))
+        {
+            return Some(rollback_refused(&shown));
+        }
+        let alternative = match (ty, name) {
+            ("Image", "save" | "save_render") if self.root.is_none() => {
+                "Set a script.run root or use the image.save command."
+            }
+            ("BlendDataTexts", "load") if self.root.is_none() => {
+                "Set a script.run root or read the body with fs.read and use Text.from_string."
+            }
+            ("Library", "reload") if self.root.is_none() => {
+                "Set a script.run root or reopen the document with session.open."
+            }
+            ("Image", "unpack") => "Use the image.save command to export the pixels.",
+            ("Depsgraph", "debug_relations_graphviz" | "debug_stats_gnuplot")
+            | ("VolumeGrids", "load") => "There is no equivalent Baku command.",
+            ("Strips", "new_sound") if self.root.is_none() => {
+                "Set a script.run root or add the source when assembling a render.sequence."
+            }
+            ("Strips", "new_image" | "new_movie") if self.root.is_none() => {
+                "Set a script.run root and verify the source with fs.exists."
+            }
+            _ => return None,
+        };
+        Some(CommandError::new(
+            ErrorCode::ScriptError,
+            format!("{shown} touches files. {alternative}"),
+        ).with_details(json!({"code": "RNA_DENIED", "capability": shown})))
     }
 }
 #[cfg(test)]
@@ -479,6 +548,8 @@ mod tests {
             "bake.anything",
             "object.bake",
             "ptcache.bake_all",
+            "object.lineart_bake_strokes",
+            "grease_pencil.trace_image",
             "wm.recover_auto_save",
         ] {
             assert!(confined.operator_refusal(op, None).is_some(), "{op}");

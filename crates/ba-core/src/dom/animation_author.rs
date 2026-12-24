@@ -1,0 +1,2478 @@
+use super::*;
+use serde_json::{Value as Json, json};
+
+pub(crate) const MODIFIER_TYPES: &[(&str, i64, &str, &str)] = &[
+    ("GENERATOR", 1, "FMod_Generator", "Generator"),
+    (
+        "FNGENERATOR",
+        2,
+        "FMod_FunctionGenerator",
+        "Built-In Function",
+    ),
+    ("ENVELOPE", 3, "FMod_Envelope", "Envelope"),
+    ("CYCLES", 4, "FMod_Cycles", "Cycles"),
+    ("NOISE", 5, "FMod_Noise", "Noise"),
+    ("LIMITS", 8, "FMod_Limits", "Limits"),
+    ("STEPPED", 9, "FMod_Stepped", "Stepped Interpolation"),
+    ("SMOOTH", 10, "FMod_Smooth", "Smooth (Gaussian)"),
+];
+
+fn records(v: Value<'_>, name: &str) -> Vec<u64> {
+    v.list(name).map(Value::old).collect()
+}
+
+fn write_list(e: &mut Edit<'_>, owner: Key, name: &str, items: &[u64]) -> Result<()> {
+    e.ptr(
+        owner,
+        &format!("{name}.first"),
+        items.first().copied().unwrap_or(0),
+    )?;
+    e.ptr(
+        owner,
+        &format!("{name}.last"),
+        items.last().copied().unwrap_or(0),
+    )?;
+    for (i, &old) in items.iter().enumerate() {
+        let key = Key::data(owner.owner, old);
+        e.ptr(key, "prev", i.checked_sub(1).map_or(0, |i| items[i]))?;
+        e.ptr(key, "next", items.get(i + 1).copied().unwrap_or(0))?;
+    }
+    Ok(())
+}
+
+fn require(v: Value<'_>, ty: &str) -> Result<()> {
+    if v.ty() == ty {
+        Ok(())
+    } else {
+        Err(ShimError::invalid(format!("expected {ty}")))
+    }
+}
+
+fn float(v: &Json) -> Result<f32> {
+    v.as_f64()
+        .map(|x| x as f32)
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| ShimError::value("expected a finite number"))
+}
+
+fn write_coefficients(e: &mut Edit<'_>, key: Key, old: u64, values: &[f32]) -> Result<()> {
+    let endian = e.file.header().endian;
+    let mut bytes = vec![0; values.len() * 4];
+    for (i, &x) in values.iter().enumerate() {
+        put_f32(&mut bytes, i * 4, x, endian)?;
+    }
+    let fresh = e.raw(key.owner, &bytes)?;
+    e.ptr(key, "coefficients", fresh.old)?;
+    e.int(key, "arraysize", values.len() as i64)?;
+    if old != 0 {
+        e.delete(Key::data(key.owner, old))?;
+    }
+    Ok(())
+}
+
+fn coefficients(v: Value<'_>) -> Vec<f32> {
+    v.data("coefficients")
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(v.int("arraysize").max(0) as usize)
+        .map(|&x| v.header().endian.f32(x))
+        .collect()
+}
+
+pub(super) fn delete_modifier(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let m = e.value(key)?;
+    if let Some(d) = m.follow("data") {
+        let child = match d.ty() {
+            "FMod_Envelope" => d.ptr("data"),
+            "FMod_Generator" => d.ptr("coefficients"),
+            _ => 0,
+        };
+        if child != 0 {
+            e.delete(Key::data(key.owner, child))?;
+        }
+    }
+    let data = m.ptr("data");
+    if data != 0 && m.block(data).is_some() {
+        e.delete(Key::data(key.owner, data))?;
+    }
+    e.delete(key)
+}
+
+fn delete_fcurve(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let raw = e.value(key)?;
+    let bezt = raw.ptr("bezt");
+    let path = raw.ptr(fcurve_path_field(e.file)?);
+    delete_curve_children(e, key.owner, key)?;
+    for old in [bezt, path] {
+        if old != 0 {
+            e.delete(Key::data(key.owner, old))?;
+        }
+    }
+    e.delete(key)
+}
+
+fn typed_handle(e: &NativeEngine, owner: Handle, old: u64) -> Result<Handle> {
+    e.handle(Key::data(owner.owner(), old))
+}
+
+impl NativeEngine {
+    pub fn fcurve_evaluate(&self, curve: Handle, frame: f32) -> Result<f32> {
+        let decoded = ba_blend::rig::driver_curve(self.value(curve)?)
+            .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        if decoded.flag & (1 << 6) == 0 {
+            for (index, m) in decoded.modifiers.iter().enumerate() {
+                if m.flag & 9 != 0 {
+                    continue;
+                }
+                use ba_blend::rig::ModifierData;
+                match &m.data {
+                    ModifierData::Unsupported(kind) => {
+                        return Err(ShimError::unsupported(format!("F-Curve modifier {kind}")));
+                    }
+                    ModifierData::Cycles(_) if index != 0 => {
+                        return Err(ShimError::unsupported("Cycles must be first in the stack"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ba_anim::fcurve::evaluate(&decoded, frame)
+            .map_err(|error| ShimError::value(error.to_string()))
+    }
+
+    pub fn fmodifier_new(&mut self, parent: Handle, kind: &str) -> Result<Handle> {
+        let v = self.value(parent)?;
+        if !matches!(v.ty(), "FCurve" | "NlaStrip") {
+            return Err(ShimError::invalid("expected FCurve or NlaStrip"));
+        }
+        let &(_, id, ty, label) = MODIFIER_TYPES
+            .iter()
+            .find(|item| item.0 == kind)
+            .ok_or_else(|| ShimError::unsupported(format!("F-Curve modifier '{kind}'")))?;
+        let is_curve = v.ty() == "FCurve";
+        let first = v.list("modifiers").next().is_none();
+        let name = available_name(label, v.list("modifiers").map(|m| m.string("name")));
+        self.writable(parent)?;
+        let key = self.edit(|e| {
+            let m = e.add(parent.owner(), "FModifier", 1)?;
+            let d = e.add(parent.owner(), ty, 1)?;
+            e.ptr(m, "data", d.old)?;
+            if is_curve {
+                e.ptr(m, "curve", parent.old())?;
+            }
+            e.int(m, "type", id)?;
+            e.int(m, "ui_expand_flag", 1)?;
+            e.int(
+                m,
+                "flag",
+                if id == 4 && !first { 1 } else { 0 } | if first { 4 } else { 0 },
+            )?;
+            e.floats(m, "influence", &[1.0])?;
+            e.string(m, "name", &name)?;
+            match id {
+                1 => {
+                    e.int(d, "poly_order", 1)?;
+                    write_coefficients(e, d, 0, &[0.0, 1.0])?;
+                }
+                2 => {
+                    e.floats(d, "amplitude", &[1.0])?;
+                    e.floats(d, "phase_multiplier", &[1.0])?;
+                }
+                3 => {
+                    e.floats(d, "min", &[-1.0])?;
+                    e.floats(d, "max", &[1.0])?;
+                }
+                4 => {
+                    e.int(d, "before_mode", 1)?;
+                    e.int(d, "after_mode", 1)?;
+                }
+                5 => {
+                    for (field, x) in [
+                        ("size", 1.0),
+                        ("strength", 1.0),
+                        ("phase", 1.0),
+                        ("roughness", 0.5),
+                        ("lacunarity", 2.0),
+                    ] {
+                        e.floats(d, field, &[x])?;
+                    }
+                }
+                9 => e.floats(d, "step_size", &[2.0])?,
+                10 => {
+                    e.floats(d, "sigma", &[0.33])?;
+                    e.int(d, "filter_width", 6)?;
+                }
+                _ => {}
+            }
+            e.push(parent.key, "modifiers", m)?;
+            Ok(m)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn fmodifier_remove(&mut self, parent: Handle, item: Handle) -> Result<()> {
+        let v = self.value(parent)?;
+        let mut order = records(v, "modifiers");
+        let index = order
+            .iter()
+            .position(|&old| item.owner() == parent.owner() && old == item.old())
+            .ok_or_else(|| ShimError::value("modifier is not in this stack"))?;
+        order.remove(index);
+        self.writable(parent)?;
+        self.edit(|e| {
+            e.unlink(parent.key, "modifiers", item.key)?;
+            if let Some(&first) = order.first() {
+                let first = Key::data(parent.owner(), first);
+                if read_edit_int(e, first, "type")? == 4 {
+                    let flag = read_edit_int(e, first, "flag")?;
+                    e.int(first, "flag", flag & !1)?;
+                }
+            }
+            delete_modifier(e, item.key)
+        })
+    }
+
+    pub(crate) fn fmodifier_generator_get(
+        &self,
+        modifier: Handle,
+        path: &str,
+    ) -> Result<Option<Json>> {
+        let Some(d) = self
+            .value(modifier)?
+            .follow("data")
+            .filter(|v| v.ty() == "FMod_Generator")
+        else {
+            return Ok(None);
+        };
+        Ok(Some(match path {
+            "poly_order" => json!(d.int("poly_order")),
+            "mode" => json!(if d.int("mode") == 0 {
+                "POLYNOMIAL"
+            } else {
+                "POLYNOMIAL_FACTORISED"
+            }),
+            "coefficients" => json!(coefficients(d)),
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn fmodifier_generator_set(
+        &mut self,
+        modifier: Handle,
+        path: &str,
+        v: &Json,
+    ) -> Result<bool> {
+        let Some(d) = self
+            .value(modifier)?
+            .follow("data")
+            .filter(|v| v.ty() == "FMod_Generator")
+        else {
+            return Ok(false);
+        };
+        let (mut mode, mut order) = (d.int("mode"), d.int("poly_order"));
+        let mut values = coefficients(d);
+        match path {
+            "mode" => {
+                mode = match v.as_str() {
+                    Some("POLYNOMIAL") => 0,
+                    Some("POLYNOMIAL_FACTORISED") => 1,
+                    _ => return Err(ShimError::value("invalid Generator mode")),
+                }
+            }
+            "poly_order" => {
+                order = v
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("expected an integer order"))?
+                    .clamp(1, 100)
+            }
+            "coefficients" => {
+                let array = v
+                    .as_array()
+                    .filter(|a| a.len() == values.len())
+                    .ok_or_else(|| {
+                        ShimError::value(format!("expected {} coefficients", values.len()))
+                    })?;
+                values = array.iter().map(float).collect::<Result<_>>()?;
+            }
+            _ => return Ok(false),
+        }
+        let count = if mode == 1 { 2 * order } else { order + 1 };
+        values.resize(count as usize, 0.0);
+        let key = Key::data(modifier.owner(), d.old());
+        let old = d.ptr("coefficients");
+        self.edit(|e| {
+            e.int(key, "mode", mode)?;
+            e.int(key, "poly_order", order)?;
+            write_coefficients(e, key, old, &values)
+        })?;
+        Ok(true)
+    }
+
+    pub fn fmodifier_envelope_point(
+        &mut self,
+        modifier: Handle,
+        op: &str,
+        index: usize,
+        field: &str,
+        x: Option<f32>,
+    ) -> Result<Json> {
+        let d = self
+            .value(modifier)?
+            .follow("data")
+            .filter(|v| v.ty() == "FMod_Envelope")
+            .ok_or_else(|| ShimError::invalid("expected an envelope modifier"))?;
+        let mut points: Vec<_> = d
+            .array("data")
+            .take(d.int("totvert").max(0) as usize)
+            .map(|v| [v.float("time"), v.float("min"), v.float("max")])
+            .collect();
+        if op == "len" {
+            return Ok(json!(points.len()));
+        }
+        let order = match field {
+            "frame" => 0,
+            "min" => 1,
+            "max" => 2,
+            "" => 0,
+            _ => return Err(ShimError::value("invalid envelope point property")),
+        };
+        if op == "get" {
+            return points
+                .get(index)
+                .map(|p| json!(p[order]))
+                .ok_or_else(|| ShimError::range("envelope point index"));
+        }
+        let finite = || {
+            x.filter(|x| x.is_finite())
+                .ok_or_else(|| ShimError::value("expected a finite envelope coordinate"))
+        };
+        let result = match op {
+            "add" => {
+                let t = finite()?;
+                let i = points.partition_point(|p| p[0] < t - 0.0001);
+                if points.get(i).is_some_and(|p| (p[0] - t).abs() < 0.0001) {
+                    return Ok(json!(i));
+                }
+                points.insert(i, [t, -1.0, 1.0]);
+                i
+            }
+            "remove" if index < points.len() => {
+                points.remove(index);
+                index
+            }
+            "set" if index < points.len() => {
+                let value = finite()?;
+                if order == 0
+                    && (index > 0 && points[index - 1][0] >= value
+                        || points.get(index + 1).is_some_and(|next| next[0] <= value))
+                {
+                    return Err(ShimError::value(
+                        "envelope points must remain in frame order",
+                    ));
+                }
+                points[index][order] = value;
+                index
+            }
+            _ => return Err(ShimError::range("envelope point index")),
+        };
+        self.writable(modifier)?;
+        let key = Key::data(modifier.owner(), d.old());
+        let old = d.ptr("data");
+        self.edit(|e| {
+            let data = if points.is_empty() {
+                0
+            } else {
+                let dna = e.file.dna();
+                let layout = dna
+                    .find("FCM_EnvelopeData")
+                    .ok_or_else(|| ShimError::unsupported("missing FCM_EnvelopeData"))?;
+                let offsets = ["time", "min", "max"]
+                    .map(|name| dna.field(layout, name).map_or(0, |f| f.offset));
+                let size = dna
+                    .structure(layout)
+                    .ok_or_else(|| ShimError::invalid("invalid envelope SDNA"))?
+                    .size;
+                let endian = e.file.header().endian;
+                let data = e.add(key.owner, "FCM_EnvelopeData", points.len())?;
+                let bytes = e.bytes_mut(data)?;
+                for (i, point) in points.iter().enumerate() {
+                    for (&offset, &x) in offsets.iter().zip(point) {
+                        put_f32(bytes, i * size + offset, x, endian)?;
+                    }
+                }
+                data.old
+            };
+            e.int(key, "totvert", points.len() as i64)?;
+            e.ptr(key, "data", data)?;
+            if old != 0 {
+                e.delete(Key::data(key.owner, old))?;
+            }
+            Ok(())
+        })?;
+        Ok(json!(result))
+    }
+}
+
+const SLOT_TYPES: &[(&str, &str)] = &[
+    ("OBJECT", "OB"),
+    ("MESH", "ME"),
+    ("ARMATURE", "AR"),
+    ("KEY", "KE"),
+    ("CAMERA", "CA"),
+    ("LIGHT", "LA"),
+    ("SCENE", "SC"),
+    ("MATERIAL", "MA"),
+    ("WORLD", "WO"),
+    ("NODETREE", "NT"),
+    ("COLLECTION", "GR"),
+    ("CURVE", "CU"),
+    ("CURVES", "CV"),
+    ("LATTICE", "LT"),
+    ("METABALL", "MB"),
+    ("VOLUME", "VO"),
+    ("POINTCLOUD", "PT"),
+    ("GREASEPENCIL", "GP"),
+    ("SPEAKER", "SK"),
+    ("LIGHT_PROBE", "LP"),
+    ("TEXTURE", "TE"),
+    ("IMAGE", "IM"),
+    ("UNSPECIFIED", "XX"),
+];
+
+fn slot_code(kind: &str) -> Result<&'static str> {
+    SLOT_TYPES
+        .iter()
+        .find(|entry| entry.0 == kind)
+        .map(|entry| entry.1)
+        .ok_or_else(|| ShimError::value(format!("invalid action slot ID type {kind}")))
+}
+
+fn idtype(code: &str) -> i64 {
+    if code == "XX" {
+        0
+    } else {
+        i64::from(u16::from_le_bytes(code.as_bytes().try_into().unwrap()))
+    }
+}
+
+fn slot_suitable(slot: Value<'_>, owner: Value<'_>) -> bool {
+    let owner_type = owner.string("id.name").get(..2);
+    slot.int("idtype") == 0 || owner_type.is_some_and(|code| slot.int("idtype") == idtype(code))
+}
+
+fn choose_slot<'a>(action: Value<'a>, owner: Value<'a>, previous: &str) -> Option<Value<'a>> {
+    let suitable = || {
+        action
+            .pointers("slot_array")
+            .filter_map(|old| action.get(old))
+            .filter(|s| slot_suitable(*s, owner))
+    };
+    let field = slot_name_field(action.file());
+    if !previous.is_empty()
+        && let Some(slot) = suitable().find(|s| s.string(field) == previous)
+    {
+        return Some(slot);
+    }
+    let name = owner.id_name();
+    if let Some(slot) = suitable().find(|s| s.string(field).get(2..) == Some(name)) {
+        return Some(slot);
+    }
+    let mut iter = suitable();
+    let one = iter.next()?;
+    iter.next().is_none().then_some(one)
+}
+
+pub(in crate::dom) fn slot_identifier_field(v: Value<'_>) -> Option<&'static str> {
+    ["last_slot_identifier", "action_slot_name", "slot_name"]
+        .into_iter()
+        .find(|field| v.field(field).is_some())
+}
+
+fn slot_identifier(v: Value<'_>) -> &str {
+    slot_identifier_field(v).map_or("", |field| v.string(field))
+}
+
+fn write_slot(e: &mut Edit<'_>, key: Key, slot: Option<(i64, String)>) -> Result<()> {
+    let v = e.value(key).ok();
+    let field = match v.map(|v| v.ty()) {
+        Some("AnimData") if has_field(e.file, "AnimData", "slot_handle") => "slot_handle",
+        _ => "action_slot_handle",
+    };
+    let handle = slot.as_ref().map_or(0, |s| s.0);
+    e.int(key, field, handle)?;
+    if let Some((_, identifier)) = slot
+        && let Some(field) = v.and_then(slot_identifier_field)
+    {
+        e.string(key, field, &identifier)?;
+    }
+    Ok(())
+}
+
+pub(super) fn action_users(e: &mut Edit<'_>, old: u64, delta: i64) -> Result<()> {
+    if old == 0 {
+        return Ok(());
+    }
+    let action = Key::id(old);
+    let users = read_edit_int(e, action, "id.us")?;
+    let minimum = i64::from(read_edit_int(e, action, "id.flag")? & 512 != 0);
+    e.int(action, "id.us", (users + delta).max(minimum))
+}
+
+fn delete_ptr_array(e: &mut Edit<'_>, owner: u64, value: Value<'_>, field: &str) -> Result<()> {
+    let old = value.ptr(field);
+    if old != 0 {
+        e.delete(Key::data(owner, old))?;
+    }
+    Ok(())
+}
+
+fn delete_channelbag(
+    e: &mut Edit<'_>,
+    owner: u64,
+    bag: Value<'_>,
+    legacy_curves: &HashSet<u64>,
+) -> Result<()> {
+    for old in bag.pointers("fcurve_array") {
+        if legacy_curves.contains(&old) {
+            update_legacy_groups_on_unlink(e, owner, old)?;
+            e.unlink(Key::id(owner), "curves", Key::data(owner, old))?;
+        }
+        delete_fcurve(e, Key::data(owner, old))?;
+    }
+    for old in bag.pointers("group_array") {
+        e.delete(Key::data(owner, old))?;
+    }
+    delete_ptr_array(e, owner, bag, "fcurve_array")?;
+    delete_ptr_array(e, owner, bag, "group_array")?;
+    e.delete(Key::data(owner, bag.old()))
+}
+
+fn remove_action_topology(
+    e: &mut Edit<'_>,
+    action: Value<'_>,
+    layer: Value<'_>,
+    strip: Option<Value<'_>>,
+) -> Result<()> {
+    let owner = action.old();
+    let layer_key = Key::data(owner, layer.old());
+    let action_key = Key::id(owner);
+    let removed: Vec<_> = if let Some(strip) = strip {
+        vec![strip]
+    } else {
+        layer
+            .pointers("strip_array")
+            .filter_map(|old| action.get(old))
+            .collect()
+    };
+    let removed_data: HashSet<_> = removed.iter().map(|s| s.int("data_index")).collect();
+    let data = value_addr_array(
+        action.file(),
+        action,
+        "strip_keyframe_data_array",
+        "strip_keyframe_data_array_num",
+    );
+    let legacy_curves = action.list("curves").map(Value::old).collect();
+    let retained_strips = action
+        .pointers("layer_array")
+        .filter_map(|old| action.get(old))
+        .flat_map(|l| l.pointers("strip_array"))
+        .filter_map(|old| action.get(old))
+        .filter(|s| !removed.iter().any(|r| r.old() == s.old()))
+        .collect::<Vec<_>>();
+    let mut retained_data = Vec::with_capacity(data.len());
+    let mut remapped = Vec::with_capacity(data.len());
+    for (index, &old) in data.iter().enumerate() {
+        if removed_data.contains(&(index as i64))
+            && !retained_strips
+                .iter()
+                .any(|s| s.int("data_index") == index as i64)
+        {
+            let d = action
+                .get(old)
+                .ok_or_else(|| ShimError::missing("missing action keyframe data"))?;
+            for bag in d.pointers("channelbag_array").filter_map(|old| d.get(old)) {
+                delete_channelbag(e, owner, bag, &legacy_curves)?;
+            }
+            delete_ptr_array(e, owner, d, "channelbag_array")?;
+            e.delete(Key::data(owner, old))?;
+            remapped.push(None);
+        } else {
+            remapped.push(Some(retained_data.len()));
+            retained_data.push(old);
+        }
+    }
+    for s in retained_strips {
+        let index = s.int("data_index");
+        if let Some(Some(new)) = remapped.get(index as usize)
+            && index != *new as i64
+        {
+            e.int(Key::data(owner, s.old()), "data_index", *new as i64)?;
+        }
+    }
+    if data != retained_data {
+        write_ptr_array(
+            e,
+            owner,
+            action_key,
+            "strip_keyframe_data_array",
+            "strip_keyframe_data_array_num",
+            &retained_data,
+        )?;
+    }
+    for s in removed {
+        e.delete(Key::data(owner, s.old()))?;
+    }
+    if let Some(strip) = strip {
+        let remaining = layer
+            .pointers("strip_array")
+            .filter(|&old| old != strip.old())
+            .collect::<Vec<_>>();
+        write_ptr_array(
+            e,
+            owner,
+            layer_key,
+            "strip_array",
+            "strip_array_num",
+            &remaining,
+        )?;
+    } else {
+        let remaining = action
+            .pointers("layer_array")
+            .filter(|&old| old != layer.old())
+            .collect::<Vec<_>>();
+        write_ptr_array(
+            e,
+            owner,
+            action_key,
+            "layer_array",
+            "layer_array_num",
+            &remaining,
+        )?;
+        if action.field("layer_active_index").is_some() {
+            let old = action.int("layer_active_index");
+            let removed = action
+                .pointers("layer_array")
+                .position(|addr| addr == layer.old())
+                .unwrap() as i64;
+            let new = if remaining.is_empty() {
+                -1
+            } else if old >= removed {
+                (old - 1).clamp(0, remaining.len() as i64 - 1)
+            } else {
+                old
+            };
+            e.int(action_key, "layer_active_index", new)?;
+        }
+        delete_ptr_array(e, owner, layer, "strip_array")?;
+        e.delete(layer_key)?;
+    }
+    Ok(())
+}
+
+fn strip_data(strip: Value<'_>, action: Value<'_>) -> Option<u64> {
+    let i = usize::try_from(strip.int("data_index")).ok()?;
+    action.pointers("strip_keyframe_data_array").nth(i)
+}
+
+impl NativeEngine {
+    pub fn action_slot_new(&mut self, action: Handle, kind: &str, name: &str) -> Result<Handle> {
+        let code = slot_code(kind)?;
+        let v = self.value(action)?;
+        require(v, "bAction")?;
+        let mut slots = value_addr_array(v.file(), v, "slot_array", "slot_array_num");
+        let field = slot_name_field(v.file());
+        let identifier = available_name(
+            &format!("{code}{}", if name.is_empty() { "Slot" } else { name }),
+            slots
+                .iter()
+                .filter_map(|&old| v.get(old))
+                .map(|s| s.string(field)),
+        );
+        let last = v.int("last_slot_handle").max(0x37627bf5);
+        let handle = slots
+            .iter()
+            .filter_map(|&old| v.get(old))
+            .map(|s| s.int("handle"))
+            .fold(last, i64::max)
+            .checked_add(1)
+            .filter(|v| *v <= i32::MAX as i64)
+            .ok_or_else(|| ShimError::range("action slot handle overflow"))?;
+        let flags = if has_field(v.file(), "ActionSlot", "slot_flags") {
+            "slot_flags"
+        } else {
+            "flag"
+        };
+        self.writable(action)?;
+        let slot = self.edit(|e| {
+            let s = e.add(action.old(), "ActionSlot", 1)?;
+            write_text_field(e, action.old(), s, "ActionSlot", field, &identifier)?;
+            e.int(s, "idtype", idtype(code))?;
+            e.int(s, "handle", handle)?;
+            e.int(s, flags, 1)?;
+            e.int(action.key, "last_slot_handle", handle)?;
+            slots.push(s.old);
+            write_ptr_array(
+                e,
+                action.old(),
+                action.key,
+                "slot_array",
+                "slot_array_num",
+                &slots,
+            )?;
+            Ok(s)
+        })?;
+        self.handle(slot)
+    }
+
+    pub fn action_layer_new(&mut self, action: Handle, name: &str) -> Result<Handle> {
+        let v = self.value(action)?;
+        require(v, "bAction")?;
+        if v.int("layer_array_num") != 0 {
+            return Err(ShimError::value(
+                "An Action may not have more than one layer",
+            ));
+        }
+        self.writable(action)?;
+        let layer = self.edit(|e| {
+            let l = e.add(action.old(), "ActionLayer", 1)?;
+            write_text_field(
+                e,
+                action.old(),
+                l,
+                "ActionLayer",
+                "name",
+                if name.is_empty() { "Layer" } else { name },
+            )?;
+            e.floats(l, "influence", &[1.0])?;
+            e.int(l, "layer_flags", 1)?;
+            write_ptr_array(
+                e,
+                action.old(),
+                action.key,
+                "layer_array",
+                "layer_array_num",
+                &[l.old],
+            )?;
+            e.int(action.key, "layer_active_index", 0)?;
+            Ok(l)
+        })?;
+        self.handle(layer)
+    }
+
+    pub fn action_strip_new(&mut self, layer: Handle, kind: &str) -> Result<Handle> {
+        if kind != "KEYFRAME" {
+            return Err(ShimError::unsupported(format!("Action strip type {kind}")));
+        }
+        let v = self.value(layer)?;
+        require(v, "ActionLayer")?;
+        if v.int("strip_array_num") != 0 {
+            return Err(ShimError::value(
+                "An Action layer may not have more than one strip",
+            ));
+        }
+        let action = self
+            .document()
+            .get(layer.owner())
+            .ok_or_else(|| ShimError::missing("missing Action"))?;
+        let mut data = value_addr_array(
+            action.file(),
+            action,
+            "strip_keyframe_data_array",
+            "strip_keyframe_data_array_num",
+        );
+        self.writable(layer)?;
+        let s = self.edit(|e| {
+            let s = e.add(layer.owner(), "ActionStrip", 1)?;
+            let d = e.add(layer.owner(), "ActionStripKeyframeData", 1)?;
+            e.int(s, "data_index", data.len() as i64)?;
+            e.floats(s, "frame_start", &[DEFAULT_FRAME_START])?;
+            e.floats(s, "frame_end", &[DEFAULT_FRAME_END])?;
+            data.push(d.old);
+            write_ptr_array(
+                e,
+                layer.owner(),
+                Key::id(layer.owner()),
+                "strip_keyframe_data_array",
+                "strip_keyframe_data_array_num",
+                &data,
+            )?;
+            write_ptr_array(
+                e,
+                layer.owner(),
+                layer.key,
+                "strip_array",
+                "strip_array_num",
+                &[s.old],
+            )?;
+            Ok(s)
+        })?;
+        self.handle(s)
+    }
+
+    pub fn action_slot_remove(&mut self, action: Handle, slot: Handle) -> Result<()> {
+        let a = self.value(action)?;
+        let s = self.value(slot)?;
+        if slot.owner() != action.old() || !a.pointers("slot_array").any(|old| old == slot.old()) {
+            return Err(ShimError::value("slot is not part of this Action"));
+        }
+        self.writable(action)?;
+        let handle = s.int("handle");
+        self.edit(|e| {
+            let a = e.value(action.key)?;
+            let legacy_curves = a.list("curves").map(Value::old).collect();
+            for data in a
+                .pointers("strip_keyframe_data_array")
+                .filter_map(|old| a.get(old))
+            {
+                let mut bags = Vec::new();
+                let mut changed = false;
+                for old in data.pointers("channelbag_array") {
+                    let bag = data
+                        .get(old)
+                        .ok_or_else(|| ShimError::missing("missing action channelbag"))?;
+                    if bag.int("slot_handle") == handle {
+                        delete_channelbag(e, action.old(), bag, &legacy_curves)?;
+                        changed = true;
+                    } else {
+                        bags.push(old);
+                    }
+                }
+                if changed {
+                    write_ptr_array(
+                        e,
+                        action.old(),
+                        Key::data(action.old(), data.old()),
+                        "channelbag_array",
+                        "channelbag_array_num",
+                        &bags,
+                    )?;
+                }
+            }
+            let slots = a
+                .pointers("slot_array")
+                .filter(|&old| old != slot.old())
+                .collect::<Vec<_>>();
+            write_ptr_array(
+                e,
+                action.old(),
+                action.key,
+                "slot_array",
+                "slot_array_num",
+                &slots,
+            )?;
+            e.delete(slot.key)
+        })
+    }
+
+    pub fn action_layer_remove(&mut self, action: Handle, layer: Handle) -> Result<()> {
+        let a = self.value(action)?;
+        self.value(layer)?;
+        if layer.owner() != action.old() || !a.pointers("layer_array").any(|old| old == layer.old())
+        {
+            return Err(ShimError::value("layer is not part of this Action"));
+        }
+        self.writable(action)?;
+        self.edit(|e| {
+            let (a, l) = (e.value(action.key)?, e.value(layer.key)?);
+            remove_action_topology(e, a, l, None)
+        })
+    }
+
+    pub fn action_strip_remove(&mut self, layer: Handle, strip: Handle) -> Result<()> {
+        let l = self.value(layer)?;
+        self.value(strip)?;
+        if strip.owner() != layer.owner()
+            || !l.pointers("strip_array").any(|old| old == strip.old())
+        {
+            return Err(ShimError::value("strip is not part of this layer"));
+        }
+        self.writable(layer)?;
+        self.edit(|e| {
+            let (a, l, s) = (
+                e.value(Key::id(layer.owner()))?,
+                e.value(layer.key)?,
+                e.value(strip.key)?,
+            );
+            remove_action_topology(e, a, l, Some(s))
+        })
+    }
+
+    pub fn action_channelbag_remove(&mut self, strip: Handle, bag: Handle) -> Result<()> {
+        let v = self.value(strip)?;
+        let a = self
+            .document()
+            .get(strip.owner())
+            .ok_or_else(|| ShimError::missing("missing Action"))?;
+        let data = strip_data(v, a)
+            .and_then(|old| a.get(old))
+            .ok_or_else(|| ShimError::invalid("Action strip has no keyframe data"))?;
+        self.value(bag)?;
+        if bag.owner() != strip.owner()
+            || !data
+                .pointers("channelbag_array")
+                .any(|old| old == bag.old())
+        {
+            return Err(ShimError::value("channelbag is not part of this strip"));
+        }
+        let data_key = Key::data(strip.owner(), data.old());
+        let bags = data
+            .pointers("channelbag_array")
+            .filter(|&old| old != bag.old())
+            .collect::<Vec<_>>();
+        self.writable(strip)?;
+        self.edit(|e| {
+            write_ptr_array(
+                e,
+                strip.owner(),
+                data_key,
+                "channelbag_array",
+                "channelbag_array_num",
+                &bags,
+            )?;
+            let b = e.value(bag.key)?;
+            let legacy_curves = e
+                .value(Key::id(strip.owner()))?
+                .list("curves")
+                .map(Value::old)
+                .collect();
+            delete_channelbag(e, strip.owner(), b, &legacy_curves)
+        })
+    }
+
+    pub fn action_channelbag(
+        &mut self,
+        strip: Handle,
+        slot: Handle,
+        ensure: bool,
+    ) -> Result<Option<Handle>> {
+        let v = self.value(strip)?;
+        require(v, "ActionStrip")?;
+        let handle = self.value(slot)?.int("handle");
+        let action = self
+            .document()
+            .get(strip.owner())
+            .ok_or_else(|| ShimError::missing("missing Action"))?;
+        if slot.owner() != strip.owner()
+            || !action.pointers("slot_array").any(|old| old == slot.old())
+        {
+            return Err(ShimError::value("slot is not part of this Action"));
+        }
+        let data = strip_data(v, action)
+            .and_then(|old| action.get(old))
+            .ok_or_else(|| ShimError::invalid("Action strip has no keyframe data"))?;
+        let mut bags = value_addr_array(
+            data.file(),
+            data,
+            "channelbag_array",
+            "channelbag_array_num",
+        );
+        if let Some(old) = bags.iter().copied().find(|&old| {
+            data.get(old)
+                .is_some_and(|b| b.int("slot_handle") == handle)
+        }) {
+            return typed_handle(self, strip, old).map(Some);
+        }
+        if !ensure {
+            return Ok(None);
+        }
+        self.writable(strip)?;
+        let d = Key::data(strip.owner(), data.old());
+        let bag = self.edit(|e| {
+            let b = e.add(strip.owner(), "ActionChannelBag", 1)?;
+            e.int(b, "slot_handle", handle)?;
+            bags.push(b.old);
+            write_ptr_array(
+                e,
+                strip.owner(),
+                d,
+                "channelbag_array",
+                "channelbag_array_num",
+                &bags,
+            )?;
+            Ok(b)
+        })?;
+        self.handle(bag).map(Some)
+    }
+
+    pub fn action_channelbag_fcurve_new(
+        &mut self,
+        bag: Handle,
+        path: &str,
+        index: i32,
+    ) -> Result<Handle> {
+        let v = self.value(bag)?;
+        require(v, "ActionChannelBag")?;
+        if path.is_empty() || path.contains('\0') || index < 0 {
+            return Err(ShimError::value("invalid F-Curve data path or index"));
+        }
+        let mut curves = value_addr_array(v.file(), v, "fcurve_array", "fcurve_array_num");
+        let field = fcurve_path_field(v.file())?;
+        if curves
+            .iter()
+            .filter_map(|&old| v.get(old))
+            .any(|c| c.string(field) == path && c.int("array_index") == i64::from(index))
+        {
+            return Err(ShimError::value(
+                "F-Curve already exists for this path and index",
+            ));
+        }
+        self.writable(bag)?;
+        let key = self.edit(|e| {
+            let fc = create_fcurve(e, bag.owner(), path, index, &[])?.key;
+            curves.push(fc.old);
+            write_ptr_array(
+                e,
+                bag.owner(),
+                bag.key,
+                "fcurve_array",
+                "fcurve_array_num",
+                &curves,
+            )?;
+            Ok(fc)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn action_channelbag_fcurve_remove(&mut self, bag: Handle, fc: Handle) -> Result<()> {
+        let v = self.value(bag)?;
+        require(v, "ActionChannelBag")?;
+        let mut curves = value_addr_array(v.file(), v, "fcurve_array", "fcurve_array_num");
+        let index = curves
+            .iter()
+            .position(|&old| fc.owner() == bag.owner() && old == fc.old())
+            .ok_or_else(|| ShimError::value("F-Curve is not part of this channelbag"))?;
+        curves.remove(index);
+        self.writable(bag)?;
+        self.edit(|e| {
+            update_channel_bag_groups(e, bag.key, bag.owner(), index)?;
+            write_ptr_array(
+                e,
+                bag.owner(),
+                bag.key,
+                "fcurve_array",
+                "fcurve_array_num",
+                &curves,
+            )?;
+            let action = e.value(Key::id(bag.owner()))?;
+            if action.list("curves").any(|c| c.old() == fc.old()) {
+                update_legacy_groups_on_unlink(e, bag.owner(), fc.old())?;
+                e.unlink(Key::id(bag.owner()), "curves", fc.key)?;
+            }
+            delete_fcurve(e, fc.key)
+        })
+    }
+
+    pub fn action_binding_get(&self, binding: Handle, slot: bool) -> Result<Option<Handle>> {
+        let v = animation_binding(self.value(binding)?)?;
+        let (action_field, slot_field) = animation_binding_fields(v)?;
+        let Some(a) = v.follow(action_field).filter(|a| a.ty() == "bAction") else {
+            return Ok(None);
+        };
+        if !slot {
+            return self.handle(Key::id(a.old())).map(Some);
+        }
+        let number = v.int(slot_field);
+        a.pointers("slot_array")
+            .filter_map(|old| a.get(old))
+            .find(|s| s.int("handle") == number)
+            .map(|s| self.handle(Key::data(a.old(), s.old())))
+            .transpose()
+    }
+
+    pub fn action_binding_set(
+        &mut self,
+        binding: Handle,
+        target: Option<Handle>,
+        is_slot: bool,
+    ) -> Result<()> {
+        let v = animation_binding(self.value(binding)?)?;
+        let key = Key::data(binding.owner(), v.old());
+        let (action_field, _) = animation_binding_fields(v)?;
+        let previous = v.ptr(action_field);
+        let owner = self
+            .document()
+            .get(binding.owner())
+            .ok_or_else(|| ShimError::missing("missing animation owner"))?;
+        let action = if is_slot {
+            v.follow(action_field)
+        } else {
+            target.map(|h| self.value(h)).transpose()?
+        };
+        let (address, slot) = if let Some(action) = action {
+            require(action, "bAction")?;
+            let slot = if !is_slot {
+                choose_slot(action, owner, slot_identifier(v))
+            } else if let Some(target) = target {
+                let slot = self.value(target)?;
+                if target.owner() != action.old()
+                    || !action.pointers("slot_array").any(|old| old == target.old())
+                    || !slot_suitable(slot, owner)
+                {
+                    return Err(ShimError::value(
+                        "slot is not suitable for this action and owner",
+                    ));
+                }
+                Some(slot)
+            } else {
+                None
+            };
+            (
+                action.old(),
+                slot.map(|s| {
+                    (
+                        s.int("handle"),
+                        s.string(slot_name_field(s.file())).to_owned(),
+                    )
+                }),
+            )
+        } else {
+            if is_slot && target.is_some() {
+                return Err(ShimError::value(
+                    "assign an action before assigning its slot",
+                ));
+            }
+            (0, None)
+        };
+        self.writable(binding)?;
+        self.edit(|e| {
+            if previous != address {
+                action_users(e, previous, -1)?;
+                action_users(e, address, 1)?;
+            }
+            e.ptr(key, action_field, address)?;
+            write_slot(e, key, slot)
+        })
+    }
+}
+
+fn animation_binding(v: Value<'_>) -> Result<Value<'_>> {
+    if v.ty() == "bConstraint" {
+        return v
+            .follow("data")
+            .filter(|data| data.ty() == "bActionConstraint")
+            .ok_or_else(|| ShimError::value("expected an Action constraint"));
+    }
+    Ok(v)
+}
+
+fn animation_binding_fields(v: Value<'_>) -> Result<(&'static str, &'static str)> {
+    match v.ty() {
+        "AnimData" => Ok((
+            "action",
+            if v.field("slot_handle").is_some() {
+                "slot_handle"
+            } else {
+                "action_slot_handle"
+            },
+        )),
+        "NlaStrip" | "bActionConstraint" => Ok(("act", "action_slot_handle")),
+        _ => Err(ShimError::invalid(
+            "expected AnimData, NlaStrip, or Action constraint",
+        )),
+    }
+}
+
+fn delete_strip(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let v = e.value(key)?;
+    let action = v.ptr("act");
+    for old in records(v, "strips") {
+        delete_strip(e, Key::data(key.owner, old))?;
+    }
+    for old in records(v, "fcurves") {
+        delete_fcurve(e, Key::data(key.owner, old))?;
+    }
+    for old in records(v, "modifiers") {
+        delete_modifier(e, Key::data(key.owner, old))?;
+    }
+    action_users(e, action, -1)?;
+    e.delete(key)
+}
+
+fn strip_curve<'a>(v: Value<'a>, path: &str) -> Option<Value<'a>> {
+    let field = fcurve_path_field(v.file()).ok()?;
+    v.list("fcurves")
+        .find(|c| c.int("array_index") == 0 && c.string(field) == path)
+}
+
+fn strip_control(path: &str) -> Result<i64> {
+    match path {
+        "influence" => Ok(1 << 5),
+        "strip_time" => Ok(1 << 6),
+        _ => Err(ShimError::value(
+            "an NLA strip only animates influence and strip_time",
+        )),
+    }
+}
+
+impl NativeEngine {
+    pub fn nla_track_new(&mut self, adt: Handle, previous: Option<Handle>) -> Result<Handle> {
+        let v = self.value(adt)?;
+        require(v, "AnimData")?;
+        let mut order = records(v, "nla_tracks");
+        let at = if let Some(previous) = previous {
+            order
+                .iter()
+                .position(|&old| previous.owner() == adt.owner() && old == previous.old())
+                .map(|i| i + 1)
+                .ok_or_else(|| {
+                    ShimError::value("previous track is not part of this animation data")
+                })?
+        } else {
+            order.len()
+        };
+        let name = available_name("NlaTrack", v.list("nla_tracks").map(|t| t.string("name")));
+        self.writable(adt)?;
+        let track = self.edit(|e| {
+            let t = e.add(adt.owner(), "NlaTrack", 1)?;
+            e.string(t, "name", &name)?;
+            for &old in &order {
+                let key = Key::data(adt.owner(), old);
+                let flag = read_edit_int(e, key, "flag")?;
+                if flag & 1 != 0 {
+                    e.int(key, "flag", flag & !1)?;
+                }
+            }
+            e.int(t, "flag", 3)?;
+            order.insert(at, t.old);
+            write_list(e, adt.key, "nla_tracks", &order)?;
+            Ok(t)
+        })?;
+        self.handle(track)
+    }
+
+    pub fn nla_track_remove(&mut self, adt: Handle, track: Handle) -> Result<()> {
+        let v = self.value(adt)?;
+        require(v, "AnimData")?;
+        if track.owner() != adt.owner() || !v.list("nla_tracks").any(|t| t.old() == track.old()) {
+            return Err(ShimError::value("track is not part of this animation data"));
+        }
+        if v.int("flag") & 4 != 0 {
+            return Err(ShimError::value(
+                "exit NLA tweak mode before removing tracks",
+            ));
+        }
+        let flags = v.int("flag");
+        let solo = self.value(track)?.int("flag") & 8 != 0;
+        let strips = records(self.value(track)?, "strips");
+        self.writable(adt)?;
+        self.edit(|e| {
+            for old in strips {
+                delete_strip(e, Key::data(adt.owner(), old))?;
+            }
+            e.unlink(adt.key, "nla_tracks", track.key)?;
+            if solo {
+                e.int(adt.key, "flag", flags & !1)?;
+            }
+            e.delete(track.key)
+        })
+    }
+
+    pub fn nla_track_solo(&mut self, track: Handle, solo: bool) -> Result<()> {
+        let v = self.value(track)?;
+        let adt = v
+            .file()
+            .get(track.owner())
+            .and_then(|id| id.follow("adt"))
+            .ok_or_else(|| ShimError::missing("missing NLA animation data"))?;
+        let flag = adt.int("flag");
+        let adt_key = Key::data(track.owner(), adt.old());
+        let states = adt
+            .list("nla_tracks")
+            .map(|t| (t.old(), t.int("flag")))
+            .collect::<Vec<_>>();
+        let any_solo = solo
+            || states
+                .iter()
+                .any(|&(old, bits)| old != track.old() && bits & 8 != 0);
+        self.edit(|e| {
+            for (old, bits) in states {
+                let set = if old == track.old() {
+                    if solo { bits | 8 } else { bits & !8 }
+                } else if solo {
+                    bits & !8
+                } else {
+                    bits
+                };
+                if set != bits {
+                    e.int(Key::data(track.owner(), old), "flag", set)?;
+                }
+            }
+            e.int(adt_key, "flag", if any_solo { flag | 1 } else { flag & !1 })
+        })
+    }
+
+    pub fn nla_strip_new(
+        &mut self,
+        track: Handle,
+        name: &str,
+        start: i32,
+        action: Handle,
+    ) -> Result<Handle> {
+        let v = self.value(track)?;
+        require(v, "NlaTrack")?;
+        let a = self.value(action)?;
+        require(a, "bAction")?;
+        let owner = self
+            .document()
+            .get(track.owner())
+            .ok_or_else(|| ShimError::missing("missing NLA owner"))?;
+        let adt = owner
+            .follow("adt")
+            .ok_or_else(|| ShimError::missing("missing NLA animation data"))?;
+        let slot = choose_slot(a, owner, slot_identifier(adt));
+        let identifier_field = if has_field(a.file(), "NlaStrip", "last_slot_identifier") {
+            "last_slot_identifier"
+        } else {
+            "action_slot_name"
+        };
+        let number = slot.map_or(0, |s| s.int("handle"));
+        let identifier = slot
+            .map_or("", |s| s.string(slot_name_field(a.file())))
+            .to_owned();
+        let parsed =
+            ba_blend::rig::action(a).ok_or_else(|| ShimError::invalid("invalid action"))?;
+        let (begin, end) = if a.int("flag") & (1 << 12) != 0 {
+            (parsed.frame_start, parsed.frame_end)
+        } else {
+            let range = parsed
+                .layers
+                .iter()
+                .flat_map(|l| &l.strips)
+                .flat_map(|s| &s.channelbags)
+                .filter(|bag| i64::from(bag.slot_handle) == number)
+                .flat_map(|b| &b.fcurves)
+                .chain(parsed.fcurves.iter())
+                .flat_map(|c| c.keyframes.iter().map(|k| k.frame))
+                .fold(None::<(f32, f32)>, |range, t| {
+                    Some(range.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))))
+                });
+            range.unwrap_or((0.0, 0.0))
+        };
+        let end = if end <= begin { begin + 1.0 } else { end };
+        let start = start as f32;
+        let stop = start + end - begin;
+        let mut order = Vec::new();
+        let mut at = 0;
+        for other in v.list("strips") {
+            if start < other.float("end") && stop > other.float("start") {
+                return Err(ShimError::value(
+                    "NLA strip overlaps another strip in this track",
+                ));
+            }
+            if other.float("start") < start {
+                at += 1;
+            }
+            order.push(other.old());
+        }
+        let name = available_name(
+            if name.is_empty() { a.id_name() } else { name },
+            adt.list("nla_tracks")
+                .flat_map(|t| t.list("strips"))
+                .map(|s| s.string("name")),
+        );
+        let mut flag = 2;
+        if a.int("flag") & (1 << 12) == 0 {
+            flag |= 1 << 9;
+        }
+        if a.int("flag") & (1 << 13) != 0 {
+            flag |= 1 << 7;
+        }
+        self.writable(track)?;
+        let strip = self.edit(|e| {
+            let s = e.add(track.owner(), "NlaStrip", 1)?;
+            e.string(s, "name", &name)?;
+            e.int(s, "flag", flag)?;
+            e.ptr(s, "act", action.old())?;
+            e.int(s, "action_slot_handle", number)?;
+            e.string(s, identifier_field, &identifier)?;
+            for (field, value) in [
+                ("start", start),
+                ("end", stop),
+                ("actstart", begin),
+                ("actend", end),
+                ("repeat", 1.0),
+                ("scale", 1.0),
+            ] {
+                e.floats(s, field, &[value])?;
+            }
+            action_users(e, action.old(), 1)?;
+            order.insert(at, s.old);
+            write_list(e, track.key, "strips", &order)?;
+            Ok(s)
+        })?;
+        self.handle(strip)
+    }
+
+    pub fn nla_strip_remove(&mut self, track: Handle, strip: Handle) -> Result<()> {
+        let v = self.value(track)?;
+        require(v, "NlaTrack")?;
+        if strip.owner() != track.owner() || !v.list("strips").any(|s| s.old() == strip.old()) {
+            return Err(ShimError::value("strip is not part of this NLA track"));
+        }
+        if v.int("flag") & (1 << 10) != 0 {
+            return Err(ShimError::value(
+                "exit NLA tweak mode before removing the strip",
+            ));
+        }
+        self.writable(track)?;
+        self.edit(|e| {
+            e.unlink(track.key, "strips", strip.key)?;
+            delete_strip(e, strip.key)
+        })
+    }
+
+    pub fn nla_control_curve(&mut self, strip: Handle, path: &str, enable: bool) -> Result<Handle> {
+        let mask = strip_control(path)?;
+        let v = self.value(strip)?;
+        require(v, "NlaStrip")?;
+        let flag = v.int("flag");
+        let start = v.float("start");
+        let value = v.float(path);
+        let existing = strip_curve(v, path).map(Value::old);
+        self.writable(strip)?;
+        let key = self.edit(|e| {
+            e.int(
+                strip.key,
+                "flag",
+                if enable { flag | mask } else { flag & !mask },
+            )?;
+            if let Some(old) = existing {
+                return Ok(Key::data(strip.owner(), old));
+            }
+            let key = if path == "influence" && enable {
+                create_fcurve(e, strip.owner(), path, 0, &[KeyData::new(start, value)])?.key
+            } else {
+                create_fcurve(e, strip.owner(), path, 0, &[])?.key
+            };
+            e.push(strip.key, "fcurves", key)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn nla_control_remove(&mut self, strip: Handle, fc: Handle) -> Result<()> {
+        let v = self.value(strip)?;
+        let raw = self.value(fc)?;
+        let path = raw.string(fcurve_path_field(raw.file())?);
+        let mask = strip_control(path)?;
+        if fc.owner() != strip.owner() || !v.list("fcurves").any(|c| c.old() == fc.old()) {
+            return Err(ShimError::value("F-Curve is not part of this NLA strip"));
+        }
+        self.writable(strip)?;
+        let flag = v.int("flag");
+        self.edit(|e| {
+            e.int(strip.key, "flag", flag & !mask)?;
+            e.unlink(strip.key, "fcurves", fc.key)?;
+            delete_fcurve(e, fc.key)
+        })
+    }
+
+    pub(super) fn nla_control_key(&mut self, strip: Handle, path: &str, frame: f32) -> Result<()> {
+        let value = self.value(strip)?.float(path);
+        let curve = self.nla_control_curve(strip, path, true)?;
+        self.fcurve_insert_key(curve, frame, value).map(|_| ())
+    }
+
+    pub(crate) fn nla_strip_set(&mut self, strip: Handle, path: &str, arg: &Json) -> Result<bool> {
+        let v = self.value(strip)?;
+        if path == "use_animated_influence" || path == "use_animated_time" {
+            let on = arg
+                .as_bool()
+                .ok_or_else(|| ShimError::value("expected a boolean"))?;
+            let control = if path == "use_animated_influence" {
+                "influence"
+            } else {
+                "strip_time"
+            };
+            if on {
+                self.nla_control_curve(strip, control, true)?;
+            } else {
+                let flag = v.int("flag") & !strip_control(control)?;
+                self.edit(|e| e.int(strip.key, "flag", flag))?;
+            }
+            return Ok(true);
+        }
+        if path == "use_auto_blend" {
+            let on = arg
+                .as_bool()
+                .ok_or_else(|| ShimError::value("expected a boolean"))?;
+            if on {
+                return Err(ShimError::unsupported("automatic NLA strip blending"));
+            }
+            let flag = v.int("flag") & !(1 << 10);
+            self.edit(|e| {
+                e.int(strip.key, "flag", flag)?;
+                e.floats(strip.key, "blendin", &[0.0])?;
+                e.floats(strip.key, "blendout", &[0.0])
+            })?;
+            return Ok(true);
+        }
+        let field = match path {
+            "repeat" => "repeat",
+            "scale" => "scale",
+            "action_frame_start" => "actstart",
+            "action_frame_end" => "actend",
+            "blend_in" => "blendin",
+            "blend_out" => "blendout",
+            "frame_start" | "frame_start_raw" | "frame_start_ui" => "start",
+            "frame_end" | "frame_end_raw" | "frame_end_ui" => "end",
+            _ => return Ok(false),
+        };
+        let mut x = float(arg)?;
+        let start = v.float("start");
+        let end = v.float("end");
+        let lower = v
+            .follow("prev")
+            .map_or(DEFAULT_FRAME_START, |s| s.float("end"));
+        let upper = v
+            .follow("next")
+            .map_or(DEFAULT_FRAME_END, |s| s.float("start"));
+        let mut extra = None;
+        match path {
+            "frame_start_ui" => {
+                x = x.clamp(lower, (upper - (end - start)).max(lower));
+                extra = Some(("end", x + end - start));
+            }
+            "frame_end_ui" => {
+                x = x.clamp((start + 0.1).min(upper), upper);
+                let len = (v.float("actend") - v.float("actstart")).max(0.0001);
+                let scale = v.float("scale").max(0.0001);
+                extra = if v.float("repeat") == 1.0 {
+                    Some(("actend", v.float("actstart") + (x - start) / scale))
+                } else {
+                    Some(("repeat", (x - start) / (len * scale)))
+                };
+            }
+            "frame_start" | "frame_end" => x = x.clamp(lower.min(upper), upper),
+            "blend_in" => x = x.clamp(0.0, (end - start - v.float("blendout")).max(0.0)),
+            "blend_out" => x = x.clamp(0.0, (end - start - v.float("blendin")).max(0.0)),
+            "repeat" | "scale" | "action_frame_start" | "action_frame_end" => {
+                let mut a = v.float("actstart");
+                let mut b = v.float("actend");
+                let mut repeat = v.float("repeat");
+                let mut scale = v.float("scale");
+                match field {
+                    "repeat" => {
+                        x = x.clamp(0.01, 1000.0);
+                        repeat = x;
+                    }
+                    "scale" => {
+                        x = x.clamp(0.0001, 1000.0);
+                        scale = x;
+                    }
+                    "actstart" => {
+                        x = x.min(b);
+                        a = x;
+                    }
+                    _ => {
+                        x = x.max(a);
+                        b = x;
+                    }
+                }
+                let length = if b > a { b - a } else { 1.0 };
+                let new_end = start + length * repeat * scale;
+                if new_end > upper {
+                    return Err(ShimError::value("NLA strip would overlap the next strip"));
+                }
+                extra = Some(("end", new_end));
+            }
+            _ => {}
+        }
+        self.edit(|e| {
+            e.floats(strip.key, field, &[x])?;
+            if let Some((field, value)) = extra {
+                e.floats(strip.key, field, &[value])?;
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+}
+
+fn bone_collection_list(file: &Blend<'_>) -> &'static str {
+    if has_field(file, "bArmature", "collections_legacy") {
+        "collections_legacy"
+    } else {
+        "collections"
+    }
+}
+
+fn bone_collections(arm: Value<'_>) -> Vec<u64> {
+    if arm.ptr("collection_array") != 0 {
+        value_addr_array(arm.file(), arm, "collection_array", "collection_array_num")
+    } else {
+        records(arm, bone_collection_list(arm.file()))
+    }
+}
+
+fn collection_hierarchy(arm: Value<'_>, all: &[u64]) -> Result<Vec<Vec<u64>>> {
+    let roots = arm.int("collection_root_count").max(0) as usize;
+    let mut groups = Vec::with_capacity(all.len() + 1);
+    groups.push(
+        all.get(..roots)
+            .ok_or_else(|| ShimError::invalid("invalid bone collection root count"))?
+            .to_vec(),
+    );
+    for &old in all {
+        let c = arm
+            .get(old)
+            .ok_or_else(|| ShimError::missing("bone collection"))?;
+        let first = c.int("child_index").max(0) as usize;
+        let count = c.int("child_count").max(0) as usize;
+        groups.push(if count == 0 {
+            Vec::new()
+        } else {
+            all.get(first..first.saturating_add(count))
+                .ok_or_else(|| ShimError::invalid("invalid bone collection children"))?
+                .to_vec()
+        });
+    }
+    Ok(groups)
+}
+
+fn write_bone_collections(
+    e: &mut Edit<'_>,
+    arm: Key,
+    roots: &[u64],
+    children: &std::collections::HashMap<u64, Vec<u64>>,
+) -> Result<()> {
+    let mut all = roots.to_vec();
+    let mut cursor = 0;
+    let mut seen = HashSet::new();
+    while cursor < all.len() {
+        let old = all[cursor];
+        if !seen.insert(old) {
+            return Err(ShimError::value("cycle in bone collection hierarchy"));
+        }
+        let key = Key::data(arm.owner, old);
+        let items = children.get(&old).map_or(&[][..], Vec::as_slice);
+        e.int(
+            key,
+            "child_index",
+            if items.is_empty() {
+                0
+            } else {
+                all.len() as i64
+            },
+        )?;
+        e.int(key, "child_count", items.len() as i64)?;
+        all.extend_from_slice(items);
+        cursor += 1;
+    }
+    // Blender's serialized representation uses the legacy list, not the runtime pointer array.
+    let old_array = read_edit_ptr(e, arm, "collection_array")?;
+    if old_array != 0 {
+        e.ptr(arm, "collection_array", 0)?;
+        e.delete(Key::data(arm.owner, old_array))?;
+    }
+    e.int(arm, "collection_array_num", all.len() as i64)?;
+    e.int(arm, "collection_root_count", roots.len() as i64)?;
+    let field = bone_collection_list(e.file);
+    write_list(e, arm, field, &all)
+}
+
+type CollectionChildren = std::collections::HashMap<u64, Vec<u64>>;
+
+fn collection_tree(arm: Value<'_>) -> Result<(Vec<u64>, CollectionChildren)> {
+    let all = bone_collections(arm);
+    let groups = collection_hierarchy(arm, &all)?;
+    let mut groups = groups.into_iter();
+    let roots = groups.next().unwrap_or_default();
+    Ok((roots, all.into_iter().zip(groups).collect()))
+}
+
+impl NativeEngine {
+    pub fn bone_collection_items(&self, h: Handle, key: &str) -> Result<Vec<Handle>> {
+        let v = self.value(h)?;
+        let arm = self
+            .document()
+            .get(h.owner())
+            .filter(|v| v.ty() == "bArmature")
+            .ok_or_else(|| ShimError::invalid("expected an armature"))?;
+        let all = bone_collections(arm);
+        let addresses = match (v.ty(), key) {
+            ("bArmature", "collections") => all
+                .iter()
+                .copied()
+                .take(arm.int("collection_root_count").max(0) as usize)
+                .collect(),
+            ("bArmature", "collections_all") => all,
+            ("Bone", "collections") => all
+                .into_iter()
+                .filter(|&old| {
+                    arm.get(old)
+                        .is_some_and(|c| c.list("bones").any(|m| m.ptr("bone") == h.old()))
+                })
+                .collect(),
+            ("BoneCollection", "bones") => v
+                .list("bones")
+                .map(|m| m.ptr("bone"))
+                .filter(|&bone| bone != 0)
+                .collect(),
+            ("BoneCollection", "children") => {
+                let first = v.int("child_index").max(0) as usize;
+                let count = v.int("child_count").max(0) as usize;
+                all.into_iter().skip(first).take(count).collect()
+            }
+            _ => return Err(ShimError::invalid("invalid bone collection access")),
+        };
+        addresses
+            .into_iter()
+            .map(|old| typed_handle(self, h, old))
+            .collect()
+    }
+
+    pub fn bone_collection_parent(&self, collection: Handle) -> Result<Option<Handle>> {
+        let c = self.value(collection)?;
+        require(c, "BoneCollection")?;
+        let arm = self
+            .document()
+            .get(collection.owner())
+            .ok_or_else(|| ShimError::missing("missing armature"))?;
+        let all = bone_collections(arm);
+        let i = all
+            .iter()
+            .position(|&old| old == collection.old())
+            .ok_or_else(|| ShimError::value("bone collection has no armature"))?;
+        all.into_iter()
+            .filter_map(|old| arm.get(old))
+            .find(|parent| {
+                let index = parent.int("child_index").max(0) as usize;
+                let count = parent.int("child_count").max(0) as usize;
+                (index..index + count).contains(&i)
+            })
+            .map(|p| typed_handle(self, collection, p.old()))
+            .transpose()
+    }
+
+    pub fn bone_collection_set_parent(
+        &mut self,
+        collection: Handle,
+        parent: Option<Handle>,
+    ) -> Result<()> {
+        let current = self.bone_collection_parent(collection)?;
+        if current == parent {
+            return Ok(());
+        }
+        let arm = self
+            .document()
+            .get(collection.owner())
+            .ok_or_else(|| ShimError::missing("missing armature"))?;
+        let (mut roots, mut children) = collection_tree(arm)?;
+        if let Some(parent) = parent
+            && (parent.owner() != collection.owner() || !children.contains_key(&parent.old()))
+        {
+            return Err(ShimError::value(
+                "parent collection must belong to the same armature",
+            ));
+        }
+        let mut ancestor = parent;
+        let mut seen = HashSet::new();
+        while let Some(h) = ancestor {
+            if h == collection || !seen.insert(h.old()) {
+                return Err(ShimError::value("cycle in bone collection hierarchy"));
+            }
+            ancestor = self.bone_collection_parent(h)?;
+        }
+        let from = current.map_or(&mut roots, |h| children.get_mut(&h.old()).unwrap());
+        from.retain(|&old| old != collection.old());
+        let dest = parent.map_or(&mut roots, |h| children.get_mut(&h.old()).unwrap());
+        dest.push(collection.old());
+        self.writable(collection)?;
+        self.edit(|e| write_bone_collections(e, Key::id(collection.owner()), &roots, &children))
+    }
+
+    pub fn bone_collection_new(
+        &mut self,
+        arm: Handle,
+        name: &str,
+        parent: Option<Handle>,
+    ) -> Result<Handle> {
+        let v = self.value(arm)?;
+        require(v, "bArmature")?;
+        let (mut roots, mut children) = collection_tree(v)?;
+        if let Some(parent) = parent
+            && (parent.owner() != arm.old() || !children.contains_key(&parent.old()))
+        {
+            return Err(ShimError::value(
+                "parent collection must belong to the same armature",
+            ));
+        }
+        let name = available_name(
+            if name.is_empty() { "Bones" } else { name },
+            children
+                .keys()
+                .filter_map(|&old| v.get(old))
+                .map(|c| c.string("name")),
+        );
+        self.writable(arm)?;
+        let key = self.edit(|e| {
+            let collection = e.add(arm.old(), "BoneCollection", 1)?;
+            e.string(collection, "name", &name)?;
+            e.int(collection, "flags", 1 | 2 | 8 | 32)?;
+            let dest = parent.map_or(&mut roots, |h| children.get_mut(&h.old()).unwrap());
+            dest.push(collection.old);
+            write_bone_collections(e, arm.key, &roots, &children)?;
+            Ok(collection)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn bone_collection_remove(&mut self, arm: Handle, collection: Handle) -> Result<()> {
+        let v = self.value(arm)?;
+        require(v, "bArmature")?;
+        let c = self.value(collection)?;
+        if collection.owner() != arm.old() || c.ty() != "BoneCollection" {
+            return Err(ShimError::value("collection is not part of this armature"));
+        }
+        let (mut roots, mut children) = collection_tree(v)?;
+        let promoted = children
+            .remove(&collection.old())
+            .ok_or_else(|| ShimError::value("collection is not part of this armature"))?;
+        let parent = self.bone_collection_parent(collection)?;
+        let siblings = parent.map_or(&mut roots, |h| children.get_mut(&h.old()).unwrap());
+        let index = siblings
+            .iter()
+            .position(|&old| old == collection.old())
+            .ok_or_else(|| ShimError::invalid("bone collection has no parent or root entry"))?;
+        siblings.splice(index..=index, promoted);
+        let members = records(c, "bones");
+        let active = v.string("active_collection_name") == c.string("name");
+        self.writable(arm)?;
+        self.edit(|e| {
+            for old in members {
+                e.delete(Key::data(arm.old(), old))?;
+            }
+            e.delete(collection.key)?;
+            if active {
+                e.string(arm.key, "active_collection_name", "")?;
+            }
+            write_bone_collections(e, arm.key, &roots, &children)
+        })
+    }
+
+    pub fn bone_collection_assign(
+        &mut self,
+        collection: Handle,
+        bone: Handle,
+        assign: bool,
+    ) -> Result<bool> {
+        let c = self.value(collection)?;
+        require(c, "BoneCollection")?;
+        let b = self.value(bone)?;
+        let old = match b.ty() {
+            "Bone" if bone.owner() == collection.owner() => bone.old(),
+            "bPoseChannel"
+                if self
+                    .document()
+                    .get(bone.owner())
+                    .is_some_and(|ob| ob.ptr("data") == collection.owner()) =>
+            {
+                b.ptr("bone")
+            }
+            _ => {
+                return Err(ShimError::value(
+                    "expected a bone in the collection's armature",
+                ));
+            }
+        };
+        if old == 0 {
+            return Err(ShimError::missing("pose channel has no bone"));
+        }
+        let existing = c
+            .list("bones")
+            .find(|m| m.ptr("bone") == old)
+            .map(Value::old);
+        self.writable(collection)?;
+        match (assign, existing) {
+            (true, None) => self.edit(|e| {
+                let m = e.add(collection.owner(), "BoneCollectionMember", 1)?;
+                e.ptr(m, "bone", old)?;
+                e.push(collection.key, "bones", m)?;
+                Ok(true)
+            }),
+            (false, Some(member)) => self.edit(|e| {
+                let m = Key::data(collection.owner(), member);
+                e.unlink(collection.key, "bones", m)?;
+                e.delete(m)?;
+                Ok(true)
+            }),
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn bone_collection_visibility(
+        &self,
+        collection: Handle,
+        effective: bool,
+    ) -> Result<bool> {
+        let c = self.value(collection)?;
+        let arm = self
+            .document()
+            .get(collection.owner())
+            .ok_or_else(|| ShimError::missing("missing armature"))?;
+        if effective
+            && bone_collections(arm)
+                .iter()
+                .filter_map(|&old| arm.get(old))
+                .any(|v| v.int("flags") & 16 != 0)
+        {
+            return Ok(c.int("flags") & 16 != 0);
+        }
+        if effective && c.int("flags") & 1 == 0 {
+            return Ok(false);
+        }
+        let mut cursor = self.bone_collection_parent(collection)?;
+        let mut seen = HashSet::new();
+        while let Some(parent) = cursor {
+            if !seen.insert(parent.old()) {
+                return Err(ShimError::invalid("invalid bone collection hierarchy"));
+            }
+            if self.value(parent)?.int("flags") & 1 == 0 {
+                return Ok(false);
+            }
+            cursor = self.bone_collection_parent(parent)?;
+        }
+        Ok(true)
+    }
+}
+
+const INTERPOLATION: &[&str] = &[
+    "CONSTANT", "LINEAR", "BEZIER", "BACK", "BOUNCE", "CIRC", "CUBIC", "ELASTIC", "EXPO", "QUAD",
+    "QUART", "QUINT", "SINE",
+];
+const HANDLES: &[&str] = &["FREE", "AUTO", "VECTOR", "ALIGNED", "AUTO_CLAMPED"];
+const EASING: &[&str] = &["AUTO", "EASE_IN", "EASE_OUT", "EASE_IN_OUT"];
+const KEY_TYPES: &[&str] = &[
+    "KEYFRAME",
+    "EXTREME",
+    "BREAKDOWN",
+    "JITTER",
+    "MOVING_HOLD",
+    "GENERATED",
+];
+
+enum PointProperty {
+    Pair(usize),
+    Scalar(&'static str),
+    Enum(&'static str, &'static [&'static str]),
+    Bool(&'static str),
+}
+
+fn point_property(path: &str) -> Result<PointProperty> {
+    Ok(match path {
+        "co" | "co_ui" => PointProperty::Pair(3),
+        "handle_left" => PointProperty::Pair(0),
+        "handle_right" => PointProperty::Pair(6),
+        "interpolation" => PointProperty::Enum("ipo", INTERPOLATION),
+        "easing" => PointProperty::Enum("easing", EASING),
+        "handle_left_type" => PointProperty::Enum("h1", HANDLES),
+        "handle_right_type" => PointProperty::Enum("h2", HANDLES),
+        "type" => PointProperty::Enum("hide", KEY_TYPES),
+        "back" => PointProperty::Scalar("back"),
+        "amplitude" => PointProperty::Scalar("amplitude"),
+        "period" => PointProperty::Scalar("period"),
+        "select_left_handle" => PointProperty::Bool("f1"),
+        "select_control_point" => PointProperty::Bool("f2"),
+        "select_right_handle" => PointProperty::Bool("f3"),
+        _ => return Err(ShimError::missing("Keyframe property")),
+    })
+}
+
+fn replace_keys(e: &mut Edit<'_>, curve: Key, keys: &[KeyData]) -> Result<()> {
+    let old = read_edit_ptr(e, curve, "bezt")?;
+    let samples = read_edit_ptr(e, curve, "fpt")?;
+    let data = if keys.is_empty() {
+        0
+    } else {
+        create_bezts(e, curve.owner, keys)?.old
+    };
+    e.ptr(curve, "bezt", data)?;
+    e.ptr(curve, "fpt", 0)?;
+    e.int(curve, "totvert", keys.len() as i64)?;
+    for old in [old, samples] {
+        if old != 0 {
+            e.delete(Key::data(curve.owner, old))?;
+        }
+    }
+    Ok(())
+}
+
+impl NativeEngine {
+    pub fn fcurve_point_get(&self, curve: Handle, index: usize, path: &str) -> Result<Json> {
+        let v = self.value(curve)?;
+        let point = v
+            .array("bezt")
+            .take(v.int("totvert").max(0) as usize)
+            .nth(index)
+            .ok_or_else(|| ShimError::range("keyframe index"))?;
+        Ok(match point_property(path)? {
+            PointProperty::Pair(i) => {
+                let v = point.floats::<9>("vec");
+                json!([v[i], v[i + 1]])
+            }
+            PointProperty::Scalar(field) => json!(point.float(field)),
+            PointProperty::Bool(field) => json!(point.int(field) & 1 != 0),
+            PointProperty::Enum(field, names) => {
+                json!(names.get(point.int(field) as usize).unwrap_or(&names[0]))
+            }
+        })
+    }
+
+    pub fn fcurve_point_set(
+        &mut self,
+        curve: Handle,
+        index: usize,
+        path: &str,
+        value: &Json,
+    ) -> Result<()> {
+        let v = self.value(curve)?;
+        if index >= v.int("totvert").max(0) as usize || v.ptr("bezt") == 0 {
+            return Err(ShimError::range("keyframe index"));
+        }
+        let key = Key::data(curve.owner(), v.ptr("bezt"));
+        let property = point_property(path)?;
+        self.writable(curve)?;
+        self.edit(|e| {
+            let layout = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let base = index * layout.size;
+            let dna = e.file.dna();
+            let index = dna
+                .find("BezTriple")
+                .ok_or_else(|| ShimError::unsupported("missing BezTriple"))?;
+            let get = |name| {
+                dna.field(index, name)
+                    .map(|f| (f.offset, f.size))
+                    .ok_or_else(|| ShimError::missing("missing BezTriple field"))
+            };
+            match property {
+                PointProperty::Pair(i) => {
+                    let xy = value
+                        .as_array()
+                        .filter(|v| v.len() == 2)
+                        .ok_or_else(|| ShimError::value("expected a coordinate pair"))?;
+                    let [x, y] = [float(&xy[0])?, float(&xy[1])?];
+                    let bytes = e.bytes_mut(key)?;
+                    let offset = base + layout.vec.offset;
+                    if path == "co_ui" {
+                        let at = |i: usize| offset + i * 4;
+                        let read =
+                            |b: &[u8], off: usize| endian.f32(b[off..off + 4].try_into().unwrap());
+                        let dx = x - read(bytes, at(3));
+                        let dy = y - read(bytes, at(4));
+                        for i in [0, 6] {
+                            let (hx, hy) = (read(bytes, at(i)), read(bytes, at(i + 1)));
+                            put_f32(bytes, at(i), hx + dx, endian)?;
+                            put_f32(bytes, at(i + 1), hy + dy, endian)?;
+                        }
+                    }
+                    put_f32(bytes, offset + i * 4, x, endian)?;
+                    put_f32(bytes, offset + (i + 1) * 4, y, endian)
+                }
+                PointProperty::Scalar(name) => {
+                    let (off, _) = get(name)?;
+                    put_f32(e.bytes_mut(key)?, base + off, float(value)?, endian)
+                }
+                PointProperty::Bool(name) => {
+                    let (off, size) = get(name)?;
+                    let select = value
+                        .as_bool()
+                        .ok_or_else(|| ShimError::value("expected a boolean"))?;
+                    let bytes = e.bytes_mut(key)?;
+                    let old = u64::from(bytes[base + off]);
+                    put_uint(
+                        bytes,
+                        base + off,
+                        size,
+                        (old & !1) | u64::from(select),
+                        endian,
+                    )
+                }
+                PointProperty::Enum(name, names) => {
+                    let (off, size) = get(name)?;
+                    let id = value
+                        .as_str()
+                        .and_then(|v| names.iter().position(|&name| name == v))
+                        .ok_or_else(|| ShimError::value(format!("invalid keyframe {path}")))?;
+                    put_uint(e.bytes_mut(key)?, base + off, size, id as u64, endian)
+                }
+            }
+        })
+    }
+
+    pub fn fcurve_insert_key(&mut self, curve: Handle, frame: f32, value: f32) -> Result<usize> {
+        let raw = self.value(curve)?;
+        if !frame.is_finite() || !value.is_finite() {
+            return Err(ShimError::value("non-finite keyframe"));
+        }
+        if raw.ptr("fpt") != 0 {
+            return Err(ShimError::value(
+                "cannot insert keys into a sampled F-Curve",
+            ));
+        }
+        let curve_data = ba_blend::rig::driver_curve(raw)
+            .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut keys = decoded_keys(Some(raw), &curve_data).collect();
+        insert_key(&mut keys, frame, value);
+        let index = keys.partition_point(|k| k.frame < frame);
+        self.writable(curve)?;
+        self.edit(|e| replace_keys(e, curve.key, &keys))?;
+        Ok(index)
+    }
+
+    pub fn fcurve_remove_key(&mut self, curve: Handle, index: usize) -> Result<()> {
+        let raw = self.value(curve)?;
+        if raw.ptr("fpt") != 0 {
+            return Err(ShimError::value(
+                "cannot remove keys from a sampled F-Curve",
+            ));
+        }
+        let data = ba_blend::rig::driver_curve(raw)
+            .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut keys: Vec<_> = decoded_keys(Some(raw), &data).collect();
+        if index >= keys.len() {
+            return Err(ShimError::range("keyframe index"));
+        }
+        keys.remove(index);
+        self.writable(curve)?;
+        self.edit(|e| replace_keys(e, curve.key, &keys))
+    }
+
+    pub fn fcurve_bake(
+        &mut self,
+        curve: Handle,
+        start: i32,
+        end: i32,
+        step: f32,
+        remove: &str,
+    ) -> Result<()> {
+        let raw = self.value(curve)?;
+        let data = ba_blend::rig::driver_curve(raw)
+            .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        if raw.ptr("fpt") != 0 {
+            return Err(ShimError::value(
+                "convert sampled F-Curve to keyframes before baking",
+            ));
+        }
+        if !step.is_finite()
+            || step < 0.01
+            || end < start
+            || (end as f32 - start as f32) / step > 1_000_000.0
+        {
+            return Err(ShimError::range("invalid F-Curve bake range or step"));
+        }
+        if !matches!(remove, "NONE" | "IN_RANGE" | "OUT_RANGE" | "ALL") {
+            return Err(ShimError::value("invalid F-Curve bake remove mode"));
+        }
+        let (start, end) = (start as f32, end as f32);
+        let mut keys: Vec<_> = decoded_keys(Some(raw), &data)
+            .filter(|k| {
+                let inside = (start..=end).contains(&k.frame);
+                match remove {
+                    "IN_RANGE" => !inside,
+                    "OUT_RANGE" => inside,
+                    "ALL" => false,
+                    _ => true,
+                }
+            })
+            .collect();
+        let count = ((end - start) / step).floor() as u32;
+        for i in 0..=count {
+            let frame = start + i as f32 * step;
+            let value = ba_anim::fcurve::evaluate(&data, frame)
+                .map_err(|e| ShimError::value(e.to_string()))?;
+            let mut key = KeyData::new(frame, value);
+            key.interpolation = 1;
+            keys.push(key);
+        }
+        keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        keys.dedup_by(|next, previous| {
+            if next.frame == previous.frame {
+                *previous = *next;
+                true
+            } else {
+                false
+            }
+        });
+        self.writable(curve)?;
+        self.edit(|e| replace_keys(e, curve.key, &keys))
+    }
+
+    pub fn fcurve_convert(
+        &mut self,
+        curve: Handle,
+        start: i32,
+        end: i32,
+        to_samples: bool,
+    ) -> Result<()> {
+        if end <= start || i64::from(end) - i64::from(start) > 1_000_000 {
+            return Err(ShimError::range("invalid F-Curve conversion range"));
+        }
+        let raw = self.value(curve)?;
+        let old_points = raw.ptr(if to_samples { "bezt" } else { "fpt" });
+        if old_points == 0 {
+            return Err(ShimError::value(if to_samples {
+                "F-Curve has no keyframes"
+            } else {
+                "F-Curve has no samples"
+            }));
+        }
+        let data = ba_blend::rig::driver_curve(raw)
+            .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        self.writable(curve)?;
+        if !to_samples {
+            let samples = data.keyframes;
+            let mut keys = Vec::with_capacity((end - start) as usize);
+            for frame in start..end {
+                let f = frame as f32;
+                let at = samples.partition_point(|point| point.frame < f);
+                let key = &samples[at.min(samples.len() - 1)];
+                let value = if key.frame > f && at > 0 {
+                    samples[at - 1].value
+                } else {
+                    key.value
+                };
+                let mut k = KeyData::new(f, value);
+                k.interpolation = 1;
+                keys.push(k);
+            }
+            return self.edit(|e| replace_keys(e, curve.key, &keys));
+        }
+        let points = (start..end)
+            .map(|i| {
+                let t = i as f32;
+                ba_anim::fcurve::evaluate(&data, t)
+                    .map(|x| [t, x])
+                    .map_err(|e| ShimError::value(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.edit(|e| {
+            let dna = e.file.dna();
+            let layout = dna
+                .find("FPoint")
+                .ok_or_else(|| ShimError::unsupported("missing FPoint"))?;
+            let off = dna
+                .field(layout, "vec")
+                .ok_or_else(|| ShimError::missing("FPoint.vec"))?
+                .offset;
+            let width = dna
+                .structure(layout)
+                .ok_or_else(|| ShimError::invalid("invalid FPoint"))?
+                .size;
+            let endian = e.file.header().endian;
+            let block = e.add(curve.owner(), "FPoint", points.len())?;
+            let bytes = e.bytes_mut(block)?;
+            for (i, [t, x]) in points.iter().copied().enumerate() {
+                put_f32(bytes, i * width + off, t, endian)?;
+                put_f32(bytes, i * width + off + 4, x, endian)?;
+            }
+            e.ptr(curve.key, "fpt", block.old)?;
+            e.ptr(curve.key, "bezt", 0)?;
+            e.int(curve.key, "totvert", points.len() as i64)?;
+            e.delete(Key::data(curve.owner(), old_points))
+        })
+    }
+}
+
+impl NativeEngine {
+    pub(crate) fn action_slot_type(&self, slot: Handle) -> Result<&'static str> {
+        let v = self.value(slot)?;
+        let number = v.int("idtype");
+        Ok(SLOT_TYPES
+            .iter()
+            .find(|s| number == idtype(s.1))
+            .map_or("UNSPECIFIED", |s| s.0))
+    }
+
+    pub(crate) fn fcurve_set_path(&mut self, curve: Handle, path: &str) -> Result<()> {
+        let v = self.value(curve)?;
+        require(v, "FCurve")?;
+        if path.contains('\0') || path.len() > 4096 {
+            return Err(ShimError::value("invalid F-Curve path"));
+        }
+        let field = fcurve_path_field(v.file())?;
+        let old = v.ptr(field);
+        self.edit(|e| {
+            write_text_field(e, curve.owner(), curve.key, "FCurve", field, path)?;
+            if old != 0 {
+                e.delete(Key::data(curve.owner(), old))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn bone_collection_solo(&mut self, collection: Handle, solo: bool) -> Result<()> {
+        let c = self.value(collection)?;
+        let arm = self
+            .document()
+            .get(collection.owner())
+            .ok_or_else(|| ShimError::missing("missing armature"))?;
+        let has_solo = solo
+            || bone_collections(arm)
+                .iter()
+                .filter_map(|&old| arm.get(old))
+                .any(|c| c.old() != collection.old() && c.int("flags") & 16 != 0);
+        let (cflag, aflag) = (c.int("flags"), arm.int("flag"));
+        self.edit(|e| {
+            e.int(
+                collection.key,
+                "flags",
+                if solo { cflag | 16 } else { cflag & !16 },
+            )?;
+            e.int(
+                Key::id(collection.owner()),
+                "flag",
+                if has_solo { aflag | 64 } else { aflag & !64 },
+            )
+        })
+    }
+
+    pub fn nla_tweak(&mut self, adt: Handle, on: bool, upper_tracks: bool) -> Result<()> {
+        let v = self.value(adt)?;
+        require(v, "AnimData")?;
+        let (_, slot_field) = animation_binding_fields(v)?;
+        let name_field = slot_identifier_field(v)
+            .ok_or_else(|| ShimError::unsupported("AnimData slot identifier"))?;
+        let tmp_name_field = if v.field("tmp_last_slot_identifier").is_some() {
+            "tmp_last_slot_identifier"
+        } else {
+            "tmp_slot_name"
+        };
+        let flag = v.int("flag");
+        if (flag & 4 != 0) == on {
+            return Ok(());
+        }
+        let tracks: Vec<_> = v.list("nla_tracks").collect();
+        let active = if on {
+            let tr = tracks
+                .iter()
+                .copied()
+                .find(|t| t.int("flag") & 1 != 0)
+                .or_else(|| {
+                    tracks
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|t| t.int("flag") & 2 != 0)
+                })
+                .ok_or_else(|| ShimError::value("select an NLA track to enter tweak mode"))?;
+            let eligible = |s: &Value<'_>| s.ptr("act") != 0 && s.int("type") == 0;
+            let strip = tr
+                .list("strips")
+                .find(|s| eligible(s) && s.int("flag") & 1 != 0)
+                .or_else(|| {
+                    tr.list("strips")
+                        .find(|s| eligible(s) && s.int("flag") & 2 != 0)
+                })
+                .ok_or_else(|| {
+                    ShimError::value("select an action strip to enter NLA tweak mode")
+                })?;
+            Some((tr, strip))
+        } else {
+            None
+        };
+        let (a, slot, name) = if on {
+            (
+                v.ptr("action"),
+                v.int(slot_field),
+                v.string(name_field).to_owned(),
+            )
+        } else {
+            (
+                v.ptr("tmpact"),
+                v.int("tmp_slot_handle"),
+                v.string(tmp_name_field).to_owned(),
+            )
+        };
+        let tweaked = active.map(|(t, s)| {
+            (
+                t.old(),
+                s.old(),
+                s.ptr("act"),
+                s.int("action_slot_handle"),
+                slot_identifier(s).to_owned(),
+            )
+        });
+        let old_action = v.ptr("action");
+        let mut disable = false;
+        let track_flags: Vec<_> = tracks
+            .into_iter()
+            .map(|t| {
+                let old = t.int("flag");
+                let active = tweaked.as_ref().is_some_and(|s| s.0 == t.old());
+                if active {
+                    disable = true;
+                }
+                let flag = if active || disable && !upper_tracks {
+                    old | (1 << 10)
+                } else {
+                    old & !(1 << 10)
+                };
+                (t.old(), flag)
+            })
+            .collect();
+        self.writable(adt)?;
+        self.edit(|e| {
+            for (track, flags) in track_flags {
+                e.int(Key::data(adt.owner(), track), "flag", flags)?;
+            }
+            if let Some((track, strip, action, number, identifier)) = tweaked {
+                action_users(e, action, 1)?;
+                e.ptr(adt.key, "tmpact", a)?;
+                e.int(adt.key, "tmp_slot_handle", slot)?;
+                e.string(adt.key, tmp_name_field, &name)?;
+                e.ptr(adt.key, "action", action)?;
+                e.int(adt.key, slot_field, number)?;
+                e.string(adt.key, name_field, &identifier)?;
+                e.ptr(adt.key, "act_track", track)?;
+                e.ptr(adt.key, "actstrip", strip)?;
+                let key = Key::data(adt.owner(), strip);
+                let flags = read_edit_int(e, key, "flag")?;
+                e.int(key, "flag", flags | 1)?;
+                e.int(
+                    adt.key,
+                    "flag",
+                    (flag | 4) & !(1 << 5) | if upper_tracks { 1 << 5 } else { 0 },
+                )?;
+            } else {
+                action_users(e, old_action, -1)?;
+                e.ptr(adt.key, "action", a)?;
+                e.int(adt.key, slot_field, slot)?;
+                e.string(adt.key, name_field, &name)?;
+                e.ptr(adt.key, "tmpact", 0)?;
+                e.int(adt.key, "tmp_slot_handle", 0)?;
+                e.string(adt.key, tmp_name_field, "")?;
+                e.ptr(adt.key, "act_track", 0)?;
+                e.ptr(adt.key, "actstrip", 0)?;
+                e.int(adt.key, "flag", flag & !4)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn available_name<'a>(requested: &str, used: impl Iterator<Item = &'a str>) -> String {
+    let used: HashSet<_> = used.collect();
+    let truncate = |s: &str, max: usize| {
+        let mut n = s.len().min(max);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s[..n].to_owned()
+    };
+    let base = truncate(requested, 63);
+    if !used.contains(base.as_str()) {
+        return base;
+    }
+    for index in 1.. {
+        let suffix = format!(".{index:03}");
+        let name = truncate(&base, 63 - suffix.len()) + &suffix;
+        if !used.contains(name.as_str()) {
+            return name;
+        }
+    }
+    unreachable!()
+}

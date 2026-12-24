@@ -3,15 +3,16 @@
 use super::{
     ktx2,
     model::{
-        BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model, MorphMotion,
-        MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform, rows, y_up_to_z_up,
+        ArmatureMotion, BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model,
+        MorphMotion, MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform, rows,
+        take_frames, y_up_to_z_up,
     },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
 use base64::Engine;
 use glam::Mat4;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::gltf_decode::{self, SUPPORTED_REQUIRED_EXTENSIONS};
 
@@ -338,7 +339,13 @@ fn decode(
     }
     // Expand Draco, Meshopt, KHR_mesh_quantization and strip KHR_animation_pointer channels
     // before handing the document to `gltf::Document::from_json`.
-    let (buffers, _pointer_channels) = gltf_decode::expand(&mut json, bin, load)?;
+    let (buffers, pointer_channels) = gltf_decode::expand(&mut json, bin, load)?;
+    if !pointer_channels.is_empty() {
+        model.warnings.push(format!(
+            "{} KHR_animation_pointer channel(s) are not imported",
+            pointer_channels.len()
+        ));
+    }
     // The validator refuses required extensions it does not know by name.
     if let Some(root) = json.as_object_mut() {
         root.remove("extensionsRequired");
@@ -403,16 +410,31 @@ fn decode(
             }
         });
     }
-    // A texture prefers its KTX2 source and falls back to the plain one.
-    let texture_image = |texture: usize| -> Option<usize> {
-        let texture = &json["textures"][texture];
-        let basis = texture["extensions"]["KHR_texture_basisu"]["source"].as_u64();
-        let webp = texture["extensions"]["EXT_texture_webp"]["source"].as_u64();
-        [basis, webp, texture["source"].as_u64()]
-            .into_iter()
-            .flatten()
-            .find_map(|image| images.get(image as usize).copied().flatten())
-    };
+    let image_at = |image: u64| usize::try_from(image).ok()
+        .and_then(|index| images.get(index)).copied().flatten();
+    let mut texture_images = Vec::new();
+    for (index, texture) in json["textures"].as_array().into_iter().flatten().enumerate() {
+        let mut failed_source = None;
+        let mut selected = None;
+        for (extension, codec) in [("KHR_texture_basisu", "KTX2"), ("EXT_texture_webp", "WebP")] {
+            let Some(image) = texture["extensions"][extension]["source"].as_u64() else {
+                continue;
+            };
+            if let Some(image) = image_at(image) {
+                selected.get_or_insert(image);
+            } else if required.iter().any(|name| name == extension) {
+                return Err(format!("texture {index}: required {codec} ({extension}) image {image} could not be decoded"));
+            } else if selected.is_none() {
+                failed_source.get_or_insert(codec);
+            }
+        }
+        let selected = selected.or_else(|| texture["source"].as_u64().and_then(image_at));
+        if let (Some(codec), Some(_)) = (failed_source, selected) {
+            model.warnings.push(format!("texture {index}: using fallback image because its {codec} source could not be imported"));
+        }
+        texture_images.push(selected);
+    }
+    let texture_image = |texture: usize| texture_images.get(texture).copied().flatten();
 
     // Parse KHR_materials_variants root variant names if present.
     if let Some(vars) = json["extensions"]["KHR_materials_variants"]["variants"].as_array() {
@@ -737,30 +759,31 @@ fn decode(
                 .collect()
         }
     };
-    let roots: Vec<usize> = stack.iter().map(|(node, _)| node.index()).collect();
-    // Every node's parent and world transform at rest, for the skins.
-    let node_count = document.nodes().count();
-    let mut parents: Vec<Option<usize>> = vec![None; node_count];
-    let mut rest = vec![Mat4::IDENTITY; node_count];
-    {
-        let mut pending = stack.clone();
-        let mut seen = BTreeSet::new();
-        while let Some((node, parent)) = pending.pop() {
-            if !seen.insert(node.index()) {
-                return Err("a node is reachable more than once".into());
-            }
-            let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-            rest[node.index()] = world;
-            for child in node.children() {
-                parents[child.index()] = Some(node.index());
-                pending.push((child, world));
+    // A selected scene can reference joints outside its own root list.
+    let nodes: Vec<_> = document.nodes().collect();
+    let mut parents = vec![None; nodes.len()];
+    for node in &nodes {
+        for child in node.children() {
+            if parents[child.index()].replace(node.index()).is_some() {
+                return Err(format!("glTF node {} has multiple parents", child.index()));
             }
         }
     }
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut pending: Vec<_> = nodes.iter().filter(|node| parents[node.index()].is_none()).collect();
+    let local: Vec<_> = nodes.iter().map(|node| Mat4::from_cols_array_2d(&node.transform().matrix())).collect();
+    while let Some(node) = pending.pop() {
+        order.push(node.index());
+        pending.extend(node.children().map(|child| &nodes[child.index()]));
+    }
+    if order.len() != nodes.len() {
+        return Err("glTF nodes have a parent cycle".into());
+    }
     // The model's skin of each glTF skin read so far, with its bound matrices.
     let mut skins_read: Vec<(usize, usize, Vec<Mat4>)> = Vec::new();
-    // (node_idx, model_skin_idx, joint_idx) for skeletal bone animation import.
-    let mut skin_joints: Vec<(usize, usize, usize)> = Vec::new();
+    // Mapping from each model skin to its armature node and all its bone nodes.
+    let mut skin_nodes = Vec::new();
+    let mut import_parents = BTreeMap::new();
     // (node_idx, model_mesh_idx) for morph target weight animation import.
     let mut morphed_nodes: Vec<(usize, usize)> = Vec::new();
     // The node each object came from, for the animation to find it by.
@@ -784,6 +807,7 @@ fn decode(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{fallback}_{}", node.index()))
         };
+        let first_optic = placed.len();
         if let Some(camera) = node.camera() {
             use gltf::camera::Projection as Source;
             let (projection, near, far) = match camera.projection() {
@@ -845,11 +869,17 @@ fn decode(
                 Some(match known {
                     Some(known) => known,
                     None => {
-                        let (read, bound) = read_skin(&skin, &buffers, &rest, &parents)?;
-                        let model_skin_idx = model.skins.len();
-                        for (j_idx, joint) in skin.joints().enumerate() {
-                            skin_joints.push((joint.index(), model_skin_idx, j_idx));
+                        let (mut read, bound, associations) =
+                            read_skin(&skin, &buffers, &nodes, &local, &parents)?;
+                        if let Some(parent) = associations.armature.and_then(|node| parents[node]) {
+                            read.parent = Some(model.import_parent(parent, &mut import_parents, |node| {
+                                let name = nodes[node].name().filter(|name| !name.is_empty())
+                                    .map(str::to_owned).unwrap_or_else(|| format!("Node_{node}"));
+                                (name, up * local[node] * up.transpose(), parents[node])
+                            }));
                         }
+                        let model_skin_idx = model.skins.len();
+                        skin_nodes.push(associations);
                         model.skins.push(read);
                         skins_read.push((skin.index(), model_skin_idx, bound));
                         skins_read.len() - 1
@@ -990,7 +1020,9 @@ fn decode(
                         mesh.name
                     ));
                 }
-                vertex_blends.reserve(vert_count);
+                if morph_count != 0 {
+                    vertex_blends.reserve(vert_count);
+                }
                 for vertex in 0..vert_count {
                     let mut held: Vec<(u32, f32)> = Vec::new();
                     let mut blend = Mat4::ZERO;
@@ -1025,7 +1057,13 @@ fn decode(
                         }
                         blend * (1. / total)
                     } else {
-                        world
+                        // Match Blender's recovery for a vertex with no positive influences.
+                        let joint = usize::from(sets[0].0[vertex][0]);
+                        let blend = *bound.get(joint).ok_or_else(|| {
+                            format!("mesh '{}' names missing joint {joint}", mesh.name)
+                        })?;
+                        held.push((joint as u32, 1.));
+                        blend
                     };
                     positions[vertex] = blend.transform_point3(positions[vertex].into()).to_array();
                     if let Some(normals) = &mut normals
@@ -1036,7 +1074,9 @@ fn decode(
                             .normalize_or_zero()
                             .to_array();
                     }
-                    vertex_blends.push(blend);
+                    if morph_count != 0 {
+                        vertex_blends.push(blend);
+                    }
                     mesh.weights.push(held);
                 }
             }
@@ -1292,6 +1332,12 @@ fn decode(
         // Handle EXT_mesh_gpu_instancing: emit one mesh instance per GPU instance TRS!
         let gpu_instances = read_gpu_instances(&json["nodes"][node.index()], &json, &buffers)?;
         if !gpu_instances.is_empty() {
+            if skin.is_some() || !mesh.morph_targets.is_empty() {
+                return Err(format!(
+                    "mesh '{}' combines GPU instancing with skinning or morph targets",
+                    mesh.name
+                ));
+            }
             let base_name = mesh.name.clone();
             for (inst_idx, inst_local) in gpu_instances.into_iter().enumerate() {
                 let mut copy = mesh.clone();
@@ -1302,11 +1348,22 @@ fn decode(
             }
         } else {
             let model_mesh_idx = model.meshes.len();
+            for (_, optic) in placed.drain(first_optic..) {
+                model.gltf.optic_parents.insert(optic, model_mesh_idx);
+            }
+            if let Some(extras) = json["nodes"][node.index()]["extras"].as_object() {
+                model.gltf.node_extras.insert(Target::Mesh(model_mesh_idx), extras.clone());
+            }
+            if let Some(extras) = json["meshes"][source.index()]["extras"].as_object() {
+                let mut extras = extras.clone();
+                extras.remove("targetNames");
+                model.gltf.mesh_extras.insert(model_mesh_idx, extras);
+            }
             if !mesh.morph_targets.is_empty() {
                 morphed_nodes.push((node.index(), model_mesh_idx));
             }
             match skin {
-                // Its vertices are already in the world: the joints place it, not its node.
+                // The joints place the mesh in armature space, not its node.
                 Some(skin) => mesh.skin = Some(skins_read[skin].1),
                 None => {
                     mesh.set_matrix(up * world * up.transpose());
@@ -1325,15 +1382,18 @@ fn decode(
             &animation,
             &buffers,
             &placed,
-            &skin_joints,
+            &skin_nodes,
+            &import_parents,
             &morphed_nodes,
-            &roots,
+            &order,
+            &parents,
+            &local,
             fps,
             &mut model,
         )?;
     }
     for (count, what) in [
-        (skins, "skinned mesh(es) imported in their rest pose"),
+        (skins, "mesh(es) have a skin but lack joint weights on one or more primitives"),
         (
             loose,
             "point or line primitive(s) imported as loose vertices",
@@ -1351,19 +1411,30 @@ fn decode(
 }
 
 /// What the written file makes a renderer draw and hold: `asset.export`'s
-/// `gltf` receipt. `total_bytes` is every file a loader fetches.
-pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, String> {
+/// `gltf` receipt, with the contributors requested by the budget kept separately.
+pub(super) type Contributors = BTreeMap<&'static str, Vec<Value>>;
+
+pub(super) fn measure(
+    json: &Value, bin: &[u8], budget: Option<&serde_json::Map<String, Value>>,
+) -> Result<(Value, Contributors), String> {
+    let mut contributors = BTreeMap::new();
+    let mut record = |limit, name: &str, value| {
+        if budget.is_some_and(|limits| limits.contains_key(limit)) {
+            *contributors.entry(limit).or_insert_with(BTreeMap::new)
+                .entry(name.to_owned()).or_insert(0u64) += value;
+        }
+    };
     let count = |accessor: &Value| -> u64 {
         accessor
             .as_u64()
             .and_then(|i| json["accessors"][i as usize]["count"].as_u64())
             .unwrap_or(0)
     };
-    let meshes = json["meshes"].as_array().cloned().unwrap_or_default();
+    let meshes = json["meshes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let per_mesh: Vec<(u64, u64)> = meshes
         .iter()
         .map(|mesh| {
-            let primitives = mesh["primitives"].as_array().cloned().unwrap_or_default();
+            let primitives = mesh["primitives"].as_array().map(Vec::as_slice).unwrap_or_default();
             let triangles = primitives
                 .iter()
                 .map(|p| {
@@ -1418,6 +1489,14 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
                 .flatten()
                 .filter_map(Value::as_u64),
         );
+    }
+    for ((mesh, (triangles, primitives)), n) in meshes.iter().zip(&per_mesh).zip(&instances) {
+        let name = mesh["name"].as_str().unwrap_or("Mesh");
+        record("triangles", name, triangles.saturating_mul(*n));
+        record("primitives", name, primitives.saturating_mul(*n));
+    }
+    for material in json["materials"].as_array().into_iter().flatten() {
+        record("materials", material["name"].as_str().unwrap_or("Material"), 1);
     }
     // The images materials sample, each once.
     let mut sampled = BTreeSet::new();
@@ -1477,10 +1556,22 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
                 ktx2::level_bytes(width, height, 0, (1, 1), 1, 4),
             )
         };
+        let edge = width.max(height);
+        let image = &json["images"][image as usize];
+        let name = image["name"].as_str().unwrap_or("Image");
+        record("textures", name, 1);
+        record("max_texture_edge", name, u64::from(edge));
+        record("texture_bytes", name, resident);
         texture_bytes = texture_bytes.saturating_add(resident);
-        max_edge = max_edge.max(width.max(height));
+        max_edge = max_edge.max(edge);
     }
-    Ok(json!({
+    let contributors = contributors.into_iter().map(|(limit, values)| {
+        let mut values: Vec<_> = values.into_iter().filter(|(_, value)| *value > 0).collect();
+        values.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+        let top = values.into_iter().take(5).map(|(name, value)| json!({"name":name, "value":value})).collect();
+        (limit, top)
+    }).collect();
+    Ok((json!({
         "triangles": total(&mut per_mesh.iter().zip(&instances).map(|((t, _), n)| t.saturating_mul(*n))),
         "unique_triangles": total(&mut per_mesh.iter().map(|m| m.0)),
         "primitives": total(&mut per_mesh.iter().zip(&instances).map(|((_, p), n)| p.saturating_mul(*n))),
@@ -1489,128 +1580,230 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
         "max_texture_edge": max_edge,
         "texture_bytes": texture_bytes,
         "extensions_required": json["extensionsRequired"].as_array().cloned().unwrap_or_default(),
-        "total_bytes": total_bytes,
-    }))
+    }), contributors))
 }
 
-/// A GLB as separate files: the .gltf text naming `bin_name`, and the buffer.
-pub fn split(glb: &[u8], bin_name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let Container { mut json, bin } = container(glb)?;
-    let bin = bin.unwrap_or_default();
+pub(super) struct SeparateFiles {
+    pub text: Vec<u8>,
+    pub bin: Vec<u8>,
+    pub images: Vec<(String, Vec<u8>)>,
+}
+
+fn file_uri(name: &str) -> String {
+    name.bytes().map(|byte| match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(byte).to_string(),
+        _ => format!("%{byte:02X}"),
+    }).collect()
+}
+
+fn take_images(
+    json: &mut Value,
+    bin: &mut Vec<u8>,
+    bin_name: &str,
+    json_name: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let image_count = json["images"].as_array().map_or(0, Vec::len);
+    let mut names = HashSet::from([bin_name.to_lowercase(), json_name.to_lowercase()]);
+    let mut removed = HashSet::new();
+    let mut images = Vec::new();
+    for i in 0..image_count {
+        let image = &json["images"][i];
+        let Some(view) = image["bufferView"].as_u64().map(|v| v as usize) else { continue };
+        let extension = match image["mimeType"].as_str() {
+            Some("image/png") => "png",
+            Some("image/jpeg") => "jpg",
+            Some("image/webp") => "webp",
+            Some("image/ktx2") => "ktx2",
+            _ => return Err(format!("Image {i} has no supported MIME type")),
+        };
+        let name = image["name"].as_str().unwrap_or("Image");
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+        let clean = clean.trim_matches([' ', '.']);
+        let base = clean.strip_suffix(&format!(".{extension}")).unwrap_or(clean);
+        let base = if base.is_empty() { "Image" } else { base };
+        let mut name = format!("{base}.{extension}");
+        let mut number = 1;
+        while !names.insert(name.to_lowercase()) {
+            name = format!("{base}_{number}.{extension}");
+            number += 1;
+        }
+        let range = &json["bufferViews"][view];
+        let start = range["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let len = range["byteLength"].as_u64().ok_or("Image view has no byteLength")? as usize;
+        let data = start.checked_add(len).and_then(|end| bin.get(start..end))
+            .ok_or("Image view is outside the binary chunk")?;
+        removed.insert(view);
+        json["images"][i].as_object_mut().unwrap().remove("bufferView");
+        json["images"][i].as_object_mut().unwrap().remove("mimeType");
+        json["images"][i]["uri"] = json!(file_uri(&name));
+        images.push((name, data.to_vec()));
+    }
+    if !removed.is_empty() {
+        super::draco::compact(json, bin, &removed)?;
+        bin.resize(bin.len().next_multiple_of(4), 0);
+    }
+    Ok(images)
+}
+
+/// Write JSON and its buffer, extracting images only for the explicit separate format.
+pub(super) fn split(
+    mut json: Value,
+    mut bin: Vec<u8>,
+    bin_name: &str,
+    image_sidecars: Option<&str>,
+) -> Result<SeparateFiles, String> {
+    let images = match image_sidecars {
+        Some(json_name) => take_images(&mut json, &mut bin, bin_name, json_name)?,
+        None => Vec::new(),
+    };
     match json["buffers"].as_array_mut().and_then(|b| b.first_mut()) {
         Some(buffer) => {
-            // A URI reference: everything outside the unreserved set is escaped.
-            let uri: String = bin_name
-                .bytes()
-                .map(|byte| match byte {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                        char::from(byte).to_string()
-                    }
-                    _ => format!("%{byte:02X}"),
-                })
-                .collect();
-            buffer["uri"] = json!(uri);
+            buffer["uri"] = json!(file_uri(bin_name));
             buffer["byteLength"] = json!(bin.len());
         }
         None if bin.is_empty() => {}
         None => return Err("the GLB has a binary chunk but no buffer".into()),
     }
     let text = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
-    Ok((text, bin))
+    Ok(SeparateFiles { text, bin, images })
 }
 
-/// The glTF skin as a [`Skin`] at the file's rest pose, with the matrix that
-/// carries a bound vertex to where each joint holds it.
+struct SkinNodes {
+    armature: Option<usize>,
+    /// glTF joint slots first (the indices used by JOINTS_n), intermediary nodes last.
+    bones: Vec<usize>,
+}
+
+/// Blender's default bind pose: rigid joint locals, recovered from inverse
+/// binds when the parent bind is also known. Pose locals retain source scale.
 fn read_skin(
     skin: &gltf::Skin<'_>,
     buffers: &[Vec<u8>],
-    rest: &[Mat4],
+    nodes: &[gltf::Node<'_>],
+    local: &[Mat4],
     parents: &[Option<usize>],
-) -> Result<(Skin, Vec<Mat4>), String> {
+) -> Result<(Skin, Vec<Mat4>, SkinNodes), String> {
     let up = y_up_to_z_up();
-    let nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
-    let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-    let inverse: Vec<Mat4> = match reader.read_inverse_bind_matrices() {
-        Some(matrices) => matrices.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
-        None => vec![Mat4::IDENTITY; nodes.len()],
+    let down = up.transpose();
+    let fail = || format!("skin {} has an invalid bind pose", skin.index());
+    let mut bones: Vec<_> = skin.joints().map(|joint| joint.index()).collect();
+    let joint_count = bones.len();
+    if joint_count == 0 {
+        return Err(fail());
+    }
+    let mut slots: BTreeMap<_, _> = bones.iter().copied().enumerate()
+        .map(|(slot, node)| (node, slot)).collect();
+    if slots.len() != joint_count {
+        return Err(fail());
+    }
+    let skeleton = skin.skeleton().map(|n| n.index());
+    let path = |node| {
+        let mut out: Vec<usize> = std::iter::successors(Some(node), |&n| parents[n]).collect();
+        out.reverse();
+        out
     };
-    if inverse.len() != nodes.len() {
-        return Err(format!(
-            "skin {} has {} joint(s) and {} inverse bind matrices",
-            skin.index(),
-            nodes.len(),
-            inverse.len()
-        ));
+    let mut common = path(bones[0]);
+    for other in bones.iter().skip(1).copied().chain(skeleton) {
+        let p = path(other);
+        common.truncate(common.iter().zip(&p).take_while(|(a, b)| a == b).count());
     }
-    let slot_of = |node: usize| nodes.iter().position(|joint| joint.index() == node);
-    let world = |joint: &gltf::Node<'_>| up * rest[joint.index()];
-    let head = |joint: &gltf::Node<'_>| world(joint).w_axis.truncate();
-    let mut joints = Vec::with_capacity(nodes.len());
-    for joint in &nodes {
-        // The nearest ancestor that is a joint of this skin.
-        let mut parent = parents[joint.index()];
-        let mut steps = 0;
-        let parent = loop {
-            match parent {
-                Some(node) if steps <= parents.len() => match slot_of(node) {
-                    Some(slot) => break Some(slot),
-                    None => {
-                        parent = parents[node];
-                        steps += 1;
-                    }
-                },
-                _ => break None,
+    let armature = match common.last().copied() {
+        Some(node) if slots.contains_key(&node) => parents[node],
+        other => other,
+    };
+    for slot in 0..joint_count {
+        let mut node = parents[bones[slot]];
+        while let Some(ancestor) = node.filter(|n| Some(*n) != armature) {
+            if slots.contains_key(&ancestor) {
+                break;
             }
-        };
-        let start = head(joint);
-        let children: Vec<glam::Vec3> = joint
-            .children()
-            .filter(|child| slot_of(child.index()).is_some())
-            .map(|child| head(&child))
-            .collect();
-        // A bone reaches its only child; otherwise it runs along the joint's
-        // own Y for as far as its parent is away.
-        let tail = match children[..] {
-            [child] if child.distance(start) > 1e-4 => child,
-            _ => {
-                let reach = parent
-                    .map(|slot| head(&nodes[slot]).distance(start))
-                    .filter(|reach| *reach > 1e-4)
-                    .unwrap_or(0.1);
-                let along = world(joint).y_axis.truncate().normalize_or_zero();
-                let along = if along == glam::Vec3::ZERO {
-                    glam::Vec3::Z
-                } else {
-                    along
-                };
-                start + along * reach
-            }
-        };
-        if !(start.is_finite() && tail.is_finite()) {
-            return Err(format!("skin {} has a non-finite joint", skin.index()));
+            slots.insert(ancestor, bones.len());
+            bones.push(ancestor);
+            node = parents[ancestor];
         }
-        joints.push(Joint {
-            name: joint
-                .name()
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Bone_{}", joint.index())),
-            head: start.to_array(),
-            tail: tail.to_array(),
-            parent,
-        });
     }
-    let bound = nodes
-        .iter()
-        .zip(&inverse)
-        .map(|(joint, inverse)| rest[joint.index()] * *inverse)
+    let transform = armature.map_or(Mat4::IDENTITY, |n| up * local[n] * down);
+    let bone_parents: Vec<_> = bones.iter()
+        .map(|&n| parents[n].and_then(|p| slots.get(&p).copied()))
         .collect();
-    let name = skin
-        .name()
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+    let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let inverse = reader.read_inverse_bind_matrices().map(|matrices| {
+        matrices.map(|m| Mat4::from_cols_array_2d(&m)).collect::<Vec<_>>()
+    });
+    if let Some(inverse) = &inverse
+        && (inverse.len() != joint_count
+            || inverse.iter().any(|m| !m.is_finite() || !m.inverse().is_finite()))
+    {
+        return Err(fail());
+    }
+    let skeleton_parent = skeleton.and_then(|n| if slots.get(&n).is_some_and(|&s| s < joint_count) {
+        parents[n]
+    } else {
+        Some(n)
+    });
+    let mut bind_local = Vec::with_capacity(bones.len());
+    for (slot, &node) in bones.iter().enumerate() {
+        let mut source = local[node];
+        if let Some(ibm) = &inverse
+            && let Some(child) = ibm.get(slot)
+        {
+            let parent = match parents[node] {
+                None => Some(Mat4::IDENTITY),
+                Some(p) => slots.get(&p).and_then(|&i| ibm.get(i)).copied()
+                    .or_else(|| (Some(p) == skeleton_parent).then_some(Mat4::IDENTITY)),
+            };
+            if let Some(parent) = parent {
+                source = parent * child.inverse();
+            }
+        }
+        let (_, rotation, translation) = source.to_scale_rotation_translation();
+        if !rotation.is_finite() || !translation.is_finite() {
+            return Err(fail());
+        }
+        bind_local.push(Mat4::from_rotation_translation(rotation.normalize(), translation));
+    }
+    let mut children = vec![Vec::new(); bones.len()];
+    let mut pending = Vec::new();
+    for (slot, &parent) in bone_parents.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[parent].push(slot);
+        } else {
+            pending.push(slot);
+        }
+    }
+    let mut bind = vec![Mat4::IDENTITY; bones.len()];
+    let mut lengths = vec![1.; bones.len()];
+    while let Some(slot) = pending.pop() {
+        let parent = bone_parents[slot];
+        let local = bind_local[slot];
+        bind[slot] = parent.map_or(local, |p| bind[p] * local);
+        lengths[slot] = children[slot].iter()
+            .map(|&child| bind_local[child].w_axis.truncate().length())
+            .filter(|&length| length > 0.004)
+            .reduce(f32::min)
+            .or_else(|| parent.map(|p| lengths[p]))
+            .unwrap_or_else(|| {
+                let length = local.w_axis.truncate().length();
+                if length > 0.004 { length } else { 1. }
+            });
+        pending.extend(children[slot].iter().copied());
+    }
+    let joints = bones.iter().enumerate().map(|(slot, &node)| {
+        let parent = bone_parents[slot];
+        let name = nodes[node].name().filter(|name| !name.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| format!("Bone_{node}"));
+        // The Blender bone's local Y is the glTF joint's local Y. Only a
+        // root bone has to convert to the armature's Blender axes.
+        let pose_local = if parent.is_some() { local[node] } else { up * local[node] };
+        Joint::from_rest(name, parent, up * bind[slot], lengths[slot], pose_local)
+    }).collect();
+    let bound = (0..joint_count).map(|slot| {
+        bind[slot] * inverse.as_ref().map_or(Mat4::IDENTITY, |ibm| ibm[slot])
+    }).collect();
+    let name = skin.name().filter(|name| !name.is_empty()).map(str::to_owned)
         .unwrap_or_else(|| format!("Armature_{}", skin.index()));
-    Ok((Skin { name, joints }, bound))
+    Ok((Skin { name, joints, transform, parent: None, motions: Vec::new() }, bound, SkinNodes { armature, bones }))
 }
 /// One animated property of a node.
 struct Curve {
@@ -1650,9 +1843,10 @@ impl Curve {
         let (a, b) = (value(next - 1), value(next));
         match self.interpolation {
             Interpolation::Step => unit(a),
+            // Blender keys quaternion components linearly and normalizes the result.
             Interpolation::Linear if rotation => glam::Quat::from_array(a)
                 .normalize()
-                .slerp(glam::Quat::from_array(b).normalize(), s)
+                .lerp(glam::Quat::from_array(b).normalize(), s)
                 .to_array(),
             Interpolation::Linear => std::array::from_fn(|i| a[i] + (b[i] - a[i]) * s),
             Interpolation::CubicSpline => {
@@ -1888,9 +2082,12 @@ fn bake(
     animation: &gltf::Animation<'_>,
     buffers: &[Vec<u8>],
     placed: &[(usize, Target)],
-    skin_joints: &[(usize, usize, usize)],
+    skin_nodes: &[SkinNodes],
+    import_parents: &BTreeMap<usize, usize>,
     morphed_nodes: &[(usize, usize)],
-    roots: &[usize],
+    order: &[usize],
+    parents: &[Option<usize>],
+    local_matrices: &[Mat4],
     fps: f32,
     model: &mut Model,
 ) -> Result<(), String> {
@@ -1914,7 +2111,7 @@ fn bake(
         } else {
             1
         };
-        let rising = times.windows(2).all(|pair| pair[0] <= pair[1]);
+        let rising = times.windows(2).all(|pair| pair[0] < pair[1]);
         if times.is_empty() || !rising || times.iter().any(|t| !t.is_finite()) {
             return Err(bad());
         }
@@ -1971,44 +2168,45 @@ fn bake(
         }
     }
     if curves.is_empty() && morph_curves.is_empty() {
+        model.import_frames.push(Vec::new());
         return Ok(());
     }
-    let start = curves
-        .iter()
-        .map(|t| t.times[0])
-        .chain(morph_curves.iter().map(|m| m.times[0]))
-        .fold(f32::INFINITY, f32::min);
-    let end = curves
-        .iter()
-        .map(|t| t.times[t.times.len() - 1])
-        .chain(morph_curves.iter().map(|m| m.times[m.times.len() - 1]))
-        .fold(f32::NEG_INFINITY, f32::max);
-    let first = (f64::from(start) * f64::from(fps) + 1e-3).floor() as i64;
-    let last = ((f64::from(end) * f64::from(fps) - 1e-3).ceil() as i64).max(first);
-    let first_frame =
-        i32::try_from(first).map_err(|_| format!("{label}: it starts outside the frame range"))?;
-    i32::try_from(last).map_err(|_| format!("{label}: it ends outside the frame range"))?;
-
+    let times = || curves.iter().flat_map(|t| t.times.iter()).chain(morph_curves.iter().flat_map(|t| t.times.iter()))
+        .copied().map(|time| f64::from(time) * f64::from(fps));
+    let (first, last) = times().fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), t| (min.min(t), max.max(t)));
+    let mut frames = take_frames(first, last, times()).map_err(|e| format!("{label}: {e}"))?;
+    use gltf::animation::Interpolation::{CubicSpline, Step};
+    // Duplicate the left limit at the preceding representable frame so a
+    // baked linear FCurve doesn't ramp across a source STEP discontinuity.
+    let mut steps = BTreeMap::new();
+    let step_times = curves.iter().filter(|t| t.interpolation == Step).map(|t| &t.times)
+        .chain(morph_curves.iter().filter(|t| t.interpolation == Step).map(|t| &t.times));
+    for &time in step_times.flat_map(|times| times.iter().skip(1)) {
+        let mut frame = time * fps;
+        if (frame - frame.round()).abs() < 2e-5 {
+            frame = frame.round();
+        }
+        steps.insert(frame.to_bits(), time);
+    }
+    for &frame in &frames {
+        if let Some(&time) = steps.get(&frame.to_bits()) {
+            steps.entry(frame.next_down().to_bits()).or_insert(time.next_down());
+        }
+    }
+    frames.extend(steps.keys().copied().map(f32::from_bits));
+    frames.sort_unstable_by(f32::total_cmp);
+    frames.dedup();
+    let time_at = |frame: f32| steps.get(&frame.to_bits()).copied().unwrap_or(frame / fps);
+    let first_frame = frames[0].floor() as i32;
     if !curves.is_empty() {
-        // Parents before children, from the scene's roots.
         let nodes: Vec<gltf::Node<'_>> = document.nodes().collect();
-        let mut order = Vec::new();
-        let mut stack: Vec<(usize, Option<usize>)> =
-            roots.iter().map(|&root| (root, None)).collect();
-        while let Some((node, parent)) = stack.pop() {
-            order.push((node, parent));
-            stack.extend(
-                nodes[node]
-                    .children()
-                    .map(|child| (child.index(), Some(node))),
-            );
-        }
-        let mut moving = vec![false; nodes.len()];
+        let mut keyed = vec![false; nodes.len()];
         for curve in &curves {
-            moving[curve.node] = true;
+            keyed[curve.node] = true;
         }
-        for &(node, parent) in &order {
-            moving[node] |= parent.is_some_and(|parent| moving[parent]);
+        let mut moving = keyed.clone();
+        for &node in order {
+            moving[node] |= parents[node].is_some_and(|parent| moving[parent]);
         }
         let rest: Vec<_> = nodes
             .iter()
@@ -2025,11 +2223,42 @@ fn bake(
                 transforms: Vec::new(),
             })
             .collect();
-        let moving_joints: Vec<(usize, usize, usize)> = skin_joints
-            .iter()
-            .copied()
-            .filter(|(node, _, _)| moving[*node])
-            .collect();
+        let moving_joints: Vec<_> = skin_nodes.iter().enumerate().flat_map(|(skin, links)| {
+            links.bones.iter().copied().enumerate().map(move |(joint, node)| (node, skin, joint))
+        }).filter(|(node, _, _)| keyed[*node]).collect();
+        for &(node, skin, joint) in &moving_joints {
+            let properties = [Property::Translation, Property::Rotation, Property::Scale];
+            let channels = properties.map(|property| curves.iter().any(|curve| curve.node == node && curve.property == property));
+            model.gltf.bone_channels.insert((index, skin, joint), channels);
+            if let Some(curve) = curves.iter().find(|curve| {
+                curve.node == node && curve.property == Property::Translation && curve.interpolation == CubicSpline
+            }) {
+                let axes = if model.skins[skin].joints[joint].parent.is_some() { Mat4::IDENTITY } else { up };
+                let vector = |v: [f32; 4]| {
+                    axes.transform_vector3(glam::Vec3::new(v[0], v[1], v[2]))
+                };
+                let keys = curve.times.iter().zip(curve.values.as_chunks::<3>().0).map(|(&time, &[incoming, value, outgoing])| {
+                    (time * fps, [(vector(incoming) / fps).to_array(), vector(value).to_array(), (vector(outgoing) / fps).to_array()])
+                }).collect();
+                model.gltf.cubic_bone_locations.insert((index, skin, joint), keys);
+            }
+        }
+        if curves.iter().any(|curve| curve.interpolation == CubicSpline
+            && (curve.property != Property::Translation || placed.iter().any(|(node, _)| *node == curve.node)
+                || !moving_joints.iter().any(|&(node, _, _)| node == curve.node)))
+            || morph_curves.iter().any(|curve| curve.interpolation == CubicSpline)
+        {
+            model.warnings.push(format!("{label}: glTF cubic channels requiring transform sampling are baked to linear keys"));
+        }
+        let mut armature_motions: Vec<_> = skin_nodes.iter().enumerate().filter_map(|(skin, links)| {
+            let node = links.armature.filter(|&node| keyed[node])?;
+            Some((node, skin, ArmatureMotion { animation: index, first_frame, transforms: Vec::new() }))
+        }).collect();
+        let mut parent_motions: Vec<_> = import_parents.iter().filter_map(|(&node, &parent)| {
+            keyed[node].then_some((node, parent, ArmatureMotion {
+                animation: index, first_frame, transforms: Vec::new(),
+            }))
+        }).collect();
         let mut bone_motions: Vec<BoneMotion> = moving_joints
             .iter()
             .map(|&(_, skin, joint)| BoneMotion {
@@ -2041,9 +2270,11 @@ fn bake(
             })
             .collect();
         let mut world = vec![Mat4::IDENTITY; nodes.len()];
-        for frame in first..=last {
-            let time = (frame as f64 / f64::from(fps)) as f32;
-            let mut local = rest.clone();
+        let mut sampled = local_matrices.to_vec();
+        let mut local = rest.clone();
+        for &frame in &frames {
+            let time = time_at(frame);
+            local.copy_from_slice(&rest);
             for curve in &curves {
                 let value = curve.sample(time);
                 let (translation, rotation, scale) = &mut local[curve.node];
@@ -2054,14 +2285,17 @@ fn bake(
                     Property::MorphTargetWeights => {}
                 }
             }
-            for &(node, parent) in &order {
-                let (translation, rotation, scale) = local[node];
-                let matrix = Mat4::from_scale_rotation_translation(
-                    scale.into(),
-                    glam::Quat::from_array(rotation),
-                    translation.into(),
-                );
-                world[node] = parent.map_or(matrix, |parent| world[parent] * matrix);
+            for &node in order {
+                if keyed[node] {
+                    let (translation, rotation, scale) = local[node];
+                    sampled[node] = Mat4::from_scale_rotation_translation(
+                        scale.into(),
+                        glam::Quat::from_array(rotation),
+                        translation.into(),
+                    );
+                }
+                let matrix = sampled[node];
+                world[node] = parents[node].map_or(matrix, |parent| world[parent] * matrix);
             }
             let mut motion = motions.iter_mut();
             for (node, target) in placed.iter().filter(|(node, _)| moving[*node]) {
@@ -2077,18 +2311,26 @@ fn bake(
                     motion.transforms.push(rows(transform));
                 }
             }
-            for (bm, &(node, _, _)) in bone_motions.iter_mut().zip(&moving_joints) {
-                let w = world[node];
-                if !w.is_finite() {
-                    return Err(format!(
-                        "{label}: joint node {node} has a non-finite transform"
-                    ));
+            for (node, _, motion) in armature_motions.iter_mut().chain(&mut parent_motions) {
+                motion.transforms.push(rows(up * sampled[*node] * up.transpose()));
+            }
+            for (motion, &(node, skin, joint)) in bone_motions.iter_mut().zip(&moving_joints) {
+                let local = sampled[node];
+                let local = if model.skins[skin].joints[joint].parent.is_some() { local } else { up * local };
+                if !local.is_finite() {
+                    return Err(format!("{label}: joint node {node} has a non-finite transform"));
                 }
-                bm.transforms.push(rows(up * w));
+                motion.transforms.push(rows(local));
             }
         }
         model.motions.extend(motions);
         model.bone_motions.extend(bone_motions);
+        for (_, skin, motion) in armature_motions {
+            model.skins[skin].motions.push(motion);
+        }
+        for (_, parent, motion) in parent_motions {
+            model.import_parents[parent].motions.push(motion);
+        }
     }
 
     for mc in &morph_curves {
@@ -2102,11 +2344,7 @@ fn bake(
                 .map_or(0, |m| m.morph_targets.len())
                 .min(mc.target_count);
             for target_idx in 0..max_targets {
-                let mut weights = Vec::with_capacity((last - first + 1) as usize);
-                for frame in first..=last {
-                    let time = (frame as f64 / f64::from(fps)) as f32;
-                    weights.push(mc.sample(time, target_idx));
-                }
+                let weights = frames.iter().map(|&frame| mc.sample(time_at(frame), target_idx)).collect();
                 model.morph_motions.push(MorphMotion {
                     animation: index,
                     mesh: mesh_idx,
@@ -2117,6 +2355,7 @@ fn bake(
             }
         }
     }
+    model.import_frames.push(frames);
     Ok(())
 }
 /// A GLB file of the document and its binary chunk.
@@ -2174,6 +2413,45 @@ fn texture_slots(value: &Value, key: Option<&str>, out: &mut Vec<(usize, Texture
         }
         Value::Array(items) => items.iter().for_each(|v| texture_slots(v, None, out)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::native_assets_ops::{model::matrix, scene};
+    use ba_core::dom::NativeEngine;
+    use glam::Vec3;
+
+    #[test]
+    fn parity_library_gltf_rolled_skin_with_fractional_keys_and_morph() {
+        let bytes = include_bytes!("gltf_import_skin.glb");
+        let model = read(bytes, &|uri| Err(format!("unexpected resource '{uri}'"))).unwrap();
+        let mut scene = NativeEngine::new().unwrap();
+        scene::build(
+            &mut scene,
+            &model,
+            &scene::BuildOptions { merge_vertices: false, merge_material_slots: false },
+        ).unwrap();
+
+        // Stock Blender 5.3.1, default bind guessing, no bone display meshes.
+        let frames = [
+            [[0.5, 0., 0.], [2.5, 0., 3.], [0.5, 0., 4.5]],
+            [[0.6666667, 0., 0.], [2.6666665, 0.0833333, 3.], [0.75, 0.0833333, 4.5]],
+            [[1., 0., 0.], [3., 0.25, 3.], [1.25, 0.25, 4.5]],
+            [[1.3333333, 0., 0.], [3.3333333, 0.4166666, 3.], [1.75, 0.4166666, 4.5]],
+            [[1.5, 0., 0.], [3.5, 0.5, 3.], [2., 0.5, 4.5]],
+        ];
+        for (frame, expected) in (1..).zip(frames) {
+            scene.frame_set(frame).unwrap();
+            let mesh = scene.evaluated_mesh_named("SkinBox").unwrap();
+            let world = matrix(&mesh.transform);
+            assert_eq!(mesh.positions.len(), 3);
+            for (point, expected) in mesh.positions.iter().zip(expected) {
+                let point = world.transform_point3(Vec3::from_array(*point));
+                assert!(point.distance(expected.into()) < 1e-5, "frame {frame}: {point} != {expected:?}");
+            }
+        }
     }
 }
 

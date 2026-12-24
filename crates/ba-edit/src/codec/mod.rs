@@ -8,6 +8,7 @@ use crate::{color, time::Rate};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
 pub use movie::{decode, mux};
+pub use movie::{MovieInfo, movie_frame, movie_frame_clamped, movie_info};
 pub use sequence::{AudioTrack, EncodePreset, SequenceEncodeOptions, encode_frame_paths};
 pub(crate) use movie::{decode_black, decode_selected, import_movie, probe_movie};
 use serde::{Deserialize, Serialize};

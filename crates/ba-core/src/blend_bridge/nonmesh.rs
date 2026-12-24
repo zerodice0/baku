@@ -2,7 +2,7 @@
 //! on the sampled object list only: the file still contains the original
 //! data pointers and editable polygon cages.
 #[path = "collection_geometry.rs"]
-mod collection_geometry;
+pub(in crate::blend_bridge) mod collection_geometry;
 #[allow(unused_imports)]
 pub(in crate::blend_bridge) use collection_geometry::{
     instances, render_instances, render_instances_ordered,
@@ -16,6 +16,15 @@ use ba_blend::{
     scene::{Object, ObjectType},
 };
 use std::collections::{BTreeMap, HashMap};
+
+pub(crate) fn conversion_mesh(file: &Blend<'_>, data: u64, object_type: i64) -> Option<Mesh> {
+    match object_type {
+        2 | 3 => ba_blend::curves::tessellate(file,data),
+        4 => ba_blend::font::tessellate(file,data),
+        5 => ba_blend::metaballs::tessellate(file,data),
+        _ => None,
+    }
+}
 
 /// Reserve one evaluated data key per shared cage. Object and mesh ID
 /// blocks have distinct global addresses. Use the first user's OB address
@@ -108,11 +117,9 @@ pub(in crate::blend_bridge) fn collect(
                 out.insert(o.data, mesh);
                 continue;
             }
-            "Curve" if o.object_type == 4 => ba_blend::font::tessellate(file, o.data),
-            "Curve" => ba_blend::curves::tessellate(file, o.data),
+            "Curve" | "MetaBall" => conversion_mesh(file,o.data,i64::from(o.object_type)),
             "Curves" => ba_blend::strands::render_proxy(file, o.data),
             "PointCloud" => ba_blend::strands::tessellate(file, o.data),
-            "MetaBall" => ba_blend::metaballs::tessellate(file, o.data),
             _ => continue,
         };
         let Some(mut mesh) = mesh else { continue };

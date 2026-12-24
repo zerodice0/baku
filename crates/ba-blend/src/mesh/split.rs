@@ -45,8 +45,43 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
         return Ok(());
     }
     let count = m.corner_verts.len();
+    if pairs.len() != count {
+        return Err(Error::Invalid("invalid custom normal count"));
+    }
+    let mut result = vec![[0.; 3]; count];
+    visit_fans(m, |fan, _, n, first, last, alpha| {
+        let mut sum = [0i64; 2];
+        for &c in fan {
+            for (s, q) in sum.iter_mut().zip(pairs[c]) {
+                *s += i64::from(q);
+            }
+        }
+        let value = decode(n, first, last, alpha, sum.map(|x| (x / fan.len() as i64) as i16));
+        for &i in fan {
+            result[i] = value;
+        }
+    })?;
+    m.custom_normals = Some(CustomNormals::Float(MeshDomain::Corner, result));
+    Ok(())
+}
+
+pub(super) fn visit_fans(
+    m: &Mesh,
+    visit: impl FnMut(&[usize], &[[usize; 2]], Vec3, Vec3, Vec3, f32),
+) -> Result<()> {
+    visit_fans_with_sharp(m, &m.sharp_edge, visit)
+}
+
+fn visit_fans_with_sharp(
+    m: &Mesh,
+    sharp: &[bool],
+    mut visit: impl FnMut(&[usize], &[[usize; 2]], Vec3, Vec3, Vec3, f32),
+) -> Result<()> {
+    let count = m.corner_verts.len();
+    if count == 0 {
+        return Ok(());
+    }
     if m.corner_edges.len() != count
-        || pairs.len() != count
         || m.face_offsets.len() < 2
         || m.face_offsets.last().copied() != i32::try_from(count).ok()
     {
@@ -66,7 +101,7 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
                 .get_mut(edge)
                 .ok_or(Error::Invalid("invalid custom normal edge"))?;
             if m.sharp_face.get(f) == Some(&true)
-                || m.sharp_edge.get(edge) == Some(&true)
+                || sharp.get(edge) == Some(&true)
                 || side[1] != NONE
             {
                 *side = [SHARP; 2];
@@ -113,8 +148,8 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
         }
     }
     let point = |i: usize| m.positions[m.corner_verts[i] as usize];
-    let mut result = vec![[0.; 3]; count];
     let mut fan = Vec::new();
+    let mut fan_edges = Vec::new();
     for open in [true, false] {
         for (start, &outside) in boundary.iter().enumerate() {
             if outside != open || link[start] == SHARP {
@@ -125,16 +160,14 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
             fan.clear();
             let mut c = start;
             let mut n = [0.; 3];
-            let mut sum = [0i64; 2];
+            fan_edges.clear();
             loop {
                 fan.push(c);
+                fan_edges.push([m.corner_edges[c] as usize, m.corner_edges[prev(c)] as usize]);
                 let angle = corner_angle(dot(direction(prev(c)), direction(next(c))));
                 let normal = faces[owner[c] as usize];
                 for k in 0..3 {
                     n[k] += normal[k] * angle;
-                }
-                for (s, q) in sum.iter_mut().zip(pairs[c]) {
-                    *s += i64::from(q);
                 }
                 let other = std::mem::replace(&mut link[c], SHARP);
                 if other == NONE || other as usize == start {
@@ -164,20 +197,115 @@ pub(super) fn resolve(m: &mut Mesh) -> Result<()> {
                 alpha += corner_angle(dot(n, last));
             }
             alpha /= (fan.len() + usize::from(extra)) as f32;
-            let value = decode(
-                n,
-                first,
-                last,
-                alpha,
-                sum.map(|x| (x / fan.len() as i64) as i16),
-            );
-            for &i in &fan {
-                result[i] = value;
-            }
+            visit(&fan, &fan_edges, n, first, last, alpha);
         }
     }
-    m.custom_normals = Some(CustomNormals::Float(MeshDomain::Corner, result));
     Ok(())
+}
+
+pub(super) fn encode_normals(
+    m: &Mesh,
+    input: &[Vec3],
+    from_vertices: bool,
+) -> Result<(Vec<[i16; 2]>, Vec<bool>)> {
+    let count = m.corner_verts.len();
+    if input.len() != if from_vertices { m.positions.len() } else { count } {
+        return Err(Error::Invalid("invalid custom normal count"));
+    }
+    let mut normals: Vec<_> = input.iter().copied().map(normalize).collect();
+    let mut sharp = m.sharp_edge.clone();
+    sharp.resize(m.edges.len(), false);
+    if from_vertices {
+        if normals.contains(&[0.; 3]) {
+            let fallback = super::vertex_normals(&m.positions, &m.corner_verts, &m.face_offsets, None)?;
+            for (n, base) in normals.iter_mut().zip(fallback) {
+                if *n == [0.; 3] {
+                    *n = base;
+                }
+            }
+        }
+    } else {
+        visit_fans(m, |fan, _, n, _, _, _| {
+            for &c in fan {
+                if normals[c] == [0.; 3] {
+                    normals[c] = n;
+                }
+            }
+        })?;
+        visit_fans(m, |fan, edges, _, _, _, _| {
+            let Some(&last) = fan.last() else { return };
+            let mut reference = normals[last];
+            let mut prev = edges.len() - 1;
+            for i in (0..prev).rev().chain(std::iter::once(fan.len() - 1)) {
+                let normal = normals[fan[i]];
+                if dot(reference, normal) < 1. - 1e-4 {
+                    let [edge, incoming] = edges[i];
+                    let previous = edges[prev][0];
+                    sharp[if previous == incoming { previous } else { edge }] = true;
+                    reference = normal;
+                }
+                prev = i;
+            }
+        })?;
+    }
+    let mut result = vec![[0; 2]; count];
+    visit_fans_with_sharp(m, &sharp, |fan, _, n, first, last, alpha| {
+        let mut mean = [0.; 3];
+        for &c in fan {
+            let normal = normals[if from_vertices { m.corner_verts[c] as usize } else { c }];
+            for (sum, component) in mean.iter_mut().zip(normal) {
+                *sum += component;
+            }
+        }
+        let pair = encode(n, first, last, alpha, mean.map(|x| x / fan.len() as f32));
+        for &c in fan {
+            result[c] = pair;
+        }
+    })?;
+    Ok((result, sharp))
+}
+
+fn encode(n: Vec3, first: Vec3, last: Vec3, alpha: f32, custom: Vec3) -> [i16; 2] {
+    const LIMIT: f32 = 1. - 1e-4;
+    let a = dot(n, first);
+    let b = dot(n, last);
+    if custom == [0.; 3]
+        || sub(n, custom).iter().all(|x| x.abs() < 1e-4)
+        || a.abs() >= LIMIT
+        || b.abs() >= LIMIT
+        || alpha == 0.
+    {
+        return [0; 2];
+    }
+    let x = normalize(sub(first, n.map(|v| v * a)));
+    let y = [
+        n[1] * x[2] - n[2] * x[1],
+        n[2] * x[0] - n[0] * x[2],
+        n[0] * x[1] - n[1] * x[0],
+    ];
+    let end = normalize(sub(last, n.map(|v| v * b)));
+    let cos = dot(x, end);
+    let beta = if cos >= LIMIT {
+        TAU
+    } else if dot(y, end) < 0. {
+        TAU - corner_angle(cos)
+    } else {
+        corner_angle(cos)
+    };
+    let factor = |angle: f32, limit: f32| {
+        let v = if angle > limit { -(TAU - angle) / (TAU - limit) } else { angle / limit };
+        (v * 32767. + 0.5).floor() as i16
+    };
+    let alpha_dot = dot(n, custom);
+    let p = normalize(sub(custom, n.map(|v| v * alpha_dot)));
+    let beta_dot = dot(x, p);
+    [
+        factor(corner_angle(alpha_dot), alpha),
+        if beta_dot >= LIMIT { 0 } else {
+            let angle = corner_angle(beta_dot);
+            factor(if dot(p, y) < 0. { TAU - angle } else { angle }, beta)
+        },
+    ]
 }
 
 #[cfg(test)]

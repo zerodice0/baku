@@ -30,6 +30,13 @@ fn run(
 fn effective_bake_settings_are_checked_before_dispatch() {
     shared_engine(|engine| {
         engine.file_reset(64, 64, 1, 24).unwrap();
+        // file_reset leaves the scene empty; Blender's factory scene has a selected cube.
+        run(
+            engine,
+            &mut SessionState::new("bake-effective-settings"),
+            &mut BaConfig::default(),
+            "bpy.ops.mesh.primitive_cube_add();",
+        );
         // The default scene asks for an in-place image texture bake.
         render_bake::validate(engine, &json!({"type": "AO"})).unwrap();
 

@@ -433,7 +433,7 @@ fn builtin_macros_and_multi_format_assets_work_out_of_the_box() {
         "--param",
         "samples=4",
     ]);
-    assert_eq!(tt_rep["succeeded"], 1);
+    assert_eq!(tt_rep["succeeded"], 1, "{tt_rep}");
     let sheet_png = PathBuf::from(tt_rep["results"][0]["result"]["sheet_path"].as_str().unwrap());
     assert!(sheet_png.is_file());
     assert_eq!(&fs::read(&sheet_png).unwrap()[..8], b"\x89PNG\r\n\x1a\n");

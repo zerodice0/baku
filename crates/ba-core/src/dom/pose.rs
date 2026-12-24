@@ -1,9 +1,8 @@
 //! Armature poses as the scene evaluator solves them.
 
-use super::edit::{Edit, Key};
+use super::edit::Key;
 use super::{Handle, NativeEngine, Result, ShimError};
 use ba_anim::rig::Rig;
-use ba_blend::Blend;
 use glam::Mat4;
 
 const ARM_RESTPOS: i64 = 1;
@@ -37,6 +36,93 @@ const IDENTITY4: [f32; 16] = [
 ];
 
 impl NativeEngine {
+    /// Store the evaluated Child Of inverse (or clear it to identity).
+    pub fn constraint_child_of_inverse(&mut self, owner: Handle, constraint: Handle, clear: bool) -> Result<()> {
+        self.writable(constraint)?;
+        let value = self.value(constraint)?;
+        if value.ty() != "bConstraint" || value.int("type") != i64::from(ba_blend::pose::CHILD_OF) {
+            return Err(ShimError::invalid("expected a Child Of constraint"));
+        }
+        let index = self.constraints(owner)?.iter().position(|c| *c == constraint)
+            .ok_or_else(|| ShimError::invalid("constraint does not belong to its owner"))?;
+        let inverse = if clear {
+            Mat4::IDENTITY
+        } else {
+            let raw = self.value(owner)?;
+            let constraints = ba_blend::pose::constraints(raw).map_err(|err| {
+                ShimError::invalid(format!("invalid Child Of constraint: {err}"))
+            })?;
+            let path = self.file_path();
+            let dir = std::path::Path::new(&path).parent().unwrap_or_else(|| std::path::Path::new("."));
+            let frame = self.frame() as f32 + self.subframe();
+            crate::blend_bridge::rigs::child_of_inverse(
+                self.document(), dir, frame, owner.owner(), raw.ty() == "bPoseChannel", &constraints[index],
+            ).map_err(|err| ShimError::value(format!("{err:#}")))?
+        };
+        let cols = inverse.to_cols_array_2d();
+        let rows: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| cols[c][r]));
+        self.set_json(constraint, "inverse_matrix", serde_json::json!(rows))
+    }
+
+    /// Reorder constraints without replacing records or changing their names.
+    pub fn move_constraint(&mut self, owner: Handle, from: usize, to: usize) -> Result<()> {
+        self.writable(owner)?;
+        let list = self.constraints(owner)?;
+        if from >= list.len() || to >= list.len() {
+            return Err(ShimError::range("constraint index"));
+        }
+        if from == to {
+            return Ok(());
+        }
+        let mut ordered: Vec<_> = list.iter().map(|h| h.key).collect();
+        let moved = ordered.remove(from);
+        ordered.insert(to, moved);
+        self.edit(move |e| {
+            for h in list {
+                e.unlink(owner.key, "constraints", h.key)?;
+            }
+            for key in ordered {
+                e.push(owner.key, "constraints", key)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn constraint_targets_key(&self, constraint: Handle) -> Result<Key> {
+        let raw = self.value(constraint)?;
+        let data = raw.follow("data")
+            .filter(|data| raw.ty() == "bConstraint" && data.ty() == "bArmatureConstraint")
+            .ok_or_else(|| ShimError::invalid("expected an Armature constraint"))?;
+        Ok(Key::data(constraint.owner(), data.old()))
+    }
+
+    /// Append one target bone entry to an Armature constraint.
+    pub fn create_constraint_target(&mut self, constraint: Handle) -> Result<Handle> {
+        self.writable(constraint)?;
+        let data = self.constraint_targets_key(constraint)?;
+        let owner = constraint.owner();
+        let key = self.edit(move |e| {
+            let target = e.add(owner, "bConstraintTarget", 1)?;
+            e.floats(target, "weight", &[1.])?;
+            e.push(data, "targets", target)?;
+            Ok(target)
+        })?;
+        self.handle(key)
+    }
+
+    /// Delete one bone target from its Armature constraint.
+    pub fn remove_constraint_target(&mut self, constraint: Handle, target: Handle) -> Result<()> {
+        self.writable(constraint)?;
+        let data = self.constraint_targets_key(constraint)?;
+        if !self.collection_items(constraint, "targets")?.contains(&target) {
+            return Err(ShimError::missing("target is not on this constraint"));
+        }
+        self.edit(move |e| {
+            e.unlink(data, "targets", target.key)?;
+            e.delete(target.key)
+        })
+    }
+
     /// Ensure an armature Object owns a `bPose` whose `chanbase` matches its `bArmature`'s
     /// bones in depth-first order. Does not touch the document when the pose already matches.
     pub fn ensure_object_pose(&mut self, object: Handle) -> Result<Option<Handle>> {
@@ -195,6 +281,8 @@ impl NativeEngine {
                     e.floats(ch, "chan_mat", &IDENTITY4)?;
                     e.floats(ch, "pose_mat", &IDENTITY4)?;
                     e.floats(ch, "constinv", &IDENTITY4)?;
+                    e.floats(ch, "scale_in", &[1.;3])?;
+                    e.floats(ch, "scale_out", &[1.;3])?;
                     ch
                 };
                 let parent_old = parent_name
@@ -234,15 +322,20 @@ impl NativeEngine {
     /// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
     /// or space it does not know, a missing target, or a transform that is no number.
     pub fn evaluated_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
-        self.evaluated_bones(armature, false)
+        self.evaluated_bones(armature, self.frame() as f32 + self.subframe(), false)
+    }
+
+    /// Sample an armature without changing the scene's current frame.
+    pub fn evaluated_bone_matrices_at(&self, armature: Handle, frame: f32) -> Result<EvaluatedPose> {
+        self.evaluated_bones(armature, frame, false)
     }
 
     /// The same evaluated armature space, with the bones in their rest pose.
     pub fn evaluated_rest_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
-        self.evaluated_bones(armature, true)
+        self.evaluated_bones(armature, self.frame() as f32 + self.subframe(), true)
     }
 
-    fn evaluated_bones(&self, armature: Handle, at_rest: bool) -> Result<EvaluatedPose> {
+    fn evaluated_bones(&self, armature: Handle, frame: f32, at_rest: bool) -> Result<EvaluatedPose> {
         let object = self.value(armature)?;
         let data = object
             .follow("data")
@@ -258,31 +351,18 @@ impl NativeEngine {
         {
             return Err(unsolved(name, "another object has its name"));
         }
-        let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
-        // An object that was never posed has no pose record yet; the evaluator reads one,
-        // so it is given an empty one: every bone on its rest channel.
-        let staged;
-        let posed;
-        let file = if object.ptr("pose") == 0 {
-            let mut editor = Edit::new(file);
-            let pose = editor.add(object.old(), "bPose", 1)?;
-            editor.ptr(Key::id(object.old()), "pose", pose.old)?;
-            staged = editor.finish()?;
-            posed = Blend::parse(&staged).map_err(|error| unsolved(name, error))?;
-            &posed
-        } else {
-            file
-        };
         let rig =
             Rig::read(file, name, &[]).map_err(|error| unsolved(name, format!("{error:#}")))?;
-        let frame = rig
-            .evaluate(frame)
+        let frame = crate::blend_bridge::rigs::evaluate_rig(file, &rig, object.old(), frame)
             .map_err(|error| unsolved(name, format!("{error:#}")))?;
+        let rest = at_rest || data.int("flag") & ARM_RESTPOS != 0;
+        if !rest && let Some(warning) = frame.warnings.iter().find(|w| w.starts_with("using the saved pose:")) {
+            return Err(unsolved(name, warning));
+        }
         let bones = &rig.pose().armature().bones;
         if bones.len() != frame.bones.len() {
             return Err(unsolved(name, "the evaluator returned another bone count"));
         }
-        let rest = at_rest || data.int("flag") & ARM_RESTPOS != 0;
         Ok(EvaluatedPose {
             world: frame.world,
             bones: bones
@@ -316,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unposed_rig_is_at_rest() -> Result<()> {
+    fn parity_animation_unposed_rig_is_at_rest() -> Result<()> {
         let (engine, object) = rig()?;
         let before = engine.document().as_bytes().to_vec();
         let pose = engine.evaluated_bone_matrices(object)?;
@@ -342,6 +422,102 @@ mod tests {
                 .truncate()
                 .abs_diff_eq(glam::Vec3::Z, 1e-6)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parity_animation_child_of_inverse_persists_for_a_muted_pose_bone() -> Result<()> {
+        use serde_json::json;
+        let (mut engine, object) = rig()?;
+        let pose = engine.ensure_object_pose(object)?.unwrap();
+        let bone = engine.collection_items(pose, "bones")?[0];
+        let target = engine.create_object("Parent", None)?;
+        engine.set_json(target, "location", json!([3., 0., 0.]))?;
+        engine.set_json(bone, "location", json!([2., 0., 0.]))?;
+        let c = engine.create_constraint(bone, "CHILD_OF", "Parenting")?;
+        engine.set_ptr(c, "target", Some(target))?;
+        engine.set_json(c, "mute", json!(true))?;
+        engine.constraint_child_of_inverse(bone, c, false)?;
+        engine.set_json(c, "mute", json!(false))?;
+        let bytes = engine.document().as_bytes().to_vec();
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let object = engine.find(crate::dom::Kind::Object, "Rig")?;
+        let bone = engine.collection_items(engine.ptr(object, "pose")?.unwrap(), "bones")?[0];
+        let c = engine.constraints(bone)?[0];
+        let x = |engine: &NativeEngine| -> Result<f32> {
+            Ok(engine.evaluated_bone_matrices(object)?.bones[0].matrix.w_axis.x)
+        };
+        assert!((x(&engine)? - 2.).abs() < 1e-6);
+        let target = engine.find(crate::dom::Kind::Object, "Parent")?;
+        engine.set_json(target, "location", json!([4., 0., 0.]))?;
+        assert!((x(&engine)? - 3.).abs() < 1e-6);
+        engine.constraint_child_of_inverse(bone, c, true)?;
+        assert!((x(&engine)? - 6.).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn parity_animation_moving_shrinkwrap_pose_round_trip() -> Result<()> {
+        use serde_json::json;
+        let mut engine = NativeEngine::new()?;
+        let armature = engine.create(Kind::Armature, "Rig")?;
+        let object = engine.create_object("Rig", Some(armature))?;
+        engine.create_bone(armature, "Root", [0., 0., 0.], [0., 1., 0.], None)?;
+        let pose = engine.ensure_object_pose(object)?.unwrap();
+        let bone = engine.collection_items(pose, "bones")?[0];
+        engine.set_json(bone, "location", json!([0.2, 0.3, 1.2]))?;
+        engine.mesh_upload("Plane", &[-5., -5., 0., 5., -5., 0., 5., 5., 0., -5., 5., 0.],
+            &[0, 1, 2, 3], &[4], false)?;
+        let plane = engine.find(Kind::Object, "Plane")?;
+        engine.keyframes_insert(plane, "location", &[(1., vec![0., 0., 0.2]), (19., vec![0., 0., 0.8])])?;
+        let c = engine.create_constraint(bone, "SHRINKWRAP", "Surface")?;
+        engine.set_ptr(c, "target", Some(plane))?;
+        engine.set_json(c, "distance", json!(0.11))?;
+        engine.keyframes_insert(c, "influence", &[(1., vec![0.45]), (19., vec![0.9])])?;
+        engine.frame_set(10)?;
+        let bytes = engine.document().as_bytes().to_vec();
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let object = engine.find(Kind::Object, "Rig")?;
+        let pose = engine.ptr(object, "pose")?.unwrap();
+        let bone = engine.collection_items(pose, "bones")?[0];
+        let c = engine.constraints(bone)?[0];
+        // Blender 5.3.1, with the same keyed plane and constraint influence.
+        for (frame, z) in [(5, 0.783_833_44), (10, 0.801_750_06), (15, 0.861_333_37)] {
+            engine.frame_set(frame)?;
+            for (mute, expected_z) in [(false, z), (true, 1.2)] {
+                engine.set_json(c, "mute", json!(mute))?;
+                let m = engine.evaluated_bone_matrices(object)?.bones[0].matrix;
+                assert!(m.abs_diff_eq(Mat4::from_translation(glam::Vec3::new(0.2, 0.3, expected_z)), 2e-5),
+                    "{frame}, mute={mute}: {m:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parity_animation_constraint_target_round_trip() -> Result<()> {
+        use serde_json::json;
+        let (mut engine, rig) = rig()?;
+        let owner = engine.create_object("Owner", None)?;
+        let first = engine.create_constraint(owner, "LIMIT_SCALE", "Limit")?;
+        let armature = engine.create_constraint(owner, "ARMATURE", "Weighted")?;
+        let target = engine.create_constraint_target(armature)?;
+        engine.set_ptr(target, "target", Some(rig))?;
+        engine.set_str(target, "subtarget", "Tip")?;
+        engine.set_json(target, "weight", json!(0.375))?;
+        engine.move_constraint(owner, 1, 0)?;
+        assert_eq!(engine.constraints(owner)?, [armature, first]);
+        let bytes = engine.document().as_bytes().to_vec();
+        let mut reloaded = NativeEngine::from_bytes(&bytes)?;
+        let owner = reloaded.find(Kind::Object, "Owner")?;
+        let constraints = reloaded.constraints(owner)?;
+        let target = reloaded.collection_items(constraints[0], "targets")?[0];
+        assert_eq!(reloaded.get_json(target, "weight")?, json!(0.375));
+        assert_eq!(reloaded.get_json(target, "subtarget")?, json!("Tip"));
+        assert_eq!(reloaded.ptr(target, "target")?, Some(reloaded.find(Kind::Object, "Rig")?));
+        reloaded.remove_constraint(owner, constraints[0])?;
+        assert!(reloaded.value(target).is_err());
+        assert_eq!(reloaded.constraint_kind(reloaded.constraints(owner)?[0])?, "LIMIT_SCALE");
         Ok(())
     }
 

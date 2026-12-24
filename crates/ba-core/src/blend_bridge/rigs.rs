@@ -2,7 +2,7 @@
 //! the saved sample. The CPU backend avoids a GPU context and readback for
 //! an import whose result must immediately be available to the BSG1 writer.
 use anyhow::{Context, Result, ensure};
-use ba_anim::rig::Rig;
+use ba_anim::{constraints::rig_constraints::GeometryRequest, rig::Rig};
 use ba_blend::{
     Blend,
     library::resolve_file_libraries,
@@ -12,6 +12,7 @@ use ba_blend::{
 use ba_geonodes_gpu::{AnimatedRig, Armature, Engine, Mesh as Cage, Topology};
 use glam::{Mat4, Vec3};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
@@ -19,6 +20,9 @@ use std::{
 pub(super) struct Pose {
     pub world: Mat4,
     pub bones: HashMap<String, (Mat4, f32)>,
+    pub rest: HashMap<String, Mat4>,
+    pub local: HashMap<String, Mat4>,
+    pub special_bones: HashMap<String, (bool, bool)>,
 }
 
 #[derive(Default)]
@@ -28,6 +32,61 @@ pub(super) struct Sample {
     pub linked: BTreeMap<u64, Mesh>,
     pub cache_meshes: HashMap<u64, super::eval::cache_geometry::StagedCache>,
     pub cache_warnings: Vec<String>,
+}
+
+pub(crate) use super::constraints::child_of_inverse;
+
+pub(crate) fn evaluate_rig(file: &Blend<'_>, rig: &Rig, old: u64, frame: f32) -> Result<ba_anim::rig::Frame> {
+    let world = |old| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m));
+    evaluate_rig_in(file, rig, old, frame, &world, &HashMap::new())
+}
+
+fn evaluate_rig_in(
+    file: &Blend<'_>,
+    rig: &Rig,
+    old: u64,
+    frame: f32,
+    world: &impl Fn(u64) -> Option<Mat4>,
+    poses: &HashMap<u64, Pose>,
+) -> Result<ba_anim::rig::Frame> {
+    let transforms = OnceCell::new();
+    rig.evaluate_pose_with_geometry(frame, &[], Some(&|request| {
+        use super::eval::shrinkwrap_geometry as mesh;
+        match request {
+            GeometryRequest::ObjectWorld { object } => {
+                let (scene, invalid) = transforms.get_or_init(|| {
+                    let mut objects: Vec<_> = file.objects().collect();
+                    let controls = super::animation::sample(file, &mut objects, frame);
+                    let id = |old: u64| u128::from(old).to_le_bytes();
+                    let mut scene = ba_scene_graph::Scene {
+                        frame: frame.floor() as i32,
+                        subframe: frame - frame.floor(),
+                        ..Default::default()
+                    };
+                    for object in objects {
+                        let mut entity = ba_scene_graph::Entity::new(id(object.old));
+                        entity.transform = super::world_transform(&object);
+                        scene.entities.insert(id(object.old), entity);
+                    }
+                    let invalid = super::constraints::solve(file, Path::new("."), &mut scene, poses, &controls,
+                        &id, &mut Vec::new());
+                    (scene, invalid)
+                });
+                ensure!(!invalid.contains(&object), "unresolved or cyclic constrained rig object");
+                scene.entities.get(&u128::from(object).to_le_bytes())
+                    .map(|entity| super::matrix(entity.transform))
+                    .context("missing constrained rig object")
+            }
+            GeometryRequest::Surface { object, settings, owner, world: target } => {
+                let world = |old| if old == object { Some(target) } else { world(old) };
+                mesh::constraint_on_mesh(settings, owner, target, mesh::constraint_mesh(file, object, frame, Some(old), &world, poses)?)
+            }
+            GeometryRequest::VertexGroup { object, name, world: target } => {
+                let world = |old| if old == object { Some(target) } else { world(old) };
+                mesh::vertex_group(mesh::constraint_mesh(file, object, frame, Some(old), &world, poses)?, name, target)
+            }
+        }
+    }))
 }
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
@@ -52,6 +111,16 @@ pub(super) fn evaluate_pose(
     objects: &[Object],
     frame: f32,
 ) -> Sample {
+    evaluate_pose_with_targets(file, dir, objects, frame, std::iter::empty())
+}
+
+pub(super) fn evaluate_pose_with_targets(
+    file: &Blend<'_>,
+    dir: &Path,
+    objects: &[Object],
+    frame: f32,
+    extra_targets: impl Iterator<Item = u64>,
+) -> Sample {
     let mut sample = Sample::default();
     super::eval::nonmesh::collect(file, objects, &mut sample.linked);
     for mesh in sample.linked.values_mut() {
@@ -63,7 +132,8 @@ pub(super) fn evaluate_pose(
             super::eval::cap_geometry::split(mesh);
         }
     }
-    let mut groups = BTreeMap::<u64, Vec<&Object>>::new();
+    let mut groups: BTreeMap<u64, Vec<&Object>> =
+        extra_targets.filter(|&old| old != 0).map(|old| (old, Vec::new())).collect();
     for o in objects {
         // A rig can drive an entire hierarchy via a bone target on an
         // object constraint, without having any skin or parent binding.
@@ -71,11 +141,21 @@ pub(super) fn evaluate_pose(
             && v.ptr("constraints.first") != 0
         {
             for constraint in v.list("constraints") {
-                if let Some(data) = constraint.follow("data")
-                    && !data.string("subtarget").is_empty()
-                    && data.ptr("tar") != 0
-                {
-                    groups.entry(data.ptr("tar")).or_default();
+                if constraint.int("flag") & (4 | 512) != 0 {
+                    continue;
+                }
+                if !constraint.string("space_subtarget").is_empty() {
+                    groups.entry(constraint.ptr("space_object")).or_default();
+                }
+                if let Some(data) = constraint.follow("data") {
+                    if !data.string("subtarget").is_empty() && data.ptr("tar") != 0 {
+                        groups.entry(data.ptr("tar")).or_default();
+                    }
+                    if data.ty() == "bArmatureConstraint" {
+                        for target in data.list("targets").filter(|t| t.float("weight") > 0.) {
+                            groups.entry(target.ptr("tar")).or_default();
+                        }
+                    }
                 }
             }
         }
@@ -174,22 +254,36 @@ pub(super) fn evaluate_pose(
                 remaining = left;
                 Some(rig)
             });
-        let Some(rig) = skinned.or_else(|| bind(&[]).ok()) else {
-            continue;
+        let result = skinned.map_or_else(|| bind(&[]), Ok).and_then(|rig| {
+            let mut player = AnimatedRig::prepare(&engine, rig)?;
+            let world = |old| by_old.get(&old).map(|o| Mat4::from_cols_array_2d(&o.matrix_world));
+            let pose = evaluate_rig_in(file, player.rig(), arm.old, frame, &world, &sample.poses)?;
+            let (pose, meshes) = player.deform(pose)?;
+            Ok((player, pose, meshes))
+        });
+        let (player, pose, meshes) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                sample.cache_warnings.push(format!(
+                    "Object '{}': armature pose skipped: {error:#}", arm.name
+                ));
+                continue;
+            }
         };
-        let Ok(mut player) = AnimatedRig::prepare(&engine, rig) else {
-            continue;
-        };
-        let Ok((pose, meshes)) = player.evaluate(frame) else {
-            continue;
-        };
-        let bones = player
-            .rig()
-            .pose()
-            .armature()
-            .bones
-            .iter()
-            .zip(pose.bones)
+        sample.cache_warnings.extend(pose.warnings.into_iter().map(|warning| {
+            format!("Object '{}': {warning}", arm.name)
+        }));
+        let armature = player.rig().pose().armature();
+        let rest = armature.bones.iter().map(|b| (b.name.clone(), Mat4::from_cols_array_2d(&b.rest))).collect();
+        let local = armature.bones.iter().enumerate().filter_map(|(i, b)| {
+            player.rig().pose().bone_local(i, &pose.bones, pose.bones[i])
+                .ok().map(|m| (b.name.clone(), m))
+        }).collect();
+        let special_bones = armature.bones.iter().filter_map(|b| {
+            let (bendy, envelope) = (b.segments > 1, b.flag & (1 << 11) != 0);
+            (bendy || envelope).then(|| (b.name.clone(), (bendy, envelope)))
+        }).collect();
+        let bones = armature.bones.iter().zip(pose.bones)
             .map(|(b, m)| (b.name.clone(), (m, b.length)))
             .collect();
         sample.poses.insert(
@@ -197,6 +291,9 @@ pub(super) fn evaluate_pose(
             Pose {
                 world: pose.world,
                 bones,
+                rest,
+                local,
+                special_bones,
             },
         );
         for (user, mesh) in users.iter().zip(meshes) {
@@ -375,7 +472,9 @@ pub(super) fn skin_generated(
     };
     let positions: Vec<Vec3> = input_coords.iter().map(|&p| Vec3::from(p)).collect();
     let weights = rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?;
-    let pose = rig.evaluate(frame)?;
+    let world = |old| nodes.worlds.get(&old).copied()
+        .or_else(|| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m)));
+    let pose = evaluate_rig_in(file, &rig, arm.old, frame, &world, nodes.poses)?;
     let space = pose.skins.first().context("missing skin frame")?;
     let (to_armature, to_mesh) = if let (Some(&obj_w), Some(&arm_w)) =
         (nodes.worlds.get(&object.old), nodes.worlds.get(&arm.old))

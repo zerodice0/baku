@@ -192,7 +192,11 @@ fn frame_rows(
         .values()
         .map(|(record, info)| row(engine, *record, info, include_bones))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"frame": frame_json(frame), "objects": objects}))
+    let mut out = json!({"frame": frame_json(frame), "objects": objects});
+    if !engine.warnings().is_empty() {
+        out["warnings"] = json!(engine.warnings());
+    }
+    Ok(out)
 }
 
 /// Evaluated transforms, world bounds and custom properties of the named objects (none:

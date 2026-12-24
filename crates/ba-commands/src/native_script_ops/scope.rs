@@ -21,6 +21,7 @@ pub(super) struct Refs {
     records: HashMap<Handle, u32>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
+    pub(super) record_names: HashMap<Handle, String>,
     fixed: [Option<u32>; 3],
 }
 
@@ -44,7 +45,7 @@ impl Refs {
     }
 
     pub(super) fn get(&self, id: f64) -> Result<RnaRef, ShimError> {
-        if !id.is_finite() || id.fract() != 0. || id < 0. {
+        if !id.is_finite() || id.fract() != 0. || !(0.0..=f64::from(u32::MAX)).contains(&id) {
             return Err(ShimError::invalid("invalid data handle"));
         }
         self.list
@@ -116,8 +117,11 @@ pub(super) struct Run<'a> {
     pub(super) policy: Policy,
     pub(super) jail: Arc<Jail>,
     pub(super) refs: Refs,
+    pub(super) apidata_mains: super::rna::apidata::TempMains,
+    pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
     pub(super) stats: Stats,
     pub(super) warnings: Vec<String>,
+    pub(super) save_problems: Option<Value>,
     pub(super) files: Vec<String>,
     pub(super) previews: Vec<String>,
     /// The run wrote the document, or called something that may have: a failed run puts the
@@ -140,9 +144,8 @@ pub(super) struct Run<'a> {
     /// The properties (and elements, -1 for all of one) the program wrote since the frame last
     /// changed: each reads back as written, not as animated.
     pub(super) held: HashSet<(Handle, String, i32)>,
-    /// What the engine noted as a write over an F-curve when it was the host that settled a
-    /// property on its animated value: not a write to warn the program about.
-    pub(super) flushed: HashMap<(Handle, String), Vec<Value>>,
+    // Authored Action edits do not change the evaluated curves before the graph consumes their tag.
+    pub(super) pending_actions: HashMap<u64, (ba_core::dom::Checkpoint, bool)>,
     /// The document at the last clean baseline (run start or non-copy save/open/reset).
     pub(super) clean: ba_core::dom::Checkpoint,
     /// Per-object mode set via `bpy.ops.object.mode_set` during this run (default `"OBJECT"`).

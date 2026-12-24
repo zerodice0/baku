@@ -8,10 +8,12 @@ pub mod gpu_hook;
 pub mod hair;
 pub(crate) mod registry;
 pub mod rigid;
+mod particles;
 pub(crate) mod scene;
 #[cfg(test)]
 mod sdna;
 pub mod softbody;
+pub(crate) mod simzone;
 pub(crate) mod xform;
 
 pub use ba_core::dom::{Handle, Kind, NativeEngine, ResetSpec};

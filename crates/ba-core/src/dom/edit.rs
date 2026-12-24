@@ -76,8 +76,7 @@ pub(super) struct EditFinish {
     pub changed_keys: Vec<Key>,
     pub ops: Vec<CacheOp>,
     pub next_addr: u64,
-    /// Whether this edit only touches records whose evaluation can be deferred
-    /// cheaply (objects, collection membership and view-layer bases).
+    /// Whether this edit can leave scene lowering to the next evaluated read.
     pub lazy_safe: bool,
 }
 
@@ -237,9 +236,21 @@ impl<'a> Edit<'a> {
         self.insert(Some(owner), *b"DATA", sdna, count, len)
     }
 
+    pub(super) fn raw_zeroed(&mut self, owner: u64, len: usize) -> Result<Key> {
+        let len = len.checked_next_multiple_of(4).ok_or_else(|| ShimError::range("block size overflow"))?;
+        self.insert(Some(owner), *b"DATA", 0, 1, len)
+    }
+
     pub fn raw(&mut self, owner: u64, bytes: &[u8]) -> Result<Key> {
-        let key = self.insert(Some(owner), *b"DATA", 0, 1, bytes.len().next_multiple_of(4))?;
+        let key = self.raw_zeroed(owner, bytes.len())?;
         self.bytes_mut(key)?[..bytes.len()].copy_from_slice(bytes);
+        Ok(key)
+    }
+
+    /// Store an owned, NUL-terminated SDNA string without an intermediate copy.
+    pub(super) fn c_string(&mut self, owner: u64, text: &str) -> Result<Key> {
+        let key = self.insert(Some(owner), *b"DATA", 0, 1, (text.len() + 1).next_multiple_of(4))?;
+        self.bytes_mut(key)?[..text.len()].copy_from_slice(text.as_bytes());
         Ok(key)
     }
 
@@ -687,76 +698,42 @@ impl<'a> Edit<'a> {
         let deleted: Vec<Key> = self.deleted.iter().copied().collect();
         let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
         let lazy_safe = {
-            let allowed_added = |ty: &str| {
-                matches!(
-                    ty,
-                    "Object"
-                        | "Mesh"
-                        | "Attribute"
-                        | "AttributeArray"
-                        | "Collection"
-                        | "CollectionObject"
-                        | "Base"
-                        | "ViewLayer"
-                )
+            // Ordinary scene authoring writes SDNA, not an evaluated graph. In
+            // particular, parent/transform edits, collection child links, camera
+            // and light edits, and ID properties should batch like mesh edits.
+            let authoring_id = |ty: &str| {
+                matches!(ty, "Object" | "Mesh" | "Collection" | "Scene" | "Camera" | "Lamp" | "Material")
             };
-            let allowed_existing = |ty: &str| {
-                matches!(
-                    ty,
-                    "Mesh"
-                        | "Attribute"
-                        | "AttributeArray"
-                        | "Collection"
-                        | "CollectionObject"
-                        | "Base"
-                        | "ViewLayer"
-                )
+            let block_at = |key: Key| {
+                self.added_blocks.get(&key).or_else(|| {
+                    if key.data {
+                        self.file.get(key.owner)?.block(key.old)
+                    } else {
+                        self.file.block(key.old)
+                    }
+                })
             };
-            let owner_is_mesh = |owner: u64| {
-                self.added_blocks
-                    .get(&Key::id(owner))
-                    .and_then(|b| self.file.dna().structure(b.sdna))
-                    .is_some_and(|s| s.name == "Mesh")
-                    || self.file.get(owner).is_some_and(|v| v.ty() == "Mesh")
-            };
-            let mut safe = true;
-            let mut check = |key: Key| {
-                if !safe {
-                    return;
+            let allowed = |&key: &Key| {
+                let Some(block) = block_at(key) else {
+                    return false;
+                };
+                if key.data && block.sdna == 0 {
+                    // Raw payloads, such as mesh attributes and ID properties.
+                    return block_at(Key::id(key.owner))
+                        .and_then(|b| self.file.dna().structure(b.sdna))
+                        .is_some_and(|s| authoring_id(&s.name));
                 }
-                if let Some(block) = self.added_blocks.get(&key) {
-                    if key.data && block.sdna == 0 && owner_is_mesh(key.owner) {
-                        return;
-                    }
-                    let ty = self
-                        .file
-                        .dna()
-                        .structure(block.sdna)
-                        .map(|s| s.name.as_str());
-                    if !ty.is_some_and(allowed_added) {
-                        safe = false;
-                    }
-                } else if let Ok(value) = key.value(self.file) {
-                    if !allowed_existing(value.ty()) {
-                        safe = false;
-                    }
-                } else if key.data
-                    && owner_is_mesh(key.owner)
-                    && self
-                        .file
-                        .get(key.owner)
-                        .and_then(|id| id.block(key.old))
-                        .is_some_and(|b| b.sdna == 0)
-                {
-                    // Raw mesh attribute payload block being updated or deleted.
-                } else {
-                    safe = false;
-                }
+                self.file.dna().structure(block.sdna).is_some_and(|s| {
+                    authoring_id(&s.name)
+                        || s.name.ends_with("ModifierData")
+                        || matches!(
+                            s.name.as_str(),
+                            "Attribute" | "AttributeArray" | "CollectionObject" | "CollectionChild"
+                                | "IDProperty" | "Base" | "ViewLayer" | "LayerCollection"
+                        )
+                })
             };
-            for &key in added.iter().chain(deleted.iter()).chain(changed_keys.iter()) {
-                check(key);
-            }
-            safe
+            added.iter().chain(deleted.iter()).chain(changed_keys.iter()).all(allowed)
         };
         let ops = self.ops.clone();
         Ok(EditFinish {
@@ -775,7 +752,7 @@ impl<'a> Edit<'a> {
     }
 }
 
-fn write_uint(e: Endian, dst: &mut [u8], value: u64) -> Result<()> {
+pub(super) fn write_uint(e: Endian, dst: &mut [u8], value: u64) -> Result<()> {
     if dst.len() > 8 || (dst.len() < 8 && value >= (1u64 << (8 * dst.len()))) {
         return Err(ShimError::range("value does not fit field"));
     }

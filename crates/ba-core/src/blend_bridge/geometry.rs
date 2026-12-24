@@ -14,7 +14,7 @@ use ba_scene_graph::{Id, Mesh as SceneMesh, MeshView};
 use std::collections::{HashMap, hash_map::Entry};
 
 #[path = "corner_tris.rs"]
-pub(super) mod corner_tris;
+pub(crate) mod corner_tris;
 
 // A face whose ear clipping runs out of work keeps the bounded fallback and
 // clears `exact`. So does the rest of the mesh after it: a mesh pays for

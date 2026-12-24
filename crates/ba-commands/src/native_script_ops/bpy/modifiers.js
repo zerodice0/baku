@@ -1,0 +1,48 @@
+/* Object modifier RNA members and collections. */
+function __modifiersMembers(p, type) {
+  if (type !== "Modifier") return;
+  __member(p, "use_pin_to_last",
+    function () { return __host.modpin(__unwrap(this)); },
+    function (pinned) { __host.modpin(__unwrap(this), pinned); });
+  __member(p, "vertex_indices_set", function () {
+    if (this.type !== "HOOK") return undefined;
+    return indices => __host.hookindices(__unwrap(this), Array.from(indices));
+  });
+  __member(p, "projectors", function () {
+    if (this.type !== "UV_PROJECT") return undefined;
+    const h = __unwrap(this), length = () => this.projector_count;
+    const at = i => {
+      const slot = {};
+      __member(slot, "object", () => __wrap(__host.uvprojector(h, i)),
+        target => __host.uvprojector(h, i, target === null ? null : __unwrap(target)));
+      return slot;
+    };
+    const items = {};
+    __member(items, "length", length);
+    __method(items, "values", () => Array.from({ length: length() }, (_, i) => at(i)));
+    __method(items, Symbol.iterator, function* () { for (let i = 0; i < length(); i++) yield at(i); });
+    return __indexed_view(items, length, at);
+  });
+}
+
+function __modifiersCollection(p, info) {
+  if (info.owner !== "Object" || info.of !== "modifiers") return;
+  __method(p, "new", function (name, type) {
+    if (name !== null && typeof name === "object") {
+      for (const k of Object.keys(name)) if (k !== "name" && k !== "type") {
+        throw __err(TypeError, "ObjectModifiers.new(): unexpected argument '" + k + "'", "RNA_CALL");
+      }
+      type = name.type;
+      name = name.name;
+    }
+    for (const [param, value] of [["name",name],["type",type]]) {
+      if (value === undefined) throw __err(TypeError, "ObjectModifiers.new(): required parameter '" + param + "' missing", "RNA_CALL");
+      if (typeof value !== "string") throw __err(TypeError, "ObjectModifiers.new(): '" + param + "' expects a string", "RNA_TYPE");
+    }
+    return __wrap(__host.make(this.__h, name, type));
+  });
+  __method(p, "move", function (from, to) { __host.modmove(this.__h, from, to); });
+  __member(p, "active",
+    function () { return __wrap(__host.modactive(this.__h)); },
+    function (modifier) { __host.modactive(this.__h, modifier === null ? null : __unwrap(modifier)); });
+}

@@ -2,7 +2,21 @@ use super::*;
 
 impl Mesh {
     pub(super) fn subdivide(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
+        self.subdivide_directed(op,ids,None)
+    }
+
+    pub(super) fn subdivide_directed(&mut self, op: &Value, ids: &BTreeSet<usize>, directions: Option<&BTreeMap<Edge,Edge>>) -> Result<()> {
         let n = count(op, "cuts", 1, 64)? + 1;
+        let slide = number(op,"slide",0.);
+        ensure!(slide.is_finite() && (-1. ..=1.).contains(&slide),"invalid edge slide fraction");
+        ensure!(slide==0. || (n==2 && directions.is_some()),"edge slide currently requires one cut");
+        let factor = |a,b,j| {
+            let t=j as f32/n as f32;
+            if slide==0. { return t; }
+            if directions.and_then(|row| row.get(&key(a,b))).is_some_and(|&e| e==[a,b]) {
+                t+slide*0.5
+            } else { t-slide*0.5 }
+        };
         let start = self.positions.len();
         ensure!(
             start + (n - 1) * ids.len() <= LIMIT,
@@ -16,7 +30,7 @@ impl Mesh {
             }
             let mut chain = vec![a];
             for j in 1..n {
-                let t = j as f32 / n as f32;
+                let t = factor(a,b,j);
                 let p = self.positions[a].lerp(self.positions[b], t);
                 chain.push(self.add_lerp(a, b, t, p));
             }
@@ -47,7 +61,7 @@ impl Mesh {
         {
             let mut ring = vec![];
             let mut ring_ca: Vec<Vec<attrs::AttrElem>> = vec![];
-            let mut cut = 0;
+            let mut cuts = Vec::new();
             let sides = f.corners.len();
             for ci in 0..sides {
                 let ni = (ci + 1) % sides;
@@ -56,9 +70,9 @@ impl Mesh {
                 ring.push(a);
                 ring_ca.push(c_attrs[ci].clone());
                 if let Some(chain) = splits.get(&key(a.vertex, b.vertex)) {
-                    cut += 1;
+                    cuts.push((ci, ring.len() - 1));
                     for j in 1..n {
-                        let t = j as f32 / n as f32;
+                        let t = factor(a.vertex,b.vertex,j);
                         let vertex = chain[if a.vertex < b.vertex { j } else { n - j }];
                         ring.push(Corner {
                             vertex,
@@ -68,15 +82,30 @@ impl Mesh {
                     }
                 }
             }
+            let cut = cuts.len();
             if cut == 0 {
                 self.faces.push(f);
                 self.attrs.push_face(&f_attr, &c_attrs);
+            } else if sides == 4 && cut == 2 && cuts[1].0 - cuts[0].0 == 2 {
+                ensure!(self.faces.len() + n <= LIMIT, "strip budget exceeded");
+                let first = cuts[0].1;
+                let second = cuts[1].1;
+                for j in 0..n {
+                    let indices = [first+j, first+j+1, (second+n-j-1)%ring.len(), (second+n-j)%ring.len()];
+                    self.faces.push(f.child(indices.map(|k| ring[k])));
+                    self.attrs.push_face(&f_attr,&indices.map(|k| ring_ca[k].clone()));
+                }
             } else if cut == sides && sides <= 4 && flag(op, "use_grid_fill", true) {
                 ensure!(
                     self.positions.len() + n * n <= LIMIT && self.faces.len() + n * n <= LIMIT,
                     "grid budget exceeded"
                 );
                 self.grid(&f, &f_attr, &ring, &ring_ca, n);
+            } else if flag(op, "ring_only", false)
+                || (cut == 1 && flag(op, "keep_single_edge_face", false))
+            {
+                self.faces.push(f.child(ring));
+                self.attrs.push_face(&f_attr, &ring_ca);
             } else {
                 ensure!(
                     self.faces.len() + ring.len() <= LIMIT,

@@ -10,6 +10,10 @@ use ba_blend::{Blend, Value};
 use ba_scene_graph::Snapshot;
 use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+mod image_health;
+pub use image_health::MissingImage;
 
 const MAX_LIST: usize = 4096;
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
@@ -741,10 +745,11 @@ fn drivers_json(_file: &Blend<'_>, id: Option<Value<'_>>, source: &str) -> Vec<J
         };
         let data_path = curve.string("rna_path").to_owned();
         let expression = driver.string("expression").to_owned();
-        let simple = !expression.is_empty()
-            && expression
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_. +-*/(),".contains(&b));
+        let vars: Vec<_> = driver.list("variables").map(|var| var.string("name").to_owned()).collect();
+        let scripted = driver.int("type") == 1;
+        let simple = scripted && super::drivers::driver_expression_is_simple(&expression, &vars);
+        let self_owner = (driver.int("flag") & (1 << 6) != 0).then_some(id);
+        let supported = !scripted || ba_anim::driver::supports_expression(&expression, &vars, self_owner);
         let invalid = (driver.int("flag") & 2) != 0;
         let rna_path = if id_name.is_empty() {
             String::new()
@@ -758,7 +763,7 @@ fn drivers_json(_file: &Blend<'_>, id: Option<Value<'_>>, source: &str) -> Vec<J
             "rna_path": rna_path,
             "expression": expression,
             "is_simple_expression": simple,
-            "is_valid": !invalid,
+            "is_valid": !invalid && supported,
             "variables": driver_variables_json(driver),
         }));
     }
@@ -1227,7 +1232,7 @@ fn scene_full_value(engine: &NativeEngine, include_bounds: bool) -> Result<Json>
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
-    let eval_file = engine.doc.evaluated().blend();
+    let eval_file = engine.doc.evaluation()?.evaluated().blend();
     let rows = full_object_rows(file, eval_file, &snapshot, include_bounds);
     let materials: Vec<Json> = file.materials().map(|m| Json::String(m.name)).collect();
     let camera = name_of_old(file, scene.ptr("camera"))
@@ -1401,12 +1406,15 @@ fn object_detail_value(
         None => engine.snapshot(),
     };
     let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
-    let eval_file = evaluate.then(|| {
-        transient.as_ref().map_or_else(
-            || engine.doc.evaluated().blend(),
-            |doc| doc.evaluated().blend(),
-        )
-    });
+    let eval_file = if evaluate {
+        let doc = match &transient {
+            Some(doc) => doc,
+            None => engine.doc.evaluation()?,
+        };
+        Some(doc.evaluated().blend())
+    } else {
+        None
+    };
     let mut transform = if let Some(eval_file) = eval_file {
         let mut evaluated = eval_file
             .object(object.old)
@@ -1920,7 +1928,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         out.insert("actions".into(), Json::Array(actions));
     }
 
-    let eval_file = engine.doc.evaluated().blend();
+    let eval_file = engine.doc.evaluation()?.evaluated().blend();
     let cameras: HashMap<u64, Camera> =
         eval_file.cameras().map(|c| (c.old, c)).collect();
     let lights: HashMap<u64, Light> = file.lights().map(|l| (l.old, l)).collect();
@@ -2103,7 +2111,7 @@ impl NativeEngine {
 
     pub fn inspect_objects(&self, include_bounds: bool) -> Result<Vec<Json>> {
         let file = self.document();
-        let eval_file = self.doc.evaluated().blend();
+        let eval_file = self.doc.evaluation()?.evaluated().blend();
         let snapshot = self.snapshot();
         Ok(full_object_rows(file, eval_file, &snapshot, include_bounds))
     }
@@ -2119,6 +2127,13 @@ impl NativeEngine {
         evaluate: bool,
     ) -> Result<Json> {
         object_detail_value(self, name, evaluate, frame)
+    }
+
+    pub fn missing_images(&self, limit: usize) -> Vec<MissingImage<'_>> {
+        let path = self.file_path();
+        let folder = (!path.is_empty()).then(|| Path::new(&path).parent()).flatten();
+        self.document().ids("IM").filter_map(|image| image_health::missing(image, folder))
+            .take(if limit == 0 { usize::MAX } else { limit }).collect()
     }
 
     pub fn inspect_op_json(&self, op: &str, payload: &str) -> Result<String> {
@@ -2151,6 +2166,13 @@ impl NativeEngine {
                 object_detail_value(self, name, evaluate, frame)?
             }
             "validate_facts" => validate_facts_value(self)?,
+            "health_facts" => {
+                let limit = payload["limit"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                let missing_images: Vec<_> = self.missing_images(limit).into_iter().map(|entry| {
+                    json!({"name":entry.name, "path":entry.path, "reason":entry.reason})
+                }).collect();
+                json!({"missing_images": missing_images})
+            }
             "depsgraph_state" => json!({"evaluated": true}),
             _ => {
                 return Err(ShimError::unsupported(format!("Unknown inspect op: {op}")));

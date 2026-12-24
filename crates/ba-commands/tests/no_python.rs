@@ -216,7 +216,7 @@ fn the_operators_baku_needs_are_native() {
 /// A .blend carrying a registered text block and a Python driver, both
 /// writing markers: nothing runs when session.open loads it, when wm.open_mainfile loads it with
 /// use_scripts, when its driver is evaluated or when it renders. Drivers are as before for the
-/// expressions Blender evaluates itself: the simple ones; one that needs Python is blocked.
+/// expressions the native evaluator accepts; a channel that needs Python is blocked.
 #[test]
 fn scripts_a_file_carries_never_run() {
     shared_engine(|eng| {
@@ -316,9 +316,8 @@ fn scripts_a_file_carries_never_run() {
             "script.run",
             json!({"code": "C.scene.frame_set(5);\nconst ev = D.objects.get('DriverCube').evaluated_get(C.evaluated_depsgraph_get());\nreturn [ev.location[0], ev.location[1]];"}),
         );
-        // The simple expression is evaluated; the one that needs Python is blocked, and its
-        // value is 0 rather than another interpreter's.
-        assert_eq!(out["result"], json!([10, 0]), "{out}");
+        // Both native expressions evaluate even though a third channel requests Python.
+        assert_eq!(out["result"], json!([10, 8]), "{out}");
         assert_eq!(
             ran(),
             Vec::<String>::new(),
@@ -469,7 +468,7 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
 }
 
 /// Driver repair lifecycle: a blocked Python expression is reported as python_blocked and invalid
-/// and evaluates to 0; editing it to a simple expression clears both flags and yields the real
+/// without writing its channel; editing it to a simple expression clears both flags and yields the real
 /// value in the same session (no reload); editing it back blocks it again.
 #[test]
 fn blocked_driver_repair_clears_and_reappears_in_place() {
@@ -482,11 +481,11 @@ fn blocked_driver_repair_clears_and_reappears_in_place() {
 C.scene.collection.objects.link(ob);
 const d = ob.driver_add('location', 0).driver;
 d.type = 'SCRIPTED';
-d.expression = 'len([1, 2, 3])';
+d.expression = \"__import__('math').sqrt(9)\";
 return 1;"}),
         );
 
-        // Health and the binding agree: blocked, invalid, and evaluated to 0.
+        // Health and the binding agree: blocked, invalid, and the channel was not overwritten.
         let validate = s.ok("scene.validate", json!({}));
         let blocked = validate["issues"]
             .as_array()
@@ -500,13 +499,13 @@ return 1;"}),
             "{blocked}"
         );
         assert_eq!(
-            blocked["driver_blocked"]["evaluates_to"],
-            json!(0),
+            blocked["driver_blocked"]["evaluated"],
+            json!(false),
             "{blocked}"
         );
         let inspect = s.ok("scene.object_inspect", json!({"name": "Drv"}));
         let driver = &inspect["drivers"][0];
-        assert_eq!(driver["expression"], json!("len([1, 2, 3])"), "{inspect}");
+        assert_eq!(driver["expression"], json!("__import__('math').sqrt(9)"), "{inspect}");
         assert_eq!(driver["is_valid"], json!(false), "{inspect}");
         let value = s.ok(
             "script.run",
@@ -517,7 +516,7 @@ return ev.location[0];"}),
         assert_eq!(
             value["result"].as_f64(),
             Some(0.0),
-            "blocked driver evaluates to 0"
+            "blocked driver leaves the authored channel unchanged"
         );
 
         // The repair is an in-place edit: the next evaluation succeeds and clears both flags.
@@ -554,10 +553,34 @@ return ev.location[0];"}),
             "{inspect}"
         );
 
+        let value = s.ok(
+            "script.run",
+            json!({"code": "const ob = D.objects.get('Drv');
+ob.animation_data.drivers[0].driver.expression = 'frame == 6 and 1 / 0 or frame * 2';
+ob.driver_add('location', 1).driver.expression = 'frame + 1';
+const other = D.objects.new('Reader', null);
+C.scene.collection.objects.link(other);
+const reader = other.driver_add('location', 0).driver;
+reader.expression = 'source * 3';
+const variable = reader.variables.new();
+variable.name = 'source';
+variable.type = 'SINGLE_PROP';
+variable.targets[0].id = ob;
+variable.targets[0].data_path = 'location[0]';
+C.scene.frame_set(6);
+const evaluated = ob.evaluated_get(C.evaluated_depsgraph_get());
+return [[ob.location.x, ob.location.y], [evaluated.location.x, evaluated.location.y], other.location.x];"}),
+        );
+        assert_eq!(value["result"], json!([[0, 7], [0, 7], 0]), "{value}");
+        assert!(value["warnings"].as_array().unwrap().iter().any(|warning| {
+            let warning = warning.as_str().unwrap_or_default();
+            warning.contains("'Drv'") && warning.contains("location[0]") && warning.contains("1 / 0")
+        }), "{value}");
+
         // Editing it back to a Python expression blocks it again in the same session.
         s.ok(
             "script.run",
-            json!({"code": "D.objects.get('Drv').animation_data.drivers[0].driver.expression = 'len([4, 5, 6])';
+            json!({"code": "D.objects.get('Drv').animation_data.drivers[0].driver.expression = \"__import__('math').sqrt(16)\";
 return 1;"}),
         );
         let value = s.ok(
@@ -568,8 +591,8 @@ return ev.location[0];"}),
         );
         assert_eq!(
             value["result"].as_f64(),
-            Some(0.0),
-            "re-blocked driver evaluates to 0"
+            Some(10.0),
+            "re-blocked driver retains its last evaluated value"
         );
         let validate = s.ok("scene.validate", json!({}));
         let blocked = validate["issues"]
@@ -583,5 +606,9 @@ return ev.location[0];"}),
             json!("python_blocked"),
             "{blocked}"
         );
+        let value = s.ok("script.run", json!({"code": "const ob = D.objects['Drv'];
+ob.driver_remove('location', 0); ob.driver_add('location', 0).driver.expression = '1 / 0';
+C.scene.frame_set(7); return ob.location.x;"}));
+        assert_eq!(value["result"], json!(0), "a new driver must not inherit a removed driver's sample");
     });
 }

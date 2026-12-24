@@ -1694,15 +1694,35 @@ function __solvePhysics(opts = {}) {
     return results;
 }
 
-function __rgbToHex(c) {
-    const to = v => Math.round(__clamp(v, 0, 1) * 255).toString(16).padStart(2, "0");
-    return "#" + to(c[0]) + to(c[1]) + to(c[2]);
-}
-
 function __import(path, opts = {}) {
     __flush();
     const res = __call("shape", { kind: "import", opts: { ...opts, path: String(path) } });
     const names = [];
+    for (const material of res.materials ?? []) {
+        const existing = find(state.materials, material.name);
+        if (existing) Object.assign(existing, material);
+        else append(state.materials, material);
+    }
+    delete res.materials;
+    if (res.metadata) {
+        const imports = state.shapeImports ??= [];
+        const index = imports.findIndex(group => group.id === res.metadata.id);
+        if (index < 0) imports.push(res.metadata);
+        else imports[index] = res.metadata;
+        for (const collection of res.metadata.collections) {
+            const existing = find(state.collections, collection.name);
+            if (existing) {
+                existing.children = Array.from(new Set([...existing.children, ...collection.children]));
+            } else append(state.collections, { name: collection.name, children: collection.children });
+        }
+        const master = find(state.collections, "Collection");
+        const roots = new Set(res.metadata.roots);
+        for (const collection of res.metadata.collections) {
+            if (collection.name !== "Collection" && roots.has(collection.old) && !master.children.includes(collection.name))
+                master.children.push(collection.name);
+        }
+        delete res.metadata;
+    }
     for (const item of res.parts) {
         let rec = findObject(item.name);
         if (!rec) rec = registerMesh(item.name);
@@ -1711,16 +1731,23 @@ function __import(path, opts = {}) {
         rec.smooth = opts.smooth !== false;
         rec.angle = (opts.smoothAngle ?? 35) * Math.PI / 180;
         rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1];
-        const m = item.mat;
-        if (m) {
-            const spec = {
-                color: __rgbToHex(m.base_color),
-                metallic: __clamp(m.metallic ?? 0, 0, 1),
-                roughness: __clamp(m.roughness ?? 0.5, 0.02, 1),
-            };
-            if ((m.transmission ?? 0) > 0.01) spec.transmission = __clamp(m.transmission, 0, 1);
-            if ((m.emission_strength ?? 0) > 0.01) spec.emission = { color: __rgbToHex(m.emission ?? [1, 1, 1]), strength: m.emission_strength };
-            rec.material = __shapeCompileMat(__shapeMat("matte_plastic", spec));
+        if (item.record) {
+            rec.modifiers = [];
+            rec.primitive = null;
+            rec.uv = null;
+            Object.assign(rec, item.record);
+            // Direct master membership has no named user collection.
+            if (!rec.collections.length) rec.collections = ["Collection"];
+            delete item.record;
+        } else {
+            delete rec.shape_import;
+            delete rec.material_slots;
+            delete rec.face_materials;
+            rec.faces = null;
+            rec.primitive = null;
+            rec.material = item.material ?? null;
+            rec.uv = item.uv?.length ? item.uv : null;
+            delete item.uv;
         }
         names.push(item.name);
     }

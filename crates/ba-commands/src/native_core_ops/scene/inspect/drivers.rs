@@ -57,7 +57,7 @@ fn data_collection(code: &str) -> Option<&'static str> {
         ("CF", "cache_files"),
         ("TX", "texts"),
         ("SO", "sounds"),
-        ("SP", "speakers"),
+        ("SK", "speakers"),
         ("MC", "movieclips"),
         ("MS", "masks"),
         ("LS", "freestyle_lines"),
@@ -626,14 +626,14 @@ fn valid_variable_name(name: &str) -> bool {
         && !KEYWORDS.contains(&name)
 }
 
-/// An expression that is not a simple one needs an interpreter, which this engine has not.
-fn needs_interpreter(driver: Record<'_>, vars: &[Record<'_>]) -> bool {
-    let names: Vec<String> = vars
-        .iter()
-        .map(|var| var.string("name").to_string())
+/// Expressions outside Blender's simple subset may still belong to the safe native grammar.
+fn needs_interpreter(owner: Record<'_>, driver: Record<'_>, vars: &[Record<'_>]) -> bool {
+    let names: Vec<String> = std::iter::once("frame".to_owned())
+        .chain(vars.iter().map(|var| var.string("name").to_owned()))
         .collect();
+    let self_owner = (driver.int("flag") & (1 << 6) != 0).then_some(owner);
     driver.int("type") == DRIVER_SCRIPTED
-        && !driver_expression_is_simple(driver.string("expression"), &names)
+        && !ba_anim::driver::supports_expression(driver.string("expression"), &names, self_owner)
 }
 
 /// Whether a variable's target names something to read: a datablock that is in the file,
@@ -713,7 +713,7 @@ pub(in crate::native_core_ops::scene) fn driver_error<'a>(
         Resolution::Unknown => {}
     }
     let vars = variables(driver);
-    if needs_interpreter(driver, &vars) {
+    if needs_interpreter(owner, driver, &vars) {
         return broken("python_blocked", None, None);
     }
     for (index, var) in vars.iter().enumerate() {
@@ -769,7 +769,7 @@ fn target_id_type(code: i64) -> &'static str {
         b"MC" => "MOVIECLIP",
         b"MS" => "MASK",
         b"CF" => "CACHEFILE",
-        b"SP" => "SPEAKER",
+        b"SK" => "SPEAKER",
         b"LP" => "LIGHT_PROBE",
         b"VO" | b"VS" => "VOLUME",
         b"CV" => "CURVES",
@@ -908,6 +908,7 @@ pub(in crate::native_core_ops::scene) fn summaries<'a>(
         .map(|(position, curve, driver)| {
             let vars = variables(driver);
             let scripted = driver.int("type") == DRIVER_SCRIPTED;
+            let names: Vec<_> = vars.iter().map(|var| var.string("name").to_owned()).collect();
             let variables: Vec<Value> = vars
                 .iter()
                 .map(|var| {
@@ -932,7 +933,7 @@ pub(in crate::native_core_ops::scene) fn summaries<'a>(
                     .map(|base| format!("{base}.animation_data.drivers[{position}]"))
                     .unwrap_or_default(),
                 "expression": driver.string("expression"),
-                "is_simple_expression": scripted && !needs_interpreter(driver, &vars),
+                "is_simple_expression": scripted && driver_expression_is_simple(driver.string("expression"), &names),
                 "is_valid": driver_error(paths, id, reached.as_deref(), curve, driver).is_none(),
                 "variables": variables,
             })
@@ -1029,7 +1030,7 @@ mod tests {
     fn every_datablock_kind_has_its_collection() {
         for (code, collection) in [
             ("OB", "objects"),
-            ("SP", "speakers"),
+            ("SK", "speakers"),
             ("GP", "grease_pencils"),
             ("GD", "grease_pencils"),
             ("TX", "texts"),
@@ -1042,7 +1043,7 @@ mod tests {
         ] {
             assert_eq!(data_collection(code), Some(collection), "{code}");
         }
-        assert_eq!(data_collection("SK"), None);
+        assert_eq!(data_collection("SP"), None);
         assert_eq!(data_collection("??"), None);
     }
 
@@ -1051,7 +1052,7 @@ mod tests {
         let code = |text: &[u8; 2]| i64::from(u16::from_le_bytes(*text));
         for (stored, kind) in [
             (b"OB", "OBJECT"),
-            (b"SP", "SPEAKER"),
+            (b"SK", "SPEAKER"),
             (b"GP", "GREASEPENCIL_V3"),
             (b"TX", "TEXT"),
             (b"BR", "BRUSH"),

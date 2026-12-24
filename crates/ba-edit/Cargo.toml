@@ -33,8 +33,6 @@ font8x8 = "0.3"
 flate2.workspace = true
 realfft = "3.5.1"
 wide = "1.8"
-
-[dev-dependencies]
 rustfft = "6.4.1"
 
 [target.'cfg(windows)'.dependencies]

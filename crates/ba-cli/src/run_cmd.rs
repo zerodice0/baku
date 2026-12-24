@@ -571,9 +571,13 @@ fn exec_blood(globals: &Globals, opts: Opts, use_daemon: bool) -> std::result::R
         let mut daemon_res = daemon_exchange(globals, "script.run_blood", req_value)?;
         let t_export = Instant::now();
         if let Some(ref glb) = abs_glb {
-            daemon_exchange(globals, "export.glb", json!({ "path": glb }))?;
+            let mut report = daemon_exchange(globals, "export.glb", json!({ "path": glb }))?;
             let bytes = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
-            daemon_res["artifacts"]["glb"] = json!({ "path": glb, "bytes": bytes });
+            let mut artifact = json!({ "path": glb, "bytes": bytes });
+            if let Some(warnings) = report.as_object_mut().and_then(|r| r.remove("warnings")) {
+                artifact["warnings"] = warnings;
+            }
+            daemon_res["artifacts"]["glb"] = artifact;
         }
         if let Some(ref blend) = abs_blend {
             daemon_exchange(globals, "session.save", json!({ "path": blend }))?;
@@ -732,9 +736,15 @@ fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
             .unwrap_or_else(|| PathBuf::from("."));
         (text, parent)
     };
+    let daemon = globals.daemon
+        || globals.socket.is_some()
+        || (named.is_some() && native::reserved(globals)?);
     let explicit_root = opts.root.clone();
-    let root = opts.root.unwrap_or(default_root);
+    let root = opts.root.clone().unwrap_or(default_root);
     let cwd = std::env::current_dir()?;
+    if daemon {
+        return exec_js_daemon(globals, &opts, &code, &root, &cwd, true, t_all);
+    }
     for inp in &opts.inputs {
         let abs = if inp.is_absolute() {
             inp.clone()
@@ -747,13 +757,18 @@ fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
                 .unwrap_or_else(|| cwd.clone())
         });
         let quoted = serde_json::to_string(&abs.display().to_string())?;
-        native::run_script(
+        if let Err(err) = native::run_script(
             &dir,
             &json!({
                 "code": format!("ba.shape.import({quoted});"),
                 "root": import_root,
             }),
-        )?;
+        ) {
+            if named.is_some() && err.is::<ba_native_script::FallbackRequired>() && !globals.native_strict {
+                return exec_js_daemon(globals, &opts, &code, &root, &cwd, true, t_all);
+            }
+            return Err(err);
+        }
     }
 
     let slot_already_held = std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
@@ -780,14 +795,24 @@ fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
     let mut wrapped = format!("ba.shape._setRes({rw},{rh});\n");
     wrapped.push_str(&code);
     let t_script = Instant::now();
-    let mut script_res = native::run_script(
+    let mut script_res = match native::run_script(
         &dir,
         &json!({
             "code": wrapped,
             "root": root,
             "params": opts.params,
         }),
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(err) if named.is_some()
+            && err.is::<ba_native_script::FallbackRequired>()
+            && !globals.native_strict =>
+        {
+            drop(gpu_admission);
+            return exec_js_daemon(globals, &opts, &code, &root, &cwd, false, t_all);
+        }
+        Err(err) => return Err(err),
+    };
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.0;
     if let Some((root, name)) = &named && !code.trim().is_empty() {
         crate::macro_cmd::record_native_journal(root, name, "script.run", &json!({ "code": &code, "params": &opts.params }));
@@ -958,6 +983,80 @@ fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
     Ok(env)
 }
 
+fn exec_js_daemon(
+    globals: &Globals,
+    opts: &Opts,
+    code: &str,
+    root: &Path,
+    cwd: &Path,
+    open_inputs: bool,
+    started: Instant,
+) -> Result<Value> {
+    ensure!(!globals.native_strict, "--native-strict forbids running JavaScript in ba-daemon");
+    ensure!(
+        opts.render.is_none() && opts.views.is_none() && opts.frames.is_none() && !opts.preview,
+        "This script requires ba-daemon; use script.run and a separate render command instead of shape render options"
+    );
+    if open_inputs {
+        ensure!(
+            opts.inputs.len() <= 1 && opts.inputs.iter().all(|path| {
+                path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("blend"))
+            }),
+            "A daemon run can open one .blend with --in; use a separate import command for other assets"
+        );
+    }
+    crate::resident::require_local()?;
+    let call = |cmd, args| {
+        daemon_exchange(globals, cmd, args)
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
+    };
+    let name = globals.session_name();
+    if globals.socket.is_none() {
+        native::handoff_core_session_to_daemon(globals, &name, "JavaScript requires ba-daemon")
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
+    }
+    if open_inputs && let Some(input) = opts.inputs.first() {
+        call("session.open", json!({"path": cwd.join(input)}))?;
+    }
+    let t_script = Instant::now();
+    let mut result = call("script.run", json!({
+        "code": code,
+        "root": root.canonicalize()?,
+        "params": opts.params,
+    }))?;
+    let script_ms = t_script.elapsed().as_secs_f64() * 1000.;
+    let t_export = Instant::now();
+    let mut artifacts = Map::new();
+    for (kind, path, cmd) in [
+        ("blend", &opts.save_blend, "session.save"),
+        ("glb", &opts.out_glb, "export.glb"),
+    ] {
+        if let Some(path) = path {
+            let mut report = call(cmd, json!({"path": cwd.join(path)}))?;
+            let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let mut artifact = json!({"path": path, "bytes": bytes});
+            if let Some(warnings) = report.as_object_mut().and_then(|report| report.remove("warnings")) {
+                artifact["warnings"] = warnings;
+            }
+            artifacts.insert(kind.into(), artifact);
+        }
+    }
+    let round = |elapsed: f64| (elapsed * 100.).round() / 100.;
+    let mut envelope = json!({
+        "ok": true, "schema": "baku.run/1", "engine": "ba-daemon", "session": name,
+        "result": result["result"].take(), "logs": result["logs"].take(), "artifacts": artifacts,
+        "elapsed_ms": {
+            "script": round(script_ms), "gpu_wait": 0, "render": 0,
+            "export": round(t_export.elapsed().as_secs_f64() * 1000.),
+            "total": round(started.elapsed().as_secs_f64() * 1000.),
+        }
+    });
+    if opts.qa && !result["qa"].is_null() {
+        envelope["qa"] = result["qa"].take();
+    }
+    Ok(envelope)
+}
+
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let opts = match parse_opts(args) {
         Ok(o) => o,
@@ -1002,11 +1101,19 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
         };
     }
 
+    // Imports are separate transactions: a subsequent daemon fallback must not
+    // replay them after the resident CLI has already changed the named scene.
+    if globals.has_explicit_session() && !opts.inputs.is_empty() && !globals.native_strict
+        && crate::resident::reroute().is_err()
+    {
+        return crate::resident::REROUTE_EXIT;
+    }
     match exec_js(globals, opts) {
         Ok(val) => {
             output::print_json(&val, globals.pretty);
             0
         }
+        Err(err) if err.is::<crate::resident::Reroute>() => crate::resident::REROUTE_EXIT,
         Err(err) => {
             let msg = format!("{err:#}");
             let e = CliError::new("SHAPE_ERROR", msg);

@@ -355,7 +355,7 @@ fn active_texture(
         let value = engine.value(node).map_err(|error| invalid(error.to_string()))?;
         let kind = value.string("idname").to_owned();
         let flag = value.int("flag");
-        let show_texture = flag & (1 << 5) != 0;
+        let show_texture = flag & (1 << 14) != 0;
         if show_texture {
             if Some(node) == active {
                 return Ok(Some(node));
@@ -390,7 +390,7 @@ fn active_texture(
                 .value(node)
                 .map_err(|error| invalid(error.to_string()))?
                 .int("flag")
-                & (1 << 5)
+                & (1 << 14)
                 != 0;
             if first.is_none() || show {
                 return Ok(Some(node));
@@ -587,7 +587,7 @@ fn process_object(
             if show_render != show_viewport || (show_render && ty == "NODES") {
                 let name = engine
                     .value(modifier)
-                    .map(|v| v.string("name").to_owned())
+                    .map(|v| v.string("modifier.name").to_owned())
                     .unwrap_or_default();
                 plan.render_only.insert(object.to_owned(), name);
                 break;

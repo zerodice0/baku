@@ -135,7 +135,7 @@ impl Bloom {
 }
 
 pub(super) fn is_active() -> bool {
-    ACTIVE.with(|slot| slot.get().is_some())
+    ACTIVE.with(|slot| slot.get().is_some_and(|settings| settings.strength > 0.0))
 }
 
 fn srgb_to_linear(u: u8) -> f32 {
@@ -290,10 +290,12 @@ fn process_with_settings(out: &mut RenderOutput, settings: Settings, display_vie
     let w = out.width as usize;
     let h = out.height as usize;
     let count = w.saturating_mul(h);
-    if out.rgba.len() != count.saturating_mul(4) {
+    let has_linear = out.linear.len() == count;
+    if has_linear {
+        out.rgba.resize(count * 4, 0);
+    } else if out.rgba.len() != count.saturating_mul(4) {
         return;
     }
-    let has_linear = out.linear.len() == count;
     let mut base_rgb: Vec<[f32; 3]> = Vec::with_capacity(count);
     let mut bright: Vec<[f32; 3]> = Vec::with_capacity(count);
     let soft_knee = match settings.glare_type {

@@ -46,12 +46,12 @@ fn curve_text<'a>(curve: crate::Value<'a>) -> Option<&'a [u8]> {
     raw.get(..end)
 }
 
-fn read_layout(curve: crate::Value<'_>) -> Option<Layout> {
+fn read_layout(curve: crate::Value<'_>, for_mesh:bool) -> Option<Layout> {
     let bevel = curve
         .field("bevel_radius")
         .or_else(|| curve.field("ext2"))
         .map_or(0.0, |f| f.float(""));
-    if !bevel.is_finite() || bevel != 0.0 {
+    if for_mesh && (!bevel.is_finite() || bevel != 0.0) {
         return None;
     }
     let extrude = curve
@@ -202,6 +202,22 @@ fn sample_curve(
         }
     }
     Some(())
+}
+
+/// Evaluated cyclic Bfont outlines in control-point order, in font units.
+pub fn builtin_glyph_outline(ch: char) -> Option<(f32, Vec<Vec<[f32; 2]>>)> {
+    const RESOLUTION: usize = 12;
+    let glyph = builtin::glyph(ch as u32)?;
+    let mut contours = Vec::with_capacity(glyph.splines.len());
+    for spline in &glyph.splines {
+        let first = spline.points.first()?;
+        let last = spline.points.last()?;
+        let mut points = Vec::new();
+        sample_curve(spline, RESOLUTION, 0.0, 0.0, 1.0, &mut points)?;
+        points.rotate_left(if last.vr && first.vl { 1 } else { RESOLUTION });
+        contours.push(points);
+    }
+    Some((glyph.advance, contours))
 }
 
 fn bevel_prepare(contours: &mut [Vec<[f32; 2]>], resolu: usize) -> Option<()> {
@@ -611,10 +627,10 @@ pub fn tessellate(curve: crate::Value<'_>) -> Option<Mesh> {
             return None;
         }
     }
-    build(text, read_layout(curve)?)
+    build(text, read_layout(curve,true)?)
 }
 
-fn build(text: &str, lay: Layout) -> Option<Mesh> {
+fn char_offsets(text:&str,lay:&Layout)->Option<Vec<([f32;2], &'static Glyph)>> {
     let size = lay.size;
     let cu_offset_x = if size != 0.0 { lay.xof / size } else { 0.0 };
     let cu_offset_y = if size != 0.0 { lay.yof / size } else { 0.0 };
@@ -670,6 +686,42 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
         }
     }
 
+    Some(char_offsets)
+}
+
+pub struct TextBezierPoint {
+    pub vectors: [[f32;3];3],
+    pub vector_left: bool,
+    pub vector_right: bool,
+}
+
+pub fn builtin_text_splines(curve:crate::Value<'_>) -> Option<Vec<Vec<TextBezierPoint>>> {
+    let font=curve.follow("vfont")?;
+    let path=if font.field("filepath").is_some() {font.string("filepath")} else {font.string("name")};
+    if !matches!(path,"<builtin>"|".Bfont") || font.ptr("packedfile")!=0 {
+        return None;
+    }
+    let text=std::str::from_utf8(curve_text(curve)?).ok()?;
+    if text.len()>100_000 || text.chars().any(char::is_control) {return None;}
+    let lay=read_layout(curve,false)?;
+    let mut out=Vec::new();
+    let mut remaining=2_000_000usize;
+    for ([x,y],glyph) in char_offsets(text,&lay)? {
+        let transform=|[a,b]:[f32;2]|[(a+x)*lay.size,(b+y)*lay.size,0.];
+        for spline in &glyph.splines {
+            remaining=remaining.checked_sub(spline.points.len())?;
+            out.push(spline.points.iter().map(|p|TextBezierPoint {
+                vectors:[transform(p.hl),transform(p.co),transform(p.hr)],
+                vector_left:p.vl,vector_right:p.vr,
+            }).collect());
+        }
+    }
+    Some(out)
+}
+
+fn build(text: &str, lay: Layout) -> Option<Mesh> {
+    let size=lay.size;
+    let char_offsets=char_offsets(text,&lay)?;
     // Sample glyph contours in character order (side walls follow this order).
     let mut chars: Vec<CharCaps> = Vec::new();
     for (off, glyph) in &char_offsets {
@@ -862,6 +914,8 @@ fn build(text: &str, lay: Layout) -> Option<Mesh> {
         material_indices: face_mats,
         sharp_face: face_sharp,
         sharp_edge: vec![false; edge_count],
+        crease_edges: Vec::new(),
+        crease_vertices: Vec::new(),
         vertex_groups: Vec::new(),
         weights: Vec::new(),
         custom_normals: None,

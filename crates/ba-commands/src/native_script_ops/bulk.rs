@@ -331,8 +331,12 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     let modified = evaluated
         && in_scene
         && (shaped || !run.engine.modifiers(handle).map_err(failed)?.is_empty());
+    // A sequence replaces the polygon domain, not just the BSG1 vertex stream.
+    let cache = modified
+        && run.engine.value(handle).map_err(failed)?.list("modifiers")
+            .any(|m| m.ty() == "MeshSeqCacheModifierData" && m.int("modifier.mode") & 1 != 0);
     let mut fields: Vec<(psychoscript::HostString, HostValue)> = Vec::new();
-    if modified {
+    if modified && !cache {
         run.engine.depsgraph_update().map_err(failed)?;
         let base = run.engine.mesh_read(handle).ok();
         let has_quad_source = base
@@ -360,10 +364,16 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
             .flatten()
             .any(|m| run.engine.modifier_kind(m).ok() == Some("NODES"));
         let shown = std::slice::from_ref(&object);
+        let warnings = &mut run.warnings;
         let mesh = crate::native_core_ops::mesh::evaluate::with_viewport_stacks(
             run.engine,
             shown,
             |eng| {
+                for warning in eng.warnings() {
+                    if !warnings.contains(warning) {
+                        warnings.push(warning.clone());
+                    }
+                }
                 eng.evaluated_mesh_named(&object)
                     .map_err(shim_command_error)
             },
@@ -583,14 +593,30 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         }
         return Ok(HostValue::Object(fields));
     }
-    let mesh = run.engine.mesh_read(handle).map_err(failed)?;
+    if evaluated && in_scene {
+        for warning in run.engine.warnings() {
+            if !run.warnings.contains(warning) {
+                run.warnings.push(warning.clone());
+            }
+        }
+    }
+    let mesh = if cache {
+        run.engine
+            .object_polygon_mesh(handle, true, &mut run.warnings)
+            .map_err(failed)?
+            .ok_or_else(|| invalid(NAME, "mesh cache produced no polygon mesh"))?
+    } else {
+        run.engine.mesh_read(handle).map_err(failed)?
+    };
     let flat: Vec<f32> = mesh.positions.iter().flatten().copied().collect();
     fields.push(("positions".into(), f32_array(&flat)));
     fields.push(("face_vertices".into(), i32_array(&mesh.corner_verts)));
     let sizes: Vec<i32> = mesh.face_offsets.windows(2).map(|w| w[1] - w[0]).collect();
     fields.push(("face_sizes".into(), i32_array(&sizes)));
     // As stored: the extracted mesh clamps an index to the slots the mesh has.
-    let mut materials = if sizes.is_empty() {
+    let mut materials = if cache {
+        mesh.material_indices.clone()
+    } else if sizes.is_empty() {
         Vec::new()
     } else {
         run.engine
@@ -746,6 +772,11 @@ fn mesh_distance(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
         )
     };
     run.engine.depsgraph_update().map_err(failed)?;
+    for warning in run.engine.warnings() {
+        if !run.warnings.contains(warning) {
+            run.warnings.push(warning.clone());
+        }
+    }
     let mesh = run.engine.evaluated_mesh_named(&object).map_err(failed)?;
     if mesh.triangles.is_empty() {
         return Err(CommandError::new(

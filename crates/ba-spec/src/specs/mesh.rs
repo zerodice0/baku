@@ -234,6 +234,7 @@ fn op_table() -> Vec<Value> {
                 "fractal": {"type": "number", "minimum": 0.0, "default": 0, "description": "Random fractal displacement added to new vertices."},
                 "seed": {"type": "integer", "description": "Deterministic fractal random seed."},
                 "use_grid_fill": {"type": "boolean", "description": "Fill subdivided regions with a grid instead of fans where possible."},
+                "ring_only": {"type": "boolean", "description": "Retain a polygon where a uniform grid or opposite-edge strip cannot be formed."},
                 "selection": selection()
             }),
         ),
@@ -243,6 +244,9 @@ fn op_table() -> Vec<Value> {
             json!({
                 "offset": vec3_default("Translation applied to the extruded region, in metres.", json!([0, 0, 0])),
                 "scale": {"type": "number", "minimum": 0.0, "default": 1, "description": "Scale of the extruded region about its centre."},
+                "individual": {"type": "boolean", "default": false},
+                "no_base": {"type": "boolean", "default": false},
+                "normal_offset": {"type": "number", "default": 0},
                 "selection": selection()
             }),
         ),
@@ -278,8 +282,9 @@ fn op_table() -> Vec<Value> {
         ),
         op(
             "recalc_normals",
-            "Recalculate face normals so they point consistently outward. Run after extrude/join if shading looks inverted.",
+            "Recalculate face normals consistently. Use inside to orient inward.",
             json!({
+                "inside": {"type":"boolean","default":false},
                 "selection": selection()
             }),
         ),
@@ -347,6 +352,78 @@ fn op_table() -> Vec<Value> {
                 "selection": selection()
             }),
         ),
+        op("delete", "Delete selected geometry in a vertex, edge, or face mode.", json!({
+            "type":{"type":"string","enum":["VERT","EDGE","FACE","EDGE_FACE","ONLY_EDGE","ONLY_FACE"],"default":"VERT"},
+            "selection": selection()
+        })),
+        op("weld_verts", "Merge each specified source vertex into its target without moving the target.", json!({
+            "targetmap":{"type":"array","minItems":1,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}},
+        })),
+        op("merge", "Merge selected vertices at a point, into a specific target, or per connected component.", json!({
+            "type":{"type":"string","enum":["CENTER","CURSOR","FIRST","LAST","COLLAPSE"],"default":"CENTER"},
+            "cursor":vec3_default("Object-local cursor position.",json!([0,0,0])),
+            "target":{"type":"integer","minimum":0},
+            "selection":selection()
+        })),
+        op("dissolve_edges", "Join the two polygons adjacent to each selected edge.", json!({
+            "use_verts":{"type":"boolean","default":true},"selection":selection()
+        })),
+        op("dissolve_faces", "Join selected polygons along internal edges.", json!({
+            "use_verts":{"type":"boolean","default":false},"selection":selection()
+        })),
+        op("dissolve_verts", "Remove selected corners while retaining the surrounding surface.", json!({
+            "selection":selection()
+        })),
+        op("dissolve_limited", "Dissolve planar edges, optionally preserving attribute boundaries.", json!({
+            "angle_limit":{"type":"number","minimum":0,"maximum":std::f64::consts::PI},
+            "delimit":{"type":"array","items":{"type":"string","enum":["NORMAL","MATERIAL","SEAM","SHARP","UV"]}},
+            "selection":selection()
+        })),
+        op("dissolve_degenerate", "Collapse selected zero-length edges and remove zero-area faces.", json!({
+            "distance":{"type":"number","minimum":0,"default":0.0001},"selection":selection()
+        })),
+        op("bisect", "Split selected geometry by an object-local plane, optionally clearing and capping one side.", json!({
+            "plane_co":vec3_default("Point on the plane.",json!([0,0,0])),
+            "plane_no":vec3_default("Plane normal.",json!([0,0,1])),
+            "threshold":{"type":"number","minimum":0,"default":0.0001},
+            "clear_inner":{"type":"boolean","default":false},
+            "clear_outer":{"type":"boolean","default":false},
+            "use_fill":{"type":"boolean","default":false},
+            "selection":selection()
+        })),
+        op("bridge_loops", "Bridge two selected edge paths of equal length and closure.", json!({
+            "twist_offset":{"type":"integer","default":0},
+            "use_merge":{"type":"boolean","default":false},
+            "merge_factor":{"type":"number","minimum":0,"maximum":1,"default":0.5},
+            "selection": selection()
+        })),
+        op("fill", "Triangulate closed selected boundary edges.", json!({"selection":selection()})),
+        op("grid_fill", "Fill an even closed boundary with a quad grid.", json!({
+            "span":{"type":"integer","minimum":1},"offset":{"type":"integer","default":0},"selection":selection()
+        })),
+        op("loop_cut", "Subdivide the quad edge ring through explicit seed edges.", json!({
+            "cuts":{"type":"integer","minimum":1,"maximum":64,"default":1},
+            "smoothness":{"type":"number","minimum":0,"maximum":1,"default":0},
+            "slide":{"type":"number","minimum":-1,"maximum":1,"default":0,"description":"Slide a single cut toward the far endpoint of each oriented edge."},
+            "selection":selection()
+        })),
+        op("flip_normals", "Reverse the winding of selected faces and their corner attributes.", json!({"selection":selection()})),
+        op("solidify", "Thicken a selected face region along its normals.", json!({
+            "thickness":{"type":"number","default":0.01},"selection":selection()
+        })),
+        op("spin", "Rotate selected geometry in steps around an object-local axis.", json!({
+            "steps":{"type":"integer","minimum":1,"maximum":10000,"default":12},
+            "angle":{"type":"number","default":std::f64::consts::FRAC_PI_2},
+            "center":vec3_default("Rotation center.",json!([0,0,0])),
+            "axis":vec3_default("Rotation axis.",json!([0,0,1])),
+            "use_duplicate":{"type":"boolean","default":false},
+            "use_auto_merge":{"type":"boolean","default":true},
+            "selection":selection()
+        })),
+        op("symmetrize", "Replace one side of a fully selected mesh with a reflected copy of the other.", json!({
+            "direction":{"type":"string","enum":["NEGATIVE_X","POSITIVE_X","NEGATIVE_Y","POSITIVE_Y","NEGATIVE_Z","POSITIVE_Z"],"default":"NEGATIVE_X"},
+            "threshold":{"type":"number","minimum":0,"default":0.0001},"selection":selection()
+        })),
         op(
             "set_smooth_shading",
             "Toggle smooth or flat face shading for selected (or all) faces. Changes shading flags only, never geometry.",
@@ -376,7 +453,7 @@ pub fn op_schema(name: &str) -> Option<Value> {
 /// The ops list: each entry names its op; its parameters are listed per op in the description.
 fn ops_schema() -> Value {
     let mut doc = String::from(
-        "Operations applied in order, each {op, ...that op's parameters} on the geometry the earlier ones made. Every op takes selection: 'all' (default) or one of {verts | edges | faces | indices: [int]}, indexed in the bmesh order at that step. Ops take faces (triangulate, recalc_normals, inset, set_smooth_shading), edges (subdivide, bevel; vertices with affect VERTICES) or vertices (the rest), which indices name; faces map to their edges and vertices, edges to their vertices, never upward. extrude takes faces as a region, edges as strips, vertices as wires. Parameters per op:",
+        "Operations applied in order on the geometry the earlier ones made. Selection is 'all' (default) or {verts | edges | faces | indices: [int]} indexed at that step. Faces map to edges and vertices; edges map to vertices. Extrude takes faces, edges or vertices. Fill, bridge and loop cut take edges. Weld takes explicit source/target pairs. Parameters per op:",
     );
     for op in op_table() {
         let name = op["properties"]["op"]["const"].as_str().unwrap_or_default();

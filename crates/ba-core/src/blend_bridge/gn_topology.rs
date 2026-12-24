@@ -1,0 +1,708 @@
+use super::super::{
+    boolean, charge,
+    mesh_nodes::{Data, Domain, Geo, Storage},
+    nodes_geometry, stack_geometry,
+    stack_ops::triangulate::{beautify, split_quad},
+    subdivision,
+};
+use super::gn_primitives::{face, flat, polygon};
+use anyhow::{Context, Result, ensure};
+use ba_blend::Blend;
+use glam::{DVec2, DVec3, Vec3};
+use std::collections::HashMap;
+
+fn key(a: i32, b: i32) -> [i32; 2] {
+    [a.min(b), a.max(b)]
+}
+
+fn mesh_like(src: &Geo) -> Geo {
+    Geo {
+        positions: src.positions.clone(),
+        weights: src.weights.clone(),
+        groups: src.groups.clone(),
+        materials: src.materials.clone(),
+        complete: src.complete,
+        unmodeled: src.unmodeled.clone(),
+        active_uv: src.active_uv.clone(),
+        ..Geo::default()
+    }
+}
+
+pub(super) fn triangulate(
+    src: &Geo,
+    selected: &[bool],
+    quad: i32,
+    ngon: i32,
+    budget: &mut usize,
+) -> Result<Geo> {
+    ensure!(
+        matches!(quad, 0..=4) && matches!(ngon, 0 | 1),
+        "unsupported triangulation method"
+    );
+    ensure!(
+        !src.custom_normals,
+        "unsupported custom normals for triangulation"
+    );
+    charge(
+        budget,
+        src.size().max(src.corner_verts.len().saturating_mul(3)),
+    )?;
+    let mut out = mesh_like(src);
+    out.edges = src.edges.clone();
+    let mut edge_map: HashMap<_, _> = src
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, &[a, b])| (key(a, b), i as i32))
+        .collect();
+    let mut owners = Vec::new();
+    let mut corners = Vec::new();
+    let mut tris = Vec::new();
+    for (f, &selected) in selected.iter().enumerate() {
+        let r = src.face(f);
+        let points = &src.corner_verts[r.clone()];
+        if !selected || points.len() == 3 {
+            face(&mut out, points, &src.corner_edges[r.clone()]);
+            corners.extend(r);
+            owners.push(f);
+            continue;
+        }
+        let point = |i: usize| src.positions[points[i] as usize];
+        if points.len() == 4 {
+            tris.clear();
+            tris.extend(split_quad([0, 1, 2, 3].map(point), i64::from(quad)));
+        } else {
+            crate::triangulate::checked_triangles(points.len(), point, &mut tris)?;
+            if ngon == 0 {
+                beautify(&mut tris, point, budget)?;
+            }
+        }
+        for t in &tris {
+            polygon(&mut out, &mut edge_map, &t.map(|i| points[i]));
+            owners.push(f);
+            corners.extend(t.map(|i| r.start + i));
+        }
+    }
+    for a in &src.attrs {
+        let data = match a.domain {
+            Domain::Point => a.data.clone(),
+            Domain::Face => a.data.gather(&owners),
+            Domain::Corner => a.data.gather(&corners),
+            Domain::Edge => {
+                let mut data = a.data.clone();
+                let n = out.edges.len() - src.edges.len();
+                if n > 0 {
+                    if a.storage == Storage::Single && !a.data.is_uniform() {
+                        ensure!(false, "invalid constant edge attribute");
+                    }
+                    if a.storage == Storage::Single && a.data.len() > 0 {
+                        data.append(&a.data.gather(&vec![0; n]));
+                    } else {
+                        data.append(&Data::zeros(a.data.kind(), n));
+                    }
+                }
+                data
+            }
+        };
+        out.set_attr(&a.name, a.domain, data, a.storage);
+    }
+    out.check()?;
+    Ok(out)
+}
+
+fn root(parents: &mut [usize], mut i: usize) -> usize {
+    while i != parents[i] {
+        let p = parents[i];
+        parents[i] = parents[p];
+        i = p;
+    }
+    i
+}
+
+pub(super) fn split_edges(src: &Geo, selected: &[bool], budget: &mut usize) -> Result<Geo> {
+    ensure!(
+        !src.custom_normals,
+        "unsupported custom normals for split edges"
+    );
+    charge(budget, src.size() + src.corner_verts.len())?;
+    let mut face_edges = vec![Vec::new(); src.edges.len()];
+    let mut next = vec![0; src.corner_verts.len()];
+    for f in 0..src.face_count() {
+        let r = src.face(f);
+        for c in r.clone() {
+            face_edges[src.corner_edges[c] as usize].push(c);
+            next[c] = if c + 1 == r.end { r.start } else { c + 1 };
+        }
+    }
+    let mut parents: Vec<_> = (0..src.corner_verts.len()).collect();
+    for (i, connected) in face_edges.iter().enumerate() {
+        if selected[i] || connected.len() < 2 {
+            continue;
+        }
+        let [a, b] = src.edges[i];
+        let lookup = |c, v| if src.corner_verts[c] == v { c } else { next[c] };
+        for vertex in [a, b] {
+            let seed = root(&mut parents, lookup(connected[0], vertex));
+            for &corner in &connected[1..] {
+                let j = root(&mut parents, lookup(corner, vertex));
+                parents[j] = seed;
+            }
+        }
+    }
+    let mut out = mesh_like(src);
+    out.face_offsets = src.face_offsets.clone();
+    let mut vert_map = HashMap::new();
+    let mut first = vec![false; src.positions.len()];
+    let mut points: Vec<_> = (0..src.positions.len()).collect();
+    for (c, &v) in src.corner_verts.iter().enumerate() {
+        let i = root(&mut parents, c);
+        let v = *vert_map.entry(i).or_insert_with(|| {
+            let p = v as usize;
+            if !first[p] {
+                first[p] = true;
+                return v;
+            }
+            let dst = out.positions.len() as i32;
+            out.positions.push(src.positions[p]);
+            points.push(p);
+            if !src.weights.is_empty() {
+                out.weights.push(src.weights[p].clone());
+            }
+            dst
+        });
+        out.corner_verts.push(v);
+    }
+    let mut edges: Vec<_> = (0..src.edges.len()).collect();
+    out.edges = src.edges.clone();
+    out.corner_edges.resize(src.corner_edges.len(), 0);
+    for (e, connected) in face_edges.iter().enumerate() {
+        if connected.is_empty() {
+            continue;
+        }
+        let mut variants = HashMap::new();
+        for &c in connected {
+            let pair = key(out.corner_verts[c], out.corner_verts[next[c]]);
+            let index = if !selected[e] && variants.contains_key(&pair) {
+                variants[&pair]
+            } else if variants.is_empty() {
+                out.edges[e] = pair;
+                e as i32
+            } else {
+                let index = out.edges.len() as i32;
+                out.edges.push(pair);
+                edges.push(e);
+                index
+            };
+            variants.insert(pair, index);
+            out.corner_edges[c] = index;
+        }
+    }
+    for a in &src.attrs {
+        let data = match a.domain {
+            Domain::Point => a.data.gather(&points),
+            Domain::Edge => a.data.gather(&edges),
+            _ => a.data.clone(),
+        };
+        out.set_attr(&a.name, a.domain, data, a.storage);
+    }
+    out.check()?;
+    Ok(out)
+}
+
+pub(super) fn dual(src: &Geo, keep_boundary: bool, budget: &mut usize) -> Result<Geo> {
+    ensure!(
+        !src.custom_normals,
+        "unsupported custom normals for dual mesh"
+    );
+    ensure!(src.weights.is_empty()&&src.attrs.iter().all(|a|matches!(a.domain,Domain::Point|Domain::Face)
+        ||a.name=="sharp_edge"),"unsupported dual mesh edge or corner attributes");
+    charge(budget, src.size() * 3)?;
+    let Data::Vector(centers) = src.positions_on(Domain::Face) else {
+        unreachable!()
+    };
+    let mut out = Geo {
+        positions: centers,
+        complete: src.complete,
+        ..Geo::default()
+    };
+    let mut edge_faces = vec![Vec::new(); src.edges.len()];
+    let mut at_vertex = vec![Vec::<(usize, usize, usize)>::new(); src.positions.len()];
+    for f in 0..src.face_count() {
+        let r = src.face(f);
+        for c in r.clone() {
+            let e = src.corner_edges[c] as usize;
+            edge_faces[e].push(f);
+            let prev = if c == r.start { r.end - 1 } else { c - 1 };
+            at_vertex[src.corner_verts[c] as usize].push((f, e, src.corner_edges[prev] as usize));
+        }
+    }
+    let mut midpoint = HashMap::new();
+    let mut point_owner: Vec<_> = (0..src.face_count()).collect();
+    let mut owner = Vec::new();
+    let mut map = HashMap::new();
+    for (v, around) in at_vertex.iter().enumerate() {
+        if around.is_empty()
+            || around
+                .iter()
+                .any(|&(_, a, b)| edge_faces[a].len() > 2 || edge_faces[b].len() > 2)
+        {
+            continue;
+        }
+        let boundary = around.iter().find(|&&(_, a, _)| edge_faces[a].len() == 1);
+        if boundary.is_some() && !keep_boundary {
+            continue;
+        }
+        let &(start, e, _) = boundary.unwrap_or(&around[0]);
+        let mid = |edge: usize,
+                   out: &mut Geo,
+                   midpoint: &mut HashMap<usize, i32>,
+                   point_owner: &mut Vec<usize>| {
+            *midpoint.entry(edge).or_insert_with(|| {
+                let [a, b] = src.edges[edge].map(|v| Vec3::from_array(src.positions[v as usize]));
+                let i = out.positions.len() as i32;
+                out.positions.push(((a + b) * 0.5).to_array());
+                point_owner.push(edge_faces[edge][0]);
+                i
+            })
+        };
+        let mut ring = Vec::new();
+        if boundary.is_some() {
+            ring.push(mid(e, &mut out, &mut midpoint, &mut point_owner));
+        }
+        let mut current = start;
+        for _ in 0..around.len() {
+            ring.push(current as i32);
+            let &(_, _, prev) = around
+                .iter()
+                .find(|&&(f, _, _)| f == current)
+                .context("invalid dual mesh fan")?;
+            let paired = edge_faces[prev].iter().copied().find(|&f| f != current);
+            if let Some(other) = paired {
+                if other == start {
+                    break;
+                }
+                current = other;
+            } else {
+                ring.push(mid(prev, &mut out, &mut midpoint, &mut point_owner));
+                let i = out.positions.len() as i32;
+                out.positions.push(src.positions[v]);
+                point_owner.push(current);
+                ring.push(i);
+                break;
+            }
+        }
+        if ring.len() >= 3 {
+            polygon(&mut out, &mut map, &ring);
+            owner.push(v);
+        }
+    }
+    for attr in &src.attrs {
+        match attr.domain {
+            Domain::Point => out.set_attr(
+                &attr.name,
+                Domain::Face,
+                attr.data.gather(&owner),
+                Storage::Array,
+            ),
+            Domain::Face if !matches!(attr.name.as_str(), "material_index" | "sharp_face") => {
+                out.set_attr(
+                    &attr.name,
+                    Domain::Point,
+                    attr.data.gather(&point_owner),
+                    Storage::Array,
+                );
+            }
+            _ => {}
+        }
+    }
+    out.check()?;
+    flat(&mut out);
+    Ok(out)
+}
+
+pub(super) fn boolean_mesh(
+    file: &Blend<'_>,
+    first: Option<&Geo>,
+    others: &[&Geo],
+    op: boolean::Operation,
+    budget: &mut usize,
+) -> Result<Geo> {
+    let mut materials = Vec::new();
+    for geo in first.into_iter().chain(others.iter().copied()) {
+        ensure!(
+            geo.weights.is_empty()
+                && geo.attrs.iter().all(|a| matches!(
+                    a.name.as_str(),
+                    "material_index" | "sharp_face"
+                ) || a.name.starts_with(".ba_uv.")
+                    || geo.active_uv.as_deref() == Some(a.name.as_str())),
+            "unsupported Boolean attribute propagation"
+        );
+        for &id in &geo.materials {
+            if !materials.contains(&id) {
+                materials.push(id);
+            }
+        }
+    }
+    if materials.is_empty() {
+        materials.push(0);
+    }
+    let to_mesh = |g: &Geo| g.to_mesh(&g.materials, &materials);
+    let base = first.map(to_mesh).transpose()?.unwrap_or_default();
+    let others = others
+        .iter()
+        .map(|g| to_mesh(g))
+        .collect::<Result<Vec<_>>>()?;
+    let engine = ba_geonodes_gpu::Engine::cpu();
+    let cage = nodes_geometry::build_input(&engine, &base, materials.len())?;
+    let operand = boolean::local_operand(op, others, materials.len());
+    let mut uv = base.uvs.to_vec();
+    let cage = boolean::apply(&engine, &cage, &mut uv, &operand, budget)?;
+    let mut output = nodes_geometry::lower_output(&engine, &cage)?;
+    output.uvs = uv.into();
+    stack_geometry::edges(&mut output)?;
+    Geo::from_mesh(file, &output, &materials, false)
+}
+
+pub(super) fn subsurf(
+    file: &Blend<'_>,
+    source: &Geo,
+    levels: u32,
+    quality: u32,
+    limit: bool,
+    uv_smooth: u8,
+    budget: &mut usize,
+) -> Result<Geo> {
+    ensure!(
+        !source.custom_normals,
+        "unsupported subdivision custom normals"
+    );
+    if !source.edges.is_empty() {
+        let mut used = vec![false; source.edges.len()];
+        for &e in &source.corner_edges {
+            used[e as usize] = true;
+        }
+        ensure!(
+            !used.contains(&false),
+            "unsupported subdivision of loose edges"
+        );
+    }
+    ensure!(
+        source.weights.is_empty()
+            && source.attrs.iter().all(|a| matches!(
+                a.name.as_str(),
+                "material_index" | "sharp_face"
+            ) || a.name.starts_with(".ba_uv.")
+                || source.active_uv.as_deref() == Some(a.name.as_str())),
+        "unsupported subdivision attribute propagation"
+    );
+    charge(
+        budget,
+        source
+            .size()
+            .checked_mul(4usize.pow(levels))
+            .context("subdivision size overflow")?,
+    )?;
+    let engine = ba_geonodes_gpu::Engine::cpu();
+    let mesh = source.to_mesh(&source.materials, &source.materials)?;
+    let cage = nodes_geometry::build_input(&engine, &mesh, source.materials.len())?;
+    let op = ba_geonodes_gpu::Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
+        levels,
+        simple: false,
+    });
+    let mut refined = op.apply(&engine, &cage)?;
+    if limit {
+        subdivision::project(&engine, &mut refined, Some((&cage, levels, quality)))?;
+    }
+    let mut out = nodes_geometry::lower_output(&engine, &refined)?;
+    if !mesh.uvs.is_empty() {
+        out.uvs = super::super::super::corner_uv::remap_corners_uv(
+            &op,
+            &cage,
+            &refined,
+            &mesh.uvs,
+            Some((uv_smooth, quality)),
+        )?
+        .into();
+    }
+    stack_geometry::edges(&mut out)?;
+    Geo::from_mesh(file, &out, &source.materials, false)
+}
+
+fn planar_hull(points: &[DVec3]) -> Option<Geo> {
+    let mut out = Geo {
+        complete: true,
+        ..Geo::default()
+    };
+    let Some(&origin) = points.first() else {
+        return Some(out);
+    };
+    let along = points
+        .iter()
+        .map(|p| *p - origin)
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?;
+    let normal = points
+        .iter()
+        .map(|p| along.cross(*p - origin))
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?;
+    let raw = |p: DVec3| p.to_array().map(|v| v as f32);
+    if normal.length_squared() == 0.0 {
+        if along.length_squared() == 0.0 {
+            out.positions.push(raw(origin));
+            return Some(out);
+        }
+        let projection = |a: &&DVec3, b: &&DVec3| a.dot(along).total_cmp(&b.dot(along));
+        out.positions.push(raw(*points.iter().max_by(projection)?));
+        out.positions.push(raw(*points.iter().min_by(projection)?));
+        out.edges.push([0, 1]);
+        return Some(out);
+    }
+    if points
+        .iter()
+        .any(|p| normal.dot(*p - origin).abs() > 1e-12 * (normal.length() * along.length()))
+    {
+        return None;
+    }
+    let x = along.normalize();
+    let y = normal.normalize().cross(x);
+    let project = |p: DVec3| DVec2::new((p - origin).dot(x), (p - origin).dot(y));
+    let mut ordered: Vec<_> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (project(p), i))
+        .collect();
+    ordered.sort_unstable_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
+    ordered.dedup_by_key(|v| v.0);
+    let mut ring: Vec<(DVec2, usize)> = Vec::new();
+    let append = |ring: &mut Vec<(DVec2, usize)>, p: (DVec2, usize), start: usize| {
+        while ring.len() >= start + 2 {
+            let (a, b) = (ring[ring.len() - 2].0, ring[ring.len() - 1].0);
+            if (b - a).perp_dot(p.0 - a) > 0.0 {
+                break;
+            }
+            ring.pop();
+        }
+        ring.push(p);
+    };
+    for &p in &ordered {
+        append(&mut ring, p, 0);
+    }
+    ring.pop();
+    let lower = ring.len();
+    for &p in ordered.iter().rev() {
+        append(&mut ring, p, lower);
+    }
+    ring.pop();
+    out.positions = ring.iter().map(|&(_, i)| raw(points[i])).collect();
+    let vertices: Vec<_> = (0..out.positions.len() as i32).collect();
+    let mut edges = HashMap::new();
+    polygon(&mut out, &mut edges, &vertices);
+    let reversed: Vec<_> = vertices.iter().rev().copied().collect();
+    polygon(&mut out, &mut edges, &reversed);
+    flat(&mut out);
+    Some(out)
+}
+
+pub(super) fn hull(src: &Geo, budget: &mut usize) -> Result<Geo> {
+    charge(budget, src.positions.len().saturating_mul(6))?;
+    let points: Vec<_> = src
+        .positions
+        .iter()
+        .map(|p| DVec3::from_array(p.map(f64::from)))
+        .collect();
+    if let Some(mesh) = planar_hull(&points) {
+        mesh.check()?;
+        return Ok(mesh);
+    }
+    let points: Vec<_> = points
+        .into_iter()
+        .map(|p| manifold_rust::linalg::Vec3::new(p.x, p.y, p.z))
+        .collect();
+    let hull = manifold_rust::manifold::Manifold::hull(&points);
+    ensure!(!hull.is_empty(), "convex hull solver produced no volume");
+    let mesh = hull.get_mesh_gl(-1);
+    let mut out = Geo {
+        complete: true,
+        ..Geo::default()
+    };
+    out.positions = mesh
+        .vert_properties
+        .chunks_exact(mesh.num_prop as usize)
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let triangles: Vec<_> = mesh
+        .tri_verts
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .collect();
+    let normals: Vec<_> = triangles
+        .iter()
+        .map(|&t| {
+            let [a, b, c] = t.map(|i| Vec3::from_array(out.positions[i as usize]));
+            (b - a).cross(c - a).normalize_or_zero()
+        })
+        .collect();
+    let mut parents: Vec<_> = (0..triangles.len()).collect();
+    let mut incident = HashMap::new();
+    for (i, t) in triangles.iter().enumerate() {
+        for (&a, &b) in t.iter().zip(t.iter().cycle().skip(1)) {
+            let edge = [a.min(b), a.max(b)];
+            if let Some(j) = incident.insert(edge, i)
+                && normals[i].dot(normals[j]) >= 1.0 - 1e-6
+            {
+                let (a, b) = (root(&mut parents, i), root(&mut parents, j));
+                parents[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (i, t) in triangles.into_iter().enumerate() {
+        groups.entry(root(&mut parents, i)).or_default().push(t);
+    }
+    let mut polygons = Vec::new();
+    for triangles in groups.values() {
+        boolean::merge_tris_for_face(
+            triangles,
+            None,
+            &out.positions,
+            &|i| (0, 0, i as usize),
+            &mut polygons,
+        );
+    }
+    let mut edges = HashMap::new();
+    for verts in polygons {
+        let verts: Vec<_> = verts.into_iter().map(|v| v as i32).collect();
+        polygon(&mut out, &mut edges, &verts);
+    }
+    flat(&mut out);
+    out.check()?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::gn_instances::{InstanceInput, instance_on_points, realize_instances};
+    use super::super::gn_primitives::grid;
+    use super::*;
+
+    #[test]
+    fn parity_geometry_extrusion_masks_use_native_domains() {
+        let plane = grid([2, 2], [2.0; 2], None, &mut 100).unwrap();
+        let offset = [0.0, 0.0, 1.0];
+        for (mode, top_domain, side_domain, edges, faces) in [
+            (0, Domain::Point, Domain::Edge, 8, 1),
+            (1, Domain::Edge, Domain::Face, 12, 5),
+            (2, Domain::Face, Domain::Face, 12, 5),
+            (3, Domain::Face, Domain::Face, 12, 5),
+        ] {
+            let mut mesh = plane.clone();
+            match mode {
+                0 => mesh.extrude_vertices(&[true; 4], &[offset; 4], "Top", "Side", &mut 100),
+                1 => mesh.extrude_edges(&[true; 4], &[offset; 4], "Top", "Side", &mut 100),
+                2 => mesh.extrude_face_regions(
+                    &[true],
+                    &[offset],
+                    true,
+                    Some("Top"),
+                    Some("Side"),
+                    &mut 100,
+                ),
+                3 => mesh.extrude_individual_faces(&[true], &[offset], "Top", "Side", &mut 100),
+                _ => unreachable!(),
+            }
+            .unwrap();
+            assert_eq!(
+                (mesh.positions.len(), mesh.edges.len(), mesh.face_count()),
+                (8, edges, faces)
+            );
+            assert!(mesh.positions[4..].iter().all(|p| p[2] == 1.0));
+            let top = mesh.attr("Top").unwrap();
+            let side = mesh.attr("Side").unwrap();
+            assert_eq!((top.domain, side.domain), (top_domain, side_domain));
+            let expected_top = if mode <= 1 {
+                let mut mask = vec![false; mesh.domain_size(top_domain)];
+                mask.iter_mut().rev().take(4).for_each(|v| *v = true);
+                mask
+            } else {
+                vec![true, false, false, false, false]
+            };
+            assert_eq!(top.data, Data::Bool(expected_top));
+            let Data::Bool(mask) = &side.data else {
+                panic!("expected a side mask");
+            };
+            assert_eq!(mask.iter().filter(|&&v| v).count(), 4);
+        }
+    }
+
+    #[test]
+    fn parity_geometry_realize_icospheres_at_four_points() {
+        let points = grid([2, 2], [2.0; 2], None, &mut 100).unwrap();
+        let ico = super::super::gn_primitives::ico(1, 1.0, &mut 100).unwrap();
+        let instances = instance_on_points(
+            &points,
+            InstanceInput {
+                selection: &[true; 4],
+                pick: &[false; 4],
+                indices: &[0; 4],
+                rotation: glam::Quat::IDENTITY,
+                scale: &[[1.0; 3]; 4],
+                instance: Some(std::rc::Rc::new(ico)),
+            },
+        )
+        .unwrap();
+        let mesh = realize_instances(instances.instances.as_ref().unwrap(), &mut 1000).unwrap();
+        assert_eq!(
+            (mesh.positions.len(), mesh.edges.len(), mesh.face_count()),
+            (48, 120, 80)
+        );
+        assert!(mesh.positions.contains(&[-1.0, -1.0, -1.0]));
+    }
+
+    #[test]
+    fn parity_geometry_hull_preserves_planar_sides_and_solid_coplanar_faces() {
+        let mut plane = grid([2, 2], [2.0; 2], None, &mut 100).unwrap();
+        plane.positions.push([0.0; 3]);
+        let plane = hull(&plane, &mut 1000).unwrap();
+        assert_eq!(
+            (plane.positions.len(), plane.edges.len(), plane.face_count()),
+            (4, 4, 2)
+        );
+        assert_eq!(plane.face_normals()[0], plane.face_normals()[1].map(|v| -v));
+
+        let cube = super::super::gn_primitives::cube([2; 3], [2.0; 3], None, &mut 100).unwrap();
+        let cube = hull(&cube, &mut 1000).unwrap();
+        assert_eq!(
+            (cube.positions.len(), cube.edges.len(), cube.face_count()),
+            (8, 12, 6)
+        );
+        assert!(cube.face_offsets.windows(2).all(|w| w[1] - w[0] == 4));
+    }
+
+    #[test]
+    fn parity_geometry_raycast_reports_miss_and_interpolates_corner_values() {
+        use super::super::{SurfaceTree, surface_attribute};
+        let tree = SurfaceTree::from_triangles(
+            std::rc::Rc::new(Geo {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                ..Geo::default()
+            }),
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let hits = [
+            tree.raycast([0.25, 0.25, 1.0], [0.0, 0.0, -4.0], 2.0),
+            tree.raycast([0.25, 0.25, 1.0], [0.0, 0.0, -4.0], 0.5),
+        ];
+        let hit = hits[0].as_ref().unwrap();
+        assert_eq!(hit.position, [0.25, 0.25, 0.0]);
+        assert_eq!(hit.distance, 1.0);
+        assert!(hits[1].is_none());
+        let values = surface_attribute(
+            &Data::Float(vec![4.0, 8.0, 12.0]),
+            &[[0, 1, 2]],
+            &hits,
+            None,
+        );
+        assert_eq!(values, Data::Float(vec![7.0, 0.0]));
+    }
+}

@@ -25,20 +25,27 @@ const group = (path,fields) => closed(path,groupFields(path,fields));
 const check = (path,opts,keys) => {
     for(const k of Object.keys(opts)) if(!keys.includes(k)) unsupported(path+"."+k);
 };
-const list = (path,items,wrap,methods={},named=false) => {
+const list = (path,items,wrap,methods={},named=false,accessors) => {
     const get = key => {
         const a=items();
         const r = typeof key==="number" || /^-?\d+$/.test(key)
             ? a[Number(key)<0 ? a.length+Number(key) : Number(key)]
-            : named ? find(a,key) : a.find(x=>x.name===key);
+            : named ? find(a,key) : a.find(x=>x?.name===key);
         return r==null ? null : wrap(r);
     };
     const all = () => items().map(x=>wrap(x));
-    return closed(path,{
+    const fields={
         get length(){return items().length;}, get, values:all,
-        keys:()=>items().map(x=>x.name), [Symbol.iterator](){return all()[Symbol.iterator]();},
+        keys:()=>items().map(x=>x?.name??""), [Symbol.iterator](){return all()[Symbol.iterator]();},
         ...methods
-    },key=>get(key) ?? unsupported(path+"."+key));
+    };
+    if(accessors)Object.defineProperties(fields,accessors);
+    return closed(path,fields,key=>{
+        const value=get(key);
+        if(value!=null)return value;
+        if(/^\d+$/.test(key) && Number(key)<items().length)return null;
+        return unsupported(path+"."+key);
+    });
 };
 const unique = (items,name,indexed=true) => {
     if(!name || typeof name!=="string" || name.length>=64 || name.includes("\0")) throw new TypeError("name required");
@@ -222,21 +229,32 @@ const byName=name=>object(findObject(name));
 const active=()=>byName(state.active);
 const selected=()=>state.objects.filter(r=>r.linked && r.selected).map(object);
 function materialSlots(o) {
-    return list("bpy.types.Mesh.materials",()=>o.material?[find(state.materials,o.material)]:[],material,{
+    const records=()=>o.material_slots
+        ? o.material_slots.map(name=>name==null?null:find(state.materials,name))
+        : o.material?[find(state.materials,o.material)]:[];
+    return list("bpy.types.Mesh.materials",records,material,{
         append:m=>{
-            if(o.material) return unsupported("bpy.types.Mesh.materials: multiple slots");
+            if(o.material_slots || o.material) return unsupported("bpy.types.Mesh.materials: multiple slots");
             o.material=m.name;
             changed();
-        },clear:()=>{o.material=null;changed();}
+        },
+        clear:()=>{
+            if(o.material_slots)return unsupported("bpy.types.Mesh.materials: clearing imported slots");
+            o.material=null;
+            changed();
+        }
     });
 }
-function stats(o) {
-    return call("studio.stats",{object:o.name});
+function stats(o,original=false) {
+    return call("studio.stats",{object:o.name,original});
 }
 function meshData(data,initialOwner) {
     const owner=()=>initialOwner || state.objects.find(r=>r.type==="MESH" && r.data===data.name);
-    const countTriangles=()=>owner()?call("studio.triangles",{object:owner().name})
-        :(data.pending?.faces??[]).reduce((n,f)=>n+f.length-2,0);
+    const countTriangles=()=>{
+        const o=owner();
+        return o?call("studio.triangles",{object:o.name,original:true})
+            :(data.pending?.faces??[]).reduce((n,f)=>n+f.length-2,0);
+    };
     const fields={
         get name(){return data.name;},
         set name(v){
@@ -251,7 +269,8 @@ function meshData(data,initialOwner) {
             const o=owner();
             if(o){
                 call("studio.from_pydata",{object:o.name,vertices,edges,faces});
-                o.faces=null;o.primitive=null;
+                o.faces=faces==null?null:Array.from(faces,f=>Array.from(f));
+                o.uv=null;o.primitive=null;
             }
             else data.pending={vertices,edges,faces};
             changed();
@@ -260,16 +279,19 @@ function meshData(data,initialOwner) {
         get materials(){return materialSlots(owner() || data);},
         get vertices(){
             const o=owner();
-            const count=o?stats(o).vertices:data.pending?.vertices.length??0;
+            const count=o?stats(o,true).vertices:data.pending?.vertices.length??0;
             return closed("Mesh.vertices",{length:count},key=>{
                 if(!/^\d+$/.test(key)) return unsupported("Mesh.vertices."+key);
-                return group("MeshVertex",{co:Vector(o?call("studio.vertex",{object:o.name,index:Number(key)}):data.pending.vertices[Number(key)])});
+                return group("MeshVertex",{co:Vector(o?call("studio.vertex",{object:o.name,index:Number(key),original:true}):data.pending.vertices[Number(key)])});
             });
         },
-        get edges(){return group("Mesh.edges",{length:owner()?stats(owner()).edges:data.pending?.edges.length??0});},
+        get edges(){
+            const o=owner();
+            return group("Mesh.edges",{length:o?stats(o,true).edges:data.pending?.edges.length??0});
+        },
         get polygons(){
             const o=owner();
-            const length=o?.modifiers.length?stats(o).polygons:o?.faces?.length??data.pending?.faces.length??countTriangles();
+            const length=o?.faces?.length??(o?stats(o,true).polygons:data.pending?.faces.length??0);
             return group("Mesh.polygons",{length,foreach_set:(field,values)=>{
                 if(field!=="material_index" || values.length!==length || values.some(x=>x!==0))
                     return unsupported("Mesh.polygons.foreach_set: single material index only");
@@ -303,6 +325,15 @@ function meshData(data,initialOwner) {
                 return closed("MeshUVLoopLayer",{get name(){return layer.name;},get data(){return dataApi;},get uv(){return dataApi;},get active(){return true;},get active_render(){return true;},get active_index(){return 0;}});
             });
             return closed("Mesh.uv_layers",{
+                new:(opts={})=>{
+                    check("Mesh.uv_layers.new",opts,["name","do_init"]);
+                    if(!o || layers.length || (opts.name??"UVMap")!=="UVMap" || opts.do_init!==false)
+                        return unsupported("Mesh.uv_layers.new: one UVMap with do_init:false");
+                    const count=o.faces?.reduce((total,face)=>total+face.length,0)??(3*countTriangles());
+                    o.uv=Array.from({length:count},()=>[0,0]);
+                    changed();
+                    return meshData(data,o).uv_layers.active;
+                },
                 get length(){return layers.length;},
                 get active(){return layers.length?layers[0]:null;},
                 get active_index(){return layers.length?0:-1;},
@@ -509,7 +540,7 @@ function object(r) {
             get pose(){return poseFor(o.name);},
             keyframe_insert:(...args)=>keyframe("OBJECT",o.name,api,args),
             select_set:v=>{o.selected=!!v;changed();},select_get:()=>o.selected,
-            evaluated_get:()=>{__flush();return api;}
+            ...meshObjectMethods(o)
         });
         return api;
     });
@@ -537,14 +568,16 @@ function addObject(name,data=null) {
         }
         if(!record)return unsupported("objects.new: unknown data");
     }
+    const geometry=record?.pending;
     if(type==="MESH" || type==="FONT") {
         if(state.objects.some(o=>o.type==="MESH" && o.data===record.name))return unsupported("objects.new: linked mesh");
         n=call("studio.empty_mesh",{name:n}).object;
-        if(record.pending){call("studio.from_pydata",{object:n,...record.pending});delete record.pending;}
+        if(geometry){call("studio.from_pydata",{object:n,...geometry});delete record.pending;}
     }
     if((type==="LIGHT" || type==="CAMERA") && state.objects.some(r=>r.type===type && r.data===record.name))
         return unsupported("objects.new: shared device data");
     const o=recordFor(n,type,record?.name??null,{},false);
+    if(geometry?.faces!=null)o.faces=Array.from(geometry.faces,f=>Array.from(f));
     o.material=record?.material??null;
     changed();
     return object(o);
@@ -664,11 +697,15 @@ function meshAdd(cmd) {
             if(cmd==="mesh.primitive_cube_add")o.faces=call("studio.cube_faces",{});
             if(cmd==="mesh.from_buffers" && Array.isArray(p.faces) && p.faces.some(f=>Array.isArray(f) && f.length>3))o.faces=p.faces.map(arrayOf);
             if(calcUvs && cmd==="mesh.primitive_plane_add") o.uv=[[0,0],[1,0],[1,1],[0,1]];
-            else if(calcUvs && cmd==="mesh.primitive_cube_add"){
-                const faces=o.faces||[];const uv=[];
-                faces.forEach((_,fi)=>{const u0=(fi%3)/3,u1=(fi%3+1)/3,v0=Math.floor(fi/3)/2,v1=(Math.floor(fi/3)+1)/2;uv.push([u0,v0],[u1,v0],[u1,v1],[u0,v1]);});
-                o.uv=uv;
-            }
+            // Blender's cross unwrap, in studio.cube_faces corner order.
+            else if(calcUvs && cmd==="mesh.primitive_cube_add") o.uv=[
+                [0.125,0.75],[0.125,0.5],[0.375,0.5],[0.375,0.75],
+                [0.875,0.75],[0.625,0.75],[0.625,0.5],[0.875,0.5],
+                [0.375,1],[0.375,0.75],[0.625,0.75],[0.625,1],
+                [0.375,0.75],[0.375,0.5],[0.625,0.5],[0.625,0.75],
+                [0.375,0.5],[0.375,0.25],[0.625,0.25],[0.625,0.5],
+                [0.375,0.25],[0.375,0],[0.625,0],[0.625,0.25],
+            ];
             else if(calcUvs && Array.isArray(result.uvs)) o.uv=result.uvs;
             else if(!calcUvs) o.uv=null;
             selectOnly(o);
@@ -800,7 +837,7 @@ const objectOpFields=groupFields("bpy.ops.object",{
         changed();
     },
     delete:(opts={})=>{check("delete",opts,["use_global","confirm"]);for(const o of selected())remove(o);},
-    join,duplicate,transform_apply:transformApply,modifier_apply:applyModifier,
+    join,duplicate,transform_apply:transformApply,...modifierOps,...meshObjectOps,
     shade_smooth:(opts,ctx)=>shade(true,opts,ctx),shade_flat:(opts,ctx)=>shade(false,opts,ctx),
     shade_smooth_by_angle:(opts={},ctx)=>shade(true,{angle:Math.PI/6,...opts},ctx)
 });

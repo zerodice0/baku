@@ -55,7 +55,8 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
             }
             sample.entities.insert(entity.id, entity);
         }
-        constraints::solve(file, &mut sample, &rig.poses, &influences, &id);
+        // The frame's own evaluation already reports what these samples skip.
+        constraints::solve(file, dir, &mut sample, &rig.poses, &influences, &id, &mut Vec::new());
         frames.push((sample.entities, rig.skins, rig.linked));
     }
     let mut data = b"BAMOT001".to_vec();

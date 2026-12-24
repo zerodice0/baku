@@ -505,8 +505,10 @@ fn texture_users_and_library_users_id() {
                 C.scene.collection.objects.link(ob);
                 const mod = ob.modifiers.new('Displace', 'DISPLACE');
                 mod.texture = tex;
+                let textures;
+                try {{ tex.users_material; }} catch (e) {{ textures = [e.code, e.message]; }}
                 const empty = {{
-                  textures: tex.users_material.map((m) => m.name),
+                  textures,
                   modifiers: tex.users_object_modifier.map((o) => o.name),
                   local: mat.library,
                 }};
@@ -519,7 +521,9 @@ fn texture_users_and_library_users_id() {
                 empty.same_library = users.every((id) => id.library.name === lib.name);
                 return empty;"#
         ));
-        assert_eq!(out["textures"], json!([]), "{out}");
+        // Blender 5.3.1's legacy helper still refers to the removed Material.texture_slots.
+        assert_eq!(out["textures"][0], json!("RNA_TYPE"), "{out}");
+        assert!(out["textures"][1].as_str().unwrap_or_default().contains("texture_slots"), "{out}");
         assert_eq!(names(&out["modifiers"]), vec!["TexOb"], "{out}");
         assert_eq!(out["local"], Value::Null, "{out}");
         assert_eq!(names(&out["linked"]), vec!["LibOb"], "{out}");

@@ -16,6 +16,11 @@ use ba_protocol::CommandError;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[cfg(feature = "script")]
+pub(crate) fn script_edit_issues(engine: &NativeEngine, issues: &mut Vec<Value>) {
+    health::zero_scale_issues(engine, issues);
+}
+
 fn push_issue(
     issues: &mut Vec<Value>,
     severity: &str,
@@ -880,17 +885,17 @@ mod tests {
                 .expect("expression")
                 .bytes()
         }
-        patch(&mut h, expression, b"len([1, 2])\0");
+        patch(&mut h, expression, b"__import__('math').sqrt(4)\0");
         let out = h.ok("scene.validate", json!({}));
         assert_eq!(out["ok"], false);
         let issue = issues(&out, "invalid_driver")[0];
         assert_eq!(
             issue["message"],
-            "Driver Cube.location[0] is invalid (python_blocked): \"len([1, 2])\""
+            "Driver Cube.location[0] is invalid (python_blocked): \"__import__('math').sqrt(4)\""
         );
         assert_eq!(
             issue["driver_blocked"],
-            json!({"reason": "python_blocked", "evaluates_to": 0})
+            json!({"reason": "python_blocked", "evaluated": false})
         );
         assert!(issue["fix_hint"].as_str().expect("hint").starts_with(
             "Rewrite objects[\"Cube\"].animation_data.drivers[0].driver's expression"

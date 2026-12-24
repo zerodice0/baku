@@ -159,6 +159,14 @@ impl<'a> Value<'a> {
     pub fn get(self, old: u64) -> Option<Self> {
         Self::new(self.file, self.file.resolve(self.start, old)?, 0)
     }
+    /// Read an element of an owned typed DATA block.
+    pub fn owned_at(self, old: u64, index: usize) -> Option<Self> {
+        let block = self.block(old)?;
+        if index >= block.count {
+            return None;
+        }
+        Self::new(self.file, block, index)
+    }
     pub fn follow(self, name: &str) -> Option<Self> {
         let field = self.field(name)?;
         let old = field.ptr("");

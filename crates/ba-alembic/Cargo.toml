@@ -1,0 +1,9 @@
+[package]
+name = "ba-alembic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+glam = "0.30"

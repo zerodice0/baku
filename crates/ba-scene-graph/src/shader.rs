@@ -156,7 +156,25 @@ static OUTPUT_SPEC: NodeSpec = NodeSpec {
     outputs: &[],
 };
 
+const AOV_GRAPH_V1: H = {
+    let mut value = [0; 32];
+    value[0] = 1;
+    value
+};
+static AOV_SPEC: NodeSpec = NodeSpec {
+    name: "aov_output",
+    inputs: &[
+        input("name", Ty::Str, true, false, &[]),
+        input("color", Ty::Color, false, true, &[]),
+        input("value", Ty::F32, false, true, &[]),
+    ],
+    outputs: &[],
+};
+
 fn explicit_spec(name: &str) -> Option<&'static NodeSpec> {
+    if name == AOV_SPEC.name {
+        return Some(&AOV_SPEC);
+    }
     registry::SPECS
         .iter()
         .chain(reflected::SPECS)
@@ -392,7 +410,12 @@ impl MaterialGraph {
         slab_hash(14, 1, 1, string_bytes.len() as u64, &string_bytes).put(&mut out);
         node_count.put(&mut out);
         link_count.put(&mut out);
-        crate::NULL.put(&mut out);
+        let options = if self.nodes.values().any(|node| node.ty == AOV_SPEC.name) {
+            AOV_GRAPH_V1
+        } else {
+            crate::NULL
+        };
+        options.put(&mut out);
         for (&id, node) in &self.nodes {
             id.put(&mut out);
             sid[node.ty].put(&mut out);
@@ -510,6 +533,26 @@ fn node_index(id: u32, nodes: &[(u32, &'static NodeSpec)]) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn parity_render_aov_sink_preserves_its_own_input_graph() {
+    let mut graph = MaterialGraph::principled([0.8; 3]);
+    graph.nodes.insert(2, Node {
+        ty: "aov_output",
+        params: BTreeMap::from([
+            ("name", Value::Str("Scalar".into())),
+            ("value", Value::F32(0.375)),
+        ]),
+    });
+    let (wire, strings) = graph.encode().unwrap();
+    assert_eq!(MaterialGraph::decode(&wire, &strings).unwrap(), graph);
+    // Existing BSG graph bytes have no options; only AOV graphs use v1.
+    assert_eq!(&wire[72..104], &AOV_GRAPH_V1);
+    let mut old_wire = wire;
+    old_wire[72..104].fill(0);
+    assert!(MaterialGraph::decode(&old_wire, &strings).is_err());
+}
+
 /// Validate a kind-6 graph and its kind-14 string table, returning referenced
 /// external payload hashes and stream roles.
 pub fn validate(graph: &[u8], strings: &[u8]) -> Result<Vec<Resource>, Error> {
@@ -534,8 +577,8 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     let node_count = u32::read(&mut r)?;
     let link_count = u32::read(&mut r)?;
     let options = H::read(&mut r)?;
-    if !is_zero_h(&options) {
-        return Err(Error::Invalid("unsupported shader options"));
+    if !is_zero_h(&options) && options != AOV_GRAPH_V1 {
+        return Err(Error::Invalid("unsupported shader options version"));
     }
 
     let mut used = vec![false; table.len()];
@@ -678,7 +721,11 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
     crate::require(r.is_empty(), "trailing shader bytes")?;
 
-    if !linked_output {
+    let sinks = nodes.iter().filter(|(_, spec)| spec.name == AOV_SPEC.name).count();
+    if (sinks != 0) != (options == AOV_GRAPH_V1) {
+        return Err(Error::Invalid("AOV sink requires shader options v1"));
+    }
+    if !linked_output && sinks == 0 {
         return Err(Error::Invalid("output is not connected"));
     }
     for (idx, (_, spec)) in nodes.iter().enumerate() {
@@ -733,6 +780,13 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     let mut stack = vec![0usize];
     visited[0] = true;
     let mut reached = 1usize;
+    for (i, (_, spec)) in nodes.iter().enumerate() {
+        if spec.name == AOV_SPEC.name {
+            stack.push(i + 1);
+            visited[i + 1] = true;
+            reached += 1;
+        }
+    }
     while let Some(u) = stack.pop() {
         for &prev in &incoming[u] {
             if !visited[prev] {
