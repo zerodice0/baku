@@ -644,7 +644,7 @@ mod tests {
                 selection: &[true; 4],
                 pick: &[false; 4],
                 indices: &[0; 4],
-                rotation: glam::Quat::IDENTITY,
+                rotation: |_| glam::Quat::IDENTITY,
                 scale: &[[1.0; 3]; 4],
                 instance: Some(std::rc::Rc::new(ico)),
             },

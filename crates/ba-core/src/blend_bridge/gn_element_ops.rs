@@ -223,7 +223,16 @@ impl Interp<'_, '_> {
                 instances = Some(Instances {
                     references: src.references.clone(), handles: source.iter().map(|&i| src.handles[i]).collect(),
                     transforms: source.iter().map(|&i| src.transforms[i]).collect(),
-                    attrs: src.attrs.iter().map(|a| gathered(a, &source)).chain(std::iter::once(Attr { name, domain: Domain::Point, data: Data::Int(ordinals), storage: Storage::Array })).collect(),
+                    attrs: src.attrs.iter().map(|a| {
+                        let mut out = gathered(a, &source);
+                        if out.name == "id" && let Data::Int(ids) = &mut out.data {
+                            for (id, &ordinal) in ids.iter_mut().zip(&ordinals) { duplicate_id(id, ordinal); }
+                        }
+                        out
+                    }).collect(),
+                });
+                instances.as_mut().unwrap().attrs.push(Attr {
+                    name, domain: Domain::Point, data: Data::Int(ordinals), storage: Storage::Array,
                 });
             },
             _ => bail!("unsupported duplicate elements domain"),
@@ -317,10 +326,31 @@ impl Interp<'_, '_> {
             let rows = match a.domain { Domain::Point => &points, Domain::Edge => &edges, Domain::Face => &faces, Domain::Corner => &corners };
             (!rows.is_empty()).then(|| gathered(a, rows))
         }).collect();
-        out.custom_normals = out.attr("custom_normal").is_some();
+        if let Some(a) = out.attrs.iter_mut().find(|a| a.name == "id" && a.domain == Domain::Point)
+            && let Data::Int(ids) = &mut a.data
+        {
+            let mut start = 0;
+            for (i, &index) in ordinal.iter().enumerate() {
+                let end = match domain {
+                    Domain::Point => i + 1,
+                    Domain::Edge => (i + 1) * 2,
+                    Domain::Face => out.curves.as_ref().map_or_else(|| out.face_offsets[i + 1] as usize, |c| c.ends[i]),
+                    Domain::Corner => unreachable!(),
+                };
+                for id in &mut ids[start..end] { duplicate_id(id, index); }
+                start = end;
+            }
+        }
+        out.custom_normals = out.curves.is_none() && out.attr("custom_normal").is_some();
         out.set_attr(name, domain, Data::Int(ordinal), Storage::Array);
         out.check()?;
         Ok(Some(out))
+    }
+}
+
+fn duplicate_id(id: &mut i32, ordinal: i32) {
+    if ordinal != 0 {
+        *id = super::super::node_noise::hash2(*id as u32, ordinal as u32) as i32;
     }
 }
 

@@ -205,7 +205,7 @@ fn geometry_cost(geo: &Geo, seen: &mut HashSet<*const Geo>) -> usize {
         + geo.face_offsets.len()
         + attributes;
     let size = size.saturating_add(match &geo.volume {
-        Some(gn_volume::VolumeComponent::Archive(bytes)) => bytes.len().div_ceil(12),
+        Some(gn_volume::VolumeComponent::Archive { bytes,.. }) => bytes.len().div_ceil(12),
         Some(gn_volume::VolumeComponent::Grids(grids)) => grids.total_voxels(),
         None => 0,
     });

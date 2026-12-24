@@ -926,7 +926,15 @@ fn check_curves_limit(
     }))
 }
 
-fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> crate::Result<Option<Mesh>> {
+struct CurveStorage<'a> {
+    points: usize,
+    curves: usize,
+    offset_bytes: &'a [u8],
+    endian: Endian,
+    storage: Vec<NamedAttr<'a>>,
+}
+
+fn curve_storage(id: Value<'_>) -> crate::Result<Option<CurveStorage<'_>>> {
     use crate::Error::Invalid;
     let blend = id.file();
     let point_i = int_field(&id, &["geometry.point_num", "geometry.point_size"])
@@ -961,7 +969,14 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> crate::Result<Opt
             .ok_or(Invalid("malformed curves attribute storage"))?,
         None => Vec::new(),
     };
+    Ok(Some(CurveStorage { points,curves,offset_bytes,endian,storage }))
+}
 
+fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> crate::Result<Option<Mesh>> {
+    use crate::Error::Invalid;
+    let Some(CurveStorage { points,curves,offset_bytes,endian,storage }) = curve_storage(id)? else {
+        return Ok(None);
+    };
     let pos_attr = find_attr(&storage, "position", DOMAIN_POINT)
         .ok_or(Invalid("missing curves position attribute"))?;
     if pos_attr.dtype != DT_FLOAT3 {
@@ -1067,6 +1082,104 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> crate::Result<Opt
         return alembic::advanced(id, positions, radii, &offsets, &storage, proxy, max_work);
     }
     Ok(tessellate_strands(&positions, &radii, &offsets, &curve_types, &resolutions, &cyclic))
+}
+
+/// The native control geometry, before spline evaluation or render tessellation.
+pub struct CurveControls {
+    pub positions: Vec<[f32;3]>,
+    pub ends: Vec<usize>,
+    pub attributes: Vec<CurveControlAttribute>,
+    pub complete: bool,
+}
+
+pub struct CurveControlAttribute {
+    pub name: String,
+    pub per_spline: bool,
+    pub single: bool,
+    pub values: crate::mesh::AttributeValues,
+}
+
+pub fn control_geometry(id: Value<'_>, limit: usize) -> crate::Result<Option<CurveControls>> {
+    use crate::{Error::Invalid,mesh::AttributeValues::*};
+    if id.ty() != "Curves" { return Ok(None); }
+    let Some(CurveStorage { points,curves,offset_bytes,endian,storage }) = curve_storage(id)? else {
+        return Ok(None);
+    };
+    if points > limit || curves > limit.saturating_sub(points) {
+        return Err(Invalid("curve controls exceed work budget"));
+    }
+    let mut remaining = limit-points-curves;
+    let mut ends = reserve_vec(curves,"allocating curve ends")?;
+    let mut prev = 0;
+    if read_i32(offset_bytes,0,endian) != Some(0) {
+        return Err(Invalid("curve offsets must start at zero"));
+    }
+    for i in 1..=curves {
+        let end = read_i32(offset_bytes,i*4,endian).and_then(|n|usize::try_from(n).ok())
+            .filter(|&end| end > prev && end <= points)
+            .ok_or(Invalid("invalid curve control offsets"))?;
+        ends.push(end);
+        prev = end;
+    }
+    if prev != points { return Err(Invalid("last curve offset does not match point count")); }
+    let position = find_attr(&storage,"position",DOMAIN_POINT)
+        .filter(|a|a.dtype==DT_FLOAT3).ok_or(Invalid("missing or invalid curve positions"))?;
+    let positions = decode_f32x3(position,points,endian).ok_or(Invalid("invalid curve positions"))?;
+    let mut attributes = Vec::new();
+    let mut complete = true;
+    for attr in storage {
+        if attr.name == "position" && attr.domain == DOMAIN_POINT { continue; }
+        let per_spline = match attr.domain {
+            DOMAIN_POINT => false,
+            DOMAIN_CURVE => true,
+            _ => { complete = false; continue; }
+        };
+        let count = if per_spline { curves } else { points };
+        remaining = remaining.checked_sub(count).ok_or(Invalid("curve attributes exceed work budget"))?;
+        let values = match attr.dtype {
+            DT_BOOL => decode_bool(&attr,count).map(Bool),
+            DT_INT8 if attr.name == "cyclic" => decode_bool(&attr,count).map(Bool),
+            DT_INT8 => decode_i8(&attr,count).map(|v|Int(v.into_iter().map(i32::from).collect())),
+            DT_INT32 => decode_i32(&attr,count,endian).map(Int),
+            DT_FLOAT => decode_f32(&attr,count,endian).filter(|v|v.iter().all(|n|n.is_finite())).map(Float),
+            DT_FLOAT3 => decode_f32x3(&attr,count,endian).map(Vector),
+            6 => {
+                validate_attr(&attr,count,8).ok_or(Invalid("truncated curve float2 attribute"))?;
+                let mut out = reserve_vec(count,"allocating curve float2 attribute")?;
+                for i in 0..count {
+                    let offset = if attr.single {0} else {8*i};
+                    let read = |o| read_f32(attr.bytes,o,endian).filter(|n|n.is_finite()).ok_or(Invalid("invalid curve float2 attribute"));
+                    out.push([read(offset)?,read(offset+4)?,0.0]);
+                }
+                Some(Vector(out))
+            }
+            _ => { complete = false; continue; }
+        }.ok_or(Invalid("invalid curve control attribute"))?;
+        attributes.push(CurveControlAttribute {name:attr.name,per_spline,single:attr.single,values});
+    }
+    Ok(Some(CurveControls { positions,ends,attributes,complete }))
+}
+
+/// Build the polygon proxy for an evaluated set of strand keys.
+pub fn control_proxy(
+    positions: &[[f32;3]], radii: &[f32], ends: &[usize], cyclic: &[bool], limit: usize,
+) -> crate::Result<Option<Mesh>> {
+    use crate::Error::Invalid;
+    if ends.is_empty() && positions.is_empty() { return Ok(None); }
+    if radii.len() != positions.len() || cyclic.len() != ends.len()
+        || ends.last() != Some(&positions.len()) || ends.first().is_none_or(|n|*n<2)
+        || ends.windows(2).any(|w|w[1].saturating_sub(w[0])<2)
+        || radii.iter().any(|r| !r.is_finite() || *r < 0.0)
+    {
+        return Err(Invalid("invalid evaluated strand keys"));
+    }
+    let mut offsets = reserve_vec(ends.len()+1,"allocating evaluated strand offsets")?;
+    offsets.push(0);
+    for &end in ends {
+        offsets.push(i32::try_from(end).map_err(|_|Invalid("evaluated strand offset overflow"))?);
+    }
+    let counts = sampled_ribbon_counts(radii,&offsets,cyclic,limit)?;
+    tessellate_ribbon(positions,radii,&offsets,cyclic,counts)
 }
 
 fn sampled_ribbon_counts(

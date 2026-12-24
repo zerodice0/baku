@@ -61,6 +61,16 @@ pub(super) fn select_component(
         .cloned())
 }
 
+pub(super) fn replace_component(
+    geo: &Rc<Geo>, old: Component, new: Geo, budget: &mut usize,
+) -> Result<Option<Rc<Geo>>> {
+    let replaced = |g: &Geo| kind(g) == old || kind(g) == kind(&new);
+    let mut parts: Vec<_> = geo.components.iter().filter(|g| !replaced(g)).cloned().collect();
+    if has_component(geo) && !replaced(geo) { parts.push(drop_siblings(geo,budget)?); }
+    if has_component(&new) { parts.push(Rc::new(new)); }
+    combine(parts,geo.instances.clone(),budget)
+}
+
 pub(super) fn join_parts(parts: &[Rc<Geo>], budget: &mut usize) -> Result<Option<Rc<Geo>>> {
     if let [only] = parts {
         return Ok(Some(only.clone()));
@@ -152,12 +162,18 @@ pub(super) fn transform_geometry(geo: &Geo, transform: Mat4, budget: &mut usize)
     }
     if geo.curves.is_some() {
         for attr in &mut result.attrs {
-            if matches!(attr.name.as_str(), "handle_left" | "handle_right")
-                && let Data::Vector(points) = &mut attr.data
-            {
-                for p in points {
+            let Data::Vector(points) = &mut attr.data else { continue; };
+            match attr.name.as_str() {
+                "handle_left" | "handle_right" => for p in points {
                     *p = transform.transform_point3(Vec3::from_array(*p)).to_array();
+                },
+                "custom_normal" => {
+                    let normal = glam::Mat3::from_mat4(transform).inverse().transpose();
+                    for p in points {
+                        *p = (normal * Vec3::from_array(*p)).normalize_or_zero().to_array();
+                    }
                 }
+                _ => {}
             }
         }
     }

@@ -2500,6 +2500,10 @@ fn run_stack<'a>(
                 (carried.is_some() || ordered) && last_bevel.is_none_or(|bevel| bevel < index);
             let input = match carried {
                 Some(geo) => nodes_mesh::Input::Geo(Box::new(geo)),
+                None if current.is_none() && object.object_type==27 => {
+                    let data = file.get(object.data).context("missing native Curves data")?;
+                    nodes_mesh::Input::Geo(Box::new(nodes_mesh::gn_surface_curves::read_controls(data,remaining)?))
+                }
                 None => nodes_mesh::Input::Mesh(mesh, current.as_ref().map(|_| source)),
             };
             // The attribute-carrying interpreter follows Blender's element
@@ -2510,7 +2514,7 @@ fn run_stack<'a>(
                     nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
             {
                 match result.and_then(|geo| {
-                    nodes_mesh::lower(file, &geo, object, mesh).map(|mesh| (mesh, geo))
+                    nodes_mesh::lower(file, &geo, object, mesh, matches!(end, StackEnd::Render), remaining).map(|mesh| (mesh, geo))
                 }) {
                     Ok((generated, geo)) => {
                         current = Some(generated);
@@ -2859,6 +2863,17 @@ fn run_stack<'a>(
             evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
         };
         return Ok(StackResult::Mesh(mesh));
+    }
+    if let Some(geo) = carry.as_ref()
+        && nodes.active.borrow().is_empty()
+    {
+        let outputs = nodes_mesh::gn_volume_codec::render_outputs(geo,remaining)?;
+        if !outputs.is_empty() { nodes.volume_outputs.borrow_mut().insert(object.old,outputs); }
+        if nodes_mesh::gn_surface_curves::has_curves(geo) {
+            let (proxy,hair) = nodes_mesh::gn_surface_curves::render_output(geo,source,remaining)?;
+            if let Some(hair) = hair { nodes.curve_outputs.borrow_mut().insert(object.old,hair); }
+            current = Some(proxy);
+        }
     }
     if stack.is_empty()
         && let Some(mesh) = current

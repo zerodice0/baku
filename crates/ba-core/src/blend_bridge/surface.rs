@@ -23,7 +23,7 @@ mod sky;
 #[path = "spectral.rs"]
 pub(super) mod spectral;
 #[path = "volume_grid.rs"]
-mod volume_grid;
+pub(super) mod volume_grid;
 pub(super) use volume_grid::volume_bytes;
 #[path = "world_settings.rs"]
 pub(super) mod world_settings;
@@ -1231,7 +1231,6 @@ fn graph_with_context(
             if let Some(mut bytes) = def.closure.take() {
                 if matches!(bytes[8], 1..=3)
                     && output_type == "ShaderNodeOutputMaterial"
-                    && file.ids("VO").next().is_some()
                 {
                     let binding = volume_grid::binding(scene, tree.old);
                     bytes[..8].copy_from_slice(b"BACL0002");
@@ -1606,6 +1605,25 @@ pub fn add_smoke_ex(
     blackbody_tint: [f32; 3],
     temperature: f32,
 ) -> Result<()> {
+    let key = generated_volume_material(scene,id,color,density,anisotropy,emission_strength,
+        emission_color,blackbody_intensity,blackbody_tint,temperature)?;
+    scene.assets.0.insert(id,volume_grid::generated(bytes,name,key)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn generated_volume_material(
+    scene: &mut Scene,
+    id: ba_scene_graph::Id,
+    color: [f32;3],
+    density: f32,
+    anisotropy: f32,
+    emission_strength: f32,
+    emission_color: [f32;3],
+    blackbody_intensity: f32,
+    blackbody_tint: [f32;3],
+    temperature: f32,
+) -> Result<ba_scene_graph::H> {
     let key = volume_grid::binding(scene, u64::from_le_bytes(id[8..].try_into().unwrap()));
     let mut bbytes = b"BACL0002".to_vec();
     bbytes.extend(3u32.to_le_bytes());
@@ -1644,12 +1662,8 @@ pub fn add_smoke_ex(
     shader_closure::attach(&mut volume, 1, &mut bbytes)
         .ok_or_else(|| anyhow::anyhow!("invalid smoke/fire volume medium"))?;
     scene.assets.intern_encoded(vec![bbytes.into()])?;
-    scene.materials.insert(id, volume);
-    scene
-        .assets
-        .0
-        .insert(id, volume_grid::generated(bytes, name, key)?);
-    Ok(())
+    scene.materials.insert(id,volume);
+    Ok(key)
 }
 
 fn medium(

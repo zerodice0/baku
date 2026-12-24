@@ -1,11 +1,117 @@
-use super::{simzone_components::{Component, select_component}, simzone_splines::spline_range, *};
+use super::{mesh_nodes::Attr,simzone_components::{Component, select_component}, simzone_splines::spline_range, *};
 use ba_blend::mesh::{CustomNormals, MeshDomain};
 use glam::{Mat3, Vec2};
+use parry3d::{bounding_volume::Aabb,math::Vector as BvhVector,partitioning::{Bvh,BvhBuildStrategy}};
+
+pub(in crate::blend_bridge::eval) fn read_controls(
+    data: ba_blend::Value<'_>, budget: &mut usize,
+) -> Result<Geo> {
+    let Some(raw) = ba_blend::strands::control_geometry(data,*budget)? else {
+        return Ok(Geo { complete:true,..Geo::default() });
+    };
+    charge(budget,raw.positions.len()+raw.ends.len())?;
+    let count = raw.ends.len();
+    let mut cyclic = None;
+    let mut attrs = Vec::new();
+    for attr in raw.attributes {
+        let domain = if attr.per_spline {Domain::Face} else {Domain::Point};
+        let data = match attr.values {
+            AttributeValues::Bool(v) if attr.name=="cyclic" && attr.per_spline => {
+                charge(budget,v.len())?;
+                cyclic = Some(v);
+                continue;
+            }
+            AttributeValues::Bool(v) => Data::Bool(v),
+            AttributeValues::Int(v) => Data::Int(v),
+            AttributeValues::Float(v) => Data::Float(v),
+            AttributeValues::Vector(v) => Data::Vector(v),
+        };
+        charge(budget,data.len())?;
+        attrs.push(Attr { name:attr.name,domain,data,storage:if attr.single {Storage::Single} else {Storage::Array} });
+    }
+    if !attrs.iter().any(|attr|attr.name=="curve_type") {
+        charge(budget,count)?;
+        attrs.push(Attr {name:"curve_type".into(),domain:Domain::Face,data:Data::Int(vec![0;count]),storage:Storage::Single});
+    }
+    let materials = data.pointers("mat").take(data.int("totcol").clamp(0,32767) as usize).collect();
+    Ok(Geo {
+        positions:raw.positions,attrs,materials,complete:raw.complete,
+        curves:Some(mesh_nodes::CurveLayout {ends:raw.ends,cyclic:cyclic.unwrap_or_else(||vec![false;count])}),
+        ..Geo::default()
+    })
+}
+
+pub(in crate::blend_bridge::eval) fn has_curves(geo: &Geo) -> bool {
+    geo.curves.is_some() || geo.instances.as_ref().is_some_and(|i|
+        i.references.iter().flatten().any(|g|has_curves(g)))
+}
+
+pub(in crate::blend_bridge::eval) fn render_output(
+    geo: &Geo, source: &BlendMesh, budget: &mut usize,
+) -> Result<(BlendMesh,Option<super::super::super::surface::shader_hair::EvaluatedHair>)> {
+    use super::super::super::surface::shader_hair;
+    let geometry;
+    let geo = if let Some(instances) = &geo.instances {
+        let realized = super::super::gn_instances::realize_instances(instances,budget)?;
+        geometry = if geo.curves.is_some() {
+            charge(budget,geo.size())?;
+            let mut direct = geo.clone();
+            direct.instances = None;
+            direct.components.clear();
+            Geo::join(&[&direct,&realized],budget)?
+        } else { realized };
+        &geometry
+    } else { geo };
+    ensure!(geo.curves.is_some() && !geo.cloud && geo.layers.is_none(),
+        "cannot render a mixed non-curve instance as strands");
+    let layout = geo.curves.as_ref().unwrap();
+    let material = geo.materials.first().copied();
+    let count = geo.positions.len();
+    let defaults;
+    let radii = if let Some(attr) = geo.attr("radius") {
+        ensure!(attr.domain == Domain::Point,"strand radius must be on points");
+        floats(&attr.data)?
+    } else {
+        charge(budget,count)?;
+        defaults = vec![0.01;count];
+        &defaults
+    };
+    let Some(mut proxy) = ba_blend::strands::control_proxy(&geo.positions,radii,&layout.ends,&layout.cyclic,*budget)?
+    else { return Ok((BlendMesh {old:source.old,name:source.name.clone(),..BlendMesh::default()},None)); };
+    charge(budget,proxy.corner_verts.len())?;
+    let keys = shader_hair::encode_keys(&proxy,count,layout.ends.len(),layout.ends.iter().copied(),
+        geo.positions.iter().flatten().copied(),radii.iter().copied())?;
+    charge(budget,keys.len().div_ceil(12))?;
+    let mut attributes = Vec::new();
+    for attr in &geo.attrs {
+        if attr.name.starts_with('.') && !attr.name.starts_with(".ba_f2.")
+            || matches!(attr.name.as_str(),"position"|"radius"|"cyclic"|"curve_type"|"resolution")
+            || !matches!(attr.domain,Domain::Face|Domain::Point) { continue; }
+        let name = attr.name.strip_prefix(".ba_f2.").unwrap_or(&attr.name);
+        let (width, values) = match &attr.data {
+            Data::Bool(v) => (1,v.iter().map(|&b|f32::from(u8::from(b))).collect()),
+            Data::Int(v) => (1,v.iter().map(|&i|i as f32).collect()),
+            Data::Float(v) => (1,v.clone()),
+            Data::Vector(v) if name=="surface_uv_coordinate" || attr.name.starts_with(".ba_f2.") =>
+                (2,v.iter().flat_map(|&[x,y,_]|[x,y]).collect()),
+            Data::Vector(v) => (3,v.iter().flatten().copied().collect()),
+        };
+        charge(budget,attr.data.len())?;
+        attributes.push(ba_blend::strands::StrandAttribute {
+            name:name.into(),per_strand:attr.domain==Domain::Face,width,values,
+        });
+    }
+    proxy.old = source.old;
+    proxy.name = source.name.clone();
+    Ok((proxy,Some(shader_hair::EvaluatedHair {keys,attributes,points:count,strands:layout.ends.len(),material})))
+}
 
 struct Surface<'a> {
     mesh: &'a BlendMesh,
     uv: &'a [[f32;2]],
     triangles: Vec<[usize;3]>,
+    bounds: Bvh,
+    margin: Vec2,
     normals: Vec<[f32;3]>,
 }
 
@@ -27,21 +133,44 @@ impl<'a> Surface<'a> {
                 .flat_map(|(i,off)| std::iter::repeat_n(v[i],(off[1]-off[0]) as usize)).collect(),
             _ => mesh.auto_corner_normals()?,
         };
-        Ok(Self { mesh, uv, triangles, normals })
+        let mut margin = Vec2::ZERO;
+        let leaves: Vec<_> = triangles.iter().map(|&tri| {
+            let [a,b,c] = tri.map(|i| Vec2::from_array(uv[i]));
+            let lo = a.min(b).min(c);
+            let hi = a.max(b).max(c);
+            margin = margin.max((hi-lo)*3e-5);
+            Aabb::new(BvhVector::new(lo.x,lo.y,0.0),BvhVector::new(hi.x,hi.y,1.0))
+        }).collect();
+        let bounds = Bvh::from_leaves(BvhBuildStrategy::Binned, &leaves);
+        Ok(Self { mesh,uv,triangles,bounds,margin,normals })
     }
 
-    fn find(&self, uv: Vec2) -> Option<([usize;3],Vec3)> {
-        for &tri in &self.triangles {
+    fn find(&self, uv: Vec2, budget: &mut usize) -> Result<Option<([usize;3],Vec3)>> {
+        let (lo,hi) = (uv-self.margin,uv+self.margin);
+        let bounds = Aabb::new(BvhVector::new(lo.x,lo.y,0.0),BvhVector::new(hi.x,hi.y,1.0));
+        let mut best: Option<(f32,u32,Vec3)> = None;
+        let mut inside = false;
+        for i in self.bounds.intersect_aabb(&bounds) {
+            charge(budget,1)?;
+            let tri = self.triangles[i as usize];
             let [a,b,c] = tri.map(|i| Vec2::from_array(self.uv[i]));
             let (x,y,p) = (b-a,c-a,uv-a);
             let det = x.perp_dot(y);
-            if det.abs() <= f32::EPSILON { continue; }
+            if det == 0.0 { continue; }
             let b = p.perp_dot(y)/det;
             let c = x.perp_dot(p)/det;
             let weights = Vec3::new(1.0-b-c,b,c);
-            if weights.min_element() >= -1e-5 { return Some((tri,weights)); }
+            let distance = (-weights).max(weights-Vec3::ONE).max_element();
+            if !distance.is_finite() || distance >= 1e-5 { continue; }
+            if distance < -1e-5 && det.abs()*0.5 > 1e-5 {
+                if inside { return Ok(None); }
+                inside = true;
+            }
+            if best.is_none_or(|(d,j,_)| distance < d || distance == d && i < j) {
+                best = Some((distance,i,weights));
+            }
         }
-        None
+        Ok(best.map(|(_,i,w)| (self.triangles[i as usize],w.clamp(Vec3::ZERO,Vec3::ONE))))
     }
 
     fn position(&self, tri: [usize;3], weights: Vec3) -> Vec3 {
@@ -68,9 +197,9 @@ pub(super) fn deform(curves: &mut Geo, rest: &BlendMesh, deformed: &BlendMesh, r
     let curves_to_surface = surface_to_curves.inverse();
     ensure!(curves_to_surface.is_finite(), "singular curve surface transform");
     for (i, &[u,v,_]) in coords.iter().enumerate() {
-        charge(budget, old.triangles.len() + new.triangles.len())?;
+        charge(budget,1)?;
         let coord = Vec2::new(u,v);
-        let (Some((old_tri,old_weights)),Some((new_tri,new_weights))) = (old.find(coord),new.find(coord)) else { continue; };
+        let (Some((old_tri,old_weights)),Some((new_tri,new_weights))) = (old.find(coord,budget)?,new.find(coord,budget)?) else { continue; };
         let [a,b,_] = new_tri.map(|corner| new.mesh.corner_verts[corner] as usize);
         let old_direction = Vec3::from_array(rest_coords[b])-Vec3::from_array(rest_coords[a]);
         let new_direction = Vec3::from_array(deformed.positions[b])-Vec3::from_array(deformed.positions[a]);
@@ -110,13 +239,25 @@ impl Interp<'_, '_> {
         let current = super::super::target_mesh(self.file,surface,self.remaining,context)?;
         let rest_map = rest.uv_map(map).context("curve attachment UV missing from original surface")?;
         let current_map = current.uv_map(map).context("curve attachment UV missing from evaluated surface")?;
-        ensure!(rest.corner_verts == current.corner_verts && rest.face_offsets == current.face_offsets,
-            "curve attachment with topology-changing surfaces requires rest positions");
+        let stored_rest;
+        let rest_positions = if let Some(attr) = current.colors.iter().find(|a|
+            a.name == ".ba_pv.rest_position" && a.domain == MeshDomain::Point)
+        {
+            stored_rest = attr.values.iter().map(|&[x,y,z,_]|[x,y,z]).collect::<Vec<_>>();
+            &stored_rest
+        } else if rest.corner_verts == current.corner_verts && rest.face_offsets == current.face_offsets
+            && rest.positions.len() == current.positions.len()
+            && self.file.get(surface).is_some_and(|object| object.int("modifier_flag") & 1 != 0)
+        {
+            &rest.positions
+        } else {
+            return keep();
+        };
         let owner_obj = context.objects.iter().find(|o| o.old==self.self_object).context("missing curve attachment object")?;
         let owner_world = context.worlds.get(&self.self_object).copied().unwrap_or_else(|| Mat4::from_cols_array_2d(&owner_obj.matrix_world));
         let surface_world = context.worlds.get(&surface).copied().unwrap_or_else(|| Mat4::from_cols_array_2d(&surface_obj.matrix_world));
         let mut result = self.copy(&curves)?;
-        deform(&mut result,&rest,&current,&rest.positions,[&rest_map.values,&current_map.values],owner_world.inverse()*surface_world,self.remaining)?;
+        deform(&mut result,&rest,&current,rest_positions,[&rest_map.values,&current_map.values],owner_world.inverse()*surface_world,self.remaining)?;
         if Rc::ptr_eq(&curves,&geometry) { return Ok(Value::Geo(Some(Rc::new(result)))); }
         let mut out = self.copy(&geometry)?;
         if geometry.curves.is_some() {

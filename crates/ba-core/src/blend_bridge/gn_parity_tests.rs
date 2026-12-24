@@ -25,15 +25,21 @@ fn eval_obj(file: &Blend<'_>, name: &str) -> Geo {
         .iter()
         .find(|m| m.kind == "NODES")
         .unwrap_or_else(|| panic!("missing NODES modifier on {name}"));
-    let mesh = file.mesh(obj.data).expect("read object mesh");
     let mut budget = usize::MAX;
+    let mesh;
+    let input = if obj.object_type==27 {
+        Input::Geo(Box::new(gn_surface_curves::read_controls(file.get(obj.data).unwrap(),&mut budget).unwrap()))
+    } else {
+        mesh = file.mesh(obj.data).expect("read object mesh");
+        Input::Mesh(&mesh,None)
+    };
     let worlds = objects.iter().map(|o| (o.old, Mat4::from_cols_array_2d(&o.matrix_world))).collect();
     let (skins, poses) = (HashMap::new(), HashMap::new());
     let ctx = NodesContext::new(&objects, &skins, &worlds, &poses);
     evaluate(
         file,
         mod_summary.old,
-        Input::Mesh(&mesh, None),
+        input,
         &mut budget,
         Some(&ctx),
         obj.old,
@@ -60,6 +66,139 @@ fn assert_vec3_near(actual: [f32; 3], expected: [f32; 3], eps: f32, label: &str)
             (actual[k] - expected[k]).abs() <= eps,
             "{label}[{k}]: actual={actual:?} expected={expected:?} (eps={eps})"
         );
+    }
+}
+
+fn component_fixture() -> Blend<'static> {
+    Blend::parse(include_bytes!("../../tests/fixtures/eval/gn_components.blend"))
+        .expect("parse Blender 5.3.1 component fixture")
+        .with_evaluation(ba_blend::scene::InstanceMode::Render)
+}
+
+#[test]
+fn parity_fill_rules_and_native_surface_curves() {
+    let file = component_fixture();
+    for (name,faces,area) in [
+        ("fill_hole",8,6.0),("fill_hole_ngons",2,6.0),
+        ("fill_union",10,8.0),("fill_groups",4,10.0),
+    ] {
+        let geo = eval_obj(&file,name);
+        assert_eq!((geo.positions.len(),geo.face_count()),(8,faces),"{name}");
+        let area_sum: f32 = (0..geo.face_count()).map(|face|{
+            let poly = &geo.corner_verts[geo.face(face)];
+            let yz = poly.iter().zip(poly.iter().cycle().skip(1)).map(|(&a,&b)| {
+                let [x1,y1,_] = geo.positions[a as usize];
+                let [x2,y2,_] = geo.positions[b as usize];
+                x1*y2-x2*y1
+            }).sum::<f32>();
+            yz.abs()*0.5
+        }).sum();
+        assert!((area_sum-area).abs()<1e-5,"{name} area {area_sum}");
+    }
+    let geo = eval_obj(&file,"deformed_native");
+    let positions = [[0.2,0.0,2.3],[0.2,-1.0,2.3],[0.8,0.0,2.3],[0.8,-0.5,2.3]];
+    assert_eq!(geo.positions.len(),positions.len());
+    for (&actual,expected) in geo.positions.iter().zip(positions) {
+        assert_vec3_near(actual,expected,1e-5,"Blender deformed curve position");
+    }
+    assert_eq!(floats(&geo.attr("radius").unwrap().data).unwrap(),[0.15;4]);
+}
+
+#[test]
+fn parity_evaluated_volume_and_hair_sidecars() {
+    use crate::blend_bridge as bridge;
+    let file = component_fixture();
+    let cache = bridge::EvalCache::default();
+    let namespace = [7;16];
+    let document = [9;16];
+    let key = |domain:&[u8],old| bridge::key(namespace,domain,old);
+    let get = |name:&str| file.objects().find(|o|o.name==name).unwrap();
+    let only = get("volume_only");
+    let mixed = get("volume_with_mesh");
+    let instanced = get("volume_instances");
+    let hair = get("deformed_native");
+    let copies = get("strand_instances");
+    let (_, warnings) = bridge::lower_existing_blend_cached(&file,std::path::Path::new(""),namespace,document,Some(&cache)).unwrap();
+    assert!(!warnings.iter().any(|w|[only.name.as_str(),mixed.name.as_str(),instanced.name.as_str(),hair.name.as_str(),copies.name.as_str()].iter().any(|name|w.contains(name))),
+        "{warnings:?}");
+    assert!(warnings.iter().any(|w|w.contains("archive_grid_probe")
+        && w.contains("Read archived density") && w.contains("imported_openvdb")
+        && w.contains("cannot read OpenVDB grids")),"{warnings:?}");
+    let pure_payload = {
+        let guard = cache.0.lock().unwrap();
+        let saved = guard.last.as_ref().unwrap();
+        let only = &saved.evaluated_volumes[&key(b"evaluated",only.old)];
+        assert!(only.volume_only);
+        assert!(only.rows[0].payload.starts_with(b"BAGRD001"));
+        assert_eq!(saved.meshes[&key(b"evaluated",mixed.old)].mesh.indices.len(),12);
+        let instance = &saved.evaluated_volumes[&key(b"evaluated",instanced.old)];
+        assert_eq!(instance.rows.len(),2);
+        assert_eq!(instance.rows[1].local_transform.w_axis.x,3.0);
+        let volumes = saved.base_scene.assets.0.values().filter(|b|b.starts_with(b"BAVDB002")).collect::<Vec<_>>();
+        assert_eq!(volumes.len(),5);
+        assert!(volumes.iter().any(|b| b.windows(4).any(|v|v==b" BDV")));
+        let staged = &saved.evaluated_hair[&key(b"evaluated",hair.old)];
+        assert!(staged.keys.starts_with(b"BAHAIR01"));
+        assert_eq!(staged.points,4);
+        assert_eq!(staged.strands,2);
+        assert_eq!(saved.evaluated_hair[&key(b"evaluated",copies.old)].strands,4);
+        let xs = staged.keys[80..].chunks_exact(4).take(16).map(|b|f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+        assert_vec3_near(xs[..3].try_into().unwrap(),[0.2,0.0,2.3],1e-5,"staged root");
+        assert_eq!(&xs[12..16],&[0.15;4]);
+        assert!(saved.base_scene.assets.0.values().any(|b|b.starts_with(b"BAHAIR03")));
+        only.rows[0].payload.clone()
+    };
+    let raw = file.get(get("fill_hole").old).unwrap();
+    let mut block = file.id_payload(raw.old()).unwrap().to_vec();
+    let offset = raw.field("loc").unwrap().offset();
+    block[offset..offset+4].copy_from_slice(&1.25f32.to_le_bytes());
+    let moved = file.with_block_overrides([(raw.block_start(),block)]).unwrap();
+    bridge::lower_existing_blend_cached(&moved,std::path::Path::new(""),namespace,document,Some(&cache)).unwrap();
+    let guard = cache.0.lock().unwrap();
+    let saved = guard.last.as_ref().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&pure_payload,&saved.evaluated_volumes[&key(b"evaluated",only.old)].rows[0].payload));
+    assert_eq!(saved.base_scene.assets.0.values().filter(|b|b.starts_with(b"BAVDB002")).count(),5);
+    drop(guard);
+
+    let object = moved.get(only.old).unwrap();
+    let group = object.list("modifiers").next().unwrap().follow("node_group").unwrap();
+    let cube = group.list("nodes").find(|node|node.string("idname")=="GeometryNodeVolumeCube").unwrap();
+    let value = cube.list("inputs").find(|socket|socket.string("identifier")=="Density").unwrap()
+        .follow("default_value").unwrap();
+    let mut block = moved.payload(moved.block(value.old()).unwrap()).to_vec();
+    let at = value.field("value").unwrap().offset();
+    block[at..at+4].copy_from_slice(&0.9f32.to_le_bytes());
+    let changed = moved.with_block_overrides([(value.block_start(),block)]).unwrap();
+    bridge::lower_existing_blend_cached(&changed,std::path::Path::new(""),namespace,document,Some(&cache)).unwrap();
+    let guard = cache.0.lock().unwrap();
+    let saved = guard.last.as_ref().unwrap();
+    assert_ne!(&*pure_payload,&*saved.evaluated_volumes[&key(b"evaluated",only.old)].rows[0].payload);
+}
+
+#[test]
+fn native_volume_worker_matches_fixture_coverage_when_requested() {
+    let Some(path) = std::env::var_os("BA_GN_RENDER_OUT") else { return; };
+    let worker = std::env::var_os("BA_GN_WORKER").expect("BA_GN_WORKER");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/eval/gn_components.blend");
+    let reference = image::open(std::path::Path::new(&path).with_file_name("gn_components_stock.png"))
+        .expect("stock Blender reference image").to_rgba8();
+    let mut engine = crate::dom::NativeEngine::open_at(fixture,Some(1)).unwrap();
+    let cfg = crate::cycles_live::LiveConfig::new(worker.into(),96,96,vec![8]).with_device("CPU");
+    let render = engine.render_cycles_output(cfg,std::time::Duration::from_secs(90),|_|{}).unwrap();
+    image::save_buffer(path,&render.rgba,96,96,image::ColorType::Rgba8).unwrap();
+    let coverage = |pixels:&[u8], x0:usize,x1:usize,y0:usize,y1:usize| {
+        let mut sum=0.0;
+        for y in y0..y1 {
+            for x in x0..x1 { sum+=f32::from(pixels[(y*96+x)*4+3])/255.0; }
+        }
+        sum/((x1-x0)*(y1-y0)) as f32
+    };
+    for (x0,x1,y0,y1) in [(4,14,22,32),(71,78,23,30)] {
+        let stock = coverage(reference.as_raw(),x0,x1,y0,y1);
+        let baku = coverage(&render.rgba,x0,x1,y0,y1);
+        eprintln!("volume region ({x0},{y0}) alpha: Blender {stock:.4}, Baku {baku:.4}");
+        assert!(stock>0.05 && (stock-baku).abs()<0.12);
     }
 }
 
@@ -233,7 +372,7 @@ fn parity_curves_and_hair_grooming() {
     assert_eq!(proxy.positions.len(),12);
     assert_eq!(proxy.face_count(),6);
 
-    let mut surface_curve = gn_curves::rebuild(&strand,None,gn_curves::Rebuild::Count(4),&mut 1000).unwrap();
+    let mut surface_curve = gn_curves::rebuild(&strand,|_| Some(gn_curves::Rebuild::Count(4)),&mut 1000).unwrap();
     surface_curve.set_attr("curve_type",Domain::Face,Data::Int(vec![3]),Storage::Single);
     surface_curve.set_attr("nurbs_order",Domain::Face,Data::Int(vec![3]),Storage::Single);
     surface_curve.set_attr("knots_mode",Domain::Face,Data::Int(vec![1]),Storage::Single);

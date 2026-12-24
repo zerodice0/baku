@@ -1,4 +1,4 @@
-use super::{gn_curves::{ArcLength, Sample, frames, sample_data}, mesh_nodes::CurveLayout, simzone_components::{Component, select_component}, simzone_splines::{evaluated, spline_range}, *};
+use super::{gn_curves::{ArcLength, frames, sample_data}, mesh_nodes::CurveLayout, simzone_components::{Component, select_component}, simzone_splines::{evaluated, spline_range}, *};
 
 pub(in crate::blend_bridge::eval) enum CurveField {
     Local(LocalField),
@@ -367,41 +367,96 @@ impl Interp<'_, '_> {
                 })
             }
             "GeometryNodeFillCurve" => {
-                let Some(curve) = self.geo(frame, index, &["Curve"])? else { return none; };
-                let Some(curve) = select_component(&curve, Component::Curves, self.remaining)? else { return none; };
-                let mode = self.int_input(frame, index, "Mode")?;
-                let curves = evaluated(&curve, self.remaining)?;
-                // Blender fills curves in their local XY plane. The polygon kernel
-                // handles individual contours; holes need a constrained triangulation.
-                let layout = curves.curves.as_ref().unwrap();
-                let mut corners = Vec::new();
-                let mut offsets = vec![0];
-                let mut triangles = Vec::new();
-                let mut positions = Vec::new();
-                for i in 0..layout.ends.len() {
-                    let r = spline_range(layout, i);
-                    if r.len() < 3 { continue; }
-                    let start = positions.len();
-                    charge(self.remaining, r.len().saturating_mul(4))?;
-                    positions.extend(curves.positions[r.clone()].iter().map(|p| [p[0], p[1], 0.0]));
-                    let count = r.len();
-                    if mode == 1 {
-                        corners.extend((start..start + count).map(|i| i as i32));
-                        offsets.push(corners.len() as i32);
-                    } else {
-                        crate::triangulate::triangles(count, |i| positions[start + i], &mut triangles)?;
-                        for tri in &triangles {
-                            corners.extend(tri.map(|p| (start + p) as i32));
-                            offsets.push(corners.len() as i32);
-                        }
-                    }
-                }
-                if positions.is_empty() { return none; }
-                let (edges, corner_edges) = gn_volume::build_edges_from_faces(&corners, &offsets);
-                done(Geo { positions, edges, corner_edges, corner_verts: corners, face_offsets: offsets, complete: true, ..Geo::default() })
+                let Some(input) = self.geo(frame,index,&["Curve"])? else { return none; };
+                let Some(curve) = select_component(&input,Component::Curves,self.remaining)? else {
+                    return Ok(Value::Geo(Some(input)));
+                };
+                let mode = self.optional_mode(frame,index,"Mode",0)?;
+                let rule = self.optional_mode(frame,index,"Fill Rule",0)?;
+                let group = self.field(frame,index,&["Group ID"])?;
+                let groups = FieldEval::new(&curve,Domain::Face,self.remaining).eval(&group)?;
+                let curves = evaluated(&curve,self.remaining)?;
+                let mesh = super::gn_fill::fill(&curves,ints(&groups)?,mode==1,rule==1,self.remaining)?;
+                Ok(Value::Geo(super::simzone_components::replace_component(&input,Component::Curves,mesh,self.remaining)?))
             }
             _ => self.edit_curves(frame, index),
         }
+    }
+
+    pub(super) fn rebuild_curves(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        use gn_curves::Rebuild;
+        let node = &frame.tree.nodes[index];
+        let to_points = node.idname == "GeometryNodeCurveToPoints";
+        let anonymous = |name: &str| format!(".anon.{}.{:x}.{name}", frame.id,node.old);
+        if to_points && !is_geometry(out) {
+            return Ok(Value::Field(Rc::new(Field::Attribute(anonymous(&out.identifier), Kind::Vector))));
+        }
+        let Some(geometry) = self.geo(frame,index,&["Curve"])? else { return Ok(Value::Geo(None)); };
+        let Some(curves) = select_component(&geometry,Component::Curves,self.remaining)? else {
+            return Ok(Value::Geo(Some(geometry)));
+        };
+        let selection = node.input("Selection").map(|_| self.field(frame,index,&["Selection"])).transpose()?;
+        let fields = match node.idname.as_str() {
+            "GeometryNodeFilletCurve" => {
+                ensure!(self.int_input(frame,index,"Mode")? == 1, "unsupported Bézier fillet mode");
+                let limit = self.bool_input(frame,index,"Limit Radius")?;
+                let radius = self.field(frame,index,&["Radius"])?;
+                let count = self.field(frame,index,&["Count"])?;
+                CurveRebuildFields::Fillet(radius,count,limit)
+            }
+            "GeometryNodeTrimCurve" => {
+                let factor = self.storage_int(node,"NodeGeometryCurveTrim","mode")? == 0;
+                CurveRebuildFields::Trim(
+                    self.field(frame,index,&[if factor {"Start"} else {"Start_001"}])?,
+                    self.field(frame,index,&[if factor {"End"} else {"End_001"}])?, factor)
+            }
+            _ => {
+                let mode = if to_points { self.storage_int(node,"NodeGeometryCurveToPoints","mode")? }
+                    else { i64::from(self.int_input(frame,index,"Mode")?) };
+                match mode {
+                    0 => CurveRebuildFields::Count(self.field(frame,index,&["Count"])?),
+                    1 => {
+                        let keep = !to_points && self.storage_int(node,"NodeGeometryCurveResample","keep_last_segment").unwrap_or(0) != 0;
+                        CurveRebuildFields::Length(self.field(frame,index,&["Length"])?,keep)
+                    }
+                    2 => CurveRebuildFields::Evaluated,
+                    _ => bail!("unsupported resampling mode"),
+                }
+            }
+        };
+        let mut eval = FieldEval::shared(&curves,Domain::Face,self.remaining,&mut self.normals);
+        let selection = selection.as_ref().map(|field| eval.bools(field)).transpose()?;
+        if selection.as_ref().is_some_and(|s| !s.contains(&true)) {
+            return Ok(Value::Geo(Some(geometry)));
+        }
+        let chosen = |i| selection.as_ref().is_none_or(|s|s[i]);
+        let modes = match fields {
+            CurveRebuildFields::Evaluated => None,
+            CurveRebuildFields::Count(n) => Some(ints(eval.eval(&n)?.as_ref())?.iter().copied().map(Rebuild::Count).collect::<Vec<_>>()),
+            CurveRebuildFields::Length(v,keep_last) => Some(floats(eval.eval(&v)?.as_ref())?.iter().map(|&length|Rebuild::Length { length,keep_last }).collect()),
+            CurveRebuildFields::Trim(a,b,factor) => {
+                let (a,b) = (eval.eval(&a)?, eval.eval(&b)?);
+                Some(floats(&a)?.iter().zip(floats(&b)?).map(|(&start,&end)|Rebuild::Trim {start,end,factor}).collect())
+            }
+            CurveRebuildFields::Fillet(r,c,limit) => {
+                let (r,c) = (eval.eval(&r)?,eval.eval(&c)?);
+                Some(floats(&r)?.iter().zip(ints(&c)?).map(|(&radius,&count)|Rebuild::Fillet {radius,count,limit}).collect())
+            }
+        };
+        drop(eval);
+        let evaluated = simzone_splines::evaluated_selected(&curves,selection.as_deref(),self.remaining)?;
+        let result = match modes {
+            Some(modes) => gn_curves::rebuild(&evaluated,|i| chosen(i).then_some(modes[i]),self.remaining)?,
+            None => match evaluated {
+                std::borrow::Cow::Borrowed(_) if !to_points => return Ok(Value::Geo(Some(geometry))),
+                std::borrow::Cow::Borrowed(g) => self.copy(g)?,
+                std::borrow::Cow::Owned(g) => g,
+            },
+        };
+        let result = if to_points {
+            gn_curves::to_points(result,&anonymous("Tangent"),&anonymous("Normal"),&anonymous("Rotation"))?
+        } else { result };
+        Ok(Value::Geo(simzone_components::replace_component(&geometry,Component::Curves,result,self.remaining)?))
     }
 
     fn edit_curves(&mut self, frame: &Rc<Frame>, index: usize) -> Result<Value> {
@@ -430,26 +485,7 @@ impl Interp<'_, '_> {
         if mode == "GeometryNodeSubdivideCurve" {
             let cuts = value.unwrap();
             let cuts = FieldEval::shared(&curves, Domain::Point, self.remaining, &mut self.normals).eval(&cuts)?;
-            let cuts = ints(&cuts)?;
-            let mut samples = Vec::new();
-            let ends = &mut result.curves.as_mut().unwrap().ends;
-            for (i, &cyclic) in layout.cyclic.iter().enumerate() {
-                let r = spline_range(layout, i);
-                for a in r.clone() {
-                    let b = if a + 1 == r.end {
-                        if !cyclic { charge(self.remaining, 1)?; samples.push(Sample::point(a)); continue; }
-                        r.start
-                    } else { a + 1 };
-                    let segments = cuts[a].max(0) as usize + 1;
-                    charge(self.remaining, segments)?;
-                    samples.extend((0..segments).map(|k| Sample { a, b, t: k as f32 / segments as f32 }));
-                }
-                ends[i] = samples.len();
-            }
-            result.positions = samples.iter().map(|s| s.vector(&curves.positions)).collect();
-            for (dst, src) in result.attrs.iter_mut().zip(&curves.attrs) {
-                if src.domain == Domain::Point { dst.data = sample_data(&src.data, &samples); }
-            }
+            result = simzone_splines::subdivide(&curves,ints(&cuts)?,self.remaining)?;
         } else {
             let mut eval = FieldEval::shared(&curves, Domain::Face, self.remaining, &mut self.normals);
             let selection = eval.bools(&selection.unwrap())?;
@@ -516,6 +552,14 @@ impl Interp<'_, '_> {
         };
         Ok(Value::Geo(Some(Rc::new(assembled))))
     }
+}
+
+enum CurveRebuildFields {
+    Evaluated,
+    Count(Rc<Field>),
+    Length(Rc<Field>,bool),
+    Trim(Rc<Field>,Rc<Field>,bool),
+    Fillet(Rc<Field>,Rc<Field>,bool),
 }
 
 pub(super) fn curve_frames(geo: &Geo, index: usize) -> (Vec<Vec3>, Vec<Vec3>) {

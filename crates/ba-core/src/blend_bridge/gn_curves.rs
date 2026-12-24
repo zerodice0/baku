@@ -335,7 +335,7 @@ impl ArcLength {
 #[derive(Clone, Copy)]
 pub(super) enum Rebuild {
     Count(i32),
-    Length(f32),
+    Length { length: f32, keep_last: bool },
     Trim {
         start: f32,
         end: f32,
@@ -350,8 +350,7 @@ pub(super) enum Rebuild {
 
 pub(super) fn rebuild(
     geo: &Geo,
-    selected: Option<&[bool]>,
-    mode: Rebuild,
+    operation: impl Fn(usize) -> Option<Rebuild>,
     budget: &mut usize,
 ) -> Result<Geo> {
     let mut result = Geo {
@@ -366,16 +365,19 @@ pub(super) fn rebuild(
     let mut samples = Vec::new();
     for (i, (range, cyclic)) in splines(layout(geo)?).enumerate() {
         let mut out_cyclic = cyclic;
-        if selected.is_some_and(|s| !s[i]) {
-            charge(budget, range.len())?;
-            samples.extend(range.clone().map(Sample::point));
-        } else {
+        let first_sample = samples.len();
+        let mode = operation(i);
+        if let Some(mode) = mode {
             match mode {
-                Rebuild::Count(_) | Rebuild::Length(_) => {
+                Rebuild::Count(_) | Rebuild::Length { .. } => {
                     let arc = ArcLength::new(&geo.positions, range.clone(), cyclic);
                     let n = match mode {
                         Rebuild::Count(n) => n.max(1) as usize,
-                        Rebuild::Length(length) => (arc.length() / length.max(0.0001)) as usize + 1,
+                        Rebuild::Length { length, keep_last } => {
+                            if length <= 0.0 { 1 } else {
+                                ((arc.length() / length) as usize).saturating_add(1).max(if keep_last {2} else {1})
+                            }
+                        },
                         _ => unreachable!(),
                     };
                     charge(budget, n)?;
@@ -383,8 +385,7 @@ pub(super) fn rebuild(
                     samples.extend((0..n).map(|j| arc.at(j as f32 * delta)));
                 }
                 Rebuild::Trim { start, end, factor } => {
-                    ensure!(!cyclic, "unsupported trim of cyclic curve");
-                    let arc = ArcLength::new(&geo.positions, range.clone(), false);
+                    let arc = ArcLength::new(&geo.positions, range.clone(), cyclic);
                     let length = arc.length();
                     let map = |v: f32| {
                         if factor {
@@ -394,17 +395,21 @@ pub(super) fn rebuild(
                         }
                     };
                     let start = map(start);
-                    let end = map(end).max(start);
+                    let end = map(end);
+                    let wrap = cyclic && end < start && !(end == 0.0 && start == length);
                     charge(budget, range.len() + 2)?;
                     samples.push(arc.at(start));
-                    if end > start {
-                        samples.extend(
-                            arc.distances
-                                .iter()
-                                .enumerate()
-                                .filter(|&(_, &d)| d > start && d < end)
-                                .map(|(j, _)| Sample::point(range.start + j)),
-                        );
+                    if end > start || wrap {
+                        let points = &arc.distances[..range.len()];
+                        let after_start = points.partition_point(|&d| d <= start);
+                        let before_end = points.partition_point(|&d| d < end);
+                        let range_points = |from, to| (from..to).map(|j| Sample::point(range.start + j));
+                        if wrap {
+                            samples.extend(range_points(after_start, points.len()));
+                            samples.extend(range_points(usize::from(start == length), before_end));
+                        } else {
+                            samples.extend(range_points(after_start, before_end));
+                        }
                         samples.push(arc.at(end));
                     }
                     out_cyclic = false;
@@ -462,15 +467,15 @@ pub(super) fn rebuild(
                     }
                 }
             }
+        } else {
+            charge(budget, range.len())?;
+            samples.extend(range.map(Sample::point));
         }
-        if matches!(mode, Rebuild::Fillet { .. }) && selected.is_some_and(|s| !s[i]) {
-            result.positions.extend_from_slice(&geo.positions[range]);
+        if !matches!(mode, Some(Rebuild::Fillet { .. })) {
+            result.positions.extend(samples[first_sample..].iter().map(|s| s.vector(&geo.positions)));
         }
         curves.ends.push(samples.len());
         curves.cyclic.push(out_cyclic);
-    }
-    if !matches!(mode, Rebuild::Fillet { .. }) {
-        result.positions = samples.iter().map(|s| s.vector(&geo.positions)).collect();
     }
     result.curves = Some(curves);
     for a in &geo.attrs {
@@ -514,7 +519,7 @@ pub(super) fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Ve
     (tangents, normals)
 }
 
-pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str) -> Result<Geo> {
+pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str, rotation: &str) -> Result<Geo> {
     let curves = geo.curves.as_ref().context("expected curves")?;
     let (mut tangents, mut normals) = (Vec::with_capacity(geo.positions.len()), Vec::with_capacity(geo.positions.len()));
     for i in 0..curves.ends.len() {
@@ -522,6 +527,12 @@ pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str) -> Result<Geo
         tangents.extend(t.into_iter().map(|v| v.to_array()));
         normals.extend(n.into_iter().map(|v| v.to_array()));
     }
+    let angles = tangents.iter().zip(&normals).map(|(&t,&n)| {
+        let (t,n) = (Vec3::from_array(t),Vec3::from_array(n));
+        let basis = glam::Mat3::from_cols(n,t.cross(n).normalize_or_zero(),t);
+        let (x,y,z) = Quat::from_mat3(&basis).to_euler(glam::EulerRot::XYZEx);
+        [x,y,z]
+    }).collect();
     let curves = geo.curves.take().unwrap();
     geo.attrs.retain(|a| {
         !matches!(
@@ -553,6 +564,7 @@ pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str) -> Result<Geo
         Storage::Array,
     );
     geo.set_attr(normal, Domain::Point, Data::Vector(normals), Storage::Array);
+    geo.set_attr(rotation, Domain::Point, Data::Vector(angles), Storage::Array);
     Ok(geo)
 }
 

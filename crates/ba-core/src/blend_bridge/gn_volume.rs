@@ -241,7 +241,7 @@ pub(in crate::blend_bridge::eval) struct VolumeGeo {
 /// Keep an external or baked archive opaque until a grid operation can decode it.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::blend_bridge::eval) enum VolumeComponent {
-    Archive(Rc<[u8]>),
+    Archive { bytes: std::sync::Arc<[u8]>, source: Option<std::sync::Arc<str>> },
     Grids(VolumeGeo),
 }
 
@@ -249,14 +249,20 @@ impl VolumeComponent {
     pub(in crate::blend_bridge::eval) fn grids(&self) -> Result<&VolumeGeo> {
         match self {
             Self::Grids(grids) => Ok(grids),
-            Self::Archive(_) => bail!("geometry nodes cannot read the grids in this OpenVDB archive"),
+            Self::Archive { source, .. } => bail!(
+                "geometry nodes cannot read OpenVDB grids from '{}'",
+                source.as_deref().unwrap_or("baked volume")
+            ),
         }
     }
 
     pub(in crate::blend_bridge::eval) fn grids_mut(&mut self) -> Result<&mut VolumeGeo> {
         match self {
             Self::Grids(grids) => Ok(grids),
-            Self::Archive(_) => bail!("geometry nodes cannot edit the grids in this OpenVDB archive"),
+            Self::Archive { source, .. } => bail!(
+                "geometry nodes cannot edit OpenVDB grids from '{}'",
+                source.as_deref().unwrap_or("baked volume")
+            ),
         }
     }
 }
@@ -960,7 +966,7 @@ const CUBE_EDGES: [[usize; 2]; 12] = [
 pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     grid: &FloatGrid,
     threshold: f32,
-    _adaptivity: f32,
+    adaptivity: f32,
     budget: &mut usize,
 ) -> Result<Geo> {
     if grid.is_empty() || !threshold.is_finite() {
@@ -1147,6 +1153,9 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     if corner_verts.is_empty() {
         return Ok(Geo::default());
     }
+    let (positions,corner_verts,face_offsets) = adapt_surface(
+        positions,corner_verts,face_offsets,grid,adaptivity,budget,
+    )?;
     let (edges, corner_edges) = build_edges_from_faces(&corner_verts, &face_offsets);
     let geo = Geo {
         positions,
@@ -1159,6 +1168,49 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     };
     geo.check()?;
     Ok(geo)
+}
+
+fn adapt_surface(
+    positions: Vec<[f32;3]>, corner_verts: Vec<i32>, face_offsets: Vec<i32>,
+    grid: &FloatGrid, adaptivity: f32, budget: &mut usize,
+) -> Result<(Vec<[f32;3]>,Vec<i32>,Vec<i32>)> {
+    use meshoptimizer::{SIMPLIFY_ERROR_ABSOLUTE,SIMPLIFY_LOCK_BORDER,simplify};
+    let adaptivity = adaptivity.clamp(0.0,1.0);
+    let faces = face_offsets.len()-1;
+    if !(adaptivity>0.0) || faces<8 {
+        return Ok((positions,corner_verts,face_offsets));
+    }
+    super::charge(budget,corner_verts.len().saturating_mul(4))?;
+    let triangles: Vec<u32> = corner_verts.chunks_exact(4).flat_map(|q| {
+        let [a,b,c,d] = [q[0],q[1],q[2],q[3]].map(|v|v as u32);
+        [a,b,c,a,c,d]
+    }).collect();
+    let mut reduced = vec![0;triangles.len()];
+    let voxel_size = grid.transform.x_axis.truncate().length()
+        .max(grid.transform.y_axis.truncate().length())
+        .max(grid.transform.z_axis.truncate().length());
+    let target = ((faces as f32*(1.0-0.75*adaptivity)) as usize).max(4)*3;
+    let len = simplify(&mut reduced,&triangles,triangles.len(),positions.as_flattened(),
+        positions.len(),12,target,voxel_size*adaptivity,
+        SIMPLIFY_ERROR_ABSOLUTE|SIMPLIFY_LOCK_BORDER,None)
+        .map_err(|e|anyhow::anyhow!("simplify volume surface: {e:?}"))?;
+    // If converting quads to triangles would make the mesh larger, keep the quads.
+    if len/3>=faces || len==0 {
+        return Ok((positions,corner_verts,face_offsets));
+    }
+    let mut remap = vec![-1i32;positions.len()];
+    let mut vertices = Vec::new();
+    let mut corners = Vec::with_capacity(len);
+    for &i in &reduced[..len] {
+        let point = &mut remap[i as usize];
+        if *point == -1 {
+            *point = i32::try_from(vertices.len())?;
+            vertices.push(positions[i as usize]);
+        }
+        corners.push(*point);
+    }
+    let offsets = (0..=len/3).map(|i|i32::try_from(i*3)).collect::<std::result::Result<_,_>>()?;
+    Ok((vertices,corners,offsets))
 }
 
 pub(in crate::blend_bridge::eval) fn build_edges_from_faces(

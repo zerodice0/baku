@@ -191,7 +191,30 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, cached_proxy: Option<&Mesh>) -> Resu
             &owned_proxy
         }
     };
+    let component = |attr: &PointAttr<'_>, i: usize, width: usize| {
+        let (raw,idx) = match attr {
+            PointAttr::Array(raw) => (*raw,i),
+            PointAttr::Single(raw) => (*raw,i%width),
+        };
+        f32::from_bits(endian.u32(raw[idx*4..idx*4+4].try_into().unwrap()))
+    };
+    encode_keys(proxy,n,count,indices.into_iter().skip(1).map(|i|i as usize),
+        (0..n*3).map(|i|component(&p,i,3)),
+        (0..n).map(|i|radius.as_ref().map_or(DEFAULT_RADIUS,|r|component(r,i,1))))
+        .map(Some)
+}
+
+pub(in crate::blend_bridge) fn encode_keys(
+    proxy: &Mesh,
+    n: usize,
+    count: usize,
+    ends: impl Iterator<Item=usize>,
+    positions: impl Iterator<Item=f32>,
+    radii: impl Iterator<Item=f32>,
+) -> Result<Vec<u8>> {
     let (pos_hash, tri_hash) = proxy_hashes(proxy)?;
+    let offset_bytes_len = count.checked_add(1).and_then(|n|n.checked_mul(4))
+        .context("curve offsets byte length overflow")?;
     let total_len = 8usize
         .checked_add(32 + 32 + 8)
         .and_then(|v| v.checked_add(n.checked_mul(16)?))
@@ -205,53 +228,31 @@ fn strands(file: &Blend<'_>, cv: Value<'_>, cached_proxy: Option<&Mesh>) -> Resu
     data.extend_from_slice(&tri_hash);
     data.extend_from_slice(&u32::try_from(n)?.to_le_bytes());
     data.extend_from_slice(&u32::try_from(count)?.to_le_bytes());
-    match p {
-        PointAttr::Array(raw) => {
-            for &b in raw.as_chunks::<4>().0 {
-                let v = f32::from_bits(endian.u32(b));
-                ensure!(v.is_finite(), "non-finite strand position");
-                data.extend_from_slice(&color_bytes(v));
-            }
-        }
-        PointAttr::Single(raw) => {
-            let mut triple = [0u8; 12];
-            for (i, &b) in raw.as_chunks::<4>().0.iter().enumerate() {
-                let v = f32::from_bits(endian.u32(b));
-                ensure!(v.is_finite(), "non-finite strand position");
-                triple[i * 4..i * 4 + 4].copy_from_slice(&color_bytes(v));
-            }
-            for _ in 0..n {
-                data.extend_from_slice(&triple);
-            }
-        }
+    for v in positions {
+        ensure!(v.is_finite(),"non-finite strand position");
+        data.extend_from_slice(&color_bytes(v));
     }
-    match radius {
-        Some(PointAttr::Array(raw)) => {
-            for &b in raw.as_chunks::<4>().0 {
-                let v = f32::from_bits(endian.u32(b));
-                ensure!(v.is_finite() && v >= 0., "invalid strand radius {v}");
-                data.extend_from_slice(&color_bytes(v));
-            }
-        }
-        Some(PointAttr::Single(raw)) => {
-            let v = f32::from_bits(endian.u32(raw.try_into().unwrap()));
-            ensure!(v.is_finite() && v >= 0., "invalid strand radius {v}");
-            let encoded = color_bytes(v);
-            for _ in 0..n {
-                data.extend_from_slice(&encoded);
-            }
-        }
-        None => {
-            let encoded = color_bytes(DEFAULT_RADIUS);
-            for _ in 0..n {
-                data.extend_from_slice(&encoded);
-            }
-        }
+    for v in radii {
+        ensure!(v.is_finite() && v>=0.0,"invalid strand radius {v}");
+        data.extend_from_slice(&color_bytes(v));
     }
-    for idx in indices {
-        data.extend_from_slice(&idx.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    let mut previous = 0;
+    for end in ends {
+        ensure!(end.saturating_sub(previous)>=2 && end<=n,"invalid strand offsets");
+        data.extend_from_slice(&u32::try_from(end)?.to_le_bytes());
+        previous = end;
     }
-    Ok(Some(data))
+    ensure!(previous==n && data.len()==total_len,"mismatched strand key arrays");
+    Ok(data)
+}
+
+pub(in crate::blend_bridge) struct EvaluatedHair {
+    pub keys: Vec<u8>,
+    pub attributes: Vec<ba_blend::strands::StrandAttribute>,
+    pub points: usize,
+    pub strands: usize,
+    pub material: Option<u64>,
 }
 
 /// Named strand values the bound material reads, addressed by geometry so a
@@ -261,12 +262,10 @@ pub(in crate::blend_bridge) fn stage_attributes(
     scene: &mut Scene,
     objects: &[ba_blend::scene::Object],
     object_id: &impl Fn(u64) -> Id,
+    evaluated: &std::collections::HashMap<Id,std::sync::Arc<EvaluatedHair>>,
 ) -> Result<()> {
     let mut staged = HashSet::new();
     for object in objects {
-        let Some(cv) = file.get(object.data).filter(|cv| cv.ty() == "Curves") else {
-            continue;
-        };
         let Some(geometry) = scene
             .entities
             .get(&object_id(object.old))
@@ -277,8 +276,13 @@ pub(in crate::blend_bridge) fn stage_attributes(
         let Some(mesh) = scene.meshes.get(&geometry) else {
             continue;
         };
-        if !staged.insert(geometry) {
-            continue;
+        if !staged.insert(geometry) { continue; }
+        let authored = file.get(object.data).filter(|cv| cv.ty()=="Curves");
+        let evaluated = evaluated.get(&geometry);
+        if evaluated.is_none() && authored.is_none() { continue; }
+        if let Some(hair) = evaluated {
+            let h = wire::slab_hash(13,1,1,hair.keys.len() as u64,&hair.keys);
+            scene.assets.0.entry(h[..16].try_into().unwrap()).or_insert_with(||hair.keys.clone());
         }
         let mut wanted = HashSet::new();
         let mut uses_uv = false;
@@ -303,10 +307,16 @@ pub(in crate::blend_bridge) fn stage_attributes(
         if !uses_uv && wanted.is_empty() {
             continue;
         }
-        let Some((points, strands, attributes)) = ba_blend::strands::try_attributes(cv)
-            .with_context(|| format!("Curves '{}': reading strand attributes", cv.id_name()))?
-        else {
-            continue;
+        let owned;
+        let (points,strands,attributes) = if let Some(hair) = evaluated {
+            (hair.points,hair.strands,hair.attributes.as_slice())
+        } else {
+            let cv = authored.unwrap();
+            let Some((points,strands,attrs)) = ba_blend::strands::try_attributes(cv)
+                .with_context(||format!("Curves '{}': reading strand attributes",cv.id_name()))?
+            else { continue; };
+            owned = attrs;
+            (points,strands,owned.as_slice())
         };
         // Prefer Blender's attachment UV name, then the first per-strand pair.
         let uv = attributes

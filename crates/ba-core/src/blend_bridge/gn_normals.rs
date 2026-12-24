@@ -17,7 +17,7 @@ fn normal_topology(geo: &Geo) -> BlendMesh {
     }
 }
 
-pub(super) fn custom_values(geo: &Geo, domain: Domain) -> Result<Vec<[f32; 3]>> {
+pub(in crate::blend_bridge::eval) fn custom_values(geo: &Geo, domain: Domain) -> Result<Vec<[f32; 3]>> {
     let attr = geo.attr("custom_normal").context("custom-normal layer is missing its values")?;
     if domain == attr.domain && let Data::Vector(v) = &attr.data {
         return Ok(v.clone());

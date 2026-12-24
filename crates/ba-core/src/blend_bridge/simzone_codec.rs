@@ -245,15 +245,16 @@ impl Writer {
                 }
                 result["grease_pencil"] = json!({"layers":rows,"opacities":opacities,"blend_modes":blend_modes,"transforms":transforms,"layer_attributes":attributes,"materials":materials});
             } else if let Some(volume) = &geo.volume {
-                let gn_volume::VolumeComponent::Archive(bytes) = volume else {
-                    bail!("baking generated volume grids requires an OpenVDB archive");
+                result["volume"] = match volume {
+                    gn_volume::VolumeComponent::Archive { bytes,.. } => {
+                        ensure!(bytes.len() <= MAX_BLOB_BYTES && bytes.starts_with(b" BDV"),"invalid baked OpenVDB archive");
+                        json!({"vdb":self.blob(bytes.iter().copied()),"materials":materials})
+                    }
+                    gn_volume::VolumeComponent::Grids(grids) => {
+                        let bytes = gn_volume_codec::encode(grids,true,MAX_BLOB_BYTES)?;
+                        json!({"baku_grid":self.blob(bytes.into_iter()),"materials":materials})
+                    }
                 };
-                ensure!(
-                    bytes.len() <= MAX_BLOB_BYTES && bytes.starts_with(b" BDV"),
-                    "invalid baked OpenVDB archive"
-                );
-                result["volume"] =
-                    json!({"vdb":self.blob(bytes.iter().copied()),"materials":materials});
             } else if let Some(curves) = &geo.curves {
                 let count = curves.ends.len();
                 let mut component = json!({"num_points":geo.positions.len(),"num_curves":count,"materials":materials});
@@ -723,18 +724,21 @@ impl Reader<'_, '_> {
                 continue;
             }
             if kind == "volume" {
-                let block = &component["vdb"];
+                let generated = component.get("baku_grid");
+                let block = generated.unwrap_or(&component["vdb"]);
                 let size = usize::try_from(
                     block["size"]
                         .as_u64()
                         .context("missing OpenVDB archive size")?,
                 )?;
                 let bytes = self.blob(block, size)?;
-                ensure!(
-                    bytes.len() >= 8 && bytes.starts_with(b" BDV"),
-                    "invalid baked OpenVDB archive"
-                );
-                geo.volume = Some(gn_volume::VolumeComponent::Archive(Rc::from(bytes)));
+                geo.volume = Some(if generated.is_some() {
+                    let mut remaining = MAX_ELEMENTS;
+                    gn_volume::VolumeComponent::Grids(gn_volume_codec::decode(&bytes,&mut remaining)?)
+                } else {
+                    ensure!(bytes.len() >= 8 && bytes.starts_with(b" BDV"),"invalid baked OpenVDB archive");
+                    gn_volume::VolumeComponent::Archive { bytes:bytes.into(),source:None }
+                });
                 geo.materials = self.materials(component)?;
                 components.push(Rc::new(geo));
                 continue;

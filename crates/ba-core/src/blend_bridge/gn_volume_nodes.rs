@@ -45,7 +45,7 @@ impl Interp<'_, '_> {
         }
     }
 
-    fn optional_mode(&mut self, frame: &Rc<Frame>, index: usize, name: &str, default: i32) -> Result<i32> {
+    pub(super) fn optional_mode(&mut self, frame: &Rc<Frame>, index: usize, name: &str, default: i32) -> Result<i32> {
         if frame.tree.nodes[index].input(name).is_some() { self.int_input(frame, index, name) }
         else { Ok(default) }
     }

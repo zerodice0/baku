@@ -211,10 +211,15 @@ struct Sample {
 }
 
 pub(super) fn evaluated<'a>(geo: &'a Geo, budget: &mut usize) -> Result<Cow<'a, Geo>> {
+    evaluated_selected(geo, None, budget)
+}
+
+pub(super) fn evaluated_selected<'a>(
+    geo: &'a Geo, selected: Option<&[bool]>, budget: &mut usize,
+) -> Result<Cow<'a, Geo>> {
     let curves = geo.curves.as_ref().context("expected curves")?;
-    if !geo
-        .attr("curve_type")
-        .is_some_and(|attr| matches!(&attr.data,Data::Int(v) if v.iter().any(|&i|i!=1)))
+    let selected_at = |i| selected.is_none_or(|s| s[i]);
+    if !(0..curves.ends.len()).any(|i| selected_at(i) && int(geo, "curve_type", i, 1) != 1)
     {
         return Ok(Cow::Borrowed(geo));
     }
@@ -240,7 +245,7 @@ pub(super) fn evaluated<'a>(geo: &'a Geo, budget: &mut usize) -> Result<Cow<'a, 
         };
         let r = spline_range(curves, spline);
         let n = r.len();
-        let ty = int(geo, "curve_type", spline, 1);
+        let ty = if selected_at(spline) { int(geo, "curve_type", spline, 1) } else { 1 };
         let resolution = int(geo, "resolution", spline, 12).max(1) as usize;
         match ty {
             0 | 2 if n > 1 => {
@@ -277,14 +282,7 @@ pub(super) fn evaluated<'a>(geo: &'a Geo, budget: &mut usize) -> Result<Cow<'a, 
                                 + pc * (t * t * t);
                             push(p, &[(b, u), (c, t)])?;
                         } else {
-                            let tt = t * t;
-                            let ttt = t * tt;
-                            let row = [
-                                (a, (-t + 2.0 * tt - ttt) * 0.5),
-                                (b, 1.0 - 2.5 * tt + 1.5 * ttt),
-                                (c, (t + 4.0 * tt - 3.0 * ttt) * 0.5),
-                                (d, (-tt + ttt) * 0.5),
-                            ];
+                            let row = catmull_weights([a,b,c,d], t);
                             push(row.iter().map(|&(i, w)| pos(i) * w).sum(), &row)?;
                         }
                     }
@@ -327,61 +325,132 @@ pub(super) fn evaluated<'a>(geo: &'a Geo, budget: &mut usize) -> Result<Cow<'a, 
         ends: offsets,
         cyclic: curves.cyclic.clone(),
     });
+    let keep_control = selected.is_some_and(|selection| selection.contains(&false));
     for attr in &geo.attrs {
-        if matches!(
-            attr.name.as_str(),
-            "curve_type"
-                | "resolution"
-                | "knots_mode"
-                | "nurbs_order"
-                | "nurbs_weight"
-                | "handle_left"
-                | "handle_right"
-                | "handle_type_left"
-                | "handle_type_right"
-        ) {
+        if !keep_control && matches!(attr.name.as_str(), "curve_type" | "resolution" | "knots_mode"
+            | "nurbs_order" | "nurbs_weight" | "handle_left" | "handle_right" | "handle_type_left" | "handle_type_right")
+        {
             continue;
         }
         if attr.domain == Domain::Face {
-            out.attrs.push(attr.clone());
-            continue;
+            if attr.name == "curve_type" && let Data::Int(mut types) = attr.data.clone() {
+                for (i, ty) in types.iter_mut().enumerate() { if selected_at(i) { *ty = 1; } }
+                out.set_attr("curve_type", Domain::Face, Data::Int(types), Storage::Array);
+            } else {
+                out.attrs.push(attr.clone());
+            }
+        } else {
+            out.set_attr(&attr.name, Domain::Point, interpolate_samples(&attr.data, &samples, &weights), attr.storage);
         }
-        let rows = || samples.iter().map(|s| &weights[s.start..s.start + s.count]);
-        let data = match &attr.data {
-            Data::Bool(v) => Data::Bool(
-                rows()
-                    .map(|r| {
-                        r.iter()
-                            .map(|&(i, w)| if v[i] { w } else { 0.0 })
-                            .sum::<f32>()
-                            >= 0.5
-                    })
-                    .collect(),
-            ),
-            Data::Int(v) => Data::Int(
-                rows()
-                    .map(|r| r.iter().map(|&(i, w)| v[i] as f32 * w).sum::<f32>().round() as i32)
-                    .collect(),
-            ),
-            Data::Float(v) => Data::Float(
-                rows()
-                    .map(|r| r.iter().map(|&(i, w)| v[i] * w).sum())
-                    .collect(),
-            ),
-            Data::Vector(v) => Data::Vector(
-                rows()
-                    .map(|r| {
-                        r.iter()
-                            .map(|&(i, w)| Vec3::from_array(v[i]) * w)
-                            .sum::<Vec3>()
-                            .to_array()
-                    })
-                    .collect(),
-            ),
-        };
-        out.set_attr(&attr.name, Domain::Point, data, attr.storage);
     }
     Ok(Cow::Owned(out))
+}
+
+fn catmull_weights([a,b,c,d]: [usize; 4], t: f32) -> [(usize, f32); 4] {
+    let tt = t*t;
+    let ttt = tt*t;
+    [(a, (-t+2.*tt-ttt)*0.5), (b, 1.-2.5*tt+1.5*ttt),
+     (c, (t+4.*tt-3.*ttt)*0.5), (d, (-tt+ttt)*0.5)]
+}
+
+fn interpolate_samples(data: &Data, samples: &[Sample], weights: &[(usize, f32)]) -> Data {
+    let rows = || samples.iter().map(|s| &weights[s.start..s.start + s.count]);
+    match data {
+        Data::Bool(v) => Data::Bool(rows().map(|r| r.iter().filter(|&&(i,_)| v[i]).map(|&(_,w)| w).sum::<f32>() >= 0.5).collect()),
+        Data::Int(v) => Data::Int(rows().map(|r| r.iter().map(|&(i,w)| f64::from(v[i])*f64::from(w)).sum::<f64>().round() as i32).collect()),
+        Data::Float(v) => Data::Float(rows().map(|r| r.iter().map(|&(i,w)| v[i]*w).sum()).collect()),
+        Data::Vector(v) => Data::Vector(rows().map(|r| r.iter().map(|&(i,w)| Vec3::from_array(v[i])*w).sum::<Vec3>().to_array()).collect()),
+    }
+}
+
+pub(super) fn subdivide(geo: &Geo, cuts: &[i32], budget: &mut usize) -> Result<Geo> {
+    let curves = geo.curves.as_ref().context("expected curves")?;
+    let mut out = Geo { complete: geo.complete, materials: geo.materials.clone(), ..Geo::default() };
+    let mut ends = Vec::with_capacity(curves.ends.len());
+    let mut samples = Vec::new();
+    let mut weights = Vec::new();
+    let mut segments = Vec::new();
+    let pos = |i| Vec3::from_array(geo.positions[i]);
+
+    for (i, &cyclic) in curves.cyclic.iter().enumerate() {
+        let r = spline_range(curves, i);
+        let ty = int(geo, "curve_type", i, 1);
+        let wrap = |j| if j == r.end { r.start } else { j };
+        for a in r.clone() {
+            let b = wrap(a + 1);
+            let steps = if (!cyclic && b == r.start) || r.len() == 1 { 1 } else { cuts[a].max(0) as usize + 1 };
+            let count = if ty == 0 && steps > 1 { 4 } else { 2 };
+            charge(budget, steps.saturating_mul(count + 1))?;
+            if ty == 2 && r.len() > 1 && (cyclic || b != r.start) {
+                let next = if b == r.start { ends.last().copied().unwrap_or(0) } else { samples.len() + steps };
+                segments.push((a,b,samples.len(),steps,next));
+            }
+            for k in 0..steps {
+                let t = k as f32 / steps as f32;
+                let start = weights.len();
+                if k == 0 {
+                    weights.push((a, 1.0));
+                } else if ty == 0 {
+                    let prev = if a == r.start { if cyclic {r.end-1} else {a} } else { a-1 };
+                    let next = if b+1 == r.end && !cyclic { b } else { wrap(b+1) };
+                    weights.extend(catmull_weights([prev,a,b,next],t));
+                } else {
+                    weights.extend([(a,1.0-t),(b,t)]);
+                }
+                let row = &weights[start..];
+                out.positions.push(row.iter().map(|&(i,w)|pos(i)*w).sum::<Vec3>().to_array());
+                samples.push(Sample { start, count: row.len() });
+            }
+        }
+        ends.push(samples.len());
+    }
+    out.curves = Some(mesh_nodes::CurveLayout { ends, cyclic: curves.cyclic.clone() });
+    for attr in &geo.attrs {
+        let data = if attr.domain == Domain::Face { attr.data.clone() } else { interpolate_samples(&attr.data, &samples, &weights) };
+        out.set_attr(&attr.name,attr.domain,data,attr.storage);
+    }
+    if segments.is_empty() { return Ok(out); }
+    let mut left: Vec<_> = samples.iter().map(|s| vector(geo,"handle_left",weights[s.start].0).to_array()).collect();
+    let mut right: Vec<_> = samples.iter().map(|s| vector(geo,"handle_right",weights[s.start].0).to_array()).collect();
+    let mut lt: Vec<_> = samples.iter().map(|s| int(geo,"handle_type_left",weights[s.start].0,0)).collect();
+    let mut rt: Vec<_> = samples.iter().map(|s| int(geo,"handle_type_right",weights[s.start].0,0)).collect();
+    for (a,b,start,steps,next) in segments {
+        let (mut p, mut h1, mut h2, q) = (pos(a), vector(geo,"handle_right",a), vector(geo,"handle_left",b),pos(b));
+        if rt[start] == 2 && lt[next] == 2 {
+            // Vector segments use one evaluated edge per new control segment.
+            for i in start..start+steps {
+                let j = if i+1 == start+steps { next } else { i+1 };
+                let pi = Vec3::from_array(out.positions[i]);
+                let pj = Vec3::from_array(out.positions[j]);
+                right[i] = pi.lerp(pj,1./3.).to_array();
+                left[j] = pj.lerp(pi,1./3.).to_array();
+                rt[i] = 2;
+                lt[j] = 2;
+            }
+        } else {
+            for i in start..start+steps-1 {
+                let t = 1.0 / (start+steps-i) as f32;
+                let (x,y,z) = (p.lerp(h1,t),h1.lerp(h2,t),h2.lerp(q,t));
+                let (l,r) = (x.lerp(y,t),y.lerp(z,t));
+                let split = l.lerp(r,t);
+                right[i] = x.to_array();
+                left[i+1] = l.to_array();
+                out.positions[i+1] = split.to_array();
+                rt[i] = if i == start && matches!(rt[i],0|2) { 0 } else { 3 };
+                lt[i+1] = 3;
+                (p,h1,h2) = (split,r,z);
+            }
+            right[start+steps-1] = h1.to_array();
+            left[next] = h2.to_array();
+            rt[start+steps-1] = if matches!(rt[start+steps-1],0|2) && steps == 1 {0} else {3};
+            lt[next] = if matches!(lt[next],0|2) {0} else {3};
+        }
+    }
+    for (name,data) in [("handle_left",Data::Vector(left)),("handle_right",Data::Vector(right)),
+        ("handle_type_left",Data::Int(lt)),("handle_type_right",Data::Int(rt))] {
+        out.set_attr(name,Domain::Point,data,Storage::Array);
+    }
+    Ok(out)
 }
 
 fn nurbs(
