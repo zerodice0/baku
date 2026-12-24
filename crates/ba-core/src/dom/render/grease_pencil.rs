@@ -279,18 +279,60 @@ impl Project {
         self.inverse_view.transform_point3(xy.extend(-p.z))
     }
 }
-fn strokes(
-    v: Value<'_>,
-    mats: &[Option<Value<'_>>],
-    textures: &[[Option<Arc<material::Texture>>; 2]],
-    layer: Option<Value<'_>>,
-    groups: &[&str],
-    map_origin: bool,
-) -> Option<Vec<Stroke>> {
+#[derive(Clone, Default)]
+struct Drawing {
+    curves: Vec<Stroke>,
+    has_weights: bool,
+}
+
+#[derive(Default)]
+pub(in crate::dom) struct DrawingCache {
+    revision: u64,
+    records: usize,
+    drawings: HashMap<(u64, u64, bool), Drawing>,
+}
+
+impl DrawingCache {
+    fn get_or_decode(
+        &mut self,
+        revision: u64,
+        owner: Value<'_>,
+        drawing: Value<'_>,
+        groups: usize,
+        decode: impl FnOnce() -> Option<Drawing>,
+    ) -> Option<Drawing> {
+        // Animated data can change within an authored revision. Cache only
+        // drawings that are immutable across frame evaluations.
+        if owner.ptr("adt") != 0 || owner.ptr("id.lib") != 0 {
+            return decode();
+        }
+        if revision != self.revision {
+            *self = Self { revision, ..Self::default() };
+        }
+        let key = (owner.old(), drawing.old(), groups != 0);
+        if let Some(strokes) = self.drawings.get(&key) {
+            return Some(strokes.clone());
+        }
+        let strokes = decode()?;
+        let size = strokes.curves.iter().map(|s| s.points.len() + 1).sum::<usize>();
+        const MAX_RECORDS: usize = 256 * 1024;
+        if size <= MAX_RECORDS {
+            if self.drawings.len() >= 64 || self.records + size > MAX_RECORDS {
+                self.drawings.clear();
+                self.records = 0;
+            }
+            self.records += size;
+            self.drawings.insert(key, strokes.clone());
+        }
+        Some(strokes)
+    }
+}
+
+fn strokes(v: Value<'_>, layer: Option<Value<'_>>, groups: usize) -> Option<Drawing> {
     let mut weight_vertices = layer.into_iter().flat_map(|data| data.array("data"));
     let offset = gp::offsets(v)?;
     if offset.len() == 1 {
-        return Some(Vec::new());
+        return Some(Drawing::default());
     }
     let attr = |name| gp::attr(v, gp::GEOMETRY, name);
     let position = attr("position")?;
@@ -322,16 +364,13 @@ fn strokes(
     let f = |a: Option<gp::Attribute<'_>>, idx, default| {
         a.and_then(|a| a.float::<1>(idx)).map_or(default, |x| x[0])
     };
-    Some(
-        offset
+    Some(Drawing {
+        has_weights: layer.is_some(),
+        curves: offset
             .windows(2)
             .enumerate()
             .map(|(j, w)| {
                 let material_index = i(material, j, 0);
-                let slot = material_index.max(0) as usize;
-                let mat = mats.get(slot).copied().flatten();
-                let [line_texture, fill_texture] = textures.get(slot).cloned().unwrap_or_default();
-                let flag = mat.map_or(0, |m| m.int("flag"));
                 let points = (w[0]..w[1])
                     .map(|k| Point {
                         xyz: Vec3::from_array(position.float(k).unwrap_or([0.; 3])),
@@ -342,21 +381,17 @@ fn strokes(
                         miter: f(miter, k, 0.),
                         u: 0.,
                         time: f(time, k, 0.),
-                        origin: if map_origin {
-                            evaluated::Origin::One([(k, 1.)])
-                        } else {
-                            evaluated::Origin::None
-                        },
+                        origin: evaluated::Origin::None,
                         weights: weight_vertices
                             .next()
                             .map(|v| {
                                 let mut a: Vec<_> = v
                                     .array("dw")
-                                    .take(v.int("totweight").clamp(0, groups.len() as i64) as usize)
+                                    .take(v.int("totweight").clamp(0, groups as i64) as usize)
                                     .filter_map(|w| {
                                         let i = usize::try_from(w.int("def_nr")).ok()?;
                                         let x = w.float("weight");
-                                        (i < groups.len() && x.is_finite() && x > 0.)
+                                        (i < groups && x.is_finite() && x > 0.)
                                             .then_some((i, x))
                                     })
                                     .collect();
@@ -373,22 +408,22 @@ fn strokes(
                     spline: Spline::read(v, j, &offset),
                     cyclic: i(cyclic, j, 0) != 0,
                     hidden: i(hide, j, 0) != 0 && i(guides, j, 0) == 0,
-                    shape: mat.map_or(0, |m| m.int("mode")),
-                    placement: stamps::Placement::read(mat),
-                    random: stamps::Random::read(mat),
+                    shape: 0,
+                    placement: stamps::Placement::Points,
+                    random: stamps::Random::default(),
                     cap: [i(start, j, 0) == 0, i(end, j, 0) == 0],
                     softness: f(softness, j, 0.),
                     aspect: f(aspect, j, 1.),
-                    fill: mat.map_or(Vec4::W, |m| vec4(m, "fill_rgba")),
-                    line: mat.map_or(Vec4::W, |m| vec4(m, "stroke_rgba")),
+                    fill: Vec4::W,
+                    line: Vec4::W,
                     fill_vertex: Vec4::from_array(
                         fill_color.and_then(|a| a.color(j)).unwrap_or([0.; 4]),
                     ),
                     fill_opacity: f(fill_opacity, j, 1.),
-                    hide_material: flag & 2 != 0,
-                    hold: [flag & 8192 != 0, flag & 16384 != 0],
-                    line_texture,
-                    fill_texture,
+                    hide_material: false,
+                    hold: [false; 2],
+                    line_texture: None,
+                    fill_texture: None,
                     fill_uv_rotation: f(uv_rotation, j, 0.),
                     fill_uv_offset: Vec2::from_array(
                         uv_translation.and_then(|a| a.float(j)).unwrap_or([0.; 2]),
@@ -399,16 +434,16 @@ fn strokes(
                     u_scale: f(u_scale, j, 1.),
                     u_translation: f(u_translation, j, 0.),
                     closing_u: 0.,
-                    alignment: mat.map_or(0, |m| m.int("alignment_mode")),
-                    alignment_rotation: mat.map_or(0., |m| m.float("alignment_rotation")),
+                    alignment: 0,
+                    alignment_rotation: 0.,
                     object_screen_x: Vec2::X,
-                    overlap: flag & 4096 != 0,
+                    overlap: false,
                     init_time: f(init_time, j, 0.),
                     source_curve: j,
                 }
             })
             .collect(),
-    )
+    })
 }
 fn evaluated_polyline(stroke: &mut Stroke) {
     let mut out = Vec::new();
@@ -647,20 +682,30 @@ fn collect<'a>(
             } else {
                 Vec::new()
             };
-            let weight_layer = if groups.is_empty() {
-                None
-            } else {
-                match drawing.map(gp::deform_layer).transpose() {
-                    Ok(layer) => layer.flatten(),
-                    Err(error) => {
-                        push_warning(warnings, object, error);
-                        None
-                    }
-                }
-            };
-            let mut strokes = drawing
-                .and_then(|d| strokes(d, &mats, &textures, weight_layer, &groups, false))
-                .unwrap_or_default();
+            let Drawing { curves: mut strokes, has_weights } = drawing.and_then(|d| {
+                let mut invalid_weights = None;
+                let mut cache = engine.doc.cache.gp_drawings.lock().unwrap_or_else(|err| err.into_inner());
+                let result = cache.get_or_decode(engine.authored_rev(), data, d, groups.len(), || {
+                    let weight_layer = if groups.is_empty() { None } else {
+                        match gp::deform_layer(d) {
+                            Ok(layer) => layer,
+                            Err(error) => {
+                                invalid_weights = Some(error);
+                                return None;
+                            }
+                        }
+                    };
+                    strokes(d, weight_layer, groups.len())
+                });
+                drop(cache);
+                if let Some(error) = invalid_weights {
+                    push_warning(warnings, object, error);
+                    strokes(d, None, 0)
+                } else { result }
+            }).unwrap_or_default();
+            for stroke in &mut strokes {
+                stroke.set_material(stroke.material_index, &mats, &textures);
+            }
             let mut lineart_names = Vec::new();
             let mut lineart = HashMap::new();
             let groups = if mods.iter().any(|m| {
@@ -765,7 +810,7 @@ fn collect<'a>(
                 |old| entity_matrix(side, snapshot, old),
                 &mut poses,
                 &groups,
-                weight_layer.is_some() || !lineart_names.is_empty(),
+                has_weights || !lineart_names.is_empty(),
                 &material_ids,
                 &mats,
                 &textures,
@@ -1366,7 +1411,29 @@ impl Composite {
         (self.color + dst.truncate() * self.reveal).extend(1. - (1. - dst.w) * reveal)
     }
 }
-const JITTER: [[f32; 2]; 4] = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+const PREVIEW_JITTER: [[f32; 2]; 4] = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+
+fn render_jitter(index: u32, radius: f32) -> [f32; 2] {
+    // Blender samples a Gaussian by transforming the Halton bases 2 and 3.
+    let axis = |mut index: u32, base| {
+        let mut value = 0f64;
+        let mut weight = 1. / f64::from(base);
+        while index != 0 {
+            value += f64::from(index % base) * weight;
+            index /= base;
+            weight /= f64::from(base);
+        }
+        let x = (value as f32 * 2. - 1.) * 0.93;
+        // Mike Giles' inverse error function polynomial (|x| <= 0.93).
+        let w = -(1. - x * x).ln() - 2.5;
+        let p = [2.8102264e-8, 3.4327394e-7, -3.5233877e-6, -4.3915065e-6,
+            0.00021858087, -0.001253725, -0.0041776816, 0.24664073, 1.5014094]
+            .into_iter().reduce(|p, c| p * w + c).unwrap();
+        p * x * 0.284f32.sqrt() * radius
+    };
+    // Sample the unshifted raster at the inverse projection translation.
+    [0.5 - axis(index, 2), 0.5 + axis(index, 3)]
+}
 
 fn paint_object_row(
     o: &InkObject<'_>,
@@ -1465,6 +1532,22 @@ fn overlay(
     if objects.is_empty() {
         return Ok(());
     }
+    let scene = engine.value(engine.active_scene()?)?;
+    let radius = scene.float("r.gauss").clamp(0., 100.);
+    let samples = scene.int("grease_pencil_settings.aa_samples").max(1);
+    let render_samples;
+    let jitter: &[[f32; 2]] = if preview {
+        &PREVIEW_JITTER
+    } else if samples == 1 || radius == 0. {
+        &[[0.5, 0.5]]
+    } else {
+        if samples > 256 {
+            return Err(super::ShimError::range("Grease Pencil antialiasing exceeds 256 samples"));
+        }
+        render_samples = (0..samples as u32).map(|i| render_jitter(i, radius)).collect::<Vec<_>>();
+        &render_samples
+    };
+    let sample_weight = 1. / jitter.len() as f32;
     let max_layers = objects.iter().map(|o| o.layers.len()).max().unwrap_or(0);
     let count = max_layers
         .checked_mul(w)
@@ -1516,7 +1599,7 @@ fn overlay(
         let mut plane = vec![Composite::default(); pixels];
         for (y, z) in depth.chunks_exact(w).take(h).enumerate() {
             let dst = &mut plane[y * w..(y + 1) * w];
-            for [jx, jy] in JITTER {
+            for &[jx, jy] in jitter {
                 paint_object_row(
                     o,
                     &mut rows,
@@ -1529,8 +1612,8 @@ fn overlay(
                 );
                 for (x, out) in dst.iter_mut().enumerate() {
                     let p = object_pixel(o, &rows, masks, w, x);
-                    out.color += p.color * 0.25;
-                    out.reveal += (p.reveal - Vec3::ONE) * 0.25;
+                    out.color += p.color * sample_weight;
+                    out.reveal += (p.reveal - Vec3::ONE) * sample_weight;
                     out.z = out.z.min(p.z);
                 }
             }
@@ -1542,7 +1625,7 @@ fn overlay(
         let z = &mut depth[y * w..(y + 1) * w];
         sum.fill(Vec4::ZERO);
         visible.fill(f32::INFINITY);
-        for [jx, jy] in JITTER {
+        for &[jx, jy] in jitter {
             acc.fill(Composite::default());
             for (i, (o, masks)) in objects.iter().zip(&indexed_masks).enumerate() {
                 if let Some(plane) = effected.get(&i) {
@@ -1567,7 +1650,7 @@ fn overlay(
             }
             for x in 0..w {
                 let index = y * w + x;
-                sum[x] += acc[x].over(read_write(index, None)) * 0.25;
+                sum[x] += acc[x].over(read_write(index, None)) * sample_weight;
                 visible[x] = visible[x].min(acc[x].z);
             }
         }

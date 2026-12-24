@@ -164,6 +164,7 @@ impl ViewData {
 #[derive(Default)]
 pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
+    gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
 }
 
 #[derive(Default)]

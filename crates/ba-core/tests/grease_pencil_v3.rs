@@ -14,12 +14,8 @@ use ba_core::{
 use std::{
     fs::File,
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, Instant},
 };
-
-// Serializes tests that inspect or mutate the process-wide GP cache counters.
-static GP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -117,7 +113,6 @@ fn parses_blender_53_strokes_fills_layers_and_materials() {
 
 #[test]
 fn lowers_strokes_fills_lights_and_3d_order() {
-    let _guard = GP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for name in [
         "gp_strokes_fills.blend",
         "gp_lights.blend",
@@ -143,7 +138,6 @@ fn lowers_strokes_fills_lights_and_3d_order() {
 
 #[test]
 fn parses_and_evaluates_all_core_gp_modifiers() {
-    let _guard = GP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let blend = open_blend("gp_modifiers.blend");
     let noise = open_blend("gp_noise.blend");
     let names: Vec<_> = [&blend, &noise].into_iter().flat_map(|file| {
@@ -173,8 +167,30 @@ fn parses_and_evaluates_all_core_gp_modifiers() {
 }
 
 #[test]
+fn stock_noise_displaces_collinear_strokes_in_the_stroke_plane() {
+    for (frame, sample) in [
+        (1, [(0, -0.08308999, 0.07992273, 0.82254887), (5, 0.02181921, 0.08744458, 0.81149745)]),
+        (3, [(0, 0.01830076, 0.05600512, 0.93153238), (5, 0.02566838, 0.03647469, 0.85604477)]),
+    ] {
+        let mut engine = NativeEngine::open_at(fixture("gp_noise.blend"), Some(frame)).unwrap();
+        let object = engine.find(Kind::Object, "GP_Noise").unwrap();
+        let mut warnings = Vec::new();
+        let curve = engine.gp_convert_to(object, "CURVES", &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let xyz = engine.curves_attribute_get_floats(curve, "position", 3).unwrap();
+        let radii = engine.curves_attribute_get_floats(curve, "radius", 1).unwrap();
+        let opacity = engine.curves_attribute_get_floats(curve, "opacity", 1).unwrap();
+        for (i, z, r, a) in sample {
+            assert_eq!(xyz[3 * i + 1], 0., "frame {frame}, point {i}");
+            assert!((xyz[3 * i + 2] - z).abs() < 1e-6, "frame {frame}, point {i}: {xyz:?}");
+            assert!((radii[i] - r).abs() < 1e-6, "frame {frame}, point {i}: {radii:?}");
+            assert!((opacity[i] - a).abs() < 1e-6, "frame {frame}, point {i}: {opacity:?}");
+        }
+    }
+}
+
+#[test]
 fn animated_keyframes_blank_frames_and_held_frame_compositing() {
-    let _guard = GP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut engine = NativeEngine::open_at(fixture("gp_animated.blend"), Some(1)).unwrap();
     let first = ink(&engine);
     assert!(first.iter().any(|p| p[3] > 0.), "frame 1 must draw");
@@ -197,7 +213,6 @@ fn animated_keyframes_blank_frames_and_held_frame_compositing() {
 
 #[test]
 fn non_gp_scene_never_composites_ink() {
-    let _guard = GP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval/eval.blend");
     let engine = NativeEngine::open_at(path, Some(1)).unwrap();
     assert!(!engine.has_grease_pencil_render());
@@ -206,7 +221,6 @@ fn non_gp_scene_never_composites_ink() {
 
 #[test]
 fn render_cycles_parity_when_requested() {
-    let _guard = GP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(out_dir) = std::env::var("BA_GP_RENDER_OUT") else {
         return;
     };
