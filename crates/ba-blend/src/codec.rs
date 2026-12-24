@@ -233,6 +233,7 @@ struct IdList {
 #[derive(Clone, Default)]
 struct IdInner {
     by_code: HashMap<[u8; 4], IdList>,
+    object_users: Option<OrdMap<(u64, usize), u64>>,
 }
 
 /// Indexed ID block addresses by four-byte block code. Built lazily once per
@@ -369,11 +370,20 @@ fn id_identity_changed(blend: &Blend<'_>, old: u64, payload: &[u8]) -> bool {
         return false;
     };
     let paths = if value.ty() == "ID" { ["name", "lib"] } else { ["id.name", "id.lib"] };
-    paths.into_iter().filter_map(|path| value.field(path)).any(|field| {
+    paths.into_iter().any(|path| field_changed(value, path, payload))
+}
+
+fn field_changed(value: Value<'_>, path: &str, payload: &[u8]) -> bool {
+    value.field(path).is_some_and(|field| {
         let start = field.offset() - value.offset();
         let before = field.bytes();
         payload.get(start..start + before.len()) != Some(before)
     })
+}
+
+fn object_data_user(value: Value<'_>) -> Option<((u64, usize), u64)> {
+    let data = value.ptr("data");
+    (data != 0).then(|| ((data, value.raw_start()), value.old()))
 }
 
 fn is_tracked_id(code: [u8; 4], old: u64) -> bool {
@@ -670,7 +680,9 @@ impl<'a> Blend<'a> {
         if resolved.iter().any(|(start, payload)| {
             owner_at(*start).is_some_and(|owner| {
                 self.global_raw(owner).is_some_and(|b| b.start == *start)
-                    && id_identity_changed(self, owner, payload)
+                    && (id_identity_changed(self, owner, payload)
+                        || self.get(owner).is_some_and(|value| value.ty() == "Object"
+                            && field_changed(value, "data", payload)))
             })
         }) {
             next.names = Arc::default();
@@ -793,6 +805,23 @@ impl<'a> Blend<'a> {
         let added: Vec<_> = delta.added.iter().filter_map(|spec| {
             (spec.owner.is_none() && is_tracked_id(spec.code, spec.old)).then_some(spec.old)
         }).collect();
+
+        let mut removed_users: Vec<_> = removed.iter().filter_map(|(old, (code, _))| {
+            if code != b"OB\0\0" {
+                return None;
+            }
+            object_data_user(self.get(*old)?).map(|(key, _)| key)
+        }).collect();
+        let mut changed_users = Vec::new();
+        for (old, payload) in &delta.changed_ids {
+            if let Some(value) = self.get(*old)
+                && value.ty() == "Object"
+                && field_changed(value, "data", payload)
+            {
+                removed_users.extend(object_data_user(value).map(|(key, _)| key));
+                changed_users.push(*old);
+            }
+        }
 
         // Infallible mutation phase.
         let revision = next_revision();
@@ -944,6 +973,19 @@ impl<'a> Blend<'a> {
             let after = id_identity(self, old)?;
             (before != after).then_some((old, before, after))
         }).collect::<Vec<_>>();
+        let new_users: Vec<_> = changed_users.into_iter()
+            .chain(inserted.iter().filter_map(|(old, (code, _))| (code == b"OB\0\0").then_some(*old)))
+            .filter_map(|old| object_data_user(self.get(old)?))
+            .collect();
+        if !removed_users.is_empty() || !new_users.is_empty() {
+            let inner = Arc::make_mut(&mut self.ids).inner.get_mut().unwrap_or_else(|e| e.into_inner());
+            if let Some(users) = &mut inner.object_users {
+                for key in removed_users {
+                    users.remove(&key);
+                }
+                users.extend(new_users);
+            }
+        }
         if !inserted.is_empty() || !removed.is_empty() || !renamed.is_empty() {
             let ids = Arc::make_mut(&mut self.ids);
             let names = Arc::make_mut(&mut self.names);
@@ -1340,6 +1382,7 @@ impl<'a> Blend<'a> {
             self.bytes = BlendBytes::Shared(Arc::new(bytes));
             self.layout = Arc::new(ml.layout);
             self.overlay = None;
+            self.ids = Arc::default();
             return;
         }
         let ov_arc = self.overlay.take().unwrap();
@@ -1757,6 +1800,20 @@ impl<'a> Blend<'a> {
         olds.into_iter().filter_map(move |(_, old)| self.get(old))
     }
 
+    /// Objects using one data ID, in file order (the order of slot updates).
+    pub fn object_data_users(&self, data: u64) -> Vec<u64> {
+        {
+            let inner = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(users) = &inner.object_users {
+                return users.range((data, 0)..=(data, usize::MAX)).map(|(_, &old)| old).collect();
+            }
+        }
+        let built = self.ids("OB").filter_map(object_data_user).collect();
+        let mut inner = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.object_users.get_or_insert(built)
+            .range((data, 0)..=(data, usize::MAX)).map(|(_, &old)| old).collect()
+    }
+
     /// Find an exact ID name, preferring a local ID to a linked one and
     /// preserving the ID iteration order for identical names.
     pub fn find_id(&self, code: &str, name: &str) -> Option<Value<'_>> {
@@ -1777,7 +1834,7 @@ impl<'a> Blend<'a> {
             let value = Value::from_raw(self, block, 0)?;
             let placeholder = value.ty() == "ID";
             let label = if rna && placeholder { value.string("name") } else { value.id_name() };
-            let linked = !(entry.local || (rna && placeholder));
+            let linked = !(entry.local || placeholder);
             (label == name).then_some(((linked, block.start), value))
         }).min_by_key(|(order, _)| *order).map(|(_, value)| value)
     }

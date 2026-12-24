@@ -951,11 +951,20 @@ fn create(args: Vec<HostValue>) -> Host {
             }
             RnaRef::Ids(Kind::Material) => {
                 let name = text(&args, 1)?;
-                run.engine.transaction(|engine| {
-                    let mat = engine.create(Kind::Material, &name)?;
-                    engine.enable_nodes(mat)?;
-                    Ok(mat)
-                })?
+                let dna = run.engine.document().dna();
+                // Core creates and enables the default shader tree in the same
+                // edit. Older layouts still take the checked compatibility path.
+                if dna.find("bNodeTree").is_some()
+                    && dna.find("Material").is_some_and(|id| dna.field(id, "use_nodes").is_some())
+                {
+                    run.engine.create(Kind::Material, &name)?
+                } else {
+                    run.engine.transaction(|engine| {
+                        let mat = engine.create(Kind::Material, &name)?;
+                        engine.enable_nodes(mat)?;
+                        Ok(mat)
+                    })?
+                }
             }
             RnaRef::Ids(Kind::World) => {
                 let name = text(&args, 1)?;

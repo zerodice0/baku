@@ -1581,6 +1581,11 @@ fn collect_channel_patches(
 impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
+        if !self.dirty && self.stacks.is_empty()
+            && self.eval_cache.can_reuse_static_snapshot(self.plan_rev, &self.graph)
+        {
+            return Ok(self.clone());
+        }
         blend_bridge::with_fresh_cache_archives(|| self.lower_document(true))
     }
 
