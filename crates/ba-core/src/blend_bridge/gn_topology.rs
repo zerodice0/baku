@@ -214,8 +214,7 @@ pub(super) fn dual(src: &Geo, keep_boundary: bool, budget: &mut usize) -> Result
         !src.custom_normals,
         "unsupported custom normals for dual mesh"
     );
-    ensure!(src.weights.is_empty()&&src.attrs.iter().all(|a|matches!(a.domain,Domain::Point|Domain::Face)
-        ||a.name=="sharp_edge"),"unsupported dual mesh edge or corner attributes");
+    ensure!(src.weights.is_empty(), "unsupported dual mesh vertex groups");
     charge(budget, src.size() * 3)?;
     let Data::Vector(centers) = src.positions_on(Domain::Face) else {
         unreachable!()
@@ -226,75 +225,85 @@ pub(super) fn dual(src: &Geo, keep_boundary: bool, budget: &mut usize) -> Result
         ..Geo::default()
     };
     let mut edge_faces = vec![Vec::new(); src.edges.len()];
-    let mut at_vertex = vec![Vec::<(usize, usize, usize)>::new(); src.positions.len()];
+    let mut at_vertex = vec![Vec::<(usize, usize, usize, usize)>::new(); src.positions.len()];
     for f in 0..src.face_count() {
         let r = src.face(f);
         for c in r.clone() {
             let e = src.corner_edges[c] as usize;
             edge_faces[e].push(f);
             let prev = if c == r.start { r.end - 1 } else { c - 1 };
-            at_vertex[src.corner_verts[c] as usize].push((f, e, src.corner_edges[prev] as usize));
+            at_vertex[src.corner_verts[c] as usize].push((f, e, src.corner_edges[prev] as usize, c));
         }
     }
-    let mut midpoint = HashMap::new();
+    let mut midpoint = Vec::new();
     let mut point_owner: Vec<_> = (0..src.face_count()).collect();
+    if keep_boundary {
+        midpoint.resize(src.edges.len(), -1);
+        for (edge, faces) in edge_faces.iter().enumerate() {
+            if let &[face] = faces.as_slice() {
+                let [a, b] = src.edges[edge].map(|v| Vec3::from_array(src.positions[v as usize]));
+                midpoint[edge] = out.positions.len() as i32;
+                out.positions.push(((a + b) * 0.5).to_array());
+                point_owner.push(face);
+            }
+        }
+    }
     let mut owner = Vec::new();
+    let mut edge_owner = Vec::new();
+    let mut corner_owner = Vec::new();
     let mut map = HashMap::new();
     for (v, around) in at_vertex.iter().enumerate() {
         if around.is_empty()
             || around
                 .iter()
-                .any(|&(_, a, b)| edge_faces[a].len() > 2 || edge_faces[b].len() > 2)
+                .any(|&(_, a, b, _)| edge_faces[a].len() > 2 || edge_faces[b].len() > 2)
         {
             continue;
         }
-        let boundary = around.iter().find(|&&(_, a, _)| edge_faces[a].len() == 1);
+        let boundary = around.iter().find(|&&(_, a, _, _)| edge_faces[a].len() == 1);
         if boundary.is_some() && !keep_boundary {
             continue;
         }
-        let &(start, e, _) = boundary.unwrap_or(&around[0]);
-        let mid = |edge: usize,
-                   out: &mut Geo,
-                   midpoint: &mut HashMap<usize, i32>,
-                   point_owner: &mut Vec<usize>| {
-            *midpoint.entry(edge).or_insert_with(|| {
-                let [a, b] = src.edges[edge].map(|v| Vec3::from_array(src.positions[v as usize]));
-                let i = out.positions.len() as i32;
-                out.positions.push(((a + b) * 0.5).to_array());
-                point_owner.push(edge_faces[edge][0]);
-                i
-            })
-        };
+        let &(start, start_edge, _, start_corner) = boundary.unwrap_or(&around[0]);
         let mut ring = Vec::new();
-        if boundary.is_some() {
-            ring.push(mid(e, &mut out, &mut midpoint, &mut point_owner));
-        }
         let mut current = start;
         for _ in 0..around.len() {
-            ring.push(current as i32);
-            let &(_, _, prev) = around
+            let &(_, _, prev, corner) = around
                 .iter()
-                .find(|&&(f, _, _)| f == current)
+                .find(|&&(f, _, _, _)| f == current)
                 .context("invalid dual mesh fan")?;
-            let paired = edge_faces[prev].iter().copied().find(|&f| f != current);
-            if let Some(other) = paired {
-                if other == start {
-                    break;
-                }
+            ring.push((current as i32, prev, corner));
+            if let Some(other) = edge_faces[prev].iter().copied().find(|&f| f != current) {
+                if other == start { break; }
                 current = other;
             } else {
-                ring.push(mid(prev, &mut out, &mut midpoint, &mut point_owner));
+                if boundary.is_none() { break; }
+                ring.push((midpoint[prev], prev, corner));
                 let i = out.positions.len() as i32;
                 out.positions.push(src.positions[v]);
                 point_owner.push(current);
-                ring.push(i);
+                ring.push((i, start_edge, start_corner));
+                ring.push((midpoint[start_edge], start_edge, start_corner));
                 break;
             }
         }
-        if ring.len() >= 3 {
-            polygon(&mut out, &mut map, &ring);
-            owner.push(v);
+        if ring.len() < 3 { continue; }
+        if out.face_offsets.is_empty() { out.face_offsets.push(0); }
+        for ((a, source_edge, source_corner), (b, _, _)) in
+            ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))
+        {
+            let edge = *map.entry(key(a, b)).or_insert_with(|| {
+                let i = out.edges.len() as i32;
+                out.edges.push(key(a, b));
+                edge_owner.push(source_edge);
+                i
+            });
+            out.corner_verts.push(a);
+            out.corner_edges.push(edge);
+            corner_owner.push(source_corner);
         }
+        out.face_offsets.push(out.corner_verts.len() as i32);
+        owner.push(v);
     }
     for attr in &src.attrs {
         match attr.domain {
@@ -312,11 +321,17 @@ pub(super) fn dual(src: &Geo, keep_boundary: bool, budget: &mut usize) -> Result
                     Storage::Array,
                 );
             }
+            Domain::Edge => out.set_attr(
+                &attr.name, Domain::Edge, attr.data.gather(&edge_owner), attr.storage,
+            ),
+            Domain::Corner if !attr.name.starts_with(".uv_select_") => out.set_attr(
+                &attr.name, Domain::Corner, attr.data.gather(&corner_owner), attr.storage,
+            ),
             _ => {}
         }
     }
     out.check()?;
-    flat(&mut out);
+    out.set_attr("sharp_face", Domain::Face, Data::Bool(vec![true; out.face_count()]), Storage::Single);
     Ok(out)
 }
 
@@ -637,7 +652,7 @@ mod tests {
     #[test]
     fn parity_geometry_realize_icospheres_at_four_points() {
         let points = grid([2, 2], [2.0; 2], None, &mut 100).unwrap();
-        let ico = super::super::gn_primitives::ico(1, 1.0, &mut 100).unwrap();
+        let ico = super::super::gn_primitives::ico(1, 1.0, None, &mut 100).unwrap();
         let instances = instance_on_points(
             &points,
             InstanceInput {

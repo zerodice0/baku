@@ -54,16 +54,12 @@ fn mix_indices(data: &Data, indices: &[usize]) -> Data {
             }
             Data::Vector(vec![acc])
         }
+        Data::Matrix(v) => Data::Matrix(vec![super::mesh_nodes::mix_matrices(indices.iter().map(|&i| (v[i], 1.0)))]),
     }
 }
 
 fn scalar_at(data: &Data, index: usize) -> Data {
-    match data {
-        Data::Bool(v) => Data::Bool(vec![v[index]]),
-        Data::Int(v) => Data::Int(vec![v[index]]),
-        Data::Float(v) => Data::Float(vec![v[index]]),
-        Data::Vector(v) => Data::Vector(vec![v[index]]),
-    }
+    data.gather(&[index])
 }
 
 fn uniform_data(kind: Kind, value: &Data, n: usize) -> Data {
@@ -77,6 +73,7 @@ fn uniform_data(kind: Kind, value: &Data, n: usize) -> Data {
         (Data::Int(x), Kind::Int) => Data::Int(vec![x[0]; n]),
         (Data::Float(x), Kind::Float) => Data::Float(vec![x[0]; n]),
         (Data::Vector(x), Kind::Vector) => Data::Vector(vec![x[0]; n]),
+        (Data::Matrix(x), Kind::Matrix) => Data::Matrix(vec![x[0]; n]),
         _ => Data::zeros(kind, n),
     }
 }
@@ -113,6 +110,7 @@ fn mix_attr(
             (Data::Int(o), Data::Int(v)) => o[j] = v[0],
             (Data::Float(o), Data::Float(v)) => o[j] = v[0],
             (Data::Vector(o), Data::Vector(v)) => o[j] = v[0],
+            (Data::Matrix(o), Data::Matrix(v)) => o[j] = v[0],
             _ => unreachable!(),
         }
     }
@@ -573,15 +571,6 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         geo.instances.is_none() && !geo.cloud && geo.curves.is_none(),
         "unsupported weld geometry"
     );
-    // Fan-space pairs belong to the original mesh's corner topology. Weld
-    // their decoded directions, never their packed angular coordinates.
-    let decoded = if matches!(geo.attr("custom_normal").map(|a| &a.data), Some(Data::Int(_))) {
-        let mut decoded = geo.clone();
-        let values = super::nodes_mesh::gn_normals::custom_values(geo, Domain::Corner)?;
-        decoded.set_attr("custom_normal", Domain::Corner, Data::Vector(values), Storage::Array);
-        Some(decoded)
-    } else { None };
-    let geo = decoded.as_ref().unwrap_or(geo);
     let mut vert_affected = vec![false; nverts];
     for v in 0..nverts {
         let target = vert_target[v] as usize;
@@ -968,6 +957,7 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
                 (Data::Int(o), Data::Int(v)) => o[dst_f] = v[0],
                 (Data::Float(o), Data::Float(v)) => o[dst_f] = v[0],
                 (Data::Vector(o), Data::Vector(v)) => o[dst_f] = v[0],
+                (Data::Matrix(o), Data::Matrix(v)) => o[dst_f] = v[0],
                 _ => unreachable!(),
             }
         }
@@ -983,6 +973,23 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         if attr.domain != Domain::Corner
             || matches!(attr.name.as_str(), ".corner_vert" | ".corner_edge")
         {
+            continue;
+        }
+        // Blender retains the fan-space shorts on surviving corners.
+        // When corners collapse, mix the two shorts independently rather
+        // than treating their packed representation as a signed integer.
+        if attr.name == "custom_normal" && let Data::Int(packed) = &attr.data {
+            let mut values = corner_dst_to_src.iter().map(|&i| packed[i]).collect::<Vec<_>>();
+            for (dst, src) in &corner_mixed {
+                let (a, b) = src.iter().fold((0f64, 0f64), |(a,b), &i| {
+                    let p = packed[i];
+                    (a + f64::from(p as i16), b + f64::from((p >> 16) as i16))
+                });
+                let n = src.len() as f64;
+                values[*dst] = i32::from((a/n).round() as i16 as u16)
+                    | (i32::from((b/n).round() as i16) << 16);
+            }
+            out_attrs.push(Attr { data: Data::Int(values), ..attr.clone() });
             continue;
         }
         let attr_out = mix_attr(

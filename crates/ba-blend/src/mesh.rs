@@ -193,6 +193,18 @@ impl Blend<'_> {
         extract_mesh(self, id)
     }
 
+    /// Read the authored compressed corner normals before render-time decoding.
+    pub fn encoded_corner_normals(&self, mesh: &Mesh) -> Result<Option<Vec<[i16; 2]>>> {
+        let Some(id) = self.get(mesh.old).filter(|v| v.ty() == "Mesh") else {
+            return Ok(None);
+        };
+        let attrs = read_storage_attrs(self, id)?;
+        let Some(attr) = attrs.iter().find(|a| a.name == "custom_normal"
+            && a.data_type == DT_INT16_2D && MeshDomain::from_attr(a.domain) == MeshDomain::Corner)
+        else { return Ok(None); };
+        decode_attr(attr, Some(mesh.corner_verts.len()), |b| Ok([i16_at(b, 0)?, i16_at(b, 2)?])).map(Some)
+    }
+
     /// Decode the boolean, integer, float and vector attributes stored in
     /// the mesh's `AttributeStorage`, except positions and topology. The second
     /// value is false when the mesh keeps attributes this reader does not decode.

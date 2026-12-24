@@ -11,6 +11,11 @@ fn keep_color(node: &Node) -> bool {
             | "GeometryNodeBake"
             | "NodeCombineBundle"
             | "GeometryNodeStoreNamedAttribute"
+            | "GeometryNodeFieldAtIndex"
+            | "GeometryNodeFieldOnDomain"
+            | "GeometryNodeSampleCurve"
+            | "GeometryNodeSampleNearestSurface"
+            | "GeometryNodeRaycast"
             | "GeometryNodeSwitch"
             | "GeometryNodeIndexSwitch"
             | "GeometryNodeMenuSwitch"
@@ -81,11 +86,26 @@ impl Interp<'_, '_> {
         index: usize,
         geo: &Rc<Geo>,
     ) -> Result<Value> {
-        let domain = attribute_domain(self.storage_int(
+        let raw_domain = self.storage_int(
             &frame.tree.nodes[index],
             "NodeGeometryStoreNamedAttribute",
             "domain",
-        )?)?;
+        )?;
+        let domain = match raw_domain {
+            4 => Domain::Face,
+            5 => Domain::Point,
+            _ => attribute_domain(raw_domain)?,
+        };
+        let proxy;
+        let source: &Geo = if raw_domain == 5 {
+            let Some(instances) = &geo.instances else {
+                return Ok(Value::Geo(Some(geo.clone())));
+            };
+            proxy = simzone_realize::instance_proxy(instances);
+            &proxy
+        } else {
+            geo
+        };
         let name = self.text(frame, index, "Name")?;
         if name.is_empty() {
             return Ok(Value::Geo(Some(geo.clone())));
@@ -97,18 +117,26 @@ impl Interp<'_, '_> {
         let selection = self.field(frame, index, &["Selection"])?;
         let socket = find_input(&frame.tree.nodes[index], &["Value"])?;
         let (rgb, alpha) = color_fields(self.input(frame,index,socket)?)?;
-        let mut eval = FieldEval::shared(geo, domain, self.remaining, &mut self.normals);
+        let mut eval = if raw_domain == 5 {
+            FieldEval::new(source, domain, self.remaining)
+        } else {
+            FieldEval::shared(geo, domain, self.remaining, &mut self.normals)
+        };
         let selection = eval.bools(&selection)?;
         let rgb = eval.eval(&rgb)?;
         let alpha = eval.eval(&alpha)?;
-        let mut result = (**geo).clone();
+        drop(eval);
+        if !selection.contains(&true) {
+            return Ok(Value::Geo(Some(geo.clone())));
+        }
+        let mut result = self.copy(geo)?;
         for (prefix, data, kind) in [
             (".ba_col_rgb.", rgb, Kind::Vector),
             (".ba_col_a.", alpha, Kind::Float),
         ] {
             let key = format!("{prefix}{name}");
-            let mut values = match geo.attr(&key) {
-                Some(attr) => geo.read_attr(attr, domain)?.0,
+            let mut values = match source.attr(&key) {
+                Some(attr) => source.read_attr(attr, domain)?.0,
                 None => Data::zeros(kind, selection.len()),
             };
             match (&mut values, &*data) {
@@ -126,7 +154,17 @@ impl Interp<'_, '_> {
                     .for_each(|((d, s), _)| *d = *s),
                 _ => bail!("invalid color attribute components"),
             }
-            result.set_attr(&key, domain, values, Storage::Array);
+            if raw_domain == 5 {
+                let attrs = &mut result.instances.as_mut().expect("instance component").attrs;
+                if let Some(attr) = attrs.iter_mut().find(|attr| attr.name == key) {
+                    attr.data = values;
+                    attr.storage = Storage::Array;
+                } else {
+                    attrs.push(mesh_nodes::Attr { name: key, domain, data: values, storage: Storage::Array });
+                }
+            } else {
+                result.set_attr(&key, domain, values, Storage::Array);
+            }
         }
         Ok(Value::Geo(Some(Rc::new(result))))
     }
@@ -159,6 +197,9 @@ impl Interp<'_, '_> {
                     }
                     _ => bail!("cannot bake a computed color field in bundle item '{key}'"),
                 },
+                Value::Field(f) if f.kind() == Kind::Matrix && self.is_const(f) => {
+                    Value::Matrix(self.constant_matrix(f)?)
+                }
                 Value::Field(f) if self.is_const(f) => literal(self.constant(f)?),
                 Value::Field(f) if !matches!(&**f, Field::Attribute(..)) => {
                     bail!("cannot bake a computed field in bundle item '{key}'")
@@ -183,6 +224,14 @@ impl Interp<'_, '_> {
     ) -> Result<Value> {
         let node = &frame.tree.nodes[index];
         match node.idname.as_str() {
+            "FunctionNodeInputString" => {
+                let storage = self.file.get(node.old).and_then(|v| v.follow("storage"))
+                    .context("missing string node storage")?;
+                let bytes = storage.data("string").unwrap_or_default();
+                let text = std::str::from_utf8(bytes.split(|&byte| byte == 0).next().unwrap_or_default())
+                    .context("invalid UTF-8 in string node")?;
+                Ok(Value::Text(text.to_owned()))
+            }
             "FunctionNodeStringLength" => {
                 let text = self.text(frame, index, "String")?;
                 Ok(literal(Scalar::Int(
@@ -221,40 +270,25 @@ impl Interp<'_, '_> {
                 default_value(out)
             }
             "FunctionNodeCombineTransform" => {
-                let translation = self.field(frame, index, &["Translation"])?;
-                let scale = self.field(frame, index, &["Scale"])?;
-                let Value::Rotation(rotation) =
-                    self.input(frame, index, find_input(node, &["Rotation"])?)?
-                else {
-                    bail!("expected rotation");
+                let rotation = match self.input(frame, index, find_input(node, &["Rotation"])?)? {
+                    Value::Rotation(q) => Rc::new(Field::Const(Scalar::Vector(gn_field_ops::rotation_angles(q)))),
+                    Value::Field(f) => f,
+                    _ => bail!("expected rotation"),
                 };
-                let (Scalar::Vector(translation), Scalar::Vector(scale)) =
-                    (self.constant(&translation)?, self.constant(&scale)?)
-                else {
-                    bail!("expected constant transform vectors");
-                };
-                Ok(Value::Matrix(Mat4::from_scale_rotation_translation(
-                    Vec3::from_array(scale),
+                Ok(Value::Field(Rc::new(Field::Matrix(gn_field_ops::MatrixField::Compose([
+                    self.field(frame, index, &["Translation"])?,
                     rotation,
-                    Vec3::from_array(translation),
-                )))
+                    self.field(frame, index, &["Scale"])?,
+                ])))))
             }
             "FunctionNodeSeparateTransform" => {
-                let Value::Matrix(matrix) =
-                    self.input(frame, index, find_input(node, &["Transform"])?)?
-                else {
-                    bail!("expected matrix");
-                };
-                if named(out, "Translation") {
-                    return Ok(literal(Scalar::Vector(matrix.w_axis.truncate().to_array())));
-                }
-                let (scale, rotation, _) = matrix.to_scale_rotation_translation();
-                if named(out, "Rotation") {
-                    ensure!(rotation.is_finite(), "degenerate transform rotation");
-                    Ok(Value::Rotation(rotation))
-                } else {
-                    Ok(literal(Scalar::Vector(scale.to_array())))
-                }
+                use gn_field_ops::MatrixPart;
+                let part = if named(out, "Translation") { MatrixPart::Translation }
+                    else if named(out, "Rotation") { MatrixPart::Rotation }
+                    else { MatrixPart::Scale };
+                Ok(Value::Field(Rc::new(Field::Matrix(gn_field_ops::MatrixField::Part(
+                    self.field(frame, index, &["Transform"])?, part,
+                )))))
             }
             _ => bail!("unsupported state value producer"),
         }

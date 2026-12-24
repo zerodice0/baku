@@ -15,10 +15,14 @@ pub(in crate::blend_bridge::eval) enum LocalField {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::blend_bridge::eval) enum SampleOutput { Position, Tangent, Normal, Value(Kind) }
+pub(in crate::blend_bridge::eval) enum SampleOutput { Position, Tangent, Normal, Rotation, Value(Kind) }
 
 pub(in crate::blend_bridge::eval) struct CurveSource {
-    data: Rc<Data>,
+    data: Data,
+    sampling: Rc<CurveSampling>,
+}
+
+struct CurveSampling {
     arcs: Vec<ArcLength>,
     ends: Vec<f32>,
 }
@@ -85,8 +89,9 @@ impl FieldEval<'_> {
         let count = geo.domain_size(self.domain);
         if let CurveField::Sample { curve, parameter, index, factor, output } = op {
             let Some(src) = curve else { return Ok(Data::zeros(op.kind(), count)); };
-            let total = src.ends.last().copied().unwrap_or(0.0);
-            if src.arcs.is_empty() { return Ok(Data::zeros(op.kind(), count)); }
+            let sampling = &src.sampling;
+            let total = sampling.ends.last().copied().unwrap_or(0.0);
+            if sampling.arcs.is_empty() { return Ok(Data::zeros(op.kind(), count)); }
             let parameter = self.eval(parameter)?;
             let params = floats(&parameter)?;
             let index = index.as_ref().map(|f| self.eval(f)).transpose()?;
@@ -96,17 +101,26 @@ impl FieldEval<'_> {
                 let t = if t.is_finite() { t } else { 0.0 };
                 if let Some(indices) = indices {
                     let index = usize::try_from(indices[i]).ok()?;
-                    let arc = src.arcs.get(index)?;
+                    let arc = sampling.arcs.get(index)?;
                     Some(arc.at(if *factor { t * arc.length() } else { t }))
                 } else {
                     let d = if *factor { t * total } else { t }.clamp(0.0, total);
-                    let index = src.ends.partition_point(|&end| end <= d).min(src.arcs.len() - 1);
-                    let start = if index == 0 { 0.0 } else { src.ends[index - 1] };
-                    Some(src.arcs[index].at(d - start))
+                    let index = sampling.ends.partition_point(|&end| end <= d).min(sampling.arcs.len() - 1);
+                    let start = if index == 0 { 0.0 } else { sampling.ends[index - 1] };
+                    Some(sampling.arcs[index].at(d - start))
                 }
             }).collect();
             let chosen: Vec<_> = samples.iter().flatten().copied().collect();
-            let mut values = sample_data(&src.data, &chosen);
+            let mut values = if matches!(output, SampleOutput::Rotation) {
+                let values = vectors(&src.data)?;
+                Data::Vector(chosen.iter().map(|s| {
+                    let a = Quat::from_scaled_axis(Vec3::from_array(values[s.a]));
+                    let b = Quat::from_scaled_axis(Vec3::from_array(values[s.b]));
+                    gn_field_ops::rotation_angles(a.slerp(b, s.t))
+                }).collect())
+            } else {
+                sample_data(&src.data, &chosen)
+            };
             if matches!(output,SampleOutput::Tangent | SampleOutput::Normal) && let Data::Vector(data) = &mut values {
                 for d in data { *d = Vec3::from_array(*d).normalize_or_zero().to_array(); }
             }
@@ -124,8 +138,7 @@ impl FieldEval<'_> {
                 for work in geo.adapt_work(attr.domain, self.domain) { self.hold(work)?; }
                 return Ok(geo.read_attr(attr, self.domain)?.0.convert(Kind::Float));
             }
-            let default = if geo.curves.is_some() && matches!(op_local, Radius) { 1.0 } else { 0.0 };
-            return Ok(Data::Float(vec![default; count]));
+            return Ok(Data::Float(vec![0.0; count]));
         }
         let Some(layout) = &geo.curves else { return Ok(Data::zeros(op.kind(), count)); };
         let n = layout.ends.len();
@@ -256,22 +269,41 @@ impl Interp<'_, '_> {
         let output = if named(out, "Position") { SampleOutput::Position }
             else if named(out, "Tangent") { SampleOutput::Tangent }
             else if named(out, "Normal") { SampleOutput::Normal }
+            else if out.type_code == 14 { SampleOutput::Rotation }
             else { SampleOutput::Value(socket_kind(out).context("unsupported sampled curve attribute")?) };
         let parameter = self.field(frame, index, &[if factor { "Factor" } else { "Length" }])?;
         let curve_index = if all { None } else { Some(self.field(frame, index, &["Curve Index"])?) };
-        let field = if let SampleOutput::Value(kind) = output {
-            Some(convert(self.field(frame, index, &["Value"])?, kind))
+        const VALUE: &str = ".anon.sample_curve.value";
+        const ALPHA: &str = ".anon.sample_curve.alpha";
+        let color = out.type_code == 2;
+        let field = if color {
+            let input = find_input(node, &["Value"])?;
+            let (rgb, alpha) = simzone_values::color_fields(self.input(frame, index, input)?)?;
+            Some((rgb, Some(alpha)))
+        } else if matches!(output, SampleOutput::Rotation) {
+            let input = find_input(node, &["Value"])?;
+            Some((gn_field_ops::rotation_expmap_field(self.input(frame, index, input)?)?, None))
+        } else if let SampleOutput::Value(kind) = output {
+            Some((convert(self.field(frame, index, &["Value"])?, kind), None))
         } else { None };
         let geo = self.geo(frame, index, &["Curves", "Curve"])?;
-        let curve = if let Some(geo) = geo && let Some(mut geo) = select_component(&geo, Component::Curves, self.remaining)? {
-            const ATTR: &str = ".anon.sample_curve.value";
-            if let Some(field) = field {
-                let data = FieldEval::shared(&geo, Domain::Point, self.remaining, &mut self.normals).eval(&field)?;
+        let (curve, alpha_curve) = if let Some(geo) = geo && let Some(geo) = select_component(&geo, Component::Curves, self.remaining)? {
+            let stored = if let Some((value, alpha)) = &field {
+                let mut eval = FieldEval::shared(&geo, Domain::Point, self.remaining, &mut self.normals);
+                let value = eval.eval(value)?;
+                let alpha = alpha.as_ref().map(|alpha| eval.eval(alpha)).transpose()?;
+                drop(eval);
                 let mut stored = self.copy(&geo)?;
-                stored.set_attr(ATTR, Domain::Point, (*data).clone(), Storage::Array);
-                geo = Rc::new(stored);
-            }
-            let evaluated = evaluated(&geo, self.remaining)?;
+                stored.set_attr(VALUE, Domain::Point, Rc::unwrap_or_clone(value), Storage::Array);
+                if let Some(alpha) = alpha {
+                    stored.set_attr(ALPHA, Domain::Point, Rc::unwrap_or_clone(alpha), Storage::Array);
+                }
+                Some(stored)
+            } else { None };
+            let evaluated = simzone_splines::evaluated_attributes(
+                stored.as_ref().unwrap_or(&geo), None,
+                matches!(output, SampleOutput::Rotation).then_some(VALUE), self.remaining,
+            )?;
             let layout = evaluated.curves.as_ref().unwrap();
             charge(self.remaining, evaluated.positions.len().saturating_mul(2))?;
             let mut ends = Vec::with_capacity(layout.ends.len());
@@ -285,14 +317,24 @@ impl Interp<'_, '_> {
             let data = match output {
                 SampleOutput::Position => Data::Vector(evaluated.positions.clone()),
                 SampleOutput::Normal | SampleOutput::Tangent => Data::Vector(layout.cyclic.iter().enumerate().flat_map(|(i, _)| {
-                    let (tangents, normals) = curve_frames(&evaluated, i);
+                    let (tangents, normals) = evaluated_frames(&geo, &evaluated, i);
                     if matches!(output, SampleOutput::Normal) { normals } else { tangents }.into_iter().map(|v| v.to_array())
                 }).collect()),
-                SampleOutput::Value(_) => evaluated.attr(ATTR).context("missing sample curve values")?.data.clone(),
+                SampleOutput::Value(_) | SampleOutput::Rotation => evaluated.attr(VALUE).context("missing sample curve values")?.data.clone(),
             };
-            Some(Rc::new(CurveSource { data: Rc::new(data), arcs, ends }))
-        } else { None };
-        Ok(Value::Field(Rc::new(Field::Curve(CurveField::Sample { curve, output, parameter, index: curve_index, factor }))))
+            let sampling = Rc::new(CurveSampling { arcs, ends });
+            let alpha = evaluated.attr(ALPHA).map(|attr| Rc::new(CurveSource {
+                data: attr.data.clone(), sampling: sampling.clone(),
+            }));
+            (Some(Rc::new(CurveSource { data, sampling })), alpha)
+        } else { (None, None) };
+        let make_field = |curve, output| Rc::new(Field::Curve(CurveField::Sample {
+            curve, output, parameter: parameter.clone(), index: curve_index.clone(), factor,
+        }));
+        let value = make_field(curve, output);
+        Ok(Value::Field(if color {
+            Rc::new(Field::Color(value, make_field(alpha_curve, SampleOutput::Value(Kind::Float))))
+        } else { value }))
     }
 
     pub(super) fn curve_geometry_node(&mut self, frame: &Rc<Frame>, index: usize, _out: &Socket) -> Result<Value> {
@@ -359,12 +401,15 @@ impl Interp<'_, '_> {
                     order.append(track);
                     ends.push(order.len());
                 }
-                done(Geo {
+                let mut geo = Geo {
                     positions: order.iter().map(|&i| points.positions[i]).collect(),
                     curves: Some(CurveLayout { cyclic: vec![false; ends.len()], ends }),
-                    attrs: points.attrs.iter().map(|a| mesh_nodes::Attr { data: a.data.gather(&order), ..a.clone() }).collect(),
+                    attrs: points.attrs.iter().filter(|a| a.name != "curve_type")
+                        .map(|a| mesh_nodes::Attr { data: a.data.gather(&order), ..a.clone() }).collect(),
                     complete: points.complete, ..Geo::default()
-                })
+                };
+                gn_curves::set_poly_type(&mut geo);
+                done(geo)
             }
             "GeometryNodeFillCurve" => {
                 let Some(input) = self.geo(frame,index,&["Curve"])? else { return none; };
@@ -430,22 +475,40 @@ impl Interp<'_, '_> {
             return Ok(Value::Geo(Some(geometry)));
         }
         let chosen = |i| selection.as_ref().is_none_or(|s|s[i]);
+        if let CurveRebuildFields::Trim(a,b,factor) = &fields {
+            let (a,b) = (eval.eval(a)?, eval.eval(b)?);
+            drop(eval);
+            let trimmed = simzone_splines::trim(&curves,selection.as_deref(),floats(&a)?,floats(&b)?,*factor,self.remaining)?;
+            return Ok(Value::Geo(simzone_components::replace_component(&geometry,Component::Curves,trimmed,self.remaining)?));
+        }
         let modes = match fields {
             CurveRebuildFields::Evaluated => None,
             CurveRebuildFields::Count(n) => Some(ints(eval.eval(&n)?.as_ref())?.iter().copied().map(Rebuild::Count).collect::<Vec<_>>()),
             CurveRebuildFields::Length(v,keep_last) => Some(floats(eval.eval(&v)?.as_ref())?.iter().map(|&length|Rebuild::Length { length,keep_last }).collect()),
-            CurveRebuildFields::Trim(a,b,factor) => {
-                let (a,b) = (eval.eval(&a)?, eval.eval(&b)?);
-                Some(floats(&a)?.iter().zip(floats(&b)?).map(|(&start,&end)|Rebuild::Trim {start,end,factor}).collect())
-            }
+            CurveRebuildFields::Trim(..) => unreachable!("trim retains spline controls"),
             CurveRebuildFields::Fillet(r,c,limit) => {
                 let (r,c) = (eval.eval(&r)?,eval.eval(&c)?);
                 Some(floats(&r)?.iter().zip(ints(&c)?).map(|(&radius,&count)|Rebuild::Fillet {radius,count,limit}).collect())
             }
         };
         drop(eval);
-        let evaluated = simzone_splines::evaluated_selected(&curves,selection.as_deref(),self.remaining)?;
-        let result = match modes {
+        let mut evaluated = simzone_splines::evaluated_selected(&curves,selection.as_deref(),self.remaining)?;
+        let frame_names = [anonymous("Tangent"), anonymous("Normal"), anonymous("Rotation")];
+        if to_points {
+            let geo = evaluated.to_mut();
+            let count = geo.positions.len();
+            charge(self.remaining, count.saturating_mul(2))?;
+            let mut tangents = Vec::with_capacity(count);
+            let mut normals = Vec::with_capacity(count);
+            for i in 0..geo.curves.as_ref().unwrap().ends.len() {
+                let (t, n) = evaluated_frames(&curves, geo, i);
+                tangents.extend(t.into_iter().map(|v| v.to_array()));
+                normals.extend(n.into_iter().map(|v| v.to_array()));
+            }
+            geo.set_attr(&frame_names[0], Domain::Point, Data::Vector(tangents), Storage::Array);
+            geo.set_attr(&frame_names[1], Domain::Point, Data::Vector(normals), Storage::Array);
+        }
+        let mut result = match modes {
             Some(modes) => gn_curves::rebuild(&evaluated,|i| chosen(i).then_some(modes[i]),self.remaining)?,
             None => match evaluated {
                 std::borrow::Cow::Borrowed(_) if !to_points => return Ok(Value::Geo(Some(geometry))),
@@ -453,8 +516,16 @@ impl Interp<'_, '_> {
                 std::borrow::Cow::Owned(g) => g,
             },
         };
+        if node.idname == "GeometryNodeResampleCurve" {
+            for name in ["knots_mode", "nurbs_order"] {
+                if result.attr(name).is_none() && let Some(attr) = curves.attr(name) {
+                    charge(self.remaining, attr.data.len())?;
+                    result.attrs.push(attr.clone());
+                }
+            }
+        }
         let result = if to_points {
-            gn_curves::to_points(result,&anonymous("Tangent"),&anonymous("Normal"),&anonymous("Rotation"))?
+            gn_curves::to_points(result, frame_names.each_ref().map(String::as_str))?
         } else { result };
         Ok(Value::Geo(simzone_components::replace_component(&geometry,Component::Curves,result,self.remaining)?))
     }
@@ -509,7 +580,7 @@ impl Interp<'_, '_> {
                     if let Some(custom) = custom_normal {
                         let normal = FieldEval::shared(&curves, Domain::Point, self.remaining, &mut self.normals).eval(&custom)?;
                         let normal = vectors(&normal)?;
-                        let Data::Vector(mut old) = data_or(&curves, "custom_normal", Data::Vector(vec![[0.,0.,1.]; curves.positions.len()])) else { bail!("invalid curve normal attribute") };
+                        let Data::Vector(mut old) = data_or(&curves, "custom_normal", Data::Vector(vec![[0.;3]; curves.positions.len()])) else { bail!("invalid curve normal attribute") };
                         for (i, &selected) in selection.iter().enumerate() {
                             if selected { let r = spline_range(layout, i); old[r.clone()].copy_from_slice(&normal[r]); }
                         }
@@ -563,23 +634,46 @@ enum CurveRebuildFields {
 }
 
 pub(super) fn curve_frames(geo: &Geo, index: usize) -> (Vec<Vec3>, Vec<Vec3>) {
+    evaluated_frames(geo, geo, index)
+}
+
+pub(super) fn evaluated_frames(source: &Geo, geo: &Geo, index: usize) -> (Vec<Vec3>, Vec<Vec3>) {
     let layout = geo.curves.as_ref().unwrap();
     let range = spline_range(layout, index);
-    let (tangents, mut normals) = frames(&geo.positions[range.clone()], layout.cyclic[index]);
+    let cyclic = layout.cyclic[index];
+    let mut tangents = gn_curves::tangents(&geo.positions[range.clone()], cyclic);
+    if !cyclic && !tangents.is_empty()
+        && let Some(layout) = &source.curves
+        && let Some(mesh_nodes::Attr { data: Data::Int(types), .. }) = source.attr("curve_type")
+        && types[index] == 2
+        && let (Some(left), Some(right)) = (source.attr("handle_left"), source.attr("handle_right"))
+        && let (Data::Vector(left), Data::Vector(right)) = (&left.data, &right.data)
+    {
+        let original = spline_range(layout, index);
+        let first = original.start;
+        let last = original.end - 1;
+        let incoming = Vec3::from_array(right[first]) - Vec3::from_array(source.positions[first]);
+        let outgoing = Vec3::from_array(source.positions[last]) - Vec3::from_array(left[last]);
+        if incoming.length_squared() > 1e-12 { tangents[0] = incoming.normalize(); }
+        if outgoing.length_squared() > 1e-12 { *tangents.last_mut().unwrap() = outgoing.normalize(); }
+    }
+    let mut normals = super::super::node_curve::open_normals_minimum(&tangents);
     let mode = geo.attr("normal_mode").and_then(|a| match &a.data { Data::Int(v) => Some(v[index]), _ => None }).unwrap_or(0);
     let custom = geo.attr("custom_normal").and_then(|a| match &a.data { Data::Vector(v) => Some(v.as_slice()), _ => None });
     let tilt = geo.attr("tilt").and_then(|a| match &a.data { Data::Float(v) => Some(v.as_slice()), _ => None });
     for (local, i) in range.enumerate() {
         let tangent = tangents[local];
         let normal = match mode {
-            1 => Vec3::new(tangent.y,-tangent.x,0.0).try_normalize().unwrap_or(Vec3::X),
-            2 => custom.map_or(normals[local], |v| {
-                let v = Vec3::from_array(v[i]);
-                (v - tangent * v.dot(tangent)).try_normalize().unwrap_or(normals[local])
-            }),
+            1 => up_normal(tangent),
+            2 => custom.map_or_else(|| up_normal(tangent), |v| Vec3::from_array(v[i]).normalize_or_zero()),
             _ => normals[local],
         };
         normals[local] = if let Some(tilt) = tilt { Quat::from_axis_angle(tangent, tilt[i]) * normal } else { normal };
     }
     (tangents, normals)
+}
+
+fn up_normal(tangent: Vec3) -> Vec3 {
+    if tangent.x.abs() + tangent.y.abs() < 1e-4 { Vec3::X }
+    else { Vec3::new(tangent.y, -tangent.x, 0.0).normalize() }
 }

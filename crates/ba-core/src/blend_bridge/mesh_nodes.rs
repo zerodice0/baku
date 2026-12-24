@@ -26,6 +26,7 @@ pub(super) enum Kind {
     Int,
     Float,
     Vector,
+    Matrix,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +35,7 @@ pub(super) enum Data {
     Int(Vec<i32>),
     Float(Vec<f32>),
     Vector(Vec<[f32; 3]>),
+    Matrix(Vec<Mat4>),
 }
 
 macro_rules! map_data {
@@ -43,8 +45,44 @@ macro_rules! map_data {
             Data::Int($v) => Data::Int($body),
             Data::Float($v) => Data::Float($body),
             Data::Vector($v) => Data::Vector($body),
+            Data::Matrix($v) => Data::Matrix($body),
         }
     };
+}
+
+/// Attribute matrices are mixed in translation, exponential rotation and scale space.
+pub(super) fn mix_matrices(items: impl IntoIterator<Item = (Mat4, f32)>) -> Mat4 {
+    use glam::{Quat, Vec3};
+    let (mut position, mut axis, mut scale, mut weight) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.0);
+    for (m, w) in items {
+        if w == 0.0 { continue; }
+        let (s, q, t) = matrix_parts(m);
+        position += t * w;
+        let q = if q.w < 0.0 { -q } else { q };
+        axis += q.to_scaled_axis() * w;
+        scale += s * w;
+        weight += w;
+    }
+    if weight == 0.0 { return Mat4::IDENTITY; }
+    Mat4::from_scale_rotation_translation(scale / weight, Quat::from_scaled_axis(axis / weight), position / weight)
+}
+
+pub(super) fn matrix_parts(m: Mat4) -> (glam::Vec3, glam::Quat, glam::Vec3) {
+    use glam::{Mat3, Quat, Vec3};
+    let upper = Mat3::from_mat4(m);
+    let [x,y,z] = [upper.x_axis, upper.y_axis, upper.z_axis];
+    let mut scale = Vec3::new(x.length(), y.length(), z.length());
+    let orientation = if upper.determinant() < 0.0 {
+        scale = -scale;
+        -1.0
+    } else { 1.0 };
+    let rotation = Mat3::from_cols(
+        x.try_normalize().map_or(Vec3::X, |v| v * orientation),
+        y.try_normalize().map_or(Vec3::Y, |v| v * orientation),
+        z.try_normalize().map_or(Vec3::Z, |v| v * orientation),
+    );
+    let q = Quat::from_mat3(&rotation).normalize();
+    (scale, q, m.w_axis.truncate())
 }
 
 /// How a boolean is combined where Blender special-cases it.
@@ -61,6 +99,7 @@ impl Data {
             Data::Int(_) => Kind::Int,
             Data::Float(_) => Kind::Float,
             Data::Vector(_) => Kind::Vector,
+            Data::Matrix(_) => Kind::Matrix,
         }
     }
 
@@ -70,6 +109,7 @@ impl Data {
             Data::Int(v) => v.len(),
             Data::Float(v) => v.len(),
             Data::Vector(v) => v.len(),
+            Data::Matrix(v) => v.len(),
         }
     }
 
@@ -79,6 +119,7 @@ impl Data {
             Kind::Int => Data::Int(vec![0; len]),
             Kind::Float => Data::Float(vec![0.0; len]),
             Kind::Vector => Data::Vector(vec![[0.0; 3]; len]),
+            Kind::Matrix => Data::Matrix(vec![Mat4::ZERO; len]),
         }
     }
 
@@ -94,6 +135,7 @@ impl Data {
             Data::Int(v) => same(v),
             Data::Float(v) => same(v),
             Data::Vector(v) => same(v),
+            Data::Matrix(v) => same(v),
         }
     }
 
@@ -115,6 +157,7 @@ impl Data {
             (Data::Int(d), Data::Int(s)) => fill(d, s, from),
             (Data::Float(d), Data::Float(s)) => fill(d, s, from),
             (Data::Vector(d), Data::Vector(s)) => fill(d, s, from),
+            (Data::Matrix(d), Data::Matrix(s)) => fill(d, s, from),
             _ => unreachable!("same attribute kind"),
         }
     }
@@ -155,6 +198,9 @@ impl Data {
                     })
                     .collect(),
             ),
+            Data::Matrix(v) => Data::Matrix((0..count).map(|i| {
+                mix_matrices(group(i).iter().map(|&j| (v[j], 1.0)))
+            }).collect()),
         }
     }
 
@@ -164,6 +210,7 @@ impl Data {
             (Data::Int(a), Data::Int(b)) => a.extend_from_slice(b),
             (Data::Float(a), Data::Float(b)) => a.extend_from_slice(b),
             (Data::Vector(a), Data::Vector(b)) => a.extend_from_slice(b),
+            (Data::Matrix(a), Data::Matrix(b)) => a.extend_from_slice(b),
             _ => unreachable!("joined attribute kinds are unified first"),
         }
     }
@@ -219,6 +266,9 @@ impl Data {
                     .collect(),
             ),
             Data::Vector(v) => Data::Vector(mix_vectors(v, count, group)),
+            Data::Matrix(v) => Data::Matrix((0..count).map(|i| {
+                mix_matrices(group(i).iter().map(|&j| (v[j], 1.0)))
+            }).collect()),
             Data::Int(v) => Data::Int(
                 (0..count)
                     .map(|i| {
@@ -424,6 +474,8 @@ pub(super) struct Geo {
     pub cloud: bool,
     /// An instances component without mesh data.
     pub instances: Option<Instances>,
+    /// Temporary field context whose point rows represent instances.
+    pub instance_proxy: bool,
     /// Curve control points with no mesh topology. Face-domain storage on
     /// this component refers to splines, not polygons.
     pub curves: Option<CurveLayout>,
@@ -748,8 +800,13 @@ impl Geo {
                 storage: Storage::Unsure,
             });
         }
-        if let Some(custom) = &mesh.custom_normals {
+        if let Some(decoded) = &mesh.custom_normals {
             use ba_blend::mesh::CustomNormals;
+            let packed;
+            let custom = if authored && matches!(decoded, CustomNormals::Float(MeshDomain::Corner, _)) {
+                packed = file.encoded_corner_normals(mesh)?.map(|pairs| CustomNormals::Encoded(MeshDomain::Corner, pairs));
+                packed.as_ref().unwrap_or(decoded)
+            } else { decoded };
             let (domain, data) = match custom {
                 CustomNormals::Float(domain, values) => (*domain, Data::Vector(values.clone())),
                 CustomNormals::Encoded(domain, pairs) => (*domain, Data::Int(pairs.iter().map(|&[a,b]|
@@ -1395,6 +1452,10 @@ impl Geo {
                             })
                             .collect(),
                     ),
+                    Data::Matrix(v) => Data::Matrix((0..count).map(|i| {
+                        let (a, b) = pair(i);
+                        mix_matrices([(v[a], 0.5), (v[b], 0.5)])
+                    }).collect()),
                 }
             }
             (Domain::Face, Domain::Corner) => {
@@ -1435,7 +1496,43 @@ impl Geo {
                 );
                 data.mix_groups(self.positions.len(), BoolRule::Any, |v| map.get(v))
             }
-            _ => bail!("unsupported attribute domain interpolation"),
+            (Domain::Face, Domain::Edge) => {
+                let map = Groups::build(self.edges.len(), (0..faces).flat_map(|face| {
+                    self.corner_edges[self.face(face)].iter().map(move |&e| (e as usize, face))
+                }));
+                data.mix_groups(self.edges.len(), BoolRule::Any, |edge| map.get(edge))
+            }
+            (Domain::Corner, Domain::Edge) => {
+                let map = Groups::build(self.edges.len(), (0..faces).flat_map(|face| {
+                    let r = self.face(face);
+                    r.clone().flat_map(move |corner| {
+                        let edge = self.corner_edges[corner] as usize;
+                        [(edge, corner), (edge, if corner + 1 == r.end { r.start } else { corner + 1 })]
+                    })
+                }));
+                let mut out = data.mix_groups(self.edges.len(), BoolRule::All, |edge| map.get(edge));
+                if let Data::Bool(values) = &mut out {
+                    for (edge, value) in values.iter_mut().enumerate() {
+                        *value &= !map.get(edge).is_empty();
+                    }
+                }
+                out
+            }
+            (Domain::Edge, Domain::Face) => {
+                let edges: Vec<usize> = self.corner_edges.iter().map(|&edge| edge as usize).collect();
+                data.mix_groups(faces, BoolRule::All, |face| &edges[self.face(face)])
+            }
+            (Domain::Edge, Domain::Corner) => {
+                let pairs: Vec<_> = (0..faces).flat_map(|face| {
+                    let r = self.face(face);
+                    r.clone().map(move |corner| {
+                        let prev = if corner == r.start { r.end - 1 } else { corner - 1 };
+                        [self.corner_edges[corner] as usize, self.corner_edges[prev] as usize]
+                    })
+                }).collect();
+                data.mix_groups(pairs.len(), BoolRule::All, |corner| &pairs[corner])
+            }
+            _ => unreachable!("all mesh domains are covered"),
         })
     }
 

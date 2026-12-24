@@ -136,7 +136,6 @@ pub(super) fn interpolate(guides: &Geo, points: &Geo, guide_groups: &[i32], guid
             result.set_attr(&attr.name,Domain::Face,attr.data.clone(),attr.storage);
         }
     }
-    result.set_attr("curve_type",Domain::Face,Data::Int(vec![0;count]),Storage::Single);
     result.set_attr(&names[0],Domain::Face,Data::Int(closest),Storage::Array);
     result.set_attr(&names[1],Domain::Face,Data::Float(weights),Storage::Array);
     Ok(result)

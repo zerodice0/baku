@@ -32,12 +32,10 @@ pub(in crate::blend_bridge::eval) fn custom_values(geo: &Geo, domain: Domain) ->
                 return Ok(ba_blend::mesh::vertex_normals(&geo.positions, &geo.corner_verts,
                     &geo.face_offsets, Some(&CustomNormals::Float(native, values.clone())))?);
             }
-            if domain == Domain::Face && attr.domain == Domain::Corner { return Ok(geo.face_normals()); }
             let adapted = geo.adapt(&attr.data, attr.domain, domain)?;
             return Ok(vectors(&adapted)?.iter().copied().map(mesh_nodes::normalize).collect());
         }
         Data::Int(_) => {
-            if domain == Domain::Face { return Ok(geo.face_normals()); }
             let mut mesh = normal_topology(geo);
             mesh.custom_normals = geo.custom_normal_layer();
             mesh.decode_corner_normals()?;
@@ -48,7 +46,12 @@ pub(in crate::blend_bridge::eval) fn custom_values(geo: &Geo, domain: Domain) ->
         }
         _ => bail!("invalid custom-normal layer"),
     };
-    if domain == Domain::Corner && let CustomNormals::Float(_, v) = custom { return Ok(v); }
+    if matches!(domain, Domain::Corner | Domain::Face) {
+        let CustomNormals::Float(_, values) = custom else { unreachable!("decoded corner normals") };
+        if domain == Domain::Corner { return Ok(values); }
+        let adapted = geo.adapt(&Data::Vector(values), Domain::Corner, Domain::Face)?;
+        return Ok(vectors(&adapted)?.iter().copied().map(mesh_nodes::normalize).collect());
+    }
     let points = ba_blend::mesh::vertex_normals(&geo.positions, &geo.corner_verts, &geo.face_offsets, Some(&custom))?;
     if domain == Domain::Point { return Ok(points); }
     let adapted = geo.adapt(&Data::Vector(points), Domain::Point, domain)?;

@@ -28,6 +28,7 @@ pub(super) fn kind(g: &Geo) -> Component {
 
 pub(super) fn has_component(g: &Geo) -> bool {
     !g.positions.is_empty()
+        || !g.face_offsets.is_empty()
         || !g.attrs.is_empty()
         || g.curves.is_some()
         || g.cloud

@@ -4,9 +4,9 @@ use super::{
         mesh_nodes::{Attr, CurveLayout, Data, Domain, Geo, Storage},
         node_curve,
     },
-    gn_primitives,
+    gn_primitives, vectors,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Quat, Vec3};
 use std::ops::Range;
 
@@ -86,12 +86,14 @@ pub(super) fn string_to_curves(
                     layout.cyclic.push(true);
                 }
                 let reference = (!positions.is_empty()).then(|| {
-                    std::rc::Rc::new(Geo {
+                    let mut geo = Geo {
                         positions,
                         curves: Some(layout),
                         complete: true,
                         ..Geo::default()
-                    })
+                    };
+                    set_poly_type(&mut geo);
+                    std::rc::Rc::new(geo)
                 });
                 let handle = i32::try_from(instances.references.len())?;
                 instances.references.push(reference);
@@ -139,9 +141,16 @@ fn splines(curves: &CurveLayout) -> impl Iterator<Item = (Range<usize>, bool)> +
         })
 }
 
+pub(super) fn set_poly_type(geo: &mut Geo) {
+    let count = geo.curves.as_ref().expect("curve layout").ends.len();
+    if count > 0 {
+        geo.set_attr("curve_type", Domain::Face, Data::Int(vec![1; count]), Storage::Single);
+    }
+}
+
 pub(super) fn poly(points: Vec<[f32; 3]>, cyclic: bool) -> Geo {
     let n = points.len();
-    Geo {
+    let mut geo = Geo {
         positions: points,
         curves: Some(CurveLayout {
             ends: vec![n],
@@ -149,7 +158,9 @@ pub(super) fn poly(points: Vec<[f32; 3]>, cyclic: bool) -> Geo {
         }),
         complete: true,
         ..Geo::default()
-    }
+    };
+    set_poly_type(&mut geo);
+    geo
 }
 
 pub(super) fn mesh_to_curve(
@@ -244,10 +255,11 @@ pub(super) fn mesh_to_curve(
     charge(budget, vertices.len())?;
     out.positions = vertices.iter().map(|&v| geo.positions[v]).collect();
     out.curves = Some(curves);
+    set_poly_type(&mut out);
     for a in &geo.attrs {
         if matches!(
             a.name.as_str(),
-            "sharp_edge" | "sharp_face" | "material_index"
+            "curve_type" | "sharp_edge" | "sharp_face" | "material_index"
         ) || a.name.starts_with(".ba_")
         {
             continue;
@@ -336,11 +348,6 @@ impl ArcLength {
 pub(super) enum Rebuild {
     Count(i32),
     Length { length: f32, keep_last: bool },
-    Trim {
-        start: f32,
-        end: f32,
-        factor: bool,
-    },
     Fillet {
         radius: f32,
         count: i32,
@@ -363,10 +370,11 @@ pub(super) fn rebuild(
         cyclic: Vec::new(),
     };
     let mut samples = Vec::new();
+    let mut resampled = Vec::with_capacity(layout(geo)?.ends.len());
     for (i, (range, cyclic)) in splines(layout(geo)?).enumerate() {
-        let mut out_cyclic = cyclic;
         let first_sample = samples.len();
         let mode = operation(i);
+        resampled.push(matches!(mode, Some(Rebuild::Count(_) | Rebuild::Length { .. })));
         if let Some(mode) = mode {
             match mode {
                 Rebuild::Count(_) | Rebuild::Length { .. } => {
@@ -383,36 +391,6 @@ pub(super) fn rebuild(
                     charge(budget, n)?;
                     let delta = arc.length() / (n - usize::from(!cyclic && n > 1)).max(1) as f32;
                     samples.extend((0..n).map(|j| arc.at(j as f32 * delta)));
-                }
-                Rebuild::Trim { start, end, factor } => {
-                    let arc = ArcLength::new(&geo.positions, range.clone(), cyclic);
-                    let length = arc.length();
-                    let map = |v: f32| {
-                        if factor {
-                            (v * length).clamp(0.0, length)
-                        } else {
-                            v.clamp(0.0, length)
-                        }
-                    };
-                    let start = map(start);
-                    let end = map(end);
-                    let wrap = cyclic && end < start && !(end == 0.0 && start == length);
-                    charge(budget, range.len() + 2)?;
-                    samples.push(arc.at(start));
-                    if end > start || wrap {
-                        let points = &arc.distances[..range.len()];
-                        let after_start = points.partition_point(|&d| d <= start);
-                        let before_end = points.partition_point(|&d| d < end);
-                        let range_points = |from, to| (from..to).map(|j| Sample::point(range.start + j));
-                        if wrap {
-                            samples.extend(range_points(after_start, points.len()));
-                            samples.extend(range_points(usize::from(start == length), before_end));
-                        } else {
-                            samples.extend(range_points(after_start, before_end));
-                        }
-                        samples.push(arc.at(end));
-                    }
-                    out_cyclic = false;
                 }
                 Rebuild::Fillet {
                     radius,
@@ -475,14 +453,29 @@ pub(super) fn rebuild(
             result.positions.extend(samples[first_sample..].iter().map(|s| s.vector(&geo.positions)));
         }
         curves.ends.push(samples.len());
-        curves.cyclic.push(out_cyclic);
+        curves.cyclic.push(cyclic);
     }
     result.curves = Some(curves);
     for a in &geo.attrs {
         if a.domain == Domain::Face {
             result.attrs.push(a.clone());
         } else {
-            result.set_attr(&a.name, Domain::Point, sample_data(&a.data, &samples), Storage::Array);
+            let mut data = sample_data(&a.data, &samples);
+            if matches!(a.name.as_str(), "handle_left" | "handle_right" | "handle_type_left" | "handle_type_right" | "nurbs_weight")
+                && resampled.contains(&true)
+            {
+                let layout = result.curves.as_ref().unwrap();
+                for (range, _) in splines(layout).zip(&resampled).filter_map(|(s,&selected)| selected.then_some(s)) {
+                    match &mut data {
+                        Data::Vector(v) => v[range].fill([0.; 3]),
+                        Data::Int(v) => v[range].fill(0),
+                        Data::Float(v) => v[range].fill(0.),
+                        Data::Bool(v) => v[range].fill(false),
+                        Data::Matrix(v) => v[range].fill(glam::Mat4::IDENTITY),
+                    }
+                }
+            }
+            result.set_attr(&a.name, Domain::Point, data, Storage::Array);
         }
     }
     Ok(result)
@@ -496,12 +489,17 @@ pub(super) fn sample_data(data: &Data, samples: &[Sample]) -> Data {
         }).collect()),
         Data::Float(v) => Data::Float(samples.iter().map(|s| v[s.a] * (1.0 - s.t) + v[s.b] * s.t).collect()),
         Data::Vector(v) => Data::Vector(samples.iter().map(|s| s.vector(v)).collect()),
+        Data::Matrix(v) => Data::Matrix(samples.iter().map(|s| {
+            if s.a == s.b || s.t == 0.0 { v[s.a] }
+            else if s.t == 1.0 { v[s.b] }
+            else { super::mesh_nodes::mix_matrices([(v[s.a], 1.0 - s.t), (v[s.b], s.t)]) }
+        }).collect()),
     }
 }
 
-pub(super) fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Vec3>) {
+pub(super) fn tangents(positions: &[[f32; 3]], cyclic: bool) -> Vec<Vec3> {
     let points: Vec<_> = positions.iter().copied().map(Vec3::from_array).collect();
-    let tangents = if cyclic && points.len() >= 3 {
+    if cyclic && points.len() >= 3 {
         (0..points.len())
             .map(|i| {
                 let p = points[i];
@@ -514,26 +512,30 @@ pub(super) fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Ve
             .collect()
     } else {
         node_curve::open_tangents(&points).unwrap_or_else(|| vec![Vec3::Z; points.len()])
-    };
+    }
+}
+
+pub(super) fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Vec3>) {
+    let tangents = tangents(positions, cyclic);
     let normals = node_curve::open_normals_minimum(&tangents);
     (tangents, normals)
 }
 
-pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str, rotation: &str) -> Result<Geo> {
-    let curves = geo.curves.as_ref().context("expected curves")?;
-    let (mut tangents, mut normals) = (Vec::with_capacity(geo.positions.len()), Vec::with_capacity(geo.positions.len()));
-    for i in 0..curves.ends.len() {
-        let (t, n) = super::gn_curve_nodes::curve_frames(&geo, i);
-        tangents.extend(t.into_iter().map(|v| v.to_array()));
-        normals.extend(n.into_iter().map(|v| v.to_array()));
+pub(super) fn to_points(mut geo: Geo, [tangent, normal, rotation]: [&str; 3]) -> Result<Geo> {
+    for name in [tangent, normal] {
+        let attr = geo.attrs.iter_mut().find(|a| a.name == name).context("missing evaluated curve frame")?;
+        let Data::Vector(values) = &mut attr.data else { bail!("invalid curve frame attribute"); };
+        for value in values { *value = Vec3::from_array(*value).normalize_or_zero().to_array(); }
     }
-    let angles = tangents.iter().zip(&normals).map(|(&t,&n)| {
+    let tangents = vectors(&geo.attr(tangent).unwrap().data)?;
+    let normals = vectors(&geo.attr(normal).unwrap().data)?;
+    let angles = tangents.iter().zip(normals).map(|(&t,&n)| {
         let (t,n) = (Vec3::from_array(t),Vec3::from_array(n));
-        let basis = glam::Mat3::from_cols(n,t.cross(n).normalize_or_zero(),t);
-        let (x,y,z) = Quat::from_mat3(&basis).to_euler(glam::EulerRot::XYZEx);
-        [x,y,z]
+        let b = t.cross(n).normalize_or_zero();
+        let basis = glam::Mat3::from_cols(b.cross(t),b,t);
+        super::gn_field_ops::rotation_angles(Quat::from_mat3(&basis))
     }).collect();
-    let curves = geo.curves.take().unwrap();
+    let curves = geo.curves.take().context("expected curves")?;
     geo.attrs.retain(|a| {
         !matches!(
             a.name.as_str(),
@@ -557,24 +559,20 @@ pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str, rotation: &st
         }
     }
     geo.cloud = true;
-    geo.set_attr(
-        tangent,
-        Domain::Point,
-        Data::Vector(tangents),
-        Storage::Array,
-    );
-    geo.set_attr(normal, Domain::Point, Data::Vector(normals), Storage::Array);
     geo.set_attr(rotation, Domain::Point, Data::Vector(angles), Storage::Array);
     Ok(geo)
 }
 
 fn curve_internal(name: &str) -> bool {
-    matches!(name, "radius" | "tilt" | "curve_type" | "normal_mode" | "resolution" | "knots_mode"
+    matches!(name, SWEEP_SCALE | "radius" | "tilt" | "curve_type" | "normal_mode" | "resolution" | "knots_mode"
         | "nurbs_order" | "nurbs_weight" | "custom_normal" | "handle_left" | "handle_right"
         | "handle_type_left" | "handle_type_right")
 }
 
+pub(super) const SWEEP_SCALE: &str = ".anon.curve_to_mesh.scale";
+
 pub(super) fn sweep(
+    source: &Geo,
     curve: &Geo,
     profile: Option<&Geo>,
     scales: &[f32],
@@ -613,7 +611,7 @@ pub(super) fn sweep(
     let mut sharp_caps = Vec::new();
     let mut sharp_rims = Vec::new();
     for (path_index, (path, closed)) in splines(curves).enumerate() {
-        let (tangents, normals) = super::gn_curve_nodes::curve_frames(curve, path_index);
+        let (tangents, normals) = super::gn_curve_nodes::evaluated_frames(source, curve, path_index);
         let np = path.len();
         let segments = np.saturating_sub(usize::from(!closed));
         for (section, cyclic) in splines(profiles) {
@@ -742,7 +740,7 @@ mod tests {
         let budget = &mut 10_000;
         let text = string_to_curves("AB O", 1.0, [0, 0], [1.0; 3], budget).unwrap();
         let curves = super::super::super::gn_instances::realize_instances(&text, budget).unwrap();
-        let wire = sweep(&curves, None, &[], false, budget).unwrap();
+        let wire = sweep(&curves, &curves, None, &[], false, budget).unwrap();
         assert_eq!(
             (wire.positions.len(), wire.edges.len(), wire.face_count()),
             (213, 213, 0)
@@ -764,7 +762,7 @@ mod tests {
             ],
             true,
         );
-        let mesh = sweep(&path, Some(&profile), &[1.0; 2], false, &mut 1000).unwrap();
+        let mesh = sweep(&path, &path, Some(&profile), &[1.0; 2], false, &mut 1000).unwrap();
         assert_eq!(
             (mesh.positions.len(), mesh.edges.len(), mesh.face_count()),
             (8, 12, 4)

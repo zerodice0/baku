@@ -114,7 +114,9 @@ impl Interp<'_, '_> {
                 let background = self.float_input(frame, index, "Background")?;
                 let min = self.vector_input(frame, index, "Min")?.to_array();
                 let max = self.vector_input(frame, index, "Max")?.to_array();
-                let dims = [self.int_input(frame, index, "Resolution X")?, self.int_input(frame, index, "Resolution Y")?, self.int_input(frame, index, "Resolution Z")?].map(|n| n.max(2) as usize);
+                let dims = [self.int_input(frame, index, "Resolution X")?, self.int_input(frame, index, "Resolution Y")?, self.int_input(frame, index, "Resolution Z")?];
+                if dims.iter().any(|&n| n < 2) { return Ok(empty); }
+                let dims = dims.map(|n| n as usize);
                 let (positions, transform) = gn_volume::volume_cube_coords(min, max, dims, self.remaining)?;
                 let support = Geo { positions, cloud: true, complete: true, ..Geo::default() };
                 let evaluated = evaluate_field(&support, Domain::Point, &density, self.remaining)?;
@@ -136,9 +138,7 @@ impl Interp<'_, '_> {
                     let vs = self.float_input(frame, index, "Voxel Size")?;
                     let va = self.float_input(frame, index, "Voxel Amount")?;
                     let grids = vol.volume.as_ref().unwrap().grids()?;
-                    let mut mesh = gn_volume::volume_to_mesh(grids, mode, vs, va, threshold, adaptivity, self.remaining)?;
-                    mesh.materials.clone_from(&vol.materials);
-                    mesh
+                    gn_volume::volume_to_mesh(grids, mode, vs, va, threshold, adaptivity, self.remaining)?
                 } else {
                     let Some(g) = self.grid_input(frame, index, "Grid")? else { return Ok(empty); };
                     gn_volume::grid_to_mesh(&g, threshold, adaptivity, self.remaining)?

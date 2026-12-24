@@ -32,9 +32,10 @@ fn real_bounds(geo: &Geo, radius: bool, budget: &mut usize) -> Result<Option<(Ve
                 _ => None,
             })
         } else { None };
+        let default_radius = if radius && part.curves.is_some() { 0.01 } else { 0.0 };
         for (i, &point) in part.positions.iter().enumerate() {
             let p = Vec3::from_array(point);
-            let r = Vec3::splat(radii.map_or(0.0, |values| values[i].max(0.0)));
+            let r = Vec3::splat(radii.map_or(default_radius, |values| values[i].max(0.0)));
             min = min.min(p - r);
             max = max.max(p + r);
         }
@@ -44,7 +45,11 @@ fn real_bounds(geo: &Geo, radius: bool, budget: &mut usize) -> Result<Option<(Ve
 
 fn box_mesh(bounds: (Vec3,Vec3), budget: &mut usize) -> Result<Geo> {
     let (min, max) = bounds;
-    let mut mesh = gn_primitives::cube([2; 3], (max - min).to_array(), Some("uv_map"), budget)?;
+    let mut mesh = gn_primitives::cube([2; 3], (max - min).to_array(), Some(".ba_f2.uv_map"), budget)?;
+    if let Some(uv) = mesh.attr(".ba_f2.uv_map") {
+        mesh.set_attr("uv_map", Domain::Corner, uv.data.clone(), Storage::Array);
+    }
+    mesh.materials.clear();
     let center = min + (max - min) * 0.5;
     for p in &mut mesh.positions { *p = (Vec3::from_array(*p) + center).to_array(); }
     Ok(mesh)
@@ -266,7 +271,7 @@ impl Interp<'_, '_> {
                 _ => 1,
             }
         })?;
-        if from.is_empty() { return Ok(None); }
+        if from.is_empty() && !(domain == Domain::Face && src.curves.is_none()) { return Ok(None); }
         let mut out = Geo { materials: src.materials.clone(), active_uv: src.active_uv.clone(), cloud: src.cloud, groups: src.groups.clone(), complete: src.complete, ..Geo::default() };
         let (mut points, mut edges, mut faces, mut corners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         match (domain, &src.curves) {
@@ -324,7 +329,8 @@ impl Interp<'_, '_> {
         if !src.weights.is_empty() { out.weights = points.iter().map(|&i| src.weights[i].clone()).collect(); }
         out.attrs = src.attrs.iter().filter_map(|a| {
             let rows = match a.domain { Domain::Point => &points, Domain::Edge => &edges, Domain::Face => &faces, Domain::Corner => &corners };
-            (!rows.is_empty()).then(|| gathered(a, rows))
+            (!rows.is_empty() || (out.positions.is_empty() && a.name == "sharp_face"))
+                .then(|| gathered(a, rows))
         }).collect();
         if let Some(a) = out.attrs.iter_mut().find(|a| a.name == "id" && a.domain == Domain::Point)
             && let Data::Int(ids) = &mut a.data

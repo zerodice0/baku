@@ -81,6 +81,18 @@ impl Mix for i32 {
     }
 }
 
+impl Mix for glam::Mat4 {
+    fn half(a: Self, b: Self) -> Self {
+        super::mesh_nodes::mix_matrices([(a, 0.5), (b, 0.5)])
+    }
+    fn four(w: [f32; 4], v: [Self; 4]) -> Self {
+        super::mesh_nodes::mix_matrices(v.into_iter().zip(w))
+    }
+    fn center(values: &[Self], weight: f32) -> Self {
+        super::mesh_nodes::mix_matrices(values.iter().map(|&v| (v, weight)))
+    }
+}
+
 impl Mix for bool {
     fn half(a: Self, b: Self) -> Self {
         a || b
@@ -778,6 +790,7 @@ pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo
                 Data::Int(v) => Data::Int(subdiv.mix(v)),
                 Data::Float(v) => Data::Float(subdiv.mix(v)),
                 Data::Vector(v) => Data::Vector(subdiv.mix(v)),
+                Data::Matrix(v) => Data::Matrix(subdiv.mix(v)),
             },
             Domain::Edge => {
                 let mut data = Data::zeros(attr.data.kind(), total_edges);
