@@ -100,11 +100,11 @@ fn string_or(name: &str, arg: &HostValue, key: &str, default: &str) -> Call<Stri
     }
 }
 
-fn f32_array(values: &[f32]) -> HostValue {
+pub(super) fn f32_array(values: &[f32]) -> HostValue {
     HostValue::TypedArray(TypedArray::from_f32(values))
 }
 
-fn i32_array(values: &[i32]) -> HostValue {
+pub(super) fn i32_array(values: &[i32]) -> HostValue {
     let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     HostValue::TypedArray(TypedArray::new(TypedKind::I32, bytes).expect("whole elements"))
 }

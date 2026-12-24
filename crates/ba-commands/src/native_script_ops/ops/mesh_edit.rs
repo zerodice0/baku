@@ -1825,6 +1825,13 @@ const result = {
     idsDuring: D.meshes.length,
 };
 const authoredX = object.data.vertices[0].co.x;
+const snapshotPositions = new Float32Array(temp.vertices.length * 3);
+object.data.vertices[0].co.x += 7;
+C.scene.frame_set(2);
+temp.vertices.foreach_get("co", snapshotPositions);
+if (snapshotPositions[0] !== authoredX || temp.vertices[0].co.x !== authoredX)
+    throw new Error("temporary mesh read changed after frame and authored edits");
+object.data.vertices[0].co.x = authoredX;
 const vertex = temp.vertices[0];
 vertex.co.x = authoredX + 3;
 result.snapshotWrite = vertex.co.x - authoredX;

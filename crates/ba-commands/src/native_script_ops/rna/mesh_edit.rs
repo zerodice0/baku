@@ -5,6 +5,7 @@ use ba_core::dom::{
     MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, mesh::MeshGeometry,
 };
 use psychoscript::TypedArray;
+use super::super::bulk::{f32_array, i32_array};
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("uvnames", uv_names),
@@ -815,6 +816,14 @@ pub(super) fn mesh_warnings(run: &mut Run<'_>, warnings: Vec<String>) {
     }
 }
 
+fn snapshot_flags(values: &[bool]) -> HostValue {
+    HostValue::Bytes(values.iter().map(|&v| u8::from(v)).collect())
+}
+
+fn snapshot_attribute(name: &str, ty: &str, domain: &str, values: HostValue) -> HostValue {
+    HostValue::array([name.into(), ty.into(), domain.into(), values])
+}
+
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     step("Object.to_mesh", |run| {
         let object = run.refs.record(number(&args, 0)?)?;
@@ -831,15 +840,12 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let Some(mesh) = mesh else {
             return Ok(HostValue::from_json(&Value::Null));
         };
-        let materials: Vec<_> = slots
-            .into_iter()
-            .map(|slot| slot.map(|mat| run.refs.intern(RnaRef::Record(mat))))
-            .collect();
-        let uvs: Vec<_> = mesh
-            .uv_maps
-            .iter()
-            .map(|a| json!([a.name, a.values.as_ref()]))
-            .collect();
+        let materials = HostValue::array(slots.into_iter().map(|slot| {
+            slot.map_or(HostValue::Null, |mat| HostValue::Number(run.refs.intern(RnaRef::Record(mat))))
+        }));
+        let uvs = HostValue::array(mesh.uv_maps.iter().map(|a| {
+            HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
+        }));
         let rest_position = if evaluated
             && run.engine.value(object)?.int("modifier_flag") & 1 != 0
             && run.engine.value(object)?.int("type") == 1
@@ -878,26 +884,25 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                     continue;
                 }
                 let (ty, values) = match attr.values {
-                    AttributeValues::Bool(v) => ("BOOLEAN", json!(v)),
-                    AttributeValues::Int(v) => ("INT", json!(v)),
-                    AttributeValues::Float(v) => ("FLOAT", json!(v)),
-                    AttributeValues::Vector(v) => ("FLOAT_VECTOR", json!(v)),
+                    AttributeValues::Bool(v) => ("BOOLEAN", snapshot_flags(&v)),
+                    AttributeValues::Int(v) => ("INT", i32_array(&v)),
+                    AttributeValues::Float(v) => ("FLOAT", f32_array(&v)),
+                    AttributeValues::Vector(v) => ("FLOAT_VECTOR", f32_array(v.as_flattened())),
                 };
-                attrs.push(json!([attr.name, ty, attr.domain.as_str(), values]));
+                attrs.push(snapshot_attribute(&attr.name, ty, attr.domain.as_str(), values));
             }
         }
         for a in &mesh.float2_attributes {
             if a.domain != ba_blend::mesh::MeshDomain::Corner {
-                attrs.push(json!([
-                    a.name,
-                    "FLOAT2",
-                    a.domain.as_str(),
-                    a.values.as_ref()
-                ]));
+                attrs.push(snapshot_attribute(
+                    &a.name, "FLOAT2", a.domain.as_str(), f32_array(a.values.as_flattened()),
+                ));
             }
         }
         for a in &mesh.colors {
-            attrs.push(json!([a.name, "FLOAT_COLOR", a.domain.as_str(), a.values]));
+            attrs.push(snapshot_attribute(
+                &a.name, "FLOAT_COLOR", a.domain.as_str(), f32_array(a.values.as_flattened()),
+            ));
         }
         let active_uv = authored
             .as_ref()
@@ -909,18 +914,30 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             .as_ref()
             .map(|_| ba_core::dom::api_mesh_normals(&mesh, "CORNER"))
             .transpose()?;
-        let name = if mesh.name.is_empty() {
+        let name: &str = if mesh.name.is_empty() {
             run.engine.value(object)?.id_name()
         } else {
             &mesh.name
         };
-        Ok(HostValue::from_json(&json!({
-            "name":name,"positions":mesh.positions,"edges":mesh.edges,"offsets":mesh.face_offsets,
-            "corners":mesh.corner_verts,"cornerEdges":mesh.corner_edges,"normals":mesh.normals,
-            "materials":materials,"materialIndices":mesh.material_indices,"sharpFaces":mesh.sharp_face,
-            "sharpEdges":mesh.sharp_edge,"uvs":uvs,"customNormals":custom_normals,
-            "weights":mesh.weights,"restPosition":rest_position,"attrs":attrs,"activeUV":active_uv
-        })))
+        Ok(HostValue::object([
+            ("name", name.into()),
+            ("positions", f32_array(mesh.positions.as_flattened())),
+            ("edges", i32_array(mesh.edges.as_flattened())),
+            ("offsets", i32_array(&mesh.face_offsets)),
+            ("corners", i32_array(&mesh.corner_verts)),
+            ("cornerEdges", i32_array(&mesh.corner_edges)),
+            ("normals", f32_array(mesh.normals.as_flattened())),
+            ("materialIndices", i32_array(&mesh.material_indices)),
+            ("sharpFaces", snapshot_flags(&mesh.sharp_face)),
+            ("sharpEdges", snapshot_flags(&mesh.sharp_edge)),
+            ("materials", materials),
+            ("uvs", uvs),
+            ("customNormals", custom_normals.map_or(HostValue::Null, |normals| f32_array(normals.as_flattened()))),
+            ("restPosition", rest_position.map_or(HostValue::Null, |rest| f32_array(rest.as_flattened()))),
+            ("weights", HostValue::from_json(&json!(mesh.weights))),
+            ("attrs", HostValue::array(attrs)),
+            ("activeUV", active_uv.map_or(HostValue::Null, HostValue::from)),
+        ]))
     })
 }
 
