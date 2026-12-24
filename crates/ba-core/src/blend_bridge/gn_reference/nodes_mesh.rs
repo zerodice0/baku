@@ -4286,8 +4286,9 @@ impl<'f, 'a> Interp<'f, 'a> {
                             .get(mesh.old)
                             .is_some_and(|data| data.ptr("key") != 0)
                         {
-                            mesh.positions = super::super::shapes::positions(
+                            mesh.positions = super::super::shapes::positions_for_object(
                                 self.file,
+                                object,
                                 &mesh,
                                 saved_frame(self.file)?,
                             )?;

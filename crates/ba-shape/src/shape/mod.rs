@@ -11,12 +11,13 @@ pub mod sdf;
 pub mod solids;
 pub mod sweep;
 
-use crate::{Geometry, Object};
+use crate::{Geometry, Transform, topology::{self, PARALLEL_MESH}};
 use anyhow::{Result, ensure};
 use glam::{DVec3, Vec3};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
-pub(crate) fn num(v: &Value, label: &str) -> Result<f32> {
+pub fn num(v: &Value, label: &str) -> Result<f32> {
     v.as_f64()
         .map(|x| x as f32)
         .filter(|x| x.is_finite())
@@ -31,7 +32,7 @@ pub(crate) fn num(v: &Value, label: &str) -> Result<f32> {
         })
 }
 
-pub(crate) fn positive(v: &Value, label: &str) -> Result<f32> {
+pub fn positive(v: &Value, label: &str) -> Result<f32> {
     let n = num(v, label)?;
     if n <= 0. {
         return Err(diag::err(
@@ -45,7 +46,7 @@ pub(crate) fn positive(v: &Value, label: &str) -> Result<f32> {
     Ok(n)
 }
 
-pub(crate) fn count(
+pub fn count(
     v: &Value,
     default: usize,
     min: usize,
@@ -74,7 +75,7 @@ pub(crate) fn count(
         })
 }
 
-pub(crate) fn point(v: &Value, label: &str) -> Result<Vec3> {
+pub fn point(v: &Value, label: &str) -> Result<Vec3> {
     if let Some(obj) = v.as_object()
         && let Some(pos) = obj.get("pos")
     {
@@ -91,7 +92,7 @@ pub(crate) fn point(v: &Value, label: &str) -> Result<Vec3> {
     ))
 }
 
-pub(crate) fn flag(v: &Value, default: bool, label: &str) -> Result<bool> {
+pub fn flag(v: &Value, default: bool, label: &str) -> Result<bool> {
     if v.is_null() {
         return Ok(default);
     }
@@ -134,20 +135,22 @@ pub fn orient(g: &mut Geometry) {
         .indices
         .iter()
         .map(|t| {
-            let [a, b, c] =
-                t.map(|i| DVec3::from(Vec3::from_array(g.positions[i as usize])) - origin);
+            let [a, b, c] = t.map(|i| DVec3::from(Vec3::from_array(g.positions[i as usize])) - origin);
             a.dot(b.cross(c))
         })
         .sum();
     if volume < 0. {
-        for face in &mut g.indices {
-            face.swap(1, 2);
+        let flip = |face: &mut [u32; 3]| face.swap(1, 2);
+        if g.indices.len() >= PARALLEL_MESH {
+            g.indices.par_iter_mut().with_min_len(4096).for_each(flip);
+        } else {
+            g.indices.iter_mut().for_each(flip);
         }
     }
 }
 
 /// Guard against real `u32` vertex-index and byte-size integer overflow.
-pub(crate) fn check_size(verts: usize, tris: usize) -> Result<()> {
+pub fn check_size(verts: usize, tris: usize) -> Result<()> {
     ensure!(
         u32::try_from(verts).is_ok()
             && verts.checked_mul(std::mem::size_of::<[f32; 3]>()).is_some()
@@ -161,13 +164,35 @@ pub(crate) fn check_size(verts: usize, tris: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
-    check_size(geometry.positions.len(), geometry.indices.len())?;
-    let obj = Object {
-        geometry,
-        ..Default::default()
+/// Box UV projection per triangle with independent seams on the dominant normal axis.
+pub fn uv(g: &Geometry, (lo, hi): (Vec3, Vec3)) -> Vec<[f32; 2]> {
+    let size = (hi - lo).max(Vec3::splat(f32::MIN_POSITIVE));
+    let project = |face: &[u32; 3]| {
+        let xyz = face.map(|i| Vec3::from_array(g.positions[i as usize]));
+        let [a, b, c] = xyz;
+        let n = (b.as_dvec3() - a.as_dvec3()).cross(c.as_dvec3() - a.as_dvec3());
+        let axis = n.abs().max_position();
+        xyz.map(|v| {
+            let p = (v - lo) / size;
+            let u = p[(axis + 1) % 3];
+            [if n[axis] < 0. { 1. - u } else { u }, p[(axis + 2) % 3]]
+        })
     };
-    let report = crate::topology::inspect(&obj)?;
+    if g.indices.len() >= PARALLEL_MESH {
+        let mut uv = vec![[0.; 2]; 3 * g.indices.len()];
+        uv.par_chunks_exact_mut(3).zip(&g.indices).with_min_len(4096)
+            .for_each(|(dst, face)| dst.copy_from_slice(&project(face)));
+        uv
+    } else {
+        let mut uv = Vec::with_capacity(3 * g.indices.len());
+        uv.extend(g.indices.iter().flat_map(project));
+        uv
+    }
+}
+
+pub fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
+    check_size(geometry.positions.len(), geometry.indices.len())?;
+    let report = topology::inspect("", &geometry, &Transform::default());
     if report["watertight"] != true || !report["signed_volume"].as_f64().is_some_and(|v| v > 0.) {
         return Err(diag::err(
             "BA305",
@@ -177,5 +202,83 @@ pub(crate) fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
             None,
         ));
     }
-    Ok(obj.geometry)
+    Ok(geometry)
+}
+
+
+/// Shape validation leaves a valid input borrowed and returns a replacement only
+/// when welding f32-collapsed triangles repaired the solid.
+pub struct Validation {
+    pub repaired: Option<Geometry>,
+    pub bounds: (Vec3, Vec3),
+    pub exact_identity: Option<bool>,
+}
+
+pub fn validate(g: &Geometry) -> Result<Validation> {
+    check_size(g.positions.len(), g.indices.len())?;
+    let degenerate = topology::has_degenerate_triangles(g);
+    let repaired = if degenerate {
+        crate::boolean::repair_degenerates(g).filter(|mesh| !mesh.indices.is_empty())
+    } else {
+        None
+    };
+    let g = repaired.as_ref().unwrap_or(g);
+    ensure!(!g.indices.is_empty() && !g.positions.is_empty(), "error[BA303]: empty mesh; check dimensions and overlap");
+    // IEEE-754 f32 precision check: ensure coordinates can be squared in f32 without overflow.
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut exact_identity = true;
+    for &p in &g.positions {
+        let p = Vec3::from_array(p);
+        ensure!(
+            p.is_finite() && (p * p).is_finite(),
+            "error[BA302]: coordinates exceed f32 finite squared precision"
+        );
+        exact_identity &= p.to_array().into_iter().all(|v| {
+            let bits = v.to_bits();
+            bits == 0 || (bits & 0x7fff_ffff) >= f32::MIN_POSITIVE.to_bits()
+        });
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let max_dim = (hi - lo).max_element();
+    ensure!(
+        max_dim > 0. && (max_dim * max_dim) >= f32::MIN_POSITIVE,
+        "error[BA302]: part size underflows normal f32 area precision"
+    );
+    Ok(Validation {
+        repaired,
+        bounds: (lo, hi),
+        // Leave negative zero and subnormals to the original matrix path.
+        // An unrepaired input must also be free of degenerates.
+        exact_identity: (!degenerate).then_some(exact_identity),
+    })
+}
+
+pub fn decal_quad(g: &Geometry, opts: &Value) -> Result<Geometry> {
+    let side = opts.get("face").and_then(Value::as_str).unwrap_or("front");
+    let (origin, u, v, n, fw, fh) = modify::face_frame(g, side)?;
+    let (au, av) = match opts.get("at") {
+        None | Some(Value::Null) => (0.5, 0.5),
+        Some(Value::Array(arr)) if arr.len() == 2 => (num(&arr[0], "at[0]")?, num(&arr[1], "at[1]")?),
+        Some(other) => return Err(diag::err("BA104", "decal 'at' must be [u, v] in 0..1", Some(&other.to_string()), "", None)),
+    };
+    let w = positive(&opts["w"], "decal width")?;
+    let h = positive(&opts["h"], "decal height")?;
+    let rot_deg = opts.get("rot").filter(|x| !x.is_null()).map(|x| num(x, "rot")).transpose()?.unwrap_or(0.);
+    let offset = opts.get("offset").filter(|x| !x.is_null()).map(|x| num(x, "offset")).transpose()?.unwrap_or(0.0005);
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let ru = u * c + v * s;
+    let rv = -u * s + v * c;
+    let center = origin + u * ((au - 0.5) * fw) + v * ((av - 0.5) * fh) + n * offset;
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let positions = vec![
+        (center - ru * hw - rv * hh).to_array(),
+        (center + ru * hw - rv * hh).to_array(),
+        (center + ru * hw + rv * hh).to_array(),
+        (center - ru * hw + rv * hh).to_array(),
+    ];
+    let indices = vec![[0, 1, 2], [0, 2, 3]];
+    Ok(Geometry { positions, indices })
 }

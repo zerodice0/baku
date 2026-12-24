@@ -1444,6 +1444,149 @@ fn direct_engine_mesh_ops_modifiers_and_shape_keys() {
 }
 
 #[test]
+fn direct_engine_replays_solidify_and_array_on_copied_shape_keys() {
+    let mut engine = NativeEngine::new().unwrap();
+    let plane = plane_geometry();
+    let mut tilted_plane = plane.clone();
+    for point in &mut tilted_plane.positions {
+        point[2] += 0.25 * point[0];
+    }
+    let source = create_mesh_object(&mut engine, "Keyed", &plane);
+    let reference = create_mesh_object(&mut engine, "ReferencePose", &tilted_plane);
+    engine.shape_key_add(source, "Basis", false).unwrap();
+    let tilt = engine.shape_key_add(source, "Tilt", false).unwrap();
+    let muted = engine.shape_key_add(source, "Muted", false).unwrap();
+    engine
+        .key_block_set_points_flat(tilt, tilted_plane.positions.as_flattened())
+        .unwrap();
+    engine.set_f64(tilt, "slider_min", -0.5).unwrap();
+    engine.set_f64(tilt, "slider_max", 1.5).unwrap();
+    engine.set_f64(tilt, "value", 0.25).unwrap();
+    engine.keyframe_insert(tilt, "value", -1, Some(1.0)).unwrap();
+    engine.set_f64(tilt, "value", 1.0).unwrap();
+    engine.keyframe_insert(tilt, "value", -1, Some(8.0)).unwrap();
+    engine.set_f64(tilt, "value", 0.25).unwrap();
+    engine.set_bool(muted, "mute", true).unwrap();
+
+    let source_mesh = engine.ptr(source, "data").unwrap().unwrap();
+    let source_key = engine.ptr(source_mesh, "shape_keys").unwrap().unwrap();
+    let source_blocks = engine.collection_items(source_key, "key_blocks").unwrap();
+    let source_points: Vec<_> = source_blocks.iter()
+        .map(|&block| engine.key_block_points(block).unwrap())
+        .collect();
+    let (_, edited) = ba_ffi::with_engine_scene(&mut engine, |scene| {
+        let id = find_id(scene, "Keyed");
+        let mut copy_id = BA_INVALID_ID;
+        ok(
+            unsafe { ba_object_duplicate(scene, id, c"Copy".as_ptr(), 0, &mut copy_id) },
+            "copy keyed mesh",
+        );
+    });
+    assert!(edited);
+    let copy = engine.find(Kind::Object, "Copy").unwrap();
+    let copy_mesh = engine.ptr(copy, "data").unwrap().unwrap();
+    let copy_key = engine.ptr(copy_mesh, "shape_keys").unwrap().unwrap();
+    assert_ne!(copy_mesh, source_mesh);
+    assert_ne!(copy_key, source_key);
+    let copy_blocks = engine.collection_items(copy_key, "key_blocks").unwrap();
+    assert_eq!(copy_blocks.len(), source_blocks.len());
+    for ((&block, &original), points) in copy_blocks.iter().zip(&source_blocks).zip(&source_points) {
+        assert_ne!(
+            engine.value(block).unwrap().ptr("data"),
+            engine.value(original).unwrap().ptr("data"),
+        );
+        assert_eq!(engine.key_block_points(block).unwrap(), *points);
+    }
+
+    let metadata = |engine: &NativeEngine| {
+        copy_blocks.iter().map(|&block| {
+            let value = engine.value(block).unwrap();
+            (
+                value.string("name").to_owned(),
+                value.float("curval").to_bits(),
+                value.float("slidermin").to_bits(),
+                value.float("slidermax").to_bits(),
+                value.int("relative"),
+                value.int("flag"),
+            )
+        }).collect::<Vec<_>>()
+    };
+    let metadata_before = metadata(&engine);
+    let animdata = engine.value(copy_key).unwrap().ptr("adt");
+    assert_ne!(animdata, 0);
+    let action = engine.value(copy_key).unwrap().follow("adt").unwrap().ptr("action");
+    assert_ne!(action, 0);
+
+    let (_, edited) = ba_ffi::with_engine_scene(&mut engine, |scene| {
+        for name in ["Copy", "ReferencePose"] {
+            let id = find_id(scene, name);
+            ok(ba_mesh_solidify(scene, id, 0.2, 0.0), "solidify matching pose");
+            ok(ba_mesh_array(scene, id, 2, 3.0, 0.0, 0.0), "array matching pose");
+        }
+    });
+    assert!(edited);
+    assert_eq!(engine.ptr(copy_mesh, "shape_keys").unwrap(), Some(copy_key));
+    assert_eq!(engine.collection_items(copy_key, "key_blocks").unwrap(), copy_blocks);
+    assert_eq!(metadata(&engine), metadata_before);
+    assert_eq!(engine.value(copy_key).unwrap().ptr("adt"), animdata);
+    assert_eq!(engine.value(copy_key).unwrap().follow("adt").unwrap().ptr("action"), action);
+    assert_eq!(
+        engine.key_block_points(copy_blocks[0]).unwrap(),
+        engine.mesh_geometry(copy_mesh).unwrap().positions,
+    );
+    assert_eq!(engine.mesh_geometry(source_mesh).unwrap().positions, plane.positions);
+    for (&block, points) in source_blocks.iter().zip(&source_points) {
+        assert_eq!(engine.key_block_points(block).unwrap(), *points);
+    }
+
+    let reference_mesh = engine.ptr(reference, "data").unwrap().unwrap();
+    let expected = engine.mesh_geometry(reference_mesh).unwrap();
+    assert_eq!(expected.positions.len(), 16);
+    assert_ne!(expected.positions, engine.mesh_geometry(copy_mesh).unwrap().positions);
+    for (actual, expected) in engine.key_block_points(copy_blocks[1]).unwrap()
+        .into_iter().zip(&expected.positions)
+    {
+        assert_vec3(actual, *expected);
+    }
+    engine.frame_set(8).unwrap();
+    let evaluated = engine.evaluated_polygon_mesh(copy, &mut Vec::new()).unwrap().unwrap();
+    assert_eq!(evaluated.corner_verts, expected.corner_verts);
+    assert_eq!(evaluated.positions.len(), expected.positions.len());
+    for (actual, expected) in evaluated.positions.into_iter().zip(expected.positions) {
+        assert_vec3(actual, expected);
+    }
+}
+
+#[test]
+fn direct_engine_position_dependent_operations_reject_keys_without_changes() {
+    let mut engine = NativeEngine::new().unwrap();
+    let keyed = create_mesh_object(&mut engine, "Keyed", &cube_geometry());
+    create_mesh_object(&mut engine, "Cutter", &cube_geometry());
+    engine.shape_key_add(keyed, "Basis", false).unwrap();
+    engine.shape_key_add(keyed, "Morph", false).unwrap();
+    engine.flush_deferred().unwrap();
+    let before = engine.exact_save().to_vec();
+    let (_, edited) = ba_ffi::with_engine_scene(&mut engine, |scene| {
+        let id = find_id(scene, "Keyed");
+        let cutter = find_id(scene, "Cutter");
+        let rejected = |status, operation: &str| {
+            assert_eq!(status, BaStatus::InvalidArgument);
+            let error = ba_ffi::last_error_string();
+            for part in [operation, "shape keys", "topology depends on vertex positions", "Bake the desired pose"] {
+                assert!(error.contains(part), "{error:?} did not contain {part:?}");
+            }
+        };
+        rejected(unsafe { ba_scene_boolean(scene, id, cutter, c"union".as_ptr()) }, "Boolean");
+        rejected(ba_mesh_merge_by_distance(scene, id, 0.1), "Merge by distance");
+        rejected(ba_mesh_decimate(scene, id, 0.5), "Decimate");
+        rejected(ba_mesh_remesh(scene, id, 0.1), "Voxel remesh");
+        rejected(ba_mesh_mirror_axes(scene, id, 1), "Mirror with merge");
+    });
+    assert!(!edited);
+    assert_eq!(engine.exact_save(), before.as_slice());
+}
+
+#[test]
 fn direct_engine_link_asset_with_override() {
     let temp = tempfile::tempdir().unwrap();
     let blend_path = temp.path().join("master_crate.blend");

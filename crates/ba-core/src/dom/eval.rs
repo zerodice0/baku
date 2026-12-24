@@ -1581,7 +1581,7 @@ fn collect_channel_patches(
 impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
-        self.lower_document(true)
+        blend_bridge::with_fresh_cache_archives(|| self.lower_document(true))
     }
 
     pub(super) fn evaluated(&self) -> &BlendSidecar {

@@ -168,24 +168,19 @@ pub(super) fn evaluate_pose_with_targets(
         if o.ty != ObjectType::Mesh {
             continue;
         }
-        for m in o
-            .modifiers
-            .iter()
-            .filter(|m| m.show_render && m.kind == "ARMATURE")
+        let active = || o.modifiers.iter()
+            .filter(|m| super::eval::modifier_visible(file, m) && !super::eval::skip_in_stack(&m.kind));
+        for m in active().filter(|m| m.kind == "ARMATURE")
         {
             if let Some(target) = m.target {
                 groups.entry(target).or_default();
             }
         }
-        let Some(first) = o.modifiers.iter().find(|m| m.show_render) else {
+        let Some(first) = active().next() else {
             continue;
         };
         if first.kind != "ARMATURE"
-            || o.modifiers
-                .iter()
-                .filter(|m| m.show_render && m.kind == "ARMATURE")
-                .count()
-                != 1
+            || active().filter(|m| m.kind == "ARMATURE").count() != 1
         {
             continue;
         }
@@ -395,7 +390,7 @@ pub(super) fn skin_generated(
         object
             .modifiers
             .iter()
-            .filter(|m| m.show_render && m.kind == "ARMATURE" && m.target == Some(target))
+            .filter(|m| super::eval::modifier_visible(file, m) && m.kind == "ARMATURE" && m.target == Some(target))
             .count()
             == 1,
         "several armature modifiers for the same rig"

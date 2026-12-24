@@ -13,6 +13,8 @@ mod corner_uv;
 pub use corner_uv::remap_corners_uv;
 mod eval;
 pub(crate) use eval::particles;
+use eval::cache_geometry::{CacheInputCapture, ExternalCacheInputs};
+pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
 pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
@@ -741,6 +743,7 @@ impl EvalCache {
             || last.document_id != sidecar.document_id()
             || last.evaluation != blend.evaluation()
             || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
         {
             return Ok(None);
         }
@@ -855,6 +858,7 @@ struct CachedLower {
     skins_hash: [u8; 32],
     worlds_hash: [u8; 32],
     has_time_mods: bool,
+    external_cache_inputs: ExternalCacheInputs,
     meshes: HashMap<Id, CachedMesh>,
     polygons: PreviewPolygonMap,
     cages: HashMap<Id, Vec<[f32; 3]>>,
@@ -888,6 +892,7 @@ impl CachedLower {
             skins_hash,
             worlds_hash,
             has_time_mods,
+            external_cache_inputs,
             mesh_meta,
             mut mesh_warnings,
             world_warnings,
@@ -940,6 +945,7 @@ impl CachedLower {
             skins_hash,
             worlds_hash,
             has_time_mods,
+            external_cache_inputs,
             meshes,
             polygons: Arc::new(polygons),
             cages,
@@ -974,6 +980,7 @@ struct LoweredScene {
     skins_hash: [u8; 32],
     worlds_hash: [u8; 32],
     has_time_mods: bool,
+    external_cache_inputs: ExternalCacheInputs,
     mesh_meta: HashMap<Id, (u64, bool)>,
     mesh_warnings: HashMap<Id, Vec<String>>,
     world_warnings: Vec<String>,
@@ -2094,6 +2101,7 @@ fn lower_impl(
 ) -> Result<LoweredScene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
+    let external_cache_inputs = CacheInputCapture::begin(collect_cache);
     let mut warnings = Vec::new();
     let mut mesh_warnings = HashMap::new();
     let mut scene = match seed {
@@ -2226,7 +2234,7 @@ fn lower_impl(
                         .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                 }
                 // Object-linked slots can differ for users of the same mesh.
-                entity.geometry = if o.modifiers.iter().any(|m| eval::modifier_visible(blend, m)) {
+                entity.geometry = if eval::object_geometry_binding(blend, o) {
                     let id = key(b"evaluated", o.old);
                     evaluated.insert(id, o);
                     id
@@ -2496,12 +2504,21 @@ fn lower_impl(
                 .mesh(mesh_old)
                 .with_context(|| format!("mesh {mesh_old}"))?,
         };
+        let mut shape_keys = None;
         if blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-            && pending
-                .iter()
-                .any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
+            && pending.iter().any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
         {
-            match shapes::positions_with_warnings(blend, &mesh, frame, &mut warnings) {
+            match shapes::mesh_keys(blend, &mesh) {
+                Ok(keys) => shape_keys = keys,
+                Err(error) => warnings.push(format!("Mesh '{}': shape keys failed: {error}", mesh.name)),
+            }
+        }
+        if let Some(keys) = &shape_keys
+            && pending.iter().any(|(_, _, owner, _, _)| {
+                !owner.is_some_and(|o| skins.contains_key(&o.old) || shapes::locked_key(blend, o.old).is_some())
+            })
+        {
+            match shapes::positions_with_keys(blend, keys, &mesh, frame, &mut warnings) {
                 Ok(positions) => {
                     mesh.positions = positions;
                     mesh.normals.clear();
@@ -2513,6 +2530,14 @@ fn lower_impl(
             }
         }
         for (mut id, slots, owner, input_hash, frame_sensitive) in pending {
+            let locked = owner
+                .filter(|o| !skins.contains_key(&o.old))
+                .and_then(|o| shapes::locked_key(blend, o.old))
+                .and_then(|i| shapes::locked_positions(shape_keys.as_ref()?, i, &mesh))
+                .map(std::borrow::Cow::into_owned);
+            let has_snapshot = locked.is_some();
+            let mut cage_input = eval::MeshPositions::new(&mut mesh, locked);
+            let mesh = cage_input.mesh();
             let binding_id = id;
             let mut eval_cage = None;
             let mut cacheable = true;
@@ -2521,7 +2546,7 @@ fn lower_impl(
             if let Some(owner_object) = evaluated.get(&id) {
                 match eval::lower_in_with_cage_warnings(
                     blend,
-                    &mut mesh,
+                    mesh,
                     owner_object,
                     &slots,
                     skins.get(&owner_object.old).cloned(),
@@ -2565,7 +2590,8 @@ fn lower_impl(
             } else {
                 // Reuse the original geometry when an unsupported stack
                 // cannot produce a complete result for this instance.
-                if let Some(owner_object) = evaluated.get(&id)
+                if !has_snapshot
+                    && let Some(owner_object) = evaluated.get(&id)
                     && !owner_object
                         .material_slots
                         .iter()
@@ -2832,6 +2858,7 @@ fn lower_impl(
         skins_hash,
         worlds_hash,
         has_time_mods,
+        external_cache_inputs: external_cache_inputs.finish(),
         mesh_meta,
         mesh_warnings,
         world_warnings,
@@ -2916,9 +2943,10 @@ fn lower_cached_snapshot(
         && cached.namespace == namespace
         && cached.document_id == document_id
         && cached.evaluation == evaluation
+        && cached.external_cache_inputs.unchanged()
     {
-        if cached.frame_bits == frame_bits
-            && cached.subframe_bits == subframe_bits
+        let same_frame = cached.frame_bits == frame_bits && cached.subframe_bits == subframe_bits;
+        if same_frame
             && let Some(snap) = cached.snapshot.as_ref()
             && eval_plan::camera_and_cycles_unchanged(blend, dir, namespace, cached)
         {
@@ -2928,9 +2956,13 @@ fn lower_cached_snapshot(
             guard.hits += 1;
             return Ok((snap, warnings, polygons));
         }
+        let external_cache_inputs = CacheInputCapture::begin(true);
         if let Some((snap, warnings, polygons)) =
             eval_plan::lower_frame_incremental(blend, dir, namespace, document_id, cached)?
         {
+            if !same_frame {
+                cached.external_cache_inputs = external_cache_inputs.finish();
+            }
             guard.hits += 1;
             return Ok((snap, warnings, polygons));
         }
@@ -2952,11 +2984,12 @@ fn lower_cached_snapshot(
             && last.document_id == document_id
             && last.evaluation == evaluation
     };
-    let exact = guard
+    let same_inputs = guard.last.as_ref().is_some_and(|last| last.external_cache_inputs.unchanged());
+    let exact = same_inputs && guard
         .last
         .as_ref()
         .is_some_and(|last| identity_matches(last) && last.non_scene_hash == Some(non_scene));
-    let reusable = !exact
+    let reusable = !exact && same_inputs
         && guard.last.as_ref().is_some_and(|last| {
             identity_matches(last)
                 && last.geometry_assets_hash == geometry_assets
@@ -2967,7 +3000,7 @@ fn lower_cached_snapshot(
         let prev_snapshot = previous.as_ref().and_then(|p| p.snapshot.clone());
         let lowered = match previous.as_deref() {
             Some(last)
-                if last.namespace == namespace
+                if same_inputs && last.namespace == namespace
                     && last.document_id == document_id
                     && last.dir.as_path() == dir
                     && last.evaluation == evaluation =>
@@ -3182,6 +3215,7 @@ fn lower_cached_snapshot(
     cached.skins_hash = lowered.skins_hash;
     cached.worlds_hash = lowered.worlds_hash;
     cached.has_time_mods = lowered.has_time_mods;
+    cached.external_cache_inputs = lowered.external_cache_inputs;
     cached.warnings = warnings.clone();
     cached.world_warnings = lowered.world_warnings;
     cached.material_warnings = lowered.material_warnings;
@@ -3857,7 +3891,9 @@ fn evaluate_polygon_mesh_at(
     let mut mesh = blend.mesh(owner.data).ok()?;
     let skin = (shapes || owner.modifiers.iter().any(|m| m.kind=="ARMATURE")).then(||skins.get(&owner.old).cloned()).flatten();
     if shapes && skin.is_none() && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-        match shapes::positions_with_warnings(blend, &mesh, frame, warnings) {
+        match shapes::positions_for_key_with_warnings(
+            blend, shapes::locked_key(blend, owner.old), &mesh, frame, warnings,
+        ) {
             Ok(positions) => {
                 mesh.positions = positions;
                 mesh.normals.clear();

@@ -1588,7 +1588,7 @@ fn read_cache_frame(
         }
     }
     for path in candidates {
-        let Some(bytes) = cache::read_file_bounded(&path) else {
+        let Some(bytes) = cache_geometry::read_external_cache(&path) else {
             continue;
         };
         if let Some(parsed) = cache::parse_bphys_particles(&bytes) {

@@ -842,7 +842,6 @@ pub(super) fn write_shader_tree(
 ) -> Result<Key> {
     let tree = edit.add(material_id, "bNodeTree", 1)?;
     edit.string(tree, "id.name", "NTShader Nodetree")?;
-    edit.int(tree, "id.flag", 1024)?;
     edit.int(tree, "id.us", 1)?;
     edit.int(tree, "id.flag", super::nested::ID_FLAG_EMBEDDED_DATA)?;
     edit.string(tree, "idname", "ShaderNodeTree")?;

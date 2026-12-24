@@ -3,7 +3,6 @@
 //! release its file writes. A caught JS exception cannot clear a fallback.
 #![forbid(unsafe_code)]
 mod action_blocks;
-mod boolean;
 mod bulk_api;
 mod commands;
 mod edit;
@@ -18,22 +17,18 @@ mod mesh;
 mod modifiers;
 mod polygons;
 mod prelude;
-mod primitives;
 mod ramp;
 mod settings;
 mod shader;
 mod shape;
-pub use shape::model;
 mod shape_blend;
 mod snapshot;
 mod storage;
 mod studio;
-mod text;
 mod topology;
 mod vm;
 
 use anyhow::{Context, Result, ensure};
-use glam::{EulerRot, Mat4, Quat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -44,28 +39,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-#[derive(Debug, thiserror::Error)]
-#[error("FallbackRequired: {reason}")]
-pub struct FallbackRequired {
-    pub reason: String,
-}
-
-impl FallbackRequired {
-    /// Preserve source compatibility with CLI callers that construct this
-    /// error with a single reason field.
-    pub fn api(&self) -> &str {
-        self.reason
-            .split_once(": ")
-            .map_or(&self.reason, |(api, _)| api)
-    }
-}
-
-fn fallback(reason: impl Into<String>) -> anyhow::Error {
-    FallbackRequired {
-        reason: reason.into(),
-    }
-    .into()
-}
+pub use ba_shape::{FallbackRequired, Geometry, model};
+use ba_shape::{MeshRef, Transform, boolean, fallback, text};
 
 /// An owned, indexed Blender checkpoint before compression.
 pub type RawBlendDocument = ba_blend::Blend<'static>;
@@ -89,6 +64,13 @@ struct Document {
 }
 
 impl Document {
+    fn mesh(&self, name: &str) -> Option<MeshRef<'_>> {
+        self.meshes.iter().find(|m| m.name == name).map(|m| MeshRef {
+            geometry: &m.geometry,
+            transform: &m.transform,
+        })
+    }
+
     pub(crate) fn warn(&mut self, text: String) {
         if self.warnings.len() < 20 && !self.warnings.contains(&text) {
             self.warnings.push(text);
@@ -102,42 +84,6 @@ struct Object {
     transform: Transform,
     geometry: mesh::Mesh,
     material: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Geometry {
-    pub positions: Vec<[f32; 3]>,
-    pub indices: Vec<[u32; 3]>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-struct Transform {
-    location: [f32; 3],
-    #[serde(alias = "rotation_euler")]
-    rotation: [f32; 3],
-    scale: [f32; 3],
-}
-
-impl Default for Transform {
-    fn default() -> Self {
-        Self {
-            location: [0.; 3],
-            rotation: [0.; 3],
-            scale: [1.; 3],
-        }
-    }
-}
-
-impl Transform {
-    fn matrix(&self) -> Mat4 {
-        let [x, y, z] = self.rotation;
-        Mat4::from_scale_rotation_translation(
-            self.scale.into(),
-            Quat::from_euler(EulerRot::ZYX, z, y, x),
-            self.location.into(),
-        )
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
