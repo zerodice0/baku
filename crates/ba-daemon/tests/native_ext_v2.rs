@@ -282,7 +282,7 @@ fn daemon_bku2_ext_v2_coediting() {
     bytes[4..8].copy_from_slice(&4.0f32.to_le_bytes());
     let encoded = b64.encode(&bytes);
     let mut set_params = state;
-    set_params["bytes_b64"] = json!(encoded);
+    set_params["bytes"] = json!(encoded);
     let set = call_cmd(&sock, "ext.v2.state_set", set_params);
     assert!(set.ok, "ext.v2.state_set failed: {:?}", set.error);
     let rpc = call_cmd(
