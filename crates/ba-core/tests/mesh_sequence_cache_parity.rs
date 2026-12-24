@@ -255,6 +255,18 @@ def Mesh "Sim" {
     seq_eng.frame_set(2).unwrap();
     seq_eng.frame_set(1).unwrap();
     assert_eq!(seq_eng.evaluated_mesh_named("FracObj").unwrap().positions.len(), 4);
+
+    // An explicit update must reparse a file even when its stamp is unchanged.
+    let path = tmp.path().join("sim_0001.usda");
+    let stamp = std::fs::metadata(&path).unwrap();
+    let new_frame = f2_usda.replace("(2,2,0)", "(3,2,0)");
+    assert_eq!(new_frame.len() as u64, stamp.len());
+    std::fs::write(&path, new_frame).unwrap();
+    std::fs::File::open(&path).unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stamp.modified().unwrap()))
+        .unwrap();
+    seq_eng.depsgraph_update().unwrap();
+    assert!(seq_eng.evaluated_mesh_named("FracObj").unwrap().positions.contains(&[3., 2., 0.]));
 }
 
 #[test]

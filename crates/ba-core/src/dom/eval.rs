@@ -1563,7 +1563,7 @@ impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
         self.eval_cache.clear();
-        self.lower_document()
+        blend_bridge::with_fresh_cache_archives(|| self.lower_document())
     }
 
     pub(super) fn evaluated(&self) -> &BlendSidecar {

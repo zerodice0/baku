@@ -1378,6 +1378,9 @@ pub(super) fn lower_frame_incremental(
 
     let (fb, sb) = super::frame_bits(blend);
     let same_frame = cached.frame_bits == fb && cached.subframe_bits == sb;
+    if same_frame && !cached.external_cache_inputs.unchanged() {
+        return Ok(None);
+    }
 
     // Fast path for a completely static scene OR a camera/BACYC001-only update on the same frame!
     if same_frame

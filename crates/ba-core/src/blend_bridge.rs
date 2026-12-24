@@ -13,6 +13,8 @@ mod corner_uv;
 pub use corner_uv::remap_corners_uv;
 mod eval;
 pub(crate) use eval::particles;
+use eval::cache_geometry::{CacheInputCapture, ExternalCacheInputs};
+pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
 pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
@@ -778,6 +780,7 @@ struct CachedLower {
     skins_hash: [u8; 32],
     worlds_hash: [u8; 32],
     has_time_mods: bool,
+    external_cache_inputs: ExternalCacheInputs,
     meshes: HashMap<Id, CachedMesh>,
     polygons: PreviewPolygonMap,
     cages: HashMap<Id, Vec<[f32; 3]>>,
@@ -811,6 +814,7 @@ impl CachedLower {
             skins_hash,
             worlds_hash,
             has_time_mods,
+            external_cache_inputs,
             mesh_meta,
             mut mesh_warnings,
             world_warnings,
@@ -863,6 +867,7 @@ impl CachedLower {
             skins_hash,
             worlds_hash,
             has_time_mods,
+            external_cache_inputs,
             meshes,
             polygons: Arc::new(polygons),
             cages,
@@ -897,6 +902,7 @@ struct LoweredScene {
     skins_hash: [u8; 32],
     worlds_hash: [u8; 32],
     has_time_mods: bool,
+    external_cache_inputs: ExternalCacheInputs,
     mesh_meta: HashMap<Id, (u64, bool)>,
     mesh_warnings: HashMap<Id, Vec<String>>,
     world_warnings: Vec<String>,
@@ -2048,6 +2054,7 @@ fn lower_impl(
 ) -> Result<LoweredScene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
+    let external_cache_inputs = CacheInputCapture::begin(collect_cache);
     let mut warnings = Vec::new();
     let mut mesh_warnings = HashMap::new();
     let mut scene = match seed {
@@ -2816,6 +2823,7 @@ fn lower_impl(
         skins_hash,
         worlds_hash,
         has_time_mods,
+        external_cache_inputs: external_cache_inputs.finish(),
         mesh_meta,
         mesh_warnings,
         world_warnings,
@@ -2901,10 +2909,11 @@ fn lower_cached_snapshot(
         && cached.document_id == document_id
         && cached.evaluation == evaluation
     {
-        if cached.frame_bits == frame_bits
-            && cached.subframe_bits == subframe_bits
+        let same_frame = cached.frame_bits == frame_bits && cached.subframe_bits == subframe_bits;
+        if same_frame
             && let Some(snap) = cached.snapshot.as_ref()
             && eval_plan::camera_and_cycles_unchanged(blend, dir, namespace, cached)
+            && cached.external_cache_inputs.unchanged()
         {
             let snap = Arc::clone(snap);
             let warnings = cached.warnings.clone();
@@ -2912,9 +2921,13 @@ fn lower_cached_snapshot(
             guard.hits += 1;
             return Ok((snap, warnings, polygons));
         }
+        let external_cache_inputs = CacheInputCapture::begin(true);
         if let Some((snap, warnings, polygons)) =
             eval_plan::lower_frame_incremental(blend, dir, namespace, document_id, cached)?
         {
+            if !same_frame {
+                cached.external_cache_inputs = external_cache_inputs.finish();
+            }
             guard.hits += 1;
             return Ok((snap, warnings, polygons));
         }
@@ -3017,7 +3030,9 @@ fn lower_cached_snapshot(
         let last = Arc::clone(guard.last.as_ref().unwrap());
         let prev_snap = last.snapshot.clone();
         let all_mesh_ids: HashSet<Id> = last.meshes.keys().copied().collect();
-        if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits {
+        if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits
+            && last.external_cache_inputs.unchanged()
+        {
             let refreshed = refresh_scene(
                 blend,
                 &last.base_scene,
@@ -3166,6 +3181,7 @@ fn lower_cached_snapshot(
     cached.skins_hash = lowered.skins_hash;
     cached.worlds_hash = lowered.worlds_hash;
     cached.has_time_mods = lowered.has_time_mods;
+    cached.external_cache_inputs = lowered.external_cache_inputs;
     cached.warnings = warnings.clone();
     cached.world_warnings = lowered.world_warnings;
     cached.material_warnings = lowered.material_warnings;
