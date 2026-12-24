@@ -756,27 +756,37 @@ fn deform_with_owner_world(
         return Some(Vec::new());
     }
 
-    let group_index = if group_name.is_empty() {
+    // Blender only masks the deformation when both the group and its weights exist.
+    let group_index = if group_name.is_empty() || mesh.weights.len() != mesh.positions.len() {
         None
     } else {
-        mesh.vertex_groups
-            .iter()
-            .position(|name| name == group_name)
+        mesh.vertex_groups.iter().position(|name| name == group_name)
     };
-    if !group_name.is_empty()
-        && (group_index.is_none() || mesh.weights.len() != mesh.positions.len())
-    {
-        return None;
-    }
-    let use_mesh_weights = group_index.is_some();
     let invert = flags & LATTICE_INVERT_VGROUP != 0;
-    let cage_group=lattice.string("vgroup");
-    let cage_weights=if !cage_group.is_empty()&&lattice.ptr("dvert")!=0 {
-        let group=lattice.list("vertex_group_names").position(|v|v.string("name")==cage_group);
-        if let Some(i)=group {
-            Some(vertex_weights(lattice,total_points)?.into_iter().map(|row|row.into_iter().find(|&(g,_)|g==i as i64).map_or(0.,|(_,v)|v)).collect::<Vec<_>>())
-        }else{None}
-    }else{None};
+    let cage_group = lattice.string("vgroup");
+    let cage_weights = if !cage_group.is_empty() && lattice.ptr("dvert") != 0 {
+        let mut groups = if lattice.field("vertex_group_names").is_some() {
+            lattice.list("vertex_group_names")
+        } else {
+            lattice_object.list("defbase")
+        };
+        if let Some(group) = groups.position(|v| v.string("name") == cage_group) {
+            Some(
+                vertex_weights(lattice, total_points)?
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .find(|&(index, _)| index == group as i64)
+                            .map_or(0.0, |(_, weight)| weight)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let grid = LatticeGrid {
         pntsu,
         pntsv,
@@ -798,8 +808,7 @@ fn deform_with_owner_world(
     let mut deformed = Vec::with_capacity(positions.len());
     for (index, &original) in positions.iter().enumerate() {
         let mut co = original;
-        let weight = if use_mesh_weights {
-            let group = group_index?;
+        let weight = if let Some(group) = group_index {
             let raw = mesh.weights[index]
                 .iter()
                 .find(|&&(id, _)| id as usize == group)

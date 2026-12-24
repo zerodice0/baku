@@ -2,7 +2,7 @@
 //! Supports both confined Psychoscript JS (`scene.js`) and warm-session hot-loaded
 //! Blood 0.0.20 (`scene.blood` via `dlopen` + `BaHostApi` vtable on `ba-daemon`).
 
-use crate::{blood_compile, client, error::CliError, native, output, session};
+use crate::{blood_compile, client::daemon_exchange, error::CliError, native, output, session};
 use anyhow::{Context, Result, bail, ensure};
 use ba_cli::args::Globals;
 use image::{GenericImage, ImageBuffer, Rgba, RgbaImage};
@@ -384,57 +384,6 @@ fn abs_path(cwd: &Path, p: &Path) -> PathBuf {
         p.to_path_buf()
     } else {
         cwd.join(p)
-    }
-}
-
-pub(crate) fn daemon_exchange(
-    globals: &Globals,
-    cmd: &str,
-    params: Value,
-) -> std::result::Result<Value, CliError> {
-    let start = session::Start::for_command(cmd, globals.no_start);
-    let mut resolved = session::resolve_for_call(globals, start)?;
-    if globals.socket.is_none() {
-        session::check_protocol(globals, &resolved)?;
-    }
-    let can_start = globals.socket.is_none() && start.can_start();
-    let mut conn = match client::Client::connect(&resolved.socket_path) {
-        Ok(c) => c,
-        Err(_) if can_start => {
-            let paths = session::Paths::from_globals(globals);
-            let mut fresh = session::ensure_session_slow(&paths, &globals.session_name())?;
-            if let Some(tok) = &globals.token {
-                fresh.token = Some(tok.clone());
-            }
-            let c = client::Client::connect(&fresh.socket_path)?;
-            resolved = fresh;
-            c
-        }
-        Err(e) => return Err(e),
-    };
-    let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
-    let req = ba_protocol::Request {
-        id: Some("cli-blood".into()),
-        cmd: cmd.to_owned(),
-        params,
-        token: resolved.token.clone(),
-        protocol: ba_protocol::PROTOCOL_VERSION,
-        extensions: ext_dir,
-    };
-    let resp = conn.exchange(&req).map_err(|e| e.into_error())?;
-    if resp.ok {
-        Ok(resp.result.unwrap_or(Value::Null))
-    } else if let Some(err) = resp.error {
-        let mut ce = CliError::new(err.code.as_str(), err.message);
-        if let Some(hint) = err.fix_hint {
-            ce = ce.with_hint(hint);
-        }
-        if let Some(details) = err.details {
-            ce = ce.with_details(details);
-        }
-        Err(ce)
-    } else {
-        Err(CliError::internal("daemon returned error without body"))
     }
 }
 

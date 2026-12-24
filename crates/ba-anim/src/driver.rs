@@ -557,6 +557,24 @@ fn resolve_self_prop(
     if full_path == "name" {
         return Some(Val::Text(Arc::from(owner.id_name())));
     }
+    if owner.ty() == "Object" && full_path.starts_with("matrix_world.translation") {
+        let (path, component) = split_trailing_component(full_path);
+        if path == "matrix_world.translation" {
+            let frame = frame.or_else(|| {
+                active_scene_of(owner.file())
+                    .map(|scene| scene.int("r.cfra") as f32 + scene.float("r.subframe"))
+            })?;
+            let matrix = object_world_matrix_at(owner, frame, visited, &mut HashSet::new())?;
+            let translation = matrix.w_axis.truncate().to_array();
+            return match component {
+                Some(index) => translation.get(index as usize).map(|&v| Val::Num(f64::from(v))),
+                None => Some(Val::Seq(
+                    translation.into_iter().map(|v| Val::Num(f64::from(v))).collect(),
+                    false,
+                )),
+            };
+        }
+    }
     if let Some(segments) = parse_rna_path(full_path)
         && pose_bone_property(&segments).is_some()
     {

@@ -247,7 +247,15 @@ fn math_aliases_swizzles_random_and_python_fallback() {
     let expr = CompiledExpr::compile("min(1,)", &names).unwrap();
     assert_eq!(expr.eval(1.0, &[2.0]), Err(ba_anim::driver::EvalError::Type));
     assert_eq!(expr.eval_f32(1.0, &[2.0], &[]), 0.0);
-    assert!(CompiledExpr::compile("clamp(-0.5, 0.2)", &names).is_err());
+    for rejected in [
+        "clamp(-0.5, 0.2)",
+        "noise.noise((1,2,3), \"PERLIN_NEW\")",
+    ] {
+        assert!(matches!(
+            CompiledExpr::compile(rejected, &names),
+            Err(CompileError::Syntax(_))
+        ));
+    }
     for py_expr in [
         "bpy.context.scene.frame_current",
         "import math",
