@@ -233,6 +233,15 @@ impl BlendSidecar {
         let id = key(self.namespace, b"OB", old);
         self.original.entity(id).is_some().then_some(id)
     }
+    pub(crate) fn material_ids(&self) -> HashMap<String, Id> {
+        let mut ids = HashMap::new();
+        for material in self.blend.ids("MA") {
+            ids.entry(material.id_name().to_owned())
+                .or_insert_with(|| key(self.namespace, b"MA", material.old()));
+        }
+        ids
+    }
+
     pub fn material_id(&self, name: &str) -> Option<Id> {
         self.blend
             .materials()
@@ -802,6 +811,66 @@ impl EvalCache {
         }
         None
     }
+    /// Sample only the transform dependency closure when the rest of the
+    /// snapshot is invariant. Never build/patch a render snapshot per frame.
+    pub(crate) fn export_transforms(
+        &self,
+        blend: &Blend<'_>,
+        authored_rev: u64,
+        frames: std::ops::RangeInclusive<i32>,
+    ) -> Option<(Vec<HashMap<Id, graph::Affine>>, Vec<String>)> {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let cached = guard.last.as_ref().filter(|last| last.authored_rev == Some(authored_rev))?;
+        let plan = cached.plan.as_ref()?;
+        if !plan.can_incremental || plan.dyn_has_constraints_or_rigs
+            || !plan.dyn_geom_obs.is_empty() || !plan.adt_owners.is_empty()
+            || !plan.dyn_materials.is_empty() || plan.world_dynamic || !cached.warnings.is_empty()
+            || rigid::has_world(source_scene(blend))
+        {
+            return None;
+        }
+        let base: HashMap<_, _> = cached.base_scene.entities.values()
+            .map(|entity| (entity.id, entity.transform)).collect();
+        let key = |old| key(cached.namespace, b"OB", old);
+        let actions = (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref());
+        let mut authored = Vec::with_capacity(plan.dyn_base_objects.len());
+        for (object, _) in &plan.dyn_base_objects {
+            if blend.get(object.old)?.ptr("constraints.first") != 0 {
+                return None;
+            }
+            // The dependency plan can carry last frame's object matrices.
+            // Start every sample from authored space, including static children.
+            authored.push(blend.object(object.old)?);
+        }
+        let mut objects = Vec::with_capacity(authored.len());
+        let mut samples = Vec::new();
+        let mut warnings = Vec::new();
+        for (i, frame) in frames.enumerate() {
+            let mut transforms = base.clone();
+            if i == 0 && cached.frame_bits == (frame as f32).to_bits() && cached.subframe_bits == 0 {
+                // frame_set at the current time keeps the current evaluated pose.
+                samples.push(transforms);
+                continue;
+            }
+            objects.clear();
+            objects.extend(authored.iter().cloned());
+            animation::sample_with_actions(blend, &mut objects, frame as f32, &mut warnings, Some(actions));
+            for object in &objects {
+                if let Some(transform) = transforms.get_mut(&key(object.old)) {
+                    *transform = world_transform(object);
+                    if matrix(*transform).determinant() == 0. {
+                        *transform = graph::IDENTITY;
+                        for i in 0..3 {
+                            transform[i * 4 + 3] = object.matrix_world[3][i];
+                        }
+                    }
+                }
+            }
+            samples.push(transforms);
+        }
+        Some((samples, warnings))
+    }
+
     pub(crate) fn actions_for_rev(
         &self,
         authored_rev: u64,
@@ -1167,6 +1236,7 @@ fn time_modifier(kind: &str) -> bool {
             | "MESH_CACHE"
             | "MESH_SEQUENCE_CACHE"
             | "NODES"
+            | "DISPLACE"
             | "OCEAN"
             | "WAVE"
             | "BUILD"
@@ -1535,19 +1605,23 @@ fn mesh_input_hash(
     hash_id_and_owned_data(&mut hasher, blend, mesh_old, &mut seen);
     let mut frame_sensitive = mesh_key_animated(blend, mesh_old);
     if let Some(owner) = owner {
-        hash_id_and_owned_data(&mut hasher, blend, owner.old, &mut seen);
-        let mut visited = HashSet::new();
-        dep_state_hash(
-            blend,
-            owner.old,
-            objects,
-            worlds,
-            skins,
-            poses,
-            &mut visited,
-            &mut seen,
-            &mut hasher,
-        );
+        eval::evaluated_geometry_cache::hash_active_shape(blend, owner, &mut hasher);
+        if skins.contains_key(&owner.old)
+            || !eval::evaluated_geometry_cache::hash_stack(blend, owner, &mut hasher)
+        {
+            let mut visited = HashSet::new();
+            dep_state_hash(
+                blend,
+                owner.old,
+                objects,
+                worlds,
+                skins,
+                poses,
+                &mut visited,
+                &mut seen,
+                &mut hasher,
+            );
+        }
         // Visibility changes decide whether the evaluator runs the stack at all.
         hasher.update(
             &[
@@ -2071,6 +2145,27 @@ fn attach_object_attributes(
         }
     }
     Ok(())
+}
+
+/// Whether relocating an already validated scene can change its evaluated data.
+/// Unknown modifier/constraint sources are conservative: their input may be on
+/// disk even when the file has no separate CacheFile or Image datablock.
+pub(crate) fn path_dependent(blend: &Blend<'_>) -> bool {
+    if ["LI", "IM", "VO", "VF", "SO", "CF", "MC", "NT"].into_iter().any(|code| blend.ids(code).next().is_some())
+        || rigid::has_world(source_scene(blend))
+        || blend.ids("OB").any(|object| {
+            object.ptr("constraints.first") != 0 || object.list("modifiers").any(|modifier| {
+                !matches!(modifier.ty(), "SubsurfModifierData" | "DecimateModifierData" | "EdgeSplitModifierData"
+                    | "MirrorModifierData" | "SmoothModifierData" | "SolidifyModifierData" | "TriangulateModifierData"
+                    | "WeightedNormalModifierData")
+            })
+        })
+    {
+        return true;
+    }
+    ["MA", "WO", "LA"].into_iter().flat_map(|code| blend.ids(code))
+        .filter_map(|owner| owner.follow("nodetree"))
+        .any(|tree| tree.list("nodes").any(|node| matches!(node.string("idname"), "ShaderNodeTexIES" | "ShaderNodeScript")))
 }
 
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
@@ -2597,7 +2692,7 @@ fn lower_impl(
                 }
             }
             let mut lowered = if let Some(result) = lowered_result {
-                result
+                Arc::unwrap_or_clone(result)
             } else {
                 // Reuse the original geometry when an unsupported stack
                 // cannot produce a complete result for this instance.
@@ -2642,13 +2737,14 @@ fn lower_impl(
                 && cage.positions == lowered.positions
                 && cage.weights.len() == lowered.positions.len()
             {
+                let cage = Arc::make_mut(cage);
                 weights.insert(
                     key(b"OB", owner.old),
                     (std::mem::take(&mut cage.vertex_groups), std::mem::take(&mut cage.weights)),
                 );
             }
             generated::project(&mut lowered, &axes);
-            let color_source = eval_cage.as_ref().unwrap_or(&mesh);
+            let color_source = eval_cage.as_deref().unwrap_or(&mesh);
             if !color_source.colors.is_empty() {
                 let default_color = blend.get(mesh.old).and_then(|raw| {
                     let render = raw.string("default_color_attribute");
@@ -3943,7 +4039,7 @@ fn evaluate_polygon_mesh_at(
         warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
         return None;
     }
-    eval_cage
+    eval_cage.map(Arc::unwrap_or_clone)
 }
 
 pub(crate) fn studio_settings(file: &Blend<'_>) -> Result<serde_json::Value> {

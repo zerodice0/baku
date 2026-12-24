@@ -5,7 +5,7 @@ use super::{
     scene,
 };
 use ba_blend::{rig::Armature, shape::ShapeKeys};
-use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_core::dom::{Handle, NativeEngine};
 use ba_protocol::CommandError;
 use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
 use glam::Mat4;
@@ -278,6 +278,7 @@ fn original_groups(
 /// Bind evaluation is private; untouched objects always use the current graph.
 pub(super) fn collect(
     engine: &NativeEngine,
+    objects: &scene::ObjectIndex,
     wanted: Option<&HashSet<String>>,
     apply_modifiers: bool,
     warnings: &mut Vec<String>,
@@ -308,7 +309,7 @@ pub(super) fn collect(
         if wanted.is_some_and(|wanted| !wanted.contains(&name)) {
             continue;
         }
-        let Ok(object) = engine.find(Kind::Object, &name) else {
+        let Some(object) = objects.get(&name) else {
             continue;
         };
         let Some(data) = engine
@@ -731,6 +732,15 @@ impl Deformations {
         };
         let first = to_frame(span.0)?;
         let last = to_frame(span.1)?;
+        if self.rigs.is_empty()
+            && self.meshes.values().all(|mesh| mesh.keys.is_none())
+            && !camera_fovs
+            && let Some((samples, diagnostics)) = engine.sample_export_transforms(first..=last)?
+        {
+            scene::append_warnings(warnings, diagnostics);
+            self.frames = Some((first, last));
+            return Ok(samples.into_iter().map(animation::Frame::transforms).collect());
+        }
         let checkpoint = engine.checkpoint();
         for rig in &mut self.rigs {
             rig.frames.clear();

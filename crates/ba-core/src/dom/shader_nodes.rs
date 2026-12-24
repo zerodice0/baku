@@ -540,6 +540,11 @@ impl NativeEngine {
         })
     }
 
+    /// Evaluated material IDs by name, with the same ordering as material_frame_id.
+    pub fn material_frame_ids(&self) -> Result<std::collections::HashMap<String, Id>> {
+        Ok(self.doc.evaluation()?.evaluated().material_ids())
+    }
+
     /// The material's id in the evaluated frame, where it is drawn.
     pub fn material_frame_id(&self, material: Handle) -> Result<Option<Id>> {
         let name = self.value(material)?.id_name().to_owned();

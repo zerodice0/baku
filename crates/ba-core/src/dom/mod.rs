@@ -1232,8 +1232,17 @@ impl NativeEngine {
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let raw = std::fs::read(path)?;
-        let doc = Document::parse_from(strip_fluid_trailer(&raw), path.to_owned(), None, true)?;
+        let mut raw = std::fs::read(path)?;
+        let stream_len = strip_fluid_trailer(&raw).len();
+        raw.truncate(stream_len);
+        let doc = if raw.starts_with(b"BLENDER") {
+            let mut blend = Blend::from_raw(raw)?;
+            blend.clean_file_paths();
+            ba_blend::linker::materialize_file_links(&mut blend, path)?;
+            Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?
+        } else {
+            Document::parse_from(&raw, path.to_owned(), None, true)?
+        };
         Ok(Self::from_document(doc))
     }
     pub fn open_at(path: impl AsRef<Path>, frame: Option<i32>) -> Result<Self> {
@@ -2169,11 +2178,15 @@ impl NativeEngine {
         // Relative textures and libraries follow the document. A location
         // that lacks them keeps the last evaluated graph, as a save-as does.
         if moved
-            && let Ok(mut doc) = Document::parse_from(
-                self.document().as_bytes(),
+            && crate::blend_bridge::path_dependent(self.document())
+            && let Ok(mut doc) = Document::parse_input(
+                None,
                 self.doc.path.clone(),
                 Some(&self.doc),
-                false,
+                Some(self.doc.file.namespace()),
+                Some(self.doc.file.document_id()),
+                None,
+                || Ok(self.doc.blend().clone_shared()),
             )
             && doc.graph.root() != self.snapshot().root()
         {

@@ -4,10 +4,10 @@
 //! only the one-ring, even at extraordinary vertices.
 use anyhow::{Result, ensure};
 use ba_blend::mesh::Mesh;
-use ba_geonodes_gpu::{Engine, Mesh as Cage};
+use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
 use glam::{Vec3, Vec4};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::{collections::{HashMap, VecDeque}, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct LimitTangents {
@@ -218,11 +218,113 @@ fn build_limit_tangents(positions: &[Vec4], mesh: &Cage) -> Option<LimitTangents
 #[derive(Default, Clone, Copy)]
 struct Ring {
     valence: u32,
-    neighbors: Vec3,
-    diagonal: Vec3,
-    boundary: Vec3,
+    boundary: [u32; 2],
     ends: u32,
     non_manifold: u32,
+}
+
+struct RingPlan {
+    refined: Arc<Topology>,
+    coarse: Option<Arc<Topology>>,
+    rings: Vec<Ring>,
+    pins: Vec<bool>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct RingPlans {
+    plans: VecDeque<RingPlan>,
+    bytes: usize,
+}
+
+thread_local! {
+    static RING_PLANS: RefCell<RingPlans> = RefCell::new(RingPlans::default());
+}
+
+impl RingPlan {
+    fn compile(mesh: &Cage, coarse: Option<&Cage>) -> Result<Self> {
+        let mut rings = vec![Ring::default(); mesh.vertex_count()];
+        let mut incidence = HashMap::new();
+        for face in mesh.topology.faces() {
+            ensure!(face.len() == 4, "invalid subdivision quad");
+            for i in 0..4 {
+                let a = face[i];
+                let b = face[(i + 1) % 4];
+                rings[a as usize].valence += 1;
+                let (count, balance) = incidence.entry(base_edge_key(a, b)).or_insert((0u32, 0i32));
+                *count += 1;
+                *balance += if a < b { 1 } else { -1 };
+            }
+        }
+        for ((a, b), (count, balance)) in incidence {
+            if count == 2 && balance == 0 {
+                continue;
+            }
+            for (v, w) in [(a, b), (b, a)] {
+                let ring = &mut rings[v as usize];
+                if ring.ends < 2 {
+                    ring.boundary[ring.ends as usize] = w;
+                }
+                ring.ends += 1;
+                ring.non_manifold += u32::from(count >= 2);
+            }
+        }
+        let pins = coarse.map(ba_geonodes_gpu::subdivision_junctions).transpose()?.unwrap_or_default();
+        let topology_bytes = |topology: &Topology| {
+            (topology.indices.capacity() + topology.face_offsets.capacity()) * size_of::<u32>()
+        };
+        let bytes = size_of::<Self>() + rings.capacity() * size_of::<Ring>() + pins.capacity()
+            + topology_bytes(&mesh.topology) + coarse.map_or(0, |cage| topology_bytes(&cage.topology));
+        Ok(Self {
+            refined: Arc::clone(&mesh.topology),
+            coarse: coarse.map(|cage| Arc::clone(&cage.topology)),
+            rings,
+            pins,
+            bytes,
+        })
+    }
+
+    fn project(&self, positions: &[Vec4], controls: Option<(&[Vec4], f32)>) -> Result<Vec<Vec4>> {
+        let mut sums = vec![[Vec3::ZERO; 2]; positions.len()];
+        for face in self.refined.faces() {
+            for i in 0..4 {
+                let r = &mut sums[face[i] as usize];
+                r[0] += positions[face[(i + 1) % 4] as usize].truncate();
+                r[1] += positions[face[(i + 2) % 4] as usize].truncate();
+            }
+        }
+        let mut result = Vec::with_capacity(positions.len());
+        for (index, ((p, r), [neighbors, diagonal])) in positions.iter().zip(&self.rings).zip(sums).enumerate() {
+            let p = p.truncate();
+            let n = r.valence as f32;
+            let point = match r.ends {
+                _ if self.pins.get(index) == Some(&true) => p,
+                0 if r.valence >= 3 => (p * (n * n) + 4. * neighbors + diagonal) / (n * (n + 5.)),
+                // A crease ending at an open edge is a pinned junction.
+                2 if r.non_manifold != 1 => {
+                    let mut boundary = Vec3::ZERO;
+                    for v in r.boundary {
+                        boundary += positions[v as usize].truncate();
+                    }
+                    let limit = (4. * p + boundary) / 6.;
+                    // A single-face corner's displacement from the cubic
+                    // limit shrinks by 1/4 per isolation step.
+                    if r.valence == 1
+                        && let Some((source, weight)) = controls
+                        && let Some(original) = source.get(index)
+                    {
+                        limit + (original.truncate() - limit) * weight
+                    } else {
+                        limit
+                    }
+                }
+                _ => p,
+            };
+            ensure!(point.is_finite(), "non-finite subdivision limit");
+            result.push(point.extend(1.));
+        }
+        Ok(result)
+    }
 }
 
 pub(super) fn project(
@@ -242,68 +344,35 @@ pub(super) fn project(
     {
         LIMIT_TANGENTS.with(|cell| *cell.borrow_mut() = Some(tangents));
     }
-    let mut rings = vec![Ring::default(); positions.len()];
-    let mut incidence = HashMap::new();
-    for face in mesh.topology.faces() {
-        ensure!(face.len() == 4, "invalid subdivision quad");
-        for i in 0..4 {
-            let a = face[i];
-            let b = face[(i + 1) % 4];
-            let r = &mut rings[a as usize];
-            r.valence += 1;
-            r.neighbors += positions[b as usize].truncate();
-            r.diagonal += positions[face[(i + 2) % 4] as usize].truncate();
-            let (count, balance) = incidence.entry(base_edge_key(a, b)).or_insert((0u32, 0i32));
-            *count += 1;
-            *balance += if a < b { 1 } else { -1 };
+    let coarse = corners.map(|(cage, _, _)| cage);
+    let controls = match corners {
+        Some((coarse, _, quality)) => Some((coarse.positions.cpu()?, 0.25f32.powi(quality as i32))),
+        None => None,
+    };
+    let result = RING_PLANS.with_borrow_mut(|cache| {
+        const BUDGET: usize = 16 * 1024 * 1024;
+        if let Some(i) = cache.plans.iter().position(|plan| {
+            plan.rings.len() == positions.len()
+                && plan.refined == mesh.topology
+                && plan.coarse.as_ref() == coarse.map(|cage| &cage.topology)
+                && plan.pins.len() == coarse.map_or(0, Cage::vertex_count)
+        }) {
+            let plan = cache.plans.remove(i).unwrap();
+            let result = plan.project(positions, controls);
+            cache.plans.push_front(plan);
+            return result;
         }
-    }
-    for ((a, b), (count, balance)) in incidence {
-        if count == 2 && balance == 0 {
-            continue;
-        }
-        for (v, w) in [(a, b), (b, a)] {
-            rings[v as usize].ends += 1;
-            rings[v as usize].non_manifold += u32::from(count >= 2);
-            rings[v as usize].boundary += positions[w as usize].truncate();
-        }
-    }
-    let mut result = Vec::with_capacity(positions.len());
-    let mut controls = None;
-    let mut pins = Vec::new();
-    if let Some((coarse, _, quality)) = corners {
-        pins = ba_geonodes_gpu::subdivision_junctions(coarse)?;
-        controls = Some((coarse.positions.cpu()?, 0.25f32.powi(quality as i32)));
-    }
-    for (index, (p, r)) in positions.iter().zip(rings).enumerate() {
-        let p = p.truncate();
-        let n = r.valence as f32;
-        let point = match r.ends {
-            _ if pins.get(index) == Some(&true) => p,
-            0 if r.valence >= 3 => (p * (n * n) + 4. * r.neighbors + r.diagonal) / (n * (n + 5.)),
-            // A crease ending at an open edge is a pinned junction,
-            // not a smooth two-sided boundary.
-            2 if r.non_manifold != 1 => {
-                let limit = (4. * p + r.boundary) / 6.;
-                // OpenSubdiv terminates a single-face boundary corner at
-                // the requested isolation depth. Its displacement from the
-                // cubic limit shrinks by 1/4 per step, independent of the
-                // output sampling resolution. Other boundary points are
-                // ordinary limit samples.
-                if r.valence == 1
-                    && let Some((source, weight)) = controls
-                    && let Some(original) = source.get(index)
-                {
-                    limit + (original.truncate() - limit) * weight
-                } else {
-                    limit
-                }
+        let plan = RingPlan::compile(mesh, coarse)?;
+        let result = plan.project(positions, controls);
+        if plan.bytes <= BUDGET {
+            while cache.plans.len() >= 16 || cache.bytes + plan.bytes > BUDGET {
+                cache.bytes -= cache.plans.pop_back().unwrap().bytes;
             }
-            _ => p,
-        };
-        ensure!(point.is_finite(), "non-finite subdivision limit");
-        result.push(point.extend(1.));
-    }
+            cache.bytes += plan.bytes;
+            cache.plans.push_front(plan);
+        }
+        result
+    })?;
     *mesh = mesh.with_positions(engine, engine.upload_owned(result)?)?;
     Ok(())
 }

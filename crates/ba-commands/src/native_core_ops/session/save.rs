@@ -73,7 +73,7 @@ pub(super) fn handle_save(
         let _ = ctx.engine.transaction(|scratch| -> Result<(), ShimError> {
             let res = scratch
                 .remap_relative_paths(&from, &to)
-                .and_then(|_| encode_scene(scratch, compress).map(Cow::into_owned))
+                .and_then(|_| encode_scene(scratch, compress))
                 .and_then(|stream| write_file(&dest, &stream))
                 .map_err(shim);
             copy_bytes = Some(res);
@@ -122,7 +122,11 @@ pub(super) fn handle_save(
 /// The scene as a save writes it: without the datablocks nothing uses, which stay in the
 /// session.
 fn encode_scene(engine: &NativeEngine, compress: bool) -> Result<Cow<'_, [u8]>, ShimError> {
-    let stream = unused::written_stream(engine.document());
+    let authored = engine.document();
+    let stream = unused::written_stream(authored);
+    if !compress && authored.ids("LI").next().is_none() && authored.linked_ids().next().is_none() {
+        return Ok(stream);
+    }
     let parsed;
     let file = if matches!(stream, Cow::Borrowed(_)) {
         engine.document()

@@ -3,8 +3,9 @@
 //! for closed manifold cages with `levels <= quality`.
 #![allow(clippy::needless_range_loop)]
 use anyhow::Result;
-use ba_geonodes_gpu::{Engine, Mesh as Cage};
+use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
 use glam::Vec4;
+use std::{cell::RefCell, collections::VecDeque, mem::size_of, sync::Arc};
 
 #[derive(Clone, Default)]
 struct Stencil {
@@ -30,6 +31,10 @@ impl Stencil {
         }
     }
 
+    fn heap_bytes(&self) -> usize {
+        self.ids.capacity() * size_of::<u32>() + self.w.capacity() * size_of::<f32>()
+    }
+
     fn eval(&self, coarse: &[Vec4]) -> [f32; 3] {
         let (mut x, mut y, mut z) = (0.0f32, 0.0f32, 0.0f32);
         for (&id, &wi) in self.ids.iter().zip(&self.w) {
@@ -51,7 +56,6 @@ struct Level {
     vert_faces: Vec<Vec<u32>>,
     vert_edges: Vec<Vec<u32>>,
     stencils: Vec<Stencil>,
-    pos: Vec<[f32; 3]>,
     child_face_offsets: Vec<usize>,
 }
 
@@ -64,8 +68,8 @@ impl Level {
     }
 }
 
-fn build_level0(coarse: &[Vec4], cage: &Cage) -> Option<Level> {
-    let nv = coarse.len();
+fn build_level0(cage: &Cage) -> Option<Level> {
+    let nv = cage.vertex_count();
     if nv == 0 {
         return None;
     }
@@ -139,14 +143,9 @@ fn build_level0(coarse: &[Vec4], cage: &Cage) -> Option<Level> {
         }
     }
 
-    let mut stencils = Vec::with_capacity(nv);
-    let mut pos = Vec::with_capacity(nv);
-    for (v, p) in coarse.iter().enumerate() {
-        let mut st = Stencil::default();
-        st.add_atom(v as u32, 1.0);
-        stencils.push(st);
-        pos.push([p.x, p.y, p.z]);
-    }
+    let stencils = (0..nv)
+        .map(|v| Stencil { ids: vec![v as u32], w: vec![1.0] })
+        .collect();
     let lvl = Level {
         nv,
         faces,
@@ -156,7 +155,6 @@ fn build_level0(coarse: &[Vec4], cage: &Cage) -> Option<Level> {
         vert_faces,
         vert_edges,
         stencils,
-        pos,
         child_face_offsets,
     };
     // Verify every vertex has a valid single closed oriented 1-ring.
@@ -206,7 +204,7 @@ fn order_interior_ring(lvl: &Level, v: u32) -> Option<(Vec<u32>, Vec<u32>)> {
     (f == start_f).then_some((ring_edges, ring_faces))
 }
 
-fn subdivide_uniform(parent: &Level, coarse: &[Vec4]) -> Option<Level> {
+fn subdivide_uniform(parent: &Level) -> Option<Level> {
     let v_num = parent.nv;
     let f_num = parent.faces.len();
     let e_num = parent.edges.len();
@@ -258,7 +256,6 @@ fn subdivide_uniform(parent: &Level, coarse: &[Vec4]) -> Option<Level> {
     stencils.extend(vp_st);
     stencils.extend(fp_st);
     stencils.extend(ep_st);
-    let pos: Vec<[f32; 3]> = stencils.iter().map(|s| s.eval(coarse)).collect();
 
     let f_off = &parent.child_face_offsets;
     let total_c_faces = *f_off.last()?;
@@ -409,7 +406,6 @@ fn subdivide_uniform(parent: &Level, coarse: &[Vec4]) -> Option<Level> {
         vert_faces: c_vert_faces,
         vert_edges: c_vert_edges,
         stencils,
-        pos,
         child_face_offsets,
     })
 }
@@ -486,52 +482,138 @@ fn gather_regular_16(lvl: &Level, qf: usize) -> Option<[usize; 16]> {
     Some(cv)
 }
 
-fn eval_corner_limit(lvl: &Level, qf: usize, corner: usize, coarse: &[Vec4]) -> Option<[f32; 3]> {
-    let qfv = lvl.faces.get(qf)?;
-    if qfv.len() != 4 {
-        return None;
-    }
-    let vc = *qfv.get(corner)?;
-    let nf = lvl.vert_faces.get(vc as usize)?.len();
-    let n = nf as f32;
-    let denom = n * (n + 5.0);
-    let wv = (n * n) / denom;
-    let we = 4.0 / denom;
-    let wd = 1.0 / denom;
-    let mut st = Stencil::default();
-    st.add(&lvl.stencils[vc as usize], wv);
-    let mut f = qf;
-    for _ in 0..nf {
-        let fv = lvl.faces.get(f)?;
-        if fv.len() != 4 {
+// At a dyadic sample, each step after the output level stays at the same
+// corner of a child quad. Once that child is irregular, only its center
+// corner can be extraordinary; a regular B-spline patch never takes over.
+// Further isolation therefore needs just that vertex's one-ring. Keep the
+// parent face/edge operand order: flattening the subdivision arithmetic or
+// rotating these rings changes the last bits of the OpenSubdiv result.
+fn corner_stencil(lvl: &Level, qf: usize, corner: usize, steps: usize) -> Option<Stencil> {
+    let vc = *lvl.faces.get(qf)?.get(corner)?;
+    let (edges, faces) = order_interior_ring(lvl, vc)?;
+    let start = faces.iter().position(|&f| f as usize == qf)?;
+    let n = faces.len();
+    let nf = n as f32;
+    let mut center = lvl.stencils[vc as usize].clone();
+    let mut rings = Vec::with_capacity(n);
+    for (i, (&f, &e)) in faces.iter().zip(&edges).enumerate() {
+        let face = &lvl.faces[f as usize];
+        let k = face.iter().position(|&v| v == vc)?;
+        if face.len() != 4 {
             return None;
         }
-        let k = fv.iter().position(|&x| x == vc)?;
-        let e_next = fv[(k + 1) % 4];
-        let diag = fv[(k + 2) % 4];
-        st.add(&lvl.stencils[e_next as usize], we);
-        st.add(&lvl.stencils[diag as usize], wd);
-        let e_in = lvl.face_edges[f][(k + 3) % 4] as usize;
-        let ef = &lvl.edge_faces[e_in];
-        f = if ef[0] as usize == f {
-            ef[1] as usize
-        } else {
-            ef[0] as usize
-        };
+        let before = faces[(i + n - 1) % n];
+        let first_face = lvl.edge_faces[e as usize][0];
+        let first = if first_face == f { i } else if first_face == before { (i + n - 1) % n } else { return None };
+        rings.push((
+            lvl.stencils[face[(k + 1) % 4] as usize].clone(),
+            lvl.stencils[face[(k + 2) % 4] as usize].clone(),
+            k,
+            first,
+            lvl.edges[e as usize][0] == vc,
+        ));
     }
-    Some(st.eval(coarse))
+
+    let inv_n2 = 1.0 / (nf * nf);
+    for step in 0..steps {
+        let fpoints: Vec<_> = rings.iter().enumerate().map(|(i, (edge, diagonal, k, _, _))| {
+            let mut row = Stencil::default();
+            let quad = [&center, edge, diagonal, &rings[(i + 1) % n].0];
+            for j in 0..4 {
+                row.add(quad[(j + 4 - k) % 4], 0.25);
+            }
+            row
+        }).collect();
+        let mut vpoint = Stencil::default();
+        for fp in &fpoints {
+            vpoint.add(fp, inv_n2);
+        }
+        let mut epoints = Vec::with_capacity(n);
+        for (i, (edge, _, _, first, center_first)) in rings.iter().enumerate() {
+            vpoint.add(edge, inv_n2);
+            let mut ep = Stencil::default();
+            let ends = if step == 0 && *center_first { [&center, edge] } else { [edge, &center] };
+            ep.add(ends[0], 0.25);
+            ep.add(ends[1], 0.25);
+            ep.add(&fpoints[*first], 0.25);
+            ep.add(&fpoints[if *first == i { (i + n - 1) % n } else { i }], 0.25);
+            epoints.push(ep);
+        }
+        vpoint.add(&center, (nf - 2.0) / nf);
+        center = vpoint;
+        for ((ring, ep), fp) in rings.iter_mut().zip(epoints).zip(fpoints) {
+            ring.0 = ep;
+            ring.1 = fp;
+        }
+    }
+
+    let denom = nf * (nf + 5.0);
+    let mut st = Stencil::default();
+    st.add(&center, (nf * nf) / denom);
+    for (edge, diag, ..) in rings.iter().cycle().skip(start).take(n) {
+        st.add(edge, 4.0 / denom);
+        st.add(diag, 1.0 / denom);
+    }
+    Some(st)
 }
 
-fn eval_adaptive_point(
+type Patch = [(u32, f32); 16];
+
+enum Sample {
+    Limit(Stencil),
+    Regular(Box<Patch>),
+}
+
+#[derive(Default)]
+struct Plan {
+    controls: Vec<Stencil>,
+    samples: Vec<Option<Sample>>,
+}
+
+impl Plan {
+    fn heap_bytes(&self) -> usize {
+        self.controls.capacity() * size_of::<Stencil>()
+            + self.controls.iter().map(Stencil::heap_bytes).sum::<usize>()
+            + self.samples.capacity() * size_of::<Option<Sample>>()
+            + self.samples.iter().flatten().map(|sample| match sample {
+                Sample::Limit(row) => row.heap_bytes(),
+                Sample::Regular(_) => size_of::<Patch>(),
+            }).sum::<usize>()
+    }
+
+    fn project(&self, coarse: &[Vec4]) -> Option<Vec<Vec4>> {
+        let controls: Vec<_> = self.controls.iter().map(|stencil| stencil.eval(coarse)).collect();
+        self.samples.iter().map(|sample| {
+            let p = match sample.as_ref()? {
+                Sample::Limit(stencil) => stencil.eval(coarse),
+                Sample::Regular(patch) => {
+                    let mut p = [0.0f32; 3];
+                    for &(control, w) in patch.as_ref() {
+                        let pt = controls[control as usize];
+                        p[0] += pt[0] * w;
+                        p[1] += pt[1] * w;
+                        p[2] += pt[2] * w;
+                    }
+                    p
+                }
+            };
+            let p = Vec4::new(p[0], p[1], p[2], 1.0);
+            p.is_finite().then_some(p)
+        }).collect()
+    }
+}
+
+fn compile_point(
     lvls: &[Level],
+    control_ids: &mut [Vec<u32>],
+    controls: &mut Vec<Stencil>,
     quality: usize,
     mut d: usize,
     mut qf: usize,
     mut s: f32,
     mut t: f32,
-    coarse: &[Vec4],
-) -> Option<[f32; 3]> {
-    while d < quality {
+) -> Option<Sample> {
+    while d + 1 < lvls.len() {
         let fv = lvls.get(d)?.faces.get(qf)?;
         let reg = fv.len() == 4
             && fv.iter().all(|&x| lvls[d].vert_is_regular(x))
@@ -555,17 +637,19 @@ fn eval_adaptive_point(
         let cv16 = gather_regular_16(&lvls[d], qf)?;
         let ws = eval_bspline_1d(s);
         let wt = eval_bspline_1d(t);
-        let mut p = [0.0f32; 3];
+        let mut patch = Box::new([(0, 0.0); 16]);
         for r in 0..4 {
             for c in 0..4 {
-                let w = ws[c] * wt[r];
-                let pt = lvls[d].pos[cv16[r * 4 + c]];
-                p[0] += pt[0] * w;
-                p[1] += pt[1] * w;
-                p[2] += pt[2] * w;
+                let v = cv16[r * 4 + c];
+                let id = &mut control_ids[d][v];
+                if *id == u32::MAX {
+                    *id = u32::try_from(controls.len()).ok()?;
+                    controls.push(lvls[d].stencils[v].clone());
+                }
+                patch[r * 4 + c] = (*id, ws[c] * wt[r]);
             }
         }
-        Some(p)
+        Some(Sample::Regular(patch))
     } else if (s == 0.0 || s == 1.0) && (t == 0.0 || t == 1.0) {
         let corner = match (s == 1.0, t == 1.0) {
             (false, false) => 0,
@@ -573,7 +657,12 @@ fn eval_adaptive_point(
             (true, true) => 2,
             (false, true) => 3,
         };
-        eval_corner_limit(&lvls[d], qf, corner, coarse)
+        // A regular sampled corner of an irregular face becomes a regular
+        // patch after at most one further refinement of a quad level.
+        if d < quality && lvls[d].vert_is_regular(fv[corner]) {
+            return None;
+        }
+        corner_stencil(&lvls[d], qf, corner, quality - d).map(Sample::Limit)
     } else {
         None
     }
@@ -588,59 +677,39 @@ fn corner_offset(corner: u32) -> (u32, u32) {
     }
 }
 
-pub(super) fn try_project(
-    engine: &Engine,
-    coarse_cage: &Cage,
-    mesh: &mut Cage,
-    levels: u32,
-    quality: u32,
-) -> Result<bool> {
-    if levels == 0 || levels > quality {
-        return Ok(false);
-    }
-    let Some(_) = 4usize
-        .checked_pow(quality)
-        .and_then(|f| coarse_cage.topology.indices.len().checked_mul(f))
-    else {
-        return Ok(false);
-    };
-    let coarse_pos = coarse_cage.positions.cpu()?;
-    let Some(l0) = build_level0(coarse_pos, coarse_cage) else {
-        return Ok(false);
-    };
+fn compile(coarse: &Cage, mesh: &Cage, levels: u32, quality: u32, max_depth: usize) -> Option<Plan> {
+    // Preserve the original dimension and overflow limits.
+    4usize.checked_pow(quality)?.checked_mul(coarse.topology.indices.len())?;
+    let l0 = build_level0(coarse)?;
     let has_non_quad = l0.faces.iter().any(|f| f.len() != 4);
     let q = quality as usize + usize::from(has_non_quad);
-    let mut lvls = Vec::with_capacity(q + 1);
+    let depth = q.min(max_depth);
+    let mut lvls = Vec::with_capacity(depth + 1);
     lvls.push(l0);
-    for d in 0..q {
-        let Some(next_lvl) = subdivide_uniform(&lvls[d], coarse_pos) else {
-            return Ok(false);
-        };
-        lvls.push(next_lvl);
+    for d in 0..depth {
+        lvls.push(subdivide_uniform(&lvls[d])?);
     }
-
     let vcount = mesh.vertex_count();
-    let per_corner = 4usize.pow(levels - 1);
+    let per_corner = 4usize.checked_pow(levels - 1)?;
     let (quads, tail) = mesh.topology.indices.as_chunks::<4>();
     if !tail.is_empty()
-        || coarse_cage.topology.indices.len().checked_mul(per_corner) != Some(quads.len())
+        || coarse.topology.indices.len().checked_mul(per_corner) != Some(quads.len())
     {
-        return Ok(false);
+        return None;
     }
-    let max = 1u32 << levels;
+    let max = 1u32.checked_shl(levels)?;
     let half = max / 2;
     let inv_max = 1.0f32 / max as f32;
     let inv_half = if half > 0 { 1.0f32 / half as f32 } else { 1.0 };
 
-    let mut seen = vec![false; vcount];
-    let mut out = vec![Vec4::ZERO; vcount];
+    let mut controls = Vec::new();
+    let mut control_ids: Vec<_> = lvls.iter().map(|lvl| vec![u32::MAX; lvl.nv]).collect();
+    let mut samples: Vec<Option<Sample>> = (0..vcount).map(|_| None).collect();
     let mut blocks = quads.chunks_exact(per_corner);
     for (fi, face) in lvls[0].faces.iter().enumerate() {
         let is_quad = face.len() == 4;
         for loop_index in 0..face.len() {
-            let Some(block) = blocks.next() else {
-                return Ok(false);
-            };
+            let block = blocks.next()?;
             for (ordinal, quad) in block.iter().enumerate() {
                 let (patch, mut start, mut x, mut y) = if is_quad {
                     let corner = loop_index as u32;
@@ -658,54 +727,141 @@ pub(super) fn try_project(
                 }
                 for (pos, &vid) in quad.iter().enumerate() {
                     let vi = vid as usize;
-                    if vi >= vcount {
-                        return Ok(false);
-                    }
-                    if seen[vi] {
+                    let sample = samples.get_mut(vi)?;
+                    if sample.is_some() {
                         continue;
                     }
                     let (dx, dy) = corner_offset((start + pos as u32) & 3);
                     let (ix, iy) = (x + dx, y + dy);
-                    let pt = if is_quad {
-                        eval_adaptive_point(
-                            &lvls,
-                            q,
-                            0,
-                            fi,
-                            ix as f32 * inv_max,
-                            iy as f32 * inv_max,
-                            coarse_pos,
-                        )
+                    let (d, face, scale) = if is_quad {
+                        (0, fi, inv_max)
                     } else {
-                        if levels < 1 {
-                            return Ok(false);
-                        }
-                        let qf1 = lvls[0].child_face_offsets[fi] + patch;
-                        eval_adaptive_point(
-                            &lvls,
-                            q,
-                            1,
-                            qf1,
-                            ix as f32 * inv_half,
-                            iy as f32 * inv_half,
-                            coarse_pos,
-                        )
+                        (1, lvls[0].child_face_offsets[fi] + patch, inv_half)
                     };
-                    let Some(p) = pt else {
-                        return Ok(false);
-                    };
-                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-                        return Ok(false);
-                    }
-                    seen[vi] = true;
-                    out[vi] = Vec4::new(p[0], p[1], p[2], 1.0);
+                    *sample = Some(compile_point(&lvls, &mut control_ids, &mut controls,
+                        q, d, face, ix as f32 * scale, iy as f32 * scale)?);
                 }
             }
         }
     }
-    if seen.contains(&false) {
+    samples.iter().all(Option::is_some).then_some(Plan { controls, samples })
+}
+
+struct CachedPlan {
+    coarse: Arc<Topology>,
+    refined: Arc<Topology>,
+    dimensions: (usize, usize, u32, u32),
+    plan: Option<Plan>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Plans {
+    entries: VecDeque<CachedPlan>,
+    bytes: usize,
+}
+
+thread_local! {
+    static PLANS: RefCell<Plans> = RefCell::new(Plans::default());
+}
+
+pub(super) fn try_project(
+    engine: &Engine,
+    coarse: &Cage,
+    mesh: &mut Cage,
+    levels: u32,
+    quality: u32,
+) -> Result<bool> {
+    if levels == 0 || levels > quality {
         return Ok(false);
     }
+    let dimensions = (coarse.vertex_count(), mesh.vertex_count(), levels, quality);
+    let coarse_pos = coarse.positions.cpu()?;
+    let out = PLANS.with_borrow_mut(|cache| {
+        const BUDGET: usize = 32 * 1024 * 1024;
+        const ENTRIES: usize = 16;
+        if let Some(i) = cache.entries.iter().position(|entry| {
+            entry.dimensions == dimensions
+                && entry.coarse == coarse.topology
+                && entry.refined == mesh.topology
+        }) {
+            let entry = cache.entries.remove(i).unwrap();
+            let out = entry.plan.as_ref().and_then(|plan| plan.project(coarse_pos));
+            cache.entries.push_front(entry);
+            return out;
+        }
+        let plan = compile(coarse, mesh, levels, quality, levels as usize + 1);
+        let out = plan.as_ref().and_then(|plan| plan.project(coarse_pos));
+        let topology_bytes = |topo: &Topology| {
+            (topo.indices.capacity() + topo.face_offsets.capacity()) * size_of::<u32>()
+        };
+        let bytes = size_of::<CachedPlan>() + topology_bytes(&coarse.topology)
+            + topology_bytes(&mesh.topology) + plan.as_ref().map_or(0, Plan::heap_bytes);
+        if bytes <= BUDGET {
+            while cache.entries.len() == ENTRIES || cache.bytes + bytes > BUDGET {
+                cache.bytes -= cache.entries.pop_back().unwrap().bytes;
+            }
+            cache.bytes += bytes;
+            cache.entries.push_front(CachedPlan {
+                coarse: Arc::clone(&coarse.topology),
+                refined: Arc::clone(&mesh.topology),
+                dimensions,
+                plan,
+                bytes,
+            });
+        }
+        out
+    });
+    let Some(out) = out else {
+        return Ok(false);
+    };
     *mesh = mesh.with_positions(engine, engine.upload_owned(out)?)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_isolation_preserves_uniform_rounding() -> Result<()> {
+        let engine = Engine::cpu();
+        let cases: &[&[&[u32]]] = &[
+            &[
+                &[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4],
+                &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7],
+            ],
+            &[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]],
+        ];
+        for &faces in cases {
+            let mut topology = Topology::default();
+            for &face in faces {
+                topology.push(face);
+            }
+            let vertices = topology.indices.iter().max().copied().unwrap() as usize + 1;
+            let positions: Vec<_> = (0..vertices).map(|i| {
+                let x = i as f32 + 0.1;
+                Vec4::new(x.sin(), (x * 3.141).cos(), (x * 2.37).sin(), 1.0)
+            }).collect();
+            let coarse = Cage::from_parts(
+                &engine,
+                engine.upload(&positions)?,
+                engine.upload(&[])?,
+                topology,
+                engine.upload(&vec![0; faces.len()])?,
+                engine.upload(&vec![1; faces.len()])?,
+            )?;
+            for levels in [1, 2] {
+                let refined = ba_geonodes_gpu::Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
+                    levels, simple: false,
+                }).apply(&engine, &coarse)?;
+                let uniform = compile(&coarse, &refined, levels, 3, usize::MAX).unwrap();
+                let sparse = compile(&coarse, &refined, levels, 3, levels as usize + 1).unwrap();
+                let bits = |plan: Plan| plan.project(&positions).unwrap().into_iter()
+                    .map(|p| p.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+                assert_eq!(bits(sparse), bits(uniform), "level {levels}, {vertices} vertices");
+            }
+        }
+        Ok(())
+    }
 }

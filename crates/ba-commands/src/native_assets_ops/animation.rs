@@ -1,7 +1,7 @@
 //! glTF skin nodes and sampled channels. Mesh positions are already in world
 //! space, so their nodes are either identity skins or relative object motion.
 use super::{deform::Deformations, gltf};
-use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_core::dom::{Handle, NativeEngine};
 use ba_protocol::CommandError;
 use ba_scene_graph::Id;
 use glam::{DMat4, DQuat, DVec3, Mat4};
@@ -17,6 +17,10 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub(super) fn transforms(transforms: HashMap<Id, Affine>) -> Self {
+        Self { transforms, camera_fovs: HashMap::new() }
+    }
+
     pub(super) fn capture(engine: &NativeEngine, camera_fovs: bool) -> Self {
         let snapshot = engine.snapshot();
         let transforms = ba_core::scene::entities(&snapshot)
@@ -480,6 +484,7 @@ struct NlaTake {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_nla(
     engine: &mut NativeEngine,
+    objects: &super::scene::ObjectIndex,
     json: &mut Value,
     bin: &mut Vec<u8>,
     deform: &mut Deformations,
@@ -499,10 +504,10 @@ pub(super) fn write_nla(
     let names: Vec<_> = writer.json["nodes"].as_array().into_iter().flatten().take(node_ids.len())
         .filter_map(|node| node["name"].as_str()).collect();
     for name in names.into_iter().chain(deform.rigs.iter().map(|rig| rig.name.as_str())) {
-        let Ok(object) = engine.find(Kind::Object, name) else { continue };
+        let Some(object) = objects.get(name) else { continue };
         let data = engine.ptr(object, "data").ok().flatten();
         let shape = data.and_then(|data| engine.ptr(data, "key").ok().flatten());
-        let optic = data.filter(|&data| camera_fovs && engine.kind(data).ok() == Some(Kind::Camera));
+        let optic = data.filter(|&data| camera_fovs && engine.kind(data).ok() == Some(ba_core::dom::Kind::Camera));
         for owner in [Some(object), shape, optic].into_iter().flatten() {
             if !seen.insert(owner) || engine.value(owner)?.ptr("adt") == 0 {
                 continue;
