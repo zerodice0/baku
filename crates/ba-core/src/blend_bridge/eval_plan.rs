@@ -371,6 +371,10 @@ impl DependencyPlan {
             }
         }
 
+        let patched_objects: HashSet<_> = adt_owners.iter()
+            .filter_map(|&(kind, owner)| (kind == *b"OB").then_some(owner))
+            .collect();
+
         // Check global features that require full `lower_impl`.
         let has_motion_blur = source.is_some_and(|sc| {
             sc.field("r")
@@ -468,7 +472,10 @@ impl DependencyPlan {
                 if o.modifiers.iter().any(|m| time_modifier(&m.kind)) {
                     dyn_geom_obs.insert(o.old);
                 }
-                if ob_has_adt && !o.modifiers.is_empty() {
+                if !o.modifiers.is_empty()
+                    && (patched_objects.contains(&o.old)
+                        || (ob_has_adt && !super::eval::evaluated_geometry_cache::object_local(blend, o)))
+                {
                     dyn_geom_obs.insert(o.old);
                 }
                 let mt = all_modifier_targets(blend, o);
@@ -486,8 +493,13 @@ impl DependencyPlan {
                 if let Some(&(parent, partype)) = parent_info.get(&o.old) {
                     let parent_moves = dyn_xform_obs.contains(&parent)
                         || (matches!(partype, 5 | 6) && dyn_geom_obs.contains(&parent));
-                    if parent_moves && dyn_xform_obs.insert(o.old) {
-                        changed = true;
+                    if parent_moves {
+                        changed |= dyn_xform_obs.insert(o.old);
+                        if !o.modifiers.is_empty()
+                            && !super::eval::evaluated_geometry_cache::object_local(blend, o)
+                        {
+                            changed |= dyn_geom_obs.insert(o.old);
+                        }
                     }
                 }
                 // Constraint target propagation.

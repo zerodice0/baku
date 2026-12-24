@@ -11,6 +11,8 @@ mod bm_bevel;
 mod boolean;
 #[path = "cache_geometry.rs"]
 pub(super) mod cache_geometry;
+#[path = "evaluated_geometry_cache.rs"]
+pub(super) mod evaluated_geometry_cache;
 #[path = "cap_geometry.rs"]
 pub(super) mod cap_geometry;
 #[path = "cast_geometry.rs"]
@@ -1105,18 +1107,32 @@ pub(super) fn lower_in_with_cage_warnings(
     evaluated_cage: Option<&mut Option<Mesh>>,
     warnings: &mut Vec<String>,
 ) -> Result<RenderMesh> {
-    lower_in_with_cage_impl(
-        file,
-        mesh,
-        object,
-        slots,
-        skin,
-        remaining,
-        nodes,
-        evaluated_cage,
-        warnings,
-        true,
-    )
+    if let Some(cage_out) = evaluated_cage {
+        let key = if skin.is_none() {
+            evaluated_geometry_cache::key(file, mesh, object, slots)
+        } else {
+            None
+        };
+        if let Some(key) = key
+            && let Some(hit) = evaluated_geometry_cache::get(key, remaining)
+        {
+            *cage_out = Some(hit.1);
+            return Ok(hit.0);
+        }
+        let initial_budget = *remaining;
+        let initial_warnings = warnings.len();
+        let result = lower_in_with_cage_impl(
+            file, mesh, object, slots, skin, remaining, nodes, Some(cage_out), warnings, true,
+        )?;
+        if let Some(key) = key
+            && let Some(cage) = cage_out
+            && warnings.len() == initial_warnings
+        {
+            evaluated_geometry_cache::insert(key, &result, cage, initial_budget - *remaining);
+        }
+        return Ok(result);
+    }
+    lower_in_with_cage_impl(file, mesh, object, slots, skin, remaining, nodes, None, warnings, true)
 }
 
 /// Whether an armature modifier leaves every vertex where it is: it has no armature, or no bone

@@ -787,6 +787,26 @@ impl NativeEngine {
         blend_bridge::shapes::coefficients(file, key, keys, frame, warnings).map_err(ShimError::from)
     }
 
+    /// A private transform-only export sample, when the dependency plan
+    /// proves that the authored frame need not be changed.
+    pub fn sample_export_transforms(
+        &self,
+        frames: std::ops::RangeInclusive<i32>,
+    ) -> Result<Option<(Vec<HashMap<Id, ba_scene_graph::Affine>>, Vec<String>)>> {
+        if !(-1_048_574..=1_048_574).contains(frames.start())
+            || !(-1_048_574..=1_048_574).contains(frames.end())
+        {
+            return Err(ShimError::range("frame outside scene limits"));
+        }
+        if self.is_dirty() || !self.doc.pending_writes.is_empty()
+            || super::frame_data::has_bindings(self.document())
+        {
+            return Ok(None);
+        }
+        self.writable(self.active_scene()?)?;
+        Ok(self.doc.eval_cache.export_transforms(self.document(), self.doc.plan_rev, frames))
+    }
+
     /// Evaluate the current document at the current frame without publishing
     /// it into the engine's store.
     pub fn evaluate_current(&self) -> Result<Snapshot> {
@@ -1621,6 +1641,138 @@ impl NativeEngine {
 mod tests {
     use super::*;
     use crate::dom::ResetSpec;
+
+    #[test]
+    fn transform_export_samples_match_frame_evaluation_with_subsurf() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        for (frame, x) in [(1., 0.), (3., 2.)] {
+            engine.set_vec(cube, "location", &[x, 0., 0.])?;
+            engine.keyframe_insert(cube, "location", -1, Some(frame))?;
+        }
+        engine.frame_set(2)?;
+        engine.depsgraph_update()?;
+        let before = engine.exact_save().to_vec();
+        let (samples, warnings) = engine.sample_export_transforms(1..=3)?.expect("transform-only scene");
+        assert!(warnings.is_empty());
+        assert_eq!(engine.exact_save(), before);
+        for (frame, transforms) in (1..=3).zip(samples) {
+            engine.frame_set(frame)?;
+            for entity in crate::scene::entities(&engine.snapshot()) {
+                assert_eq!(transforms[&entity.id], entity.transform, "frame {frame}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_cache_tracks_mesh_settings_shape_driver_and_target() -> Result<()> {
+        use crate::dom::{Kind, mesh::MeshGeometry};
+        use serde_json::json;
+
+        let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let positions = |engine: &NativeEngine, object| -> Result<Vec<[f32; 3]>> {
+            Ok(engine.evaluated_polygon_mesh(object, &mut Vec::new())?.unwrap().positions)
+        };
+        let subdivision = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        engine.set_json(subdivision, "levels", json!(1))?;
+        let moved = positions(&engine, cube)?;
+        engine.set_vec(cube, "location", &[1., 2., 3.])?;
+        assert_eq!(positions(&engine, cube)?, moved);
+        engine.set_json(subdivision, "levels", json!(2))?;
+        let detailed = positions(&engine, cube)?;
+        assert!(detailed.len() > moved.len());
+
+        let data = engine.ptr(cube, "data")?.unwrap();
+        let shared = engine.create_object("Shared", Some(data))?;
+        let modifier = engine.create_modifier(shared, "SUBSURF", "Sub")?;
+        engine.set_json(modifier, "levels", json!(1))?;
+        assert_eq!(positions(&engine, shared)?, moved);
+        assert_eq!(positions(&engine, cube)?, detailed);
+
+        let original = engine.mesh_read(cube)?;
+        let mut geometry = MeshGeometry {
+            positions: original.positions,
+            edges: original.edges,
+            face_offsets: original.face_offsets,
+            corner_verts: original.corner_verts,
+            uvs: original.uvs.to_vec(),
+            material_indices: original.material_indices,
+            sharp_face: original.sharp_face,
+            sharp_edge: original.sharp_edge,
+        };
+        geometry.positions[0][2] += 0.5;
+        engine.mesh_replace(cube, &geometry)?;
+        let edited = positions(&engine, cube)?;
+        assert_eq!(edited.len(), detailed.len());
+        assert_ne!(edited, detailed);
+        assert_ne!(positions(&engine, shared)?, moved);
+
+        let lift = engine.shape_key_add(cube, "Lift", false)?;
+        let mut points = engine.key_block_points(lift)?;
+        points[0][2] += 0.5;
+        engine.key_block_set_points_flat(lift, points.as_flattened())?;
+        engine.set_json(lift, "value", json!(0.5))?;
+        assert_ne!(positions(&engine, cube)?, edited);
+
+        let driver = engine.driver_add(subdivision, "levels", 0)?[0];
+        engine.driver_set_expression(driver, "max(1, min(2, frame))")?;
+        engine.frame_set(1)?;
+        assert_eq!(positions(&engine, cube)?.len(), moved.len());
+        engine.frame_set(2)?;
+        assert_eq!(positions(&engine, cube)?.len(), detailed.len());
+
+        let mirror = engine.create_modifier(shared, "MIRROR", "Mirror")?;
+        let target = engine.create_object("Mirror axis", None)?;
+        engine.set_ptr(mirror, "mirror_object", Some(target))?;
+        let reflected = positions(&engine, shared)?;
+        engine.set_vec(target, "location", &[3., 0., 0.])?;
+        assert_ne!(positions(&engine, shared)?, reflected);
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_cache_does_not_hide_external_image_changes() -> Result<()> {
+        use crate::dom::Kind;
+        use image::{Rgba, RgbaImage};
+
+        let folder = tempfile::tempdir()?;
+        let image_path = folder.path().join("external.png");
+        let write = |red| -> Result<()> {
+            RgbaImage::from_pixel(2, 2, Rgba([red, 128, 64, 255])).save(&image_path)
+                .map_err(|error| ShimError::invalid(error.to_string()))
+        };
+        write(16)?;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes_at(&bytes, folder.path().join("scene.blend"), false)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        let material = engine.create(Kind::Material, "External")?;
+        engine.append_material(cube, material)?;
+        engine.enable_nodes(material)?;
+        let tree = engine.node_tree(material)?.unwrap();
+        let bsdf = engine.nodes(tree)?.into_iter().find(|&node|
+            engine.value(node).is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
+        ).unwrap();
+        let texture = engine.create_node(tree, "ShaderNodeTexImage", "Texture")?;
+        let image = engine.create(Kind::Image, "External.png")?;
+        engine.set_image_external_meta(image, "//external.png", 2, 2)?;
+        engine.set_ptr(texture, "image", Some(image))?;
+        let color = engine.create_output_socket(texture, "NodeSocketColor", "Color", "Color")?;
+        let base = engine.find_socket(bsdf, "Base Color")?;
+        engine.create_link(tree, texture, color, bsdf, base)?;
+        engine.depsgraph_update()?;
+        let before = engine.snapshot().root();
+        let positions = engine.evaluated_mesh_named("Cube")?.positions;
+        write(240)?;
+        engine.depsgraph_update()?;
+        assert_ne!(engine.snapshot().root(), before);
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.positions, positions);
+        Ok(())
+    }
+
     #[test]
     fn sampled_driver_updates_graph_without_baking_channels() -> Result<()> {
         let mut engine = NativeEngine::from_bytes(
