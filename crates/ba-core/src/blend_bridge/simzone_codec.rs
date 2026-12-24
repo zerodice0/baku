@@ -28,6 +28,7 @@ fn type_name(kind: Kind) -> &'static str {
         Kind::Int => "INT",
         Kind::Float => "FLOAT",
         Kind::Vector => "FLOAT_VECTOR",
+        Kind::Matrix => "FLOAT4X4",
     }
 }
 
@@ -101,6 +102,8 @@ impl Writer {
                 single,
                 v.iter().take(count).flatten().flat_map(|v| v.to_le_bytes()),
             ),
+            Data::Matrix(v) => self.attr(attrs, name, domain, ty, single,
+                v.iter().take(count).flat_map(|m| m.to_cols_array()).flat_map(f32::to_le_bytes)),
         }
     }
 
@@ -264,9 +267,6 @@ impl Writer {
                             .chain(curves.ends.iter().map(|&n| n as i32))
                             .flat_map(i32::to_le_bytes),
                     );
-                    if geo.attr("curve_type").is_none() {
-                        self.attr(&mut attrs, "curve_type", "CURVE", "INT8", true, [1]);
-                    }
                     if curves.cyclic.iter().any(|&value| value) {
                         self.attr(
                             &mut attrs,
@@ -557,6 +557,9 @@ impl Reader<'_, '_> {
             "INT8" => Data::Int(self.array(data, len, 1, single, |b| i32::from(b[0] as i8))?),
             "FLOAT" => Data::Float(self.array(data, len, 4, single, f32_from)?),
             "FLOAT_VECTOR" => Data::Vector(self.array(data, len, 12, single, vector_from)?),
+            "FLOAT4X4" => Data::Matrix(self.array(data, len, 64, single, |bytes| {
+                Mat4::from_cols_array(&std::array::from_fn(|i| f32_from(&bytes[4*i..4*i+4])))
+            })?),
             ty => bail!("unsupported baked attribute type {ty}"),
         })
     }
@@ -831,14 +834,6 @@ impl Reader<'_, '_> {
                     }
                 }
             }
-            if kind == "curves" && curves > 0 && geo.attr("curve_type").is_none() {
-                geo.set_attr(
-                    "curve_type",
-                    Domain::Face,
-                    Data::Int(vec![0; curves]),
-                    Storage::Single,
-                );
-            }
             ensure!(
                 geo.positions.len() == points
                     && geo.edges.len() == edges
@@ -968,6 +963,7 @@ impl Reader<'_, '_> {
                 let kind = match label(value, "data_type")? {
                     "FLOAT" => Kind::Float,
                     "FLOAT_VECTOR" => Kind::Vector,
+                    "FLOAT4X4" => Kind::Matrix,
                     "INT" => Kind::Int,
                     "BOOLEAN" => Kind::Bool,
                     ty => bail!("unsupported baked field type {ty}"),

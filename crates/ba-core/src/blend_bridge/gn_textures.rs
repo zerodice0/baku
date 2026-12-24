@@ -258,9 +258,8 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
                 let edge = |offset| ((mid + point(offset)) * 0.5 - local[0]).abs();
                 return VoronoiOut { distance: edge(-1).min(edge(1)), color: [0.0; 4], position: [0.0; 4], radius: 0.0 };
             }
-            let mut min_d = 8.0f32;
+            let mut min_d = f32::MAX;
             let mut vec_to_closest = [0.0f32; 4];
-            let mut cell_off = [0i32; 4];
             for dw in rw.clone() {
                 for dz in rz.clone() {
                     for dy in ry.clone() {
@@ -282,23 +281,17 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
                             if d2 < min_d {
                                 min_d = d2;
                                 vec_to_closest = v;
-                                cell_off = off;
                             }
                         }
                     }
                 }
             }
-            let mut edge_d = 8.0f32;
+            let mut edge_d = f32::MAX;
             for dw in rw {
                 for dz in rz.clone() {
                     for dy in ry.clone() {
                         for dx in rx.clone() {
-                            let off = [
-                                cell_off[0] + dx,
-                                cell_off[1] + dy,
-                                cell_off[2] + dz,
-                                cell_off[3] + dw,
-                            ];
+                            let off = [dx, dy, dz, dw];
                             let c = [
                                 cell[0].wrapping_add(off[0]),
                                 cell[1].wrapping_add(off[1]),
@@ -314,7 +307,7 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
                                 diff[i] = v[i] - vec_to_closest[i];
                                 diff2 += diff[i] * diff[i];
                             }
-                            if diff2 > 1e-10 {
+                            if diff2 > 0.0001 {
                                 let inv = 1.0 / diff2.sqrt();
                                 let mut proj = 0.0f32;
                                 for i in 0..dim {
@@ -546,12 +539,12 @@ pub(in crate::blend_bridge::eval) fn eval_wave(
         0 => 0.5 + 0.5 * (n - 0.5 * PI).sin(),
         // SAW
         1 => {
-            let t = n / (2.0 * PI);
+            let t = (f64::from(n) / std::f64::consts::TAU) as f32;
             t - t.floor()
         }
         // TRI
         _ => {
-            let t = n / (2.0 * PI);
+            let t = (f64::from(n) / std::f64::consts::TAU) as f32;
             (2.0 * (t - (t + 0.5).floor())).abs()
         }
     }

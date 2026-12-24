@@ -145,7 +145,13 @@ impl Interp<'_, '_> {
             }
         };
         let (a, alpha) = input(self, "A_Color")?;
-        let (b, _) = input(self, "B_Color")?;
+        let (b, alpha_b) = input(self, "B_Color")?;
+        let alpha = if blend == 0 {
+            Rc::new(Field::Mix {
+                kind: Kind::Float, factor: factor.clone(), a: alpha, b: alpha_b,
+                clamp_factor, clamp_result: false,
+            })
+        } else { alpha };
         let alpha = if clamp_result {
             Rc::new(Field::Clamp(false, [alpha, Rc::new(Field::Const(Scalar::Float(0.0))), Rc::new(Field::Const(Scalar::Float(1.0)))]))
         } else { alpha };

@@ -300,7 +300,10 @@ impl Interp<'_, '_> {
                 }
                 Some(stored)
             } else { None };
-            let evaluated = evaluated(stored.as_ref().unwrap_or(&geo), self.remaining)?;
+            let evaluated = simzone_splines::evaluated_attributes(
+                stored.as_ref().unwrap_or(&geo), None,
+                matches!(output, SampleOutput::Rotation).then_some(VALUE), self.remaining,
+            )?;
             let layout = evaluated.curves.as_ref().unwrap();
             charge(self.remaining, evaluated.positions.len().saturating_mul(2))?;
             let mut ends = Vec::with_capacity(layout.ends.len());
@@ -398,12 +401,15 @@ impl Interp<'_, '_> {
                     order.append(track);
                     ends.push(order.len());
                 }
-                done(Geo {
+                let mut geo = Geo {
                     positions: order.iter().map(|&i| points.positions[i]).collect(),
                     curves: Some(CurveLayout { cyclic: vec![false; ends.len()], ends }),
-                    attrs: points.attrs.iter().map(|a| mesh_nodes::Attr { data: a.data.gather(&order), ..a.clone() }).collect(),
+                    attrs: points.attrs.iter().filter(|a| a.name != "curve_type")
+                        .map(|a| mesh_nodes::Attr { data: a.data.gather(&order), ..a.clone() }).collect(),
                     complete: points.complete, ..Geo::default()
-                })
+                };
+                gn_curves::set_poly_type(&mut geo);
+                done(geo)
             }
             "GeometryNodeFillCurve" => {
                 let Some(input) = self.geo(frame,index,&["Curve"])? else { return none; };
@@ -502,7 +508,7 @@ impl Interp<'_, '_> {
             geo.set_attr(&frame_names[0], Domain::Point, Data::Vector(tangents), Storage::Array);
             geo.set_attr(&frame_names[1], Domain::Point, Data::Vector(normals), Storage::Array);
         }
-        let result = match modes {
+        let mut result = match modes {
             Some(modes) => gn_curves::rebuild(&evaluated,|i| chosen(i).then_some(modes[i]),self.remaining)?,
             None => match evaluated {
                 std::borrow::Cow::Borrowed(_) if !to_points => return Ok(Value::Geo(Some(geometry))),
@@ -510,6 +516,14 @@ impl Interp<'_, '_> {
                 std::borrow::Cow::Owned(g) => g,
             },
         };
+        if node.idname == "GeometryNodeResampleCurve" {
+            for name in ["knots_mode", "nurbs_order"] {
+                if result.attr(name).is_none() && let Some(attr) = curves.attr(name) {
+                    charge(self.remaining, attr.data.len())?;
+                    result.attrs.push(attr.clone());
+                }
+            }
+        }
         let result = if to_points {
             gn_curves::to_points(result, frame_names.each_ref().map(String::as_str))?
         } else { result };
@@ -566,7 +580,7 @@ impl Interp<'_, '_> {
                     if let Some(custom) = custom_normal {
                         let normal = FieldEval::shared(&curves, Domain::Point, self.remaining, &mut self.normals).eval(&custom)?;
                         let normal = vectors(&normal)?;
-                        let Data::Vector(mut old) = data_or(&curves, "custom_normal", Data::Vector(vec![[0.,0.,1.]; curves.positions.len()])) else { bail!("invalid curve normal attribute") };
+                        let Data::Vector(mut old) = data_or(&curves, "custom_normal", Data::Vector(vec![[0.;3]; curves.positions.len()])) else { bail!("invalid curve normal attribute") };
                         for (i, &selected) in selection.iter().enumerate() {
                             if selected { let r = spline_range(layout, i); old[r.clone()].copy_from_slice(&normal[r]); }
                         }
@@ -623,7 +637,7 @@ pub(super) fn curve_frames(geo: &Geo, index: usize) -> (Vec<Vec3>, Vec<Vec3>) {
     evaluated_frames(geo, geo, index)
 }
 
-fn evaluated_frames(source: &Geo, geo: &Geo, index: usize) -> (Vec<Vec3>, Vec<Vec3>) {
+pub(super) fn evaluated_frames(source: &Geo, geo: &Geo, index: usize) -> (Vec<Vec3>, Vec<Vec3>) {
     let layout = geo.curves.as_ref().unwrap();
     let range = spline_range(layout, index);
     let cyclic = layout.cyclic[index];

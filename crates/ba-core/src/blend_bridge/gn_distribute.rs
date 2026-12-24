@@ -123,6 +123,7 @@ fn mix3_data(w: [f32; 3], v0: &Data, i0: usize, i1: usize, i2: usize) -> Data {
             Data::Int(v) => Data::Int(vec![v[idx]]),
             Data::Float(v) => Data::Float(vec![v[idx]]),
             Data::Vector(v) => Data::Vector(vec![v[idx]]),
+            Data::Matrix(v) => Data::Matrix(vec![v[idx]]),
         }
     };
     let a = g(v0, i0);
@@ -144,6 +145,9 @@ fn mix3_data(w: [f32; 3], v0: &Data, i0: usize, i1: usize, i2: usize) -> Data {
         }
         (Data::Vector(a), Data::Vector(b), Data::Vector(c)) => {
             Data::Vector(vec![mix3_vec(w, a[0], b[0], c[0])])
+        }
+        (Data::Matrix(a), Data::Matrix(b), Data::Matrix(c)) => {
+            Data::Matrix(vec![super::mesh_nodes::mix_matrices([a[0], b[0], c[0]].into_iter().zip(w))])
         }
         _ => unreachable!(),
     }
@@ -408,6 +412,13 @@ pub(super) fn build_cloud(
                     };
                     n
                 ]),
+                Kind::Matrix => Data::Matrix(vec![
+                    match &attr.data {
+                        Data::Matrix(v) => v.first().copied().unwrap_or_default(),
+                        _ => glam::Mat4::IDENTITY,
+                    };
+                    n
+                ]),
             };
             attrs.push(Attr {
                 name: dst_name.to_owned(),
@@ -469,6 +480,10 @@ pub(super) fn build_cloud(
                     })
                     .collect(),
             ),
+            Kind::Matrix => Data::Matrix(out.iter().map(|d| match d {
+                Data::Matrix(v) => v[0],
+                _ => glam::Mat4::IDENTITY,
+            }).collect()),
         };
         attrs.push(Attr {
             name: dst_name.to_owned(),

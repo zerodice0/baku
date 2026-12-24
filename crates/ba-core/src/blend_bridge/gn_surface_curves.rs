@@ -29,10 +29,6 @@ pub(in crate::blend_bridge::eval) fn read_controls(
         charge(budget,data.len())?;
         attrs.push(Attr { name:attr.name,domain,data,storage:if attr.single {Storage::Single} else {Storage::Array} });
     }
-    if !attrs.iter().any(|attr|attr.name=="curve_type") {
-        charge(budget,count)?;
-        attrs.push(Attr {name:"curve_type".into(),domain:Domain::Face,data:Data::Int(vec![0;count]),storage:Storage::Single});
-    }
     let materials = data.pointers("mat").take(data.int("totcol").clamp(0,32767) as usize).collect();
     Ok(Geo {
         positions:raw.positions,attrs,materials,complete:raw.complete,
@@ -95,6 +91,7 @@ pub(in crate::blend_bridge::eval) fn render_output(
             Data::Vector(v) if name=="surface_uv_coordinate" || attr.name.starts_with(".ba_f2.") =>
                 (2,v.iter().flat_map(|&[x,y,_]|[x,y]).collect()),
             Data::Vector(v) => (3,v.iter().flatten().copied().collect()),
+            Data::Matrix(_) => continue, // Matrices are not shader strand attributes.
         };
         charge(budget,attr.data.len())?;
         attributes.push(ba_blend::strands::StrandAttribute {

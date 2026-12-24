@@ -194,39 +194,23 @@ impl FloatGrid {
                 sum
             }
             _ => {
-                // Catmull-Rom tricubic (4x4x4)
-                let cr = |t: f32| -> [f32; 4] {
-                    let t2 = t * t;
-                    let t3 = t2 * t;
-                    [
-                        -0.5 * t + t2 - 0.5 * t3,
-                        1.0 - 2.5 * t2 + 1.5 * t3,
-                        0.5 * t + 2.0 * t2 - 1.5 * t3,
-                        -0.5 * t2 + 0.5 * t3,
-                    ]
+                let cubic = |[a,b,c,d]: [f32; 4], t: f32| {
+                    let cub = (f64::from(d - a) / 6.0 + 0.5 * f64::from(b - c)) as f32;
+                    let sqr = (0.5 * f64::from(a + c) - f64::from(b)) as f32;
+                    let lin = 0.5 * (c - a);
+                    let con = ((f64::from(a) + 4.0 * f64::from(b) + f64::from(c)) / 6.0) as f32;
+                    t * (t * (t * cub + sqr) + lin) + con
                 };
-                let x0 = p.x.floor() as i32;
-                let y0 = p.y.floor() as i32;
-                let z0 = p.z.floor() as i32;
-                let wx = cr(p.x - x0 as f32);
-                let wy = cr(p.y - y0 as f32);
-                let wz = cr(p.z - z0 as f32);
-                let mut sum = 0.0f32;
-                for (kz, &wzv) in wz.iter().enumerate() {
-                    for (ky, &wyv) in wy.iter().enumerate() {
-                        let wzy = wzv * wyv;
-                        for (kx, &wxv) in wx.iter().enumerate() {
-                            sum += wzy
-                                * wxv
-                                * self.get_ijk(
-                                    x0 + kx as i32 - 1,
-                                    y0 + ky as i32 - 1,
-                                    z0 + kz as i32 - 1,
-                                );
-                        }
-                    }
-                }
-                sum
+                let base = p.floor();
+                let [x, y, z] = base.as_ivec3().to_array();
+                let [u, v, w] = (p - base).to_array();
+                cubic(std::array::from_fn(|dx| {
+                    cubic(std::array::from_fn(|dy| {
+                        cubic(std::array::from_fn(|dz| {
+                            self.get_ijk(x + dx as i32 - 1, y + dy as i32 - 1, z + dz as i32 - 1)
+                        }), w)
+                    }), v)
+                }), u)
             }
         }
     }
@@ -370,27 +354,23 @@ fn mesh_bounds(positions: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
     mn[0].is_finite().then_some((mn, mx))
 }
 
-fn resolve_voxel_size(
-    mn: [f32; 3],
-    mx: [f32; 3],
-    res_mode: i32,
-    voxel_size: f32,
-    voxel_amount: f32,
-) -> Result<f32> {
-    let vs = if res_mode == 1 {
-        // Size
-        voxel_size
-    } else {
-        // Amount
-        let max_ext = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
-        ensure!(voxel_amount > 0.0 && voxel_amount.is_finite(), "invalid voxel amount");
-        if max_ext <= 1e-8 {
-            return Ok(0.0);
+fn active_grid_extent(grid: &FloatGrid) -> f32 {
+    let [nx, ny, _] = grid.dims;
+    let mut lo = [usize::MAX; 3];
+    let mut hi = [0; 3];
+    for (i, &active) in grid.active.iter().enumerate() {
+        if !active { continue; }
+        let p = [i % nx, (i / nx) % ny, i / (nx * ny)];
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
         }
-        max_ext / voxel_amount
-    };
-    ensure!(vs.is_finite() && vs > 1e-6, "invalid voxel size");
-    Ok(vs)
+    }
+    if lo[0] == usize::MAX { return 0.0; }
+    let [x, y, z] = std::array::from_fn(|k| (hi[k] - lo[k]) as f32);
+    (grid.transform.x_axis.truncate().abs() * x
+        + grid.transform.y_axis.truncate().abs() * y
+        + grid.transform.z_axis.truncate().abs() * z).max_element()
 }
 
 /// Convert a mesh to a narrow-band signed distance grid (`GeometryNodeMeshToSDFGrid`).
@@ -437,7 +417,7 @@ pub(in crate::blend_bridge::eval) fn mesh_to_sdf_grid(
                     let signed = if inside { -dist } else { dist };
                     let clamped = signed.clamp(-half_width, half_width);
                     v_slice[row + x] = clamped;
-                    a_slice[row + x] = dist <= half_width;
+                    a_slice[row + x] = dist < half_width;
                 }
             }
         });
@@ -502,7 +482,14 @@ pub(in crate::blend_bridge::eval) fn mesh_to_volume(
     if density <= 0.0 || geo.face_count() == 0 {
         return Ok(VolumeGeo::default());
     }
-    let vs = resolve_voxel_size(mn, mx, res_mode, voxel_size, voxel_amount)?;
+    // Mesh to Volume uses the box diagonal, not its longest side.
+    let vs = if res_mode == 1 {
+        voxel_size
+    } else if voxel_amount > 0.0 {
+        Vec3::from_array(mx).distance(Vec3::from_array(mn)) / voxel_amount.max(1.0)
+    } else {
+        return Ok(VolumeGeo::default());
+    };
     if vs <= 0.0 {
         return Ok(VolumeGeo::default());
     }
@@ -680,9 +667,12 @@ pub(in crate::blend_bridge::eval) fn set_grid_background(
 ) -> FloatGrid {
     let mut out = grid.clone();
     out.background = background;
-    if update_inactive {
-        for (v, &act) in out.values.iter_mut().zip(&out.active) {
-            if !act { *v = background; }
+    for (v, &active) in out.values.iter_mut().zip(&out.active) {
+        if active { continue; }
+        if update_inactive || *v == grid.background {
+            *v = background;
+        } else if *v == -grid.background {
+            *v = -background;
         }
     }
     out
@@ -904,14 +894,12 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_smooth(grid: &FloatGrid, iteration
     cur
 }
 
-/// Resample a grid to a new uniform voxel size.
-fn resample_grid(grid: &FloatGrid, voxel_size: f32, budget: &mut usize) -> Result<FloatGrid> {
-    let Some((mn, mx)) = grid.world_bounds() else {
-        return Ok(grid.clone());
-    };
-    let ([ox, oy, oz], dims) = index_bounds(mn.to_array(), mx.to_array(), voxel_size, 1)?;
+/// Resample the index lattice while retaining the original grid's world transform.
+fn resample_grid(grid: &FloatGrid, scale: f32, budget: &mut usize) -> Result<FloatGrid> {
+    let min = grid.origin_ijk.map(|v| v as f32);
+    let max = std::array::from_fn(|i| min[i] + (grid.dims[i] - 1) as f32);
+    let ([ox, oy, oz], dims) = index_bounds(min, max, scale, 1)?;
     let total = checked_grid_len(dims, budget)?;
-    let inv = grid.transform.inverse();
     let [nx, ny, _] = dims;
     let slice_len = nx * ny;
     let mut values = vec![grid.background; total];
@@ -921,12 +909,13 @@ fn resample_grid(grid: &FloatGrid, voxel_size: f32, budget: &mut usize) -> Resul
         .zip(active.par_chunks_mut(slice_len))
         .enumerate()
         .for_each(|(z, (vs_out, as_out))| {
-            let wz = (oz + z as i32) as f32 * voxel_size;
+            let iz = (oz + z as i32) as f32 * scale;
             for y in 0..ny {
-                let wy = (oy + y as i32) as f32 * voxel_size;
+                let iy = (oy + y as i32) as f32 * scale;
                 let row = y * nx;
                 for x in 0..nx {
-                    let v = grid.sample_world(&inv, [(ox + x as i32) as f32 * voxel_size, wy, wz], 1);
+                    let ix = (ox + x as i32) as f32 * scale;
+                    let v = grid.sample_index_space(Vec3::new(ix, iy, iz), 1);
                     vs_out[row + x] = v;
                     as_out[row + x] = (v - grid.background).abs() > 1e-7;
                 }
@@ -935,7 +924,7 @@ fn resample_grid(grid: &FloatGrid, voxel_size: f32, budget: &mut usize) -> Resul
     Ok(FloatGrid {
         dims,
         origin_ijk: [ox, oy, oz],
-        transform: Mat4::from_scale(Vec3::splat(voxel_size)),
+        transform: grid.transform * Mat4::from_scale(Vec3::splat(scale)),
         background: grid.background,
         is_sdf: grid.is_sdf,
         values,
@@ -1077,10 +1066,22 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     super::charge(budget, total_verts)?;
     let mut cell_vert = vec![-1i32; cell_count];
     let mut positions = Vec::with_capacity(total_verts);
+    let mut coords = Vec::new();
+    if adaptivity > 0.0 {
+        super::charge(budget, total_verts)?;
+        coords.reserve_exact(total_verts);
+    }
     for sv in slice_verts {
         for (ci, pos) in sv {
             cell_vert[ci] = positions.len() as i32;
             positions.push(pos);
+            if adaptivity > 0.0 {
+                coords.push([
+                    (ci % cx_n) as i32 - 1 + grid.origin_ijk[0],
+                    ((ci / cx_n) % cy_n) as i32 - 1 + grid.origin_ijk[1],
+                    (ci / (cx_n * cy_n)) as i32 - 1 + grid.origin_ijk[2],
+                ]);
+            }
         }
     }
 
@@ -1161,7 +1162,7 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         return Ok(Geo::default());
     }
     let (positions,corner_verts,face_offsets) = adapt_surface(
-        positions,corner_verts,face_offsets,grid,adaptivity,budget,
+        positions,corner_verts,face_offsets,&coords,grid,&is_inside,adaptivity,budget,
     )?;
     let (edges, corner_edges) = build_edges_from_faces(&corner_verts, &face_offsets);
     let mut geo = Geo {
@@ -1179,47 +1180,160 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     Ok(geo)
 }
 
+type SurfaceMesh = (Vec<[f32; 3]>, Vec<i32>, Vec<i32>);
+
+/// Merge dual cells within aligned OpenVDB leaf subregions (2, 4, then 8 voxels).
+/// Failed subdivision blocks prevent their parent from absorbing their vertices.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn adapt_surface(
-    positions: Vec<[f32;3]>, corner_verts: Vec<i32>, face_offsets: Vec<i32>,
-    grid: &FloatGrid, adaptivity: f32, budget: &mut usize,
-) -> Result<(Vec<[f32;3]>,Vec<i32>,Vec<i32>)> {
-    use meshoptimizer::{SIMPLIFY_ERROR_ABSOLUTE,SIMPLIFY_LOCK_BORDER,simplify};
-    let adaptivity = adaptivity.clamp(0.0,1.0);
-    let faces = face_offsets.len()-1;
-    if !(adaptivity>0.0) || faces<8 {
-        return Ok((positions,corner_verts,face_offsets));
+    positions: Vec<[f32; 3]>, corner_verts: Vec<i32>, face_offsets: Vec<i32>,
+    coords: &[[i32; 3]], grid: &FloatGrid, is_inside: &impl Fn(f32) -> bool, adaptivity: f32, budget: &mut usize,
+) -> Result<SurfaceMesh> {
+    let original = (positions, corner_verts, face_offsets);
+    if adaptivity < 1e-6 || original.2.len() <= 8 {
+        return Ok(original);
     }
-    super::charge(budget,corner_verts.len().saturating_mul(4))?;
-    let triangles: Vec<u32> = corner_verts.chunks_exact(4).flat_map(|q| {
-        let [a,b,c,d] = [q[0],q[1],q[2],q[3]].map(|v|v as u32);
-        [a,b,c,a,c,d]
+    let (positions, corners, offsets) = &original;
+    super::charge(budget, positions.len().saturating_mul(8).saturating_add(corners.len().saturating_mul(3)))?;
+    let value = |[x, y, z]: [i32; 3]| grid.get_ijk(x, y, z);
+    let inside = |p| is_inside(value(p));
+    let gradients: Vec<_> = coords.iter().map(|&p| {
+        let d: [f32; 3] = std::array::from_fn(|axis| {
+            let (mut a, mut b) = (p, p);
+            a[axis] += 1;
+            b[axis] -= 1;
+            value(a) - value(b)
+        });
+        Vec3::from_array(d).normalize_or_zero()
     }).collect();
-    let mut reduced = vec![0;triangles.len()];
-    let voxel_size = grid.transform.x_axis.truncate().length()
-        .max(grid.transform.y_axis.truncate().length())
-        .max(grid.transform.z_axis.truncate().length());
-    let target = ((faces as f32*(1.0-0.75*adaptivity)) as usize).max(4)*3;
-    let len = simplify(&mut reduced,&triangles,triangles.len(),positions.as_flattened(),
-        positions.len(),12,target,voxel_size*adaptivity,
-        SIMPLIFY_ERROR_ABSOLUTE|SIMPLIFY_LOCK_BORDER,None)
-        .map_err(|e|anyhow::anyhow!("simplify volume surface: {e:?}"))?;
-    // If converting quads to triangles would make the mesh larger, keep the quads.
-    if len/3>=faces || len==0 {
-        return Ok((positions,corner_verts,face_offsets));
-    }
-    let mut remap = vec![-1i32;positions.len()];
-    let mut vertices = Vec::new();
-    let mut corners = Vec::with_capacity(len);
-    for &i in &reduced[..len] {
-        let point = &mut remap[i as usize];
-        if *point == -1 {
-            *point = i32::try_from(vertices.len())?;
-            vertices.push(positions[i as usize]);
+    let mut blocked = std::collections::HashSet::new();
+    let mut representative: Vec<_> = (0..positions.len()).collect();
+    for dim in [2, 4, 8] {
+        let mut blocks = HashMap::<[i32; 3], Vec<usize>>::new();
+        for (i, coord) in coords.iter().enumerate() {
+            blocks.entry(coord.map(|x| x & !(dim - 1))).or_default().push(i);
         }
-        corners.push(*point);
+        for (block, points) in blocks {
+            let can_merge = !blocked.contains(&(dim, block))
+                && mergeable_voxel_block(block, dim, &inside)
+                && (adaptivity >= 1.0 || points.iter().enumerate().all(|(i, &a)| {
+                    points[i + 1..].iter().all(|&b| 1.0 - gradients[a].dot(gradients[b]) <= adaptivity)
+                }));
+            if can_merge {
+                let first = points[0];
+                for i in points { representative[i] = first; }
+            } else {
+                blocked.insert((dim * 2, block.map(|x| x & !(dim * 2 - 1))));
+            }
+        }
     }
-    let offsets = (0..=len/3).map(|i|i32::try_from(i*3)).collect::<std::result::Result<_,_>>()?;
-    Ok((vertices,corners,offsets))
+
+    let mut remap = vec![usize::MAX; positions.len()];
+    let mut result_corners = Vec::with_capacity(corners.len());
+    let mut result_offsets = Vec::with_capacity(offsets.len());
+    let mut used = Vec::new();
+    result_offsets.push(0);
+    for quad in corners.chunks_exact(4) {
+        let mut face = [0; 4];
+        let mut count = 0;
+        for &v in quad {
+            let rep = representative[v as usize];
+            if !face[..count].contains(&rep) {
+                face[count] = rep;
+                count += 1;
+            }
+        }
+        if count < 3 { continue; }
+        for &rep in &face[..count] {
+            if remap[rep] == usize::MAX {
+                remap[rep] = used.len();
+                used.push(rep);
+            }
+            result_corners.push(i32::try_from(remap[rep])?);
+        }
+        result_offsets.push(i32::try_from(result_corners.len())?);
+    }
+    if result_offsets.len() == offsets.len() {
+        return Ok(original);
+    }
+    let mut sums = vec![(glam::DVec3::ZERO, 0u32); used.len()];
+    for (&rep, &pos) in representative.iter().zip(positions) {
+        if let Some((sum, count)) = sums.get_mut(remap[rep]) {
+            *sum += Vec3::from_array(pos).as_dvec3();
+            *count += 1;
+        }
+    }
+    let result_positions: Vec<_> = sums.into_iter().map(|(sum, count)| {
+        (sum / f64::from(count)).as_vec3().to_array()
+    }).collect();
+    let original_volume = closed_surface_volume(positions, corners, offsets);
+    let adapted_volume = closed_surface_volume(&result_positions, &result_corners, &result_offsets);
+    if let (Some(original_volume), Some(adapted_volume)) = (original_volume, adapted_volume)
+        && (adapted_volume - original_volume).abs() <= original_volume.abs() * 0.01
+    {
+        return Ok((result_positions, result_corners, result_offsets));
+    }
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| eprintln!(
+        "Geometry Nodes: ignored volume mesh adaptivity because voxel merging changed its winding, closedness or volume."
+    ));
+    Ok(original)
+}
+
+/// Check the corners, edge midpoints, face centers and center of a dyadic region.
+fn mergeable_voxel_block(origin: [i32; 3], dim: i32, inside: &impl Fn([i32; 3]) -> bool) -> bool {
+    let corner = |i: usize| std::array::from_fn(|axis| origin[axis] + if i & (1 << axis) == 0 { 0 } else { dim });
+    let signs: [bool; 8] = std::array::from_fn(|i| inside(corner(i)));
+    // Each sign must occupy at most one connected component along the block edges.
+    for sign in [false, true] {
+        let Some(first) = signs.iter().position(|&s| s == sign) else { continue; };
+        let mut visited = 1u8 << first;
+        loop {
+            let previous = visited;
+            for i in 0..8 {
+                if visited & (1 << i) == 0 { continue; }
+                for d in [1, 2, 4] {
+                    if signs[i ^ d] == sign { visited |= 1 << (i ^ d); }
+                }
+            }
+            if previous == visited { break; }
+        }
+        if signs.iter().enumerate().any(|(i, &s)| s == sign && visited & (1 << i) == 0) {
+            return false;
+        }
+    }
+    for x in 0..3 {
+        for y in 0..3 {
+            for z in 0..3 {
+                let location = [x, y, z];
+                if !location.contains(&1) { continue; }
+                let s = inside(std::array::from_fn(|axis| origin[axis] + location[axis] * (dim / 2)));
+                if !(0..8).any(|i| signs[i] == s && (0..3).all(|axis| {
+                    location[axis] == 1 || location[axis] / 2 == ((i >> axis) & 1) as i32
+                })) { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn closed_surface_volume(positions: &[[f32; 3]], corners: &[i32], offsets: &[i32]) -> Option<f64> {
+    if offsets.len() < 2 { return None; }
+    let mut edges = HashMap::<[i32; 2], (u32, i32)>::new();
+    let mut volume = 0.0;
+    for face in offsets.windows(2).map(|w| &corners[w[0] as usize..w[1] as usize]) {
+        let point = |i: i32| Vec3::from_array(positions[i as usize]).as_dvec3();
+        let a = point(face[0]);
+        for w in face[1..].windows(2) { volume += a.dot(point(w[0]).cross(point(w[1]))); }
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+            let (uses, winding) = edges.entry([a.min(b), a.max(b)]).or_default();
+            *uses += 1;
+            *winding += if a < b { 1 } else { -1 };
+        }
+    }
+    (volume.is_finite() && edges.values().all(|&(uses, winding)| uses == 2 && winding == 0))
+        .then_some(volume / 6.0)
 }
 
 pub(in crate::blend_bridge::eval) fn build_edges_from_faces(
@@ -1271,21 +1385,22 @@ pub(in crate::blend_bridge::eval) fn volume_to_mesh(
         let mesh = match res_mode {
             0 => grid_to_mesh(grid, threshold, adaptivity, budget)?,
             1 | 2 => {
-                let Some((mn, mx)) = grid.world_bounds() else {
-                    continue;
+                let target = if res_mode == 2 { voxel_size } else {
+                    if voxel_amount <= 0.0 { continue; }
+                    active_grid_extent(grid) / voxel_amount
                 };
-                let vs = resolve_voxel_size(
-                    mn.to_array(),
-                    mx.to_array(),
-                    if res_mode == 2 { 1 } else { 0 },
-                    voxel_size,
-                    voxel_amount,
-                )?;
-                if vs <= 0.0 {
-                    continue;
+                if target <= 0.0 { continue; }
+                let source = grid.transform.x_axis.truncate().length()
+                    .max(grid.transform.y_axis.truncate().length())
+                    .max(grid.transform.z_axis.truncate().length());
+                let scale = target / source;
+                ensure!(scale.is_finite() && scale > 0.0, "invalid volume resolution");
+                if scale == 1.0 {
+                    grid_to_mesh(grid, threshold, adaptivity, budget)?
+                } else {
+                    let resampled = resample_grid(grid, scale, budget)?;
+                    grid_to_mesh(&resampled, threshold, adaptivity, budget)?
                 }
-                let resampled = resample_grid(grid, vs, budget)?;
-                grid_to_mesh(&resampled, threshold, adaptivity, budget)?
             }
             _ => bail!("unsupported volume to mesh resolution mode"),
         };

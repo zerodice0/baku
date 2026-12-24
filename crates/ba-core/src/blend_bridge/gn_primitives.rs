@@ -306,7 +306,22 @@ pub(super) fn circle(n: i32, radius: f32, fill: i64, budget: &mut usize) -> Resu
     Ok(mesh)
 }
 
-pub(super) fn ico(level: i32, radius: f32, budget: &mut usize) -> Result<Geo> {
+// The icosahedron is unwrapped on a triangular lattice with a seam.
+const ICO_U: [f32; 12] = [
+    0.0, 0.090910, 0.181819, 0.272728, 0.363637, 0.454546,
+    0.545455, 0.636364, 0.727273, 0.818182, 0.909091, 1.,
+];
+const ICO_UV: [[(usize, usize); 3]; 20] = [
+    [(2,0),(3,1),(1,1)], [(3,1),(4,0),(5,1)], [(10,0),(11,1),(9,1)],
+    [(8,0),(9,1),(7,1)], [(6,0),(7,1),(5,1)], [(3,1),(5,1),(4,2)],
+    [(1,1),(3,1),(2,2)], [(9,1),(11,1),(10,2)], [(7,1),(9,1),(8,2)],
+    [(5,1),(7,1),(6,2)], [(3,1),(4,2),(2,2)], [(1,1),(2,2),(0,2)],
+    [(9,1),(10,2),(8,2)], [(7,1),(8,2),(6,2)], [(5,1),(6,2),(4,2)],
+    [(2,2),(4,2),(3,3)], [(0,2),(2,2),(1,3)], [(8,2),(10,2),(9,3)],
+    [(6,2),(8,2),(7,3)], [(4,2),(6,2),(5,3)],
+];
+
+pub(super) fn ico(level: i32, radius: f32, uv: Option<&str>, budget: &mut usize) -> Result<Geo> {
     let level = level.max(1);
     ensure!(
         level <= 12 && radius.is_finite(),
@@ -316,30 +331,69 @@ pub(super) fn ico(level: i32, radius: f32, budget: &mut usize) -> Result<Geo> {
     let mut mesh = geometry();
     mesh.positions
         .extend(ICO.map(|p| (Vec3::from_array(p) * (radius / 200.0)).to_array()));
+    let key = |a: i32, b: i32| [a.min(b), a.max(b)];
     let mut faces = FACES.to_vec();
-    for _ in 1..level {
-        let mut cache = HashMap::new();
-        let mut midpoint = |a: i32, b: i32| {
-            *cache.entry([a.min(b), a.max(b)]).or_insert_with(|| {
-                let p = Vec3::from_array(mesh.positions[a as usize])
-                    + Vec3::from_array(mesh.positions[b as usize]);
-                let i = mesh.positions.len() as i32;
-                mesh.positions
-                    .push((p.normalize_or_zero() * radius.abs()).to_array());
-                i
-            })
-        };
-        faces = faces
-            .into_iter()
-            .flat_map(|[a, b, c]| {
-                let (d, e, f) = (midpoint(a, b), midpoint(b, c), midpoint(c, a));
-                [[a, d, f], [d, b, e], [f, e, c], [d, e, f]]
-            })
-            .collect();
+    let mut edges = Vec::new();
+    let mut seen = HashMap::new();
+    for &[a, b, c] in &faces {
+        for (u, v) in [(c, a), (a, b), (b, c)] {
+            seen.entry(key(u, v)).or_insert_with(|| {
+                edges.push([u, v]);
+            });
+        }
     }
-    let mut edges = HashMap::new();
-    for triangle in faces {
-        polygon(&mut mesh, &mut edges, &triangle);
+    let mut uvs = uv.map(|_| ICO_UV.map(|face| face.map(|(x, y)| {
+        Vec3::new(ICO_U[x], [0., 0.157461, 0.314921, 0.472382][y], 0.)
+    })).to_vec());
+    fn split<T: Copy>([_,b,c]: [T;3], [d,e,f]: [T;3]) -> [[T;3];3] {
+        [[f,e,c], [f,d,e], [d,b,e]]
+    }
+    for _ in 1..level {
+        let mut midpoint = HashMap::with_capacity(edges.len());
+        let mut opposite = Vec::with_capacity(edges.len());
+        for edge in &mut edges {
+            let [a,b] = *edge;
+            let p = Vec3::from_array(mesh.positions[a as usize]) + Vec3::from_array(mesh.positions[b as usize]);
+            let m = mesh.positions.len() as i32;
+            mesh.positions.push((p.normalize_or_zero() * radius.abs()).to_array());
+            midpoint.insert(key(a,b), m);
+            *edge = [m,b];
+            opposite.push([a,m]);
+        }
+        edges.extend(opposite);
+        let count = faces.len();
+        faces.reserve(count * 3);
+        if let Some(uvs) = &mut uvs { uvs.reserve(count * 3); }
+        for i in (0..count).rev() {
+            let [a,b,c] = faces[i];
+            let [d,e,f] = [(a,b),(b,c),(c,a)].map(|(u,v)| midpoint[&key(u,v)]);
+            faces[i] = [a,d,f];
+            faces.extend(split([a,b,c], [d,e,f]));
+            edges.extend([[f,e], [d,f], [d,e]]);
+            if let Some(uvs) = &mut uvs {
+                let [a,b,c] = uvs[i];
+                let [d,e,f] = [(a+b)*0.5, (b+c)*0.5, (c+a)*0.5];
+                uvs[i] = [a,d,f];
+                uvs.extend(split([a,b,c], [d,e,f]));
+            }
+        }
+    }
+    let mut indices = HashMap::with_capacity(edges.len());
+    for (i, [a,b]) in edges.into_iter().enumerate() {
+        indices.insert(key(a,b), i as i32);
+        mesh.edges.push(key(a,b));
+    }
+    for triangle @ [a,b,c] in faces {
+        face(&mut mesh, &triangle, &[(a,b),(b,c),(c,a)].map(|(u,v)| indices[&key(u,v)]));
+    }
+    if let (Some(name),Some(uvs)) = (uv, uvs) {
+        mesh.set_attr(name, Domain::Corner, Data::Vector(uvs.into_iter().flatten()
+            .map(|p| p.to_array()).collect()), Storage::Array);
+    }
+    for (name, domain) in [(".uv_select_edge", Domain::Corner),
+        (".uv_select_face", Domain::Face), (".uv_select_vert", Domain::Corner)]
+    {
+        mesh.set_attr(name, domain, Data::Bool(vec![false; mesh.domain_size(domain)]), Storage::Single);
     }
     flat(&mut mesh);
     Ok(mesh)

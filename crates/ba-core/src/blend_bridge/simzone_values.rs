@@ -14,6 +14,8 @@ fn keep_color(node: &Node) -> bool {
             | "GeometryNodeFieldAtIndex"
             | "GeometryNodeFieldOnDomain"
             | "GeometryNodeSampleCurve"
+            | "GeometryNodeSampleNearestSurface"
+            | "GeometryNodeRaycast"
             | "GeometryNodeSwitch"
             | "GeometryNodeIndexSwitch"
             | "GeometryNodeMenuSwitch"
@@ -265,40 +267,25 @@ impl Interp<'_, '_> {
                 default_value(out)
             }
             "FunctionNodeCombineTransform" => {
-                let translation = self.field(frame, index, &["Translation"])?;
-                let scale = self.field(frame, index, &["Scale"])?;
-                let Value::Rotation(rotation) =
-                    self.input(frame, index, find_input(node, &["Rotation"])?)?
-                else {
-                    bail!("expected rotation");
+                let rotation = match self.input(frame, index, find_input(node, &["Rotation"])?)? {
+                    Value::Rotation(q) => Rc::new(Field::Const(Scalar::Vector(gn_field_ops::rotation_angles(q)))),
+                    Value::Field(f) => f,
+                    _ => bail!("expected rotation"),
                 };
-                let (Scalar::Vector(translation), Scalar::Vector(scale)) =
-                    (self.constant(&translation)?, self.constant(&scale)?)
-                else {
-                    bail!("expected constant transform vectors");
-                };
-                Ok(Value::Matrix(Mat4::from_scale_rotation_translation(
-                    Vec3::from_array(scale),
+                Ok(Value::Field(Rc::new(Field::Matrix(gn_field_ops::MatrixField::Compose([
+                    self.field(frame, index, &["Translation"])?,
                     rotation,
-                    Vec3::from_array(translation),
-                )))
+                    self.field(frame, index, &["Scale"])?,
+                ])))))
             }
             "FunctionNodeSeparateTransform" => {
-                let Value::Matrix(matrix) =
-                    self.input(frame, index, find_input(node, &["Transform"])?)?
-                else {
-                    bail!("expected matrix");
-                };
-                if named(out, "Translation") {
-                    return Ok(literal(Scalar::Vector(matrix.w_axis.truncate().to_array())));
-                }
-                let (scale, rotation, _) = matrix.to_scale_rotation_translation();
-                if named(out, "Rotation") {
-                    ensure!(rotation.is_finite(), "degenerate transform rotation");
-                    Ok(Value::Rotation(rotation))
-                } else {
-                    Ok(literal(Scalar::Vector(scale.to_array())))
-                }
+                use gn_field_ops::MatrixPart;
+                let part = if named(out, "Translation") { MatrixPart::Translation }
+                    else if named(out, "Rotation") { MatrixPart::Rotation }
+                    else { MatrixPart::Scale };
+                Ok(Value::Field(Rc::new(Field::Matrix(gn_field_ops::MatrixField::Part(
+                    self.field(frame, index, &["Transform"])?, part,
+                )))))
             }
             _ => bail!("unsupported state value producer"),
         }

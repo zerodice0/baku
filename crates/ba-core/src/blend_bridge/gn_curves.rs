@@ -86,12 +86,14 @@ pub(super) fn string_to_curves(
                     layout.cyclic.push(true);
                 }
                 let reference = (!positions.is_empty()).then(|| {
-                    std::rc::Rc::new(Geo {
+                    let mut geo = Geo {
                         positions,
                         curves: Some(layout),
                         complete: true,
                         ..Geo::default()
-                    })
+                    };
+                    set_poly_type(&mut geo);
+                    std::rc::Rc::new(geo)
                 });
                 let handle = i32::try_from(instances.references.len())?;
                 instances.references.push(reference);
@@ -139,23 +141,26 @@ fn splines(curves: &CurveLayout) -> impl Iterator<Item = (Range<usize>, bool)> +
         })
 }
 
+pub(super) fn set_poly_type(geo: &mut Geo) {
+    let count = geo.curves.as_ref().expect("curve layout").ends.len();
+    if count > 0 {
+        geo.set_attr("curve_type", Domain::Face, Data::Int(vec![1; count]), Storage::Single);
+    }
+}
+
 pub(super) fn poly(points: Vec<[f32; 3]>, cyclic: bool) -> Geo {
     let n = points.len();
-    Geo {
+    let mut geo = Geo {
         positions: points,
         curves: Some(CurveLayout {
             ends: vec![n],
             cyclic: vec![cyclic],
         }),
-        attrs: vec![Attr {
-            name: "curve_type".into(),
-            domain: Domain::Face,
-            data: Data::Int(vec![1]),
-            storage: Storage::Single,
-        }],
         complete: true,
         ..Geo::default()
-    }
+    };
+    set_poly_type(&mut geo);
+    geo
 }
 
 pub(super) fn mesh_to_curve(
@@ -250,10 +255,11 @@ pub(super) fn mesh_to_curve(
     charge(budget, vertices.len())?;
     out.positions = vertices.iter().map(|&v| geo.positions[v]).collect();
     out.curves = Some(curves);
+    set_poly_type(&mut out);
     for a in &geo.attrs {
         if matches!(
             a.name.as_str(),
-            "sharp_edge" | "sharp_face" | "material_index"
+            "curve_type" | "sharp_edge" | "sharp_face" | "material_index"
         ) || a.name.starts_with(".ba_")
         {
             continue;
@@ -465,6 +471,7 @@ pub(super) fn rebuild(
                         Data::Int(v) => v[range].fill(0),
                         Data::Float(v) => v[range].fill(0.),
                         Data::Bool(v) => v[range].fill(false),
+                        Data::Matrix(v) => v[range].fill(glam::Mat4::IDENTITY),
                     }
                 }
             }
@@ -482,6 +489,11 @@ pub(super) fn sample_data(data: &Data, samples: &[Sample]) -> Data {
         }).collect()),
         Data::Float(v) => Data::Float(samples.iter().map(|s| v[s.a] * (1.0 - s.t) + v[s.b] * s.t).collect()),
         Data::Vector(v) => Data::Vector(samples.iter().map(|s| s.vector(v)).collect()),
+        Data::Matrix(v) => Data::Matrix(samples.iter().map(|s| {
+            if s.a == s.b || s.t == 0.0 { v[s.a] }
+            else if s.t == 1.0 { v[s.b] }
+            else { super::mesh_nodes::mix_matrices([(v[s.a], 1.0 - s.t), (v[s.b], s.t)]) }
+        }).collect()),
     }
 }
 
@@ -552,12 +564,15 @@ pub(super) fn to_points(mut geo: Geo, [tangent, normal, rotation]: [&str; 3]) ->
 }
 
 fn curve_internal(name: &str) -> bool {
-    matches!(name, "radius" | "tilt" | "curve_type" | "normal_mode" | "resolution" | "knots_mode"
+    matches!(name, SWEEP_SCALE | "radius" | "tilt" | "curve_type" | "normal_mode" | "resolution" | "knots_mode"
         | "nurbs_order" | "nurbs_weight" | "custom_normal" | "handle_left" | "handle_right"
         | "handle_type_left" | "handle_type_right")
 }
 
+pub(super) const SWEEP_SCALE: &str = ".anon.curve_to_mesh.scale";
+
 pub(super) fn sweep(
+    source: &Geo,
     curve: &Geo,
     profile: Option<&Geo>,
     scales: &[f32],
@@ -596,7 +611,7 @@ pub(super) fn sweep(
     let mut sharp_caps = Vec::new();
     let mut sharp_rims = Vec::new();
     for (path_index, (path, closed)) in splines(curves).enumerate() {
-        let (tangents, normals) = super::gn_curve_nodes::curve_frames(curve, path_index);
+        let (tangents, normals) = super::gn_curve_nodes::evaluated_frames(source, curve, path_index);
         let np = path.len();
         let segments = np.saturating_sub(usize::from(!closed));
         for (section, cyclic) in splines(profiles) {
@@ -725,7 +740,7 @@ mod tests {
         let budget = &mut 10_000;
         let text = string_to_curves("AB O", 1.0, [0, 0], [1.0; 3], budget).unwrap();
         let curves = super::super::super::gn_instances::realize_instances(&text, budget).unwrap();
-        let wire = sweep(&curves, None, &[], false, budget).unwrap();
+        let wire = sweep(&curves, &curves, None, &[], false, budget).unwrap();
         assert_eq!(
             (wire.positions.len(), wire.edges.len(), wire.face_count()),
             (213, 213, 0)
@@ -747,7 +762,7 @@ mod tests {
             ],
             true,
         );
-        let mesh = sweep(&path, Some(&profile), &[1.0; 2], false, &mut 1000).unwrap();
+        let mesh = sweep(&path, &path, Some(&profile), &[1.0; 2], false, &mut 1000).unwrap();
         assert_eq!(
             (mesh.positions.len(), mesh.edges.len(), mesh.face_count()),
             (8, 12, 4)

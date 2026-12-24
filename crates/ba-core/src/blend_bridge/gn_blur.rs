@@ -209,7 +209,7 @@ pub(super) fn blur(
                     };
                 }
             }
-            super::mesh_nodes::Kind::Bool => bail!("unsupported blur bool"),
+            super::mesh_nodes::Kind::Bool | super::mesh_nodes::Kind::Matrix => bail!("unsupported blur type"),
         }
     }
     Ok(dst)

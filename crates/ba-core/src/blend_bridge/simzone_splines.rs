@@ -5,7 +5,7 @@ use std::{borrow::Cow, ops::Range};
 
 pub(in crate::blend_bridge) fn default_spline_attr(name: &str, kind: Kind, n: usize) -> Data {
     match (name, kind) {
-        ("curve_type", Kind::Int) => Data::Int(vec![1; n]),
+        ("curve_type", Kind::Int) => Data::Int(vec![0; n]),
         ("resolution", Kind::Int) => Data::Int(vec![12; n]),
         ("nurbs_order", Kind::Int) => Data::Int(vec![4; n]),
         ("nurbs_weight", Kind::Float) => Data::Float(vec![1.0; n]),
@@ -136,7 +136,7 @@ impl Interp<'_, '_> {
             .bools(&selection)?;
         let mut geo = self.copy(&input)?;
         let mut types = (0..curves.ends.len())
-            .map(|i| int(&input, "curve_type", i, 1))
+            .map(|i| int(&input, "curve_type", i, 0))
             .collect::<Vec<_>>();
         let mut handles = Vec::new();
         let mut new_nurbs = Vec::new();
@@ -199,7 +199,11 @@ impl Interp<'_, '_> {
             );
             geo.set_attr("knots_mode", Domain::Face, Data::Int(modes), Storage::Array);
         }
-        geo.set_attr("curve_type", Domain::Face, Data::Int(types), Storage::Array);
+        if types.iter().all(|&ty| ty == 0) {
+            geo.attrs.retain(|attr| attr.name != "curve_type");
+        } else {
+            geo.set_attr("curve_type", Domain::Face, Data::Int(types), Storage::Array);
+        }
         Ok(Value::Geo(Some(Rc::new(geo))))
     }
 }
@@ -217,9 +221,15 @@ pub(super) fn evaluated<'a>(geo: &'a Geo, budget: &mut usize) -> Result<Cow<'a, 
 pub(super) fn evaluated_selected<'a>(
     geo: &'a Geo, selected: Option<&[bool]>, budget: &mut usize,
 ) -> Result<Cow<'a, Geo>> {
+    evaluated_attributes(geo, selected, None, budget)
+}
+
+pub(super) fn evaluated_attributes<'a>(
+    geo: &'a Geo, selected: Option<&[bool]>, rotation: Option<&str>, budget: &mut usize,
+) -> Result<Cow<'a, Geo>> {
     let curves = geo.curves.as_ref().context("expected curves")?;
     let selected_at = |i| selected.is_none_or(|s| s[i]);
-    if !(0..curves.ends.len()).any(|i| selected_at(i) && int(geo, "curve_type", i, 1) != 1)
+    if !(0..curves.ends.len()).any(|i| selected_at(i) && int(geo, "curve_type", i, 0) != 1)
     {
         return Ok(Cow::Borrowed(geo));
     }
@@ -245,7 +255,7 @@ pub(super) fn evaluated_selected<'a>(
         };
         let r = spline_range(curves, spline);
         let n = r.len();
-        let ty = if selected_at(spline) { int(geo, "curve_type", spline, 1) } else { 1 };
+        let ty = if selected_at(spline) { int(geo, "curve_type", spline, 0) } else { 1 };
         let resolution = int(geo, "resolution", spline, 12).max(1) as usize;
         match ty {
             0 | 2 if n > 1 => {
@@ -325,7 +335,7 @@ pub(super) fn evaluated_selected<'a>(
         ends: offsets,
         cyclic: curves.cyclic.clone(),
     });
-    let keep = |ty| (0..curves.ends.len()).any(|i| !selected_at(i) && int(geo, "curve_type", i, 1) == ty);
+    let keep = |ty| (0..curves.ends.len()).any(|i| !selected_at(i) && int(geo, "curve_type", i, 0) == ty);
     for attr in &geo.attrs {
         let type_specific = match attr.name.as_str() {
             "knots_mode" | "nurbs_order" | "nurbs_weight" => Some(3),
@@ -341,7 +351,21 @@ pub(super) fn evaluated_selected<'a>(
                 out.attrs.push(attr.clone());
             }
         } else {
-            let mut values = interpolate_samples(&attr.data, &samples, &weights);
+            let mut values = if rotation == Some(&attr.name) {
+                let values = vectors(&attr.data)?;
+                Data::Vector(samples.iter().map(|s| {
+                    let row = &weights[s.start..s.start + s.count];
+                    let quat = |i: usize| Quat::from_scaled_axis(Vec3::from_array(values[i]));
+                    match *row {
+                        [(i, _)] => values[i],
+                        [(a, _), (b, t)] => gn_field_ops::rotation_expmap(quat(a).slerp(quat(b), t)),
+                        _ => row.iter().map(|&(i, w)| Vec3::from_array(values[i]) * w)
+                            .sum::<Vec3>().to_array(),
+                    }
+                }).collect())
+            } else {
+                interpolate_samples(&attr.data, &samples, &weights)
+            };
             if type_specific.is_some() {
                 let layout = out.curves.as_ref().unwrap();
                 for i in (0..layout.ends.len()).filter(|&i| selected_at(i)) {
@@ -351,6 +375,7 @@ pub(super) fn evaluated_selected<'a>(
                         Data::Float(v) => v[r].fill(0.),
                         Data::Vector(v) => v[r].fill([0.; 3]),
                         Data::Bool(v) => v[r].fill(false),
+                        Data::Matrix(v) => v[r].fill(Mat4::IDENTITY),
                     }
                 }
             }
@@ -358,7 +383,9 @@ pub(super) fn evaluated_selected<'a>(
         }
     }
     if out.attr("curve_type").is_none() {
-        out.set_attr("curve_type", Domain::Face, Data::Int(vec![1; curves.ends.len()]), Storage::Single);
+        let types: Vec<_> = (0..curves.ends.len()).map(|i| i32::from(selected_at(i))).collect();
+        let storage = if types.iter().all(|&t| t == 1) { Storage::Single } else { Storage::Array };
+        out.set_attr("curve_type", Domain::Face, Data::Int(types), storage);
     }
     Ok(Cow::Owned(out))
 }
@@ -377,6 +404,10 @@ fn interpolate_samples(data: &Data, samples: &[Sample], weights: &[(usize, f32)]
         Data::Int(v) => Data::Int(rows().map(|r| r.iter().map(|&(i,w)| f64::from(v[i])*f64::from(w)).sum::<f64>().round() as i32).collect()),
         Data::Float(v) => Data::Float(rows().map(|r| r.iter().map(|&(i,w)| v[i]*w).sum()).collect()),
         Data::Vector(v) => Data::Vector(rows().map(|r| r.iter().map(|&(i,w)| Vec3::from_array(v[i])*w).sum::<Vec3>().to_array()).collect()),
+        Data::Matrix(v) => Data::Matrix(rows().map(|r| {
+            if let [(i, _)] = r { v[*i] }
+            else { mesh_nodes::mix_matrices(r.iter().map(|&(i,w)| (v[i],w))) }
+        }).collect()),
     }
 }
 
@@ -394,7 +425,7 @@ pub(super) fn trim(
     use super::gn_curves::ArcLength;
     let selected = |i| selection.is_none_or(|mask| mask[i]);
     let layout = original.curves.as_ref().context("missing curve controls")?;
-    let nurbs: Vec<_> = (0..layout.ends.len()).map(|i| selected(i) && int(original,"curve_type",i,1)==3).collect();
+    let nurbs: Vec<_> = (0..layout.ends.len()).map(|i| selected(i) && int(original,"curve_type",i,0)==3).collect();
     // Only NURBS become poly splines; Bézier and Catmull–Rom use evaluated
     // lengths to locate endpoints, but retain their control-point topology.
     let geo = evaluated_selected(original, Some(&nurbs), budget)?;
@@ -409,7 +440,7 @@ pub(super) fn trim(
     let mut bezier_edits = Vec::new();
     for (i, &cyclic) in layout.cyclic.iter().enumerate() {
         let controls = spline_range(layout, i);
-        let ty = int(&geo,"curve_type",i,1);
+        let ty = int(&geo,"curve_type",i,0);
         let first = samples.len();
         let mut add = |row: &[(usize, f32)]| {
             samples.push(Sample { start: weights.len(), count: row.len() });
@@ -525,6 +556,16 @@ pub(super) fn trim(
         };
         out.set_attr(&attr.name, attr.domain, data, attr.storage);
     }
+    let layout = out.curves.as_ref().unwrap();
+    let remaining_nurbs = |i| !selected(i) && int(&geo, "curve_type", i, 0) == 3;
+    if out.attr("nurbs_weight").is_none() && (0..layout.ends.len()).any(remaining_nurbs) {
+        charge(budget, out.positions.len())?;
+        let mut weights = vec![0.0; out.positions.len()];
+        for i in (0..layout.ends.len()).filter(|&i| remaining_nurbs(i)) {
+            weights[spline_range(layout, i)].fill(1.0);
+        }
+        out.set_attr("nurbs_weight", Domain::Point, Data::Float(weights), Storage::Array);
+    }
     if !bezier_edits.is_empty() {
         let mut left = vec![[0.;3];out.positions.len()];
         let mut right = left.clone();
@@ -563,7 +604,7 @@ pub(super) fn subdivide(geo: &Geo, cuts: &[i32], budget: &mut usize) -> Result<G
 
     for (i, &cyclic) in curves.cyclic.iter().enumerate() {
         let r = spline_range(curves, i);
-        let ty = int(geo, "curve_type", i, 1);
+        let ty = int(geo, "curve_type", i, 0);
         let wrap = |j| if j == r.end { r.start } else { j };
         for a in r.clone() {
             let b = wrap(a + 1);

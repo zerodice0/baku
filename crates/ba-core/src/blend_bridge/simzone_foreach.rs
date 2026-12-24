@@ -22,12 +22,13 @@ struct ElementComponent {
     inputs: Vec<(String, Rc<Data>)>,
 }
 
-fn scalar(data: &Data, index: usize) -> Scalar {
+fn element_value(data: &Data, index: usize) -> Value {
     match data {
-        Data::Bool(v) => Scalar::Bool(v[index]),
-        Data::Int(v) => Scalar::Int(v[index]),
-        Data::Float(v) => Scalar::Float(v[index]),
-        Data::Vector(v) => Scalar::Vector(v[index]),
+        Data::Bool(v) => literal(Scalar::Bool(v[index])),
+        Data::Int(v) => literal(Scalar::Int(v[index])),
+        Data::Float(v) => literal(Scalar::Float(v[index])),
+        Data::Vector(v) => literal(Scalar::Vector(v[index])),
+        Data::Matrix(v) => Value::Matrix(v[index]),
     }
 }
 fn assign(data: &mut Data, index: usize, value: Scalar) -> Result<()> {
@@ -243,11 +244,8 @@ impl Interp<'_, '_> {
             } else {
                 Data::zeros(kind, selected.len())
             };
-            for (i, &keep) in selected.iter().enumerate() {
-                if keep {
-                    assign(&mut data, i, scalar(&values, i))?;
-                }
-            }
+            let sources: Vec<_> = selected.iter().enumerate().map(|(i, &keep)| keep.then_some(i)).collect();
+            data.fill_from(&values, &sources);
             data
         };
         let mut out = self.copy(geo)?;
@@ -566,7 +564,7 @@ impl Interp<'_, '_> {
                     );
                 }
                 for (id, data) in &src.inputs {
-                    values.insert(id.clone(), literal(scalar(data, which)));
+                    values.insert(id.clone(), element_value(data, which));
                 }
                 let body = Rc::new(Frame {
                     id: self.frame_count,
@@ -588,6 +586,14 @@ impl Interp<'_, '_> {
             for (s, value) in fields.iter().zip(outputs) {
                 match value {
                     Value::Field(f) if s.identifier.starts_with("Main_") => {
+                        if f.kind() == Kind::Matrix {
+                            let matrix = self.constant_matrix(&f)?;
+                            let Data::Matrix(data) = &mut self.foreach.get_mut(&key).expect("foreach state")
+                                .main.get_mut(&s.identifier).context("missing foreach main item")?[component]
+                            else { bail!("foreach matrix type mismatch") };
+                            data[which] = matrix;
+                            continue;
+                        }
                         let value = self.constant(&f)?;
                         let data = &mut self
                             .foreach

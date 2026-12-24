@@ -54,16 +54,12 @@ fn mix_indices(data: &Data, indices: &[usize]) -> Data {
             }
             Data::Vector(vec![acc])
         }
+        Data::Matrix(v) => Data::Matrix(vec![super::mesh_nodes::mix_matrices(indices.iter().map(|&i| (v[i], 1.0)))]),
     }
 }
 
 fn scalar_at(data: &Data, index: usize) -> Data {
-    match data {
-        Data::Bool(v) => Data::Bool(vec![v[index]]),
-        Data::Int(v) => Data::Int(vec![v[index]]),
-        Data::Float(v) => Data::Float(vec![v[index]]),
-        Data::Vector(v) => Data::Vector(vec![v[index]]),
-    }
+    data.gather(&[index])
 }
 
 fn uniform_data(kind: Kind, value: &Data, n: usize) -> Data {
@@ -77,6 +73,7 @@ fn uniform_data(kind: Kind, value: &Data, n: usize) -> Data {
         (Data::Int(x), Kind::Int) => Data::Int(vec![x[0]; n]),
         (Data::Float(x), Kind::Float) => Data::Float(vec![x[0]; n]),
         (Data::Vector(x), Kind::Vector) => Data::Vector(vec![x[0]; n]),
+        (Data::Matrix(x), Kind::Matrix) => Data::Matrix(vec![x[0]; n]),
         _ => Data::zeros(kind, n),
     }
 }
@@ -113,6 +110,7 @@ fn mix_attr(
             (Data::Int(o), Data::Int(v)) => o[j] = v[0],
             (Data::Float(o), Data::Float(v)) => o[j] = v[0],
             (Data::Vector(o), Data::Vector(v)) => o[j] = v[0],
+            (Data::Matrix(o), Data::Matrix(v)) => o[j] = v[0],
             _ => unreachable!(),
         }
     }
@@ -959,6 +957,7 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
                 (Data::Int(o), Data::Int(v)) => o[dst_f] = v[0],
                 (Data::Float(o), Data::Float(v)) => o[dst_f] = v[0],
                 (Data::Vector(o), Data::Vector(v)) => o[dst_f] = v[0],
+                (Data::Matrix(o), Data::Matrix(v)) => o[dst_f] = v[0],
                 _ => unreachable!(),
             }
         }

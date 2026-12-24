@@ -271,7 +271,7 @@ impl Interp<'_, '_> {
                 _ => 1,
             }
         })?;
-        if from.is_empty() { return Ok(None); }
+        if from.is_empty() && !(domain == Domain::Face && src.curves.is_none()) { return Ok(None); }
         let mut out = Geo { materials: src.materials.clone(), active_uv: src.active_uv.clone(), cloud: src.cloud, groups: src.groups.clone(), complete: src.complete, ..Geo::default() };
         let (mut points, mut edges, mut faces, mut corners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         match (domain, &src.curves) {
@@ -329,7 +329,8 @@ impl Interp<'_, '_> {
         if !src.weights.is_empty() { out.weights = points.iter().map(|&i| src.weights[i].clone()).collect(); }
         out.attrs = src.attrs.iter().filter_map(|a| {
             let rows = match a.domain { Domain::Point => &points, Domain::Edge => &edges, Domain::Face => &faces, Domain::Corner => &corners };
-            (!rows.is_empty()).then(|| gathered(a, rows))
+            (!rows.is_empty() || (out.positions.is_empty() && a.name == "sharp_face"))
+                .then(|| gathered(a, rows))
         }).collect();
         if let Some(a) = out.attrs.iter_mut().find(|a| a.name == "id" && a.domain == Domain::Point)
             && let Data::Int(ids) = &mut a.data

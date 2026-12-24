@@ -117,37 +117,7 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_, impl Fn(
             }
         };
         let out = if storage == Storage::Single {
-            let v = match data.kind() {
-                Kind::Bool => Data::Bool(vec![
-                    match &data {
-                        Data::Bool(v) => v.first().copied().unwrap_or(false),
-                        _ => false,
-                    };
-                    count
-                ]),
-                Kind::Int => Data::Int(vec![
-                    match &data {
-                        Data::Int(v) => v.first().copied().unwrap_or(0),
-                        _ => 0,
-                    };
-                    count
-                ]),
-                Kind::Float => Data::Float(vec![
-                    match &data {
-                        Data::Float(v) => v.first().copied().unwrap_or(0.0),
-                        _ => 0.0,
-                    };
-                    count
-                ]),
-                Kind::Vector => Data::Vector(vec![
-                    match &data {
-                        Data::Vector(v) => v.first().copied().unwrap_or([0.0; 3]),
-                        _ => [0.0; 3],
-                    };
-                    count
-                ]),
-            };
-            (v, Storage::Single)
+            (fill_data(data.kind(), &data, count), Storage::Single)
         } else {
             (data.gather(&selected), Storage::Array)
         };
@@ -225,6 +195,7 @@ fn kind_complexity(kind: Kind) -> u8 {
         Kind::Int => 1,
         Kind::Float => 2,
         Kind::Vector => 3,
+        Kind::Matrix => 4,
     }
 }
 
@@ -233,12 +204,7 @@ fn domain_size(geo: &Geo, domain: Domain) -> usize {
 }
 
 fn scalar_of(data: &Data, idx: usize) -> Data {
-    match data {
-        Data::Bool(v) => Data::Bool(vec![v[idx]]),
-        Data::Int(v) => Data::Int(vec![v[idx]]),
-        Data::Float(v) => Data::Float(vec![v[idx]]),
-        Data::Vector(v) => Data::Vector(vec![v[idx]]),
-    }
+    data.gather(&[idx])
 }
 
 fn zeros(kind: Kind, n: usize) -> Data {
@@ -275,6 +241,10 @@ fn fill_data(kind: Kind, value: &Data, n: usize) -> Data {
             };
             Data::Vector(vec![v; n])
         }
+        Kind::Matrix => Data::Matrix(vec![match value {
+            Data::Matrix(v) => v.first().copied().unwrap_or_default(),
+            _ => Mat4::IDENTITY,
+        }; n]),
     }
 }
 
@@ -290,6 +260,7 @@ fn copy_slice(dst: &mut Data, at: usize, src: &Data) {
         (Data::Int(d), Data::Int(s)) => d[at..at + s.len()].copy_from_slice(s),
         (Data::Float(d), Data::Float(s)) => d[at..at + s.len()].copy_from_slice(s),
         (Data::Vector(d), Data::Vector(s)) => d[at..at + s.len()].copy_from_slice(s),
+        (Data::Matrix(d), Data::Matrix(s)) => d[at..at + s.len()].copy_from_slice(s),
         _ => unreachable!(),
     }
 }
@@ -324,6 +295,10 @@ fn fill_slice(dst: &mut Data, at: usize, value: &Data) {
             };
             d[at..].fill(v);
         }
+        Data::Matrix(d) => d[at..].fill(match value {
+            Data::Matrix(v) => v.first().copied().unwrap_or_default(),
+            _ => Mat4::IDENTITY,
+        }),
     }
 }
 

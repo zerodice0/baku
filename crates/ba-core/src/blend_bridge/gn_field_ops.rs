@@ -63,6 +63,45 @@ fn accumulate<T: Copy + Default>(
     }).collect()
 }
 
+pub(in crate::blend_bridge::eval) enum MatrixField {
+    Constant(Rc<Mat4>),
+    Multiply(Rc<Field>, Rc<Field>),
+    Invert(Rc<Field>, bool),
+    Compose([Rc<Field>; 3]),
+    Part(Rc<Field>, MatrixPart),
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::blend_bridge::eval) enum MatrixPart { Translation, Rotation, Scale }
+
+impl MatrixField {
+    pub(super) fn kind(&self) -> Kind {
+        match self {
+            Self::Invert(_, true) => Kind::Bool,
+            Self::Part(..) => Kind::Vector,
+            _ => Kind::Matrix,
+        }
+    }
+
+    pub(super) fn children(&self) -> Vec<&Rc<Field>> {
+        match self {
+            Self::Constant(_) => Vec::new(),
+            Self::Multiply(a, b) => vec![a, b],
+            Self::Invert(m, _) | Self::Part(m, _) => vec![m],
+            Self::Compose(args) => args.iter().collect(),
+        }
+    }
+}
+
+pub(super) fn matrix_const(m: Mat4) -> Rc<Field> {
+    Rc::new(Field::Matrix(MatrixField::Constant(Rc::new(m))))
+}
+
+pub(super) fn matrices(data: &Data) -> Result<&[Mat4]> {
+    let Data::Matrix(m) = data else { bail!("expected matrix field values") };
+    Ok(m)
+}
+
 pub(in crate::blend_bridge::eval) enum VectorRotation {
     Axis(Rc<Field>, Rc<Field>),
     Principal(Vec3, Rc<Field>),
@@ -113,9 +152,11 @@ impl RotationMap {
     }
 }
 
-fn rotation_expmap(q: Quat) -> [f32; 3] {
-    let q = if q.w < 0.0 { -q } else { q };
-    q.to_scaled_axis().to_array()
+pub(super) fn rotation_expmap(q: Quat) -> [f32; 3] {
+    let axis = Vec3::new(q.x, q.y, q.z);
+    let sin_half = axis.length();
+    if sin_half < 0.0005 { return [0.0; 3]; }
+    (axis / sin_half * (2.0 * sin_half.atan2(q.w))).to_array()
 }
 
 pub(super) fn rotation_expmap_field(value: Value) -> Result<Rc<Field>> {
@@ -186,6 +227,7 @@ impl FieldEval<'_> {
                     Data::Int(v) => Data::Int(accumulate(v, groups, *mode, i32::wrapping_add)),
                     Data::Float(v) => Data::Float(accumulate(v, groups, *mode, |a, b| a + b)),
                     Data::Vector(v) => Data::Vector(accumulate(v, groups, *mode, mesh_nodes::add)),
+                    Data::Matrix(v) => Data::Matrix(accumulate(v, groups, *mode, |a, b| a * b)),
                     Data::Bool(_) => bail!("unsupported accumulation type"),
                 };
                 if domain == self.domain { Ok(sum) } else { self.adapt_field(&sum, domain) }
@@ -291,6 +333,57 @@ impl FieldEval<'_> {
         }
     }
 
+    #[inline(never)]
+    pub(super) fn matrix_values(&mut self, op: &MatrixField) -> Result<Data> {
+        let invertible = |m: &Mat4| {
+            let d = m.determinant();
+            d.is_finite() && d != 0.0
+        };
+        Ok(match op {
+            MatrixField::Constant(m) => Data::Matrix(vec![**m; self.geo.domain_size(self.domain)]),
+            MatrixField::Multiply(a, b) => {
+                let (a, b) = (self.eval(a)?, self.eval(b)?);
+                Data::Matrix(matrices(&a)?.iter().zip(matrices(&b)?).map(|(&a, &b)| a * b).collect())
+            }
+            MatrixField::Invert(m, report) => {
+                let m = self.eval(m)?;
+                let m = matrices(&m)?;
+                if *report { Data::Bool(m.iter().map(invertible).collect()) }
+                else { Data::Matrix(m.iter().map(|m| if invertible(m) { m.inverse() } else { Mat4::IDENTITY }).collect()) }
+            }
+            MatrixField::Compose([translation, rotation, scale]) => {
+                let (translation, rotation, scale) = (self.eval(translation)?, self.eval(rotation)?, self.eval(scale)?);
+                Data::Matrix(vectors(&translation)?.iter().zip(vectors(&rotation)?).zip(vectors(&scale)?)
+                    .map(|((&t, &q), &s)| Mat4::from_scale_rotation_translation(
+                        Vec3::from_array(s), euler(q), Vec3::from_array(t),
+                    )).collect())
+            }
+            MatrixField::Part(m, part) => {
+                let m = self.eval(m)?;
+                Data::Vector(matrices(&m)?.iter().map(|&m| {
+                    if matches!(part, MatrixPart::Translation) { return m.w_axis.truncate().to_array(); }
+                    let (scale, rotation, _) = mesh_nodes::matrix_parts(m);
+                    match part {
+                        MatrixPart::Scale => scale.to_array(),
+                        MatrixPart::Rotation => rotation_angles(rotation),
+                        MatrixPart::Translation => unreachable!(),
+                    }
+                }).collect())
+            }
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn mix_rotation(&mut self, factor: &Rc<Field>, a: &Rc<Field>, b: &Rc<Field>, clamp: bool) -> Result<Data> {
+        let (factor, a, b) = (self.eval(factor)?, self.eval(a)?, self.eval(b)?);
+        Ok(Data::Vector(floats(&factor)?.iter().zip(vectors(&a)?).zip(vectors(&b)?)
+            .map(|((&t, &a), &b)| {
+                let t = if clamp { t.clamp(0.0, 1.0) } else { t };
+                let (a, b) = (Quat::from_scaled_axis(Vec3::from_array(a)), Quat::from_scaled_axis(Vec3::from_array(b)));
+                rotation_angles(a.slerp(b, t))
+            }).collect()))
+    }
+
     pub(super) fn vector_rotate(&mut self, center: &Rc<Field>, vector: &Rc<Field>, rotation: &VectorRotation, invert: bool) -> Result<Data> {
         let c = self.eval(center)?;
         let v = self.eval(vector)?;
@@ -356,6 +449,16 @@ impl Interp<'_, '_> {
         Ok(Value::Field(Rc::new(Field::DomainField { domain, value, op })))
     }
 
+    #[inline(never)]
+    pub(super) fn mix_rotation_node(&mut self, frame: &Rc<Frame>, index: usize) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        let a = rotation_expmap_field(self.input(frame, index, find_input(node, &["A_Rotation"])?)?)?;
+        let b = rotation_expmap_field(self.input(frame, index, find_input(node, &["B_Rotation"])?)?)?;
+        let factor = self.field(frame, index, &["Factor_Float"])?;
+        let clamp = self.storage_int(node, "NodeShaderMix", "clamp_factor")? != 0;
+        Ok(Value::Field(Rc::new(Field::MixRotation { factor, a, b, clamp })))
+    }
+
     pub(super) fn vector_rotate_node(&mut self, frame: &Rc<Frame>, index: usize) -> Result<Value> {
         let node = &frame.tree.nodes[index];
         let vector = self.field(frame, index, &["Vector"])?;
@@ -396,23 +499,29 @@ impl Interp<'_, '_> {
     pub(super) fn matrix_input(&mut self, frame: &Rc<Frame>, index: usize, ids: &[&str]) -> Result<Mat4> {
         match self.input(frame, index, find_input(&frame.tree.nodes[index], ids)?)? {
             Value::Matrix(matrix) => Ok(matrix),
-            _ => bail!("expected matrix input"),
+            Value::Field(field) => self.constant_matrix(&field),
+            _ => bail!("expected a constant matrix input"),
         }
+    }
+
+    pub(super) fn constant_matrix(&mut self, field: &Rc<Field>) -> Result<Mat4> {
+        ensure!(field.kind() == Kind::Matrix && self.is_const(field), "expected a constant matrix input");
+        let geo = Geo { positions: vec![[0.0; 3]], ..Geo::default() };
+        let values = FieldEval::new(&geo, Domain::Point, self.remaining).eval(field)?;
+        Ok(matrices(&values)?[0])
     }
 
     pub(super) fn transform_value_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
         let node = &frame.tree.nodes[index];
         Ok(match node.idname.as_str() {
-            "FunctionNodeMatrixMultiply" => Value::Matrix(self.matrix_input(frame, index, &["Matrix"])? * self.matrix_input(frame, index, &["Matrix_001"])?),
-            "FunctionNodeInvertMatrix" => {
-                let matrix = self.matrix_input(frame, index, &["Matrix"])?;
-                let determinant = matrix.determinant();
-                let invertible = determinant.is_finite() && determinant != 0.0;
-                if named(out, "Invertible") { literal(Scalar::Bool(invertible)) }
-                else { Value::Matrix(if invertible { matrix.inverse() } else { Mat4::IDENTITY }) }
-            }
+            "FunctionNodeMatrixMultiply" => Value::Field(Rc::new(Field::Matrix(MatrixField::Multiply(
+                self.field(frame, index, &["Matrix"])?, self.field(frame, index, &["Matrix_001"])?,
+            )))),
+            "FunctionNodeInvertMatrix" => Value::Field(Rc::new(Field::Matrix(MatrixField::Invert(
+                self.field(frame, index, &["Matrix"])?, named(out, "Invertible"),
+            )))),
             "FunctionNodeTransformPoint" | "FunctionNodeTransformDirection" => {
-                let matrix = self.matrix_input(frame, index, &["Transform"])?;
+                let matrix = self.field(frame, index, &["Transform"])?;
                 let direction = node.idname == "FunctionNodeTransformDirection";
                 let value = self.field(frame, index, &[if direction { "Direction" } else { "Vector" }])?;
                 Value::Field(Rc::new(Field::TransformVector(matrix, direction, value)))
