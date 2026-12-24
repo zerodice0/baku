@@ -54,7 +54,7 @@ pub fn frames(layer: Value<'_>) -> impl Iterator<Item = Frame> {
         .iter()
         .zip(storage.array("values"))
         .take((storage.int("size").max(0) as usize).min(MAX_RECORDS))
-        .map(|(n, f)| Frame {
+        .map(move |(n, f)| Frame {
             number: storage.header().endian.u32(*n) as i32,
             index: f.int("drawing_index") as i32,
             flag: f.int("flag") as u32,
