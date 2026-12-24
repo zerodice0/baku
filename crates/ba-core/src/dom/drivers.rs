@@ -2251,7 +2251,7 @@ impl NativeEngine {
     fn active_action(&self, target_key: Key) -> Option<(ba_blend::rig::Action, i32)> {
         let file = self.document();
         let data = ba_blend::rig::anim_data(target_key.value(file).ok()?)?;
-        let action = file.actions().find(|action| action.old == data.action)?;
+        let action = file.action(data.action)?;
         Some((action, data.slot_handle))
     }
 

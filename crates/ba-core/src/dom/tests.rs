@@ -87,6 +87,8 @@ fn incremental_authored_transform_matches_full_lowering() -> Result<()> {
             None,
         )?;
         assert_eq!(engine.snapshot().root(), full.root(), "{path} = {value:?}");
+        engine.depsgraph_update()?;
+        assert_eq!(engine.eval_cache_stats(), (hits + i as u64 + 1, misses));
     }
     engine.restore(&initial)?;
     engine.set_vec(cube, "location", &[12., 15., 0.])?;

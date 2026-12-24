@@ -2139,41 +2139,21 @@ impl NativeEngine {
     }
 
     fn paths_find_code_by_name(&self, code: &str, name: &str) -> Result<Handle> {
-        let document = self.document();
-        let mut linked = None;
-        for value in document.ids(code) {
-            if value.id_name() != name {
-                continue;
-            }
-            if value.ptr("id.lib") == 0 {
-                return self.handle(Key::id(value.old()));
-            }
-            if linked.is_none() {
-                linked = Some(value.old());
-            }
-        }
-        if let Some(old) = linked {
-            return self.handle(Key::id(old));
-        }
-        Err(ShimError::missing(format!(
-            "no {code} datablock named {name:?}"
-        )))
+        let value = self.document().find_id(code, name).ok_or_else(|| {
+            ShimError::missing(format!("no {code} datablock named {name:?}"))
+        })?;
+        self.handle(Key::id(value.old()))
     }
 
     fn paths_find_any_id(&self, name: &str) -> Result<Handle> {
         let document = self.document();
         let mut linked = None;
         for &(_, code, _) in DATA_COLLECTIONS {
-            for value in document.ids(code) {
-                if value.id_name() != name {
-                    continue;
-                }
+            if let Some(value) = document.find_id(code, name) {
                 if value.ptr("id.lib") == 0 {
                     return self.handle(Key::id(value.old()));
                 }
-                if linked.is_none() {
-                    linked = Some(value.old());
-                }
+                linked.get_or_insert(value.old());
             }
         }
         if let Some(old) = linked {
@@ -2399,14 +2379,14 @@ impl NativeEngine {
         let value = self.value(h)?;
         let data = self.doc.collection_data(h.key, value);
         let mut out = Vec::with_capacity(data.objects.len());
-        for &object in &data.objects {
+        for &object in data.objects.values() {
             if object != 0 {
                 out.push(self.handle(Key::id(object))?);
             }
         }
         if let Some(pending) = self.transaction_pending_link
             && pending.collection.old == h.old()
-            && !data.objects.contains(&pending.object)
+            && data.object_links(pending.object).is_empty()
         {
             out.push(self.handle(Key::id(pending.object))?);
         }

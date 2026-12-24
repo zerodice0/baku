@@ -1104,8 +1104,7 @@ impl DependencyPlan {
 
         let isolated_transforms = if can_incremental
             && adt_owners.is_empty()
-            && !super::rigid::has_world(source)
-            && blend.ids("IM").next().is_none()
+            && !super::path_dependent(blend)
             && objects.iter().all(|o| {
                 matches!(o.ty, ObjectType::Mesh | ObjectType::Empty | ObjectType::Camera | ObjectType::Light)
                     && o.modifiers.is_empty()
@@ -1116,15 +1115,16 @@ impl DependencyPlan {
                             && raw.int("partype") & 15 == 0
                     })
             })
-            && !["NT", "MA", "WO", "LA", "SC"].into_iter().any(|code| {
-                blend.ids(code).any(|id| {
-                    let tree = if code == "NT" { Some(id) } else { id.follow("nodetree") };
-                    tree.is_some_and(|tree| tree.list("nodes").any(|node| {
-                        // These shader nodes can read files or serialize an
-                        // object-space transform into a material graph.
-                        matches!(node.string("idname"), "ShaderNodeScript" | "ShaderNodeTexCoord")
-                    }))
-                })
+            && !["MA", "WO", "LA", "SC"].into_iter().any(|code| {
+                blend.ids(code).any(|id| id.follow("nodetree").is_some_and(|tree| {
+                    tree.list("nodes").any(|node| match node.string("idname") {
+                        // An object-space transform can be serialized into the shader.
+                        "ShaderNodeTexCoord" => true,
+                        // The path check above covers shader trees on materials, lamps and worlds.
+                        "ShaderNodeScript" | "ShaderNodeTexIES" => code == "SC",
+                        _ => false,
+                    })
+                }))
             })
         {
             let mut blocked: HashSet<_> = objects.iter().filter_map(|o| o.parent).collect();

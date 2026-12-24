@@ -81,12 +81,12 @@ pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashS
     let dna = file.dna();
     let header = file.header();
     let mut found: Vec<(Key, Vec<usize>)> = Vec::new();
-    let mut owner = 0u64;
-    for block in file.blocks() {
+    for reference in file.pointer_blocks(target) {
+        let block = reference.meta;
+        let owner = reference.owner;
         let key = if block.code == *b"DATA" {
             Key::data(owner, block.old)
         } else {
-            owner = block.old;
             Key::id(block.old)
         };
         if owner == target || skip.contains(&(owner, block.old)) || block.sdna == 0 {
@@ -98,7 +98,7 @@ pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashS
         if structure.size == 0 {
             continue;
         }
-        let payload = file.payload(block);
+        let payload = file.pointer_block_payload(reference);
         let mut offsets = Vec::new();
         for index in 0..block.count {
             let start = index * structure.size;
@@ -229,9 +229,13 @@ mod tests {
         let camera = engine.create_object("Cam", None).unwrap();
         let child = engine.create_object("Child", None).unwrap();
         let other = engine.create_object("Other", None).unwrap();
+        // Initialize the reverse index before writing any of these references.
+        assert_eq!(engine.document().pointer_blocks(camera.old())
+            .filter(|hit| hit.meta.code == *b"OB\0\0").count(), 0);
         engine.set_ptr(scene, "camera", Some(camera)).unwrap();
         engine.set_ptr(child, "parent", Some(camera)).unwrap();
         engine.set_ptr(other, "parent", Some(child)).unwrap();
+        let original = engine.checkpoint();
         // The plain removal refuses while something points at the object.
         assert!(engine.remove(camera).is_err());
 
@@ -247,5 +251,11 @@ mod tests {
 
         let reopened = NativeEngine::from_bytes(engine.exact_save()).unwrap();
         assert_eq!(reopened.items(Kind::Object).len(), 2);
+        assert_eq!(engine.document().pointer_blocks(camera.old()).count(), 0);
+
+        engine.restore(&original).unwrap();
+        assert_eq!(engine.ptr(child, "parent").unwrap(), Some(camera));
+        assert_eq!(engine.remove_object_unlinking(camera).unwrap(), 2);
+        assert_eq!(engine.exact_save(), reopened.exact_save());
     }
 }

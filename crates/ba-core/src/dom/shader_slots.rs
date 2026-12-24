@@ -357,19 +357,9 @@ fn sync_mesh_users(
     new_count: usize,
     removed: Option<usize>,
 ) -> Result<()> {
-    let users: Vec<(u64, bool)> = edit
-        .file
-        .ids("OB")
-        .filter(|object| object.ptr("data") == mesh_id)
-        .map(|object| {
-            (
-                object.old(),
-                object.ty() == "ID" || object.ptr("id.lib") != 0,
-            )
-        })
-        .collect();
-    for (object_id, linked) in users {
-        if linked {
+    for object_id in edit.file.object_data_users(mesh_id) {
+        let object = edit.value(Key::id(object_id))?;
+        if object.ty() == "ID" || object.ptr("id.lib") != 0 {
             return Err(ShimError::linked(
                 "linked object uses mesh: create a local override first",
             ));
@@ -1330,6 +1320,9 @@ impl NativeEngine {
         let has_tree = value
             .follow("nodetree")
             .is_some_and(|tree| tree.ty() == "bNodeTree");
+        if has_tree && value.int("use_nodes") == 1 {
+            return Ok(());
+        }
         let mut color = [
             value.float("r"),
             value.float("g"),
@@ -1434,6 +1427,28 @@ mod tests {
             }
             .encode()?,
         )
+    }
+
+    #[test]
+    fn mesh_slots_follow_reassigned_users_across_a_checkpoint() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let mesh = engine.find(Kind::Mesh, "Cube")?;
+        let second = engine.copy_id(mesh)?;
+        let paint = engine.create(Kind::Material, "Paint")?;
+        engine.append_material(mesh, paint)?;
+        let original = engine.checkpoint();
+
+        engine.set_ptr(cube, "data", Some(second))?;
+        engine.append_material(mesh, paint)?;
+        assert_eq!(engine.value(cube)?.int("totcol"), 0);
+        engine.append_material(second, paint)?;
+        assert_eq!(engine.value(cube)?.int("totcol"), 1);
+
+        engine.restore(&original)?;
+        engine.append_material(mesh, paint)?;
+        assert_eq!(engine.value(cube)?.int("totcol"), 2);
+        Ok(())
     }
 
     #[test]

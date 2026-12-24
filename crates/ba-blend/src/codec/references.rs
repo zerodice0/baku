@@ -1,0 +1,200 @@
+use super::{Blend, Block, BlockDelta, BlockMeta, Dna, Header, OVERLAY_START_BIT, OrdMap};
+use std::{collections::HashMap, sync::Arc};
+
+/// An SDNA record that contains a pointer to a particular old address.
+#[derive(Clone, Copy)]
+pub struct PointerBlock {
+    pub owner: u64,
+    pub meta: BlockMeta,
+    start: usize,
+}
+
+// Owner first, then block, so added DATA follows the original DATA of its
+// owner rather than being sorted with the added IDs at the end of the file.
+type Order = (usize, usize, usize);
+
+#[derive(Clone)]
+pub(super) struct References {
+    blocks: OrdMap<(u64, Order), PointerBlock>,
+    offsets: Arc<Vec<Vec<usize>>>,
+    id_insert_at: usize,
+}
+
+impl References {
+    fn build(file: &Blend<'_>) -> Self {
+        let dna = file.dna();
+        let mut offsets = Vec::new();
+        while dna.structure(offsets.len()).is_some() {
+            let sdna = offsets.len();
+            let mut fields = Vec::new();
+            if sdna != 0 {
+                collect_offsets(dna, file.header.pointer_size, sdna, 0, 0, &mut fields);
+            }
+            offsets.push(fields);
+        }
+        let mut refs = Self {
+            blocks: OrdMap::new(),
+            offsets: Arc::new(offsets),
+            id_insert_at: file.layout.blocks.iter().find(|b| matches!(&b.code, b"DNA1" | b"ENDB"))
+                .map_or(OVERLAY_START_BIT - 1, |block| block.start),
+        };
+        let layout = file.is_structural().then(|| file.materialize_layout());
+        let mut owner = (0, 0);
+        for (i, block) in file.blocks().iter().enumerate() {
+            let raw = layout.map_or(block.start, |layout| layout.raw_starts[i]);
+            if block.code != *b"DATA" {
+                owner = (block.old, raw);
+            }
+            if refs.offsets.get(block.sdna).is_some_and(|fields| !fields.is_empty()) {
+                refs.update(
+                    file.header, dna, Block { start: raw, ..*block }, owner, &[],
+                    file.payload_by_raw_start(raw, block.len),
+                );
+            }
+        }
+        refs
+    }
+
+    fn update(&mut self, header: Header, dna: &Dna, block: Block, (owner, owner_start): (u64, usize), before: &[u8], after: &[u8]) {
+        let Some(offsets) = self.offsets.get(block.sdna).filter(|fields| !fields.is_empty()) else {
+            return;
+        };
+        let size = dna.structure(block.sdna).expect("indexed SDNA").size;
+        let order = if owner_start & OVERLAY_START_BIT == 0 {
+            (owner_start, usize::MAX, block.start)
+        } else {
+            (self.id_insert_at, owner_start, block.start)
+        };
+        // Process removals before insertions. A block may contain the same
+        // address more than once or move it from one pointer field to another.
+        let read = |payload: &[u8], at| {
+            let n = header.pointer_size;
+            let Some(raw) = payload.get(at..at + n) else { return 0 };
+            if n == 4 {
+                u64::from(header.endian.u32(raw.try_into().unwrap()))
+            } else {
+                header.endian.u64(raw.try_into().unwrap())
+            }
+        };
+        let count = block.count.min(before.len().max(after.len()) / size);
+        let mut changed = before.is_empty();
+        if !before.is_empty() {
+            for item in 0..count {
+                for &offset in offsets {
+                    let at = item * size + offset;
+                    let old = read(before, at);
+                    if old != read(after, at) {
+                        changed = true;
+                        if old != 0 {
+                            self.blocks.remove(&(old, order));
+                        }
+                    }
+                }
+            }
+        }
+        if changed && !after.is_empty() {
+            let record = PointerBlock { owner, meta: (&block).into(), start: block.start };
+            for item in 0..count {
+                for &offset in offsets {
+                    let target = read(after, item * size + offset);
+                    if target != 0 {
+                        self.blocks.insert((target, order), record);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn edited(&mut self, file: &Blend<'_>, delta: &BlockDelta) {
+        let mut update = |block: &Block, owner, payload| {
+            self.update(file.header, file.dna(), *block, owner, file.payload_raw(block), payload);
+        };
+        for &old in &delta.deleted_ids {
+            if let Some(id) = file.global_raw(old) {
+                let owner = (old, id.start);
+                update(id, owner, &[]);
+                for block in file.owned_data_blocks(old) {
+                    update(block, owner, &[]);
+                }
+            }
+        }
+        for &(owner, old) in &delta.deleted_data {
+            if let Some(id) = file.global_raw(owner)
+                && let Some(block) = file.local_data_raw(id.start, old)
+            {
+                update(block, (owner, id.start), &[]);
+            }
+        }
+        for (old, payload) in &delta.changed_ids {
+            if let Some(block) = file.global_raw(*old) {
+                update(block, (*old, block.start), payload);
+            }
+        }
+        for (owner, old, payload) in &delta.changed_data {
+            if let Some(id) = file.global_raw(*owner)
+                && let Some(block) = file.local_data_raw(id.start, *old)
+            {
+                update(block, (*owner, id.start), payload);
+            }
+        }
+        if delta.added.is_empty() {
+            return;
+        }
+        let next = file.overlay.as_ref().map_or(0, |ov| ov.added.len());
+        let additions: HashMap<_, _> = delta.added.iter().enumerate().filter_map(|(i, spec)| {
+            spec.owner.is_none().then_some((spec.old, OVERLAY_START_BIT | (next + i)))
+        }).collect();
+        for (i, spec) in delta.added.iter().enumerate() {
+            let start = OVERLAY_START_BIT | (next + i);
+            let owner = spec.owner.unwrap_or(spec.old);
+            let anchor = additions.get(&owner).copied().or_else(|| file.global_raw(owner).map(|b| b.start));
+            let Some(anchor) = anchor else { continue };
+            let block = Block { code: spec.code, old: spec.old, sdna: spec.sdna, count: spec.count, len: spec.payload.len(), start };
+            self.update(file.header, file.dna(), block, (owner, anchor), &[], &spec.payload);
+        }
+    }
+}
+
+fn collect_offsets(dna: &Dna, pointer_size: usize, sdna: usize, base: usize, depth: usize, out: &mut Vec<usize>) {
+    if depth > 24 {
+        return;
+    }
+    let Some(structure) = dna.structure(sdna) else { return };
+    for field in &structure.fields {
+        if field.pointer {
+            if structure.name == "ID" && matches!(dna.member_name(field.name), "*next" | "*prev") {
+                continue;
+            }
+            for index in 0..field.count {
+                let at = field.offset + index * pointer_size;
+                if at + pointer_size <= structure.size {
+                    out.push(base + at);
+                }
+            }
+        } else if let Some(child) = dna.find(dna.type_name(field.ty)) {
+            let size = dna.structure(child).expect("known SDNA").size;
+            if size != 0 {
+                for index in 0..field.count {
+                    let at = field.offset + index * size;
+                    if at + size <= structure.size {
+                        collect_offsets(dna, pointer_size, child, base + at, depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Blend<'_> {
+    /// Visit only records that have an SDNA pointer to `target`, in file order.
+    pub fn pointer_blocks(&self, target: u64) -> impl Iterator<Item = PointerBlock> + '_ {
+        let refs = self.references.get_or_init(|| References::build(self));
+        refs.blocks.range((target, (0, 0, 0))..=(target, (usize::MAX, usize::MAX, usize::MAX)))
+            .map(|(_, &block)| block)
+    }
+
+    /// Read the exact indexed block, including DATA with a reused or zero address.
+    pub fn pointer_block_payload(&self, block: PointerBlock) -> &[u8] {
+        self.payload_by_raw_start(block.start, block.meta.len)
+    }
+}

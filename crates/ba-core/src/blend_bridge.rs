@@ -731,6 +731,17 @@ impl EvalCache {
             .unwrap_or_else(|error| error.into_inner())
             .last = None;
     }
+    pub(crate) fn can_reuse_static_snapshot(&self, plan_rev: u64, snapshot: &Snapshot) -> bool {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last.as_ref().is_some_and(|last| {
+            last.authored_rev == Some(plan_rev)
+                && last.external_cache_inputs.is_empty()
+                && last.warnings.is_empty()
+                && last.plan.as_ref().is_some_and(|plan| !plan.isolated_transforms.is_empty())
+                && last.snapshot.as_ref().is_some_and(|cached| cached.root() == snapshot.root())
+        })
+    }
+
     pub(crate) fn lower_transform_edits(
         &self,
         sidecar: &BlendSidecar,

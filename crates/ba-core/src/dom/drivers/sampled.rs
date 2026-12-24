@@ -217,23 +217,30 @@ impl NativeEngine {
         if let Some(data) = ba_anim::action::anim_data(id)
             && (data.action != 0 || !data.tracks.is_empty())
         {
-            // Only the actions this ID plays are read.
-            let wanted = |old: u64| {
-                old == data.action
-                    || data
-                        .tracks
-                        .iter()
-                        .flat_map(|track| &track.strips)
-                        .any(|strip| strip.action == old)
+            let addresses;
+            let wanted = if data.tracks.is_empty() {
+                std::slice::from_ref(&data.action)
+            } else {
+                addresses = {
+                    let mut ids: Vec<_> = std::iter::once(data.action)
+                        .chain(data.tracks.iter().flat_map(|track| track.strips.iter().map(|strip| strip.action)))
+                        .collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                };
+                &addresses
             };
-            let actions: Vec<_> = file
-                .ids("AC")
-                .filter(|action| wanted(action.old()))
-                .filter_map(|action| match pending(action.old()) {
-                    Some(previous) => previous.get(action.old()).and_then(ba_blend::rig::action),
-                    None => ba_blend::rig::action(action),
-                })
-                .collect();
+            let actions: Vec<_> = wanted.iter().filter_map(|&old| {
+                if let Some(previous) = pending(old) {
+                    if file.id_block_meta(old)?.code != *b"AC\0\0" {
+                        return None;
+                    }
+                    previous.get(old).and_then(ba_blend::rig::action)
+                } else {
+                    file.action(old)
+                }
+            }).collect();
             let stacks = ba_anim::fmodifier::stacks(file, &actions);
             if let Ok(sampled) =
                 ba_anim::action::evaluate_with(&data, &actions, frame, &Values::new(), &stacks)
