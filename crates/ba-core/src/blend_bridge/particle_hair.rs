@@ -6,7 +6,7 @@ use super::geometry::color_bytes;
 use crate::blend_bridge::{ObjectType, key};
 use anyhow::Result;
 use ba_blend::{Blend, mesh::MeshDomain};
-use ba_scene_graph::{Scene, wire};
+use ba_scene_graph::{Id, MaterialGraph, Scene, wire};
 
 fn srgb_to_linear(byte: u8) -> f32 {
     let v = f32::from(byte) / 255.;
@@ -41,6 +41,231 @@ fn cycles_srgb_to_linear(c: f32) -> f32 {
     } else {
         ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
     }
+}
+
+fn corner_indices(
+    mesh: &ba_blend::mesh::Mesh,
+    face: usize,
+    explicit: Option<[u32; 4]>,
+) -> [u32; 4] {
+    if let Some(cs) = explicit
+        && cs[0] != u32::MAX
+    {
+        return cs;
+    }
+    let start = mesh.face_offsets.get(face).copied().unwrap_or(0).max(0) as usize;
+    let end = mesh
+        .face_offsets
+        .get(face + 1)
+        .copied()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let n = end.saturating_sub(start).min(4);
+    let mut out = [u32::MAX; 4];
+    for k in 0..n {
+        if let Ok(c) = u32::try_from(start + k) {
+            out[k] = c;
+        }
+    }
+    out
+}
+
+/// Stage a native Cycles `Hair` (`BAPHAR01`) asset attached to `entity`.
+/// `positions` are in the emitter's object space.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_curves_asset(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    entity: Id,
+    material: Id,
+    owner: &ba_blend::scene::Object,
+    shape: u8,
+    mesh: &ba_blend::mesh::Mesh,
+    rest_mesh: &ba_blend::mesh::Mesh,
+    positions: &[[f32; 3]],
+    radii: &[f32],
+    offsets: &[u32],
+    emission: &[(usize, [f32; 4])],
+    emission_corners: &[[u32; 4]],
+) {
+    let curves = offsets.len().saturating_sub(1);
+    let keys = positions.len();
+    if curves == 0 || keys > i32::MAX as usize || curves > keys / 2 || radii.len() != keys {
+        return;
+    }
+    scene
+        .materials
+        .entry(material)
+        .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
+    let colors: Vec<_> = mesh
+        .colors
+        .iter()
+        .filter(|c| c.domain == MeshDomain::Corner && c.values.len() >= mesh.corner_verts.len())
+        .collect();
+    let has_active_uv = !mesh.uvs.is_empty() && mesh.uvs.len() >= mesh.corner_verts.len();
+    let uv_layers: Vec<_> = mesh
+        .uv_maps
+        .iter()
+        .filter(|l| {
+            l.domain == MeshDomain::Corner
+                && l.values.len() >= mesh.corner_verts.len()
+                && !l.name.is_empty()
+        })
+        .collect();
+    let color_bytes_len: usize = colors
+        .iter()
+        .map(|a| 4 + a.name.len() + curves * 16)
+        .sum();
+    let uv_bytes_len: usize = 4
+        + if has_active_uv { curves * 8 } else { 0 }
+        + 4
+        + uv_layers
+            .iter()
+            .map(|l| 4 + l.name.len() + curves * 8)
+            .sum::<usize>();
+    let capacity = 8
+        + 32
+        + 4
+        + 8
+        + keys * 16
+        + (curves + 1) * 4
+        + 4
+        + color_bytes_len
+        + curves * 12
+        + uv_bytes_len;
+    let mut data = Vec::with_capacity(capacity);
+    data.extend_from_slice(b"BAPHAR01");
+    data.extend_from_slice(&entity);
+    data.extend_from_slice(&material);
+    let vis_byte = 0x80u8 | ((crate::blend_bridge::visibility(owner) as u8) & 0x3f);
+    data.extend_from_slice(&[shape, vis_byte, 0, 0]);
+    data.extend_from_slice(&(curves as u32).to_le_bytes());
+    data.extend_from_slice(&(keys as u32).to_le_bytes());
+    for (p, r) in positions.iter().zip(radii) {
+        for v in [p[0], p[1], p[2], *r] {
+            data.extend_from_slice(&color_bytes(v));
+        }
+    }
+    for &off in offsets {
+        data.extend_from_slice(&off.to_le_bytes());
+    }
+    data.extend_from_slice(&(colors.len() as u32).to_le_bytes());
+    if !colors.is_empty() {
+        let lut: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as u8));
+        for attr in colors {
+            data.extend_from_slice(&(attr.name.len() as u32).to_le_bytes());
+            data.extend_from_slice(attr.name.as_bytes());
+            for (ci, &(face, fuv)) in emission.iter().enumerate() {
+                let cs = corner_indices(mesh, face, emission_corners.get(ci).copied());
+                let mut rgba = [1f32; 4];
+                for j in 0..3 {
+                    let mut acc = 0f32;
+                    for k in 0..4 {
+                        if cs[k] == u32::MAX {
+                            continue;
+                        }
+                        if let Some(cv) = attr.values.get(cs[k] as usize) {
+                            let c = cv[j];
+                            let byte = color_byte(c, &lut)
+                                .unwrap_or_else(|| (c.clamp(0., 1.) * 255.) as u8);
+                            acc += fuv[k] * f32::from(byte);
+                        }
+                    }
+                    let byte = (acc as i32).clamp(0, 255) as u8;
+                    rgba[j] = cycles_srgb_to_linear(f32::from(byte) / 255.);
+                }
+                for v in rgba {
+                    data.extend_from_slice(&color_bytes(v));
+                }
+            }
+        }
+    }
+    // Hair generated coordinates follow Cycles' mesh_texture_space on the rest cage.
+    let (loc, size) = match file.get(owner.data) {
+        Some(id) => {
+            let loc = if id.field("texspace_location").is_some() {
+                id.floats::<3>("texspace_location")
+            } else {
+                id.floats::<3>("loc")
+            };
+            let size = if id.field("texspace_size").is_some() {
+                id.floats::<3>("texspace_size")
+            } else {
+                id.floats::<3>("size")
+            };
+            (loc, size)
+        }
+        None => ([0.; 3], [1.; 3]),
+    };
+    let inv = size.map(|s| if s != 0. && s.is_finite() { 0.5 / s } else { 0. });
+    let gloc = std::array::from_fn::<f32, 3, _>(|i| loc[i] * inv[i] - 0.5);
+    let same_rest = rest_mesh.face_offsets == mesh.face_offsets
+        && rest_mesh.corner_verts.len() == mesh.corner_verts.len();
+    for curve in 0..curves {
+        let (face, fuv) = emission.get(curve).copied().unwrap_or((0, [0.; 4]));
+        let cs = corner_indices(mesh, face, emission_corners.get(curve).copied());
+        let co = if same_rest && cs[0] != u32::MAX {
+            let mut p = [0.0f32; 3];
+            for k in 0..4 {
+                if cs[k] == u32::MAX {
+                    continue;
+                }
+                if let Some(&vi) = rest_mesh.corner_verts.get(cs[k] as usize)
+                    && let Some(rp) = rest_mesh.positions.get(vi as usize)
+                {
+                    p[0] += fuv[k] * rp[0];
+                    p[1] += fuv[k] * rp[1];
+                    p[2] += fuv[k] * rp[2];
+                }
+            }
+            p
+        } else {
+            positions[offsets[curve] as usize]
+        };
+        for i in 0..3 {
+            let g = co[i] * inv[i] - gloc[i];
+            data.extend_from_slice(&color_bytes(if g.is_finite() { g } else { 0.0 }));
+        }
+    }
+    let interp_uv =
+        |uv_values: &[[f32; 2]], ci: usize, face: usize, fuv: &[f32; 4]| -> [f32; 2] {
+            let cs = corner_indices(mesh, face, emission_corners.get(ci).copied());
+            let mut uv = [0.0f32; 2];
+            for k in 0..4 {
+                if cs[k] == u32::MAX {
+                    continue;
+                }
+                if let Some(&cuv) = uv_values.get(cs[k] as usize) {
+                    uv[0] += fuv[k] * cuv[0];
+                    uv[1] += fuv[k] * cuv[1];
+                }
+            }
+            uv
+        };
+    data.extend_from_slice(&u32::from(has_active_uv).to_le_bytes());
+    if has_active_uv {
+        for (ci, &(face, fuv)) in emission.iter().enumerate() {
+            let [u, v] = interp_uv(&mesh.uvs, ci, face, &fuv);
+            data.extend_from_slice(&color_bytes(u));
+            data.extend_from_slice(&color_bytes(v));
+        }
+    }
+    data.extend_from_slice(&(uv_layers.len() as u32).to_le_bytes());
+    for layer in uv_layers {
+        data.extend_from_slice(&(layer.name.len() as u32).to_le_bytes());
+        data.extend_from_slice(layer.name.as_bytes());
+        for (ci, &(face, fuv)) in emission.iter().enumerate() {
+            let [u, v] = interp_uv(&layer.values, ci, face, &fuv);
+            data.extend_from_slice(&color_bytes(u));
+            data.extend_from_slice(&color_bytes(v));
+        }
+    }
+    let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+    scene
+        .assets
+        .0
+        .entry(hash[..16].try_into().unwrap())
+        .or_insert(data);
 }
 
 pub(in crate::blend_bridge) fn stage(
@@ -181,140 +406,11 @@ pub(in crate::blend_bridge) fn stage(
                 scene.materials.entry(material)
                     .or_insert_with(|| ba_scene_graph::MaterialGraph::principled([0.8; 3]));
             }
-            let curves = strands.offsets.len().saturating_sub(1);
-            let keys = strands.positions.len();
-            if curves == 0 || keys > i32::MAX as usize || curves > keys / 2 {
-                continue;
-            }
-            let mut data = b"BAPHAR01".to_vec();
-            data.extend(entity);
-            data.extend(material);
-            let vis_byte = 0x80u8 | ((crate::blend_bridge::visibility(o) as u8) & 0x3f);
-            data.extend([shape, vis_byte, 0, 0]);
-            data.extend((curves as u32).to_le_bytes());
-            data.extend((keys as u32).to_le_bytes());
-            for (p, r) in strands.positions.iter().zip(&strands.radii) {
-                for v in [p[0], p[1], p[2], *r] {
-                    data.extend(color_bytes(v));
-                }
-            }
-            for &off in &strands.offsets {
-                data.extend(off.to_le_bytes());
-            }
-            let lut: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as u8));
-            let colors: Vec<_> = mesh
-                .colors
-                .iter()
-                .filter(|c| {
-                    c.domain == MeshDomain::Corner && c.values.len() >= mesh.corner_verts.len()
-                })
-                .collect();
-            data.extend((colors.len() as u32).to_le_bytes());
-            for attr in colors {
-                data.extend((attr.name.len() as u32).to_le_bytes());
-                data.extend(attr.name.as_bytes());
-                for &(face, fuv) in &strands.emission {
-                    let start = mesh.face_offsets[face] as usize;
-                    let n = (mesh.face_offsets[face + 1] - mesh.face_offsets[face]) as usize;
-                    let mut rgba = [1f32; 4];
-                    for j in 0..3 {
-                        let mut acc = 0f32;
-                        for k in 0..n.min(4) {
-                            let c = attr.values[start + k][j];
-                            let byte = color_byte(c, &lut)
-                                .unwrap_or_else(|| (c.clamp(0., 1.) * 255.) as u8);
-                            acc += fuv[k] * f32::from(byte);
-                        }
-                        let byte = (acc as i32).clamp(0, 255) as u8;
-                        rgba[j] = cycles_srgb_to_linear(f32::from(byte) / 255.);
-                    }
-                    for v in rgba {
-                        data.extend(color_bytes(v));
-                    }
-                }
-            }
-            // Hair generated coordinates follow Cycles' mesh_texture_space on the rest cage.
-            let id = file.get(o.data).unwrap();
-            let loc = if id.field("texspace_location").is_some() {
-                id.floats::<3>("texspace_location")
-            } else {
-                id.floats::<3>("loc")
-            };
-            let size = if id.field("texspace_size").is_some() {
-                id.floats::<3>("texspace_size")
-            } else {
-                id.floats::<3>("size")
-            };
-            let inv = size.map(|s| if s != 0. { 0.5 / s } else { s });
-            let gloc = std::array::from_fn::<f32, 3, _>(|i| loc[i] * inv[i] - 0.5);
-            let same_rest = rest_mesh.face_offsets == mesh.face_offsets
-                && rest_mesh.corner_verts.len() == mesh.corner_verts.len();
-            for curve in 0..curves {
-                let (face, fuv) = strands.emission[curve];
-                let co = if same_rest && let Some(verts) = rest_mesh.face_verts(face) {
-                    let mut p = [0.0f32; 3];
-                    for (k, &vi) in verts.iter().take(4).enumerate() {
-                        if let Some(rp) = rest_mesh.positions.get(vi as usize) {
-                            p[0] += fuv[k] * rp[0];
-                            p[1] += fuv[k] * rp[1];
-                            p[2] += fuv[k] * rp[2];
-                        }
-                    }
-                    p
-                } else {
-                    strands.positions[strands.offsets[curve] as usize]
-                };
-                for i in 0..3 {
-                    data.extend(color_bytes(co[i] * inv[i] - gloc[i]));
-                }
-            }
-            let interp_uv = |uv_values: &[[f32; 2]], face: usize, fuv: &[f32; 4]| -> [f32; 2] {
-                let start = mesh.face_offsets.get(face).copied().unwrap_or(0) as usize;
-                let end = mesh.face_offsets.get(face + 1).copied().unwrap_or(0) as usize;
-                let n = end.saturating_sub(start).min(4);
-                let mut uv = [0.0f32; 2];
-                for k in 0..n {
-                    if let Some(&cuv) = uv_values.get(start + k) {
-                        uv[0] += fuv[k] * cuv[0];
-                        uv[1] += fuv[k] * cuv[1];
-                    }
-                }
-                uv
-            };
-            let has_active_uv = !mesh.uvs.is_empty() && mesh.uvs.len() >= mesh.corner_verts.len();
-            data.extend(u32::from(has_active_uv).to_le_bytes());
-            if has_active_uv {
-                for &(face, fuv) in &strands.emission {
-                    let [u, v] = interp_uv(&mesh.uvs, face, &fuv);
-                    data.extend(color_bytes(u));
-                    data.extend(color_bytes(v));
-                }
-            }
-            let uv_layers: Vec<_> = mesh
-                .uv_maps
-                .iter()
-                .filter(|l| {
-                    l.domain == MeshDomain::Corner
-                        && l.values.len() >= mesh.corner_verts.len()
-                        && !l.name.is_empty()
-                })
-                .collect();
-            data.extend((uv_layers.len() as u32).to_le_bytes());
-            for layer in uv_layers {
-                data.extend((layer.name.len() as u32).to_le_bytes());
-                data.extend(layer.name.as_bytes());
-                for &(face, fuv) in &strands.emission {
-                    let [u, v] = interp_uv(&layer.values, face, &fuv);
-                    data.extend(color_bytes(u));
-                    data.extend(color_bytes(v));
-                }
-            }
-            let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-            scene
-                .assets
-                .0
-                .entry(hash[..16].try_into().unwrap())
-                .or_insert(data);
+            stage_curves_asset(
+                file, scene, entity, material, o, shape, mesh, rest_mesh,
+                &strands.positions, &strands.radii, &strands.offsets,
+                &strands.emission, &strands.emission_corners,
+            );
         }
     }
     Ok(())

@@ -7325,7 +7325,9 @@ pub fn watch_preview_rgba8(
             .ok()
             .and_then(|h| eng.value(h).ok())
             .is_some_and(|scene| {
-                if scene.ptr("compositing_node_group") != 0 {
+                if scene.ptr("compositing_node_group") != 0
+                    || ba_core::compositor::scene_has_active_compositor(scene)
+                {
                     return false;
                 }
                 if scene.int("r.scemode") & 1 != 0

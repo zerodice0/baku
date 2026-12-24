@@ -3,6 +3,30 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{io::Read, path::Path};
 
+#[test]
+fn checkpoint_key_ignores_scene_time_in_overlaid_and_flat_blends() -> Result<()> {
+    let mut engine = NativeEngine::new()?;
+    let scene = engine.active_scene()?;
+    engine.create_object("Overlay Object", None)?;
+    let document = engine.document();
+    let key = |file: &ba_blend::Blend<'_>| {
+        let scene = file.ids("SC").next().context("saved scene")?;
+        super::content_key(file, scene, 1, 2, 3)
+    };
+    let time = crate::blend_bridge::with_scene_time(document, document.get(scene.old()).unwrap(), 25, 0.5)?;
+    assert!(key(document)? == key(&time)?);
+    let flat = ba_blend::Blend::parse(time.as_bytes())?;
+    assert!(key(document)? == key(&flat)?);
+    let data = time.id_payload(scene.old()).context("scene payload")?;
+    let field = time.get(scene.old()).unwrap().field("r.sfra").unwrap();
+    let mut changed = data.to_vec();
+    let at = field.offset();
+    changed[at..at + 4].copy_from_slice(&42i32.to_le_bytes());
+    let changed = time.with_block_overrides([(field.block_start(), changed)])?;
+    assert!(key(&changed)? != key(&flat)?);
+    Ok(())
+}
+
 fn fixtures(paths: &[&str]) -> Result<tempfile::TempDir> {
     // Each test owns its scene directory so disk caches and modified .blend
     // files can never be reused by another test.

@@ -92,6 +92,15 @@ public:
   Reader get(const Hash &h, uint16_t kind, uint16_t format = 1, uint32_t stride = 1);
   Reader stream(const Hash &h, uint16_t format, size_t count);
   void finish() const;
+  bool has_osl_asset() const
+  {
+    for (const auto &[_, e] : entries) {
+      if (e.kind == 13 && e.payload.size() >= 8 &&
+          std::equal(e.payload.begin(), e.payload.begin() + 8, "BAOSL001"))
+        return true;
+    }
+    return false;
+  }
 };
 
 struct MeshColor {
@@ -153,11 +162,14 @@ void remove_object(ccl::Scene &scene, ccl::Object *object);
 void remove_geometry(ccl::Scene &scene, ccl::Geometry *geometry);
 void remove_light(ccl::Scene &scene, ccl::Object *object);
 void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, int width,
-                int height);
+                int height, float pixel_aspect_x = 1.0f, float pixel_aspect_y = 1.0f,
+                bool is_pano = false, uint8_t pano_type = 2, float fisheye_fov = 3.14159265f,
+                float fisheye_lens = 10.5f);
 ccl::Object *add_light(ccl::Scene &scene, const Light &light, const Instance &instance,
                        ccl::Shader *&emission);
 ccl::Object *add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility,
-                      bool mis, int resolution);
+                      bool mis, int resolution, bool cast_shadow = true,
+                      int max_bounces = 1024, bool use_caustics = false);
 std::string registry_json();
 Hash registry_hash();
 struct Material {
@@ -177,7 +189,7 @@ struct TextureAsset {
   std::vector<PixelTile> pixels;
   std::string path, ies;
   std::vector<int> tiles;
-  std::vector<uint8_t> sky, closure, curve;
+  std::vector<uint8_t> sky, closure, curve, osl;
   Hash volume_binding{};
   uint32_t alpha = 0;
   bool operator==(const TextureAsset &) const = default;

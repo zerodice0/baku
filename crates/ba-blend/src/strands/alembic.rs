@@ -151,10 +151,11 @@ pub(super) fn advanced(
     storage: &[NamedAttr<'_>],
     proxy: bool,
     max_work: usize,
-) -> Option<Mesh> {
+) -> crate::Result<Option<Mesh>> {
     let counts = offsets.windows(2).map(|w| (w[1] - w[0]) as u32).collect();
-    let curves = spline_data(id, positions, radii, counts, storage)?;
-    sampled_mesh(&curves, proxy, max_work)
+    let curves = spline_data(id, positions, radii, counts, storage)
+        .ok_or(crate::Error::Invalid("invalid curves spline data"))?;
+    Ok(sampled_mesh(&curves, proxy, max_work))
 }
 
 fn sampled_mesh(curves: &CurveControls, proxy: bool, limit: usize) -> Option<Mesh> {
@@ -234,7 +235,8 @@ fn sampled_mesh(curves: &CurveControls, proxy: bool, limit: usize) -> Option<Mes
         start = end;
     }
     if proxy {
-        tessellate_ribbon(&points, &radii, &offsets, &cyclic)
+        let counts = super::sampled_ribbon_counts(&radii, &offsets, &cyclic, limit).ok()?;
+        tessellate_ribbon(&points, &radii, &offsets, &cyclic, counts).ok().flatten()
     } else {
         tessellate_strands(
             &points,

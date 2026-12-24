@@ -20,7 +20,7 @@ const HUE_FAR: u8 = 1;
 const HUE_CW: u8 = 2;
 const HUE_CCW: u8 = 3;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Stop {
     pos: f32,
     color: [f32; 4],

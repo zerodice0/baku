@@ -4,7 +4,7 @@
 use super::*;
 use std::{
     collections::VecDeque,
-    hash::{Hash, Hasher},
+    hash::Hasher,
 };
 
 #[path = "simzone_codec.rs"]
@@ -271,6 +271,31 @@ fn checkpoint(key: CacheKey, frame: i32, states: &States) {
     });
 }
 
+struct ContentHash {
+    hasher: std::collections::hash_map::DefaultHasher,
+    included: [(usize, usize); 3],
+    offset: usize,
+}
+
+impl std::io::Write for ContentHash {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.offset + bytes.len();
+        for (first, last) in self.included {
+            let start = first.max(self.offset);
+            let end = last.min(next);
+            if start < end {
+                self.hasher.write(&bytes[start - self.offset..end - self.offset]);
+            }
+        }
+        self.offset = next;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn content_key(
     file: &Blend<'_>,
     scene: ba_blend::Value<'_>,
@@ -278,35 +303,21 @@ fn content_key(
     modifier: u64,
     group: u64,
 ) -> Result<CacheKey> {
-    let bytes = file.as_bytes();
-    let mut time_fields = ["r.cfra", "r.subframe"].map(|name| {
-        let field = scene
-            .field(name)
-            .context("missing scene time property")?
-            .bytes();
-        let start = field.as_ptr() as usize - bytes.as_ptr() as usize;
-        Ok::<_, anyhow::Error>((start, start + field.len()))
-    });
-    let mut time_fields = [
-        std::mem::replace(&mut time_fields[0], Ok((0, 0)))?,
-        std::mem::replace(&mut time_fields[1], Ok((0, 0)))?,
-    ];
-    time_fields.sort_unstable();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut at = 0;
-    for (start, end) in time_fields {
-        bytes
-            .get(at..start)
-            .context("invalid scene time range")?
-            .hash(&mut hasher);
-        at = end;
-    }
-    bytes
-        .get(at..)
-        .context("invalid scene time range")?
-        .hash(&mut hasher);
+    let time_field = |name| -> Result<(usize, usize)> {
+        let field = scene.field(name).context("missing scene time property")?;
+        let start = field.file_offset();
+        Ok((start, start + field.bytes().len()))
+    };
+    let mut excluded = [time_field("r.cfra")?, time_field("r.subframe")?];
+    excluded.sort_unstable();
+    let mut writer = ContentHash {
+        hasher: std::collections::hash_map::DefaultHasher::new(),
+        included: [(0, excluded[0].0), (excluded[0].1, excluded[1].0), (excluded[1].1, usize::MAX)],
+        offset: 0,
+    };
+    file.write(&mut writer, ba_blend::Compression::Raw)?;
     Ok(CacheKey {
-        content: hasher.finish(),
+        content: writer.hasher.finish(),
         object,
         modifier,
         group,

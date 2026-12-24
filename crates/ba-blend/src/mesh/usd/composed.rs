@@ -19,10 +19,24 @@ pub fn read_composed_mesh_local(
     interpolate: bool,
     scale: f32,
 ) -> Result<UsdMeshFrame, String> {
+    read_composed_cache_mesh(bytes, origin, load, object_path, time, &super::MeshSeqReadOptions {
+        interpolate, scale, ..Default::default()
+    })
+}
+
+pub fn read_composed_cache_mesh(
+    bytes: Vec<u8>,
+    origin: &Path,
+    load: &impl Fn(&str) -> Result<Vec<u8>, String>,
+    object_path: &str,
+    time: f64,
+    opts: &super::MeshSeqReadOptions<'_>,
+) -> Result<UsdMeshFrame, String> {
     with_stage(bytes, origin, load, |stage, _| {
         let prim = find_mesh(stage, object_path)?;
         let t = TimeCode::new(time);
-        if !interpolate || !fixed_topology(&prim, t)? {
+        let topology_varying = !fixed_topology(&prim, t)?;
+        if !opts.interpolate || topology_varying {
             stage.set_interpolation(InterpolationType::Held);
         }
         let mut sampled = UsdMeshPrim {
@@ -33,7 +47,7 @@ pub fn read_composed_mesh_local(
             let name = attr.name();
             if !matches!(
                 name,
-                "points" | "faceVertexIndices" | "faceVertexCounts" | "normals"
+                "points" | "faceVertexIndices" | "faceVertexCounts" | "normals" | "velocities"
             ) && !name.starts_with("primvars:")
             {
                 continue;
@@ -69,7 +83,9 @@ pub fn read_composed_mesh_local(
         {
             reverse_winding(&mut sampled)?;
         }
-        build_mesh(&sampled, None, time, false, scale)
+        let mut frame = build_mesh(&sampled, None, time, opts)?;
+        frame.topology_varying = topology_varying;
+        Ok(frame)
     })
 }
 

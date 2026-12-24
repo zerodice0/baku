@@ -85,6 +85,7 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("bake.clear", NativeSolver),
     ("rigid.solve", NativeSolver),
     ("rigid.presets", Control),
+    ("snow.solve", NativeSolver),
     ("bake.maps", NativeBake),
     ("render.frame", CyclesJob),
     ("render.contact_sheet", CyclesJob),
@@ -101,7 +102,29 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("texture.extract", FilePixels),
     ("texture.delight", FilePixels),
     ("texture.project", FilePixels),
+    ("anim.clip.set_length", BlenderEdit),
+    ("anim.clip.set_loop", BlenderEdit),
+    ("anim.fullbody_ik", BlenderEdit),
+    ("anim.keys.delete", BlenderEdit),
+    ("anim.keys.list", BlenderEdit),
+    ("anim.keys.set", BlenderEdit),
+    ("anim.track.add", BlenderEdit),
+    ("mocap.apply_bmot", BlenderEdit),
+    ("mocap.export_bmot", AssetWriter),
+    ("mocap.import_bvh", AssetReader),
+    ("mocap.import_smpl", AssetReader),
+    ("mocap.info", EvaluatedScene),
+    ("rig.check_poke_through", EvaluatedScene),
+    ("rig.reduce_game_rig", BlenderEdit),
+    ("rig.transfer_weights", BlenderEdit),
+    ("macro.save", BlenderEdit),
+    ("macro.record", BlenderEdit),
+    ("macro.list", BlenderEdit),
+    ("macro.show", BlenderEdit),
+    ("macro.rm", BlenderEdit),
+    ("macro.run", BlenderEdit),
     ("script.run", PureScript),
+    ("program.run", PureScript),
 ];
 
 const HELPERS: &[(&str, Requirement)] = &[
@@ -158,7 +181,9 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
         AssetReader => p["path"]
             .as_str()
             .is_some_and(|s| s.to_ascii_lowercase().ends_with(".blend")),
-        PureScript => request.extensions.is_some() || !p["text"].is_null(),
+        PureScript => {
+            request.cmd == "program.run" || request.extensions.is_some() || !p["text"].is_null()
+        }
         _ => false,
     };
     Ok(
@@ -182,17 +207,16 @@ mod tests {
 
     #[test]
     fn exact_registry() {
-        for (rows, specs, count) in [
-            (COMMANDS, specs::all_specs(), 57),
-            (HELPERS, specs::script_functions(), 9),
+        for (rows, specs) in [
+            (COMMANDS, specs::all_specs()),
+            (HELPERS, specs::script_functions()),
         ] {
             let mut registered: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
             let mut mapped: Vec<_> = rows.iter().map(|r| r.0).collect();
             registered.sort_unstable();
             mapped.sort_unstable();
             mapped.dedup();
-            assert_eq!(rows.len(), count);
-            assert_eq!(mapped.len(), count);
+            assert_eq!(rows.len(), mapped.len(), "duplicate route entries");
             assert_eq!(registered, mapped);
         }
         for (name, _) in COMMANDS {
@@ -209,9 +233,16 @@ mod tests {
         for (name, params, reason) in [
             (
                 "session.open",
+                json!({"path":"a.fbx"}),
+                NativeDocument,
+            ),
+            (
+                "session.open",
                 json!({"path":"a.blend","run_scripts":true}),
                 NativeDocument,
             ),
+            ("program.run", json!({"plugin":"scene.so"}), PureScript),
+            ("script.run", json!({"text":"Build"}), PureScript),
             ("session.info", json!({"digest":true}), Lifecycle),
             ("render.sequence", json!({"engine":"BLENDER_EEVEE"}), CyclesJob),
             ("mesh.bmesh_ops", json!({}), BlenderEdit),

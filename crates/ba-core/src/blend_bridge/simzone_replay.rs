@@ -57,24 +57,9 @@ pub(super) fn plan(file: &Blend<'_>, group: u64, object: u64, modifier: u64) -> 
 
 fn frame_copy(file: &Blend<'_>, time: f32) -> Result<Blend<'static>> {
     let scene = scene_record(file)?;
-    let old = file.as_bytes();
-    let mut bytes = old.to_vec();
     let frame = time.floor() as i32;
-    let subframe = time - frame as f32;
-    for (path, new) in [
-        ("r.cfra", frame.to_le_bytes()),
-        ("r.subframe", subframe.to_le_bytes()),
-    ] {
-        let field = scene
-            .field(path)
-            .with_context(|| format!("missing replay frame field {path}"))?;
-        let start = field.bytes().as_ptr() as usize - old.as_ptr() as usize;
-        bytes
-            .get_mut(start..start + 4)
-            .context("invalid replay frame offset")?
-            .copy_from_slice(&new);
-    }
-    Ok(file.with_in_place_bytes(bytes)?)
+    crate::blend_bridge::with_scene_time(file, scene, frame, time - frame as f32)
+
 }
 
 pub(super) fn evaluate(

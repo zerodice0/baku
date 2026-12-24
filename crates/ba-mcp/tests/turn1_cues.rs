@@ -12,6 +12,7 @@ fn the_instructions_carry_the_primer_recipes() {
     for cue in [
         "fs.read, fs.write, fs.list",
         "One round = one script_run",
+        "program_run: Blood 0.0.20",
         "A job holds its session; work in another",
         "background:true is refused",
         "{code,fix_hint,retryable,details}",

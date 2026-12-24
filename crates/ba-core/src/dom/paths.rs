@@ -1112,10 +1112,19 @@ impl NativeEngine {
             None
         };
         let preserve_plan = value_ty == "Scene" && key == "camera";
+        let reset_parentinv = value_ty == "Object" && key == "parent";
         self.edit_with_revs(false, preserve_plan, move |e| {
             e.ptr(key_owner, &field, address)?;
             if let Some(bind) = hook_bind {
                 e.floats(key_owner, "parentinv", &bind)?;
+            } else if reset_parentinv
+                && e.value(key_owner)
+                    .is_ok_and(|v| v.field("parentinv").is_some())
+            {
+                const IDENT4: [f32; 16] = [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ];
+                e.floats(key_owner, "parentinv", &IDENT4)?;
             }
             if update_object_data_users {
                 if old_address != 0 {
@@ -1459,9 +1468,7 @@ impl NativeEngine {
     fn paths_item_matches_name(&self, h: Handle, wanted: &str) -> Result<bool> {
         let value = self.value(h)?;
         let document = self.document();
-        let is_id = document
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let is_id = document.id_block_meta(h.old()).is_some();
         if is_id && value.id_name() == wanted {
             return Ok(true);
         }
@@ -1478,10 +1485,7 @@ impl NativeEngine {
 
     fn paths_handle_name_json(&self, h: Handle) -> Result<Json> {
         let value = self.value(h)?;
-        let is_id = self
-            .document()
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let is_id = self.document().id_block_meta(h.old()).is_some();
         if is_id {
             let name = value.id_name();
             return Ok(if name.is_empty() {
@@ -1506,10 +1510,7 @@ impl NativeEngine {
             return Ok(Json::Null);
         };
         let target_value = self.value(target)?;
-        let is_id = self
-            .document()
-            .block(target.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let is_id = self.document().id_block_meta(target.old()).is_some();
         if is_id || target_value.field("id.name").is_some() {
             let name = target_value.id_name();
             return Ok(if name.is_empty() {
@@ -2008,9 +2009,7 @@ impl NativeEngine {
             return Ok(false);
         }
         let document = self.document();
-        Ok(document
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA"))
+        Ok(document.id_block_meta(h.old()).is_some())
     }
 
     fn paths_effective_kind(&self, h: Handle) -> Result<Kind> {
@@ -2019,8 +2018,7 @@ impl NativeEngine {
         if kind != Kind::Other {
             return Ok(kind);
         }
-        if let Some(block) = self.document().block(h.old())
-            && block.code != *b"DATA"
+        if let Some(block) = self.document().id_block_meta(h.old())
             && let Ok(code) = std::str::from_utf8(&block.code[..2])
             && let Some(kind) = kind_from_code(code)
         {
@@ -2078,7 +2076,7 @@ impl NativeEngine {
                 let code = object_data_code(object_type)?;
                 let block = self
                     .document()
-                    .block(target.old())
+                    .block_meta(target.old())
                     .ok_or_else(|| ShimError::missing("missing target block"))?;
                 if block.code[0] != code.as_bytes()[0] || block.code[1] != code.as_bytes()[1] {
                     return Err(ShimError::value(format!(
@@ -2329,10 +2327,7 @@ impl NativeEngine {
         {
             return Ok(handle);
         }
-        let is_id = self
-            .document()
-            .block(old)
-            .is_some_and(|block| block.code != *b"DATA");
+        let is_id = self.document().id_block_meta(old).is_some();
         if is_id {
             return self.handle(Key::id(old));
         }

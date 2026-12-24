@@ -48,7 +48,11 @@ ba-frames = { path = "../crates/ba-frames" }
 ba-core = { path = "../crates/ba-core", default-features = false }
 ba-blend = { path = "../crates/ba-blend" }
 ba-scene-graph = { path = "../crates/ba-scene-graph" }
+ba-anim = { path = "../crates/ba-anim" }
+ba-ffi = { path = "../crates/ba-ffi", default-features = false }
+ba-geonodes-gpu = { path = "../crates/ba-geonodes-gpu" }
 ba-native-script = { path = "../crates/ba-native-script", default-features = false }
+ba-shape = { path = "../crates/ba-shape" }
 anyhow = "1"
 tempfile = "3"
 hound = "3.5"

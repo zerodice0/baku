@@ -252,7 +252,7 @@ impl RampStop {
 }
 
 /// Typed ColorRamp (`ShaderNodeValToRGB`) storage.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorRamp {
     /// Node block address.
     pub old: u64,

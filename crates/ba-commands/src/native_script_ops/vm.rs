@@ -1472,7 +1472,7 @@ pub(super) fn run(
     let commands: Vec<String> = all_commands
         .iter()
         .filter(|name| {
-            *name != "script.run" && *name != "script.run_blood" && !name.starts_with("job.")
+            *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
         })
         .filter(|name| origin.permits_command(name))
         .cloned()

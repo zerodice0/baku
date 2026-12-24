@@ -558,7 +558,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
@@ -584,7 +584,7 @@ fn create_node_template(
                 "Rotation",
                 Def::F(0.0),
             )?;
-            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.45))?;
+            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.5))?;
             add_input(
                 engine,
                 node,
@@ -626,7 +626,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
@@ -673,7 +673,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_output(engine, node, "NodeSocketShader", "BSDF", "BSDF", Def::None)?;
         }
@@ -692,7 +692,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Scale",
                 "Scale",
-                Def::F(0.05),
+                Def::F(0.005),
             )?;
             add_input(
                 engine,
@@ -709,7 +709,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Roughness",
                 "Roughness",
-                Def::F(0.5),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -755,7 +755,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Smooth",
                 "Smooth",
-                Def::F(0.5),
+                Def::F(0.0),
             )?;
             add_input(
                 engine,
@@ -807,25 +807,25 @@ fn create_node_template(
                 engine,
                 node,
                 "NodeSocketFloat",
-                "RoughnessU",
-                "RoughnessU",
-                Def::F(0.2),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "RoughnessV",
-                "RoughnessV",
-                Def::F(0.2),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
                 "Offset",
                 "Offset",
                 Def::F(0.0),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "RoughnessU",
+                "RoughnessU",
+                Def::F(0.1),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "RoughnessV",
+                "RoughnessV",
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -838,122 +838,72 @@ fn create_node_template(
             add_output(engine, node, "NodeSocketShader", "BSDF", "BSDF", Def::None)?;
         }
         "ShaderNodeBsdfHairPrincipled" => {
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Melanin",
-                "Melanin",
-                Def::F(0.8),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Melanin Redness",
-                "Melanin Redness",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketVector",
-                "Absorption Coefficient",
-                "Absorption Coefficient",
-                Def::V([0.245531, 0.52, 1.365]),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Roughness",
-                "Roughness",
-                Def::F(0.3),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Radial Roughness",
-                "Radial Roughness",
-                Def::F(0.3),
-            )?;
-            add_input(engine, node, "NodeSocketFloat", "Coat", "Coat", Def::F(0.0))?;
-            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.55))?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Offset",
-                "Offset",
-                Def::F(2.0_f32.to_radians()),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Random Roughness",
-                "Random Roughness",
-                Def::F(0.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Random Color",
-                "Random Color",
-                Def::F(0.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "R lobe",
-                "R lobe",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "TT lobe",
-                "TT lobe",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "TRT lobe",
-                "TRT lobe",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Aspect Ratio",
-                "Aspect Ratio",
-                Def::F(0.85),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketColor",
-                "Tint",
-                "Tint",
-                Def::C([1.0; 4]),
-            )?;
+            // Identifiers, labels and order of Blender's node.
+            for (identifier, label, default) in [
+                ("Color", "Color", Def::C([0.017513, 0.005763, 0.002059, 1.0])),
+                ("Melanin", "Melanin", Def::F(0.8)),
+                ("Melanin Redness", "Melanin Redness", Def::F(1.0)),
+                ("Tint", "Tint", Def::C([1.0; 4])),
+                (
+                    "Absorption Coefficient",
+                    "Absorption Coefficient",
+                    Def::V([0.245531, 0.52, 1.365]),
+                ),
+                ("Aspect Ratio", "Aspect Ratio", Def::F(0.85)),
+                ("Roughness", "Roughness", Def::F(0.3)),
+                ("Radial Roughness", "Radial Roughness", Def::F(0.3)),
+                ("Coat", "Coat", Def::F(0.0)),
+                ("IOR", "IOR", Def::F(1.55)),
+                ("Offset", "Offset", Def::F(2.0_f32.to_radians())),
+                ("Random Color", "Random Color", Def::F(0.0)),
+                ("Random Roughness", "Random Roughness", Def::F(0.0)),
+                ("Random", "Random", Def::F(0.0)),
+                ("R lobe", "Reflection", Def::F(1.0)),
+                ("TT lobe", "Transmission", Def::F(1.0)),
+                ("TRT lobe", "Secondary Reflection", Def::F(1.0)),
+            ] {
+                let idname = match default {
+                    Def::C(_) => "NodeSocketColor",
+                    Def::V(_) => "NodeSocketVector",
+                    _ => "NodeSocketFloat",
+                };
+                add_input(engine, node, idname, identifier, label, default)?;
+            }
             add_output(engine, node, "NodeSocketShader", "BSDF", "BSDF", Def::None)?;
+            add_storage(engine, node, "NodeShaderHairPrincipled", &[])?;
         }
         "ShaderNodeBsdfMetallic" => {
             add_input(
                 engine,
                 node,
                 "NodeSocketColor",
-                "Color",
-                "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                "Base Color",
+                "Base Color",
+                Def::C([0.617, 0.577, 0.54, 1.0]),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketColor",
+                "Edge Tint",
+                "Edge Tint",
+                Def::C([0.695, 0.726, 0.77, 1.0]),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketVector",
+                "IOR",
+                "IOR",
+                Def::V([2.757, 2.513, 2.231]),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketVector",
+                "Extinction",
+                "Extinction",
+                Def::V([3.867, 3.404, 3.009]),
             )?;
             add_input(
                 engine,
@@ -995,23 +945,6 @@ fn create_node_template(
                 "Tangent",
                 Def::V([0.0; 3]),
             )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketColor",
-                "Edge Tint",
-                "Edge Tint",
-                Def::C([1.0; 4]),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketVector",
-                "IOR",
-                "IOR",
-                Def::V([1.45; 3]),
-            )?;
-            add_input(engine, node, "NodeSocketVector", "K", "K", Def::V([0.0; 3]))?;
             add_input(
                 engine,
                 node,
@@ -1083,7 +1016,7 @@ fn create_node_template(
             )?;
         }
         "ShaderNodeMixShader" => {
-            add_input(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(0.5))?;
+            add_input(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(0.5))?;
             add_input(
                 engine,
                 node,
@@ -1242,10 +1175,26 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
+                "NodeSocketString",
+                "Color Attribute",
+                "Color Attribute",
+                Def::S(""),
+            )?;
+            add_input(
+                engine,
+                node,
                 "NodeSocketFloat",
                 "Density",
                 "Density",
                 Def::F(1.0),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketString",
+                "Density Attribute",
+                "Density Attribute",
+                Def::S("density"),
             )?;
             add_input(
                 engine,
@@ -1266,18 +1215,18 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketColor",
-                "Emission Color",
-                "Emission Color",
-                Def::C([1.0; 4]),
-            )?;
-            add_input(
-                engine,
-                node,
                 "NodeSocketFloat",
                 "Emission Strength",
                 "Emission Strength",
                 Def::F(0.0),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketColor",
+                "Emission Color",
+                "Emission Color",
+                Def::C([1.0; 4]),
             )?;
             add_input(
                 engine,
@@ -1302,22 +1251,6 @@ fn create_node_template(
                 "Temperature",
                 "Temperature",
                 Def::F(1000.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketString",
-                "Density Attribute",
-                "Density Attribute",
-                Def::S("density"),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketString",
-                "Color Attribute",
-                "Color Attribute",
-                Def::S(""),
             )?;
             add_input(
                 engine,
@@ -1545,7 +1478,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Exponent",
                 "Exponent",
-                Def::F(1.0),
+                Def::F(0.5),
             )?;
             add_input(
                 engine,
@@ -1631,7 +1564,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Detail",
                 "Detail",
-                Def::F(0.0),
+                Def::F(2.0),
             )?;
             add_input(
                 engine,
@@ -1700,7 +1633,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color1",
                 "Color1",
-                Def::C([0.8, 0.0, 0.0, 1.0]),
+                Def::C([0.8, 0.8, 0.8, 1.0]),
             )?;
             add_input(
                 engine,
@@ -1708,7 +1641,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color2",
                 "Color2",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([0.2, 0.2, 0.2, 1.0]),
             )?;
             add_input(
                 engine,
@@ -1758,22 +1691,6 @@ fn create_node_template(
                 "Row Height",
                 "Row Height",
                 Def::F(0.25),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Offset",
-                "Offset",
-                Def::F(0.5),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Squash",
-                "Squash",
-                Def::F(1.0),
             )?;
             add_output(
                 engine,
@@ -1826,7 +1743,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color2",
                 "Color2",
-                Def::C([0.8, 0.0, 0.0, 1.0]),
+                Def::C([0.2, 0.2, 0.2, 1.0]),
             )?;
             add_input(
                 engine,
@@ -1946,30 +1863,30 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Anisotropy",
                 "Anisotropy",
-                Def::F(0.0),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
                 node,
                 "NodeSocketFloat",
                 "Orientation 2D",
-                "Orientation 2D",
-                Def::F(0.0),
+                "Orientation",
+                Def::F(std::f32::consts::FRAC_PI_4),
             )?;
             add_input(
                 engine,
                 node,
                 "NodeSocketVector",
                 "Orientation 3D",
-                "Orientation 3D",
-                Def::V([0.0; 3]),
+                "Orientation",
+                Def::V([std::f32::consts::SQRT_2, std::f32::consts::SQRT_2, 0.0]),
             )?;
             add_output(
                 engine,
                 node,
                 "NodeSocketFloat",
-                "Intensity",
-                "Intensity",
+                "Value",
+                "Value",
                 Def::F(0.0),
             )?;
             add_output(
@@ -1984,8 +1901,8 @@ fn create_node_template(
                 engine,
                 node,
                 "NodeSocketFloat",
-                "Value",
-                "Value",
+                "Intensity",
+                "Intensity",
                 Def::F(0.0),
             )?;
             add_storage(
@@ -2097,14 +2014,6 @@ fn create_node_template(
                 "Color",
                 Def::C([0.0, 0.0, 0.0, 1.0]),
             )?;
-            add_output(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Alpha",
-                "Alpha",
-                Def::F(1.0),
-            )?;
             add_storage(
                 engine,
                 node,
@@ -2144,9 +2053,9 @@ fn create_node_template(
                     StorageField::Floats("ground_albedo", &[0.3]),
                     StorageField::Floats("sun_size", &[0.009512]),
                     StorageField::Floats("sun_intensity", &[1.0]),
-                    StorageField::Floats("sun_elevation", &[0.0]),
+                    StorageField::Floats("sun_elevation", &[0.261_799_4]),
                     StorageField::Floats("sun_rotation", &[0.0]),
-                    StorageField::Floats("altitude", &[0.0]),
+                    StorageField::Floats("altitude", &[100.0]),
                     StorageField::Floats("air_density", &[1.0]),
                     StorageField::Floats("dust_density", &[1.0]),
                     StorageField::Floats("ozone_density", &[1.0]),
@@ -2186,7 +2095,7 @@ fn create_node_template(
             )?;
         }
         "ShaderNodeValToRGB" => {
-            add_input(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(0.5))?;
+            add_input(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(0.5))?;
             add_output(
                 engine,
                 node,
@@ -2598,7 +2507,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Factor_Float",
                 "Factor",
-                Def::F(0.5),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -2632,7 +2541,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "A_Color",
                 "A",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([0.5, 0.5, 0.5, 1.0]),
             )?;
             add_input(
                 engine,
@@ -2640,7 +2549,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "B_Color",
                 "B",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([0.5, 0.5, 0.5, 1.0]),
             )?;
             add_output(
                 engine,
@@ -2680,7 +2589,7 @@ fn create_node_template(
                 &[
                     StorageField::Int("data_type", data_type),
                     StorageField::Int("factor_mode", factor_mode),
-                    StorageField::Int("clamp_factor", 0),
+                    StorageField::Int("clamp_factor", 1),
                     StorageField::Int("clamp_result", 0),
                     StorageField::Int("blend_type", 0),
                 ],
@@ -2720,7 +2629,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Value",
                 "Value",
-                Def::F(0.0),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -2954,7 +2863,7 @@ fn create_node_template(
                 "Value",
                 Def::F(1.0),
             )?;
-            add_input(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(1.0))?;
+            add_input(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(1.0))?;
             add_input(
                 engine,
                 node,
@@ -2979,14 +2888,14 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
                 node,
                 "NodeSocketFloat",
                 "Bright",
-                "Bright",
+                "Brightness",
                 Def::F(0.0),
             )?;
             add_input(
@@ -3013,7 +2922,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
@@ -3058,7 +2967,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Strength",
                 "Strength",
-                Def::F(1.0),
+                Def::F(100.0),
             )?;
             add_input(
                 engine,
@@ -3094,7 +3003,7 @@ fn create_node_template(
             )?;
         }
         "ShaderNodeFresnel" => {
-            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.45))?;
+            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.5))?;
             add_input(
                 engine,
                 node,
@@ -3103,7 +3012,7 @@ fn create_node_template(
                 "Normal",
                 Def::V([0.0; 3]),
             )?;
-            add_output(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(0.0))?;
+            add_output(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(0.0))?;
         }
         "ShaderNodeLayerWeight" => {
             add_input(
@@ -3154,7 +3063,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Distance",
                 "Distance",
-                Def::F(0.1),
+                Def::F(0.001),
             )?;
             add_input(
                 engine,
@@ -3170,7 +3079,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Height",
                 "Height",
-                Def::F(0.0),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -3267,7 +3176,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Scale",
                 "Scale",
-                Def::F(1.0),
+                Def::F(0.01),
             )?;
             add_input(
                 engine,
@@ -3275,7 +3184,7 @@ fn create_node_template(
                 "NodeSocketVector",
                 "Normal",
                 "Normal",
-                Def::V([0.0, 0.0, 1.0]),
+                Def::V([0.0, 0.0, 0.0]),
             )?;
             add_output(
                 engine,
@@ -3290,10 +3199,10 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketVector",
+                "NodeSocketColor",
                 "Vector",
                 "Vector",
-                Def::V([0.0; 3]),
+                Def::C([0.8, 0.8, 0.8, 1.0]),
             )?;
             add_input(
                 engine,
@@ -3309,7 +3218,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Scale",
                 "Scale",
-                Def::F(1.0),
+                Def::F(0.01),
             )?;
             add_output(
                 engine,
@@ -3600,7 +3509,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Temperature",
                 "Temperature",
-                Def::F(1500.0),
+                Def::F(6500.0),
             )?;
             add_output(
                 engine,
@@ -3672,10 +3581,10 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketFloat",
-                "Angle",
-                "Angle",
-                Def::F(0.0),
+                "NodeSocketVector",
+                "Center",
+                "Center",
+                Def::V([0.0; 3]),
             )?;
             add_input(
                 engine,
@@ -3688,10 +3597,10 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketVector",
-                "Center",
-                "Center",
-                Def::V([0.0; 3]),
+                "NodeSocketFloat",
+                "Angle",
+                "Angle",
+                Def::F(0.0),
             )?;
             add_input(
                 engine,
@@ -3714,10 +3623,18 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
+                "NodeSocketInt",
+                "LightIndex",
+                "LightIndex",
+                Def::None,
+            )?;
+            add_input(
+                engine,
+                node,
                 "NodeSocketVector",
                 "Vector",
                 "Vector",
-                Def::V([0.0; 3]),
+                Def::V([0.5, 0.5, 0.5]),
             )?;
             add_output(
                 engine,
@@ -3823,7 +3740,6 @@ fn alias_candidates(idname: &str, key_norm: &str, input: bool) -> Vec<&'static s
             "r" => out.push("R lobe"),
             "tt" => out.push("TT lobe"),
             "trt" => out.push("TRT lobe"),
-            "color" => out.push("Tint"),
             _ => {}
         },
         "ShaderNodeTexWave" => {
@@ -4757,6 +4673,14 @@ fn normalize_property_text(idname: &str, path: &str, value: &str) -> Result<Stri
                 .collect::<String>()
                 .to_ascii_uppercase()),
         },
+        // Blender's names, or the Cycles ones a document scene takes.
+        "parametrization" => match lower.replace(['_', '-'], " ").as_str() {
+            "color" | "direct coloring" => Ok("COLOR"),
+            "melanin" | "melanin concentration" => Ok("MELANIN"),
+            "absorption" | "absorption coefficient" => Ok("ABSORPTION"),
+            _ => Err(invalid(&format!("invalid hair parametrization {value:?}"))),
+        }
+        .map(str::to_owned),
         "component" if idname == "ShaderNodeBsdfHair" => match lower.as_str() {
             "reflection" => Ok("Reflection"),
             "transmission" => Ok("Transmission"),
@@ -4882,12 +4806,11 @@ fn set_node_image(engine: &mut NativeEngine, node: Handle, path: &str) -> Result
     let image = engine
         .create_packed_image(&name, &resolved, &bytes)
         .map_err(shim_err)?;
-    let space = match node_idprop(engine, node, "baku_colorspace")? {
-        Some(JsonValue::String(space)) => space,
+    match node_idprop(engine, node, "baku_colorspace")? {
+        Some(JsonValue::String(space)) => set_image_colorspace(engine, image, &space)?,
         Some(_) => return Err(invalid("invalid node color space")),
-        None => "sRGB".to_owned(),
-    };
-    set_image_colorspace(engine, image, &space)?;
+        None => {}
+    }
     if let Some(alpha) = node_idprop(engine, node, "baku_alpha_type")? {
         if let Some(alpha) = alpha.as_str() {
             set_image_alpha_metadata(engine, image, alpha)?;
@@ -4929,10 +4852,7 @@ pub(crate) fn material_name(ctx: &mut EngineCtx<'_>, mat_id: u32) -> Result<Stri
 }
 
 fn material_name_exists(engine: &NativeEngine, name: &str) -> bool {
-    engine
-        .items(Kind::Material)
-        .into_iter()
-        .any(|material| read_id_name(engine, material) == name)
+    engine.document().has_id_name("MA", name)
 }
 
 fn validate_ba_material(mat: &crate::film::BaMaterial) -> Result<()> {

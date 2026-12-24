@@ -208,8 +208,10 @@ ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-past
 "##;
 
 const CLI: &str = r##"ba run — single-command native workflow
-Usage: ba run <script.js | -> [options]
-  Runs script in native ba-core (no daemon), appends inline QA, and optionally renders/exports.
+Usage: ba run <script.js | program.blood | -> [options]
+  JavaScript runs in native ba-core (no daemon), with inline QA and optional render/export.
+  Blood 0.0.20 runs on the warm daemon. Use --blood for Blood source on stdin.
+  Also available: ba program.run --path program.blood (see ba describe program.run --full).
   Flags:
     --session NAME           Use a persistent session (default: ephemeral temp dir for this run)
     --root DIR               Directory confining decal/image paths (default: script parent dir or .)

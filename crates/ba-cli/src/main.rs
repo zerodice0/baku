@@ -386,6 +386,9 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     if command.starts_with("macro.") {
         return macro_cmd::run_command(globals, command, &params);
     }
+    if command == "program.run" {
+        return run_cmd::exec_program_run_command(globals, &params);
+    }
     if command == "bake"
         && let Some(path) = params["path"].as_str()
         && let Ok(path) = std::path::absolute(path)

@@ -297,6 +297,9 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeBsdfTransparent" => 138,
         "ShaderNodeAmbientOcclusion" => 140,
         "ShaderNodeNewGeometry" => 141,
+        "ShaderNodeVectorCurve" => 110,
+        "ShaderNodeRGBCurve" => 111,
+        "ShaderNodeFloatCurve" => 709,
         "ShaderNodeCameraData" => 114,
         "ShaderNodeTexImage" => 143,
         "ShaderNodeTexEnvironment" => 144,
@@ -312,7 +315,7 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeBump" => 170,
         "ShaderNodeBrightContrast" => 171,
         "ShaderNodeLightPath" => 172,
-        "ShaderNodeFresnel" => 173,
+        "ShaderNodeFresnel" => 127,
         "ShaderNodeLayerWeight" => 174,
         "ShaderNodeObjectInfo" => 175,
         "ShaderNodeVolumeScatter" => 181,
@@ -943,6 +946,7 @@ impl NativeEngine {
         let key = self.edit(move |e| {
             let tree = e.add(id_owner, "bNodeTree", 1)?;
             e.string(tree, "id.name", &full_name)?;
+            e.int(tree, "id.flag", 1024)?;
             e.int(tree, "id.us", 1)?;
             e.int(tree, "id.flag", ID_FLAG_EMBEDDED_DATA)?;
             e.string(tree, "idname", tree_idname)?;
@@ -1119,6 +1123,12 @@ impl NativeEngine {
                 "ShaderNodeBsdfGlass" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => {
                     (4, 0)
                 }
+                "ShaderNodeBsdfMetallic" => (4, 1),
+                "ShaderNodeBsdfSheen" | "ShaderNodeDisplacement" => (1, 0),
+                "ShaderNodeSubsurfaceScattering" => (6, 0),
+                "ShaderNodeAmbientOcclusion" => (16, 0),
+                "ShaderNodeBevel" => (4, 0),
+                "ShaderNodeTexWhiteNoise" => (3, 0),
                 "ShaderNodeBsdfRefraction" => (0, 0),
                 _ => (0, 0),
             };
@@ -1939,6 +1949,16 @@ impl NativeEngine {
             e.floats(bone, "scale_out", &[1.;3])?;
             e.int(bone, "inherit_scale_mode", 0)?;
             e.int(bone, "flag", 0)?;
+            floats_if(e, bone, "Bone", "dist", &[0.25_f32])?;
+            floats_if(e, bone, "Bone", "weight", &[1.0_f32])?;
+            floats_if(e, bone, "Bone", "rad_head", &[0.1_f32])?;
+            floats_if(e, bone, "Bone", "rad_tail", &[0.05_f32])?;
+            floats_if(e, bone, "Bone", "xwidth", &[0.1_f32])?;
+            floats_if(e, bone, "Bone", "zwidth", &[0.1_f32])?;
+            floats_if(e, bone, "Bone", "ease1", &[1.0_f32])?;
+            floats_if(e, bone, "Bone", "ease2", &[1.0_f32])?;
+            floats_if(e, bone, "Bone", "scale_in", &[1.0_f32, 1.0, 1.0])?;
+            floats_if(e, bone, "Bone", "scale_out", &[1.0_f32, 1.0, 1.0])?;
             if let Some(parent_key) = parent_key {
                 e.push(parent_key, "childbase", bone)?;
             } else {
@@ -2604,6 +2624,7 @@ mod tests {
     fn shader_node_socket_link_crud_and_deep_removal() {
         let mut engine = NativeEngine::new().unwrap();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine
             .create_node_tree(material, "Shader Nodetree")
             .unwrap();
@@ -2853,6 +2874,7 @@ mod tests {
     fn vector_socket_writes_match_sdna_field_width() {
         let mut engine = NativeEngine::new().unwrap();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine.create_node(tree, "ShaderNodeBump", "Bump").unwrap();
         let sock = engine
@@ -3083,6 +3105,7 @@ mod tests {
                 .create_node(material, "ShaderNodeMath", "Bad")
                 .is_err()
         );
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         assert!(engine.create_node_tree(material, "Again").is_err());
         assert!(engine.create_node(tree, "ShaderNodeMath", "").is_err());

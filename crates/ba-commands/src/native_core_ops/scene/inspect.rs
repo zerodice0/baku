@@ -1042,9 +1042,13 @@ mod tests {
 
     /// Overwrite the start of a field in the stream itself: a file can carry values the
     /// engine's properties refuse to write.
-    fn patch(h: &mut Harness, field: for<'a> fn(&'a Blend<'static>) -> &'a [u8], value: &[u8]) {
+    fn patch(h: &mut Harness, field: for<'a> fn(&'a Blend<'static>) -> ba_blend::Value<'a>, value: &[u8]) {
+        patch_at(h, |file| field(file).file_offset(), value);
+    }
+
+    fn patch_at(h: &mut Harness, offset: impl FnOnce(&Blend<'static>) -> usize, value: &[u8]) {
         let file = h.engine.document();
-        let at = field(file).as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+        let at = offset(file);
         let mut stream = file.as_bytes().to_vec();
         stream[at..at + value.len()].copy_from_slice(value);
         h.engine = NativeEngine::from_bytes(&stream).expect("engine");
@@ -1184,13 +1188,13 @@ mod tests {
         );
         // The light takes the cube's action without a slot of its own in it: the cube's
         // curves do not animate the light.
-        fn light_action<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn light_action<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let adt = object_record(file, "Light").follow("adt").expect("adt");
-            adt.field("action").expect("action").bytes()
+            adt.field("action").expect("action")
         }
-        fn light_slot<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn light_slot<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let adt = object_record(file, "Light").follow("adt").expect("adt");
-            adt.field("slot_handle").expect("slot").bytes()
+            adt.field("slot_handle").expect("slot")
         }
         let action = object_record(h.engine.document(), "Cube")
             .follow("adt")
@@ -1272,19 +1276,18 @@ mod tests {
 
         // The repaired path resolves. A local-space rotation channel is as valid as any, and
         // says how its rotation is read.
-        fn lift_path<'a>(file: &'a Blend<'static>) -> &'a [u8] {
-            driver_target(file, "Cube", 0)
-                .data("rna_path")
-                .expect("path")
+        fn lift_path(file: &Blend<'static>) -> usize {
+            let target = driver_target(file, "Cube", 0);
+            target.block(target.ptr("rna_path")).expect("path").start
         }
-        patch(&mut h, lift_path, b"[\"lift\"]");
-        fn turn_channel<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        patch_at(&mut h, lift_path, b"[\"lift\"]");
+        fn turn_channel<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 1);
-            target.field("transChan").expect("channel").bytes()
+            target.field("transChan").expect("channel")
         }
-        fn turn_flag<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn turn_flag<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 1);
-            target.field("flag").expect("flag").bytes()
+            target.field("flag").expect("flag")
         }
         patch(&mut h, turn_channel, &3i16.to_le_bytes());
         patch(&mut h, turn_flag, &12i16.to_le_bytes());
@@ -1302,11 +1305,11 @@ mod tests {
         assert!(target.get("data_path").is_none());
 
         // An extended native expression is valid without becoming a Blender simple expression.
-        fn turn_expression<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn turn_expression<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let (_, _, driver) = drivers::drivers(object_record(file, "Cube"))
                 .nth(1)
                 .expect("driver");
-            driver.field("expression").expect("expression").bytes()
+            driver.field("expression").expect("expression")
         }
         patch(&mut h, turn_expression, b"len([1, 2])\0");
         let out = h.ok("scene.object_inspect", json!({"name": "Cube"}));
@@ -1410,11 +1413,10 @@ mod tests {
     #[test]
     fn a_transform_that_is_not_a_number_stays_out_of_results() {
         let mut h = Harness::factory();
-        fn cube_x<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn cube_x<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             object_record(file, "Cube")
                 .field("loc")
                 .expect("location")
-                .bytes()
         }
         patch(&mut h, cube_x, &f32::NAN.to_le_bytes());
         // Each result is checked against its schema: no null stands where a number must.
@@ -1483,9 +1485,9 @@ mod tests {
 
     #[test]
     fn a_frame_rate_base_is_reported_only_when_it_divides() {
-        fn base<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn base<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let scene = file.ids("SC").next().expect("scene");
-            scene.field("r.frs_sec_base").expect("base").bytes()
+            scene.field("r.frs_sec_base").expect("base")
         }
         for (stored, reported) in [
             (1.001f32, Some(1.001)),
@@ -1513,7 +1515,7 @@ mod tests {
         h.engine
             .keyframe_insert(cube, "location", 0, Some(1.0))
             .expect("key");
-        fn key_frame<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn key_frame<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let action = file.ids("AC").next().expect("action");
             let curve = ba_blend::rig::action(action)
                 .and_then(|action| action.all_fcurves().next().map(|curve| curve.old))
@@ -1521,7 +1523,7 @@ mod tests {
                 .expect("curve");
             // The key's own point: the middle of its three.
             let points = curve.follow("bezt").expect("keys").field("vec");
-            &points.expect("points").bytes()[12..]
+            points.expect("points").at(3).expect("key center X")
         }
         for frame in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             patch(&mut h, key_frame, &frame.to_le_bytes());
@@ -1537,24 +1539,24 @@ mod tests {
 
     #[test]
     fn a_camera_s_focus_is_a_number_or_the_file_does_not_open() {
-        fn enabled<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn enabled<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let camera = file.ids("CA").next().expect("camera");
-            camera.field("dof.flag").expect("flag").bytes()
+            camera.field("dof.flag").expect("flag")
         }
-        fn focus<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn focus<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let camera = file.ids("CA").next().expect("camera");
-            camera.field("dof.focus_distance").expect("focus").bytes()
+            camera.field("dof.focus_distance").expect("focus")
         }
-        fn fstop<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn fstop<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let camera = file.ids("CA").next().expect("camera");
-            camera.field("dof.aperture_fstop").expect("fstop").bytes()
+            camera.field("dof.aperture_fstop").expect("fstop")
         }
-        type Field = for<'a> fn(&'a Blend<'static>) -> &'a [u8];
+        type Field = for<'a> fn(&'a Blend<'static>) -> ba_blend::Value<'a>;
         let opened = |field: Field, value: f32| {
             let mut h = Harness::factory();
             patch(&mut h, enabled, &[1]);
             let file = h.engine.document();
-            let at = field(file).as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+            let at = field(file).file_offset();
             let mut stream = file.as_bytes().to_vec();
             stream[at..at + 4].copy_from_slice(&value.to_le_bytes());
             NativeEngine::from_bytes(&stream).ok().map(|engine| {

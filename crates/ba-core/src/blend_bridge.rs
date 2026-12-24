@@ -16,6 +16,22 @@ pub(crate) use eval::particles;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
 pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
+pub(crate) fn with_scene_time(
+    file: &Blend<'_>, scene: ba_blend::Value<'_>, frame: i32, subframe: f32,
+) -> Result<Blend<'static>> {
+    let mut bytes = file.id_payload(scene.old()).context("missing scene payload")?.to_vec();
+    for (name, bits) in [("r.cfra", frame as u32), ("r.subframe", subframe.to_bits())] {
+        let field = scene.field(name).context("missing scene time field")?;
+        let start = field.offset();
+        let data = match file.header().endian {
+            ba_blend::Endian::Little => bits.to_le_bytes(),
+            ba_blend::Endian::Big => bits.to_be_bytes(),
+        };
+        bytes.get_mut(start..start + 4).context("invalid scene time field")?.copy_from_slice(&data);
+    }
+    Ok(file.with_block_overrides([(scene.block_start(), bytes)])?)
+}
+
 pub use eval::without_external_reads;
 pub(crate) use eval::{SimzoneFiles, capture_simzone_frame, forget_simzone, simzone_disk_dir, simzone_scene_range};
 mod eval_plan;
@@ -32,6 +48,7 @@ pub(crate) use surface::spectral::blackbody_rgb as light_temperature_rgb;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
+pub mod osl;
 pub(crate) mod ramp;
 mod apidata;
 pub(crate) use apidata::{apidata_colorband, instance_random_id};
@@ -118,6 +135,26 @@ impl BlendSidecar {
             warnings: Vec::new(),
             polygons: Arc::new(HashMap::new()),
         }
+    }
+    /// Apply an incremental SDNA block delta to this sidecar without lowering.
+    /// Mutates the underlying `Blend` in place when uniquely owned, avoiding
+    /// copy-on-write cloning of overlay metadata across consecutive edits.
+    pub(crate) fn apply_delta_unlowered(
+        &mut self,
+        delta: ba_blend::BlockDelta,
+        empty_graph: Arc<Snapshot>,
+    ) -> ba_blend::Result<()> {
+        if let Some(blend) = Arc::get_mut(&mut self.blend) {
+            blend.apply_delta_in_place(delta)?;
+        } else {
+            self.blend = Arc::new(self.blend.with_delta(delta)?);
+        }
+        self.original = empty_graph;
+        self.warnings.clear();
+        if !self.polygons.is_empty() {
+            self.polygons = Arc::new(HashMap::new());
+        }
+        Ok(())
     }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
     pub fn with_original(&self, original: Arc<Snapshot>, warnings: Vec<String>) -> Self {
@@ -894,6 +931,7 @@ fn is_settings_asset(data: &[u8]) -> bool {
         || [
             b"BAHAIR01" as &[u8],
             b"BAHAIR02",
+            b"BAHAIR03",
             b"BACNR001",
             b"BALINK01",
             b"BALUV001",
@@ -911,6 +949,7 @@ fn is_material_asset(data: &[u8]) -> bool {
         b"BACL0001",
         b"BACL0002",
         b"BACRV001",
+        b"BAOSL001",
     ]
     .into_iter()
     .any(|magic| data.starts_with(magic))
@@ -920,6 +959,7 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
     is_settings_asset(data)
         || is_material_asset(data)
         || data.starts_with(b"BAPHAR01")
+        || data.starts_with(b"BAPCLD01")
         || data.starts_with(b"BAORD001")
 }
 
@@ -1036,6 +1076,8 @@ fn time_modifier(kind: &str) -> bool {
             | "WAVE"
             | "BUILD"
             | "EXPLODE"
+            | "GP_TIME"
+            | "GP_NOISE"
     )
 }
 
@@ -1064,6 +1106,9 @@ fn scene_has_time_mods(
         return true;
     }
     if blend.ids("VO").any(|vol| vol.int("is_sequence") != 0) {
+        return true;
+    }
+    if blend.ids("GP").next().is_some() {
         return true;
     }
     blend.ids("ME").any(|mesh| {
@@ -2168,6 +2213,15 @@ fn lower_impl(
                     scene.render.camera = id;
                 }
             }
+            ObjectType::Mesh
+                if blend.get(o.data).is_some_and(|v| v.ty() == "Curves") =>
+            {
+                // `nonmesh::collect` omits empty or zero-radius Curves; surface
+                // malformed or overflowing Curves data-blocks loudly instead of
+                // dropping the object silently.
+                ba_blend::strands::try_render_proxy(blend, o.data)
+                    .with_context(|| format!("Object '{}': invalid Curves data", o.name))?;
+            }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
             }
@@ -2253,6 +2307,7 @@ fn lower_impl(
     }
     warnings.extend_from_slice(&material_warnings);
     surface::settings(blend, &mut scene, dir)?;
+    surface::shader_hair::stage_with_proxies(blend, &mut scene, &linked)?;
     apply_light_settings(blend, &mut scene, &|old| key(b"OB", old));
     let mut materials = std::mem::take(&mut scene.materials);
     surface::shader_attributes::stage_evaluated(
@@ -2658,6 +2713,7 @@ fn lower_impl(
         &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
+    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old))?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {

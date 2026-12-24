@@ -377,9 +377,13 @@ mod tests {
 
     /// Overwrite the start of a field in the stream itself: a file can carry values the
     /// engine's properties refuse to write.
-    fn patch(h: &mut Harness, field: for<'a> fn(&'a Blend<'static>) -> &'a [u8], value: &[u8]) {
+    fn patch(h: &mut Harness, field: for<'a> fn(&'a Blend<'static>) -> ba_blend::Value<'a>, value: &[u8]) {
+        patch_at(h, |file| field(file).file_offset(), value);
+    }
+
+    fn patch_at(h: &mut Harness, offset: impl FnOnce(&Blend<'static>) -> usize, value: &[u8]) {
         let file = h.engine.document();
-        let at = field(file).as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+        let at = offset(file);
         let mut stream = file.as_bytes().to_vec();
         stream[at..at + value.len()].copy_from_slice(value);
         h.engine = NativeEngine::from_bytes(&stream).expect("engine");
@@ -543,9 +547,9 @@ mod tests {
     #[test]
     fn render_settings_must_be_positive() {
         let mut h = Harness::factory();
-        fn scene_field<'a>(file: &'a Blend<'static>, field: &str) -> &'a [u8] {
+        fn scene_field<'a>(file: &'a Blend<'static>, field: &str) -> ba_blend::Value<'a> {
             let scene = file.ids("SC").next().expect("scene");
-            scene.field(field).expect("field").bytes()
+            scene.field(field).expect("field")
         }
         patch(
             &mut h,
@@ -872,7 +876,7 @@ mod tests {
         let cube = object(&h, "Cube");
         h.engine.driver_add(cube, "location", 0).expect("driver");
         // The engine refuses to write such an expression; a file from elsewhere carries one.
-        fn expression<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn expression<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let cube = file
                 .objects()
                 .find(|object| object.name == "Cube")
@@ -883,7 +887,6 @@ mod tests {
                 .and_then(|curve| curve.follow("driver"))
                 .and_then(|driver| driver.field("expression"))
                 .expect("expression")
-                .bytes()
         }
         patch(&mut h, expression, b"__import__('math').sqrt(4)\0");
         let out = h.ok("scene.validate", json!({}));
@@ -936,12 +939,11 @@ mod tests {
             .expect("link");
         // A shader tree is none of the compositor's business.
         assert!(issues(&h.ok("scene.validate", json!({})), "compositor_unbound").is_empty());
-        fn tree_type<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn tree_type<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             file.ids("NT")
                 .find(|tree| tree.id_name() == "Grade")
                 .and_then(|tree| tree.field("type"))
                 .expect("type")
-                .bytes()
         }
         patch(&mut h, tree_type, &1i32.to_le_bytes());
         let out = h.ok("scene.validate", json!({}));
@@ -971,15 +973,14 @@ mod tests {
         );
 
         // With compositing off the bound tree is skipped as a whole.
-        fn scene_mode<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn scene_mode<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             file.ids("SC")
                 .next()
                 .and_then(|scene| scene.field("r.scemode"))
                 .expect("mode")
-                .bytes()
         }
         let mode = i32::from_le_bytes(
-            scene_mode(h.engine.document())[..4]
+            scene_mode(h.engine.document()).bytes()[..4]
                 .try_into()
                 .expect("int"),
         );
@@ -1191,18 +1192,18 @@ mod tests {
         lift_driver(&mut h, "[\"lift\"]");
         // What a file keeps from the last time another program evaluated the driver, before
         // it was repaired: the target, the variable and the driver marked invalid.
-        fn target_flag<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn target_flag<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 0);
-            target.field("flag").expect("flag").bytes()
+            target.field("flag").expect("flag")
         }
-        fn variable_flag<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn variable_flag<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let driver = driver_at(file, "Cube", 0).2;
             let variable = drivers::variables(driver)[0];
-            variable.field("flag").expect("flag").bytes()
+            variable.field("flag").expect("flag")
         }
-        fn driver_flag<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn driver_flag<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let driver = driver_at(file, "Cube", 0).2;
-            driver.field("flag").expect("flag").bytes()
+            driver.field("flag").expect("flag")
         }
         patch(&mut h, target_flag, &16i16.to_le_bytes());
         patch(&mut h, variable_flag, &1i16.to_le_bytes());
@@ -1241,9 +1242,9 @@ mod tests {
         assert!(issues(&h.ok("scene.validate", json!({})), "invalid_driver").is_empty());
 
         // A bone of an object that has none.
-        fn bone<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn bone<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 0);
-            target.field("pchan_name").expect("bone").bytes()
+            target.field("pchan_name").expect("bone")
         }
         patch(&mut h, bone, b"Nope\0");
         assert_eq!(
@@ -1255,9 +1256,9 @@ mod tests {
         // A pointer to a datablock the file does not hold.
         let mut h = Harness::factory();
         transform(&mut h);
-        fn id<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn id<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 0);
-            target.field("id").expect("id").bytes()
+            target.field("id").expect("id")
         }
         patch(&mut h, id, &0x1234_5678u64.to_le_bytes());
         assert_eq!(
@@ -1269,9 +1270,9 @@ mod tests {
         // An element the driven property does not have.
         let mut h = Harness::factory();
         transform(&mut h);
-        fn index<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn index<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let curve = driver_at(file, "Cube", 0).1;
-            curve.field("array_index").expect("index").bytes()
+            curve.field("array_index").expect("index")
         }
         patch(&mut h, index, &7i32.to_le_bytes());
         assert_eq!(
@@ -1288,17 +1289,17 @@ mod tests {
         // A variable whose name is no identifier.
         let mut h = Harness::factory();
         transform(&mut h);
-        fn name<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn name<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let driver = driver_at(file, "Cube", 0).2;
             let variable = drivers::variables(driver)[0];
-            variable.field("name").expect("name").bytes()
+            variable.field("name").expect("name")
         }
         patch(&mut h, name, b"2x\0");
         // The expression no longer knows its variable; a sum of the variables still reads it.
         assert!(message(&mut h).contains("(python_blocked)"));
-        fn kind<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn kind<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let driver = driver_at(file, "Cube", 0).2;
-            driver.field("type").expect("type").bytes()
+            driver.field("type").expect("type")
         }
         patch(&mut h, kind, &2i32.to_le_bytes());
         assert_eq!(
@@ -1377,7 +1378,7 @@ mod tests {
 
         // Excluded from the view layer instead, the collection is out all the same.
         let mut h = cutters();
-        fn layer_flag<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn layer_flag<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let scene = file.ids("SC").next().expect("scene");
             let root = scene
                 .list("view_layers")
@@ -1385,7 +1386,7 @@ mod tests {
                 .and_then(|layer| layer.list("layer_collections").next())
                 .expect("root");
             let child = root.list("layer_collections").next().expect("child");
-            child.field("flag").expect("flag").bytes()
+            child.field("flag").expect("flag")
         }
         patch(&mut h, layer_flag, &16i16.to_le_bytes());
         hidden(&cutter_targets(&mut h));
@@ -1492,9 +1493,9 @@ mod tests {
         h.engine
             .driver_set_expression(curve, "rx")
             .expect("expression");
-        fn bone<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn bone<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 0);
-            target.field("pchan_name").expect("bone").bytes()
+            target.field("pchan_name").expect("bone")
         }
         patch(&mut h, bone, b"Root\0");
 
@@ -1604,9 +1605,9 @@ mod tests {
     #[test]
     fn a_light_of_no_known_type_is_not_evaluated() {
         let mut h = Harness::factory();
-        fn kind<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn kind<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let light = file.ids("LA").next().expect("light");
-            light.field("type").expect("type").bytes()
+            light.field("type").expect("type")
         }
         for stored in [99i16, i16::MAX, i16::MIN] {
             patch(&mut h, kind, &stored.to_le_bytes());
@@ -1733,13 +1734,13 @@ mod tests {
             .expect("property");
         // A geometry-nodes modifier keeps its inputs as properties of its settings. No
         // property writes one, so the modifier borrows the cube's own group.
-        fn inputs<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn inputs<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let cube = file
                 .ids("OB")
                 .find(|o| o.id_name() == "Cube")
                 .expect("cube");
             let geo = cube.list("modifiers").next().expect("modifier");
-            geo.field("settings.properties").expect("inputs").bytes()
+            geo.field("settings.properties").expect("inputs")
         }
         let group = h
             .engine
@@ -1787,9 +1788,9 @@ mod tests {
             valid
         };
         let clear = valid(&mut h);
-        fn flag<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn flag<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 0);
-            target.field("flag").expect("flag").bytes()
+            target.field("flag").expect("flag")
         }
         patch(&mut h, flag, &16i16.to_le_bytes());
         (clear, valid(&mut h))
@@ -1916,16 +1917,16 @@ mod tests {
                 .find(|bone| bone.string("name") == name)
                 .expect("bone")
         }
-        fn c_next<'a>(file: &'a Blend<'static>) -> &'a [u8] {
-            bone_named(file, "C").field("next").expect("next").bytes()
+        fn c_next<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
+            bone_named(file, "C").field("next").expect("next")
         }
-        fn c_children<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn c_children<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let children = bone_named(file, "C").field("childbase.first");
-            children.expect("children").bytes()
+            children.expect("children")
         }
-        fn wanted<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn wanted<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let target = driver_target(file, "Cube", 0);
-            target.field("pchan_name").expect("bone").bytes()
+            target.field("pchan_name").expect("bone")
         }
         let file = h.engine.document();
         let (b, c) = (bone_named(file, "B").old(), bone_named(file, "C").old());
@@ -1951,10 +1952,9 @@ mod tests {
         // makes this file read like one.
         let file = h.engine.document();
         let scene = file.ids("SC").next().expect("scene");
-        let offset = |bytes: &[u8]| bytes.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
         let layer = scene.list("view_layers").next().expect("view layer");
-        let from = offset(layer.field("object_bases").expect("bases").bytes());
-        let to = offset(scene.field("base").expect("bases").bytes());
+        let from = layer.field("object_bases").expect("bases").file_offset();
+        let to = scene.field("base").expect("bases").file_offset();
         let mut stream = file.as_bytes().to_vec();
         let bases = stream[from..from + 16].to_vec();
         stream[to..to + 16].copy_from_slice(&bases);
@@ -2002,8 +2002,8 @@ mod tests {
         assert_eq!(roots.len(), BONES);
         let mut stream = file.as_bytes().to_vec();
         for bone in &roots {
-            let children = bone.field("childbase.first").expect("children").bytes();
-            let at = children.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+            let children = bone.field("childbase.first").expect("children");
+            let at = children.file_offset();
             stream[at..at + 8].copy_from_slice(&roots[0].old().to_le_bytes());
         }
         h.engine = NativeEngine::from_bytes(&stream).expect("engine");
@@ -2043,11 +2043,11 @@ mod tests {
             .expect("expression");
         // A geometry-nodes modifier keeps its inputs as properties of its settings. No
         // property writes one, so the modifier borrows the cube's own group.
-        fn inputs<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+        fn inputs<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
             let cube = file.ids("OB").find(|o| o.id_name() == "Cube");
             let geo = cube.expect("cube").list("modifiers").next();
             let geo = geo.expect("modifier");
-            geo.field("settings.properties").expect("inputs").bytes()
+            geo.field("settings.properties").expect("inputs")
         }
         let cube = h
             .engine
@@ -2060,20 +2060,21 @@ mod tests {
         assert_eq!(driver_messages(&mut h), [""; 0]);
 
         // The driver now drives the input, by the modifier's name and by its position.
-        fn driven<'a>(file: &'a Blend<'static>) -> &'a [u8] {
-            driver_at(file, "Cube", 0).1.string("rna_path").as_bytes()
+        fn driven(file: &Blend<'static>) -> usize {
+            let curve = driver_at(file, "Cube", 0).1;
+            curve.block(curve.ptr("rna_path")).expect("driver path").start
         }
         for path in [
             "modifiers[\"Geo\"][\"Socket_2\"]\0",
             "modifiers[0][\"Socket_2\"]\0",
         ] {
-            patch(&mut h, driven, path.as_bytes());
+            patch_at(&mut h, driven, path.as_bytes());
             assert_eq!(driver_messages(&mut h), [""; 0], "{path}");
             let listed = h.ok("scene.object_inspect", json!({"name": "Cube"}));
             assert_eq!(listed["drivers"][0]["is_valid"], true, "{path}");
         }
         // An input the modifier does not have is nothing to drive.
-        patch(&mut h, driven, b"modifiers[\"Geo\"][\"Socket_9\"]\0");
+        patch_at(&mut h, driven, b"modifiers[\"Geo\"][\"Socket_9\"]\0");
         assert_eq!(driver_messages(&mut h).len(), 1);
         let listed = h.ok("scene.object_inspect", json!({"name": "Cube"}));
         assert_eq!(listed["drivers"][0]["is_valid"], false);
@@ -2100,7 +2101,6 @@ mod tests {
         // first tree again.
         let (set, looped) = {
             let file = h.engine.document();
-            let at = |bytes: &[u8]| bytes.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
             let mut trees: Vec<Record<'_>> = file.ids("NT").collect();
             trees.sort_by_key(|tree| tree.id_name());
             assert_eq!(trees.len(), TREES);
@@ -2114,7 +2114,7 @@ mod tests {
             assert_ne!(geo.int("modifier.mode") & 2, 0);
             let mut stream = file.as_bytes().to_vec();
             let point = |stream: &mut Vec<u8>, from: Record<'_>, member: &str, to: u64| {
-                let from = at(from.field(member).expect("pointer").bytes());
+                let from = from.field(member).expect("pointer").file_offset();
                 stream[from..from + 8].copy_from_slice(&to.to_le_bytes());
             };
             point(&mut stream, geo, "node_group", trees[0].old());
@@ -2123,7 +2123,7 @@ mod tests {
             }
             let mut looped = stream.clone();
             point(&mut looped, nodes[TREES - 1], "id", trees[0].old());
-            let kind = at(nodes[TREES - 1].field("idname").expect("type").bytes());
+            let kind = nodes[TREES - 1].field("idname").expect("type").file_offset();
             let named = b"GeometryNodeSetMaterial\0";
             stream[kind..kind + named.len()].copy_from_slice(named);
             (stream, looped)

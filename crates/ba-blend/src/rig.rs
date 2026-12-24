@@ -117,6 +117,8 @@ pub struct Armature {
     pub old: u64,
     /// ID name without the `AR` prefix.
     pub name: String,
+    /// Raw `bArmature.flag` bitfield (bit 0 = `ARM_RESTPOS`).
+    pub flag: i32,
     /// All bones in depth-first order: roots and children follow their ListBase order.
     pub bones: Vec<Bone>,
     /// Indices into [`Self::bones`] for the root bones.
@@ -341,7 +343,7 @@ pub struct ActionGroup {
 }
 
 /// Settings of the first cycles F-Modifier on an F-Curve (`FMod_Cycles`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Cycles {
     /// Extrapolation before the keyframe range (`eFMod_Cycles_Mode`).
     pub before_mode: i32,
@@ -351,6 +353,18 @@ pub struct Cycles {
     pub before_cycles: i32,
     /// Repeat count after the range (0 = unlimited).
     pub after_cycles: i32,
+    /// Raw `FModifier.flag` bitfield (range restrict = 1 << 4, use influence = 1 << 5).
+    pub flag: i32,
+    /// Modifier influence when `FMODIFIER_FLAG_USEINFLUENCE` is set.
+    pub influence: f32,
+    /// Restricted range start frame.
+    pub sfra: f32,
+    /// Restricted range end frame.
+    pub efra: f32,
+    /// Restricted range blend-in length.
+    pub blendin: f32,
+    /// Restricted range blend-out length.
+    pub blendout: f32,
 }
 
 /// An F-Curve with its RNA path, array index and keyframes.
@@ -553,6 +567,7 @@ fn parse_armature(v: Value<'_>) -> Armature {
     Armature {
         old: v.old(),
         name: v.id_name().to_owned(),
+        flag: as_i32(v, "flag"),
         bones,
         roots,
     }
@@ -727,6 +742,9 @@ fn modifier_data(m: Value<'_>) -> Option<ModifierData> {
         (4, "FMod_Cycles") => ModifierData::Cycles(Cycles {
             before_mode: as_i32(d, "before_mode"), after_mode: as_i32(d, "after_mode"),
             before_cycles: as_i32(d, "before_cycles"), after_cycles: as_i32(d, "after_cycles"),
+            flag: as_i32(m, "flag"), influence: m.float("influence"),
+            sfra: m.float("sfra"), efra: m.float("efra"),
+            blendin: m.float("blendin"), blendout: m.float("blendout"),
         }),
         (5, "FMod_Noise") => ModifierData::Noise {
             size: x("size"), strength: x("strength"), phase: x("phase"), offset: x("offset"),
@@ -1462,9 +1480,10 @@ mod tests {
         bezt.extend_from_slice(&bezt2);
 
         let mut noise = fx.record("FModifier");
-        fx.pointer("FModifier", &mut noise, "next", cycles_modifier_old);
         fx.int16("FModifier", &mut noise, "type", 5);
         let mut cycles_modifier = fx.record("FModifier");
+        fx.pointer("FModifier", &mut noise, "next", cycles_modifier_old);
+        fx.pointer("FModifier", &mut cycles_modifier, "prev", noise_old);
         fx.pointer("FModifier", &mut cycles_modifier, "data", cycles_data_old);
         fx.int16("FModifier", &mut cycles_modifier, "type", 4);
         fx.float("FModifier", &mut cycles_modifier, "influence", 1.0);
@@ -1540,6 +1559,8 @@ mod tests {
                 after_mode: 3,
                 before_cycles: 4,
                 after_cycles: 5,
+                influence: 1.0,
+                ..Default::default()
             })
         );
         assert_eq!(curve.keys().len(), 2);

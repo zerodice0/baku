@@ -366,10 +366,14 @@ fn sample_actions(
     let mut animated = HashMap::new();
     for o in objects.iter() {
         let Some(raw) = file.get(o.old) else { continue };
-        let Some(data) = action::anim_data(raw) else {
-            continue;
-        };
-        if data.action == 0 && data.tracks.is_empty() {
+        let has_drivers = raw
+            .follow("adt")
+            .is_some_and(|adt| adt.ptr("drivers.first") != 0);
+        let data = action::anim_data(raw);
+        let has_action = data
+            .as_ref()
+            .is_some_and(|d| d.action != 0 || !d.tracks.is_empty());
+        if !has_action && !has_drivers {
             continue;
         }
         let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
@@ -383,10 +387,13 @@ fn sample_actions(
                 });
                 (acts.as_slice(), st)
             };
-        let Ok(mut values) = action::evaluate_with_warnings(
-            &data, actions, frame, &action::Values::new(), stacks, warnings,
-        ) else {
-            continue;
+        let mut values = if has_action && let Some(data) = &data {
+            let Ok(values) = action::evaluate_with_warnings(data, actions, frame, &action::Values::new(), stacks, warnings) else {
+                continue;
+            };
+            values
+        } else {
+            action::Values::new()
         };
         if let Some(held) = held {
             values.retain(|(path, index), _| !held(o.old, path, *index));

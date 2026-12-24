@@ -22,6 +22,7 @@ mod epochs;
 mod fields;
 mod generated_rna;
 pub use fields::FieldEdits;
+pub mod frame_data;
 mod shader_nodes;
 pub use shader_nodes::StorageField;
 mod shader_slots;
@@ -238,10 +239,6 @@ fn view_data(
     data
 }
 
-fn key_has_type(file: &Blend<'_>, key: Key, ty: &str) -> bool {
-    key.value(file).ok().is_some_and(|value| value.ty() == ty)
-}
-
 impl DomCache {
     fn reset(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -259,14 +256,27 @@ impl DomCache {
             .cloned()
     }
 
-    fn apply_edit(
+    fn classify_key(file: &Blend<'_>, key: Key) -> u8 {
+        let Ok(value) = key.value(file) else {
+            return 0;
+        };
+        match value.ty() {
+            "Collection" => 1,
+            "ViewLayer" => 2,
+            "Object" => 3,
+            _ => 0,
+        }
+    }
+
+    fn apply_edit_classified(
         &self,
         ops: &[edit::CacheOp],
-        changed: &[Key],
-        deleted: &[Key],
-        old_file: &Blend<'_>,
-        _new_file: &Blend<'_>,
+        changed: &[(Key, u8)],
+        deleted: &[(Key, u8)],
     ) {
+        if ops.is_empty() && changed.is_empty() && deleted.is_empty() {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut handled: HashSet<Key> = HashSet::new();
         for op in ops {
@@ -364,26 +374,24 @@ impl DomCache {
                 }
             }
         }
-        for &key in changed {
+        for &(key, kind) in changed {
             if handled.contains(&key) {
                 continue;
             }
-            let old_coll = key_has_type(old_file, key, "Collection");
-            let old_view = key_has_type(old_file, key, "ViewLayer");
-            if old_coll {
+            if kind == 1 {
                 inner.collections.remove(&key);
                 inner.object_collections.clear();
-            } else if old_view {
+            } else if kind == 2 {
                 inner.views.remove(&key);
             }
         }
-        for &key in deleted {
-            if key_has_type(old_file, key, "Collection") {
+        for &(key, kind) in deleted {
+            if kind == 1 {
                 inner.collections.remove(&key);
                 inner.object_collections.clear();
-            } else if key_has_type(old_file, key, "ViewLayer") {
+            } else if kind == 2 {
                 inner.views.remove(&key);
-            } else if key_has_type(old_file, key, "Object") {
+            } else if kind == 3 {
                 inner.object_collections.remove(&key.old);
             }
         }
@@ -803,92 +811,118 @@ impl Document {
     pub(super) fn collection_data(&self, key: Key, value: Value<'_>) -> Arc<CollectionData> {
         collection_data(Some(&self.cache), key, value)
     }
-    fn parse_edit(
+    /// Apply a finished `Edit` in O(|delta|) time when this `Document`'s
+    /// `BlendSidecar` and `lifetimes` are uniquely owned, and via copy-on-write
+    /// (without copying untouched payload bytes) when shared with a checkpoint.
+    pub(super) fn apply_edit_in_place(
+        &mut self,
         finished: edit::EditFinish,
-        previous: &Document,
         preserve_authored_rev: bool,
         preserve_plan_rev: bool,
-    ) -> Result<Document> {
-        let prev_blend = previous.file.blend();
-        use ba_blend::IdIndexEdit;
-        let mut new_blend = finished.payload.into_blend(prev_blend)?;
-        let added: HashSet<Key> = finished.added.iter().copied().collect();
-        let mut index_edits = Vec::new();
-        for &key in &finished.added {
-            if key.is_data() {
-                continue;
+    ) -> Result<()> {
+        let empty_graph = empty_snapshot();
+        // Capture pre-edit metadata strictly for touched keys (O(|delta|)).
+        let (deleted_ids_meta, changed_ids_meta, changed_kinds, deleted_kinds) = {
+            let prev_blend = self.file.blend();
+            let mut deleted_ids_meta = Vec::new();
+            for &key in &finished.deleted {
+                if key.is_data() {
+                    continue;
+                }
+                let owned = prev_blend.owned_data_olds(key.old);
+                let info = prev_blend.id_block_meta(key.old).and_then(|meta| {
+                    prev_blend
+                        .get(key.old)
+                        .map(|v| (meta.code, v.id_name().to_owned()))
+                });
+                deleted_ids_meta.push((key.old, info, owned));
             }
-            let Some(block) = new_blend.block(key.old) else {
-                continue;
-            };
-            if let Some(value) = new_blend.get(key.old) {
-                let name = (value.ty() != "ID" && value.ptr("id.lib") == 0).then(|| value.id_name());
-                index_edits.push(IdIndexEdit::Add(block.code, key.old, name.map(str::to_owned)));
+            let mut changed_ids_meta = Vec::new();
+            for &key in &finished.changed_keys {
+                if key.is_data() {
+                    continue;
+                }
+                if let Some(v) = prev_blend.get(key.old) {
+                    changed_ids_meta.push((key.old, v.id_name().to_owned(), v.ptr("id.lib")));
+                }
             }
+            let changed_kinds: Vec<(Key, u8)> = finished
+                .changed_keys
+                .iter()
+                .filter_map(|&k| {
+                    let kind = DomCache::classify_key(prev_blend, k);
+                    (kind == 1 || kind == 2).then_some((k, kind))
+                })
+                .collect();
+            let deleted_kinds: Vec<(Key, u8)> = finished
+                .deleted
+                .iter()
+                .filter_map(|&k| {
+                    let kind = DomCache::classify_key(prev_blend, k);
+                    (kind != 0).then_some((k, kind))
+                })
+                .collect();
+            (deleted_ids_meta, changed_ids_meta, changed_kinds, deleted_kinds)
+        };
+
+        // Release any lazily cached flushed copy so `Arc::get_mut` / `Arc::make_mut`
+        // can mutate `self.file` and `self.lifetimes` in place when no checkpoint
+        // holds a reference.
+        self.lazy = Arc::new(LazyDoc::default());
+        self.evaluated = None;
+
+        if let Some(sidecar) = Arc::get_mut(&mut self.file) {
+            sidecar.apply_delta_unlowered(finished.delta, Arc::clone(&empty_graph))?;
+        } else {
+            let new_blend = self.file.blend().with_delta(finished.delta)?;
+            self.file = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
+                new_blend,
+                self.file.namespace(),
+                self.file.document_id(),
+                Arc::clone(&empty_graph),
+            ));
         }
-        for &key in &finished.deleted {
-            if key.is_data() {
-                continue;
+
+        let mut id_table_changed = false;
+        {
+            let new_blend = self.file.blend();
+            for &key in &finished.added {
+                if key.is_data() {
+                    continue;
+                }
+                if new_blend.id_block_meta(key.old).is_some() {
+                    id_table_changed = true;
+                }
             }
-            let Some(block) = prev_blend.block(key.old) else {
-                continue;
-            };
-            if let Some(value) = prev_blend.get(key.old) {
-                let name = (value.ty() != "ID" && value.ptr("id.lib") == 0).then(|| value.id_name());
-                index_edits.push(IdIndexEdit::Remove(block.code, key.old, name.map(str::to_owned)));
+            for (_, info, _) in &deleted_ids_meta {
+                if info.is_some() {
+                    id_table_changed = true;
+                }
             }
-        }
-        for &key in &finished.changed_keys {
-            if key.is_data() || added.contains(&key) {
-                continue;
-            }
-            let (Some(old_block), Some(new_block)) =
-                (prev_blend.block(key.old), new_blend.block(key.old))
-            else {
-                continue;
-            };
-            if old_block.code != new_block.code
-                || matches!(&old_block.code, b"REND" | b"TEST" | b"DNA1" | b"ENDB")
-            {
-                continue;
-            }
-            if let (Some(old_value), Some(new_value)) =
-                (prev_blend.get(key.old), new_blend.get(key.old))
-            {
-                let old_name = old_value.id_name();
-                let new_name = new_value.id_name();
-                if old_value.ptr("id.lib") != new_value.ptr("id.lib") {
-                    index_edits.push(IdIndexEdit::Reset);
-                } else if old_value.ty() != "ID" && old_value.ptr("id.lib") == 0 && old_name != new_name {
-                    index_edits.push(IdIndexEdit::Rename(old_block.code, old_name.to_owned(), new_name.to_owned()));
+            for (old, old_name, old_lib) in &changed_ids_meta {
+                if let Some(new_value) = new_blend.get(*old) {
+                    let new_name = new_value.id_name();
+                    if old_name.as_str() != new_name || *old_lib != new_value.ptr("id.lib") {
+                        id_table_changed = true;
+                    }
                 }
             }
         }
-        let id_table_changed = !index_edits.is_empty();
-        new_blend.update_id_indexes(index_edits);
-        previous.cache.apply_edit(
-            &finished.ops,
-            &finished.changed_keys,
-            &finished.deleted,
-            prev_blend,
-            &new_blend,
-        );
-        let driver_state = Arc::new(previous.driver_state.next(&new_blend));
-        let empty_graph = empty_snapshot();
-        let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
-            new_blend,
-            previous.file.namespace(),
-            previous.file.document_id(),
-            Arc::clone(&empty_graph),
-        ));
-        let mut lifetimes = Arc::clone(&previous.lifetimes);
-        {
-            let map = Arc::make_mut(&mut lifetimes);
+
+        self.cache
+            .apply_edit_classified(&finished.ops, &changed_kinds, &deleted_kinds);
+
+        if !finished.added.is_empty() || !finished.deleted.is_empty() {
+            let map = Arc::make_mut(&mut self.lifetimes);
             for &key in &finished.deleted {
                 if key.is_data() {
                     map.remove(&key);
-                } else {
-                    map.retain(|existing, _| existing.owner != key.old);
+                }
+            }
+            for (id_old, _, owned) in deleted_ids_meta {
+                map.remove(&Key::id(id_old));
+                for data_old in owned {
+                    map.remove(&Key::data(id_old, data_old));
                 }
             }
             let fresh = generation();
@@ -896,50 +930,29 @@ impl Document {
                 map.insert(key, fresh);
             }
         }
-        Ok(Self {
-            pending_frame: previous.pending_frame,
-            pending_bind: previous.pending_bind,
-            pending_studio_props: previous.pending_studio_props.clone(),
-            doc_generation: generation(),
-            evaluated: None,
-            pending_writes: previous.pending_writes.clone(),
-            pending_rna_warnings: previous.pending_rna_warnings.clone(),
-            driver_state,
-            stacks: previous.stacks.clone(),
-            file: sidecar,
-            graph: empty_graph,
-            original: None,
-            path: previous.path.clone(),
-            generation: previous.generation,
-            lifetimes,
-            object_ids: Arc::new(OnceLock::new()),
-            users_cache: Arc::new(OnceLock::new()),
-            apidata_cleared_users: Arc::clone(&previous.apidata_cleared_users),
-            dirty_images: Arc::clone(&previous.dirty_images),
-            ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
-            apidata_buffers: Arc::clone(&previous.apidata_buffers),
-            eval_cache: Arc::clone(&previous.eval_cache),
-            authored_rev: if preserve_authored_rev {
-                previous.authored_rev
-            } else {
-                next_authored_rev()
-            },
-            plan_rev: if preserve_plan_rev {
-                previous.plan_rev
-            } else {
-                next_authored_rev()
-            },
-            id_table_rev: if id_table_changed {
-                next_authored_rev()
-            } else {
-                previous.id_table_rev
-            },
-            denoise_use_gpu_override: previous.denoise_use_gpu_override,
-            cache: Arc::clone(&previous.cache),
-            next_addr: finished.next_addr,
-            dirty: true,
-            lazy: Arc::new(LazyDoc::default()),
-        })
+
+        self.driver_state = Arc::new(self.driver_state.next(self.file.blend()));
+        self.doc_generation = generation();
+        self.graph = empty_graph;
+        self.original = None;
+        if self.object_ids.get().is_some() || Arc::strong_count(&self.object_ids) > 1 {
+            self.object_ids = Arc::new(OnceLock::new());
+        }
+        if self.users_cache.get().is_some() || Arc::strong_count(&self.users_cache) > 1 {
+            self.users_cache = Arc::new(OnceLock::new());
+        }
+        if !preserve_authored_rev {
+            self.authored_rev = next_authored_rev();
+        }
+        if !preserve_plan_rev {
+            self.plan_rev = next_authored_rev();
+        }
+        if id_table_changed {
+            self.id_table_rev = next_authored_rev();
+        }
+        self.next_addr = finished.next_addr;
+        self.dirty = true;
+        Ok(())
     }
     fn parse_arbitrary(bytes: Vec<u8>, previous: &Document) -> Result<Document> {
         let (blend, original) = if bytes.starts_with(b"BLENDER") {
@@ -1168,6 +1181,7 @@ pub struct NativeEngine {
     freestyle_clipboard: Option<std::sync::Arc<nested::freestyle::LineSetClipboard>>,
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
+    frame_eval_active: bool,
 }
 
 struct CacheGuard {
@@ -1270,7 +1284,7 @@ impl NativeEngine {
                 let mut edit = Edit::new(&blend);
                 edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
                 let finished = edit.finish_meta()?;
-                blend = finished.payload.into_blend(&blend)?;
+                blend.apply_delta_in_place(finished.delta)?;
             }
         }
         blend.clean_file_paths();
@@ -1303,6 +1317,7 @@ impl NativeEngine {
             freestyle_clipboard: None,
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
+            frame_eval_active: false,
         }
     }
 
@@ -1678,6 +1693,7 @@ impl NativeEngine {
             freestyle_clipboard: self.freestyle_clipboard.clone(),
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
+            frame_eval_active: false,
         };
         let result = run(&mut staged)?;
         staged.materialize_pending_link().map_err(&map_error)?;
@@ -1752,41 +1768,55 @@ impl NativeEngine {
                 return Err(error);
             }
         };
-        let unchanged = match &finished.payload {
-            edit::EditPayload::BlockOverrides(patches) => patches.is_empty(),
-            edit::EditPayload::Full { bytes, .. } => bytes.as_slice() == self.document().as_bytes(),
-        };
-        if unchanged {
+        if finished.delta.is_empty() {
             return Ok(result);
         }
         let in_transaction = self.in_transaction;
         let live = self.has_live_observers();
         let lazy_safe = finished.lazy_safe;
-        if in_transaction {
-            self.transaction_edits = self.transaction_edits.saturating_add(1);
-        }
+        let defer =
+            self.defer_eval_depth > 0 || ((self.defer_eval || in_transaction || !live) && lazy_safe);
+        let preserve_authored_rev = preserve_authored_rev || self.frame_eval_active;
         let preserve_plan = preserve_plan_rev || self.preserve_plan_rev_depth > 0;
-        let doc = match Document::parse_edit(
-            finished,
-            &self.doc,
-            preserve_authored_rev,
-            preserve_plan,
-        ) {
-            Ok(doc) => doc,
-            Err(error) => {
+        if defer {
+            if let Err(error) =
+                self.doc
+                    .apply_edit_in_place(finished, preserve_authored_rev, preserve_plan)
+            {
                 self.doc.file.blend().reset_indexes();
                 return Err(error);
             }
-        };
-        if self.defer_eval_depth > 0 || ((self.defer_eval || in_transaction || !live) && lazy_safe) {
-            self.doc = doc;
-        } else {
-            let flushed = doc.flush_document()?;
             if in_transaction {
-                self.doc = (*flushed).clone();
-            } else {
-                let graph = flushed.graph.clone();
-                self.publish((*flushed).clone(), (*graph).clone())?;
+                self.transaction_edits = self.transaction_edits.saturating_add(1);
+            }
+            return Ok(result);
+        }
+        let backup = self.doc.clone();
+        if let Err(error) =
+            self.doc
+                .apply_edit_in_place(finished, preserve_authored_rev, preserve_plan)
+        {
+            self.doc = backup;
+            self.doc.clear_caches();
+            return Err(error);
+        }
+        let flushed = match self.doc.flush_document() {
+            Ok(flushed) => flushed,
+            Err(error) => {
+                self.doc = backup;
+                self.doc.clear_caches();
+                return Err(error);
+            }
+        };
+        if in_transaction {
+            self.transaction_edits = self.transaction_edits.saturating_add(1);
+            self.doc = (*flushed).clone();
+        } else {
+            let graph = flushed.graph.clone();
+            if let Err(error) = self.publish((*flushed).clone(), (*graph).clone()) {
+                self.doc = backup;
+                self.doc.clear_caches();
+                return Err(error);
             }
         }
         Ok(result)
@@ -1808,6 +1838,7 @@ impl NativeEngine {
     /// Flush any deferred edits and publish the evaluated snapshot, returning
     /// any evaluation error loudly instead of falling back to a prior snapshot.
     pub fn flush_deferred(&mut self) -> Result<()> {
+        self.refresh_frame_data()?;
         self.flush_deferred_eval()
     }
     /// Batch a sequence of DOM edits (such as building a multi-node shader graph) and
@@ -1890,7 +1921,7 @@ impl NativeEngine {
             self.expire_animated_writes();
             return Ok(());
         }
-        self.edit_with_revs(shutter.is_none() && position.is_none(), shutter.is_none() && position.is_none(), |e| {
+        let seek = |engine: &mut Self| engine.edit_with_revs(shutter.is_none() && position.is_none(), shutter.is_none() && position.is_none(), |e| {
             e.int(scene.key, "r.cfra", frame.into())?;
             if e.value(scene.key)?.field("r.subframe").is_some() {
                 e.floats(scene.key, "r.subframe", &[subframe])?;
@@ -1902,7 +1933,26 @@ impl NativeEngine {
                 e.int(scene.key, "r.motion_blur_position", position)?;
             }
             Ok(())
-        })?;
+        });
+        if self.frame_eval_active || !frame_data::has_bindings(self.document()) {
+            seek(self)?;
+        } else {
+            let before = self.doc.clone();
+            let outcome = self.defer_edit_no_flush(|engine| {
+                seek(engine)?;
+                engine.refresh_frame_data()
+            });
+            if let Err(error) = outcome {
+                self.doc = before;
+                self.doc.clear_caches();
+                return Err(error);
+            }
+            if self.defer_eval_depth == 0 && !self.defer_eval && !self.in_transaction
+                && self.has_live_observers()
+            {
+                self.flush_deferred_eval()?;
+            }
+        }
         self.expire_animated_writes();
         self.doc.driver_state.sample_frame(self.doc.blend());
         Ok(())

@@ -89,7 +89,7 @@ impl PreparedMesh {
     /// still validates their format, counts and all contextual references.
     pub fn new(mesh: Mesh) -> Result<Self, Error> {
         let mut streams = Resources::default();
-        let record = streams.mesh_streams(mesh, crate::PARALLEL_BYTES)?;
+        let record = streams.mesh_streams(mesh, crate::PARALLEL_BYTES, None)?;
         Ok(Self { streams, record })
     }
 
@@ -253,13 +253,13 @@ impl Resources {
         }
         self.add(2, 1, 48, b)
     }
-    fn mesh(&mut self, mut mesh: Mesh, threshold: usize) -> Result<H, Error> {
+    fn mesh_with_hashes(&mut self, mut mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>) -> Result<H, Error> {
         let slots = std::mem::take(&mut mesh.slots);
-        let mut record = self.mesh_streams(mesh, threshold)?;
+        let mut record = self.mesh_streams(mesh, threshold, prehashed)?;
         record.slots = self.raw(1, slots.into_flattened())?;
         self.record(4, &record)
     }
-    fn mesh_streams(&mut self, mut mesh: Mesh, threshold: usize) -> Result<MeshRecord, Error> {
+    fn mesh_streams(&mut self, mut mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>) -> Result<MeshRecord, Error> {
         let vertices = mesh.positions.len().try_into().map_err(|_| Error::Size)?;
         let triangles = mesh.indices.len().try_into().map_err(|_| Error::Size)?;
         let mut streams = [
@@ -290,11 +290,31 @@ impl Resources {
             .iter()
             .filter(|s| s.bytes().len() >= threshold)
             .count();
-        crate::parallel(&mut streams, large, |slab| {
+        let fixed = [
+            prehashed.map(|p| p.0),
+            prehashed.map(|p| p.1),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let work = |(index, slab): (usize, &mut Slab)| {
             slab.bytes.canonicalize();
-            let e = slab.entry;
-            slab.entry.hash = wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
-        });
+            if let Some(hash) = fixed[index] {
+                slab.entry.hash = hash;
+            } else {
+                let e = slab.entry;
+                slab.entry.hash =
+                    wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
+            }
+        };
+        if large >= 2 {
+            use rayon::prelude::*;
+            streams.par_iter_mut().enumerate().for_each(work);
+        } else {
+            streams.iter_mut().enumerate().for_each(work);
+        }
         let [
             positions,
             indices,
@@ -411,6 +431,11 @@ impl Scene {
         self.build_with_threshold(crate::PARALLEL_BYTES)
     }
 
+    /// Build reusing stream digests that the caller already computed for unchanged mesh buffers.
+    pub fn build_with_mesh_hashes(self, hashes: &BTreeMap<Id, (H, H)>) -> Result<Snapshot, Error> {
+        self.build_scene(crate::PARALLEL_BYTES, None, Some(hashes))
+    }
+
     /// Build a snapshot while reusing pre-hashed, pre-validated mesh, material,
     /// and asset slab hashes directly from `base`. Unchanged meshes need not
     /// be present in `self.meshes` if their IDs are in `reused_meshes`.
@@ -437,14 +462,14 @@ impl Scene {
                 self.resources.assets.entry(id).or_insert(h);
             }
         }
-        self.build_scene(crate::PARALLEL_BYTES, Some(base))
+        self.build_scene(crate::PARALLEL_BYTES, Some(base), None)
     }
 
     pub(crate) fn build_with_threshold(self, threshold: usize) -> Result<Snapshot, Error> {
-        self.build_scene(threshold, None)
+        self.build_scene(threshold, None, None)
     }
 
-    fn build_scene(self, threshold: usize, base: Option<&Snapshot>) -> Result<Snapshot, Error> {
+    fn build_scene(self, threshold: usize, base: Option<&Snapshot>, prehashed: Option<&BTreeMap<Id, (H, H)>>) -> Result<Snapshot, Error> {
         let mut r = self.resources;
         let mut groups = BTreeMap::<u8, Directory>::new();
         for (id, e) in self.entities {
@@ -459,7 +484,8 @@ impl Scene {
         }
         let mut geometry = std::mem::take(&mut r.meshes);
         for (id, mesh) in self.meshes {
-            geometry.insert(id, r.mesh(mesh, threshold)?);
+            let prehashed = prehashed.and_then(|hashes| hashes.get(&id).copied());
+            geometry.insert(id, r.mesh_with_hashes(mesh, threshold, prehashed)?);
         }
         let mut materials = std::mem::take(&mut r.materials);
         for (id, m) in self.materials {
@@ -797,7 +823,7 @@ impl Snapshot {
                 geometry.insert(deform.id, r.record(4, &record)?);
             }
             for (id, mesh) in patch.meshes_put {
-                geometry.insert(id, r.mesh(mesh, crate::PARALLEL_BYTES)?);
+                geometry.insert(id, r.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None)?);
             }
             root.geometry = r.directory(&geometry)?;
         }

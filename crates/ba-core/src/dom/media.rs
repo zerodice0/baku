@@ -699,6 +699,17 @@ impl NativeEngine {
         self.edit(move |e| write_path_in_edit(e, key, key.old, "Volume", &path))
     }
 
+    fn is_linear_float_image(path: &str, bytes: &[u8]) -> bool {
+        if bytes.starts_with(&[0x76, 0x2f, 0x31, 1])
+            || bytes.starts_with(b"#?RADIANCE\n")
+            || bytes.starts_with(b"#?RGBE\n")
+        {
+            return true;
+        }
+        let lower = path.to_ascii_lowercase();
+        lower.ends_with(".exr") || lower.ends_with(".hdr")
+    }
+
     pub fn set_image_external_meta(
         &mut self,
         image: Handle,
@@ -727,6 +738,12 @@ impl NativeEngine {
             }
             if has_field(e.file, "Image", "gen_y") {
                 e.int(key, "gen_y", i64::from(height))?;
+            }
+            if Self::is_linear_float_image(&path, &[]) {
+                e.string(key, "colorspace_settings.name", "Linear Rec.709")?;
+                if has_field(e.file, "Image", "alpha_mode") {
+                    e.int(key, "alpha_mode", 1)?;
+                }
             }
             Ok(())
         })
@@ -775,7 +792,30 @@ impl NativeEngine {
             if has_field(e.file, "Image", "gen_color") {
                 e.floats(key, "gen_color", &color)?;
             }
-            apidata::set_tile(e, key, width, height, color, gen_flag, gen_depth)
+            if float_buffer {
+                e.string(key, "colorspace_settings.name", "Linear Rec.709")?;
+            }
+            if let Ok(img_val) = e.value(key)
+                && let Some(tile) = img_val.list("tiles").next()
+            {
+                let tile_key = Key::data(key.owner, tile.old());
+                if has_field(e.file, "ImageTile", "gen_x") {
+                    e.int(tile_key, "gen_x", i64::from(width))?;
+                }
+                if has_field(e.file, "ImageTile", "gen_y") {
+                    e.int(tile_key, "gen_y", i64::from(height))?;
+                }
+                if has_field(e.file, "ImageTile", "gen_flag") {
+                    e.int(tile_key, "gen_flag", gen_flag)?;
+                }
+                if has_field(e.file, "ImageTile", "gen_depth") {
+                    e.int(tile_key, "gen_depth", gen_depth)?;
+                }
+                if has_field(e.file, "ImageTile", "gen_color") {
+                    e.floats(tile_key, "gen_color", &color)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -985,6 +1025,18 @@ impl NativeEngine {
                 engine.set_image_filepath(handle, filepath)?;
             }
             engine.set_image_packed_bytes(handle, bytes)?;
+            if Self::is_linear_float_image(filepath, bytes)
+                || Self::is_linear_float_image(name, bytes)
+            {
+                let key = handle.key;
+                engine.edit(move |e| {
+                    e.string(key, "colorspace_settings.name", "Linear Rec.709")?;
+                    if has_field(e.file, "Image", "alpha_mode") {
+                        e.int(key, "alpha_mode", 1)?;
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(handle)
         })
     }

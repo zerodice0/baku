@@ -12,6 +12,7 @@ mod particles;
 pub(crate) mod scene;
 #[cfg(test)]
 mod sdna;
+pub mod snow;
 pub mod softbody;
 pub(crate) mod simzone;
 pub(crate) mod xform;
@@ -209,6 +210,7 @@ pub const COMMANDS: &[(&str, NativeHandler)] = &[
     ("hair.solve", hair::handle_solve),
     ("rigid.presets", rigid::handle_presets),
     ("rigid.solve", rigid::handle_solve),
+    ("snow.solve", snow::handle_solve),
     ("softbody.presets", softbody::handle_presets),
     ("softbody.solve", softbody::handle_solve),
 ];

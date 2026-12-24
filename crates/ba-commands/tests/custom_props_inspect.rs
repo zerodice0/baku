@@ -39,7 +39,7 @@ fn main_test(eng: &mut NativeEngine) {
         let props = holder.follow("id.properties").unwrap();
         let ptr_prop = props.list("data.group").find(|p| p.string("name") == "ptr").unwrap();
         let field = ptr_prop.field("data.pointer").unwrap();
-        let off = field.bytes().as_ptr() as usize - doc.as_bytes().as_ptr() as usize;
+        let off = field.file_offset();
         let ptr_sz = doc.header().pointer_size;
         let mut raw = doc.as_bytes().to_vec();
         raw[off..off + ptr_sz].copy_from_slice(&target_old.to_le_bytes()[..ptr_sz]);

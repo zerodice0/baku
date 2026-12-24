@@ -6,6 +6,7 @@
 pub mod block;
 pub mod buffers;
 pub mod codec;
+mod clean_paths;
 mod compression;
 pub mod curves;
 pub mod dna;
@@ -34,7 +35,7 @@ mod write_shader;
 pub mod writer;
 
 pub use block::Block;
-pub use codec::{Blend, IdIndexEdit};
+pub use codec::{AddedBlockSpec, Blend, BlockDelta, BlockMeta};
 pub use compression::Compression;
 pub use dna::Dna;
 pub use header::{Endian, Header};

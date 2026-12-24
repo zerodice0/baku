@@ -1,6 +1,6 @@
 //! Writable RNA properties map to explicit SDNA fields. Never expose raw
 //! pointers, length fields, internal flags or cache state as numeric setters.
-use super::{Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
+use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value as Record};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -163,14 +163,18 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     if !existing.iter().any(|name| name == base) {
         return base.to_owned();
     }
+    let stem = base
+        .rsplit_once('.')
+        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(base, |(s, _)| s);
     let mut index = 1usize;
     loop {
         let suffix = format!(".{index:03}");
-        let mut end = base.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
-        while end > 0 && !base.is_char_boundary(end) {
+        let mut end = stem.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
+        while end > 0 && !stem.is_char_boundary(end) {
             end -= 1;
         }
-        let candidate = format!("{}{suffix}", &base[..end]);
+        let candidate = format!("{}{suffix}", &stem[..end]);
         if !existing.iter().any(|name| name == &candidate) {
             return candidate;
         }
@@ -178,28 +182,49 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     }
 }
 
-fn unique_name_for_code(file: &Blend<'_>, code: &str, name: &str) -> Result<String> {
-    if name.is_empty() || name.contains('\0') || code.is_empty() {
+fn unique_name_for_code(
+    file: &Blend<'_>,
+    code: &str,
+    name: &str,
+    exclude_old: u64,
+    lib_old: u64,
+) -> Result<String> {
+    if name.contains('\0') || code.is_empty() {
         return Err(ShimError::value("expected a named ID"));
     }
-    let used: std::collections::HashSet<_> = file.ids(code)
-        .filter(|v| v.ty() != "ID" && v.ptr("id.lib") == 0)
-        .map(|v| v.id_name()).collect();
+    let base = if name.is_empty() {
+        super::types::default_id_name(code)
+    } else {
+        name
+    };
+    let used: std::collections::HashSet<_> = file
+        .ids(code)
+        .filter(|v| {
+            if v.old() == exclude_old {
+                return false;
+            }
+            let vlib = if v.ty() == "ID" {
+                v.ptr("lib")
+            } else {
+                v.ptr("id.lib")
+            };
+            vlib == lib_old
+        })
+        .map(|v| v.id_name())
+        .collect();
     let max = file
         .dna()
         .find("ID")
         .and_then(|i| file.dna().field(i, "name"))
         .map_or(63, |f| f.size.saturating_sub(3));
-    if name.len() > max {
-        return Err(ShimError::range("datablock name too long"));
+    let truncated = &base[..base.floor_char_boundary(max.min(base.len()))];
+    if !used.contains(truncated) {
+        return Ok(truncated.into());
     }
-    if !used.contains(name) {
-        return Ok(name.into());
-    }
-    let stem = name
+    let stem = truncated
         .rsplit_once('.')
         .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(name, |(s, _)| s);
+        .map_or(truncated, |(s, _)| s);
     for i in 1..=used.len() + 1 {
         let suffix = format!(".{i:03}");
         let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
@@ -398,6 +423,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Object", "rotation_quaternion") => Vector("quat", 4),
         ("Object", "delta_location") => Vector("dloc", 3),
         ("Object", "delta_rotation_euler") => Vector("drot", 3),
+        ("Object", "delta_rotation_quaternion") => Vector("dquat", 4),
         ("Object", "delta_scale") => Vector("dscale", 3),
         ("Object", "rotation_mode") => Enum(
             "rotmode",
@@ -488,7 +514,22 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Camera", "sensor_height") => Number("sensor_y", 1., MAX),
         ("Camera", "shift_x") => Number("shiftx", -MAX, MAX),
         ("Camera", "shift_y") => Number("shifty", -MAX, MAX),
-        ("Camera", "type") => Enum("type", &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2)]),
+        ("Camera", "type") => Enum(
+            "type",
+            &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2), ("CUSTOM", 3)],
+        ),
+        ("Camera", "panorama_type") => Enum(
+            "panorama_type",
+            &[
+                ("EQUIRECTANGULAR", 0),
+                ("FISHEYE_EQUIDISTANT", 1),
+                ("FISHEYE_EQUISOLID", 2),
+                ("MIRRORBALL", 3),
+                ("FISHEYE_LENS_POLYNOMIAL", 4),
+                ("EQUIANGULAR_CUBEMAP_FACE", 5),
+                ("CENTRAL_CYLINDRICAL", 6),
+            ],
+        ),
         ("Camera", "sensor_fit") => Enum(
             "sensor_fit",
             &[("AUTO", 0), ("HORIZONTAL", 1), ("VERTICAL", 2)],
@@ -535,6 +576,9 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Lamp" | "Light", "diffuse_factor") => Number("diff_fac", 0., MAX),
         ("Lamp" | "Light", "specular_factor") => Number("spec_fac", 0., MAX),
         ("Lamp" | "Light", "use_shadow") => Bit("mode", 1),
+        ("Lamp" | "Light", "use_soft_falloff") => Bit("mode", 1 << 21),
+        ("Lamp" | "Light", "transmission_factor") => Number("transmission_fac", 0., MAX),
+        ("Lamp" | "Light", "volume_factor") => Number("volume_fac", 0., MAX),
         ("World", "color") => Color(&["horr", "horg", "horb"]),
         ("Material", "diffuse_color") => Color(&["r", "g", "b", "a"]),
         ("Material", "roughness") => Number("roughness", 0., 1.),
@@ -613,6 +657,11 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("bNode", "width") => Number("width", 0., MAX),
         ("bNode", "mute") => Bit("flag", 1 << 9),
         ("bNode", "show_texture") => Bit("flag", 1 << 14),
+        ("bConstraint", "influence") => Number("enforce", 0., 1.),
+        ("bConstraint", "head_tail") => Number("headtail", 0., 1.),
+        ("bConstraint", "mute") => Bit("flag", 1 << 9),
+        ("FCurve", "mute") => Bit("flag", 1 << 4),
+        ("FCurve", "array_index") => Int("array_index", 0, i32::MAX as i64),
         ("TimeMarker", "frame") => Int("frame", -1_048_574, 1_048_574),
         ("TimeMarker", "select") => Bit("flag", 1),
         ("bDeformGroup", "lock_weight") => Bit("flag", 1),
@@ -661,7 +710,141 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("CacheFile", "frame_offset") => Number("frame_offset", -MAX, MAX),
         ("CacheFile", "scale") => Number("scale", 0.0, MAX),
         ("CacheFile", "velocity_name") => Text("velocity_name"),
-        ("CacheFile", "velocity_unit") => Enum("velocity_unit", &[("FRAME", 0), ("SECOND", 1)]),
+        ("CacheFile", "velocity_unit") => {
+            Enum("velocity_unit", &[("FRAME", 0), ("SECOND", 1)])
+        }
+        ("DisplaceModifierData", "strength") => Number("strength", -MAX, MAX),
+        ("DisplaceModifierData", "mid_level") => Number("midlevel", -MAX, MAX),
+        ("DisplaceModifierData", "direction") => Enum(
+            "direction",
+            &[
+                ("X", 0),
+                ("Y", 1),
+                ("Z", 2),
+                ("NORMAL", 3),
+                ("RGB_TO_XYZ", 4),
+                ("CUSTOM_NORMAL", 5),
+            ],
+        ),
+        ("DisplaceModifierData", "space") => Enum("space", &[("LOCAL", 0), ("GLOBAL", 1)]),
+        ("DisplaceModifierData", "invert_vertex_group") => Bit("flag", 1),
+        ("SimpleDeformModifierData", "deform_method") => Enum(
+            "mode",
+            &[("TWIST", 1), ("BEND", 2), ("TAPER", 3), ("STRETCH", 4)],
+        ),
+        ("SimpleDeformModifierData", "deform_axis") => {
+            Enum("deform_axis", &[("X", 0), ("Y", 1), ("Z", 2)])
+        }
+        ("SimpleDeformModifierData", "factor" | "angle") => Number("factor", -MAX, MAX),
+        ("SimpleDeformModifierData", "limits") => Vector("limit", 2),
+        ("SimpleDeformModifierData", "vertex_group") => Text("vgroup_name"),
+        ("SimpleDeformModifierData", "invert_vertex_group") => Bit("flag", 1),
+        ("ArmatureModifierData", "use_vertex_groups") => Bit("deformflag", 1 << 0),
+        ("ArmatureModifierData", "use_bone_envelopes") => Bit("deformflag", 1 << 1),
+        ("ArmatureModifierData", "use_deform_preserve_volume") => Bit("deformflag", 1 << 2),
+        ("ArmatureModifierData", "use_multi_modifier") => Bit("deformflag", 1 << 3),
+        ("ArmatureModifierData", "invert_vertex_group") => Bit("deformflag", 1 << 4),
+        ("OceanModifierData", "geometry_mode") => {
+            Enum("geometry_mode", &[("GENERATE", 0), ("DISPLACE", 1)])
+        }
+        ("OceanModifierData", "resolution") => Int("resolution", 1, 1024),
+        ("OceanModifierData", "viewport_resolution") => Int("viewport_resolution", 1, 1024),
+        ("OceanModifierData", "spatial_size") => Int("spatial_size", 1, 10000),
+        ("OceanModifierData", "wind_velocity") => Number("wind_velocity", -MAX, MAX),
+        ("OceanModifierData", "damping") => Number("damp", 0., 1.),
+        ("OceanModifierData", "wave_scale_min") => Number("smallest_wave", 0., MAX),
+        ("OceanModifierData", "depth") => Number("depth", 0., MAX),
+        ("OceanModifierData", "wave_alignment") => Number("wave_alignment", 0., 1.),
+        ("OceanModifierData", "wave_direction") => Number("wave_direction", -MAX, MAX),
+        ("OceanModifierData", "wave_scale") => Number("wave_scale", 0., MAX),
+        ("OceanModifierData", "choppiness") => Number("chop_amount", 0., MAX),
+        ("OceanModifierData", "time") => Number("time", -MAX, MAX),
+        ("OceanModifierData", "repeat_x") => Int("repeat_x", 1, 1024),
+        ("OceanModifierData", "repeat_y") => Int("repeat_y", 1, 1024),
+        ("OceanModifierData", "random_seed") => Int("seed", 0, i32::MAX as i64),
+        ("OceanModifierData", "size") => Number("size", 0., MAX),
+        ("OceanModifierData", "use_foam") => Bit("flag", 1 << 0),
+        ("OceanModifierData", "use_normals") => Bit("flag", 1 << 1),
+        ("OceanModifierData", "foam_layer_name") => Text("foamlayername"),
+        ("DataTransferModifierData", "use_object_transform") => Bit("flags", 1 << 0),
+        ("DataTransferModifierData", "use_max_distance") => Bit("flags", 1 << 1),
+        ("DataTransferModifierData", "invert_vertex_group") => Bit("flags", 1 << 2),
+        ("DataTransferModifierData", "max_distance") => Number("map_max_distance", 0., MAX),
+        ("DataTransferModifierData", "ray_radius") => Number("map_ray_radius", 0., MAX),
+        ("DataTransferModifierData", "islands_precision") => Number("islands_precision", 0., 1.),
+        ("DataTransferModifierData", "mix_factor") => Number("mix_factor", 0., 1.),
+        ("DataTransferModifierData", "mix_mode") => Enum(
+            "mix_mode",
+            &[
+                ("REPLACE", 0),
+                ("ABOVE_THRESHOLD", 1),
+                ("BELOW_THRESHOLD", 2),
+                ("MIX", 16),
+                ("ADD", 17),
+                ("SUB", 18),
+                ("MUL", 19),
+            ],
+        ),
+        ("DataTransferModifierData", "vert_mapping") => Enum(
+            "vmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST", 0x0100_0110),
+                ("EDGE_NEAREST", 0x0100_0120),
+                ("EDGEINTERP_NEAREST", 0x0100_0520),
+                ("POLY_NEAREST", 0x0100_0180),
+                ("POLYINTERP_NEAREST", 0x0100_0580),
+                ("POLYINTERP_VNORPROJ", 0x0100_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0100_0680),
+            ],
+        ),
+        ("DataTransferModifierData", "edge_mapping") => Enum(
+            "emap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("VERT_NEAREST", 0x0200_0110),
+                ("NEAREST", 0x0200_0120),
+                ("POLY_NEAREST", 0x0200_0180),
+                ("EDGEINTERP_VNORPROJ", 0x0200_0610),
+            ],
+        ),
+        ("DataTransferModifierData", "loop_mapping") => Enum(
+            "lmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST_NORMAL", 0x0400_0950),
+                ("NEAREST_POLYNOR", 0x0400_0990),
+                ("NEAREST_POLY", 0x0400_0180),
+                ("POLYINTERP_NEAREST", 0x0400_0580),
+                ("POLYINTERP_LNORPROJ", 0x0400_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0400_0680),
+            ],
+        ),
+        ("DataTransferModifierData", "poly_mapping") => Enum(
+            "pmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST", 0x0800_0180),
+                ("NORMAL", 0x0800_0880),
+                ("POLYINTERP_PNORPROJ", 0x0800_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0800_0680),
+            ],
+        ),
+        (ty, "vertex_group")
+            if ty.ends_with("ModifierData") && record.field("defgrp_name").is_some() =>
+        {
+            Text("defgrp_name")
+        }
+        (ty, "invert_vertex_group")
+            if ty.ends_with("ModifierData")
+                && record.field("flag").is_some()
+                && matches!(
+                    ty,
+                    "MaskModifierData" | "WarpModifierData" | "WaveModifierData"
+                ) =>
+        {
+            Bit("flag", 1)
+        }
         _ => return None,
     })
 }
@@ -796,6 +979,143 @@ fn matrix_euler(rotation: &Mat3, mode: i32) -> [f32; 3] {
 }
 
 pub(super) type DecomposedTransform = ([f32; 3], [f32; 3], [f32; 3], Quat, ([f32; 3], f32));
+
+fn euler_to_mat3_mode(e: [f32; 3], mode: i32) -> Mat3 {
+    let rx = Mat3::from_rotation_x(e[0]);
+    let ry = Mat3::from_rotation_y(e[1]);
+    let rz = Mat3::from_rotation_z(e[2]);
+    // Blender extrinsic Euler rotation orders (ROT_MODE_XYZ = 1 .. ROT_MODE_ZYX = 6).
+    match mode {
+        2 => ry * rz * rx, // XZY
+        3 => rz * rx * ry, // YXZ
+        4 => rx * rz * ry, // YZX
+        5 => ry * rx * rz, // ZXY
+        6 => rx * ry * rz, // ZYX
+        _ => rz * ry * rx, // XYZ
+    }
+}
+
+fn quat_wxyz_to_mat3(q: [f32; 4]) -> Mat3 {
+    let quat = Quat::from_xyzw(q[1], q[2], q[3], q[0]);
+    if quat.length_squared() > 0.0 && quat.is_finite() {
+        Mat3::from_quat(quat.normalize())
+    } else {
+        Mat3::from_quat(Quat::from_xyzw(1.0, 0.0, 0.0, 0.0))
+    }
+}
+
+fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> Mat3 {
+    let v = Vec3::from_array(axis);
+    if v.length_squared() > 1e-20 && v.is_finite() && angle.is_finite() {
+        Mat3::from_axis_angle(v.normalize(), angle)
+    } else {
+        Mat3::IDENTITY
+    }
+}
+
+fn object_basis_matrix(v: Record<'_>, with_deltas: bool) -> Mat4 {
+    let mut loc = v.floats::<3>("loc");
+    let mut scale = if v.field("scale").is_some() {
+        v.floats::<3>("scale")
+    } else {
+        v.floats::<3>("size")
+    };
+    let mode = if v.field("rotmode").is_some() {
+        v.int("rotmode") as i32
+    } else {
+        1
+    };
+    let mut rot = match mode {
+        0 => quat_wxyz_to_mat3(v.floats::<4>("quat")),
+        -1 => axis_angle_to_mat3(v.floats::<3>("rotAxis"), v.float("rotAngle")),
+        _ => euler_to_mat3_mode(v.floats::<3>("rot"), mode),
+    };
+    if with_deltas {
+        if v.field("dloc").is_some() {
+            let d = v.floats::<3>("dloc");
+            for i in 0..3 {
+                loc[i] += d[i];
+            }
+        }
+        if v.field("dscale").is_some() {
+            let d = v.floats::<3>("dscale");
+            for i in 0..3 {
+                scale[i] *= d[i];
+            }
+        }
+        let drot = match mode {
+            0 if v.field("dquat").is_some() => quat_wxyz_to_mat3(v.floats::<4>("dquat")),
+            -1 if v.field("drotAxis").is_some() && v.field("drotAngle").is_some() => {
+                axis_angle_to_mat3(v.floats::<3>("drotAxis"), v.float("drotAngle"))
+            }
+            _ if v.field("drot").is_some() => euler_to_mat3_mode(v.floats::<3>("drot"), mode),
+            _ => Mat3::IDENTITY,
+        };
+        rot = drot * rot;
+    }
+    let scaled = Mat3::from_cols(
+        rot.x_axis * scale[0],
+        rot.y_axis * scale[1],
+        rot.z_axis * scale[2],
+    );
+    Mat4::from_mat3_translation(scaled, Vec3::from_array(loc))
+}
+
+fn decompose_object_matrix(
+    object: Record<'_>,
+    local: &Mat4,
+    mode: i32,
+    strip_deltas: bool,
+) -> Result<DecomposedTransform> {
+    if !strip_deltas {
+        return decompose_matrix(local, mode);
+    }
+    let (mut loc, mut scale, _, quat, _) = decompose_matrix(local, mode)?;
+    if object.field("dloc").is_some() {
+        let dloc = object.floats::<3>("dloc");
+        for i in 0..3 {
+            loc[i] -= dloc[i];
+        }
+    }
+    if object.field("dscale").is_some() {
+        let dscale = object.floats::<3>("dscale");
+        for i in 0..3 {
+            if dscale[i].abs() > 1e-20 && dscale[i].is_finite() {
+                scale[i] /= dscale[i];
+            }
+        }
+    }
+    let drot = match mode {
+        0 if object.field("dquat").is_some() => quat_wxyz_to_mat3(object.floats::<4>("dquat")),
+        -1 if object.field("drotAxis").is_some() && object.field("drotAngle").is_some() => {
+            axis_angle_to_mat3(object.floats::<3>("drotAxis"), object.float("drotAngle"))
+        }
+        _ if object.field("drot").is_some() => {
+            euler_to_mat3_mode(object.floats::<3>("drot"), mode)
+        }
+        _ => Mat3::IDENTITY,
+    };
+    let rot_mat = drot.transpose() * Mat3::from_quat(quat);
+    let mut out_quat = Quat::from_mat3(&rot_mat);
+    if !out_quat.is_finite() {
+        out_quat = Quat::IDENTITY;
+    } else if out_quat.length_squared() > 0.0 {
+        out_quat = out_quat.normalize();
+    }
+    let euler = matrix_euler(&rot_mat, mode);
+    let (axis, angle) = out_quat.to_axis_angle();
+    let (axis, angle) = if axis.is_finite() && angle.is_finite() {
+        let axis = if axis.length_squared() > 1e-20 {
+            axis.normalize().to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        (axis, angle)
+    } else {
+        ([0.0, 1.0, 0.0], 0.0)
+    };
+    Ok((loc, scale, euler, out_quat, (axis, angle)))
+}
 
 pub(super) fn decompose_matrix(matrix: &Mat4, mode: i32) -> Result<DecomposedTransform> {
     let translation = [matrix.w_axis.x, matrix.w_axis.y, matrix.w_axis.z];
@@ -1014,8 +1334,8 @@ const CYCLES_DENOISER: &[(&str, i64)] = &[
 ];
 
 const CYCLES_PREVIEW_DENOISER: &[(&str, i64)] = &[
-    ("NONE", 0),
     ("AUTO", 0),
+    ("NONE", 0),
     ("OPTIX", 2),
     ("OPENIMAGEDENOISE", 4),
     ("DLSS", 8),
@@ -1135,7 +1455,7 @@ fn cycles_enum_spec(key: &str) -> Option<(&'static [(&'static str, i64)], &'stat
     Some(match key {
         "device" => (CYCLES_DEVICE, "CPU"),
         "denoiser" => (CYCLES_DENOISER, "OPENIMAGEDENOISE"),
-        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "NONE"),
+        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "AUTO"),
         "denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "ACCURATE"),
         "preview_denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "FAST"),
         "denoising_quality" => (CYCLES_DENOISING_QUALITY, "HIGH"),
@@ -1348,6 +1668,12 @@ impl NativeEngine {
             let Some(tree) = tree else {
                 return Ok(None);
             };
+            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            if adt.ptr("drivers.first") == 0 {
+                return Ok(None);
+            }
             let prefix = if ty == "bNode" {
                 tree.list("nodes")
                     .find(|node| node.old() == h.old())
@@ -1391,9 +1717,6 @@ impl NativeEngine {
                 found
             };
             let Some(prefix) = prefix else {
-                return Ok(None);
-            };
-            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
                 return Ok(None);
             };
             return Ok(Some((adt, join_rna_path(&prefix, path))));
@@ -1662,18 +1985,6 @@ impl NativeEngine {
             (Kind::Object, "instance_faces_scale") => {
                 return Ok(json!(v.float("dupfacesca")));
             }
-            (Kind::Object, "matrix_basis") => {
-                return Ok(json!(ba_blend::scene::local_matrix(v).as_flattened()));
-            }
-            (Kind::Object, "matrix_local") => {
-                let world = self.get_json(h, "matrix_world")?;
-                if v.ptr("parent") == 0 {
-                    return Ok(world);
-                }
-                let world = parse_flat_matrix(&world)?;
-                let local = object_parent_matrix(self, v, world)?.inverse() * world;
-                return Ok(json!(local.to_cols_array()));
-            }
             (Kind::Object, "matrix_world") => {
                 let flushed = self.doc.dirty.then(|| self.doc.flush_document()).transpose()?;
                 let doc = flushed.as_deref().unwrap_or(&self.doc);
@@ -1690,6 +2001,25 @@ impl NativeEngine {
                 // Blender has no evaluated world matrix for an object outside the view layer.
                 return Ok(json!(glam::Mat4::IDENTITY.to_cols_array()));
             }
+            (Kind::Object, "matrix_basis") => {
+                let m = object_basis_matrix(v, false);
+                return Ok(json!(m.to_cols_array()));
+            }
+            (Kind::Object, "matrix_local") => {
+                let local = object_basis_matrix(v, true);
+                let m = if v.ptr("parent") != 0 && v.field("parentinv").is_some() {
+                    let values = v.floats::<16>("parentinv");
+                    let pinv = if values == [0.0; 16] {
+                        Mat4::IDENTITY
+                    } else {
+                        Mat4::from_cols_array(&values)
+                    };
+                    pinv * local
+                } else {
+                    local
+                };
+                return Ok(json!(m.to_cols_array()));
+            }
             (Kind::Object, "rotation_axis_angle") => {
                 let axis = if v.field("rotAxis").is_some() {
                     v.floats::<3>("rotAxis")
@@ -1701,7 +2031,7 @@ impl NativeEngine {
                 } else {
                     0.0
                 };
-                return Ok(json!([axis[0], axis[1], axis[2], angle]));
+                return Ok(json!([angle, axis[0], axis[1], axis[2]]));
             }
             (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
             (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
@@ -2051,43 +2381,6 @@ impl NativeEngine {
         })
     }
 
-    /// Write location, rotation and scale from `local`, less the location and scale deltas.
-    fn set_object_basis(&mut self, h: Handle, local: Mat4) -> Result<()> {
-        if !local.is_finite() {
-            return Err(ShimError::value("non-finite transform value"));
-        }
-        let object = self.value(h)?;
-        let mode = if object.field("rotmode").is_some() { object.int("rotmode") as i32 } else { 1 };
-        let has_rot_axis = object.field("rotAxis").is_some() && object.field("rotAngle").is_some();
-        let scale_key = if object.field("scale").is_some() { "scale" } else { "size" };
-        let (mut location, mut scale, euler, quat, (axis, angle)) = decompose_matrix(&local, mode)?;
-        if object.field("dloc").is_some() {
-            for (value, delta) in location.iter_mut().zip(object.floats::<3>("dloc")) {
-                *value -= delta;
-            }
-        }
-        if object.field("dscale").is_some() {
-            for (value, delta) in scale.iter_mut().zip(object.floats::<3>("dscale")) {
-                if delta != 0.0 {
-                    *value /= delta;
-                }
-            }
-        }
-        let key = h.key;
-        self.edit(move |e| {
-            e.floats(key, "loc", &location)?;
-            e.floats(key, scale_key, &scale)?;
-            match mode {
-                0 => e.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
-                -1 if has_rot_axis => {
-                    e.floats(key, "rotAxis", &axis)?;
-                    e.floats(key, "rotAngle", &[angle])?;
-                }
-                _ => e.floats(key, "rot", &euler)?,
-            }
-            Ok(())
-        })
-    }
     pub fn set_json(&mut self, h: Handle, path: &str, value: Value) -> Result<()> {
         self.set_json_indexed(h, path, value, None)
     }
@@ -2263,28 +2556,55 @@ impl NativeEngine {
             (Kind::Object, "matrix_world" | "matrix_local" | "matrix_basis") => {
                 let target = object_matrix(&value)?;
                 let object = self.value(h)?;
+                let with_deltas = path != "matrix_basis";
+                let rotation_mode = if object.field("rotmode").is_some() {
+                    object.int("rotmode") as i32
+                } else {
+                    1
+                };
+                let has_rot_axis =
+                    object.field("rotAxis").is_some() && object.field("rotAngle").is_some();
+                let scale_key = if object.field("scale").is_some() {
+                    "scale"
+                } else {
+                    "size"
+                };
                 let mut inverse = Mat4::IDENTITY;
-                if object.ptr("parent") != 0 && path != "matrix_basis" {
+                if with_deltas && object.ptr("parent") != 0 {
                     inverse = parent_inverse(object);
                     if path == "matrix_world" {
                         let world = parse_flat_matrix(&self.get_json(h, "matrix_world")?)?;
                         inverse = object_parent_matrix(self, object, world)? * inverse;
                     }
                 }
-                let determinant = inverse.determinant();
-                if !determinant.is_finite() || determinant.abs() <= 1e-30 {
-                    return Err(ShimError::value(format!(
-                        "{path} parent transform is not invertible"
-                    )));
+                let det = inverse.determinant();
+                if !det.is_finite() || det.abs() <= 1e-30 {
+                    return Err(ShimError::value("object parent transform is not invertible"));
                 }
-                return self.set_object_basis(h, inverse.inverse() * target);
+                let local = inverse.inverse() * target;
+                let (location, scale, euler, quat, (axis, angle)) =
+                    decompose_object_matrix(object, &local, rotation_mode, with_deltas)?;
+                let key = h.key;
+                return self.edit(move |e| {
+                    e.floats(key, "loc", &location)?;
+                    e.floats(key, scale_key, &scale)?;
+                    match rotation_mode {
+                        0 => e.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
+                        -1 if has_rot_axis => {
+                            e.floats(key, "rotAxis", &axis)?;
+                            e.floats(key, "rotAngle", &[angle])?;
+                        }
+                        _ => e.floats(key, "rot", &euler)?,
+                    }
+                    Ok(())
+                });
             }
             (Kind::Object, "rotation_axis_angle") => {
                 let values = vector(&value, 4)?;
                 let key = h.key;
                 return self.edit(move |e| {
-                    e.floats(key, "rotAxis", &values[..3])?;
-                    e.floats(key, "rotAngle", &values[3..])?;
+                    e.floats(key, "rotAngle", &values[..1])?;
+                    e.floats(key, "rotAxis", &values[1..])?;
                     Ok(())
                 });
             }
@@ -2347,12 +2667,12 @@ impl NativeEngine {
             }
             (_, "name") => {
                 let name = string()?;
-                if name.is_empty() {
+                let k = name_path(v);
+                if name.is_empty() && k != "id.name" {
                     return Err(ShimError::value("empty name"));
                 }
-                let k = name_path(v);
                 let new = if k == "id.name" {
-                    if name == v.id_name() {
+                    if !name.is_empty() && name == v.id_name() {
                         return Ok(());
                     }
                     let code = if kind.code().is_empty() {
@@ -2364,11 +2684,12 @@ impl NativeEngine {
                     } else {
                         kind.code().to_owned()
                     };
-                    let unique = if kind.code().is_empty() {
-                        unique_name_for_code(self.document(), &code, name)?
-                    } else {
-                        unique_name(self.document(), kind, name)?
-                    };
+                    let lib_old = v.ptr("id.lib");
+                    let unique =
+                        unique_name_for_code(self.document(), &code, name, h.old(), lib_old)?;
+                    if unique == v.id_name() {
+                        return Ok(());
+                    }
                     format!("{code}{unique}")
                 } else if v.field(k).is_some()
                     && v.ptr(k) == 0
@@ -2843,7 +3164,7 @@ pub fn init_studio_cycles(file: Blend<'static>, settings: &Value) -> Result<Blen
     }).collect::<Result<serde_json::Map<String, Value>>>()?;
     let mut edit = super::Edit::new(&file);
     super::custom::init_system_group(&mut edit, scene, "cycles", &Value::Object(settings))?;
-    edit.finish_meta()?.payload.into_blend(&file)
+    Ok(file.with_delta(edit.finish_meta()?.delta)?)
 }
 
 impl NativeEngine {
@@ -3350,6 +3671,18 @@ impl NativeEngine {
                     .map_or("MIX", |&(label, _)| label)
             ))),
             ("ShaderNodeMixRGB", "use_clamp") => Ok(Some(json!(v.int("custom2") & 2 != 0))),
+            ("ShaderNodeBsdfHairPrincipled", "model") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("model"));
+                Ok(Some(json!(if code == 1 { "HUANG" } else { "CHIANG" })))
+            }
+            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("parametrization"));
+                Ok(Some(json!(match code {
+                    1 => "MELANIN",
+                    2 => "ABSORPTION",
+                    _ => "COLOR",
+                })))
+            }
             ("ShaderNodeTexNoise", "noise_dimensions") => {
                 let code = v.follow("storage").map_or(3, |s| s.int("dimensions"));
                 Ok(Some(json!(match code {
@@ -3675,18 +4008,6 @@ impl NativeEngine {
             } else {
                 "Reflection"
             }))),
-            ("ShaderNodeBsdfHairPrincipled", "model") => Ok(Some(json!(if v.int("custom2") == 1 {
-                "HUANG"
-            } else {
-                "CHIANG"
-            }))),
-            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
-                Ok(Some(json!(match v.int("custom1") {
-                    0 => "ABSORPTION",
-                    2 => "COLOR",
-                    _ => "MELANIN",
-                })))
-            }
             ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
                 Ok(Some(json!(match v.int("custom1") {
                     1 => "EEVEE",
@@ -4033,6 +4354,25 @@ impl NativeEngine {
                     let old = e.value(node_key)?.int("custom2");
                     e.int(node_key, "custom2", if flag { old | 2 } else { old & !2 })
                 })?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfHairPrincipled", "model" | "parametrization") => {
+                let label = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match (path, label) {
+                    ("model", "CHIANG") | ("parametrization", "COLOR") => 0,
+                    ("model", "HUANG") | ("parametrization", "MELANIN") => 1,
+                    ("parametrization", "ABSORPTION") => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeShaderHairPrincipled").is_none() {
+                        return Ok(false);
+                    }
+                    self.set_node_storage(h, "NodeShaderHairPrincipled", &[])?;
+                }
+                let storage = Key::data(owner, self.value(h)?.ptr("storage"));
+                let field = path.to_owned();
+                self.edit(move |e| e.int(storage, &field, code))?;
                 Ok(true)
             }
             ("ShaderNodeTexNoise", "noise_dimensions" | "noise_type" | "normalize") => {
@@ -4719,25 +5059,6 @@ impl NativeEngine {
                 self.edit(move |e| e.int(node_key, "custom1", code))?;
                 Ok(true)
             }
-            ("ShaderNodeBsdfHairPrincipled", "model") => {
-                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
-                    "CHIANG" => 0,
-                    "HUANG" => 1,
-                    _ => return Err(ShimError::value(path)),
-                };
-                self.edit(move |e| e.int(node_key, "custom2", code))?;
-                Ok(true)
-            }
-            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
-                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
-                    "ABSORPTION" => 0,
-                    "MELANIN" => 1,
-                    "COLOR" => 2,
-                    _ => return Err(ShimError::value(path)),
-                };
-                self.edit(move |e| e.int(node_key, "custom1", code))?;
-                Ok(true)
-            }
             ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
                 let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
                     "ALL" => 0,
@@ -5211,20 +5532,20 @@ mod tests {
     fn use_nodes_toggles_material_and_world() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let mat = engine.create(Kind::Material, "Mat")?;
-        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
-        engine.set_bool(mat, "use_nodes", true)?;
         assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
         assert_eq!(engine.value(mat)?.int("use_nodes"), 1);
         engine.set_bool(mat, "use_nodes", false)?;
         assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
         assert_eq!(engine.value(mat)?.int("use_nodes"), 0);
+        engine.set_bool(mat, "use_nodes", true)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
         let world = engine.create(Kind::World, "W")?;
-        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
-        engine.set_bool(world, "use_nodes", true)?;
         assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
         assert!(engine.node_tree(world)?.is_some());
         engine.set_bool(world, "use_nodes", false)?;
         assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        engine.set_bool(world, "use_nodes", true)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
         Ok(())
     }
 
@@ -5247,6 +5568,7 @@ mod tests {
         assert_eq!(engine.value(c2)?.string("name"), "CL.001");
 
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "Tree")?;
         let _n1 = engine.create_node(tree, "ShaderNodeBump", "N")?;
         let n2 = engine.create_node(tree, "ShaderNodeBump", "N")?;
@@ -5278,6 +5600,7 @@ mod tests {
     fn socket_default_write_notes_animated_write() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "MatTree")?;
         let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
         let socket = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
@@ -5370,6 +5693,7 @@ mod tests {
         };
         assert!(has_location || (has_locx && has_locy));
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "Tree")?;
         let node = engine.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
         assert_eq!(engine.get_json(node, "location")?, json!([1.0, 2.0]));

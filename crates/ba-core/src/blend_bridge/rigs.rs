@@ -381,6 +381,9 @@ pub(super) fn skin_generated(
     let raw = file
         .get(modifier.old)
         .context("missing armature modifier")?;
+    if raw.int("deformflag") & 3 == 0 {
+        return Ok(mesh.positions.clone());
+    }
     ensure!(
         raw.int("deformflag") & 3 == 1,
         "unsupported armature binding"
@@ -392,7 +395,7 @@ pub(super) fn skin_generated(
         object
             .modifiers
             .iter()
-            .filter(|m| m.kind == "ARMATURE" && m.target == Some(target))
+            .filter(|m| m.show_render && m.kind == "ARMATURE" && m.target == Some(target))
             .count()
             == 1,
         "several armature modifiers for the same rig"

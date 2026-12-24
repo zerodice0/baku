@@ -875,7 +875,7 @@ mod tests {
         let all = h.engine.document().as_bytes();
         let collection = h.engine.find(Kind::Collection, name).unwrap();
         let field = h.engine.value(collection).unwrap().field("flag").unwrap();
-        let at = field.bytes().as_ptr() as usize - all.as_ptr() as usize;
+        let at = field.file_offset();
         let mut bytes = all.to_vec();
         bytes[at..at + 2].copy_from_slice(&flag.to_le_bytes());
         h.engine = NativeEngine::from_bytes(&bytes).unwrap();
@@ -1162,7 +1162,7 @@ mod tests {
         let b = author::object_handle(&h.engine, "WalX").unwrap();
         let field = h.engine.value(b).unwrap().field("id.name").unwrap();
         let all = h.engine.document().as_bytes();
-        let at = field.bytes().as_ptr() as usize - all.as_ptr() as usize;
+        let at = field.file_offset();
         let mut bytes = all.to_vec();
         // The name follows the two letters of the datablock's kind.
         bytes[at + 2 + 3] = b'l';

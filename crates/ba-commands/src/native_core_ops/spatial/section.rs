@@ -722,7 +722,7 @@ mod tests {
         for name in &empties {
             let object = author::object_handle(&h.engine, name).unwrap();
             let field = h.engine.value(object).unwrap().field("transflag").unwrap();
-            let at = field.bytes().as_ptr() as usize - all.as_ptr() as usize;
+            let at = field.file_offset();
             bytes[at..at + 2].copy_from_slice(&256i16.to_le_bytes());
         }
         h.engine = ba_core::dom::NativeEngine::from_bytes(&bytes).unwrap();

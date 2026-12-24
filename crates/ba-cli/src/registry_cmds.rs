@@ -46,6 +46,7 @@ Quick start: native `ba.shape` studio (nothing else to install)
 
 Capabilities
   Scene       ba script | ba session.open | ba scene.inspect | ba session.save
+  Programs    ba run scene.blood | ba program.run --path scene.blood (Blood 0.0.20)
   Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
   Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
   Texture     ba texture extract | ba texture delight | ba texture project

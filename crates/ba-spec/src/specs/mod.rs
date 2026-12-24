@@ -8,6 +8,7 @@ pub mod jobs;
 pub mod macros;
 pub mod mesh;
 pub mod mocap;
+pub mod program;
 pub mod render;
 pub mod rigid;
 pub mod scene;
@@ -64,6 +65,8 @@ pub(crate) fn command(name: &str) -> Option<&'static CommandSpec> {
         "texture" => family!(|| normalize(texture::specs())),
         "schema" => family!(|| normalize(schema::specs())),
         "script" => family!(|| normalize(script::specs())),
+        "program" => family!(|| normalize(program::specs())),
+        "snow" => family!(|| normalize(vec![bake::snow_spec()])),
         _ => return None,
     };
     candidates.iter().find(|s| s.name == name)
@@ -103,6 +106,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(macros::specs());
     out.extend(mesh::specs());
     out.extend(mocap::specs());
+    out.extend(program::specs());
     out.extend(render::specs());
     out.extend(bake::specs());
     out.extend(rigid::specs());
@@ -125,7 +129,7 @@ pub const GPU_SLOT_COMMANDS: &[&str] = &[
     "bake.physics",
     "rigid.solve",
     "script.run",
-    "script.run_blood",
+    "program.run",
 ];
 
 /// Commands whose result says where its time went (`ba_commands::phases`).

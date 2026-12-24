@@ -7,6 +7,8 @@ mod unlink;
 pub(super) mod view_layers;
 
 use view_layers::{add_bases_to_views, create_lc_tree};
+pub(super) use unlink::clear_pointers;
+
 
 fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
     let dna = e.file.dna();
@@ -259,9 +261,16 @@ fn clear_removed_active_collections(
 ) -> Result<()> {
     for scene in scenes {
         for view_layer in &scene.view_layers {
-            let active = e.value(*view_layer)?.ptr("active_collection");
+            let vl = e.value(*view_layer)?;
+            let active = vl.ptr("active_collection");
             if active != 0 && removed_keys.contains(&Key::data(view_layer.owner, active)) {
-                e.ptr(*view_layer, "active_collection", 0)?;
+                let root = vl.list("layer_collections").next().map_or(0, |lc| lc.old());
+                let fallback = if root != 0 && !removed_keys.contains(&Key::data(view_layer.owner, root)) {
+                    root
+                } else {
+                    0
+                };
+                e.ptr(*view_layer, "active_collection", fallback)?;
             }
         }
     }
@@ -614,7 +623,7 @@ fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<St
     }
     let header = file.header();
     let pointer_size = header.pointer_size;
-    for code in ["OB", "ME"] {
+    for code in ["OB", "ME", "CU", "CV", "VO", "MB"] {
         for value in file.ids(code) {
             let count = value.int("totcol");
             if count <= 0 {
@@ -655,8 +664,10 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     } else if has_field(e, "Object", "size") {
         e.floats(key, "size", &[1.0, 1.0, 1.0])?;
     }
-    floats_if(e, key, "Object", "dsize", &[1.0, 1.0, 1.0])?;
+    floats_if(e, key, "Object", "dsize", &[0.0, 0.0, 0.0])?;
     floats_if(e, key, "Object", "dscale", &[1.0, 1.0, 1.0])?;
+    floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
+    floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
     e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "rotAxis", &[0.0, 1.0, 0.0])?;
@@ -680,6 +691,7 @@ fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
     let owner = scene.owner;
     let master = e.add(owner, "Collection", 1)?;
     e.string(master, "id.name", "GRScene Collection")?;
+    e.int(master, "id.flag", 1024)?;
     e.int(master, "id.us", 1)?;
     ptr_if(e, master, "Collection", "owner_id", scene.old())?;
     e.int(master, "flag", 32)?;
@@ -701,6 +713,7 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         Kind::GreasePencil => grease_pencil::defaults(e, key)?,
         Kind::Mesh => {
             e.int(key, "act_face", -1)?;
+            e.int(key, "flag", 16640)?;
             e.int(key, "texflag", 1)?;
             e.floats(key, "size", &[1.0, 1.0, 1.0])?;
             e.floats(key, "smoothresh", &[std::f32::consts::FRAC_PI_6])?;
@@ -720,13 +733,25 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "specb", &[1.0])?;
             e.floats(key, "spec", &[0.5])?;
             e.floats(key, "gloss_mir", &[1.0])?;
-            e.floats(key, "roughness", &[0.5])?;
+            e.floats(key, "roughness", &[0.4])?;
             e.floats(key, "metallic", &[0.0])?;
+            floats_if(e, key, "Material", "alpha_threshold", &[0.5])?;
             e.floats(key, "line_col", &[0.0, 0.0, 0.0, 1.0])?;
             e.int(key, "pr_type", 1)?;
-            e.int(key, "blend_method", 4)?;
+            e.int(key, "blend_method", 0)?;
             e.int(key, "blend_shadow", 1)?;
-            e.int(key, "flag", 1)?;
+            e.int(key, "flag", 0)?;
+            if e.file.dna().find("bNodeTree").is_some() {
+                let tree = super::shader_slots::write_shader_tree(
+                    e,
+                    key.old(),
+                    [0.8, 0.8, 0.8, 1.0],
+                    0.5,
+                    0.0,
+                )?;
+                e.ptr(key, "nodetree", tree.old)?;
+                int_if(e, key, "Material", "use_nodes", 1)?;
+            }
         }
         Kind::ShaderNodeTree => {
             e.string(key, "idname", "ShaderNodeTree")?;
@@ -743,6 +768,9 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "drawsize", &[1.0])?;
             e.floats(key, "sensor_x", &[36.0])?;
             e.floats(key, "sensor_y", &[24.0])?;
+            floats_if(e, key, "Camera", "dof.focus_distance", &[10.0])?;
+            floats_if(e, key, "Camera", "dof.aperture_fstop", &[2.8])?;
+            floats_if(e, key, "Camera", "dof.aperture_ratio", &[1.0])?;
             if e.file
                 .dna()
                 .field(e.file.dna().find("Camera").unwrap(), "panorama_type")
@@ -769,30 +797,35 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "g", &[1.0])?;
             e.floats(key, "b", &[1.0])?;
             floats_if(e, key, "Lamp", "temperature", &[6500.0])?;
-            floats_if(e, key, "Lamp", "energy_new", &[1000.0])?;
-            e.floats(key, "energy", &[1000.0])?;
+            floats_if(e, key, "Lamp", "energy_new", &[10.0])?;
+            e.floats(key, "energy", &[10.0])?;
             e.int(key, "mode", 2_097_153)?;
-            floats_if(e, key, "Lamp", "radius", &[0.1])?;
-            e.floats(key, "spotsize", &[1.308_996_9])?;
+            floats_if(e, key, "Lamp", "radius", &[0.0])?;
+            e.floats(key, "spotsize", &[std::f32::consts::FRAC_PI_4])?;
             e.floats(key, "spotblend", &[0.15])?;
-            e.int(key, "area_shape", 1)?;
-            e.floats(key, "area_size", &[1.0])?;
-            e.floats(key, "area_sizey", &[1.0])?;
-            e.floats(key, "area_sizez", &[1.0])?;
+            e.int(key, "area_shape", 0)?;
+            e.floats(key, "area_size", &[0.25])?;
+            e.floats(key, "area_sizey", &[0.25])?;
+            e.floats(key, "area_sizez", &[0.25])?;
             e.floats(key, "area_spread", &[std::f32::consts::PI])?;
             e.floats(key, "sun_angle", &[0.009_180_433])?;
             e.floats(key, "clipsta", &[0.05])?;
             e.floats(key, "clipend", &[30.002])?;
             e.floats(key, "att_dist", &[40.0])?;
+            floats_if(e, key, "Lamp", "diff_fac", &[1.0])?;
+            floats_if(e, key, "Lamp", "spec_fac", &[1.0])?;
+            floats_if(e, key, "Lamp", "transmission_fac", &[1.0])?;
+            floats_if(e, key, "Lamp", "volume_fac", &[1.0])?;
+            floats_if(e, key, "Lamp", "shadow_jitter_overblur", &[10.0])?;
             floats_if(e, key, "Lamp", "shadow_filter_radius", &[1.0])?;
             floats_if(e, key, "Lamp", "shadow_maximum_resolution", &[0.001])?;
         }
         Kind::Collection => {
-            e.int(key, "flag", 32)?;
+            e.int(key, "flag", 0)?;
             e.int(key, "color_tag", -1)?;
         }
         Kind::Armature => {
-            e.floats(key, "axes_position", &[1.0])?;
+            e.floats(key, "axes_position", &[0.0])?;
         }
         Kind::Action => {}
         Kind::LineStyle => super::nested::freestyle::style_defaults(e, key)?,
@@ -815,9 +848,9 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.string(key, "colorspace_settings.name", "sRGB")?;
         }
         Kind::World => {
-            e.floats(key, "horr", &[0.050_876_09])?;
-            e.floats(key, "horg", &[0.050_876_09])?;
-            e.floats(key, "horb", &[0.050_876_09])?;
+            e.floats(key, "horr", &[0.05])?;
+            e.floats(key, "horg", &[0.05])?;
+            e.floats(key, "horb", &[0.05])?;
             e.floats(key, "exposure", &[1.0])?;
             e.floats(key, "range", &[1.0])?;
             e.int(key, "mode", 32)?;
@@ -842,6 +875,15 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         }
         Kind::CacheFile => {
             floats_if(e, key, "CacheFile", "scale", &[1.0])?;
+            int_if(e, key, "CacheFile", "velocity_unit", 1)?;
+            if e.file
+                .dna()
+                .find("CacheFile")
+                .and_then(|s| e.file.dna().field(s, "velocity_name"))
+                .is_some()
+            {
+                e.string(key, "velocity_name", ".velocities")?;
+            }
         }
         Kind::Library => {
             e.string(key, "name", name)?;
@@ -859,16 +901,63 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "r.frs_sec_base", &[1.0])?;
             e.floats(key, "r.xasp", &[1.0])?;
             e.floats(key, "r.yasp", &[1.0])?;
+            e.string(key, "r.engine", "BLENDER_EEVEE")?;
+            e.int(key, "r.frame_step", 1)?;
+            e.int(key, "r.framapto", 100)?;
+            e.int(key, "r.images", 100)?;
+            e.int(key, "r.scemode", 4_194_385)?;
+            e.int(key, "r.mode", 268_435_456)?;
+            e.floats(key, "r.gauss", &[1.5])?;
+            e.floats(key, "r.dither_intensity", &[1.0])?;
+            e.floats(key, "r.blurfac", &[0.5])?;
+            e.floats(key, "r.border.xmin", &[0.0])?;
+            e.floats(key, "r.border.ymin", &[0.0])?;
+            e.floats(key, "r.border.xmax", &[1.0])?;
+            e.floats(key, "r.border.ymax", &[1.0])?;
+            e.int(key, "r.im_format.imtype", 17)?;
+            e.int(key, "r.im_format.planes", 32)?;
+            e.int(key, "r.im_format.depth", 2)?;
+            e.int(key, "r.im_format.quality", 90)?;
+            e.int(key, "r.im_format.compress", 15)?;
+            if has_field(e, "Scene", "r.mblur_shutter_curve.flag")
+                && let Some(pt_sdna) = e.file.dna().find("CurveMapPoint")
+                && let Some(pt_st) = e.file.dna().structure(pt_sdna)
+            {
+                let pt_size = pt_st.size;
+                e.int(key, "r.mblur_shutter_curve.flag", 17)?;
+                e.floats(key, "r.mblur_shutter_curve.curr.xmax", &[1.0])?;
+                e.floats(key, "r.mblur_shutter_curve.curr.ymax", &[1.0])?;
+                e.floats(key, "r.mblur_shutter_curve.clipr.xmax", &[1.0])?;
+                e.floats(key, "r.mblur_shutter_curve.clipr.ymax", &[1.0])?;
+                e.floats(key, "r.mblur_shutter_curve.white", &[1.0, 1.0, 1.0])?;
+                e.floats(key, "r.mblur_shutter_curve.bwmul", &[1.0, 1.0, 1.0])?;
+                let pts = e.add(key.owner, "CurveMapPoint", 3)?;
+                let raw = e.bytes_mut(pts)?;
+                for (i, x) in [0.0_f32, 0.5, 1.0].into_iter().enumerate() {
+                    let off = i * pt_size;
+                    if off + 8 <= raw.len() {
+                        raw[off..off + 4].copy_from_slice(&x.to_le_bytes());
+                        raw[off + 4..off + 8].copy_from_slice(&1.0_f32.to_le_bytes());
+                    }
+                }
+                e.int(key, "r.mblur_shutter_curve.cm.totpoint", 3)?;
+                e.ptr(key, "r.mblur_shutter_curve.cm.curve", pts.old)?;
+            }
             int_if(e, key, "Scene", "simulation_frame_start", 1)?;
             int_if(e, key, "Scene", "simulation_frame_end", 250)?;
             e.int(key, "lay", 1)?;
+            e.int(key, "unit.system", 1)?;
             e.floats(key, "unit.scale_length", &[1.0])?;
+            int_if(e, key, "Scene", "eevee.taa_samples", 16)?;
+            int_if(e, key, "Scene", "eevee.taa_render_samples", 64)?;
             // The view Blender gives a new scene.
             e.string(key, "display_settings.display_device", "sRGB")?;
             e.string(key, "view_settings.view_transform", "AgX")?;
             e.string(key, "view_settings.look", "None")?;
             e.floats(key, "view_settings.exposure", &[0.0])?;
             e.floats(key, "view_settings.gamma", &[1.0])?;
+            floats_if(e, key, "Scene", "view_settings.temperature", &[6500.0])?;
+            floats_if(e, key, "Scene", "view_settings.tint", &[10.0])?;
             if e.file.dna().find("BakeData").is_some() {
                 e.int(key, "r.bake.margin", 16)?;
                 e.int(key, "r.bake.width", 512)?;
@@ -877,6 +966,11 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
                 e.int(key, "r.bake.pass_filter", 478)?;
                 e.int(key, "r.bake.normal_space", 3)?;
                 e.int(key, "r.bake.displacement_space", 2)?;
+                if let Ok(bytes) = e.field(key, "r.bake.normal_swizzle")
+                    && bytes.len() >= 3
+                {
+                    bytes[..3].copy_from_slice(&[0, 1, 2]);
+                }
                 e.string(key, "r.bake.filepath", "//")?;
             }
             init_scene(e, key)?;
@@ -916,12 +1010,44 @@ fn creatable(kind: Kind) -> bool {
     )
 }
 
+fn object_type_for_value(value: ba_blend::Value<'_>) -> Option<i64> {
+    match value.ty() {
+        "Curve" => match value.int("type") {
+            3 => Some(3),
+            4 => Some(4),
+            _ => Some(2),
+        },
+        ty => object_type_for_ty(ty),
+    }
+}
+
+fn init_object_material_slots(e: &mut Edit<'_>, object: Key, data_old: u64) -> Result<()> {
+    let Ok(data_val) = e.value(Key::id(data_old)) else {
+        return Ok(());
+    };
+    if data_val.field("totcol").is_none() {
+        return Ok(());
+    }
+    let count = usize::try_from(data_val.int("totcol").max(0)).unwrap_or(0);
+    if count == 0 {
+        return Ok(());
+    }
+    let ptr_size = e.file.header().pointer_size;
+    let mat = e.raw(object.old(), &vec![0u8; count * ptr_size])?;
+    let bits = e.raw(object.old(), &vec![0u8; count])?;
+    e.ptr(object, "mat", mat.old)?;
+    e.ptr(object, "matbits", bits.old)?;
+    e.int(object, "totcol", count as i64)?;
+    e.int(object, "actcol", 1)?;
+    Ok(())
+}
+
 fn object_type_for_ty(ty: &str) -> Option<i64> {
     match ty {
         "Mesh" => Some(1),
         "Surface" => Some(3),
         "Font" => Some(4),
-        "Metaball" => Some(5),
+        "MetaBall" | "Metaball" => Some(5),
         "Lamp" => Some(10),
         "Camera" => Some(11),
         "Speaker" => Some(12),
@@ -950,18 +1076,19 @@ impl NativeEngine {
             set_defaults(e, kind, key, &unique)?;
             Ok(key)
         })?;
-        self.handle(key)
+        let handle = self.handle(key)?;
+        if kind == Kind::World && self.document().dna().find("bNodeTree").is_some() {
+            self.enable_world_nodes(handle)?;
+        }
+        Ok(handle)
     }
 
     pub fn create_unlinked_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
         let (object_type, data_old) = if let Some(data) = data {
             let value = self.value(data)?;
             let ty = value.ty();
-            let object_type = if ty == "Curve" {
-                super::legacy_curves::object_type(value)
-            } else {
-                object_type_for_ty(ty).ok_or_else(|| fail(format!("cannot use {ty} as object data")))?
-            };
+            let object_type = object_type_for_value(value)
+                .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
             (object_type, data.old())
         } else {
             (0, 0)
@@ -981,6 +1108,7 @@ impl NativeEngine {
                     let next_us = data_val.int("id.us").saturating_add(1);
                     e.int(data_key, "id.us", next_us)?;
                 }
+                init_object_material_slots(e, object, data_old)?;
             }
             Ok(object)
         })?;
@@ -997,11 +1125,8 @@ impl NativeEngine {
         let (object_type, data_old) = if let Some(data) = data {
             let value = self.value(data)?;
             let ty = value.ty();
-            let object_type = if ty == "Curve" {
-                super::legacy_curves::object_type(value)
-            } else {
-                object_type_for_ty(ty).ok_or_else(|| fail(format!("cannot use {ty} as object data")))?
-            };
+            let object_type = object_type_for_value(value)
+                .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
             (object_type, data.old())
         } else {
             (0, 0)
@@ -1024,6 +1149,7 @@ impl NativeEngine {
                     let next_us = data_val.int("id.us").saturating_add(1);
                     e.int(data_key, "id.us", next_us)?;
                 }
+                init_object_material_slots(e, object, data_old)?;
             }
             if !deferred {
                 let view_layers = scene_view_layers(e, scene_key)?;
@@ -1104,8 +1230,8 @@ impl NativeEngine {
         if base_doc.next_addr != object_old {
             return Ok(false);
         }
-        let block = match self.document().block(object_old) {
-            Some(block) if block.code == *b"OB\0\0" && block.old == object_old => *block,
+        let block = match self.document().id_block_meta(object_old) {
+            Some(block) if block.code == *b"OB\0\0" && block.old == object_old => block,
             _ => return Ok(false),
         };
         let data = {
@@ -1161,7 +1287,9 @@ impl NativeEngine {
             }
         }
         let generation = self.doc.lifetimes.get(&Key::id(object_old)).copied();
-        let payload = self.document().payload(&block).to_vec();
+        let Some(payload) = self.document().id_payload(object_old).map(<[u8]>::to_vec) else {
+            return Ok(false);
+        };
         let mut editor = Edit::with_cache(
             base_doc.file.blend(),
             std::sync::Arc::clone(&base_doc.cache),
@@ -1171,17 +1299,12 @@ impl NativeEngine {
         if key.old() != object_old {
             return Ok(false);
         }
-        let finished = editor.finish_meta()?;
-        let old_file = self.document();
-        base_doc
-            .cache
-            .apply_edit(&ops, &[], &[], old_file, old_file);
-        let mut doc = super::Document::parse_edit(finished, &base_doc, false, false)?;
+        let mut finished = editor.finish_meta()?;
+        finished.ops.extend(ops);
+        let mut doc = base_doc.clone();
+        doc.apply_edit_in_place(finished, false, false)?;
         if let Some(generation) = generation {
-            let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
-            let map = std::sync::Arc::make_mut(&mut lifetimes);
-            map.insert(Key::id(object_old), generation);
-            doc.lifetimes = lifetimes;
+            std::sync::Arc::make_mut(&mut doc.lifetimes).insert(Key::id(object_old), generation);
         }
         self.doc = doc;
         self.transaction_edits = self.transaction_edits.saturating_add(1);
@@ -1434,6 +1557,9 @@ impl NativeEngine {
                 | Kind::Text
                 | Kind::Font
                 | Kind::Volume
+                | Kind::CacheFile
+                | Kind::Curves
+                | Kind::PointCloud
                 | Kind::Library
         );
         if !supported && !apidata::creatable(kind) && !matches!(kind, Kind::Curve | Kind::Curves | Kind::PointCloud | Kind::ParticleSettings | Kind::Mask | Kind::CacheFile | Kind::LineStyle | Kind::Sound | Kind::PaintCurve) {
@@ -1444,11 +1570,20 @@ impl NativeEngine {
         }
         let old = handle.old();
         let key = handle.key;
-        if matches!(kind, Kind::Scene)
-            && let Ok(active) = self.active_scene()
-            && active.old() == old
-        {
-            return Err(fail("cannot remove the active scene"));
+        let mut replacement_scene = 0u64;
+        if matches!(kind, Kind::Scene) {
+            let other = self
+                .document()
+                .ids("SC")
+                .map(|sc| sc.old())
+                .find(|&sc_old| sc_old != old);
+            if let Some(next_sc) = other {
+                if self.active_scene().is_ok_and(|a| a.old() == old) {
+                    replacement_scene = next_sc;
+                }
+            } else {
+                return Err(fail("cannot remove the last scene"));
+            }
         }
         if matches!(kind, Kind::Collection) {
             let is_master = self
@@ -1463,6 +1598,22 @@ impl NativeEngine {
         }
         self.edit(move |e: &mut Edit<'_>| -> Result<usize> {
             let mut skip_entries: HashSet<(u64, u64)> = HashSet::new();
+            if replacement_scene != 0
+                && let Some(g_old) = e.file.ids("GLOB").next().map(|g| g.old())
+            {
+                e.ptr(Key::id(g_old), "curscene", replacement_scene)?;
+                let next_vl = e
+                    .file
+                    .get(replacement_scene)
+                    .and_then(|s| s.list("view_layers").next())
+                    .map_or(0, |vl| vl.old());
+                if e.value(Key::id(g_old))
+                    .is_ok_and(|g| g.field("cur_view_layer").is_some())
+                {
+                    e.ptr(Key::id(g_old), "cur_view_layer", next_vl)?;
+                }
+                skip_entries.insert((g_old, g_old));
+            }
             match kind {
                 Kind::Mesh => {
                     if let Ok(mesh_val) = e.value(key) {
@@ -1643,7 +1794,7 @@ mod tests {
         let material = engine.create(Kind::Material, "Paint").unwrap();
         let value = engine.value(material).unwrap();
         assert_eq!(value.ty(), "Material");
-        assert!((value.float("roughness") - 0.5).abs() < 1e-6);
+        assert!((value.float("roughness") - 0.4).abs() < 1e-6);
         assert!((value.float("r") - 0.8).abs() < 1e-6);
         assert!((value.float("g") - 0.8).abs() < 1e-6);
         assert!((value.float("b") - 0.8).abs() < 1e-6);
@@ -1657,7 +1808,7 @@ mod tests {
         let light = engine.create(Kind::Light, "Key").unwrap();
         let value = engine.value(light).unwrap();
         assert_eq!(value.ty(), "Lamp");
-        assert!((value.float("energy_new") - 1000.0).abs() < 1e-6);
+        assert!((value.float("energy_new") - 10.0).abs() < 1e-6);
         assert!((value.float("r") - 1.0).abs() < 1e-6);
 
         let world = engine.create(Kind::World, "Backdrop").unwrap();

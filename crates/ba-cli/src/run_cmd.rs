@@ -5,7 +5,6 @@
 use crate::{blood_compile, client, error::CliError, native, output, session};
 use anyhow::{Context, Result, bail, ensure};
 use ba_cli::args::Globals;
-use ba_protocol::Request;
 use image::{GenericImage, ImageBuffer, Rgba, RgbaImage};
 use serde_json::{Map, Value, json};
 use std::{
@@ -414,7 +413,7 @@ pub(crate) fn daemon_exchange(
         Err(e) => return Err(e),
     };
     let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
-    let req = Request {
+    let req = ba_protocol::Request {
         id: Some("cli-blood".into()),
         cmd: cmd.to_owned(),
         params,
@@ -569,7 +568,7 @@ fn exec_blood(globals: &Globals, opts: Opts, use_daemon: bool) -> std::result::R
                 "Blood hot-load requires warm ba-daemon",
             )?;
         }
-        let mut daemon_res = daemon_exchange(globals, "script.run_blood", req_value)?;
+        let mut daemon_res = daemon_exchange(globals, "program.run", req_value)?;
         let t_export = Instant::now();
         if let Some(ref glb) = abs_glb {
             let mut report = daemon_exchange(globals, "export.glb", json!({ "path": glb }))?;
@@ -1092,6 +1091,168 @@ fn exec_js_daemon(
         envelope["qa"] = result["qa"].take();
     }
     Ok(envelope)
+}
+
+pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32 {
+    let t_all = Instant::now();
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            let err = CliError::internal(e.to_string());
+            output::print_error(&err, globals.pretty);
+            return err.exit;
+        }
+    };
+    let Some(map) = params.as_object() else {
+        let err = CliError::validation("program.run parameters must be a JSON object");
+        output::print_error(&err, globals.pretty);
+        return err.exit;
+    };
+    let has_plugin = map.get("plugin").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_code = map.get("code").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_path = map.get("path").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    if has_plugin && (has_code || has_path) {
+        let err = CliError::validation("program.run accepts either plugin or code/path, not both");
+        output::print_error(&err, globals.pretty);
+        return err.exit;
+    }
+    if has_code && has_path {
+        let err = CliError::validation("program.run accepts either code or path, not both");
+        output::print_error(&err, globals.pretty);
+        return err.exit;
+    }
+    if !has_plugin && !has_code && !has_path {
+        let err = CliError::validation("program.run requires one of code, path or plugin");
+        output::print_error(&err, globals.pretty);
+        return err.exit;
+    }
+
+    let mut req_params = Map::new();
+    let (compile_ms, cache_hit) = if has_plugin {
+        req_params.insert("plugin".into(), map["plugin"].clone());
+        (0.0, false)
+    } else {
+        let (source, display_name) = if let Some(code) = map.get("code").and_then(Value::as_str) {
+            (code.to_owned(), "<inline>".to_owned())
+        } else {
+            let raw_path = map["path"].as_str().unwrap();
+            let p = PathBuf::from(raw_path);
+            match fs::read_to_string(&p) {
+                Ok(text) => (text, raw_path.to_owned()),
+                Err(e) => {
+                    let err = CliError::not_found(format!(
+                        "cannot read Blood program '{}': {e}",
+                        p.display()
+                    ));
+                    output::print_error(&err, globals.pretty);
+                    return err.exit;
+                }
+            }
+        };
+        let runtime_root = session::runtime_root(globals);
+        let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
+            Ok(c) => c,
+            Err(err) => {
+                let ce = if let Some(b) = err.downcast_ref::<blood_compile::BloodCompileError>() {
+                    CliError::new("BLOOD_COMPILE_ERROR", b.diagnostics.clone())
+                } else {
+                    CliError::new("BLOOD_COMPILE_ERROR", format!("{err:#}"))
+                };
+                output::print_error(&ce, globals.pretty);
+                return ce.exit;
+            }
+        };
+        req_params.insert("plugin".into(), json!(compiled.plugin_path));
+        (compiled.compile_ms, compiled.cache_hit)
+    };
+
+    let work_cwd = map
+        .get("cwd")
+        .or_else(|| map.get("root"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| abs_path(&cwd, Path::new(s)))
+        .unwrap_or_else(|| cwd.clone());
+    req_params.insert("cwd".into(), json!(work_cwd));
+    if let Some(denoise) = map.get("denoise") {
+        req_params.insert("denoise".into(), denoise.clone());
+    }
+    if let Some(include_qa) = map.get("include_qa") {
+        req_params.insert("include_qa".into(), include_qa.clone());
+    }
+    if let Some(inputs) = map.get("inputs").and_then(Value::as_array) {
+        let abs_inputs: Vec<String> = inputs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| abs_path(&cwd, Path::new(s)).display().to_string())
+            .collect();
+        if !abs_inputs.is_empty() {
+            req_params.insert("inputs".into(), json!(abs_inputs));
+        }
+    }
+    if let Some(post_render) = map.get("post_render") {
+        req_params.insert("post_render".into(), post_render.clone());
+    } else if map.get("render").is_some() || map.get("views").is_some() {
+        let mut post_render = Map::new();
+        let device = map.get("device").and_then(Value::as_str).unwrap_or("CPU");
+        post_render.insert("device".into(), json!(device));
+        let spp = map.get("spp").and_then(Value::as_u64).unwrap_or(32) as u32;
+        let (w, h) = match map.get("size").and_then(Value::as_str) {
+            Some(sz) => match parse_size(sz) {
+                Ok(wh) => wh,
+                Err(e) => {
+                    let err = CliError::validation(format!("{e:#}"));
+                    output::print_error(&err, globals.pretty);
+                    return err.exit;
+                }
+            },
+            None => (960, 960),
+        };
+        if let Some(preset) = map.get("views").and_then(Value::as_str) {
+            let out_sheet = map
+                .get("render")
+                .and_then(Value::as_str)
+                .map(|p| abs_path(&cwd, Path::new(p)))
+                .unwrap_or_else(|| cwd.join("contact_sheet.png"));
+            post_render.insert(
+                "views".into(),
+                json!({
+                    "preset": preset,
+                    "path": out_sheet,
+                    "width": w,
+                    "height": h,
+                    "samples": spp,
+                }),
+            );
+        } else if let Some(still) = map.get("render").and_then(Value::as_str) {
+            post_render.insert(
+                "still".into(),
+                json!({
+                    "path": abs_path(&cwd, Path::new(still)),
+                    "width": w,
+                    "height": h,
+                    "samples": spp,
+                }),
+            );
+        }
+        req_params.insert("post_render".into(), Value::Object(post_render));
+    }
+
+    match daemon_exchange(globals, "program.run", Value::Object(req_params)) {
+        Ok(mut res) => {
+            if !has_plugin {
+                res["compile_ms"] = json!(compile_ms);
+                res["cache_hit"] = json!(cache_hit);
+            }
+            let _ = t_all;
+            output::print_json(&res, globals.pretty);
+            0
+        }
+        Err(e) => {
+            output::print_error(&e, globals.pretty);
+            e.exit
+        }
+    }
 }
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {

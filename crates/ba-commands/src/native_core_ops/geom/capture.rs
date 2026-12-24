@@ -1902,8 +1902,9 @@ mod tests {
     /// engine keeps it in.
     fn with_scene_int(engine: &NativeEngine, path: &str, value: i64) -> NativeEngine {
         let mut bytes = engine.document().as_bytes().to_vec();
-        let field = active_scene(engine).unwrap().field(path).unwrap().bytes();
-        let at = field.as_ptr() as usize - engine.document().as_bytes().as_ptr() as usize;
+        let field = active_scene(engine).unwrap().field(path).unwrap();
+        let at = field.file_offset();
+        let field = field.bytes();
         assert!(at + field.len() <= bytes.len());
         bytes[at..at + field.len()].copy_from_slice(&value.to_le_bytes()[..field.len()]);
         let patched = NativeEngine::from_bytes(&bytes).expect("patched document");

@@ -165,7 +165,7 @@ pub(crate) fn evaluate_value(
             }
             ModifierData::Noise { size, strength, phase, offset, roughness, lacunarity, depth, mode, legacy } => {
                 let noise = if *legacy {
-                    legacy_turbulence(*size, glam::Vec3::new(time - offset, *phase, 0.1), *depth)
+                    crate::driver_noise::legacy_fmod_turbulence(*size, time - offset, *phase, 0.1, i32::from(*depth))
                 } else {
                     let scale = if *size == 0.0 { 0.0 } else { (1.0 / f64::from(*size)) as f32 };
                     perlin_fbm(
@@ -211,20 +211,6 @@ pub(crate) fn evaluate_value(
         value = mix(value, next, factor);
     }
     value
-}
-
-fn legacy_turbulence(size: f32, point: glam::Vec3, depth: i16) -> f32 {
-    if size == 0.0 { return 0.0; }
-    let point = point + glam::Vec3::ONE;
-    let sample = |frequency: f32| if frequency == 0.0 { 0.0 } else { legacy_noise(point / frequency) };
-    let mut sum = sample(size);
-    let (mut weight, mut total) = (0.5, 1.0);
-    for _ in 0..depth.clamp(0, 30) {
-        sum += weight * sample(size * weight);
-        total += weight;
-        weight *= 0.5;
-    }
-    sum / total
 }
 
 // Legacy noise tables copyright 2001-2002 NaN Holding BV (GPL-3.0-or-later).

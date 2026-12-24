@@ -785,9 +785,9 @@ pub(super) fn write_at_with_textures(
                 let cols: Vec<Vec4> = col_vals
                     .iter()
                     .map(|c| Vec4 {
-                        x: f64::from(c[0]),
-                        y: f64::from(c[1]),
-                        z: f64::from(c[2]),
+                        x: f64::from(super::ply::linear_to_srgb(c[0])),
+                        y: f64::from(super::ply::linear_to_srgb(c[1])),
+                        z: f64::from(super::ply::linear_to_srgb(c[2])),
                         w: f64::from(c[3]),
                     })
                     .collect();
@@ -1556,7 +1556,12 @@ fn decode(
                     }
                     for i in range {
                         let c = &col_set.vertex_color[i];
-                        vals.push([c.x as f32, c.y as f32, c.z as f32, c.w as f32]);
+                        vals.push([
+                            super::ply::srgb_to_linear(c.x as f32),
+                            super::ply::srgb_to_linear(c.y as f32),
+                            super::ply::srgb_to_linear(c.z as f32),
+                            c.w as f32,
+                        ]);
                     }
                 }
                 if vals.len() == mesh.corners.len() {

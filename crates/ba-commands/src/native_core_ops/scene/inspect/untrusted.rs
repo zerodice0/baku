@@ -71,9 +71,9 @@ fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
-fn patch(h: &mut Harness, field: for<'a> fn(&'a Blend<'static>) -> &'a [u8], value: &[u8]) {
+fn patch(h: &mut Harness, field: for<'a> fn(&'a Blend<'static>) -> ba_blend::Value<'a>, value: &[u8]) {
     let file = h.engine.document();
-    let at = field(file).as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+    let at = field(file).file_offset();
     let mut stream = file.as_bytes().to_vec();
     stream[at..at + value.len()].copy_from_slice(value);
     h.engine = NativeEngine::from_bytes(&stream).expect("engine");
@@ -207,9 +207,9 @@ fn everything() -> Harness {
     h.engine.set_image_filepath(image, &missing).expect("path");
 
     // Depth of field has no property to switch it on.
-    fn depth_of_field<'a>(file: &'a Blend<'static>) -> &'a [u8] {
+    fn depth_of_field<'a>(file: &'a Blend<'static>) -> ba_blend::Value<'a> {
         let camera = file.ids("CA").next().expect("camera");
-        camera.field("dof.flag").expect("flag").bytes()
+        camera.field("dof.flag").expect("flag")
     }
     patch(&mut h, depth_of_field, &[1]);
     h

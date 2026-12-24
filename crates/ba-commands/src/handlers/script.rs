@@ -127,10 +127,10 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn admit(&self, cmd: &str, params: &Value) -> Result<(), CommandError> {
-        if cmd == "script.run_blood" {
+        if cmd == "program.run" {
             return Err(CommandError::new(
                 ErrorCode::UnknownCommand,
-                "Unknown command 'script.run_blood'",
+                "Unknown command 'program.run'",
             ));
         }
         let mut params = params.clone();
@@ -146,10 +146,10 @@ impl CommandHost for SessionCommands<'_> {
         cmd: &str,
         mut params: Value,
     ) -> Result<Value, CommandError> {
-        if cmd == "script.run_blood" {
+        if cmd == "program.run" {
             return Err(CommandError::new(
                 ErrorCode::UnknownCommand,
-                "Unknown command 'script.run_blood'",
+                "Unknown command 'program.run'",
             ));
         }
         let warnings = canonicalize(cmd, &mut params)?;
@@ -275,10 +275,10 @@ pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
     use PathUse::{Adapter, Read, Session, Write};
     Some(match (cmd, key) {
         (
-            "config.set" | "script.run" | "script.run_blood" | "session.open" | "session.save",
+            "config.set" | "script.run" | "program.run" | "session.open" | "session.save",
             _,
         ) => Session,
-        ("bake.maps", _) => Adapter,
+        ("bake.maps", _) | ("snow.solve", "output_dir") => Adapter,
         _ if crate::native_assets_ops::handler(cmd).is_some() => Adapter,
         ("camera.fit", "reference" | "render") => Read,
         ("mesh.compare", "heatmap_out") => Write,

@@ -329,7 +329,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             .names()
             .into_iter()
             .filter(|n| {
-                n != "script.run" && n != "script.run_blood" && !n.starts_with("job.")
+                n != "script.run" && n != "program.run" && !n.starts_with("job.")
             })
             .chain(
                 ba_spec::specs::script_functions()

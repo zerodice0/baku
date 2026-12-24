@@ -2,6 +2,7 @@
 
 #include "motion.h"
 
+#include "scene/hair.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
 #include "scene/scene.h"
@@ -148,11 +149,14 @@ class MotionBinding {
     const auto *record = match(users.begin()->second);
     return record && record->deform ? record : nullptr;
   }
-  static bool apply_deform(ccl::Scene &scene, ccl::Mesh *mesh, const MotionAssetRecord *record,
+  static bool apply_deform(ccl::Scene &scene, ccl::Geometry *mesh, const MotionAssetRecord *record,
                            Shutter shutter)
   {
     auto *position = mesh->attributes.find(ccl::ATTR_STD_POSITION);
-    if (!position || mesh->num_verts() != int(record->vertices))
+    const size_t points = mesh->is_hair() ?
+                              static_cast<ccl::Hair *>(mesh)->num_keys() :
+                              size_t(static_cast<ccl::Mesh *>(mesh)->num_verts());
+    if (!position || points != record->vertices)
       return false;
     const auto *center = position->data<ccl::packed_float3>(0);
     const float *base = record->positions.data() + record->zero * size_t(record->vertices) * 3;
@@ -162,8 +166,9 @@ class MotionBinding {
       return std::abs(a - b) <= 1e-5f * std::max(1.f, std::abs(b));
     };
     for (uint32_t i = 0; i < record->vertices; ++i) {
-      if (!agrees(center[i].x, base[3 * i]) || !agrees(center[i].y, base[3 * i + 1]) ||
-          !agrees(center[i].z, base[3 * i + 2]))
+      const size_t o = size_t(i) * 3;
+      if (!agrees(center[i].x, base[o]) || !agrees(center[i].y, base[o + 1]) ||
+          !agrees(center[i].z, base[o + 2]))
         return false;
     }
     sync_asset_deform(

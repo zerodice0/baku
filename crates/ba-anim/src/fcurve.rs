@@ -78,7 +78,7 @@ pub fn can_evaluate(curve: &FCurve) -> bool {
     !curve.keyframes.is_empty() || (curve.flag & FCURVE_MOD_OFF == 0 &&
         curve.modifiers.iter().rev().find(|m| m.flag & 9 == 0).is_some_and(|m| {
             matches!(m.data, ModifierData::Generator { .. } | ModifierData::Function { .. } |
-                ModifierData::Limits { .. } | ModifierData::Stepped { .. })
+                ModifierData::Noise { .. } | ModifierData::Limits { .. } | ModifierData::Stepped { .. })
         }))
 }
 
@@ -521,6 +521,14 @@ fn trunc_is_odd(value: f64) -> bool {
 
 pub(crate) fn cycles_time(cycles: &Cycles, keys: &[Keyframe], mut evaltime: f32) -> (f32, f32) {
     let Some(first) = keys.first() else { return (evaltime, 0.0) };
+    const FMODIFIER_FLAG_RANGERESTRICT: i32 = 1 << 4;
+    const FMODIFIER_FLAG_USEINFLUENCE: i32 = 1 << 5;
+    if cycles.flag & FMODIFIER_FLAG_RANGERESTRICT != 0
+        && !(cycles.sfra <= evaltime && evaltime <= cycles.efra)
+    {
+        return (evaltime, 0.0);
+    }
+    let orig_time = evaltime;
     let last = &keys[keys.len() - 1];
 
     let (side, mode, cycle_count, ofs) = if evaltime < first.frame && cycles.before_mode != 0 {
@@ -572,11 +580,27 @@ pub(crate) fn cycles_time(cycles: &Cycles, keys: &[Keyframe], mut evaltime: f32)
         evaltime += cycdx;
     }
 
-    let y_offset = if mode == FCM_EXTRAPOLATE_CYCLIC_OFFSET {
+    let mut y_offset = if mode == FCM_EXTRAPOLATE_CYCLIC_OFFSET {
         cycyofs
     } else {
         0.0
     };
+    let mut inf = if cycles.flag & FMODIFIER_FLAG_USEINFLUENCE != 0 {
+        cycles.influence.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if cycles.flag & FMODIFIER_FLAG_RANGERESTRICT != 0 {
+        if cycles.blendin > 0.0 && orig_time - cycles.sfra < cycles.blendin {
+            inf *= ((orig_time - cycles.sfra) / cycles.blendin).clamp(0.0, 1.0);
+        } else if cycles.blendout > 0.0 && cycles.efra - orig_time < cycles.blendout {
+            inf *= ((cycles.efra - orig_time) / cycles.blendout).clamp(0.0, 1.0);
+        }
+    }
+    if inf < 1.0 {
+        evaltime = inf * evaltime + (1.0 - inf) * orig_time;
+        y_offset *= inf;
+    }
     (evaltime, y_offset)
 }
 
@@ -1073,6 +1097,7 @@ mod tests {
             after_mode: 1,
             before_cycles: 0,
             after_cycles: 0,
+            ..Default::default()
         });
         close(evaluate(&cyclic, 15.0).unwrap(), 5.0);
         close(evaluate(&cyclic, -3.0).unwrap(), 7.0);
@@ -1083,6 +1108,7 @@ mod tests {
             after_mode: 2,
             before_cycles: 0,
             after_cycles: 0,
+            ..Default::default()
         });
         close(evaluate(&offset, 15.0).unwrap(), 15.0);
         close(evaluate(&offset, -3.0).unwrap(), -3.0);
@@ -1093,6 +1119,7 @@ mod tests {
             after_mode: 3,
             before_cycles: 0,
             after_cycles: 0,
+            ..Default::default()
         });
         close(evaluate(&mirror, 12.0).unwrap(), 8.0);
         close(evaluate(&mirror, -3.0).unwrap(), 3.0);
@@ -1104,6 +1131,7 @@ mod tests {
             after_mode: 1,
             before_cycles: 1,
             after_cycles: 1,
+            ..Default::default()
         });
         close(evaluate(&limited, 15.0).unwrap(), 5.0);
         close(evaluate(&limited, 21.0).unwrap(), 10.0);
@@ -1114,6 +1142,7 @@ mod tests {
             after_mode: 2,
             before_cycles: 0,
             after_cycles: 0,
+            ..Default::default()
         });
         close(evaluate(&sampled, 3.5).unwrap(), 35.0);
         close(evaluate(&sampled, -1.0).unwrap(), 0.0);
@@ -1130,6 +1159,7 @@ mod tests {
             after_mode: 1,
             before_cycles: 0,
             after_cycles: 0,
+            ..Default::default()
         });
         close(evaluate(&fcu, 15.0).unwrap(), 5.0);
         fcu.flag = FCURVE_MOD_OFF;

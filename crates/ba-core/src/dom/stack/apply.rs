@@ -35,10 +35,10 @@ fn slot_kind(domain: MeshDomain) -> Result<&'static str> {
 }
 
 struct Carry {
-    carrier: String,
+    names: Vec<String>,
     domain: MeshDomain,
     shape: AttrElem,
-    values: Vec<[f32; 4]>,
+    values: Vec<Vec<[f32; 4]>>,
 }
 
 fn int_channels(value: i32) -> [f32; 2] {
@@ -49,9 +49,12 @@ fn int_value(v: [f32; 2]) -> i32 {
     (f64::from(v[0]) * 65536.0 + f64::from(v[1])).round() as i32
 }
 
-fn pack(value: AttrElem) -> [f32; 4] {
+fn pack(value: AttrElem, part: usize) -> [f32; 4] {
     match value {
         AttrElem::Bool(b) => [u8::from(b).into(), 0., 0., 0.],
+        AttrElem::Int8(i) => [i.into(), 0., 0., 0.],
+        AttrElem::Int16_2([i, j]) => [i.into(), j.into(), 0., 0.],
+        AttrElem::Float4x4(m) => m[part * 4..part * 4 + 4].try_into().expect("matrix column"),
         AttrElem::Int(i) => {
             let [a, b] = int_channels(i);
             [a, b, 0., 0.]
@@ -72,6 +75,9 @@ fn pack(value: AttrElem) -> [f32; 4] {
 fn unpack(shape: AttrElem, [a, b, c, d]: [f32; 4]) -> AttrElem {
     match shape {
         AttrElem::Bool(_) => AttrElem::Bool(a >= 0.5),
+        AttrElem::Int8(_) => AttrElem::Int8(a.round() as i8),
+        AttrElem::Int16_2(_) => AttrElem::Int16_2([a.round() as i16, b.round() as i16]),
+        AttrElem::Float4x4(_) => unreachable!("matrices use four carriers"),
         AttrElem::Int(_) => AttrElem::Int(int_value([a, b])),
         AttrElem::Int2(_) => AttrElem::Int2([int_value([a, b]), int_value([c, d])]),
         AttrElem::Float(_) => AttrElem::Float(a),
@@ -85,12 +91,36 @@ fn unpack(shape: AttrElem, [a, b, c, d]: [f32; 4]) -> AttrElem {
 fn carry(carries: &mut Vec<Carry>, domain: MeshDomain, values: impl IntoIterator<Item = AttrElem>) {
     let mut values = values.into_iter();
     let first = values.next();
+    let shape = first.unwrap_or(AttrElem::Float(0.));
+    let width = if matches!(shape, AttrElem::Float4x4(_)) { 4 } else { 1 };
+    let mut packed: Vec<Vec<[f32; 4]>> = (0..width).map(|_| Vec::new()).collect();
+    for value in first.into_iter().chain(values) {
+        for (part, column) in packed.iter_mut().enumerate() {
+            column.push(pack(value, part));
+        }
+    }
     carries.push(Carry {
-        carrier: format!("{CARRIER}{}", carries.len()),
+        names: (0..width).map(|part| format!("{CARRIER}{}.{}", carries.len(), part)).collect(),
         domain,
-        shape: first.unwrap_or(AttrElem::Float(0.)),
-        values: first.into_iter().chain(values).map(pack).collect(),
+        shape,
+        values: packed,
     });
+}
+
+fn unpack_carry(cage: &Mesh, channel: &Carry, count: usize) -> Option<Vec<AttrElem>> {
+    if matches!(channel.shape, AttrElem::Float4x4(_)) {
+        let [a, b, c, d] = channel.names.as_slice() else { unreachable!("matrix carrier layout") };
+        let (a, b, c, d) = (find_carry(cage, a, count)?, find_carry(cage, b, count)?, find_carry(cage, c, count)?, find_carry(cage, d, count)?);
+        Some((0..count).map(|i| {
+            let mut matrix = [0.; 16];
+            for (part, values) in [a, b, c, d].into_iter().enumerate() {
+                matrix[part * 4..part * 4 + 4].copy_from_slice(&values[i]);
+            }
+            AttrElem::Float4x4(matrix)
+        }).collect())
+    } else {
+        Some(find_carry(cage, &channel.names[0], count)?.iter().map(|&v| unpack(channel.shape, v)).collect())
+    }
 }
 
 fn edge(a: usize, b: usize) -> Edge {
@@ -211,14 +241,16 @@ fn bake(
                 mesh.uvs = uv.values.clone();
             }
             for packed in &mut carriers {
-                while mesh.colors.iter().any(|c| c.name == packed.carrier) {
-                    packed.carrier.push('_');
+                for (name, values) in packed.names.iter_mut().zip(&mut packed.values) {
+                    while mesh.colors.iter().any(|c| c.name == *name) {
+                        name.push('_');
+                    }
+                    mesh.colors.push(ColorAttribute {
+                        name: name.clone(),
+                        domain: packed.domain,
+                        values: std::mem::take(values),
+                    });
                 }
-                mesh.colors.push(ColorAttribute {
-                    name: packed.carrier.clone(),
-                    domain: packed.domain,
-                    values: std::mem::take(&mut packed.values),
-                });
             }
         },
     )
@@ -266,9 +298,9 @@ fn bake(
             for attr in attrs {
                 let channel = channels.next();
                 if let Some(channel) = channel
-                    && let Some(values) = find_carry(&evaluated, &channel.carrier, count)
+                    && let Some(values) = unpack_carry(&evaluated, channel, count)
                 {
-                    attr.values = values.iter().map(|&v| unpack(channel.shape, v)).collect();
+                    attr.values = values;
                 } else if count == 0 {
                     attr.values.clear();
                 } else if !identical {
@@ -299,9 +331,9 @@ fn bake(
                 })
                 .collect();
         } else if let Some(channel) = channel
-            && let Some(values) = find_carry(&evaluated, &channel.carrier, corners)
+            && let Some(values) = unpack_carry(&evaluated, channel, corners)
         {
-            let mut values = values.iter();
+            let mut values = values.into_iter();
             attr.values = output
                 .faces
                 .iter()
@@ -309,7 +341,6 @@ fn bake(
                     values
                         .by_ref()
                         .take(f.corners.len())
-                        .map(|&v| unpack(channel.shape, v))
                         .collect()
                 })
                 .collect();
@@ -321,7 +352,7 @@ fn bake(
     }
     if !identical {
         let provenance = edges
-            .and_then(|i| find_carry(&evaluated, &carriers[i].carrier, output.positions.len()));
+            .and_then(|i| find_carry(&evaluated, &carriers[i].names[0], output.positions.len()));
         for attr in &mut source.attrs.edge_attrs {
             if (attr.name == "sharp_edge" && evaluated.sharp_edge.len() == output.edges.len())
                 || output.edges.is_empty()

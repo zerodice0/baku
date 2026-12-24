@@ -76,7 +76,7 @@ fn pointer_offsets(
 
 /// Clears every pointer to the data-block at `target` outside that data-block and the
 /// records in `skip`, which are already gone. Returns how many were cleared.
-pub(super) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
+pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
@@ -141,7 +141,7 @@ pub(super) fn clear_material_slots(e: &mut Edit<'_>, target: u64) -> Result<usiz
     let header = e.file.header();
     let pointer_size = header.pointer_size;
     let mut hits: Vec<(Key, Vec<usize>)> = Vec::new();
-    for code in ["OB", "ME"] {
+    for code in ["OB", "ME", "CU", "CV", "VO", "MB"] {
         for value in e.file.ids(code) {
             let count = value.int("totcol");
             if count <= 0 {

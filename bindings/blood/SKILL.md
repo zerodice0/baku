@@ -169,18 +169,30 @@ Available both in `ba run *.blood` (via `BaHostApi` ABI v3) and in external Bloo
 2. **Pre-authoring Meta MHR 127 / GNM v3.0 characters with `baku.humanoid`:**
    - Export the posed/animated character `.blend`/`.glb` and load it with `s.humanoid(...)` / `s.import_blend(...)`, **OR** invoke `baku.humanoid` in `--session s01` first and then run `ba run light_and_blood.blood --session s01` — the warm session's `NativeEngine` already holds those meshes, UVs, materials, lights, and cameras, so `s.object(name)`, `s.find_light(name)`, `s.camera(name)`, and `FluidCollider.mesh(...)` see them immediately.
 
-## Psychoscript retirement (`ba script` deprecated)
+## Blood and JavaScript in Baku
 
-`ba script` is deprecated. Use `ba run *.blood` as the scripting and modeling interface for both scratch scenes and multi-GB live `.blend` sessions.
-
-- Before: `ba script edit.psy` with `bpy`/Psychoscript helpers -> After: `pub fn run(s: baku.Scene)` in `edit.blood`, run with `ba run edit.blood --session s01`.
-- Before: `bpy`/Psychoscript scene mutation -> After: typed `use baku` calls (`o.move_by(...)`, `m.set_roughness(...)`, `s.select(...)`, `s.add_camera(...)`, `s.link_asset(...)`).
+Blood 0.0.20 programs define `pub fn run(s: baku.Scene)` and run in the daemon with
+`ba run edit.blood`, `ba program.run --path edit.blood`, or the MCP `program_run` tool.
+JavaScript remains available via `ba script`, `script.run` (MCP `script_run`), and
+`ba run edit.js`; use its `bpy` API or `ba.shape` as appropriate. Use an explicit
+session and daemon routing when switching between the two languages on one warm scene.
 
 ## Native GPU liquids & blood optics
 
 - **ALWAYS leave `material: .None` on `baku.Fluid` for blood/liquids** — NEVER hand-code flat opaque `Pbr` materials for blood! With `material: .None`, `ArterialBlood` / `ThickBlood` automatically build the full multi-node Cycles blood shader graph: dual-BSDF `RANDOM_WALK` hemoglobin subsurface + mirror-wet clear film, 2-octave micro-ripple normal bump, dark oxblood heterogeneity swirl (`rgb_ramp`), true Beer–Lambert volume absorption (deep claret-black pools with vivid crimson thin rims), and translucent ruby splash droplets.
 - Use `s.liquid(baku.Fluid { emitters: [...], colliders: [...], ... })` (or `s.blood_jet(...)` with `.prefill_box(min, max)` / `.prefill_mesh(obj)`) to combine arbitrary conserved APIC/FLIP emitters (`FluidEmitter.box`, `.mesh`, `.sphere`, `.cylinder`, `.jet`, `.mesh_surface`, `.crown_ring`, `.wall_splat`) and sticky colliders (`FluidCollider.mesh(obj, true).with_adhesion(24.0)`) in a single simulation with real impact/crest whitewater splash + `AirShear` 80-tri smooth ellipsoidal droplets.
 
+## Native GPU snow
+
+- Build and key every solid first, then call `s.snow(baku.Snow { ... })` last. Start from [`examples/first_snow.blood`](examples/first_snow.blood), a `pub fn run(s: baku.Scene)` script for `ba run`.
+- **Cover** any mesh at any depth with `SnowCoverSpec` (`depth_m` from a millimetre to metres). `cell` is the grid size; keep it under a third of the depth or of the smallest print you want to read, e.g. 8 mm for tread.
+- Keyed mesh solids (location/rotation, no scale change) are sampled per frame; re-running a script on a warm session reuses the matching snow source, and frame seeking re-solves or hits its frame cache. `s.snow_stats(index)` reports solver stats; `measure_contact: true` enables `s.snow_contact(index, solid)`.
+- **Solids** are meshes, planes, boxes, spheres, capsules or cylinders. `with_grip(friction, adhesion_pa)` sets the bond: a layer of depth `h` lets go once it is pulled harder than `adhesion / (density * h)`. Use about 0 for tools and tyres, 40-200 for branches and roofs.
+- **Materials:** `snow_powder()`, `snow_packed()`, `snow_slush()`, `snow_crust()`. Raise `displacement` for higher rims, `cohesion` and `tensile` for blocks that hold together.
+- `fall` adds flakes and, with `accumulation` (mm/s), grows the cover. `powder` sheds grains from fast, broken snow. `wind` flows around the solids.
+- Set `cache` to a folder to solve once and render many times. Leave `look` alone for the built-in snow shader, or edit `s.snow_material("Snow", 1.0, 0.03)`.
+- Imported GLB parts keep their Y-up mesh: when you key their rotation, turn them upright in the same pose.
+## Full Baku Subsystem APIs (Zero Workarounds)
 ## Direct Scene, Object, Material, Light, Camera & Subsystem Quick Card (`baku.*`)
 
 | Operation | Signature | Purpose |

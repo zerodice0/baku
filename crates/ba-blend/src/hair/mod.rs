@@ -786,11 +786,7 @@ fn uv_to_w(u: f32, mut v: f32, quad: bool) -> [f32; 4] {
     } else {
         &[[0., 0.], [1., 0.], [1., 1.]]
     };
-    let mut w = poly_weights(verts, [u, v]);
-    if !quad {
-        w.push(0.);
-    }
-    [w[0], w[1], w[2], w[3]]
+    poly_weights_4(verts, [u, v])
 }
 
 fn child_offset(fuv: &[f32; 4], parent: &Key, par_rot: Q4, flat: f32, radius: f32) -> Key {
@@ -1290,6 +1286,7 @@ pub struct StrandSet {
     pub material_slot: usize,
     /// Emitter tessface and interpolation weights for each output curve.
     pub emission: Vec<(usize, [f32; 4])>,
+    pub emission_corners: Vec<[u32; 4]>,
     /// Per-curve duplication metadata when evaluated for object/collection instancing.
     pub dupli: Vec<DupliStrand>,
 }
@@ -1944,6 +1941,11 @@ fn eval_particle_strands(
         radii,
         offsets,
         material_slot: s.mat_slot,
+        emission_corners: emission.iter().map(|&(face, _)| {
+            let begin = mesh.face_offsets[face] as u32;
+            let end = mesh.face_offsets[face + 1] as u32;
+            std::array::from_fn(|i| (begin + i as u32).min(end - 1))
+        }).collect(),
         emission,
         dupli,
     })

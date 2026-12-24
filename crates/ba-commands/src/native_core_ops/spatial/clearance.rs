@@ -1340,7 +1340,7 @@ mod tests {
         for name in names {
             let object = author::object_handle(&h.engine, name).unwrap();
             let field = h.engine.value(object).unwrap().field("transflag").unwrap();
-            let at = field.bytes().as_ptr() as usize - all.as_ptr() as usize;
+            let at = field.file_offset();
             bytes[at..at + 2].copy_from_slice(&256i16.to_le_bytes());
         }
         h.engine = NativeEngine::from_bytes(&bytes).unwrap();
@@ -1893,7 +1893,7 @@ mod tests {
         let all = h.engine.document().as_bytes();
         let object = author::object_handle(&h.engine, name).unwrap();
         let field = h.engine.value(object).unwrap().field("id.name").unwrap();
-        let at = field.bytes().as_ptr() as usize - all.as_ptr() as usize;
+        let at = field.file_offset();
         let mut bytes = all.to_vec();
         // The name follows the two letters of the datablock's kind.
         bytes[at + 2 + name.len() - 1] = letter;

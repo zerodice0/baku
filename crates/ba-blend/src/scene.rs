@@ -125,7 +125,8 @@ fn quat_matrix(q: [f32; 4]) -> Mat3 {
             f64::from(q[3] / norm),
         ]
     } else {
-        [1.0, 0.0, 0.0, 0.0]
+        // Match Blender's normalize_qt_qt fallback for a zero quaternion.
+        [0.0, 1.0, 0.0, 0.0]
     };
     let s = std::f64::consts::SQRT_2;
     let q0 = s * n[0];
@@ -519,7 +520,17 @@ impl MaterialSlot {
 
 fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
     let data_value = v.follow("data");
-    let data_totcol = data_value.map_or(0, |d| d.int("totcol"));
+    let data_totcol = data_value.map_or(0, |d| {
+        if d.ty() == "GreasePencil" {
+            if d.field("material_array_num").is_some() {
+                d.int("material_array_num")
+            } else {
+                d.int("material_array_size")
+            }
+        } else {
+            d.int("totcol")
+        }
+    });
     let totcol = v.int("totcol").max(data_totcol);
     if totcol <= 0 {
         return Vec::new();
@@ -527,7 +538,14 @@ fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
     let obj_ptrs: Vec<u64> = v.pointers("mat").collect();
     let matbits = v.data("matbits").unwrap_or_default();
     let data_ptrs: Vec<u64> = data_value
-        .map(|d| d.pointers("mat").collect())
+        .map(|d| {
+            let field = if d.ty() == "GreasePencil" {
+                "material_array"
+            } else {
+                "mat"
+            };
+            d.pointers(field).collect()
+        })
         .unwrap_or_default();
     let available = obj_ptrs.len().max(data_ptrs.len()).max(matbits.len());
     let count = usize::try_from(totcol).unwrap_or(available).min(available);
@@ -1459,7 +1477,7 @@ impl<'a> Blend<'a> {
     /// Decode a single object by BHead address. Do not rescan and decode
     /// every other object's modifiers and parent hierarchy for each target.
     pub fn object(&self, old: u64) -> Option<Object> {
-        let block = self.global(old)?;
+        let block = self.global_raw(old)?;
         if &block.code[..2] != b"OB" {
             return None;
         }

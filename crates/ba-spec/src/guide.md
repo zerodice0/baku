@@ -53,6 +53,10 @@ Model
   run. Its body is Psychoscript JavaScript, so Python syntax in a text block fails to compile
   (no CPython).
   post.inspect reads the committed scene before save; post.checkpoint names a snapshot after preview.
+  Blood 0.0.20 programs run against the same warm session via `ba run scene.blood` or
+  `ba program.run --path scene.blood`. Define `pub fn run(s: baku.Scene)`; edits execute
+  atomically in-place and optional render previews attach automatically.
+  See `ba describe program.run --full` for all options.
   After an update: save, shut down, then open the saved file with the new build.
 
 Sessions
@@ -642,6 +646,9 @@ MCP primer
   Errors: {code,fix_hint,retryable,details}. Check details.rolled_back; apply details.fix. Retry only if retryable.
   background:true is refused inside script_run; submit outside, job_wait with job_id.
   A job holds its session; work in another. No GPU? Cycles CPU. Save before session_shutdown. Close only yours.
+  program_run: Blood 0.0.20 (`pub fn run(s: baku.Scene)`), code or path with optional render/views.
+  One program_run executes atomically in the warm session and attaches rendered previews.
+  Native v2 extensions: ba ext native-list / ext.v2.call.
   JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Vector([1,2,3]); Array.from(D.objects).
   Matrix, Euler, Quaternion and Color are functions, no new; m.row(i), m.col(i) are methods.
   f(k=v) becomes f({k:v}); temp_override is an operator's second argument. coll.get(name) for keys

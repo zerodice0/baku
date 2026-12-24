@@ -26,6 +26,7 @@ fn the_primer_keeps_every_turn_one_cue() {
         "fs.write(p,(fs.exists(p)?fs.read(p):'')+text)",
         // One round is one script_run that saves and renders.
         "One round = one script_run: edit, await ba.session.save, await ba.render.frame;",
+        "program_run: Blood 0.0.20",
         "no separate render_frame",
         // Helper modules reused through root and module_paths.
         "root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'",

@@ -1,5 +1,6 @@
 #include "curves.h"
 #include "scene/hair.h"
+#include "scene/pointcloud.h"
 #include "util/hash.h"
 #include "scene/shader.h"
 #include "scene/scene.h"
@@ -11,8 +12,12 @@ using namespace ccl;
 void sync_hair_info(Hair *hair)
 {
   const auto *keys = hair->get_position();
-  auto *intercept = hair->attributes.add(ATTR_STD_CURVE_INTERCEPT)->data_for_write<float>();
-  auto *length = hair->attributes.add(ATTR_STD_CURVE_LENGTH)->data_for_write<float>();
+  const auto channel = [&](AttributeStandard std) {
+    auto *attr = hair->attributes.find(std);
+    return (attr ? attr : hair->attributes.add(std))->data_for_write<float>();
+  };
+  auto *intercept = channel(ATTR_STD_CURVE_INTERCEPT);
+  auto *length = channel(ATTR_STD_CURVE_LENGTH);
   for (size_t i = 0; i < hair->num_curves(); ++i) {
     const auto curve = hair->get_curve(i);
     const int start = curve.first_key, end = start + curve.num_keys;
@@ -37,7 +42,7 @@ Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
   require(shape <= 1 && strands && keys <= INT32_MAX && strands <= keys / 2,
           "invalid strand counts");
   auto positions = store.stream(r.hash(), 7, keys), radii = store.stream(r.hash(), 5, keys),
-       off = store.stream(r.hash(), 3, strands + 1);
+       off = store.stream(r.hash(), 3, size_t(strands) + 1);
   auto mat = materials.at(r.id());
   require(!mat.generated && !mat.uv, "unsupported curve texture coordinates");
   if (!changed)
@@ -168,6 +173,43 @@ void sync_particle_hair(Scene &scene, Reader &r, Hair *&hair, Shader *shader, bo
     shaders.push_back_slow(shader);
     hair->set_used_shaders(shaders);
     hair->tag_update(&scene, false);
+  }
+}
+
+void sync_particle_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *shader,
+                              bool rebuild, bool shader_changed, uint32_t points)
+{
+  require(points && points <= INT32_MAX, "invalid particle pointcloud count");
+  if (!pc)
+    pc = scene.create_node<PointCloud>();
+  if (rebuild) {
+    pc->clear(true);
+    pc->resize(int(points));
+    auto *p = pc->get_position_for_write();
+    auto *rad = pc->get_radius_for_write();
+    int *sh = pc->get_shader().data();
+    auto *random = pc->attributes.add(ATTR_STD_POINT_RANDOM)->data_for_write<float>();
+    for (uint32_t i = 0; i < points; ++i) {
+      const float x = r.f32(), y = r.f32(), z = r.f32(), radius = r.f32();
+      require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(radius) &&
+                  radius >= 0,
+              "invalid particle pointcloud point");
+      p[i] = make_float3(x, y, z);
+      rad[i] = radius;
+      sh[i] = 0;
+      random[i] = hash_uint2_to_float(i, 0);
+    }
+    r.end();
+    pc->tag_position_modified();
+    pc->tag_radius_modified();
+    pc->tag_update(&scene, true);
+  }
+  if (rebuild || shader_changed) {
+    shader->tag_used(&scene);
+    ccl::array<Node *> shaders;
+    shaders.push_back_slow(shader);
+    pc->set_used_shaders(shaders);
+    pc->tag_update(&scene, false);
   }
 }
 

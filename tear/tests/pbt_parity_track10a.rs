@@ -468,6 +468,7 @@ mod cases {
                 let skeleton = Skeleton {
                     old: 0,
                     name: String::new(),
+                    flag: 0,
                     bones: vec![bone(None), bone(Some(0))],
                     roots: vec![0],
                 };
@@ -5873,6 +5874,7 @@ mod cases {
                 let armature = Armature {
                     old: 0,
                     name: "rig".into(),
+                    flag: 0,
                     roots: (0..count).filter(|&bone| parents[bone].is_none()).collect(),
                     bones,
                 };

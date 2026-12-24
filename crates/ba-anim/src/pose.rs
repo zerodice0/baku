@@ -19,7 +19,6 @@ const CONNECTED: i32 = 1 << 4;
 /// matrix entry that single precision evaluation of one pose produces.
 const SETTLED: f32 = 1e-4;
 const CYCLIC: &str = "cyclic pose constraints";
-const CHAIN: &str = "unsupported IK chain";
 const RELATIONS: &str = "unsupported pose relations";
 
 /// Whether an evaluated matrix still is the saved one.
@@ -306,7 +305,9 @@ impl PosePlan {
                     }
                     next = armature.bones[j].parent;
                 }
-                ensure!(!bones.is_empty(), "empty IK chain");
+                if bones.is_empty() {
+                    continue;
+                }
                 bones.reverse();
                 chains.push(Chain {
                     path,
@@ -599,7 +600,6 @@ impl PosePlan {
                     .copied()
                     .unwrap_or(chain.influence)
                     .clamp(0.0, 1.0);
-                ensure!(!ported, "{CHAIN}");
                 if influence == 0.0 {
                     continue;
                 }

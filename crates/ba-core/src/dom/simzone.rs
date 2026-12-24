@@ -252,20 +252,9 @@ fn escape(name: &str) -> String {
         .collect()
 }
 
-fn frame_file(file: &Blend<'_>, data: Vec<u8>, frame: i32) -> Result<Blend<'static>> {
+fn frame_file(file: &Blend<'_>, frame: i32) -> Result<Blend<'static>> {
     let scene = super::scene(file).ok_or_else(|| bad("missing scene"))?;
-    let mut data = data;
-    for (path, value) in [("r.cfra", frame), ("r.subframe", 0)] {
-        let bytes = scene
-            .field(path)
-            .ok_or_else(|| bad("missing scene time field"))?
-            .bytes();
-        let at = bytes.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
-        data.get_mut(at..at + 4)
-            .ok_or_else(|| bad("invalid scene time field"))?
-            .copy_from_slice(&value.to_le_bytes());
-    }
-    Ok(file.with_in_place_bytes(data)?)
+    Ok(crate::blend_bridge::with_scene_time(file, scene, frame, 0.0)?)
 }
 
 pub(super) fn modifier_option_get(modifier: Value<'_>, path: &str) -> Option<Json> {
@@ -662,7 +651,7 @@ impl NativeEngine {
             if modifiers.is_empty() {
                 continue;
             }
-            let file = frame_file(document, document.as_bytes().to_vec(), frame)?;
+            let file = frame_file(document, frame)?;
             for (modifier, ids) in modifiers {
                 let mut warnings = Vec::new();
                 let result = blend_bridge::capture_simzone_frame(

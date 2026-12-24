@@ -1388,9 +1388,9 @@ mod tests {
         }
         assert!(!layered(mesh, REGION_ID));
         // The second corner layer is past the count: a slot left over, not a layer.
-        let count = mesh.field("ldata.totlayer").unwrap().bytes();
-        assert_eq!(count, 2i32.to_le_bytes());
-        let at = count.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+        let count = mesh.field("ldata.totlayer").unwrap();
+        assert_eq!(count.bytes(), 2i32.to_le_bytes());
+        let at = count.file_offset();
         let mut fewer = bytes.clone();
         fewer[at..at + 4].copy_from_slice(&1i32.to_le_bytes());
         let file = ba_blend::Blend::parse(&fewer).unwrap();
@@ -1402,8 +1402,8 @@ mod tests {
         let named = layers
             .array("layers")
             .find(|layer| layer.string("name") == "UVMap");
-        let text = named.unwrap().field("name").unwrap().bytes();
-        let at = text.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+        let text = named.unwrap().field("name").unwrap();
+        let at = text.file_offset();
         let mut renamed = bytes.clone();
         renamed[at..at + REGION_ID.len() + 1].copy_from_slice(b"regionId\0");
         let file = ba_blend::Blend::parse(&renamed).unwrap();

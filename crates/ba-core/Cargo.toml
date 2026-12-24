@@ -9,6 +9,7 @@ publish = false
 bevy_mikktspace = "1"
 anyhow.workspace = true
 flate2.workspace = true
+exr.workspace = true
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
 ba-alembic = { path = "../ba-alembic" }
 ba-anim = { path = "../ba-anim" }

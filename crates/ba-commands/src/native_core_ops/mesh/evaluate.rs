@@ -1995,9 +1995,9 @@ mod tests {
             .unwrap()
             .field(field)
             .unwrap()
-            .bytes();
-        assert!(value.len() <= data.len(), "{field}");
-        let at = data.as_ptr() as usize - h.engine.document().as_bytes().as_ptr() as usize;
+            ;
+        assert!(value.len() <= data.bytes().len(), "{field}");
+        let at = data.file_offset();
         bytes[at..at + value.len()].copy_from_slice(value);
         h.engine = NativeEngine::from_bytes(&bytes).unwrap();
     }
@@ -2266,9 +2266,9 @@ mod tests {
             .unwrap()
             .field(field)
             .unwrap()
-            .bytes();
-        assert!(skip + value.len() <= data.len(), "{field}");
-        let at = data.as_ptr() as usize - h.engine.document().as_bytes().as_ptr() as usize + skip;
+            ;
+        assert!(skip + value.len() <= data.bytes().len(), "{field}");
+        let at = data.file_offset() + skip;
         bytes[at..at + value.len()].copy_from_slice(value);
         h.engine = NativeEngine::from_bytes(&bytes).unwrap();
     }
@@ -2561,7 +2561,6 @@ mod tests {
         let bytes = ba_blend::Blend::parse(&read).unwrap().as_bytes().to_vec();
         let file = ba_blend::Blend::parse(&bytes).unwrap();
         let mesh = file.ids("ME").next().unwrap();
-        let at = |field: &[u8]| field.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
         let creased = |edits: &[(usize, &[u8])]| {
             let mut edited = bytes.clone();
             for &(at, value) in edits {
@@ -2575,20 +2574,20 @@ mod tests {
         // A crease in an edge record.
         let edge = mesh.array("medge").nth(3).unwrap();
         assert!(creased(&[(
-            at(edge.field("crease").unwrap().bytes()),
+            edge.field("crease").unwrap().file_offset(),
             &[128]
         )]));
         // A crease layer on the edges or the vertices, by type or by name.
         let crease = 31i32.to_le_bytes();
-        let kind = |set: &str| at(first_layer(mesh, set).field("type").unwrap().bytes());
+        let kind = |set: &str| first_layer(mesh, set).field("type").unwrap().file_offset();
         assert!(creased(&[(kind("edata"), &crease)]));
         assert!(creased(&[(kind("vdata"), &crease)]));
-        let name = at(first_layer(mesh, "edata").field("name").unwrap().bytes());
+        let name = first_layer(mesh, "edata").field("name").unwrap().file_offset();
         assert!(creased(&[(name, b"crease_edge\0")]));
         assert!(creased(&[(name, b"crease_vert\0")]));
         // Not one on the faces, and not one past the set's count.
         assert!(!creased(&[(kind("pdata"), &crease)]));
-        let count = at(mesh.field("edata.totlayer").unwrap().bytes());
+        let count = mesh.field("edata.totlayer").unwrap().file_offset();
         assert!(!creased(&[
             (kind("edata"), &crease),
             (count, &0i32.to_le_bytes())

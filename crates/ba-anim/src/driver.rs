@@ -7,13 +7,20 @@
 //! same zero fallback as other unresolved variables.
 
 use crate::action::Values;
+pub use crate::driver_vm::{CompileError, CompiledExpr, EvalError, MAX_EXPRESSION_BYTES};
 use anyhow::{Context, bail};
 use ba_blend::{Endian, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
-// ChannelDriver.expression is char[256] in Blender DNA.
-const MAX_EXPRESSION_BYTES: usize = 255;
+const CONSTRAINT_OFF: i64 = 1 << 9;
+const KEYBLOCK_MUTE: i64 = 1 << 0;
+const MODIFIER_MODE_REALTIME: i64 = 1 << 0;
+const MODIFIER_MODE_RENDER: i64 = 1 << 1;
+const MODIFIER_MODE_EDITMODE: i64 = 1 << 2;
+const OB_HIDE_VIEWPORT: i64 = 1 << 0;
+const OB_HIDE_RENDER: i64 = 1 << 2;
+const VIEW_LAYER_RENDER: i64 = 1 << 0;
 
 const FCURVE_MUTED: i64 = 1 << 4;
 const FCURVE_DISABLED: i64 = 1 << 10;
@@ -98,10 +105,11 @@ struct Driver {
     remap: ba_blend::rig::FCurve,
     kind: DriverKind,
     vars: Vec<f64>,
-    expr: Option<Expr>,
+    expr: Option<CompiledExpr>,
+    self_vals: Vec<f64>,
     diagnostic: Option<String>,
     source: Option<(u64, u64)>,
-    syntax_error: Option<&'static str>,
+    syntax_error: Option<String>,
     guards: std::ops::Range<usize>,
 }
 
@@ -268,18 +276,23 @@ impl Drivers {
                 _ => DriverKind::Stored(driver.float("curval")),
             };
             let mut syntax_error = None;
+            let mut self_vals = Vec::new();
             let expression = if matches!(kind, DriverKind::Python) && !text.is_empty() {
-                let self_id = (driver.int("flag") & DRIVER_FLAG_USE_SELF != 0).then_some(owner);
-                match compile_expression(text, &names)
-                    .or_else(|_| compile_extended(text, &names, self_id))
-                {
-                    Ok(expr) => Some(expr),
-                    Err(error @ ("expected expression" | "unknown driver variable")) => {
+                let use_self = driver.int("flag") & DRIVER_FLAG_USE_SELF != 0;
+                match CompiledExpr::compile_with_self(text, &names, use_self) {
+                    Ok(expr) => {
+                        let prefix = self_owner_prefix(&path);
+                        self_vals = expr.self_paths().iter().map(|relative| {
+                            resolve_self_prop(owner, &join_self_path(prefix, relative), frame, &mut budget, visited)
+                        }).collect();
+                        Some(expr)
+                    }
+                    Err(CompileError::Syntax(error)) => {
                         syntax_error = Some(error);
                         None
                     }
-                    Err(error) => {
-                        fail(&error);
+                    Err(CompileError::RequiresPython(reason)) => {
+                        fail(&reason);
                         guards.truncate(guard_start);
                         twists.truncate(twist_start);
                         continue;
@@ -302,6 +315,7 @@ impl Drivers {
                 kind,
                 vars,
                 expr: expression,
+                self_vals,
                 diagnostic,
                 source: Some((driver.old(), signature)),
                 syntax_error,
@@ -425,10 +439,11 @@ impl Drivers {
                 fail(&format!("variable reads the animated pose bone property {}", key.0));
                 continue;
             }
-            let (input, reason) = match (driver.syntax_error, driver.evaluate(frame, &vars)) {
+            let (input, reason) = match (driver.syntax_error.as_deref(), driver.evaluate(frame, &vars)) {
                 (Some(reason), _) => (0.0, Some(reason)),
                 (None, Ok(value)) if value.is_finite() => (value, None),
                 (None, Ok(_)) | (None, Err(EvalError::Math)) => (0.0, Some("division by zero or math domain error")),
+                (None, Err(EvalError::Type | EvalError::Index)) => (0.0, Some("invalid expression value or index")),
                 (None, Err(EvalError::Limit)) => {
                     fail("expression exceeds evaluator limits");
                     continue;
@@ -457,7 +472,7 @@ impl Driver {
     fn evaluate(&self, frame: f32, vars: &[f64]) -> Result<f32, EvalError> {
         let value = match self.kind {
             DriverKind::Python => match &self.expr {
-                Some(expr) => Evaluator { frame: f64::from(frame), vars }.eval(expr)? as f32,
+                Some(expr) => expr.eval_with_self(f64::from(frame), vars, &self.self_vals)? as f32,
                 None => 0.0,
             },
             DriverKind::Average => mode_sum(vars, true),
@@ -468,6 +483,465 @@ impl Driver {
         };
         Ok(value)
     }
+}
+
+fn self_owner_prefix(driven_path: &str) -> &str {
+    let bytes = driven_path.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut last_dot = None;
+    let mut last_bracket = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'.' => last_dot = Some(i),
+            b'[' => last_bracket = Some(i),
+            _ => {}
+        }
+    }
+    if driven_path.ends_with(']')
+        && let Some(lb) = last_bracket
+        && last_dot.is_none_or(|d| lb > d)
+    {
+        return &driven_path[..lb];
+    }
+    match last_dot {
+        Some(d) => &driven_path[..d],
+        None => "",
+    }
+}
+
+fn join_self_path(prefix: &str, rel: &str) -> String {
+    if prefix.is_empty() {
+        rel.to_owned()
+    } else if rel.starts_with('[') {
+        format!("{prefix}{rel}")
+    } else {
+        format!("{prefix}.{rel}")
+    }
+}
+
+fn resolve_self_prop(
+    owner: Value<'_>,
+    full_path: &str,
+    frame: Option<f32>,
+    budget: &mut Budget,
+    visited: &mut Dependencies<'_>,
+) -> f64 {
+    if let Some(f) = frame {
+        return resolve_single_prop_at(owner, full_path, f, budget, visited).unwrap_or(0.0);
+    }
+    if let Some(segments) = parse_rna_path(full_path)
+        && pose_bone_property(&segments).is_some()
+    {
+        let _ = budget.pose_properties(owner);
+    }
+    if let Ok(PropValue::Number(v)) = resolve_custom_property(owner, full_path, budget) {
+        return v;
+    }
+    if let Some((v, _)) = resolve_builtin_rna(owner, full_path) {
+        return v;
+    }
+    resolve_static_rna(owner, full_path).unwrap_or(0.0)
+}
+fn read_sdna_scalar(owner: Value<'_>, field_name: &str, idx: usize) -> Option<f64> {
+    let field = owner.field(field_name).and_then(|f| f.at(idx))?;
+    match field.ty() {
+        "float" if field.bytes().len() == 4 => Some(f64::from(field.float(""))),
+        "double" if field.bytes().len() == 8 => {
+            let raw: [u8; 8] = field.bytes().try_into().ok()?;
+            Some(f64::from_bits(owner.header().endian.u64(raw)))
+        }
+        "int" | "short" | "char" | "uchar" | "ushort" | "uint" | "int8_t" | "uint8_t"
+        | "int16_t" | "uint16_t" | "int32_t" | "uint32_t" | "bool" => Some(field.int("") as f64),
+        _ => None,
+    }
+}
+
+fn resolve_constraint_prop(con: Value<'_>, rest: &[PathSegment]) -> Option<f64> {
+    match rest {
+        [PathSegment::Member(name)] => match name.as_str() {
+            "influence" => Some(f64::from(con.float("enforce"))),
+            "mute" => Some(if con.int("flag") & CONSTRAINT_OFF != 0 {
+                1.0
+            } else {
+                0.0
+            }),
+            "enabled" => Some(if con.int("flag") & CONSTRAINT_OFF == 0 {
+                1.0
+            } else {
+                0.0
+            }),
+            other => con
+                .follow("data")
+                .and_then(|d| read_sdna_scalar(d, other, 0))
+                .or_else(|| read_sdna_scalar(con, other, 0)),
+        },
+        [PathSegment::Member(name), last] => {
+            let idx = match last {
+                PathSegment::Index(i) => usize::try_from(*i).ok()?,
+                PathSegment::Member(m) => member_index(m, 4)?,
+                _ => return None,
+            };
+            con.follow("data")
+                .and_then(|d| read_sdna_scalar(d, name, idx))
+                .or_else(|| read_sdna_scalar(con, name, idx))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_modifier_prop(md: Value<'_>, rest: &[PathSegment]) -> Option<f64> {
+    match rest {
+        [PathSegment::Key(key)] => {
+            let group = md
+                .follow("settings.properties")
+                .or_else(|| md.follow("settings_legacy.properties"))
+                .or_else(|| md.follow("properties"))?;
+            let child = find_group_child(group, key)?;
+            property_number(child)
+        }
+        [PathSegment::Key(key), PathSegment::Index(i)] => {
+            let idx = usize::try_from(*i).ok()?;
+            let group = md
+                .follow("settings.properties")
+                .or_else(|| md.follow("settings_legacy.properties"))
+                .or_else(|| md.follow("properties"))?;
+            let child = find_group_child(group, key)?;
+            match resolve_array_member(child, idx).ok()? {
+                PropValue::Number(v) => Some(v),
+                PropValue::NonNumeric => Some(0.0),
+            }
+        }
+        [PathSegment::Member(name)] => {
+            let mode = if md.field("modifier.mode").is_some() {
+                md.int("modifier.mode")
+            } else {
+                md.int("mode")
+            };
+            match name.as_str() {
+                "show_viewport" => {
+                    return Some(if mode & MODIFIER_MODE_REALTIME != 0 {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                }
+                "show_render" => {
+                    return Some(if mode & MODIFIER_MODE_RENDER != 0 {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                }
+                "show_in_editmode" => {
+                    return Some(if mode & MODIFIER_MODE_EDITMODE != 0 {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                }
+                _ => {}
+            }
+            let alias = match name.as_str() {
+                "render_levels" => "renderLevels",
+                "thickness"
+                    if md.field("offset").is_some() && md.ty() == "SolidifyModifierData" =>
+                {
+                    "offset"
+                }
+                "offset" if md.ty() == "SolidifyModifierData" => "offset_fac",
+                "width" if md.ty() == "BevelModifierData" => "value",
+                "segments" if md.ty() == "BevelModifierData" => "res",
+                "angle_limit" if md.ty() == "BevelModifierData" => "bevel_angle",
+                "ratio" if md.ty() == "DecimateModifierData" => "percent",
+                "mid_level" if md.ty() == "DisplaceModifierData" => "midlevel",
+                other => other,
+            };
+            read_sdna_scalar(md, alias, 0).or_else(|| read_sdna_scalar(md, name, 0))
+        }
+        [PathSegment::Member(name), last] => {
+            let idx = match last {
+                PathSegment::Index(i) => usize::try_from(*i).ok()?,
+                PathSegment::Member(m) => member_index(m, 4)?,
+                _ => return None,
+            };
+            read_sdna_scalar(md, name, idx)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_key_block_prop(
+    key: Value<'_>,
+    selector: &PathSegment,
+    rest: &[PathSegment],
+) -> Option<f64> {
+    let blocks = list_values(key, "block").ok()?;
+    let kb = match selector {
+        PathSegment::Key(name) => blocks.into_iter().find(|b| b.string("name") == name)?,
+        PathSegment::Index(i) => blocks.into_iter().nth(usize::try_from(*i).ok()?)?,
+        _ => return None,
+    };
+    match rest {
+        [PathSegment::Member(name)] => match name.as_str() {
+            "value" => Some(f64::from(kb.float("curval"))),
+            "slider_min" => Some(f64::from(kb.float("slidermin"))),
+            "slider_max" => Some(f64::from(kb.float("slidermax"))),
+            "mute" => Some(if kb.int("flag") & KEYBLOCK_MUTE != 0 {
+                1.0
+            } else {
+                0.0
+            }),
+            other => read_sdna_scalar(kb, other, 0),
+        },
+        _ => None,
+    }
+}
+
+fn resolve_view_layer_prop(vl: Value<'_>, path: &str) -> Option<f64> {
+    let segments = parse_rna_path(path)?;
+    match segments.as_slice() {
+        [PathSegment::Key(key)] => {
+            let group = vl.follow("id_properties")?;
+            let child = find_group_child(group, key)?;
+            property_number(child)
+        }
+        [PathSegment::Member(name)] => match name.as_str() {
+            "use" => Some(if vl.int("flag") & VIEW_LAYER_RENDER != 0 {
+                1.0
+            } else {
+                0.0
+            }),
+            "samples" => read_sdna_scalar(vl, "samples", 0),
+            "pass_alpha_threshold" => read_sdna_scalar(vl, "passalpha", 0)
+                .or_else(|| read_sdna_scalar(vl, "pass_alpha_threshold", 0)),
+            other => read_sdna_scalar(vl, other, 0),
+        },
+        _ => None,
+    }
+}
+
+fn active_scene_of<'a>(file: &'a ba_blend::Blend<'a>) -> Option<Value<'a>> {
+    file.ids("GLOB")
+        .next()
+        .and_then(|g| g.follow("curscene"))
+        .filter(|s| s.ty() == "Scene")
+        .or_else(|| file.ids("SC").next())
+}
+
+fn active_view_layer_of<'a>(
+    file: &'a ba_blend::Blend<'a>,
+    scene: Value<'a>,
+) -> Option<Value<'a>> {
+    let layers = list_values(scene, "view_layers").ok()?;
+    if let Some(wm) = file.ids("WM").next()
+        && let Ok(windows) = list_values(wm, "windows")
+    {
+        for win in windows {
+            let name = win.string("view_layer_name");
+            if !name.is_empty()
+                && let Some(vl) = layers.iter().find(|l| l.string("name") == name)
+            {
+                return Some(*vl);
+            }
+        }
+    }
+    layers.into_iter().next()
+}
+
+fn resolve_static_rna(id: Value<'_>, path: &str) -> Option<f64> {
+    let segments = parse_rna_path(path)?;
+    match segments.as_slice() {
+        [PathSegment::Member(m), sel, rest @ ..] if m == "key_blocks" && id.ty() == "Key" => {
+            return resolve_key_block_prop(id, sel, rest);
+        }
+        [PathSegment::Member(m), PathSegment::Key(name), rest @ ..]
+            if m == "modifiers" && id.ty() == "Object" =>
+        {
+            let md = id.list("modifiers").find(|m| {
+                let n = if m.field("modifier.name").is_some() {
+                    m.string("modifier.name")
+                } else {
+                    m.string("name")
+                };
+                n == name
+            })?;
+            return resolve_modifier_prop(md, rest);
+        }
+        [PathSegment::Member(m), PathSegment::Key(name), rest @ ..]
+            if m == "constraints" && id.ty() == "Object" =>
+        {
+            let con = list_values(id, "constraints")
+                .ok()?
+                .into_iter()
+                .find(|c| c.string("name") == name)?;
+            return resolve_constraint_prop(con, rest);
+        }
+        [
+            PathSegment::Member(pose_m),
+            PathSegment::Member(bones_m),
+            PathSegment::Key(bone_name),
+            PathSegment::Member(con_m),
+            PathSegment::Key(con_name),
+            rest @ ..,
+        ] if pose_m == "pose" && bones_m == "bones" && con_m == "constraints" => {
+            let pose = id.follow("pose")?;
+            let chan = list_values(pose, "chanbase")
+                .ok()?
+                .into_iter()
+                .find(|c| c.string("name") == bone_name)?;
+            let con = list_values(chan, "constraints")
+                .ok()?
+                .into_iter()
+                .find(|c| c.string("name") == con_name)?;
+            return resolve_constraint_prop(con, rest);
+        }
+        [
+            PathSegment::Member(pose_m),
+            PathSegment::Member(bones_m),
+            PathSegment::Key(bone_name),
+            PathSegment::Member(field),
+        ] if pose_m == "pose" && bones_m == "bones" => {
+            let pose = id.follow("pose")?;
+            let chan = list_values(pose, "chanbase")
+                .ok()?
+                .into_iter()
+                .find(|c| c.string("name") == bone_name)?;
+            if field == "rotation_mode" {
+                return Some(chan.int("rotmode") as f64);
+            }
+            return read_sdna_scalar(chan, field, 0);
+        }
+        [PathSegment::Member(m), PathSegment::Key(name), ..]
+            if m == "view_layers" && id.ty() == "Scene" =>
+        {
+            let vl = list_values(id, "view_layers")
+                .ok()?
+                .into_iter()
+                .find(|l| l.string("name") == name)?;
+            let after = path.find(']')? + 1;
+            let tail = path[after..].strip_prefix('.').unwrap_or(&path[after..]);
+            return resolve_view_layer_prop(vl, tail);
+        }
+        _ => {}
+    }
+    let (base_path, comp) = split_trailing_component(path);
+    let idx = comp.unwrap_or(0) as usize;
+    match (id.ty(), base_path) {
+        ("Material", "diffuse_color") => {
+            let rgba = [id.float("r"), id.float("g"), id.float("b"), id.float("a")];
+            return rgba.get(idx).copied().map(f64::from);
+        }
+        ("Material", "metallic") if comp.is_none() => return Some(f64::from(id.float("metallic"))),
+        ("Material", "roughness") if comp.is_none() => {
+            return Some(f64::from(id.float("roughness")));
+        }
+        ("Material", "specular_intensity") if comp.is_none() => {
+            return Some(f64::from(id.float("spec")));
+        }
+        ("Material", "pass_index") if comp.is_none() => return Some(id.int("index") as f64),
+        ("World", "color") => {
+            let rgb = [id.float("horr"), id.float("horg"), id.float("horb")];
+            return rgb.get(idx).copied().map(f64::from);
+        }
+        ("Camera", "lens") if comp.is_none() => return Some(f64::from(id.float("lens"))),
+        ("Camera", "ortho_scale") if comp.is_none() => {
+            return Some(f64::from(id.float("ortho_scale")));
+        }
+        ("Camera", "clip_start") if comp.is_none() => return Some(f64::from(id.float("clipsta"))),
+        ("Camera", "clip_end") if comp.is_none() => return Some(f64::from(id.float("clipend"))),
+        ("Camera", "shift_x") if comp.is_none() => return Some(f64::from(id.float("shiftx"))),
+        ("Camera", "shift_y") if comp.is_none() => return Some(f64::from(id.float("shifty"))),
+        ("Camera", "sensor_width") if comp.is_none() => {
+            return Some(f64::from(id.float("sensor_x")));
+        }
+        ("Camera", "sensor_height") if comp.is_none() => {
+            return Some(f64::from(id.float("sensor_y")));
+        }
+        ("Camera", "dof.focus_distance") if comp.is_none() => {
+            return Some(f64::from(id.float("dof.focus_distance")));
+        }
+        ("Camera", "dof.aperture_fstop") if comp.is_none() => {
+            return Some(f64::from(id.float("dof.aperture_fstop")));
+        }
+        ("Lamp", "energy") if comp.is_none() => {
+            let field = if id.field("energy_new").is_some() {
+                "energy_new"
+            } else {
+                "energy"
+            };
+            return Some(f64::from(id.float(field)));
+        }
+        ("Lamp", "color") => {
+            let rgb = [id.float("r"), id.float("g"), id.float("b")];
+            return rgb.get(idx).copied().map(f64::from);
+        }
+        ("Lamp", "shadow_soft_size") if comp.is_none() => {
+            return Some(f64::from(id.float("radius")));
+        }
+        ("Lamp", "spot_size") if comp.is_none() => return Some(f64::from(id.float("spotsize"))),
+        ("Lamp", "spot_blend") if comp.is_none() => return Some(f64::from(id.float("spotblend"))),
+        ("Lamp", "size") if comp.is_none() => return Some(f64::from(id.float("area_size"))),
+        ("Lamp", "size_y") if comp.is_none() => return Some(f64::from(id.float("area_sizey"))),
+        ("Lamp", "angle") if comp.is_none() => return Some(f64::from(id.float("sun_angle"))),
+        ("Object", "delta_location") => {
+            return id.floats::<3>("dloc").get(idx).copied().map(f64::from);
+        }
+        ("Object", "delta_rotation_euler") => {
+            return id.floats::<3>("drot").get(idx).copied().map(f64::from);
+        }
+        ("Object", "delta_rotation_quaternion") => {
+            return id.floats::<4>("dquat").get(idx).copied().map(f64::from);
+        }
+        ("Object", "delta_scale") if id.field("dscale").is_some() => {
+            return id.floats::<3>("dscale").get(idx).copied().map(f64::from);
+        }
+        ("Object", "color") if id.field("color").is_some() => {
+            return id.floats::<4>("color").get(idx).copied().map(f64::from);
+        }
+        ("Object", "hide_viewport") if comp.is_none() => {
+            return Some(if id.int("visibility_flag") & OB_HIDE_VIEWPORT != 0 {
+                1.0
+            } else {
+                0.0
+            });
+        }
+        ("Object", "hide_render") if comp.is_none() => {
+            return Some(if id.int("visibility_flag") & OB_HIDE_RENDER != 0 {
+                1.0
+            } else {
+                0.0
+            });
+        }
+        ("Object", "pass_index") if comp.is_none() => return Some(id.int("index") as f64),
+        ("Object", "rotation_mode") if comp.is_none() => return Some(id.int("rotmode") as f64),
+        ("Scene", "gravity") => {
+            return id
+                .floats::<3>("physics_settings.gravity")
+                .get(idx)
+                .copied()
+                .map(f64::from);
+        }
+        ("Scene", "view_settings.exposure") if comp.is_none() => {
+            return Some(f64::from(id.float("view_settings.exposure")));
+        }
+        ("Scene", "view_settings.gamma") if comp.is_none() => {
+            return Some(f64::from(id.float("view_settings.gamma")));
+        }
+        _ => {}
+    }
+    read_sdna_scalar(id, base_path, idx)
 }
 
 fn field_string(value: Value<'_>, fields: &[&str]) -> String {
@@ -1766,18 +2240,21 @@ fn read_variable(
                 };
                 let fallback = f64::from(target.float("fallback_value"));
                 let use_fallback = target.int("options") & DTAR_OPTION_USE_FALLBACK != 0;
-                if target.int("context_property") == 0 {
-                    let file = owner_val.file();
-                    let active_scene = file
-                        .ids("GLOB")
-                        .next()
-                        .and_then(|g| g.follow("curscene"))
-                        .filter(|s| s.ty() == "Scene")
-                        .or_else(|| file.ids("SC").next());
-                    if let Some(sc) = active_scene {
-                        let path = field_string(target, &["rna_path", "rna_path_ptr"]);
-                        return Ok(resolve_single_prop_at(sc, &path, frame, budget, visited)
-                            .unwrap_or(if use_fallback { fallback } else { 0.0 }));
+                let file = owner_val.file();
+                let path = field_string(target, &["rna_path", "rna_path_ptr"]);
+                if let Some(sc) = active_scene_of(file) {
+                    match target.int("context_property") {
+                        0 => {
+                            return Ok(resolve_single_prop_at(sc, &path, frame, budget, visited)
+                                .unwrap_or(if use_fallback { fallback } else { 0.0 }));
+                        }
+                        1 => {
+                            if let Some(vl) = active_view_layer_of(file, sc) {
+                                return Ok(resolve_view_layer_prop(vl, &path)
+                                    .unwrap_or(if use_fallback { fallback } else { 0.0 }));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 return Ok(if use_fallback { fallback } else { 0.0 });
@@ -1879,1398 +2356,8 @@ fn mode_min_max(vars: &[f64], maximum: bool) -> f32 {
     value
 }
 
-#[cfg(test)]
-fn eval_expression(expr: &Expr, frame: f64, vars: &[f64]) -> f32 {
-    let mut evaluator = Evaluator { frame, vars };
-    match evaluator.eval(expr) {
-        Ok(value) if value.is_finite() => value as f32,
-        _ => 0.0,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Simple expression compiler/evaluator, matching Blender's ExprPyLike subset.
-
-type PResult<T> = std::result::Result<T, &'static str>;
-
-#[derive(Clone, Debug, PartialEq)]
-enum Token {
-    Eof,
-    Number(f64),
-    Ident(String),
-    Text(String),
-    Dot,
-    LBracket,
-    RBracket,
-    FloorDiv,
-    Modulo,
-    Power,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Comma,
-    LParen,
-    RParen,
-    Assign,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    And,
-    Or,
-    Not,
-    If,
-    Else,
-}
-
-struct Lexer<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    extended: bool,
-}
-
-impl<'a> Lexer<'a> {
-    fn new(expression: &'a str, extended: bool) -> Self {
-        Self {
-            bytes: expression.as_bytes(),
-            pos: 0,
-            extended,
-        }
-    }
-
-    fn next(&mut self) -> PResult<Token> {
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'
-            )
-        {
-            self.pos += 1;
-        }
-        if self.pos >= self.bytes.len() {
-            return Ok(Token::Eof);
-        }
-        let byte = self.bytes[self.pos];
-        if byte.is_ascii_digit()
-            || (byte == b'.'
-                && self
-                    .bytes
-                    .get(self.pos + 1)
-                    .is_some_and(|next| next.is_ascii_digit()))
-        {
-            let start = self.pos;
-            let mut is_float = false;
-            while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
-                self.pos += 1;
-            }
-            if self.bytes.get(self.pos) == Some(&b'.') {
-                is_float = true;
-                self.pos += 1;
-                while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-                is_float = true;
-                self.pos += 1;
-                if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if !self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
-                    return Err("invalid number exponent");
-                }
-                while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            let text =
-                std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
-            if !is_float && text.starts_with('0') && text.bytes().any(|b| b != b'0') {
-                return Err("octal literals are not supported");
-            }
-            let value = text.parse::<f64>().unwrap_or(f64::INFINITY);
-            return Ok(Token::Number(value));
-        }
-        if self.pos + 1 < self.bytes.len()
-            && self.bytes[self.pos + 1] == b'='
-            && matches!(byte, b'!' | b'=' | b'<' | b'>')
-        {
-            let next = self.bytes[self.pos + 1];
-            self.pos += 2;
-            return Ok(match (byte, next) {
-                (b'!', b'=') => Token::Ne,
-                (b'=', b'=') => Token::Eq,
-                (b'<', b'=') => Token::Le,
-                (b'>', b'=') => Token::Ge,
-                _ => return Err("invalid operator"),
-            });
-        }
-        if self.extended {
-            let next = self.bytes.get(self.pos + 1);
-            let token = match (byte, next) {
-                (b'*', Some(b'*')) => Some((Token::Power, 2)),
-                (b'/', Some(b'/')) => Some((Token::FloorDiv, 2)),
-                (b'%', _) => Some((Token::Modulo, 1)),
-                (b'=', _) => Some((Token::Assign, 1)),
-                (b'.', _) => Some((Token::Dot, 1)),
-                (b'[', _) => Some((Token::LBracket, 1)),
-                (b']', _) => Some((Token::RBracket, 1)),
-                _ => None,
-            };
-            if let Some((token, width)) = token {
-                self.pos += width;
-                return Ok(token);
-            }
-            if matches!(byte, b'\'' | b'"') {
-                self.pos += 1;
-                let mut bytes = Vec::new();
-                while let Some(&ch) = self.bytes.get(self.pos) {
-                    self.pos += 1;
-                    if ch == byte {
-                        return String::from_utf8(bytes).map(Token::Text).map_err(|_| "invalid UTF-8 literal");
-                    }
-                    if ch == b'\\' {
-                        let next = *self.bytes.get(self.pos).ok_or("unterminated string")?;
-                        self.pos += 1;
-                        bytes.push(match next {
-                            b'n' => b'\n', b'r' => b'\r', b't' => b'\t',
-                            b'\\' | b'\'' | b'"' => next,
-                            _ => return Err("unsupported string escape"),
-                        });
-                    } else if ch == b'\n' || ch == b'\r' {
-                        return Err("unterminated string");
-                    } else { bytes.push(ch); }
-                }
-                return Err("unterminated string");
-            }
-        }
-        match byte {
-            b'+' => {
-                self.pos += 1;
-                Ok(Token::Plus)
-            }
-            b'-' => {
-                self.pos += 1;
-                Ok(Token::Minus)
-            }
-            b'*' => {
-                self.pos += 1;
-                Ok(Token::Star)
-            }
-            b'/' => {
-                self.pos += 1;
-                Ok(Token::Slash)
-            }
-            b'(' => {
-                self.pos += 1;
-                Ok(Token::LParen)
-            }
-            b')' => {
-                self.pos += 1;
-                Ok(Token::RParen)
-            }
-            b',' => {
-                self.pos += 1;
-                Ok(Token::Comma)
-            }
-            b'<' => {
-                self.pos += 1;
-                Ok(Token::Lt)
-            }
-            b'>' => {
-                self.pos += 1;
-                Ok(Token::Gt)
-            }
-            _ if byte.is_ascii_alphabetic() || byte == b'_' => {
-                let start = self.pos;
-                while self
-                    .bytes
-                    .get(self.pos)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                {
-                    self.pos += 1;
-                }
-                let text = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid identifier")?;
-                Ok(match text {
-                    "and" => Token::And,
-                    "or" => Token::Or,
-                    "not" => Token::Not,
-                    "if" => Token::If,
-                    "else" => Token::Else,
-                    _ => Token::Ident(text.to_owned()),
-                })
-            }
-            _ => Err("invalid character"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum BinaryOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    FloorDiv,
-    Modulo,
-    Power,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CmpOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Func {
-    Radians,
-    Degrees,
-    Abs,
-    Floor,
-    Ceil,
-    Trunc,
-    Round,
-    Sin,
-    Cos,
-    Tan,
-    Asin,
-    Acos,
-    Atan,
-    Atan2,
-    Exp,
-    Log,
-    LogBase,
-    Sqrt,
-    Pow,
-    Fmod,
-    Lerp,
-    Clamp,
-    Clamp3,
-    Smoothstep,
-}
-
-impl Func {
-    fn arg_count(self) -> usize {
-        match self {
-            Self::Radians
-            | Self::Degrees
-            | Self::Abs
-            | Self::Floor
-            | Self::Ceil
-            | Self::Trunc
-            | Self::Round
-            | Self::Sin
-            | Self::Cos
-            | Self::Tan
-            | Self::Asin
-            | Self::Acos
-            | Self::Atan
-            | Self::Exp
-            | Self::Log
-            | Self::Sqrt
-            | Self::Clamp => 1,
-            Self::Atan2 | Self::LogBase | Self::Pow | Self::Fmod => 2,
-            Self::Lerp | Self::Clamp3 | Self::Smoothstep => 3,
-        }
-    }
-}
-
-enum Expr {
-    Const(f64),
-    Param(usize),
-    Neg(Box<Expr>),
-    Binary(BinaryOp, Box<Expr>, Box<Expr>),
-    Compare(Vec<CmpOp>, Vec<Expr>),
-    Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Cond {
-        condition: Box<Expr>,
-        then_expr: Box<Expr>,
-        else_expr: Box<Expr>,
-    },
-    Func(Func, Vec<Expr>),
-    Min(Vec<Expr>),
-    Max(Vec<Expr>),
-    Text(String),
-    Sequence(Vec<Expr>),
-    Index(Box<Expr>, Box<Expr>),
-    Extended(String, Vec<Expr>),
-}
-
-fn compile_expression<'a>(expression: &'a str, names: &'a [String]) -> PResult<Expr> {
-    if expression.len() > MAX_EXPRESSION_BYTES {
-        return Err("expression exceeds length limit");
-    }
-    parse_expression(expression, names, false, None)
-}
-
-/// Whether the expression is understood without executing Python or user code.
 pub fn supports_expression(expression: &str, names: &[String], self_owner: Option<Value<'_>>) -> bool {
-    expression.is_empty() || compile_expression(expression, names).is_ok()
-        || compile_extended(expression, names, self_owner).is_ok()
-}
-
-fn compile_extended<'a>(expression: &'a str, names: &'a [String], owner: Option<Value<'a>>) -> PResult<Expr> {
-    parse_expression(expression, names, true, owner)
-}
-
-fn parse_expression<'a>(expression: &'a str, names: &'a [String], extended: bool, owner: Option<Value<'a>>) -> PResult<Expr> {
-    if expression.len() > MAX_EXPRESSION_BYTES {
-        return Err("expression exceeds length limit");
-    }
-    let mut parser = Parser::new(expression, names, extended, owner)?;
-    let expr = parser.parse_expr()?;
-    if !matches!(&parser.token, Token::Eof) {
-        return Err("unexpected trailing tokens");
-    }
-    Ok(expr)
-}
-
-struct Parser<'a> {
-    lexer: Lexer<'a>,
-    token: Token,
-    names: &'a [String],
-    owner: Option<Value<'a>>,
-}
-
-impl<'a> Parser<'a> {
-    fn new(expression: &'a str, names: &'a [String], extended: bool, owner: Option<Value<'a>>) -> PResult<Self> {
-        let mut lexer = Lexer::new(expression, extended);
-        let token = lexer.next()?;
-        Ok(Self {
-            lexer,
-            token,
-            names,
-            owner,
-        })
-    }
-
-    fn advance(&mut self) -> PResult<()> {
-        self.token = self.lexer.next()?;
-        Ok(())
-    }
-
-    fn enter(&mut self) -> PResult<()> {
-        Ok(())
-    }
-
-    fn leave(&mut self) {}
-
-    fn node(&mut self, expr: Expr) -> PResult<Expr> {
-        Ok(expr)
-    }
-
-    fn parse_expr(&mut self) -> PResult<Expr> {
-        self.enter()?;
-        let result = self.parse_expr_inner();
-        self.leave();
-        result
-    }
-
-    fn parse_expr_inner(&mut self) -> PResult<Expr> {
-        let body = self.parse_or()?;
-        if matches!(&self.token, Token::If) {
-            self.advance()?;
-            let condition = self.parse_or()?;
-            if !matches!(&self.token, Token::Else) {
-                return Err("expected else");
-            }
-            self.advance()?;
-            let else_expr = self.parse_expr()?;
-            return self.node(Expr::Cond {
-                condition: Box::new(condition),
-                then_expr: Box::new(body),
-                else_expr: Box::new(else_expr),
-            });
-        }
-        Ok(body)
-    }
-
-    fn parse_or(&mut self) -> PResult<Expr> {
-        self.enter()?;
-        let result = self.parse_or_inner();
-        self.leave();
-        result
-    }
-
-    fn parse_or_inner(&mut self) -> PResult<Expr> {
-        let left = self.parse_and()?;
-        if matches!(&self.token, Token::Or) {
-            self.advance()?;
-            let right = self.parse_or()?;
-            return self.node(Expr::Or(Box::new(left), Box::new(right)));
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> PResult<Expr> {
-        self.enter()?;
-        let result = self.parse_and_inner();
-        self.leave();
-        result
-    }
-
-    fn parse_and_inner(&mut self) -> PResult<Expr> {
-        let left = self.parse_not()?;
-        if matches!(&self.token, Token::And) {
-            self.advance()?;
-            let right = self.parse_and()?;
-            return self.node(Expr::And(Box::new(left), Box::new(right)));
-        }
-        Ok(left)
-    }
-
-    fn parse_not(&mut self) -> PResult<Expr> {
-        self.enter()?;
-        let result = self.parse_not_inner();
-        self.leave();
-        result
-    }
-
-    fn parse_not_inner(&mut self) -> PResult<Expr> {
-        if matches!(&self.token, Token::Not) {
-            self.advance()?;
-            let inner = self.parse_not()?;
-            return self.node(Expr::Not(Box::new(inner)));
-        }
-        self.parse_cmp()
-    }
-
-    fn cmp_op(&self) -> Option<CmpOp> {
-        match &self.token {
-            Token::Eq => Some(CmpOp::Eq),
-            Token::Ne => Some(CmpOp::Ne),
-            Token::Lt => Some(CmpOp::Lt),
-            Token::Le => Some(CmpOp::Le),
-            Token::Gt => Some(CmpOp::Gt),
-            Token::Ge => Some(CmpOp::Ge),
-            _ => None,
-        }
-    }
-
-    fn parse_cmp(&mut self) -> PResult<Expr> {
-        let first = self.parse_add()?;
-        let Some(op) = self.cmp_op() else {
-            return Ok(first);
-        };
-        self.advance()?;
-        let mut operands = vec![first, self.parse_add()?];
-        let mut ops = vec![op];
-        while let Some(next_op) = self.cmp_op() {
-            self.advance()?;
-            ops.push(next_op);
-            operands.push(self.parse_add()?);
-        }
-        self.node(Expr::Compare(ops, operands))
-    }
-
-    fn parse_add(&mut self) -> PResult<Expr> {
-        let mut left = self.parse_mul()?;
-        loop {
-            let op = match &self.token {
-                Token::Plus => BinaryOp::Add,
-                Token::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_mul()?;
-            left = self.node(Expr::Binary(op, Box::new(left), Box::new(right)))?;
-        }
-        Ok(left)
-    }
-
-    fn parse_mul(&mut self) -> PResult<Expr> {
-        let mut left = self.parse_unary()?;
-        loop {
-            let op = match &self.token {
-                Token::Star => BinaryOp::Mul,
-                Token::Slash => BinaryOp::Div,
-                Token::FloorDiv => BinaryOp::FloorDiv,
-                Token::Modulo => BinaryOp::Modulo,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_unary()?;
-            left = self.node(Expr::Binary(op, Box::new(left), Box::new(right)))?;
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self) -> PResult<Expr> {
-        self.enter()?;
-        let result = self.parse_unary_inner();
-        self.leave();
-        result
-    }
-
-    fn parse_unary_inner(&mut self) -> PResult<Expr> {
-        match self.token.clone() {
-            Token::Plus => {
-                self.advance()?;
-                self.parse_unary()
-            }
-            Token::Minus => {
-                self.advance()?;
-                let inner = self.parse_unary()?;
-                self.node(Expr::Neg(Box::new(inner)))
-            }
-            _ => self.parse_power(),
-        }
-    }
-
-    fn parse_power(&mut self) -> PResult<Expr> {
-        let mut left = self.parse_atom()?;
-        while self.token == Token::LBracket {
-            self.advance()?;
-            let index = self.parse_expr()?;
-            if self.token != Token::RBracket { return Err("expected closing bracket"); }
-            self.advance()?;
-            left = Expr::Index(Box::new(left), Box::new(index));
-        }
-        if self.token == Token::Power {
-            self.advance()?;
-            let right = self.parse_unary()?;
-            left = Expr::Binary(BinaryOp::Power, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_atom(&mut self) -> PResult<Expr> {
-        match self.token.clone() {
-            Token::LParen => {
-                self.advance()?;
-                if self.lexer.extended && self.token == Token::RParen {
-                    self.advance()?;
-                    return Ok(Expr::Sequence(Vec::new()));
-                }
-                let inner = self.parse_expr()?;
-                if self.lexer.extended && self.token == Token::Comma {
-                    self.advance()?;
-                    let mut tuple = vec![inner];
-                    tuple.extend(self.parse_items(Token::RParen)?);
-                    return Ok(Expr::Sequence(tuple));
-                }
-                if self.token != Token::RParen { return Err("expected closing parenthesis"); }
-                self.advance()?;
-                Ok(inner)
-            }
-            Token::LBracket => {
-                self.advance()?;
-                Ok(Expr::Sequence(self.parse_items(Token::RBracket)?))
-            }
-            Token::Text(value) => {
-                self.advance()?;
-                Ok(Expr::Text(value))
-            }
-            Token::Number(value) => {
-                self.advance()?;
-                self.node(Expr::Const(value))
-            }
-            Token::Ident(name) => {
-                if let Some(index) = self.names.iter().rposition(|item| item == &name) {
-                    self.advance()?;
-                    return self.node(Expr::Param(index));
-                }
-                match name.as_str() {
-                    "pi" => {
-                        self.advance()?;
-                        self.node(Expr::Const(std::f64::consts::PI))
-                    }
-                    "True" => {
-                        self.advance()?;
-                        self.node(Expr::Const(1.0))
-                    }
-                    "False" => {
-                        self.advance()?;
-                        self.node(Expr::Const(0.0))
-                    }
-                    "self" if self.lexer.extended => self.parse_self(),
-                    "noise" if self.lexer.extended => {
-                        self.advance()?;
-                        if self.token != Token::Dot { return Err("expected noise.noise"); }
-                        self.advance()?;
-                        if self.token != Token::Ident("noise".to_owned()) { return Err("unsupported noise function"); }
-                        let args = self.parse_call_args("noise.noise")?;
-                        self.make_function("noise.noise", args)
-                    }
-                    "e" | "tau" | "inf" | "nan" if self.lexer.extended => {
-                        self.advance()?;
-                        Ok(Expr::Const(match name.as_str() {
-                            "e" => std::f64::consts::E, "tau" => std::f64::consts::TAU,
-                            "inf" => f64::INFINITY, _ => f64::NAN,
-                        }))
-                    }
-                    _ => {
-                        let args = self.parse_call_args(&name)?;
-                        self.make_function(&name, args)
-                    }
-                }
-            }
-            _ => Err("expected expression"),
-        }
-    }
-
-    fn parse_self(&mut self) -> PResult<Expr> {
-        let owner = self.owner.ok_or("self requires use_self on the driver")?;
-        self.advance()?;
-        if self.token == Token::LBracket {
-            self.advance()?;
-            let Token::Text(key) = self.token.clone() else { return Err("self key must be a literal string"); };
-            self.advance()?;
-            if self.token != Token::RBracket { return Err("expected closing bracket"); }
-            self.advance()?;
-            let group = owner.follow("id.properties").or_else(|| owner.follow("properties")).ok_or("unknown self property")?;
-            let property = find_group_child(group, &key).ok_or("unknown self property")?;
-            if let Some(n) = property_number(property) { return Ok(Expr::Const(n)); }
-            if prop_type(property) == IDP_ARRAY {
-                let count = array_len(property).map_err(|_| "invalid self property array")?;
-                if count > 4096 { return Err("self property array exceeds limit"); }
-                let mut items = Vec::with_capacity(count);
-                for index in 0..count {
-                    let n = scalar_array_element(property, index).ok().flatten().ok_or("unsupported self property array")?;
-                    items.push(Expr::Const(n));
-                }
-                return Ok(Expr::Sequence(items));
-            }
-            return Err("unsupported self property");
-        }
-        if self.token != Token::Dot { return Err("expected self property"); }
-        self.advance()?;
-        let Token::Ident(field) = self.token.clone() else { return Err("expected self property"); };
-        self.advance()?;
-        // Whitelist typed RNA reads; never traverse Python attributes or call user code.
-        let width = match field.as_str() {
-            "location" | "rotation_euler" | "scale" if owner.ty() == "Object" => 3,
-            "rotation_quaternion" | "rotation_axis_angle" if owner.ty() == "Object" => 4,
-            "name" => return Ok(Expr::Text(owner.id_name().to_owned())),
-            _ => return Err("unsupported self RNA property"),
-        };
-        if self.token == Token::Dot {
-            self.advance()?;
-            let Token::Ident(axis) = self.token.clone() else { return Err("expected vector component"); };
-            self.advance()?;
-            let (n, _) = resolve_builtin_rna(owner, &format!("{field}.{axis}")).ok_or("unknown self vector component")?;
-            return Ok(Expr::Const(n));
-        }
-        let mut items = Vec::with_capacity(width);
-        for index in 0..width {
-            let (n, _) = resolve_builtin_rna(owner, &format!("{field}[{index}]")).ok_or("unknown self vector component")?;
-            items.push(Expr::Const(n));
-        }
-        Ok(Expr::Sequence(items))
-    }
-
-    fn parse_items(&mut self, end: Token) -> PResult<Vec<Expr>> {
-        let mut items = Vec::new();
-        while self.token != end {
-            items.push(self.parse_expr()?);
-            if self.token == end { break; }
-            if self.token != Token::Comma { return Err("expected comma"); }
-            self.advance()?;
-        }
-        self.advance()?;
-        Ok(items)
-    }
-
-    fn parse_call_args(&mut self, name: &str) -> PResult<Vec<Expr>> {
-        self.advance()?;
-        if !matches!(&self.token, Token::LParen) {
-            return Err(if matches!(self.token, Token::Dot | Token::LBracket) {
-                "unsupported driver expression"
-            } else {
-                "unknown driver variable"
-            });
-        }
-        self.advance()?;
-        if self.lexer.extended {
-            let (positional_limit, keywords): (usize, &[(&str, usize, f64)]) = match name {
-                "isclose" => (2, &[("rel_tol", 2, 1e-9), ("abs_tol", 3, 0.)]),
-                "nextafter" => (2, &[("steps", 2, 1.)]),
-                "prod" => (1, &[("start", 1, 1.)]),
-                "sum" => (2, &[("start", 1, 0.)]),
-                "int" => (2, &[("base", 1, 10.)]),
-                "round" => (2, &[("number", 0, 0.), ("ndigits", 1, 0.)]),
-                // The second noise argument is a basis string, not a number.
-                "noise.noise" => (2, &[("noise_basis", 1, 0.)]),
-                _ => return self.parse_items(Token::RParen),
-            };
-            let mut args = Vec::<Option<Expr>>::new();
-            let mut saw_keyword = false;
-            while self.token != Token::RParen {
-                let next = self.lexer.bytes[self.lexer.pos..].iter().copied().skip_while(u8::is_ascii_whitespace);
-                let mut next = next.peekable();
-                let assignment = next.next() == Some(b'=') && next.peek() != Some(&b'=');
-                let index = if let Token::Ident(key) = &self.token && assignment {
-                    let index = keywords.iter().find(|(k, _, _)| *k == key)
-                        .map(|(_, i, _)| *i).ok_or("unsupported keyword argument")?;
-                    saw_keyword = true;
-                    self.advance()?;
-                    if self.token != Token::Assign { return Err("expected keyword assignment"); }
-                    self.advance()?;
-                    index
-                } else {
-                    if saw_keyword || args.len() >= positional_limit { return Err("invalid positional argument"); }
-                    args.len()
-                };
-                if index >= args.len() { args.resize_with(index + 1, || None); }
-                if args[index].is_some() { return Err("duplicate argument"); }
-                args[index] = Some(self.parse_expr()?);
-                if self.token == Token::RParen { break; }
-                if self.token != Token::Comma { return Err("expected comma"); }
-                self.advance()?;
-            }
-            self.advance()?;
-            return args.into_iter().enumerate().map(|(i, arg)| {
-                arg.or_else(|| keywords.iter().find(|(_, j, _)| *j == i && i >= 2)
-                    .map(|(_, _, default)| Expr::Const(*default))).ok_or("missing positional argument")
-            }).collect();
-        }
-        let mut args = Vec::new();
-        loop {
-            let arg = self.parse_expr()?;
-            args.push(arg);
-            match &self.token {
-                Token::Comma => {
-                    self.advance()?;
-                }
-                Token::RParen => {
-                    self.advance()?;
-                    return Ok(args);
-                }
-                _ => return Err("invalid function argument list"),
-            }
-        }
-    }
-
-    fn make_function(&mut self, name: &str, args: Vec<Expr>) -> PResult<Expr> {
-        let count = args.len();
-        if self.lexer.extended && extended_arity(name, count) {
-            return Ok(Expr::Extended(name.to_owned(), args));
-        }
-        if name == "min" && count > 0 {
-            return self.node(Expr::Min(args));
-        }
-        if name == "max" && count > 0 {
-            return self.node(Expr::Max(args));
-        }
-        let func = match (name, count) {
-            ("radians", 1) => Func::Radians,
-            ("degrees", 1) => Func::Degrees,
-            ("abs", 1) | ("fabs", 1) => Func::Abs,
-            ("floor", 1) => Func::Floor,
-            ("ceil", 1) => Func::Ceil,
-            ("trunc", 1) | ("int", 1) => Func::Trunc,
-            ("round", 1) => Func::Round,
-            ("sin", 1) => Func::Sin,
-            ("cos", 1) => Func::Cos,
-            ("tan", 1) => Func::Tan,
-            ("asin", 1) => Func::Asin,
-            ("acos", 1) => Func::Acos,
-            ("atan", 1) => Func::Atan,
-            ("atan2", 2) => Func::Atan2,
-            ("exp", 1) => Func::Exp,
-            ("log", 1) => Func::Log,
-            ("log", 2) => Func::LogBase,
-            ("sqrt", 1) => Func::Sqrt,
-            ("pow", 2) => Func::Pow,
-            ("fmod", 2) => Func::Fmod,
-            ("lerp", 3) => Func::Lerp,
-            ("clamp", 1) => Func::Clamp,
-            ("clamp", 3) => Func::Clamp3,
-            ("smoothstep", 3) => Func::Smoothstep,
-            _ => return Err("unknown function or wrong argument count"),
-        };
-        self.node(Expr::Func(func, args))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvalError {
-    Math,
-    Limit,
-}
-
-struct Evaluator<'a> {
-    frame: f64,
-    vars: &'a [f64],
-}
-
-impl<'a> Evaluator<'a> {
-    fn eval(&mut self, expr: &Expr) -> Result<f64, EvalError> {
-        self.value(expr)?.number()
-    }
-
-    fn value<'e>(&mut self, expr: &'e Expr) -> Result<Scalar<'e>, EvalError> {
-        use Scalar::{Number, Sequence, Text};
-        let n = match expr {
-            Expr::Const(value) => Ok(*value),
-            Expr::Text(s) => return Ok(Text(std::borrow::Cow::Borrowed(s))),
-            Expr::Sequence(items) => {
-                return items.iter().map(|item| self.value(item)).collect::<Result<_, _>>().map(Sequence);
-            }
-            Expr::Index(base, index) => {
-                let index = exact_integer(self.eval(index)?)?;
-                return match self.value(base)? {
-                    Sequence(items) => {
-                        let index = sequence_index(index, items.len())?;
-                        items.into_iter().nth(index).ok_or(EvalError::Math)
-                    }
-                    Text(s) => {
-                        let index = sequence_index(index, s.chars().count())?;
-                        let ch = s.chars().nth(index).ok_or(EvalError::Math)?;
-                        Ok(Text(std::borrow::Cow::Owned(ch.to_string())))
-                    }
-                    _ => Err(EvalError::Math),
-                };
-            }
-            Expr::Extended(name, args) => return self.call_extended(name, args),
-            Expr::Param(index) => Ok(if *index == 0 {
-                self.frame
-            } else {
-                self.vars.get(*index - 1).copied().unwrap_or(0.0)
-            }),
-            Expr::Neg(inner) => {
-                let value = self.eval(inner)?;
-                neg(value)
-            }
-            Expr::Binary(op, left, right) => {
-                let a = self.eval(left)?;
-                let b = self.eval(right)?;
-                match op {
-                    BinaryOp::Add => add(a, b),
-                    BinaryOp::Sub => sub(a, b),
-                    BinaryOp::Mul => mul(a, b),
-                    BinaryOp::Div => div(a, b),
-                    BinaryOp::FloorDiv => div(a, b).map(f64::floor),
-                    BinaryOp::Modulo => {
-                        let rem = fmod_op(a, b)?;
-                        Ok(if rem == 0.0 { 0.0_f64.copysign(b) }
-                        else if rem.is_sign_negative() != b.is_sign_negative() { rem + b }
-                        else { rem })
-                    }
-                    BinaryOp::Power => eval_func(Func::Pow, &[a, b]),
-                }
-            }
-            Expr::Compare(ops, operands) => {
-                let mut iter = operands.iter();
-                let first = iter.next().ok_or(EvalError::Limit)?;
-                let mut left = self.value(first)?;
-                for (op, operand) in ops.iter().zip(iter) {
-                    let right = self.value(operand)?;
-                    let ok = match op {
-                        CmpOp::Eq => left == right,
-                        CmpOp::Ne => left != right,
-                        CmpOp::Lt => left.compare(&right)?.is_some_and(|c| c.is_lt()),
-                        CmpOp::Le => left.compare(&right)?.is_some_and(|c| c.is_le()),
-                        CmpOp::Gt => left.compare(&right)?.is_some_and(|c| c.is_gt()),
-                        CmpOp::Ge => left.compare(&right)?.is_some_and(|c| c.is_ge()),
-                    };
-                    if !ok {
-                        return Ok(Number(0.0));
-                    }
-                    left = right;
-                }
-                Ok(1.0)
-            }
-            Expr::Not(inner) => Ok(f64::from(!self.value(inner)?.truth())),
-            Expr::And(left, right) => {
-                let value = self.value(left)?;
-                return if value.truth() { self.value(right) } else { Ok(value) };
-            }
-            Expr::Or(left, right) => {
-                let value = self.value(left)?;
-                return if value.truth() { Ok(value) } else { self.value(right) };
-            }
-            Expr::Cond {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                return if self.value(condition)?.truth() {
-                    self.value(then_expr)
-                } else {
-                    self.value(else_expr)
-                };
-            }
-            Expr::Min(args) => {
-                let mut iter = args.iter();
-                let first = iter.next().ok_or(EvalError::Limit)?;
-                let mut value = self.eval(first)?;
-                for arg in iter {
-                    let next = self.eval(arg)?;
-                    if value > next {
-                        value = next;
-                    }
-                }
-                Ok(value)
-            }
-            Expr::Max(args) => {
-                let mut iter = args.iter();
-                let first = iter.next().ok_or(EvalError::Limit)?;
-                let mut value = self.eval(first)?;
-                for arg in iter {
-                    let next = self.eval(arg)?;
-                    if value < next {
-                        value = next;
-                    }
-                }
-                Ok(value)
-            }
-            Expr::Func(func, args) => {
-                if args.len() != func.arg_count() {
-                    return Err(EvalError::Limit);
-                }
-                let mut values = [0.0f64; 3];
-                for (index, arg) in args.iter().enumerate() {
-                    values[index] = self.eval(arg)?;
-                }
-                eval_func(*func, &values)
-            }
-        }?;
-        Ok(Number(n))
-    }
-
-    fn call_extended<'e>(&mut self, name: &str, args: &'e [Expr]) -> Result<Scalar<'e>, EvalError> {
-        let values = args.iter().map(|arg| self.value(arg)).collect::<Result<Vec<_>, _>>()?;
-        extended_call(name, values)
-    }
-}
-
-#[derive(PartialEq)]
-enum Scalar<'a> {
-    Number(f64),
-    Text(std::borrow::Cow<'a, str>),
-    Sequence(Vec<Scalar<'a>>),
-}
-
-impl Scalar<'_> {
-    fn number(&self) -> Result<f64, EvalError> {
-        match self { Self::Number(n) => Ok(*n), _ => Err(EvalError::Math) }
-    }
-
-    fn truth(&self) -> bool {
-        match self {
-            Self::Number(n) => *n != 0.0,
-            Self::Text(s) => !s.is_empty(),
-            Self::Sequence(s) => !s.is_empty(),
-        }
-    }
-
-    fn items(&self) -> Result<&[Self], EvalError> {
-        match self { Self::Sequence(s) => Ok(s), _ => Err(EvalError::Math) }
-    }
-
-    fn compare(&self, other: &Self) -> Result<Option<std::cmp::Ordering>, EvalError> {
-        use std::cmp::Ordering;
-        Ok(match (self, other) {
-            (Self::Number(a), Self::Number(b)) => a.partial_cmp(b),
-            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
-            (Self::Sequence(a), Self::Sequence(b)) => {
-                for (x, y) in a.iter().zip(b) {
-                    if *x == *y { continue; }
-                    match x.compare(y)? {
-                        Some(Ordering::Equal) => (),
-                        c => return Ok(c),
-                    }
-                }
-                Some(a.len().cmp(&b.len()))
-            }
-            _ => return Err(EvalError::Math),
-        })
-    }
-}
-
-fn exact_integer(n: f64) -> Result<i64, EvalError> {
-    if n.fract() == 0.0 && n >= i64::MIN as f64 && n < -(i64::MIN as f64) {
-        Ok(n as i64)
-    } else {
-        Err(EvalError::Math)
-    }
-}
-
-fn sequence_index(index: i64, len: usize) -> Result<usize, EvalError> {
-    let i = if index < 0 { len as i64 + index } else { index };
-    usize::try_from(i).ok().filter(|&i| i < len).ok_or(EvalError::Math)
-}
-
-fn extended_arity(name: &str, argc: usize) -> bool {
-    match name {
-        "bool" | "float" => argc <= 1,
-        "int" => argc <= 2,
-        "noise.noise" => (1..=2).contains(&argc),
-        "isclose" => (2..=4).contains(&argc),
-        "nextafter" => (2..=3).contains(&argc),
-        "round" | "sum" | "prod" | "perm" => (1..=2).contains(&argc),
-        "min" | "max" => argc > 0,
-        "hypot" | "gcd" | "lcm" => true,
-        "acosh" | "asinh" | "atanh" | "cbrt" | "cosh" | "erf" | "erfc" | "exp2" |
-        "expm1" | "factorial" | "frexp" | "fsum" | "gamma" | "isfinite" | "isinf" |
-        "isnan" | "isnormal" | "issubnormal" | "isqrt" | "len" | "lgamma" | "log10" |
-        "log1p" | "log2" | "modf" | "sinh" | "signbit" | "tanh" | "ulp" => argc == 1,
-        "comb" | "copysign" | "dist" | "fmax" | "fmin" | "ldexp" |
-        "remainder" | "sumprod" => argc == 2,
-        "fma" => argc == 3,
-        _ => false,
-    }
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 { (a, b) = (b, a % b); }
-    a
-}
-
-fn compensated_sum(terms: impl Iterator<Item = Result<f64, EvalError>>) -> Result<f64, EvalError> {
-    let mut partials: Vec<f64> = Vec::new();
-    for term in terms {
-        let mut high = term?;
-        let mut used = 0;
-        for index in 0..partials.len() {
-            let mut low = partials[index];
-            if high.abs() < low.abs() { std::mem::swap(&mut high, &mut low); }
-            let joined = high + low;
-            let delta = low - (joined - high);
-            if delta != 0.0 {
-                partials[used] = delta;
-                used += 1;
-            }
-            high = joined;
-        }
-        partials.truncate(used);
-        partials.push(high);
-    }
-    Ok(partials.iter().rev().sum())
-}
-
-fn parse_int(text: &str, base: i64) -> Result<f64, EvalError> {
-    if base != 0 && !(2..=36).contains(&base) { return Err(EvalError::Math); }
-    let text = text.trim();
-    let (negative, text) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
-    };
-    let prefix = match text.as_bytes().get(..2) {
-        Some(b"0b" | b"0B") => 2,
-        Some(b"0o" | b"0O") => 8,
-        Some(b"0x" | b"0X") => 16,
-        _ => 0,
-    };
-    let prefixed = prefix != 0 && (base == 0 || prefix == base);
-    let digits = if prefixed { text[2..].strip_prefix('_').unwrap_or(&text[2..]) } else { text };
-    let radix = if prefixed { prefix } else if base == 0 { 10 } else { base };
-    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
-        return Err(EvalError::Math);
-    }
-    let mut value = 0.0f64;
-    for ch in digits.chars().filter(|&ch| ch != '_') {
-        let digit = ch.to_digit(radix as u32).ok_or(EvalError::Math)?;
-        value = value.mul_add(radix as f64, f64::from(digit));
-    }
-    if !value.is_finite() || (base == 0 && !prefixed && digits.starts_with('0') && value != 0.0) {
-        return Err(EvalError::Math);
-    }
-    Ok(if negative { -value } else { value })
-}
-
-fn next_steps(x: f64, y: f64, steps: u64) -> f64 {
-    if steps == 0 { return x; }
-    if steps == 1 || x.is_nan() || y.is_nan() { return libm::nextafter(x, y); }
-    let rank = |f: f64| {
-        let bits = i128::from(f.to_bits() & !(1_u64 << 63));
-        if f.is_sign_negative() { -bits } else { bits }
-    };
-    let (a, b) = (rank(x), rank(y));
-    let distance = a.abs_diff(b);
-    if u128::from(steps) >= distance { return y; }
-    let step = if b < a { -i128::from(steps) } else { i128::from(steps) };
-    let result = a + step;
-    let negative = result < 0 || (result == 0 && x.is_sign_negative());
-    f64::from_bits(result.unsigned_abs() as u64 | (u64::from(negative) << 63))
-}
-
-fn extended_call<'a>(name: &str, mut args: Vec<Scalar<'a>>) -> Result<Scalar<'a>, EvalError> {
-    use Scalar::{Number, Sequence, Text};
-    let n = |i: usize| args.get(i).ok_or(EvalError::Math)?.number();
-    let nat = |i| u64::try_from(exact_integer(n(i)?)?).map_err(|_| EvalError::Math);
-    let pair = |a, b| Ok(Sequence(vec![Number(a), Number(b)]));
-    let num = |i, default| args.get(i).map_or(Ok(default), Scalar::number);
-    let result = match name {
-        "min" | "max" => {
-            if args.len() == 1 { args = match args.pop() {
-                Some(Sequence(items)) => items,
-                _ => return Err(EvalError::Math),
-            }; }
-            let mut items = args.into_iter();
-            let mut best = items.next().ok_or(EvalError::Math)?;
-            for item in items {
-                if item.compare(&best)?.is_some_and(|c| if name == "min" { c.is_lt() } else { c.is_gt() }) {
-                    best = item;
-                }
-            }
-            return Ok(best);
-        }
-        "len" => match &args[0] {
-            Sequence(items) => items.len() as f64,
-            Text(s) => s.chars().count() as f64,
-            _ => return Err(EvalError::Math),
-        },
-        "bool" => f64::from(args.first().is_some_and(Scalar::truth)),
-        "float" | "int" => {
-            let integer = name == "int";
-            let value = match args.first() {
-                Some(Text(s)) if integer => parse_int(s, exact_integer(num(1, 10.)?)?)?,
-                Some(Text(s)) => s.trim().parse::<f64>().map_err(|_| EvalError::Math)?,
-                Some(value) if args.len() == 1 => value.number()?,
-                Some(_) => return Err(EvalError::Math),
-                None => 0.0,
-            };
-            if integer {
-                if !value.is_finite() { return Err(EvalError::Math); }
-                value.trunc()
-            } else { value }
-        }
-        "round" => {
-            let x = n(0)?;
-            let precision = exact_integer(num(1, 0.0)?)?;
-            if precision > 308 { x }
-            else if precision < -308 { 0.0_f64.copysign(x) }
-            else if precision > 0 { format!("{:.*}", precision as usize, x).parse().map_err(|_| EvalError::Math)? }
-            else {
-                let scale = 10.0_f64.powi(-precision as i32);
-                (x / scale).round_ties_even() * scale
-            }
-        }
-        "sum" | "fsum" => {
-            let start = num(1, 0.0)?;
-            compensated_sum(std::iter::once(Ok(start)).chain(args[0].items()?.iter().map(Scalar::number)))?
-        }
-        "prod" => args[0].items()?.iter().try_fold(num(1, 1.0)?, |a, b| mul(a, b.number()?))?,
-        "sumprod" | "dist" => {
-            let (a, b) = (args[0].items()?, args[1].items()?);
-            if a.len() != b.len() { return Err(EvalError::Math); }
-            let mut terms = a.iter().zip(b).map(|(a, b)| {
-                if name == "dist" { sub(a.number()?, b.number()?) } else { mul(a.number()?, b.number()?) }
-            });
-            if name == "dist" { terms.try_fold(0.0_f64, |acc, term| Ok(acc.hypot(term?)))? }
-            else { compensated_sum(terms)? }
-        }
-        "hypot" => args.iter().try_fold(0.0_f64, |a, b| Ok(a.hypot(b.number()?)))?,
-        "noise.noise" => {
-            if args.get(1).is_some_and(|basis| !matches!(basis, Text(s) if s == "PERLIN_ORIGINAL")) {
-                return Err(EvalError::Math);
-            }
-            let [x, y, z] = args[0].items()? else { return Err(EvalError::Math); };
-            let position = [x.number()? as f32, y.number()? as f32, z.number()? as f32];
-            if !position.iter().all(|n| n.is_finite() && *n < 2.0e9 && *n > -9999.0) {
-                return Err(EvalError::Math);
-            }
-            let raw = ba_blend::noise::perlin_original(position);
-            f64::from(2.0 * (0.5 + 0.5 * raw) - 1.0)
-        }
-        "gcd" | "lcm" => {
-            let mut a = u64::from(name == "lcm");
-            for item in &args {
-                let b = exact_integer(item.number()?)?.unsigned_abs();
-                let d = gcd(a, b);
-                a = if name == "gcd" { d } else if d == 0 { 0 } else {
-                    (a / d).checked_mul(b).ok_or(EvalError::Limit)?
-                };
-            }
-            a as f64
-        }
-        "factorial" | "comb" | "perm" => {
-            let n = nat(0)?;
-            let mut k = if args.len() == 1 { n } else { nat(1)? };
-            if k > n { return Ok(Number(0.0)); }
-            if name == "comb" { k = k.min(n - k); }
-            if k > 1024 { return Err(EvalError::Limit); }
-            let mut product = 1.0_f64;
-            for index in 1..=k {
-                let factor = (n - k + index) as f64;
-                product = mul(product, if name == "comb" { factor / index as f64 } else { factor })?;
-            }
-            product
-        }
-        "isqrt" => nat(0)?.isqrt() as f64,
-        "frexp" => { let (a, b) = libm::frexp(n(0)?); return pair(a, f64::from(b)); }
-        "modf" => { let (a, b) = libm::modf(n(0)?); return pair(a, b); }
-        "copysign" => n(0)?.copysign(n(1)?),
-        "ldexp" => libm::ldexp(n(0)?, exact_integer(n(1)?)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
-        "nextafter" => next_steps(n(0)?, n(1)?, if args.len() == 2 { 1 } else { nat(2)? }),
-        "remainder" => libm::remainder(n(0)?, n(1)?),
-        "fma" => n(0)?.mul_add(n(1)?, n(2)?),
-        "fmax" => n(0)?.max(n(1)?),
-        "fmin" => n(0)?.min(n(1)?),
-        "isclose" => {
-            let (a, b) = (n(0)?, n(1)?);
-            let (rel, abs) = (num(2, 1e-9)?, num(3, 0.)?);
-            if rel < 0. || abs < 0. { return Err(EvalError::Math); }
-            let difference = (a - b).abs();
-            f64::from(a == b || (a.is_finite() && b.is_finite() &&
-                (difference <= rel * a.abs() || difference <= rel * b.abs() || difference <= abs)))
-        }
-        "isfinite" => f64::from(n(0)?.is_finite()),
-        "isinf" => f64::from(n(0)?.is_infinite()),
-        "isnan" => f64::from(n(0)?.is_nan()),
-        "isnormal" => f64::from(n(0)?.is_normal()),
-        "issubnormal" => f64::from(n(0)?.is_subnormal()),
-        "signbit" => f64::from(n(0)?.is_sign_negative()),
-        "ulp" => {
-            let x = n(0)?.abs();
-            let next = libm::nextafter(x, f64::INFINITY);
-            if x == f64::MAX { x - libm::nextafter(x, 0.0) }
-            else if x.is_finite() { next - x }
-            else { x }
-        }
-        _ => {
-            let x = n(0)?;
-            let f: fn(f64) -> f64 = match name {
-                "acosh" => f64::acosh, "asinh" => f64::asinh, "atanh" => f64::atanh, "cbrt" => f64::cbrt,
-                "cosh" => f64::cosh, "erf" => libm::erf, "erfc" => libm::erfc, "exp2" => f64::exp2,
-                "expm1" => f64::exp_m1, "gamma" => libm::tgamma, "lgamma" => libm::lgamma,
-                "log10" => f64::log10, "log1p" => f64::ln_1p, "log2" => f64::log2, "sinh" => f64::sinh,
-                "tanh" => f64::tanh, _ => return Err(EvalError::Limit),
-            };
-            finish(f(x), &[x])?
-        }
-    };
-    Ok(Number(result))
-}
-
-fn finish(result: f64, inputs: &[f64]) -> Result<f64, EvalError> {
-    if result.is_nan() && !inputs.iter().any(|value| value.is_nan()) {
-        Err(EvalError::Math)
-    } else {
-        Ok(result)
-    }
-}
-
-fn neg(value: f64) -> Result<f64, EvalError> {
-    finish(-value, &[value])
-}
-
-fn add(a: f64, b: f64) -> Result<f64, EvalError> {
-    finish(a + b, &[a, b])
-}
-
-fn sub(a: f64, b: f64) -> Result<f64, EvalError> {
-    finish(a - b, &[a, b])
-}
-
-fn mul(a: f64, b: f64) -> Result<f64, EvalError> {
-    finish(a * b, &[a, b])
-}
-
-fn div(a: f64, b: f64) -> Result<f64, EvalError> {
-    if b == 0.0 && !a.is_nan() {
-        return Err(EvalError::Math);
-    }
-    finish(a / b, &[a, b])
-}
-
-fn log_unary(value: f64) -> Result<f64, EvalError> {
-    if value <= 0.0 {
-        return Err(EvalError::Math);
-    }
-    finish(value.ln(), &[value])
-}
-
-fn clamp_value(value: f64, min: f64, max: f64) -> f64 {
-    let mut value = value;
-    if value < min {
-        value = min;
-    } else if value > max {
-        value = max;
-    }
-    value
-}
-
-fn fmod_op(a: f64, b: f64) -> Result<f64, EvalError> {
-    if !a.is_nan() && !b.is_nan() {
-        if b == 0.0 || a.is_infinite() {
-            return Err(EvalError::Math);
-        }
-        if b.is_infinite() {
-            return Ok(a);
-        }
-    }
-    finish(a % b, &[a, b])
-}
-
-fn eval_func(func: Func, values: &[f64]) -> Result<f64, EvalError> {
-    match func {
-        Func::Radians => {
-            let scaled = mul(values[0], std::f64::consts::PI)?;
-            div(scaled, 180.0)
-        }
-        Func::Degrees => {
-            let scaled = mul(values[0], 180.0)?;
-            div(scaled, std::f64::consts::PI)
-        }
-        Func::Abs => finish(values[0].abs(), &[values[0]]),
-        Func::Floor => finish(values[0].floor(), &[values[0]]),
-        Func::Ceil => finish(values[0].ceil(), &[values[0]]),
-        Func::Trunc => finish(values[0].trunc(), &[values[0]]),
-        Func::Round => finish(values[0].round(), &[values[0]]),
-        Func::Sin => finish(values[0].sin(), &[values[0]]),
-        Func::Cos => finish(values[0].cos(), &[values[0]]),
-        Func::Tan => finish(values[0].tan(), &[values[0]]),
-        Func::Asin => finish(values[0].asin(), &[values[0]]),
-        Func::Acos => finish(values[0].acos(), &[values[0]]),
-        Func::Atan => finish(values[0].atan(), &[values[0]]),
-        Func::Atan2 => finish(values[0].atan2(values[1]), &[values[0], values[1]]),
-        Func::Exp => finish(values[0].exp(), &[values[0]]),
-        Func::Log => log_unary(values[0]),
-        Func::LogBase => {
-            let a = log_unary(values[0])?;
-            let b = log_unary(values[1])?;
-            div(a, b)
-        }
-        Func::Sqrt => {
-            if values[0] < 0.0 {
-                return Err(EvalError::Math);
-            }
-            finish(values[0].sqrt(), &[values[0]])
-        }
-        Func::Pow => {
-            let (a, b) = (values[0], values[1]);
-            if a == 0.0 && b < 0.0 {
-                return Err(EvalError::Math);
-            }
-            finish(a.powf(b), &[a, b])
-        }
-        Func::Fmod => fmod_op(values[0], values[1]),
-        Func::Lerp => {
-            let (a, b, x) = (values[0], values[1], values[2]);
-            let one_minus = sub(1.0, x)?;
-            let first = mul(a, one_minus)?;
-            let second = mul(b, x)?;
-            add(first, second)
-        }
-        Func::Clamp => Ok(clamp_value(values[0], 0.0, 1.0)),
-        Func::Clamp3 => Ok(clamp_value(values[0], values[1], values[2])),
-        Func::Smoothstep => {
-            let (a, b, x) = (values[0], values[1], values[2]);
-            let numerator = sub(x, a)?;
-            let denominator = sub(b, a)?;
-            let t = div(numerator, denominator)?;
-            let t = clamp_value(t, 0.0, 1.0);
-            let t2 = mul(t, t)?;
-            let two_t = mul(2.0, t)?;
-            let remaining = sub(3.0, two_t)?;
-            mul(t2, remaining)
-        }
-    }
+    expression.is_empty() || CompiledExpr::compile_with_self(expression, names, self_owner.is_some()).is_ok()
 }
 
 #[cfg(test)]
@@ -3284,14 +2371,13 @@ mod tests {
         result
     }
 
-    fn compile(expression: &str) -> Expr {
-        compile_expression(expression, &names(&["x", "y"])).unwrap()
+    fn compile(expression: &str) -> CompiledExpr {
+        CompiledExpr::compile(expression, &names(&["x", "y"])).unwrap()
     }
 
     fn eval_with(expression: &str, frame: f64, vars: &[f64]) -> f64 {
         let expr = compile(expression);
-        let mut evaluator = Evaluator { frame, vars };
-        evaluator.eval(&expr).unwrap()
+        expr.eval(frame, vars).unwrap()
     }
 
     fn eval(expression: &str, x: f64) -> f64 {
@@ -3394,12 +2480,8 @@ mod tests {
     #[test]
     fn duplicate_parameters_resolve_to_last() {
         let all = names(&["x", "y", "x"]);
-        let expr = compile_expression("x*10 + y", &all).unwrap();
-        let mut evaluator = Evaluator {
-            frame: 0.0,
-            vars: &[1.0, 2.0, 3.0],
-        };
-        assert_eq!(evaluator.eval(&expr).unwrap(), 32.0);
+        let expr = CompiledExpr::compile("x*10 + y", &all).unwrap();
+        assert_eq!(expr.eval(0.0, &[1.0, 2.0, 3.0]).unwrap(), 32.0);
     }
 
     #[test]
@@ -3441,7 +2523,7 @@ mod tests {
             "min(1,)",
         ] {
             assert!(
-                compile_expression(expression, &names(&["x", "y"])).is_err(),
+                CompiledExpr::compile(expression, &names(&["x", "y"])).is_err(),
                 "{expression:?} should fail"
             );
         }
@@ -3462,18 +2544,18 @@ mod tests {
             ("(nextafter(1, 2, steps=3) - 1) / ulp(1)", 3.0),
             ("noise.noise((1,2,3), noise_basis='PERLIN_ORIGINAL')", 0.0),
         ] {
-            let expr = compile_extended(expression, &names, None).unwrap();
-            assert_eq!(eval_expression(&expr, 2.0, &[]), expected, "{expression}");
+            let expr = CompiledExpr::compile(expression, &names).unwrap();
+            assert_eq!(expr.eval(2.0, &[]).unwrap(), expected, "{expression}");
         }
         for expression in ["__import__('os')", "open('x')", "self.__dict__", "[x for x in (1,)]", "('a').upper()"] {
-            assert!(compile_extended(expression, &names, None).is_err(), "{expression}");
+            assert!(CompiledExpr::compile(expression, &names).is_err(), "{expression}");
         }
     }
 
     #[test]
     fn limits_are_enforced() {
         let long = "1+".repeat(200) + "1";
-        assert!(compile_expression(&long, &names(&[])).is_err());
+        assert!(CompiledExpr::compile(&long, &names(&[])).is_err());
         let mut nested = String::new();
         for _ in 0..200 {
             nested.push('(');
@@ -3482,7 +2564,7 @@ mod tests {
         for _ in 0..200 {
             nested.push(')');
         }
-        assert!(compile_expression(&nested, &names(&[])).is_err());
+        assert!(CompiledExpr::compile(&nested, &names(&[])).is_err());
     }
 
     #[test]
@@ -3504,12 +2586,7 @@ mod tests {
             ("min(3, 1/0)", 0.0),
         ] {
             let expr = compile(expression);
-            let mut evaluator = Evaluator {
-                frame: 0.0,
-                vars: &[x],
-            };
-            assert_eq!(
-                evaluator.eval(&expr),
+            assert_eq!(expr.eval(0.0, &[x]),
                 Err(EvalError::Math),
                 "{expression} at x={x}"
             );
@@ -3520,11 +2597,7 @@ mod tests {
             (0.0, Err(EvalError::Math)),
             (1.0, Ok(2.0)),
         ] {
-            let mut evaluator = Evaluator {
-                frame: 0.0,
-                vars: &[x],
-            };
-            assert_eq!(evaluator.eval(&expr), expected);
+            assert_eq!(expr.eval(0.0, &[x]), expected);
         }
     }
 
@@ -3582,6 +2655,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: vec![2.0],
                     expr: Some(expr),
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3594,6 +2668,7 @@ mod tests {
                     kind: DriverKind::Sum,
                     vars: vec![1.0, 2.0, 3.0],
                     expr: None,
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3606,6 +2681,7 @@ mod tests {
                     kind: DriverKind::Average,
                     vars: vec![2.0, 4.0],
                     expr: None,
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3618,6 +2694,7 @@ mod tests {
                     kind: DriverKind::Min,
                     vars: vec![3.0, 1.0, 2.0],
                     expr: None,
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3630,6 +2707,7 @@ mod tests {
                     kind: DriverKind::Max,
                     vars: vec![3.0, 1.0, 2.0],
                     expr: None,
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3642,6 +2720,7 @@ mod tests {
                     kind: DriverKind::Stored(0.25),
                     vars: Vec::new(),
                     expr: None,
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3654,6 +2733,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("frame*2")),
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3666,6 +2746,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("1/0")),
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3678,6 +2759,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("1e999")),
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,
@@ -3690,6 +2772,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: None,
+                    self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
                     syntax_error: None,

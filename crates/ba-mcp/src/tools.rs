@@ -139,7 +139,7 @@ const EXISTING_COMMANDS: [&str; 33] = [
     "snapshot.restore",
     "snapshot.diff",
     "script.run",
-    "script.run_blood",
+    "program.run",
     "render.frame",
     "render.sequence",
     "render.contact_sheet",

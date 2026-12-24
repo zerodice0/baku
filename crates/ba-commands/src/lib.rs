@@ -176,7 +176,7 @@ impl HandlerRegistry {
         if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
             return Some(crate::native_core_ops::spatial::visual_diff::handle);
         }
-        if cmd == "script.run_blood" {
+        if cmd == "program.run" {
             return Some(crate::handlers::blood::handle);
         }
         self.handlers.get(cmd).copied()
@@ -214,7 +214,7 @@ impl HandlerRegistry {
                 queued_at: None,
             });
         }
-        if cmd == "script.run_blood" {
+        if cmd == "program.run" {
             let clean = crate::handlers::blood::validate(params)?;
             let (_, params) = handlers::jobs::extract_job_options(&clean);
             return Ok(Admitted {
@@ -312,7 +312,7 @@ impl HandlerRegistry {
             ctx.state.command_count += 1;
             return Ok(val);
         }
-        if cmd == "script.run_blood" {
+        if cmd == "program.run" {
             let mut clean_params = admitted.params.clone();
             expand_path_params(cmd, &mut clean_params, &engine.file_path())?;
             let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
@@ -503,13 +503,14 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("script.run", "path"),
     ("script.run", "post.save"),
     ("script.run", "root"),
-    ("script.run_blood", "cwd"),
-    ("script.run_blood", "path"),
-    ("script.run_blood", "plugin"),
-    ("script.run_blood", "render"),
-    ("script.run_blood", "root"),
+    ("program.run", "cwd"),
+    ("program.run", "path"),
+    ("program.run", "plugin"),
+    ("program.run", "render"),
+    ("program.run", "root"),
     ("session.open", "path"),
     ("session.save", "path"),
+    ("snow.solve", "output_dir"),
     ("spatial.lasso", "cam_meta"),
     ("spatial.lasso", "image"),
     ("spatial.lasso", "out_crop"),
