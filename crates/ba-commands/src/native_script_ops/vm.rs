@@ -1635,7 +1635,6 @@ pub(super) fn run(
         },
         jail,
         refs: Refs::default(),
-        polygon_reads: Default::default(),
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
         stats: Stats::default(),

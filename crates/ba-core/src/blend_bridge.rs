@@ -195,6 +195,9 @@ impl BlendSidecar {
     pub fn blend(&self) -> &Blend<'static> {
         &self.blend
     }
+    pub(crate) fn blend_arc(&self) -> Arc<Blend<'static>> {
+        Arc::clone(&self.blend)
+    }
     pub(crate) fn into_blend(self) -> Arc<Blend<'static>> {
         self.blend
     }
@@ -2588,9 +2591,6 @@ fn lower_impl(
         .map(|id| (id.old(), None))
         .chain(linked_meshes.into_iter().map(|mesh| (mesh.old, Some(mesh))));
     // NODES must use the serial context that stages volume and Curves outputs.
-    let is_local_subdivision = |owner: &Object| {
-        !owner.modifiers.is_empty() && owner.modifiers.iter().all(|m| m.kind == "SUBSURF")
-    };
     // Prepare independent mesh bindings in a bounded window and commit in
     // authored order so warning order and the scene-wide budget are unchanged.
     let parallel = rayon::current_num_threads() > 1
@@ -4089,6 +4089,10 @@ pub(crate) fn evaluate_polygon_mesh_filtered(
     evaluate_polygon_mesh_at(blend, dir, object_old, frame, false, warnings, shapes, filter, None)
 }
 
+fn is_local_subdivision(owner: &Object) -> bool {
+    !owner.modifiers.is_empty() && owner.modifiers.iter().all(|m| m.kind == "SUBSURF")
+}
+
 pub(crate) struct PolygonFrame {
     file: Blend<'static>,
     directory: std::path::PathBuf,
@@ -4096,26 +4100,66 @@ pub(crate) struct PolygonFrame {
     inputs: PolygonInputs,
     by_old: HashMap<u64, usize>,
     warnings: Vec<String>,
+    last_read: std::sync::atomic::AtomicUsize,
 }
 
 impl PolygonFrame {
-    pub(crate) fn new(file: Blend<'static>, directory: &Path, namespace: Id) -> Self {
+    pub(crate) fn new(
+        file: Blend<'static>, directory: &Path, namespace: Id,
+        cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
+    ) -> Self {
         let (frame, subframe) = scene_frame(&file);
         let frame = frame as f32 + subframe;
         let mut warnings = Vec::new();
         let mut objects: Vec<_> = file.objects().collect();
-        animation::sample_with_warnings(&file, &mut objects, frame, &mut warnings);
+        animation::sample_with_actions(&file, &mut objects, frame, &mut warnings, cached_actions);
         let inputs = PolygonInputs::new(&file, directory, objects, frame, &mut warnings);
         let by_old = inputs.objects.iter().enumerate().map(|(i, o)| (o.old,i)).collect();
-        Self { file, directory: directory.into(), namespace, inputs, by_old, warnings }
+        Self {
+            file, directory: directory.into(), namespace, inputs, by_old, warnings,
+            last_read: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
     }
 
     pub(crate) fn mesh(
         &self, object: u64, warnings: &mut Vec<String>, slots: Option<&mut Vec<u64>>, cache: &EvalCache,
+        prefetch: bool,
     ) -> Option<Arc<ba_blend::mesh::Mesh>> {
+        use std::sync::atomic::Ordering::Relaxed;
         warnings.extend_from_slice(&self.warnings);
-        let owner = &self.inputs.objects[*self.by_old.get(&object)?];
-        self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, Some((self.namespace, &cache.1)))
+        let index = *self.by_old.get(&object)?;
+        let owner = &self.inputs.objects[index];
+        let previous = self.last_read.swap(index, Relaxed);
+        let cache = Some((self.namespace, &cache.1));
+        self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, cache, || {
+            // A single random lookup does no speculative work. Once a read
+            // walks adjacent objects, prepare a worker-sized window of cacheable
+            // cages. The bounded geometry cache owns the results; diagnostics
+            // are still emitted only when a client requests that object.
+            if prefetch && is_local_subdivision(owner) {
+                let steps = rayon::current_num_threads().saturating_sub(1);
+                let objects = &self.inputs.objects;
+                let window = if previous.checked_add(1) == Some(index) {
+                    &objects[index + 1..(index + 1 + steps).min(objects.len())]
+                } else if index + 1 == previous {
+                    &objects[index.saturating_sub(steps)..index]
+                } else {
+                    return;
+                };
+                use rayon::prelude::*;
+                window.par_iter().filter(|other| {
+                    is_local_subdivision(other)
+                        && !self.inputs.rigs.skins.contains_key(&other.old)
+                        && self.file.get(other.data).is_some_and(|raw| {
+                            raw.ptr("key") == 0 && raw.ptr("id.lib") == 0
+                        })
+                }).for_each(|other| {
+                    let _ = self.inputs.mesh(
+                        &self.file, &self.directory, other, &mut Vec::new(), true, None, cache, || {},
+                    );
+                });
+            }
+        })
     }
 }
 
@@ -4150,7 +4194,7 @@ fn evaluate_polygon_mesh_at(
     }
     let inputs = PolygonInputs::new(blend, dir, objects, frame, warnings);
     let owner = inputs.objects.iter().find(|o| o.old == object_old)?;
-    inputs.mesh(blend, dir, owner, warnings, shapes, output_slots, None).map(Arc::unwrap_or_clone)
+    inputs.mesh(blend, dir, owner, warnings, shapes, output_slots, None, || {}).map(Arc::unwrap_or_clone)
 }
 
 impl PolygonInputs {
@@ -4168,6 +4212,7 @@ impl PolygonInputs {
     fn mesh(
         &self, blend: &Blend<'_>, dir: &Path, owner: &Object, warnings: &mut Vec<String>,
         shapes: bool, output_slots: Option<&mut Vec<u64>>, cache: Option<(Id, &GeometryCache)>,
+        on_cache_miss: impl FnOnce(),
     ) -> Option<Arc<ba_blend::mesh::Mesh>> {
         let rigs::Sample { skins, poses, cache_meshes, .. } = &self.rigs;
         if owner.ty != ObjectType::Mesh || owner.data == 0 {
@@ -4191,12 +4236,14 @@ impl PolygonInputs {
         if has_active && skin.is_none()
             && let Some((_, cache)) = cache
             && let Some(key) = eval::evaluated_geometry_cache::key(blend, None, owner, &slots)
-            && let Some((_, cage)) = cache.get(key, &mut remaining)
         {
-            if let Some(output) = output_slots {
-                output.extend(owner.material_slots.iter().map(|slot| slot.material));
+            if let Some((_, cage)) = cache.get(key, &mut remaining) {
+                if let Some(output) = output_slots {
+                    output.extend(owner.material_slots.iter().map(|slot| slot.material));
+                }
+                return Some(cage);
             }
-            return Some(cage);
+            on_cache_miss();
         }
         let mut mesh = blend.mesh(owner.data).ok()?;
         if shapes && skin.is_none() && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {

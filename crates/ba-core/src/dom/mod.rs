@@ -397,6 +397,8 @@ impl DomCache {
 struct LazyDoc {
     flushed: OnceLock<Arc<Document>>,
     published: AtomicU64,
+    polygon_path_dependent: OnceLock<bool>,
+    polygon_frame: OnceLock<crate::blend_bridge::PolygonFrame>,
 }
 
 #[derive(Clone)]
@@ -1331,6 +1333,10 @@ impl NativeEngine {
     }
     pub fn document(&self) -> &Blend<'static> {
         self.doc.blend()
+    }
+    /// Own the authored bytes without holding the evaluated scene snapshot.
+    pub fn document_arc(&self) -> Arc<Blend<'static>> {
+        self.doc.file.blend_arc()
     }
     /// Run a batch of authored SDNA edits (such as interactive clip switching or timeline/pose
     /// writes) without re-running CPU mesh deformation on every intermediate edit. Call

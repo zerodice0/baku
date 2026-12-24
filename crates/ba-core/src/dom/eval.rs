@@ -195,13 +195,6 @@ pub fn evaluated_mesh(snapshot: &Snapshot, entity: Id) -> Result<EvaluatedMesh> 
     evaluated_mesh_inner(snapshot, entity).map_err(ShimError::from)
 }
 
-/// Reuse one viewport frame while a client reads several evaluated objects.
-/// Only scenes with in-memory evaluation inputs may reuse the prepared frame.
-#[derive(Default)]
-pub struct PolygonReadCache {
-    frame: Option<(u64, i32, u32, blend_bridge::PolygonFrame)>,
-}
-
 pub struct PolygonRead {
     pub mesh: Arc<ba_blend::mesh::Mesh>,
     /// The polygon buffers come directly from the authored Mesh ID.
@@ -218,13 +211,13 @@ impl NativeEngine {
         &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
         slots: Option<&mut Vec<Option<Handle>>>,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
-        self.object_polygon_mesh_in(object, evaluated, warnings, slots, None)
+        self.object_polygon_mesh_in(object, evaluated, warnings, slots)
             .map(|mesh| mesh.map(|read| Arc::unwrap_or_clone(read.mesh)))
     }
 
     pub fn object_polygon_mesh_in(
         &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
-        slots: Option<&mut Vec<Option<Handle>>>, cache: Option<&mut PolygonReadCache>,
+        slots: Option<&mut Vec<Option<Handle>>>,
     ) -> Result<Option<PolygonRead>> {
         let value = self.value(object)?;
         if value.ty() != "Object" { return Err(ShimError::value("expected an Object")); }
@@ -248,34 +241,33 @@ impl NativeEngine {
                     return Ok(Some(PolygonRead { mesh: Arc::new(self.mesh_read(object)?), authored: true }));
                 }
                 let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                let stamp = (self.doc.authored_rev, self.frame(), self.subframe().to_bits());
                 let prepare = || -> Result<_> {
                     let materialized = self.doc.with_materialized_studio_edits()?;
                     let doc = materialized.as_ref().unwrap_or(&self.doc);
                     let authored = doc.blend();
-                    let file = match compute_channel_patches_blend(authored, None, Some(&doc.driver_state), None)? {
-                        Some(sampled) => sampled,
-                        None => authored.with_block_overrides([])?,
-                    }
-                    .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
-                    Ok(blend_bridge::PolygonFrame::new(file, dir, self.doc.file.namespace()))
+                    let owners = doc.eval_cache.adt_owners_for_rev(doc.plan_rev);
+                    let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
+                    let actions = actions.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
+                    let file = compute_channel_patches_blend(authored, owners.as_deref(), Some(&doc.driver_state), actions)?
+                        .unwrap_or_else(|| authored.clone_shared())
+                        .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+                    Ok(blend_bridge::PolygonFrame::new(file, dir, self.doc.file.namespace(), actions))
                 };
+                let lazy = &self.doc.lazy;
                 let prepared;
-                let frame = match cache {
-                    Some(cache) if cache.frame.as_ref().is_some_and(|(rev,f,sub,_)| (*rev,*f,*sub) == stamp) => {
-                        &cache.frame.as_ref().unwrap().3
-                    }
-                    Some(cache) if !blend_bridge::path_dependent(self.document()) => {
-                        let (rev,f,sub) = stamp;
-                        &cache.frame.insert((rev,f,sub,prepare()?)).3
-                    }
-                    _ => {
-                        prepared = prepare()?;
-                        &prepared
-                    }
+                let independent = !*lazy.polygon_path_dependent.get_or_init(|| blend_bridge::path_dependent(self.document()));
+                let frame = if !independent {
+                    // A file cache can change with no authored edit.
+                    prepared = prepare()?;
+                    &prepared
+                } else if let Some(frame) = lazy.polygon_frame.get() {
+                    frame
+                } else {
+                    let frame = prepare()?;
+                    lazy.polygon_frame.get_or_init(|| frame)
                 };
                 let mut ids = Vec::new();
-                let mesh = frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids), &self.doc.eval_cache);
+                let mesh = frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids), &self.doc.eval_cache, independent);
                 if let Some(slots) = slots {
                     slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
                 }

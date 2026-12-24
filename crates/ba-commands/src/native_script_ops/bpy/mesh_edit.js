@@ -282,7 +282,7 @@ function __meshClearTemporary(object, call) {
 
 function __meshSnapshot(raw, frame, graph) {
   let columns = raw, freedBy;
-  let data = {name:raw.name, materials:raw.materials, activeUV:raw.activeUV};
+  let data = {name:raw.name, materials:raw.materials};
   const lengths = {positions:raw.lengths[0], edges:raw.lengths[1], offsets:raw.lengths[2], corners:raw.lengths[3]};
   const widths = {positions:3, normals:3, edges:2, offsets:1, corners:1, cornerEdges:1,
     materialIndices:1, sharpFaces:0, sharpEdges:0, customNormals:3, restPosition:3};
@@ -306,9 +306,9 @@ function __meshSnapshot(raw, frame, graph) {
     delete columns[key];
     Object.defineProperty(data,key,{value,writable:true,enumerable:true,configurable:true});
   };
-  for (const key of [...Object.keys(widths),"weights"]) Object.defineProperty(data,key,{
+  for (const key of [...Object.keys(widths),"weights","activeUV"]) Object.defineProperty(data,key,{
     enumerable:true,configurable:true,
-    get(){const value=key==="weights"?column(key):unfold(column(key),widths[key]);store(key,value);return value;},
+    get(){const value=widths[key]===undefined?column(key):unfold(column(key),widths[key]);store(key,value);return value;},
     set(value){store(key,value);}
   });
   const count = (d,key) => lengths[key] ?? d[key].length;
@@ -414,9 +414,9 @@ function __meshSnapshot(raw, frame, graph) {
   }
   function loadLayers(d) {
     if (d.uvs !== undefined) return;
-    for (const [name,type,domain,column] of columns.attrs) {
+    for (const [name,type,domain,values] of column("attrs")) {
       const width={BOOLEAN:0,FLOAT_VECTOR:3,FLOAT2:2,FLOAT_COLOR:4}[type]??1;
-      attrs.set(name,attr(name,type,domain,unfold(column,width)));
+      attrs.set(name,attr(name,type,domain,unfold(values,width)));
     }
     d.uvs=column("uvs").map(([name,values])=>[name,unfold(values,2)]);
     for (const [name,values] of d.uvs) attrs.set(name,attr(name,"FLOAT2","CORNER",values));

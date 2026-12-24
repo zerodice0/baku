@@ -117,7 +117,6 @@ pub(super) struct Run<'a> {
     pub(super) policy: Policy,
     pub(super) jail: Arc<Jail>,
     pub(super) refs: Refs,
-    pub(super) polygon_reads: ba_core::dom::eval::PolygonReadCache,
     pub(super) apidata_mains: super::rna::apidata::TempMains,
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
     pub(super) stats: Stats,
