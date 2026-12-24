@@ -140,11 +140,3 @@ pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<Option<
     modifiers::report_bake(doc, name, m);
     Ok(Some(json!({"faces":polygons,"uv":uv})))
 }
-pub(crate) const CUBE: [[u32; 4]; 6] = [
-    [0, 3, 2, 1],
-    [4, 5, 6, 7],
-    [0, 1, 5, 4],
-    [1, 2, 6, 5],
-    [2, 3, 7, 6],
-    [3, 0, 4, 7],
-];

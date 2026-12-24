@@ -530,7 +530,8 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
         }
         55 => floats_if(e, key, ty, "merge_dist", &[0.001])?,
         52 => {
-            int_if(e, key, ty, "read_flag", 1 | 2 | 4 | 8 | 16 | 32)?;
+            int_if(e, key, ty, "read_flag", 1 | 2 | 4 | 8 | 32)?;
+            floats_if(e, key, ty, "velocity_scale", &[1.0])?;
         }
         1 => {
             e.int(key, "subdivType", 0)?;

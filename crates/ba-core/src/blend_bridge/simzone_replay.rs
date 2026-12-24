@@ -117,7 +117,7 @@ pub(super) fn evaluate(
             .context("missing simulation source object")?;
         let mut source = file.mesh(owner.data)?;
         if !skins.contains_key(&object) && file.get(source.old).is_some_and(|v| v.ptr("key") != 0) {
-            source.positions = shapes::positions(&file, &source, frame)?;
+            source.positions = shapes::positions_for_object(&file, object, &source, frame)?;
             source.normals.clear();
             source.custom_normals = None;
         }

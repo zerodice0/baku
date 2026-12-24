@@ -338,7 +338,7 @@ fn decode_operand_resolved(
     let has_mods = operand
         .modifiers
         .iter()
-        .any(|m| m.show_render && !super::skip_in_stack(&m.kind));
+        .any(|m| super::modifier_visible(file, m) && !super::skip_in_stack(&m.kind));
     let has_keys = data.ptr("key") != 0;
 
     let mesh = if same_file
@@ -364,7 +364,7 @@ fn decode_operand_resolved(
             .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
         if has_keys {
             let frame = super::nodes_mesh::saved_frame(doc).unwrap_or(1.0);
-            base.positions = super::super::shapes::positions(mesh_doc, &base, frame)?;
+            base.positions = super::super::shapes::positions_for_object_in(doc, operand.old, mesh_doc, &base, frame)?;
             base.normals.clear();
             base.custom_normals = None;
         }
@@ -391,8 +391,9 @@ fn decode_operand_resolved(
             lib_nodes.active.borrow_mut().push(operand.old);
             let slots: Vec<super::Id> = vec![[0u8; 16]; operand.material_slots.len().max(1)];
             let mut eval_cage = None;
+            let eval_doc = doc.clone_shared().with_evaluation(file.evaluation());
             super::lower_in_with_cage(
-                doc,
+                &eval_doc,
                 &mut base,
                 operand,
                 &slots,

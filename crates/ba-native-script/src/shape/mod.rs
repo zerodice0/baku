@@ -1,160 +1,21 @@
 //! Unified pure-Rust modeling kernel (`ba.shape`, alias `shape`).
 //! Immutable per-script mesh handles live in Rust; only explicit commits mutate `Draft`.
 pub(crate) mod blend_import;
-mod diag;
-mod edges;
-mod extrude;
 mod import;
-pub mod model;
-mod modify;
 mod physics;
-mod placement;
 mod qa;
 mod rig;
-mod round;
-mod rulers;
-mod sdf;
-mod solids;
-mod sweep;
 
-use crate::{Draft, Geometry, Object, mesh::{Lru, Mesh}, topology::PARALLEL_MESH};
+use ba_shape::shape::{self as kernels, diag, edges, extrude, modify, placement, round, rulers, sdf, solids, sweep};
+use ba_shape::shape::{bounds, count, num, point, positive};
+use crate::{Draft, Geometry, Object, mesh::{Lru, Mesh}};
 use anyhow::{Context, Result, ensure};
-use glam::{DVec3, Vec3};
-use rayon::prelude::*;
+use glam::Vec3;
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::Read, sync::{LazyLock, Mutex}};
 
-pub(crate) fn num(v: &Value, label: &str) -> Result<f32> {
-    v.as_f64()
-        .map(|x| x as f32)
-        .filter(|x| x.is_finite())
-        .ok_or_else(|| diag::err("BA302", format!("{label} must be a finite number"), Some(&v.to_string()), "pass a finite number", None))
-}
-
-pub(crate) fn positive(v: &Value, label: &str) -> Result<f32> {
-    let n = num(v, label)?;
-    if n <= 0. {
-        return Err(diag::err("BA302", format!("{label} must be a positive number"), Some(&n.to_string()), "pass a number strictly greater than 0", None));
-    }
-    Ok(n)
-}
-
-pub(crate) fn count(v: &Value, default: usize, min: usize, max: usize, label: &str) -> Result<usize> {
-    if v.is_null() {
-        return Ok(default);
-    }
-    v.as_f64()
-        .filter(|x| x.is_finite() && x.fract() == 0. && *x >= min as f64 && *x <= max as f64)
-        .map(|x| x as usize)
-        .ok_or_else(|| {
-            let range = if max == usize::MAX {
-                format!("an integer >= {min}")
-            } else {
-                format!("an integer in {min}..={max}")
-            };
-            diag::err("BA302", format!("{label} must be {range}"), Some(&v.to_string()), "", None)
-        })
-}
-
-pub(crate) fn point(v: &Value, label: &str) -> Result<Vec3> {
-    if let Some(obj) = v.as_object()
-        && let Some(pos) = obj.get("pos")
-    {
-        return point(pos, label);
-    }
-    ensure!(
-        v.as_array().is_some_and(|a| a.len() == 3),
-        "error[BA302]: {label} must be [x, y, z] | got: {v}"
-    );
-    Ok(Vec3::new(num(&v[0], label)?, num(&v[1], label)?, num(&v[2], label)?))
-}
-
-pub(crate) fn flag(v: &Value, default: bool, label: &str) -> Result<bool> {
-    if v.is_null() {
-        return Ok(default);
-    }
-    v.as_bool()
-        .ok_or_else(|| diag::err("BA302", format!("{label} must be true or false"), Some(&v.to_string()), "", None))
-}
-
-pub(crate) fn bounds(g: &Geometry) -> (Vec3, Vec3) {
-    g.positions.iter().map(|&p| Vec3::from_array(p)).fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(lo, hi), p| (lo.min(p), hi.max(p)),
-    )
-}
-
-/// Auto-orient a closed mesh outward: flip all triangles when signed volume is negative.
-pub(crate) fn orient(g: &mut Geometry) {
-    let Some(&p) = g.positions.first() else {
-        return;
-    };
-    let origin = Vec3::from_array(p).as_dvec3();
-    let volume: f64 = g
-        .indices
-        .iter()
-        .map(|t| {
-            let [a, b, c] = t.map(|i| DVec3::from(Vec3::from_array(g.positions[i as usize])) - origin);
-            a.dot(b.cross(c))
-        })
-        .sum();
-    if volume < 0. {
-        let flip = |face: &mut [u32; 3]| face.swap(1, 2);
-        if g.indices.len() >= PARALLEL_MESH {
-            g.indices.par_iter_mut().with_min_len(4096).for_each(flip);
-        } else {
-            g.indices.iter_mut().for_each(flip);
-        }
-    }
-}
-
-/// Guard against real `u32` vertex-index and byte-size integer overflow (no arbitrary mesh caps).
-pub(crate) fn check_size(verts: usize, tris: usize) -> Result<()> {
-    ensure!(
-        u32::try_from(verts).is_ok()
-            && verts.checked_mul(std::mem::size_of::<[f32; 3]>()).is_some()
-            && tris.checked_mul(std::mem::size_of::<[u32; 3]>()).is_some()
-            && tris.checked_mul(3).and_then(|c| u32::try_from(c).ok()).is_some(),
-        "error[BA302]: mesh buffer index overflow ({verts} verts, {tris} tris)"
-    );
-    Ok(())
-}
-
-/// Box UV projection per triangle with independent seams on the dominant normal axis.
-pub(crate) fn uv(g: &crate::mesh::Mesh) -> Vec<[f32; 2]> {
-    let (lo, hi) = g.local_bounds();
-    let size = (hi - lo).max(Vec3::splat(f32::MIN_POSITIVE));
-    let project = |face: &[u32; 3]| {
-        let xyz = face.map(|i| Vec3::from_array(g.positions[i as usize]));
-        let [a, b, c] = xyz;
-        let n = (b.as_dvec3() - a.as_dvec3()).cross(c.as_dvec3() - a.as_dvec3());
-        let axis = n.abs().max_position();
-        xyz.map(|v| {
-            let p = (v - lo) / size;
-            let u = p[(axis + 1) % 3];
-            [if n[axis] < 0. { 1. - u } else { u }, p[(axis + 2) % 3]]
-        })
-    };
-    if g.indices.len() >= PARALLEL_MESH {
-        let mut uv = vec![[0.; 2]; 3 * g.indices.len()];
-        uv.par_chunks_exact_mut(3).zip(&g.indices).with_min_len(4096)
-            .for_each(|(dst, face)| dst.copy_from_slice(&project(face)));
-        uv
-    } else {
-        let mut uv = Vec::with_capacity(3 * g.indices.len());
-        uv.extend(g.indices.iter().flat_map(project));
-        uv
-    }
-}
-
-pub(crate) fn require_solid(geometry: Geometry, fix: &str) -> Result<Geometry> {
-    check_size(geometry.positions.len(), geometry.indices.len())?;
-    let obj = Object { geometry: geometry.into(), ..Default::default() };
-    let report = crate::topology::inspect(&obj)?;
-    if report["watertight"] != true || !report["signed_volume"].as_f64().is_some_and(|v| v > 0.) {
-        return Err(diag::err("BA305", "not a closed positive-volume solid at mesh precision", None, fix, None));
-    }
-    Ok(obj.geometry.into_geometry())
+pub(crate) fn uv(g: &Mesh) -> Vec<[f32; 2]> {
+    kernels::uv(g, g.local_bounds())
 }
 
 fn png_size(root: Option<&std::path::Path>, rel: &str) -> Result<Value> {
@@ -184,34 +45,6 @@ fn png_size(root: Option<&std::path::Path>, rel: &str) -> Result<Value> {
     let h = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
     ensure!(w > 0 && h > 0, "error[BA105]: '{rel}' has zero dimensions");
     Ok(json!({"width": w, "height": h}))
-}
-
-fn make_decal_quad(g: &Geometry, opts: &Value) -> Result<Geometry> {
-    let side = opts.get("face").and_then(Value::as_str).unwrap_or("front");
-    let (origin, u, v, n, fw, fh) = modify::face_frame(g, side)?;
-    let (au, av) = match opts.get("at") {
-        None | Some(Value::Null) => (0.5, 0.5),
-        Some(Value::Array(arr)) if arr.len() == 2 => (num(&arr[0], "at[0]")?, num(&arr[1], "at[1]")?),
-        Some(other) => return Err(diag::err("BA104", "decal 'at' must be [u, v] in 0..1", Some(&other.to_string()), "", None)),
-    };
-    let w = positive(&opts["w"], "decal width")?;
-    let h = positive(&opts["h"], "decal height")?;
-    let rot_deg = opts.get("rot").filter(|x| !x.is_null()).map(|x| num(x, "rot")).transpose()?.unwrap_or(0.);
-    let offset = opts.get("offset").filter(|x| !x.is_null()).map(|x| num(x, "offset")).transpose()?.unwrap_or(0.0005);
-    let (s, c) = rot_deg.to_radians().sin_cos();
-    let ru = u * c + v * s;
-    let rv = -u * s + v * c;
-    let center = origin + u * ((au - 0.5) * fw) + v * ((av - 0.5) * fh) + n * offset;
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    let positions = vec![
-        (center - ru * hw - rv * hh).to_array(),
-        (center + ru * hw - rv * hh).to_array(),
-        (center + ru * hw + rv * hh).to_array(),
-        (center - ru * hw + rv * hh).to_array(),
-    ];
-    let indices = vec![[0, 1, 2], [0, 2, 3]];
-    Ok(Geometry { positions, indices })
 }
 
 fn user_part_names(draft: &Draft) -> Vec<&str> {
@@ -328,57 +161,12 @@ impl Arena {
         if g.derived().shape_valid.get().is_some() {
             return Ok(g);
         }
-        check_size(g.positions.len(), g.indices.len())?;
-        let has_degen = |g: &Mesh| {
-            let bad = |t: &[u32; 3]| {
-                let [a, b, c] = t.map(|i| Vec3::from_array(g.positions[i as usize]).as_dvec3());
-                let ab = b - a;
-                let ac = c - a;
-                let bc = c - b;
-                let scale = ab.length_squared().max(ac.length_squared()).max(bc.length_squared());
-                let n = ab.cross(ac);
-                !n.is_finite() || n.length() <= 64. * f64::EPSILON * scale
-            };
-            if g.indices.len() >= PARALLEL_MESH {
-                g.indices.par_iter().with_min_len(4096).any(bad)
-            } else {
-                g.indices.iter().any(bad)
-            }
-        };
-        let degenerate = has_degen(&g);
-        if degenerate
-            && let Some(repaired) = crate::boolean::repair_degenerates(&g)
-            && !repaired.indices.is_empty()
-        {
+        let checked = kernels::validate(&g)?;
+        if let Some(repaired) = checked.repaired {
             g = repaired.into();
         }
-        ensure!(!g.indices.is_empty() && !g.positions.is_empty(), "error[BA303]: empty mesh; check dimensions and overlap");
-        // IEEE-754 f32 precision check: ensure coordinates can be squared in f32 without overflow.
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        let mut exact_identity = true;
-        for &p in &g.positions {
-            let p = Vec3::from_array(p);
-            ensure!(
-                p.is_finite() && (p * p).is_finite(),
-                "error[BA302]: coordinates exceed f32 finite squared precision"
-            );
-            exact_identity &= p.to_array().into_iter().all(|v| {
-                let bits = v.to_bits();
-                bits == 0 || (bits & 0x7fff_ffff) >= f32::MIN_POSITIVE.to_bits()
-            });
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let max_dim = (hi - lo).max_element();
-        ensure!(
-            max_dim > 0. && (max_dim * max_dim) >= f32::MIN_POSITIVE,
-            "error[BA302]: part size underflows normal f32 area precision"
-        );
-        let _ = g.derived().bounds.set((lo, hi));
-        // Leave negative zero and subnormals to the original matrix path.
-        // An unrepaired input must also be free of degenerates.
-        if !degenerate {
+        let _ = g.derived().bounds.set(checked.bounds);
+        if let Some(exact_identity) = checked.exact_identity {
             let _ = g.derived().shape_valid.set(exact_identity);
         }
         Ok(g)
@@ -511,7 +299,7 @@ impl Arena {
                     return Ok(self.push(obj.geometry.clone()));
                 }
                 let m = obj.transform.matrix();
-                let points = placement::positions(&obj.geometry, |pos| m.transform_point3(pos));
+                let points = placement::positions(&obj.geometry.positions, |pos| m.transform_point3(pos));
                 let mesh = obj.geometry.with_positions(points, m.determinant() < 0.);
                 return Ok(self.push(Self::validate(mesh)?));
             }
@@ -554,7 +342,7 @@ impl Arena {
                 if let Some(hit) = self.memo_hit(key) {
                     return Ok(hit);
                 }
-                let quad = make_decal_quad(&mesh, &p["opts"])?;
+                let quad = kernels::decal_quad(&mesh, &p["opts"])?;
                 return self.memo_store(quad.into(), key, false);
             }
             "commit" => {
@@ -730,7 +518,7 @@ impl Arena {
                         diag::err("BA304", format!("{kind} radius {width} is too large for box {:.4} x {:.4} x {:.4} ({e})", sz.x, sz.y, sz.z), Some(&width.to_string()), format!("must be strictly less than half shortest side ({half:.4})"), Some(&format!(".{kind}(\"{mask}\", {:.4})", half * 0.8)))
                     })?
                 } else {
-                    edges::apply(&base, mask, width, segs).map_err(|e| {
+                    edges::apply_cached(&base, mask, width, segs, || base.local_bounds(), || base.index_topology().as_ref()).map_err(|e| {
                         let msg = e.to_string().replace('\n', " ");
                         if msg.contains("no ") || msg.contains("match") {
                             diag::err("BA306", format!("{kind}('{mask}', {width}): {msg}"), Some(mask), "rbox/sphere/cushion edges are already rounded; adjust rbox() corner radii directly instead of calling bevel/fillet", None)
@@ -748,7 +536,13 @@ impl Arena {
             "grid" => modify::grid(&base, a)?,
             "recess" | "hole" | "louver" => modify::detail(&base, kind, a, o)?,
             _ => {
-                let mesh = placement::apply(&base, kind, a, target.as_ref(), o)?;
+                let mesh = match placement::prepare(
+                    &base, kind, a, o, || base.local_bounds(),
+                    target.as_ref().map(|mesh| || mesh.local_bounds()),
+                )? {
+                    placement::Placement::Transformed { positions, mirrored } => base.with_positions(positions, mirrored),
+                    placement::Placement::Rebuilt(geometry) => geometry.into(),
+                };
                 return self.memo_store(mesh, key, false);
             }
         };

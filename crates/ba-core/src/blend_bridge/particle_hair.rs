@@ -381,7 +381,7 @@ pub(in crate::blend_bridge) fn stage(
                 (mesh, false)
             } else {
                 let shaped = if data.ptr("key") != 0 && !nodes.skins.contains_key(&o.old) {
-                    crate::blend_bridge::shapes::positions(file, rest_mesh, frame).ok().map(|positions| {
+                    crate::blend_bridge::shapes::positions_for_object(file, o.old, rest_mesh, frame).ok().map(|positions| {
                         let mut mesh = rest_mesh.clone();
                         mesh.positions = positions;
                         mesh.normals.clear();

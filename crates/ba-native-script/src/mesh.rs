@@ -1,9 +1,8 @@
-use crate::{Geometry, Transform, topology};
+use crate::{Geometry, topology};
+pub(crate) use ba_shape::cache::Lru;
 use glam::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
-    collections::{BTreeMap, HashMap},
-    hash::Hash,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -87,7 +86,7 @@ impl Mesh {
     }
 
     pub(crate) fn local_bounds(&self) -> (Vec3, Vec3) {
-        *self.derived().bounds.get_or_init(|| crate::shape::bounds(self))
+        *self.derived().bounds.get_or_init(|| ba_shape::shape::bounds(self))
     }
 
     pub(crate) fn evaluate(
@@ -107,10 +106,6 @@ impl Mesh {
         debug_assert!(!Arc::ptr_eq(&self.0, &result.0));
         cache.push(Evaluation { font, args: args.clone(), result: result.clone() });
         Ok(result)
-    }
-
-    pub(crate) fn into_geometry(self) -> Geometry {
-        Arc::unwrap_or_clone(self.0).geometry
     }
 }
 
@@ -180,58 +175,3 @@ mod tests {
     }
 }
 
-/// Process-wide caches account for both entry count and retained payload bytes.
-pub(crate) struct Lru<K, V> {
-    entries: HashMap<K, (usize, u64, V)>,
-    age: BTreeMap<u64, K>,
-    clock: u64,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl<K: Copy + Eq + Hash, V: Clone> Lru<K, V> {
-    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            age: BTreeMap::new(),
-            clock: 0,
-            bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
-        let (_, age, value) = self.entries.get_mut(key)?;
-        self.age.remove(age);
-        self.clock += 1;
-        *age = self.clock;
-        self.age.insert(*age, *key);
-        Some(value.clone())
-    }
-
-    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
-        if bytes > self.max_bytes || self.get(&key).is_some() {
-            return;
-        }
-        while self.entries.len() >= self.max_entries || bytes > self.max_bytes - self.bytes {
-            let (_, oldest) = self.age.pop_first().expect("nonempty cache");
-            let (size, _, _) = self.entries.remove(&oldest).expect("indexed cache entry");
-            self.bytes -= size;
-        }
-        self.clock += 1;
-        self.age.insert(self.clock, key);
-        self.entries.insert(key, (bytes, self.clock, value));
-        self.bytes += bytes;
-    }
-}
-
-impl Transform {
-    pub(crate) fn key(&self) -> [u32; 9] {
-        let [x, y, z] = self.location.map(f32::to_bits);
-        let [rx, ry, rz] = self.rotation.map(f32::to_bits);
-        let [sx, sy, sz] = self.scale.map(f32::to_bits);
-        [x, y, z, rx, ry, rz, sx, sy, sz]
-    }
-}

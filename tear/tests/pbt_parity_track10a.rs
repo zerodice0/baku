@@ -4076,8 +4076,8 @@ mod cases {
         // A field evaluation is charged for what it reads and builds, the
         // values on its domain and the index lists that carry them across
         // domains, for as long as it lasts: a unit less is refused, and the
-        // budget is whole again afterwards. With a custom normal layer the
-        // Normal field follows corner fans and is declined.
+        // budget is whole again afterwards. A custom-normal flag without
+        // the corresponding layer is invalid input.
         #[test]
         fn p_pc_55_field_work_is_charged_while_it_lasts() -> Result<()> {
             for seed in 0..TRIALS {
@@ -4126,6 +4126,32 @@ mod cases {
             }
             Ok(())
         }
+ 
+        #[test]
+        fn p_pc_55_normal_field_reads_free_custom_normals() -> Result<()> {
+            let normal = [0.6, 0., 0.8];
+            let mut geo = Geo {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                edges: vec![[0, 1], [1, 2], [2, 0]],
+                corner_verts: vec![0, 1, 2],
+                corner_edges: vec![0, 1, 2],
+                face_offsets: vec![0, 3],
+                custom_normals: true,
+                complete: true,
+                ..Geo::default()
+            };
+            geo.set_attr("custom_normal", Domain::Point, Data::Vector(vec![normal; 3]), Storage::Array);
+            let result = nodes_mesh::evaluate_field(
+                &geo, Domain::Point, &Rc::new(Field::Normal), &mut { usize::MAX },
+            )?;
+            let Data::Vector(normals) = result.as_ref() else {
+                panic!("expected point-domain normal vectors");
+            };
+            assert_eq!(normals.len(), 3);
+            assert!(normals.iter().all(|v| v.iter().zip(normal).all(|(a, b)| (a - b).abs() < 1e-6)));
+            Ok(())
+        }
+
         // Clamp in Min Max mode is `min(max(value, min), max)`, so the upper
         // bound wins when the bounds are crossed. Cross Product multiplies
         // in double precision and rounds once.
