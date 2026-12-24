@@ -3293,8 +3293,8 @@ mod tests {
         let cube = engine.find(Kind::Object, "Cube")?;
         let tree = engine.create_node_group("Unsupported graph", "GeometryNodeTree")?;
         engine.tree_interface_new_socket(tree, "Geometry", "OUTPUT", "NodeSocketGeometry", "")?;
-        let unknown = engine.create_node(tree, "GeometryNodeVolumeToMesh", "Volume to Mesh")?;
-        let geometry = engine.create_output_socket(unknown, "NodeSocketGeometry", "Mesh", "Mesh")?;
+        let unknown = engine.create_node(tree, "GeometryNodeImportOBJ", "Import OBJ")?;
+        let geometry = engine.create_output_socket(unknown, "NodeSocketGeometry", "Instances", "Instances")?;
         let output = engine.create_node(tree, "NodeGroupOutput", "Group Output")?;
         let target = engine.create_input_socket(output, "NodeSocketGeometry", "Geometry", "Geometry")?;
         engine.create_link(tree, unknown, geometry, output, target)?;
@@ -3303,7 +3303,7 @@ mod tests {
         engine.depsgraph_update()?;
 
         assert!(engine.warnings().iter().any(|warning| {
-            warning.contains("'Nodes' (NODES)") && warning.contains("unsupported node GeometryNodeVolumeToMesh")
+            warning.contains("'Nodes' (NODES)") && warning.contains("unsupported node GeometryNodeImportOBJ")
         }), "{:?}", engine.warnings());
         Ok(())
     }
