@@ -213,10 +213,12 @@ fn cache_file_frame_offset_override_frame_and_sequence() {
     eng.frame_set(3).unwrap();
     assert_eq!(eng.evaluated_mesh_named("FracObj").unwrap().positions.len(), 8);
 
-    // override_frame = true, frame = 3.0 -> scene frame 1 samples cache frame 3 (3 verts).
+    // Blender applies the offset to the overridden frame too: 3 - 1 = 2.
     eng.set_json(cf, "override_frame", json!(true)).unwrap();
     eng.set_json(cf, "frame", json!(3.0)).unwrap();
     eng.frame_set(1).unwrap();
+    assert_eq!(eng.evaluated_mesh_named("FracObj").unwrap().positions.len(), 8);
+    eng.set_json(cf, "frame_offset", json!(0.0)).unwrap();
     assert_eq!(eng.evaluated_mesh_named("FracObj").unwrap().positions.len(), 3);
 
     // is_sequence with per-frame .usda files and #### pattern.

@@ -9,7 +9,7 @@
 use ba_blend::{
     Blend, Value,
     mesh::{
-        GenericAttribute, Mesh,
+        AttributeValues, GenericAttribute, Mesh, MeshDomain,
         cache::{
             self, AlembicArchive, MeshCacheFormat, MeshSeqReadOptions, PointCacheKind,
         },
@@ -231,6 +231,22 @@ pub(in crate::blend_bridge) struct StagedCache {
     pub warnings: Vec<String>,
 }
 
+impl StagedCache {
+    pub(in crate::blend_bridge) fn motion_velocities(&self) -> Option<&[[f32; 3]]> {
+        self.velocities.as_deref().or_else(|| {
+            self.generic_attributes.iter().find_map(|attr| {
+                if attr.name == "velocity" && attr.domain == MeshDomain::Point && !attr.single
+                    && let AttributeValues::Vector(values) = &attr.values
+                {
+                    Some(values.as_slice())
+                } else {
+                    None
+                }
+            })
+        })
+    }
+}
+
 pub(super) fn is_cache_modifier(kind: &str) -> bool {
     matches!(
         kind,
@@ -385,7 +401,7 @@ pub(in crate::blend_bridge) fn stage(
         let Some(m) = object
             .modifiers
             .iter()
-            .find(|m| active(m) && m.kind != "COLLISION")
+            .find(|m| active(m) && !super::skip_in_stack(&m.kind))
         else {
             continue;
         };
@@ -961,7 +977,7 @@ pub(in crate::blend_bridge) fn stage_sequence_cache_for_object(
     let m = object
         .modifiers
         .iter()
-        .find(|m| m.show_render && !super::skip_in_stack(&m.kind))?;
+        .find(|m| super::modifier_visible(file, m) && !super::skip_in_stack(&m.kind))?;
     if m.kind != "MESH_SEQUENCE_CACHE" {
         return None;
     }

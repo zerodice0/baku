@@ -496,7 +496,7 @@ fn seq_cache_deform(
                 }
             }
             if sampled.is_none()
-                && let Some(vels) = staged.velocities.as_deref()
+                && let Some(vels) = staged.motion_velocities()
                 && let Some(steps) =
                     integrate_velocity_steps(&staged.mesh.positions, vels, step_times_sec)
             {
