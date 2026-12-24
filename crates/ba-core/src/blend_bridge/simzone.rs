@@ -1005,6 +1005,9 @@ impl Interp<'_, '_> {
                     items[g].2 = Value::Geo(Some(result));
                     items[i].2 = Value::Field(Rc::new(simzone_values::color_attribute(&name)));
                 }
+                Value::Field(field) if field.kind() == Kind::Matrix && self.is_const(field) => {
+                    items[i].2 = Value::Matrix(self.constant_matrix(field)?);
+                }
                 Value::Field(field) if self.is_const(field) => {
                     let value = self.constant(field)?;
                     items[i].2 = if socket.type_code == 2

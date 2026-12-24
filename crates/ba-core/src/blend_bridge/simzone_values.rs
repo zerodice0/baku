@@ -197,6 +197,9 @@ impl Interp<'_, '_> {
                     }
                     _ => bail!("cannot bake a computed color field in bundle item '{key}'"),
                 },
+                Value::Field(f) if f.kind() == Kind::Matrix && self.is_const(f) => {
+                    Value::Matrix(self.constant_matrix(f)?)
+                }
                 Value::Field(f) if self.is_const(f) => literal(self.constant(f)?),
                 Value::Field(f) if !matches!(&**f, Field::Attribute(..)) => {
                     bail!("cannot bake a computed field in bundle item '{key}'")
