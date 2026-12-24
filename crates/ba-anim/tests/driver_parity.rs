@@ -225,10 +225,14 @@ fn math_aliases_swizzles_random_and_python_fallback() {
             1.0,
         ),
         ("(1.5, 2.5, 3.5).y + (10, 20, 30, 40).w", 42.5),
+        // Stock Blender 5.3.1's full driver (not simple expressions) accepts
+        // radix literals and exponentiation. The stock probe is in
+        // driver_expression_oracle.py, including invalid min/clamp calls.
         ("0x0", 0.0),
+        ("0x10", 16.0),
         ("x**2", 4.0),
-        ("min(1,)", 1.0),
-        ("clamp(-0.5, 0.2)", 0.2),
+        ("min(1)", 1.0),
+        ("clamp(-0.5)", 0.0),
         ("0 <= noise.random() < 1", 1.0),
     ];
     for (expr, expected) in cases {
@@ -240,6 +244,10 @@ fn math_aliases_swizzles_random_and_python_fallback() {
             "{expr:?}: got {got}, expected {expected}"
         );
     }
+    let expr = CompiledExpr::compile("min(1,)", &names).unwrap();
+    assert_eq!(expr.eval(1.0, &[2.0]), Err(ba_anim::driver::EvalError::Type));
+    assert_eq!(expr.eval_f32(1.0, &[2.0], &[]), 0.0);
+    assert!(CompiledExpr::compile("clamp(-0.5, 0.2)", &names).is_err());
     for py_expr in [
         "bpy.context.scene.frame_current",
         "import math",

@@ -9,7 +9,7 @@
 use ba_blend::{
     Blend, Value,
     mesh::{
-        GenericAttribute, Mesh,
+        AttributeValues, GenericAttribute, Mesh, MeshDomain,
         cache::{
             self, AlembicArchive, MeshCacheFormat, MeshSeqReadOptions, PointCacheKind,
         },
@@ -18,6 +18,7 @@ use ba_blend::{
     scene::Object,
 };
 use memmap2::Mmap;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -67,6 +68,91 @@ impl FileStamp {
             ino: meta.ino(),
         }
     }
+}
+
+#[derive(Default)]
+pub(in crate::blend_bridge) struct ExternalCacheInputs(HashMap<PathBuf, Option<FileStamp>>);
+
+impl ExternalCacheInputs {
+    pub(in crate::blend_bridge) fn unchanged(&self) -> bool {
+        self.0.iter().all(|(path, expected)| {
+            expected.as_ref().is_some_and(|expected| {
+                std::fs::metadata(path).is_ok_and(|meta| {
+                    meta.is_file() && FileStamp::from_meta(&meta) == *expected
+                })
+            })
+        })
+    }
+}
+
+thread_local! {
+    static CACHE_INPUTS: RefCell<Option<ExternalCacheInputs>> = const { RefCell::new(None) };
+    static FRESH_ARCHIVES: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(in crate::blend_bridge) struct CacheInputCapture {
+    previous: Option<ExternalCacheInputs>,
+    active: bool,
+}
+
+impl CacheInputCapture {
+    pub(in crate::blend_bridge) fn begin(active: bool) -> Self {
+        let previous = active.then(|| CACHE_INPUTS.replace(Some(ExternalCacheInputs::default()))).flatten();
+        Self { previous, active }
+    }
+
+    pub(in crate::blend_bridge) fn finish(mut self) -> ExternalCacheInputs {
+        let inputs = self.take();
+        if let Some(inputs) = inputs {
+            // A nested scene evaluation contributes to the enclosing scene.
+            CACHE_INPUTS.with_borrow_mut(|capture| {
+                if let Some(parent) = capture {
+                    for (path, stamp) in &inputs.0 {
+                        if !parent.0.contains_key(path) {
+                            parent.0.insert(path.clone(), *stamp);
+                        }
+                    }
+                }
+            });
+            inputs
+        } else {
+            ExternalCacheInputs::default()
+        }
+    }
+
+    fn take(&mut self) -> Option<ExternalCacheInputs> {
+        std::mem::take(&mut self.active).then(|| CACHE_INPUTS.replace(self.previous.take())).flatten()
+    }
+}
+
+impl Drop for CacheInputCapture {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
+pub(crate) fn with_fresh_cache_archives<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { FRESH_ARCHIVES.set(self.0); }
+    }
+    let _reset = Reset(FRESH_ARCHIVES.replace(true));
+    f()
+}
+
+fn record_cache_input(path: &Path, metadata: impl FnOnce() -> Option<FileStamp>) {
+    CACHE_INPUTS.with_borrow_mut(|capture| {
+        if let Some(inputs) = capture
+            && !inputs.0.contains_key(path)
+        {
+            inputs.0.insert(path.to_path_buf(), metadata());
+        }
+    });
+}
+
+pub(in crate::blend_bridge) fn read_external_cache(path: &Path) -> Option<Vec<u8>> {
+    record_cache_input(path, || std::fs::metadata(path).ok().filter(|m| m.is_file()).as_ref().map(FileStamp::from_meta));
+    cache::read_file_bounded(path)
 }
 
 enum MappedBytes {
@@ -169,7 +255,7 @@ fn open_alembic_cached(
         .filter(|m| m.is_file())
         .ok_or_else(|| "could not stat cache file".to_owned())?;
     let stamp = FileStamp::from_meta(&meta);
-    if let Ok(mut pool) = archive_pool().lock()
+    if !FRESH_ARCHIVES.get() && let Ok(mut pool) = archive_pool().lock()
         && let Some(CachedArchive::Alembic { bytes, index }) = pool.get(path, stamp)
     {
         return Ok((bytes, index));
@@ -198,7 +284,7 @@ fn open_usd_cached(path: &Path) -> std::result::Result<Option<Arc<UsdStage>>, St
         .filter(|m| m.is_file())
         .ok_or_else(|| "could not stat cache file".to_owned())?;
     let stamp = FileStamp::from_meta(&meta);
-    if let Ok(mut pool) = archive_pool().lock()
+    if !FRESH_ARCHIVES.get() && let Ok(mut pool) = archive_pool().lock()
         && let Some(CachedArchive::Usd { stage }) = pool.get(path, stamp)
     {
         return Ok(Some(stage));
@@ -229,6 +315,22 @@ pub(in crate::blend_bridge) struct StagedCache {
     pub velocities: Option<Vec<[f32; 3]>>,
     pub topology_varying: bool,
     pub warnings: Vec<String>,
+}
+
+impl StagedCache {
+    pub(in crate::blend_bridge) fn motion_velocities(&self) -> Option<&[[f32; 3]]> {
+        self.velocities.as_deref().or_else(|| {
+            self.generic_attributes.iter().find_map(|attr| {
+                if attr.name == "velocity" && attr.domain == MeshDomain::Point && !attr.single
+                    && let AttributeValues::Vector(values) = &attr.values
+                {
+                    Some(values.as_slice())
+                } else {
+                    None
+                }
+            })
+        })
+    }
 }
 
 pub(super) fn is_cache_modifier(kind: &str) -> bool {
@@ -304,16 +406,10 @@ pub(in crate::blend_bridge) fn resolve_cache_file_path(raw: &str, dir: &Path) ->
     if raw.is_empty() {
         return None;
     }
-    if let Some(rel) = raw.strip_prefix("//") {
-        let candidate = dir.join(rel);
-        return candidate.is_file().then_some(candidate);
-    }
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    let candidate = dir.join(path);
-    candidate.is_file().then_some(candidate)
+    let path = dir.join(raw.strip_prefix("//").unwrap_or(raw));
+    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file());
+    record_cache_input(&path, || meta.as_ref().map(FileStamp::from_meta));
+    meta.map(|_| path)
 }
 
 /// Substitute an integer frame number into a file-sequence path such as
@@ -385,7 +481,7 @@ pub(in crate::blend_bridge) fn stage(
         let Some(m) = object
             .modifiers
             .iter()
-            .find(|m| active(m) && m.kind != "COLLISION")
+            .find(|m| active(m) && !super::skip_in_stack(&m.kind))
         else {
             continue;
         };
@@ -729,7 +825,7 @@ fn read_point_cache_frame(
         _ => return None,
     };
     for path in candidate_point_cache_paths(cache_value, object, dir, frame) {
-        let Some(data) = cache::read_file_bounded(&path) else {
+        let Some(data) = read_external_cache(&path) else {
             continue;
         };
         if let Some(positions) = cache::parse_bphys(&data, cache_kind) {
@@ -842,7 +938,7 @@ fn mesh_cache_positions(
             _ => value.float("eval_factor"),
         }
     };
-    let data = cache::read_file_bounded(&path)?;
+    let data = read_external_cache(&path)?;
     let mut positions = cache::mesh_cache_type_positions(
         &data,
         format,
@@ -961,7 +1057,7 @@ pub(in crate::blend_bridge) fn stage_sequence_cache_for_object(
     let m = object
         .modifiers
         .iter()
-        .find(|m| m.show_render && !super::skip_in_stack(&m.kind))?;
+        .find(|m| super::modifier_visible(file, m) && !super::skip_in_stack(&m.kind))?;
     if m.kind != "MESH_SEQUENCE_CACHE" {
         return None;
     }
@@ -1086,7 +1182,7 @@ fn stage_sequence_cache(
                     if !child.starts_with(&root) {
                         return Err(format!("USD cache reference '{relative}' escapes the cache directory"));
                     }
-                    cache::read_file_bounded(&child).ok_or_else(|| format!("cannot read USD cache reference '{relative}'"))
+                    read_external_cache(&child).ok_or_else(|| format!("cannot read USD cache reference '{relative}'"))
                 };
                 usd::read_composed_cache_mesh(bytes, &path, &load, &object_path, cache_frame, &opts)
             })(),

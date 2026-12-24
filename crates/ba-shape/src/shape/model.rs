@@ -1,6 +1,6 @@
 //! Direct geometry entry points for hosts without a script VM.
 use super::*;
-use crate::{Document, boolean, modifiers};
+use crate::{MeshRef, Transform, boolean, modifiers};
 
 pub fn lathe(profile: &[[f32; 2]], segments: usize, closed: bool) -> Result<Geometry> {
     ensure!(segments >= 3 && profile.len() >= 2, "invalid revolution");
@@ -58,22 +58,15 @@ pub fn displace(g: Geometry, strength: f32, scale: f32, depth: u32) -> Result<Ge
         strength.is_finite() && scale.is_finite() && scale > 0.,
         "invalid displacement"
     );
-    let mut doc = Document {
-        meshes: vec![Object {
-            name: "Surface".into(),
-            geometry: g,
-            ..Default::default()
-        }],
-    };
+    let transform = Transform::default();
     modifiers::apply(
-        &mut doc,
+        &|name| (name == "Surface").then_some(MeshRef { geometry: &g, transform: &transform }),
         "Surface",
         &json!({
             "type":"DISPLACE", "strength":strength, "direction":"Z", "mid_level":0.5,
             "texture":{"type":"CLOUDS", "noise_scale":scale, "noise_depth":depth}
         }),
-    )?;
-    Ok(doc.meshes.remove(0).geometry)
+    )
 }
 
 pub fn clearance(a: &Geometry, b: &Geometry) -> f32 {

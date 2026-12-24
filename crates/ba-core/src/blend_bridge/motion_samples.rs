@@ -112,7 +112,7 @@ fn deform_positions(
         return None;
     }
     let mesh: Mesh = file.mesh(object.data).ok()?;
-    shapes::positions(file, &mesh, frame).ok()
+    shapes::positions_for_object(file, object.old, &mesh, frame).ok()
 }
 
 fn sample_frame(
@@ -496,7 +496,7 @@ fn seq_cache_deform(
                 }
             }
             if sampled.is_none()
-                && let Some(vels) = staged.velocities.as_deref()
+                && let Some(vels) = staged.motion_velocities()
                 && let Some(steps) =
                     integrate_velocity_steps(&staged.mesh.positions, vels, step_times_sec)
             {

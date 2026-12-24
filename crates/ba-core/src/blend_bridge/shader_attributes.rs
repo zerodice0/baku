@@ -482,7 +482,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             .is_some_and(|value| value.ptr("key") != 0)
         {
             let frame = scene.frame as f32 + scene.subframe;
-            if let Ok(positions) = super::super::shapes::positions(file, &base_mesh, frame)
+            if let Ok(positions) = super::super::shapes::positions_for_object(file, o.old, &base_mesh, frame)
                 && positions.len() == base_mesh.positions.len()
             {
                 base_mesh.positions = positions;
@@ -784,7 +784,7 @@ fn apply_shape_keys(
 ) -> bool {
     if file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
         && !skins.contains_key(&object.old)
-        && let Ok(positions) = super::super::shapes::positions(file, mesh, frame)
+        && let Ok(positions) = super::super::shapes::positions_for_object(file, object.old, mesh, frame)
         && positions.len() == mesh.positions.len()
     {
         mesh.positions = positions;

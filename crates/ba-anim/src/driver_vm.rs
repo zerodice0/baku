@@ -8,11 +8,16 @@
 //! compiled bytecode.
 
 use crate::driver_noise::{self, NoiseBasis};
-use std::fmt;
+use std::{cmp::Ordering, fmt, sync::Arc};
+
+mod intrinsics;
+use intrinsics::{Intrinsic, exact_integer, round_digits};
 
 /// `ChannelDriver.expression` is `char[256]` in Blender DNA (255 bytes + NUL).
 pub const MAX_EXPRESSION_BYTES: usize = 255;
 const INLINE_STACK: usize = 64;
+const MAX_PARSE_DEPTH: usize = 48;
+const MAX_VM_EXPRESSION_BYTES: usize = 1024;
 
 /// Error returned when compiling a driver expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +54,7 @@ pub enum EvalError {
 pub struct CompiledExpr {
     ops: Vec<Op>,
     consts: Vec<f64>,
+    texts: Vec<Arc<str>>,
     self_paths: Vec<String>,
     scalar_only: bool,
     max_stack: usize,
@@ -77,7 +83,8 @@ impl CompiledExpr {
         allow_self: bool,
         enforce_dna_len: bool,
     ) -> Result<Self, CompileError> {
-        if enforce_dna_len && expression.len() > MAX_EXPRESSION_BYTES {
+        let byte_limit = if enforce_dna_len { MAX_EXPRESSION_BYTES } else { MAX_VM_EXPRESSION_BYTES };
+        if expression.len() > byte_limit {
             return Err(CompileError::Syntax(
                 "expression exceeds length limit".into(),
             ));
@@ -97,6 +104,7 @@ impl CompiledExpr {
         let mut compiler = Compiler {
             ops: Vec::with_capacity(16),
             consts: Vec::new(),
+            texts: Vec::new(),
             scalar_only: true,
             depth: 0,
             max_depth: 0,
@@ -105,6 +113,7 @@ impl CompiledExpr {
         Ok(Self {
             ops: compiler.ops,
             consts: compiler.consts,
+            texts: compiler.texts,
             self_paths,
             scalar_only: compiler.scalar_only,
             max_stack: compiler.max_depth.max(1),
@@ -141,7 +150,17 @@ impl CompiledExpr {
         vars: &[f64],
         self_vals: &[f64],
     ) -> Result<f64, EvalError> {
-        if self.scalar_only {
+        self.eval_inputs(frame, vars, SelfInputs::Scalars(self_vals))
+    }
+
+    pub(crate) fn eval_with_typed_self(
+        &self, frame: f64, vars: &[f64], self_vals: &[Val],
+    ) -> Result<f64, EvalError> {
+        self.eval_inputs(frame, vars, SelfInputs::Typed(self_vals))
+    }
+
+    fn eval_inputs(&self, frame: f64, vars: &[f64], self_vals: SelfInputs<'_>) -> Result<f64, EvalError> {
+        if self.scalar_only && self_vals.all_scalar() {
             if self.max_stack <= INLINE_STACK {
                 let mut stack = [0.0f64; INLINE_STACK];
                 self.eval_scalar(frame, vars, self_vals, &mut stack)
@@ -169,7 +188,7 @@ impl CompiledExpr {
         &self,
         frame: f64,
         vars: &[f64],
-        self_vals: &[f64],
+        self_vals: SelfInputs<'_>,
         stack: &mut [f64],
     ) -> Result<f64, EvalError> {
         let ops = self.ops.as_slice();
@@ -201,7 +220,7 @@ impl CompiledExpr {
                     sp += 1;
                 }
                 Op::LoadSelf(i) => {
-                    stack[sp] = self_vals.get(i as usize).copied().unwrap_or(0.0);
+                    stack[sp] = self_vals.numeric(i as usize)?;
                     sp += 1;
                 }
                 Op::Tuck => {
@@ -307,38 +326,20 @@ impl CompiledExpr {
                 Op::Hypot(n) => {
                     let n = n as usize;
                     let base = sp - n;
-                    let mut sum = 0.0f64;
-                    let mut has_inf = false;
-                    let mut has_nan = false;
-                    for &v in &stack[base..sp] {
-                        if v.is_infinite() {
-                            has_inf = true;
-                        } else if v.is_nan() {
-                            has_nan = true;
-                        } else {
-                            sum += v * v;
-                        }
-                    }
-                    stack[base] = if has_inf {
-                        f64::INFINITY
-                    } else if has_nan {
-                        f64::NAN
-                    } else {
-                        sum.sqrt()
-                    };
+                    stack[base] = stack[base..sp].iter().copied().fold(0.0, f64::hypot);
                     sp = base + 1;
                 }
                 Op::NoiseRandom => {
                     stack[sp] = driver_noise::random();
                     sp += 1;
                 }
-                Op::BuildSeq(_)
+                Op::Text(_)
+                | Op::BuildSeq(_, _)
                 | Op::Index
                 | Op::Slice(_)
                 | Op::Attr(_)
                 | Op::In(_)
-                | Op::Sum(_)
-                | Op::Len
+                | Op::Intrinsic(_, _)
                 | Op::Noise1(_)
                 | Op::NoiseTurb(_)
                 | Op::NoiseFractal(_) => return Err(EvalError::Type),
@@ -351,7 +352,7 @@ impl CompiledExpr {
         }
     }
 
-    fn eval_value(&self, frame: f64, vars: &[f64], self_vals: &[f64]) -> Result<f64, EvalError> {
+    fn eval_value(&self, frame: f64, vars: &[f64], self_vals: SelfInputs<'_>) -> Result<f64, EvalError> {
         let mut stack: Vec<Val> = Vec::with_capacity(self.max_stack);
         let ops = self.ops.as_slice();
         let consts = self.consts.as_slice();
@@ -361,6 +362,7 @@ impl CompiledExpr {
             pc += 1;
             match op {
                 Op::Const(i) => stack.push(Val::Num(consts[i as usize])),
+                Op::Text(i) => stack.push(Val::Text(self.texts[i as usize].clone())),
                 Op::ConstZero => stack.push(Val::Num(0.0)),
                 Op::ConstOne => stack.push(Val::Num(1.0)),
                 Op::LoadFrame => stack.push(Val::Num(frame)),
@@ -368,7 +370,7 @@ impl CompiledExpr {
                     stack.push(Val::Num(vars.get(i as usize).copied().unwrap_or(0.0)))
                 }
                 Op::LoadSelf(i) => {
-                    stack.push(Val::Num(self_vals.get(i as usize).copied().unwrap_or(0.0)));
+                    stack.push(self_vals.value(i as usize));
                 }
                 Op::Tuck => {
                     let b = stack.pop().ok_or(EvalError::Limit)?;
@@ -399,9 +401,21 @@ impl CompiledExpr {
                     let b = stack.pop().ok_or(EvalError::Limit)?;
                     let a = stack.pop().ok_or(EvalError::Limit)?;
                     match (bop, a, b) {
-                        (BinOp::Add, Val::Seq(mut x), Val::Seq(y)) => {
+                        (BinOp::Add, Val::Seq(mut x, list), Val::Seq(y, rhs)) if list == rhs => {
+                            if x.len() + y.len() > MAX_VALUE_LEN {
+                                return Err(EvalError::Limit);
+                            }
                             x.extend(y);
-                            stack.push(Val::Seq(x));
+                            stack.push(Val::Seq(x, list));
+                        }
+                        (BinOp::Add, Val::Text(x), Val::Text(y)) => {
+                            if x.len() + y.len() > MAX_VALUE_LEN {
+                                return Err(EvalError::Limit);
+                            }
+                            let mut text = String::with_capacity(x.len() + y.len());
+                            text.push_str(&x);
+                            text.push_str(&y);
+                            stack.push(Val::Text(text.into()));
                         }
                         (_, Val::Num(x), Val::Num(y)) => stack.push(Val::Num(eval_bin(bop, x, y)?)),
                         _ => return Err(EvalError::Type),
@@ -410,22 +424,7 @@ impl CompiledExpr {
                 Op::Cmp(cop) => {
                     let b = stack.pop().ok_or(EvalError::Limit)?;
                     let a = stack.pop().ok_or(EvalError::Limit)?;
-                    let ok = match (a, b) {
-                        (Val::Num(x), Val::Num(y)) => eval_cmp_num(cop, x, y),
-                        (Val::Seq(x), Val::Seq(y)) => match cop {
-                            CmpOp::Eq => x == y,
-                            CmpOp::Ne => x != y,
-                            CmpOp::Lt => x < y,
-                            CmpOp::Le => x <= y,
-                            CmpOp::Gt => x > y,
-                            CmpOp::Ge => x >= y,
-                        },
-                        _ => match cop {
-                            CmpOp::Eq => false,
-                            CmpOp::Ne => true,
-                            _ => return Err(EvalError::Type),
-                        },
-                    };
+                    let ok = a.compare(cop, &b)?;
                     stack.push(Val::Num(if ok { 1.0 } else { 0.0 }));
                 }
                 Op::Jump(target) => pc = target as usize,
@@ -472,166 +471,89 @@ impl CompiledExpr {
                     stack.push(Val::Num(eval_func3(f, a, b, c)?));
                 }
                 Op::Min(n) | Op::Max(n) => {
-                    let is_max = matches!(op, Op::Max(_));
-                    let n = n as usize;
-                    if n == 1 {
-                        match stack.pop().ok_or(EvalError::Limit)? {
-                            Val::Seq(items) => {
-                                let mut it = items.into_iter();
-                                let mut best = it.next().ok_or(EvalError::Math)?;
-                                for v in it {
-                                    if (is_max && best < v) || (!is_max && best > v) {
-                                        best = v;
-                                    }
-                                }
-                                stack.push(Val::Num(best));
-                            }
-                            Val::Num(v) => stack.push(Val::Num(v)),
-                        }
-                    } else {
-                        let base = stack.len().checked_sub(n).ok_or(EvalError::Limit)?;
-                        let mut best = stack[base].as_num()?;
-                        for item in &stack[base + 1..] {
-                            let v = item.as_num()?;
-                            if (is_max && best < v) || (!is_max && best > v) {
-                                best = v;
-                            }
-                        }
-                        stack.truncate(base);
-                        stack.push(Val::Num(best));
-                    }
+                    let cmp = if matches!(op, Op::Max(_)) { CmpOp::Gt } else { CmpOp::Lt };
+                    let base = stack.len().checked_sub(n as usize).ok_or(EvalError::Limit)?;
+                    let best = match &stack[base..] {
+                        [val @ (Val::Seq(..) | Val::Text(_))] => iterable_extremum(val, cmp)?,
+                        args => extremum(args, cmp)?.clone(),
+                    };
+                    stack.truncate(base);
+                    stack.push(best);
                 }
                 Op::Hypot(n) => {
                     let n = n as usize;
                     let base = stack.len().checked_sub(n).ok_or(EvalError::Limit)?;
-                    let mut sum = 0.0f64;
-                    let mut has_inf = false;
-                    let mut has_nan = false;
-                    for item in &stack[base..] {
-                        let v = item.as_num()?;
-                        if v.is_infinite() {
-                            has_inf = true;
-                        } else if v.is_nan() {
-                            has_nan = true;
-                        } else {
-                            sum += v * v;
-                        }
-                    }
+                    let out = stack[base..].iter().try_fold(0.0_f64, |acc, val| {
+                        Ok(acc.hypot(val.as_num()?))
+                    })?;
                     stack.truncate(base);
-                    let out = if has_inf {
-                        f64::INFINITY
-                    } else if has_nan {
-                        f64::NAN
-                    } else {
-                        sum.sqrt()
-                    };
                     stack.push(Val::Num(out));
                 }
-                Op::BuildSeq(n) => {
-                    let n = n as usize;
-                    let base = stack.len().checked_sub(n).ok_or(EvalError::Limit)?;
-                    let mut items = Vec::with_capacity(n);
-                    for item in stack.drain(base..) {
-                        items.push(item.as_num()?);
-                    }
-                    stack.push(Val::Seq(items));
+                Op::BuildSeq(n, list) => {
+                    let base = stack.len().checked_sub(n as usize).ok_or(EvalError::Limit)?;
+                    let items = stack.drain(base..).collect();
+                    stack.push(Val::Seq(items, list));
                 }
                 Op::Index => {
-                    let idx_f = pop_num(&mut stack)?;
-                    let seq = pop_seq(&mut stack)?;
-                    if !idx_f.is_finite() {
+                    let index = exact_integer(pop_num(&mut stack)?).map_err(|_| EvalError::Index)?;
+                    let target = stack.pop().ok_or(EvalError::Limit)?;
+                    let len = target.len()? as i64;
+                    let index = if index < 0 { index + len } else { index };
+                    if !(0..len).contains(&index) {
                         return Err(EvalError::Index);
                     }
-                    let mut idx = idx_f.trunc() as isize;
-                    let len = seq.len() as isize;
-                    if idx < 0 {
-                        idx += len;
-                    }
-                    if idx < 0 || idx >= len {
-                        return Err(EvalError::Index);
-                    }
-                    stack.push(Val::Num(seq[idx as usize]));
+                    let index = index as usize;
+                    stack.push(match target {
+                        Val::Seq(mut items, _) => items.swap_remove(index),
+                        Val::Text(text) => Val::Text(text.chars().nth(index).unwrap().to_string().into()),
+                        Val::Num(_) => return Err(EvalError::Type),
+                    });
                 }
                 Op::Slice(mask) => {
-                    let step = if mask & 4 != 0 {
-                        Some(pop_num(&mut stack)?.trunc() as isize)
-                    } else {
-                        None
+                    let mut bound = |flag| {
+                        (mask & flag != 0)
+                            .then(|| exact_integer(pop_num(&mut stack)?))
+                            .transpose()
                     };
-                    let stop = if mask & 2 != 0 {
-                        Some(pop_num(&mut stack)?.trunc() as isize)
-                    } else {
-                        None
-                    };
-                    let start = if mask & 1 != 0 {
-                        Some(pop_num(&mut stack)?.trunc() as isize)
-                    } else {
-                        None
-                    };
-                    let seq = pop_seq(&mut stack)?;
-                    let step = step.unwrap_or(1);
-                    if step == 0 {
-                        return Err(EvalError::Math);
-                    }
-                    let len = seq.len() as isize;
-                    let mut out = Vec::new();
-                    if step > 0 {
-                        let mut i = match start {
-                            Some(s) if s < 0 => (s + len).max(0),
-                            Some(s) => s.min(len),
-                            None => 0,
-                        };
-                        let end = match stop {
-                            Some(s) if s < 0 => (s + len).max(0),
-                            Some(s) => s.min(len),
-                            None => len,
-                        };
-                        while i < end {
-                            out.push(seq[i as usize]);
-                            i += step;
+                    let step = bound(4)?.unwrap_or(1);
+                    let stop = bound(2)?;
+                    let start = bound(1)?;
+                    let target = stack.pop().ok_or(EvalError::Limit)?;
+                    let len = target.len()? as i64;
+                    let indices = slice_indices(len, start, stop, step)?;
+                    stack.push(match target {
+                        Val::Seq(items, list) => Val::Seq(indices.map(|i| items[i].clone()).collect(), list),
+                        Val::Text(text) => {
+                            let chars: Vec<_> = text.chars().collect();
+                            Val::Text(indices.map(|i| chars[i]).collect::<String>().into())
                         }
-                    } else {
-                        let mut i = match start {
-                            Some(s) if s < 0 => (s + len).max(-1),
-                            Some(s) => s.min(len - 1),
-                            None => len - 1,
-                        };
-                        let end = match stop {
-                            Some(s) if s < 0 => (s + len).max(-1),
-                            Some(s) => s.min(len - 1),
-                            None => -1,
-                        };
-                        while i > end {
-                            out.push(seq[i as usize]);
-                            i += step;
-                        }
-                    }
-                    stack.push(Val::Seq(out));
+                        Val::Num(_) => return Err(EvalError::Type),
+                    });
                 }
                 Op::Attr(idx) => {
-                    let seq = pop_seq(&mut stack)?;
-                    let v = *seq.get(idx as usize).ok_or(EvalError::Index)?;
-                    stack.push(Val::Num(v));
+                    let target = stack.pop().ok_or(EvalError::Limit)?;
+                    let Val::Seq(mut seq, _) = target else { return Err(EvalError::Type) };
+                    if usize::from(idx) >= seq.len() {
+                        return Err(EvalError::Index);
+                    }
+                    stack.push(seq.swap_remove(idx.into()));
                 }
                 Op::In(negated) => {
-                    let seq = pop_seq(&mut stack)?;
-                    let needle = pop_num(&mut stack)?;
-                    let found = seq.contains(&needle);
+                    let haystack = stack.pop().ok_or(EvalError::Limit)?;
+                    let needle = stack.pop().ok_or(EvalError::Limit)?;
+                    let found = match (haystack, needle) {
+                        (Val::Seq(items, _), needle) => items.iter().any(|v| v.equal(&needle)),
+                        (Val::Text(text), Val::Text(needle)) => text.contains(needle.as_ref()),
+                        _ => return Err(EvalError::Type),
+                    };
                     let ok = if negated { !found } else { found };
                     stack.push(Val::Num(if ok { 1.0 } else { 0.0 }));
                 }
-                Op::Sum(has_start) => {
-                    let start = if has_start { pop_num(&mut stack)? } else { 0.0 };
-                    let seq = pop_seq(&mut stack)?;
-                    let mut acc = start;
-                    for v in seq {
-                        acc = finish2(acc + v, acc, v)?;
-                    }
-                    stack.push(Val::Num(acc));
-                }
-                Op::Len => {
-                    let seq = pop_seq(&mut stack)?;
-                    stack.push(Val::Num(seq.len() as f64));
+                Op::Intrinsic(fun, n) => {
+                    let base = stack.len().checked_sub(n as usize).ok_or(EvalError::Limit)?;
+                    let result = fun.eval(&stack[base..])?;
+                    stack.truncate(base);
+                    stack.push(result);
                 }
                 Op::NoiseRandom => stack.push(Val::Num(driver_noise::random())),
                 Op::Noise1(basis) => {
@@ -665,10 +587,42 @@ impl CompiledExpr {
     }
 }
 
+pub(crate) const MAX_VALUE_LEN: usize = 4096;
+
+enum SelfInputs<'a> {
+    Scalars(&'a [f64]),
+    Typed(&'a [Val]),
+}
+
+impl SelfInputs<'_> {
+    fn all_scalar(&self) -> bool {
+        match self {
+            Self::Scalars(_) => true,
+            Self::Typed(values) => values.iter().all(|v| matches!(v, Val::Num(_))),
+        }
+    }
+
+    fn numeric(&self, i: usize) -> Result<f64, EvalError> {
+        match self {
+            Self::Scalars(values) => Ok(values.get(i).copied().unwrap_or(0.0)),
+            Self::Typed(values) => values.get(i).map_or(Ok(0.0), Val::as_num),
+        }
+    }
+
+    fn value(&self, i: usize) -> Val {
+        match self {
+            Self::Scalars(values) => Val::Num(values.get(i).copied().unwrap_or(0.0)),
+            Self::Typed(values) => values.get(i).cloned().unwrap_or(Val::Num(0.0)),
+        }
+    }
+}
+
+/// Values are owned only when constructed by the program; cloned text shares its buffer.
 #[derive(Clone, Debug)]
-enum Val {
+pub(crate) enum Val {
     Num(f64),
-    Seq(Vec<f64>),
+    Text(Arc<str>),
+    Seq(Vec<Val>, bool), // true for lists, false for tuples and RNA vectors
 }
 
 impl Val {
@@ -676,7 +630,8 @@ impl Val {
     fn is_truthy(&self) -> bool {
         match self {
             Self::Num(v) => *v != 0.0,
-            Self::Seq(s) => !s.is_empty(),
+            Self::Seq(s, _) => !s.is_empty(),
+            Self::Text(s) => !s.is_empty(),
         }
     }
 
@@ -684,33 +639,121 @@ impl Val {
     fn as_num(&self) -> Result<f64, EvalError> {
         match self {
             Self::Num(v) => Ok(*v),
-            Self::Seq(_) => Err(EvalError::Type),
+            _ => Err(EvalError::Type),
         }
     }
+
+    fn len(&self) -> Result<usize, EvalError> {
+        match self {
+            Self::Seq(items, _) => Ok(items.len()),
+            Self::Text(text) => Ok(text.chars().count()),
+            Self::Num(_) => Err(EvalError::Type),
+        }
+    }
+
+    fn items(&self) -> Result<&[Self], EvalError> {
+        match self {
+            Self::Seq(items, _) => Ok(items),
+            _ => Err(EvalError::Type),
+        }
+    }
+
+    fn equal(&self, rhs: &Self) -> bool {
+        match (self, rhs) {
+            (Self::Num(a), Self::Num(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Seq(a, al), Self::Seq(b, bl)) => {
+                al == bl && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.equal(b))
+            }
+            _ => false,
+        }
+    }
+
+    fn order(&self, rhs: &Self) -> Result<Option<Ordering>, EvalError> {
+        Ok(match (self, rhs) {
+            (Self::Num(a), Self::Num(b)) => a.partial_cmp(b),
+            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+            (Self::Seq(a, al), Self::Seq(b, bl)) if al == bl => {
+                for (a, b) in a.iter().zip(b) {
+                    if !a.equal(b) {
+                        return a.order(b);
+                    }
+                }
+                Some(a.len().cmp(&b.len()))
+            }
+            _ => return Err(EvalError::Type),
+        })
+    }
+
+    fn compare(&self, op: CmpOp, rhs: &Self) -> Result<bool, EvalError> {
+        Ok(match op {
+            CmpOp::Eq => self.equal(rhs),
+            CmpOp::Ne => !self.equal(rhs),
+            CmpOp::Lt => self.order(rhs)? == Some(Ordering::Less),
+            CmpOp::Le => self.order(rhs)?.is_some_and(Ordering::is_le),
+            CmpOp::Gt => self.order(rhs)? == Some(Ordering::Greater),
+            CmpOp::Ge => self.order(rhs)?.is_some_and(Ordering::is_ge),
+        })
+    }
+}
+
+fn extremum(items: &[Val], cmp: CmpOp) -> Result<&Val, EvalError> {
+    let (first, rest) = items.split_first().ok_or(EvalError::Math)?;
+    rest.iter().try_fold(first, |best, current| {
+        Ok(if current.compare(cmp, best)? { current } else { best })
+    })
+}
+
+fn iterable_extremum(value: &Val, cmp: CmpOp) -> Result<Val, EvalError> {
+    match value {
+        Val::Seq(items, _) => Ok(extremum(items, cmp)?.clone()),
+        Val::Text(text) => {
+            let best = if cmp == CmpOp::Gt { text.chars().max() } else { text.chars().min() }
+                .ok_or(EvalError::Math)?;
+            Ok(Val::Text(best.to_string().into()))
+        }
+        Val::Num(_) => Err(EvalError::Type),
+    }
+}
+
+fn slice_indices(
+    len: i64, start: Option<i64>, stop: Option<i64>, step: i64,
+) -> Result<impl Iterator<Item = usize>, EvalError> {
+    if step == 0 {
+        return Err(EvalError::Math);
+    }
+    let (min, max, first, last) = if step > 0 {
+        (0, len, 0, len)
+    } else {
+        (-1, len - 1, len - 1, -1)
+    };
+    let bound = |value: i64| (if value < 0 { value + len } else { value }).clamp(min, max);
+    let mut index = start.map_or(first, bound);
+    let end = stop.map_or(last, bound);
+    Ok(std::iter::from_fn(move || {
+        if if step > 0 { index >= end } else { index <= end } {
+            return None;
+        }
+        let current = index as usize;
+        index = index.saturating_add(step);
+        Some(current)
+    }))
 }
 
 fn pop_num(stack: &mut Vec<Val>) -> Result<f64, EvalError> {
     stack.pop().ok_or(EvalError::Limit)?.as_num()
 }
 
-fn pop_seq(stack: &mut Vec<Val>) -> Result<Vec<f64>, EvalError> {
-    match stack.pop().ok_or(EvalError::Limit)? {
-        Val::Seq(s) => Ok(s),
-        Val::Num(_) => Err(EvalError::Type),
-    }
-}
-
 fn pop_vec3(stack: &mut Vec<Val>) -> Result<[f32; 3], EvalError> {
-    let s = pop_seq(stack)?;
-    if s.len() != 3 {
-        return Err(EvalError::Type);
-    }
-    Ok([s[0] as f32, s[1] as f32, s[2] as f32])
+    let val = stack.pop().ok_or(EvalError::Limit)?;
+    let [x, y, z] = val.items()? else { return Err(EvalError::Type) };
+    Ok([x.as_num()? as f32, y.as_num()? as f32, z.as_num()? as f32])
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Const(u32),
+    Text(u32),
     ConstZero,
     ConstOne,
     LoadFrame,
@@ -733,13 +776,12 @@ enum Op {
     Min(u16),
     Max(u16),
     Hypot(u16),
-    BuildSeq(u16),
+    BuildSeq(u16, bool),
     Index,
     Slice(u8),
     Attr(u8),
     In(bool),
-    Sum(bool),
-    Len,
+    Intrinsic(Intrinsic, u16),
     NoiseRandom,
     Noise1(NoiseBasis),
     NoiseTurb(NoiseBasis),
@@ -788,8 +830,16 @@ enum Func1 {
     Ceil,
     Trunc,
     Round,
-    Float,
     Bool,
+    Erf,
+    Erfc,
+    Gamma,
+    Lgamma,
+    IsNormal,
+    IsSubnormal,
+    Signbit,
+    Ulp,
+    Isqrt,
     Sin,
     Cos,
     Tan,
@@ -826,7 +876,9 @@ enum Func2 {
     Remainder,
     Copysign,
     RoundN,
-    ClampMin,
+    Ldexp,
+    Fmax,
+    Fmin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -834,6 +886,7 @@ enum Func3 {
     Lerp,
     Clamp,
     Smoothstep,
+    Fma,
 }
 
 #[inline]
@@ -912,12 +965,7 @@ fn eval_bin(op: BinOp, a: f64, b: f64) -> Result<f64, EvalError> {
             }
             finish2(r, a, b)
         }
-        BinOp::Pow => {
-            if a == 0.0 && b < 0.0 {
-                return Err(EvalError::Math);
-            }
-            finish2(a.powf(b), a, b)
-        }
+        BinOp::Pow => pow(a, b),
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
             if !a.is_finite() || !b.is_finite() {
                 return Err(EvalError::Math);
@@ -951,6 +999,17 @@ fn eval_bin(op: BinOp, a: f64, b: f64) -> Result<f64, EvalError> {
 }
 
 #[inline]
+fn pow(a: f64, b: f64) -> Result<f64, EvalError> {
+    if a == 0.0 && b < 0.0 {
+        return Err(EvalError::Math);
+    }
+    let result = a.powf(b);
+    if result.is_infinite() && a.is_finite() && b.is_finite() {
+        return Err(EvalError::Math);
+    }
+    finish2(result, a, b)
+}
+
 fn clamp_value(value: f64, min: f64, max: f64) -> f64 {
     if value < min {
         min
@@ -970,8 +1029,28 @@ fn eval_func1(f: Func1, a: f64) -> Result<f64, EvalError> {
         Func1::Floor => finish1(a.floor(), a),
         Func1::Ceil => finish1(a.ceil(), a),
         Func1::Trunc => finish1(a.trunc(), a),
+        // A one-argument call uses Blender's simple expression C round().
         Func1::Round => finish1(a.round(), a),
-        Func1::Float => Ok(a),
+        Func1::Erf => Ok(libm::erf(a)),
+        Func1::Erfc => Ok(libm::erfc(a)),
+        Func1::Gamma | Func1::Lgamma => {
+            if (a <= 0.0 && a.fract() == 0.0) || a == f64::NEG_INFINITY && f == Func1::Gamma {
+                return Err(EvalError::Math);
+            }
+            let result = if f == Func1::Gamma { libm::tgamma(a) } else { libm::lgamma(a) };
+            if a.is_finite() && result.is_infinite() { return Err(EvalError::Math); }
+            finish1(result, a)
+        }
+        Func1::IsNormal => Ok(f64::from(a.is_normal())),
+        Func1::IsSubnormal => Ok(f64::from(a.is_subnormal())),
+        Func1::Signbit => Ok(f64::from(a.is_sign_negative())),
+        Func1::Ulp => {
+            let a = a.abs();
+            Ok(if a == f64::MAX { a - libm::nextafter(a, 0.0) }
+                else if a.is_finite() { libm::nextafter(a, f64::INFINITY) - a }
+                else { a })
+        }
+        Func1::Isqrt => Ok(u64::try_from(exact_integer(a)?).map_err(|_| EvalError::Math)?.isqrt() as f64),
         Func1::Bool => Ok(if a != 0.0 { 1.0 } else { 0.0 }),
         Func1::Sin => finish1(a.sin(), a),
         Func1::Cos => finish1(a.cos(), a),
@@ -1051,12 +1130,7 @@ fn eval_func2(f: Func2, a: f64, b: f64) -> Result<f64, EvalError> {
             }
             finish2(la / lb, a, b)
         }
-        Func2::Pow => {
-            if a == 0.0 && b < 0.0 {
-                return Err(EvalError::Math);
-            }
-            finish2(a.powf(b), a, b)
-        }
+        Func2::Pow => pow(a, b),
         Func2::Fmod => {
             if !a.is_nan() && !b.is_nan() {
                 if b == 0.0 || a.is_infinite() {
@@ -1075,28 +1149,33 @@ fn eval_func2(f: Func2, a: f64, b: f64) -> Result<f64, EvalError> {
             if b.is_infinite() {
                 return Ok(a);
             }
-            let n = (a / b).round_ties_even();
-            finish2(a - n * b, a, b)
+            finish2(libm::remainder(a, b), a, b)
         }
         Func2::Copysign => Ok(a.copysign(b)),
-        Func2::RoundN => {
-            if !b.is_finite() {
-                return Err(EvalError::Math);
-            }
-            let digits = b.trunc() as i32;
-            let factor = 10.0f64.powi(digits);
-            if !factor.is_finite() || factor == 0.0 {
-                return Ok(if digits > 0 { a } else { 0.0 });
-            }
-            finish2((a * factor).round_ties_even() / factor, a, b)
+        Func2::RoundN => round_digits(a, exact_integer(b)?),
+        Func2::Fmax => Ok(a.max(b)),
+        Func2::Fmin => Ok(a.min(b)),
+        Func2::Ldexp => {
+            let exponent = exact_integer(b)?.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let result = libm::ldexp(a, exponent);
+            if a.is_finite() && result.is_infinite() { Err(EvalError::Math) } else { Ok(result) }
         }
-        Func2::ClampMin => Ok(clamp_value(a, b, 1.0)),
     }
 }
 
 #[inline]
 fn eval_func3(f: Func3, a: f64, b: f64, c: f64) -> Result<f64, EvalError> {
     match f {
+        Func3::Fma => {
+            let result = a.mul_add(b, c);
+            if result.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan()
+                || result.is_infinite() && a.is_finite() && b.is_finite() && c.is_finite()
+            {
+                Err(EvalError::Math)
+            } else {
+                Ok(result)
+            }
+        }
         Func3::Lerp => {
             let r = a * (1.0 - c) + b * c;
             if r.is_nan() && !a.is_nan() && !b.is_nan() && !c.is_nan() {
@@ -1148,7 +1227,8 @@ enum Ast {
     Min(Vec<Ast>),
     Max(Vec<Ast>),
     Hypot(Vec<Ast>),
-    Seq(Vec<Ast>),
+    Text(String),
+    Seq(Vec<Ast>, bool),
     Index(Box<Ast>, Box<Ast>),
     Slice {
         target: Box<Ast>,
@@ -1157,8 +1237,7 @@ enum Ast {
         step: Option<Box<Ast>>,
     },
     Attr(Box<Ast>, u8),
-    Sum(Box<Ast>, Option<Box<Ast>>),
-    Len(Box<Ast>),
+    Intrinsic(Intrinsic, Vec<Ast>),
     NoiseRandom,
     Noise1(NoiseBasis, Box<Ast>),
     NoiseTurb {
@@ -1270,7 +1349,7 @@ fn fold_constants(ast: Ast) -> Ast {
         Ast::Min(vals) => Ast::Min(vals.into_iter().map(fold_constants).collect()),
         Ast::Max(vals) => Ast::Max(vals.into_iter().map(fold_constants).collect()),
         Ast::Hypot(vals) => Ast::Hypot(vals.into_iter().map(fold_constants).collect()),
-        Ast::Seq(vals) => Ast::Seq(vals.into_iter().map(fold_constants).collect()),
+        Ast::Seq(vals, list) => Ast::Seq(vals.into_iter().map(fold_constants).collect(), list),
         Ast::Index(a, b) => Ast::Index(Box::new(fold_constants(*a)), Box::new(fold_constants(*b))),
         Ast::Slice {
             target,
@@ -1284,11 +1363,7 @@ fn fold_constants(ast: Ast) -> Ast {
             step: step.map(|e| Box::new(fold_constants(*e))),
         },
         Ast::Attr(a, i) => Ast::Attr(Box::new(fold_constants(*a)), i),
-        Ast::Sum(a, s) => Ast::Sum(
-            Box::new(fold_constants(*a)),
-            s.map(|e| Box::new(fold_constants(*e))),
-        ),
-        Ast::Len(a) => Ast::Len(Box::new(fold_constants(*a))),
+        Ast::Intrinsic(fun, args) => Ast::Intrinsic(fun, args.into_iter().map(fold_constants).collect()),
         other => other,
     }
 }
@@ -1299,6 +1374,7 @@ fn fold_constants(ast: Ast) -> Ast {
 struct Compiler {
     ops: Vec<Op>,
     consts: Vec<f64>,
+    texts: Vec<Arc<str>>,
     scalar_only: bool,
     depth: usize,
     max_depth: usize,
@@ -1503,18 +1579,30 @@ impl Compiler {
                 self.depth -= args.len() - 1;
             }
             Ast::Hypot(args) => {
-                for a in args {
-                    self.emit_expr(a);
+                if args.is_empty() {
+                    self.emit(Op::ConstZero);
+                    self.push_depth(1);
+                } else {
+                    for a in args {
+                        self.emit_expr(a);
+                    }
+                    self.emit(Op::Hypot(args.len() as u16));
+                    self.depth -= args.len() - 1;
                 }
-                self.emit(Op::Hypot(args.len() as u16));
-                self.depth -= args.len() - 1;
             }
-            Ast::Seq(items) => {
+            Ast::Text(text) => {
+                self.scalar_only = false;
+                let index = self.texts.len() as u32;
+                self.texts.push(Arc::from(text.as_str()));
+                self.emit(Op::Text(index));
+                self.push_depth(1);
+            }
+            Ast::Seq(items, list) => {
                 self.scalar_only = false;
                 for item in items {
                     self.emit_expr(item);
                 }
-                self.emit(Op::BuildSeq(items.len() as u16));
+                self.emit(Op::BuildSeq(items.len() as u16, *list));
                 if items.is_empty() {
                     self.push_depth(1);
                 } else {
@@ -1561,21 +1649,17 @@ impl Compiler {
                 self.emit_expr(target);
                 self.emit(Op::Attr(*idx));
             }
-            Ast::Sum(seq, start) => {
+            Ast::Intrinsic(fun, args) => {
                 self.scalar_only = false;
-                self.emit_expr(seq);
-                if let Some(s) = start {
-                    self.emit_expr(s);
-                    self.emit(Op::Sum(true));
-                    self.depth -= 1;
-                } else {
-                    self.emit(Op::Sum(false));
+                for arg in args {
+                    self.emit_expr(arg);
                 }
-            }
-            Ast::Len(seq) => {
-                self.scalar_only = false;
-                self.emit_expr(seq);
-                self.emit(Op::Len);
+                self.emit(Op::Intrinsic(*fun, args.len() as u16));
+                if args.is_empty() {
+                    self.push_depth(1);
+                } else {
+                    self.depth -= args.len() - 1;
+                }
             }
             Ast::NoiseRandom => {
                 self.emit(Op::NoiseRandom);
@@ -1790,26 +1874,26 @@ impl<'a> Lexer<'a> {
             };
             if let Some(radix) = radix {
                 self.pos += 2;
-                let mut digits = String::new();
-                while let Some(b) = self.peek(0) {
-                    if b == b'_' {
+                if self.peek(0) == Some(b'_') {
+                    self.pos += 1;
+                }
+                let mut value = 0.0_f64;
+                let mut found = false;
+                while let Some(digit) = self.peek(0).and_then(|b| (b as char).to_digit(radix)) {
+                    found = true;
+                    value = value.mul_add(f64::from(radix), f64::from(digit));
+                    self.pos += 1;
+                    if self.peek(0) == Some(b'_') {
                         self.pos += 1;
-                        continue;
-                    }
-                    if (b as char).is_digit(radix) {
-                        digits.push(b as char);
-                        self.pos += 1;
-                    } else {
-                        break;
+                        if self.peek(0).and_then(|b| (b as char).to_digit(radix)).is_none() {
+                            return Err(CompileError::Syntax("invalid integer literal".into()));
+                        }
                     }
                 }
-                if digits.is_empty() {
+                if !found {
                     return Err(CompileError::Syntax("invalid integer literal".into()));
                 }
-                let val = u64::from_str_radix(&digits, radix)
-                    .map(|v| v as f64)
-                    .unwrap_or(f64::INFINITY);
-                return Ok(Token::Number(val));
+                return Ok(Token::Number(value));
             }
         }
         let start = self.pos;
@@ -1849,6 +1933,13 @@ impl<'a> Lexer<'a> {
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| CompileError::Syntax("invalid number".into()))?;
         let cleaned: std::borrow::Cow<'_, str> = if raw.contains('_') {
+            let bytes = raw.as_bytes();
+            if bytes.iter().enumerate().any(|(i, &b)| {
+                b == b'_' && (i == 0 || i + 1 == bytes.len()
+                    || !bytes[i - 1].is_ascii_digit() || !bytes[i + 1].is_ascii_digit())
+            }) {
+                return Err(CompileError::Syntax("invalid digit separator".into()));
+            }
             raw.replace('_', "").into()
         } else {
             raw.into()
@@ -1858,7 +1949,8 @@ impl<'a> Lexer<'a> {
                 "octal literals are not supported".into(),
             ));
         }
-        let value = cleaned.parse::<f64>().unwrap_or(f64::INFINITY);
+        let value = cleaned.parse::<f64>()
+            .map_err(|_| CompileError::Syntax("invalid number".into()))?;
         Ok(Token::Number(value))
     }
 
@@ -1882,16 +1974,67 @@ impl<'a> Lexer<'a> {
                     b'\\' => out.push('\\'),
                     b'\'' => out.push('\''),
                     b'"' => out.push('"'),
-                    other => {
+                    b'a' => out.push('\x07'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'v' => out.push('\x0b'),
+                    b'\n' => (),
+                    b'x' | b'u' | b'U' => {
+                        let count = if esc == b'x' { 2 } else if esc == b'u' { 4 } else { 8 };
+                        let end = self.pos + count;
+                        let digits = self.bytes.get(self.pos..end)
+                            .and_then(|x| std::str::from_utf8(x).ok())
+                            .filter(|x| x.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .ok_or_else(|| CompileError::Syntax("invalid string escape".into()))?;
+                        let ch = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32)
+                            .ok_or_else(|| CompileError::Syntax("invalid Unicode escape".into()))?;
+                        out.push(ch);
+                        self.pos = end;
+                    }
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(esc - b'0');
+                        for _ in 0..2 {
+                            let Some(next @ b'0'..=b'7') = self.peek(0) else { break };
+                            self.pos += 1;
+                            value = value * 8 + u32::from(next - b'0');
+                        }
+                        out.push(char::from_u32(value).unwrap());
+                    }
+                    _ => {
                         out.push('\\');
-                        out.push(other as char);
+                        self.pos -= 1;
+                        let ch = self.string_char()?;
+                        out.push(ch);
                     }
                 }
-            } else {
+            } else if matches!(b, b'\n' | b'\r') {
+                return Err(CompileError::Syntax("unterminated string".into()));
+            } else if b.is_ascii() {
                 out.push(b as char);
+            } else {
+                self.pos -= 1;
+                out.push(self.string_char()?);
             }
         }
         Err(CompileError::Syntax("unterminated string".into()))
+    }
+
+    fn string_char(&mut self) -> Result<char, CompileError> {
+        // The lexer borrows the bytes of a str, and callers position us at
+        // the leading byte, not at a UTF-8 continuation byte.
+        let width = match self.bytes[self.pos] {
+            0..=0x7f => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            _ => 4,
+        };
+        let end = self.pos + width;
+        let ch = self.bytes.get(self.pos..end)
+            .and_then(|x| std::str::from_utf8(x).ok())
+            .and_then(|s| s.chars().next())
+            .ok_or_else(|| CompileError::Syntax("invalid string character".into()))?;
+        self.pos = end;
+        Ok(ch)
     }
 }
 
@@ -1900,9 +2043,7 @@ impl<'a> Lexer<'a> {
 
 enum CallArg {
     Pos(Ast),
-    PosStr,
     Kw(String, Ast),
-    KwStr(String, String),
 }
 
 struct Parser<'a> {
@@ -1911,6 +2052,7 @@ struct Parser<'a> {
     names: &'a [String],
     allow_self: bool,
     self_paths: Vec<String>,
+    depth: usize,
 }
 
 fn is_python_only_ident(name: &str) -> bool {
@@ -1980,6 +2122,7 @@ impl<'a> Parser<'a> {
             names,
             allow_self,
             self_paths: Vec::new(),
+            depth: 0,
         })
     }
 
@@ -1998,7 +2141,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn descend(&mut self, parse: impl FnOnce(&mut Self) -> Result<Ast, CompileError>) -> Result<Ast, CompileError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(CompileError::Syntax("expression exceeds nesting limit".into()));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_expr(&mut self) -> Result<Ast, CompileError> {
+        self.descend(Self::parse_conditional)
+    }
+
+    fn parse_conditional(&mut self) -> Result<Ast, CompileError> {
         let body = self.parse_or()?;
         if matches!(self.token, Token::If) {
             self.advance()?;
@@ -2040,7 +2197,7 @@ impl<'a> Parser<'a> {
     fn parse_not(&mut self) -> Result<Ast, CompileError> {
         if matches!(self.token, Token::Not) {
             self.advance()?;
-            return Ok(Ast::Not(Box::new(self.parse_not()?)));
+            return Ok(Ast::Not(Box::new(self.descend(Self::parse_not)?)));
         }
         self.parse_cmp()
     }
@@ -2163,15 +2320,15 @@ impl<'a> Parser<'a> {
         match self.token {
             Token::Plus => {
                 self.advance()?;
-                self.parse_unary()
+                self.descend(Self::parse_unary)
             }
             Token::Minus => {
                 self.advance()?;
-                Ok(Ast::Neg(Box::new(self.parse_unary()?)))
+                Ok(Ast::Neg(Box::new(self.descend(Self::parse_unary)?)))
             }
             Token::Tilde => {
                 self.advance()?;
-                Ok(Ast::BitNot(Box::new(self.parse_unary()?)))
+                Ok(Ast::BitNot(Box::new(self.descend(Self::parse_unary)?)))
             }
             _ => self.parse_power(),
         }
@@ -2181,7 +2338,7 @@ impl<'a> Parser<'a> {
         let base = self.parse_postfix()?;
         if matches!(self.token, Token::StarStar) {
             self.advance()?;
-            let exp = self.parse_unary()?;
+            let exp = self.descend(Self::parse_unary)?;
             return Ok(Ast::Bin(BinOp::Pow, Box::new(base), Box::new(exp)));
         }
         Ok(base)
@@ -2272,9 +2429,9 @@ impl<'a> Parser<'a> {
                         ));
                     };
                     self.advance()?;
-                    if matches!(self.token, Token::LParen) {
+                    if member.starts_with('_') || matches!(self.token, Token::LParen) {
                         return Err(CompileError::RequiresPython(format!(
-                            "method call 'self.{member}()' requires Python"
+                            "attribute or method 'self.{member}' requires Python"
                         )));
                     }
                     if !path.is_empty() {
@@ -2294,34 +2451,15 @@ impl<'a> Parser<'a> {
                             let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
                             path.push_str(&format!("[\"{escaped}\"]"));
                         }
-                        Token::Number(n) if n.fract() == 0.0 && n >= 0.0 => {
-                            let saved_pos = self.lexer.pos;
-                            let saved_tok = self.token.clone();
-                            self.advance()?;
-                            if matches!(self.token, Token::RBracket) {
-                                self.advance()?;
-                                path.push_str(&format!("[{}]", n as i64));
-                            } else {
-                                // Dynamic slice or expression like self.location[0:2] or [0 + i]
-                                self.lexer.pos = saved_pos;
-                                self.token = saved_tok;
-                                let Some(len) = known_vec_len(&path) else {
-                                    return Err(CompileError::Syntax(
-                                        "dynamic subscript on non-vector self property".into(),
-                                    ));
-                                };
-                                let seq = self.self_vec_ast(&path, len);
-                                return self.parse_subscript(seq);
-                            }
-                        }
                         _ => {
-                            let Some(len) = known_vec_len(&path) else {
-                                return Err(CompileError::Syntax(
-                                    "dynamic subscript on non-vector self property".into(),
-                                ));
+                            let target = if let Some(len) = known_vec_len(&path) {
+                                self.self_vec_ast(&path, len)
+                            } else if !path.is_empty() {
+                                Ast::SelfSlot(self.intern_self_path(path))
+                            } else {
+                                return Err(CompileError::RequiresPython("dynamic self property key".into()));
                             };
-                            let seq = self.self_vec_ast(&path, len);
-                            return self.parse_subscript(seq);
+                            return self.parse_subscript(target);
                         }
                     }
                 }
@@ -2344,11 +2482,15 @@ impl<'a> Parser<'a> {
         let items = (0..len)
             .map(|i| Ast::SelfSlot(self.intern_self_path(format!("{path}[{i}]"))))
             .collect();
-        Ast::Seq(items)
+        Ast::Seq(items, false)
     }
 
     fn parse_atom(&mut self) -> Result<Ast, CompileError> {
         match self.token.clone() {
+            Token::Str(text) => {
+                self.advance()?;
+                Ok(Ast::Text(text))
+            }
             Token::Number(v) => {
                 self.advance()?;
                 Ok(Ast::Const(v))
@@ -2357,7 +2499,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 if matches!(self.token, Token::RParen) {
                     self.advance()?;
-                    return Ok(Ast::Seq(Vec::new()));
+                    return Ok(Ast::Seq(Vec::new(), false));
                 }
                 let first = self.parse_expr()?;
                 if matches!(self.token, Token::Comma) {
@@ -2373,7 +2515,7 @@ impl<'a> Parser<'a> {
                         return Err(CompileError::Syntax("expected closing parenthesis".into()));
                     }
                     self.advance()?;
-                    return Ok(Ast::Seq(items));
+                    return Ok(Ast::Seq(items, false));
                 }
                 if !matches!(self.token, Token::RParen) {
                     return Err(CompileError::Syntax("expected closing parenthesis".into()));
@@ -2401,7 +2543,7 @@ impl<'a> Parser<'a> {
                     return Err(CompileError::Syntax("expected ']'".into()));
                 }
                 self.advance()?;
-                Ok(Ast::Seq(items))
+                Ok(Ast::Seq(items, true))
             }
             Token::Ident(name) => {
                 if let Some(index) = self.names.iter().rposition(|item| item == &name) {
@@ -2436,8 +2578,8 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                         return Ok(Ast::Const(c));
                     }
-                    let args = self.parse_call_args()?;
-                    return make_builtin(&member, args);
+                    let (args, _) = self.parse_call_args()?;
+                    return make_builtin(&member, args, true);
                 }
                 if name == "noise" {
                     self.advance()?;
@@ -2452,15 +2594,15 @@ impl<'a> Parser<'a> {
                             "expected member after 'noise.'".into(),
                         ));
                     };
-                    let args = self.parse_call_args()?;
+                    let (args, _) = self.parse_call_args()?;
                     return make_noise_call(&member, args);
                 }
                 if let Some(c) = builtin_const(&name) {
                     self.advance()?;
                     return Ok(Ast::Const(c));
                 }
-                let args = self.parse_call_args()?;
-                make_builtin(&name, args)
+                let (args, trailing_comma) = self.parse_call_args()?;
+                make_builtin(&name, args, trailing_comma)
             }
             Token::Semi => Err(CompileError::RequiresPython(
                 "multi-statement Python expressions are not supported".into(),
@@ -2469,7 +2611,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_call_args(&mut self) -> Result<Vec<CallArg>, CompileError> {
+    fn parse_call_args(&mut self) -> Result<(Vec<CallArg>, bool), CompileError> {
         self.advance()?;
         if !matches!(self.token, Token::LParen) {
             return Err(CompileError::Syntax("expected function arguments".into()));
@@ -2478,8 +2620,9 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if matches!(self.token, Token::RParen) {
             self.advance()?;
-            return Ok(args);
+            return Ok((args, false));
         }
+        let mut keyword_seen = false;
         loop {
             if let Token::Ident(kw) = self.token.clone() {
                 let saved_pos = self.lexer.pos;
@@ -2487,21 +2630,20 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 if matches!(self.token, Token::Assign) {
                     self.advance()?;
-                    if let Token::Str(s) = self.token.clone() {
-                        self.advance()?;
-                        args.push(CallArg::KwStr(kw, s));
-                    } else {
-                        args.push(CallArg::Kw(kw, self.parse_expr()?));
-                    }
+                    keyword_seen = true;
+                    args.push(CallArg::Kw(kw, self.parse_expr()?));
                 } else {
+                    if keyword_seen {
+                        return Err(CompileError::Syntax("positional argument after keyword".into()));
+                    }
                     self.lexer.pos = saved_pos;
                     self.token = saved_tok;
                     args.push(CallArg::Pos(self.parse_expr()?));
                 }
-            } else if matches!(self.token, Token::Str(_)) {
-                self.advance()?;
-                args.push(CallArg::PosStr);
             } else {
+                if keyword_seen {
+                    return Err(CompileError::Syntax("positional argument after keyword".into()));
+                }
                 args.push(CallArg::Pos(self.parse_expr()?));
             }
             match self.token {
@@ -2509,12 +2651,12 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     if matches!(self.token, Token::RParen) {
                         self.advance()?;
-                        return Ok(args);
+                        return Ok((args, true));
                     }
                 }
                 Token::RParen => {
                     self.advance()?;
-                    return Ok(args);
+                    return Ok((args, false));
                 }
                 _ => {
                     return Err(CompileError::Syntax(
@@ -2547,19 +2689,17 @@ fn builtin_const(name: &str) -> Option<f64> {
 
 fn make_noise_call(name: &str, args: Vec<CallArg>) -> Result<Ast, CompileError> {
     let mut pos_args = Vec::new();
-    let mut basis = NoiseBasis::default();
+    let mut basis = None;
     let mut amp: Option<Ast> = None;
     let mut freq: Option<Ast> = None;
     for arg in args {
         match arg {
             CallArg::Pos(e) => pos_args.push(e),
-            CallArg::KwStr(k, v) if k == "noise_basis" => {
-                basis = NoiseBasis::parse(&v).ok_or_else(|| {
-                    CompileError::Syntax(format!("unsupported noise_basis '{v}'"))
-                })?;
+            CallArg::Kw(k, Ast::Text(v)) if k == "noise_basis" && name != "random" && basis.is_none() => {
+                basis = Some(parse_noise_basis(&v)?);
             }
-            CallArg::Kw(k, e) if k == "amplitude_scale" => amp = Some(e),
-            CallArg::Kw(k, e) if k == "frequency_scale" => freq = Some(e),
+            CallArg::Kw(k, e) if k == "amplitude_scale" && name == "turbulence" && amp.is_none() => amp = Some(e),
+            CallArg::Kw(k, e) if k == "frequency_scale" && name == "turbulence" && freq.is_none() => freq = Some(e),
             _ => {
                 return Err(CompileError::Syntax(format!(
                     "invalid argument to noise.{name}"
@@ -2567,6 +2707,13 @@ fn make_noise_call(name: &str, args: Vec<CallArg>) -> Result<Ast, CompileError> 
             }
         }
     }
+    if name == "noise" && pos_args.len() == 2 && basis.is_none()
+        && let Some(Ast::Text(text)) = pos_args.last()
+    {
+        basis = Some(parse_noise_basis(text)?);
+        pos_args.pop();
+    }
+    let basis = basis.unwrap_or_default();
     match (name, pos_args.len()) {
         ("random", 0) => Ok(Ast::NoiseRandom),
         ("noise", 1) => {
@@ -2600,35 +2747,79 @@ fn make_noise_call(name: &str, args: Vec<CallArg>) -> Result<Ast, CompileError> 
     }
 }
 
-fn make_builtin(name: &str, raw_args: Vec<CallArg>) -> Result<Ast, CompileError> {
+fn parse_noise_basis(value: &str) -> Result<NoiseBasis, CompileError> {
+    NoiseBasis::parse(value).ok_or_else(|| CompileError::Syntax(format!("unsupported noise_basis '{value}'")))
+}
+
+fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Result<Ast, CompileError> {
+    let keywords: &[(&str, f64)] = match name {
+        "int" => &[("base", 10.0)],
+        "sum" => &[("start", 0.0)],
+        "prod" => &[("start", 1.0)],
+        "round" => &[("ndigits", 0.0)],
+        "nextafter" => &[("steps", 1.0)],
+        "isclose" => &[("rel_tol", 1e-9), ("abs_tol", 0.0)],
+        _ => &[],
+    };
+    let required = if matches!(name, "nextafter" | "isclose") { 2 } else { 1 };
+    let max_positional = match name {
+        "prod" => 1,
+        "isclose" => 2,
+        _ => usize::MAX,
+    };
     let mut args = Vec::with_capacity(raw_args.len());
+    let mut named: [Option<Ast>; 2] = [None, None];
     for arg in raw_args {
         match arg {
-            CallArg::Pos(e) => args.push(e),
-            _ => {
-                return Err(CompileError::Syntax(format!(
-                    "unexpected keyword or string argument to '{name}'"
-                )));
+            CallArg::Pos(e) if args.len() < max_positional => args.push(e),
+            CallArg::Kw(k, e) => {
+                let Some(i) = keywords.iter().position(|(key, _)| key == &k) else {
+                    return Err(CompileError::Syntax(format!("unexpected keyword '{k}' to '{name}'")));
+                };
+                if named[i].is_some() || args.len() < required || args.len() > required + i {
+                    return Err(CompileError::Syntax(format!("invalid keyword '{k}' to '{name}'")));
+                }
+                named[i] = Some(e);
+            }
+            _ => return Err(CompileError::Syntax(format!("too many positional arguments to '{name}'"))),
+        }
+    }
+    if let Some(last) = named.iter().rposition(Option::is_some) {
+        for (idx, (slot, &(_, default))) in named.into_iter().zip(keywords).take(last + 1).enumerate() {
+            if args.len() <= required + idx {
+                args.push(slot.unwrap_or(Ast::Const(default)));
             }
         }
     }
     let count = args.len();
-    match name {
-        "min" if count > 0 => return Ok(Ast::Min(args)),
-        "max" if count > 0 => return Ok(Ast::Max(args)),
-        "hypot" if count > 0 => return Ok(Ast::Hypot(args)),
-        "sum" | "fsum" if count == 1 => {
-            return Ok(Ast::Sum(Box::new(args.into_iter().next().unwrap()), None));
-        }
-        "sum" if count == 2 => {
-            let mut it = args.into_iter();
-            return Ok(Ast::Sum(
-                Box::new(it.next().unwrap()),
-                Some(Box::new(it.next().unwrap())),
-            ));
-        }
-        "len" if count == 1 => return Ok(Ast::Len(Box::new(args.into_iter().next().unwrap()))),
-        _ => {}
+    let intrinsic = match (name, count) {
+        ("min", 1) if trailing_comma => Some(Intrinsic::Min),
+        ("max", 1) if trailing_comma => Some(Intrinsic::Max),
+        ("min", 1..) => return Ok(Ast::Min(args)),
+        ("max", 1..) => return Ok(Ast::Max(args)),
+        ("hypot", _) => return Ok(Ast::Hypot(args)),
+        ("bool" | "int" | "float", 0) => return Ok(Ast::Const(0.0)),
+        ("len", 1) => Some(Intrinsic::Len),
+        ("float", 1) => Some(Intrinsic::Float),
+        ("int", 1..=2) => Some(Intrinsic::Int),
+        ("sum", 1..=2) => Some(Intrinsic::Sum),
+        ("fsum", 1) => Some(Intrinsic::Fsum),
+        ("prod", 1..=2) => Some(Intrinsic::Prod),
+        ("dist", 2) => Some(Intrinsic::Dist),
+        ("sumprod", 2) => Some(Intrinsic::Sumprod),
+        ("gcd", _) => Some(Intrinsic::Gcd),
+        ("lcm", _) => Some(Intrinsic::Lcm),
+        ("factorial", 1) => Some(Intrinsic::Factorial),
+        ("comb", 2) => Some(Intrinsic::Comb),
+        ("perm", 1..=2) => Some(Intrinsic::Perm),
+        ("frexp", 1) => Some(Intrinsic::Frexp),
+        ("modf", 1) => Some(Intrinsic::Modf),
+        ("nextafter", 2..=3) => Some(Intrinsic::Nextafter),
+        ("isclose", 2..=4) => Some(Intrinsic::Isclose),
+        _ => None,
+    };
+    if let Some(fun) = intrinsic {
+        return Ok(Ast::Intrinsic(fun, args));
     }
     if count == 1 {
         let f = match name {
@@ -2637,10 +2828,18 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>) -> Result<Ast, CompileError>
             "abs" | "fabs" => Some(Func1::Abs),
             "floor" => Some(Func1::Floor),
             "ceil" => Some(Func1::Ceil),
-            "trunc" | "int" => Some(Func1::Trunc),
+            "trunc" => Some(Func1::Trunc),
             "round" => Some(Func1::Round),
-            "float" => Some(Func1::Float),
             "bool" => Some(Func1::Bool),
+            "erf" => Some(Func1::Erf),
+            "erfc" => Some(Func1::Erfc),
+            "gamma" => Some(Func1::Gamma),
+            "lgamma" => Some(Func1::Lgamma),
+            "isnormal" => Some(Func1::IsNormal),
+            "issubnormal" => Some(Func1::IsSubnormal),
+            "signbit" => Some(Func1::Signbit),
+            "ulp" => Some(Func1::Ulp),
+            "isqrt" => Some(Func1::Isqrt),
             "sin" => Some(Func1::Sin),
             "cos" => Some(Func1::Cos),
             "tan" => Some(Func1::Tan),
@@ -2662,7 +2861,7 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>) -> Result<Ast, CompileError>
             "log1p" => Some(Func1::Log1p),
             "sqrt" => Some(Func1::Sqrt),
             "cbrt" => Some(Func1::Cbrt),
-            "clamp" => Some(Func1::Clamp01),
+            "clamp" if !trailing_comma => Some(Func1::Clamp01),
             "isfinite" => Some(Func1::IsFinite),
             "isinf" => Some(Func1::IsInf),
             "isnan" => Some(Func1::IsNan),
@@ -2680,7 +2879,9 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>) -> Result<Ast, CompileError>
             "remainder" => Some(Func2::Remainder),
             "copysign" => Some(Func2::Copysign),
             "round" => Some(Func2::RoundN),
-            "clamp" => Some(Func2::ClampMin),
+            "fmax" => Some(Func2::Fmax),
+            "fmin" => Some(Func2::Fmin),
+            "ldexp" => Some(Func2::Ldexp),
             _ => None,
         };
         if let Some(f) = f {
@@ -2696,6 +2897,7 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>) -> Result<Ast, CompileError>
             "lerp" => Some(Func3::Lerp),
             "clamp" => Some(Func3::Clamp),
             "smoothstep" => Some(Func3::Smoothstep),
+            "fma" => Some(Func3::Fma),
             _ => None,
         };
         if let Some(f) = f {

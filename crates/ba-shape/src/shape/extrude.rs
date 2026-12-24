@@ -214,15 +214,10 @@ pub(super) fn vertical(g: &Geometry, width: f32, segs: usize) -> Result<Geometry
     ensure!(hi.z > lo.z, hint);
     // Reconstructing a prism necessarily adds two caps. Only do that
     // when the input was already a closed, consistently wound surface.
-    let input = crate::Object {
-        geometry: g.clone(),
-        ..Default::default()
-    };
     ensure!(
-        crate::topology::inspect(&input)?["watertight"] == true,
+        crate::topology::is_watertight(g),
         "round closed prisms; cap the path or use solidify before beveling"
     );
-    drop(input);
     for face in &g.indices {
         let p = face.map(|v| g.positions[v as usize]);
         if p.iter().all(|v| v[2] == p[0][2]) {

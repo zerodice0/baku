@@ -1,6 +1,6 @@
 //! Modifier evaluation for native authoring meshes. Geometry stays in the
 //! owning object's local basis; transforms are only folded into operands.
-use crate::{Document, Geometry, Object, Transform, boolean, fallback};
+use crate::{Geometry, MeshLookup, MeshRef, Transform, boolean, fallback};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ba_geonodes_gpu::{
     Array, Bevel, BevelMode, Direction, Displace, Engine, Mesh, Mirror, Modifier, Solidify,
@@ -29,6 +29,9 @@ const COMMON_KEYS: &[&str] = &[
     "node_group",
     "use_pin_to_last",
     "is_override_data",
+    "_apply_to_original",
+    "_report",
+    "_merge_customdata",
 ];
 
 const BOOLEAN_KEYS: &[&str] = &[
@@ -223,8 +226,8 @@ enum Plan {
     Triangulate,
 }
 
-pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<()> {
-    let index = object_index(doc, name)?;
+pub fn apply(mesh: &MeshLookup<'_>, name: &str, m: &Value) -> Result<Geometry> {
+    let target = object(mesh, name)?;
     m.as_object().context("modifier: expected a JSON object")?;
     let kind = m
         .get("type")
@@ -243,15 +246,75 @@ pub(crate) fn apply(doc: &mut Document, name: &str, m: &Value) -> Result<()> {
         _ => return Err(fallback(format!("modifier type '{kind}' is not supported"))),
     }
     if kind == "BOOLEAN" {
-        validate_input(&doc.meshes[index].geometry)?;
-        return apply_boolean(doc, index, m);
+        validate_input(target.geometry)?;
+        apply_boolean(mesh, name, target, m)
+    } else {
+        let plan = mesh_plan(mesh, target, m)?;
+        execute_plan(target.geometry, plan)
     }
-    let plan = mesh_plan(doc, index, m)?;
-    apply_plan(doc, index, plan)
 }
 
-fn mesh_plan(doc: &Document, index: usize, m: &Value) -> Result<Plan> {
-    let g = &doc.meshes[index].geometry;
+pub fn triangulate_polygons(
+    mesh: &MeshLookup<'_>,
+    name: &str,
+    m: &Value,
+    faces: &[Vec<u32>],
+    uvs: &[[f32; 2]],
+) -> Result<ba_core::bmesh::Mesh> {
+    use ba_core::bmesh::{Corner, Face, Mesh};
+    let target = object(mesh, name)?;
+    let base = target.geometry;
+    let Plan::Triangulate = mesh_plan(mesh, target, m)? else {
+        bail!("expected a triangulate modifier");
+    };
+    let min = m["min_vertices"].as_f64().unwrap_or(4.0) as usize;
+    let mut selected = Vec::new();
+    let mut values = uvs.iter();
+    let mut cage = Mesh {
+        positions: base.positions.iter().copied().map(Vec3::from_array).collect(),
+        faces: faces.iter().enumerate().map(|(i, f)| {
+            if f.len() >= min { selected.push(i); }
+            Face {
+                corners: f.iter().map(|&vertex| Corner {
+                    vertex: vertex as usize,
+                    uv: values.next().copied().map(glam::Vec2::from_array).unwrap_or_default(),
+                }).collect(),
+                material: 0,
+                smooth: false,
+            }
+        }).collect(),
+        ..Default::default()
+    };
+    if !selected.is_empty() {
+        let quad = match m["quad_method"].as_str() {
+            Some("SHORTEST_DIAGONAL") => "SHORT_EDGE",
+            Some("LONGEST_DIAGONAL") => "LONG_EDGE",
+            Some("FIXED_ALTERNATE") => "ALTERNATE",
+            Some(method) => method,
+            None => "BEAUTY",
+        };
+        let ngon = match m["ngon_method"].as_str() {
+            Some("CLIP" | "EAR_CLIP") => "EAR_CLIP",
+            Some(method) => method,
+            None => "BEAUTY",
+        };
+        cage = cage.apply(&[serde_json::json!({
+            "op": "triangulate", "selection": {"faces": selected}, "quad_method": quad, "ngon_method": ngon,
+        })])?;
+    }
+    Ok(cage)
+}
+
+pub fn polygon_modifier(mesh: &MeshLookup<'_>, name: &str, m: &Value) -> Result<Modifier> {
+    let target = object(mesh, name)?;
+    match mesh_plan(mesh, target, m)? {
+        Plan::Modifier(modifier) => Ok(modifier),
+        Plan::Triangulate => Err(fallback("unexpected polygon triangulation")),
+    }
+}
+
+fn mesh_plan(mesh: &MeshLookup<'_>, target: MeshRef<'_>, m: &Value) -> Result<Plan> {
+    let g = target.geometry;
     let bounds = validate_input(g)?;
     match m["type"]
         .as_str()
@@ -261,7 +324,7 @@ fn mesh_plan(doc: &Document, index: usize, m: &Value) -> Result<Plan> {
     {
         "SUBSURF" => parse_subsurf(m, g, bounds),
         "MIRROR" => parse_mirror(m, g, bounds),
-        "ARRAY" => parse_array(doc, index, m, g, bounds),
+        "ARRAY" => parse_array(mesh, target, m, g, bounds),
         "SOLIDIFY" => parse_solidify(m, g, bounds),
         "BEVEL" => parse_bevel(m, g, bounds),
         "DISPLACE" => parse_displace(m, g, bounds),
@@ -270,13 +333,8 @@ fn mesh_plan(doc: &Document, index: usize, m: &Value) -> Result<Plan> {
     }
 }
 
-
-
-fn object_index(doc: &Document, name: &str) -> Result<usize> {
-    doc.meshes
-        .iter()
-        .position(|object| object.name == name)
-        .with_context(|| format!("unknown object: {name}"))
+fn object<'a>(mesh: &MeshLookup<'a>, name: &str) -> Result<MeshRef<'a>> {
+    mesh(name).with_context(|| format!("unknown object: {name}"))
 }
 
 fn validate_input(geometry: &Geometry) -> Result<Bounds> {
@@ -532,7 +590,7 @@ fn parse_subsurf(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<Plan>
     })))
 }
 
-pub(crate) fn subdivide(geometry: &Geometry, levels: u32) -> Result<Geometry> {
+pub fn subdivide(geometry: &Geometry, levels: u32) -> Result<Geometry> {
     preflight_subsurf(geometry, validate_input(geometry)?, levels)?;
     let op = Modifier::Subsurf(Subsurf {
         levels,
@@ -679,8 +737,8 @@ fn preflight_mirror(
 }
 
 fn parse_array(
-    doc: &Document,
-    owner_index: usize,
+    mesh: &MeshLookup<'_>,
+    owner: MeshRef<'_>,
     m: &Value,
     geometry: &Geometry,
     bounds: Bounds,
@@ -711,13 +769,13 @@ fn parse_array(
     let object = if bool_prop(m, "use_object_offset", false)? {
         let offset_name = opt_string_present(m, "offset_object")?
             .ok_or_else(|| anyhow!("modifier: ARRAY object offset requires offset_object"))?;
-        let offset_index = object_index(doc, &offset_name)?;
-        let owner_world = doc.meshes[owner_index].transform.matrix();
+        let offset = object(mesh, &offset_name)?;
+        let owner_world = owner.transform.matrix();
         ensure!(
             owner_world.determinant().is_normal(),
             "modifier: ARRAY owner transform is singular"
         );
-        let offset_world = doc.meshes[offset_index].transform.matrix();
+        let offset_world = offset.transform.matrix();
         ensure!(
             offset_world.determinant().is_normal(),
             "modifier: ARRAY offset object transform is singular"
@@ -1437,7 +1495,7 @@ fn parse_triangulate(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<P
     let quad = string_prop(m, "quad_method", "BEAUTY")?.to_ascii_uppercase();
     if !matches!(
         quad.as_str(),
-        "BEAUTY" | "FIXED" | "ALTERNATE" | "SHORTEST_DIAGONAL" | "SHORT_EDGE" | "LONG_EDGE"
+        "BEAUTY" | "FIXED" | "ALTERNATE" | "FIXED_ALTERNATE" | "SHORTEST_DIAGONAL" | "LONGEST_DIAGONAL" | "SHORT_EDGE" | "LONG_EDGE"
     ) {
         return Err(fallback(format!(
             "TRIANGULATE quad_method '{quad}' is not supported"
@@ -1458,7 +1516,7 @@ fn parse_triangulate(m: &Value, geometry: &Geometry, bounds: Bounds) -> Result<P
     Ok(Plan::Triangulate)
 }
 
-fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<()> {
+fn apply_boolean(mesh: &MeshLookup<'_>, name: &str, target: MeshRef<'_>, m: &Value) -> Result<Geometry> {
     check_keys(m, "BOOLEAN", BOOLEAN_KEYS)?;
     let operand_type = string_prop(m, "operand_type", "OBJECT")?.to_ascii_uppercase();
     if operand_type != "OBJECT" {
@@ -1476,7 +1534,7 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         return Err(fallback("BOOLEAN collection operands are not supported"));
     }
     let solver = string_prop(m, "solver", "EXACT")?.to_ascii_uppercase();
-    if !matches!(solver.as_str(), "EXACT" | "FAST" | "MANIFOLD") {
+    if !matches!(solver.as_str(), "EXACT" | "FLOAT" | "FAST" | "MANIFOLD") {
         return Err(fallback(format!(
             "BOOLEAN solver '{solver}' is not supported"
         )));
@@ -1487,8 +1545,13 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
     if bool_prop(m, "use_hole_tolerant", false)? {
         return Err(fallback("BOOLEAN use_hole_tolerant is not supported"));
     }
-    let _ = float_prop(m, "double_threshold", 0.0)?;
-    let _ = string_prop(m, "material_mode", "INDEX")?;
+    let threshold = float_prop(m, "double_threshold", 0.000_001)?;
+    if solver == "FLOAT" || solver == "FAST" {
+        ensure!(threshold == 0.000_001, "BOOLEAN: custom overlap thresholds are unsupported");
+    }
+    if string_prop(m, "material_mode", "INDEX")? != "INDEX" {
+        return Err(fallback("BOOLEAN material transfer is unsupported"));
+    }
     let operation = string_prop(m, "operation", "DIFFERENCE")?.to_ascii_uppercase();
     let operation = match operation.as_str() {
         "DIFFERENCE" => "difference",
@@ -1505,18 +1568,18 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| anyhow!("BOOLEAN modifier requires an object operand"))?;
-    let operand_index = object_index(doc, operand_name)?;
-    if operand_index == target_index {
+    let operand = object(mesh, operand_name)?;
+    if operand_name == name {
         return Err(fallback(
             "BOOLEAN modifier cannot use the target object as its operand",
         ));
     }
-    let target_world = doc.meshes[target_index].transform.matrix();
+    let target_world = target.transform.matrix();
     ensure!(
         target_world.determinant().is_normal(),
         "BOOLEAN target transform is singular"
     );
-    let operand_world = doc.meshes[operand_index].transform.matrix();
+    let operand_world = operand.transform.matrix();
     ensure!(
         operand_world.determinant().is_normal(),
         "BOOLEAN operand transform is singular"
@@ -1528,8 +1591,8 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
     );
     let reflected = to_local.determinant() < 0.0;
     let mut local_positions =
-        Vec::with_capacity(doc.meshes[operand_index].geometry.positions.len());
-    for position in &doc.meshes[operand_index].geometry.positions {
+        Vec::with_capacity(operand.geometry.positions.len());
+    for position in &operand.geometry.positions {
         let point = to_local.transform_point3(Vec3::from_array(*position));
         ensure!(
             point.is_finite()
@@ -1540,8 +1603,8 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         );
         local_positions.push(point.to_array());
     }
-    let mut local_indices = Vec::with_capacity(doc.meshes[operand_index].geometry.indices.len());
-    for triangle in &doc.meshes[operand_index].geometry.indices {
+    let mut local_indices = Vec::with_capacity(operand.geometry.indices.len());
+    for triangle in &operand.geometry.indices {
         let mut triangle = *triangle;
         if reflected {
             triangle.swap(1, 2);
@@ -1553,8 +1616,7 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         indices: local_indices,
     };
     validate_input(&operand_geometry)?;
-    let total_triangles = doc.meshes[target_index]
-        .geometry
+    let total_triangles = target.geometry
         .indices
         .len()
         .checked_add(operand_geometry.indices.len())
@@ -1563,59 +1625,20 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         total_triangles <= MAX_ELEMENTS,
         "BOOLEAN input exceeds the u32 index range"
     );
-    let base = std::mem::take(&mut doc.meshes[target_index].geometry);
-    let mut temp = Document::default();
-    temp.meshes.push(Object {
-        name: "__modifier_base".into(),
-        transform: Transform::default(),
-        geometry: base,
-        material: None,
-    });
-    temp.meshes.push(Object {
-        name: "__modifier_operand".into(),
-        transform: Transform::default(),
-        geometry: operand_geometry,
-        material: None,
-    });
-    let params = serde_json::json!({
-        "operation": operation,
-        "base": "__modifier_base",
-        "cutters": "__modifier_operand",
-    });
-    let result = boolean::boolean(&temp, &params);
-    let original_base = temp.meshes.remove(0).geometry;
-    match result {
-        Ok(Some(geometry)) => {
-            if let Err(error) = validate_output(&geometry) {
-                doc.meshes[target_index].geometry = original_base;
-                return Err(error);
-            }
-            doc.meshes[target_index].geometry = geometry;
-            Ok(())
-        }
-        Ok(None) => {
-            doc.meshes[target_index].geometry = Geometry::default();
-            Ok(())
-        }
-        Err(error) => {
-            doc.meshes[target_index].geometry = original_base;
-            Err(error)
-        }
-    }
-}
-
-fn apply_plan(doc: &mut Document, index: usize, plan: Plan) -> Result<()> {
-    let geometry = std::mem::take(&mut doc.meshes[index].geometry);
-    let result = execute_plan(&geometry, plan);
-    match result {
-        Ok(output) => {
-            doc.meshes[index].geometry = output;
-            Ok(())
-        }
-        Err(error) => {
-            doc.meshes[index].geometry = geometry;
-            Err(error)
-        }
+    let transform = Transform::default();
+    let result = boolean::boolean(
+        &|name| match name {
+            "__modifier_base" => Some(MeshRef { geometry: target.geometry, transform: &transform }),
+            "__modifier_operand" => Some(MeshRef { geometry: &operand_geometry, transform: &transform }),
+            _ => None,
+        },
+        &serde_json::json!({"operation":operation, "base":"__modifier_base", "cutters":"__modifier_operand"}),
+    )?;
+    if let Some(geometry) = result {
+        validate_output(&geometry)?;
+        Ok(geometry)
+    } else {
+        Ok(Geometry::default())
     }
 }
 
@@ -1741,7 +1764,14 @@ fn mesh_to_geometry(engine: &Engine, mesh: &Mesh) -> Result<Geometry> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{apply as apply_mesh, *};
+    use crate::{Document, Object};
+
+    fn apply(doc: &mut Document, name: &str, modifier: &Value) -> Result<()> {
+        let output = apply_mesh(&|name| doc.mesh(name), name, modifier)?;
+        doc.meshes.iter_mut().find(|mesh| mesh.name == name).unwrap().geometry = output;
+        Ok(())
+    }
     use serde_json::json;
 
     fn cube(size: f32) -> Geometry {
@@ -1789,7 +1819,6 @@ mod tests {
             name: name.into(),
             transform,
             geometry,
-            material: None,
         });
         doc
     }
@@ -1837,13 +1866,11 @@ mod tests {
             name: "Base".into(),
             transform: target_transform.clone(),
             geometry: cube(2.0),
-            material: None,
         });
         doc.meshes.push(Object {
             name: "Tool".into(),
             transform: operand_transform,
             geometry: cube(2.0),
-            material: None,
         });
         let tool_before = doc.meshes[1].geometry.clone();
         apply(
@@ -1877,7 +1904,6 @@ mod tests {
             name: "Base".into(),
             transform: Transform::default(),
             geometry: cube(2.0),
-            material: None,
         });
         doc.meshes.push(Object {
             name: "Tool".into(),
@@ -1886,7 +1912,6 @@ mod tests {
                 ..Default::default()
             },
             geometry: cube(2.0),
-            material: None,
         });
         apply(
             &mut doc,

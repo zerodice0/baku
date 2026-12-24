@@ -282,7 +282,7 @@ fn append_glyph(
     Ok(())
 }
 
-pub(crate) fn geometry(p: &Value) -> Result<Geometry> {
+pub fn geometry(p: &Value) -> Result<Geometry> {
     let object = p.as_object().context("text expects an options object")?;
     for key in object.keys() {
         if !matches!(
@@ -401,9 +401,8 @@ mod tests {
             name: "Text".into(),
             transform: crate::Transform::default(),
             geometry,
-            material: None,
         };
-        topology::inspect(&object).unwrap()
+        topology::inspect(&object.name, &object.geometry, &object.transform)
     }
 
     fn bounds(g: &crate::Geometry) -> ([f32; 3], [f32; 3]) {
