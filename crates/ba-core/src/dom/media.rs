@@ -795,27 +795,7 @@ impl NativeEngine {
             if float_buffer {
                 e.string(key, "colorspace_settings.name", "Linear Rec.709")?;
             }
-            if let Ok(img_val) = e.value(key)
-                && let Some(tile) = img_val.list("tiles").next()
-            {
-                let tile_key = Key::data(key.owner, tile.old());
-                if has_field(e.file, "ImageTile", "gen_x") {
-                    e.int(tile_key, "gen_x", i64::from(width))?;
-                }
-                if has_field(e.file, "ImageTile", "gen_y") {
-                    e.int(tile_key, "gen_y", i64::from(height))?;
-                }
-                if has_field(e.file, "ImageTile", "gen_flag") {
-                    e.int(tile_key, "gen_flag", gen_flag)?;
-                }
-                if has_field(e.file, "ImageTile", "gen_depth") {
-                    e.int(tile_key, "gen_depth", gen_depth)?;
-                }
-                if has_field(e.file, "ImageTile", "gen_color") {
-                    e.floats(tile_key, "gen_color", &color)?;
-                }
-            }
-            Ok(())
+            apidata::set_tile(e, key, width, height, color, gen_flag, gen_depth)
         })
     }
 
@@ -836,20 +816,9 @@ impl NativeEngine {
         {
             return true;
         }
-        if let Ok(Some(bytes)) = self.image_packed_bytes(image)
-            && (bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
-                || bytes.starts_with(b"#?RADIANCE")
-                || bytes.starts_with(b"#?RGBE"))
-        {
-            return true;
-        }
-        if let Ok(path) = read_path(value, self.document(), "Image") {
-            let lower = path.to_ascii_lowercase();
-            if lower.ends_with(".exr") || lower.ends_with(".hdr") {
-                return true;
-            }
-        }
-        false
+        let path = read_path(value, self.document(), "Image").unwrap_or_default();
+        let bytes = self.image_packed_bytes(image).ok().flatten().unwrap_or_default();
+        Self::is_linear_float_image(&path, &bytes)
     }
 
     pub fn image_filepath(&self, image: Handle) -> Result<String> {

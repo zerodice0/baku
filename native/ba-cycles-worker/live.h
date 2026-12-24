@@ -20,5 +20,6 @@ ccl::DenoiserType effective_denoiser_type(const ccl::DeviceInfo &dev, const Cycl
                                           bool force_oidn);
 bool effective_denoise_use_gpu(const ccl::DeviceInfo &dev, const CyclesProfile &profile,
                                ccl::DenoiserType dtype);
-int serve(ccl::Session &session, ccl::SessionParams params, const fs::path &scratch, bool oidn);
+int serve(ccl::SessionParams params, ccl::SceneParams scene_params, const fs::path &scratch,
+          bool oidn);
 } // namespace ba

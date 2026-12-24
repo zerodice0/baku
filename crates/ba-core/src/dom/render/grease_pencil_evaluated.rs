@@ -236,10 +236,9 @@ pub(in crate::dom) fn drawing<'a>(
         .filter(|m| m.int("modifier.mode") & 1 != 0)
         .take(gp::MAX_RECORDS)
         .collect::<Vec<_>>();
-    let mats = data
-        .pointers("material_array")
-        .take(data.int("material_array_size").clamp(0, i16::MAX as i64) as usize)
-        .map(|o| file.get(o).and_then(|m| m.follow("gp_style")))
+    let material_ids = crate::dom::shader_slots::object_materials_value(file, obj);
+    let mats = material_ids.iter()
+        .map(|&o| file.get(o).and_then(|m| m.follow("gp_style")))
         .collect::<Vec<_>>();
     let mut output = Vec::new();
     for (index, layer) in gp::nodes(root)
@@ -278,13 +277,24 @@ pub(in crate::dom) fn drawing<'a>(
             .take(gp::MAX_RECORDS)
             .map(|g| g.string("name"))
             .collect::<Vec<_>>();
-        let weight_layer = source.field("geometry.point_data").and_then(|cd| {
-            cd.array("layers")
-                .take(cd.int("totlayer").clamp(0, gp::MAX_RECORDS as i64) as usize)
-                .find(|l| l.int("type") == 2)
-        });
+        let weight_layer = match raw.map(gp::deform_layer).transpose() {
+            Ok(layer) => layer.flatten(),
+            Err(error) => {
+                super::push_warning(warnings, obj, error);
+                return None;
+            }
+        };
         let mut curves = if let Some(source) = raw {
-            strokes(source, &mats, &[], weight_layer, &groups, true)?
+            let mut curves = strokes(source, weight_layer, groups.len())?.curves;
+            let mut index = 0;
+            for curve in &mut curves {
+                curve.set_material(curve.material_index, &mats, &[]);
+                for point in &mut curve.points {
+                    point.origin = Origin::One([(index, 1.)]);
+                    index += 1;
+                }
+            }
+            curves
         } else {
             Vec::new()
         };
@@ -298,12 +308,12 @@ pub(in crate::dom) fn drawing<'a>(
                 snapshot,
                 side,
                 obj,
-                data,
                 layer,
                 &mods,
                 model,
                 engine.grease_pencil_render_size().ok()?,
                 &mut group_names,
+                &material_ids,
                 &mats,
                 &[],
                 warnings,
@@ -338,6 +348,7 @@ pub(in crate::dom) fn drawing<'a>(
             &mut poses,
             &groups,
             weight_layer.is_some() || !lineart.is_empty() && !groups.is_empty(),
+            &material_ids,
             &mats,
             &[],
             &mut lineart,

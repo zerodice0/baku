@@ -450,7 +450,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       uv |= ty == "image_texture";
       generated |= (!world && ty == "sky_texture") || ty == "noise_texture" || ty == "voronoi_texture" || ty == "wave_texture" ||
                    ty == "brick_texture" || ty == "gradient_texture" || ty == "checker_texture" ||
-                   ty == "white_noise_texture";
+                   ty == "white_noise_texture" || ty == "magic_texture" || ty == "gabor_texture";
     }
     if (!linked("tangent") &&
         (ty == "principled_bsdf" || ty == "glossy_bsdf" || ty == "glass_bsdf")) {

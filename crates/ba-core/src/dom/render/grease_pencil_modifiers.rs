@@ -261,6 +261,7 @@ pub(super) fn evaluate(
     poses: &mut deform::PoseCache<'_>,
     groups: &[&str],
     has_weights: bool,
+    material_ids: &[u64],
     materials: &[Option<Value<'_>>],
     textures: &[[Option<Arc<material::Texture>>; 2]],
     line_art: &mut HashMap<u64, Vec<Stroke>>,
@@ -334,26 +335,13 @@ pub(super) fn evaluate(
         };
         let mat_ptr = m.ptr("influence.material");
         let mat_pass = m.int("influence.material_pass");
-        let mats = if mat_ptr != 0 || influence & 16 != 0 {
-            data.pointers("material_array")
-                .take(data.int("material_array_size").max(0) as usize)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         let filtered = |s: &Stroke| {
-            let material = mats
-                .get(s.material_index.max(0) as usize)
-                .copied()
-                .unwrap_or(0);
+            let slot = s.material_index.max(0) as usize;
+            let material = material_ids.get(slot).copied().unwrap_or(0);
             if mat_ptr != 0 && (material == mat_ptr) == (influence & 8 != 0) {
                 return false;
             }
-            let pass = data
-                .file()
-                .get(material)
-                .and_then(|v| v.follow("gp_style"))
-                .map_or(0, |v| v.int("index"));
+            let pass = materials.get(slot).copied().flatten().map_or(0, |v| v.int("index"));
             influence & 16 == 0 || (mat_pass == pass) != (influence & 32 != 0)
         };
         match m.ty() {

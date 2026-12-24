@@ -246,10 +246,18 @@ endif()
 add_custom_target(stage-runtime ALL
   COMMAND "${CMAKE_COMMAND}" "-DROOT=${BLENDER_DIR}" "-DDEPS=${deps}"
           "-DKERNEL_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/lib"
-          "-DSHADER_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/shader" "-DDEST=${pkg}"
-          "-DWORKER=$<TARGET_FILE:ba-cycles-worker>" "-DSLIM=${BA_CYCLES_SLIM}"
+          "-DSHADER_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/shader"
+          "-DOSL_BUILD_SHADERS=${BLENDER_BUILD_DIR}/intern/cycles/kernel/osl/shaders"
+          "-DDEST=${pkg}" "-DWORKER=$<TARGET_FILE:ba-cycles-worker>"
+          "-DSLIM=${BA_CYCLES_SLIM}" "-DOSL=${with_osl}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/stage.cmake"
   DEPENDS ba-cycles-worker VERBATIM)
+if(with_osl AND NOT EXISTS "${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/shader/node_emission.oso")
+  add_custom_target(build-osl-runtime-shaders
+    COMMAND "${CMAKE_COMMAND}" --build "${BLENDER_BUILD_DIR}" --target cycles_osl_shaders
+    VERBATIM)
+  add_dependencies(stage-runtime build-osl-runtime-shaders)
+endif()
 
 # Only the production oracle needs a writable VDB fixture. The generator uses
 # the same pinned OpenVDB ABI, but is not part of the worker executable.

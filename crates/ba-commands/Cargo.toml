@@ -122,6 +122,7 @@ test-hooks = []
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+exr.workspace = true
 wgpu = "30"
 ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
 tempfile.workspace = true
