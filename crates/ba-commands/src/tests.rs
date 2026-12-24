@@ -277,20 +277,22 @@ mod script {
 
     #[test]
     fn deferred_script_graph_error_restores_exact_authored_bytes() {
-        let mut s = Session::factory();
-        let (count, fail) = count_evaluations(&mut s.engine);
-        let before = s.engine.exact_save().to_vec();
-        fail.store(true, Ordering::Relaxed);
-        let error = s.err("script.run", json!({"code": "
-            const cube = D.objects.get('Cube');
-            cube.location.x = 2;
-            cube.location.x = 3;
-        "}));
-        assert!(error.message.contains("fixture stack failed"), "{error:?}");
-        assert_eq!(error.details.unwrap()["rolled_back"], true);
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert_eq!(s.engine.exact_save(), before.as_slice());
-        assert!(!s.state.dirty);
+        for atomic in [true, false] {
+            let mut s = Session::factory();
+            let (count, fail) = count_evaluations(&mut s.engine);
+            let before = s.engine.exact_save().to_vec();
+            fail.store(true, Ordering::Relaxed);
+            let error = s.err("script.run", json!({"atomic": atomic, "code": "
+                const cube = D.objects.get('Cube');
+                cube.location.x = 2;
+                cube.location.x = 3;
+            "}));
+            assert!(error.message.contains("fixture stack failed"), "{error:?}");
+            assert_eq!(error.details.unwrap()["rolled_back"], true);
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            assert_eq!(s.engine.exact_save(), before.as_slice());
+            assert!(!s.state.dirty);
+        }
     }
 
     #[test]
