@@ -4,7 +4,7 @@ use super::*;
 use ba_core::dom::{
     MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, mesh::MeshGeometry,
 };
-use psychoscript::TypedArray;
+use psychoscript::{HostFunction, TypedArray};
 use super::super::bulk::{f32_array, i32_array};
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
@@ -845,9 +845,6 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let materials = HostValue::array(slots.into_iter().map(|slot| {
             slot.map_or(HostValue::Null, |mat| HostValue::Number(run.refs.intern(RnaRef::Record(mat))))
         }));
-        let uvs = HostValue::array(mesh.uv_maps.iter().map(|a| {
-            HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
-        }));
         let value = run.engine.value(object)?;
         let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
         let original_rest = (rest && !read.authored).then(|| run.engine.mesh_read(object)).transpose()?;
@@ -936,24 +933,44 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         } else {
             &mesh.name
         };
+        let name = HostValue::from(name);
+        let rest_position = rest_position.map_or(HostValue::Null, |rest| f32_array(rest.as_flattened()));
+        let active_uv = active_uv.map_or(HostValue::Null, HostValue::from);
+        let lengths = HostValue::array([
+            mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len(), mesh.corner_verts.len(),
+        ].map(|n| HostValue::Number(n as f64)));
+        // The closure owns the acquired cage, not the current document. A
+        // length read never copies a column; any eventual JS copy is mutable
+        // and independent of the cage, other leases, and later mesh edits.
+        let mesh = read.mesh;
+        let column = HostFunction::new(move |args, _| {
+            let Some(HostValue::String(key)) = args.first() else { return HostValue::Undefined };
+            match key.to_string_lossy().as_ref() {
+                "positions" => f32_array(mesh.positions.as_flattened()),
+                "edges" => i32_array(mesh.edges.as_flattened()),
+                "offsets" => i32_array(&mesh.face_offsets),
+                "corners" => i32_array(&mesh.corner_verts),
+                "cornerEdges" => i32_array(&mesh.corner_edges),
+                "normals" => f32_array(mesh.normals.as_flattened()),
+                "materialIndices" => i32_array(&mesh.material_indices),
+                "sharpFaces" => snapshot_flags(&mesh.sharp_face),
+                "sharpEdges" => snapshot_flags(&mesh.sharp_edge),
+                "uvs" => HostValue::array(mesh.uv_maps.iter().map(|a| {
+                    HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
+                })),
+                "customNormals" => custom_normals.as_ref().map_or(HostValue::Null, |n| f32_array(n.as_flattened())),
+                "weights" => HostValue::from_json(&json!(mesh.weights)),
+                _ => HostValue::Undefined,
+            }
+        });
         Ok(HostValue::object([
-            ("name", name.into()),
-            ("positions", f32_array(mesh.positions.as_flattened())),
-            ("edges", i32_array(mesh.edges.as_flattened())),
-            ("offsets", i32_array(&mesh.face_offsets)),
-            ("corners", i32_array(&mesh.corner_verts)),
-            ("cornerEdges", i32_array(&mesh.corner_edges)),
-            ("normals", f32_array(mesh.normals.as_flattened())),
-            ("materialIndices", i32_array(&mesh.material_indices)),
-            ("sharpFaces", snapshot_flags(&mesh.sharp_face)),
-            ("sharpEdges", snapshot_flags(&mesh.sharp_edge)),
+            ("name", name),
             ("materials", materials),
-            ("uvs", uvs),
-            ("customNormals", custom_normals.map_or(HostValue::Null, |normals| f32_array(normals.as_flattened()))),
-            ("restPosition", rest_position.map_or(HostValue::Null, |rest| f32_array(rest.as_flattened()))),
-            ("weights", HostValue::from_json(&json!(mesh.weights))),
+            ("lengths", lengths),
+            ("column", HostValue::Function(column)),
+            ("restPosition", rest_position),
             ("attrs", HostValue::array(attrs)),
-            ("activeUV", active_uv.map_or(HostValue::Null, HostValue::from)),
+            ("activeUV", active_uv),
         ]))
     })
 }
