@@ -1678,7 +1678,6 @@ pub(super) fn run(
             })
         }))
     });
-    run.engine.append_driver_warnings(&mut run.warnings);
     run.warnings.extend(run.engine.take_rna_warnings());
     run.apidata_mains.restore(run.engine, &mut run.clean);
     let animated = run.engine.take_animated_writes();
@@ -1692,6 +1691,7 @@ pub(super) fn run(
     let cancelled = || CommandError::new(ErrorCode::JobCancelled, "script.run cancelled");
     let is_cancelled = run.cancel.as_ref().is_some_and(|check| check());
     let timed_out = || budget.timed_out(&shape.program, calls, errors);
+    let mut evaluation_failed = false;
     let result = match outcome {
         Ok(Ok(Some(outcome))) if outcome.result.is_err() && budget.spent() => Err(timed_out()),
         Ok(Ok(Some(outcome))) if outcome.result.is_err() && is_cancelled => Err(cancelled()),
@@ -1700,21 +1700,35 @@ pub(super) fn run(
         Ok(Ok(Some(_))) if budget.spent() => Err(timed_out()),
         // Nor does a cancelled run commit because its program reached its end first.
         Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
-        Ok(Ok(Some(outcome))) => finish(
-            outcome,
-            Finished {
-                stats,
-                imports: imports.stats(),
-                warnings: &run.warnings,
-                files: &run.files,
-                previews: &run.previews,
-                started,
-                prep,
-                gpu_wait: budget.gpu_wait(),
-                render: budget.render_time(),
-            },
-            &shape,
-        ),
+        Ok(Ok(Some(outcome))) => {
+            let validation = if outcome.result.is_ok() || !atomic {
+                run.engine.validate_command_edits(&checkpoint)
+            } else {
+                Ok(())
+            };
+            evaluation_failed = validation.is_err();
+            run.engine.append_driver_warnings(&mut run.warnings);
+            match validation {
+                Ok(()) if budget.spent() => Err(timed_out()),
+                Ok(()) if run.cancel.as_ref().is_some_and(|check| check()) => Err(cancelled()),
+                Ok(()) => finish(
+                    outcome,
+                    Finished {
+                        stats,
+                        imports: imports.stats(),
+                        warnings: &run.warnings,
+                        files: &run.files,
+                        previews: &run.previews,
+                        started,
+                        prep,
+                        gpu_wait: budget.gpu_wait(),
+                        render: budget.render_time(),
+                    },
+                    &shape,
+                ),
+                Err(error) => Err(crate::deferred_edit_error(error)),
+            }
+        }
         Ok(Ok(None)) if budget.spent() => Err(timed_out()),
         Ok(Ok(None)) => Err(cancelled()),
         Ok(Err(error)) => Err(error),
@@ -1723,7 +1737,7 @@ pub(super) fn run(
             "the script VM panicked; the session is unaffected",
         )),
     };
-    let result = after_run(&mut run, &checkpoint, result, atomic, rollback);
+    let result = after_run(&mut run, &checkpoint, result, atomic || evaluation_failed, rollback);
     run.commands.files().end();
     result
 }
@@ -1734,7 +1748,7 @@ fn after_run(
     run: &mut Run<'_>,
     checkpoint: &ba_core::dom::Checkpoint,
     result: Result<Value, CommandError>,
-    atomic: bool,
+    restore_document: bool,
     rollback: bool,
 ) -> Result<Value, CommandError> {
     let changed = |run: &Run<'_>| {
@@ -1746,7 +1760,7 @@ fn after_run(
             // What the document holds now says whether the run changed it: a write that was
             // refused changed nothing.
             let mut edit_issues = Vec::new();
-            if run.wrote || run.engine.diff(checkpoint).authored_changed {
+            if run.wrote || run.engine.authored_changed_since(checkpoint) {
                 value["changed"] = changed(run);
                 crate::native_core_ops::scene::validate::script_edit_issues(
                     run.engine,
@@ -1769,11 +1783,8 @@ fn after_run(
         Default::default()
     });
     // A file put back can change what the document evaluates to without changing its bytes.
-    let authored_changed = atomic && run.engine.diff(checkpoint).authored_changed;
-    let restoring = atomic
-        && (run.touched
-            || authored_changed
-            || run.engine.snapshot().root() != checkpoint.snapshot().root());
+    let authored_changed = restore_document && run.engine.authored_changed_since(checkpoint);
+    let restoring = restore_document && (run.touched || run.engine.changed_since(checkpoint));
     let mut rolled = restoring;
     if restoring && let Err(error) = run.engine.restore(checkpoint) {
         rolled = false;

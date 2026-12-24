@@ -537,6 +537,22 @@ fn world_transform(o: &Object) -> graph::Affine {
     std::array::from_fn(|i| o.matrix_world[i % 4][i / 4])
 }
 
+fn set_object_transform(entity: &mut Entity, object: &Object) {
+    entity.visibility = visibility(object);
+    entity.flags &= !Entity::AUTHORED_HIDDEN;
+    entity.transform = world_transform(object);
+    if matrix(entity.transform).determinant() == 0. {
+        // Keep the original location on the non-renderable zero-scale helper.
+        entity.visibility = 0;
+        entity.transform = graph::IDENTITY;
+        for i in 0..3 {
+            entity.transform[i * 4 + 3] = object.matrix_world[3][i];
+        }
+    } else if entity.visibility == 0 {
+        entity.flags |= Entity::AUTHORED_HIDDEN;
+    }
+}
+
 fn visibility(o: &Object) -> u32 {
     let v = o.visibility;
     if v.hide_render {
@@ -715,6 +731,67 @@ impl EvalCache {
             .unwrap_or_else(|error| error.into_inner())
             .last = None;
     }
+    pub(crate) fn lower_transform_edits(
+        &self,
+        sidecar: &BlendSidecar,
+        dir: &Path,
+        source_stem: Option<&std::ffi::OsStr>,
+        base: u64,
+        plan_rev: u64,
+        owners: &im::HashSet<u64>,
+    ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else {
+            return Ok(None);
+        };
+        let blend = sidecar.blend();
+        if last.authored_rev != Some(base)
+            || last.dir != dir
+            || last.source_stem.as_deref() != source_stem
+            || last.namespace != sidecar.namespace()
+            || last.document_id != sidecar.document_id()
+            || last.evaluation != blend.evaluation()
+            || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
+        {
+            return Ok(None);
+        }
+        let (Some(plan), Some(previous)) = (last.plan.as_mut(), last.snapshot.as_ref()) else {
+            return Ok(None);
+        };
+        let mut entities = Vec::with_capacity(owners.len());
+        for &owner in owners {
+            if !plan.isolated_transforms.contains(&owner) {
+                return Ok(None);
+            }
+            let id = sidecar.object_key(owner);
+            let Some(mut entity) = previous.entity(id) else {
+                // Unlinked objects cannot contribute an entity.
+                continue;
+            };
+            let Some(object) = blend.object(owner) else {
+                return Ok(None);
+            };
+            set_object_transform(&mut entity, &object);
+            entities.push((owner, entity));
+        }
+        let snapshot = Arc::new(previous.patch_incremental(graph::SnapshotPatch {
+            entities_put: entities.iter().map(|(_, entity)| entity.clone()).collect(),
+            ..Default::default()
+        })?);
+        for (owner, entity) in entities {
+            plan.static_worlds.insert(owner, matrix(entity.transform));
+            last.base_scene.entities.insert(entity.id, entity);
+        }
+        // Only the transform-inclusive digest became stale.
+        last.non_scene_hash = None;
+        last.authored_rev = Some(plan_rev);
+        last.snapshot = Some(Arc::clone(&snapshot));
+        let polygons = Arc::clone(&last.polygons);
+        guard.hits += 1;
+        Ok(Some((snapshot, Vec::new(), polygons)))
+    }
+
     pub(crate) fn adt_owners_for_rev(&self, authored_rev: u64) -> Option<Vec<([u8; 2], u64)>> {
         let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let last = guard.last.as_ref()?;
@@ -807,6 +884,7 @@ struct EvalCacheInner {
     hits: u64,
     misses: u64,
     last: Option<Arc<CachedLower>>,
+    owner_hashes: eval_plan::OwnerHashes,
 }
 
 struct CachedMesh {
@@ -830,7 +908,7 @@ fn shrink_cached_mesh(mut mesh: graph::Mesh) -> graph::Mesh {
 
 struct CachedLower {
     authored_rev: Option<u64>,
-    non_scene_hash: [u8; 32],
+    non_scene_hash: Option<[u8; 32]>,
     geometry_assets_hash: [u8; 32],
     materials_hash: [u8; 32],
     world_hash: [u8; 32],
@@ -918,7 +996,7 @@ impl CachedLower {
         polygons.retain(|id, _| meshes.contains_key(id));
         Self {
             authored_rev,
-            non_scene_hash,
+            non_scene_hash: Some(non_scene_hash),
             geometry_assets_hash,
             materials_hash,
             world_hash,
@@ -1423,11 +1501,8 @@ fn dep_state_hash(
     }
 }
 
-/// Hash an ID block and every owned DATA block following it in the blend stream,
-/// skipping only the ID list-link header (`id.next` / `id.prev`) and `runtime`
-/// fields so adding unrelated IDs elsewhere in the document preserves the hash
-/// while any inline-list or raw-buffer edit (modifiers, constraints, custom
-/// attributes, node sockets, shape-key blocks) invalidates it deterministically.
+/// Include the revision of the owner and its scoped DATA; follow ID edges
+/// whose contents are not covered by that revision.
 fn hash_id_and_owned_data(
     hasher: &mut blake3::Hasher,
     blend: &Blend<'_>,
@@ -1437,53 +1512,25 @@ fn hash_id_and_owned_data(
     if id_old == 0 || !seen.insert(id_old) {
         return;
     }
-    let Some(id_block) = blend.block(id_old) else {
+    hasher.update(&id_old.to_le_bytes());
+    let Some(revision) = blend.id_revision(id_old) else {
         return;
     };
-    let blocks = blend.blocks();
-    let Ok(idx) = blocks.binary_search_by_key(&id_block.start, |b| b.start) else {
-        return;
-    };
-    let id_payload = blend.payload(id_block);
-    hasher.update(&id_block.code);
-    hasher.update(&(id_block.sdna as u64).to_le_bytes());
-    hasher.update(&(id_payload.len() as u64).to_le_bytes());
-    if let Some(structure) = blend.dna().structure(id_block.sdna)
-        && structure.size > 0
-    {
-        for field in &structure.fields {
-            let name = blend.dna().field_name(field);
-            if name == "id" || name == "runtime" {
-                continue;
-            }
-            if let Some(bytes) = id_payload.get(field.offset..field.offset + field.size) {
-                hasher.update(name.as_bytes());
-                hasher.update(bytes);
-            }
-        }
-    } else {
-        let skip = blend.header().pointer_size.saturating_mul(2).min(id_payload.len());
-        hasher.update(&id_payload[skip..]);
+    hasher.update(&revision.to_le_bytes());
+    let Some(id) = blend.get(id_old) else { return; };
+    for field in ["key", "nodetree", "ima", "ipo"] {
+        hash_id_and_owned_data(hasher, blend, id.ptr(field), seen);
     }
-    // Hash id.system_properties / id.properties pointer presence on ID header too
-    if let Some(id_val) = blend.get(id_old) {
-        for prop_ptr in ["id.properties", "id.system_properties", "key", "nodetree"] {
-            let p = id_val.ptr(prop_ptr);
-            hasher.update(&p.to_le_bytes());
-            if (prop_ptr == "key" || prop_ptr == "nodetree") && p != 0 {
-                hash_id_and_owned_data(hasher, blend, p, seen);
-            }
+    let tree = if id.ty() == "bNodeTree" { Some(id) } else { id.follow("nodetree") };
+    if let Some(tree) = tree.filter(|v| v.ty() == "bNodeTree") {
+        for node in tree.list("nodes") {
+            hash_id_and_owned_data(hasher, blend, node.ptr("id"), seen);
         }
     }
-    for data_block in &blocks[idx + 1..] {
-        if data_block.code != *b"DATA" {
-            break;
+    if id.ty() == "Object" {
+        for modifier in id.list("modifiers") {
+            hash_id_and_owned_data(hasher, blend, modifier.ptr("node_group"), seen);
         }
-        let data = blend.payload(data_block);
-        hasher.update(&(data_block.sdna as u64).to_le_bytes());
-        hasher.update(&(data_block.count as u64).to_le_bytes());
-        hasher.update(&(data.len() as u64).to_le_bytes());
-        hasher.update(data);
     }
 }
 
@@ -2247,21 +2294,9 @@ fn lower_impl(
         if !o.name.is_empty() {
             entity.name = scene.resources.string(&o.name)?;
         }
-        entity.visibility = visibility(o);
-        // BSG1 transforms are evaluated world matrices. Keep parent links in
-        // the authoring sidecar: Cycles consumes flattened instances.
-        entity.transform = world_transform(o);
-        if matrix(entity.transform).determinant() == 0. {
-            // A zero-scale helper has no renderable volume. Preserve its
-            // original authored transform in the sidecar.
-            entity.visibility = 0;
-            entity.transform = graph::IDENTITY;
-            for i in 0..3 {
-                entity.transform[i * 4 + 3] = o.matrix_world[3][i];
-            }
-        } else if entity.visibility == 0 {
-            entity.flags |= Entity::AUTHORED_HIDDEN;
-        }
+        // BSG1 transforms are evaluated world matrices; parenting remains in
+        // the authoring sidecar.
+        set_object_transform(&mut entity, o);
         // BKE_object_visibility: Show Instancer off hides the emitter self,
         // not the evaluated mesh it contributes to object queries.
         let instancer_flag = if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
@@ -3004,12 +3039,12 @@ fn lower_cached_snapshot(
         && cached.namespace == namespace
         && cached.document_id == document_id
         && cached.evaluation == evaluation
+        && cached.external_cache_inputs.unchanged()
     {
         let same_frame = cached.frame_bits == frame_bits && cached.subframe_bits == subframe_bits;
         if same_frame
             && let Some(snap) = cached.snapshot.as_ref()
             && eval_plan::camera_and_cycles_unchanged(blend, dir, namespace, cached)
-            && cached.external_cache_inputs.unchanged()
         {
             let snap = Arc::clone(snap);
             let warnings = cached.warnings.clone();
@@ -3029,7 +3064,7 @@ fn lower_cached_snapshot(
         }
     }
 
-    let hashes = eval_plan::BlendHashes::compute(blend);
+    let hashes = eval_plan::BlendHashes::compute(blend, &mut guard.owner_hashes);
     let non_scene = hashes.non_scene;
     let geometry_assets = hashes.geometry_assets;
     let materials = hashes.materials;
@@ -3045,11 +3080,12 @@ fn lower_cached_snapshot(
             && last.document_id == document_id
             && last.evaluation == evaluation
     };
-    let exact = guard
+    let same_inputs = guard.last.as_ref().is_some_and(|last| last.external_cache_inputs.unchanged());
+    let exact = same_inputs && guard
         .last
         .as_ref()
-        .is_some_and(|last| identity_matches(last) && last.non_scene_hash == non_scene);
-    let reusable = !exact
+        .is_some_and(|last| identity_matches(last) && last.non_scene_hash == Some(non_scene));
+    let reusable = !exact && same_inputs
         && guard.last.as_ref().is_some_and(|last| {
             identity_matches(last)
                 && last.geometry_assets_hash == geometry_assets
@@ -3060,7 +3096,7 @@ fn lower_cached_snapshot(
         let prev_snapshot = previous.as_ref().and_then(|p| p.snapshot.clone());
         let lowered = match previous.as_deref() {
             Some(last)
-                if last.namespace == namespace
+                if same_inputs && last.namespace == namespace
                     && last.document_id == document_id
                     && last.dir.as_path() == dir
                     && last.evaluation == evaluation =>
@@ -3126,9 +3162,7 @@ fn lower_cached_snapshot(
         let last = Arc::clone(guard.last.as_ref().unwrap());
         let prev_snap = last.snapshot.clone();
         let all_mesh_ids: HashSet<Id> = last.meshes.keys().copied().collect();
-        if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits
-            && last.external_cache_inputs.unchanged()
-        {
+        if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits {
             let refreshed = refresh_scene(
                 blend,
                 &last.base_scene,
@@ -3267,7 +3301,7 @@ fn lower_cached_snapshot(
     cached.base_scene.meshes.clear();
     cached.authored_rev = authored_rev;
     cached.plan = lowered.plan;
-    cached.non_scene_hash = non_scene;
+    cached.non_scene_hash = Some(non_scene);
     cached.geometry_assets_hash = geometry_assets;
     cached.materials_hash = materials;
     cached.world_hash = world;

@@ -89,7 +89,7 @@ impl SessionCommands<'_> {
         }
         let before = engine.checkpoint();
         let result = physics::run(&mut self.context(engine), name, &params);
-        if engine.diff(&before).authored_changed {
+        if engine.authored_changed_since(&before) {
             self.state.dirty = true;
             self.state.producer_generation = self.state.producer_generation.wrapping_add(1);
             if result.is_ok() {
@@ -155,7 +155,7 @@ impl CommandHost for SessionCommands<'_> {
         let warnings = canonicalize(cmd, &mut params)?;
         // What the program wrote through D, C and bulk since the last command is the
         // session's to save, whatever this command leaves the flag at.
-        if engine.diff(&self.clean).authored_changed {
+        if engine.authored_changed_since(&self.clean) {
             self.state.dirty = true;
         }
         let function =
@@ -436,7 +436,7 @@ fn with_session<T>(
         commands: &mut commands,
         cancel: Some(Arc::new(jobs::cancel_check())),
     });
-    let wrote = ctx.engine.diff(&commands.clean).authored_changed;
+    let wrote = ctx.engine.authored_changed_since(&commands.clean);
     (out, wrote)
 }
 

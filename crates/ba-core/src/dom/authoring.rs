@@ -1329,33 +1329,17 @@ impl NativeEngine {
             let code = kind.code();
             let full_name = format!("{code}{unique}");
 
-            // Collect the source ID block and every owned DATA block immediately following it.
-            let blocks = e.file.blocks();
-            let Some(id_pos) = blocks
-                .iter()
-                .position(|b| b.code != *b"DATA" && b.old == src_old)
-            else {
-                return Err(ShimError::removed("source ID block missing"));
-            };
-            let id_block = blocks[id_pos];
-            let mut owned_data = Vec::new();
-            for b in &blocks[id_pos + 1..] {
-                if b.code != *b"DATA" {
-                    break;
-                }
-                owned_data.push(*b);
-            }
-
+            let file = e.file;
+            let id_block = file.id_block_meta(src_old)
+                .ok_or_else(|| ShimError::removed("source ID block missing"))?;
+            let src_id_bytes = file.id_payload(src_old)
+                .ok_or_else(|| ShimError::removed("source ID payload missing"))?;
             let new_id = e.add_id(kind, &unique)?;
-            let src_id_bytes = e.file.payload(&id_block).to_vec();
-            e.bytes_mut(new_id)?.copy_from_slice(&src_id_bytes);
+            e.bytes_mut(new_id)?.copy_from_slice(src_id_bytes);
 
-            let mut remap: HashMap<u64, u64> = HashMap::with_capacity(owned_data.len() + 1);
-            remap.insert(src_old, new_id.old);
-
-            let mut cloned_data: Vec<(Key, ba_blend::Block)> = Vec::with_capacity(owned_data.len());
-            for b in &owned_data {
-                let payload = e.file.payload(b);
+            let mut remap = HashMap::from([(src_old, new_id.old)]);
+            let mut cloned_data = Vec::new();
+            for (b, payload) in file.owned_data(src_old) {
                 let dk = if b.sdna == 0 {
                     e.raw(new_id.old, payload)?
                 } else {
@@ -1373,7 +1357,7 @@ impl NativeEngine {
                     k
                 };
                 remap.insert(b.old, dk.old);
-                cloned_data.push((dk, *b));
+                cloned_data.push((dk, b));
             }
 
             let ptr_size = e.file.header().pointer_size;

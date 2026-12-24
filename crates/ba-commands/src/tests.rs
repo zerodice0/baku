@@ -87,6 +87,90 @@ fn every_command_of_the_spec_has_a_handler() {
     }
 }
 
+fn write_cube(engine: &mut NativeEngine, x: f32) {
+    let cube = engine.find(ba_core::dom::Kind::Object, "Cube").unwrap();
+    engine.set_vec(cube, "location", &[x, 0., 0.]).unwrap();
+}
+
+fn count_evaluations(engine: &mut NativeEngine) -> (std::sync::Arc<AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use ba_core::dom::{Kind, ShimError, eval::{GpuMesh, GpuMeshOutput}};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let count = Arc::new(AtomicU64::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let calls = Arc::clone(&count);
+    let broken = Arc::clone(&fail);
+    let cube = engine.find(Kind::Object, "Cube").unwrap();
+    engine.set_gpu_stack(cube, Some(Arc::new(move |mesh: &GpuMesh, _: i32| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        if broken.load(Ordering::Relaxed) {
+            return Err(ShimError::value("fixture stack failed"));
+        }
+        Ok(GpuMeshOutput {
+            positions: mesh.positions.clone(),
+            faces: mesh.faces.clone(),
+            normals: Vec::new(),
+            adapter: "test stack".into(),
+        })
+    }))).unwrap();
+    count.store(0, Ordering::Relaxed);
+    (count, fail)
+}
+
+fn edit_command(ctx: &mut CommandContext<'_>, _: &Value) -> Result<Value, CommandError> {
+    write_cube(ctx.engine, 4.);
+    Ok(json!({}))
+}
+
+#[test]
+fn command_boundary_does_not_evaluate_read_only_noop_or_current_results() {
+    let mut s = Session::factory();
+    let (count, _) = count_evaluations(&mut s.engine);
+    write_cube(&mut s.engine, 2.); // Pending interactive edit, not a command's.
+    s.reg.register("session.info", |_, _| Ok(json!({})));
+    s.ok("session.info", json!({}));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert!(s.engine.has_deferred_eval());
+    s.reg.register("camera.fit", |ctx, _| {
+        write_cube(ctx.engine, 5.);
+        ctx.engine.evaluated_mesh_named("Cube").unwrap();
+        Ok(json!({}))
+    });
+    s.ok("camera.fit", json!({}));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(s.engine.evaluated_mesh_named("Cube").unwrap().transform[3], 5.);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    s.ok("session.info", json!({}));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn nested_command_edits_validate_at_parent_and_rollback_on_error() {
+    let mut s = Session::factory();
+    let (count, fail) = count_evaluations(&mut s.engine);
+    s.reg.register("camera.fit", |ctx, _| {
+        let mut nested = HandlerRegistry::new();
+        nested.register("camera.fit", edit_command);
+        nested.dispatch("camera.fit", &json!({}), ctx.engine, ctx.state, ctx.config, ctx.registry)?;
+        assert!(ctx.engine.has_deferred_eval());
+        write_cube(ctx.engine, 7.);
+        Ok(json!({}))
+    });
+    let bytes = s.engine.exact_save().to_vec();
+    fail.store(true, Ordering::Relaxed);
+    let error = s.err("camera.fit", json!({}));
+    assert!(error.message.contains("fixture stack failed"), "{error:?}");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(s.engine.exact_save(), bytes.as_slice());
+    assert!(!s.state.dirty);
+
+    fail.store(false, Ordering::Relaxed);
+    s.ok("camera.fit", json!({}));
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    assert_eq!(s.engine.evaluated_mesh_named("Cube").unwrap().transform[3], 7.);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
 fn moved_then_failed(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     let cube = ctx
         .engine
@@ -161,6 +245,54 @@ mod script {
 
     fn run(s: &mut Session, params: Value) -> Result<Value, CommandError> {
         s.call("script.run", params)
+    }
+
+    #[test]
+    fn script_evaluates_at_observed_reads_and_once_at_commit() {
+        let mut s = Session::factory();
+        let (count, _) = count_evaluations(&mut s.engine);
+        s.ok("script.run", json!({"code": "return 1;"}));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        s.ok("script.run", json!({"code": "
+            const cube = D.objects.get('Cube');
+            for (let i = 1; i <= 10; i++) cube.location.x = i;
+            cube.keyframe_insert('location', {frame: 1});
+            cube.modifiers.new('Smooth', 'SUBSURF').levels = 1;
+        "}));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(s.engine.evaluated_mesh_named("Cube").unwrap().transform[3], 10.);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        // Use an unanimated axis on a separate unkeyed object.
+        let value = s.ok("script.run", json!({"code": "
+            const light = D.objects.get('Light');
+            light.location.x = 12;
+            const dg = C.evaluated_depsgraph_get();
+            const x = light.evaluated_get(dg).location.x;
+            light.location.x = 13;
+            return x;
+        "}));
+        assert_eq!(value["result"], 12);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn deferred_script_graph_error_restores_exact_authored_bytes() {
+        for atomic in [true, false] {
+            let mut s = Session::factory();
+            let (count, fail) = count_evaluations(&mut s.engine);
+            let before = s.engine.exact_save().to_vec();
+            fail.store(true, Ordering::Relaxed);
+            let error = s.err("script.run", json!({"atomic": atomic, "code": "
+                const cube = D.objects.get('Cube');
+                cube.location.x = 2;
+                cube.location.x = 3;
+            "}));
+            assert!(error.message.contains("fixture stack failed"), "{error:?}");
+            assert_eq!(error.details.unwrap()["rolled_back"], true);
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            assert_eq!(s.engine.exact_save(), before.as_slice());
+            assert!(!s.state.dirty);
+        }
     }
 
     #[test]

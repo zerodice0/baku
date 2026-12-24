@@ -1,13 +1,12 @@
-//! What a run changed: every data-block of the document hashed before and after, by kind and
-//! name. Objects and materials are reported with counts and a few names; other kinds under
-//! `datablocks`.
+//! What the run changed, by data-block kind and name. Owner revisions let
+//! unmodified datablocks bypass the payload comparison.
 
 use ba_blend::Blend;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 /// By ID code, name and library: two kinds, or two libraries, may share a name.
-type Digests = BTreeMap<(String, String, u64), blake3::Hash>;
+type Records<'a> = BTreeMap<(&'a str, &'a str, u64), u64>;
 
 fn category(code: &str) -> Option<&'static str> {
     Some(match code {
@@ -28,40 +27,43 @@ fn category(code: &str) -> Option<&'static str> {
     })
 }
 
-/// A hash per data-block: its own record and every record it owns.
-fn digests(file: &Blend<'_>) -> Digests {
-    let mut out = Digests::new();
-    let mut current: Option<((String, String, u64), blake3::Hasher)> = None;
-    for block in file.blocks() {
-        if block.code != *b"DATA" {
-            if let Some((key, hasher)) = current.take() {
-                out.insert(key, hasher.finalize());
-            }
-            let named = file
-                .get(block.old)
-                .filter(|value| value.field("id.name").is_some());
-            if let Some(value) = named {
-                // The kind is the name's own prefix: a linked placeholder's block code is not.
-                let code: String = value.string("id.name").chars().take(2).collect();
-                if category(&code).is_some() {
-                    let key = (code, value.id_name().to_owned(), value.ptr("id.lib"));
-                    current = Some((key, blake3::Hasher::new()));
-                }
-            }
-        }
-        if let Some((_, hasher)) = &mut current {
-            hasher.update(file.payload(block));
-        }
-    }
-    if let Some((key, hasher)) = current {
-        out.insert(key, hasher.finalize());
-    }
-    out
+fn records<'a>(file: &'a Blend<'_>) -> Records<'a> {
+    file.blocks().iter().filter(|b| b.code != *b"DATA").filter_map(|b| {
+        let value = file.get(b.old)?;
+        let name = value.field("id.name")?.string("");
+        // The name supplies the kind of linked placeholders as well.
+        let end = name.char_indices().nth(2).map_or(name.len(), |(i, _)| i);
+        let code = &name[..end];
+        category(code)?;
+        Some(((code, value.id_name(), value.ptr("id.lib")), b.old))
+    }).collect()
 }
 
-fn shown(key: &(String, String, u64)) -> String {
+fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bool {
+    if old == new
+        && let Some(revision) = before.id_revision(old)
+        && after.id_revision(new) == Some(revision)
+    {
+        return true;
+    }
+    // Use the original byte stream of the individual datablock; ignore
+    // absolute serialized offsets, as before.
+    let bytes = |file: &Blend<'_>, owner| -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        if let Some(payload) = file.id_payload(owner) {
+            hasher.update(payload);
+        }
+        for (_, payload) in file.owned_data(owner) {
+            hasher.update(payload);
+        }
+        hasher.finalize()
+    };
+    bytes(before, old) == bytes(after, new)
+}
+
+fn shown(key: &(&str, &str, u64)) -> String {
     if key.2 == 0 {
-        key.1.clone()
+        key.1.to_owned()
     } else {
         format!("{} (linked)", key.1)
     }
@@ -87,16 +89,13 @@ fn section(added: &[String], removed: &[String], changed: &[String], cap: usize)
 
 /// The compact `changed` block of a run's result, or None when no data-block differs.
 pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Value> {
-    if before.as_bytes() == after.as_bytes() {
-        return None;
-    }
-    let (old, new) = (digests(before), digests(after));
+    let (old, new) = (records(before), records(after));
     let mut kinds: BTreeMap<&'static str, [Vec<String>; 3]> = BTreeMap::new();
-    let kind = |key: &(String, String, u64)| category(&key.0).unwrap_or("other");
-    for (key, hash) in &new {
+    let kind = |key: &(&str, &str, u64)| category(key.0).unwrap_or("other");
+    for (key, &owner) in &new {
         match old.get(key) {
             None => kinds.entry(kind(key)).or_default()[0].push(shown(key)),
-            Some(previous) if previous != hash => {
+            Some(&previous) if !same_content(before, previous, after, owner) => {
                 kinds.entry(kind(key)).or_default()[2].push(shown(key))
             }
             Some(_) => {}

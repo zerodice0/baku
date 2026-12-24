@@ -74,6 +74,10 @@ impl FileStamp {
 pub(in crate::blend_bridge) struct ExternalCacheInputs(HashMap<PathBuf, Option<FileStamp>>);
 
 impl ExternalCacheInputs {
+    pub(in crate::blend_bridge) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(in crate::blend_bridge) fn unchanged(&self) -> bool {
         self.0.iter().all(|(path, expected)| {
             expected.as_ref().is_some_and(|expected| {

@@ -1,6 +1,7 @@
 //! A byte-preserving block index. Payloads stay in file order; SDNA is
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
+use im::{HashMap as CowMap, HashSet as CowSet, OrdMap, Vector};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -59,11 +60,24 @@ pub struct NameIndex {
     inner: Mutex<NameInner>,
 }
 
-#[derive(Default)]
+type ByName = CowMap<String, Vector<NameEntry>>;
+
+#[derive(Clone, Copy)]
+struct NameEntry {
+    old: u64,
+    local: bool,
+}
+
+#[derive(Clone, Default)]
 struct NameInner {
-    built: HashSet<[u8; 2]>,
-    names: HashMap<[u8; 2], HashSet<String>>,
-    hints: HashMap<([u8; 2], String), usize>,
+    names: HashMap<[u8; 2], ByName>,
+    hints: CowMap<([u8; 2], String), usize>,
+}
+
+impl Clone for NameIndex {
+    fn clone(&self) -> Self {
+        Self { inner: Mutex::new(self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()) }
+    }
 }
 
 fn code_pair(code: &str) -> Option<[u8; 2]> {
@@ -74,30 +88,34 @@ fn code_pair(code: &str) -> Option<[u8; 2]> {
 impl NameIndex {
     pub fn reset(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.built.clear();
         inner.names.clear();
         inner.hints.clear();
     }
 
     fn ensure(inner: &mut NameInner, file: &Blend<'_>, key: [u8; 2]) {
-        if inner.built.contains(&key) {
-            return;
-        }
-        let mut names = HashSet::new();
-        if let Ok(code) = std::str::from_utf8(&key) {
-            for value in file.ids(code) {
-                let lib = if value.ty() == "ID" {
-                    value.ptr("lib")
-                } else {
-                    value.ptr("id.lib")
-                };
-                if lib == 0 {
-                    names.insert(value.id_name().to_owned());
+        inner.names.entry(key).or_insert_with(|| {
+            let mut names = ByName::new();
+            if let Ok(code) = std::str::from_utf8(&key) {
+                for value in file.ids(code) {
+                    let identity = IdName::from_value(value);
+                    Self::insert_name(&mut names, &identity, value.old());
                 }
             }
+            names
+        });
+    }
+
+    fn insert_name(names: &mut ByName, identity: &IdName<'_>, old: u64) {
+        names.entry(identity.name.as_ref().to_owned()).or_default().push_back(NameEntry {
+            old, local: identity.local,
+        });
+        if let Some(label) = identity.placeholder_label.as_deref() {
+            names.entry(label.to_owned()).or_default().push_back(NameEntry { old, local: false });
         }
-        inner.names.insert(key, names);
-        inner.built.insert(key);
+    }
+
+    fn local_used(names: &ByName, name: &str) -> bool {
+        names.get(name).is_some_and(|entries| entries.iter().any(|entry| entry.local))
     }
 
     /// Return whether `name` is currently used by any ID of `code` (O(1) after
@@ -111,7 +129,7 @@ impl NameIndex {
         inner
             .names
             .get(&key)
-            .is_some_and(|names| names.contains(name))
+            .is_some_and(|names| Self::local_used(names, name))
     }
 
     /// Return `name` if free for `code`, or the first free numeric suffix.
@@ -137,7 +155,7 @@ impl NameIndex {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure(&mut inner, file, key);
         let used = inner.names.get(&key).unwrap();
-        if exclude == Some(name) || !used.contains(name) {
+        if exclude == Some(name) || !Self::local_used(used, name) {
             return Some(name.to_owned());
         }
         let stem = name
@@ -165,8 +183,10 @@ impl NameIndex {
             if exclude == Some(candidate.as_str()) {
                 return Some(candidate);
             }
-            if !used.contains(candidate.as_str()) {
-                inner.hints.insert(hint_key, i + 1);
+            if !Self::local_used(used, &candidate) {
+                // A checkpoint may share this index until the ID is added.
+                // Keep the candidate itself available on a restored branch.
+                inner.hints.insert(hint_key, i);
                 return Some(candidate);
             }
             i += 1;
@@ -174,29 +194,27 @@ impl NameIndex {
         None
     }
 
-    pub fn add(&self, code: &str, name: &str) {
-        let Some(key) = code_pair(code) else {
-            return;
-        };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.built.contains(&key)
-            && let Some(names) = inner.names.get_mut(&key)
-        {
-            names.insert(name.to_owned());
+    fn add(&mut self, key: [u8; 2], identity: &IdName<'_>, old: u64) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(names) = inner.names.get_mut(&key) {
+            Self::insert_name(names, identity, old);
         }
     }
 
-    pub fn remove(&self, code: &str, name: &str) {
-        let Some(key) = code_pair(code) else {
-            return;
-        };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.built.contains(&key)
-            && let Some(names) = inner.names.get_mut(&key)
-        {
-            names.remove(name);
-            // Releasing an unsuffixed name cannot open a gap in a suffix search.
-            if name.rsplit_once('.').is_some_and(|(_, suffix)| {
+    fn remove(&mut self, key: [u8; 2], identity: &IdName<'_>, old: u64) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(names) = inner.names.get_mut(&key) {
+            for name in std::iter::once(identity.name.as_ref())
+                .chain(identity.placeholder_label.as_deref())
+            {
+                if let Some(entries) = names.get_mut(name) {
+                    entries.retain(|entry| entry.old != old);
+                    if entries.is_empty() {
+                        names.remove(name);
+                    }
+                }
+            }
+            if identity.local && identity.name.rsplit_once('.').is_some_and(|(_, suffix)| {
                 suffix.len() >= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
             }) {
                 inner.hints.retain(|(code, _), _| *code != key);
@@ -205,65 +223,65 @@ impl NameIndex {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct IdList {
-    order: Vec<u64>,
-    set: HashSet<u64>,
+    order: OrdMap<usize, u64>,
+    positions: CowMap<u64, usize>,
+    next: usize,
+}
+
+#[derive(Clone, Default)]
+struct IdInner {
+    by_code: HashMap<[u8; 4], IdList>,
 }
 
 /// Indexed ID block addresses by four-byte block code. Built lazily once per
 /// code and appended/removed incrementally by edits.
 #[derive(Default)]
 pub struct IdIndex {
-    inner: Mutex<HashMap<[u8; 4], IdList>>,
+    inner: Mutex<IdInner>,
+}
+
+impl Clone for IdIndex {
+    fn clone(&self) -> Self {
+        Self { inner: Mutex::new(self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()) }
+    }
 }
 
 impl IdIndex {
     pub fn reset(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = IdInner::default();
     }
 
-    fn get(&self, code: [u8; 4]) -> Option<Vec<u64>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&code)
-            .map(|list| list.order.clone())
+    fn get(&self, code: [u8; 4]) -> Option<OrdMap<usize, u64>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+            .by_code.get(&code).map(|list| list.order.clone())
     }
 
-    fn put(&self, code: [u8; 4], order: Vec<u64>) {
-        let set: HashSet<u64> = order.iter().copied().collect();
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(code)
-            .or_insert(IdList { order, set });
+    fn put(&self, code: [u8; 4], order: OrdMap<usize, u64>) {
+        let positions = order.iter().map(|(&index, &old)| (old, index)).collect();
+        let next = order.len();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+            .by_code.entry(code).or_insert(IdList { order, positions, next });
     }
 
-    pub fn insert(&self, code: [u8; 4], old: u64) {
-        if let Some(list) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&code)
-            && list.set.insert(old)
+    fn insert(&mut self, code: [u8; 4], old: u64) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = inner.by_code.get_mut(&code)
+            && !list.positions.contains_key(&old)
         {
-            list.order.push(old);
+            list.positions.insert(old, list.next);
+            list.order.insert(list.next, old);
+            list.next += 1;
         }
     }
 
-    pub fn remove(&self, code: [u8; 4], old: u64) {
-        if let Some(list) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&code)
-            && list.set.remove(&old)
+    fn remove(&mut self, code: [u8; 4], old: u64) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = inner.by_code.get_mut(&code)
+            && let Some(index) = list.positions.remove(&old)
         {
-            list.order.retain(|v| *v != old);
+            list.order.remove(&index);
         }
     }
 }
@@ -310,12 +328,52 @@ impl<'a> BlendBytes<'a> {
 /// offsets inside `Blend` and `Value`. Never exposed as a serialized offset.
 const OVERLAY_START_BIT: usize = 1usize << (usize::BITS - 1);
 
-fn id_identity(blend: &Blend<'_>, old: u64) -> Option<([u8; 4], String, u64)> {
+#[derive(PartialEq, Eq)]
+struct IdName<'a> {
+    name: Cow<'a, str>,
+    placeholder_label: Option<Cow<'a, str>>,
+    local: bool,
+}
+
+impl<'a> IdName<'a> {
+    fn from_value(value: Value<'a>) -> Self {
+        let name = value.id_name();
+        let placeholder = value.ty() == "ID";
+        let label = if placeholder { value.string("name") } else { name };
+        Self {
+            name: Cow::Borrowed(name),
+            placeholder_label: (placeholder && label != name).then_some(Cow::Borrowed(label)),
+            local: value.ptr(if placeholder { "lib" } else { "id.lib" }) == 0,
+        }
+    }
+
+    fn into_owned(self) -> IdName<'static> {
+        IdName {
+            name: Cow::Owned(self.name.into_owned()),
+            placeholder_label: self.placeholder_label.map(|label| Cow::Owned(label.into_owned())),
+            local: self.local,
+        }
+    }
+}
+
+fn id_identity(blend: &Blend<'_>, old: u64) -> Option<([u8; 4], IdName<'static>)> {
     let block = blend.id_block_meta(old)?;
-    if !is_tracked_id(block.code, old) { return None; }
-    let value = blend.get(old)?;
-    let lib = value.ptr(if value.ty() == "ID" { "lib" } else { "id.lib" });
-    Some((block.code, value.id_name().to_owned(), lib))
+    if !is_tracked_id(block.code, old) {
+        return None;
+    }
+    Some((block.code, IdName::from_value(blend.get(old)?).into_owned()))
+}
+
+fn id_identity_changed(blend: &Blend<'_>, old: u64, payload: &[u8]) -> bool {
+    let Some(value) = blend.get(old) else {
+        return false;
+    };
+    let paths = if value.ty() == "ID" { ["name", "lib"] } else { ["id.name", "id.lib"] };
+    paths.into_iter().filter_map(|path| value.field(path)).any(|field| {
+        let start = field.offset() - value.offset();
+        let before = field.bytes();
+        payload.get(start..start + before.len()) != Some(before)
+    })
 }
 
 fn is_tracked_id(code: [u8; 4], old: u64) -> bool {
@@ -434,24 +492,24 @@ struct AddedBlock {
 #[derive(Clone, Default)]
 struct BlockOverlay {
     /// Same-length payload overrides for base blocks, keyed by base `block.start`.
-    base_overrides: HashMap<usize, Arc<[u8]>>,
+    base_overrides: CowMap<usize, Arc<[u8]>>,
     /// Deleted base ID block addresses.
-    deleted_ids: HashSet<u64>,
+    deleted_ids: CowSet<u64>,
     /// Deleted base DATA blocks as `(owner_old, data_old)`.
-    deleted_data: HashSet<(u64, u64)>,
+    deleted_data: CowSet<(u64, u64)>,
     /// Arena of added blocks; `None` once deleted so slot indices stay stable
     /// and deleted payloads are released immediately.
-    added: Vec<Option<AddedBlock>>,
+    added: Vector<Option<AddedBlock>>,
     /// Added ID slot indices in insertion order.
-    added_id_order: Vec<usize>,
+    added_id_order: Vector<usize>,
     /// Added ID lookup: `id_old -> slot_idx`.
-    added_ids: HashMap<u64, usize>,
+    added_ids: CowMap<u64, usize>,
     /// Added DATA slot indices per owning ID in insertion order.
-    added_data_order: HashMap<u64, Vec<usize>>,
+    added_data_order: CowMap<u64, Vector<usize>>,
     /// Added DATA lookup scoped by owner: `(owner_old, data_old) -> slot_idx`.
-    added_data_by_owner: HashMap<(u64, u64), usize>,
+    added_data_by_owner: CowMap<(u64, u64), usize>,
     /// Added DATA unscoped lookup: `data_old -> slot_idx` (`usize::MAX` if duplicated).
-    added_data_unique: HashMap<u64, usize>,
+    added_data_unique: CowMap<u64, usize>,
     /// Number of currently live added blocks.
     live_added_count: usize,
     /// True once any block has been added or deleted.
@@ -477,7 +535,7 @@ pub struct Blend<'a> {
     /// without copying multi-hundred-MB `.blend` files.
     overlay: Option<Arc<BlockOverlay>>,
     base_revision: u64,
-    id_revisions: Arc<HashMap<u64, u64>>,
+    id_revisions: CowMap<u64, u64>,
     materialized_layout: OnceLock<MaterializedLayout>,
     materialized_bytes: OnceLock<Vec<u8>>,
     layout: Arc<BlockLayout>,
@@ -512,7 +570,7 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::Shared(self.bytes.to_shared()),
             overlay: self.overlay.clone(),
             base_revision: self.base_revision,
-            id_revisions: Arc::clone(&self.id_revisions),
+            id_revisions: self.id_revisions.clone(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::clone(&self.layout),
@@ -550,7 +608,7 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::Shared(Arc::new(bytes)),
             overlay: None,
             base_revision: next_revision(),
-            id_revisions: Arc::default(),
+            id_revisions: CowMap::new(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout,
@@ -571,7 +629,7 @@ impl<'a> Blend<'a> {
         patches: impl IntoIterator<Item = (usize, Vec<u8>)>,
     ) -> Result<Blend<'static>> {
         let mut next = self.clone_shared();
-        let mut resolved: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut resolved = HashMap::new();
         if self.is_structural() {
             let ml = self.materialize_layout();
             for (start, data) in patches {
@@ -583,7 +641,7 @@ impl<'a> Blend<'a> {
                 if ml.layout.blocks[idx].len != data.len() {
                     return Err(Error::Invalid("block override length mismatch"));
                 }
-                resolved.push((ml.raw_starts[idx], data));
+                resolved.insert(ml.raw_starts[idx], data);
             }
         } else {
             for (start, data) in patches {
@@ -595,14 +653,31 @@ impl<'a> Blend<'a> {
                 if self.layout.blocks[idx].len != data.len() {
                     return Err(Error::Invalid("block override length mismatch"));
                 }
-                resolved.push((start, data));
+                resolved.insert(start, data);
             }
         }
+        resolved.retain(|&start, data| self.payload_by_raw_start(start, data.len()) != data.as_slice());
         if resolved.is_empty() {
             return Ok(next);
         }
+        let owner_at = |raw_start| {
+            if raw_start & OVERLAY_START_BIT == 0 {
+                self.layout.owner_old(raw_start)
+            } else {
+                Some(self.overlay.as_ref()?.added.get(raw_start & !OVERLAY_START_BIT)?.as_ref()?.owner_old)
+            }
+        };
+        if resolved.iter().any(|(start, payload)| {
+            owner_at(*start).is_some_and(|owner| {
+                self.global_raw(owner).is_some_and(|b| b.start == *start)
+                    && id_identity_changed(self, owner, payload)
+            })
+        }) {
+            next.names = Arc::default();
+            next.ids = Arc::default();
+        }
         let revision = next_revision();
-        let revisions = Arc::make_mut(&mut next.id_revisions);
+        let revisions = &mut next.id_revisions;
         let ov_arc = next
             .overlay
             .get_or_insert_with(|| Arc::new(BlockOverlay::default()));
@@ -709,7 +784,10 @@ impl<'a> Blend<'a> {
         let removed: Vec<_> = delta.deleted_ids.iter().filter_map(|&old| {
             Some((old, identity(old)?))
         }).collect();
-        let changed: Vec<_> = delta.changed_ids.iter().filter_map(|(old, _)| {
+        let changed: Vec<_> = delta.changed_ids.iter().filter_map(|(old, payload)| {
+            if !id_identity_changed(self, *old, payload) {
+                return None;
+            }
             Some((*old, identity(*old)?))
         }).collect();
         let added: Vec<_> = delta.added.iter().filter_map(|spec| {
@@ -718,7 +796,7 @@ impl<'a> Blend<'a> {
 
         // Infallible mutation phase.
         let revision = next_revision();
-        let revisions = Arc::make_mut(&mut self.id_revisions);
+        let revisions = &mut self.id_revisions;
         for old in &delta.deleted_ids {
             revisions.remove(old);
         }
@@ -747,11 +825,11 @@ impl<'a> Blend<'a> {
 
         for id_old in delta.deleted_ids {
             if let Some(slot) = ov.added_ids.remove(&id_old) {
-                if ov.added[slot].take().is_some() {
+                if ov.added.get_mut(slot).and_then(Option::take).is_some() {
                     ov.live_added_count -= 1;
                 }
-                if ov.added_id_order.last() == Some(&slot) {
-                    ov.added_id_order.pop();
+                if ov.added_id_order.back() == Some(&slot) {
+                    ov.added_id_order.pop_back();
                 }
             } else {
                 ov.deleted_ids.insert(id_old);
@@ -761,7 +839,7 @@ impl<'a> Blend<'a> {
             }
             if let Some(dslots) = ov.added_data_order.remove(&id_old) {
                 for dslot in dslots {
-                    if let Some(entry) = ov.added[dslot].take() {
+                    if let Some(entry) = ov.added.get_mut(dslot).and_then(Option::take) {
                         ov.added_data_by_owner.remove(&(id_old, entry.block.old));
                         if ov.added_data_unique.get(&entry.block.old) == Some(&dslot) {
                             ov.added_data_unique.remove(&entry.block.old);
@@ -774,7 +852,7 @@ impl<'a> Blend<'a> {
 
         for (owner_old, data_old) in delta.deleted_data {
             if let Some(slot) = ov.added_data_by_owner.remove(&(owner_old, data_old)) {
-                if ov.added[slot].take().is_some() {
+                if ov.added.get_mut(slot).and_then(Option::take).is_some() {
                     ov.live_added_count -= 1;
                 }
                 if ov.added_data_unique.get(&data_old) == Some(&slot) {
@@ -834,13 +912,13 @@ impl<'a> Blend<'a> {
                 Some(owner) => (owner, true),
                 None => (spec.old, false),
             };
-            ov.added.push(Some(AddedBlock {
+            ov.added.push_back(Some(AddedBlock {
                 block,
                 owner_old,
                 payload: Arc::from(spec.payload),
             }));
             if is_data {
-                ov.added_data_order.entry(owner_old).or_default().push(slot);
+                ov.added_data_order.entry(owner_old).or_default().push_back(slot);
                 if spec.old != 0 {
                     ov.added_data_by_owner.insert((owner_old, spec.old), slot);
                     ov.added_data_unique
@@ -849,7 +927,7 @@ impl<'a> Blend<'a> {
                         .or_insert(slot);
                 }
             } else {
-                ov.added_id_order.push(slot);
+                ov.added_id_order.push_back(slot);
                 if is_tracked_id(spec.code, spec.old) {
                     ov.added_ids.insert(spec.old, slot);
                 }
@@ -864,29 +942,23 @@ impl<'a> Blend<'a> {
         let inserted = added.into_iter().filter_map(|old| Some((old, id_identity(self, old)?))).collect::<Vec<_>>();
         let renamed = changed.into_iter().filter_map(|(old, before)| {
             let after = id_identity(self, old)?;
-            (before != after).then_some((before, after))
+            (before != after).then_some((old, before, after))
         }).collect::<Vec<_>>();
-        if !inserted.is_empty() || !removed.is_empty() {
-            if Arc::strong_count(&self.ids) > 1 {
-                self.ids = Arc::new(IdIndex::default());
-            } else {
-                for (old, (code, _, _)) in &removed { self.ids.remove(*code, *old); }
-                for (old, (code, _, _)) in &inserted { self.ids.insert(*code, *old); }
-            }
-        }
         if !inserted.is_empty() || !removed.is_empty() || !renamed.is_empty() {
-            if Arc::strong_count(&self.names) > 1 {
-                self.names = Arc::new(NameIndex::default());
-            } else {
-                let update = |(code, name, lib): &([u8; 4], String, u64), added| {
-                    if *lib == 0 && let Ok(code) = std::str::from_utf8(&code[..2]) {
-                        if added { self.names.add(code, name); }
-                        else { self.names.remove(code, name); }
-                    }
-                };
-                for (_, entry) in &removed { update(entry, false); }
-                for (_, entry) in &inserted { update(entry, true); }
-                for (old, new) in &renamed { update(old, false); update(new, true); }
+            let ids = Arc::make_mut(&mut self.ids);
+            let names = Arc::make_mut(&mut self.names);
+            let pair = |code: [u8; 4]| [code[0], code[1]];
+            for (old, (code, name)) in &removed {
+                ids.remove(*code, *old);
+                names.remove(pair(*code), name, *old);
+            }
+            for (old, (code, name)) in &inserted {
+                ids.insert(*code, *old);
+                names.add(pair(*code), name, *old);
+            }
+            for (old, (code, name), (new_code, new_name)) in &renamed {
+                names.remove(pair(*code), name, *old);
+                names.add(pair(*new_code), new_name, *old);
             }
         }
         Ok(())
@@ -972,7 +1044,7 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::Shared(Arc::new(bytes)),
             overlay: None,
             base_revision: next_revision(),
-            id_revisions: Arc::default(),
+            id_revisions: CowMap::new(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1103,7 +1175,7 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::from_cow(bytes),
             overlay: None,
             base_revision: next_revision(),
-            id_revisions: Arc::default(),
+            id_revisions: CowMap::new(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1535,39 +1607,30 @@ impl<'a> Blend<'a> {
         Some(self.payload_raw(self.local_data_by_owner_raw(owner, old)?))
     }
 
+    /// Visit a single owner's DATA in serialized order without building a
+    /// file-wide layout. Raw blocks (including address zero) are preserved.
+    pub fn owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, &[u8])> {
+        let ov = self.overlay.as_deref().filter(|ov| ov.structural);
+        let live = !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner));
+        let base = live
+            .then(|| self.layout.index.get(&owner))
+            .flatten()
+            .filter(|_| !ov.is_some_and(|ov| ov.added_ids.contains_key(&owner)))
+            .map_or(&[][..], |&index| &self.layout.blocks[index + 1..]);
+        let base = base.iter().take_while(|b| b.code == *b"DATA").filter(move |b| {
+            !ov.is_some_and(|ov| ov.deleted_data.contains(&(owner, b.old)))
+        });
+        let added = ov.into_iter().filter(move |_| live).flat_map(move |ov| {
+            ov.added_data_order.get(&owner).into_iter().flatten().filter_map(|&slot| {
+                ov.added.get(slot)?.as_ref().map(|entry| &entry.block)
+            })
+        });
+        base.chain(added).map(|block| (BlockMeta::from(block), self.payload_raw(block)))
+    }
+
     /// Collect all live `DATA` block addresses owned by `owner` in O(|owned|).
     pub fn owned_data_olds(&self, owner: u64) -> Vec<u64> {
-        let mut out = Vec::new();
-        let ov = self.overlay.as_deref().filter(|ov| ov.structural);
-        if ov.is_some_and(|ov| ov.deleted_ids.contains(&owner)) {
-            return out;
-        }
-        if !ov.is_some_and(|ov| ov.added_ids.contains_key(&owner))
-            && let Some(&idx) = self.layout.index.get(&owner)
-        {
-            for b in &self.layout.blocks[idx + 1..] {
-                if b.code != *b"DATA" {
-                    break;
-                }
-                if b.old != 0
-                    && !ov.is_some_and(|ov| ov.deleted_data.contains(&(owner, b.old)))
-                {
-                    out.push(b.old);
-                }
-            }
-        }
-        if let Some(ov) = ov
-            && let Some(dslots) = ov.added_data_order.get(&owner)
-        {
-            for &dslot in dslots {
-                if let Some(entry) = &ov.added[dslot]
-                    && entry.block.old != 0
-                {
-                    out.push(entry.block.old);
-                }
-            }
-        }
-        out
+        self.owned_data(owner).filter_map(|(b, _)| (b.old != 0).then_some(b.old)).collect()
     }
 
     /// Global IDs have priority. For DATA addresses reused across IDs,
@@ -1619,7 +1682,7 @@ impl<'a> Blend<'a> {
             }
         }
         self.flatten_in_place();
-        let (range, affected_owner) = {
+        let (range, affected_owner, is_id) = {
             let b = if owner == 0 {
                 self.block_raw(old)
             } else {
@@ -1629,10 +1692,14 @@ impl<'a> Blend<'a> {
                 self.local_data_raw(id.start, old)
             }
             .ok_or(Error::Invalid("missing block"))?;
-            (b.start..b.start + b.len, self.layout.owner_old(b.start))
+            (b.start..b.start + b.len, self.layout.owner_old(b.start), b.code != *b"DATA")
         };
         if let Some(owner) = affected_owner {
-            Arc::make_mut(&mut self.id_revisions).insert(owner, next_revision());
+            self.id_revisions.insert(owner, next_revision());
+        }
+        if is_id {
+            self.names = Arc::default();
+            self.ids = Arc::default();
         }
         Ok(&mut self.bytes.make_mut()[range])
     }
@@ -1650,11 +1717,11 @@ impl<'a> Blend<'a> {
         }
         Ok(())
     }
-    fn id_olds(&self, key: [u8; 4]) -> Vec<u64> {
+    fn id_olds(&self, key: [u8; 4]) -> OrdMap<usize, u64> {
         if let Some(list) = self.ids.get(key) {
             return list;
         }
-        let mut list = Vec::new();
+        let mut list = OrdMap::new();
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
         for block in &self.layout.blocks {
             if block.code == key
@@ -1662,7 +1729,7 @@ impl<'a> Blend<'a> {
                     is_tracked_id(block.code, block.old) && ov.deleted_ids.contains(&block.old)
                 })
             {
-                list.push(block.old);
+                list.insert(list.len(), block.old);
             }
         }
         if let Some(ov) = ov {
@@ -1670,7 +1737,7 @@ impl<'a> Blend<'a> {
                 if let Some(entry) = &ov.added[slot]
                     && entry.block.code == key
                 {
-                    list.push(entry.block.old);
+                    list.insert(list.len(), entry.block.old);
                 }
             }
         }
@@ -1686,8 +1753,33 @@ impl<'a> Blend<'a> {
         {
             dst.copy_from_slice(code.as_bytes())
         }
-        let olds: Vec<u64> = if valid { self.id_olds(key) } else { Vec::new() };
-        olds.into_iter().filter_map(move |old| self.get(old))
+        let olds = if valid { self.id_olds(key) } else { OrdMap::new() };
+        olds.into_iter().filter_map(move |(_, old)| self.get(old))
+    }
+
+    /// Find an exact ID name, preferring a local ID to a linked one and
+    /// preserving the ID iteration order for identical names.
+    pub fn find_id(&self, code: &str, name: &str) -> Option<Value<'_>> {
+        self.find_id_inner(code, name, false)
+    }
+
+    /// RNA's linked placeholders expose their full serialized ID names.
+    pub fn find_rna_id(&self, code: &str, name: &str) -> Option<Value<'_>> {
+        self.find_id_inner(code, name, true)
+    }
+
+    fn find_id_inner(&self, code: &str, name: &str, rna: bool) -> Option<Value<'_>> {
+        let key = code_pair(code)?;
+        let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
+        NameIndex::ensure(&mut names, self, key);
+        names.names.get(&key)?.get(name)?.iter().filter_map(|entry| {
+            let block = self.global_raw(entry.old)?;
+            let value = Value::from_raw(self, block, 0)?;
+            let placeholder = value.ty() == "ID";
+            let label = if rna && placeholder { value.string("name") } else { value.id_name() };
+            let linked = !(entry.local || (rna && placeholder));
+            (label == name).then_some(((linked, block.start), value))
+        }).min_by_key(|(order, _)| *order).map(|(_, value)| value)
     }
     pub fn get(&self, old: u64) -> Option<Value<'_>> {
         Value::from_raw(self, self.block_raw(old)?, 0)
@@ -1777,7 +1869,7 @@ impl<'a> Blend<'a> {
     pub(crate) fn materialize_mut(&mut self) -> &mut [u8] {
         self.flatten_in_place();
         self.base_revision = next_revision();
-        self.id_revisions = Arc::default();
+        self.id_revisions.clear();
         self.materialized_bytes = OnceLock::new();
         self.bytes.make_mut()
     }

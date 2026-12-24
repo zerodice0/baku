@@ -419,6 +419,14 @@ struct PendingBindAction {
     need_adt: bool,
 }
 
+/// Object transform writes since the last evaluated revision. Other changes
+/// go through the general dependency evaluation.
+#[derive(Clone)]
+struct TransformEdits {
+    base: u64,
+    owners: im::HashSet<u64>,
+}
+
 #[derive(Clone)]
 struct Document {
     file: Arc<crate::blend_bridge::BlendSidecar>,
@@ -437,7 +445,7 @@ struct Document {
     path: PathBuf,
     generation: u64,
     doc_generation: u64,
-    lifetimes: Arc<HashMap<Key, u64>>,
+    lifetimes: im::HashMap<Key, u64>,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
     apidata_cleared_users: Arc<HashMap<u64,i64>>,
@@ -447,7 +455,7 @@ struct Document {
     eval_cache: Arc<crate::blend_bridge::EvalCache>,
     authored_rev: u64,
     plan_rev: u64,
-    id_table_rev: u64,
+    transform_edits: Option<TransformEdits>,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
     next_addr: u64,
@@ -586,7 +594,6 @@ impl Document {
         let authored_rev = next_authored_rev();
         let driver_state;
         let plan_rev = authored_rev;
-        let id_table_rev = authored_rev;
         let eval_cache = reuse_cache
             .or_else(|| previous.map(|doc| Arc::clone(&doc.eval_cache)))
             .unwrap_or_default();
@@ -708,7 +715,7 @@ impl Document {
         }
         let original = bytes.filter(|bytes| !bytes.starts_with(b"BLENDER")).map(Arc::from);
         let fresh = generation();
-        let mut lifetimes = HashMap::with_capacity(file.blend().blocks().len());
+        let mut lifetimes = im::HashMap::new();
         for key in keys(file.blend()) {
             let lifetime = previous
                 .and_then(|d| d.lifetimes.get(&key))
@@ -734,7 +741,7 @@ impl Document {
             path,
             generation: previous.map_or(fresh, |d| d.generation),
             doc_generation: fresh,
-            lifetimes: Arc::new(lifetimes),
+            lifetimes,
             object_ids: Arc::new(std::sync::OnceLock::new()),
             users_cache: Arc::new(std::sync::OnceLock::new()),
             apidata_cleared_users: previous.map(|d| Arc::clone(&d.apidata_cleared_users)).unwrap_or_default(),
@@ -748,7 +755,7 @@ impl Document {
             eval_cache,
             authored_rev,
             plan_rev,
-            id_table_rev,
+            transform_edits: None,
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
@@ -822,30 +829,10 @@ impl Document {
     ) -> Result<()> {
         let empty_graph = empty_snapshot();
         // Capture pre-edit metadata strictly for touched keys (O(|delta|)).
-        let (deleted_ids_meta, changed_ids_meta, changed_kinds, deleted_kinds) = {
+        let (deleted_ids, changed_kinds, deleted_kinds) = {
             let prev_blend = self.file.blend();
-            let mut deleted_ids_meta = Vec::new();
-            for &key in &finished.deleted {
-                if key.is_data() {
-                    continue;
-                }
-                let owned = prev_blend.owned_data_olds(key.old);
-                let info = prev_blend.id_block_meta(key.old).and_then(|meta| {
-                    prev_blend
-                        .get(key.old)
-                        .map(|v| (meta.code, v.id_name().to_owned()))
-                });
-                deleted_ids_meta.push((key.old, info, owned));
-            }
-            let mut changed_ids_meta = Vec::new();
-            for &key in &finished.changed_keys {
-                if key.is_data() {
-                    continue;
-                }
-                if let Some(v) = prev_blend.get(key.old) {
-                    changed_ids_meta.push((key.old, v.id_name().to_owned(), v.ptr("id.lib")));
-                }
-            }
+            let deleted_ids: Vec<_> = finished.deleted.iter().filter(|key| !key.is_data())
+                .map(|key| (key.old, prev_blend.owned_data_olds(key.old))).collect();
             let changed_kinds: Vec<(Key, u8)> = finished
                 .changed_keys
                 .iter()
@@ -862,8 +849,14 @@ impl Document {
                     (kind != 0).then_some((k, kind))
                 })
                 .collect();
-            (deleted_ids_meta, changed_ids_meta, changed_kinds, deleted_kinds)
+            (deleted_ids, changed_kinds, deleted_kinds)
         };
+
+        let can_patch = finished.object_transforms_only && !preserve_plan_rev;
+        let base = (!self.dirty || self.lazy.flushed.get().is_some()).then_some(self.plan_rev);
+        let transform_owners = can_patch.then(|| {
+            finished.delta.changed_ids.iter().map(|(old, _)| *old).collect::<Vec<_>>()
+        });
 
         // Release any lazily cached flushed copy so `Arc::get_mut` / `Arc::make_mut`
         // can mutate `self.file` and `self.lifetimes` in place when no checkpoint
@@ -883,43 +876,28 @@ impl Document {
             ));
         }
 
-        let mut id_table_changed = false;
-        {
-            let new_blend = self.file.blend();
-            for &key in &finished.added {
-                if key.is_data() {
-                    continue;
-                }
-                if new_blend.id_block_meta(key.old).is_some() {
-                    id_table_changed = true;
-                }
-            }
-            for (_, info, _) in &deleted_ids_meta {
-                if info.is_some() {
-                    id_table_changed = true;
-                }
-            }
-            for (old, old_name, old_lib) in &changed_ids_meta {
-                if let Some(new_value) = new_blend.get(*old) {
-                    let new_name = new_value.id_name();
-                    if old_name.as_str() != new_name || *old_lib != new_value.ptr("id.lib") {
-                        id_table_changed = true;
-                    }
-                }
-            }
-        }
-
         self.cache
             .apply_edit_classified(&finished.ops, &changed_kinds, &deleted_kinds);
 
+        if let Some(owners) = transform_owners {
+            if let Some(base) = base {
+                self.transform_edits = Some(TransformEdits { base, owners: im::HashSet::new() });
+            }
+            if let Some(edits) = &mut self.transform_edits {
+                edits.owners.extend(owners);
+            }
+        } else {
+            self.transform_edits = None;
+        }
+
         if !finished.added.is_empty() || !finished.deleted.is_empty() {
-            let map = Arc::make_mut(&mut self.lifetimes);
+            let map = &mut self.lifetimes;
             for &key in &finished.deleted {
                 if key.is_data() {
                     map.remove(&key);
                 }
             }
-            for (id_old, _, owned) in deleted_ids_meta {
+            for (id_old, owned) in deleted_ids {
                 map.remove(&Key::id(id_old));
                 for data_old in owned {
                     map.remove(&Key::data(id_old, data_old));
@@ -947,9 +925,6 @@ impl Document {
         if !preserve_plan_rev {
             self.plan_rev = next_authored_rev();
         }
-        if id_table_changed {
-            self.id_table_rev = next_authored_rev();
-        }
         self.next_addr = finished.next_addr;
         self.dirty = true;
         Ok(())
@@ -962,7 +937,7 @@ impl Document {
             (blend, Some(Arc::<[u8]>::from(bytes)))
         };
         let fresh = generation();
-        let mut lifetimes = HashMap::with_capacity(blend.blocks().len());
+        let mut lifetimes = im::HashMap::new();
         for key in keys(&blend) {
             let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
@@ -991,7 +966,7 @@ impl Document {
             original,
             path: previous.path.clone(),
             generation: previous.generation,
-            lifetimes: Arc::new(lifetimes),
+            lifetimes,
             object_ids: Arc::new(OnceLock::new()),
             users_cache: Arc::new(OnceLock::new()),
             apidata_cleared_users: Arc::clone(&previous.apidata_cleared_users),
@@ -1001,7 +976,7 @@ impl Document {
             eval_cache: Arc::clone(&previous.eval_cache),
             authored_rev: next_authored_rev(),
             plan_rev: next_authored_rev(),
-            id_table_rev: next_authored_rev(),
+            transform_edits: None,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
             next_addr,
@@ -1014,8 +989,8 @@ impl Document {
             return Ok(Arc::clone(doc));
         }
         let doc = Arc::new(match self.with_materialized_studio_edits()? {
-            Some(doc) => doc.lower_document()?,
-            None => self.lower_document()?,
+            Some(doc) => doc.lower_document(false)?,
+            None => self.lower_document(false)?,
         });
         if self.lazy.flushed.set(Arc::clone(&doc)).is_err() {
             return Ok(Arc::clone(self.lazy.flushed.get().unwrap()));
@@ -1050,13 +1025,27 @@ impl Document {
         Ok(Some(staged.doc))
     }
 
-    fn lower_document(&self) -> Result<Document> {
+    fn lower_document(&self, refresh: bool) -> Result<Document> {
         let mut doc = self.clone();
         doc.lazy = Arc::new(LazyDoc::default());
         doc.dirty = false;
         doc.evaluated = None;
+        doc.transform_edits = None;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
+        if self.stacks.is_empty()
+            && let Some(edits) = &self.transform_edits
+            && let Some((sidecar, graph)) = eval::lower_transform_edits(
+                &self.file, &self.path, &self.eval_cache, self.plan_rev, edits,
+            )?
+        {
+            doc.file = sidecar;
+            doc.graph = graph;
+            return Ok(doc);
+        }
+        if refresh {
+            self.eval_cache.clear();
+        }
         crate::blend_bridge::with_denoise_use_gpu_override(self.denoise_use_gpu_override, || -> Result<()> {
             let adt_owners = self.eval_cache.adt_owners_for_rev(self.plan_rev);
             let cached_actions = self.eval_cache.actions_for_rev(self.plan_rev);
@@ -1410,6 +1399,7 @@ impl NativeEngine {
     }
 
     fn invalidate_staged_evaluation(&mut self) {
+        self.doc.transform_edits = None;
         self.doc.doc_generation = generation();
         self.doc.dirty = true;
         self.doc.lazy = Arc::new(LazyDoc::default());
@@ -1474,6 +1464,14 @@ impl NativeEngine {
             let head = self.store.head();
             if doc.graph.root() != head.root() {
                 let graph = (*doc.graph).clone();
+                if !self.has_live_observers() && self.renderer.is_none() {
+                    let revision = head.revision().checked_add(1)
+                        .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
+                    self.store = SceneStore::new(crate::store::retag(graph, revision)?);
+                    doc.graph = self.store.head();
+                    self.doc = doc;
+                    return Ok(());
+                }
                 return self.publish(doc, graph);
             }
             doc.graph = head;
@@ -1542,33 +1540,43 @@ impl NativeEngine {
             transaction_pending_link: self.transaction_pending_link,
         }
     }
+    /// Compare the authored document without evaluating either revision.
+    pub fn authored_changed_since(&self, checkpoint: &Checkpoint) -> bool {
+        self.doc.doc_generation != checkpoint.document.doc_generation
+            && self.exact_save() != checkpoint.exact_save()
+    }
+    /// Detect authored or already published changes without evaluating a
+    /// candidate that may be about to be rolled back.
+    pub fn changed_since(&self, checkpoint: &Checkpoint) -> bool {
+        self.doc.doc_generation != checkpoint.document.doc_generation
+            || !Arc::ptr_eq(&self.store.head(), &checkpoint.store_head)
+    }
+    /// Validate at the command boundary while its rollback point is still
+    /// available. Explicitly deferred interactive edits retain their policy.
+    pub fn validate_command_edits(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        if !self.defer_eval
+            && self.defer_eval_depth == 0
+            && self.doc.doc_generation != checkpoint.document.doc_generation
+            && self.has_deferred_eval()
+        {
+            self.flush_deferred_eval()?;
+        }
+        Ok(())
+    }
     pub fn diff(&self, checkpoint: &Checkpoint) -> Diff {
         let now = self.snapshot();
         let before = checkpoint.snapshot_arc();
-        let authored_changed = if !self.has_deferred_eval()
-            && (self.doc.doc_generation == checkpoint.document.doc_generation
-                || std::ptr::eq(self.exact_save(), checkpoint.exact_save()))
-        {
-            false
-        } else {
-            self.exact_save() != checkpoint.exact_save()
-        };
         Diff {
-            authored_changed,
+            authored_changed: self.authored_changed_since(checkpoint),
             added_slabs: now.diff(before).collect(),
             removed_slabs: before.diff(&now).collect(),
         }
     }
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
-        let reset_ids = self.doc.id_table_rev != checkpoint.document.id_table_rev;
         let reset_dom = self.doc.doc_generation != checkpoint.document.doc_generation;
         if reset_dom {
             self.doc.cache.reset();
             checkpoint.document.cache.reset();
-        }
-        if reset_ids {
-            self.doc.file.blend().reset_indexes();
-            checkpoint.document.file.blend().reset_indexes();
         }
         if self.in_transaction {
             self.doc = checkpoint.document.clone();
@@ -1781,10 +1789,12 @@ impl NativeEngine {
             return Ok(result);
         }
         let in_transaction = self.in_transaction;
-        let live = self.has_live_observers();
-        let lazy_safe = finished.lazy_safe;
-        let defer =
-            self.defer_eval_depth > 0 || ((self.defer_eval || in_transaction || !live) && lazy_safe);
+        // Authored SDNA is immediately available. Lower only when a live
+        // observer needs a publication, or at an evaluated read/commit.
+        let defer = self.defer_eval_depth > 0
+            || self.defer_eval
+            || in_transaction
+            || !self.has_live_observers();
         let preserve_authored_rev = preserve_authored_rev || self.frame_eval_active;
         let preserve_plan = preserve_plan_rev || self.preserve_plan_rev_depth > 0;
         if defer {
@@ -1817,16 +1827,11 @@ impl NativeEngine {
                 return Err(error);
             }
         };
-        if in_transaction {
-            self.transaction_edits = self.transaction_edits.saturating_add(1);
-            self.doc = (*flushed).clone();
-        } else {
-            let graph = flushed.graph.clone();
-            if let Err(error) = self.publish((*flushed).clone(), (*graph).clone()) {
-                self.doc = backup;
-                self.doc.clear_caches();
-                return Err(error);
-            }
+        let graph = flushed.graph.clone();
+        if let Err(error) = self.publish((*flushed).clone(), (*graph).clone()) {
+            self.doc = backup;
+            self.doc.clear_caches();
+            return Err(error);
         }
         Ok(result)
     }
@@ -1878,6 +1883,7 @@ impl NativeEngine {
     pub fn set_denoise_use_gpu_override(&mut self, value: Option<bool>) -> Option<bool> {
         let prev = self.doc.denoise_use_gpu_override;
         if prev != value {
+            self.doc.transform_edits = None;
             self.doc.denoise_use_gpu_override = value;
             self.doc.dirty = true;
             self.doc.lazy = Arc::new(LazyDoc::default());
@@ -2027,9 +2033,7 @@ impl NativeEngine {
     }
     pub fn find(&self, kind: Kind, name: &str) -> Result<Handle> {
         self.document()
-            .ids(kind.code())
-            .filter(|v| v.id_name() == name)
-            .min_by_key(|v| v.ptr("id.lib") != 0)
+            .find_id(kind.code(), name)
             .ok_or_else(|| ShimError::missing(format!("{kind:?} {name:?}")))
             .and_then(|v| self.handle(Key::id(v.old())))
     }

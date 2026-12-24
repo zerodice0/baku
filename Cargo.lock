@@ -215,6 +215,7 @@ name = "ba-blend"
 version = "0.7.5"
 dependencies = [
  "flate2",
+ "im",
  "openusd",
  "rayon",
  "rustc-hash 2.1.4",
@@ -384,6 +385,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "glam 0.30.10",
+ "im",
  "image",
  "manifold-rust",
  "memmap2",

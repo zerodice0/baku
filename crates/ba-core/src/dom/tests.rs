@@ -35,6 +35,67 @@ fn checkpoint_preserves_compressed_stream_and_handle_lifetimes() -> Result<()> {
 }
 
 #[test]
+fn authored_edits_are_staged_but_live_subscribers_see_every_write() -> Result<()> {
+    let mut engine = factory()?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let evaluations = |engine: &NativeEngine| {
+        let (hits, misses) = engine.eval_cache_stats();
+        hits + misses
+    };
+    let initial = evaluations(&engine);
+    for x in 1..=4 {
+        engine.set_vec(cube, "location", &[x as f32, 0., 0.])?;
+    }
+    assert_eq!(evaluations(&engine), initial);
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 4.);
+    assert_eq!(evaluations(&engine), initial + 1);
+    let mut subscription = engine.subscribe("test");
+    for x in 5..=7 {
+        engine.set_vec(cube, "location", &[x as f32, 0., 0.])?;
+        assert_eq!(subscription.try_recv().unwrap().root, engine.snapshot().root());
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], x as f32);
+    }
+    assert_eq!(evaluations(&engine), initial + 4);
+    assert!(subscription.try_recv().is_none());
+    Ok(())
+}
+
+#[test]
+fn incremental_authored_transform_matches_full_lowering() -> Result<()> {
+    let mut engine = factory()?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    engine.set_vec(cube, "location", &[2., 3., 4.])?;
+    engine.depsgraph_update()?;
+    let initial = engine.checkpoint();
+    let (hits, misses) = engine.eval_cache_stats();
+    let delta = [
+        ("location", [8., 1., 2.]),
+        ("rotation_euler", [0.2, 0.5, 1.0]),
+        ("scale", [0.0, 0.0, 0.0]),
+        ("scale", [0.5, 0.9, 1.2]),
+    ];
+    for (i, (path, value)) in delta.into_iter().enumerate() {
+        engine.set_vec(cube, path, &value)?;
+        engine.depsgraph_update()?;
+        assert_eq!(engine.eval_cache_stats(), (hits + i as u64 + 1, misses));
+        let (_, full) = eval::lower_blend_rev(
+            engine.document().clone_shared(),
+            &engine.doc.path,
+            Some(engine.doc.file.namespace()),
+            Some(engine.doc.file.document_id()),
+            None,
+            None,
+        )?;
+        assert_eq!(engine.snapshot().root(), full.root(), "{path} = {value:?}");
+    }
+    engine.restore(&initial)?;
+    engine.set_vec(cube, "location", &[12., 15., 0.])?;
+    engine.depsgraph_update()?;
+    assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 12.);
+    Ok(())
+}
+
+#[test]
 fn transaction_publishes_only_the_final_state() -> Result<()> {
     let mut engine = NativeEngine::new()?;
     let mut sub = engine.subscribe("test");
