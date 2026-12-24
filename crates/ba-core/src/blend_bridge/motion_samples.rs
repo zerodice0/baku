@@ -112,7 +112,7 @@ fn deform_positions(
         return None;
     }
     let mesh: Mesh = file.mesh(object.data).ok()?;
-    shapes::positions(file, &mesh, frame).ok()
+    shapes::positions_for_object(file, object.old, &mesh, frame).ok()
 }
 
 fn sample_frame(

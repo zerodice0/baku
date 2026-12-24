@@ -572,8 +572,9 @@ impl NativeEngine {
         let count = value.int("totvert").max(value.int("verts_num")).max(0) as usize;
         let points = if has_keys {
             let frame = self.frame() as f32 + self.subframe();
-            Some(crate::blend_bridge::shapes::positions(
+            Some(crate::blend_bridge::shapes::positions_for_object(
                 self.document(),
+                object.old(),
                 &self.mesh_read(mesh)?,
                 frame,
             )?)

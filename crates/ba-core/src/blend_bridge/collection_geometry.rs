@@ -351,7 +351,7 @@ fn prototype(
         let mut mesh = mesh_doc.mesh(mesh_old)?;
         let frame = scene.frame as f32 + scene.subframe;
         if raw_mesh.ptr("key") != 0
-            && let Ok(positions) = shapes::positions(mesh_doc, &mesh, frame)
+            && let Ok(positions) = shapes::positions_for_object_in(doc, member.old, mesh_doc, &mesh, frame)
         {
             mesh.positions = positions;
             mesh.normals.clear();

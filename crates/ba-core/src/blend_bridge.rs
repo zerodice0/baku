@@ -2192,7 +2192,7 @@ fn lower_impl(
                         .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                 }
                 // Object-linked slots can differ for users of the same mesh.
-                entity.geometry = if o.modifiers.iter().any(|m| eval::modifier_visible(blend, m)) {
+                entity.geometry = if eval::object_geometry_binding(blend, o) {
                     let id = key(b"evaluated", o.old);
                     evaluated.insert(id, o);
                     id
@@ -2462,12 +2462,21 @@ fn lower_impl(
                 .mesh(mesh_old)
                 .with_context(|| format!("mesh {mesh_old}"))?,
         };
+        let mut shape_keys = None;
         if blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-            && pending
-                .iter()
-                .any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
+            && pending.iter().any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
         {
-            match shapes::positions_with_warnings(blend, &mesh, frame, &mut warnings) {
+            match shapes::mesh_keys(blend, &mesh) {
+                Ok(keys) => shape_keys = keys,
+                Err(error) => warnings.push(format!("Mesh '{}': shape keys failed: {error}", mesh.name)),
+            }
+        }
+        if let Some(keys) = &shape_keys
+            && pending.iter().any(|(_, _, owner, _, _)| {
+                !owner.is_some_and(|o| skins.contains_key(&o.old) || shapes::locked_key(blend, o.old).is_some())
+            })
+        {
+            match shapes::positions_with_keys(blend, keys, &mesh, frame, &mut warnings) {
                 Ok(positions) => {
                     mesh.positions = positions;
                     mesh.normals.clear();
@@ -2479,6 +2488,14 @@ fn lower_impl(
             }
         }
         for (mut id, slots, owner, input_hash, frame_sensitive) in pending {
+            let locked = owner
+                .filter(|o| !skins.contains_key(&o.old))
+                .and_then(|o| shapes::locked_key(blend, o.old))
+                .and_then(|i| shapes::locked_positions(shape_keys.as_ref()?, i, &mesh))
+                .map(std::borrow::Cow::into_owned);
+            let has_snapshot = locked.is_some();
+            let mut cage_input = eval::MeshPositions::new(&mut mesh, locked);
+            let mesh = cage_input.mesh();
             let binding_id = id;
             let mut eval_cage = None;
             let mut cacheable = true;
@@ -2487,7 +2504,7 @@ fn lower_impl(
             if let Some(owner_object) = evaluated.get(&id) {
                 match eval::lower_in_with_cage_warnings(
                     blend,
-                    &mut mesh,
+                    mesh,
                     owner_object,
                     &slots,
                     skins.get(&owner_object.old).cloned(),
@@ -2531,7 +2548,8 @@ fn lower_impl(
             } else {
                 // Reuse the original geometry when an unsupported stack
                 // cannot produce a complete result for this instance.
-                if let Some(owner_object) = evaluated.get(&id)
+                if !has_snapshot
+                    && let Some(owner_object) = evaluated.get(&id)
                     && !owner_object
                         .material_slots
                         .iter()
@@ -3823,7 +3841,9 @@ fn evaluate_polygon_mesh_at(
     let mut mesh = blend.mesh(owner.data).ok()?;
     let skin = (shapes || owner.modifiers.iter().any(|m| m.kind=="ARMATURE")).then(||skins.get(&owner.old).cloned()).flatten();
     if shapes && skin.is_none() && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-        match shapes::positions_with_warnings(blend, &mesh, frame, warnings) {
+        match shapes::positions_for_key_with_warnings(
+            blend, shapes::locked_key(blend, owner.old), &mesh, frame, warnings,
+        ) {
             Ok(positions) => {
                 mesh.positions = positions;
                 mesh.normals.clear();
