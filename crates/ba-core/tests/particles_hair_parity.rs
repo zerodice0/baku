@@ -354,6 +354,22 @@ fn animated_emitter_object_and_weighted_collection_instancing() {
         let cones = instance_positions(&scene, "ProtoCone");
         let icos = instance_positions(&scene, "ProtoIco");
         assert_eq!([cubes.len(), cones.len(), icos.len()], want, "frame {frame}+{subframe} instance counts");
+        for entity in scene.entities.values().filter(|e| e.transform[3] < 50.) {
+            if !matches!(decode_str(&scene, entity.name).as_str(), "ProtoCone" | "ProtoIco") {
+                continue;
+            }
+            let matrix = entity_mat(entity.transform);
+            for (actual, expected) in [
+                (matrix.x_axis.truncate(), Vec3::new(0., -0.22, 0.)),
+                (matrix.y_axis.truncate(), Vec3::new(0.22, 0., 0.)),
+                (matrix.z_axis.truncate(), Vec3::new(0., 0., 0.22)),
+            ] {
+                assert!(actual.distance(expected) < 1e-5, "frame {frame}+{subframe}: {actual:?} vs {expected:?}");
+            }
+            if frame == 1 {
+                assert!(matrix.w_axis.truncate().distance(Vec3::new(0.3588934, 0.13848, 2.)) < 1e-4);
+            }
+        }
         if frame == 10 && subframe == 0. {
             mean_x_f10 = cubes.iter().map(|p| p.x).sum::<f32>() / cubes.len() as f32;
         }

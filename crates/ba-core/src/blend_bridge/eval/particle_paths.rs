@@ -218,7 +218,12 @@ fn paths(
         offsets.push(positions.len());
         if render {
             let root = roots.and_then(|roots| roots.get(i));
-            emission.push(root.map_or((usize::MAX, [0.; 4]), |r| (r.element, r.weights)));
+            emission.push(root.map_or((usize::MAX, [0.; 4]), |r| {
+                let face = if r.corners[0] == u32::MAX { usize::MAX } else {
+                    emitter.1.face_offsets.partition_point(|&c| c <= r.corners[0] as i32).saturating_sub(1)
+                };
+                (face, r.weights)
+            }));
             corners.push(root.map_or([u32::MAX; 4], |r| r.corners));
         }
     }
@@ -318,15 +323,16 @@ pub(in crate::blend_bridge) fn stage(
         let mut sim = Simulation::new(file, dir, owner, system, &mesh)?;
         let mut live = None;
         if part.int("phystype") != 2 && !sim.rows().is_empty() {
+            let stationary = part.int("phystype") == 0;
             let first = sim.rows().iter().map(|row| row.birth).reduce(f32::min).unwrap();
-            let last = sim.rows().iter().map(|row| row.death).reduce(f32::max).unwrap();
+            let last = sim.rows().iter().map(|row| if stationary { row.birth } else { row.death })
+                .reduce(f32::max).unwrap();
             let span = last.ceil() - first.floor();
             ensure!(span.is_finite() && (0. ..=100_000.).contains(&span)
                 && (span as usize + 1).saturating_mul(sim.rows().len()) <= MAX_PATH_KEYS,
                 "live emitter trail history exceeds the evaluation limit");
             let mut tracks = vec![Vec::new(); sim.rows().len()];
             sim.path_births = Some(vec![None; tracks.len()]);
-            let stationary = part.int("phystype") == 0;
             for step in 0..=span as usize {
                 let frame = first.floor() + step as f32;
                 sim.advance(frame)?;

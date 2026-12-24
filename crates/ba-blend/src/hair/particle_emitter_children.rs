@@ -40,7 +40,7 @@ pub fn evaluated(
     let s = child_settings(part, 1., false)?;
     let authored = !paths.render && system.ptr("child") != 0;
     let count_field = if paths.render {
-        if part.field("child_nbr").is_some() { "child_nbr" } else { "ren_child_nbr" }
+        if part.field("ren_child_nbr").is_some() { "ren_child_nbr" } else { "child_render_percent" }
     } else if part.field("child_percent").is_some() {
         "child_percent"
     } else {

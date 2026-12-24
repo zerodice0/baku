@@ -134,7 +134,7 @@ fn triangle_ray(p: V3, d: V3, a: V3, b: V3, c: V3) -> Option<f32> {
     (u >= 0. && v >= 0. && u + v <= 1. && depth > 1e-6).then_some(depth)
 }
 
-pub(super) fn distribute(
+pub fn distribute(
     weights: Vec<f32>,
     count: usize,
     random: bool,
