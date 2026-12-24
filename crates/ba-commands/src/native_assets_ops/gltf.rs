@@ -12,7 +12,11 @@ use ba_imaging::texture_cap::{TextureUse, cap_texture};
 use base64::Engine;
 use glam::Mat4;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    io::{BufRead, Cursor, Read, Seek, Write},
+    path::Path,
+};
 
 use super::gltf_decode::{self, SUPPORTED_REQUIRED_EXTENSIONS};
 
@@ -42,37 +46,64 @@ pub fn container(bytes: &[u8]) -> Result<Container, String> {
         let json = serde_json::from_slice(bytes).map_err(|e| format!("invalid glTF JSON: {e}"))?;
         return Ok(Container { json, bin: None });
     }
+    glb_chunks(Cursor::new(bytes), bytes.len() as u64)
+}
+
+/// Read a staged GLB without keeping a duplicate of its binary chunk.
+pub(super) fn read_staged_glb(path: &Path) -> Result<(Container, u64), String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let container = glb_chunks(std::io::BufReader::new(file), len)?;
+    Ok((container, len))
+}
+
+fn glb_chunks(mut file: impl BufRead + Seek, file_len: u64) -> Result<Container, String> {
     let truncated = || "truncated GLB".to_string();
-    if le32(bytes, 4) != Some(2) {
+    let mut header = [0; 12];
+    file.read_exact(&mut header[..8]).map_err(|_| "unsupported GLB version".to_string())?;
+    if header[..4] != *b"glTF" || le32(&header, 4) != Some(2) {
         return Err("unsupported GLB version".into());
     }
+    file.read_exact(&mut header[8..]).map_err(|_| truncated())?;
     // The length a reader trusts is the header's: it must be the file's.
-    let total = le32(bytes, 8).ok_or_else(truncated)?;
-    if total != bytes.len() {
+    let total = le32(&header, 8).unwrap() as u64;
+    if total != file_len {
         return Err("the GLB header's length is not the file's".into());
     }
     let (mut at, mut json, mut bin) = (12, None, None);
     while at + 8 <= total {
-        let len = le32(bytes, at).ok_or_else(truncated)?;
-        let kind = &bytes[at + 4..at + 8];
-        let data = bytes
-            .get(at + 8..(at + 8).checked_add(len).ok_or_else(truncated)?)
-            .ok_or_else(truncated)?;
-        match kind {
-            b"JSON" if json.is_none() => {
-                json = Some(
-                    serde_json::from_slice(data).map_err(|e| format!("invalid GLB JSON: {e}"))?,
-                );
-            }
-            b"BIN\0" if bin.is_none() => bin = Some(data.to_vec()),
-            _ => {}
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk).map_err(|_| truncated())?;
+        let len = le32(&chunk, 0).unwrap();
+        at += 8 + len as u64;
+        if at > total {
+            return Err(truncated());
         }
-        at += 8 + len;
+        match &chunk[4..] {
+            b"JSON" if json.is_none() => {
+                let buf = file.fill_buf().map_err(|_| truncated())?;
+                let json_error = |e| format!("invalid GLB JSON: {e}");
+                if let Some(data) = buf.get(..len) {
+                    json = Some(serde_json::from_slice(data).map_err(json_error)?);
+                    file.consume(len);
+                } else {
+                    let mut data = vec![0; len];
+                    file.read_exact(&mut data).map_err(|_| truncated())?;
+                    json = Some(serde_json::from_slice(&data).map_err(json_error)?);
+                }
+            }
+            b"BIN\0" if bin.is_none() => {
+                let mut data = Vec::with_capacity(len);
+                file.by_ref().take(len as u64).read_to_end(&mut data).map_err(|_| truncated())?;
+                if data.len() != len {
+                    return Err(truncated());
+                }
+                bin = Some(data);
+            }
+            _ => file.seek_relative(len as i64).map_err(|_| truncated())?,
+        }
     }
-    Ok(Container {
-        json: json.ok_or("GLB has no JSON chunk")?,
-        bin,
-    })
+    Ok(Container { json: json.ok_or("GLB has no JSON chunk")?, bin })
 }
 
 fn percent_decode(uri: &str) -> String {
@@ -2366,28 +2397,54 @@ fn bake(
     model.import_frames.push(frames);
     Ok(())
 }
+struct GlbChunks<'a> {
+    text: Vec<u8>,
+    bin: &'a [u8],
+    bin_len: usize,
+    total: u32,
+}
+
+impl<'a> GlbChunks<'a> {
+    fn new(json: &Value, bin: &'a [u8]) -> Result<Self, String> {
+        let mut text = serde_json::to_vec(json).map_err(|e| e.to_string())?;
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let bin_len = bin.len().next_multiple_of(4);
+        let chunk = if bin.is_empty() { 0 } else { 8 + bin_len };
+        let total = u32::try_from(12 + 8 + text.len() + chunk)
+            .map_err(|_| "the GLB would exceed 4 GiB".to_string())?;
+        Ok(Self { text, bin, bin_len, total })
+    }
+
+    fn write(&self, mut out: impl Write) -> std::io::Result<()> {
+        out.write_all(b"glTF\x02\0\0\0")?;
+        out.write_all(&self.total.to_le_bytes())?;
+        out.write_all(&(self.text.len() as u32).to_le_bytes())?;
+        out.write_all(b"JSON")?;
+        out.write_all(&self.text)?;
+        if !self.bin.is_empty() {
+            out.write_all(&(self.bin_len as u32).to_le_bytes())?;
+            out.write_all(b"BIN\0")?;
+            out.write_all(self.bin)?;
+            out.write_all(&[0; 3][..self.bin_len - self.bin.len()])?;
+        }
+        Ok(())
+    }
+}
+
 /// A GLB file of the document and its binary chunk.
 pub fn pack(json: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
-    let mut text = serde_json::to_vec(json).map_err(|e| e.to_string())?;
-    text.resize(text.len().next_multiple_of(4), b' ');
-    let bin_len = bin.len().next_multiple_of(4);
-    let chunk = if bin.is_empty() { 0 } else { 8 + bin_len };
-    let total = u32::try_from(12 + 8 + text.len() + chunk)
-        .map_err(|_| "the GLB would exceed 4 GiB".to_string())?;
-    let mut out = Vec::with_capacity(total as usize);
-    out.extend(b"glTF");
-    out.extend(2u32.to_le_bytes());
-    out.extend(total.to_le_bytes());
-    out.extend((text.len() as u32).to_le_bytes());
-    out.extend(b"JSON");
-    out.extend(&text);
-    if !bin.is_empty() {
-        out.extend((bin_len as u32).to_le_bytes());
-        out.extend(b"BIN\0");
-        out.extend(bin);
-        out.resize(total as usize, 0);
-    }
+    let chunks = GlbChunks::new(json, bin)?;
+    let mut out = Vec::with_capacity(chunks.total as usize);
+    chunks.write(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Rewrite a private staged GLB. The caller publishes it only after validation.
+pub(super) fn rewrite_staged_glb(path: &Path, json: &Value, bin: &[u8]) -> Result<u64, String> {
+    let chunks = GlbChunks::new(json, bin)?;
+    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    chunks.write(&mut file).map_err(|e| e.to_string())?;
+    Ok(u64::from(chunks.total))
 }
 
 /// How a material slot (`baseColorTexture`, `normalTexture`, ...) reads its image.
@@ -2430,6 +2487,18 @@ mod import_tests {
     use crate::native_assets_ops::{model::matrix, scene};
     use ba_core::dom::NativeEngine;
     use glam::Vec3;
+
+    #[test]
+    fn gltf_chunk_streaming_preserves_container_layout() {
+        let fixture = b"glTF\x02\0\0\0\x24\0\0\0\x04\0\0\0JSON{}  \x04\0\0\0BIN\0\x01\x02\x03\0";
+        let stream = std::io::BufReader::with_capacity(3, Cursor::new(fixture));
+        let result = glb_chunks(stream, fixture.len() as u64).unwrap();
+        assert_eq!(result.json, json!({}));
+        assert_eq!(result.bin.as_deref(), Some([1, 2, 3, 0].as_slice()));
+        let mut bytes = Vec::new();
+        GlbChunks::new(&result.json, &[1, 2, 3]).unwrap().write(&mut bytes).unwrap();
+        assert_eq!(bytes, fixture);
+    }
 
     #[test]
     fn parity_library_gltf_rolled_skin_with_fractional_keys_and_morph() {

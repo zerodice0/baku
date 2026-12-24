@@ -4367,10 +4367,10 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             }])?;
             return Ok(report);
         }
-        let mut glb = std::fs::read(&staged)
-            .map_err(|e| failed(format!("Could not read back the exported glTF: {e}")))?;
         let read_back = |e: String| failed(format!("Could not read back the exported glTF: {e}"));
-        let mut container = gltf::container(&glb).map_err(read_back)?;
+        let (mut container, glb_len) = gltf::read_staged_glb(&staged).map_err(read_back)?;
+        let rewrite = |json, bin| gltf::rewrite_staged_glb(&staged, json, bin)
+            .map_err(|e| failed(format!("Could not update the exported glTF: {e}")));
         let mut bin = container.bin.take().unwrap_or_default();
         // Textures are resized before the geometry is compressed: a
         // compressed file's views cannot be moved.
@@ -4395,13 +4395,12 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         }
         rewritten |= attach_variants(&mut container.json, variants);
         if qa {
-            let data = gltf::pack(&container.json, &bin).map_err(read_back)?;
-            report["bytes"] = json!(data.len());
+            report["bytes"] = json!(rewrite(&container.json, &bin)?);
             report["path"] = json!(path);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
             }
-            ctx.files.publish(vec![Output::bytes(path, data)])?;
+            ctx.files.publish(vec![Output { path, data: Payload::Staged(staged) }])?;
             return Ok(report);
         }
         if let Some(edge) = policy.max_texture_edge {
@@ -4422,21 +4421,14 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             container.json["buffers"][0]["byteLength"] = json!(bin.len());
             rewritten = true;
         }
-        if rewritten && format == Format::Glb {
-            glb = gltf::pack(&container.json, &bin).map_err(read_back)?;
-        }
         let (mut receipt, contributors) = gltf::measure(
             &container.json, &bin, policy.budget.as_ref(),
         ).map_err(read_back)?;
         let (file_bytes, total) = if format == Format::Glb {
-            let len = glb.len() as u64;
-            outputs.push(if rewritten {
-                Output::bytes(path.clone(), glb)
-            } else {
-                Output {
-                    path: path.clone(),
-                    data: Payload::Staged(staged),
-                }
+            let len = if rewritten { rewrite(&container.json, &bin)? } else { glb_len };
+            outputs.push(Output {
+                path: path.clone(),
+                data: Payload::Staged(staged),
             });
             (len, len)
         } else {
