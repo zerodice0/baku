@@ -260,12 +260,18 @@ fn ensure_render_device(eng: &NativeEngine, engine: Option<&str>) -> Result<(), 
     Ok(())
 }
 
+/// Whether this process is a daemon session that must never open the GPU. Outside a
+/// daemon, Workbench and EEVEE render in process without one.
+fn daemon_gpu_free(eng: &NativeEngine) -> bool {
+    !eng.gpu_enabled() && super::gpu::has_daemon_session()
+}
+
 fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandError> {
     let effective = engine
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
-    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    let daemon_gpu_free = daemon_gpu_free(eng);
     if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
@@ -3410,8 +3416,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     // explicit engine/preset requests on the normal device admission path.
     let canonical_req =
         requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
-    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
-    let fallback = (!daemon_gpu_free && canonical_req == Some("BLENDER_EEVEE"))
+    let fallback = (!daemon_gpu_free(eng) && canonical_req == Some("BLENDER_EEVEE"))
         || (canonical_req.is_none()
             && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE"));
     let engine = if fallback {
@@ -7164,7 +7169,7 @@ fn dispatch_render(
     let explicit_cpu = requested.eq_ignore_ascii_case("CPU");
     let auto = requested.eq_ignore_ascii_case("AUTO");
     let replica = !file_sheet && render_executor::enabled();
-    let mut fallback = if !replica && scene_fallback && auto && !ctx.engine.gpu_enabled() {
+    let mut fallback = if !replica && scene_fallback && auto && daemon_gpu_free(ctx.engine) {
         Some("GPU rendering is disabled in this session".to_owned())
     } else {
         None
