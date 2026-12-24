@@ -887,7 +887,7 @@ fn evaluate_attribute_mesh(
         }
     } else {
         match super::super::geometry::lower(&mesh, slots) {
-            Ok(lowered) => lowered,
+            Ok(lowered) => std::sync::Arc::new(lowered),
             Err(_) => return None,
         }
     };
@@ -911,8 +911,8 @@ fn evaluate_attribute_mesh(
     let positions_hash = wire::slab_hash(13, 7, 12, lowered.positions.len() as u64, &p_bytes);
     let indices_hash = wire::slab_hash(13, 9, 12, lowered.indices.len() as u64, &t_bytes);
     Some(EvaluatedMesh {
-        lowered,
-        cage: cage.or(Some(mesh)),
+        lowered: std::sync::Arc::unwrap_or_clone(lowered),
+        cage: Some(cage.map_or(mesh, std::sync::Arc::unwrap_or_clone)),
         positions_hash,
         indices_hash,
         generic_domains,

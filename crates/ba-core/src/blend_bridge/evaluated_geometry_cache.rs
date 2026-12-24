@@ -3,7 +3,7 @@
 use super::{RenderMesh, modifier_visible};
 use ba_blend::{Blend, mesh::{CustomNormals, Mesh}, scene::Object};
 use ba_scene_graph::Id;
-use std::{cell::RefCell, collections::VecDeque, mem::{size_of, size_of_val}};
+use std::{cell::RefCell, collections::HashMap, mem::{size_of, size_of_val}, sync::Arc};
 
 fn local_kind(kind: &str) -> bool {
     matches!(kind, "SUBSURF" | "EDGE_SPLIT" | "SMOOTH" | "DECIMATE" | "SOLIDIFY" | "TRIANGULATE" | "WEIGHTED_NORMAL")
@@ -15,10 +15,17 @@ pub(in crate::blend_bridge) fn object_local(file: &Blend<'_>, object: &Object) -
     })
 }
 
+pub(in crate::blend_bridge) fn hash_active_shape(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher) {
+    let locked = super::super::shapes::locked_key(file, object.old);
+    hash.update(&locked.map_or(0, |index| index as u64 + 1).to_le_bytes());
+}
+
 pub(in crate::blend_bridge) fn hash_stack(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher) -> bool {
     hash.update(&(object.material_slots.len() as u64).to_le_bytes());
     for m in object.modifiers.iter().filter(|m| modifier_visible(file, m)) {
         if !local_kind(&m.kind) && m.kind != "MIRROR" {
+            // External cache modifiers cannot use a local stack key. Scene
+            // reuse checks ExternalCacheInputs and explicit updates reread them.
             return false;
         }
         let Some(record) = file.get(m.old) else { return false };
@@ -67,6 +74,7 @@ pub(super) fn key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) 
         // positions distinguish animated/driven results but also allow a hit
         // when the sampled weights leave the cage unchanged.
         hash.update(&file.id_revision(raw.ptr("key"))?.to_le_bytes());
+        hash_active_shape(file, object, &mut hash);
         hash.update(&(mesh.normals.len() as u64).to_le_bytes());
         hash.update(&[u8::from(mesh.custom_normals.is_some())]);
         for value in mesh.positions.iter().flatten() {
@@ -77,31 +85,51 @@ pub(super) fn key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) 
 }
 
 struct Entry {
-    key: Key,
     cost: usize,
     bytes: usize,
-    render: RenderMesh,
-    cage: Mesh,
+    used: u64,
+    render: Arc<RenderMesh>,
+    cage: Arc<Mesh>,
 }
 
 #[derive(Default)]
 struct Cache {
-    entries: VecDeque<Entry>,
+    entries: HashMap<Key, Entry>,
     bytes: usize,
+    clock: u64,
+}
+
+impl Cache {
+    fn make_room(&mut self, bytes: usize, max_bytes: usize) {
+        if self.bytes <= max_bytes - bytes {
+            return;
+        }
+        // Evict a batch only on pressure. Gets stay O(1) even when every
+        // object has its own mesh and modifier stack.
+        let mut ages: Vec<_> = self.entries.iter().map(|(&key, value)| (value.used, key)).collect();
+        ages.sort_unstable();
+        let limit = (max_bytes - bytes).min(max_bytes * 7 / 8);
+        for (_, key) in ages {
+            if self.bytes <= limit {
+                break;
+            }
+            self.bytes -= self.entries.remove(&key).unwrap().bytes;
+        }
+    }
 }
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
-pub(super) fn get(key: Key, remaining: &mut usize) -> Option<(RenderMesh, Mesh)> {
+pub(super) fn get(key: Key, remaining: &mut usize) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
     CACHE.with_borrow_mut(|cache| {
-        let index = cache.entries.iter().position(|entry| entry.key == key && entry.cost <= *remaining)?;
-        let entry = cache.entries.remove(index).unwrap();
-        *remaining -= entry.cost;
-        let result = (entry.render.clone(), entry.cage.clone());
-        cache.entries.push_front(entry);
-        Some(result)
+        let Cache { entries, clock, .. } = cache;
+        let entry = entries.get_mut(&key)?;
+        *remaining = remaining.checked_sub(entry.cost)?;
+        *clock += 1;
+        entry.used = *clock;
+        Some((Arc::clone(&entry.render), Arc::clone(&entry.cage)))
     })
 }
 
@@ -133,18 +161,75 @@ fn cage_bytes(mesh: &Mesh) -> usize {
         + allocation(&mesh.colors) + mesh.colors.iter().map(|c| c.name.capacity() + allocation(&c.values)).sum::<usize>()
 }
 
-pub(super) fn insert(key: Key, render: &RenderMesh, cage: &Mesh, cost: usize) {
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
-    const MAX_ENTRIES: usize = 128;
-    let bytes = size_of::<Entry>() + render_bytes(render) + cage_bytes(cage);
+pub(super) fn insert(key: Key, render: &Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
+    const MAX_BYTES: usize = 512 * 1024 * 1024;
+    let bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
+        + render_bytes(render) + cage_bytes(cage);
     if bytes > MAX_BYTES {
         return;
     }
     CACHE.with_borrow_mut(|cache| {
-        while cache.bytes + bytes > MAX_BYTES || cache.entries.len() >= MAX_ENTRIES {
-            cache.bytes -= cache.entries.pop_back().unwrap().bytes;
+        if let Some(old) = cache.entries.remove(&key) {
+            cache.bytes -= old.bytes;
         }
+        cache.make_room(bytes, MAX_BYTES);
         cache.bytes += bytes;
-        cache.entries.push_front(Entry { key, cost, bytes, render: render.clone(), cage: cage.clone() });
+        cache.clock += 1;
+        cache.entries.insert(key, Entry {
+            cost,
+            bytes,
+            used: cache.clock,
+            render: Arc::clone(render),
+            cage: Arc::clone(cage),
+        });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{Kind, NativeEngine, ResetSpec};
+    use std::collections::HashSet;
+
+    #[test]
+    fn retains_distinct_subdivision_results_for_400_meshes() -> crate::dom::Result<()> {
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let source = engine.ptr(cube, "data")?.unwrap();
+        engine.with_deferred_eval(|engine| {
+            for i in 0..400 {
+                let mesh = engine.copy_id(source)?;
+                let object = engine.create_object(&format!("Subdivided {i}"), Some(mesh))?;
+                let modifier = engine.create_modifier(object, "SUBSURF", "Subdivision")?;
+                engine.set_json(modifier, "levels", serde_json::json!(1))?;
+            }
+            Ok(())
+        })?;
+        let file = engine.document();
+        let objects: Vec<_> = file.objects().filter(|o| o.name.starts_with("Subdivided ")).collect();
+        let skins = HashMap::new();
+        let worlds = HashMap::new();
+        let poses = HashMap::new();
+        let nodes = super::super::NodesContext::new(&objects, &skins, &worlds, &poses);
+        let slots = [[0; 16]];
+        let mut keys = Vec::new();
+        let mut remaining = 64_000_000;
+        for object in &objects {
+            let mut mesh = file.mesh(object.data).expect("independent authored mesh");
+            let key = key(file, &mesh, object, &slots).unwrap();
+            let mut cage = None;
+            let render = super::super::lower_in_with_cage_warnings(
+                file, &mut mesh, object, &slots, None, &mut remaining, &nodes, Some(&mut cage), &mut Vec::new(),
+            ).expect("subdivision succeeds");
+            keys.push((key, render, cage.unwrap()));
+        }
+        assert_eq!(keys.iter().map(|(key, _, _)| *key).collect::<HashSet<_>>().len(),400);
+        for (key, render, cage) in keys {
+            let (cached_render, cached_cage) = get(key, &mut remaining).expect("unchanged object hits cache");
+            assert!(Arc::ptr_eq(&render, &cached_render));
+            assert!(Arc::ptr_eq(&cage, &cached_cage));
+        }
+        Ok(())
+    }
 }

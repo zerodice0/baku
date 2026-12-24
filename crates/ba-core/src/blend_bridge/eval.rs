@@ -1139,9 +1139,10 @@ pub(super) fn lower_in_with_cage_warnings(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &NodesContext<'_>,
-    evaluated_cage: Option<&mut Option<Mesh>>,
+    evaluated_cage: Option<&mut Option<std::sync::Arc<Mesh>>>,
     warnings: &mut Vec<String>,
-) -> Result<RenderMesh> {
+) -> Result<std::sync::Arc<RenderMesh>> {
+    use std::sync::Arc;
     if let Some(cage_out) = evaluated_cage {
         let key = if skin.is_none() {
             evaluated_geometry_cache::key(file, mesh, object, slots)
@@ -1156,9 +1157,11 @@ pub(super) fn lower_in_with_cage_warnings(
         }
         let initial_budget = *remaining;
         let initial_warnings = warnings.len();
-        let result = lower_in_with_cage_impl(
-            file, mesh, object, slots, skin, remaining, nodes, Some(cage_out), warnings, true,
-        )?;
+        let mut cage = None;
+        let result = Arc::new(lower_in_with_cage_impl(
+            file, mesh, object, slots, skin, remaining, nodes, Some(&mut cage), warnings, true,
+        )?);
+        *cage_out = cage.map(Arc::new);
         if let Some(key) = key
             && let Some(cage) = cage_out
             && warnings.len() == initial_warnings
@@ -1167,7 +1170,7 @@ pub(super) fn lower_in_with_cage_warnings(
         }
         return Ok(result);
     }
-    lower_in_with_cage_impl(file, mesh, object, slots, skin, remaining, nodes, None, warnings, true)
+    lower_in_with_cage_impl(file, mesh, object, slots, skin, remaining, nodes, None, warnings, true).map(Arc::new)
 }
 
 /// Whether an armature modifier leaves every vertex where it is: it has no armature, or no bone

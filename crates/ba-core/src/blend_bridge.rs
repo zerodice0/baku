@@ -1547,6 +1547,7 @@ fn mesh_input_hash(
     hash_id_and_owned_data(&mut hasher, blend, mesh_old, &mut seen);
     let mut frame_sensitive = mesh_key_animated(blend, mesh_old);
     if let Some(owner) = owner {
+        eval::evaluated_geometry_cache::hash_active_shape(blend, owner, &mut hasher);
         if skins.contains_key(&owner.old)
             || !eval::evaluated_geometry_cache::hash_stack(blend, owner, &mut hasher)
         {
@@ -2645,7 +2646,7 @@ fn lower_impl(
                 }
             }
             let mut lowered = if let Some(result) = lowered_result {
-                result
+                Arc::unwrap_or_clone(result)
             } else {
                 // Reuse the original geometry when an unsupported stack
                 // cannot produce a complete result for this instance.
@@ -2690,13 +2691,14 @@ fn lower_impl(
                 && cage.positions == lowered.positions
                 && cage.weights.len() == lowered.positions.len()
             {
+                let cage = Arc::make_mut(cage);
                 weights.insert(
                     key(b"OB", owner.old),
                     (std::mem::take(&mut cage.vertex_groups), std::mem::take(&mut cage.weights)),
                 );
             }
             generated::project(&mut lowered, &axes);
-            let color_source = eval_cage.as_ref().unwrap_or(&mesh);
+            let color_source = eval_cage.as_deref().unwrap_or(&mesh);
             if !color_source.colors.is_empty() {
                 let default_color = blend.get(mesh.old).and_then(|raw| {
                     let render = raw.string("default_color_attribute");
@@ -3992,7 +3994,7 @@ fn evaluate_polygon_mesh_at(
         warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
         return None;
     }
-    eval_cage
+    eval_cage.map(Arc::unwrap_or_clone)
 }
 
 pub(crate) fn studio_settings(file: &Blend<'_>) -> Result<serde_json::Value> {

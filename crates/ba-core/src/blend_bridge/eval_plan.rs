@@ -1978,7 +1978,7 @@ pub(super) fn lower_frame_incremental(
                     }
                 }
                 let mut lowered = if let Some(result) = lowered_result {
-                    result
+                    Arc::unwrap_or_clone(result)
                 } else {
                     if let Some(&owner_idx) = dyn_evaluated.get(&id) {
                         let owner_object = &dyn_objects[owner_idx];
@@ -2012,7 +2012,7 @@ pub(super) fn lower_frame_incremental(
                     lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
                 }
                 generated::project(&mut lowered, &cached.axes);
-                let color_source = eval_cage.as_ref().unwrap_or(&mesh);
+                let color_source = eval_cage.as_deref().unwrap_or(&mesh);
                 if !color_source.colors.is_empty() {
                     let default_color = plan
                         .dyn_mesh_cache
