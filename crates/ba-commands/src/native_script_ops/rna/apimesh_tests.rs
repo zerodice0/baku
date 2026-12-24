@@ -173,6 +173,29 @@ return {normals,triangles,groups,split:[mesh.vertices.length,mesh.edges.length,m
 }
 
 #[test]
+fn parity_apimesh_evaluated_cages_follow_edits_without_changing_acquired_meshes() {
+    let actual = js(r#"
+const first = D.objects.get("Cube");
+const secondMesh = first.data.copy();
+const second = D.objects.new("Other cube", secondMesh);
+C.collection.objects.link(second);
+const firstSubsurf = first.modifiers.new("Subdivision", "SUBSURF");
+const secondSubsurf = second.modifiers.new("Subdivision", "SUBSURF");
+firstSubsurf.levels = secondSubsurf.levels = 1;
+const depsgraph = C.evaluated_depsgraph_get();
+const temp = first.evaluated_get(depsgraph).to_mesh();
+const other = second.evaluated_get(depsgraph).data;
+const initial = [temp.vertices.length, other.vertices.length];
+firstSubsurf.levels = 2;
+const changed = first.evaluated_get(C.evaluated_depsgraph_get()).data.vertices.length;
+C.scene.frame_set(2);
+const next = second.evaluated_get(C.evaluated_depsgraph_get()).data.vertices.length;
+return [initial, changed, next, temp.vertices.length];
+"#);
+    assert_eq!(actual, json!([[26, 26], 98, 26, 26]));
+}
+
+#[test]
 fn parity_apimesh_hair_mutation_and_normals() {
     let actual = js(r#"
 const hair=D.hair_curves.new('Hair');
