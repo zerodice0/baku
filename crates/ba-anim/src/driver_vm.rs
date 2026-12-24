@@ -2707,12 +2707,6 @@ fn make_noise_call(name: &str, args: Vec<CallArg>) -> Result<Ast, CompileError> 
             }
         }
     }
-    if name == "noise" && pos_args.len() == 2 && basis.is_none()
-        && let Some(Ast::Text(text)) = pos_args.last()
-    {
-        basis = Some(parse_noise_basis(text)?);
-        pos_args.pop();
-    }
     let basis = basis.unwrap_or_default();
     match (name, pos_args.len()) {
         ("random", 0) => Ok(Ast::NoiseRandom),

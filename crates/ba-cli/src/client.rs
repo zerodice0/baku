@@ -208,7 +208,7 @@ pub(crate) fn daemon_exchange(
     let mut conn = match Client::connect(&resolved.socket_path) {
         Ok(c) => c,
         Err(_) if can_start => {
-            let paths = crate::session::Paths::resolve(globals.runtime_dir.as_deref());
+            let paths = crate::session::Paths::from_globals(globals);
             let mut fresh = crate::session::ensure_session_slow(&paths, &globals.session_name())?;
             if let Some(tok) = &globals.token {
                 fresh.token = Some(tok.clone());
