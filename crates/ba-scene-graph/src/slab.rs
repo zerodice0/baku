@@ -245,6 +245,17 @@ impl Resources {
         self.add(14, 1, 1, strings)?;
         self.add(6, 1, 1, graph)
     }
+    /// Register one validated shader graph for several distinct material IDs.
+    pub fn stage_material_aliases(
+        &mut self,
+        ids: &[Id],
+        graph: &MaterialGraph,
+    ) -> Result<(), Error> {
+        let hash = self.material(graph)?;
+        self.materials.extend(ids.iter().map(|&id| (id, hash)));
+        Ok(())
+    }
+
     fn directory(&mut self, entries: &Directory) -> Result<H, Error> {
         let mut b = Vec::with_capacity(entries.len() * 48);
         for (id, h) in entries {
@@ -253,6 +264,19 @@ impl Resources {
         }
         self.add(2, 1, 48, b)
     }
+    /// Intern geometry once so other IDs with the same validated contents can
+    /// use the resulting record without encoding and hashing its streams again.
+    pub fn stage_mesh(&mut self, id: Id, mesh: Mesh) -> Result<H, Error> {
+        let hash = self.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None)?;
+        self.meshes.insert(id, hash);
+        Ok(hash)
+    }
+
+    /// Point another ID at an already staged geometry record.
+    pub fn assign_mesh(&mut self, id: Id, hash: H) {
+        self.meshes.insert(id, hash);
+    }
+
     fn mesh_with_hashes(&mut self, mut mesh: Mesh, threshold: usize, prehashed: Option<(H, H)>) -> Result<H, Error> {
         let slots = std::mem::take(&mut mesh.slots);
         let mut record = self.mesh_streams(mesh, threshold, prehashed)?;

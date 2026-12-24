@@ -53,13 +53,51 @@ fn write_uint_slice(endian: Endian, dst: &mut [u8], value: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_uint_slice(endian: Endian, src: &[u8]) -> u64 {
+pub(super) fn read_uint_slice(endian: Endian, src: &[u8]) -> u64 {
     match (endian, src.len()) {
         (Endian::Little, 4) => u64::from(u32::from_le_bytes(src.try_into().unwrap())),
         (Endian::Big, 4) => u64::from(u32::from_be_bytes(src.try_into().unwrap())),
         (Endian::Little, 8) => u64::from_le_bytes(src.try_into().unwrap()),
         (Endian::Big, 8) => u64::from_be_bytes(src.try_into().unwrap()),
         _ => 0,
+    }
+}
+
+pub(super) fn walk_pointer_offsets(
+    dna: &ba_blend::Dna,
+    sdna: usize,
+    count: usize,
+    ptr_size: usize,
+    mut visit: impl FnMut(usize, bool),
+) {
+    fn walk(
+        dna: &ba_blend::Dna,
+        sdna: usize,
+        base: usize,
+        ptr_size: usize,
+        visit: &mut impl FnMut(usize, bool),
+    ) {
+        let Some(st) = dna.structure(sdna) else { return };
+        for f in &st.fields {
+            if f.pointer {
+                let array = dna.field_name(f).starts_with("**");
+                for k in 0..f.count {
+                    visit(base + f.offset + k * ptr_size, array);
+                }
+            } else if let Some(sub) = dna.find(dna.type_name(f.ty)) {
+                let size = dna.structure(sub).map_or(0, |s| s.size);
+                if size != 0 {
+                    for k in 0..f.count {
+                        walk(dna, sub, base + f.offset + k * size, ptr_size, visit);
+                    }
+                }
+            }
+        }
+    }
+
+    let stride = dna.structure(sdna).map_or(0, |s| s.size);
+    for i in 0..count {
+        walk(dna, sdna, i * stride, ptr_size, &mut visit);
     }
 }
 
@@ -1339,22 +1377,23 @@ impl NativeEngine {
 
             let mut remap = HashMap::from([(src_old, new_id.old)]);
             let mut cloned_data = Vec::new();
-            for (b, payload) in file.owned_data(src_old) {
-                let dk = if b.sdna == 0 {
-                    e.raw(new_id.old, payload)?
+            for (b, payload) in file.shared_owned_data(src_old) {
+                let dk = if b.sdna == 0 && b.len.is_multiple_of(4) {
+                    e.add_shared_data(new_id.old, 0, 1, payload)?
+                } else if b.sdna == 0 {
+                    e.raw(new_id.old, &payload)?
                 } else {
-                    let ty_name = e
-                        .file
-                        .dna()
-                        .structure(b.sdna)
-                        .ok_or_else(|| ShimError::invalid("unknown SDNA index"))?
-                        .name
-                        .to_owned();
-                    let k = e.add(new_id.old, &ty_name, b.count)?;
-                    let dst = e.bytes_mut(k)?;
-                    let n = dst.len().min(payload.len());
-                    dst[..n].copy_from_slice(&payload[..n]);
-                    k
+                    let structure = file.dna().structure(b.sdna)
+                        .ok_or_else(|| ShimError::invalid("unknown SDNA index"))?;
+                    if structure.size.checked_mul(b.count) == Some(b.len) && b.count != 0 {
+                        e.add_shared_data(new_id.old, b.sdna, b.count, payload)?
+                    } else {
+                        let k = e.add(new_id.old, &structure.name, b.count)?;
+                        let dst = e.bytes_mut(k)?;
+                        let n = dst.len().min(payload.len());
+                        dst[..n].copy_from_slice(&payload[..n]);
+                        k
+                    }
                 };
                 remap.insert(b.old, dk.old);
                 cloned_data.push((dk, b));
@@ -1362,47 +1401,11 @@ impl NativeEngine {
 
             let ptr_size = e.file.header().pointer_size;
             let endian = e.file.header().endian;
-            let pointer_offsets =
-                |dna: &ba_blend::Dna, sdna: usize, count: usize| -> Vec<(usize, bool)> {
-                    let mut offs = Vec::new();
-                    fn walk(
-                        dna: &ba_blend::Dna,
-                        sdna: usize,
-                        base: usize,
-                        ptr_size: usize,
-                        out: &mut Vec<(usize, bool)>,
-                    ) {
-                        let Some(st) = dna.structure(sdna) else {
-                            return;
-                        };
-                        for f in &st.fields {
-                            if f.pointer {
-                                let is_ptr_array = dna.field_name(f).starts_with("**");
-                                for k in 0..f.count {
-                                    out.push((base + f.offset + k * ptr_size, is_ptr_array));
-                                }
-                            } else if let Some(sub) = dna.find(dna.type_name(f.ty)) {
-                                let sub_size = dna.structure(sub).map_or(0, |s| s.size);
-                                if sub_size > 0 {
-                                    for k in 0..f.count {
-                                        walk(
-                                            dna,
-                                            sub,
-                                            base + f.offset + k * sub_size,
-                                            ptr_size,
-                                            out,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let stride = dna.structure(sdna).map_or(0, |s| s.size);
-                    for c in 0..count {
-                        walk(dna, sdna, c * stride, ptr_size, &mut offs);
-                    }
-                    offs
-                };
+            let pointer_offsets = |dna: &ba_blend::Dna, sdna, count| {
+                let mut offsets = Vec::new();
+                walk_pointer_offsets(dna, sdna, count, ptr_size, |off, array| offsets.push((off, array)));
+                offsets
+            };
 
             // Track raw (sdna == 0) DATA blocks referenced by pointer-to-pointer (`**`)
             // fields so raw geometry/index/pixel buffers are never rewritten as pointers.
@@ -1426,15 +1429,14 @@ impl NativeEngine {
             for &(dk, b) in &cloned_data {
                 if b.sdna != 0 {
                     let offs = pointer_offsets(e.file.dna(), b.sdna, b.count);
-                    let buf = e.bytes_mut(dk)?;
                     for (off, is_ptr_array) in offs {
-                        if let Some(slice) = buf.get_mut(off..off + ptr_size) {
+                        if let Some(slice) = e.bytes(dk)?.get(off..off + ptr_size) {
                             let old_ptr = read_uint_slice(endian, slice);
                             if is_ptr_array && old_ptr != 0 {
                                 ptr_array_blocks.insert(old_ptr);
                             }
                             if let Some(&mapped) = remap.get(&old_ptr) {
-                                write_uint_slice(endian, slice, mapped)?;
+                                write_uint_slice(endian, &mut e.bytes_mut(dk)?[off..off + ptr_size], mapped)?;
                             }
                         }
                     }
@@ -1442,8 +1444,14 @@ impl NativeEngine {
             }
             for &(dk, b) in &cloned_data {
                 if b.sdna == 0 && ptr_array_blocks.contains(&b.old) {
-                    let buf = e.bytes_mut(dk)?;
-                    if buf.len().is_multiple_of(ptr_size) {
+                    let input = e.bytes(dk)?;
+                    if input.len().is_multiple_of(ptr_size)
+                        && input.chunks_exact(ptr_size).any(|chunk| {
+                            let ptr = read_uint_slice(endian, chunk);
+                            ptr != 0 && ptr != src_old && remap.contains_key(&ptr)
+                        })
+                    {
+                        let buf = e.bytes_mut(dk)?;
                         for chunk in buf.chunks_exact_mut(ptr_size) {
                             let old_ptr = read_uint_slice(endian, chunk);
                             if old_ptr != 0
@@ -1476,6 +1484,11 @@ impl NativeEngine {
                 }
             }
             e.int(new_id, "id.us", 0)?;
+            if kind == Kind::Mesh
+                && file.get(src_old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
+            {
+                e.note_mesh_copy(new_id.old, src_old);
+            }
             Ok(new_id)
         })?;
         // Clone owned shape-key (Key) datablock on Mesh/Curve/Lattice so the copy

@@ -738,15 +738,10 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.int(key, "blend_shadow", 1)?;
             e.int(key, "flag", 0)?;
             if e.file.dna().find("bNodeTree").is_some() {
-                let tree = super::shader_slots::write_shader_tree(
-                    e,
-                    key.old(),
-                    [0.8, 0.8, 0.8, 1.0],
-                    0.5,
-                    0.0,
-                )?;
+                let tree = super::shader_slots::write_default_shader_tree(e, key.old())?;
                 e.ptr(key, "nodetree", tree.old)?;
                 int_if(e, key, "Material", "use_nodes", 1)?;
+                e.note_default_material(key.old());
             }
         }
         Kind::ShaderNodeTree => {
@@ -1331,8 +1326,9 @@ impl NativeEngine {
                 let Some(master) = scene.master else {
                     continue;
                 };
-                let collections = scene_collections(e, master, &empty_removed)?;
-                if collections.contains(&collection_key.old) {
+                if master == collection_key
+                    || scene_collections(e, master, &empty_removed)?.contains(&collection_key.old)
+                {
                     add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &objects, false)?;
                 }
             }

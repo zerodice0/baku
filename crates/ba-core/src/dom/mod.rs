@@ -159,6 +159,7 @@ impl ViewData {
 pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
+    default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
 }
 
 #[derive(Default)]
