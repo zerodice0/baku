@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boolean;
+pub mod cache;
 pub mod modifiers;
 pub mod primitives;
 pub mod shape;
@@ -24,14 +25,23 @@ pub struct FallbackRequired {
     pub reason: String,
 }
 
-pub(crate) fn fallback(reason: impl Into<String>) -> anyhow::Error {
+impl FallbackRequired {
+    /// API identifier used by script callers when reporting a fallback.
+    pub fn api(&self) -> &str {
+        self.reason
+            .split_once(": ")
+            .map_or(&self.reason, |(api, _)| api)
+    }
+}
+
+pub fn fallback(reason: impl Into<String>) -> anyhow::Error {
     FallbackRequired {
         reason: reason.into(),
     }
     .into()
 }
 
-pub(crate) fn only(p: &Value, keys: &[&str]) -> Result<()> {
+pub fn only(p: &Value, keys: &[&str]) -> Result<()> {
     for key in p.as_object().context("expected an options object")?.keys() {
         if !keys.contains(&key.as_str()) {
             return Err(fallback(format!("unsupported option: {key}")));
@@ -46,26 +56,47 @@ pub struct Geometry {
     pub indices: Vec<[u32; 3]>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// A borrowed scene mesh. Callers keep ownership of their scene state and
+/// lend kernels only the geometry and transform they need.
+#[derive(Clone, Copy)]
+pub struct MeshRef<'a> {
+    pub geometry: &'a Geometry,
+    pub transform: &'a Transform,
+}
+
+pub type MeshLookup<'a> = dyn Fn(&str) -> Option<MeshRef<'a>> + 'a;
+
+#[cfg(test)]
+#[derive(Default)]
 pub(crate) struct Document {
     pub(crate) meshes: Vec<Object>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg(test)]
+impl Document {
+    fn mesh(&self, name: &str) -> Option<MeshRef<'_>> {
+        self.meshes.iter().find(|mesh| mesh.name == name).map(|mesh| MeshRef {
+            geometry: &mesh.geometry,
+            transform: &mesh.transform,
+        })
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
 pub(crate) struct Object {
     pub(crate) name: String,
     pub(crate) transform: Transform,
     pub(crate) geometry: Geometry,
-    pub(crate) material: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct Transform {
-    pub(crate) location: [f32; 3],
+pub struct Transform {
+    pub location: [f32; 3],
     #[serde(alias = "rotation_euler")]
-    pub(crate) rotation: [f32; 3],
-    pub(crate) scale: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
 }
 
 impl Default for Transform {
@@ -79,7 +110,7 @@ impl Default for Transform {
 }
 
 impl Transform {
-    pub(crate) fn matrix(&self) -> Mat4 {
+    pub fn matrix(&self) -> Mat4 {
         let [x, y, z] = self.rotation;
         Mat4::from_scale_rotation_translation(
             self.scale.into(),
@@ -87,9 +118,16 @@ impl Transform {
             self.location.into(),
         )
     }
+
+    pub fn key(&self) -> [u32; 9] {
+        let [x, y, z] = self.location.map(f32::to_bits);
+        let [rx, ry, rz] = self.rotation.map(f32::to_bits);
+        let [sx, sy, sz] = self.scale.map(f32::to_bits);
+        [x, y, z, rx, ry, rz, sx, sy, sz]
+    }
 }
 
-pub(crate) const CUBE_QUADS: [[u32; 4]; 6] = [
+pub const CUBE_QUADS: [[u32; 4]; 6] = [
     [0, 3, 2, 1],
     [4, 5, 6, 7],
     [0, 1, 5, 4],
@@ -98,8 +136,11 @@ pub(crate) const CUBE_QUADS: [[u32; 4]; 6] = [
     [3, 0, 4, 7],
 ];
 
-pub(crate) fn unit_cube() -> Geometry {
-    let s = 0.5_f32;
+fn unit_cube() -> Geometry {
+    cube(0.5)
+}
+
+fn cube(s: f32) -> Geometry {
     let positions = vec![
         [-s, -s, -s],
         [s, -s, -s],
@@ -117,8 +158,11 @@ pub(crate) fn unit_cube() -> Geometry {
     Geometry { positions, indices }
 }
 
-pub(crate) fn unit_plane() -> Geometry {
-    let s = 0.5_f32;
+fn unit_plane() -> Geometry {
+    plane(0.5)
+}
+
+fn plane(s: f32) -> Geometry {
     Geometry {
         positions: vec![[-s, -s, 0.], [s, -s, 0.], [s, s, 0.], [-s, s, 0.]],
         indices: vec![[0, 1, 2], [0, 2, 3]],

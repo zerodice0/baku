@@ -2,7 +2,7 @@
 use anyhow::{Error, anyhow};
 
 /// Optimal string alignment (restricted Damerau-Levenshtein) distance.
-pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+pub fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.to_ascii_lowercase().chars().collect();
     let b: Vec<char> = b.to_ascii_lowercase().chars().collect();
     let (n, m) = (a.len(), b.len());
@@ -32,7 +32,7 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Return up to `limit` closest candidates normalized for case and underscores.
-pub(crate) fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> Vec<&'a str> {
+pub fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> Vec<&'a str> {
     let norm = |s: &str| {
         s.chars()
             .filter(|c| !matches!(c, '_' | '-' | ' '))
@@ -58,7 +58,7 @@ pub(crate) fn nearest<'a>(input: &str, candidates: &[&'a str], limit: usize) -> 
     scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
-pub(crate) fn err(code: &str, message: impl AsRef<str>, got: Option<&str>, help: impl AsRef<str>, fix: Option<&str>) -> Error {
+pub fn err(code: &str, message: impl AsRef<str>, got: Option<&str>, help: impl AsRef<str>, fix: Option<&str>) -> Error {
     let mut out = format!("error[{code}]: {}", message.as_ref().replace('\n', " "));
     if let Some(g) = got {
         out.push_str(&format!(" | got: {g}"));
@@ -72,7 +72,7 @@ pub(crate) fn err(code: &str, message: impl AsRef<str>, got: Option<&str>, help:
     anyhow!(out)
 }
 
-pub(crate) fn unknown(code: &str, kind: &str, got: &str, valid: &[&str], fix_fmt: impl Fn(&str) -> String) -> Error {
+pub fn unknown(code: &str, kind: &str, got: &str, valid: &[&str], fix_fmt: impl Fn(&str) -> String) -> Error {
     let hits = nearest(got, valid, 3);
     let help = if hits.is_empty() {
         if valid.len() <= 14 {

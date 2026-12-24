@@ -1178,8 +1178,7 @@ impl NativeEngine {
         self.replace_geometry_on(mesh, geometry, false)
     }
 
-    /// Detach shape keys from a copied mesh without deleting the shared Key
-    /// data-block (deep object copies do not clone the separate Key ID).
+    /// Detach the mesh's Key data-block without deleting it.
     pub fn mesh_detach_shape_keys(&mut self, h: Handle) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
         if self.value(mesh)?.ptr("key") == 0 {
@@ -1262,6 +1261,67 @@ impl NativeEngine {
     ) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
         self.replace_geometry_on(mesh, geometry, true)
+    }
+
+    /// Replace geometry and all KeyBlock positions as one edit. `positions` follows
+    /// the current KeyBlock list order and includes the reference block.
+    pub fn mesh_replace_dropping_attrs_with_key_positions(
+        &mut self,
+        h: Handle,
+        geometry: &MeshGeometry,
+        positions: &[impl AsRef<[[f32; 3]]>],
+    ) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        let key = self
+            .value(mesh)?
+            .follow("key")
+            .ok_or_else(|| ShimError::missing("mesh shape keys"))?;
+        let key_old = key.old();
+        self.writable(self.handle(Key::id(key_old))?)?;
+        let blocks: Vec<_> = key
+            .list("block")
+            .map(|block| (Key::data(key_old, block.old()), block.ptr("data")))
+            .collect();
+        let count = i32::try_from(geometry.positions.len())
+            .map_err(|_| ShimError::range("shape key vertex count overflow"))?;
+        if positions.len() != blocks.len()
+            || positions.iter().any(|points| {
+                let points = points.as_ref();
+                points.len() != count as usize || points.iter().flatten().any(|co| !co.is_finite())
+            })
+        {
+            return Err(ShimError::value(
+                "expected finite positions for every shape key on the rewritten mesh",
+            ));
+        }
+
+        let endian = self.document().header().endian;
+        self.transaction(|engine| {
+            // Reuse the ordinary rewrite's attribute and vertex-group guards.
+            // The Key ID is detached only in this private transaction.
+            engine.mesh_detach_shape_keys(mesh)?;
+            engine.mesh_replace_dropping_attrs(mesh, geometry)?;
+            engine.edit(|edit| {
+                edit.ptr(mesh.key, "key", key_old)?;
+                for (&(block, _), points) in blocks.iter().zip(positions) {
+                    let points = points.as_ref();
+                    let data = if points.is_empty() {
+                        0
+                    } else {
+                        edit.raw(key_old, &encode_positions(points, endian))?.old
+                    };
+                    edit.ptr(block, "data", data)?;
+                    edit.int(block, "totelem", i64::from(count))?;
+                }
+                let mut deleted = HashSet::with_capacity(blocks.len());
+                for &(_, data) in &blocks {
+                    if data != 0 && deleted.insert(data) {
+                        edit.delete(Key::data(key_old, data))?;
+                    }
+                }
+                Ok(())
+            })
+        })
     }
 
     /// Replace an object's geometry from flat typed arrays, creating the mesh
