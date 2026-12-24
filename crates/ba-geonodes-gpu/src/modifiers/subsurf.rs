@@ -1,4 +1,9 @@
 use crate::det::DetHashMap;
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use crate::{Engine, Mesh, Result, Topology, Vec2, Vec4, anyhow, check_size, ensure, gather};
 
@@ -53,9 +58,74 @@ struct Plan {
     offsets: Vec<u32>,
     ids: Vec<u32>,
     weights: Vec<f32>,
-    topology: Topology,
+    topology: Arc<Topology>,
     face_owner: Vec<u32>,
     vertex_count: usize,
+}
+
+type PlanKey = (u64, usize, u32, bool);
+
+struct CachedPlan {
+    source: Arc<Topology>,
+    plan: Arc<Plan>,
+    bytes: usize,
+    used: u64,
+}
+
+#[derive(Default)]
+struct PlanCache {
+    plans: HashMap<PlanKey, CachedPlan>,
+    bytes: usize,
+    clock: u64,
+}
+
+fn shared_plan(mesh: &Mesh, levels: u32, simple: bool) -> Result<Arc<Plan>> {
+    const MAX_BYTES: usize = 64 << 20;
+    static CACHE: LazyLock<Mutex<PlanCache>> = LazyLock::new(Mutex::default);
+    let mut digest = DefaultHasher::new();
+    mesh.topology.indices.hash(&mut digest);
+    mesh.topology.face_offsets.hash(&mut digest);
+    let key = (digest.finish(), mesh.vertex_count(), levels, simple);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let PlanCache { plans, bytes, clock } = &mut *cache;
+    *clock += 1;
+    if let Some(entry) = plans.get_mut(&key)
+        && entry.source == mesh.topology
+    {
+        entry.used = *clock;
+        return Ok(Arc::clone(&entry.plan));
+    }
+    // Only topology affects the stencil. Publish once before another mesh
+    // using it can start building the same plan on a different worker.
+    let plan = Arc::new(build_plan(mesh, levels, simple)?);
+    let plan_bytes = size_of::<Plan>() + size_of::<CachedPlan>()
+        + size_of::<u32>() * (plan.offsets.capacity() + plan.ids.capacity() + plan.face_owner.capacity()
+            + plan.topology.indices.capacity() + plan.topology.face_offsets.capacity()
+            + mesh.topology.indices.capacity() + mesh.topology.face_offsets.capacity())
+        + size_of::<f32>() * plan.weights.capacity();
+    if plan_bytes <= MAX_BYTES {
+        if let Some(old) = plans.remove(&key) {
+            *bytes -= old.bytes;
+        }
+        if *bytes > MAX_BYTES - plan_bytes {
+            let mut order: Vec<_> = plans.iter().map(|(&key, entry)| (entry.used,key)).collect();
+            order.sort_unstable();
+            for (_, key) in order {
+                *bytes -= plans.remove(&key).unwrap().bytes;
+                if *bytes <= MAX_BYTES - plan_bytes {
+                    break;
+                }
+            }
+        }
+        *bytes += plan_bytes;
+        plans.insert(key, CachedPlan {
+            source: Arc::clone(&mesh.topology),
+            plan: Arc::clone(&plan),
+            bytes: plan_bytes,
+            used: *clock,
+        });
+    }
+    Ok(plan)
 }
 
 fn edge_key(a: u32, b: u32) -> (u32, u32) {
@@ -531,10 +601,10 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         offsets: off,
         ids,
         weights,
-        topology: Topology {
+        topology: Arc::new(Topology {
             indices: cur_indices,
             face_offsets: cur_face_offsets,
-        },
+        }),
         face_owner: cur_owner,
         vertex_count: cur_v,
     })
@@ -558,7 +628,7 @@ impl Subsurf {
             out_faces *= 4;
         }
         check_size(out_faces)?;
-        let plan = build_plan(m, self.levels, self.simple)?;
+        let plan = shared_plan(m, self.levels, self.simple)?;
 
         let (out_pos, out_uv) = if e.is_gpu() {
             let off_buf = e.upload(&plan.offsets)?;
@@ -646,7 +716,7 @@ impl Subsurf {
 
         let out_materials = gather(e, &m.materials, &plan.face_owner)?;
         let out_smooth = gather(e, &m.smooth, &plan.face_owner)?;
-        Mesh::from_parts(e, out_pos, out_uv, plan.topology, out_materials, out_smooth)
+        Mesh::from_parts(e, out_pos, out_uv, Arc::clone(&plan.topology), out_materials, out_smooth)
     }
 
     /// Source face index of every face produced by this subdivision.
@@ -656,8 +726,8 @@ impl Subsurf {
         if self.levels == 0 || m.vertex_count() == 0 || faces == 0 {
             return Ok((0..faces as u32).collect());
         }
-        let plan = build_plan(m, self.levels, self.simple)?;
-        Ok(plan.face_owner)
+        let plan = shared_plan(m, self.levels, self.simple)?;
+        Ok(plan.face_owner.clone())
     }
 
     /// Apply the subdivision vertex stencil to arbitrary per-point values.
@@ -674,7 +744,7 @@ impl Subsurf {
         if self.levels == 0 || values.is_empty() || m.topology.face_count() == 0 {
             return Ok(values.to_vec());
         }
-        let plan = build_plan(m, self.levels, self.simple)?;
+        let plan = shared_plan(m, self.levels, self.simple)?;
         let mut out = Vec::with_capacity(plan.vertex_count);
         for i in 0..plan.vertex_count {
             let start = plan

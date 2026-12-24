@@ -3,7 +3,11 @@
 use super::{RenderMesh, modifier_visible};
 use ba_blend::{Blend, mesh::{CustomNormals, Mesh}, scene::Object};
 use ba_scene_graph::Id;
-use std::{cell::RefCell, collections::HashMap, mem::{size_of, size_of_val}, sync::Arc};
+use std::{
+    collections::HashMap,
+    mem::{size_of, size_of_val},
+    sync::{Arc, LazyLock, Mutex},
+};
 
 fn local_kind(kind: &str) -> bool {
     matches!(kind, "SUBSURF" | "EDGE_SPLIT" | "SMOOTH" | "DECIMATE" | "SOLIDIFY" | "TRIANGULATE" | "WEIGHTED_NORMAL")
@@ -51,18 +55,22 @@ pub(in crate::blend_bridge) fn hash_stack(file: &Blend<'_>, object: &Object, has
 
 type Key = [u8; 32];
 
-pub(super) fn key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) -> Option<Key> {
-    if object.hide_viewport && object.hide_render || mesh.old != object.data
+pub(in crate::blend_bridge) fn key(
+    file: &Blend<'_>, mesh: Option<&Mesh>, object: &Object, slots: &[Id],
+) -> Option<Key> {
+    if object.hide_viewport && object.hide_render
+        || mesh.is_some_and(|mesh| mesh.old != object.data)
         || !object.modifiers.iter().any(|m| modifier_visible(file, m))
     {
         return None;
     }
-    let raw = file.get(mesh.old).filter(|v| v.ty() == "Mesh" && v.ptr("id.lib") == 0)?;
+    let mesh_old = object.data;
+    let raw = file.get(mesh_old).filter(|v| v.ty() == "Mesh" && v.ptr("id.lib") == 0)?;
     let mut hash = blake3::Hasher::new();
     // An owned mesh revision is stable across object edits, frame seeks and
     // block overrides for sampled modifier/driver channels.
-    hash.update(&mesh.old.to_le_bytes());
-    hash.update(&file.id_revision(mesh.old)?.to_le_bytes());
+    hash.update(&mesh_old.to_le_bytes());
+    hash.update(&file.id_revision(mesh_old)?.to_le_bytes());
     hash.update(&[u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render)]);
     hash.update(&super::super::simplify_subdiv_cap(file).unwrap_or(u32::MAX).to_le_bytes());
     hash.update(&(slots.len() as u64).to_le_bytes());
@@ -73,6 +81,7 @@ pub(super) fn key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) 
         // The key datablock revision covers static shape data. Actual sampled
         // positions distinguish animated/driven results but also allow a hit
         // when the sampled weights leave the cage unchanged.
+        let mesh = mesh?;
         hash.update(&file.id_revision(raw.ptr("key"))?.to_le_bytes());
         hash_active_shape(file, object, &mut hash);
         hash.update(&(mesh.normals.len() as u64).to_le_bytes());
@@ -118,19 +127,18 @@ impl Cache {
     }
 }
 
-thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
-}
+// Scene lowering can run on Rayon workers. Keep a single memory budget
+// and allow the script thread to borrow cages those workers evaluated.
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
-pub(super) fn get(key: Key, remaining: &mut usize) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
-    CACHE.with_borrow_mut(|cache| {
-        let Cache { entries, clock, .. } = cache;
-        let entry = entries.get_mut(&key)?;
-        *remaining = remaining.checked_sub(entry.cost)?;
-        *clock += 1;
-        entry.used = *clock;
-        Some((Arc::clone(&entry.render), Arc::clone(&entry.cage)))
-    })
+pub(in crate::blend_bridge) fn get(key: Key, remaining: &mut usize) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Cache { entries, clock, .. } = &mut *cache;
+    let entry = entries.get_mut(&key)?;
+    *remaining = remaining.checked_sub(entry.cost)?;
+    *clock += 1;
+    entry.used = *clock;
+    Some((Arc::clone(&entry.render), Arc::clone(&entry.cage)))
 }
 
 fn allocation<T>(items: &Vec<T>) -> usize { items.capacity() * size_of::<T>() }
@@ -168,20 +176,20 @@ pub(super) fn insert(key: Key, render: &Arc<RenderMesh>, cage: &Arc<Mesh>, cost:
     if bytes > MAX_BYTES {
         return;
     }
-    CACHE.with_borrow_mut(|cache| {
-        if let Some(old) = cache.entries.remove(&key) {
-            cache.bytes -= old.bytes;
-        }
-        cache.make_room(bytes, MAX_BYTES);
-        cache.bytes += bytes;
-        cache.clock += 1;
-        cache.entries.insert(key, Entry {
-            cost,
-            bytes,
-            used: cache.clock,
-            render: Arc::clone(render),
-            cage: Arc::clone(cage),
-        });
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = cache.entries.remove(&key) {
+        cache.bytes -= old.bytes;
+    }
+    cache.make_room(bytes, MAX_BYTES);
+    cache.bytes += bytes;
+    cache.clock += 1;
+    let used = cache.clock;
+    cache.entries.insert(key, Entry {
+        cost,
+        bytes,
+        used,
+        render: Arc::clone(render),
+        cage: Arc::clone(cage),
     });
 }
 
@@ -217,7 +225,7 @@ mod tests {
         let mut remaining = 64_000_000;
         for object in &objects {
             let mut mesh = file.mesh(object.data).expect("independent authored mesh");
-            let key = key(file, &mesh, object, &slots).unwrap();
+            let key = key(file, Some(&mesh), object, &slots).unwrap();
             let mut cage = None;
             let render = super::super::lower_in_with_cage_warnings(
                 file, &mut mesh, object, &slots, None, &mut remaining, &nodes, Some(&mut cage), &mut Vec::new(),

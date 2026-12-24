@@ -830,11 +830,12 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
         let mut warnings = Vec::new();
         let mut slots = Vec::new();
-        let mesh = run.engine.object_polygon_mesh_and_slots(
+        let mesh = run.engine.object_polygon_mesh_in(
             object,
             evaluated,
             &mut warnings,
             Some(&mut slots),
+            Some(&mut run.polygon_reads),
         )?;
         mesh_warnings(run, warnings);
         let Some(mesh) = mesh else {
@@ -867,12 +868,20 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         } else {
             None
         };
-        let authored = run.engine.document().mesh(mesh.old).ok().filter(|source| {
-            source.positions.len() == mesh.positions.len()
-                && source.edges == mesh.edges
-                && source.corner_verts == mesh.corner_verts
-                && source.face_offsets == mesh.face_offsets
-        });
+        let document = run.engine.document();
+        // A topology-changing stack usually changes the vertex count. Check
+        // the ID before decoding the authored buffers just to discard them.
+        let authored = document.get(mesh.old)
+            .filter(|raw| ["verts_num", "totvert"].into_iter()
+                .find_map(|field| raw.field(field).map(|count| count.int("")))
+                .is_none_or(|count| usize::try_from(count).ok() == Some(mesh.positions.len())))
+            .and_then(|_| document.mesh(mesh.old).ok())
+            .filter(|source| {
+                source.positions.len() == mesh.positions.len()
+                    && source.edges == mesh.edges
+                    && source.corner_verts == mesh.corner_verts
+                    && source.face_offsets == mesh.face_offsets
+            });
         let mut attrs = Vec::new();
         if let Some(authoring_mesh) = &authored {
             use ba_blend::mesh::AttributeValues;

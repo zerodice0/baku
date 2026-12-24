@@ -1145,7 +1145,7 @@ pub(super) fn lower_in_with_cage_warnings(
     use std::sync::Arc;
     if let Some(cage_out) = evaluated_cage {
         let key = if skin.is_none() {
-            evaluated_geometry_cache::key(file, mesh, object, slots)
+            evaluated_geometry_cache::key(file, Some(mesh), object, slots)
         } else {
             None
         };
