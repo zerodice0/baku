@@ -304,7 +304,9 @@ fn gpv3_concave_cyclic_fill_does_not_overfill_notch() {
         fill_id: 1,
     };
     let bytes = build_gp_scene(&[l_shape], &[(1, 0)], false, 1.0, None);
-    let engine = NativeEngine::from_bytes(&bytes).unwrap();
+    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+    // Isolate tessellation from the render filter's intentional edge coverage.
+    engine.rna_set_i32("scene.grease_pencil_settings.aa_samples", 1).unwrap();
     let image = ink(&engine);
     let alpha = |x: usize, y: usize| image[y * 128 + x][3];
     for (x, y) in [(48, 48), (48, 80), (80, 80)] {

@@ -7157,14 +7157,15 @@ fn dispatch_render(
     } else {
         None
     };
-    let scene_fallback = matches!(scene_engine.as_deref(), Some("BLENDER_EEVEE" | "BLENDER_WORKBENCH"));
-    let software_workbench = scene_engine.as_deref() == Some("BLENDER_WORKBENCH")
-        && !super::gpu::has_daemon_session();
+    let scene_fallback = matches!(
+        scene_engine.as_deref(),
+        Some("BLENDER_EEVEE" | "BLENDER_WORKBENCH")
+    );
     let requested = p["device"].as_str().unwrap_or("AUTO");
     let explicit_cpu = requested.eq_ignore_ascii_case("CPU");
     let auto = requested.eq_ignore_ascii_case("AUTO");
     let replica = !file_sheet && render_executor::enabled();
-    let mut fallback = if !replica && scene_fallback && !software_workbench && auto && !ctx.engine.gpu_enabled() {
+    let mut fallback = if !replica && scene_fallback && auto && !ctx.engine.gpu_enabled() {
         Some("GPU rendering is disabled in this session".to_owned())
     } else {
         None
