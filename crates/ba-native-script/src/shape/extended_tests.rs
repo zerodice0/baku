@@ -508,3 +508,176 @@ fn exact_bvh_clearance_and_cloth_qa() -> Result<()> {
     assert_eq!(out["result"]["flush"]["status"], "contact", "flush resting Chip should be contact, not intersecting: {out}");
     Ok(())
 }
+
+fn shape_stats(code: &str) -> Result<Value> {
+    Ok(run(code)?["result"].clone())
+}
+
+fn solid_volume(s: &Value) -> f64 {
+    assert_eq!(s["watertight"], true, "{s}");
+    assert_eq!(s["degenerate"], 0, "{s}");
+    s["volume"].as_f64().unwrap()
+}
+
+#[test]
+fn radial_union_accepts_a_through_cut() -> Result<()> {
+    let t = shape_stats(
+        r#"
+        const s=ba.shape, bars=s.box(2,.4,.4).radial(3);
+        return [bars.stats(), bars.cut(s.cyl(.1,1)).stats(), s.box(2,.4,.4).radial(4).stats()];
+    "#,
+    )?;
+    let volume = solid_volume(&t[0]);
+    assert!((0.7..0.96).contains(&volume), "{t}");
+    assert!((solid_volume(&t[2]) - 0.576).abs() < 1e-5, "{t}");
+    let removed = volume - solid_volume(&t[1]);
+    assert!(
+        (removed - 0.004 * std::f64::consts::PI).abs() < 0.0001,
+        "{t}"
+    );
+    Ok(())
+}
+
+#[test]
+fn overlapping_placed_cutters_remove_their_union_once() -> Result<()> {
+    let t = shape_stats(
+        r#"
+        const s=ba.shape, at=[[0,0,0],[.3,0,0]];
+        return [s.cyl(.4,3,{at}).stats(),s.box(2).cut(s.cyl(.4,3),{at}).stats()];
+    "#,
+    )?;
+    let area = solid_volume(&t[0]) / 3.;
+    assert!((0.73..0.74).contains(&area), "{t}");
+    assert!((solid_volume(&t[1]) - (8. - 2. * area)).abs() < 1e-5, "{t}");
+    Ok(())
+}
+
+#[test]
+fn arrays_merge_only_solid_clusters_and_join_stays_explicit() -> Result<()> {
+    let t = shape_stats(
+        r#"
+        const s=ba.shape, box=s.box(1), row=box.array(3,[0,0,.5]);
+        const mixed=s.box(1,{at:[[0,0,0],[4,0,0],[0,0,.5],[0,0,1]]});
+        return [row,mixed,row.add(box.move(0,0,1.5)),row.intersect(box),
+            box.join(box.move(0,0,.5)),s.plane(1,1).array(2,[0,.5,0])].map(x=>x.stats());
+    "#,
+    )?;
+    for (i, expected) in [2., 3., 2.5, 1., 2.].into_iter().enumerate() {
+        assert!((solid_volume(&t[i]) - expected).abs() < 1e-5, "{t}");
+    }
+    assert_eq!(t[5]["tris"], 4);
+    Ok(())
+}
+
+#[test]
+fn studio_and_rulers_wiring_keeps_hero_clean_and_overlays_ortho_views() -> Result<()> {
+    let mut draft = Draft::default();
+
+    // 1. 3/4 hero view with `studio(..., { rulers: true })` stays completely clean of ruler meshes
+    let hero = vm::run(
+        &mut draft,
+        &json!({
+            "code": r#"
+                const { box, studio, frame, qa, doc } = ba.shape;
+                box(0.24, 0.18, 0.36).z0(0).mat("ceramic").put("Pillar");
+                studio("product", { rulers: true });
+                frame("all", { view: "hero" });
+                return { qa: qa(), parts: doc.list().length };
+            "#
+        }),
+    )?;
+    assert_eq!(hero["result"]["qa"]["geometryOk"], true);
+    assert_eq!(hero["result"]["qa"]["parts"], 1);
+    assert_eq!(hero["result"]["parts"], 1);
+    assert!(
+        !draft
+            .doc
+            .meshes
+            .iter()
+            .any(|m| m.name.starts_with("__StudioRuler")),
+        "3/4 hero view must not spawn ortho rulers"
+    );
+
+    // 2. Switching to ortho views (front -> side -> top) spawns/updates camera-only rulers,
+    //    keeps qa() & GLB model export clean, and compiles valid BSG1 shader graphs.
+    for view in ["front", "side", "top"] {
+        let res = vm::run(
+            &mut draft,
+            &json!({
+                "code": format!(
+                    r#"
+                    const {{ frame, qa, doc }} = ba.shape;
+                    frame("all", {{ view: "{view}" }});
+                    return {{ qa: qa(), listLen: doc.list().length, infoParts: doc.info().parts }};
+                    "#
+                )
+            }),
+        )?;
+        assert_eq!(res["result"]["qa"]["geometryOk"], true, "{view}: {res}");
+        assert_eq!(res["result"]["qa"]["parts"], 1, "{view}: rulers leaked into qa()");
+        assert_eq!(res["result"]["listLen"], 1, "{view}: rulers leaked into doc.list()");
+        assert_eq!(res["result"]["infoParts"], 1, "{view}: rulers leaked into doc.info()");
+        assert_eq!(
+            draft
+                .doc
+                .meshes
+                .iter()
+                .filter(|m| m.name == "__StudioRulerAxes" || m.name == "__StudioRulerGrid")
+                .count(),
+            2,
+            "{view}: expected axes and grid ruler meshes"
+        );
+        // Full render session compiles LightPath.isCameraRay materials into BSG1 cleanly,
+        // while model() strips all studioRig objects (ground + ortho rulers) leaving only Pillar.
+        let _render_session = crate::graph::session(&draft.doc)?;
+        let model_scene = crate::graph::model(&draft.doc)?;
+        let exported_meshes = model_scene
+            .entities
+            .values()
+            .filter(|e| model_scene.meshes.contains_key(&e.geometry))
+            .count();
+        assert_eq!(
+            exported_meshes,
+            1,
+            "{view}: studioRig rulers must be stripped from exported GLB model scene"
+        );
+    }
+
+    // 3. Returning to 3/4 hero view strips ortho rulers (multi-tile contact-sheet hero stays clean)
+    vm::run(
+        &mut draft,
+        &json!({ "code": r#"ba.shape.frame("all", { view: "hero" });"# }),
+    )?;
+    assert!(
+        !draft
+            .doc
+            .meshes
+            .iter()
+            .any(|m| m.name.starts_with("__StudioRuler")),
+        "returning to hero view must remove ortho rulers"
+    );
+
+    // 4. `rulers(true)` / `rulers(false)` standalone toggle removes active ortho rulers immediately
+    vm::run(
+        &mut draft,
+        &json!({ "code": r#"ba.shape.rulers(true); ba.shape.frame("all", { view: "front" });"# }),
+    )?;
+    assert!(
+        draft
+            .doc
+            .meshes
+            .iter()
+            .any(|m| m.name == "__StudioRulerAxes")
+    );
+    vm::run(&mut draft, &json!({ "code": r#"ba.shape.rulers(false);"# }))?;
+    assert!(
+        !draft
+            .doc
+            .meshes
+            .iter()
+            .any(|m| m.name.starts_with("__StudioRuler")),
+        "rulers(false) must immediately remove existing ortho ruler objects"
+    );
+
+    Ok(())
+}
