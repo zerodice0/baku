@@ -283,15 +283,23 @@ fn dispatch_timed(
 
     let mut synced_next: Option<ReplicaSync> = None;
     let prev_sync = ctx.state.replica_sync.clone();
+    // A one-call GPU override must resolve a real backend even when the
+    // session is configured to use CPU for Cycles.
+    let override_config = (params["device"] == "GPU" && ctx.config.cycles_device == "CPU").then(|| {
+        let mut config = ctx.config.clone();
+        config.cycles_device = "AUTO".into();
+        config
+    });
+    let config = override_config.as_ref().unwrap_or(ctx.config);
     let result = using(|executor| {
         let started = Instant::now();
-        let same = executor.reserve(ctx.config)?;
+        let same = executor.reserve(config)?;
         phases.reserve = since(started);
         let scratch = ctx.state.scratch_dir.clone();
         let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
         let task = |scene, metal_tile_cap| Task {
             #[cfg(feature = "farm")]
-            farm_job: if ctx.config.farm {
+            farm_job: if config.farm {
                 crate::handlers::jobs::current_job_id()
             } else {
                 None
@@ -300,7 +308,7 @@ fn dispatch_timed(
             params: params.clone(),
             scene,
             scratch: scratch.clone(),
-            config: ctx.config.clone(),
+            config: config.clone(),
             frames,
             metal_tile_cap,
         };
@@ -401,7 +409,7 @@ fn dispatch_timed(
             let exact_generation = ctx.engine.file_generation();
             loop {
                 if retry_index > 0 {
-                    executor.reserve(ctx.config)?;
+                    executor.reserve(config)?;
                 }
                 let started = Instant::now();
                 let outcome = executor.execute(task(

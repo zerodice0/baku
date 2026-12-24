@@ -168,10 +168,17 @@ fn client_scenario(socket: &Path, root: &Path) {
         json!({"code": "return C.scene.render.engine;"}),
     );
     assert_eq!(engine["result"], "BLENDER_EEVEE");
-    expect_gpu_free_error(
+    let rendered_sheet = ok(
         &mut stream,
         "render.contact_sheet",
-        json!({"frames": [1, 2], "path": out}),
+        json!({"frames": [1, 2], "path": out, "tile_width": 32, "tile_height": 18, "samples": 1}),
+    );
+    assert_eq!(rendered_sheet["device"], "CPU");
+    assert!(
+        rendered_sheet["device_fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
     );
     // Tiling frames already on disk renders nothing, so it works here and takes no GPU slot.
     let sheet_path = root.join("sheet.png");
@@ -183,10 +190,17 @@ fn client_scenario(socket: &Path, root: &Path) {
     assert!(sheet_path.exists(), "{sheet}");
     assert_eq!(sheet["frames"], json!([7, 8]));
     assert!(sheet.get("gpu_slot").is_none(), "{sheet}");
-    expect_gpu_free_error(
+    let rendered_seq = ok(
         &mut stream,
         "render.sequence",
-        json!({"frame_start": 1, "frame_end": 2, "out_dir": seq}),
+        json!({"frame_start": 1, "frame_end": 2, "out_dir": seq, "samples": 1}),
+    );
+    assert_eq!(rendered_seq["device"], "CPU");
+    assert!(
+        rendered_seq["device_fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
     );
     expect_gpu_free_error(&mut stream, "session.ping", json!({"init_gpu": true}));
 

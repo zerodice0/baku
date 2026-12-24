@@ -1208,7 +1208,11 @@ impl DeviceOverride {
                 )
                 .with_hint(GPU_OPT_IN_HINT));
             }
-            activate_cycles_gpu_device(ctx.engine)?;
+            // The isolated renderer has already selected a usable backend. In
+            // particular, do not replace a probed CUDA or HIP backend with OptiX.
+            if !ctx.state.render_replica {
+                activate_cycles_gpu_device(ctx.engine)?;
+            }
             guard.active = true;
             if rna_str(ctx.engine, "scene.cycles.device").as_deref() != Some("GPU") {
                 guard.scene_checkpoint = Some(ctx.engine.checkpoint());
@@ -3959,7 +3963,7 @@ fn handle_contact_sheet_scene(
 
     // preset "scene" (the default) renders with the scene's own engine, samples and
     // settings, compositor included, as render.frame does; the others are fast previews.
-    let default_mode = if shot_plan.is_some() {
+    let default_mode = if shot_plan.is_some() && params["device"] != "CPU" {
         "eevee_fast"
     } else {
         "scene"
@@ -4410,7 +4414,7 @@ fn handle_contact_sheet_scene(
     #[cfg(not(feature = "farm"))]
     let home_rendered = true;
     let first_render_in_session = home_rendered && note_engine_render(&engine_name) && !warmup;
-    let (_, cpu_warning) =
+    let (device, cpu_warning) =
         render_device_report(ctx.engine, &engine_name, params["device"].as_str());
     if home_rendered {
         note_gpu_backend(ctx.engine);
@@ -4461,6 +4465,9 @@ fn handle_contact_sheet_scene(
         "requested_frames": requested,
         "preview": preview,
     });
+    if engine_name == "CYCLES" {
+        result["device"] = json!(device);
+    }
     #[cfg(feature = "farm")]
     {
         warnings.extend(farm_report.warnings);
@@ -7124,8 +7131,9 @@ fn dispatch(
     Ok(result)
 }
 
-/// Choose a process without enumerating devices in the editor. Explicit
-/// CPU and a CPU Cycles scene stay local. File-only sheets need no engine.
+/// Choose a process without enumerating devices in the editor. If the replica
+/// cannot start because no Cycles GPU is usable, an AUTO scene render can use
+/// the author's CPU instead. An explicitly requested GPU or preview cannot.
 fn dispatch_render(
     ctx: &mut CommandContext<'_>,
     p: &Value,
@@ -7141,34 +7149,38 @@ fn dispatch_render(
     } else {
         None
     };
-    if render_executor::enabled() && !(matches!(op, Operation::Sheet) && !p["images"].is_null()) {
-        let preview = p["preset"].as_str().is_some_and(|v| v != "scene");
-        let cycles = !preview
-            && p["engine"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
-                .as_deref()
-                == Some("CYCLES");
-        let cpu = cycles
-            && match p["device"]
-                .as_str()
-                .unwrap_or("AUTO")
-                .to_uppercase()
-                .as_str()
-            {
-                "CPU" => true,
-                "GPU" => false,
-                _ => {
-                    ctx.config.cycles_device == "CPU"
-                        || cycles_device_state(ctx.engine).scene_device != "GPU"
-                }
-            };
-        if !cpu
-            || (matches!(op, Operation::Sheet)
-                && p["preset"].is_null()
-                && sheet_preview(ctx.engine, p)?)
-        {
+    let file_sheet = matches!(op, Operation::Sheet) && !p["images"].is_null();
+    let preview = p["preset"].as_str().is_some_and(|v| v != "scene");
+    let scene_engine = if !file_sheet && !preview && p["engine"].is_null() {
+        rna_str(ctx.engine, "scene.render.engine")
+    } else {
+        None
+    };
+    let scene_fallback = matches!(
+        scene_engine.as_deref(),
+        Some("BLENDER_EEVEE" | "BLENDER_WORKBENCH")
+    );
+    let requested = p["device"].as_str().unwrap_or("AUTO");
+    let explicit_cpu = requested.eq_ignore_ascii_case("CPU");
+    let auto = requested.eq_ignore_ascii_case("AUTO");
+    let replica = !file_sheet && render_executor::enabled();
+    let mut fallback = if !replica && scene_fallback && auto && !ctx.engine.gpu_enabled() {
+        Some("GPU rendering is disabled in this session".to_owned())
+    } else {
+        None
+    };
+    if replica {
+        let engine = p["engine"].as_str().or(scene_engine.as_deref());
+        let scene_cycles = !preview && engine == Some("CYCLES");
+        let local_cpu = explicit_cpu
+            || (auto
+                && scene_cycles
+                && (ctx.config.cycles_device == "CPU"
+                    || cycles_device_state(ctx.engine).scene_device != "GPU")
+                && !(matches!(op, Operation::Sheet)
+                    && p["preset"].is_null()
+                    && sheet_preview(ctx.engine, p)?));
+        if !local_cpu {
             let overlay_active = ctx.state.blood_scene.as_ref().is_some_and(|bs| {
                 bs.overlay.has_liquids() || bs.overlay.has_materialized_objects()
             });
@@ -7178,7 +7190,8 @@ fn dispatch_render(
             {
                 frame_files(ctx, p, preview)?;
             }
-            if overlay_active && matches!(op, Operation::Frame) {
+            // Overlay sheets and sequences render here, frame by frame.
+            let outcome = if overlay_active && matches!(op, Operation::Frame) {
                 let target_f = p
                     .get("frame")
                     .and_then(Value::as_i64)
@@ -7211,14 +7224,49 @@ fn dispatch_render(
                 {
                     bs.overlay.restore_materialized_state(state);
                 }
-                return res;
-            }
-            if !overlay_active {
-                return render_executor::dispatch(ctx, op, p);
+                Some(res)
+            } else if overlay_active {
+                None
+            } else {
+                Some(render_executor::dispatch(ctx, op, p))
+            };
+            match outcome {
+                Some(Err(err))
+                    if auto
+                        && (scene_cycles || scene_fallback)
+                        && ctx.config.cycles_device == "AUTO"
+                        && err.details.as_ref().is_some_and(|detail| {
+                            detail["reason"] == "cycles_gpu_unavailable"
+                        }) =>
+                {
+                    fallback = Some(err.message);
+                }
+                Some(result) => return result,
+                None => {}
             }
         }
     }
-    preserve_subframe(ctx.engine, |eng| {
+    let mut cpu_params;
+    let p = if fallback.is_some() {
+        cpu_params = p.clone();
+        cpu_params["device"] = json!("CPU");
+        &cpu_params
+    } else {
+        p
+    };
+    let mut result = preserve_subframe(ctx.engine, |eng| {
+        // The frame handler already runs inherited EEVEE on Cycles. Otherwise
+        // scope the engine change to the CPU render without rewriting the scene.
+        let frame_fallback =
+            matches!(op, Operation::Frame) && scene_engine.as_deref() == Some("BLENDER_EEVEE");
+        let checkpoint = if scene_fallback && (explicit_cpu || fallback.is_some()) && !frame_fallback {
+            let checkpoint = eng.checkpoint();
+            eng.rna_set_str("scene.render.engine", "CYCLES")
+                .map_err(map_err)?;
+            Some(checkpoint)
+        } else {
+            None
+        };
         let mut inner = CommandContext {
             engine: eng,
             state: ctx.state,
@@ -7226,8 +7274,22 @@ fn dispatch_render(
             registry: ctx.registry,
             registered_commands: ctx.registered_commands,
         };
-        local(&mut inner, p)
-    })
+        let result = local(&mut inner, p);
+        if let Some(checkpoint) = checkpoint {
+            let _ = inner.engine.restore(&checkpoint);
+        }
+        result
+    })?;
+    if let Some(reason) = fallback {
+        let warning = json!(format!("Cycles AUTO rendered on the CPU: {reason}"));
+        if let Some(warnings) = result["warnings"].as_array_mut() {
+            warnings.insert(0, warning.clone());
+        } else {
+            result["warnings"] = json!([warning]);
+        }
+        result["device_fallback_reason"] = warning;
+    }
+    Ok(result)
 }
 
 fn preserve_subframe<T>(
