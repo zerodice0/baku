@@ -266,7 +266,7 @@ pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
             "config.set" | "script.run" | "program.run" | "session.open" | "session.save",
             _,
         ) => Session,
-        ("bake.maps", _) => Adapter,
+        ("bake.maps", _) | ("snow.solve", "output_dir") => Adapter,
         _ if crate::native_assets_ops::handler(cmd).is_some() => Adapter,
         ("camera.fit", "reference" | "render") => Read,
         ("mesh.compare", "heatmap_out") => Write,

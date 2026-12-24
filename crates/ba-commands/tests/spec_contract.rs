@@ -50,6 +50,7 @@ const COMMANDS: &[&str] = &[
     "bake.clear",
     "rigid.solve",
     "rigid.presets",
+    "snow.solve",
     "snapshot.save",
     "snapshot.restore",
     "snapshot.diff",

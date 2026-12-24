@@ -56,18 +56,30 @@ fn local_matrix(
         }
     }
     let [w, x, y, z] = raw.floats("dquat");
-    let delta = Transform {
+    let mut delta = Transform {
+        location: raw.floats::<3>("dloc").into(),
         rotation_mode: t.rotation_mode,
         rotation_euler: raw.floats::<3>("drot").into(),
         rotation_quaternion: Quat::from_xyzw(x, y, z, w),
         axis: raw.floats::<3>("drotAxis").into(),
         angle: raw.float("drotAngle"),
-        ..Transform::default()
+        scale: if raw.field("dscale").is_some() {
+            raw.floats::<3>("dscale").into()
+        } else {
+            Vec3::ONE
+        },
     };
-    t.location += Vec3::from(raw.floats::<3>("dloc"));
-    if raw.field("dscale").is_some() {
-        t.scale *= Vec3::from(raw.floats::<3>("dscale"));
+    if let Some(values) = values {
+        for ((name, index), &v) in values {
+            if let Some(rest) = name.strip_prefix("delta_") {
+                changed |= binding::apply_transform(&mut delta, rest, *index, v).ok()?;
+            }
+        }
     }
+    t.location += delta.location;
+    t.scale *= delta.scale;
+    delta.location = Vec3::ZERO;
+    delta.scale = Vec3::ONE;
     let m = t.matrix().ok()?;
     let local = Mat4 {
         w_axis: m.w_axis,
@@ -107,6 +119,68 @@ pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Opti
     }
     let (m, _) = local_matrix(raw, &o, None)?;
     (m.is_finite() && m.determinant().abs() > 1e-20).then_some(m)
+}
+
+/// Sample an object's world matrix (including animated parent chain) at each
+/// integer frame in `start_frame..=end_frame`. Returns `None` when neither the
+/// object nor any ancestor carries animation data.
+pub(in crate::blend_bridge) fn object_world_samples(
+    file: &Blend<'_>,
+    old: u64,
+    start_frame: i32,
+    end_frame: i32,
+    fallback: Mat4,
+) -> Option<Vec<Mat4>> {
+    let mut chain = Vec::new();
+    let mut cur = old;
+    let mut any_anim = false;
+    let mut seen = std::collections::HashSet::new();
+    while cur != 0 && seen.insert(cur) {
+        let raw = file.get(cur)?;
+        let obj = file.object(cur)?;
+        let adt = action::anim_data(raw).filter(|d| d.action != 0 || !d.tracks.is_empty());
+        if adt.is_some() {
+            any_anim = true;
+        }
+        let parent = obj.parent.unwrap_or(0);
+        chain.push((raw, obj, adt));
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    if !any_anim || chain.is_empty() {
+        return None;
+    }
+    chain.reverse();
+    let actions: Vec<_> = file.actions().collect();
+    let stacks = fmodifier::stacks(file, &actions);
+    let empty = action::Values::new();
+    let count = usize::try_from((i64::from(end_frame) - i64::from(start_frame) + 1).max(0)).ok()?;
+    let mut out = Vec::with_capacity(count);
+    for f in start_frame..=end_frame {
+        let frame = f as f32;
+        let mut world = Mat4::IDENTITY;
+        let mut ok = true;
+        for (raw, obj, adt) in &chain {
+            let mat = if let Some(data) = adt
+                && let Ok(values) = action::evaluate_with(data, &actions, frame, &empty, &stacks)
+            {
+                local_matrix(*raw, obj, Some(&values)).map(|(m, _)| m)
+            } else {
+                local_matrix(*raw, obj, None).map(|(m, _)| m)
+            };
+            match mat {
+                Some(m) if m.is_finite() => world *= m,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        out.push(if ok && world.is_finite() { world } else { fallback });
+    }
+    Some(out)
 }
 
 #[allow(dead_code)]
@@ -269,28 +343,46 @@ fn sample_actions(
     let mut animated = HashMap::new();
     for o in objects.iter() {
         let Some(raw) = file.get(o.old) else { continue };
-        let Some(data) = action::anim_data(raw) else {
-            continue;
-        };
-        if data.action == 0 && data.tracks.is_empty() {
+        let has_drivers = raw
+            .follow("adt")
+            .is_some_and(|adt| adt.ptr("drivers.first") != 0);
+        let data = action::anim_data(raw);
+        let has_action = data
+            .as_ref()
+            .is_some_and(|d| d.action != 0 || !d.tracks.is_empty());
+        if !has_action && !has_drivers {
             continue;
         }
-        let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
-            if let Some(pair) = cached_actions {
-                pair
-            } else {
-                let (acts, st) = owned_actions.get_or_insert_with(|| {
-                    let actions: Vec<_> = file.actions().collect();
-                    let stacks = fmodifier::stacks(file, &actions);
-                    (actions, stacks)
-                });
-                (acts.as_slice(), st)
-            };
-        let Ok(values) =
-            action::evaluate_with(&data, actions, frame, &action::Values::new(), stacks)
-        else {
+        let mut values = action::Values::new();
+        if has_action && let Some(data) = &data {
+            let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
+                if let Some(pair) = cached_actions {
+                    pair
+                } else {
+                    let (acts, st) = owned_actions.get_or_insert_with(|| {
+                        let actions: Vec<_> = file.actions().collect();
+                        let stacks = fmodifier::stacks(file, &actions);
+                        (actions, stacks)
+                    });
+                    (acts.as_slice(), st)
+                };
+            if let Ok(sampled) =
+                action::evaluate_with(data, actions, frame, &action::Values::new(), stacks)
+            {
+                values = sampled;
+            }
+        }
+        if has_drivers
+            && let Ok(drivers) = ba_anim::driver::Drivers::read_at(raw, frame)
+        {
+            let mut driven = values.clone();
+            if drivers.evaluate(frame, &mut driven).is_ok() {
+                values = driven;
+            }
+        }
+        if values.is_empty() {
             continue;
-        };
+        }
         if raw.ptr("constraints.first") != 0 {
             for ((path, index), &value) in &values {
                 if matches!(*index, 0 | -1)

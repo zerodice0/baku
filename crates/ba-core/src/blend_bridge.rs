@@ -10,6 +10,8 @@ mod eval;
 mod eval_plan;
 mod generated;
 mod geometry;
+mod grease_pencil;
+pub use grease_pencil::{GpCacheStats, cache_stats as gp_cache_stats};
 mod groups;
 mod image;
 pub use image::texture;
@@ -17,6 +19,7 @@ pub use geometry::smooth_by_angle;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
+pub mod osl;
 mod ramp;
 mod rigs;
 mod shapes;
@@ -99,6 +102,26 @@ impl BlendSidecar {
             warnings: Vec::new(),
             polygons: Arc::new(HashMap::new()),
         }
+    }
+    /// Apply an incremental SDNA block delta to this sidecar without lowering.
+    /// Mutates the underlying `Blend` in place when uniquely owned, avoiding
+    /// copy-on-write cloning of overlay metadata across consecutive edits.
+    pub(crate) fn apply_delta_unlowered(
+        &mut self,
+        delta: ba_blend::BlockDelta,
+        empty_graph: Arc<Snapshot>,
+    ) -> ba_blend::Result<()> {
+        if let Some(blend) = Arc::get_mut(&mut self.blend) {
+            blend.apply_delta_in_place(delta)?;
+        } else {
+            self.blend = Arc::new(self.blend.with_delta(delta)?);
+        }
+        self.original = empty_graph;
+        self.warnings.clear();
+        if !self.polygons.is_empty() {
+            self.polygons = Arc::new(HashMap::new());
+        }
+        Ok(())
     }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
     pub fn with_original(&self, original: Arc<Snapshot>, warnings: Vec<String>) -> Self {
@@ -790,6 +813,7 @@ fn is_settings_asset(data: &[u8]) -> bool {
         || [
             b"BAHAIR01" as &[u8],
             b"BAHAIR02",
+            b"BAHAIR03",
             b"BACNR001",
             b"BALINK01",
             b"BALUV001",
@@ -807,6 +831,7 @@ fn is_material_asset(data: &[u8]) -> bool {
         b"BACL0001",
         b"BACL0002",
         b"BACRV001",
+        b"BAOSL001",
     ]
     .into_iter()
     .any(|magic| data.starts_with(magic))
@@ -816,6 +841,7 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
     is_settings_asset(data)
         || is_material_asset(data)
         || data.starts_with(b"BAPHAR01")
+        || data.starts_with(b"BAPCLD01")
         || data.starts_with(b"BAORD001")
 }
 
@@ -932,6 +958,8 @@ fn time_modifier(kind: &str) -> bool {
             | "WAVE"
             | "BUILD"
             | "EXPLODE"
+            | "GP_TIME"
+            | "GP_NOISE"
     )
 }
 
@@ -960,6 +988,9 @@ fn scene_has_time_mods(
         return true;
     }
     if blend.ids("VO").any(|vol| vol.int("is_sequence") != 0) {
+        return true;
+    }
+    if blend.ids("GP").next().is_some() {
         return true;
     }
     blend.ids("ME").any(|mesh| {
@@ -2062,6 +2093,15 @@ fn lower_impl(
                     scene.render.camera = id;
                 }
             }
+            ObjectType::Mesh
+                if blend.get(o.data).is_some_and(|v| v.ty() == "Curves") =>
+            {
+                // `nonmesh::collect` omits empty or zero-radius Curves; surface
+                // malformed or overflowing Curves data-blocks loudly instead of
+                // dropping the object silently.
+                ba_blend::strands::try_render_proxy(blend, o.data)
+                    .with_context(|| format!("Object '{}': invalid Curves data", o.name))?;
+            }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
             }
@@ -2100,8 +2140,9 @@ fn lower_impl(
         let l = lower_light_with_context(blend, id, l_data, pose, &mut scene, dir, &mut warnings)?;
         scene.lights.insert(id, l);
     }
-    let nodes_context =
-        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes);
+    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
+        .with_cache_meshes(&cache_meshes)
+        .with_base_dir(dir);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;
@@ -2131,6 +2172,7 @@ fn lower_impl(
         axes = cached.axes.clone();
     }
     surface::settings(blend, &mut scene, dir)?;
+    surface::shader_hair::stage_with_proxies(blend, &mut scene, &linked)?;
     apply_light_settings(blend, &mut scene, &|old| key(b"OB", old));
     let mut materials = std::mem::take(&mut scene.materials);
     surface::shader_attributes::stage_evaluated(
@@ -2286,7 +2328,12 @@ fn lower_impl(
                 .iter()
                 .any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
         {
-            match shapes::positions(blend, &mesh, frame) {
+            let locked_owner = pending
+                .iter()
+                .filter_map(|(_, _, owner, _, _)| *owner)
+                .find(|o| blend.get(o.old).is_some_and(|v| v.int("shapeflag") & 1 != 0))
+                .map_or(0, |o| o.old);
+            match shapes::positions_for_object(blend, locked_owner, &mesh, frame) {
                 Ok(positions) => {
                     mesh.positions = positions;
                     mesh.normals.clear();
@@ -2489,10 +2536,13 @@ fn lower_impl(
     let mut dupli_order: HashMap<u64, Vec<Id>> = HashMap::new();
     eval::particle_instances(
         blend,
+        dir,
         &mut scene,
         &key,
         &objects,
+        frame,
         &mut remaining,
+        &nodes_context,
         &mut dupli_order,
     )?;
     eval::nonmesh::render_instances_ordered(
@@ -2505,6 +2555,7 @@ fn lower_impl(
     )?;
     eval::particle_hair::stage(
         blend,
+        dir,
         &mut scene,
         &objects,
         namespace,
@@ -2512,7 +2563,22 @@ fn lower_impl(
         &mut remaining,
         &nodes_context,
     )?;
+    grease_pencil::stage(
+        blend,
+        dir,
+        &mut scene,
+        &objects,
+        membership.as_ref(),
+        &worlds,
+        &poses,
+        document_id,
+        namespace,
+        frame,
+        &mut used_meshes,
+        &mut warnings,
+    )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
+    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old))?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {
@@ -3525,7 +3591,7 @@ pub fn evaluate_polygon_mesh(
     let skin = skins.get(&owner.old).cloned();
     if skin.is_none()
         && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-        && let Ok(positions) = shapes::positions(blend, &mesh, frame)
+        && let Ok(positions) = shapes::positions_for_object(blend, owner.old, &mesh, frame)
     {
         mesh.positions = positions;
         mesh.normals.clear();
@@ -3539,7 +3605,7 @@ pub fn evaluate_polygon_mesh(
         return Some(mesh);
     }
     let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
-    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_base_dir(dir);
     let mut remaining = 64_000_000usize;
     let mut eval_cage = None;
     let mut warnings = Vec::new();

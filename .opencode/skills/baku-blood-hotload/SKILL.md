@@ -137,12 +137,13 @@ Two clean character paths are available in `ba run *.blood`:
    - `baku.humanoid` v2 (`linux:~/work/creator-humanoid/extensions/baku-humanoid`) is a verified JS Baku extension (no standalone Blood package port yet).
    - You can either export the posed/animated character `.blend`/`.glb` and load it with `s.humanoid(...)` / `s.import_blend(...)`, **OR** invoke `baku.humanoid` directly in `--session s01` first (`ba --session s01 ...`) and then run `ba run light_and_blood.blood --session s01` — the warm session's `NativeEngine` already holds those meshes, UVs, materials, lights, and cameras, so `s.object(name)`, `s.find_object(name)`, `s.find_light(name)`, `s.camera(name)`, and `FluidCollider.mesh(...)` see them immediately. Standalone binaries open huge production `.blend` files through `Scene.open_native(path)`.
 
-## Psychoscript retirement (`ba script` deprecated)
+## Blood and JavaScript in Baku
 
-`ba script` is deprecated. Use `ba run *.blood` as the scripting and modeling interface for both scratch scenes and multi-GB live `.blend` sessions.
-
-- Before: `ba script edit.psy` with `bpy`/Psychoscript helpers → After: `pub fn run(s: baku.Scene)` in `edit.blood`, run with `ba run edit.blood --session s01`.
-- Before: `bpy`/Psychoscript scene mutation → After: typed `use baku` calls (`o.move_by(...)`, `m.set_roughness(...)`, `s.select(...)`, `s.add_camera(...)`, `s.link_asset(...)`).
+Blood 0.0.20 programs define `pub fn run(s: baku.Scene)` and run in the daemon with
+`ba run edit.blood`, `ba program.run --path edit.blood`, or the MCP `program_run` tool.
+JavaScript remains available via `ba script`, `script.run` (MCP `script_run`), and
+`ba run edit.js`; use its `bpy` API or `ba.shape` as appropriate. Use an explicit
+session and daemon routing when switching between the two languages on one warm scene.
 
 ## Warm-Delta API Quick Card (`baku.*`)
 

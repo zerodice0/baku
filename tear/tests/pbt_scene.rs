@@ -380,8 +380,14 @@ impl ba_commands::render_executor::RenderExecutor for InputLane {
         task: ba_commands::render_executor::Task,
     ) -> Result<ba_commands::render_executor::Outcome, CommandError> {
         use ba_commands::render_executor::{Outcome, Scene};
-        let Scene::Exact { revision, digest, .. } = task.scene;
-        Ok(Outcome::Rendered(json!({"sync":"exact","revision":revision,"digest":digest})))
+        match task.scene {
+            Scene::Exact { revision, digest, .. } => {
+                Ok(Outcome::Rendered(json!({"sync":"exact","revision":revision,"digest":digest})))
+            }
+            Scene::Patch(delta) => Ok(Outcome::Rendered(
+                json!({"sync":"patch","revision":delta.revision,"base_revision":delta.base_revision}),
+            )),
+        }
     }
     fn tick(&mut self) {}
     fn identity(&self) -> Option<Value> {

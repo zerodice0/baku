@@ -75,6 +75,7 @@ impl SpecRegistry {
                 | "spatial.lasso"
                 | "scene.lint"
                 | "rigid.solve"
+                | "snow.solve"
                 | "rigid.presets"
                 | "macro.save"
                 | "macro.record"

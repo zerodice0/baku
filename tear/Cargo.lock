@@ -154,6 +154,7 @@ dependencies = [
  "flate2",
  "glam",
  "image",
+ "serde",
 ]
 
 [[package]]
@@ -181,6 +182,7 @@ name = "ba-blend"
 version = "0.7.5"
 dependencies = [
  "flate2",
+ "rayon",
  "ruzstd 0.9.1",
  "serde_json",
  "thiserror 2.0.21",
@@ -205,6 +207,7 @@ dependencies = [
  "ba-supervisor",
  "ba-ui-rpc",
  "base64 0.22.1",
+ "blake3",
  "ed25519-dalek",
  "image",
  "junction",
@@ -252,6 +255,7 @@ dependencies = [
  "ba-edit",
  "ba-eval-gpu",
  "ba-ext",
+ "ba-ffi",
  "ba-fluid-gpu",
  "ba-frames",
  "ba-hair-gpu",
@@ -261,6 +265,7 @@ dependencies = [
  "ba-remesh-gpu",
  "ba-rigid-gpu",
  "ba-scene-graph",
+ "ba-snow-gpu",
  "ba-spec",
  "ba-supervisor",
  "base64 0.22.1",
@@ -306,11 +311,13 @@ dependencies = [
  "ba-scene-graph",
  "ba-ui-rpc",
  "blake3",
+ "exr",
  "getrandom 0.4.4",
  "glam",
  "image",
  "manifold-rust",
  "memmap2",
+ "rayon",
  "rustix",
  "serde",
  "serde_json",
@@ -325,16 +332,22 @@ name = "ba-daemon"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-anim",
+ "ba-blend",
  "ba-commands",
  "ba-core",
  "ba-ext",
  "ba-farm",
+ "ba-ffi",
  "ba-protocol",
  "ba-remote-edit",
+ "ba-scene-graph",
  "ba-spec",
  "ba-supervisor",
  "ba-ui-rpc",
  "base64 0.22.1",
+ "blake3",
+ "glam",
  "hostname",
  "libc",
  "memmap2",
@@ -401,11 +414,13 @@ dependencies = [
  "blake3",
  "flate2",
  "http",
+ "libloading 0.8.9",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
  "unicode-normalization",
  "ureq",
  "url",
@@ -439,6 +454,52 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ba-ffi"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-anim",
+ "ba-bake-gpu",
+ "ba-blend",
+ "ba-cloth-gpu",
+ "ba-core",
+ "ba-edit",
+ "ba-ext",
+ "ba-farm",
+ "ba-fluid-gpu",
+ "ba-geonodes-gpu",
+ "ba-hair-gpu",
+ "ba-imaging",
+ "ba-protocol",
+ "ba-remesh-gpu",
+ "ba-rigid-gpu",
+ "ba-scene-graph",
+ "ba-shape",
+ "ba-snow-gpu",
+ "ba-ui-rpc",
+ "blake3",
+ "bytemuck",
+ "exr",
+ "glam",
+ "gltf",
+ "hex",
+ "image",
+ "libc",
+ "manifold-rust",
+ "png",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "ufbx",
+ "ufbx-write",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -630,9 +691,36 @@ dependencies = [
  "im",
  "libc",
  "memmap2",
+ "rayon",
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ba-shape"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-geonodes-gpu",
+ "glam",
+ "manifold-rust",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ba-snow-gpu"
+version = "0.7.5"
+dependencies = [
+ "ba-fluid-gpu",
+ "blake3",
+ "bytemuck",
+ "glam",
+ "rayon",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
@@ -664,6 +752,7 @@ name = "ba-tear"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ba-anim",
  "ba-bake-gpu",
  "ba-blend",
  "ba-cli",
@@ -675,8 +764,10 @@ dependencies = [
  "ba-eval-gpu",
  "ba-ext",
  "ba-farm",
+ "ba-ffi",
  "ba-fluid-gpu",
  "ba-frames",
+ "ba-geonodes-gpu",
  "ba-hair-gpu",
  "ba-imaging",
  "ba-mcp",
@@ -686,6 +777,7 @@ dependencies = [
  "ba-remote-edit",
  "ba-rigid-gpu",
  "ba-scene-graph",
+ "ba-shape",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
@@ -725,6 +817,7 @@ version = "0.7.5"
 dependencies = [
  "ba-protocol",
  "ba-supervisor",
+ "libc",
  "serde_json",
 ]
 
@@ -847,6 +940,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq 0.6.2",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]
@@ -988,7 +1082,7 @@ dependencies = [
  "num-traits",
  "serde",
  "wasm-bindgen",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -1830,8 +1924,8 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
+ "windows-link",
+ "windows-result",
 ]
 
 [[package]]
@@ -2096,7 +2190,7 @@ checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
 dependencies = [
  "cfg-if",
  "libc",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2450,15 +2544,15 @@ dependencies = [
 
 [[package]]
 name = "ipconfig"
-version = "0.3.5"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7abb1e07b0e8d30f90c5555a8201d19176373d6a6bad988f7a44bbe89d3877b8"
+checksum = "4d40460c0ce33d6ce4b0630ad68ff63d6661961c48b6dba35e5a4d81cfb48222"
 dependencies = [
  "socket2",
  "widestring",
- "windows-link 0.101.0",
  "windows-registry",
- "windows-result 0.101.0",
+ "windows-result",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2804,7 +2898,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2938,7 +3032,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2948,7 +3042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -3435,7 +3529,7 @@ dependencies = [
  "tracing",
  "web-sys",
  "windows",
- "windows-result 0.4.1",
+ "windows-result",
  "wmi",
 ]
 
@@ -3996,7 +4090,7 @@ dependencies = [
  "libc",
  "redox_syscall",
  "smallvec",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -4812,9 +4906,12 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.31"
+version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "scoped-tls"
@@ -4932,6 +5029,15 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -5778,6 +5884,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "0.9.12+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime 0.7.5+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.7.5+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e1cfed4a3038bc5a127e35a2d360f145e1f4b971b551a2ba5fd7aedf7e1347"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5793,9 +5923,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
- "toml_datetime",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
- "winnow",
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -5804,8 +5934,14 @@ version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow",
+ "winnow 1.0.5",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
@@ -6414,7 +6550,7 @@ dependencies = [
  "wgpu-types",
  "windows",
  "windows-core",
- "windows-result 0.4.1",
+ "windows-result",
 ]
 
 [[package]]
@@ -6518,9 +6654,9 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
- "windows-strings 0.5.1",
+ "windows-link",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -6530,7 +6666,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core",
- "windows-link 0.2.1",
+ "windows-link",
  "windows-threading",
 ]
 
@@ -6563,30 +6699,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
-name = "windows-link"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
-
-[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
 name = "windows-registry"
-version = "0.101.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
+checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
 dependencies = [
- "windows-link 0.101.0",
- "windows-result 0.101.0",
- "windows-strings 0.101.0",
+ "windows-link",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -6595,16 +6725,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-result"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
-dependencies = [
- "windows-link 0.101.0",
+ "windows-link",
 ]
 
 [[package]]
@@ -6613,16 +6734,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
-dependencies = [
- "windows-link 0.101.0",
+ "windows-link",
 ]
 
 [[package]]
@@ -6649,7 +6761,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -6689,7 +6801,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -6781,6 +6893,12 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 
 [[package]]
 name = "winnow"

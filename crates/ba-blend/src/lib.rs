@@ -11,6 +11,7 @@ pub mod curves;
 pub mod dna;
 pub mod font;
 pub mod glb;
+pub mod grease_pencil;
 pub mod hair;
 pub mod header;
 pub mod library;
@@ -32,7 +33,7 @@ mod write_shader;
 pub mod writer;
 
 pub use block::Block;
-pub use codec::Blend;
+pub use codec::{AddedBlockSpec, Blend, BlockDelta, BlockMeta};
 pub use compression::Compression;
 pub use dna::Dna;
 pub use header::{Endian, Header};

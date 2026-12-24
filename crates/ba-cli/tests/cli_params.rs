@@ -60,6 +60,30 @@ fn synthetic(params_schema: Value) -> CommandSpec {
 }
 
 #[test]
+fn program_run_rejects_two_sources_without_a_daemon() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args([
+            "--no-start",
+            "program.run",
+            "--code",
+            "pub fn run(s: baku.Scene) {}",
+            "--path",
+            "unused.blood",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(reply["error"]["code"], "VALIDATION_ERROR", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("either code or path, not both")),
+        "{reply}"
+    );
+}
+
+#[test]
 fn one_of_needs_exactly_one_branch() {
     let spec = synthetic(json!({
         "type": "object",

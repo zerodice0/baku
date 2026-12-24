@@ -155,8 +155,7 @@ fn write_raw_field(
     }
     let existing = edit
         .value(owner_key)?
-        .block(old)
-        .copied()
+        .local_block_meta(old)
         .filter(|block| block.code == *b"DATA" && block.sdna == 0 && block.len == bytes.len());
     if existing.is_some() {
         let dst = edit.bytes_mut(Key::data(owner_id, old))?;
@@ -329,6 +328,7 @@ fn write_object_table(
     if materials.len() > MAX_MATERIAL_SLOTS || materials.len() != bits.len() {
         return Err(ShimError::value("invalid object material slot table"));
     }
+    edit.allow_lazy_object_slots();
     let key = Key::id(object_id);
     let pointers = encode_pointers(edit.file.header(), materials);
     write_raw_field(edit, key, object_id, "mat", &pointers)?;
@@ -471,7 +471,7 @@ fn has_material_index_attribute(edit: &Edit, mesh_id: u64) -> Result<bool> {
 fn attribute_array_is_typed(edit: &Edit, mesh_key: Key, old: u64) -> bool {
     edit.value(mesh_key)
         .ok()
-        .and_then(|value| value.block(old).copied())
+        .and_then(|value| value.local_block_meta(old))
         .is_some_and(|block| {
             block.sdna != 0
                 && edit
@@ -831,7 +831,7 @@ fn add_socket(
     Ok(key)
 }
 
-fn write_shader_tree(
+pub(super) fn write_shader_tree(
     edit: &mut Edit,
     material_id: u64,
     base_color: [f32; 4],
@@ -840,6 +840,7 @@ fn write_shader_tree(
 ) -> Result<Key> {
     let tree = edit.add(material_id, "bNodeTree", 1)?;
     edit.string(tree, "id.name", "NTShader Nodetree")?;
+    edit.int(tree, "id.flag", 1024)?;
     edit.int(tree, "id.us", 1)?;
     edit.string(tree, "idname", "ShaderNodeTree")?;
     edit.int(tree, "type", 0)?;
@@ -1120,6 +1121,30 @@ impl NativeEngine {
                 append_mesh_slot_edit(edit, object_id, material_id)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, material_id),
+            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+        })
+    }
+
+    /// Append an empty (unassigned) material slot, matching Blender's
+    /// `materials.append(None)`.
+    pub fn append_empty_material_slot(&mut self, handle: Handle) -> Result<()> {
+        let kind = self.kind(handle)?;
+        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        }
+        self.writable(handle)?;
+        if kind == Kind::Object
+            && let Some(mesh) = self.object_mesh_handle(handle)?
+        {
+            self.writable(mesh)?;
+        }
+        self.check_driven(handle, "material_slots")?;
+        let object_id = handle.old();
+        self.edit(|edit| match kind {
+            Kind::Mesh | Kind::Curves | Kind::Volume => {
+                append_mesh_slot_edit(edit, object_id, 0)
+            }
+            Kind::Object => append_object_slot_edit(edit, object_id, 0),
             _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
         })
     }
@@ -1493,6 +1518,9 @@ mod tests {
     fn enable_nodes_creates_one_embedded_shader_tree() -> Result<()> {
         let mut engine = factory()?;
         let material = engine.create(Kind::Material, "Shiny")?;
+        assert_eq!(engine.value(material)?.int("use_nodes"), 1);
+        assert!(engine.value(material)?.follow("nodetree").is_some());
+        engine.remove_node_tree(material)?;
         assert_eq!(engine.value(material)?.int("use_nodes"), 0);
         assert!(engine.value(material)?.follow("nodetree").is_none());
 

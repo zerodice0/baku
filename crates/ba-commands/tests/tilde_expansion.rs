@@ -147,7 +147,6 @@ fn param_schema<'a>(specs: &'a SpecRegistry, cmd: &str, dotted: &str) -> Option<
 #[test]
 fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(specs.all().len(), 58, "the 58-command registry");
     let found = path_params(&specs);
 
     for (cmd, param) in &found {

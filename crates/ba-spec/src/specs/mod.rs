@@ -59,6 +59,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "texture" => texture::specs(),
         "schema" => schema::specs(),
         "script" => script::specs(),
+        "snow" => vec![bake::snow_spec()],
         _ => return None,
     };
     candidates

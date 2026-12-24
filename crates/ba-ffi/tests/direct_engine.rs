@@ -2785,6 +2785,799 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 246 * std::mem::size_of::<usize>()
+        8 + 250 * std::mem::size_of::<usize>()
     );
+}
+
+#[test]
+fn dense_hair_curves_roundtrip_blend_and_bsg1_without_drop() {
+    // 100k strands x 12 points = 1.2M curve keys with per-strand UVs,
+    // per-strand float attribute, and per-point RGBA attribute.
+    let strands = 100_000usize;
+    let pts_per_strand = 12usize;
+    let points = strands * pts_per_strand;
+    let mut xyz = Vec::with_capacity(points * 3);
+    let mut radii = Vec::with_capacity(points);
+    let mut offsets = Vec::with_capacity(strands + 1);
+    let mut uvs = Vec::with_capacity(strands * 2);
+    let mut strand_id = Vec::with_capacity(strands);
+    let mut tint = Vec::with_capacity(points * 4);
+    for s in 0..strands {
+        offsets.push((s * pts_per_strand) as u32);
+        let x = (s % 500) as f32 * 0.002;
+        let y = (s / 500) as f32 * 0.002;
+        uvs.extend_from_slice(&[x.fract(), y.fract()]);
+        strand_id.push(s as f32 / strands as f32);
+        for p in 0..pts_per_strand {
+            xyz.extend_from_slice(&[x, y, p as f32 * 0.01]);
+            radii.push(0.001);
+            tint.extend_from_slice(&[0.5, 0.25, 0.1, 1.0]);
+        }
+    }
+    offsets.push(points as u32);
+
+    let mut engine = NativeEngine::new().expect("engine");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bsg_path = dir.path().join("dense.bsg");
+    let bin_path = dir.path().join("dense.bin");
+    let bsg_c = CString::new(bsg_path.to_str().unwrap()).unwrap();
+    let bin_c = CString::new(bin_path.to_str().unwrap()).unwrap();
+
+    let ((), edited) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let mat = BaMaterial {
+            rgb: [0.2, 0.1, 0.05],
+            metallic: 0.0,
+            roughness: 0.4,
+            emission: [0.0; 3],
+            strength: 0.0,
+            transmission: 0.0,
+            bump: 0.0,
+            noise_scale: 1.0,
+        };
+        let mut mat_id = 0u32;
+        ok(
+            ba_scene_material(scene, c"HairMat".as_ptr(), &mat, &mut mat_id),
+            "material",
+        );
+        let (mut attr_tint, mut attr_sid, mut em) = (0u32, 0u32, 0u32);
+        ok(
+            ba_shader_node_add(scene, mat_id, c"attribute".as_ptr(), &mut attr_tint),
+            "attr tint",
+        );
+        ok(
+            ba_shader_set_str(
+                scene,
+                mat_id,
+                attr_tint,
+                c"attribute".as_ptr(),
+                c"tint".as_ptr(),
+            ),
+            "set tint",
+        );
+        ok(
+            ba_shader_node_add(scene, mat_id, c"attribute".as_ptr(), &mut attr_sid),
+            "attr sid",
+        );
+        ok(
+            ba_shader_set_str(
+                scene,
+                mat_id,
+                attr_sid,
+                c"attribute".as_ptr(),
+                c"strand_id".as_ptr(),
+            ),
+            "set sid",
+        );
+        ok(
+            ba_shader_node_add(scene, mat_id, c"emission".as_ptr(), &mut em),
+            "emission",
+        );
+        ok(
+            ba_shader_link(scene, mat_id, attr_tint, c"Color".as_ptr(), em, c"Color".as_ptr()),
+            "link tint",
+        );
+        ok(
+            ba_shader_link(
+                scene,
+                mat_id,
+                attr_sid,
+                c"Fac".as_ptr(),
+                em,
+                c"Strength".as_ptr(),
+            ),
+            "link sid",
+        );
+        ok(
+            ba_shader_output(scene, mat_id, c"Surface".as_ptr(), em, c"Emission".as_ptr()),
+            "output",
+        );
+
+        let mut id = 0u32;
+        ok(
+            ba_scene_curves_uv(
+                scene,
+                c"DenseGroom".as_ptr(),
+                mat_id,
+                xyz.as_ptr(),
+                radii.as_ptr(),
+                points,
+                offsets.as_ptr(),
+                strands,
+                uvs.as_ptr(),
+                &mut id,
+            ),
+            "ba_scene_curves_uv",
+        );
+        ok(
+            ba_curves_set_attribute(
+                scene,
+                id,
+                c"strand_id".as_ptr(),
+                1,
+                1,
+                strand_id.as_ptr(),
+                strands,
+            ),
+            "strand_id",
+        );
+        ok(
+            ba_curves_set_attribute(scene, id, c"tint".as_ptr(), 0, 4, tint.as_ptr(), points),
+            "tint",
+        );
+        ok(
+            ba_scene_export_bsg1(scene, bsg_c.as_ptr(), bin_c.as_ptr(), 32, 32, 1),
+            "export bsg1",
+        );
+
+        // Negative checks: malformed payloads must return explicit errors.
+        let mut bad_id = 0u32;
+        let bad_xyz = [0.0f32, 0.0, f32::NAN, 0.0, 0.0, 1.0];
+        let good_r = [0.01f32, 0.01];
+        let bad_r = [-0.01f32, 0.01];
+        let good_off = [0u32, 2];
+        let bad_off = [0u32, 1];
+        assert_ne!(
+            ba_scene_curves(
+                scene,
+                c"BadNan".as_ptr(),
+                mat_id,
+                bad_xyz.as_ptr(),
+                good_r.as_ptr(),
+                2,
+                good_off.as_ptr(),
+                1,
+                &mut bad_id,
+            ),
+            BaStatus::Ok
+        );
+        assert_ne!(
+            ba_scene_curves(
+                scene,
+                c"BadRad".as_ptr(),
+                mat_id,
+                xyz.as_ptr(),
+                bad_r.as_ptr(),
+                2,
+                good_off.as_ptr(),
+                1,
+                &mut bad_id,
+            ),
+            BaStatus::Ok
+        );
+        assert_ne!(
+            ba_scene_curves(
+                scene,
+                c"BadOff".as_ptr(),
+                mat_id,
+                xyz.as_ptr(),
+                good_r.as_ptr(),
+                2,
+                bad_off.as_ptr(),
+                1,
+                &mut bad_id,
+            ),
+            BaStatus::Ok
+        );
+        assert_ne!(
+            ba_curves_set_attribute(scene, id, c"bad".as_ptr(), 0, 1, good_r.as_ptr(), 2),
+            BaStatus::Ok
+        );
+    });
+    assert!(edited);
+    assert!(std::fs::metadata(&bin_path).unwrap().len() > 100_000_000);
+
+    // Save and reload through .blend and verify zero dropped strands/attributes.
+    let saved = engine.exact_save().to_vec();
+    let reloaded = NativeEngine::from_bytes(&saved).expect("reload");
+    let snap = reloaded.snapshot();
+    let root = snap.root_record();
+    assert_eq!(ba_core::scene::ids(&snap, root.geometry).count(), 1);
+    let mut saw_hair01 = false;
+    let mut saw_hair03 = false;
+    for aid in ba_core::scene::ids(&snap, root.assets) {
+        let Some(bytes) = snap.asset(aid) else { continue };
+        if bytes.starts_with(b"BAHAIR01") {
+            assert_eq!(u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize, points);
+            assert_eq!(u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize, strands);
+            saw_hair01 = true;
+        } else if bytes.starts_with(b"BAHAIR03") {
+            assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize, points);
+            assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize, strands);
+            assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 2);
+            saw_hair03 = true;
+        }
+    }
+    assert!(saw_hair01, "missing BAHAIR01 after .blend reload");
+    assert!(saw_hair03, "missing BAHAIR03 after .blend reload");
+}
+
+fn make_scaling_grid(side: usize) -> (Vec<f32>, Vec<u32>) {
+    let stride = side + 1;
+    let mut xyz = Vec::with_capacity(stride * stride * 3);
+    for y in 0..stride {
+        for x in 0..stride {
+            xyz.push(x as f32 * 0.01);
+            xyz.push(y as f32 * 0.01);
+            xyz.push(((x * 3 + y * 5) % 7) as f32 * 0.001);
+        }
+    }
+    let mut indices = Vec::with_capacity(side * side * 6);
+    for y in 0..side {
+        for x in 0..side {
+            let i0 = (y * stride + x) as u32;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride as u32;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+        }
+    }
+    (xyz, indices)
+}
+
+fn write_test_png(path: &std::path::Path, width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for chunk in rgba.as_chunks_mut::<4>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let b = state.to_le_bytes();
+        chunk[0] = b[0];
+        chunk[1] = b[1];
+        chunk[2] = b[2];
+        chunk[3] = 255;
+    }
+    let mut encoded = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut encoded, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+    }
+    std::fs::write(path, &encoded).unwrap();
+    encoded
+}
+
+fn populate_character_batch(
+    scene: u64,
+    char_idx: usize,
+    mats_per_char: usize,
+    tex_path: &CString,
+    xyz: &[f32],
+    indices: &[u32],
+) -> f64 {
+    let vert_count = xyz.len() / 3;
+    let tri_count = indices.len() / 3;
+    let mut mesh_ids = [0u32; 2];
+    for (m, slot) in mesh_ids.iter_mut().enumerate() {
+        let name = CString::new(format!("RegChar{char_idx}_Mesh{m}")).unwrap();
+        unsafe {
+            ok(
+                ba_scene_add_mesh(
+                    scene,
+                    name.as_ptr(),
+                    xyz.as_ptr(),
+                    vert_count,
+                    indices.as_ptr(),
+                    tri_count,
+                    slot,
+                ),
+                "add_mesh",
+            );
+        }
+    }
+    let mut img_id = 0u32;
+    unsafe {
+        ok(
+            ba_image_load(
+                scene,
+                tex_path.as_ptr(),
+                c"sRGB".as_ptr(),
+                c"auto".as_ptr(),
+                &mut img_id,
+            ),
+            "image_load",
+        );
+    }
+
+    let t0 = std::time::Instant::now();
+    for m in 0..mats_per_char {
+        let name = CString::new(format!("RegChar{char_idx}_Mat{m}")).unwrap();
+        let pbr = BaPbr {
+            base_color: [0.5, 0.4, 0.3],
+            roughness: 0.4,
+            ior: 1.45,
+            ..Default::default()
+        };
+        let mut mat_id = 0u32;
+        unsafe {
+            ok(ba_scene_pbr(scene, name.as_ptr(), &pbr, &mut mat_id), "pbr");
+        }
+        ok(ba_scene_assign(scene, mesh_ids[m % 2], mat_id), "assign");
+        ok(
+            ba_material_set_float(scene, mat_id, BA_MAT_ROUGHNESS, 0.25 + m as f32 * 0.01),
+            "set roughness",
+        );
+        ok(
+            ba_material_set_color(scene, mat_id, BA_MAT_BASE_COLOR, 0.6, 0.5, 0.4, 1.0),
+            "set base color",
+        );
+        let (mut tc, mut map, mut img, mut noise, mut ramp, mut bump) = (0, 0, 0, 0, 0, 0);
+        unsafe {
+            ok(ba_shader_node_add(scene, mat_id, c"tex_coord".as_ptr(), &mut tc), "tc");
+            ok(ba_shader_node_add(scene, mat_id, c"mapping".as_ptr(), &mut map), "map");
+            ok(ba_shader_node_add(scene, mat_id, c"image_texture".as_ptr(), &mut img), "img");
+            ok(ba_shader_node_add(scene, mat_id, c"noise_texture".as_ptr(), &mut noise), "noise");
+            ok(ba_shader_node_add(scene, mat_id, c"color_ramp".as_ptr(), &mut ramp), "ramp");
+            ok(ba_shader_node_add(scene, mat_id, c"ShaderNodeBump".as_ptr(), &mut bump), "bump");
+            ok(ba_shader_set_image_id(scene, mat_id, img, img_id), "set img");
+            ok(ba_shader_set_float(scene, mat_id, noise, c"Scale".as_ptr(), 8.0 + m as f32), "scale");
+            ok(ba_shader_set_float(scene, mat_id, bump, c"Strength".as_ptr(), 0.2), "strength");
+            let scale = [2.0f32, 2.0, 1.0];
+            ok(ba_shader_set_vec(scene, mat_id, map, c"Scale".as_ptr(), scale.as_ptr()), "vec");
+            let pos = [0.0f32, 0.5, 1.0];
+            let rgba = [0.0f32, 0.0, 0.0, 1.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0];
+            ok(ba_shader_set_ramp(scene, mat_id, ramp, pos.as_ptr(), rgba.as_ptr(), 3), "ramp stops");
+            ok(ba_shader_link(scene, mat_id, tc, c"UV".as_ptr(), map, c"Vector".as_ptr()), "l1");
+            ok(ba_shader_link(scene, mat_id, map, c"Vector".as_ptr(), img, c"Vector".as_ptr()), "l2");
+            ok(ba_shader_link(scene, mat_id, map, c"Vector".as_ptr(), noise, c"Vector".as_ptr()), "l3");
+            ok(ba_shader_link(scene, mat_id, noise, c"Fac".as_ptr(), ramp, c"Fac".as_ptr()), "l4");
+            ok(ba_shader_link(scene, mat_id, ramp, c"Color".as_ptr(), bump, c"Height".as_ptr()), "l5");
+            ok(ba_shader_link(scene, mat_id, img, c"Color".as_ptr(), 1, c"Base Color".as_ptr()), "l6");
+            ok(ba_shader_link(scene, mat_id, bump, c"Normal".as_ptr(), 1, c"Normal".as_ptr()), "l7");
+        }
+    }
+    t0.elapsed().as_secs_f64() * 1000.0
+}
+
+#[test]
+fn direct_engine_material_edits_cow_rollback_roundtrip_and_linear_scaling() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let png_path = dir.path().join("tex.png");
+    let png_bytes = write_test_png(&png_path, 256, 256, 42);
+    let tex_c = CString::new(png_path.to_str().unwrap()).unwrap();
+    // 60x60 grid = 7,200 tris; 2 per character = 14,400 tris/char.
+    let (xyz, indices) = make_scaling_grid(60);
+
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+
+    // 1. Commit character 0 (creates a non-empty structural overlay).
+    let base_cp = engine.checkpoint();
+    let base_sha = Sha256::digest(engine.exact_save());
+    let mut mat_ms_per_char = Vec::new();
+    engine
+        .defer_edit_no_flush(|eng| {
+            with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                mat_ms_per_char.push(populate_character_batch(scene, 0, 8, &tex_c, &xyz, &indices));
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. Checkpoint over the non-empty overlay, perform structural adds/edits/deletes,
+    //    query user counts (populating users_cache), then roll back and verify SHA-256
+    //    byte-identical restoration and full COW isolation.
+    let mid_cp = engine.checkpoint();
+    let mid_bytes = engine.exact_save().to_vec();
+    let mid_sha = Sha256::digest(&mid_bytes);
+    assert_ne!(mid_sha, base_sha);
+    let mid_mat0 = engine.find(Kind::Material, "RegChar0_Mat0").unwrap();
+    let mid_mat_last = engine.find(Kind::Material, "RegChar0_Mat7").unwrap();
+    let mid_mat_last_users = engine.get_json(mid_mat_last, "users").unwrap();
+
+    let mut doomed_handle = None;
+    engine
+        .defer_edit_no_flush(|eng| {
+            with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                populate_character_batch(scene, 99, 4, &tex_c, &xyz, &indices);
+            });
+            doomed_handle = Some(eng.find(Kind::Material, "RegChar99_Mat0").unwrap());
+            // Also delete a previously added material (unlinked) and mutate an existing one.
+            eng.remove(mid_mat0).unwrap();
+            let _ = eng.get_json(mid_mat_last, "users").unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(engine.find(Kind::Material, "RegChar0_Mat0").is_err());
+    assert!(engine.find(Kind::Material, "RegChar99_Mat0").is_ok());
+
+    engine.restore(&mid_cp).unwrap();
+    assert_eq!(Sha256::digest(engine.exact_save()), mid_sha);
+    assert_eq!(engine.exact_save(), mid_bytes.as_slice());
+    assert!(engine.find(Kind::Material, "RegChar0_Mat0").is_ok());
+    assert!(engine.find(Kind::Material, "RegChar99_Mat0").is_err());
+    assert!(engine.value(doomed_handle.unwrap()).is_err());
+    assert_eq!(engine.get_json(mid_mat_last, "users").unwrap(), mid_mat_last_users);
+
+    // 3. Add 3 more characters (total N=4) and verify per-character material edit cost
+    //    does not blow up quadratically as the scene grows 4x.
+    engine
+        .defer_edit_no_flush(|eng| {
+            with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                for c in 1..4 {
+                    mat_ms_per_char.push(populate_character_batch(
+                        scene, c, 8, &tex_c, &xyz, &indices,
+                    ));
+                }
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred_eval().unwrap();
+    engine.flush_deferred().unwrap();
+
+    // Under O(N) total (O(1) per character), char 3 takes ~1x char 0; under the old
+    // O(N^2) bug, char 3 took ~4-10x+ char 0. Allow generous headroom for shared CI load.
+    let c0 = mat_ms_per_char[0].max(1.0);
+    let c3 = mat_ms_per_char[3];
+    assert!(
+        c3 < c0 * 3.5 + 150.0,
+        "material edit cost grew super-linearly across characters: {mat_ms_per_char:?}"
+    );
+
+    // 4. Verify serialized .blend block offsets match a fresh parse and reload cleanly.
+    let saved = engine.exact_save().to_vec();
+    let parsed = ba_blend::Blend::parse(&saved).expect("serialized blend must parse");
+    assert_eq!(engine.document().blocks(), parsed.blocks());
+    for mat in engine.items(Kind::Material) {
+        assert_eq!(engine.document().block(mat.old()), parsed.block(mat.old()));
+    }
+
+    let out_path = dir.path().join("roundtrip.blend");
+    std::fs::write(&out_path, &saved).unwrap();
+    let reloaded = NativeEngine::open(&out_path).expect("reload saved blend");
+    assert_eq!(reloaded.items(Kind::Object).len(), engine.items(Kind::Object).len());
+    assert_eq!(reloaded.items(Kind::Mesh).len(), engine.items(Kind::Mesh).len());
+    assert_eq!(reloaded.items(Kind::Material).len(), engine.items(Kind::Material).len());
+    assert_eq!(reloaded.items(Kind::Image).len(), engine.items(Kind::Image).len());
+
+    let rel_mat = reloaded.find(Kind::Material, "RegChar3_Mat7").unwrap();
+    let rel_tree = reloaded.node_tree(rel_mat).unwrap().expect("node tree");
+    assert!(reloaded.nodes(rel_tree).unwrap().len() >= 8);
+    assert!(reloaded.links(rel_tree).unwrap().len() >= 8);
+    assert_eq!(
+        reloaded.get_json(rel_mat, "users").unwrap(),
+        engine
+            .get_json(engine.find(Kind::Material, "RegChar3_Mat7").unwrap(), "users")
+            .unwrap()
+    );
+    let rel_img = reloaded.items(Kind::Image)[0];
+    assert_eq!(
+        reloaded.image_packed_bytes(rel_img).unwrap().as_deref(),
+        Some(png_bytes.as_slice())
+    );
+
+    // 5. Rolling all the way back to the initial checkpoint is also SHA-256 identical.
+    engine.restore(&base_cp).unwrap();
+    assert_eq!(Sha256::digest(engine.exact_save()), base_sha);
+}
+
+fn snow_test_config(last_frame: u32) -> BaSnowConfig {
+    BaSnowConfig {
+        cell: 0.04,
+        fps: 24.0,
+        min: [-0.5, -0.5, -0.1],
+        max: [0.5, 0.5, 0.6],
+        gravity: [0.0, 0.0, -9.81],
+        substeps: 2,
+        courant: 0.45,
+        rest_speed: 0.03,
+        rest_frames: 5,
+        measure_contact: 1,
+        last_frame,
+    }
+}
+
+fn register_test_snow(s: u64, ball: u32, ground: u32) {
+    let cfg = snow_test_config(6);
+    let mut packed = BaSnowMaterial::default();
+    ok(
+        unsafe { ba_snow_material(c"packed".as_ptr(), &mut packed) },
+        "snow material packed",
+    );
+    let mat = [packed];
+    let solids = [
+        BaSnowSolid {
+            kind: BA_SNOW_SOLID_PLANE,
+            p0: [0.0, 0.0, 0.0],
+            p1: [0.0, 0.0, 1.0],
+            friction: 0.6,
+            adhesion: 300.0,
+            ..Default::default()
+        },
+        BaSnowSolid {
+            id: ball,
+            kind: BA_SNOW_SOLID_MESH,
+            friction: 0.3,
+            adhesion: 0.0,
+            ..Default::default()
+        },
+    ];
+    let cover = BaSnowCover {
+        depth_m: 0.08,
+        min: [-0.4, -0.4],
+        max: [0.4, 0.4],
+        first_receiver: 0,
+        receiver_count: 1,
+        ..Default::default()
+    };
+    let receivers = [ground];
+    let look = BaSnowLook::default();
+    let mut out = 0u32;
+    ok(
+        unsafe {
+            ba_scene_snow(
+                s,
+                &cfg,
+                mat.as_ptr(),
+                1,
+                solids.as_ptr(),
+                solids.len(),
+                &cover,
+                1,
+                receivers.as_ptr(),
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &look,
+                std::ptr::null(),
+                &mut out,
+            )
+        },
+        "scene_snow",
+    );
+    assert_eq!(out, 0);
+}
+
+fn snow_test_engine() -> (NativeEngine, EngineOverlay) {
+    let mut engine = NativeEngine::new().unwrap();
+    create_mesh_object(&mut engine, "Ground", &plane_geometry());
+    let ball = create_mesh_object(&mut engine, "Ball", &cube_geometry());
+    engine.set_vec(ball, "scale", &[0.08, 0.08, 0.08]).unwrap();
+    let light_data = engine.create(Kind::Light, "SnowLight").unwrap();
+    let light_object = engine.create_object("SnowLight", Some(light_data)).unwrap();
+    engine
+        .set_vec(light_object, "location", &[2.0, -2.0, 4.0])
+        .unwrap();
+    engine
+        .set_json(light_data, "energy", serde_json::json!(800.0))
+        .unwrap();
+    let camera_data = engine.create(Kind::Camera, "SnowCamera").unwrap();
+    let camera_object = engine.create_object("SnowCamera", Some(camera_data)).unwrap();
+    engine
+        .set_vec(camera_object, "location", &[0.0, -2.0, 1.2])
+        .unwrap();
+    let scene = engine.active_scene().unwrap();
+    engine.set_ptr(scene, "camera", Some(camera_object)).unwrap();
+    engine.flush_deferred().unwrap();
+    (engine, EngineOverlay::default())
+}
+
+fn key_test_ball(s: u64, ball: u32) {
+    for frame in 0..=6u32 {
+        let z = 0.5 - 0.4 * (frame as f32 / 6.0);
+        ok(
+            ba_scene_pose(s, ball, 3, frame, 0.0, 0.0, z),
+            "key ball location",
+        );
+    }
+}
+
+fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::Snapshot {
+    assert!(descriptor.len() >= 128 && &descriptor[..4] == b"BSG1");
+    let count = u32::from_le_bytes(descriptor[24..28].try_into().unwrap()) as usize;
+    assert_eq!(descriptor.len(), 128 + count * 64);
+    let mut offset = 0usize;
+    let mut payloads = Vec::new();
+    for index in 0..count {
+        let row = &descriptor[128 + index * 64..128 + (index + 1) * 64];
+        let length = u64::from_le_bytes(row[48..56].try_into().unwrap()) as usize;
+        payloads.extend_from_slice(&arena[offset..offset + length]);
+        let padding = if length == 0 {
+            64
+        } else {
+            (64 - length % 64) % 64
+        };
+        offset += length + padding;
+    }
+    assert_eq!(offset, arena.len());
+    ba_scene_graph::Snapshot::read_payloads(
+        descriptor,
+        std::io::Cursor::new(&payloads),
+        payloads.len() as u64,
+    )
+    .unwrap()
+}
+
+fn export_scene_snapshot(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frame: u32,
+) -> ba_scene_graph::Snapshot {
+    let temp = tempfile::tempdir().unwrap();
+    let descriptor_path = temp.path().join("scene.bsg1");
+    let arena_path = temp.path().join("scene.arena");
+    let descriptor_c = CString::new(descriptor_path.to_str().unwrap()).unwrap();
+    let arena_c = CString::new(arena_path.to_str().unwrap()).unwrap();
+    let ((), _) = with_engine_scene_overlay(engine, overlay, |scene| {
+        ok(ba_scene_frame(scene, frame), "scene frame");
+        ok(
+            unsafe {
+                ba_scene_export_bsg1(scene, descriptor_c.as_ptr(), arena_c.as_ptr(), 64, 40, 1)
+            },
+            "scene_export_bsg1",
+        );
+    });
+    let descriptor = std::fs::read(descriptor_path).unwrap();
+    let arena = std::fs::read(arena_path).unwrap();
+    decode_exported_snapshot(&descriptor, &arena)
+}
+
+fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H) -> Option<String> {
+    let bytes = snapshot.bytes(hash)?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    std::str::from_utf8(bytes.get(8..8 + len)?).ok().map(str::to_owned)
+}
+
+fn snapshot_entity_named(
+    snapshot: &ba_scene_graph::Snapshot,
+    name: &str,
+) -> Option<ba_scene_graph::Entity> {
+    ba_core::scene::entities(snapshot)
+        .find(|entity| snapshot_string(snapshot, entity.name).as_deref() == Some(name))
+}
+
+fn snow_center_top(
+    snapshot: &ba_scene_graph::Snapshot,
+    entity: &ba_scene_graph::Entity,
+    radius: f32,
+) -> f32 {
+    let mesh = snapshot.mesh_view(entity.geometry).unwrap();
+    let mut top = f32::NEG_INFINITY;
+    for index in 0..mesh.positions.len() {
+        let p = mesh.position(index).unwrap();
+        if p[0].abs() <= radius && p[1].abs() <= radius {
+            top = top.max(p[2]);
+        }
+    }
+    assert!(top.is_finite(), "no snow surface near the ball path");
+    top
+}
+
+#[test]
+fn direct_engine_snow_snapshot_shows_keyed_print_and_motion() {
+    let (mut engine, mut overlay) = snow_test_engine();
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                ok(ba_camera_set_shutter(scene, 0.5), "camera shutter");
+                key_test_ball(scene, find_id(scene, "Ball"));
+                register_test_snow(scene, find_id(scene, "Ball"), find_id(scene, "Ground"));
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.snow_source_count(), 1);
+    let qa = engine_qa_summary_with_overlay(&engine, Some(&overlay));
+    assert_eq!(qa["snow_sources"], 1);
+
+    let frame0 = export_scene_snapshot(&mut engine, &mut overlay, 0);
+    let frame6 = export_scene_snapshot(&mut engine, &mut overlay, 6);
+    let entity = snapshot_entity_named(&frame6, "Snow.0.Surface")
+        .expect("snow surface missing from frame 6 snapshot");
+    let view = frame6.mesh_view(entity.geometry).unwrap();
+    assert!(!view.positions.is_empty());
+    assert!(view.normals.is_some(), "snow surface must carry normals");
+    assert_eq!(view.tri_material.len(), view.indices.len());
+    assert_ne!(view.record.deform, ba_scene_graph::NULL, "snow must carry velocity motion");
+    assert!(frame6.material(view.slots[0]).is_some(), "snow material missing");
+    assert!(
+        frame6.slabs().any(|slab| {
+            let bytes = slab.bytes();
+            bytes.starts_with(b"BAATTR02")
+                && bytes
+                    .windows(b".cycles.attr.snow_state".len())
+                    .any(|window| window == b".cycles.attr.snow_state")
+        }),
+        "snow_state attribute asset missing"
+    );
+    let surface0 = snapshot_entity_named(&frame0, "Snow.0.Surface").unwrap();
+    let top0 = snow_center_top(&frame0, &surface0, 0.06);
+    let top6 = snow_center_top(&frame6, &entity, 0.06);
+    assert!(
+        (top6 - top0).abs() > 0.01,
+        "keyed solid must leave a print in the snow surface: frame 0 top {top0}, frame 6 top {top6}"
+    );
+    let mut contact = [0.0f32; 6];
+    let ((), _) = with_engine_scene_overlay(&mut engine, &mut overlay, |scene| {
+        ok(
+            unsafe { ba_scene_snow_contact(scene, 0, 1, contact.as_mut_ptr()) },
+            "snow contact",
+        );
+    });
+    assert!(
+        contact.iter().any(|value| value.abs() > 1e-6),
+        "keyed solid must load the snow: {contact:?}"
+    );
+
+    let steps = overlay.total_snow_sim_steps();
+    assert!(steps > 0);
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                register_test_snow(scene, find_id(scene, "Ball"), find_id(scene, "Ground"));
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(overlay.snow_source_count(), 1);
+    assert_eq!(overlay.total_snow_sim_steps(), steps, "warm rerun reuses source");
+    let mut stats = BaSnowStats::default();
+    let ((), _) = with_engine_scene_overlay(&mut engine, &mut overlay, |scene| {
+        ok(unsafe { ba_scene_snow_stats(scene, 0, &mut stats) }, "snow stats");
+    });
+    assert_eq!(stats.frame, 6);
+    let _ = export_scene_snapshot(&mut engine, &mut overlay, 2);
+}
+
+#[test]
+fn direct_engine_snow_checkpoint_restore_removes_sources() {
+    let (mut engine, mut overlay) = snow_test_engine();
+    let before = engine.exact_save().to_vec();
+    let engine_checkpoint = engine.checkpoint();
+    let overlay_checkpoint = overlay.checkpoint();
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                key_test_ball(scene, find_id(scene, "Ball"));
+                register_test_snow(scene, find_id(scene, "Ball"), find_id(scene, "Ground"));
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.snow_source_count(), 1);
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 2);
+    assert!(snapshot_entity_named(&snapshot, "Snow.0.Surface").is_some());
+
+    overlay.restore(&overlay_checkpoint);
+    engine.restore(&engine_checkpoint).unwrap();
+    assert_eq!(overlay.snow_source_count(), 0);
+    assert_eq!(engine.exact_save(), before.as_slice());
+    let qa = engine_qa_summary_with_overlay(&engine, Some(&overlay));
+    assert_eq!(qa["snow_sources"], 0);
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 0);
+    assert!(snapshot_entity_named(&snapshot, "Snow.0.Surface").is_none());
 }
