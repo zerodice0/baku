@@ -67,7 +67,7 @@ use edit::{Edit, Key};
 pub use error::*;
 pub use reset::ResetSpec;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -94,16 +94,15 @@ fn empty_snapshot() -> Arc<Snapshot> {
     }))
 }
 
-/// Cached direct members of one collection: (link address, object address)
-/// and (link address, child collection address) in list order, plus O(1)
-/// indexes by object and link for edits and membership queries.
+/// Cached direct members of one collection. Object enumeration keeps list
+/// order, while link membership and removal do not move the remaining members.
 #[derive(Clone, Debug, Default)]
 pub(super) struct CollectionData {
     pub links: Vec<(u64, u64)>,
     pub children: Vec<(u64, u64)>,
-    pub objects: Vec<u64>,
-    object_set: HashSet<u64>,
-    by_object: HashMap<u64, Vec<u64>>,
+    pub objects: BTreeMap<usize, u64>,
+    next_object: usize,
+    by_object: HashMap<u64, (usize, Vec<u64>)>,
     link_pos: HashMap<u64, usize>,
 }
 
@@ -111,15 +110,18 @@ impl CollectionData {
     pub(super) fn object_links(&self, object: u64) -> &[u64] {
         self.by_object
             .get(&object)
-            .map_or(&[], |links| links.as_slice())
+            .map_or(&[], |(_, links)| links.as_slice())
     }
     fn add_link(&mut self, link: u64, object: u64) {
         self.link_pos.insert(link, self.links.len());
         self.links.push((link, object));
-        self.by_object.entry(object).or_default().push(link);
-        if self.object_set.insert(object) {
-            self.objects.push(object);
-        }
+        let (_, links) = self.by_object.entry(object).or_insert_with(|| {
+            let index = self.next_object;
+            self.next_object += 1;
+            self.objects.insert(index, object);
+            (index, Vec::new())
+        });
+        links.push(link);
     }
     fn remove_link(&mut self, link: u64, object: u64) {
         if let Some(pos) = self.link_pos.remove(&link) {
@@ -128,19 +130,11 @@ impl CollectionData {
                 self.link_pos.insert(moved_link, pos);
             }
         }
-        let mut empty = false;
-        if let Some(links) = self.by_object.get_mut(&object) {
+        if let Some((index, links)) = self.by_object.get_mut(&object) {
             links.retain(|old| *old != link);
-            empty = links.is_empty();
-        }
-        if empty {
-            self.by_object.remove(&object);
-            if self.object_set.remove(&object) {
-                if self.objects.last() == Some(&object) {
-                    self.objects.pop();
-                } else if let Some(pos) = self.objects.iter().position(|o| *o == object) {
-                    self.objects.remove(pos);
-                }
+            if links.is_empty() {
+                self.objects.remove(index);
+                self.by_object.remove(&object);
             }
         }
     }

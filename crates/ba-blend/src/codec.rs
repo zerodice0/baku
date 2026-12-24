@@ -2,6 +2,10 @@
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
 use im::{HashMap as CowMap, HashSet as CowSet, OrdMap, Vector};
+
+mod references;
+pub use references::PointerBlock;
+use references::References;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -552,6 +556,7 @@ pub struct Blend<'a> {
     dna: Arc<Dna>,
     names: Arc<NameIndex>,
     ids: Arc<IdIndex>,
+    references: OnceLock<References>,
     evaluation: crate::scene::InstanceMode,
     root_bound: Option<PathBuf>,
 }
@@ -587,6 +592,7 @@ impl<'a> Blend<'a> {
             dna: Arc::clone(&self.dna),
             names: Arc::clone(&self.names),
             ids: Arc::clone(&self.ids),
+            references: self.references.clone(),
             evaluation: self.evaluation,
             root_bound: self.root_bound.clone(),
         }
@@ -624,7 +630,8 @@ impl<'a> Blend<'a> {
             layout,
             dna: Arc::clone(&self.dna),
             names: Arc::clone(&self.names),
-            ids: Arc::clone(&self.ids),
+            ids: Arc::default(),
+            references: OnceLock::new(),
             evaluation: self.evaluation,
             root_bound: self.root_bound.clone(),
         })
@@ -670,6 +677,7 @@ impl<'a> Blend<'a> {
         if resolved.is_empty() {
             return Ok(next);
         }
+        next.references = OnceLock::new();
         let owner_at = |raw_start| {
             if raw_start & OVERLAY_START_BIT == 0 {
                 self.layout.owner_old(raw_start)
@@ -824,6 +832,10 @@ impl<'a> Blend<'a> {
         }
 
         // Infallible mutation phase.
+        if let Some(mut references) = self.references.take() {
+            references.edited(self, &delta);
+            self.references = OnceLock::from(references);
+        }
         let revision = next_revision();
         let revisions = &mut self.id_revisions;
         for old in &delta.deleted_ids {
@@ -1041,7 +1053,7 @@ impl<'a> Blend<'a> {
                 Cow::Owned(bytes),
                 Some(Arc::clone(&previous.dna)),
                 Some(Arc::clone(&previous.names)),
-                Some(Arc::clone(&previous.ids)),
+                None,
                 true,
                 blocks.len() + 8,
             );
@@ -1099,7 +1111,8 @@ impl<'a> Blend<'a> {
             }),
             dna: Arc::clone(&previous.dna),
             names: Arc::clone(&previous.names),
-            ids: Arc::clone(&previous.ids),
+            ids: Arc::default(),
+            references: OnceLock::new(),
             evaluation: previous.evaluation,
             root_bound: previous.root_bound.clone(),
         })
@@ -1231,6 +1244,7 @@ impl<'a> Blend<'a> {
             dna,
             names: names.unwrap_or_default(),
             ids: ids.unwrap_or_default(),
+            references: OnceLock::new(),
             evaluation: crate::scene::InstanceMode::Render,
             root_bound: None,
         })
@@ -1383,6 +1397,7 @@ impl<'a> Blend<'a> {
             self.layout = Arc::new(ml.layout);
             self.overlay = None;
             self.ids = Arc::default();
+            self.references = OnceLock::new();
             return;
         }
         let ov_arc = self.overlay.take().unwrap();
@@ -1653,6 +1668,10 @@ impl<'a> Blend<'a> {
     /// Visit a single owner's DATA in serialized order without building a
     /// file-wide layout. Raw blocks (including address zero) are preserved.
     pub fn owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, &[u8])> {
+        self.owned_data_blocks(owner).map(|block| (BlockMeta::from(block), self.payload_raw(block)))
+    }
+
+    fn owned_data_blocks(&self, owner: u64) -> impl Iterator<Item = &Block> {
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
         let live = !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner));
         let base = live
@@ -1668,7 +1687,7 @@ impl<'a> Blend<'a> {
                 ov.added.get(slot)?.as_ref().map(|entry| &entry.block)
             })
         });
-        base.chain(added).map(|block| (BlockMeta::from(block), self.payload_raw(block)))
+        base.chain(added)
     }
 
     /// Collect all live `DATA` block addresses owned by `owner` in O(|owned|).
@@ -1744,6 +1763,7 @@ impl<'a> Blend<'a> {
             self.names = Arc::default();
             self.ids = Arc::default();
         }
+        self.references = OnceLock::new();
         Ok(&mut self.bytes.make_mut()[range])
     }
     pub fn patch_f32(&mut self, old: u64, offset: usize, values: &[f32]) -> Result<()> {

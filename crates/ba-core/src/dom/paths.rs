@@ -2379,14 +2379,14 @@ impl NativeEngine {
         let value = self.value(h)?;
         let data = self.doc.collection_data(h.key, value);
         let mut out = Vec::with_capacity(data.objects.len());
-        for &object in &data.objects {
+        for &object in data.objects.values() {
             if object != 0 {
                 out.push(self.handle(Key::id(object))?);
             }
         }
         if let Some(pending) = self.transaction_pending_link
             && pending.collection.old == h.old()
-            && !data.objects.contains(&pending.object)
+            && data.object_links(pending.object).is_empty()
         {
             out.push(self.handle(Key::id(pending.object))?);
         }

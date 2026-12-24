@@ -91,20 +91,19 @@ struct SceneInfo {
 fn scene_infos(e: &Edit<'_>) -> Result<Vec<SceneInfo>> {
     let mut out = Vec::new();
     for value in e.file.ids("SC") {
-        let scene = Key::id(value.old());
-        let master_old = value.ptr("master_collection");
-        let master = (master_old != 0).then(|| Key::data(scene.owner, master_old));
-        let mut view_layers = Vec::new();
-        for layer in value.list("view_layers") {
-            view_layers.push(Key::data(scene.owner, layer.old()));
-        }
-        out.push(SceneInfo {
-            scene,
-            master,
-            view_layers,
-        });
+        out.push(scene_info(value));
     }
     Ok(out)
+}
+
+fn scene_info(value: ba_blend::Value<'_>) -> SceneInfo {
+    let scene = Key::id(value.old());
+    let master_old = value.ptr("master_collection");
+    SceneInfo {
+        scene,
+        master: (master_old != 0).then(|| Key::data(scene.owner, master_old)),
+        view_layers: value.list("view_layers").map(|layer| Key::data(scene.owner, layer.old())).collect(),
+    }
 }
 
 fn scene_view_layers(e: &Edit<'_>, scene: Key) -> Result<Vec<Key>> {
@@ -535,15 +534,12 @@ fn clear_view3d_object_links(e: &mut Edit<'_>, target: u64) -> Result<()> {
     let Some(view3d) = file.dna().find("View3D") else {
         return Ok(());
     };
-    let mut owner = 0;
-    for block in file.blocks() {
-        if block.code != *b"DATA" {
-            owner = block.old;
-        }
+    for reference in file.pointer_blocks(target) {
+        let block = reference.meta;
         if block.sdna != view3d || block.code != *b"DATA" {
             continue;
         }
-        let key = Key::data(owner, block.old);
+        let key = Key::data(reference.owner, block.old);
         let view = e.value(key)?;
         let camera = view.ptr("camera") == target;
         let center = view.ptr("ob_center") == target;
@@ -570,12 +566,12 @@ fn find_pointer_reference(
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
-    let mut owner = 0u64;
-    for block in file.blocks() {
+    for reference in file.pointer_blocks(target) {
+        let block = reference.meta;
+        let owner = reference.owner;
         let key = if block.code == *b"DATA" {
             Key::data(owner, block.old)
         } else {
-            owner = block.old;
             Key::id(block.old)
         };
         if owner == skip_owner || skip_entries.contains(&(owner, block.old)) {
@@ -590,7 +586,7 @@ fn find_pointer_reference(
         if structure.size == 0 || block.count == 0 {
             continue;
         }
-        let payload = e.bytes(key).unwrap_or_else(|_| file.payload(block));
+        let payload = e.bytes(key).unwrap_or_else(|_| file.pointer_block_payload(reference));
         for index in 0..block.count {
             let Some(start) = index.checked_mul(structure.size) else {
                 break;
@@ -1637,21 +1633,46 @@ impl NativeEngine {
                             }
                         }
                     }
-                    let collections = all_collection_keys(e)?;
-                    let mut links = Vec::new();
-                    for collection in collections {
-                        for link in collection_object_links(e, collection, old)? {
-                            links.push((collection, link));
+                    let link_sdna = e.file.dna().find("CollectionObject");
+                    let base_sdna = e.file.dna().find("Base");
+                    let mut seen_collections = HashSet::new();
+                    let mut seen_scenes = HashSet::new();
+                    let mut local_collections = Vec::new();
+                    let mut masters = Vec::new();
+                    let mut scenes = Vec::new();
+                    for hit in e.file.pointer_blocks(old).filter(|hit| hit.meta.code == *b"DATA") {
+                        if Some(hit.meta.sdna) == link_sdna
+                            && seen_collections.insert(hit.owner)
+                            && let Some(owner) = e.file.get(hit.owner)
+                        {
+                            let code = e.file.id_block_meta(hit.owner).map(|block| block.code);
+                            if code == Some(*b"GR\0\0") {
+                                local_collections.push(Key::id(hit.owner));
+                            } else if code == Some(*b"SC\0\0")
+                                && let master = owner.ptr("master_collection")
+                                && master != 0
+                            {
+                                masters.push(Key::data(hit.owner, master));
+                            }
+                        }
+                        if Some(hit.meta.sdna) == base_sdna
+                            && seen_scenes.insert(hit.owner)
+                            && let Some(owner) = e.file.get(hit.owner)
+                            && e.file.id_block_meta(hit.owner).is_some_and(|block| block.code == *b"SC\0\0")
+                        {
+                            scenes.push(scene_info(owner));
                         }
                     }
-                    for (collection, link) in links {
-                        e.unlink(collection, "gobject", link)?;
-                        e.delete(link)?;
-                        e.note_collection_link_removed(collection, link.old(), old);
-                        skip_entries.insert((link.owner, link.old));
+                    for collection in local_collections.into_iter().chain(masters) {
+                        for link in collection_object_links(e, collection, old)? {
+                            e.unlink(collection, "gobject", link)?;
+                            e.delete(link)?;
+                            e.note_collection_link_removed(collection, link.old(), old);
+                            skip_entries.insert((link.owner, link.old));
+                        }
                     }
                     let objects = HashSet::from([old]);
-                    for scene in scene_infos(e)? {
+                    for scene in scenes {
                         for base in remove_bases_from_scene(e, &scene, &objects)? {
                             skip_entries.insert((base.owner, base.old));
                         }
