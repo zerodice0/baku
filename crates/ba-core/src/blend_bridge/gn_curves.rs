@@ -263,17 +263,17 @@ pub(super) fn mesh_to_curve(
 }
 
 #[derive(Clone, Copy)]
-struct Sample {
-    a: usize,
-    b: usize,
-    t: f32,
+pub(super) struct Sample {
+    pub a: usize,
+    pub b: usize,
+    pub t: f32,
 }
 
 impl Sample {
-    fn point(i: usize) -> Self {
+    pub(super) fn point(i: usize) -> Self {
         Self { a: i, b: i, t: 0.0 }
     }
-    fn vector(self, values: &[[f32; 3]]) -> [f32; 3] {
+    pub(super) fn vector(self, values: &[[f32; 3]]) -> [f32; 3] {
         let Self { a, b, t } = self;
         Vec3::from_array(values[a])
             .lerp(Vec3::from_array(values[b]), t)
@@ -281,14 +281,14 @@ impl Sample {
     }
 }
 
-struct ArcLength {
-    distances: Vec<f32>,
+pub(super) struct ArcLength {
+    pub distances: Vec<f32>,
     range: Range<usize>,
     cyclic: bool,
 }
 
 impl ArcLength {
-    fn new(positions: &[[f32; 3]], range: Range<usize>, cyclic: bool) -> Self {
+    pub(super) fn new(positions: &[[f32; 3]], range: Range<usize>, cyclic: bool) -> Self {
         let mut distances = Vec::with_capacity(range.len() + usize::from(cyclic));
         distances.push(0.0);
         let mut total = 0.0;
@@ -305,10 +305,10 @@ impl ArcLength {
             cyclic,
         }
     }
-    fn length(&self) -> f32 {
+    pub(super) fn length(&self) -> f32 {
         self.distances.last().copied().unwrap_or(0.0)
     }
-    fn at(&self, d: f32) -> Sample {
+    pub(super) fn at(&self, d: f32) -> Sample {
         if d <= 0.0 || self.range.len() == 1 {
             return Sample::point(self.range.start);
         }
@@ -335,7 +335,7 @@ impl ArcLength {
 #[derive(Clone, Copy)]
 pub(super) enum Rebuild {
     Count(i32),
-    Length(f32),
+    Length { length: f32, keep_last: bool },
     Trim {
         start: f32,
         end: f32,
@@ -350,8 +350,7 @@ pub(super) enum Rebuild {
 
 pub(super) fn rebuild(
     geo: &Geo,
-    selected: Option<&[bool]>,
-    mode: Rebuild,
+    operation: impl Fn(usize) -> Option<Rebuild>,
     budget: &mut usize,
 ) -> Result<Geo> {
     let mut result = Geo {
@@ -366,16 +365,19 @@ pub(super) fn rebuild(
     let mut samples = Vec::new();
     for (i, (range, cyclic)) in splines(layout(geo)?).enumerate() {
         let mut out_cyclic = cyclic;
-        if selected.is_some_and(|s| !s[i]) {
-            charge(budget, range.len())?;
-            samples.extend(range.clone().map(Sample::point));
-        } else {
+        let first_sample = samples.len();
+        let mode = operation(i);
+        if let Some(mode) = mode {
             match mode {
-                Rebuild::Count(_) | Rebuild::Length(_) => {
+                Rebuild::Count(_) | Rebuild::Length { .. } => {
                     let arc = ArcLength::new(&geo.positions, range.clone(), cyclic);
                     let n = match mode {
                         Rebuild::Count(n) => n.max(1) as usize,
-                        Rebuild::Length(length) => (arc.length() / length.max(0.0001)) as usize + 1,
+                        Rebuild::Length { length, keep_last } => {
+                            if length <= 0.0 { 1 } else {
+                                ((arc.length() / length) as usize).saturating_add(1).max(if keep_last {2} else {1})
+                            }
+                        },
                         _ => unreachable!(),
                     };
                     charge(budget, n)?;
@@ -383,8 +385,7 @@ pub(super) fn rebuild(
                     samples.extend((0..n).map(|j| arc.at(j as f32 * delta)));
                 }
                 Rebuild::Trim { start, end, factor } => {
-                    ensure!(!cyclic, "unsupported trim of cyclic curve");
-                    let arc = ArcLength::new(&geo.positions, range.clone(), false);
+                    let arc = ArcLength::new(&geo.positions, range.clone(), cyclic);
                     let length = arc.length();
                     let map = |v: f32| {
                         if factor {
@@ -394,17 +395,21 @@ pub(super) fn rebuild(
                         }
                     };
                     let start = map(start);
-                    let end = map(end).max(start);
+                    let end = map(end);
+                    let wrap = cyclic && end < start && !(end == 0.0 && start == length);
                     charge(budget, range.len() + 2)?;
                     samples.push(arc.at(start));
-                    if end > start {
-                        samples.extend(
-                            arc.distances
-                                .iter()
-                                .enumerate()
-                                .filter(|&(_, &d)| d > start && d < end)
-                                .map(|(j, _)| Sample::point(range.start + j)),
-                        );
+                    if end > start || wrap {
+                        let points = &arc.distances[..range.len()];
+                        let after_start = points.partition_point(|&d| d <= start);
+                        let before_end = points.partition_point(|&d| d < end);
+                        let range_points = |from, to| (from..to).map(|j| Sample::point(range.start + j));
+                        if wrap {
+                            samples.extend(range_points(after_start, points.len()));
+                            samples.extend(range_points(usize::from(start == length), before_end));
+                        } else {
+                            samples.extend(range_points(after_start, before_end));
+                        }
                         samples.push(arc.at(end));
                     }
                     out_cyclic = false;
@@ -462,48 +467,39 @@ pub(super) fn rebuild(
                     }
                 }
             }
+        } else {
+            charge(budget, range.len())?;
+            samples.extend(range.map(Sample::point));
         }
-        if matches!(mode, Rebuild::Fillet { .. }) && selected.is_some_and(|s| !s[i]) {
-            result.positions.extend_from_slice(&geo.positions[range]);
+        if !matches!(mode, Some(Rebuild::Fillet { .. })) {
+            result.positions.extend(samples[first_sample..].iter().map(|s| s.vector(&geo.positions)));
         }
         curves.ends.push(samples.len());
         curves.cyclic.push(out_cyclic);
     }
-    if !matches!(mode, Rebuild::Fillet { .. }) {
-        result.positions = samples.iter().map(|s| s.vector(&geo.positions)).collect();
-    }
-    for a in &geo.attrs {
-        let data = match &a.data {
-            Data::Bool(v) => Data::Bool(
-                samples
-                    .iter()
-                    .map(|s| if s.t < 0.5 { v[s.a] } else { v[s.b] })
-                    .collect(),
-            ),
-            Data::Int(v) => Data::Int(
-                samples
-                    .iter()
-                    .map(|s| {
-                        (v[s.a] as f64 * (1.0 - f64::from(s.t)) + v[s.b] as f64 * f64::from(s.t))
-                            .round() as i32
-                    })
-                    .collect(),
-            ),
-            Data::Float(v) => Data::Float(
-                samples
-                    .iter()
-                    .map(|s| v[s.a] * (1.0 - s.t) + v[s.b] * s.t)
-                    .collect(),
-            ),
-            Data::Vector(v) => Data::Vector(samples.iter().map(|s| s.vector(v)).collect()),
-        };
-        result.set_attr(&a.name, Domain::Point, data, Storage::Array);
-    }
     result.curves = Some(curves);
+    for a in &geo.attrs {
+        if a.domain == Domain::Face {
+            result.attrs.push(a.clone());
+        } else {
+            result.set_attr(&a.name, Domain::Point, sample_data(&a.data, &samples), Storage::Array);
+        }
+    }
     Ok(result)
 }
 
-fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Vec3>) {
+pub(super) fn sample_data(data: &Data, samples: &[Sample]) -> Data {
+    match data {
+        Data::Bool(v) => Data::Bool(samples.iter().map(|s| v[if s.t < 0.5 { s.a } else { s.b }]).collect()),
+        Data::Int(v) => Data::Int(samples.iter().map(|s| {
+            (v[s.a] as f64 * (1.0 - f64::from(s.t)) + v[s.b] as f64 * f64::from(s.t)).round() as i32
+        }).collect()),
+        Data::Float(v) => Data::Float(samples.iter().map(|s| v[s.a] * (1.0 - s.t) + v[s.b] * s.t).collect()),
+        Data::Vector(v) => Data::Vector(samples.iter().map(|s| s.vector(v)).collect()),
+    }
+}
+
+pub(super) fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Vec3>) {
     let points: Vec<_> = positions.iter().copied().map(Vec3::from_array).collect();
     let tangents = if cyclic && points.len() >= 3 {
         (0..points.len())
@@ -523,20 +519,27 @@ fn frames(positions: &[[f32; 3]], cyclic: bool) -> (Vec<Vec3>, Vec<Vec3>) {
     (tangents, normals)
 }
 
-pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str) -> Result<Geo> {
-    let curves = geo.curves.take().context("expected curves")?;
+pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str, rotation: &str) -> Result<Geo> {
+    let curves = geo.curves.as_ref().context("expected curves")?;
+    let (mut tangents, mut normals) = (Vec::with_capacity(geo.positions.len()), Vec::with_capacity(geo.positions.len()));
+    for i in 0..curves.ends.len() {
+        let (t, n) = super::gn_curve_nodes::curve_frames(&geo, i);
+        tangents.extend(t.into_iter().map(|v| v.to_array()));
+        normals.extend(n.into_iter().map(|v| v.to_array()));
+    }
+    let angles = tangents.iter().zip(&normals).map(|(&t,&n)| {
+        let (t,n) = (Vec3::from_array(t),Vec3::from_array(n));
+        let basis = glam::Mat3::from_cols(n,t.cross(n).normalize_or_zero(),t);
+        let (x,y,z) = Quat::from_mat3(&basis).to_euler(glam::EulerRot::XYZEx);
+        [x,y,z]
+    }).collect();
+    let curves = geo.curves.take().unwrap();
     geo.attrs.retain(|a| {
         !matches!(
             a.name.as_str(),
-            "curve_type"
-                | "resolution"
-                | "knots_mode"
-                | "nurbs_order"
-                | "nurbs_weight"
-                | "handle_left"
-                | "handle_right"
-                | "handle_type_left"
-                | "handle_type_right"
+            "curve_type" | "resolution" | "knots_mode" | "nurbs_order" | "nurbs_weight"
+            | "handle_left" | "handle_right" | "handle_type_left" | "handle_type_right"
+            | "normal_mode" | "custom_normal" | "tilt"
         )
     });
     if geo.attrs.iter().any(|a| a.domain == Domain::Face) {
@@ -553,12 +556,6 @@ pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str) -> Result<Geo
             attr.domain = Domain::Point;
         }
     }
-    let (mut tangents, mut normals) = (Vec::new(), Vec::new());
-    for (range, cyclic) in splines(&curves) {
-        let (t, n) = frames(&geo.positions[range], cyclic);
-        tangents.extend(t.into_iter().map(|v| v.to_array()));
-        normals.extend(n.into_iter().map(|v| v.to_array()));
-    }
     geo.cloud = true;
     geo.set_attr(
         tangent,
@@ -567,7 +564,14 @@ pub(super) fn to_points(mut geo: Geo, tangent: &str, normal: &str) -> Result<Geo
         Storage::Array,
     );
     geo.set_attr(normal, Domain::Point, Data::Vector(normals), Storage::Array);
+    geo.set_attr(rotation, Domain::Point, Data::Vector(angles), Storage::Array);
     Ok(geo)
+}
+
+fn curve_internal(name: &str) -> bool {
+    matches!(name, "radius" | "tilt" | "curve_type" | "normal_mode" | "resolution" | "knots_mode"
+        | "nurbs_order" | "nurbs_weight" | "custom_normal" | "handle_left" | "handle_right"
+        | "handle_type_left" | "handle_type_right")
 }
 
 pub(super) fn sweep(
@@ -580,6 +584,14 @@ pub(super) fn sweep(
     let curves = layout(curve)?;
     let Some(profile) = profile else {
         let mut out = curve.clone();
+        out.attrs.retain_mut(|a| {
+            if curve_internal(&a.name) { return false; }
+            if a.domain == Domain::Face {
+                a.domain = Domain::Point;
+                a.data = curve.adapt(&a.data,Domain::Face,Domain::Point).expect("curve domain adapter");
+            }
+            true
+        });
         out.curves = None;
         for (range, cyclic) in splines(curves) {
             out.edges
@@ -600,12 +612,8 @@ pub(super) fn sweep(
     let (mut path_map, mut profile_map) = (Vec::new(), Vec::new());
     let mut sharp_caps = Vec::new();
     let mut sharp_rims = Vec::new();
-    for (path, closed) in splines(curves) {
-        let (tangents, normals) = frames(&curve.positions[path.clone()], closed);
-        let tilt = curve.attr("tilt").and_then(|a| match &a.data {
-            Data::Float(v) => Some(v.as_slice()),
-            _ => None,
-        });
+    for (path_index, (path, closed)) in splines(curves).enumerate() {
+        let (tangents, normals) = super::gn_curve_nodes::curve_frames(curve, path_index);
         let np = path.len();
         let segments = np.saturating_sub(usize::from(!closed));
         for (section, cyclic) in splines(profiles) {
@@ -620,10 +628,7 @@ pub(super) fn sweep(
             let v0 = out.positions.len();
             for (i, p) in path.clone().enumerate() {
                 let tangent = tangents[i];
-                let mut x = normals[i];
-                if let Some(tilt) = tilt {
-                    x = Quat::from_axis_angle(tangent, tilt[p]) * x;
-                }
+                let x = normals[i];
                 let y = tangent.cross(x).normalize_or_zero();
                 let origin = Vec3::from_array(curve.positions[p]);
                 for j in section.clone() {
@@ -691,15 +696,16 @@ pub(super) fn sweep(
     }
     for (source, map) in [(curve, &path_map), (profile, &profile_map)] {
         for a in &source.attrs {
-            if matches!(a.name.as_str(), "radius" | "tilt") || out.attr(&a.name).is_some() {
+            if curve_internal(&a.name) || out.attr(&a.name).is_some() {
                 continue;
             }
-            out.attrs.push(Attr {
-                name: a.name.clone(),
-                domain: Domain::Point,
-                data: a.data.gather(map),
-                storage: a.storage,
-            });
+            let (data, storage) = if a.domain == Domain::Point {
+                (a.data.gather(map), a.storage)
+            } else {
+                let (data, storage) = source.read_attr(a,Domain::Point)?;
+                (data.gather(map), storage)
+            };
+            out.attrs.push(Attr { name: a.name.clone(), domain: Domain::Point, data, storage });
         }
     }
     if !sharp_caps.is_empty() {

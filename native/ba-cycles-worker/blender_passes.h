@@ -39,6 +39,8 @@ class BlenderPasses final : public ccl::OutputDriver {
         if (it != objects.end()) {
           actor.node->set_pass_id(it->at(0).template get<int>());
           actor.node->set_lightgroup(ustring(it->at(1).template get<std::string>()));
+          if (it->size() > 2)
+            actor.node->set_asset_name(ustring(it->at(2).template get<std::string>()));
         }
       }
     };
@@ -51,8 +53,12 @@ class BlenderPasses final : public ccl::OutputDriver {
     const auto &materials = job.at("materials");
     for (auto &[id, graph] : sync.graphs) {
       const auto it = materials.find(hex(id));
-      if (it != materials.end() && graph.material.shader)
-        graph.material.shader->set_pass_id(it->get<int>());
+      if (it != materials.end() && graph.material.shader) {
+        const auto &meta = *it;
+        graph.material.shader->set_pass_id(meta.is_array() ? meta.at(0).get<int>() : meta.get<int>());
+        if (meta.is_array())
+          graph.material.shader->name = ustring(meta.at(1).get<std::string>());
+      }
     }
     const auto &requests = job.at("passes");
     require(requests.is_array() && !requests.empty() && requests.size() <= 128 &&
@@ -60,6 +66,8 @@ class BlenderPasses final : public ccl::OutputDriver {
     const auto count = size_t(width) * size_t(height);
     size_t total_components = 0;
     bool catcher = false;
+    CryptomatteType crypto = CRYPT_NONE;
+    int crypto_depth = 0;
     std::set<std::string> names;
     for (const auto &request : requests) {
       const auto &kind = request.at("kind");
@@ -80,6 +88,8 @@ class BlenderPasses final : public ccl::OutputDriver {
           {"transmission_color", PASS_TRANSMISSION_COLOR}, {"emission", PASS_EMISSION},
           {"environment", PASS_BACKGROUND}, {"ao", PASS_AO}, {"shadow_catcher", PASS_SHADOW_CATCHER},
           {"aov_color", PASS_AOV_COLOR}, {"aov_value", PASS_AOV_VALUE}, {"lightgroup", PASS_COMBINED},
+          {"crypto_object", PASS_CRYPTOMATTE}, {"crypto_material", PASS_CRYPTOMATTE},
+          {"crypto_asset", PASS_CRYPTOMATTE},
       };
       const auto kind = request.at("kind").get<std::string>();
       const auto found = types.find(kind);
@@ -92,7 +102,16 @@ class BlenderPasses final : public ccl::OutputDriver {
       require(!name.empty() && name.find('\0') == std::string::npos, "invalid Blender pass name");
       const bool custom = type == PASS_AOV_COLOR || type == PASS_AOV_VALUE;
       auto cy_name = name;
-      if (!custom && kind != "combined") {
+      if (type == PASS_CRYPTOMATTE) {
+        require(name.size() >= 2 && name[name.size() - 2] == '0' &&
+                    name.back() >= '0' && name.back() <= '7',
+                "invalid Cryptomatte pass rank");
+        const auto type_flag = kind == "crypto_object" ? CRYPT_OBJECT :
+            kind == "crypto_material" ? CRYPT_MATERIAL : CRYPT_ASSET;
+        crypto = CryptomatteType(crypto | type_flag);
+        crypto_depth = std::max(crypto_depth, int(name.back() - '0') + 1);
+        require(names.insert(cy_name).second, "duplicate Cryptomatte pass name");
+      } else if (!custom && kind != "combined") {
         cy_name = key;
         while (!names.insert(cy_name).second)
           cy_name += '_';
@@ -115,6 +134,8 @@ class BlenderPasses final : public ccl::OutputDriver {
         scene.integrator->set_motion_blur(false);
     }
     scene.film->set_use_approximate_shadow_catcher(!catcher);
+    scene.film->set_cryptomatte_passes(crypto);
+    scene.film->set_cryptomatte_depth(crypto_depth);
   }
 
   void write_render_tile(const Tile &tile) override

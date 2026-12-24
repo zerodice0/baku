@@ -434,16 +434,6 @@ impl NativeEngine {
         crate::compositor::scene_has_active_compositor(val)
     }
 
-    /// Extract the active scene's compositor node graph, or `None` when
-    /// compositing is disabled or no compositor tree is bound.
-    pub fn scene_compositor(&self) -> Option<crate::compositor::CompositorGraph> {
-        let scene = self.active_scene().ok()?;
-        let val = self.value(scene).ok()?;
-        let fp = self.file_path();
-        let path = (!fp.is_empty()).then(|| std::path::Path::new(fp.as_str()));
-        crate::compositor::extract_scene_compositor(self.document(), val, path)
-    }
-
     pub fn render_preview(
         &self,
         settings: preview_raster::Settings,
@@ -632,25 +622,35 @@ impl NativeEngine {
         let wants_group = passes.iter().any(|pass| pass.kind == "lightgroup");
         let wants_object_index = passes.iter().any(|pass| pass.kind == "object_index");
         let wants_material_index = passes.iter().any(|pass| pass.kind == "material_index");
+        let wants_asset = passes.iter().any(|pass| pass.kind == "crypto_asset");
+        let wants_material_name = passes.iter().any(|pass| pass.kind == "crypto_material");
         let mut objects = serde_json::Map::new();
-        if wants_group || wants_object_index {
+        if wants_group || wants_object_index || wants_asset {
             for object in self.document().ids("OB") {
                 let group = if wants_group {
                     object.follow("lightgroup").map_or("", |v| v.string("name"))
                 } else { "" };
                 let index = if wants_object_index { object.int("index") } else { 0 };
-                if index != 0 || !group.is_empty() {
+                if wants_asset {
+                    let mut root = object;
+                    for _ in 0..1024 {
+                        let Some(parent) = root.follow("parent") else { break; };
+                        root = parent;
+                    }
+                    objects.insert(object.id_name().to_owned(), json!([index, group, root.id_name()]));
+                } else if index != 0 || !group.is_empty() {
                     objects.insert(object.id_name().to_owned(), json!([index, group]));
                 }
             }
         }
         let mut materials = serde_json::Map::new();
-        if wants_material_index {
+        if wants_material_index || wants_material_name {
             for material in self.items(super::Kind::Material) {
-                let index = self.value(material)?.int("index");
-                if index != 0 && let Some(id) = self.material_frame_id(material)? {
-                    let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
-                    materials.insert(name, json!(index));
+                let value = self.value(material)?;
+                let index = if wants_material_index { value.int("index") } else { 0 };
+                if (index != 0 || wants_material_name) && let Some(id) = self.material_frame_id(material)? {
+                    let key: String = id.iter().map(|b| format!("{b:02x}")).collect();
+                    materials.insert(key, if wants_material_name { json!([index, value.id_name()]) } else { json!(index) });
                 }
             }
         }

@@ -1,6 +1,4 @@
-#[cfg(test)]
-use super::Edit;
-use super::{ Handle, ImagePixels, Key, NativeEngine, Result, ShimError, Value, rgba_len};
+use super::{Edit, Handle, ImagePixels, Key, NativeEngine, Result, ShimError, Value, rgba_len};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -228,7 +226,6 @@ pub(super) fn generated(v: Value<'_>) -> Result<ImagePixels> {
     Ok(pixels)
 }
 
-#[cfg(test)]
 pub(super) fn set_tile(
     e: &mut Edit<'_>,
     k: Key,

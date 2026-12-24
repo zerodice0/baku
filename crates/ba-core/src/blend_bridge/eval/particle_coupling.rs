@@ -1,8 +1,8 @@
 //! Frame barriers give mutually coupled systems a consistent previous state,
 //! independent of which system is requested first by the caller.
-use super::{Particle, Simulation, from_cache};
-use anyhow::{Result, ensure};
-use ba_blend::{Blend, Value};
+use super::{Particle, Simulation, cache_storage, from_cache};
+use anyhow::{Context, Result, ensure};
+use ba_blend::{Blend, Value, scene::Object};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Snapshot<'a> {
@@ -40,15 +40,13 @@ impl<'a> Target<'a> {
         Self::new(owner, file.get(owner)?.list("particlesystem").nth(i)?)
     }
     pub fn cache(self) -> Option<Value<'a>> {
-        self.system
-            .follow("pointcache")
-            .filter(|v| v.int("flag") & 1 != 0)
+        cache_storage(self.system).filter(|cache| super::cache_read::cache_is_authoritative(*cache))
     }
 }
 
 enum Source<'a> {
     Live(Simulation<'a>),
-    Cache(Target<'a>, Value<'a>),
+    Cache(Target<'a>, Value<'a>, Object),
 }
 pub(super) struct Timeline<'a> {
     root: u64,
@@ -88,13 +86,7 @@ impl<'a> Timeline<'a> {
                 "coupled particle systems exceed evaluation limit"
             );
             let source = if let Some(cache) = target.cache() {
-                if cache.int("flag") & ((1 << 6) | (1 << 9)) != 0 {
-                    root.notices.push(format!(
-                        "coupled system '{}' uses an external particle cache",
-                        target.system.string("name")
-                    ));
-                    continue;
-                }
+                let owner = root.file.object(target.owner).context("missing coupled emitter")?;
                 rows = rows.saturating_add(
                     usize::try_from(target.system.int("totpart"))
                         .unwrap_or(0)
@@ -103,7 +95,7 @@ impl<'a> Timeline<'a> {
                                 .unwrap_or(0),
                         ),
                 );
-                Source::Cache(target, cache)
+                Source::Cache(target, cache, owner)
             } else {
                 let file = root.file;
                 let peer = file
@@ -179,12 +171,15 @@ impl<'a> Timeline<'a> {
                         Source::Live(sim) => {
                             snapshot(&mut self.snapshots, key, sim.part, sim.rows())
                         }
-                        Source::Cache(target, cache) => {
+                        Source::Cache(target, cache, owner) => {
                             self.snapshots.insert(
                                 key,
                                 Snapshot {
                                     part: target.part,
-                                    rows: from_cache(target.system, target.part, *cache, previous)?,
+                                    rows: from_cache(
+                                        target.system, target.part, *cache, previous,
+                                        (owner, root.dir),
+                                    )?.context("missing authoritative coupled particle cache")?,
                                 },
                             );
                         }

@@ -1,6 +1,35 @@
 //! Scalar and RGB legacy textures shared by particle systems and texture forces.
 use ba_blend::{Value, hair::particle_birth::particle_turbulence};
 use glam::Vec3;
+use std::{borrow::Cow, io::Read, path::Path};
+
+const IMAGE_LIMIT: usize = 64 * 1024 * 1024;
+
+fn image_bytes<'a>(image: Value<'a>, dir: Option<&Path>) -> Option<Cow<'a, [u8]>> {
+    if let Some(packed) = image.list("packedfiles").next().and_then(|i| i.follow("packedfile"))
+        .or_else(|| image.follow("packedfile"))
+    {
+        let length = usize::try_from(packed.int("size")).ok()?;
+        if length > IMAGE_LIMIT { return None; }
+        return packed.data("data")?.get(..length).map(Cow::Borrowed);
+    }
+    if !crate::blend_bridge::eval::external_reads_allowed() { return None; }
+    let field = if image.field("filepath").is_some() { "filepath" } else { "name" };
+    let name = image.string(field).replace('\\', "/");
+    if name.is_empty() { return None; }
+    let relative = name.strip_prefix("//");
+    let path = Path::new(relative.unwrap_or(&name));
+    let base = if relative.is_some() || !path.is_absolute() { Some(dir?.canonicalize().ok()?) } else { None };
+    if relative.is_some() && path.is_absolute() { return None; }
+    let file = base.as_ref().map_or_else(|| path.to_path_buf(), |base| base.join(path)).canonicalize().ok()?;
+    if image.file().root_bound().or(base.as_deref()).is_some_and(|root| !file.starts_with(root)) { return None; }
+    let file = std::fs::File::open(file).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > IMAGE_LIMIT as u64 { return None; }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= IMAGE_LIMIT).then_some(Cow::Owned(bytes))
+}
 
 pub(super) struct Texture {
     kind: Kind,
@@ -44,7 +73,7 @@ impl ValueAt {
 }
 
 impl Texture {
-    pub(super) fn from_tex(tex: Value<'_>) -> Option<Self> {
+    pub(super) fn from_tex(tex: Value<'_>, dir: Option<&Path>) -> Option<Self> {
         let flags = tex.int("flag");
         if tex.ty() != "Tex" || flags & 1 != 0 || tex.int("use_nodes") != 0 {
             return None;
@@ -62,20 +91,10 @@ impl Texture {
                 basis: tex.int("noisebasis") as i32,
             },
             8 if matches!(tex.int("extend"), 1..=4) && flags & ((1 << 7) | (1 << 8)) == 0 => {
-                let im = tex.follow("ima")?;
-                let p = im
-                    .list("packedfiles")
-                    .next()
-                    .and_then(|i| i.follow("packedfile"))
-                    .or_else(|| im.follow("packedfile"))?;
-                let size = usize::try_from(p.int("size")).ok()?;
-                if size > 64 * 1024 * 1024 {
-                    return None;
-                }
-                let cursor = std::io::Cursor::new(p.data("data")?.get(..size)?);
+                let cursor = std::io::Cursor::new(image_bytes(tex.follow("ima")?, dir)?);
                 let mut r = image::ImageReader::new(cursor).with_guessed_format().ok()?;
                 let mut limits = image::Limits::default();
-                limits.max_alloc = Some(64 * 1024 * 1024);
+                limits.max_alloc = Some(IMAGE_LIMIT as u64);
                 limits.max_image_width = Some(8192);
                 limits.max_image_height = Some(8192);
                 r.limits(limits);

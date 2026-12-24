@@ -124,6 +124,7 @@ pub(super) fn roots(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<V
                 roots.push(Root {
                     element: usize::MAX,
                     weights: [0.; 4],
+                    corners: [u32::MAX; 4],
                     position,
                     normal: [0.; 3],
                     birth_index,

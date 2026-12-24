@@ -1,10 +1,10 @@
-//! Legacy HALO and LINE particle render proxies. This is triangle geometry
-//! for the same reason the scene graph's PointCloud lowers to spheres.
+//! Legacy particles use native Cycles point clouds for HALO and moving
+//! two-key curves for LINE.
 use super::particles::Particle;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use ba_blend::{Value, scene::Object};
-use ba_scene_graph::{Entity, Id, MaterialGraph, Mesh, Motion, Scene};
-use glam::{Mat4, Quat, Vec3};
+use ba_scene_graph::{Entity, Id, MaterialGraph, Motion, Scene, wire};
+use glam::{Mat4, Vec3};
 
 pub(super) fn affine(mat: Mat4) -> [f32; 12] {
     let cols = mat.to_cols_array_2d();
@@ -53,9 +53,28 @@ pub(super) fn set_motion(
     Ok(())
 }
 
-pub(super) fn render(
+pub(super) fn material(
     scene: &mut Scene,
     owner: &Object,
+    settings: Value<'_>,
+    key: &impl Fn(&[u8], u64) -> Id,
+) -> Id {
+    usize::try_from(settings.int("omat").saturating_sub(1)).ok()
+        .and_then(|i| owner.material_slots.get(i))
+        .map(|s| key(b"MA", s.material))
+        .filter(|m| scene.materials.contains_key(m))
+        .unwrap_or_else(|| {
+            let id = key(b"MA", 0);
+            scene.materials.entry(id).or_insert_with(|| MaterialGraph::principled([0.8; 3]));
+            id
+        })
+}
+
+pub(super) fn render(
+    file: &ba_blend::Blend<'_>,
+    scene: &mut Scene,
+    owner: &Object,
+    owner_id: Id,
     scope: Id,
     settings: Value<'_>,
     particles: &[Particle],
@@ -63,84 +82,82 @@ pub(super) fn render(
     key: &impl Fn(&[u8], u64) -> Id,
 ) -> Result<()> {
     let flags = settings.int("flag");
-    let visible = |p: &Particle| p.alive.visible(flags) && p.size > 0. && p.size.is_finite();
+    let visible = |p: &Particle| p.alive.visible(flags) && p.position.is_finite() && p.size > 0. && p.size.is_finite();
     if !particles.iter().any(visible) {
         return Ok(());
     }
-    let mesh_id = super::super::key(scope, b"particle-point", 0);
-    let material = usize::try_from(settings.int("omat").saturating_sub(1)).ok();
-    let material = material
-        .and_then(|i| owner.material_slots.get(i))
-        .map(|s| key(b"MA", s.material))
-        .filter(|m| scene.materials.contains_key(m))
-        .unwrap_or_else(|| {
-            let id = key(b"MA", 0);
-            scene
-                .materials
-                .entry(id)
-                .or_insert_with(|| MaterialGraph::principled([0.8; 3]));
-            id
-        });
-    let mut proto = Mesh::default();
-    proto.positions = vec![
-        [1., 0., 0.],
-        [-1., 0., 0.],
-        [0., 1., 0.],
-        [0., -1., 0.],
-        [0., 0., 1.],
-        [0., 0., -1.],
-    ];
-    proto.indices = vec![
-        [0, 2, 4],
-        [2, 1, 4],
-        [1, 3, 4],
-        [3, 0, 4],
-        [2, 0, 5],
-        [1, 2, 5],
-        [3, 1, 5],
-        [0, 3, 5],
-    ];
-    proto.slots = vec![material];
-    proto.tri_material = vec![0; 8];
-    proto.tri_flags = vec![0; 8];
-    scene.meshes.insert(mesh_id, proto);
-    let name = scene
-        .resources
-        .string(&format!("{} particles", owner.name))?;
-    let line = settings.int("ren_as") == 5;
-    let length = settings.floats::<2>("draw_line");
+    let material = material(scene, owner, settings, key);
+    if settings.int("ren_as") == 1 {
+        let count = particles.iter().filter(|p| visible(p)).count();
+        ensure!(count <= i32::MAX as usize, "particle point cloud exceeds Cycles limit");
+        super::charge(remaining, count)?;
+        let mut bytes = Vec::with_capacity(48 + count * 16);
+        bytes.extend_from_slice(b"BAPCLD01");
+        bytes.extend_from_slice(&owner_id);
+        bytes.extend_from_slice(&material);
+        let visibility = 0x80 | (super::super::visibility(owner) as u8 & 0x3f);
+        bytes.extend_from_slice(&[visibility, 1, 0, 0]); // Positions are in world space.
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        for p in particles.iter().filter(|p| visible(p)) {
+            for value in [p.position.x,p.position.y,p.position.z,p.size] {
+                bytes.extend_from_slice(&super::geometry::color_bytes(value));
+            }
+        }
+        let digest = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+        scene.assets.0.entry(digest[..16].try_into().unwrap()).or_insert(bytes);
+        return Ok(());
+    }
+    let carrier = super::super::key(scope, b"particle-line", 0);
+    let name = scene.resources.string(&format!("{} particles", owner.name))?;
+    let length = settings.field("draw_line").map_or([0.5; 2], |_| settings.floats::<2>("draw_line"));
     let timestep = settings.float("timetweak") * 0.04;
     let velocity_length = settings.int("draw") & (1 << 12) != 0;
-    let rays = super::super::visibility(owner);
-    for (i, p) in particles.iter().enumerate() {
-        if !visible(p) {
-            continue;
-        }
-        super::charge(remaining, 1)?;
-        let (scale, rotation, position) = if line && let Some(v) = p.velocity.try_normalize() {
-            let factor = if velocity_length {
-                p.velocity.length()
-            } else {
-                1.
-            };
-            let half = (length[0] + length[1]) * factor * 0.5;
-            (
-                Vec3::new(p.size * 0.1, p.size * 0.1, half.max(p.size * 0.1)),
-                Quat::from_rotation_arc(Vec3::Z, v),
-                p.position + v * ((length[1] - length[0]) * factor * 0.5),
-            )
-        } else {
-            (Vec3::splat(p.size), Quat::IDENTITY, p.position)
+    let radius_scale = settings.field("rad_scale").map_or(0.005, |v| v.float("").max(0.) * 0.5);
+    let shape = super::super::surface::hair_shape::shape(file);
+    let mesh = ba_blend::mesh::Mesh::default();
+    let source = [(usize::MAX, [0.; 4])];
+    let blurred = scene.render.shutter[0] < scene.render.shutter[1];
+    let owner_inverse = {
+        let t = scene.entities[&owner_id].transform;
+        Mat4::from_cols_array(&[
+            t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0.,
+            t[3], t[7], t[11], 1.,
+        ]).inverse()
+    };
+    let mut positions = Vec::new();
+    let mut radii = Vec::new();
+    let mut offsets = vec![0];
+    for p in particles.iter().filter(|p| visible(p)) {
+        let direction = if velocity_length { p.velocity } else {
+            p.velocity.try_normalize().unwrap_or(Vec3::Z)
         };
-        let mut entity = Entity::new(super::super::key(scope, b"point", i as u64));
-        entity.geometry = mesh_id;
-        entity.name = name;
-        entity.visibility = rays;
-        entity.transform = affine(Mat4::from_scale_rotation_translation(
-            scale, rotation, position,
-        ));
-        set_motion(scene, &mut entity, p.velocity, timestep)?;
-        scene.entities.insert(entity.id, entity);
+        let endpoints = [p.position - direction * length[0], p.position + direction * length[1]];
+        if !endpoints.iter().all(|p| p.is_finite()) { continue; }
+        let radius = (p.size * radius_scale).max(1e-4);
+        super::charge(remaining, 2)?;
+        if blurred && p.velocity.length_squared() != 0. {
+            let id = super::super::key(scope, b"particle-line-motion", p.index.into());
+            let mut actor = Entity::new(id);
+            actor.geometry = carrier;
+            actor.name = name;
+            actor.transform = affine(Mat4::IDENTITY);
+            set_motion(scene, &mut actor, p.velocity, timestep)?;
+            scene.entities.insert(id, actor);
+            scene.meshes.entry(carrier).or_default();
+            super::particle_hair::stage_curves_asset(
+                file, scene, id, material, owner, shape, &mesh, &mesh,
+                &endpoints.map(|p| p.to_array()), &[radius; 2], &[0, 2], &source, &[],
+            );
+        } else if owner_inverse.is_finite() {
+            positions.extend(endpoints.map(|p| owner_inverse.transform_point3(p).to_array()));
+            radii.extend([radius; 2]);
+            offsets.push(positions.len() as u32);
+        }
     }
+    let sources = vec![source[0]; offsets.len() - 1];
+    super::particle_hair::stage_curves_asset(
+        file, scene, owner_id, material, owner, shape, &mesh, &mesh, &positions, &radii, &offsets,
+        &sources, &[],
+    );
     Ok(())
 }

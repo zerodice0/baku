@@ -457,20 +457,13 @@ pub(super) fn fractal_distorted(
     ty: i32,
     normalize: bool,
 ) -> f32 {
-    let d = perlin_distortion(dim, position, distortion);
-    let mut p = position;
-    for i in 0..dim {
-        p[i] = position[i] + d[i];
-    }
-    perlin_select(
-        dim, p, detail, roughness, lacunarity, offset, gain, ty, normalize,
-    )
+    fractal_distorted_channels::<1>(dim, position, detail, roughness, lacunarity, offset, gain, distortion, ty, normalize)[0]
 }
 
-/// Evaluate Blender's 3-channel fractal noise (for `ShaderNodeTexNoise` Color output).
+/// Fractal noise channels share the distorted input; additional channels
+/// translate that input by Blender's seeded offsets.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(super) fn fractal_distorted_color(
+pub(super) fn fractal_distorted_channels<const N: usize>(
     dim: usize,
     position: [f32; 4],
     detail: f32,
@@ -481,22 +474,16 @@ pub(super) fn fractal_distorted_color(
     distortion: f32,
     ty: i32,
     normalize: bool,
-) -> [f32; 4] {
+) -> [f32; N] {
     let d = perlin_distortion(dim, position, distortion);
     let mut p = position;
-    for i in 0..dim {
-        p[i] = position[i] + d[i];
-    }
-    let r = perlin_select(dim, p, detail, roughness, lacunarity, offset, gain, ty, normalize);
-    let off_g = random_offset(1.0, 0, dim);
-    let off_b = random_offset(2.0, 0, dim);
-    let mut pg = p;
-    let mut pb = p;
-    for i in 0..dim {
-        pg[i] += off_g[i];
-        pb[i] += off_b[i];
-    }
-    let g = perlin_select(dim, pg, detail, roughness, lacunarity, offset, gain, ty, normalize);
-    let b = perlin_select(dim, pb, detail, roughness, lacunarity, offset, gain, ty, normalize);
-    [r, g, b, 1.0]
+    for i in 0..dim { p[i] += d[i]; }
+    std::array::from_fn(|channel| {
+        let mut q = p;
+        if channel != 0 {
+            let shift = random_offset(channel as f32, 0, dim);
+            for i in 0..dim { q[i] += shift[i]; }
+        }
+        perlin_select(dim, q, detail, roughness, lacunarity, offset, gain, ty, normalize)
+    })
 }

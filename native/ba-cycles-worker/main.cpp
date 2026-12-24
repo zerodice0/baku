@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "util/path.h"
 #include "blender_passes.h"
+#include "compositor_denoise.h"
 
 #include <OpenImageIO/sysutil.h>
 
@@ -331,10 +332,13 @@ int run(int argc, char **argv)
     [--bake-corners FILE]
   --lease-object HEX_ID --lease JSON
 ba-cycles-worker --serve stdio [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
+ba-cycles-worker --compositor-denoise
 ba-cycles-worker --dump-node-registry | --version [--features] | --features | --list-devices | -h | --help
 )";
     return 0;
   }
+  if (argc == 2 && arg1 == "--compositor-denoise")
+    return compositor_denoise();
   bool want_version = false, want_features = false, want_list_devices = false;
   bool metadata = argc > 1;
   for (int i = 1; i < argc && metadata; ++i) {
@@ -356,7 +360,11 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
-                   "external_lease,profile_v2,request_id,gpu_oidn,delta_arena\n";
+                   "external_lease,profile_v2,request_id,gpu_oidn,delta_arena,compositor_denoise"
+#ifdef WITH_OSL
+                   ",osl_runtime"
+#endif
+                   "\n";
     if (!want_list_devices)
       return 0;
     log_init(nullptr);
@@ -511,31 +519,28 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   // A lease supplies local-space positions. Keep transforms on the TLAS.
   scene_params.bvh_type = (live || leased) ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
   scene_params.use_texture_cache = false;
-  std::vector<uint8_t> pre_descriptor, pre_arena;
-  std::unique_ptr<Store> pre_store;
-  if (!live) {
-    pre_descriptor = load(options.at("--scene"));
-    pre_arena = load(options.at("--arena"));
-    pre_store = std::make_unique<Store>(pre_descriptor, pre_arena);
-    if (pre_store->has_osl_asset()) {
+  std::cerr << "device=" << params.device.description << " id=" << params.device.id << '\n';
+  if (live)
+    return serve(params, scene_params, scratch.path, denoise);
+  auto pre_descriptor = load(options.at("--scene"));
+  auto pre_arena = load(options.at("--arena"));
+  auto pre_store = std::make_unique<Store>(pre_descriptor, pre_arena);
+  if (pre_store->has_osl_asset()) {
 #ifdef WITH_OSL
-      scene_params.shadingsystem = SHADINGSYSTEM_OSL;
+    require(params.device.type == DEVICE_CPU || params.device.type == DEVICE_OPTIX,
+            "OSL ShaderNodeScript requires a CPU or OptiX device");
+    scene_params.shadingsystem = SHADINGSYSTEM_OSL;
 #else
-      throw std::runtime_error("OSL ShaderNodeScript requires ba-cycles-worker built with WITH_CYCLES_OSL");
+    throw std::runtime_error("OSL ShaderNodeScript requires ba-cycles-worker built with WITH_CYCLES_OSL");
 #endif
-    }
   }
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles device initialization failed");
   checkpoint("session");
-  std::cerr << "device=" << params.device.description << " id=" << params.device.id << '\n';
-
-  if (live)
-    return serve(session, params, scratch.path, denoise);
   Settings settings;
   Sync sync;
   {
-    Store &store = *pre_store;
+    auto &store = *pre_store;
     settings = populate(*session.scene, store, scratch.path, sync);
     check_gpu_work(gpu_work_states(*session.device), settings.width, settings.height,
                    settings.samples);

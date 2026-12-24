@@ -5101,9 +5101,9 @@ mod cases {
                 let pick_draw = if rand_pick { RAND_GR } else { 0 };
                 let seed = next();
                 let mut native_rng =
-                    particle_geometry::Rng::new_srandom(31415926u32.wrapping_add(seed));
+                    ba_blend::hair::particle_birth::Rng::from_random(31415926u32.wrapping_add(seed));
                 let mut mirror_rng =
-                    particle_geometry::Rng::new_srandom(31415926u32.wrapping_add(seed));
+                    ba_blend::hair::particle_birth::Rng::from_random(31415926u32.wrapping_add(seed));
                 for index in 0..8usize {
                     let got_pick =
                         particle_geometry::member_pick(pick_draw, index, len, &mut native_rng);
@@ -5127,18 +5127,8 @@ mod cases {
             Ok(())
         }
 
-        fn model_faces(
-            cage: &Cage,
-            totpart: usize,
-            from: i64,
-            flag: i64,
-            seed: i64,
-            virtual_parents: bool,
-        ) -> Option<Vec<usize>> {
+        fn model_weights(cage: &Cage, totpart: usize, flag: i64) -> Option<Vec<f32>> {
             let count = cage.face_count();
-            if count == 0 || totpart == 0 || !matches!(from, 1 | 2) {
-                return None;
-            }
             let mut weight = vec![0f32; count];
             if flag & EDISTR != 0 {
                 let mut total = 0f32;
@@ -5162,6 +5152,10 @@ mod cases {
             } else {
                 weight.fill(1. / count.min(totpart) as f32);
             }
+            Some(weight)
+        }
+
+        fn model_faces(weight: &[f32], totpart: usize, flag: i64, seed: u32) -> Option<Vec<usize>> {
             let sum_total: f32 = weight.iter().copied().filter(|&w| w > 0.).sum();
             let mut accum = 0f32;
             let mut positive = Vec::new();
@@ -5172,11 +5166,11 @@ mod cases {
                 }
             }
             let mut rng =
-                particle_geometry::Rng::new_srandom(31415926u32.wrapping_add(seed as u32));
+                ba_blend::hair::particle_birth::Rng::from_random(31415926u32.wrapping_add(seed));
             let mut element = Vec::with_capacity(totpart);
             if flag & TRAND != 0 {
                 for _ in 0..totpart {
-                    let pos = rng.float() * positive.last()?.1;
+                    let pos = rng.get_float() * positive.last()?.1;
                     let face = positive
                         .iter()
                         .find(|&&(_, end)| end >= pos)
@@ -5203,9 +5197,6 @@ mod cases {
                     element.push(face);
                     pos += step;
                 }
-            }
-            if !virtual_parents {
-                element.sort_unstable();
             }
             Some(element)
         }
@@ -5279,7 +5270,6 @@ mod cases {
                 let faces = 1 + (next() as usize % 24);
                 let cage = sample_cage(&mut next, faces);
                 let totpart = 1 + next() as usize % 400;
-                let from = if next().is_multiple_of(3) { 2 } else { 1 };
                 let mut flag = 0;
                 if next().is_multiple_of(2) {
                     flag |= TRAND;
@@ -5287,17 +5277,12 @@ mod cases {
                 if next().is_multiple_of(2) {
                     flag |= EDISTR;
                 }
-                let seed = next() as i64;
-                let virtual_parents = next().is_multiple_of(4);
-                let got = particle_geometry::distribution_faces_core(
-                    &cage,
-                    totpart,
-                    from,
-                    flag,
-                    seed,
-                    virtual_parents,
+                let seed = next();
+                let weights = model_weights(&cage, totpart, flag).context("generated cage weights")?;
+                let want = model_faces(&weights, totpart, flag, seed);
+                let got = ba_blend::hair::particle_birth::distribute(
+                    weights, totpart, flag & TRAND != 0, seed, None,
                 );
-                let want = model_faces(&cage, totpart, from, flag, seed, virtual_parents);
                 ensure!(
                     got == want,
                     "trial {trial}: face distribution differs: got {got:?} want {want:?}"

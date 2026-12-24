@@ -17,8 +17,14 @@ pub(super) enum Output {
 pub(super) fn operation(
     node: Record<'_>,
     output: &str,
+    scene: Record<'_>,
 ) -> Result<(Output, Vec<Arg>), CommandError> {
+    let legacy = node.follow("storage").filter(|s| s.ty() == "NodeGlare");
+    let legacy_float = |field, default| legacy.and_then(|s| s.field(field)).map_or(default, |v| v.float(""));
+    let legacy_int = |field, default| legacy.and_then(|s| s.field(field)).map_or(default, |v| v.int(""));
+    let old_mix = legacy_float("mix", 0.);
     let out = match output {
+        "Image" if old_mix > 0.5 && !node.list("outputs").any(|s| s.string("identifier") == "Glare") => Output::Glare,
         "Image" => Output::Image,
         "Glare" => Output::Glare,
         "Highlights" => Output::Highlights,
@@ -26,25 +32,36 @@ pub(super) fn operation(
     };
     let f = Arg::float;
     let m = Arg::menu;
+    let mode = legacy_int("type", 2);
+    let size = legacy.and_then(|s| s.field("size")).map_or(0.5, |v| {
+        let size = v.int("").clamp(1, 9) as i32;
+        if mode == 4 { 2f32.powi(size - 9) }
+        else {
+            let dim = scene.int("r.xsch").max(scene.int("r.ysch")) as f32;
+            let dim = dim * scene.int("r.size").max(1) as f32 / 100.;
+            (((1 << size) + 1) as f32 / dim.max(1.)).min(1.)
+        }
+    });
     Ok((
         out,
         vec![
             Arg::color("Image", WHITE),
-            m("Type", 2),
-            m("Quality", 1),
-            f("Highlights Threshold|Threshold", 1.),
+            m("Type", mode as i32),
+            m("Quality", legacy_int("quality", 1) as i32),
+            f("Highlights Threshold|Threshold", legacy_float("threshold", 1.)),
             f("Highlights Smoothness|Smoothness", 0.1),
             f("Clamp Highlights", 0.),
             f("Maximum Highlights", 10.),
-            f("Strength", 1.),
+            f("Strength", 1. - (-old_mix).clamp(0., 1.)),
             f("Saturation", 1.),
             Arg::color("Tint", WHITE),
-            f("Size", 0.5),
-            f("Streaks", 4.),
-            f("Streaks Angle", 0.),
-            f("Iterations", 3.),
-            f("Fade", 0.9),
-            f("Color Modulation", 0.25),
+            f("Size", size),
+            f("Streaks", legacy_int("streaks", 4) as f32),
+            f("Streaks Angle", legacy_float("angle_ofs", 0.)),
+            f("Iterations", legacy_int("iter", 3) as f32),
+            f("Fade", legacy_float("fade", 0.9)),
+            f("Color Modulation", legacy_float("colmod", 0.25)),
+            f("Diagonal Star", legacy_int("star_45", 0) as f32),
         ],
     ))
 }
@@ -111,6 +128,10 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
     let color_mod = || -> Result<f32, String> { Ok(f(15, "Color Modulation")?.clamp(0., 1.)) };
     let get_size = || -> Result<f32, String> { Ok(f(10, "Size")?.clamp(0., 1.)) };
     let (blurred, norm) = match mode {
+        0 => (
+            simple_star(small, &highlights, iterations()?, f(14, "Fade")?.clamp(0.75, 1.), f(16, "Diagonal Star")? != 0.),
+            1.,
+        ),
         1 => (fog(small, &highlights, get_size()?)?, 1.),
         2 => (
             streaks(
@@ -131,7 +152,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
         4 => bloom(small, highlights, get_size()?),
         _ => {
             return Err(
-                "unsupported Glare Type (expected Fog Glow, Streaks, Ghosts or Bloom)".into(),
+                "unsupported Glare Type (expected Simple Star, Fog Glow, Streaks, Ghosts or Bloom)".into(),
             );
         }
     };
@@ -155,6 +176,54 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
             p
         }),
     ))
+}
+
+fn simple_star(shape: Shape, input: &[Pixel], iterations: usize, fade: f32, diagonal: bool) -> Vec<Pixel> {
+    let mut output = vec![[0., 0., 0., 1.]; shape.len()];
+    let mut line = Vec::with_capacity(shape.w.max(shape.h));
+    let (w, h) = (shape.w as isize, shape.h as isize);
+    let inside = |x, y| (0..w).contains(&x) && (0..h).contains(&y);
+    for (dx, dy) in if diagonal { [(1, -1), (-1, -1)] } else { [(1, 0), (0, -1)] } {
+        let mut filter = |x0, y0| {
+            let (mut x, mut y) = (x0, y0);
+            line.clear();
+            while inside(x, y) {
+                line.push(input[y as usize * shape.w + x as usize]);
+                x += dx;
+                y += dy;
+            }
+            let len = line.len();
+            for d in 1..iterations {
+                let mut step = |i: usize| {
+                    let prev = i.checked_sub(d).map_or([0.; 4], |j| line[j]);
+                    let next = line.get(i + d).copied().unwrap_or([0.; 4]);
+                    for c in 0..3 {
+                        line[i][c] = lerp(line[i][c], (prev[c] + next[c]) * 0.5, fade);
+                    }
+                };
+                for i in 0..len { step(i); }
+                for i in (0..len).rev() { step(i); }
+            }
+            for (j, color) in line.iter().enumerate() {
+                let x = x0 + j as isize * dx;
+                let y = y0 + j as isize * dy;
+                let p = &mut output[y as usize * shape.w + x as usize];
+                for c in 0..3 { p[c] += color[c]; }
+            }
+        };
+        if dx != 0 {
+            let start_x = if dx > 0 { 0 } else { w - 1 };
+            for y in 0..h { filter(start_x, y); }
+        }
+        if dy != 0 {
+            for x in 0..w {
+                if dx == 0 || (0..w).contains(&(x - dx)) {
+                    filter(x, h - 1);
+                }
+            }
+        }
+    }
+    output
 }
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {

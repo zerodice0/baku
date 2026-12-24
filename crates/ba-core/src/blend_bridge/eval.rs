@@ -29,11 +29,6 @@ mod deform;
 mod displace_image;
 #[path = "even_shell.rs"]
 mod even_shell;
-#[cfg(test)]
-#[path = "gn_reference.rs"]
-mod gn_reference;
-#[cfg(test)]
-use super::shapes;
 #[path = "gn_blur.rs"]
 pub(super) mod gn_blur;
 #[path = "gn_distribute.rs"]
@@ -2561,6 +2556,10 @@ fn run_stack<'a>(
                 (carried.is_some() || ordered) && last_bevel.is_none_or(|bevel| bevel < index);
             let input = match carried {
                 Some(geo) => nodes_mesh::Input::Geo(Box::new(geo)),
+                None if current.is_none() && object.object_type==27 => {
+                    let data = file.get(object.data).context("missing native Curves data")?;
+                    nodes_mesh::Input::Geo(Box::new(nodes_mesh::gn_surface_curves::read_controls(data,remaining)?))
+                }
                 None => nodes_mesh::Input::Mesh(mesh, current.as_ref().map(|_| source)),
             };
             // The attribute-carrying interpreter follows Blender's element
@@ -2571,7 +2570,7 @@ fn run_stack<'a>(
                     nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
             {
                 match result.and_then(|geo| {
-                    nodes_mesh::lower(file, &geo, object, mesh).map(|mesh| (mesh, geo))
+                    nodes_mesh::lower(file, &geo, object, mesh, matches!(end, StackEnd::Render), remaining).map(|mesh| (mesh, geo))
                 }) {
                     Ok((generated, geo)) => {
                         current = Some(generated);
@@ -2920,6 +2919,17 @@ fn run_stack<'a>(
             evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
         };
         return Ok(StackResult::Mesh(mesh));
+    }
+    if let Some(geo) = carry.as_ref()
+        && nodes.active.borrow().is_empty()
+    {
+        let outputs = nodes_mesh::gn_volume_codec::render_outputs(geo,remaining)?;
+        if !outputs.is_empty() { nodes.volume_outputs.borrow_mut().insert(object.old,outputs); }
+        if nodes_mesh::gn_surface_curves::has_curves(geo) {
+            let (proxy,hair) = nodes_mesh::gn_surface_curves::render_output(geo,source,remaining)?;
+            if let Some(hair) = hair { nodes.curve_outputs.borrow_mut().insert(object.old,hair); }
+            current = Some(proxy);
+        }
     }
     if stack.is_empty()
         && let Some(mesh) = current
@@ -3300,8 +3310,8 @@ mod tests {
         let cube = engine.find(Kind::Object, "Cube")?;
         let tree = engine.create_node_group("Unsupported graph", "GeometryNodeTree")?;
         engine.tree_interface_new_socket(tree, "Geometry", "OUTPUT", "NodeSocketGeometry", "")?;
-        let unknown = engine.create_node(tree, "GeometryNodeVolumeToMesh", "Volume to Mesh")?;
-        let geometry = engine.create_output_socket(unknown, "NodeSocketGeometry", "Mesh", "Mesh")?;
+        let unknown = engine.create_node(tree, "GeometryNodeImportOBJ", "Import OBJ")?;
+        let geometry = engine.create_output_socket(unknown, "NodeSocketGeometry", "Instances", "Instances")?;
         let output = engine.create_node(tree, "NodeGroupOutput", "Group Output")?;
         let target = engine.create_input_socket(output, "NodeSocketGeometry", "Geometry", "Geometry")?;
         engine.create_link(tree, unknown, geometry, output, target)?;
@@ -3310,7 +3320,7 @@ mod tests {
         engine.depsgraph_update()?;
 
         assert!(engine.warnings().iter().any(|warning| {
-            warning.contains("'Nodes' (NODES)") && warning.contains("unsupported node GeometryNodeVolumeToMesh")
+            warning.contains("'Nodes' (NODES)") && warning.contains("unsupported node GeometryNodeImportOBJ")
         }), "{:?}", engine.warnings());
         Ok(())
     }

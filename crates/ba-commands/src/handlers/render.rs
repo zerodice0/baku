@@ -14,7 +14,8 @@
 //!   pipeline compression of the private staging files with subsequent frames.
 
 mod bloom;
-mod compositor;
+pub mod compositor;
+mod compositor_io;
 mod denoise;
 mod isolate;
 pub mod metal_watchdog;
@@ -260,12 +261,18 @@ fn ensure_render_device(eng: &NativeEngine, engine: Option<&str>) -> Result<(), 
     Ok(())
 }
 
+/// Whether this process is a daemon session that must never open the GPU. Outside a
+/// daemon, Workbench and EEVEE render in process without one.
+fn daemon_gpu_free(eng: &NativeEngine) -> bool {
+    !eng.gpu_enabled() && super::gpu::has_daemon_session()
+}
+
 fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandError> {
     let effective = engine
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
-    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    let daemon_gpu_free = daemon_gpu_free(eng);
     if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
@@ -3410,8 +3417,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     // explicit engine/preset requests on the normal device admission path.
     let canonical_req =
         requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
-    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
-    let fallback = (!daemon_gpu_free && canonical_req == Some("BLENDER_EEVEE"))
+    let fallback = (!daemon_gpu_free(eng) && canonical_req == Some("BLENDER_EEVEE"))
         || (canonical_req.is_none()
             && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE"));
     let engine = if fallback {
@@ -7164,7 +7170,7 @@ fn dispatch_render(
     let explicit_cpu = requested.eq_ignore_ascii_case("CPU");
     let auto = requested.eq_ignore_ascii_case("AUTO");
     let replica = !file_sheet && render_executor::enabled();
-    let mut fallback = if !replica && scene_fallback && auto && !ctx.engine.gpu_enabled() {
+    let mut fallback = if !replica && scene_fallback && auto && daemon_gpu_free(ctx.engine) {
         Some("GPU rendering is disabled in this session".to_owned())
     } else {
         None
@@ -8800,6 +8806,47 @@ mod tests {
             .unwrap();
         assert_eq!(img_out["cols"], 2);
         assert!(img_sheet.is_file());
+    }
+
+    #[test]
+    fn grease_pencil_stock_fixture_render_pipeline() {
+        let Some(out_dir) = std::env::var_os("BA_GP_RENDER_OUT").map(PathBuf::from) else {
+            return;
+        };
+        let device = std::env::var("BA_GP_DEVICE").unwrap_or_else(|_| "CPU".to_owned());
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ba-core/tests/fixtures/grease_pencil");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let (_, mut state, mut cfg, specs, reg, _dir) = factory_render_session();
+        let jobs: &[(&str, u32, u32, u32, &[i32])] = &[
+            ("gp_strokes_fills", 512, 512, 32, &[1]),
+            ("gp_animated", 256, 256, 16, &[1, 3, 5, 8, 10]),
+            ("gp_lights", 256, 256, 64, &[1]),
+            ("gp_modifiers", 512, 512, 32, &[1]),
+            ("gp_3d_order", 256, 256, 16, &[1]),
+        ];
+        for &(name, width, height, samples, frames) in jobs {
+            let mut eng =
+                NativeEngine::open_at(root.join(format!("{name}.blend")), Some(frames[0])).unwrap();
+            for &frame in frames {
+                let file = out_dir.join(format!("{name}_f{frame:02}_baku.png"));
+                let result = reg
+                    .dispatch(
+                        "render.frame",
+                        &json!({
+                            "width": width, "height": height, "samples": samples, "frame": frame,
+                            "device": device, "engine": "CYCLES", "file_format": "PNG",
+                            "path": file, "attach": "none"
+                        }),
+                        &mut eng,
+                        &mut state,
+                        &mut cfg,
+                        &specs,
+                    )
+                    .unwrap();
+                assert!(file.is_file(), "{name}, frame {frame}: {result}");
+            }
+        }
     }
 
     #[test]

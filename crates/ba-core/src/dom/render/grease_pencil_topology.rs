@@ -329,15 +329,30 @@ pub(super) fn dash(
 }
 
 pub(super) fn plane_normal(points: &[Point]) -> Vec3 {
-    let sum = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .fold(Vec3::ZERO, |sum, (a, b)| sum + a.xyz.cross(b.xyz));
-    if sum.length_squared() < 1e-8 {
-        Vec3::Z
-    } else {
-        sum.normalize()
+    if points.len() < 2 {
+        return Vec3::X;
     }
+    let mut normal = Vec3::ZERO;
+    let mut previous = points.last().unwrap().xyz;
+    let origin = points[0].xyz;
+    let mut extent = 0f32;
+    for point in points {
+        let p = point.xyz;
+        let delta = previous - p;
+        let sum = previous + p;
+        normal += Vec3::new(delta.y * sum.z, delta.z * sum.x, delta.x * sum.y);
+        extent = extent.max(p.distance_squared(origin));
+        previous = p;
+    }
+    let len = normal.length();
+    if len >= f32::EPSILON * (points.len() as f32 * extent).max(1.) {
+        return normal / len;
+    }
+    // Stock keeps a line's normal perpendicular to its first nonzero XY segment.
+    points.windows(2).find_map(|pair| {
+        let d = pair[0].xyz - pair[1].xyz;
+        (d != Vec3::ZERO).then(|| Vec3::new(d.y, -d.x, 0.).normalize_or_zero())
+    }).unwrap_or(Vec3::ZERO)
 }
 pub(super) fn tangent(points: &[Point], i: usize, cyclic: bool) -> Vec3 {
     let n = points.len();

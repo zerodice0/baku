@@ -56,7 +56,7 @@ fn corner_indices(
     let start = mesh.face_offsets.get(face).copied().unwrap_or(0).max(0) as usize;
     let end = mesh
         .face_offsets
-        .get(face + 1)
+        .get(face.saturating_add(1))
         .copied()
         .unwrap_or(0)
         .max(0) as usize;
@@ -268,6 +268,40 @@ pub(super) fn stage_curves_asset(
         .or_insert(data);
 }
 
+type Cages = std::collections::HashMap<u64, (u64, std::sync::Arc<ba_blend::mesh::Mesh>)>;
+
+/// The final lowered cage is usable only for a particle system whose prefix
+/// includes that entire stack. Position-only cached meshes cannot supply it.
+pub(in crate::blend_bridge) fn retain_emitter_cage(
+    file: &Blend<'_>,
+    owner: Option<&ba_blend::scene::Object>,
+    cage: Option<std::sync::Arc<ba_blend::mesh::Mesh>>,
+    complete: bool,
+    out: &mut Cages,
+) {
+    let (Some(cage), Some(owner)) = (cage, owner) else { return };
+    if !complete || cage.positions.is_empty() { return; }
+    let mut last_geometry = None;
+    for (index, modifier) in owner.modifiers.iter().enumerate() {
+        if !super::modifier_visible(file, modifier) || super::skip_in_stack(&modifier.kind) {
+            continue;
+        }
+        // Full sequence-cache substitution uses a different cage initializer.
+        if super::cache_geometry::is_cache_modifier(&modifier.kind) || modifier.kind == "ARMATURE" {
+            return;
+        }
+        last_geometry = Some(index);
+    }
+    let Some(last_geometry) = last_geometry else { return; };
+    if owner.modifiers[last_geometry + 1..].iter().any(|modifier| {
+        modifier.kind == "PARTICLE_SYSTEM" && super::modifier_visible(file, modifier)
+            && file.get(modifier.old).and_then(|m| m.follow("psys")).and_then(|p| p.follow("part"))
+                .is_some_and(|p| p.int("type") == 2 && p.int("ren_as") == 6 && p.int("use_modifier_stack") != 0)
+    }) {
+        out.insert(owner.old, (owner.modifiers[last_geometry].old, cage));
+    }
+}
+
 pub(in crate::blend_bridge) fn stage(
     file: &Blend<'_>,
     scene: &mut Scene,
@@ -276,6 +310,7 @@ pub(in crate::blend_bridge) fn stage(
     frame: f32,
     remaining: &mut usize,
     nodes: &super::nodes_mesh::NodesContext,
+    cages: &Cages,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     if file.evaluation() != ba_blend::scene::InstanceMode::Render {
@@ -329,44 +364,42 @@ pub(in crate::blend_bridge) fn stage(
                 "Object '{}': particle hair '{}': {reason}", o.name, system.string("name")));
             let dynamic = system.int("flag") & 4 != 0;
             if part.int("totpart") == 0 { continue; }
-            let rest_entry = match meshes.entry((o.data, crate::blend_bridge::shapes::locked_key(file, o.old))) {
+            let rest_entry = match meshes.entry(o.data) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let loaded = file.mesh(o.data).ok().map(|mut m_src| {
-                        if data.ptr("key") != 0
-                            && !nodes.skins.contains_key(&o.old)
-                            && let Ok(pos) =
-                                crate::blend_bridge::shapes::positions_for_object(file, o.old, &m_src, frame)
-                        {
-                            m_src.positions = pos;
-                            m_src.normals.clear();
-                            m_src.custom_normals = None;
-                        }
-                        m_src
-                    });
-                    e.insert(loaded)
-                }
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(file.mesh(o.data).ok()),
             };
             let Some(rest_mesh) = rest_entry.as_ref() else {
                 warn(warnings, "emitter mesh could not be read");
                 continue;
             };
             let use_mod_stack = part.int("use_modifier_stack") != 0;
-            let Ok((emit_mesh, deformed_only)) = super::hair_emitter_pair(
-                file,
-                rest_mesh,
-                o,
-                m.old,
-                use_mod_stack,
-                remaining,
-                nodes,
-            ) else {
-                warn(warnings, "emitter modifier stack could not be evaluated");
-                continue;
+            let reused = cages.get(&o.old).filter(|(last, _)| {
+                use_mod_stack && o.modifiers.iter().take_while(|md| md.old != m.old).any(|md| md.old == *last)
+            });
+            let evaluated;
+            let (mesh, deformed_only) = if let Some((_, mesh)) = reused {
+                (mesh.as_ref(), false)
+            } else {
+                let shaped = if data.ptr("key") != 0 && !nodes.skins.contains_key(&o.old) {
+                    crate::blend_bridge::shapes::positions_for_object(file, o.old, rest_mesh, frame).ok().map(|positions| {
+                        let mut mesh = rest_mesh.clone();
+                        mesh.positions = positions;
+                        mesh.normals.clear();
+                        mesh.custom_normals = None;
+                        mesh
+                    })
+                } else { None };
+                let Ok((mesh, deformed_only)) = super::hair_emitter_pair(
+                    file, shaped.as_ref().unwrap_or(rest_mesh), o, m.old, use_mod_stack, remaining, nodes,
+                ) else {
+                    warn(warnings, "emitter modifier stack could not be evaluated");
+                    continue;
+                };
+                evaluated = mesh;
+                (&evaluated, deformed_only)
             };
-            let mesh = &emit_mesh;
             let mut mapping_warnings=Vec::new();
-            let mapping=super::particles::influences::Influences::new(part,mesh,&mut mapping_warnings);
+            let mapping=super::particles::influences::Influences::new(part,mesh,nodes.simzone_dir,&mut mapping_warnings);
             for reason in mapping_warnings { warn(warnings,&reason); }
             let ow = nodes
                 .worlds
@@ -378,7 +411,7 @@ pub(in crate::blend_bridge) fn stage(
                 ow.y_axis.truncate().to_array(),
                 ow.z_axis.truncate().to_array(),
             ];
-            let sampler_fn=|face,weights:&[f32;4],length|mapping.hair(mesh,ow,face,weights,length);
+            let sampler_fn=|face,corners,weights:&[f32;4],length|mapping.hair(mesh,ow,face,corners,weights,length);
             let sampler_opt:Option<ba_blend::hair::HairTexSampler<'_>>=mapping.has_hair().then_some(&sampler_fn);
             let Some(strands) = ba_blend::hair::particle_strands_with_sampler(
                 raw,
@@ -389,7 +422,7 @@ pub(in crate::blend_bridge) fn stage(
                 use_simplify,
                 &obmat_rot,
                 sampler_opt,
-                dynamic.then(||ba_blend::hair::HairFrame {frame,world_to_local:ow.inverse().to_cols_array_2d()}),
+                (dynamic || system.int("flag") & 2 != 0).then(||ba_blend::hair::HairFrame {frame,world_to_local:ow.inverse().to_cols_array_2d()}),
             ) else {
                 warn(warnings, if dynamic {"hair dynamics require an embedded cloth bake"}else{"emission or path settings could not be evaluated"});
                 continue;

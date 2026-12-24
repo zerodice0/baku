@@ -1477,6 +1477,13 @@ pub(super) fn lower_frame_incremental(
         return Ok(Some((next, warnings, Arc::clone(&cached.polygons))));
     }
 
+    // Frame patches do not restage NODES volume and Curves assets.
+    if plan.dyn_closure_obs.iter().any(|&old| {
+        let id = key(b"evaluated", old);
+        cached.evaluated_volumes.contains_key(&id) || cached.evaluated_hair.contains_key(&id)
+    }) {
+        return Ok(None);
+    }
     // An earlier sample's diagnostics may no longer apply at this frame.
     // Re-lower with the per-mesh cache instead of carrying stale warnings
     // forward for objects or stacks that will be resampled.
@@ -2003,6 +2010,11 @@ pub(super) fn lower_frame_incremental(
                         &mut warnings,
                     ) {
                         Ok(result) => {
+                            if !nodes_context.volume_outputs.borrow().is_empty()
+                                || !nodes_context.curve_outputs.borrow().is_empty()
+                            {
+                                return Ok(None);
+                            }
                             if let Some(cage) = &eval_cage {
                                 eval_cages.insert(owner_object.old, cage.positions.clone());
                             }

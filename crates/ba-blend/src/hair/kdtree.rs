@@ -21,14 +21,13 @@ pub struct KdTree3 {
 }
 
 impl KdTree3 {
-    pub fn build(points: &[(V3, u32)]) -> Self {
-        if points.is_empty() {
+    pub fn build(mut items: Vec<(V3, u32)>) -> Self {
+        if items.is_empty() {
             return Self {
                 nodes: Vec::new(),
                 root: NONE,
             };
         }
-        let mut items: Vec<(V3, u32)> = points.to_vec();
         let mut nodes = Vec::with_capacity(items.len());
         let root = build_rec(&mut items, &mut nodes);
         Self { nodes, root }

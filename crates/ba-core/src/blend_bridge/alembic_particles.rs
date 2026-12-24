@@ -1,4 +1,4 @@
-use super::particles::{Particle, from_cache_indexed, simulate_states};
+use super::particles::{Particle, cache_storage, from_cache_indexed, simulate_states};
 use anyhow::{Context, Result};
 use ba_blend::{Blend, hair::particle_birth::psys_frand};
 use glam::Vec3;
@@ -39,34 +39,39 @@ pub fn particle_export(
             p.size,
         )
     };
-    if let Some(cache) = system
-        .follow("pointcache")
-        .filter(|c| c.int("flag") & 1 != 0)
-    {
-        let current = from_cache_indexed(system, part, cache, frame)?;
-        if current.is_empty() {
-            return Ok(Vec::new());
+    if let Some(cache) = cache_storage(system) {
+        match from_cache_indexed(system, part, cache, frame, (&owner, dir)) {
+            Ok(Some(current)) => {
+                if current.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // Point-cache playback has no integration step. Its preceding
+                // evaluated frame supplies the displacement instead.
+                let previous = from_cache_indexed(system, part, cache, frame - 1., (&owner, dir))
+                    .ok().flatten().unwrap_or_default();
+                let mut previous = previous.into_iter().peekable();
+                return Ok(current
+                    .iter()
+                    .filter_map(|(i, p)| {
+                        if !visible(p) {
+                            return None;
+                        }
+                        while previous.peek().is_some_and(|(index, _)| index < i) {
+                            previous.next();
+                        }
+                        let position = previous
+                            .peek()
+                            .filter(|(index, _)| index == i)
+                            .map_or(p.position, |(_, prev)| prev.position);
+                        Some(row(p, position))
+                    })
+                    .collect());
+            }
+            Ok(None) => {}
+            Err(error) => warnings.push(format!(
+                "Object '{}': particle cache playback unavailable ({error:#}); evaluating live", owner.name
+            )),
         }
-        // Point-cache playback has no integration step. Its preceding
-        // evaluated frame supplies the displacement instead.
-        let previous = from_cache_indexed(system, part, cache, frame - 1.)?;
-        let mut previous = previous.into_iter().peekable();
-        return Ok(current
-            .iter()
-            .filter_map(|(i, p)| {
-                if !visible(p) {
-                    return None;
-                }
-                while previous.peek().is_some_and(|(index, _)| index < i) {
-                    previous.next();
-                }
-                let position = previous
-                    .peek()
-                    .filter(|(index, _)| index == i)
-                    .map_or(p.position, |(_, prev)| prev.position);
-                Some(row(p, position))
-            })
-            .collect());
     }
     let simulation = simulate_states(file, dir, &owner, system, frame, true, warnings)?;
     Ok(simulation

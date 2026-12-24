@@ -45,7 +45,8 @@ pub fn rest_keys(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<Vec<
                 .collect()
         });
     }
-    let face_count = faces(mesh)?.len();
+    let from_vert = part.int("from") == 0;
+    let face_count = if from_vert { mesh.positions.len() } else { faces(mesh)?.len() };
     let count = usize::try_from(system.int("totpart")).ok()?;
     if count > particle_birth::MAX_PARTICLES {
         return None;
@@ -86,7 +87,7 @@ pub fn rest_keys(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<Vec<
         strands.push(Strand {
             particle,
             face,
-            fuv: p.floats::<4>("fuv"),
+            fuv: if from_vert { [1., 0., 0., 0.] } else { p.floats::<4>("fuv") },
             size: p.float("size"),
             keys,
         });
@@ -94,8 +95,14 @@ pub fn rest_keys(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<Vec<
     Some(strands)
 }
 
-pub fn root_transforms(mesh: &Mesh, strands: &[Strand]) -> Option<Roots> {
+pub fn root_transforms(mesh: &Mesh, strands: &[Strand], from_vert: bool) -> Option<Roots> {
     let triangles = faces(mesh)?;
+    if from_vert {
+        let normals = super::vertex_normals(mesh, &triangles);
+        return strands.iter().map(|strand| {
+            Some((super::vert_frame(*normals.get(strand.face)?), *mesh.positions.get(strand.face)?))
+        }).collect();
+    }
     strands
         .iter()
         .map(|strand| {

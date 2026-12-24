@@ -104,10 +104,7 @@ pub(super) fn has_compositor(engine: &NativeEngine) -> bool {
         .active_scene()
         .ok()
         .and_then(|h| engine.value(h).ok())
-        .is_some_and(|scene| {
-            scene.int("r.scemode") & (1 << 6) != 0
-                && (scene.ptr("compositing_node_group") != 0 || scene.ptr("nodetree") != 0)
-        })
+        .is_some_and(ba_core::compositor::scene_has_active_compositor)
 }
 
 #[derive(Clone)]
@@ -191,6 +188,20 @@ impl Layer {
                 data: false,
                 configured: true,
             });
+        }
+        if layer.int("cryptomatte_flag") & 7 != 0 {
+            let count = layer.int("cryptomatte_levels").clamp(0, 16).div_euclid(2)
+                + layer.int("cryptomatte_levels").clamp(0, 16).rem_euclid(2);
+            for (i, (name, kind)) in [
+                ("CryptoObject", "crypto_object"),
+                ("CryptoMaterial", "crypto_material"),
+                ("CryptoAsset", "crypto_asset"),
+            ].into_iter().enumerate() {
+                if layer.int("cryptomatte_flag") & (1 << i) == 0 { continue; }
+                for rank in 0..count {
+                    passes.push(Pass { name: format!("{name}{rank:02}"), kind, channels: "rgba", data: true, configured: true });
+                }
+            }
         }
         let mut names = BTreeSet::new();
         for pass in &passes {
@@ -421,19 +432,6 @@ pub(super) fn render(
                 checkpoint = Some(engine.checkpoint());
             }
             engine.set_view_layer(layer.handle).map_err(render_err)?;
-            if layer.export
-                && engine
-                    .value(layer.handle)
-                    .map_err(render_err)?
-                    .int("cryptomatte_flag")
-                    & 7
-                    != 0
-            {
-                warn(format!(
-                    "View layer '{}': Cryptomatte passes are not supported by this renderer",
-                    layer.name
-                ));
-            }
             rendered_layers.push(layer.name.clone());
             let mut selected: Vec<_> = layer
                 .passes
@@ -624,8 +622,13 @@ pub(super) fn render(
             primary: &primary_name,
             combined: &image.linear,
         };
-        match plan.apply(&inputs, size[0], size[1]) {
-            Ok(composite) => {
+        let compositor::Products { composite, warnings } = plan.apply_all(
+            &inputs, size[0], size[1], || super::scene_display_view(engine).0,
+        )?;
+        for message in warnings {
+            warn(format!("Compositor: {message}"));
+        }
+        if let Some(composite) = composite {
                 if [composite.width, composite.height] != size
                     || composite.pixels.len() != image.pixel_count()
                 {
@@ -643,8 +646,6 @@ pub(super) fn render(
                         pixel: image.linear.clone(),
                     });
                 }
-            }
-            Err(err) => warn(format!("Compositor: {}", err.message)),
         }
         for plane in composite_inputs {
             if plane.pass.configured
