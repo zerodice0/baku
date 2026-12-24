@@ -653,6 +653,9 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
         (Kind::Modifier, "type") => Some(json!(engine.modifier_kind(handle)?)),
         (Kind::Constraint, "type") => Some(json!(engine.constraint_kind(handle)?)),
         (Kind::Node, "bl_idname") => Some(json!(engine.value(handle)?.string("idname"))),
+        (Kind::Node, "type") => Some(json!(super::node_types::node_type_from_idname(
+            engine.value(handle)?.string("idname")
+        ))),
         // The object's active slot, which it counts from one.
         (Kind::Object, "active_material_index") => {
             Some(json!((engine.value(handle)?.int("actcol") - 1).max(0)))
@@ -1277,14 +1280,19 @@ fn remove(args: Vec<HostValue>) -> Host {
                         "expected a data-block of this collection ({kind:?})"
                     )));
                 }
-                // An object goes with its users unlinked, as `do_unlink` has it by default.
-                if *kind == Kind::Object {
-                    run.engine.remove_object_unlinking(item)?;
-                } else if *kind == Kind::GreasePencil {
-                    let unlink = !matches!(args.get(2), Some(HostValue::Bool(false)));
-                    run.engine.gp_remove_data(item,unlink)?;
+                // Match Blender 5.3 bpy.data.*.remove(id, do_unlink=True): default unlinks
+                // references (e.g. bNode.id for Images, material slots, collections) while
+                // honoring explicit `do_unlink: false`.
+                let do_unlink = match args.get(2) {
+                    Some(HostValue::Bool(b)) => *b,
+                    _ => true,
+                };
+                if *kind == Kind::GreasePencil {
+                    run.engine.gp_remove_data(item, do_unlink)?;
+                } else if do_unlink {
+                    run.engine.remove_unlinking(item)?;
                 } else {
-                    run.engine.remove(item)?
+                    run.engine.remove(item)?;
                 }
             }
             RnaRef::Children(owner, key) => match key.as_str() {

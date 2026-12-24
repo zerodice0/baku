@@ -1535,59 +1535,57 @@ fn native_render_products(
         return Ok(products);
     }
     let changed_frame = eng.frame() != target_frame;
-    let mut frame_cp = if changed_frame && restore_frame {
-        let cp = eng.checkpoint();
-        eng.frame_set_for_render(target_frame).map_err(render_err)?;
-        Some(cp)
-    } else {
-        None
-    };
-    if changed_frame && !restore_frame {
-        eng.frame_set_for_render(target_frame).map_err(render_err)?;
-    }
-    // Apply per-call `simplify_subdiv` override matching Blender 5.3:
-    // >= 0 forces Simplify on with `simplify_subdivision_render = simplify_subdiv`;
-    // < -1 (`SIMPLIFY_OFF`) forces Simplify off; -1 keeps the scene's own setting.
-    if simplify_subdiv != -1 {
-        if frame_cp.is_none() {
-            frame_cp = Some(eng.checkpoint());
-        }
-        let apply_simplify = (|| -> Result<(), CommandError> {
-            let scene = eng.active_scene().map_err(render_err)?;
-            if simplify_subdiv >= 0 {
-                eng.set_bool(scene, "render.use_simplify", true)
-                    .map_err(render_err)?;
-                eng.set_i32(scene, "render.simplify_subdivision_render", simplify_subdiv)
-                    .map_err(render_err)?;
-            } else {
-                eng.set_bool(scene, "render.use_simplify", false)
-                    .map_err(render_err)?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = apply_simplify {
-            if let Some(cp) = frame_cp {
-                let _ = eng.restore(&cp);
-            }
-            return Err(err);
-        }
-    }
-    if CAMERA_OVERRIDE_DEPTH.get() == 0
-        && let Some(shot) = crate::shots::scene_shots(eng, target_frame, target_frame)
+    let shot_camera = if CAMERA_OVERRIDE_DEPTH.get() == 0 {
+        crate::shots::scene_shots(eng, target_frame, target_frame)
             .0
             .into_iter()
             .next()
-        && rna_str(eng, "scene.camera").as_deref() != Some(shot.camera.as_str())
-    {
-        if frame_cp.is_none() {
-            frame_cp = Some(eng.checkpoint());
-        }
-        if let Err(err) = set_camera_pointer(eng, "scene.camera", Some(&shot.camera)) {
-            if let Some(cp) = frame_cp {
-                let _ = eng.restore(&cp);
+            .map(|s| s.camera)
+            .filter(|cam| rna_str(eng, "scene.camera").as_deref() != Some(cam.as_str()))
+    } else {
+        None
+    };
+    let temporary_setup = simplify_subdiv != -1 || shot_camera.is_some();
+    let mut frame_cp = (restore_frame && changed_frame).then(|| eng.checkpoint());
+    // Batch frame seek, simplify override, shot camera switch, and any deferred
+    // GPU denoise override into a single evaluation pass at `target_frame`.
+    let setup_result: Result<(), CommandError> = (|| {
+        eng.defer_edit_no_flush(|eng| {
+            if changed_frame {
+                eng.frame_set_for_render(target_frame)?;
             }
-            return Err(err);
+            if temporary_setup && frame_cp.is_none() {
+                frame_cp = Some(eng.checkpoint());
+            }
+            if simplify_subdiv != -1 {
+                let scene = eng.active_scene()?;
+                if simplify_subdiv >= 0 {
+                    eng.set_bool(scene, "render.use_simplify", true)?;
+                    eng.set_i32(scene, "render.simplify_subdivision_render", simplify_subdiv)?;
+                } else {
+                    eng.set_bool(scene, "render.use_simplify", false)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(render_err)?;
+        if let Some(cam) = &shot_camera {
+            let mut result = Ok(());
+            eng.defer_edit_no_flush(|eng| {
+                result = set_camera_pointer(eng, "scene.camera", Some(cam));
+                Ok(())
+            }).map_err(render_err)?;
+            result?;
         }
+        // Trigger exactly ONE evaluation flush for all batched setup edits.
+        eng.flush_deferred().map_err(render_err)?;
+        Ok(())
+    })();
+    if let Err(err) = setup_result {
+        if let Some(cp) = frame_cp {
+            let _ = eng.restore(&cp);
+        }
+        return Err(err);
     }
     let (display_view, wb_active) = scene_display_view(eng);
     let outcome = (|| {
@@ -1608,9 +1606,19 @@ fn native_render_products(
         if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
             render_console::note_cycles_denoiser_fallback();
         }
+        let need_linear = export
+            || bloom::is_active()
+            || wb_active
+            || passes::has_compositor(eng)
+            || eng.has_grease_pencil_render()
+            || rna_bool(eng, "scene.render.use_freestyle") == Some(true)
+            || rna_str(eng, "scene.render.image_settings.file_format")
+                .is_some_and(|f| f == "OPEN_EXR" || f == "OPEN_EXR_MULTILAYER")
+            || rna_str(eng, "scene.render.image_settings.color_depth").as_deref() == Some("16");
         Some(LiveConfig::new(worker, w, h, vec![spp.clamp(1, 16_777_216)])
             .with_device(backend)
-            .with_denoise(denoise))
+            .with_denoise(denoise)
+            .with_linear(need_linear))
     };
     let result = passes::render(eng, config.as_ref(), [w, h], CYCLES_RENDER_TIMEOUT, export, |eng| {
         if let Some(config) = &config {
@@ -2043,13 +2051,12 @@ fn render_sequence_run_with(
     restore_frame: bool,
 ) -> Result<(AnimResult, Vec<f64>), CommandError> {
     ensure_render_device(eng, None)?;
-    let initial_frame = eng.frame();
     let color_mode =
         rna_str(eng, "scene.render.image_settings.color_mode").unwrap_or_else(|| "RGBA".into());
     let color_depth =
         rna_str(eng, "scene.render.image_settings.color_depth").unwrap_or_else(|| "8".into());
     let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
-    let (display_view, _) = scene_display_view(eng);
+    let (display_view, wb_active) = scene_display_view(eng);
     let pipeline_size = (uncached
         && !vse::enabled(eng)
         && frames.len() > 1
@@ -2061,11 +2068,127 @@ fn render_sequence_run_with(
     COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
     let start = Instant::now();
     let total = frames.len() as i32;
+    let effective_engine =
+        rna_str(eng, "scene.render.engine").unwrap_or_else(|| "CYCLES".into());
+    let use_crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true)
+        && window::border(eng).is_some();
+    // Only bypass the per-frame pass pipeline for a plain Cycles render with
+    // a fixed camera and settings. Compositor, Grease Pencil and Freestyle
+    // need its layers; shot cameras are temporary overrides, not scene edits.
+    let can_overlap_eval = !restore_frame
+        && frames.len() > 1
+        && effective_engine == "CYCLES"
+        && !use_crop
+        && !vse::enabled(eng)
+        && !passes::has_compositor(eng)
+        && passes::renders_active_layer()
+        && !eng.has_grease_pencil_render()
+        && rna_bool(eng, "scene.render.use_freestyle") != Some(true)
+        && !bloom::is_active()
+        && !wb_active
+        && eng.active_scene().and_then(|h| eng.value(h)).is_ok_and(|s| s.ptr("adt") == 0)
+        && (CAMERA_OVERRIDE_DEPTH.get() != 0
+            || crate::shots::scene_shots(eng, frames[0], frames[frames.len() - 1]).0.is_empty());
+    let seq_checkpoint = (!restore_frame).then(|| eng.checkpoint());
     let render_loop = |eng: &mut NativeEngine,
                        notify: &mut dyn FnMut(i32),
                        png_compression: i32|
      -> Result<i32, CommandError> {
         let mut rendered = 0i32;
+        if can_overlap_eval {
+            let layer = eng.view_layer().ok()
+                .and_then(|handle| eng.value(handle).ok())
+                .map(|value| value.string("name").to_owned());
+            passes::note_layers(layer.as_slice());
+            let (w, h) = scale_dims(eng, width, height, percentage);
+            let worker = discover_cycles_worker()?;
+            let spp = if samples > 0 {
+                samples as u32
+            } else {
+                let scene = eng.active_scene().map_err(render_err)?;
+                eng.render_cycles_samples(scene).map_err(render_err)?
+            }
+            .clamp(1, 16_777_216);
+            let backend = effective_cycles_backend(eng);
+            let denoise = effective_denoise(eng);
+            if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
+                render_console::note_cycles_denoiser_fallback();
+            }
+            let need_linear = color_depth == "16"
+                || rna_str(eng, "scene.render.image_settings.file_format")
+                    .is_some_and(|format| matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER"));
+            let config = LiveConfig::new(worker, w, h, vec![spp])
+                .with_device(backend.clone())
+                .with_denoise(denoise)
+                .with_linear(need_linear);
+            let prepare_frame =
+                |eng: &mut NativeEngine, target: i32| -> Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError> {
+                    if eng.frame() != target {
+                        eng.defer_edit_no_flush(|e| e.frame_set_for_render(target))
+                            .map_err(render_err)?;
+                    }
+                    eng.flush_deferred().map_err(render_err)?;
+                    Ok(eng.snapshot())
+                };
+            let mut cur_snap = prepare_frame(eng, frames[0])?;
+            for (idx, &frame) in frames.iter().enumerate() {
+                if super::jobs::is_cancelled() {
+                    return Err(cancelled_render());
+                }
+                let next_frame = frames.get(idx + 1).copied();
+                let mut next_snap_res: Option<Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError>> = None;
+                let token = eng.cancel_token();
+                super::jobs::install_render_cancel(move || token.cancel());
+                let cancel_check = super::jobs::cancel_check();
+                let out = eng
+                    .render_cycles_snapshot_overlapping(
+                        std::sync::Arc::clone(&cur_snap),
+                        config.clone(),
+                        CYCLES_RENDER_TIMEOUT,
+                        cancel_check,
+                        |_| {},
+                        |eng| {
+                            // Overlap CPU evaluation of frame N+1 with GPU path tracing of frame N!
+                            if let Some(nf) = next_frame
+                                && !super::jobs::is_cancelled()
+                            {
+                                next_snap_res = Some(prepare_frame(eng, nf));
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(render_err)?;
+                if backend != "CPU" {
+                    KERNELS_READY.store(true, Ordering::Release);
+                }
+                let png = encode_render_output(
+                    &out,
+                    &EncodeSettings {
+                        format: "PNG",
+                        color_mode: &color_mode,
+                        color_depth: &color_depth,
+                        jpeg_quality: 90,
+                        png_compression,
+                        exr_codec: "ZIP",
+                        uncropped_exr_border: None,
+                        display_view: &display_view,
+                    },
+                )?;
+                write_bytes(&frame_png_path(stage, frame), &png)?;
+                notify(frame);
+                rendered += 1;
+                frame_cb(
+                    frame,
+                    rendered,
+                    total,
+                    rendered as f32 / total.max(1) as f32,
+                );
+                if let Some(res) = next_snap_res {
+                    cur_snap = res?;
+                }
+            }
+            return Ok(rendered);
+        }
         for &frame in frames {
             if super::jobs::is_cancelled() {
                 return Err(cancelled_render());
@@ -2113,13 +2236,13 @@ fn render_sequence_run_with(
             let cancel = move || cancel_tok.cancel();
             pipeline::run(stage, size, &cancel, |notify| {
                 render_loop(eng, notify, 0)
-            })??
+            }).and_then(|result| result)
         }
-        None => render_loop(eng, &mut |_| {}, compression)?,
+        None => render_loop(eng, &mut |_| {}, compression),
     };
-    if !restore_frame && eng.frame() != initial_frame {
-        let _ = eng.frame_set(initial_frame);
-    }
+    let restored = seq_checkpoint.as_ref().map(|cp| eng.restore(cp)).transpose();
+    let rendered = rendered?;
+    restored.map_err(render_err)?;
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     Ok((
         AnimResult {
@@ -2744,47 +2867,6 @@ fn resolve_frames(
 // Rendering helpers
 // --------------------------------------------------------------------------- //
 
-/// Render one frame to uncompressed TARGA_RAW and decode it into top-down RGBA8.
-#[allow(clippy::too_many_arguments)]
-fn render_frame_rgba(
-    eng: &mut NativeEngine,
-    engine: Option<&str>,
-    frame: i32,
-    width: i32,
-    height: i32,
-    percentage: i32,
-    samples: i32,
-    simplify_subdiv: i32,
-    _temp_dir: &Path,
-) -> Result<(RgbaImage, RenderResult), CommandError> {
-    ensure_render_device(eng, engine)?;
-    let out = denoise::render(eng, engine, |eng| {
-        native_render_one_with(
-            eng,
-            engine,
-            Some(frame),
-            width,
-            height,
-            percentage,
-            samples,
-            simplify_subdiv,
-            None,
-            true,
-        )
-    })?;
-    let res = RenderResult {
-        render_ms: out.render_ms,
-    };
-    Ok((
-        RgbaImage {
-            width: out.width,
-            height: out.height,
-            data: out.rgba,
-        },
-        res,
-    ))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_tiles(
     eng: &mut NativeEngine,
@@ -3277,8 +3359,18 @@ pub fn compare_reference(
 /// formats are written by Blender directly.
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
+    let prev_overlay_state = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .map(|bs| bs.overlay.save_materialized_state());
     let result = handle_frame_inner(ctx, params);
     let _ = ctx.engine.restore(&checkpoint);
+    if let Some(state) = prev_overlay_state
+        && let Some(bs) = ctx.state.blood_scene.as_mut()
+    {
+        bs.overlay.restore_materialized_state(state);
+    }
     result
 }
 
@@ -3370,6 +3462,16 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         out,
         reference,
     } = frame_files(ctx, params, preview.is_some())?;
+    if let Some(bs) = ctx.state.blood_scene.as_mut()
+        && (bs.overlay.has_liquids() || bs.overlay.has_materialized_objects())
+    {
+        let target_f = frame.max(0) as u32;
+        let changed = ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, target_f)
+            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+        if changed {
+            ctx.engine.flush_deferred().map_err(render_err)?;
+        }
+    }
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -3452,22 +3554,54 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .map(|f| f.bind(ctx.engine, frame))
         .transpose()
         .map_err(super::source::error)?;
-    let scratch_dir = ctx.state.scratch_dir.clone();
     let color_depth = rna_str(ctx.engine, "scene.render.image_settings.color_depth")
         .unwrap_or_else(|| "8".into());
+    let want_cam_sidecar = format == "PNG"
+        && !out.starts_with(&ctx.state.scratch_dir)
+        && !ba_core::cam_sidecar::is_internal_staging_file(&out);
+    let mut pre_cam_sidecar: Option<ba_core::cam_sidecar::CamSidecar> = None;
+    let mut pre_model_image: Option<Result<ba_imaging::ModelImage, String>> = None;
     let (image, render_ms, bytes, encoded) = if format == "PNG" && color_depth != "16" {
-        let draw = |eng: &mut NativeEngine| {
-            render_frame_rgba(
-                eng,
-                engine,
-                frame,
-                width,
-                height,
-                percentage,
-                samples,
-                simplify,
-                &scratch_dir,
-            )
+        let mut draw = |eng: &mut NativeEngine| {
+            ensure_render_device(eng, engine)?;
+            let mut captured = None;
+            let out_frame = denoise::render(eng, engine, |eng| {
+                let out_frame = native_render_one_with(
+                    eng,
+                    engine,
+                    Some(frame),
+                    width,
+                    height,
+                    percentage,
+                    samples,
+                    simplify,
+                    None,
+                    false,
+                )?;
+                if want_cam_sidecar {
+                    captured = capture_frame_cam_sidecar(
+                        eng,
+                        frame,
+                        camera_name.as_deref(),
+                        parsed_view.as_ref(),
+                        (width, height, percentage),
+                        (out_frame.width, out_frame.height),
+                        crop.then_some(border).flatten(),
+                    );
+                }
+                Ok(out_frame)
+            })?;
+            pre_cam_sidecar = captured;
+            Ok::<_, CommandError>((
+                RgbaImage {
+                    width: out_frame.width,
+                    height: out_frame.height,
+                    data: out_frame.rgba,
+                },
+                RenderResult {
+                    render_ms: out_frame.render_ms,
+                },
+            ))
         };
         #[cfg(feature = "farm")]
         let (image, res) = match local_fluid.as_ref().filter(|_| fluid.is_none()) {
@@ -3479,22 +3613,45 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         super::gpu::release_slot();
         // Measure the immutable render buffer while the encoder streams a
         // sibling file. Nothing is published until the writer has joined.
-        let (bytes, png) = if image.width.max(image.height) > ba_imaging::MODEL_IMAGE_MAX_EDGE {
-            std::thread::scope(|scope| {
-                let writer = std::thread::Builder::new()
-                    .name("ba-png".into())
-                    .spawn_scoped(scope, || image.write_png(&temp.0, channels));
-                let Ok(writer) = writer else {
-                    return image.write_png(&temp.0, channels);
-                };
-                measured = Some(image.stats_json(channels));
-                writer
-                    .join()
-                    .map_err(|_| io_err("PNG writer panicked", ""))?
-            })
+        let preview_edge = if attach == "small" {
+            512
         } else {
-            image.write_png(&temp.0, channels)
-        }
+            ba_imaging::MODEL_IMAGE_MAX_EDGE
+        };
+        let want_parallel_preview = attach != "none" && reference.is_none();
+        let alpha_png = channels == ba_imaging::PngChannels::Rgba;
+        let (bytes, png) = std::thread::scope(|scope| {
+            let writer = std::thread::Builder::new()
+                .name("ba-png".into())
+                .spawn_scoped(scope, || image.write_png(&temp.0, channels));
+            let preview_job = want_parallel_preview
+                .then(|| {
+                    std::thread::Builder::new()
+                        .name("ba-preview".into())
+                        .spawn_scoped(scope, || {
+                            ba_imaging::model_image_rgba8_capped(
+                                image.width,
+                                image.height,
+                                &image.data,
+                                alpha_png,
+                                preview_edge,
+                            )
+                        })
+                        .ok()
+                })
+                .flatten();
+            measured = Some(image.stats_json(channels));
+            let png_res = match writer {
+                Ok(w) => w.join().map_err(|_| io_err("PNG writer panicked", ""))?,
+                Err(_) => image.write_png(&temp.0, channels),
+            };
+            if let Some(pj) = preview_job
+                && let Ok(model_img) = pj.join()
+            {
+                pre_model_image = Some(model_img);
+            }
+            png_res
+        })
         .map_err(|e| rebase_path_in_error(e, &temp.0, &out))?;
         (image, res.render_ms, bytes, png)
     } else {
@@ -3609,21 +3766,19 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             &encoded,
         )?)
     } else {
-        Some(write_preview(
-            ctx,
-            &out,
-            ba_imaging::model_image_rgba8_capped(width_px, height_px, &image.data, alpha, edge),
-        )?)
+        let model_img = pre_model_image.unwrap_or_else(|| {
+            ba_imaging::model_image_rgba8_capped(width_px, height_px, &image.data, alpha, edge)
+        });
+        Some(write_preview(ctx, &out, model_img)?)
     };
     let engine_name = engine
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(ctx.engine, "scene.render.engine").unwrap_or_default());
     let (device_used, cpu_warning) =
         render_device_report(ctx.engine, &engine_name, params["device"].as_str());
-    let cam_sidecar = if format == "PNG"
-        && !out.starts_with(&ctx.state.scratch_dir)
-        && !ba_core::cam_sidecar::is_internal_staging_file(&out)
-    {
+    let cam_sidecar = if pre_cam_sidecar.is_some() {
+        pre_cam_sidecar
+    } else if want_cam_sidecar {
         capture_frame_cam_sidecar(
             ctx.engine,
             frame,
@@ -3753,8 +3908,18 @@ pub fn handle_contact_sheet(
         return contact_sheet_from_images(ctx, params, started);
     }
     let checkpoint = ctx.engine.checkpoint();
+    let prev_overlay_state = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .map(|bs| bs.overlay.save_materialized_state());
     let result = handle_contact_sheet_scene(ctx, params, started);
     let _ = ctx.engine.restore(&checkpoint);
+    if let Some(state) = prev_overlay_state
+        && let Some(bs) = ctx.state.blood_scene.as_mut()
+    {
+        bs.overlay.restore_materialized_state(state);
+    }
     result
 }
 
@@ -3951,13 +4116,24 @@ fn handle_contact_sheet_scene(
     // Farm: dispatch only the tiles the cache misses, in grid order, one indivisible frame each.
     // A preview preset, a warm-up render or a per-cell camera override stays local; the
     // composition, labels and cells.json never leave this actor.
+    let overlay_active = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .is_some_and(|bs| bs.overlay.has_liquids() || bs.overlay.has_materialized_objects());
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm && !external && views.is_none() && isolation.is_none()
-        && params["view_layer"].is_null() && !passes::has_compositor(ctx.engine) {
+    let farm_render = if ctx.config.farm
+        && !external
+        && views.is_none()
+        && isolation.is_none()
+        && !overlay_active
+        && params["view_layer"].is_null()
+        && !passes::has_compositor(ctx.engine)
+    {
         farm::run_sheet(
             ctx,
             mode,
@@ -4019,6 +4195,20 @@ fn handle_contact_sheet_scene(
             )
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
+            if overlay_active && batch.len() == 1 {
+                let target_f = batch[0].max(0) as u32;
+                if let Some(bs) = ctx.state.blood_scene.as_mut() {
+                    let changed = ba_ffi::engine_materialize_overlay(
+                        ctx.engine,
+                        &mut bs.overlay,
+                        target_f,
+                    )
+                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                    if changed {
+                        ctx.engine.flush_deferred().map_err(render_err)?;
+                    }
+                }
+            }
             let eng: &mut NativeEngine = ctx.engine;
             #[cfg(feature = "farm")]
             let bound = fluid
@@ -4066,7 +4256,7 @@ fn handle_contact_sheet_scene(
             per_frame_times.extend(intervals);
             Ok(())
         };
-        if !external && cameras.is_empty() && views.is_none() {
+        if !external && cameras.is_empty() && views.is_none() && !overlay_active {
             render(0, &render_frames)?;
         } else {
             for (index, frame) in render_frames.iter().enumerate() {
@@ -6979,13 +7169,53 @@ fn dispatch_render(
                 && p["preset"].is_null()
                 && sheet_preview(ctx.engine, p)?)
         {
+            let overlay_active = ctx.state.blood_scene.as_ref().is_some_and(|bs| {
+                bs.overlay.has_liquids() || bs.overlay.has_materialized_objects()
+            });
             if matches!(op, Operation::Frame)
                 && (p["reference"].is_string()
                     || p["path"].as_str().is_some_and(|s| s.contains('#')))
             {
                 frame_files(ctx, p, preview)?;
             }
-            return render_executor::dispatch(ctx, op, p);
+            if overlay_active && matches!(op, Operation::Frame) {
+                let target_f = p
+                    .get("frame")
+                    .and_then(Value::as_i64)
+                    .map(|f| f as i32)
+                    .unwrap_or_else(|| ctx.engine.frame())
+                    .max(0) as u32;
+                let cp = ctx.engine.checkpoint();
+                let prev_state = ctx
+                    .state
+                    .blood_scene
+                    .as_ref()
+                    .map(|bs| bs.overlay.save_materialized_state());
+                let res = (|| {
+                    if let Some(bs) = ctx.state.blood_scene.as_mut() {
+                        let changed = ba_ffi::engine_materialize_overlay(
+                            ctx.engine,
+                            &mut bs.overlay,
+                            target_f,
+                        )
+                        .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                        if changed {
+                            ctx.engine.flush_deferred().map_err(render_err)?;
+                        }
+                    }
+                    render_executor::dispatch(ctx, op, p)
+                })();
+                let _ = ctx.engine.restore(&cp);
+                if let Some(state) = prev_state
+                    && let Some(bs) = ctx.state.blood_scene.as_mut()
+                {
+                    bs.overlay.restore_materialized_state(state);
+                }
+                return res;
+            }
+            if !overlay_active {
+                return render_executor::dispatch(ctx, op, p);
+            }
         }
     }
     preserve_subframe(ctx.engine, |eng| {

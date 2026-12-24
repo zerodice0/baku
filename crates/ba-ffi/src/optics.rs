@@ -20,6 +20,14 @@ use ba_scene_graph::{
 };
 use std::collections::BTreeMap;
 
+#[derive(Clone, Default)]
+pub(crate) struct OpticsMatMeta {
+    pub absorption: [f32; 3],
+    pub scatter: [f32; 3],
+    pub anisotropy: f32,
+    pub ramp_stops: Vec<(f32, [f32; 4])>,
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct BaLiquidLook {
@@ -74,11 +82,7 @@ fn build_body_graph(d: &mut Document, l: &Look) -> Result<MaterialGraph> {
     let blood = is_blood_look(l);
     let turbid = l.clear_fraction < 1.0;
     let base_rgb: [f32; 3] = l.base_color[..3].try_into().unwrap();
-    let wet_coat = if blood {
-        l.coat_weight.max(1.0)
-    } else {
-        l.coat_weight
-    };
+    let wet_coat = l.coat_weight;
     let coat_rough = if blood {
         l.coat_roughness.clamp(0.012, 0.022)
     } else {
@@ -554,6 +558,46 @@ impl Layers {
             .materials
             .push(p.shader(format!("Liquid.{body_index}.Body")));
         d.textures.graphs.insert(body_index, body_graph);
+        let base_rgb: [f32; 3] = l.base_color[..3].try_into().unwrap();
+        let turbid = l.clear_fraction < 1.0;
+        let ramp_stops = if l.heterogeneity_strength > 0.0 && turbid {
+            vec![
+                (
+                    0.0,
+                    [
+                        l.color_deep[0],
+                        l.color_deep[1],
+                        l.color_deep[2],
+                        1.0,
+                    ],
+                ),
+                (0.5, [base_rgb[0], base_rgb[1], base_rgb[2], 1.0]),
+                (
+                    1.0,
+                    [
+                        l.color_thin[0],
+                        l.color_thin[1],
+                        l.color_thin[2],
+                        1.0,
+                    ],
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        d.textures.optics_meta.insert(
+            body_index,
+            OpticsMatMeta {
+                absorption: l
+                    .volume_absorption_color
+                    .map(|c| (1.0 - c) * l.volume_absorption_density),
+                scatter: l
+                    .volume_scatter_color
+                    .map(|c| c * l.volume_scatter_density),
+                anisotropy: l.volume_anisotropy,
+                ramp_stops,
+            },
+        );
         let body = body_index as u32;
 
         // Airborne splash / spray droplets: thin-wall vivid translucent ruby for blood,
@@ -602,10 +646,49 @@ impl Layers {
                 },
             )?
         };
+        // Persistent surface-wetting thin film on sticky colliders:
+        // damp-satin soaked-in dark crimson stain for blood (NOT mirror-glossy
+        // lacquer) with wet_mask -> Principled.Alpha feathering.
+        let pool = if is_blood_look(l) {
+            let stain = if l.name == "thick_blood" {
+                [0.065, 0.0018, 0.0022]
+            } else {
+                [0.10, 0.0028, 0.003]
+            };
+            add(
+                d,
+                "Receiver",
+                BaPbr {
+                    base_color: stain,
+                    ior: l.ior,
+                    specular: l.specular,
+                    transmission: 0.18,
+                    roughness: 0.22,
+                    sss: 0.0,
+                    coat: 0.30,
+                    coat_roughness: 0.15,
+                    thin_wall: 1,
+                    ..Default::default()
+                },
+            )?
+        } else {
+            add(
+                d,
+                "Receiver",
+                BaPbr {
+                    transmission: 0.85,
+                    roughness: l.roughness.clamp(0.04, 0.14),
+                    sss: 0.0,
+                    coat: 0.35,
+                    coat_roughness: 0.08,
+                    ..thin
+                },
+            )?
+        };
         Ok(Self {
             body,
             spray,
-            pool: body,
+            pool,
             streaks: body,
         })
     }
@@ -651,6 +734,22 @@ mod tests {
         assert_eq!(spray.nodes[&1].params["transmission"], F32(0.92));
         assert_eq!(spray.nodes[&1].params["roughness"], F32(0.02));
         assert_eq!(spray.nodes[&1].params["coat"], F32(1.0));
+        // Damp-satin persistent wetting thin-film Receiver material on sticky colliders
+        assert_ne!(jet.pool, jet.body);
+        let wet = &d.textures.graphs[&(jet.pool as usize)];
+        assert_eq!(wet.nodes[&1].params["thin_wall"], I32(1));
+        assert_eq!(wet.nodes[&1].params["roughness"], F32(0.22));
+        assert_eq!(wet.nodes[&1].params["coat"], F32(0.30));
+        assert_eq!(wet.nodes[&1].params["coat_roughness"], F32(0.15));
+        assert_eq!(
+            wet.nodes[&2].params["attribute"],
+            Str(".cycles.attr.wet_mask".into())
+        );
+        assert!(
+            wet.links
+                .iter()
+                .any(|l| l.src == 2 && l.out == "fac" && l.dst == 1 && l.inlet == "alpha")
+        );
 
         let mut cfg = RainPreset::BloodRain.config();
         cfg.puddle = Some(PuddlePreset::BloodPool.config());

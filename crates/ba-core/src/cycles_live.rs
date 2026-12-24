@@ -54,6 +54,10 @@ pub struct LiveConfig {
     /// Enable final-frame OpenImageDenoise (`--oidn`). Defaults to `false`
     /// to preserve raw parity for one-shot validation renders.
     pub denoise: bool,
+    /// Whether to copy the scene-linear RGBA32F buffer from worker shm.
+    /// Defaults to `true`; 8-bit sRGB PNG renders without bloom can set `false`
+    /// to skip copying ~15 MiB of unused float pixels per 720p frame.
+    pub need_linear: bool,
 }
 
 impl LiveConfig {
@@ -66,6 +70,7 @@ impl LiveConfig {
             samples,
             device: "CPU".to_owned(),
             denoise: false,
+            need_linear: true,
         }
     }
 
@@ -80,6 +85,13 @@ impl LiveConfig {
     #[must_use]
     pub fn with_denoise(mut self, denoise: bool) -> Self {
         self.denoise = denoise;
+        self
+    }
+
+    /// Enable or disable reading the scene-linear float4 pixel plane from shm.
+    #[must_use]
+    pub fn with_linear(mut self, need_linear: bool) -> Self {
+        self.need_linear = need_linear;
         self
     }
 }
@@ -113,7 +125,41 @@ pub fn executable_name() -> &'static str {
     }
 }
 
+/// File name of the bundled side-by-side Blood Cycles worker executable.
+pub fn blood_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "ba-blood-cycles-worker.exe"
+    } else {
+        "ba-blood-cycles-worker"
+    }
+}
+
+/// Opt-in environment toggle selecting the bundled Blood Cycles worker when no
+/// explicit worker path overrides it.
+pub const BLOOD_CYCLES_ENV_VAR: &str = "BA_BLOOD_CYCLES";
+
 const WORKER_VARIABLES: [&str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"];
+
+/// Return `true` when a worker env value requests the bundled Blood Cycles
+/// worker (`"blood"` or `"blood-cycles"`, ASCII case-insensitive).
+pub fn is_blood_worker_selector(value: &std::ffi::OsStr) -> bool {
+    value.to_str().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("blood") || trimmed.eq_ignore_ascii_case("blood-cycles")
+    })
+}
+
+/// Return `true` when a boolean environment value is truthy
+/// (`"1"`, `"true"`, `"yes"`, or `"on"`, ASCII case-insensitive).
+pub fn is_env_truthy(value: &std::ffi::OsStr) -> bool {
+    value.to_str().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("1")
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+    })
+}
 
 /// Return `true` if `path` resolves to an existing regular file with execute
 /// permission (any execute bit on Unix; regular file on non-Unix).
@@ -198,6 +244,64 @@ fn discover_installed(
     bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
 }
 
+fn sibling_blood_worker(worker: &Path) -> Option<PathBuf> {
+    let blood_name = blood_executable_name();
+    if let Some(parent) = worker.parent() {
+        let candidate = parent.join(blood_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(worker)
+        && let Some(parent) = canon.parent()
+    {
+        let candidate = parent.join(blood_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_installed_blood(
+    bundled: &[PathBuf],
+    var: &impl Fn(&str) -> Option<OsString>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+    requested_by: &str,
+) -> Result<PathBuf> {
+    let blood_name = blood_executable_name();
+    if let Some(found) = bundled
+        .iter()
+        .map(|dir| dir.join(blood_name))
+        .find(|candidate| is_executable_file(candidate))
+    {
+        return Ok(found);
+    }
+    if let Some(found) = find_in_path(var("PATH"), Path::new(blood_name)) {
+        return Ok(found);
+    }
+    if let Some(stock_on_path) = find_in_path(var("PATH"), Path::new(executable_name()))
+        && let Some(found) = sibling_blood_worker(&stock_on_path)
+    {
+        return Ok(found);
+    }
+    let candidate_list = candidates();
+    for candidate in &candidate_list {
+        if let Some(found) = sibling_blood_worker(candidate) {
+            return Ok(found);
+        }
+    }
+    if let Some(home_dir) = home_cycles_dir(var) {
+        let candidate = home_dir.join(blood_name);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "{requested_by} requested the Blood Cycles worker, but {blood_name} was not found or is not executable in the discovered lib/cycles directory (install a Baku release with {blood_name} or set BA_CYCLES_WORKER=/path/to/{blood_name})"
+    )
+}
+
 fn discover(
     bundled: &[PathBuf],
     var: impl Fn(&str) -> Option<OsString>,
@@ -207,6 +311,10 @@ fn discover(
         if let Some(value) = var(key)
             && !value.is_empty()
         {
+            if is_blood_worker_selector(&value) {
+                let requested_by = format!("{key}='{}'", Path::new(&value).display());
+                return discover_installed_blood(bundled, &var, candidates, &requested_by);
+            }
             let raw = PathBuf::from(value);
             let resolved = if raw.components().count() == 1 && !raw.exists() {
                 find_in_path(var("PATH"), &raw).unwrap_or_else(|| raw.clone())
@@ -222,14 +330,22 @@ fn discover(
             return Ok(resolved);
         }
     }
+    if var(BLOOD_CYCLES_ENV_VAR)
+        .as_deref()
+        .is_some_and(is_env_truthy)
+    {
+        return discover_installed_blood(bundled, &var, candidates, BLOOD_CYCLES_ENV_VAR);
+    }
     discover_installed(bundled, &var, candidates)
 }
 
 /// Locate the worker as an empty [`LiveConfig::binary`] does:
 /// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER` or `BA_CCL_WORKER` (accepting
-/// any executable file path and failing closed if missing or non-executable),
-/// then `bundled`, `PATH`, and `lib/cycles`, `cycles` and build-package
-/// locations around the running executable and the working directory.
+/// `blood` / `blood-cycles` to resolve the bundled `ba-blood-cycles-worker`
+/// or any executable file path, failing closed if missing or non-executable),
+/// then `BA_BLOOD_CYCLES=1` (`true`/`yes`/`on`), then `bundled`, `PATH`,
+/// and `lib/cycles`, `cycles` and build-package locations around the running
+/// executable and the working directory.
 ///
 /// A caller that ships its own worker passes the absolute directories that
 /// may hold it in `bundled`. They are searched after the environment
@@ -239,7 +355,8 @@ pub fn discover_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
 }
 
 /// Locate an installed/bundled standard Cycles worker without consulting
-/// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER` or `BA_CCL_WORKER`.
+/// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER`, `BA_CCL_WORKER`, or
+/// `BA_BLOOD_CYCLES`.
 pub fn discover_installed_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
     discover_installed(bundled, &|key| std::env::var_os(key), discovery_candidates)
 }
@@ -339,6 +456,16 @@ pub fn resolve_ocio_config(worker: &Path, bundled: &[PathBuf]) -> Option<PathBuf
 pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
         return discover_worker(&[]);
+    }
+    if is_blood_worker_selector(requested.as_os_str()) {
+        let bundled = bundled_dirs_from_exe();
+        let requested_by = format!("Cycles worker '{}'", requested.display());
+        return discover_installed_blood(
+            &bundled,
+            &|key| std::env::var_os(key),
+            discovery_candidates,
+            &requested_by,
+        );
     }
     let resolved = if requested.components().count() == 1 && !requested.exists() {
         find_in_path(std::env::var_os("PATH"), requested)
@@ -459,6 +586,7 @@ enum SupervisorCmd {
         height: u32,
         samples: Vec<u32>,
         denoise: bool,
+        need_linear: bool,
     },
     Reattach(SceneStore),
 }
@@ -1466,6 +1594,7 @@ fn le_f64(bytes: &[u8], offset: usize) -> f64 {
 fn read_frame(
     notification: &Notification,
     verify_request_id: Option<u64>,
+    need_linear: bool,
 ) -> Result<Option<LiveFrame>, String> {
     let mut file = match File::open(&notification.shm_path) {
         Ok(file) => file,
@@ -1514,22 +1643,28 @@ fn read_frame(
     let mut header = [0u8; HEADER_LEN];
     let pixel_count = usize::try_from(pixels).map_err(|_| "pixel count overflow".to_owned())?;
     let mut rgba8 = vec![0; pixel_count * 4];
-    let mut linear = vec![[0.0f32; 4]; pixel_count];
     file.read_exact(&mut header)
         .and_then(|()| file.read_exact(&mut rgba8))
         .map_err(|e| format!("reading AgX frame: {e}"))?;
-    // Read directly into the final allocation, still between sequence
-    // checks. This buffer is private, never a view into a writable slot.
-    // SAFETY: [f32; 4] has no padding, all bit patterns are valid, and
-    // the exclusive byte borrow ends before the next use of linear.
-    let len = size_of_val(linear.as_slice());
-    let bytes = unsafe { std::slice::from_raw_parts_mut(linear.as_mut_ptr().cast::<u8>(), len) };
-    file.read_exact(bytes)
-        .map_err(|e| format!("reading linear frame: {e}"))?;
-    #[cfg(target_endian = "big")]
-    for value in linear.as_flattened_mut() {
-        *value = f32::from_bits(value.to_bits().swap_bytes());
-    }
+    let linear = if need_linear {
+        let mut linear = vec![[0.0f32; 4]; pixel_count];
+        // Read directly into the final allocation, still between sequence
+        // checks. This buffer is private, never a view into a writable slot.
+        // SAFETY: [f32; 4] has no padding, all bit patterns are valid, and
+        // the exclusive byte borrow ends before the next use of linear.
+        let len = size_of_val(linear.as_slice());
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(linear.as_mut_ptr().cast::<u8>(), len) };
+        file.read_exact(bytes)
+            .map_err(|e| format!("reading linear frame: {e}"))?;
+        #[cfg(target_endian = "big")]
+        for value in linear.as_flattened_mut() {
+            *value = f32::from_bits(value.to_bits().swap_bytes());
+        }
+        linear
+    } else {
+        Vec::new()
+    };
     fence(Ordering::SeqCst);
     let second = load_sequence();
     if second != first {
@@ -1568,10 +1703,11 @@ fn read_frame(
     if (elapsed_ms - notification.elapsed_ms).abs() > tolerance {
         return Err("shm elapsed_ms does not match notification".to_owned());
     }
-    if linear
-        .as_flattened()
-        .iter()
-        .fold(false, |bad, value| bad | !value.is_finite())
+    if need_linear
+        && linear
+            .as_flattened()
+            .iter()
+            .fold(false, |bad, value| bad | !value.is_finite())
     {
         return Err("shm linear framebuffer contains a non-finite value".to_owned());
     }
@@ -1591,7 +1727,8 @@ struct InFlight {
     width: u32,
     height: u32,
     samples: Vec<u32>,
-    denoise: bool,
+    _denoise: bool,
+    need_linear: bool,
     staged: Arc<StagedInput>,
 }
 
@@ -1603,6 +1740,7 @@ struct PendingRender {
     height: u32,
     samples: Vec<u32>,
     denoise: bool,
+    need_linear: bool,
 }
 
 struct Supervisor {
@@ -1731,6 +1869,7 @@ impl Supervisor {
                     height,
                     samples,
                     denoise,
+                    need_linear,
                 } => self.pending_explicit.push_back(PendingRender {
                     request_id,
                     snapshot,
@@ -1738,6 +1877,7 @@ impl Supervisor {
                     height,
                     samples,
                     denoise,
+                    need_linear,
                 }),
                 SupervisorCmd::Reattach(store) => self.reattach_store(store),
             }
@@ -1946,7 +2086,7 @@ impl Supervisor {
             self.release_staged_upto(request_id);
             return;
         }
-        let Some((orig_revision, width, height, sample_ok, last_sample, _denoise)) =
+        let Some((orig_revision, width, height, sample_ok, last_sample, need_linear)) =
             self.inflight.get(&request_id).map(|inflight| {
                 (
                     inflight.orig_revision,
@@ -1954,7 +2094,7 @@ impl Supervisor {
                     inflight.height,
                     inflight.samples.contains(&notification.samples_done),
                     *inflight.samples.last().unwrap(),
-                    inflight.denoise,
+                    inflight.need_linear,
                 )
             })
         else {
@@ -2012,7 +2152,7 @@ impl Supervisor {
             }
         }
         let verify_request_id = self.features.request_id.then_some(request_id);
-        match read_frame(&notification, verify_request_id) {
+        match read_frame(&notification, verify_request_id, need_linear) {
             Ok(None) => {}
             Ok(Some(mut frame)) => {
                 frame.revision = orig_revision;
@@ -2063,6 +2203,7 @@ impl Supervisor {
                 height: self.config.height,
                 samples: self.config.samples.clone(),
                 denoise: self.config.denoise,
+                need_linear: true,
             }
         } else {
             return;
@@ -2203,7 +2344,8 @@ impl Supervisor {
                 width: pending.width,
                 height: pending.height,
                 samples: pending.samples.clone(),
-                denoise: pending.denoise,
+                _denoise: pending.denoise,
+                need_linear: pending.need_linear,
                 staged: Arc::clone(&staged),
             },
         );
@@ -2429,6 +2571,18 @@ impl LiveRenderer {
         samples: Vec<u32>,
         denoise: bool,
     ) -> Result<u64> {
+        self.submit_render_with_linear(snapshot, width, height, samples, denoise, true)
+    }
+
+    pub fn submit_render_with_linear(
+        &self,
+        snapshot: Arc<Snapshot>,
+        width: u32,
+        height: u32,
+        samples: Vec<u32>,
+        denoise: bool,
+        need_linear: bool,
+    ) -> Result<u64> {
         if self.is_closed() {
             bail!("live Cycles renderer stopped");
         }
@@ -2441,6 +2595,7 @@ impl LiveRenderer {
             height,
             samples,
             denoise,
+            need_linear,
         });
         Ok(request_id)
     }
@@ -3298,6 +3453,130 @@ mod discovery_tests {
             bin.join("cycles").join(executable_name()),
         ] {
             assert!(candidates.contains(&expected), "{}", expected.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blood_worker_selector_and_env_toggle_resolve_bundled_sibling() -> Result<()> {
+        let sdk = tempfile::tempdir()?;
+        let stock = sdk.path().join(executable_name());
+        let blood = sdk.path().join(blood_executable_name());
+        touch(&stock)?;
+        touch(&blood)?;
+        let bundled = [sdk.path().to_path_buf()];
+
+        // Default unset still resolves stock C++ ba-cycles-worker.
+        assert_eq!(discover(&bundled, |_| None, Vec::new)?, stock);
+
+        // BA_CYCLES_WORKER=blood / blood-cycles (case-insensitive) resolves bundled sibling.
+        for selector in ["blood", "BLOOD", "blood-cycles", "Blood-Cycles"] {
+            let found = discover(
+                &bundled,
+                |key| (key == "BA_CYCLES_WORKER").then(|| OsString::from(selector)),
+                Vec::new,
+            )?;
+            assert_eq!(found, blood, "selector={selector}");
+        }
+
+        // BA_BLOOD_CYCLES=1/true/yes/on resolves bundled sibling when no worker path overrides it.
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            let found = discover(
+                &bundled,
+                |key| (key == BLOOD_CYCLES_ENV_VAR).then(|| OsString::from(truthy)),
+                Vec::new,
+            )?;
+            assert_eq!(found, blood, "BA_BLOOD_CYCLES={truthy}");
+        }
+
+        // BA_BLOOD_CYCLES=0 keeps stock worker.
+        assert_eq!(
+            discover(
+                &bundled,
+                |key| (key == BLOOD_CYCLES_ENV_VAR).then(|| OsString::from("0")),
+                Vec::new,
+            )?,
+            stock
+        );
+
+        // Explicit custom worker path takes precedence over BA_BLOOD_CYCLES=1.
+        let custom_dir = tempfile::tempdir()?;
+        let custom = custom_dir.path().join("custom-worker");
+        touch(&custom)?;
+        let found = discover(
+            &bundled,
+            |key| match key {
+                "BA_CYCLES_WORKER" => Some(custom.as_os_str().to_owned()),
+                "BA_BLOOD_CYCLES" => Some(OsString::from("1")),
+                _ => None,
+            },
+            Vec::new,
+        )?;
+        assert_eq!(found, custom);
+
+        // Also resolves sibling via ~/.local/share/baku/current/lib/cycles/ when not in bundled.
+        let home = tempfile::tempdir()?;
+        let home_blood = home
+            .path()
+            .join(".local/share/baku/current/lib/cycles")
+            .join(blood_executable_name());
+        touch(&home_blood)?;
+        let found = discover(
+            &[],
+            |key| match key {
+                "HOME" => Some(home.path().as_os_str().to_owned()),
+                "BA_CYCLES_WORKER" => Some(OsString::from("blood")),
+                _ => None,
+            },
+            Vec::new,
+        )?;
+        assert_eq!(found, home_blood);
+        Ok(())
+    }
+
+    #[test]
+    fn blood_worker_fails_closed_when_missing_or_non_executable() -> Result<()> {
+        let sdk = tempfile::tempdir()?;
+        touch(&sdk.path().join(executable_name()))?;
+        let bundled = [sdk.path().to_path_buf()];
+
+        // Missing ba-blood-cycles-worker fails closed even when stock ba-cycles-worker exists.
+        let err = discover(
+            &bundled,
+            |key| (key == "BA_CYCLES_WORKER").then(|| OsString::from("blood")),
+            Vec::new,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("BA_CYCLES_WORKER"), "{msg}");
+        assert!(msg.contains(blood_executable_name()), "{msg}");
+
+        let err = discover(
+            &bundled,
+            |key| (key == BLOOD_CYCLES_ENV_VAR).then(|| OsString::from("1")),
+            Vec::new,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(BLOOD_CYCLES_ENV_VAR), "{msg}");
+        assert!(msg.contains(blood_executable_name()), "{msg}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = sdk.path().join(blood_executable_name());
+            fs::write(&non_exec, b"#!/bin/sh\n")?;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+            let err = discover(
+                &bundled,
+                |key| (key == "BA_CYCLES_WORKER").then(|| OsString::from("blood")),
+                Vec::new,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(blood_executable_name()),
+                "{err}"
+            );
         }
         Ok(())
     }

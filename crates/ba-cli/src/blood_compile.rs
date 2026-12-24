@@ -1,4 +1,4 @@
-//! Blood 0.0.19 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
+//! Blood 0.0.20 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
 //!
 //! Compiles zero-boilerplate `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into
 //! compact C-ABI shared libraries (`<runtime>/blood-cache/<blake3>.<dll>`) exporting
@@ -42,7 +42,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
         symbols: [\n\
             \"ba_hotload_*\",\n\
             \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
-            \"ba_light_*\", \"ba_anim_*\",\n\
+            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_armature_set_bone_pose\",\n\
             \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
@@ -149,7 +149,7 @@ pub fn discover_blood() -> Result<PathBuf> {
         }
     }
     anyhow::bail!(
-        "Blood 0.0.19 compiler not found (searched $BLOOD, $PATH, and ~/.local/bin/blood)"
+        "Blood 0.0.20 compiler not found (searched $BLOOD, $PATH, and ~/.local/bin/blood)"
     )
 }
 
@@ -178,8 +178,8 @@ fn verify_blood_version(blood_bin: &Path) -> Result<()> {
     );
     let ver = String::from_utf8_lossy(&out.stdout);
     ensure!(
-        ver.trim_start().starts_with("blood 0.0.19"),
-        "expected Blood 0.0.19, got '{}'",
+        ver.trim_start().starts_with("blood 0.0.20"),
+        "expected Blood 0.0.20, got '{}'",
         ver.trim()
     );
     Ok(())
@@ -560,6 +560,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delta_script_with_new_direct_scene_apis_keeps_line_numbers() {
+        let delta = concat!(
+            "use baku\n",
+            "\n",
+            "pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n",
+            "    let steel = s.object(\"Steel\")?\n",
+            "    let _ = steel.set_metallic(0.96)?.set_roughness(0.14)?\n",
+            "    let key = s.find_light(\"Key\")?\n",
+            "    let _ = key.set_energy(260.0)?.look_at(0.0, 0.0, 0.45)?.set_temperature(3400.0)?\n",
+            "    let ped = s.object(\"Pedestal\")?\n",
+            "    let _ = ped.rotate_by(0.0, 0.0, 0.35)?\n",
+            "    s.save_blend_current(\"shot.blend\")?\n",
+            "}\n",
+        );
+        let (ns, prepared) = prepare_user_source(delta);
+        assert_eq!(ns, "ba_script");
+        assert_eq!(prepared.lines().count(), delta.lines().count());
+        assert!(prepared.contains("namespace ba_script // use baku"));
+        assert!(prepared.contains("steel.set_metallic(0.96)?.set_roughness(0.14)?"));
+        assert!(prepared.contains("key.set_energy(260.0)?.look_at(0.0, 0.0, 0.45)?.set_temperature(3400.0)?"));
+        assert!(prepared.contains("ped.rotate_by(0.0, 0.0, 0.35)?"));
+        assert!(prepared.contains("s.save_blend_current(\"shot.blend\")?"));
+    }
+
+    #[test]
     fn line_numbers_stay_exact_across_use_baku_and_bare_scripts() {
         let s1 = "use baku\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    s.lint()?\n}\n";
         let (ns1, out1) = prepare_user_source(s1);
@@ -575,5 +600,28 @@ mod tests {
         let (ns3, out3) = prepare_user_source(s3);
         assert_eq!(ns3, "custom_shot");
         assert_eq!(out3.lines().count(), s3.lines().count());
+    }
+
+    #[test]
+    fn bundled_blood_examples_compile_for_ba_run() {
+        if discover_blood().is_err() {
+            return;
+        }
+        let runtime = tempfile::tempdir().expect("temp runtime");
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bindings/blood/examples");
+        for name in [
+            "demo_blood_rig.blood",
+            "diagnostics.blood",
+            "inspection.blood",
+            "shader_decal.blood",
+        ] {
+            let path = examples_dir.join(name);
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let compiled = compile_or_cached(runtime.path(), &source, name)
+                .unwrap_or_else(|e| panic!("compile {name} for ba run failed:
+{e}"));
+            assert!(compiled.plugin_path.is_file(), "{name} plugin missing");
+        }
     }
 }

@@ -1374,6 +1374,10 @@ fn decode(
         }
     }
     for animation in document.animations() {
+        #[cfg(feature = "script")]
+        if crate::native_script_ops::budget_expired() {
+            return Err("import timed out (timeout_ms budget exceeded)".into());
+        }
         if !(fps.is_finite() && fps > 0.) {
             return Err("the frame rate to bake the animation at is not positive".into());
         }
@@ -2272,7 +2276,11 @@ fn bake(
         let mut world = vec![Mat4::IDENTITY; nodes.len()];
         let mut sampled = local_matrices.to_vec();
         let mut local = rest.clone();
-        for &frame in &frames {
+        for (_sample, &frame) in frames.iter().enumerate() {
+            #[cfg(feature = "script")]
+            if _sample % 16 == 0 && crate::native_script_ops::budget_expired() {
+                return Err("import timed out (timeout_ms budget exceeded)".into());
+            }
             let time = time_at(frame);
             local.copy_from_slice(&rest);
             for curve in &curves {

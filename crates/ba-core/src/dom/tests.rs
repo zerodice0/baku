@@ -41,14 +41,21 @@ fn transaction_publishes_only_the_final_state() -> Result<()> {
     let before = engine.checkpoint();
     let err = engine
         .transaction(|staged| {
-            staged.frame_set(20)?;
+            staged.defer_edit_no_flush(|staged| staged.frame_set(20))?;
+            staged.flush_deferred()?;
+            let script_frame = staged.checkpoint();
             staged.frame_set(30)?;
+            staged.flush_deferred()?;
+            assert_eq!(staged.snapshot().root_record().frame, 30);
+            staged.restore(&script_frame)?;
+            assert_eq!(staged.snapshot().root_record().frame, 20);
+            assert!(sub.try_recv().is_none());
             staged.frame_set(i32::MAX)
         })
         .unwrap_err();
     assert_eq!(err.kind, RNA_RANGE);
     assert!(sub.try_recv().is_none());
-    assert!(!engine.diff(&before).authored_changed);
+    assert_eq!(engine.exact_save(), before.exact_save());
     engine.transaction(|staged| {
         staged.frame_set(20)?;
         staged.frame_set(30)
@@ -56,6 +63,33 @@ fn transaction_publishes_only_the_final_state() -> Result<()> {
     assert_eq!(sub.try_recv().unwrap().root, engine.snapshot().root());
     assert!(sub.try_recv().is_none());
     assert_eq!(engine.frame(), 30);
+
+    let scene = engine.active_scene()?;
+    let before = engine.checkpoint();
+    engine.transaction(|staged| {
+        staged.defer_edit_no_flush(|staged| {
+            staged.idprop_set(scene, "author_only", serde_json::json!("kept"))?;
+            assert_eq!(staged.snapshot().root(), before.snapshot().root());
+            assert!(sub.try_recv().is_none());
+            Ok(())
+        })
+    })?;
+    let published = sub.try_recv().expect("authored-only transaction is published");
+    assert_eq!(published.root, before.snapshot().root());
+    assert!(engine.diff(&before).authored_changed);
+    assert!(sub.try_recv().is_none());
+    Ok(())
+}
+
+#[test]
+fn readonly_snapshot_observes_latest_studio_frame() -> Result<()> {
+    let mut engine = factory()?;
+    engine.stage_deferred_frame(12)?;
+    assert_eq!(engine.snapshot().root_record().frame, 12);
+    engine.stage_deferred_frame(27)?;
+    assert_eq!(engine.snapshot().root_record().frame, 27);
+    engine.flush_deferred()?;
+    assert_eq!(NativeEngine::from_bytes(engine.exact_save())?.frame(), 27);
     Ok(())
 }
 
@@ -516,5 +550,41 @@ fn field_edits_preserve_live_handles_and_publish_only_valid_candidates() -> Resu
             .is_err()
     );
     assert!(sub.try_recv().is_none());
+    Ok(())
+}
+
+#[test]
+fn lamp_spread_and_temperature_and_is_dirty_work() -> Result<()> {
+    let mut engine = factory()?;
+    let light = engine.create(Kind::Light, "Key")?;
+    engine.flush_deferred()?;
+    assert!(!engine.is_dirty());
+    engine.defer_edit_no_flush(|engine| {
+        engine.set_json(light, "spread", serde_json::json!(1.25))?;
+        engine.set_json(light, "temperature", serde_json::json!(3200.0))?;
+        engine.set_json(light, "use_temperature", serde_json::json!(true))?;
+        assert!(engine.is_dirty());
+        Ok(())
+    })?;
+    assert!(engine.is_dirty());
+    assert_eq!(engine.get_json(light, "spread")?, serde_json::json!(1.25));
+    assert_eq!(
+        engine.get_json(light, "temperature")?,
+        serde_json::json!(3200.0)
+    );
+    assert_eq!(
+        engine.get_json(light, "use_temperature")?,
+        serde_json::json!(true)
+    );
+    let data = engine
+        .document()
+        .lights()
+        .find(|light| light.name == "Key")
+        .ok_or_else(|| ShimError::missing("Key light"))?;
+    assert!((data.area_spread - 1.25).abs() < 1e-6);
+    assert!((data.temperature - 3200.0).abs() < 1e-3);
+    assert!(data.use_temperature);
+    engine.flush_deferred()?;
+    assert!(!engine.is_dirty());
     Ok(())
 }

@@ -4,7 +4,7 @@ use crate::{
     wire::{self, Codec, Entry},
     *,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type Blocks<'a> = BTreeMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
 
@@ -43,7 +43,7 @@ impl<'a> Validated<'a> {
         if large.iter().any(|job| !job.2) {
             return Err(Error::Digest);
         }
-        let live = check(root, &blocks, None, None)?;
+        let live = check(root, &blocks, None, None, None)?;
         require(live.len() == blocks.len(), "orphan slab")?;
         Ok(Self {
             revision,
@@ -65,19 +65,33 @@ impl<'a> Validated<'a> {
 pub(crate) fn reachable<'a>(
     root: H,
     slabs: impl Iterator<Item = &'a Slab>,
-) -> Result<BTreeSet<H>, Error> {
+) -> Result<HashSet<H>, Error> {
     let blocks = slab_blocks(slabs);
-    check(root, &blocks, None, None)
+    check(root, &blocks, None, None, None)
+}
+
+#[derive(Default)]
+pub(crate) struct TrustedMeshTopo {
+    pub indices_min_verts: HashMap<H, u32>,
+    pub materials_min_slots: HashMap<H, usize>,
+    pub tri_flags: HashSet<H>,
 }
 
 pub(crate) fn reachable_incremental<'a>(
     root: H,
     slabs: impl Iterator<Item = &'a Slab>,
     trusted_slabs: &im::OrdMap<H, std::sync::Arc<crate::Slab>>,
-    trusted_meshes: &BTreeSet<H>,
-) -> Result<BTreeSet<H>, Error> {
+    trusted_meshes: &HashSet<H>,
+    trusted_topo: &TrustedMeshTopo,
+) -> Result<HashSet<H>, Error> {
     let blocks = slab_blocks(slabs);
-    check(root, &blocks, Some(trusted_slabs), Some(trusted_meshes))
+    check(
+        root,
+        &blocks,
+        Some(trusted_slabs),
+        Some(trusted_meshes),
+        Some(trusted_topo),
+    )
 }
 
 fn slab_blocks<'a>(slabs: impl Iterator<Item = &'a Slab>) -> Blocks<'a> {
@@ -95,13 +109,14 @@ fn max_word(bytes: &[u8]) -> u32 {
 struct Walk<'b, 'a> {
     blocks: &'b Blocks<'a>,
     trusted_slabs: Option<&'b im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
-    trusted_meshes: Option<&'b BTreeSet<H>>,
-    live: BTreeSet<H>,
+    trusted_meshes: Option<&'b HashSet<H>>,
+    trusted_topo: Option<&'b TrustedMeshTopo>,
+    live: HashSet<H>,
     // Bound work amplification when tiny records alias a large table.
     budget: u64,
     materials: Directory,
-    assets: BTreeSet<H>,
-    meshes: BTreeMap<Id, usize>,
+    assets: HashSet<H>,
+    meshes: HashMap<Id, usize>,
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -273,7 +288,13 @@ impl<'a> Walk<'_, 'a> {
         }
         self.raw(m.positions, 7, Some(v))?;
         let indices = self.raw(m.indices, 9, Some(t))?;
-        if !trusted {
+        let indices_trusted = trusted
+            || self.trusted_topo.is_some_and(|tt| {
+                tt.indices_min_verts
+                    .get(&m.indices)
+                    .is_some_and(|&min_v| min_v <= m.vertices)
+            });
+        if !indices_trusted {
             require(
                 indices.is_empty() || self.summary(m.indices, max_word) < m.vertices,
                 "vertex index",
@@ -290,11 +311,23 @@ impl<'a> Walk<'_, 'a> {
         let slots = self.slots(m.slots)?;
         let materials = self.raw(m.tri_material, 3, Some(t))?;
         self.raw(m.tri_flags, 1, Some(t))?;
-        if !trusted {
+        let mats_trusted = trusted
+            || self.trusted_topo.is_some_and(|tt| {
+                tt.materials_min_slots
+                    .get(&m.tri_material)
+                    .is_some_and(|&min_s| min_s <= slots)
+            });
+        if !mats_trusted {
             require(
                 materials.is_empty() || (self.summary(m.tri_material, max_word) as usize) < slots,
                 "material index",
             )?;
+        }
+        let flags_trusted = trusted
+            || self
+                .trusted_topo
+                .is_some_and(|tt| tt.tri_flags.contains(&m.tri_flags));
+        if !flags_trusted {
             require(
                 self.summary(m.tri_flags, |b| u32::from(b.iter().copied().max().unwrap_or(0))) < 16,
                 "triangle flags",
@@ -513,8 +546,9 @@ fn check(
     root: H,
     blocks: &Blocks<'_>,
     trusted_slabs: Option<&im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
-    trusted_meshes: Option<&BTreeSet<H>>,
-) -> Result<BTreeSet<H>, Error> {
+    trusted_meshes: Option<&HashSet<H>>,
+    trusted_topo: Option<&TrustedMeshTopo>,
+) -> Result<HashSet<H>, Error> {
     if blocks.len() > wire::MAX_ENTRIES {
         return Err(Error::Size);
     }
@@ -529,11 +563,12 @@ fn check(
         blocks,
         trusted_slabs,
         trusted_meshes,
-        live: BTreeSet::new(),
+        trusted_topo,
+        live: HashSet::with_capacity(blocks.len()),
         budget: total * 64,
         materials: Directory::new(),
-        assets: BTreeSet::new(),
-        meshes: BTreeMap::new(),
+        assets: HashSet::new(),
+        meshes: HashMap::new(),
     };
     let root = Root::decode(v.block(root, 1)?)?;
     require(

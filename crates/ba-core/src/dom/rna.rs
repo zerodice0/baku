@@ -107,7 +107,7 @@ impl RnaRef {
                 continue;
             }
             let is_id = v.field("id.name").is_some();
-            let label = if is_id { v.id_name() } else if super::vse::record_type(v)=="Strip" { super::vse::name(v) } else if (v.ty().starts_with("LineStyle") || v.field("modifier.persistent_uid").is_some()) && v.field("modifier.name").is_some() { v.string("modifier.name") } else { v.string("name") };
+            let label = if v.ty() == "LayerCollection" { v.follow("collection").map(|c| c.id_name()).unwrap_or("") } else if is_id { v.id_name() } else if super::vse::record_type(v)=="Strip" { super::vse::name(v) } else if (v.ty().starts_with("LineStyle") || v.field("modifier.persistent_uid").is_some()) && v.field("modifier.name").is_some() { v.string("modifier.name") } else { v.string("name") };
             if label == name {
                 if !is_id || v.ptr("id.lib") == 0 {
                     return Ok(Some(h));
@@ -164,6 +164,9 @@ impl RnaRef {
                 "object" | "active_object" => Ok(ptr(engine.active_object())),
                 "selected_objects" => Ok(Ref(Self::Selected)),
                 "collection" => Ok(ptr(engine.ptr(engine.active_scene()?, "master_collection")?)),
+                "layer_collection" => Ok(ptr(
+                    engine.ptr(engine.view_layer()?, "active_layer_collection")?,
+                )),
                 _ => Err(ShimError::missing(key)),
             },
             Self::Record(h) => {
@@ -235,10 +238,10 @@ impl NativeEngine {
             return Err(ShimError::range("invalid camera viewport"));
         }
         let doc = self.doc.evaluation()?;
-        let id = doc.evaluated().object_key(object.old());
-        if doc.graph.entity(id).is_none() {
-            return Err(ShimError::missing("camera outside scene"));
-        }
+        let id = doc
+            .evaluated()
+            .object_id_by_old(object.old())
+            .ok_or_else(|| ShimError::missing("camera outside scene"))?;
         let c = doc.graph
             .camera(id)
             .ok_or_else(|| ShimError::missing("object has no evaluated camera"))?;

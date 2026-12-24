@@ -1176,7 +1176,7 @@ impl NativeEngine {
         base_doc
             .cache
             .apply_edit(&ops, &[], &[], old_file, old_file);
-        let mut doc = super::Document::parse_edit(finished, &base_doc, false)?;
+        let mut doc = super::Document::parse_edit(finished, &base_doc, false, false)?;
         if let Some(generation) = generation {
             let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
             let map = std::sync::Arc::make_mut(&mut lifetimes);
@@ -1401,6 +1401,10 @@ impl NativeEngine {
     }
 
     pub fn remove(&mut self, handle: Handle) -> Result<()> {
+        self.remove_id(handle, false).map(|_| ())
+    }
+
+    fn remove_id(&mut self, handle: Handle, do_unlink: bool) -> Result<usize> {
         self.writable(handle)?;
         let kind = {
             let value = self.value(handle)?;
@@ -1457,7 +1461,7 @@ impl NativeEngine {
                 ));
             }
         }
-        self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+        self.edit(move |e: &mut Edit<'_>| -> Result<usize> {
             let mut skip_entries: HashSet<(u64, u64)> = HashSet::new();
             match kind {
                 Kind::Mesh => {
@@ -1564,20 +1568,27 @@ impl NativeEngine {
                 _ => {}
             }
 
-            if matches!(kind, Kind::Material)
-                && let Some(slot) = material_slot_reference(e.file, old)
-            {
-                return Err(fail(format!(
-                    "cannot remove material: still used by {slot}"
-                )));
-            }
-            if let Some(reference) = find_pointer_reference(e, old, key.owner, &skip_entries)?
-            {
-                return Err(fail(format!(
-                    "cannot remove {}: still referenced by {reference}",
-                    kind.sdna()
-                )));
-            }
+            let cleared = if do_unlink {
+                let slots = if kind == Kind::Material {
+                    unlink::clear_material_slots(e, old)?
+                } else {
+                    0
+                };
+                slots + unlink::clear_pointers(e, old, &skip_entries)?
+            } else {
+                if kind == Kind::Material
+                    && let Some(slot) = material_slot_reference(e.file, old)
+                {
+                    return Err(fail(format!("cannot remove material: still used by {slot}")));
+                }
+                if let Some(reference) = find_pointer_reference(e, old, key.owner, &skip_entries)? {
+                    return Err(fail(format!(
+                        "cannot remove {}: still referenced by {reference}",
+                        kind.sdna()
+                    )));
+                }
+                0
+            };
             if matches!(kind, Kind::Mesh)
                 && let Ok(mesh_val) = e.value(key)
             {
@@ -1593,7 +1604,7 @@ impl NativeEngine {
                 e.note_collection_deleted(key);
             }
             e.delete(key)?;
-            Ok(())
+            Ok(cleared)
         })
     }
 }

@@ -834,7 +834,7 @@ __method(__CB, "values", function () { return __host.items(this.__h).map(__wrap)
 __method(__CB, Symbol.iterator, function () { return this.values()[Symbol.iterator](); });
 __collection_protocol(__CB);
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
-__method(__CB, "remove", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } __host.remove(this.__h, __unwrap(item)); });
+__method(__CB, "remove", function (item, opts) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } let do_unlink = true; if (typeof opts === "boolean") { do_unlink = opts; } else if (opts !== undefined && opts !== null && typeof opts === "object" && opts.do_unlink !== undefined) { do_unlink = !!opts.do_unlink; } __host.remove(this.__h, __unwrap(item), do_unlink); });
 __method(__CB, "clear", function () { __host.collclear(this.__h); });
 __method(__CB, "link", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".link(item): item is a data-block", "RNA_TYPE"); } __host.link(this.__h, __unwrap(item)); });
 __method(__CB, "append", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".append(item): item is a data-block", "RNA_TYPE"); } __host.link(this.__h, __unwrap(item)); });

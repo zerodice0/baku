@@ -192,14 +192,15 @@ impl NativeEngine {
         let data = value.ptr("data");
         match ty {
             1 if evaluated => {
-                // Subdivision has no effect on an isolated point mesh. Avoid
-                // preparing an entire dependency context for this cage.
+                // An undeformed mesh uses its authored cage, including loose edges
+                // and repeated corners. Subdivision also leaves isolated points intact.
                 if value.follow("data").is_some_and(|mesh| {
-                    mesh.int("edges_num").max(mesh.int("totedge")) == 0
-                        && mesh.int("faces_num").max(mesh.int("totpoly")) == 0
-                        && mesh.ptr("key") == 0
-                }) && value.list("modifiers").all(|md| {
-                    matches!(md.ty(), "SubsurfModifierData" | "CollisionModifierData" | "ParticleSystemModifierData")
+                    mesh.ptr("key") == 0 && value.list("modifiers").all(|md| {
+                        matches!(md.ty(), "CollisionModifierData" | "ParticleSystemModifierData")
+                            || (md.ty() == "SubsurfModifierData"
+                                && mesh.int("edges_num").max(mesh.int("totedge")) == 0
+                                && mesh.int("faces_num").max(mesh.int("totpoly")) == 0)
+                    })
                 }) {
                     if let Some(slots) = slots {
                         *slots = self.object_conversion_materials(object)?;
@@ -207,10 +208,12 @@ impl NativeEngine {
                     return Ok(Some(self.mesh_read(object)?));
                 }
                 let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                let authored = self.document();
-                let file = match compute_channel_patches_blend(authored, None, Some(&self.doc.driver_state))? {
+                let materialized = self.doc.with_materialized_studio_edits()?;
+                let doc = materialized.as_ref().unwrap_or(&self.doc);
+                let authored = doc.blend();
+                let file = match compute_channel_patches_blend(authored, None, Some(&doc.driver_state), None)? {
                     Some(sampled) => sampled,
-                    None => authored.with_in_place_bytes(authored.as_bytes().to_vec())?,
+                    None => authored.with_block_overrides([])?,
                 }
                 .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
                 if let Some(slots) = slots {
@@ -317,18 +320,7 @@ impl NativeEngine {
         if value.ty() != "Object" || value.int("type") != 1 {
             return Err(ShimError::invalid("expected a mesh object"));
         }
-        let dir = self
-            .doc
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        Ok(blend_bridge::evaluate_polygon_mesh(
-            self.document(),
-            dir,
-            object.old(),
-            warnings,
-        ))
+        self.object_polygon_mesh_and_slots(object, true, warnings, None)
     }
 }
 
@@ -1039,7 +1031,7 @@ fn visibility_bit(path: &str) -> Option<u8> {
     }
 }
 
-fn needs_object_patch(path: &str) -> bool {
+pub(crate) fn needs_object_patch(path: &str) -> bool {
     visibility_bit(path).is_some() || path.contains("modifiers[")
 }
 
@@ -1150,16 +1142,41 @@ impl NativeEngine {
 }
 
 /// Whether an object's animation can mutate its geometry or visibility beyond its transform.
-fn keys_object_patch(file: &ba_blend::Blend<'_>, data: &ba_blend::rig::AnimData) -> bool {
-    !data.tracks.is_empty()
-        || file
-            .get(data.action)
-            .and_then(ba_blend::rig::action)
-            .is_some_and(|action| {
-                action
-                    .all_fcurves()
-                    .any(|curve| needs_object_patch(curve.path()))
-            })
+/// Whether an object's animation patches object visibility or modifier channels.
+fn keys_object_patch(
+    file: &ba_blend::Blend<'_>,
+    data: &ba_blend::rig::AnimData,
+    preloaded: Option<&[ba_blend::rig::Action]>,
+) -> bool {
+    if !data.tracks.is_empty() {
+        return true;
+    }
+    if data.action == 0 {
+        return false;
+    }
+    if let Some(actions) = preloaded {
+        let found = if actions.len() >= 16 {
+            actions
+                .binary_search_by_key(&data.action, |a| a.old)
+                .ok()
+                .map(|i| &actions[i])
+                .or_else(|| actions.iter().find(|a| a.old == data.action))
+        } else {
+            actions.iter().find(|a| a.old == data.action)
+        };
+        return found.is_some_and(|action| {
+            action
+                .all_fcurves()
+                .any(|curve| needs_object_patch(curve.path()))
+        });
+    }
+    file.get(data.action)
+        .and_then(ba_blend::rig::action)
+        .is_some_and(|action| {
+            action
+                .all_fcurves()
+                .any(|curve| needs_object_patch(curve.path()))
+        })
 }
 
 /// The object's address, the byte of its visibility flags that holds `bit` and whether to
@@ -1237,29 +1254,33 @@ fn low_byte(
 pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 
 /// Sample animated channels and drivers on the authored stream and return
-/// an owned patched `Blend<'static>` sharing parsed indexes/DNA when any
-/// channel differs from the authored value. When `adt_owners` is provided from
-/// a verified `DependencyPlan`, only IDs that actually carry `adt` are visited.
+/// an owned patched `Blend<'static>` sharing the base buffer and parsed indexes/DNA
+/// in O(1) via per-block overrides when any channel differs from the authored value.
+/// When `adt_owners` / `preloaded_actions` are provided from a verified `DependencyPlan`,
+/// only IDs that actually carry `adt` are visited and actions are not re-decoded.
 pub(super) fn compute_channel_patches_blend(
     file: &ba_blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
     driver_state: Option<&super::drivers::DriverState>,
+    preloaded_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
 ) -> Result<Option<ba_blend::Blend<'static>>> {
-    let Some((flags, patches)) = collect_channel_patches(file, adt_owners, driver_state) else {
+    let Some((flags, patches)) = collect_channel_patches(file, adt_owners, driver_state, preloaded_actions) else {
         return Ok(None);
     };
-    let mut bytes = file.as_bytes().to_vec();
+    let mut block_patches: std::collections::HashMap<usize, Vec<u8>> =
+        std::collections::HashMap::new();
     for (old, offset, bit, hidden) in flags {
         let block = file
             .block(old)
             .ok_or_else(|| ShimError::missing("missing visibility block"))?;
-        let pos = block
-            .start
-            .checked_add(offset)
-            .filter(|_| offset < block.len)
-            .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
-        let byte = bytes
-            .get_mut(pos)
+        if offset >= block.len {
+            return Err(ShimError::range("visibility flags outside the object"));
+        }
+        let buf = block_patches
+            .entry(block.start)
+            .or_insert_with(|| file.payload(block).to_vec());
+        let byte = buf
+            .get_mut(offset)
             .ok_or_else(|| ShimError::range("visibility flags outside blend"))?;
         *byte = if hidden { *byte | bit } else { *byte & !bit };
     }
@@ -1276,20 +1297,12 @@ pub(super) fn compute_channel_patches_blend(
             .checked_add(patch_bytes.len())
             .filter(|&e| e <= block.len)
             .ok_or_else(|| ShimError::range("channel patch outside block"))?;
-        let abs_start = block
-            .start
-            .checked_add(offset)
-            .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
-        let abs_end = block
-            .start
-            .checked_add(end)
-            .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
-        let dst = bytes
-            .get_mut(abs_start..abs_end)
-            .ok_or_else(|| ShimError::range("channel patch outside blend"))?;
-        dst.copy_from_slice(&patch_bytes);
+        let buf = block_patches
+            .entry(block.start)
+            .or_insert_with(|| file.payload(block).to_vec());
+        buf[offset..end].copy_from_slice(&patch_bytes);
     }
-    Ok(Some(file.with_in_place_bytes(bytes)?))
+    Ok(Some(file.with_block_overrides(block_patches)?))
 }
 
 type ChannelPatchSet = (Vec<(u64, usize, u8, bool)>, Vec<(super::Key, usize, Vec<u8>)>);
@@ -1351,6 +1364,7 @@ fn collect_channel_patches(
     file: &ba_blend::Blend<'static>,
     adt_owners: Option<&[([u8; 2], u64)]>,
     driver_state: Option<&super::drivers::DriverState>,
+    preloaded_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
 ) -> Option<ChannelPatchSet> {
     if let Some(owners) = adt_owners
         && owners.is_empty()
@@ -1377,11 +1391,17 @@ fn collect_channel_patches(
                 && let Some(data) = ba_anim::action::anim_data(owner)
                 && (data.action != 0 || !data.tracks.is_empty())
             {
-                let (actions, stacks) = cache.get_or_insert_with(|| {
-                    let acts: Vec<_> = file.actions().collect();
-                    let st = ba_anim::fmodifier::stacks(file, &acts);
-                    (acts, st)
-                });
+                let (actions, stacks): (&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks) =
+                    if let Some((acts, st)) = preloaded_actions {
+                        (acts, st)
+                    } else {
+                        let (acts, st) = cache.get_or_insert_with(|| {
+                            let acts: Vec<_> = file.actions().collect();
+                            let st = ba_anim::fmodifier::stacks(file, &acts);
+                            (acts, st)
+                        });
+                        (acts.as_slice(), st)
+                    };
                 if let Ok(mut sampled) = ba_anim::action::evaluate_with(
                     &data,
                     actions,
@@ -1414,7 +1434,9 @@ fn collect_channel_patches(
                 return;
             }
             let sample_action = code != "OB"
-                || ba_anim::action::anim_data(id).is_some_and(|data| keys_object_patch(file, &data));
+                || ba_anim::action::anim_data(id).is_some_and(|data| {
+                    keys_object_patch(file, &data, preloaded_actions.map(|(a, _)| a))
+                });
             if let Some((action_vals, driver_vals)) =
                 eval_adt(id, sample_action, code == "OB", &mut actions_cache)
             {
@@ -1572,6 +1594,7 @@ impl NativeEngine {
         }
         let mut doc = self.doc.clone();
         doc.authored_rev = super::next_authored_rev();
+        doc.plan_rev = super::next_authored_rev();
         match hook {
             Some(hook) => {
                 doc.stacks.insert(object.key, hook);

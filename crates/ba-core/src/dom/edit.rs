@@ -65,12 +65,32 @@ pub(super) enum CacheOp {
     CollectionDeleted { key: Key },
 }
 
+pub(super) enum EditPayload {
+    /// Zero-copy in-place block payload overrides keyed by `block.start`.
+    /// Empty when every edited block ended up byte-identical to the source.
+    BlockOverrides(Vec<(usize, Vec<u8>)>),
+    Full {
+        bytes: Vec<u8>,
+        blocks: Vec<Block>,
+        owners: Vec<usize>,
+        old_to_new: Vec<Option<usize>>,
+        added_positions: Vec<(u64, usize)>,
+    },
+}
+
+impl EditPayload {
+    pub(super) fn into_blend(self, base: &Blend<'static>) -> Result<Blend<'static>> {
+        Ok(match self {
+            Self::BlockOverrides(patches) => base.with_block_overrides(patches)?,
+            Self::Full { bytes, blocks, owners, old_to_new, added_positions } => {
+                Blend::from_edit_parts(base, bytes, blocks, owners, old_to_new, added_positions)?
+            }
+        })
+    }
+}
+
 pub(super) struct EditFinish {
-    pub bytes: Vec<u8>,
-    pub blocks: Vec<Block>,
-    pub owners: Vec<usize>,
-    pub old_to_new: Vec<Option<usize>>,
-    pub added_positions: Vec<(u64, usize)>,
+    pub payload: EditPayload,
     pub added: Vec<Key>,
     pub deleted: Vec<Key>,
     pub changed_keys: Vec<Key>,
@@ -552,10 +572,66 @@ impl<'a> Edit<'a> {
     }
 
     pub fn finish(self) -> Result<Vec<u8>> {
-        self.finish_meta().map(|finish| finish.bytes)
+        let file = self.file;
+        let finish = self.finish_meta()?;
+        match finish.payload {
+            EditPayload::Full { bytes, .. } => Ok(bytes),
+            EditPayload::BlockOverrides(patches) => {
+                if patches.is_empty() {
+                    Ok(file.as_bytes().to_vec())
+                } else {
+                    let mut out = file.as_bytes().to_vec();
+                    for (start, data) in patches {
+                        out[start..start + data.len()].copy_from_slice(&data);
+                    }
+                    Ok(out)
+                }
+            }
+        }
     }
 
     pub(super) fn finish_meta(self) -> Result<EditFinish> {
+        // Zero-copy fast path: when no blocks are added or deleted and every
+        // edited block preserves its exact byte length, emit only the tiny
+        // changed block payloads instead of copying the entire .blend buffer.
+        if self.added.is_empty() && self.deleted.is_empty() {
+            let mut patches = Vec::with_capacity(self.changed.len());
+            let mut in_place_ok = true;
+            for (&key, data) in &self.changed {
+                let block = if key.data {
+                    self.file
+                        .get(key.owner)
+                        .and_then(|owner| owner.block(key.old))
+                } else {
+                    self.file.block(key.old)
+                };
+                let Some(b) = block else {
+                    in_place_ok = false;
+                    break;
+                };
+                if b.len != data.len() {
+                    in_place_ok = false;
+                    break;
+                }
+                if self.file.payload(b) != data.as_slice() {
+                    patches.push((b.start, data.clone()));
+                }
+            }
+            if in_place_ok {
+                let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
+                let lazy_safe = self.compute_lazy_safe(&[], &[], &changed_keys);
+                let ops = self.ops.clone();
+                return Ok(EditFinish {
+                    payload: EditPayload::BlockOverrides(patches),
+                    added: Vec::new(),
+                    deleted: Vec::new(),
+                    changed_keys,
+                    ops,
+                    next_addr: self.next,
+                    lazy_safe,
+                });
+            }
+        }
         let h = self.file.header();
         let raw = self.file.as_bytes();
         let added_bytes: usize = self
@@ -697,57 +773,54 @@ impl<'a> Edit<'a> {
         let added = self.added.clone();
         let deleted: Vec<Key> = self.deleted.iter().copied().collect();
         let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
-        let lazy_safe = {
-            // Ordinary scene authoring writes SDNA, not an evaluated graph. In
-            // particular, parent/transform edits, collection child links, camera
-            // and light edits, and ID properties should batch like mesh edits.
-            let authoring_id = |ty: &str| {
-                matches!(ty, "Object" | "Mesh" | "Collection" | "Scene" | "Camera" | "Lamp" | "Material")
-            };
-            let block_at = |key: Key| {
-                self.added_blocks.get(&key).or_else(|| {
-                    if key.data {
-                        self.file.get(key.owner)?.block(key.old)
-                    } else {
-                        self.file.block(key.old)
-                    }
-                })
-            };
-            let allowed = |&key: &Key| {
-                let Some(block) = block_at(key) else {
-                    return false;
-                };
-                if key.data && block.sdna == 0 {
-                    // Raw payloads, such as mesh attributes and ID properties.
-                    return block_at(Key::id(key.owner))
-                        .and_then(|b| self.file.dna().structure(b.sdna))
-                        .is_some_and(|s| authoring_id(&s.name));
-                }
-                self.file.dna().structure(block.sdna).is_some_and(|s| {
-                    authoring_id(&s.name)
-                        || s.name.ends_with("ModifierData")
-                        || matches!(
-                            s.name.as_str(),
-                            "Attribute" | "AttributeArray" | "CollectionObject" | "CollectionChild"
-                                | "IDProperty" | "Base" | "ViewLayer" | "LayerCollection"
-                        )
-                })
-            };
-            added.iter().chain(deleted.iter()).chain(changed_keys.iter()).all(allowed)
-        };
+        let lazy_safe = self.compute_lazy_safe(&added, &deleted, &changed_keys);
         let ops = self.ops.clone();
         Ok(EditFinish {
-            bytes: out,
-            blocks: new_blocks,
-            owners,
-            old_to_new,
-            added_positions,
+            payload: EditPayload::Full {
+                bytes: out,
+                blocks: new_blocks,
+                owners,
+                old_to_new,
+                added_positions,
+            },
             added,
             deleted,
             changed_keys,
             ops,
             next_addr: self.next,
             lazy_safe,
+        })
+    }
+
+    fn compute_lazy_safe(&self, added: &[Key], deleted: &[Key], changed_keys: &[Key]) -> bool {
+        let authoring_id = |ty: &str| {
+            matches!(ty, "Object" | "Mesh" | "Collection" | "Scene" | "Camera" | "Lamp" | "Light" | "Material")
+        };
+        let block_at = |key: Key| {
+            self.added_blocks.get(&key).or_else(|| {
+                if key.data {
+                    self.file.get(key.owner)?.block(key.old)
+                } else {
+                    self.file.block(key.old)
+                }
+            })
+        };
+        added.iter().chain(deleted).chain(changed_keys).all(|&key| {
+            let Some(block) = block_at(key) else { return false };
+            if key.data && block.sdna == 0 {
+                return block_at(Key::id(key.owner))
+                    .and_then(|b| self.file.dna().structure(b.sdna))
+                    .is_some_and(|s| authoring_id(&s.name));
+            }
+            self.file.dna().structure(block.sdna).is_some_and(|s| {
+                authoring_id(&s.name)
+                    || s.name.ends_with("ModifierData")
+                    || matches!(
+                        s.name.as_str(),
+                        "Attribute" | "AttributeArray" | "CollectionObject" | "CollectionChild"
+                            | "IDProperty" | "Base" | "ViewLayer" | "LayerCollection"
+                    )
+            })
         })
     }
 }

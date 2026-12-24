@@ -503,11 +503,11 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             std::f64::consts::PI,
         ),
         ("Camera", "dof.aperture_ratio") => Number("dof.aperture_ratio", 0.01, MAX),
-        ("Lamp", "type") => Enum(
+        ("Lamp" | "Light", "type") => Enum(
             "type",
             &[("POINT", 0), ("SUN", 1), ("SPOT", 2), ("AREA", 4)],
         ),
-        ("Lamp", "energy") => Number(
+        ("Lamp" | "Light", "energy") => Number(
             if record.field("energy_new").is_some() {
                 "energy_new"
             } else {
@@ -516,24 +516,25 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             -MAX,
             MAX,
         ),
-        ("Lamp", "color") => Color(RGB),
-        ("Lamp", "size") => Number("area_size", 0., MAX),
-        ("Lamp", "size_y") => Number("area_sizey", 0., MAX),
-        ("Lamp", "angle") => Number("sun_angle", 0., std::f64::consts::PI),
-        ("Lamp", "shadow_soft_size") => Number("radius", 0., MAX),
-        ("Lamp", "spot_blend") => Number("spotblend", 0., 1.),
-        ("Lamp", "spot_size") => Number("spotsize", 0., std::f64::consts::PI),
-        ("Lamp", "shape") => Enum(
+        ("Lamp" | "Light", "color") => Color(RGB),
+        ("Lamp" | "Light", "size") => Number("area_size", 0., MAX),
+        ("Lamp" | "Light", "size_y") => Number("area_sizey", 0., MAX),
+        ("Lamp" | "Light", "angle") => Number("sun_angle", 0., std::f64::consts::PI),
+        ("Lamp" | "Light", "shadow_soft_size") => Number("radius", 0., MAX),
+        ("Lamp" | "Light", "spot_blend") => Number("spotblend", 0., 1.),
+        ("Lamp" | "Light", "spot_size") => Number("spotsize", 0., std::f64::consts::PI),
+        ("Lamp" | "Light", "shape") => Enum(
             "area_shape",
             &[("SQUARE", 0), ("RECTANGLE", 1), ("DISK", 4), ("ELLIPSE", 5)],
         ),
-        ("Lamp", "spread") => Number("area_spread", 0., std::f64::consts::PI),
-        ("Lamp", "exposure") => Number("exposure", -32., 32.),
-        ("Lamp", "normalize") => InvBit("mode", 1 << 25),
-        ("Lamp", "use_temperature") => Bit("mode", 1 << 24),
-        ("Lamp", "temperature") => Number("temperature", 800., 20000.),
-        ("Lamp", "diffuse_factor") => Number("diff_fac", 0., MAX),
-        ("Lamp", "specular_factor") => Number("spec_fac", 0., MAX),
+        ("Lamp" | "Light", "spread") => Number("area_spread", 0., std::f64::consts::PI),
+        ("Lamp" | "Light", "exposure") => Number("exposure", -32., 32.),
+        ("Lamp" | "Light", "normalize") => InvBit("mode", 1 << 25),
+        ("Lamp" | "Light", "use_temperature") => Bit("mode", 1 << 24),
+        ("Lamp" | "Light", "temperature") => Number("temperature", 800., 20000.),
+        ("Lamp" | "Light", "diffuse_factor") => Number("diff_fac", 0., MAX),
+        ("Lamp" | "Light", "specular_factor") => Number("spec_fac", 0., MAX),
+        ("Lamp" | "Light", "use_shadow") => Bit("mode", 1),
         ("World", "color") => Color(&["horr", "horg", "horb"]),
         ("Material", "diffuse_color") => Color(&["r", "g", "b", "a"]),
         ("Material", "roughness") => Number("roughness", 0., 1.),
@@ -565,6 +566,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Material", "specular_color") => Color(&["specr", "specg", "specb"]),
         ("Material", "pass_index") => Int("index", 0, 32767),
         ("Collection", "hide_viewport") => Bit("flag", 1),
+        ("Collection", "hide_select") => Bit("flag", 2),
         ("Collection", "hide_render") => Bit("flag", 8),
         ("CollectionObject" | "CollectionChild", "sort_index") =>
             Int("sort_index", i32::MIN as i64, i32::MAX as i64),
@@ -572,6 +574,10 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             Int("parented_sort_index", i32::MIN as i64, i32::MAX as i64),
         ("CollectionObject" | "CollectionChild", "light_linking.link_state") =>
             Enum("light_linking.link_state", &[("INCLUDE", 0), ("EXCLUDE", 1)]),
+        ("LayerCollection", "exclude") => Bit("flag", 1 << 4),
+        ("LayerCollection", "holdout") => Bit("flag", 1 << 5),
+        ("LayerCollection", "indirect_only") => Bit("flag", 1 << 6),
+        ("LayerCollection", "hide_viewport") => Bit("flag", 1 << 7),
         ("Collection", "instance_offset") => Vector(
             if record.field("instance_offset").is_some() {
                 "instance_offset"
@@ -1615,6 +1621,13 @@ impl NativeEngine {
             }
             (Kind::Socket, "is_linked") => return Ok(json!(v.int("flag") & 4 != 0)),
             (Kind::Socket, "hide_value") => return Ok(json!(v.int("flag") & (1 << 7) != 0)),
+            (_, "name") if v.ty() == "LayerCollection" => {
+                let name = v
+                    .follow("collection")
+                    .map(|c| c.id_name())
+                    .unwrap_or("");
+                return Ok(json!(name));
+            }
             (_, "name") if v.field("id.name").is_some() => return Ok(json!(v.id_name())),
             (_, "name") if v.ty() == "LayerCollection" => {
                 return Ok(json!(v.follow("collection").map_or("", |c| c.id_name())));
@@ -1757,6 +1770,30 @@ impl NativeEngine {
                     .and_then(|val| val.as_str().map(str::to_owned))
                     .unwrap_or_default();
                 return Ok(json!(name));
+            }
+            (
+                Kind::Mesh,
+                "active_uv_map_attribute"
+                | "default_uv_map_attribute"
+                | "active_color_attribute"
+                | "default_color_attribute",
+            ) => {
+                let stored = if v.field(path).is_some() {
+                    let p = v.ptr(path);
+                    if p != 0 {
+                        v.data(path)
+                            .map(|b| {
+                                let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                                String::from_utf8_lossy(&b[..end]).into_owned()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        v.string(path).to_owned()
+                    }
+                } else {
+                    String::new()
+                };
+                return Ok(json!(stored));
             }
             (
                 Kind::SoftBody,
@@ -2397,6 +2434,37 @@ impl NativeEngine {
                 return self.edit(move |e| e.int(key, "shapenr", n + 1));
             }
             (
+                Kind::Mesh,
+                "active_uv_map_attribute"
+                | "default_uv_map_attribute"
+                | "active_color_attribute"
+                | "default_color_attribute",
+            ) => {
+                let text = string()?.to_owned();
+                let owner = h.old();
+                let field_name = path.to_owned();
+                return self.edit(move |e| {
+                    let dna = e.file.dna();
+                    let sdna = dna.find("Mesh").ok_or_else(|| ShimError::missing("Mesh"))?;
+                    let Some(f) = dna.field(sdna, &field_name) else {
+                        return Ok(());
+                    };
+                    if f.pointer {
+                        if text.is_empty() {
+                            e.ptr(key, &field_name, 0)?;
+                        } else {
+                            let mut cstr = text.into_bytes();
+                            cstr.push(0);
+                            let raw = e.raw(owner, &cstr)?;
+                            e.ptr(key, &field_name, raw.old)?;
+                        }
+                    } else {
+                        e.string(key, &field_name, &text)?;
+                    }
+                    Ok(())
+                });
+            }
+            (
                 Kind::SoftBody,
                 "use_goal" | "use_edges" | "use_stiff_quads" | "use_self_collision"
                 | "use_face_collision" | "use_edge_collision" | "vertex_group_goal",
@@ -2642,6 +2710,11 @@ impl NativeEngine {
         if key == "name" {
             return Ok(json!(raw.and_then(Value::as_str).unwrap_or("")));
         }
+        if key == "denoising_use_gpu"
+            && let Some(ov) = self.doc.denoise_use_gpu_override
+        {
+            return Ok(json!(ov));
+        }
         if let Some(&(_, default)) = CYCLES_BOOLS.iter().find(|(name, _)| *name == key) {
             return Ok(json!(cycles_bool(raw, default)));
         }
@@ -2665,6 +2738,9 @@ impl NativeEngine {
         let stored = scene_cycles_storage(key, value)?;
         let record = self.value(scene)?;
         if record.field("id.system_properties").is_none() || system_group(record, "cycles").is_some() {
+            if key == "denoising_use_gpu" {
+                return self.with_preserved_plan_rev(|eng| eng.set_group_value(scene, "cycles", key, stored));
+            }
             return self.set_group_value(scene, "cycles", key, stored);
         }
 
@@ -2767,11 +2843,7 @@ pub fn init_studio_cycles(file: Blend<'static>, settings: &Value) -> Result<Blen
     }).collect::<Result<serde_json::Map<String, Value>>>()?;
     let mut edit = super::Edit::new(&file);
     super::custom::init_system_group(&mut edit, scene, "cycles", &Value::Object(settings))?;
-    let finished = edit.finish_meta()?;
-    Ok(ba_blend::Blend::from_edit_parts(
-        &file, finished.bytes, finished.blocks, finished.owners,
-        finished.old_to_new, finished.added_positions,
-    )?)
+    edit.finish_meta()?.payload.into_blend(&file)
 }
 
 impl NativeEngine {

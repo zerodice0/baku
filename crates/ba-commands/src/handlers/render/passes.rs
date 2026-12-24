@@ -270,6 +270,10 @@ impl Products {
     }
 }
 
+pub(super) fn renders_active_layer() -> bool {
+    SELECTION.with(|slot| matches!(*slot.borrow(), Selection::Active))
+}
+
 /// This is the shared linear pass boundary for final frames, sequences and tiles.
 pub(super) fn render(
     engine: &mut NativeEngine,

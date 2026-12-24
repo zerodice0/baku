@@ -196,6 +196,7 @@ pub fn definitions() -> Vec<Value> {
                 "properties": {
                     "code": {"type": "string"},
                     "path": {"type": "string"},
+                    "blood": {"type": "boolean"},
                     "in": {"type": ["string", "array"]},
                     "session": {"type": "string"},
                     "root": {"type": "string"},
@@ -569,9 +570,18 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
         }
     }
 
+    let is_blood = args.get("blood").and_then(Value::as_bool) == Some(true)
+        || path.is_some_and(|p| p.ends_with(".blood"))
+        || args
+            .get("save_script")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.ends_with(".blood"));
     let mut cli = Vec::new();
     push_runtime(&mut cli, runtime_dir, args.get("session").and_then(Value::as_str));
     cli.push("run".into());
+    if is_blood {
+        cli.push("--blood".into());
+    }
     if let Some(p) = path {
         cli.push(p.to_owned());
     } else if code.is_some() {
@@ -671,21 +681,20 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
                 extra.push(s);
             }
         }
-        if extra.is_empty()
-            && let Some(s) = parsed.pointer("/artifacts/sequence/files/0").and_then(Value::as_str)
+        if let Some(files) = parsed
+            .pointer("/artifacts/sequence/files")
+            .and_then(Value::as_array)
         {
-            extra.push(s);
+            extra.extend(files.iter().filter_map(Value::as_str));
         }
         if extra.is_empty()
             && let Some(r) = args.get("render").and_then(Value::as_str).filter(|s| !s.is_empty())
         {
             extra.push(r);
         }
-        let temp_str = temp_png.as_ref().map(|p| p.display().to_string());
-        if extra.is_empty()
-            && let Some(ref ts) = temp_str
-        {
-            extra.push(ts.as_str());
+        let temp_str = temp_png.as_ref().map(|p| p.to_string_lossy());
+        if extra.is_empty() && let Some(ts) = &temp_str {
+            extra.push(ts);
         }
         let exempt_dir = temp_guard.as_ref().map(|g| g.0.as_path());
         attach_result_images(&parsed, &extra, base, exempt_dir, &mut content);

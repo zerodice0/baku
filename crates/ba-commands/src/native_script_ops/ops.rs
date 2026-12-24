@@ -1606,6 +1606,9 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 selected_objects: export_targets.and_then(|t| t.selected),
             });
             run.stats.record(&name, &result, None, started);
+            if run.cancelled() {
+                return Err(HostValue::Interrupt);
+            }
             return match result {
                 Ok(value) => {
                     run.touched = true;

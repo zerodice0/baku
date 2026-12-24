@@ -130,20 +130,37 @@ pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Opti
     (m.is_finite() && m.determinant().abs() > 1e-20).then_some(m)
 }
 
+#[allow(dead_code)]
 pub(super) fn eval_owner_channels(
     file: &Blend<'_>,
     owner: Value<'_>,
     frame: f32,
+) -> Option<(action::Values, action::Values)> {
+    eval_owner_channels_with_actions(file, owner, frame, None)
+}
+
+pub(super) fn eval_owner_channels_with_actions(
+    file: &Blend<'_>,
+    owner: Value<'_>,
+    frame: f32,
+    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Option<(action::Values, action::Values)> {
     let adt = owner.follow("adt")?;
     let mut action_vals = action::Values::new();
     if let Some(data) = action::anim_data(owner)
         && (data.action != 0 || !data.tracks.is_empty())
     {
-        let actions: Vec<_> = file.actions().collect();
-        let stacks = fmodifier::stacks(file, &actions);
+        let owned;
+        let (actions, stacks) = if let Some(pair) = cached_actions {
+            pair
+        } else {
+            let acts: Vec<_> = file.actions().collect();
+            let st = fmodifier::stacks(file, &acts);
+            owned = (acts, st);
+            (owned.0.as_slice(), &owned.1)
+        };
         if let Ok(sampled) =
-            action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)
+            action::evaluate_with(&data, actions, frame, &action::Values::new(), stacks)
         {
             action_vals = sampled;
         }
@@ -170,7 +187,19 @@ pub(super) fn sample_node_tree(
     frame: f32,
     tree: &mut ba_blend::material::NodeTree,
 ) {
-    if let Some((action_vals, driver_vals)) = eval_owner_channels(file, tree_val, frame) {
+    sample_node_tree_with_actions(file, tree_val, frame, tree, None);
+}
+
+pub(super) fn sample_node_tree_with_actions(
+    file: &Blend<'_>,
+    tree_val: Value<'_>,
+    frame: f32,
+    tree: &mut ba_blend::material::NodeTree,
+    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+) {
+    if let Some((action_vals, driver_vals)) =
+        eval_owner_channels_with_actions(file, tree_val, frame, cached_actions)
+    {
         for values in [action_vals, driver_vals] {
             for ((path, index), value) in values {
                 let _ = binding::apply_node_tree(tree, &path, index, value);
@@ -185,7 +214,19 @@ pub(super) fn sample_material(
     frame: f32,
     mat: &mut ba_blend::material::Material,
 ) {
-    if let Some((action_vals, driver_vals)) = eval_owner_channels(file, mat_val, frame) {
+    sample_material_with_actions(file, mat_val, frame, mat, None);
+}
+
+pub(super) fn sample_material_with_actions(
+    file: &Blend<'_>,
+    mat_val: Value<'_>,
+    frame: f32,
+    mat: &mut ba_blend::material::Material,
+    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+) {
+    if let Some((action_vals, driver_vals)) =
+        eval_owner_channels_with_actions(file, mat_val, frame, cached_actions)
+    {
         for values in [action_vals, driver_vals] {
             for ((path, index), value) in values {
                 let _ = binding::apply_material(mat, &path, index, value);
@@ -195,7 +236,7 @@ pub(super) fn sample_material(
     if let Some(tree_val) = mat_val.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
         && let Some(tree) = mat.node_tree.as_mut()
     {
-        sample_node_tree(file, tree_val, frame, tree);
+        sample_node_tree_with_actions(file, tree_val, frame, tree, cached_actions);
     }
 }
 
@@ -209,7 +250,17 @@ pub(super) fn sample_with_warnings(
     frame: f32,
     warnings: &mut Vec<String>,
 ) -> Influences {
-    sample_filtered(file, objects, frame, warnings, None)
+    sample_with_actions(file, objects, frame, warnings, None)
+}
+
+pub(super) fn sample_with_actions(
+    file: &Blend<'_>,
+    objects: &mut [Object],
+    frame: f32,
+    warnings: &mut Vec<String>,
+    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+) -> Influences {
+    sample_filtered(file, objects, frame, warnings, None, cached_actions)
 }
 
 type HeldChannel<'a> = dyn Fn(u64, &str, i32) -> bool + 'a;
@@ -220,8 +271,9 @@ fn sample_filtered(
     frame: f32,
     warnings: &mut Vec<String>,
     held: Option<&HeldChannel<'_>>,
+    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Influences {
-    let influences = sample_actions(file, objects, frame, warnings, held);
+    let influences = sample_actions(file, objects, frame, warnings, held, cached_actions);
     if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
         for object in objects.iter_mut() {
             viewport_stack(object);
@@ -243,7 +295,7 @@ pub(super) fn posed_scene(
     let membership = super::source_scene(blend).and_then(super::members);
     let mut objects: Vec<_> = blend.objects().collect();
     let mut warnings = Vec::new();
-    let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, held);
+    let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, held, None);
     let rig = super::rigs::evaluate(blend, dir, &objects, frame);
     let mut scene = Scene::default();
     scene.frame = frame.floor() as i32;
@@ -307,9 +359,10 @@ fn sample_actions(
     frame: f32,
     warnings: &mut Vec<String>,
     held: Option<&HeldChannel<'_>>,
+    cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Influences {
     let mut influences = Influences::new();
-    let mut actions = None;
+    let mut owned_actions = None;
     let mut animated = HashMap::new();
     for o in objects.iter() {
         let Some(raw) = file.get(o.old) else { continue };
@@ -319,11 +372,17 @@ fn sample_actions(
         if data.action == 0 && data.tracks.is_empty() {
             continue;
         }
-        let (actions, stacks) = actions.get_or_insert_with(|| {
-            let actions: Vec<_> = file.actions().collect();
-            let stacks = fmodifier::stacks(file, &actions);
-            (actions, stacks)
-        });
+        let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
+            if let Some(pair) = cached_actions {
+                pair
+            } else {
+                let (acts, st) = owned_actions.get_or_insert_with(|| {
+                    let actions: Vec<_> = file.actions().collect();
+                    let stacks = fmodifier::stacks(file, &actions);
+                    (actions, stacks)
+                });
+                (acts.as_slice(), st)
+            };
         let Ok(mut values) = action::evaluate_with_warnings(
             &data, actions, frame, &action::Values::new(), stacks, warnings,
         ) else {

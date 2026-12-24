@@ -12,7 +12,7 @@ const OTHER: u8 = if cfg!(windows) { b'/' } else { b'\\' };
 struct Paths(Vec<Range<usize>>);
 
 impl Paths {
-    fn add(&mut self, file: &Blend<'_>, bytes: &[u8]) {
+    fn add(&mut self, start: usize, bytes: &[u8]) {
         let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
         let bytes = &bytes[..end];
         let skip = if cfg!(windows) {
@@ -26,20 +26,20 @@ impl Paths {
         };
         let bytes = &bytes[skip..];
         if bytes.contains(&OTHER) {
-            let start = bytes.as_ptr() as usize - file.as_bytes().as_ptr() as usize;
+            let start = start + skip;
             self.0.push(start..start + bytes.len());
         }
     }
 
     fn fixed(&mut self, v: Value<'_>, field: &str) {
         if let Some(p) = v.field(field).filter(|p| !p.is_pointer()) {
-            self.add(v.file(), p.bytes());
+            self.add(p.block_start() + p.offset(), p.bytes());
         }
     }
 
     fn allocated(&mut self, v: Value<'_>, field: &str) {
-        if let Some(bytes) = v.data(field) {
-            self.add(v.file(), bytes);
+        if let Some(block) = v.block(v.ptr(field)) {
+            self.add(block.start, v.file().payload(block));
         }
     }
 
@@ -104,7 +104,7 @@ impl Blend<'_> {
         if paths.0.is_empty() {
             return false;
         }
-        let bytes = self.bytes.to_mut();
+        let bytes = self.materialize_mut();
         for range in paths.0 {
             for byte in &mut bytes[range] {
                 if *byte == OTHER {

@@ -521,6 +521,10 @@ function __meshEditElement(e, h, name, i) {
     __member(e, "use_seam", function () { return __host.mget(h, "edges", "use_seam", i); }, function (v) { __host.mset(h, "edges", "use_seam", i, !!v); });
     __freestyleMark(e, h, name, i);
     __member(e, "use_edge_sharp", function () { return __host.mget(h, "edges", "use_edge_sharp", i); }, function (v) { __host.mset(h, "edges", "use_edge_sharp", i, !!v); });
+    // Compatibility aliases; Blender 5.3 stores these as named edge attributes.
+    for (const prop of ["crease", "bevel_weight"]) {
+      __member(e, prop, () => __host.mget(h, "edges", prop, i), v => __host.mset(h, "edges", prop, Number(v)));
+    }
   } else if (name === "loops") {
     __member(e, "vertex_index", function () { return __host.mget(h, "loops", "vertex_index", i); });
     __member(e, "edge_index", function () { return __host.mget(h, "loops", "edge_index", i); });

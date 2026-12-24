@@ -125,6 +125,7 @@ pub const GPU_SLOT_COMMANDS: &[&str] = &[
     "bake.physics",
     "rigid.solve",
     "script.run",
+    "script.run_blood",
 ];
 
 /// Commands whose result says where its time went (`ba_commands::phases`).

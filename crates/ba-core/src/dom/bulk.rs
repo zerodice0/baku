@@ -709,6 +709,68 @@ fn read_polygon_areas(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) 
     Ok(out)
 }
 
+/// One loop-triangle produced by polygon triangulation, matching Blender's
+/// `MeshLoopTriangle` RNA record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshLoopTriangle {
+    pub vertices: [i32; 3],
+    pub loops: [i32; 3],
+    pub polygon_index: i32,
+    pub material_index: i32,
+    pub use_smooth: bool,
+    pub normal: [f32; 3],
+    pub area: f32,
+}
+
+fn read_edge_verts(mesh: Value<'_>, attrs: &[AttrInfo], edges: usize) -> Result<Vec<i32>> {
+    if let Some(attr) = find_attr(attrs, ".edge_verts", Some(DOMAIN_EDGE), Some(DT_INT32_2D)) {
+        return read_attr_ints(mesh, &attr, Some(edges), 2);
+    }
+    let extracted = extracted_mesh(mesh)?;
+    if extracted.edges.len() != edges {
+        return Err(ShimError::value("mesh edge count mismatch"));
+    }
+    let mut out = Vec::with_capacity(edges * 2);
+    for &[a, b] in &extracted.edges {
+        out.push(a);
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn read_edge_float_attr(
+    mesh: Value<'_>,
+    attrs: &[AttrInfo],
+    name: &str,
+    edges: usize,
+) -> Result<Vec<f32>> {
+    if let Some(attr) = find_attr(attrs, name, Some(DOMAIN_EDGE), Some(DT_FLOAT)) {
+        return read_attr_floats(mesh, &attr, Some(edges), 1);
+    }
+    Ok(vec![0.0; edges])
+}
+
+fn compute_loop_triangles(value: Value<'_>) -> Result<Vec<MeshLoopTriangle>> {
+    let mesh = extracted_mesh(value)?;
+    super::apimesh::api_mesh_triangles(&mesh)?
+        .into_iter()
+        .map(|(loops, face)| {
+            let vertices = loops.map(|c| mesh.corner_verts[c]);
+            let [a, b, c] = vertices.map(|v| glam::Vec3::from_array(mesh.positions[v as usize]));
+            let cross = (b - a).cross(c - a);
+            Ok(MeshLoopTriangle {
+                vertices,
+                loops: loops.map(|i| i as i32),
+                polygon_index: face as i32,
+                material_index: mesh.material_indices.get(face).copied().unwrap_or(0),
+                use_smooth: mesh.sharp_face.get(face) != Some(&true),
+                normal: cross.normalize_or_zero().to_array(),
+                area: cross.length() * 0.5,
+            })
+        })
+        .collect()
+}
+
 fn read_sharp_faces(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> Result<Vec<i32>> {
     if let Some(attr) = find_attr(attrs, "sharp_face", Some(DOMAIN_FACE), Some(DT_BOOL)) {
         return read_attr_ints(mesh, &attr, Some(faces), 1);
@@ -1238,6 +1300,42 @@ fn read_floats(
             }
             _ => Err(ShimError::value("integer collection; use foreach_get_ints")),
         },
+        "edges" | "edge" => match attribute {
+            "crease" => {
+                if width != 1 {
+                    return Err(ShimError::value("edge crease has width 1"));
+                }
+                read_edge_float_attr(mesh, &attrs, "crease_edge", counts.edges)
+            }
+            "bevel_weight" => {
+                if width != 1 {
+                    return Err(ShimError::value("edge bevel_weight has width 1"));
+                }
+                read_edge_float_attr(mesh, &attrs, "bevel_weight_edge", counts.edges)
+            }
+            _ => Err(ShimError::value("integer collection; use foreach_get_ints")),
+        },
+        "loop_triangles" | "loop_triangle" => match attribute {
+            "normal" => {
+                if width != 3 {
+                    return Err(ShimError::value("loop triangle normals have width 3"));
+                }
+                let tris = compute_loop_triangles(mesh)?;
+                let mut out = Vec::with_capacity(tris.len() * 3);
+                for tri in tris {
+                    out.extend_from_slice(&tri.normal);
+                }
+                Ok(out)
+            }
+            "area" => {
+                if width != 1 {
+                    return Err(ShimError::value("loop triangle areas have width 1"));
+                }
+                let tris = compute_loop_triangles(mesh)?;
+                Ok(tris.into_iter().map(|t| t.area).collect())
+            }
+            _ => Err(ShimError::value("integer collection; use foreach_get_ints")),
+        },
         "loops" | "loop" => {
             Err(ShimError::value("integer collection; use foreach_get_ints"))
         }
@@ -1344,14 +1442,73 @@ fn read_ints(
     }
     match collection {
         "vertices" | "vertex" if attribute == "index" && width == 1 => Ok((0..counts.verts as i32).collect()),
-        "edges" | "edge" if attribute == "index" && width == 1 => Ok((0..counts.edges as i32).collect()),
-        "edges" | "edge" if attribute == "vertices" && width == 2 => {
-            if let Some(attr) = find_attr(&attrs, ".edge_verts", Some(DOMAIN_EDGE), None) {
-                read_attr_ints(mesh,&attr,Some(counts.edges),2)
-            } else if counts.edges==0 {
-                Ok(Vec::new())
-            } else {
-                Err(ShimError::unsupported("edge vertices require a current mesh attribute buffer"))
+        "edges" | "edge" => match attribute {
+            "vertices" => {
+                if width != 2 {
+                    return Err(ShimError::value("edge vertices have width 2"));
+                }
+                read_edge_verts(mesh, &attrs, counts.edges)
+            }
+            "index" => {
+                if width != 1 {
+                    return Err(ShimError::value("edge indices have width 1"));
+                }
+                Ok((0..counts.edges as i32).collect())
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported edge property '{other}'"
+            ))),
+        },
+        "loop_triangles" | "loop_triangle" => {
+            let tris = compute_loop_triangles(mesh)?;
+            match attribute {
+                "vertices" => {
+                    if width != 3 {
+                        return Err(ShimError::value("loop triangle vertices have width 3"));
+                    }
+                    let mut out = Vec::with_capacity(tris.len() * 3);
+                    for tri in tris {
+                        out.extend_from_slice(&tri.vertices);
+                    }
+                    Ok(out)
+                }
+                "loops" => {
+                    if width != 3 {
+                        return Err(ShimError::value("loop triangle loops have width 3"));
+                    }
+                    let mut out = Vec::with_capacity(tris.len() * 3);
+                    for tri in tris {
+                        out.extend_from_slice(&tri.loops);
+                    }
+                    Ok(out)
+                }
+                "polygon_index" => {
+                    if width != 1 {
+                        return Err(ShimError::value("loop triangle polygon_index has width 1"));
+                    }
+                    Ok(tris.into_iter().map(|t| t.polygon_index).collect())
+                }
+                "material_index" => {
+                    if width != 1 {
+                        return Err(ShimError::value("loop triangle material_index has width 1"));
+                    }
+                    Ok(tris.into_iter().map(|t| t.material_index).collect())
+                }
+                "use_smooth" => {
+                    if width != 1 {
+                        return Err(ShimError::value("loop triangle use_smooth has width 1"));
+                    }
+                    Ok(tris.into_iter().map(|t| i32::from(t.use_smooth)).collect())
+                }
+                "index" => {
+                    if width != 1 {
+                        return Err(ShimError::value("loop triangle indices have width 1"));
+                    }
+                    Ok((0..tris.len() as i32).collect())
+                }
+                other => Err(ShimError::value(format!(
+                    "unsupported loop_triangle property '{other}'"
+                ))),
             }
         }
         "loops" | "loop" => match attribute {
@@ -1743,6 +1900,137 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
             }
             other => Err(ShimError::value(format!(
                 "unsupported vertex property '{other}'"
+            ))),
+        },
+        "edges" | "edge" => match attribute {
+            "vertices" => {
+                if let Some(attr) =
+                    find_attr(&attrs, ".edge_verts", Some(DOMAIN_EDGE), Some(DT_INT32_2D))
+                {
+                    return existing_attr_plan(&attr, Some(counts.edges), endian, false);
+                }
+                if attr_name_exists(&attrs, ".edge_verts") {
+                    return Err(ShimError::value("attribute name conflict: .edge_verts"));
+                }
+                Ok(TargetPlan {
+                    count: counts.edges,
+                    width: 2,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::I32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: ".edge_verts".into(),
+                        domain: DOMAIN_EDGE,
+                        data_type: DT_INT32_2D,
+                        uv_active: false,
+                    },
+                })
+            }
+            "use_seam" => {
+                if let Some(attr) = find_attr(&attrs, ".uv_seam", Some(DOMAIN_EDGE), Some(DT_BOOL))
+                {
+                    return existing_attr_plan(&attr, Some(counts.edges), endian, false);
+                }
+                if attr_name_exists(&attrs, ".uv_seam") {
+                    return Err(ShimError::value("attribute name conflict: .uv_seam"));
+                }
+                Ok(TargetPlan {
+                    count: counts.edges,
+                    width: 1,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::U8Bool,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: ".uv_seam".into(),
+                        domain: DOMAIN_EDGE,
+                        data_type: DT_BOOL,
+                        uv_active: false,
+                    },
+                })
+            }
+            "use_edge_sharp" | "sharp_edge" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "sharp_edge", Some(DOMAIN_EDGE), Some(DT_BOOL))
+                {
+                    return existing_attr_plan(&attr, Some(counts.edges), endian, false);
+                }
+                if attr_name_exists(&attrs, "sharp_edge") {
+                    return Err(ShimError::value("attribute name conflict: sharp_edge"));
+                }
+                Ok(TargetPlan {
+                    count: counts.edges,
+                    width: 1,
+                    scalar: Scalar::Int,
+                    encoding: Encoding::U8Bool,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "sharp_edge".into(),
+                        domain: DOMAIN_EDGE,
+                        data_type: DT_BOOL,
+                        uv_active: false,
+                    },
+                })
+            }
+            "crease" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "crease_edge", Some(DOMAIN_EDGE), Some(DT_FLOAT))
+                {
+                    return existing_attr_plan(&attr, Some(counts.edges), endian, false);
+                }
+                if attr_name_exists(&attrs, "crease_edge") {
+                    return Err(ShimError::value("attribute name conflict: crease_edge"));
+                }
+                Ok(TargetPlan {
+                    count: counts.edges,
+                    width: 1,
+                    scalar: Scalar::Float,
+                    encoding: Encoding::F32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "crease_edge".into(),
+                        domain: DOMAIN_EDGE,
+                        data_type: DT_FLOAT,
+                        uv_active: false,
+                    },
+                })
+            }
+            "bevel_weight" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "bevel_weight_edge", Some(DOMAIN_EDGE), Some(DT_FLOAT))
+                {
+                    return existing_attr_plan(&attr, Some(counts.edges), endian, false);
+                }
+                if attr_name_exists(&attrs, "bevel_weight_edge") {
+                    return Err(ShimError::value(
+                        "attribute name conflict: bevel_weight_edge",
+                    ));
+                }
+                Ok(TargetPlan {
+                    count: counts.edges,
+                    width: 1,
+                    scalar: Scalar::Float,
+                    encoding: Encoding::F32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "bevel_weight_edge".into(),
+                        domain: DOMAIN_EDGE,
+                        data_type: DT_FLOAT,
+                        uv_active: false,
+                    },
+                })
+            }
+            other => Err(ShimError::value(format!(
+                "unsupported edge property '{other}'"
             ))),
         },
         "loops" | "loop" => match attribute {
@@ -3186,6 +3474,12 @@ fn struct_layout_of(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<(usize
     Ok((size, field_offset(dna, ty, field)?))
 }
 impl NativeEngine {
+    /// Compute loop triangles for a mesh or mesh object (matching `Mesh.calc_loop_triangles()`).
+    pub fn mesh_loop_triangles(&self, h: Handle) -> Result<Vec<MeshLoopTriangle>> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        compute_loop_triangles(mesh)
+    }
+
     /// `collection.foreach_get(attr, buffer)` for float mesh collections.
     ///
     /// `collection` names `vertices`, `loops`/`corners`, `polygons`/`faces`,
@@ -3882,6 +4176,113 @@ impl NativeEngine {
 
     /// Assign/replace weights, creating the group when missing. Returns how
     /// many of the given vertices hold the group afterwards.
+    /// Assign weights for multiple vertex groups in ONE `Edit` pass (replace mode).
+    /// Used by skinned asset importers to bind dozens of bones without O(B * V) rewrites.
+    pub fn vertex_groups_assign_batch(
+        &mut self,
+        h: Handle,
+        groups: &[(String, Vec<i32>, Vec<f32>)],
+    ) -> Result<()> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mesh_old;
+        let nverts;
+        let placement;
+        let object_old;
+        let mut new_groups: Vec<String> = Vec::new();
+        let mut all_weights;
+        let cleanup;
+        let layer;
+        {
+            let (mesh, object) = self.mesh_and_object(h)?;
+            mesh_old = mesh.old();
+            let counts = mesh_counts(mesh)?;
+            nverts = counts.verts;
+            let (mut names, placement_local, object_old_local) = group_names(mesh, object);
+            if matches!(placement_local, Placement::ObjectDefbase) && object_old_local.is_none() {
+                return Err(ShimError::invalid(
+                    "object vertex group list requires an object handle",
+                ));
+            }
+            placement = placement_local;
+            object_old = object_old_local;
+            let extracted = extracted_mesh(mesh)?;
+            all_weights = extracted.weights;
+            if all_weights.len() < nverts {
+                all_weights.resize_with(nverts, Vec::new);
+            } else if all_weights.len() > nverts {
+                all_weights.truncate(nverts);
+            }
+            for (group, indices, weights) in groups {
+                if group.is_empty() || group.len() > 63 || group.contains('\0') {
+                    return Err(ShimError::value(
+                        "expected a vertex group name of 1..63 bytes without NUL",
+                    ));
+                }
+                if indices.len() != weights.len() {
+                    return Err(ShimError::value("weights must match indices"));
+                }
+                let gidx = match names.iter().position(|n| n == group) {
+                    Some(i) => i,
+                    None => {
+                        let i = names.len();
+                        names.push(group.clone());
+                        new_groups.push(group.clone());
+                        i
+                    }
+                };
+                let gidx = u32::try_from(gidx)
+                    .map_err(|_| ShimError::range("too many vertex groups"))?;
+                for (&index, &weight) in indices.iter().zip(weights.iter()) {
+                    if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+                        return Err(ShimError::range(
+                            "vertex weights must be finite and in [0, 1]",
+                        ));
+                    }
+                    let Ok(vi) = usize::try_from(index) else {
+                        return Err(ShimError::range(format!(
+                            "vertex index {index} out of range 0..{nverts}"
+                        )));
+                    };
+                    if vi >= nverts {
+                        return Err(ShimError::range(format!(
+                            "vertex index {index} out of range 0..{nverts}"
+                        )));
+                    }
+                    set_weight(&mut all_weights[vi], gidx, weight);
+                }
+            }
+            let (cleanup_local, layer_local) = dvert_cleanup_and_layer(mesh, nverts)?;
+            cleanup = cleanup_local;
+            layer = layer_local;
+        }
+        self.writable(h)?;
+        let mesh_handle = self.handle(Key::id(mesh_old))?;
+        self.writable(mesh_handle)?;
+        self.edit(|e| {
+            for group in &new_groups {
+                match placement {
+                    Placement::MeshNames => {
+                        add_group(e, mesh_old, "vertex_group_names", group)?;
+                    }
+                    Placement::MeshDefbase => {
+                        add_group(e, mesh_old, "defbase", group)?;
+                    }
+                    Placement::ObjectDefbase => {
+                        let owner = object_old.ok_or_else(|| {
+                            ShimError::invalid("missing object for defbase group")
+                        })?;
+                        add_group(e, owner, "defbase", group)?;
+                    }
+                }
+            }
+            rebuild_weights(e, mesh_old, &all_weights, &cleanup, layer)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn vertex_group_assign(
         &mut self,
         h: Handle,

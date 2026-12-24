@@ -224,6 +224,11 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
                     .ok_or_else(|| ShimError::range("edge index out of range"))?;
                 Ok(HostValue::from_json(&json!(e)))
             }
+            ("edges", "crease" | "bevel_weight") => {
+                let values = run.engine.foreach_get_floats(handle, "edges", &attr, 1)?;
+                let value = values.get(idx).ok_or_else(|| ShimError::range("edge index out of range"))?;
+                Ok(HostValue::Number(f64::from(*value)))
+            }
             ("vertices" | "edges" | "polygons", "select" | "hide")
             | ("edges", "use_seam" | "use_edge_sharp")
             | ("edges" | "polygons", "use_freestyle_mark") => {
@@ -441,6 +446,14 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                     state.reconcile(&mesh, 1);
                 }
                 run.engine.mesh_write_edit_selection(handle, &state)?;
+            }
+            ("edges", "crease" | "bevel_weight") => {
+                let value = val.as_f64().filter(|v| v.is_finite())
+                    .ok_or_else(|| ShimError::value("expected a finite number"))?;
+                let mut values = run.engine.foreach_get_floats(handle, "edges", &attr, 1)?;
+                let slot = values.get_mut(idx).ok_or_else(|| ShimError::range("edge index out of range"))?;
+                *slot = value as f32;
+                run.engine.foreach_set_floats(handle, "edges", &attr, &values)?;
             }
             ("vertices" | "edges" | "polygons", "select" | "hide")
             | ("polygons", "use_smooth")
@@ -734,7 +747,7 @@ fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
             let mut prev = face[face.len() - 1];
             for &vert in face {
                 let edge = key(prev, vert);
-                if prev != vert && seen.insert(edge) {
+                if seen.insert(edge) {
                     edges.push(edge);
                 }
                 prev = vert;

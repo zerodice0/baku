@@ -300,9 +300,6 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
             return Err(ShimError::value("edge vertex index out of range"));
         }
-        if a == b {
-            return Err(ShimError::value("self-loop edge"));
-        }
         let key = edge_key(a, b);
         if edge_lookup.contains_key(&key) {
             return Err(ShimError::value("duplicate edge"));
@@ -377,10 +374,6 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         for corner in start..end {
             let a = corner_verts[corner];
             let b = corner_verts[if corner + 1 == end { start } else { corner + 1 }];
-            if a == b {
-                corner_edges.push(0);
-                continue;
-            }
             let key = edge_key(a, b);
             let index = if let Some(&index) = edge_lookup.get(&key) {
                 index
@@ -1183,6 +1176,17 @@ impl NativeEngine {
     pub fn mesh_replace(&mut self, h: Handle, geometry: &MeshGeometry) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
         self.replace_geometry_on(mesh, geometry, false)
+    }
+
+    /// Detach shape keys from a copied mesh without deleting the shared Key
+    /// data-block (deep object copies do not clone the separate Key ID).
+    pub fn mesh_detach_shape_keys(&mut self, h: Handle) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        if self.value(mesh)?.ptr("key") == 0 {
+            return Ok(());
+        }
+        let mesh_key = mesh.key;
+        self.edit(move |e| e.ptr(mesh_key, "key", 0))
     }
 
     /// `Mesh.from_pydata`: authors selected vertices, edges and polygons.

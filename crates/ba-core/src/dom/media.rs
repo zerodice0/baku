@@ -791,6 +791,11 @@ impl NativeEngine {
         if value.int("gen_flag") & 1 != 0 || value.int("gen_depth") >= 96 {
             return true;
         }
+        if let Some(tile) = value.list("tiles").next()
+            && (tile.int("gen_flag") & 1 != 0 || tile.int("gen_depth") >= 96)
+        {
+            return true;
+        }
         if let Ok(Some(bytes)) = self.image_packed_bytes(image)
             && (bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
                 || bytes.starts_with(b"#?RADIANCE")

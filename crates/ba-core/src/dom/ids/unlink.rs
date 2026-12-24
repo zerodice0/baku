@@ -1,6 +1,5 @@
 //! Removing an object with what points at it.
 
-use super::{all_collection_keys, collection_object_links, remove_bases_from_scene, scene_infos};
 use crate::dom::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use std::collections::HashSet;
 
@@ -77,7 +76,7 @@ fn pointer_offsets(
 
 /// Clears every pointer to the data-block at `target` outside that data-block and the
 /// records in `skip`, which are already gone. Returns how many were cleared.
-fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
+pub(super) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
@@ -137,6 +136,61 @@ fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> 
     Ok(cleared)
 }
 
+/// Clears raw `Material **mat` pointer slots on Objects and Meshes pointing at `target`.
+pub(super) fn clear_material_slots(e: &mut Edit<'_>, target: u64) -> Result<usize> {
+    let header = e.file.header();
+    let pointer_size = header.pointer_size;
+    let mut hits: Vec<(Key, Vec<usize>)> = Vec::new();
+    for code in ["OB", "ME"] {
+        for value in e.file.ids(code) {
+            let count = value.int("totcol");
+            if count <= 0 {
+                continue;
+            }
+            let mat_old = value.ptr("mat");
+            if mat_old == 0 {
+                continue;
+            }
+            let Some(bytes) = value.data("mat") else {
+                continue;
+            };
+            let slots = (count as usize).min(bytes.len() / pointer_size);
+            let mut offsets = Vec::new();
+            for index in 0..slots {
+                let at = index * pointer_size;
+                let pointer = if pointer_size == 4 {
+                    let Ok(raw) = bytes.get(at..at + 4).unwrap_or(&[]).try_into() else {
+                        continue;
+                    };
+                    u64::from(header.endian.u32(raw))
+                } else {
+                    let Ok(raw) = bytes.get(at..at + 8).unwrap_or(&[]).try_into() else {
+                        continue;
+                    };
+                    header.endian.u64(raw)
+                };
+                if pointer == target {
+                    offsets.push(at);
+                }
+            }
+            if !offsets.is_empty() {
+                hits.push((Key::data(value.old(), mat_old), offsets));
+            }
+        }
+    }
+    let mut cleared = 0;
+    for (key, offsets) in hits {
+        let bytes = e.bytes_mut(key)?;
+        for at in offsets {
+            if let Some(slot) = bytes.get_mut(at..at + pointer_size) {
+                slot.fill(0);
+                cleared += 1;
+            }
+        }
+    }
+    Ok(cleared)
+}
+
 impl NativeEngine {
     /// Removes an object as Blender deletes one. It leaves every collection and scene, and
     /// what still points at it lets go: a child's parent, a constraint's target, a modifier's
@@ -147,31 +201,20 @@ impl NativeEngine {
         if self.kind(handle)? != Kind::Object {
             return Err(ShimError::value("expected an object"));
         }
-        let key = handle.key;
-        let old = handle.old();
-        self.edit(move |e: &mut Edit<'_>| -> Result<usize> {
-            let mut gone: HashSet<(u64, u64)> = HashSet::new();
-            let mut links = Vec::new();
-            for collection in all_collection_keys(e)? {
-                for link in collection_object_links(e, collection, old)? {
-                    links.push((collection, link));
-                }
-            }
-            for (collection, link) in links {
-                e.unlink(collection, "gobject", link)?;
-                e.delete(link)?;
-                gone.insert((link.owner, link.old));
-            }
-            let objects = HashSet::from([old]);
-            for scene in scene_infos(e)? {
-                for base in remove_bases_from_scene(e, &scene, &objects)? {
-                    gone.insert((base.owner, base.old));
-                }
-            }
-            let cleared = clear_pointers(e, old, &gone)?;
-            e.delete(key)?;
-            Ok(cleared)
-        })
+        self.remove_unlinking(handle)
+    }
+
+    /// Removes any removable ID data-block with Blender's `do_unlink=True` semantics
+    /// (`BKE_id_delete`): clears all references to it across the document (e.g., `bNode.id`
+    /// pointing to a removed Image, material slots, object data pointers, collection links,
+    /// camera/world slots, constraints, modifiers) before deleting the data-block.
+    /// Returns how many pointers were cleared.
+    pub fn remove_unlinking(&mut self, handle: Handle) -> Result<usize> {
+        if self.kind(handle)? == Kind::GreasePencil {
+            self.gp_remove_data(handle, true)?;
+            return Ok(0);
+        }
+        self.remove_id(handle, true)
     }
 }
 

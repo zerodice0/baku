@@ -543,9 +543,6 @@ impl NativeEngine {
     /// The material's id in the evaluated frame, where it is drawn.
     pub fn material_frame_id(&self, material: Handle) -> Result<Option<Id>> {
         let name = self.value(material)?.id_name().to_owned();
-        if self.doc.dirty {
-            return Ok(self.doc.flush_document()?.evaluated().material_id(&name));
-        }
-        Ok(self.doc.evaluated().material_id(&name))
+        Ok(self.doc.evaluation()?.evaluated().material_id(&name))
     }
 }
