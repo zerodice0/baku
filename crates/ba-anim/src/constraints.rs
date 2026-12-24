@@ -612,6 +612,20 @@ pub(crate) fn mat4_to_quat_blender(m: Mat4) -> [f32; 4] {
     }
 }
 
+/// Decompose the rotation into swing and a signed half-angle around `axis`.
+pub(crate) fn driver_swing_twist(mat: Mat4, axis: usize) -> (Quat, f32) {
+    let [w, x, y, z] = mat4_to_quat_blender(mat);
+    let mut q = Quat::from_xyzw(x, y, z, w);
+    if q.w < 0.0 {
+        q = -q;
+    }
+    let t = [q.x, q.y, q.z][axis].atan2(q.w);
+    let (sin_t, cos_t) = t.sin_cos();
+    let mut inverse = [0.0; 3];
+    inverse[axis] = -sin_t;
+    (q * Quat::from_xyzw(inverse[0], inverse[1], inverse[2], cos_t), t)
+}
+
 /// BKE_driver_target_matrix_to_rot_channels(..., channel = -1, angles = true)
 /// returning the three values placed at dvec (dbuf + 1).
 pub(crate) fn driver_rotation_channels(
@@ -635,19 +649,7 @@ pub(crate) fn driver_rotation_channels(
         }
         8..=10 => {
             let axis = (mode - 8) as usize;
-            let mut q = mat4_to_quat_blender(mat);
-            if q[0] < 0.0 {
-                for x in &mut q {
-                    *x = -*x;
-                }
-            }
-            let t = q[axis + 1].atan2(q[0]);
-            let (sin_t, cos_t) = t.sin_cos();
-            let mut twist_inv = [0.0f32; 4];
-            twist_inv[0] = cos_t;
-            twist_inv[axis + 1] = -sin_t;
-            let swing = Quat::from_xyzw(q[1], q[2], q[3], q[0])
-                * Quat::from_xyzw(twist_inv[1], twist_inv[2], twist_inv[3], twist_inv[0]);
+            let (swing, t) = driver_swing_twist(mat, axis);
             let mut out = [
                 2.0 * safe_asin(swing.x),
                 2.0 * safe_asin(swing.y),
