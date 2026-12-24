@@ -5,7 +5,7 @@
 //! or staged edits are flushed, and to sample deformed points inside an open
 //! shutter. The binding travels with the document, so a saved file, a render
 //! replica and an undo step all resolve to the same data.
-use super::{NativeEngine, Result, ShimError};
+use super::{Document, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value};
 use std::{
     collections::HashMap,
@@ -57,6 +57,12 @@ pub fn has_bindings(blend: &Blend<'_>) -> bool {
     blend.ids("OB").any(|object| binding(object).is_some())
 }
 
+impl Document {
+    pub(super) fn has_frame_bindings(&self) -> bool {
+        *self.frame_bindings.get_or_init(|| has_bindings(self.blend()))
+    }
+}
+
 /// Sample every bound object, or nothing when the document has none.
 pub(crate) fn sample(blend: &Blend<'_>, frame: f32) -> Result<DeformSample> {
     if has_bindings(blend) {
@@ -70,7 +76,7 @@ impl NativeEngine {
     /// Refresh bound data for the current frame. The author's revision is kept:
     /// the data is a function of the document and its frame.
     pub fn refresh_frame_data(&mut self) -> Result<()> {
-        if self.frame_eval_active || !has_bindings(self.document()) {
+        if self.frame_eval_active || !self.doc.has_frame_bindings() {
             return Ok(());
         }
         let evaluator = installed()?;
