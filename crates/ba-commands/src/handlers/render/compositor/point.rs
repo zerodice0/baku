@@ -9,8 +9,20 @@ use ba_protocol::CommandError;
 #[derive(Clone)]
 pub(super) enum Op {
     Alpha,
+    AlphaConvert,
+    Posterize,
+    Dot(Pixel),
+    Clamp(bool),
+    Switch,
+    SeparateXyz(usize),
+    CombineXyz,
+    VectorMath(i64),
+    FloatCurve(Box<Curve>),
+    VectorCurve(Box<[Curve; 3]>),
+    ColorSpace(ba_imaging::view::ColorTransform),
+    Matte { mode: i32, mask: bool },
     Exposure,
-    BrightContrast,
+    BrightContrast(bool),
     Gamma,
     HueSat,
     Balance,
@@ -60,11 +72,96 @@ pub(super) fn operation(
     let img = c("Image|Color", WHITE);
     let fac = f("Fac|Factor", 1.);
     let storage = n.follow("storage");
+    let legacy = |ty| storage.filter(|s| s.ty() == ty);
     let id = n.string("idname");
     let op = match id {
+        "CompositorNodePremulKey" => (
+            Op::AlphaConvert,
+            vec![img, m("Type", n.int("custom1") as i32)],
+        ),
+        "CompositorNodePosterize" => (Op::Posterize, vec![img, f("Steps", 8.)]),
+        "CompositorNodeNormal" if output == "Dot" => {
+            let normal = n.list("outputs").find(|s| s.string("identifier") == "Normal")
+                .map_or([0., 0., 1., 0.], |s| ValueType::Vector.default_value(s));
+            (Op::Dot(normal), vec![Arg::vector3("Normal", [0., 0., 1.])])
+        }
+        "ShaderNodeClamp" => (
+            Op::Clamp(n.int("custom1") != 0),
+            vec![f("Value", 0.), f("Min", 0.), f("Max", 1.)],
+        ),
+        "ShaderNodeSeparateXYZ" => {
+            let i = match output {
+                "X" => 0,
+                "Y" => 1,
+                "Z" => 2,
+                _ => return Err(node_error(n, "unknown Separate XYZ output")),
+            };
+            (Op::SeparateXyz(i), vec![Arg::vector3("Vector", [0.; 3])])
+        }
+        "ShaderNodeCombineXYZ" => (Op::CombineXyz, vec![f("X", 0.), f("Y", 0.), f("Z", 0.)]),
+        "ShaderNodeVectorMath" => {
+            let kind = n.int("custom1");
+            let v = |id| Arg::vector3(id, [0.; 3]);
+            let mut args = vec![v("Vector")];
+            match kind {
+                9 | 11 | 13 | 14 | 16 | 17 | 21..=23 | 28 | 29 => {}
+                10 => args.push(f("Scale", 1.)),
+                20 | 25 | 26 => args.extend([v("Vector_001"), v("Vector_002")]),
+                24 => args.extend([v("Vector_001"), f("Scale", 1.)]),
+                0..=8 | 12 | 15 | 18 | 19 | 27 => args.push(v("Vector_001")),
+                _ => return Err(node_error(n, "unsupported Vector Math operation")),
+            }
+            (Op::VectorMath(kind), args)
+        }
+        "ShaderNodeFloatCurve" => (
+            Op::FloatCurve(Box::new(
+                storage.and_then(|s| Curve::mapping(s, 0))
+                    .ok_or_else(|| node_error(n, "invalid Float Curve mapping"))?,
+            )),
+            vec![f("Value", 0.), fac],
+        ),
+        "ShaderNodeVectorCurve" => {
+            let mapping = storage.ok_or_else(|| node_error(n, "missing Vector Curves mapping"))?;
+            let channel = |i| Curve::mapping(mapping, i)
+                .ok_or_else(|| node_error(n, "invalid Vector Curves mapping"));
+            (
+                Op::VectorCurve(Box::new([channel(0)?, channel(1)?, channel(2)?])),
+                vec![Arg::vector3("Vector", [0.; 3]), fac],
+            )
+        }
+        "CompositorNodeConvertColorSpace" => {
+            let store = storage.ok_or_else(|| node_error(n, "missing color space settings"))?;
+            let space = |name, interop| {
+                let value = store.string(name);
+                if value.is_empty() { store.string(interop) } else { value }
+            };
+            let from = space("from_color_space", "from_interop_id");
+            let to = space("to_color_space", "to_interop_id");
+            let convert = ba_imaging::view::ColorTransform::new(from, to)
+                .ok_or_else(|| node_error(n, &format!("unsupported color space conversion {from:?} to {to:?}")))?;
+            (Op::ColorSpace(convert), vec![img])
+        }
+        "CompositorNodeColorMatte" | "CompositorNodeChromaMatte" | "CompositorNodeLumaMatte" => {
+            let chroma = legacy("NodeChroma");
+            let old = |name, default| chroma.map_or(default, |s| s.float(name));
+            let (mode, args) = match id {
+                "CompositorNodeColorMatte" => (0, vec![
+                    img, c("Key Color", WHITE), f("Hue", old("t1", 0.01)),
+                    f("Saturation", old("t2", 0.1)), f("Value", old("t3", 0.1)),
+                ]),
+                "CompositorNodeChromaMatte" => (1, vec![
+                    img, c("Key Color", WHITE),
+                    f("Minimum", chroma.map_or(0.1, |s| s.float("t2").to_radians())),
+                    f("Maximum", chroma.map_or(0.3, |s| s.float("t1").to_radians())),
+                    f("Falloff", old("t3", 1.)),
+                ]),
+                _ => (2, vec![img, f("Minimum", old("t2", 0.)), f("Maximum", old("t1", 1.))]),
+            };
+            (Op::Matte { mode, mask: output == "Matte" }, args)
+        }
         "CompositorNodeExposure" => (Op::Exposure, vec![img, f("Exposure", 0.)]),
         "CompositorNodeBrightContrast" => (
-            Op::BrightContrast,
+            Op::BrightContrast(n.int("custom1") & 1 != 0),
             vec![img, f("Bright|Brightness", 0.), f("Contrast", 0.)],
         ),
         "CompositorNodeGamma" | "ShaderNodeGamma" => (Op::Gamma, vec![img, f("Gamma", 1.)]),
@@ -72,31 +169,28 @@ pub(super) fn operation(
             Op::HueSat,
             vec![img, f("Hue", 0.5), f("Saturation", 1.), f("Value", 1.), fac],
         ),
-        "CompositorNodeColorBalance" => (
-            Op::Balance,
-            vec![
-                img,
-                fac,
-                m("Type", n.int("custom1") as i32),
-                f("Base Lift", 0.),
-                c("Color Lift", WHITE),
-                f("Base Gamma", 1.),
-                c("Color Gamma", WHITE),
-                f("Base Gain", 1.),
-                c("Color Gain", WHITE),
-                f("Base Offset", 0.),
-                c("Color Offset", BLACK),
-                f("Base Power", 1.),
-                c("Color Power", WHITE),
-                f("Base Slope", 1.),
-                c("Color Slope", WHITE),
-                f("Input Temperature", 6500.),
-                f("Input Tint", 10.),
-                f("Output Temperature", 6500.),
-                f("Output Tint", 10.),
-            ],
-        ),
-        "CompositorNodeCurveRGB" => {
+        "CompositorNodeColorBalance" => {
+            let old = legacy("NodeColorBalance");
+            let rgb = |name, default| old.map_or(default, |s| {
+                let [r, g, b] = s.floats::<3>(name);
+                [r, g, b, 1.]
+            });
+            let value = |name, default| old.map_or(default, |s| s.float(name));
+            (Op::Balance, vec![
+                img, fac, m("Type", n.int("custom1") as i32),
+                f("Base Lift", 0.), c("Color Lift", rgb("lift", WHITE)),
+                f("Base Gamma", 1.), c("Color Gamma", rgb("gamma", WHITE)),
+                f("Base Gain", 1.), c("Color Gain", rgb("gain", WHITE)),
+                f("Base Offset", value("offset_basis", 0.)), c("Color Offset", rgb("offset", BLACK)),
+                f("Base Power", 1.), c("Color Power", rgb("power", WHITE)),
+                f("Base Slope", 1.), c("Color Slope", rgb("slope", WHITE)),
+                f("Input Temperature", value("input_temperature", 6500.)),
+                f("Input Tint", value("input_tint", 10.)),
+                f("Output Temperature", value("output_temperature", 6500.)),
+                f("Output Tint", value("output_tint", 10.)),
+            ])
+        }
+        "CompositorNodeCurveRGB" | "ShaderNodeRGBCurve" => {
             let curves = curves::Curves::read(n)?;
             (
                 Op::Curves(Box::new(curves)),
@@ -183,7 +277,9 @@ pub(super) fn operation(
                 m("Type", 0),
                 f(
                     "Straight Alpha",
-                    if n.int("custom1") == 0 { 0. } else { 1. },
+                    if n.int("custom1") != 0 { 1. } else {
+                        legacy("NodeTwoFloats").map_or(0., |s| s.float("x"))
+                    },
                 ),
             ],
         ),
@@ -245,25 +341,37 @@ pub(super) fn operation(
                 args,
             )
         }
-        "CompositorNodeSeparateColor" | "CompositorNodeCombineColor" => {
-            let mode = storage.map_or(0, |s| s.int("mode"));
-            let ycc = storage.map_or(1, |s| s.int("ycc_mode"));
+        "CompositorNodeSeparateColor" | "CompositorNodeCombineColor"
+        | "CompositorNodeSepRGBA" | "CompositorNodeCombRGBA"
+        | "CompositorNodeSepHSVA" | "CompositorNodeCombHSVA"
+        | "CompositorNodeSepYUVA" | "CompositorNodeCombYUVA"
+        | "CompositorNodeSepYCCA" | "CompositorNodeCombYCCA" => {
+            let legacy = |suffix: &str| id.ends_with(suffix);
+            let mode = if legacy("HSVA") { 1 } else if legacy("YUVA") { 4 }
+                else if legacy("YCCA") { 3 } else { storage.map_or(0, |s| s.int("mode")) };
+            let ycc = if legacy("YCCA") { n.int("custom1") }
+                else { storage.map_or(1, |s| s.int("ycc_mode")) };
             if !(0..=4).contains(&mode) || (mode == 3 && !(0..=2).contains(&ycc)) {
                 return Err(node_error(n, "unknown color mode"));
             }
-            if id == "CompositorNodeSeparateColor" {
+            if id.starts_with("CompositorNodeSep") {
                 let channel = match output {
-                    "Red" => 0,
-                    "Green" => 1,
-                    "Blue" => 2,
-                    "Alpha" => 3,
+                    "R" | "Red" | "H" | "Hue" | "Y" | "Luminance" => 0,
+                    "G" | "Green" | "S" | "Saturation" | "Cb" | "U" => 1,
+                    "B" | "Blue" | "V" | "Value" | "Cr" => 2,
+                    "A" | "Alpha" => 3,
                     _ => return Err(node_error(n, "unknown Separate Color output")),
                 };
                 (Op::Separate { mode, ycc, channel }, vec![img])
             } else {
                 (
                     Op::Combine { mode, ycc },
-                    vec![f("Red", 0.), f("Green", 0.), f("Blue", 0.), f("Alpha", 1.)],
+                    vec![
+                        f("Red|R|Hue|H|Y|Luminance", 0.),
+                        f("Green|G|Saturation|S|Cb|U", 0.),
+                        f("Blue|B|Value|V|Cr", 0.),
+                        f("Alpha|A", 1.),
+                    ],
                 )
             }
         }
@@ -271,6 +379,58 @@ pub(super) fn operation(
         _ => return Ok(None),
     };
     Ok(Some(op))
+}
+
+fn vector_math(kind: i64, p: Pixel, get: &dyn Fn(usize) -> Pixel) -> Pixel {
+    use glam::Vec3;
+    let vec = |p: Pixel| Vec3::new(p[0], p[1], p[2]);
+    let a = vec(p);
+    let b = || vec(get(1));
+    let c = || vec(get(2));
+    let bin = |f: fn(f32, f32) -> f32| {
+        let b = b();
+        Vec3::new(f(a.x, b.x), f(a.y, b.y), f(a.z, b.z))
+    };
+    let v = match kind {
+        0 => a + b(),
+        1 => a - b(),
+        2 => a * b(),
+        3 => bin(|a, b| if b == 0. { 0. } else { a / b }),
+        4 => a.cross(b()),
+        5 => {
+            let axis = b().normalize_or_zero();
+            axis * a.dot(axis)
+        }
+        6 => a.reflect(b().normalize_or_zero()),
+        7 => return scalar(a.dot(b())),
+        8 => return scalar(a.distance(b())),
+        9 => return scalar(a.length()),
+        10 => a * get(1)[0],
+        11 => a.normalize_or_zero(),
+        12 => bin(|a, b| if b == 0. { 0. } else { (a / b).floor() * b }),
+        13 => a.floor(),
+        14 => a.ceil(),
+        15 => bin(|a, b| if b == 0. { 0. } else { a % b }),
+        16 => a - a.floor(),
+        17 => a.abs(),
+        18 => a.min(b()),
+        19 => a.max(b()),
+        20 => {
+            let (b, c) = (b(), c());
+            Vec3::from_array(std::array::from_fn(|i| math(34, a[i], b[i], c[i])))
+        }
+        21 => a.map(f32::sin),
+        22 => a.map(f32::cos),
+        23 => a.map(f32::tan),
+        24 => a.refract(b().normalize_or_zero(), get(2)[0]),
+        25 => if c().dot(b()) < 0. { a } else { -a },
+        26 => a * b() + c(),
+        27 => bin(|a, b| math(10, a, b, 0.)),
+        28 => a.map(|v| math(25, v, 0., 0.)),
+        29 => (a + Vec3::splat(0.5)).floor(),
+        _ => unreachable!(),
+    };
+    [v.x, v.y, v.z, 0.]
 }
 
 fn blend_mode(n: Record<'_>, mode: i64) -> Result<i64, CommandError> {
@@ -286,6 +446,7 @@ impl Op {
         let domain = data.iter().find_map(Data::shape);
         let plain = |i: usize, name| data[i].scalar(name).map(|x| x as i32);
         let mode = match self {
+            Self::AlphaConvert => plain(1, "Type")?,
             Self::Balance => plain(2, "Type")?,
             Self::Over => plain(3, "Type")?,
             Self::SetAlpha => plain(2, "Type")?,
@@ -309,11 +470,83 @@ impl Op {
             let p = get(0);
             match self {
                 Self::Alpha => scalar(p[3]),
+                Self::AlphaConvert => {
+                    if mode == 0 {
+                        rgb_map(p, |v| v * p[3])
+                    } else if p[3] == 0. || p[3] == 1. {
+                        p
+                    } else {
+                        rgb_map(p, |v| v / p[3])
+                    }
+                }
+                Self::Posterize => {
+                    let steps = get_f(1).clamp(2., 1024.);
+                    rgb_map(p, |v| (v * steps).floor() / steps)
+                }
+                Self::Dot(normal) => scalar(-p[..3].iter().zip(normal).map(|(a, b)| a * b).sum::<f32>()),
+                Self::Clamp(range) => {
+                    let (mut min, mut max) = (get_f(1), get_f(2));
+                    if *range && max < min {
+                        std::mem::swap(&mut min, &mut max);
+                    }
+                    scalar(p[0].max(min).min(max))
+                }
+                Self::Switch => if p[0] != 0. { get(2) } else { get(1) },
+                Self::SeparateXyz(i) => scalar(p[*i]),
+                Self::CombineXyz => [p[0], get_f(1), get_f(2), 0.],
+                Self::VectorMath(kind) => vector_math(*kind, p, get),
+                Self::FloatCurve(curve) => scalar(lerp(p[0], curve.eval(p[0]), get_f(1))),
+                Self::VectorCurve(curves) => [
+                    lerp(p[0], curves[0].eval(p[0]), get_f(1)),
+                    lerp(p[1], curves[1].eval(p[1]), get_f(1)),
+                    lerp(p[2], curves[2].eval(p[2]), get_f(1)),
+                    0.,
+                ],
+                Self::ColorSpace(convert) => {
+                    let [r, g, b] = convert.apply([p[0], p[1], p[2]]);
+                    [r, g, b, p[3]]
+                }
+                Self::Matte { mode, mask } => {
+                    let k = get(1);
+                    let matte = match mode {
+                        0 => {
+                            let [h, s, v, _] = rgb_to_hsv(p);
+                            let [kh, ks, kv, _] = rgb_to_hsv(k);
+                            let d = (h - kh).abs();
+                            if d.min(1. - d) < get_f(2) * 0.5
+                                && (s - ks).abs() < get_f(3)
+                                && (v - kv).abs() < get_f(4)
+                            { 0. } else { p[3] }
+                        }
+                        1 => {
+                            let chroma = |c| {
+                                let y = separate(c, 3, 1);
+                                glam::Vec2::new(y[1] * 2. - 1., y[2] * 2. - 1.)
+                            };
+                            let uv = chroma(p);
+                            let base = chroma(k).normalize_or_zero();
+                            let x = base.dot(uv);
+                            let y = base.perp_dot(uv);
+                            let fg = x - y.abs() / (get_f(3) * 0.5).tan();
+                            if fg > 0. {
+                                if y.atan2(x).abs() < get_f(2) * 0.5 { 0. }
+                                else { p[3].min(1. - fg / get_f(4)) }
+                            } else { p[3] }
+                        }
+                        _ => {
+                            let min = k[0];
+                            let max = get_f(2);
+                            let luma = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
+                            p[3].min(((luma - min) / (max - min)).clamp(0., 1.))
+                        }
+                    };
+                    if *mask { scalar(matte) } else { p.map(|v| v * matte) }
+                }
                 Self::Exposure => {
                     let s = get_f(1).exp2();
                     rgb_map(p, |v| v * s)
                 }
-                Self::BrightContrast => {
+                Self::BrightContrast(premultiply) => {
                     let brightness = get_f(1) * 0.01;
                     let contrast = get_f(2) * 0.01;
                     let (m, t) = if contrast > 0. {
@@ -323,7 +556,11 @@ impl Op {
                         let m = (1. + contrast).max(0.);
                         (m, m * brightness - 0.5 * contrast)
                     };
-                    rgb_map(p, |v| v * m + t)
+                    if *premultiply {
+                        rgb_map(p, |v| v * m + t * p[3])
+                    } else {
+                        rgb_map(p, |v| v * m + t)
+                    }
                 }
                 Self::Gamma => {
                     let gamma = get_f(1);

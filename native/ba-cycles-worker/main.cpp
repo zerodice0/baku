@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "util/path.h"
 #include "blender_passes.h"
+#include "compositor_denoise.h"
 
 #include <OpenImageIO/sysutil.h>
 
@@ -331,10 +332,13 @@ int run(int argc, char **argv)
     [--bake-corners FILE]
   --lease-object HEX_ID --lease JSON
 ba-cycles-worker --serve stdio [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
+ba-cycles-worker --compositor-denoise
 ba-cycles-worker --dump-node-registry | --version [--features] | --features | --list-devices | -h | --help
 )";
     return 0;
   }
+  if (argc == 2 && arg1 == "--compositor-denoise")
+    return compositor_denoise();
   bool want_version = false, want_features = false, want_list_devices = false;
   bool metadata = argc > 1;
   for (int i = 1; i < argc && metadata; ++i) {
@@ -356,7 +360,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
-                   "external_lease,profile_v2,request_id,gpu_oidn,delta_arena"
+                   "external_lease,profile_v2,request_id,gpu_oidn,delta_arena,compositor_denoise"
 #ifdef WITH_OSL
                    ",osl_runtime"
 #endif

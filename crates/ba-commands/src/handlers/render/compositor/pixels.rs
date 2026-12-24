@@ -356,14 +356,6 @@ pub(super) fn lerp4(a: Pixel, b: Pixel, w: f32) -> Pixel {
     std::array::from_fn(|i| lerp(a[i], b[i], w))
 }
 
-pub(super) fn srgb_to_linear(v: f32) -> f32 {
-    if v < 0.04045 {
-        v.max(0.) / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 pub(super) fn rgb_map(mut p: Pixel, f: impl Fn(f32) -> f32) -> Pixel {
     p[..3].iter_mut().for_each(|v| *v = f(*v));
     p
@@ -374,7 +366,7 @@ pub(super) fn scalar(v: f32) -> Pixel {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ValueType {
+pub(in crate::handlers::render) enum ValueType {
     Float,
     Color,
     Vector2,

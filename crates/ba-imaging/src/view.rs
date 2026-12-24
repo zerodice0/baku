@@ -147,6 +147,73 @@ fn srgb_decode(v: f32) -> f32 {
     }
 }
 
+/// Color-space conversions from Blender's bundled OCIO configuration.
+#[derive(Clone, Copy)]
+pub struct ColorTransform {
+    matrix: [[f32; 3]; 3],
+    source: ColorEncoding,
+    target: ColorEncoding,
+    identity: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorEncoding { Linear, Srgb, Agx, Filmic, Data }
+
+impl ColorTransform {
+    pub fn new(source: &str, target: &str) -> Option<Self> {
+        use ColorEncoding::*;
+        let space = |name: &str| {
+            let name = name.trim().to_ascii_lowercase();
+            let rec709 = || inverse(&XYZ_TO_REC709);
+            let aces = |m: &Matrix| multiply(&bradford_adapt(
+                xy_to_xyz(D60_XY.0, D60_XY.1), xy_to_xyz(D65_XY.0, D65_XY.1),
+            ), m);
+            Some(match name.as_str() {
+                "" | "linear" | "scene_linear" | "linear rec.709" | "lin_rec709_scene" => (rec709(), Linear),
+                "srgb" | "srgb_texture" | "srgb_rec709_display" => (rec709(), Srgb),
+                "linear rec.2020" | "lin_rec2020" | "lin_rec2020_scene" => (inverse(&XYZ_TO_REC2020), Linear),
+                "display p3" | "srgb_p3d65_display" => (inverse(&XYZ_TO_P3D65), Srgb),
+                "linear display p3" | "lin_p3d65" | "lin_p3d65_scene" => (inverse(&XYZ_TO_P3D65), Linear),
+                "linear filmlight e-gamut" => (inverse(&XYZ_TO_EGAMUT), Linear),
+                "aces2065-1" | "lin_ap0_scene" => (aces(&AP0_TO_XYZ_D60), Linear),
+                "acescg" | "lin_ap1_scene" => (aces(&AP1_TO_XYZ_D60), Linear),
+                "linear cie-xyz d65" | "lin_ciexyzd65_scene" | "xyz" | "xyz d65" => (
+                    [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], Linear
+                ),
+                "agx log" => (rec709(), Agx),
+                "filmic log" => (rec709(), Filmic),
+                "non-color" | "raw" | "data" => (rec709(), Data),
+                _ => return None,
+            })
+        };
+        let ((from, source), (to, target)) = (space(source)?, space(target)?);
+        Some(Self {
+            matrix: single(multiply(&inverse(&to), &from)),
+            source,
+            target,
+            identity: (from == to && source == target) || source == Data || target == Data,
+        })
+    }
+
+    pub fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
+        use ColorEncoding::*;
+        if self.identity { return rgb; }
+        let decoded = match self.source {
+            Linear | Data => rgb,
+            Srgb => rgb.map(srgb_decode),
+            Agx => agx_log_decode(rgb),
+            Filmic => decode_log2(rgb, FILMIC_DECODE_STOPS),
+        };
+        let converted = transform(&self.matrix, decoded);
+        match self.target {
+            Linear | Data => converted,
+            Srgb => converted.map(srgb_encode),
+            Agx => agx_log_encode(converted),
+            Filmic => filmic_log_encode(converted),
+        }
+    }
+}
+
 fn gamma_encode(v: f32, gamma: f32) -> f32 {
     if v <= 0.0 { 0.0 } else { v.powf(1.0 / gamma) }
 }

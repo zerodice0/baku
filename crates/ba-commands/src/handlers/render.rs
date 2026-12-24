@@ -14,7 +14,8 @@
 //!   pipeline compression of the private staging files with subsequent frames.
 
 mod bloom;
-mod compositor;
+pub mod compositor;
+mod compositor_io;
 mod denoise;
 mod isolate;
 pub mod metal_watchdog;

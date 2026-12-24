@@ -26,13 +26,14 @@ pub(super) fn operation(
     };
     let f = Arg::float;
     let m = Arg::menu;
+    let legacy = node.follow("storage");
     Ok((
         out,
         vec![
             Arg::color("Image", WHITE),
-            m("Type", 2),
-            m("Quality", 1),
-            f("Highlights Threshold|Threshold", 1.),
+            m("Type", legacy.map_or(2, |s| s.int("type") as i32)),
+            m("Quality", legacy.map_or(1, |s| s.int("quality") as i32)),
+            f("Highlights Threshold|Threshold", legacy.map_or(1., |s| s.float("threshold"))),
             f("Highlights Smoothness|Smoothness", 0.1),
             f("Clamp Highlights", 0.),
             f("Maximum Highlights", 10.),
@@ -42,9 +43,10 @@ pub(super) fn operation(
             f("Size", 0.5),
             f("Streaks", 4.),
             f("Streaks Angle", 0.),
-            f("Iterations", 3.),
-            f("Fade", 0.9),
-            f("Color Modulation", 0.25),
+            f("Iterations", legacy.map_or(3., |s| s.int("iter") as f32)),
+            f("Fade", legacy.map_or(0.9, |s| s.float("fade"))),
+            f("Color Modulation", legacy.map_or(0.25, |s| s.float("colmod"))),
+            f("Diagonal Star", legacy.map_or(0., |s| s.int("angle") as f32)),
         ],
     ))
 }
@@ -111,6 +113,10 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
     let color_mod = || -> Result<f32, String> { Ok(f(15, "Color Modulation")?.clamp(0., 1.)) };
     let get_size = || -> Result<f32, String> { Ok(f(10, "Size")?.clamp(0., 1.)) };
     let (blurred, norm) = match mode {
+        0 => (
+            simple_star(small, &highlights, iterations()?, f(14, "Fade")?.clamp(0., 1.), f(16, "Diagonal Star")? != 0.),
+            1.,
+        ),
         1 => (fog(small, &highlights, get_size()?)?, 1.),
         2 => (
             streaks(
@@ -131,7 +137,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
         4 => bloom(small, highlights, get_size()?),
         _ => {
             return Err(
-                "unsupported Glare Type (expected Fog Glow, Streaks, Ghosts or Bloom)".into(),
+                "unsupported Glare Type (expected Simple Star, Fog Glow, Streaks, Ghosts or Bloom)".into(),
             );
         }
     };
@@ -155,6 +161,50 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
             p
         }),
     ))
+}
+
+fn simple_star(shape: Shape, input: &[Pixel], iterations: usize, fade: f32, diagonal: bool) -> Vec<Pixel> {
+    let mut output = vec![[0., 0., 0., 1.]; shape.len()];
+    let mut line = Vec::with_capacity(shape.w.max(shape.h));
+    let (w, h) = (shape.w as isize, shape.h as isize);
+    let inside = |x, y| (0..w).contains(&x) && (0..h).contains(&y);
+    for (dx, dy) in if diagonal { [(1, -1), (1, 1)] } else { [(1, 0), (0, -1)] } {
+        let mut filter = |x0, y0| {
+            let (mut x, mut y) = (x0, y0);
+            line.clear();
+            while inside(x, y) {
+                line.push(input[y as usize * shape.w + x as usize]);
+                x += dx;
+                y += dy;
+            }
+            let len = line.len();
+            for d in 1..iterations {
+                let mut step = |i: usize| {
+                    let prev = i.checked_sub(d).map_or([0.; 4], |j| line[j]);
+                    let next = line.get(i + d).copied().unwrap_or([0.; 4]);
+                    for c in 0..3 {
+                        line[i][c] = lerp(line[i][c], (prev[c] + next[c]) * 0.5, fade);
+                    }
+                };
+                for i in 0..len { step(i); }
+                for i in (0..len).rev() { step(i); }
+            }
+            for (j, color) in line.iter().enumerate() {
+                let x = x0 + j as isize * dx;
+                let y = y0 + j as isize * dy;
+                let p = &mut output[y as usize * shape.w + x as usize];
+                for c in 0..3 { p[c] += color[c]; }
+            }
+        };
+        if dx != 0 {
+            for y in 0..h { filter(0, y); }
+        }
+        if dy != 0 {
+            let y = if dy < 0 { h - 1 } else { 0 };
+            for x in dx..w { filter(x, y); }
+        }
+    }
+    output
 }
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
