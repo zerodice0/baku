@@ -633,6 +633,45 @@ impl Snapshot {
     /// Apply a targeted incremental delta to this already-validated snapshot,
     /// reusing pre-hashed, pre-validated slabs for all untouched records.
     pub fn patch_incremental(&self, patch: SnapshotPatch) -> Result<Snapshot, Error> {
+        // Keep this on the entity editor's edge-preserving path: a transform
+        // need not walk the graph to recheck already validated references.
+        if !patch.entities_put.is_empty()
+            && patch.entities_remove.is_empty()
+            && patch.document_id.is_none()
+            && patch.scene_id.is_none()
+            && patch.frame.is_none()
+            && patch.subframe.is_none()
+            && patch.fps.is_none()
+            && patch.provenance.is_none()
+            && patch.meshes_put.is_empty()
+            && patch.meshes_deform_put.is_empty()
+            && patch.meshes_remove.is_empty()
+            && patch.materials_put.is_empty()
+            && patch.materials_remove.is_empty()
+            && patch.cameras_put.is_empty()
+            && patch.cameras_remove.is_empty()
+            && patch.lights_replace.is_none()
+            && patch.lights_put.is_empty()
+            && patch.lights_remove.is_empty()
+            && patch.world.is_none()
+            && patch.render.is_none()
+            && patch.color.is_none()
+            && patch.assets_put.is_empty()
+            && patch.assets_put_prehashed.is_empty()
+            && patch.assets_remove.is_empty()
+            && patch.resources.slabs.is_empty()
+            && patch.entities_put.iter().all(|e| {
+                self.entity(e.id).is_some_and(|old| same_edges(&old, e))
+            })
+        {
+            let mut seen = std::collections::HashSet::with_capacity(patch.entities_put.len());
+            if patch.entities_put.iter().all(|e| seen.insert(e.id)) {
+                let ops: Vec<_> = patch.entities_put.into_iter()
+                    .map(|entity| SceneOp::Put(Box::new(entity)))
+                    .collect();
+                return self.apply(0, &ops).map(|(snapshot, _, _)| snapshot);
+            }
+        }
         let mut r = self.slabs.clone();
         r.extend_from(patch.resources);
         let mut root = self.root_record();
@@ -1192,6 +1231,47 @@ mod incremental_tests {
             author_topology: NULL,
             deform: NULL,
         }
+    }
+
+    #[test]
+    fn entity_patch_matches_full_snapshot_with_and_without_structural_changes() {
+        let mut scene = Scene::default();
+        let a = [11; 16];
+        let b = [12; 16];
+        let c = [13; 16];
+        for id in [a, b] {
+            scene.entities.insert(id, Entity::new(id));
+        }
+        let start = scene.clone().build().unwrap();
+        let mut moved = scene.entities[&b].clone();
+        moved.transform[3] = 5.;
+        let mut first = scene.entities[&a].clone();
+        first.transform[7] = -2.;
+        scene.entities.insert(b, moved.clone());
+        scene.entities.insert(a, first.clone());
+        let patched = start.patch_incremental(SnapshotPatch {
+            entities_put: vec![moved, first],
+            ..Default::default()
+        }).unwrap();
+        let full = scene.clone().build().unwrap();
+        assert_eq!(patched.root(), full.root());
+        assert_eq!(patched.diff(&start).collect::<Vec<_>>(), full.diff(&start).collect::<Vec<_>>());
+        let mut renamed = scene.entities[&a].clone();
+        let mut resources = Resources::default();
+        renamed.name = resources.string("new name").unwrap();
+        scene.resources.extend_from(resources.clone());
+        scene.entities.insert(a, renamed.clone());
+        scene.entities.remove(&b);
+        scene.entities.insert(c, Entity::new(c));
+        let structural = patched.patch_incremental(SnapshotPatch {
+            entities_put: vec![Entity::new(c), renamed],
+            entities_remove: vec![b],
+            resources,
+            ..Default::default()
+        }).unwrap();
+        let full = scene.build().unwrap();
+        assert_eq!(structural.root(), full.root());
+        assert_eq!(structural.diff(&patched).collect::<Vec<_>>(), full.diff(&patched).collect::<Vec<_>>());
     }
 
     #[test]

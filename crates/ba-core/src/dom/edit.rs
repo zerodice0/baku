@@ -71,9 +71,7 @@ pub(super) struct EditFinish {
     pub changed_keys: Vec<Key>,
     pub ops: Vec<CacheOp>,
     pub next_addr: u64,
-    /// Whether this edit only touches records whose evaluation can be deferred
-    /// cheaply until the evaluated snapshot is observed.
-    pub lazy_safe: bool,
+    pub object_transforms_only: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -85,7 +83,6 @@ pub(super) struct Edit<'a> {
     deleted: HashSet<Key>,
     ops: Vec<CacheOp>,
     next: u64,
-    lazy_object_slots: bool,
 }
 
 impl<'a> Edit<'a> {
@@ -114,7 +111,6 @@ impl<'a> Edit<'a> {
             deleted: HashSet::new(),
             ops: Vec::new(),
             next,
-            lazy_object_slots: false,
         }
     }
 
@@ -471,12 +467,6 @@ impl<'a> Edit<'a> {
         self.set_links(parent, Some(list), [first, last])
     }
 
-    /// Mark this edit as touching `Object` records solely to update material
-    /// slot tables (`mat`, `matbits`, `totcol`, `actcol`), which can safely
-    /// defer scene evaluation when no live observer is attached.
-    pub(super) fn allow_lazy_object_slots(&mut self) {
-        self.lazy_object_slots = true;
-    }
     pub(super) fn note_object_created(&mut self, old: u64) {
         self.ops.push(CacheOp::ObjectCreated { old });
     }
@@ -638,7 +628,33 @@ impl<'a> Edit<'a> {
             changed_keys.push(key);
         }
 
-        let lazy_safe = self.compute_lazy_safe(&added, &deleted, &changed_keys);
+        let object_transforms_only = added.is_empty()
+            && deleted.is_empty()
+            && delta.changed_data.is_empty()
+            && delta.changed_ids.iter().all(|(old, bytes)| {
+                let Some(value) = self.file.get(*old).filter(|value| value.ty() == "Object") else {
+                    return false;
+                };
+                let old = value.bytes();
+                let mut fields = ["loc", "dloc", "rot", "drot", "quat", "dquat",
+                    "rotAxis", "drotAxis", "rotAngle", "drotAngle", "size", "dsize", "rotmode"]
+                    .map(|name| value.field(name).map(|field| {
+                        let start = field.offset() - value.offset();
+                        start..start + field.bytes().len()
+                    }).unwrap_or_default());
+                fields.sort_unstable_by_key(|r| r.start);
+                let mut cursor = 0;
+                for range in fields {
+                    if range.start < cursor {
+                        continue;
+                    }
+                    if old[cursor..range.start] != bytes[cursor..range.start] {
+                        return false;
+                    }
+                    cursor = range.end;
+                }
+                old[cursor..] == bytes[cursor..]
+            });
         Ok(EditFinish {
             delta,
             added,
@@ -646,101 +662,8 @@ impl<'a> Edit<'a> {
             changed_keys,
             ops: self.ops,
             next_addr: self.next,
-            lazy_safe,
+            object_transforms_only,
         })
-    }
-
-    fn compute_lazy_safe(&self, added: &[Key], deleted: &[Key], changed_keys: &[Key]) -> bool {
-        let is_shader_or_media = |ty: &str| {
-            matches!(
-                ty,
-                "Material"
-                    | "bNodeTree"
-                    | "bNode"
-                    | "bNodeSocket"
-                    | "bNodeLink"
-                    | "ColorBand"
-                    | "CurveMapping"
-                    | "CurveMapPoint"
-                    | "Image"
-                    | "PackedFile"
-                    | "ImagePackedFile"
-                    | "IDProperty"
-                    | "IDPropertyData"
-                    | "IDPropertyUIData"
-            ) || ty.starts_with("bNodeSocketValue")
-                || ty.starts_with("Node")
-        };
-        let allowed_common = |ty: &str| {
-            matches!(
-                ty,
-                "Mesh" | "Scene" | "Camera" | "Lamp" | "Light"
-                    | "CollectionChild" | "LayerCollection"
-                    | "Attribute"
-                    | "AttributeArray"
-                    | "Collection"
-                    | "CollectionObject"
-                    | "Base"
-                    | "ViewLayer"
-            ) || is_shader_or_media(ty) || ty.ends_with("ModifierData")
-        };
-        let owner_type = |owner: u64| -> Option<&str> {
-            self.added_blocks
-                .get(&Key::id(owner))
-                .and_then(|b| self.file.dna().structure(b.sdna))
-                .map(|s| s.name.as_str())
-                .or_else(|| {
-                    self.file
-                        .id_block_meta(owner)
-                        .and_then(|b| self.file.dna().structure(b.sdna))
-                        .map(|s| s.name.as_str())
-                })
-        };
-        let lazy_obj = self.lazy_object_slots;
-        let owner_allows_raw = |owner: u64| {
-            owner_type(owner).is_some_and(|ty| {
-                matches!(ty, "Mesh" | "Material" | "bNodeTree" | "Image")
-                    || (lazy_obj && ty == "Object")
-            })
-        };
-        let mut safe = true;
-        let mut check = |key: Key| {
-            if !safe {
-                return;
-            }
-            if let Some(block) = self.added_blocks.get(&key) {
-                if key.data && block.sdna == 0 && owner_allows_raw(key.owner) {
-                    return;
-                }
-                let ty = self
-                    .file
-                    .dna()
-                    .structure(block.sdna)
-                    .map(|s| s.name.as_str());
-                if !ty.is_some_and(|t| t == "Object" || allowed_common(t)) {
-                    safe = false;
-                }
-            } else if let Ok(value) = key.value(self.file) {
-                let ty = value.ty();
-                if !allowed_common(ty) && !(lazy_obj && ty == "Object") {
-                    safe = false;
-                }
-            } else if key.data
-                && owner_allows_raw(key.owner)
-                && self
-                    .file
-                    .local_block_meta(key.owner, key.old)
-                    .is_some_and(|b| b.sdna == 0)
-            {
-                // Raw mesh/material/node-tree/image payload block being updated or deleted.
-            } else {
-                safe = false;
-            }
-        };
-        for &key in added.iter().chain(deleted.iter()).chain(changed_keys.iter()) {
-            check(key);
-        }
-        safe
     }
 }
 

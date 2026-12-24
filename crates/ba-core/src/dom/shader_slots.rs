@@ -331,7 +331,6 @@ fn write_object_table(
     if materials.len() > MAX_MATERIAL_SLOTS || materials.len() != bits.len() {
         return Err(ShimError::value("invalid object material slot table"));
     }
-    edit.allow_lazy_object_slots();
     let key = Key::id(object_id);
     let pointers = encode_pointers(edit.file.header(), materials);
     write_raw_field(edit, key, object_id, "mat", &pointers)?;

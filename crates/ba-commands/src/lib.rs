@@ -58,6 +58,29 @@ thread_local! {
     /// The dirty flag the command running on this thread leaves, when its handler says so: see
     /// [`set_dirty_override`]. Cleared before every command and taken by its outcome.
     static DIRTY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static COMMAND_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct CommandScope(bool);
+
+impl CommandScope {
+    fn enter() -> Self {
+        Self(COMMAND_ACTIVE.with(|active| active.replace(true)))
+    }
+
+    fn outermost(&self) -> bool {
+        !self.0
+    }
+}
+
+impl Drop for CommandScope {
+    fn drop(&mut self) {
+        COMMAND_ACTIVE.with(|active| active.set(self.0));
+    }
+}
+
+pub(crate) fn deferred_edit_error(error: ba_core::dom::ShimError) -> CommandError {
+    CommandError::new(ErrorCode::InvalidState, format!("Scene evaluation failed: {error}"))
 }
 
 /// Set the dirty flag this command leaves, over the pre-command snapshot and the spec's
@@ -279,6 +302,7 @@ impl HandlerRegistry {
         config: &mut BaConfig,
         specs: &SpecRegistry,
     ) -> Result<Value, CommandError> {
+        let scope = CommandScope::enter();
         // A render's elapsed_ms is the whole call: path expansion and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
@@ -379,7 +403,18 @@ impl HandlerRegistry {
         let timing = ba_spec::specs::PHASE_COMMANDS
             .contains(&cmd)
             .then(phases::Scope::begin);
-        let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
+        let result = handlers::gpu::run_command(gpu, || {
+            let value = handler(&mut ctx, &clean_params)?;
+            // script.run validates before committing its document and file
+            // journal; nested command calls share that outer boundary.
+            if scope.outermost() && !script
+                && let Err(error) = ctx.engine.validate_command_edits(&before)
+            {
+                set_dirty_override(None);
+                return Err(deferred_edit_error(error));
+            }
+            Ok(value)
+        });
         let clock = timing.map(phases::Scope::finish);
         if writes && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none())) {
             ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
@@ -436,10 +471,8 @@ impl HandlerRegistry {
                 // the bytes as they were (an evaluator attached, an edit made and undone),
                 // without comparing the document.
                 let changed = |engine: &NativeEngine| {
-                    engine.snapshot().revision() != before.snapshot().revision()
+                    engine.changed_since(&before)
                         || engine.file_path() != path
-                        || !(std::ptr::eq(engine.exact_save(), before.exact_save())
-                            || engine.exact_save() == before.exact_save())
                         || engine.animated_writes() != pending_before
                 };
                 if dirty.is_none()

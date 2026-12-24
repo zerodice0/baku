@@ -80,6 +80,25 @@ pub(super) fn lower_existing_sidecar_rev(
     ))
 }
 
+pub(super) fn lower_transform_edits(
+    sidecar: &BlendSidecar,
+    path: &Path,
+    cache: &blend_bridge::EvalCache,
+    plan_rev: u64,
+    edits: &super::TransformEdits,
+) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Some((snapshot, warnings, polygons)) = cache.lower_transform_edits(
+        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+    )? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        Arc::new(sidecar.with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)),
+        snapshot,
+    )))
+}
+
 fn snapshot_name(snapshot: &Snapshot, name: ba_scene_graph::H) -> String {
     snapshot
         .bytes(name)
@@ -1562,8 +1581,7 @@ fn collect_channel_patches(
 impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
-        self.eval_cache.clear();
-        self.lower_document()
+        self.lower_document(true)
     }
 
     pub(super) fn evaluated(&self) -> &BlendSidecar {

@@ -75,6 +75,9 @@ pub(super) struct DependencyPlan {
     /// Whether this authored revision is eligible for incremental frame-only
     /// snapshot patching.
     pub can_incremental: bool,
+    /// Authored transforms that affect only their own entity in a scene with
+    /// no disk-backed evaluation inputs. Empty when that proof is unavailable.
+    pub isolated_transforms: HashSet<u64>,
     /// Active scene block address.
     pub scene_old: u64,
     /// Active world datablock address (authored on Scene).
@@ -1087,8 +1090,46 @@ impl DependencyPlan {
             && !dyn_unsupported_staged_attrs
             && !active_cam_has_constraints;
 
+        let isolated_transforms = if can_incremental
+            && adt_owners.is_empty()
+            && !super::rigid::has_world(source)
+            && blend.ids("IM").next().is_none()
+            && objects.iter().all(|o| {
+                matches!(o.ty, ObjectType::Mesh | ObjectType::Empty | ObjectType::Camera | ObjectType::Light)
+                    && o.modifiers.is_empty()
+                    && (o.ty != ObjectType::Mesh || o.data == 0
+                        || blend.get(o.data).is_some_and(|data| data.ty() == "Mesh"))
+                    && blend.get(o.old).is_some_and(|raw| {
+                        raw.ptr("constraints.first") == 0 && raw.ptr("adt") == 0
+                            && raw.int("partype") & 15 == 0
+                    })
+            })
+            && !["NT", "MA", "WO", "LA", "SC"].into_iter().any(|code| {
+                blend.ids(code).any(|id| {
+                    let tree = if code == "NT" { Some(id) } else { id.follow("nodetree") };
+                    tree.is_some_and(|tree| tree.list("nodes").any(|node| {
+                        // These shader nodes can read files or serialize an
+                        // object-space transform into a material graph.
+                        matches!(node.string("idname"), "ShaderNodeScript" | "ShaderNodeTexCoord")
+                    }))
+                })
+            })
+        {
+            let mut blocked: HashSet<_> = objects.iter().filter_map(|o| o.parent).collect();
+            blocked.extend(blend.cameras().filter_map(|cam| {
+                blend.get(cam.old).map(|raw| raw.ptr("dof.focus_object"))
+            }));
+            objects.iter().filter_map(|o| {
+                (matches!(o.ty, ObjectType::Mesh | ObjectType::Empty) && !blocked.contains(&o.old))
+                    .then_some(o.old)
+            }).collect()
+        } else {
+            HashSet::new()
+        };
+
         Self {
             can_incremental,
+            isolated_transforms,
             scene_old,
             world_old,
             membership,
@@ -2397,7 +2438,18 @@ pub(super) fn lower_frame_incremental(
     Ok(Some((next, warnings, Arc::clone(&cached.polygons))))
 }
 
-/// Combined single-pass block digest computation replacing 5 full-file passes.
+#[derive(Clone, Copy)]
+struct OwnerDigest {
+    revision: u64,
+    all: H,
+    geometry: H,
+}
+
+#[derive(Default)]
+pub(super) struct OwnerHashes(HashMap<u64, OwnerDigest>);
+
+/// Combine the per-owner digests in file order. The full dependency rebuild
+/// can visit the ID directory without rehashing untouched payloads.
 pub(super) struct BlendHashes {
     pub non_scene: H,
     pub geometry_assets: H,
@@ -2407,7 +2459,7 @@ pub(super) struct BlendHashes {
 }
 
 impl BlendHashes {
-    pub(super) fn compute(blend: &Blend<'_>) -> Self {
+    pub(super) fn compute(blend: &Blend<'_>, cached: &mut OwnerHashes) -> Self {
         let mut non_scene_h = blake3::Hasher::new();
         let mut geom_h = blake3::Hasher::new();
         let mut mat_h = blake3::Hasher::new();
@@ -2459,57 +2511,66 @@ impl BlendHashes {
             }
         }
 
-        let mut owner = [0u8; 4];
-        let mut in_scene = false;
-        let mut identities = Vec::new();
-        for block in blocks {
-            let is_id = block.code != *b"DATA";
-            if is_id {
-                owner = block.code;
-                in_scene = source.is_some() && block.code == *b"SC\0\0" && block.old == source_old;
-                if super::CHANNEL_PATCHABLE.contains(&&block.code) {
-                    identities.push((block.code, block.old));
-                }
-            }
-            let payload = blend.payload(block);
-
-            // 1) non_scene_hash
+        if cached.0.len() > blocks.len().saturating_mul(2) {
+            cached.0.retain(|&old, _| blend.id_revision(old).is_some());
+        }
+        for group in blocks.chunk_by(|_, next| next.code == *b"DATA") {
+            let (owner, owned) = group.split_first().expect("nonempty block group");
             let is_scene_meta = matches!(
-                &owner,
+                &owner.code,
                 b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
             );
-            if !is_scene_meta {
-                super::hash_block(&mut non_scene_h, block, payload);
+            if is_scene_meta {
+                if owner.code == *b"SC\0\0" && source.is_some() && owner.old == source_old {
+                    for block in owned.iter().filter(|b| !excluded.contains(&b.old)) {
+                        super::hash_block(&mut scene_h, block, blend.payload(block));
+                    }
+                }
+                continue;
             }
-
-            // 2) geometry_assets_hash
-            if !is_scene_meta
-                && !(super::CHANNEL_PATCHABLE.contains(&&owner) && owner != *b"OB\0\0")
-                && !(is_id && super::CHANNEL_PATCHABLE.contains(&&block.code))
-            {
-                super::hash_block(&mut geom_h, block, payload);
+            let patchable = super::CHANNEL_PATCHABLE.contains(&&owner.code);
+            let revision = blend.id_revision(owner.old).filter(|_| {
+                blend.id_block_meta(owner.old).is_some_and(|b| b.code == owner.code)
+            });
+            let compute = |revision| {
+                let mut all = blake3::Hasher::new();
+                let mut data = blake3::Hasher::new();
+                for block in group {
+                    let payload = blend.payload(block);
+                    super::hash_block(&mut all, block, payload);
+                    if owner.code == *b"OB\0\0" && block.code == *b"DATA" {
+                        super::hash_block(&mut data, block, payload);
+                    }
+                }
+                let all = *all.finalize().as_bytes();
+                OwnerDigest {
+                    revision,
+                    all,
+                    geometry: if patchable { *data.finalize().as_bytes() } else { all },
+                }
+            };
+            let digest = if let Some(revision) = revision {
+                let entry = cached.0.entry(owner.old).or_insert_with(|| compute(revision));
+                if entry.revision != revision {
+                    *entry = compute(revision);
+                }
+                *entry
+            } else {
+                compute(0)
+            };
+            non_scene_h.update(&owner.old.to_le_bytes()).update(&digest.all);
+            if !patchable || owner.code == *b"OB\0\0" {
+                geom_h.update(&owner.old.to_le_bytes()).update(&digest.geometry);
             }
-
-            // 3) materials_hash
-            if matches!(&owner, b"MA\0\0" | b"NT\0\0") {
-                super::hash_block(&mut mat_h, block, payload);
+            if patchable {
+                geom_h.update(&owner.code).update(&owner.old.to_le_bytes());
             }
-
-            // 4) world_hash
-            if owner == *b"WO\0\0" {
-                super::hash_block(&mut world_h, block, payload);
+            if matches!(&owner.code, b"MA\0\0" | b"NT\0\0") {
+                mat_h.update(&owner.old.to_le_bytes()).update(&digest.all);
             }
-
-            // 5) scene_struct_hash
-            if !is_id && in_scene && !excluded.contains(&block.old) {
-                super::hash_block(&mut scene_h, block, payload);
+            if owner.code == *b"WO\0\0" {
+                world_h.update(&owner.old.to_le_bytes()).update(&digest.all);
             }
-        }
-
-        geom_h.update(&(identities.len() as u64).to_le_bytes());
-        for (code, old) in identities {
-            geom_h.update(&code);
-            geom_h.update(&old.to_le_bytes());
         }
 
         Self {

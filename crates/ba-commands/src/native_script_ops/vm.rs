@@ -1678,7 +1678,6 @@ pub(super) fn run(
             })
         }))
     });
-    run.engine.append_driver_warnings(&mut run.warnings);
     run.warnings.extend(run.engine.take_rna_warnings());
     run.apidata_mains.restore(run.engine, &mut run.clean);
     let animated = run.engine.take_animated_writes();
@@ -1700,21 +1699,34 @@ pub(super) fn run(
         Ok(Ok(Some(_))) if budget.spent() => Err(timed_out()),
         // Nor does a cancelled run commit because its program reached its end first.
         Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
-        Ok(Ok(Some(outcome))) => finish(
-            outcome,
-            Finished {
-                stats,
-                imports: imports.stats(),
-                warnings: &run.warnings,
-                files: &run.files,
-                previews: &run.previews,
-                started,
-                prep,
-                gpu_wait: budget.gpu_wait(),
-                render: budget.render_time(),
-            },
-            &shape,
-        ),
+        Ok(Ok(Some(outcome))) => {
+            let validation = if outcome.result.is_ok() {
+                run.engine.validate_command_edits(&checkpoint)
+            } else {
+                Ok(())
+            };
+            run.engine.append_driver_warnings(&mut run.warnings);
+            match validation {
+                Ok(()) if budget.spent() => Err(timed_out()),
+                Ok(()) if run.cancel.as_ref().is_some_and(|check| check()) => Err(cancelled()),
+                Ok(()) => finish(
+                    outcome,
+                    Finished {
+                        stats,
+                        imports: imports.stats(),
+                        warnings: &run.warnings,
+                        files: &run.files,
+                        previews: &run.previews,
+                        started,
+                        prep,
+                        gpu_wait: budget.gpu_wait(),
+                        render: budget.render_time(),
+                    },
+                    &shape,
+                ),
+                Err(error) => Err(crate::deferred_edit_error(error)),
+            }
+        }
         Ok(Ok(None)) if budget.spent() => Err(timed_out()),
         Ok(Ok(None)) => Err(cancelled()),
         Ok(Err(error)) => Err(error),
@@ -1746,7 +1758,7 @@ fn after_run(
             // What the document holds now says whether the run changed it: a write that was
             // refused changed nothing.
             let mut edit_issues = Vec::new();
-            if run.wrote || run.engine.diff(checkpoint).authored_changed {
+            if run.wrote || run.engine.authored_changed_since(checkpoint) {
                 value["changed"] = changed(run);
                 crate::native_core_ops::scene::validate::script_edit_issues(
                     run.engine,
@@ -1769,11 +1781,8 @@ fn after_run(
         Default::default()
     });
     // A file put back can change what the document evaluates to without changing its bytes.
-    let authored_changed = atomic && run.engine.diff(checkpoint).authored_changed;
-    let restoring = atomic
-        && (run.touched
-            || authored_changed
-            || run.engine.snapshot().root() != checkpoint.snapshot().root());
+    let authored_changed = atomic && run.engine.authored_changed_since(checkpoint);
+    let restoring = atomic && (run.touched || run.engine.changed_since(checkpoint));
     let mut rolled = restoring;
     if restoring && let Err(error) = run.engine.restore(checkpoint) {
         rolled = false;

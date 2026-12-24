@@ -165,7 +165,7 @@ impl Run<'_> {
     pub(super) fn is_dirty(&self) -> bool {
         self.commands
             .is_dirty(self.engine)
-            .unwrap_or_else(|| self.engine.diff(&self.clean).authored_changed)
+            .unwrap_or_else(|| self.engine.authored_changed_since(&self.clean))
     }
 
     pub(super) fn object_mode(&self, handle: Handle) -> &str {

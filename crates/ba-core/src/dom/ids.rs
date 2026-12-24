@@ -1304,7 +1304,7 @@ impl NativeEngine {
         let mut doc = base_doc.clone();
         doc.apply_edit_in_place(finished, false, false)?;
         if let Some(generation) = generation {
-            std::sync::Arc::make_mut(&mut doc.lifetimes).insert(Key::id(object_old), generation);
+            doc.lifetimes.insert(Key::id(object_old), generation);
         }
         self.doc = doc;
         self.transaction_edits = self.transaction_edits.saturating_add(1);
