@@ -197,7 +197,7 @@ mod tests {
         let mut engine = NativeEngine::from_bytes(&bytes)?;
         let cube = engine.find(Kind::Object, "Cube")?;
         let source = engine.ptr(cube, "data")?.unwrap();
-        engine.with_deferred_eval(|engine| {
+        engine.defer_edit_no_flush(|engine| {
             for i in 0..400 {
                 let mesh = engine.copy_id(source)?;
                 let object = engine.create_object(&format!("Subdivided {i}"), Some(mesh))?;
