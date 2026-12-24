@@ -720,12 +720,12 @@ dependencies = [
  "ba-geonodes-gpu",
  "ba-rigid-gpu",
  "ba-scene-graph",
+ "ba-shape",
  "base64 0.22.1",
  "blake3",
  "bytemuck",
  "getrandom 0.4.4",
  "glam 0.30.10",
- "manifold-rust",
  "oxc_allocator",
  "oxc_parser",
  "oxc_span",
@@ -735,7 +735,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -818,9 +817,13 @@ name = "ba-shape"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-core",
  "ba-geonodes-gpu",
+ "blake3",
+ "bytemuck",
  "glam 0.30.10",
  "manifold-rust",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

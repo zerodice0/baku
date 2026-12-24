@@ -752,8 +752,8 @@ impl DependencyPlan {
             {
                 continue;
             }
-            let has_render_mods = o.modifiers.iter().any(|m| m.show_render);
-            let geom_id = if has_render_mods {
+            let has_render_mods = o.modifiers.iter().any(|m| eval::modifier_visible(blend, m));
+            let geom_id = if eval::object_geometry_binding(blend, o) {
                 key(namespace, b"evaluated", o.old)
             } else if o.material_slots.iter().any(|s| s.linked_to_object) {
                 key(namespace, b"override", o.old)
@@ -1014,7 +1014,7 @@ impl DependencyPlan {
                 || by_old
                     .get(old)
                     .is_some_and(|o| o.ty == ObjectType::Armature
-                        || o.modifiers.iter().any(|m| m.show_render && m.kind == "MESH_SEQUENCE_CACHE"))
+                        || o.modifiers.iter().any(|m| eval::modifier_visible(blend, m) && m.kind == "MESH_SEQUENCE_CACHE"))
                 || parent_info
                     .get(old)
                     .is_some_and(|&(_, pt)| matches!(pt, 5..=7))
@@ -1378,6 +1378,9 @@ pub(super) fn lower_frame_incremental(
 
     let (fb, sb) = super::frame_bits(blend);
     let same_frame = cached.frame_bits == fb && cached.subframe_bits == sb;
+    if same_frame && !cached.external_cache_inputs.unchanged() {
+        return Ok(None);
+    }
 
     // Fast path for a completely static scene OR a camera/BACYC001-only update on the same frame!
     if same_frame
@@ -1530,7 +1533,7 @@ pub(super) fn lower_frame_incremental(
                 if slots.is_empty() {
                     slots.push(key(b"MA", 0));
                 }
-                entity.geometry = if o.modifiers.iter().any(|m| m.show_render) {
+                entity.geometry = if eval::object_geometry_binding(blend, o) {
                     let gid = key(b"evaluated", o.old);
                     if plan.dyn_geom_obs.contains(&o.old) {
                         dyn_evaluated.insert(gid, idx);
@@ -1887,21 +1890,23 @@ pub(super) fn lower_frame_incremental(
                     .mesh(mesh_old)
                     .with_context(|| format!("mesh {mesh_old}"))?
             };
-            if blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-                && users.keys().any(|id| {
-                    !dyn_evaluated
-                        .get(id)
-                        .is_some_and(|&idx| skins.contains_key(&dyn_objects[idx].old))
-                })
-            {
-                let res = if let Some(prepared) = plan
-                    .dyn_mesh_cache
-                    .get(&mesh_old)
-                    .and_then(|c| c.prepared_shapes.as_ref())
-                {
+            let prepared = plan.dyn_mesh_cache.get(&mesh_old).and_then(|c| c.prepared_shapes.as_ref());
+            let owner_of = |id: &Id| dyn_evaluated.get(id).map(|&idx| &dyn_objects[idx]);
+            let needs_shape = |id: &Id| !owner_of(id).is_some_and(|o| skins.contains_key(&o.old));
+            let mut cold_keys = None;
+            if prepared.is_none() && users.keys().any(needs_shape) {
+                match shapes::mesh_keys(blend, &mesh) {
+                    Ok(keys) => cold_keys = keys,
+                    Err(error) => warnings.push(format!("Mesh '{}': shape keys failed: {error}", mesh.name)),
+                }
+            }
+            let keys = prepared.map(|p| &p.keys).or(cold_keys.as_ref());
+            let active_key = |id: &Id| owner_of(id).and_then(|o| shapes::locked_key(blend, o.old));
+            if let Some(keys) = keys && users.keys().any(|id| needs_shape(id) && active_key(id).is_none()) {
+                let res = if let Some(prepared) = prepared {
                     prepared.evaluate(blend, frame, Some(actions_pair), &mut warnings)
                 } else {
-                    shapes::positions_with_warnings(blend, &mesh, frame, &mut warnings)
+                    shapes::positions_with_keys(blend, keys, &mesh, frame, &mut warnings)
                 };
                 match res {
                     Ok(positions) => {
@@ -1915,6 +1920,15 @@ pub(super) fn lower_frame_incremental(
                 }
             }
             for (mut id, slots) in users {
+                let locked = if needs_shape(&id) {
+                    active_key(&id).and_then(|i| shapes::locked_positions(keys?, i, &mesh))
+                        .map(std::borrow::Cow::into_owned)
+                } else {
+                    None
+                };
+                let has_snapshot = locked.is_some();
+                let mut cage_input = eval::MeshPositions::new(&mut mesh, locked);
+                let mesh = cage_input.mesh();
                 let mut eval_cage = None;
                 let mut lowered_result = None;
                 if let Some(&owner_idx) = dyn_evaluated.get(&id) {
@@ -1924,7 +1938,7 @@ pub(super) fn lower_frame_incremental(
                         .with_simzone_dir(dir);
                     match eval::lower_in_with_cage_warnings(
                         blend,
-                        &mut mesh,
+                        mesh,
                         owner_object,
                         &slots,
                         skins.get(&owner_object.old).cloned(),
@@ -1956,7 +1970,7 @@ pub(super) fn lower_frame_incremental(
                 } else {
                     if let Some(&owner_idx) = dyn_evaluated.get(&id) {
                         let owner_object = &dyn_objects[owner_idx];
-                        if !owner_object
+                        if !has_snapshot && !owner_object
                             .material_slots
                             .iter()
                             .any(|s| s.linked_to_object)
@@ -2572,6 +2586,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_mesh_shape_preview_keeps_each_objects_active_key() {
+        let mut eng = factory();
+        let first = eng.find(Kind::Object, "Cube").unwrap();
+        let mesh = eng.ptr(first, "data").unwrap().unwrap();
+        let second = eng.create_object("Second", Some(mesh)).unwrap();
+        eng.create_object("Mixed", Some(mesh)).unwrap();
+        let basis = eng.shape_key_add(first, "Basis", false).unwrap();
+        let points = eng.key_block_points(basis).unwrap();
+        let low = eng.shape_key_add(first, "Low", false).unwrap();
+        let high = eng.shape_key_add(first, "High", false).unwrap();
+        for (key, height) in [(low, 3.), (high, 6.)] {
+            let mut moved = points.clone();
+            for p in &mut moved {
+                p[2] += height;
+            }
+            eng.key_block_set_points_flat(key, moved.as_flattened()).unwrap();
+        }
+        eng.keyframes_insert(low, "value", &[(1.0, vec![0.0]), (10.0, vec![0.5])]).unwrap();
+        eng.set_json(high, "value", json!(0.25)).unwrap();
+        for (object, index) in [(first, 1), (second, 2)] {
+            eng.set_json(object, "show_only_shape_key", json!(true)).unwrap();
+            eng.set_json(object, "active_shape_key_index", json!(index)).unwrap();
+        }
+        let expect = |eng: &NativeEngine, heights: [f32; 3]| {
+            let names = ["Cube", "Second", "Mixed"];
+            assert_matches_uncached(eng, &names, "per-object shape preview");
+            for (name, height) in names.into_iter().zip(heights) {
+                let mesh = eng.evaluated_mesh_named(name).unwrap();
+                let z_min = |pts: &[[f32; 3]]| pts.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+                assert!((z_min(&mesh.positions) - z_min(&points) - height).abs() < 1e-6, "{name}");
+            }
+        };
+        eng.frame_set(1).unwrap();
+        expect(&eng, [3., 6., 1.5]);
+        eng.frame_set(10).unwrap();
+        expect(&eng, [3., 6., 3.]);
+        eng.set_json(high, "mute", json!(true)).unwrap();
+        expect(&eng, [3., 0., 1.5]);
+        eng.set_json(second, "active_shape_key_index", json!(1)).unwrap();
+        expect(&eng, [3., 3., 1.5]);
+        eng.set_json(second, "show_only_shape_key", json!(false)).unwrap();
+        expect(&eng, [3., 1.5, 1.5]);
+        eng.vertex_group_new(first, "Quarter").unwrap();
+        eng.vertex_group_assign(first, "Quarter", &[], &vec![0.25; points.len()], 0).unwrap();
+        eng.set_json(high, "mute", json!(false)).unwrap();
+        eng.set_json(high, "vertex_group", json!("Quarter")).unwrap();
+        eng.set_json(second, "active_shape_key_index", json!(2)).unwrap();
+        eng.set_json(second, "show_only_shape_key", json!(true)).unwrap();
+        expect(&eng, [3., 1.5, 1.875]);
     }
 
     #[test]

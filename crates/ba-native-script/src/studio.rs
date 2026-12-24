@@ -485,7 +485,8 @@ impl Draft {
             "studio.sync" => return self.studio_sync(p.clone()),
             "studio.boolean" => {
                 let name = string(p, "base")?;
-                let mut geometry = crate::boolean::boolean(&self.doc, p)?.unwrap_or_default();
+                let mut geometry =
+                    crate::boolean::boolean(&|name| self.doc.mesh(name), p)?.unwrap_or_default();
                 let ob = self
                     .doc
                     .meshes
@@ -505,7 +506,7 @@ impl Draft {
                 }
                 ob.geometry = geometry.into();
             }
-            "studio.cube_faces" => return Ok(json!(crate::polygons::CUBE)),
+            "studio.cube_faces" => return Ok(json!(ba_shape::CUBE_QUADS)),
             "studio.apply" => {
                 let name = string(p, "object")?;
                 if let Some(result) = crate::polygons::apply(&mut self.doc, name, &p["modifier"])? {

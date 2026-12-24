@@ -114,11 +114,22 @@ impl NameIndex {
         name: &str,
         max: usize,
     ) -> Option<String> {
+        self.unique_name_except(file, code, name, max, None)
+    }
+
+    fn unique_name_except(
+        &self,
+        file: &Blend<'_>,
+        code: &str,
+        name: &str,
+        max: usize,
+        exclude: Option<&str>,
+    ) -> Option<String> {
         let key = code_pair(code)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure(&mut inner, file, key);
         let used = inner.names.get(&key).unwrap();
-        if !used.contains(name) {
+        if exclude == Some(name) || !used.contains(name) {
             return Some(name.to_owned());
         }
         let stem = name
@@ -126,13 +137,26 @@ impl NameIndex {
             .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
             .map_or(name, |(s, _)| s);
         let hint_key = (key, stem.to_owned());
-        let start = inner.hints.get(&hint_key).copied().unwrap_or(1);
+        let mut start = inner.hints.get(&hint_key).copied().unwrap_or(1);
+        let candidate = |i| {
+            let suffix = format!(".{i:03}");
+            let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
+            format!("{}{suffix}", &stem[..end])
+        };
+        if let Some(existing) = exclude
+            && let Some((_, suffix)) = existing.rsplit_once('.')
+            && let Ok(i) = suffix.parse::<usize>()
+            && i < start && i != 0 && candidate(i) == existing
+        {
+            start = i;
+        }
         let limit = used.len() + 1;
         let mut i = start.min(limit).max(1);
         while i <= limit {
-            let suffix = format!(".{i:03}");
-            let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
-            let candidate = format!("{}{suffix}", &stem[..end]);
+            let candidate = candidate(i);
+            if exclude == Some(candidate.as_str()) {
+                return Some(candidate);
+            }
             if !used.contains(candidate.as_str()) {
                 inner.hints.insert(hint_key, i + 1);
                 return Some(candidate);
@@ -163,7 +187,12 @@ impl NameIndex {
             && let Some(names) = inner.names.get_mut(&key)
         {
             names.remove(name);
-            inner.hints.retain(|(code, _), _| *code != key);
+            // Releasing an unsuffixed name cannot open a gap in a suffix search.
+            if name.rsplit_once('.').is_some_and(|(_, suffix)| {
+                suffix.len() >= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                inner.hints.retain(|(code, _), _| *code != key);
+            }
         }
     }
 }
@@ -1251,6 +1280,10 @@ impl<'a> Blend<'a> {
     /// First free datablock name for `code`, from the shared name index.
     pub fn unique_name(&self, code: &str, name: &str, max: usize) -> Option<String> {
         self.names.unique_name(self, code, name, max)
+    }
+    /// First free local datablock name, treating the ID being renamed as free.
+    pub fn unique_rename(&self, code: &str, name: &str, max: usize, old: &str) -> Option<String> {
+        self.names.unique_name_except(self, code, name, max, Some(old))
     }
     pub fn reset_indexes(&self) {
         self.names.reset();

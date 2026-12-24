@@ -533,7 +533,7 @@ fn collect_domain(data: &AnimData, actions: &[Action], domain: &mut BTreeSet<Key
 
 fn add_action_domain(action: &Action, slot: i32, domain: &mut BTreeSet<Key>) {
     for curve in nla_slot_fcurves(action, slot) {
-        if !curve.rna_path.is_empty() && !has_flag(curve.flag, FCURVE_MUTED) && !curve.keyframes.is_empty() {
+        if evaluatable(curve) {
             domain.insert((curve.rna_path.clone(), curve.array_index));
         }
     }

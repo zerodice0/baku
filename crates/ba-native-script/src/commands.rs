@@ -6,204 +6,9 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) fn only(p: &Value, keys: &[&str]) -> Result<()> {
-    for key in p.as_object().context("expected an options object")?.keys() {
-        if !keys.contains(&key.as_str()) {
-            return Err(fallback(format!("unsupported option: {key}")));
-        }
-    }
-    Ok(())
-}
-
-fn number(p: &Value, key: &str, default: f32) -> Result<f32> {
-    let Some(n) = p.get(key) else {
-        return Ok(default);
-    };
-    let v = n.as_f64().context("expected number")? as f32;
-    ensure!(v.is_finite() && v > 0., "expected positive {key}");
-    Ok(v)
-}
-
-fn torus(p: &Value) -> Result<Geometry> {
-    let major = number(p, "major_radius", 1.)?;
-    let minor = number(p, "minor_radius", 0.25)?;
-    ensure!(major > minor, "expected a ring torus");
-    let count = |key, default| -> Result<u32> {
-        let n = match p.get(key) {
-            Some(v) => v.as_u64().context("expected segment count")?,
-            None => default,
-        };
-        ensure!((3..=1024).contains(&n), "invalid {key}");
-        Ok(n as u32)
-    };
-    let n = count("major_segments", 48)?;
-    let m = count("minor_segments", 12)?;
-    let mut g = Geometry::default();
-    for i in 0..n {
-        let (s, c) = (std::f32::consts::TAU * i as f32 / n as f32).sin_cos();
-        for j in 0..m {
-            let (z, r) = (std::f32::consts::TAU * j as f32 / m as f32).sin_cos();
-            let radius = major + minor * r;
-            g.positions.push([radius * c, radius * s, minor * z]);
-            let a = i * m;
-            let b = (i + 1) % n * m;
-            let k = (j + 1) % m;
-            g.indices
-                .extend([[a + j, b + j, b + k], [a + j, b + k, a + k]]);
-        }
-    }
-    Ok(g)
-}
-
-pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
-    let mut keys = vec![
-        "name",
-        "location",
-        "rotation",
-        "rotation_euler",
-        "scale",
-        "material",
-        "calc_uvs",
-    ];
-    keys.extend_from_slice(match cmd {
-        "mesh.primitive_cube_add" | "mesh.primitive_plane_add" => &["size"][..],
-        "mesh.primitive_uv_sphere_add" => &["radius", "segments", "ring_count", "rings"],
-        "mesh.primitive_cylinder_add" => &["radius", "depth", "vertices", "segments"],
-        "mesh.primitive_torus_add" => &[
-            "generate_uvs",
-            "major_radius",
-            "minor_radius",
-            "major_segments",
-            "minor_segments",
-        ],
-        _ => return crate::primitives::primitive(cmd, p),
-    });
-    only(p, &keys)?;
-    let default = |k: &str, d: u32| p.get(k).cloned().unwrap_or(json!(d));
-    let (name, spec) = match cmd {
-        "mesh.primitive_torus_add" => return Ok(("Torus", torus(p)?)),
-        "mesh.primitive_plane_add" => {
-            let s = number(p, "size", 2.)? / 2.;
-            return Ok((
-                "Plane",
-                Geometry {
-                    positions: vec![[-s, -s, 0.], [s, -s, 0.], [s, s, 0.], [-s, s, 0.]],
-                    indices: vec![[0, 1, 2], [0, 2, 3]],
-                },
-            ));
-        }
-        "mesh.primitive_cube_add" => {
-            let s = number(p, "size", 2.)? * 0.5;
-            let positions = vec![
-                [-s, -s, -s],
-                [s, -s, -s],
-                [s, s, -s],
-                [-s, s, -s],
-                [-s, -s, s],
-                [s, -s, s],
-                [s, s, s],
-                [-s, s, s],
-            ];
-            let indices = crate::polygons::CUBE
-                .iter()
-                .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
-                .collect();
-            return Ok(("Cube", Geometry { positions, indices }));
-        }
-        "mesh.primitive_uv_sphere_add" => (
-            "Sphere",
-            json!({"type":"sphere","radius":number(p,"radius",1.)?,"segments":default("segments",32),"rings":p.get("ring_count").cloned().unwrap_or_else(||default("rings",16))}),
-        ),
-        _ => (
-            "Cylinder",
-            json!({"type":"cylinder","radius":number(p,"radius",1.)?,"height":number(p,"depth",2.)?,"segments":p.get("vertices").cloned().unwrap_or_else(||default("segments",32))}),
-        ),
-    };
-    Ok((name, boolean::primitive(&spec)?))
-}
-
-fn primitive_uvs(cmd: &str, p: &Value, g: &Geometry) -> Option<Vec<[f32; 2]>> {
-    match cmd {
-        "mesh.primitive_plane_add" => Some(
-            g.indices
-                .iter()
-                .flatten()
-                .map(|&index| match index {
-                    0 => [0.0, 0.0],
-                    1 => [1.0, 0.0],
-                    2 => [1.0, 1.0],
-                    _ => [0.0, 1.0],
-                })
-                .collect(),
-        ),
-        "mesh.primitive_uv_sphere_add" => Some(
-            g.indices
-                .iter()
-                .flatten()
-                .map(|&index| {
-                    let point = g.positions[index as usize];
-                    let length =
-                        (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
-                    if length <= 1e-12 {
-                        return [0.5, 0.5];
-                    }
-                    let u = (point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
-                    let v = (0.5
-                        + (point[2] / length).clamp(-1.0, 1.0).asin() / std::f32::consts::PI)
-                        .clamp(0.0, 1.0);
-                    [u, v]
-                })
-                .collect(),
-        ),
-        "mesh.primitive_cylinder_add" => {
-            let min_z = g
-                .positions
-                .iter()
-                .map(|p| p[2])
-                .fold(f32::INFINITY, f32::min);
-            let max_z = g
-                .positions
-                .iter()
-                .map(|p| p[2])
-                .fold(f32::NEG_INFINITY, f32::max);
-            let span = (max_z - min_z).max(1e-12);
-            Some(
-                g.indices
-                    .iter()
-                    .flatten()
-                    .map(|&index| {
-                        let point = g.positions[index as usize];
-                        let u =
-                            (point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
-                        [u, ((point[2] - min_z) / span).clamp(0.0, 1.0)]
-                    })
-                    .collect(),
-            )
-        }
-        "mesh.primitive_torus_add" => {
-            let major = p
-                .get("major_radius")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0) as f32;
-            Some(
-                g.indices
-                    .iter()
-                    .flatten()
-                    .map(|&index| {
-                        let point = g.positions[index as usize];
-                        let u = (point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5)
-                            .clamp(0.0, 1.0);
-                        let radial = (point[0] * point[0] + point[1] * point[1]).sqrt() - major;
-                        let v = (radial.atan2(point[2]) / std::f32::consts::TAU + 0.5)
-                            .clamp(0.0, 1.0);
-                        [u, v]
-                    })
-                    .collect(),
-            )
-        }
-        _ => crate::primitives::primitive_uvs(cmd, p, g),
-    }
-}
+pub(crate) use ba_shape::only;
+pub(crate) use ba_shape::primitives::primitive;
+use ba_shape::primitives::{positive as number, primitive_uvs};
 
 impl Document {
     fn device_transform(&mut self, name: &str) -> Option<&mut Transform> {
@@ -338,7 +143,7 @@ impl Draft {
                 if p.get("against").is_some() || p.get("gap_threshold_mm").is_some() {
                     let limit = f64::from(number(p, "gap_threshold_mm", 2.)?);
                     let distance =
-                        boolean::gap(&doc, &p["object"], &p["against"], limit / 1000.)?
+                        boolean::gap(&|name| doc.mesh(name), &p["object"], &p["against"], limit / 1000.)?
                             * 1000.;
                     report["gap_threshold_mm"] = json!(limit);
                     report["gap_mm"] = if distance < limit {
@@ -415,7 +220,7 @@ impl Draft {
             }
             "mesh.boolean" => {
                 only(p, &["operation", "base", "cutters", "name"])?;
-                match boolean::boolean(&self.doc, p)? {
+                match boolean::boolean(&|name| self.doc.mesh(name), p)? {
                     Some(g) => self.add("Boolean", p, g),
                     None => Ok(json!({"object":null})),
                 }

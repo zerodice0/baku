@@ -7,6 +7,7 @@
 //! same zero fallback as other unresolved variables.
 
 use crate::action::Values;
+use crate::driver_vm::{MAX_VALUE_LEN, Val};
 pub use crate::driver_vm::{CompileError, CompiledExpr, EvalError, MAX_EXPRESSION_BYTES};
 use anyhow::{Context, bail};
 use ba_blend::{Endian, Value};
@@ -27,6 +28,7 @@ const FCURVE_DISABLED: i64 = 1 << 10;
 const DRIVER_FLAG_USE_SELF: i64 = 1 << 6;
 
 
+const IDP_STRING: i32 = 0;
 const IDP_INT: i32 = 1;
 const IDP_FLOAT: i32 = 2;
 const IDP_ARRAY: i32 = 5;
@@ -106,7 +108,7 @@ struct Driver {
     kind: DriverKind,
     vars: Vec<f64>,
     expr: Option<CompiledExpr>,
-    self_vals: Vec<f64>,
+    self_vals: Vec<Val>,
     diagnostic: Option<String>,
     source: Option<(u64, u64)>,
     syntax_error: Option<String>,
@@ -125,7 +127,7 @@ enum DriverKind {
 
 #[derive(Default)]
 struct Dependencies<'a> {
-    visiting: HashSet<u64>,
+    visiting: HashSet<(usize, u64)>,
     previous: Option<&'a HashMap<u64, Arc<Values>>>,
     faults: Option<&'a DriverFaults>,
 }
@@ -152,7 +154,7 @@ impl Drivers {
         faults: &DriverFaults,
     ) -> anyhow::Result<Self> {
         let mut deps = Dependencies { visiting: HashSet::new(), previous: Some(previous), faults: Some(faults) };
-        deps.visiting.insert(owner.old());
+        deps.visiting.insert(file_key(owner));
         Self::read_inner(owner, Some(frame), &mut deps)
     }
 
@@ -282,9 +284,16 @@ impl Drivers {
                 match CompiledExpr::compile_with_self(text, &names, use_self) {
                     Ok(expr) => {
                         let prefix = self_owner_prefix(&path);
-                        self_vals = expr.self_paths().iter().map(|relative| {
+                        let resolved: Option<Vec<_>> = expr.self_paths().iter().map(|relative| {
                             resolve_self_prop(owner, &join_self_path(prefix, relative), frame, &mut budget, visited)
                         }).collect();
+                        let Some(resolved) = resolved else {
+                            fail(&"unresolved self RNA property");
+                            guards.truncate(guard_start);
+                            twists.truncate(twist_start);
+                            continue;
+                        };
+                        self_vals = resolved;
                         Some(expr)
                     }
                     Err(CompileError::Syntax(error)) => {
@@ -292,7 +301,14 @@ impl Drivers {
                         None
                     }
                     Err(CompileError::RequiresPython(reason)) => {
-                        fail(&reason);
+                        // The saved ChannelDriver value is already the result of
+                        // the driver; neither execute Python nor re-map it.
+                        failed.push(DriverFailure {
+                            path: path.clone(),
+                            index,
+                            warning: format!("{}: {reason}; using stored value", diagnostic()),
+                            value: Some(driver.float("curval")).filter(|value| value.is_finite()),
+                        });
                         guards.truncate(guard_start);
                         twists.truncate(twist_start);
                         continue;
@@ -472,7 +488,7 @@ impl Driver {
     fn evaluate(&self, frame: f32, vars: &[f64]) -> Result<f32, EvalError> {
         let value = match self.kind {
             DriverKind::Python => match &self.expr {
-                Some(expr) => expr.eval_with_self(f64::from(frame), vars, &self.self_vals)? as f32,
+                Some(expr) => expr.eval_with_typed_self(f64::from(frame), vars, &self.self_vals)? as f32,
                 None => 0.0,
             },
             DriverKind::Average => mode_sum(vars, true),
@@ -537,22 +553,46 @@ fn resolve_self_prop(
     frame: Option<f32>,
     budget: &mut Budget,
     visited: &mut Dependencies<'_>,
-) -> f64 {
-    if let Some(f) = frame {
-        return resolve_single_prop_at(owner, full_path, f, budget, visited).unwrap_or(0.0);
+) -> Option<Val> {
+    if full_path == "name" {
+        return Some(Val::Text(Arc::from(owner.id_name())));
     }
     if let Some(segments) = parse_rna_path(full_path)
         && pose_bone_property(&segments).is_some()
     {
-        let _ = budget.pose_properties(owner);
+        budget.pose_properties(owner).ok()?;
     }
-    if let Ok(PropValue::Number(v)) = resolve_custom_property(owner, full_path, budget) {
-        return v;
+    if let Ok(CustomProperty::Record(prop)) = resolve_custom_property_raw(owner, full_path, budget) {
+        match prop_type(prop) {
+            IDP_STRING if prop.int("subtype") == 0 => {
+                let bytes = prop.data("data.pointer")?.get(..array_len(prop).ok()?)?;
+                let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+                if bytes.len() > MAX_VALUE_LEN {
+                    return None;
+                }
+                return Some(Val::Text(Arc::from(std::str::from_utf8(bytes).ok()?)));
+            }
+            IDP_ARRAY => {
+                let count = array_len(prop).ok()?;
+                if count > MAX_VALUE_LEN {
+                    return None;
+                }
+                let items = (0..count).map(|i| scalar_array_element(prop, i).ok()?.map(Val::Num))
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(Val::Seq(items, false));
+            }
+            _ => {}
+        }
     }
-    if let Some((v, _)) = resolve_builtin_rna(owner, full_path) {
-        return v;
-    }
-    resolve_static_rna(owner, full_path).unwrap_or(0.0)
+    let number = if let Some(frame) = frame {
+        resolve_single_prop_at(owner, full_path, frame, budget, visited)
+    } else if let Ok(PropValue::Number(value)) = resolve_custom_property(owner, full_path, budget) {
+        Some(value)
+    } else {
+        resolve_builtin_rna(owner, full_path).map(|(value, _)| value)
+            .or_else(|| resolve_static_rna(owner, full_path))
+    };
+    number.map(Val::Num)
 }
 fn read_sdna_scalar(owner: Value<'_>, field_name: &str, idx: usize) -> Option<f64> {
     let field = owner.field(field_name).and_then(|f| f.at(idx))?;
@@ -1518,11 +1558,26 @@ fn resolve_array_member<'a>(prop: Value<'a>, index: usize) -> Result<PropValue, 
     }
 }
 
-fn resolve_custom_property<'a>(
+enum CustomProperty<'a> {
+    Record(Value<'a>),
+    Fixed(PropValue),
+}
+
+fn resolve_custom_property(id: Value<'_>, path: &str, budget: &mut Budget) -> Result<PropValue, ()> {
+    match resolve_custom_property_raw(id, path, budget)? {
+        CustomProperty::Fixed(prop) => Ok(prop),
+        CustomProperty::Record(prop) if matches!(prop_type(prop), IDP_ARRAY | IDP_IDPARRAY) => Err(()),
+        CustomProperty::Record(prop) => Ok(property_number(prop)
+            .map(PropValue::Number)
+            .unwrap_or(PropValue::NonNumeric)),
+    }
+}
+
+fn resolve_custom_property_raw<'a>(
     id: Value<'a>,
     path: &str,
     budget: &mut Budget,
-) -> Result<PropValue, ()> {
+) -> Result<CustomProperty<'a>, ()> {
     let segments = parse_rna_path(path).ok_or(())?;
     // `pose.bones["name"]["key"]` reads the pose channel's own property group.
     let (root, skip) = match segments.as_slice() {
@@ -1568,7 +1623,7 @@ fn resolve_custom_property<'a>(
                     if position != segments.len() {
                         return Err(());
                     }
-                    return resolve_array_member(prop, index);
+                    return resolve_array_member(prop, index).map(CustomProperty::Fixed);
                 } else {
                     return Err(());
                 }
@@ -1584,10 +1639,8 @@ fn resolve_custom_property<'a>(
                         if position != segments.len() {
                             return Err(());
                         }
-                        return match scalar_array_element(prop, index)? {
-                            Some(value) => Ok(PropValue::Number(value)),
-                            None => Ok(PropValue::NonNumeric),
-                        };
+                        return Ok(CustomProperty::Fixed(scalar_array_element(prop, index)?
+                            .map(PropValue::Number).unwrap_or(PropValue::NonNumeric)));
                     }
                 } else if kind == IDP_IDPARRAY {
                     prop = idparray_item(prop, index)?.ok_or(())?;
@@ -1597,12 +1650,7 @@ fn resolve_custom_property<'a>(
             }
         }
     }
-    if matches!(prop_type(prop), IDP_ARRAY | IDP_IDPARRAY) {
-        return Err(());
-    }
-    Ok(property_number(prop)
-        .map(PropValue::Number)
-        .unwrap_or(PropValue::NonNumeric))
+    Ok(CustomProperty::Record(prop))
 }
 
 /// The value of a variable as stored in the file. `animated` receives the
@@ -1691,17 +1739,18 @@ fn sample_datablock_at(target: Value<'_>, frame: f32, visited: &mut Dependencies
             out = sampled;
         }
     }
+    let key = file_key(target);
     if target
         .follow("adt")
         .is_some_and(|adt| adt.ptr("drivers.first") != 0)
-        && visited.visiting.insert(target.old())
+        && visited.visiting.insert(key)
     {
         if let Ok(drivers) = Drivers::read_inner(target, Some(frame), visited) {
             let previous = visited.previous.and_then(|p| p.get(&target.old())).map(Arc::as_ref);
             let driven = drivers.evaluate_reported(frame, &out, previous);
             out.extend(driven.values);
         }
-        visited.visiting.remove(&target.old());
+        visited.visiting.remove(&key);
     }
     out
 }
@@ -1938,6 +1987,30 @@ fn target_matrix_and_trs_at(
     }
 }
 
+fn compatible_euler(angles: &mut [f32; 3], previous: [f32; 3]) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let wrap = |value: f32, prior: f32| {
+        let delta = value - prior;
+        if delta.abs() > PI {
+            value - delta.signum() * ((delta.abs() + PI) / TAU).floor() * TAU
+        } else {
+            value
+        }
+    };
+    for (angle, prior) in angles.iter_mut().zip(previous) {
+        *angle = wrap(*angle, prior);
+    }
+    let distance = |a: [f32; 3]| std::array::from_fn::<_, 3, _>(|i| (a[i] - previous[i]).abs());
+    let delta = distance(*angles);
+    if delta.iter().all(|&d| d > FRAC_PI_2) {
+        let [x, y, z] = *angles;
+        let alt = [wrap(x + PI, previous[0]), wrap(PI - y, previous[1]), wrap(z + PI, previous[2])];
+        if distance(alt).into_iter().sum::<f32>() < delta.into_iter().sum() {
+            *angles = alt;
+        }
+    }
+}
+
 fn eval_transform_var_at(
     variable: Value<'_>,
     frame: f32,
@@ -1968,18 +2041,7 @@ fn eval_transform_var_at(
             };
             Some(f64::from(sc[(chan - 6) as usize]))
         }
-        9 => {
-            let sc = if raw_transform_space {
-                trs.scale
-            } else {
-                glam::Vec3::new(
-                    mat.x_axis.truncate().length(),
-                    mat.y_axis.truncate().length(),
-                    mat.z_axis.truncate().length(),
-                )
-            };
-            Some(f64::from((sc.x + sc.y + sc.z) / 3.0))
-        }
+        9 => Some(f64::from(glam::Mat3::from_mat4(mat).determinant().abs().cbrt())),
         3..=5 | 10 => {
             if rot_mode == 7 {
                 let q = if raw_transform_space {
@@ -1995,17 +2057,58 @@ fn eval_transform_var_at(
                 let idx = if chan == 10 { 0 } else { (chan - 2) as usize };
                 Some(f64::from(q[idx]))
             } else if chan == 10 {
-                let q = crate::constraints::mat4_to_quat_blender(mat);
-                Some(f64::from(2.0 * q[0].clamp(-1.0, 1.0).acos()))
+                let angle = if (8..=10).contains(&rot_mode) {
+                    let (swing, _) = crate::constraints::driver_swing_twist(mat, (rot_mode - 8) as usize);
+                    2.0 * swing.w.clamp(-1.0, 1.0).acos()
+                } else {
+                    0.0
+                };
+                Some(f64::from(angle))
             } else {
-                let angles =
+                let mut angles =
                     crate::constraints::driver_rotation_channels(mat, trs.rotation_mode, rot_mode)
                         .ok()?;
+                if rot_mode == 0 && trs.rotation_mode > 0 {
+                    compatible_euler(&mut angles, trs.rotation_euler.to_array());
+                }
                 Some(f64::from(angles[(chan - 3) as usize]))
             }
         }
         _ => None,
     }
+}
+
+fn target_rotdiff_matrix_at(
+    target: Value<'_>,
+    frame: f32,
+    visited: &mut Dependencies<'_>,
+) -> Option<glam::Mat4> {
+    let id = target.follow("id").filter(|id| id.ty() == "Object")?;
+    let name = target.string("pchan_name");
+    if name.is_empty() {
+        return object_world_matrix_at(id, frame, visited, &mut HashSet::new());
+    }
+    // ROTATION_DIFF reads a bone's pose matrix in armature space,
+    // independent of the transform space selected for TRANSFORMS.
+    if id.follow("data").is_some_and(|d| d.ty() == "bArmature")
+        && !id.id_name().is_empty()
+        && !visited.visiting.contains(&file_key(id))
+        && let Ok(rig) = crate::rig::Rig::read(id.file(), id.id_name(), &[])
+        && let Some(&index) = rig.pose().names().get(name)
+        && let Ok(sample) = rig.evaluate(frame)
+        && let Some(&pose) = sample.bones.get(index)
+    {
+        return Some(pose);
+    }
+    if let Some(pose) = id.follow("pose")
+        && let Some(channel) = pose.list("chanbase").find(|c| c.string("name") == name)
+    {
+        let mat = channel.floats::<16>("pose_mat");
+        if mat != [0.0; 16] {
+            return Some(glam::Mat4::from_cols_array(&mat));
+        }
+    }
+    bone_local_transform_at(id, name, frame, visited)?.matrix().ok()
 }
 
 fn resolve_single_prop_at(
@@ -2018,6 +2121,9 @@ fn resolve_single_prop_at(
     if path.is_empty() {
         return None;
     }
+    if id.ty() == "ViewLayer" {
+        return resolve_view_layer_prop(id, path);
+    }
     if id.ty() == "bNodeTree" && path.starts_with("nodes[") {
         return resolve_node_tree_value(id, path, frame, visited);
     }
@@ -2028,19 +2134,34 @@ fn resolve_single_prop_at(
     {
         return resolve_node_tree_value(tree, rest, frame, visited);
     }
+    if id.ty() == "Object" && let Some(data) = id.follow("data") {
+        if let Some(rest) = path.strip_prefix("data.") {
+            return resolve_single_prop_at(data, rest, frame, budget, visited);
+        }
+        if let Some(rest) = path.strip_prefix("data").filter(|rest| rest.starts_with('[')) {
+            return resolve_single_prop_at(data, rest, frame, budget, visited);
+        }
+    }
+    if matches!(id.ty(), "Mesh" | "Curve" | "Lattice")
+        && let Some(rest) = path.strip_prefix("shape_keys.")
+        && let Some(key) = id.follow("key").filter(|k| k.ty() == "Key")
+    {
+        return resolve_single_prop_at(key, rest, frame, budget, visited);
+    }
     if id.ty() == "Scene" {
-        if let Some(rest) = path
-            .strip_prefix("world.node_tree.")
-            .or_else(|| path.strip_prefix("world.nodetree."))
-            && let Some(tree) = id
-                .follow("world")
-                .and_then(|w| w.follow("nodetree"))
-                .filter(|t| t.ty() == "bNodeTree")
+        if let Some(rest) = path.strip_prefix("world.")
+            && let Some(world) = id.follow("world")
         {
-            return resolve_node_tree_value(tree, rest, frame, visited);
+            return resolve_single_prop_at(world, rest, frame, budget, visited);
+        }
+        if let Some(rest) = path.strip_prefix("camera.")
+            && let Some(cam) = id.follow("camera")
+        {
+            return resolve_single_prop_at(cam, rest, frame, budget, visited);
         }
         match path {
             "frame_current" => return Some(f64::from(frame.floor())),
+            "frame_subframe" => return Some(f64::from(frame - frame.floor())),
             "frame_float" => return Some(f64::from(frame)),
             "frame_start" => return Some(id.int("r.sfra") as f64),
             "frame_end" => return Some(id.int("r.efra") as f64),
@@ -2064,6 +2185,11 @@ fn resolve_single_prop_at(
     {
         return Some(f64::from(v));
     }
+    if let Some(segments) = parse_rna_path(path)
+        && pose_bone_property(&segments).is_some()
+    {
+        let _ = budget.pose_properties(id);
+    }
     if let Ok(prop) = resolve_custom_property(id, path, budget) {
         return Some(match prop {
             PropValue::Number(v) => v,
@@ -2078,88 +2204,7 @@ fn resolve_single_prop_at(
         }
         return Some(val);
     }
-    let idx = comp.unwrap_or(0) as usize;
-    match (id.ty(), base_path) {
-        ("Material", "diffuse_color") => {
-            let rgba = [id.float("r"), id.float("g"), id.float("b"), id.float("a")];
-            return rgba.get(idx).copied().map(f64::from);
-        }
-        ("Material", "metallic") if comp.is_none() => return Some(f64::from(id.float("metallic"))),
-        ("Material", "roughness") if comp.is_none() => {
-            return Some(f64::from(id.float("roughness")));
-        }
-        ("Material", "specular_intensity") if comp.is_none() => {
-            return Some(f64::from(id.float("spec")));
-        }
-        ("World", "color") => {
-            let rgb = [id.float("horr"), id.float("horg"), id.float("horb")];
-            return rgb.get(idx).copied().map(f64::from);
-        }
-        ("Camera", "lens") if comp.is_none() => return Some(f64::from(id.float("lens"))),
-        ("Camera", "ortho_scale") if comp.is_none() => {
-            return Some(f64::from(id.float("ortho_scale")));
-        }
-        ("Camera", "clip_start") if comp.is_none() => return Some(f64::from(id.float("clipsta"))),
-        ("Camera", "clip_end") if comp.is_none() => return Some(f64::from(id.float("clipend"))),
-        ("Camera", "shift_x") if comp.is_none() => return Some(f64::from(id.float("shiftx"))),
-        ("Camera", "shift_y") if comp.is_none() => return Some(f64::from(id.float("shifty"))),
-        ("Camera", "sensor_width") if comp.is_none() => {
-            return Some(f64::from(id.float("sensor_x")));
-        }
-        ("Camera", "sensor_height") if comp.is_none() => {
-            return Some(f64::from(id.float("sensor_y")));
-        }
-        ("Camera", "dof.focus_distance") if comp.is_none() => {
-            return Some(f64::from(id.float("dof.focus_distance")));
-        }
-        ("Camera", "dof.aperture_fstop") if comp.is_none() => {
-            return Some(f64::from(id.float("dof.aperture_fstop")));
-        }
-        ("Lamp", "energy") if comp.is_none() => {
-            let field = if id.field("energy_new").is_some() {
-                "energy_new"
-            } else {
-                "energy"
-            };
-            return Some(f64::from(id.float(field)));
-        }
-        ("Lamp", "color") => {
-            let rgb = [id.float("r"), id.float("g"), id.float("b")];
-            return rgb.get(idx).copied().map(f64::from);
-        }
-        ("Lamp", "shadow_soft_size") if comp.is_none() => {
-            return Some(f64::from(id.float("radius")));
-        }
-        ("Lamp", "spot_size") if comp.is_none() => return Some(f64::from(id.float("spotsize"))),
-        ("Lamp", "spot_blend") if comp.is_none() => return Some(f64::from(id.float("spotblend"))),
-        ("Lamp", "size") if comp.is_none() => return Some(f64::from(id.float("area_size"))),
-        ("Lamp", "size_y") if comp.is_none() => return Some(f64::from(id.float("area_sizey"))),
-        ("Lamp", "angle") if comp.is_none() => return Some(f64::from(id.float("sun_angle"))),
-        ("Object", "delta_location") => {
-            return id.floats::<3>("dloc").get(idx).copied().map(f64::from);
-        }
-        ("Object", "delta_rotation_euler") => {
-            return id.floats::<3>("drot").get(idx).copied().map(f64::from);
-        }
-        ("Object", "delta_scale") if id.field("dscale").is_some() => {
-            return id.floats::<3>("dscale").get(idx).copied().map(f64::from);
-        }
-        ("Object", "color") if id.field("color").is_some() => {
-            return id.floats::<4>("color").get(idx).copied().map(f64::from);
-        }
-        _ => {}
-    }
-    let field = id.field(base_path).and_then(|f| f.at(idx))?;
-    match field.ty() {
-        "float" if field.bytes().len() == 4 => Some(f64::from(field.float(""))),
-        "double" if field.bytes().len() == 8 => {
-            let raw: [u8; 8] = field.bytes().try_into().ok()?;
-            Some(f64::from_bits(id.header().endian.u64(raw)))
-        }
-        "int" | "short" | "char" | "uchar" | "ushort" | "uint" | "int8_t" | "uint8_t"
-        | "int16_t" | "uint16_t" | "int32_t" | "uint32_t" | "bool" => Some(field.int("") as f64),
-        _ => None,
-    }
+    resolve_static_rna(id, path)
 }
 
 fn read_variable(
@@ -2195,9 +2240,9 @@ fn read_variable(
                 ) else {
                     return Ok(0.0);
                 };
-                let (Some((m0, _, _)), Some((m1, _, _))) = (
-                    target_matrix_and_trs_at(t0, frame, visited),
-                    target_matrix_and_trs_at(t1, frame, visited),
+                let (Some(m0), Some(m1)) = (
+                    target_rotdiff_matrix_at(t0, frame, visited),
+                    target_rotdiff_matrix_at(t1, frame, visited),
                 ) else {
                     return Ok(0.0);
                 };
@@ -2242,22 +2287,13 @@ fn read_variable(
                 let use_fallback = target.int("options") & DTAR_OPTION_USE_FALLBACK != 0;
                 let file = owner_val.file();
                 let path = field_string(target, &["rna_path", "rna_path_ptr"]);
-                if let Some(sc) = active_scene_of(file) {
-                    match target.int("context_property") {
-                        0 => {
-                            return Ok(resolve_single_prop_at(sc, &path, frame, budget, visited)
-                                .unwrap_or(if use_fallback { fallback } else { 0.0 }));
-                        }
-                        1 => {
-                            if let Some(vl) = active_view_layer_of(file, sc) {
-                                return Ok(resolve_view_layer_prop(vl, &path)
-                                    .unwrap_or(if use_fallback { fallback } else { 0.0 }));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                return Ok(if use_fallback { fallback } else { 0.0 });
+                let source = active_scene_of(file).and_then(|scene| match target.int("context_property") {
+                    0 => Some(scene),
+                    1 => active_view_layer_of(file, scene),
+                    _ => None,
+                });
+                return Ok(source.and_then(|id| resolve_single_prop_at(id, &path, frame, budget, visited))
+                    .unwrap_or(if use_fallback { fallback } else { 0.0 }));
             }
             _ => return Ok(0.0),
         }
@@ -2310,7 +2346,7 @@ fn read_variable(
                 }
                 Ok(val)
             } else {
-                Ok(if use_fallback { fallback } else { 0.0 })
+                Ok(resolve_static_rna(id, &path).unwrap_or(if use_fallback { fallback } else { 0.0 }))
             }
         }
     }
@@ -2495,7 +2531,8 @@ mod tests {
     fn parse_failures_match_blender() {
         for expression in [
             "",
-            "0x0",
+            "0x",
+            "0x0_",
             "01",
             "0 0",
             "0.5e+",
@@ -2516,17 +2553,22 @@ mod tests {
             "1 or",
             "sqrt(1",
             "fmod(1,",
-            "x**2",
+            "x**",
             "location",
             "1 if 2 else 3 else 4",
             "{1}",
-            "min(1,)",
+            "clamp(-0.5, 0.2)",
         ] {
             assert!(
                 CompiledExpr::compile(expression, &names(&["x", "y"])).is_err(),
                 "{expression:?} should fail"
             );
         }
+        // Stock's full driver marks min(1,) invalid and writes zero: the
+        // trailing comma leaves the simple path, and Python requires an iterable.
+        let expr = CompiledExpr::compile("min(1,)", &names(&[])).unwrap();
+        assert_eq!(expr.eval(1.0, &[]), Err(EvalError::Type));
+        assert_eq!(expr.eval_f32(1.0, &[], &[]), 0.0);
     }
 
     #[test]
@@ -2543,12 +2585,23 @@ mod tests {
             ("isclose(1, 1.25, abs_tol=0.25) and not isclose(1, 1.25, rel_tol=0.1)", 1.0),
             ("(nextafter(1, 2, steps=3) - 1) / ulp(1)", 3.0),
             ("noise.noise((1,2,3), noise_basis='PERLIN_ORIGINAL')", 0.0),
+            ("dist((0, 0), (3, 4)) + gcd(12, 8) + lcm(4, 6)", 21.0),
+            ("factorial(4) + comb(7, 3) + perm(4, 2) + isqrt(63)", 78.0),
+            ("erf(0) + erfc(0) + lgamma(1) + ldexp(modf(4.5)[0], 2)", 3.0),
+            ("fma(2, 3, 4) + fmax(1, 2) + fmin(3, 4)", 15.0),
+            ("float('2.5') + len('a한글'[::-1]) + bool('한')", 6.5),
+            ("sumprod([2, 3], [4, 5]) + fsum([1e16, 1, -1e16])", 24.0),
+            ("sum([1e16, 1, -1e16]) + hypot(1e200, 0)/1e200", 2.0),
         ] {
             let expr = CompiledExpr::compile(expression, &names).unwrap();
             assert_eq!(expr.eval(2.0, &[]).unwrap(), expected, "{expression}");
         }
-        for expression in ["__import__('os')", "open('x')", "self.__dict__", "[x for x in (1,)]", "('a').upper()"] {
+        for expression in ["__import__('os')", "open('x')", "self.__dict__", "[x for x in (1,)]", "('a').upper()", "sum([1], start=3, start=4)", "noise.noise((1,2,3), 4)"] {
             assert!(CompiledExpr::compile(expression, &names).is_err(), "{expression}");
+        }
+        for expression in ["2**1000000", "factorial(1000000)"] {
+            let expr = CompiledExpr::compile(expression, &names).unwrap();
+            assert!(expr.eval(1.0, &[]).is_err(), "{expression}");
         }
     }
 

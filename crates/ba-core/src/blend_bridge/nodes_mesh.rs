@@ -3051,7 +3051,7 @@ impl<'f, 'a> Interp<'f, 'a> {
             ensure!(value.int("type")==1&&value.ptr("modifiers.first")==0,"missing target evaluation context");
             let mut mesh=file.mesh(value.ptr("data"))?;
             if file.get(mesh.old).is_some_and(|data|data.ptr("key")!=0) {
-                mesh.positions=super::super::shapes::positions(file,&mesh,saved_frame(file)?)?;
+                mesh.positions=super::super::shapes::positions_for_object(file,object,&mesh,saved_frame(file)?)?;
             }
             super::stack_geometry::edges(&mut mesh)?;
             Geo::from_mesh(file,&mesh,&mesh_materials(file,mesh.old)?,true)?

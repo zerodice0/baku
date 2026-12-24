@@ -1,5 +1,5 @@
 //! Pure-Rust manifold CSG for the native script stage.
-use crate::{Document, Geometry};
+use crate::{Geometry, MeshLookup};
 use anyhow::{Result, anyhow, bail};
 use glam::{Mat4, Vec3};
 use manifold_rust::{
@@ -348,26 +348,20 @@ struct Operand<'a> {
 }
 
 impl<'a> Operand<'a> {
-    fn parse(doc: &'a Document, p: &Value, remaining: &mut usize) -> Result<Self> {
+    fn parse(mesh: &MeshLookup<'a>, p: &Value, remaining: &mut usize) -> Result<Self> {
         let (shape, bounds, triangles) = if let Some(name) = p.as_str() {
             if name.is_empty() {
                 bail!("mesh.boolean: expected a mesh name, sphere, box or cylinder");
             }
-            let object = doc
-                .meshes
-                .iter()
-                .find(|object| object.name == name)
+            let object = mesh(name)
                 .ok_or_else(|| anyhow!("mesh.boolean: mesh '{name}' not found"))?;
             let matrix = object.transform.matrix();
-            let bounds = mesh_bounds(&object.geometry, matrix);
-            let triangles = object
-                .geometry
-                .indices
-                .len()
+            let bounds = mesh_bounds(object.geometry, matrix);
+            let triangles = object.geometry.indices.len()
                 .max(object.geometry.positions.len().div_ceil(3));
             (
                 Shape::Mesh {
-                    geometry: &object.geometry,
+                    geometry: object.geometry,
                     matrix,
                     reflected: matrix.determinant() < 0.0,
                 },
@@ -532,36 +526,30 @@ pub fn union_copies(g: &Geometry, transforms: &[Mat4], group: &[usize]) -> Resul
 /// Remove sub-ULP degenerate triangles introduced by f32 rounding during transforms,
 /// preserving exact manifold topology without altering visible geometry.
 pub fn repair_degenerates(g: &Geometry) -> Option<Geometry> {
-    let max_coord = g
-        .positions
-        .iter()
-        .flatten()
-        .map(|v| f64::from(v.abs()))
-        .fold(1.0f64, f64::max);
-    let mut positions = g.positions.clone();
-    let mut indices = g.indices.clone();
+    let mut max_coord = 1.0f64;
     // Collapse edges whose endpoints rounded onto the same f32 point.
-    let mut pos_map = std::collections::HashMap::<[u32; 3], u32>::with_capacity(positions.len());
-    let mut remap = Vec::with_capacity(positions.len());
-    let mut new_pos = Vec::with_capacity(positions.len());
-    for &p in &positions {
+    let mut pos_map = std::collections::HashMap::<[u32; 3], u32>::with_capacity(g.positions.len());
+    let mut remap = Vec::with_capacity(g.positions.len());
+    let mut positions = Vec::with_capacity(g.positions.len());
+    for &p in &g.positions {
+        for v in p {
+            max_coord = max_coord.max(f64::from(v.abs()));
+        }
         let key = p.map(|v| if v == 0.0 { 0u32 } else { v.to_bits() });
         let id = *pos_map.entry(key).or_insert_with(|| {
-            let i = new_pos.len() as u32;
-            new_pos.push(p);
+            let i = positions.len() as u32;
+            positions.push(p);
             i
         });
         remap.push(id);
     }
-    let mut welded = Vec::with_capacity(indices.len());
-    for [a, b, c] in indices {
+    let mut indices = Vec::with_capacity(g.indices.len());
+    for &[a, b, c] in &g.indices {
         let (a, b, c) = (remap[a as usize], remap[b as usize], remap[c as usize]);
         if a != b && b != c && c != a {
-            welded.push([a, b, c]);
+            indices.push([a, b, c]);
         }
     }
-    positions = new_pos;
-    indices = welded;
     let cand = Geometry { positions, indices };
     if let Ok(solid) = mesh_solid(&cand, Mat4::IDENTITY, false) {
         let tol = (max_coord * f64::from(f32::EPSILON) * 64.0).max(1e-6);
@@ -620,6 +608,15 @@ fn geometry_from_mesh(mut mesh: MeshGL) -> Result<Geometry> {
 
 
 
+/// Bound the surface-distance query to the requested clearance radius.
+/// Manifold uses the same world-space mesh precision as the CSG path.
+pub fn gap(mesh: &MeshLookup<'_>, a: &Value, b: &Value, limit: f64) -> Result<f64> {
+    let mut remaining = MAX_TRIANGLES;
+    let a = Operand::parse(mesh, a, &mut remaining)?.solid()?;
+    let b = Operand::parse(mesh, b, &mut remaining)?.solid()?;
+    Ok(a.min_gap(&b, limit))
+}
+
 pub fn primitive(p: &Value) -> Result<Geometry> {
     let shape = Primitive::parse(p)?;
     anyhow::ensure!(shape.triangles() <= MAX_TRIANGLES, "primitive too large");
@@ -643,7 +640,7 @@ pub fn primitive(p: &Value) -> Result<Geometry> {
     geometry_from_mesh(solid.get_mesh_gl(-1))
 }
 
-pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
+pub fn boolean(mesh: &MeshLookup<'_>, p: &Value) -> Result<Option<Geometry>> {
     let Some(params) = p.as_object() else {
         bail!("mesh.boolean: expected parameters object");
     };
@@ -680,7 +677,7 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
         .get("base")
         .ok_or_else(|| anyhow!("mesh.boolean: expected a mesh name, sphere, box or cylinder"))?;
     let mut remaining = MAX_TRIANGLES;
-    let base = Operand::parse(doc, base_value, &mut remaining)?;
+    let base = Operand::parse(mesh, base_value, &mut remaining)?;
     let items: &[Value] = match params.get("cutters") {
         Some(Value::Array(items)) => items.as_slice(),
         Some(value) => std::slice::from_ref(value),
@@ -691,7 +688,7 @@ pub(crate) fn boolean(doc: &Document, p: &Value) -> Result<Option<Geometry>> {
     }
     let mut cutters = Vec::with_capacity(items.len());
     for item in items {
-        cutters.push(Operand::parse(doc, item, &mut remaining)?);
+        cutters.push(Operand::parse(mesh, item, &mut remaining)?);
     }
     let base = base.solid()?;
     let result = match op {
@@ -770,7 +767,7 @@ pub fn combine(a: &Geometry, b: &Geometry, kind: &str) -> Result<Geometry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Object, Transform};
+    use crate::{Document, Object, Transform};
     use serde_json::json;
 
     fn volume(geometry: &Geometry) -> f64 {
@@ -805,18 +802,17 @@ mod tests {
                 ..Default::default()
             },
             geometry: moved_geometry,
-            material: None,
         });
 
         let overlap = boolean(
-            &doc,
+            &|name| doc.mesh(name),
             &json!({"operation": "intersect", "base": "Moved", "cutters": unit_box}),
         )?
         .expect("overlap is non-empty");
         assert!((volume(&overlap) - 4.0).abs() < 1e-4);
 
         let cut = boolean(
-            &doc,
+            &|name| doc.mesh(name),
             &json!({
                 "operation": "difference",
                 "base": unit_box,
@@ -831,7 +827,7 @@ mod tests {
         }))?;
         assert!(volume(&sphere) > 3.8 && volume(&sphere) < 4.2);
 
-        let fallback = boolean(&doc, &json!({"a": "Moved", "b": "Moved", "op": "union"}))
+        let fallback = boolean(&|name| doc.mesh(name), &json!({"a": "Moved", "b": "Moved", "op": "union"}))
             .expect_err("voxel form must fall back");
         assert!(fallback.downcast_ref::<crate::FallbackRequired>().is_some());
         Ok(())

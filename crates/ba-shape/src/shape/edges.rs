@@ -1,10 +1,10 @@
 //! Split each incident face fan at the selected creases. An inset vertex
 //! belongs to a whole fan (including coplanar triangulation edges). Pairs
 //! of fans span a round strip, with one shared arc at each endpoint.
-use crate::Geometry;
+use crate::{Geometry, topology::{Connectivity, index_topology}};
 use anyhow::{Context, Result, ensure};
 use glam::{DMat3, DVec3, Vec3};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 fn root(parent: &mut [usize], mut i: usize) -> usize {
     while i != parent[i] {
@@ -25,11 +25,22 @@ fn accum(planes: &mut (DMat3, DVec3), n: DVec3) {
 }
 
 pub fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geometry> {
+    apply_cached(g, mask, width, segs, || super::bounds(g), || index_topology(g))
+}
+
+pub fn apply_cached<T: std::ops::Deref<Target = Connectivity>>(
+    g: &Geometry,
+    mask: &str,
+    width: f32,
+    segs: usize,
+    bounds: impl FnOnce() -> (Vec3, Vec3),
+    topology: impl FnOnce() -> T,
+) -> Result<Geometry> {
     if mask == "vertical" {
         return super::extrude::vertical(g, width, segs);
     }
     let w = width as f64;
-    let (lo, hi) = super::bounds(g);
+    let (lo, hi) = bounds();
     let center = ((hi + lo) * 0.5).as_dvec3();
     let tol = 1e-6 * (hi - lo).max_element() as f64;
     let points: Vec<_> = g
@@ -40,7 +51,6 @@ pub fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geomet
     let corners = g.indices.as_flattened();
     let vertex = |i: usize| corners[i] as usize;
     let mut parent: Vec<_> = (0..corners.len()).collect();
-    let mut adjacent = BTreeMap::new();
     let mut normals = Vec::new();
     for f in &g.indices {
         let [a, b, c] = f.map(|v| points[v as usize]);
@@ -54,22 +64,37 @@ pub fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geomet
     // A curved wall can meet either end cap. Detect shallow turns across
     // adjacent faces, independent of the order of cap and wall triangles.
     let mut curved = vec![false; points.len()];
-    let mut pairs = Vec::with_capacity(corners.len() / 2);
-    for i in 0..corners.len() {
-        let (x, y) = (vertex(i), vertex(next(i)));
-        if let Some(j) = adjacent.remove(&(y, x)) {
-            let dot = normals[i / 3].dot(normals[j / 3]);
-            if (0.8660254..0.99999999).contains(&dot) {
-                curved[x] = true;
-                curved[y] = true;
+    let topology = topology();
+    let mut open = false;
+    let pairs: Cow<'_, [[u32; 2]]> = if topology.closed {
+        Cow::Borrowed(&topology.smooth_pairs)
+    } else {
+        // On irregular inputs retain the old directed-edge pairing and the
+        // order in which its diagnostics could be reached.
+        let mut adjacent = BTreeMap::new();
+        let mut pairs = Vec::with_capacity(corners.len() / 2);
+        for i in 0..corners.len() {
+            let (x, y) = (vertex(i), vertex(next(i)));
+            if let Some(j) = adjacent.remove(&(y, x)) {
+                pairs.push([j, i as u32]);
+            } else {
+                adjacent.insert((x, y), i as u32);
             }
-            pairs.push((i, j));
-        } else {
-            adjacent.insert((x, y), i);
+        }
+        open = !adjacent.is_empty();
+        Cow::Owned(pairs)
+    };
+    for &[j, i] in pairs.iter() {
+        let (i, j) = (i as usize, j as usize);
+        let dot = normals[i / 3].dot(normals[j / 3]);
+        if (0.8660254..0.99999999).contains(&dot) {
+            curved[vertex(i)] = true;
+            curved[vertex(next(i))] = true;
         }
     }
     let mut selected = vec![];
-    for (i, j) in pairs {
+    for &[j, i] in pairs.iter() {
+        let (i, j) = (i as usize, j as usize);
         let (x, y) = (vertex(i), vertex(next(i)));
         let a = points[x];
         let b = points[y];
@@ -103,7 +128,7 @@ pub fn apply(g: &Geometry, mask: &str, width: f32, segs: usize) -> Result<Geomet
         }
     }
     ensure!(
-        adjacent.is_empty(),
+        !open,
         "round closed solids; use solidify on open surfaces first"
     );
     ensure!(

@@ -323,13 +323,22 @@ impl Skin {
             legacy_weights(data, mesh.positions.len())?
         };
         let weights = bone_weights(pose, &groups, &source, mesh.positions.len())?;
-        let (mut keys, animation) = if data.ptr("key") != 0 {
-            let key = resolve(data.follow("key").context("missing linked shape key")?)?;
-            (shape_keys(key)?, scope.animation(key, resolve)?)
+        let key = if data.ptr("key") != 0 {
+            Some(resolve(data.follow("key").context("missing linked shape key")?)?)
         } else {
-            (None, None)
+            None
         };
-        let (basis, deltas) = if let Some(k) = &mut keys {
+        let mut keys = key.map(shape_keys).transpose()?.flatten();
+        let locked_basis = shape::locked_key(object)
+            .and_then(|index| shape::locked_positions(keys.as_ref()?, index, &mesh))
+            .map(|positions| positions.iter().copied().map(Vec3::from_array).collect());
+        let animation;
+        let (basis, deltas) = if let Some(basis) = locked_basis {
+            keys = None;
+            animation = None;
+            (basis, Vec::new())
+        } else if let Some(k) = &mut keys {
+            animation = scope.animation(key.unwrap(), resolve)?;
             let s = shape::prepare(k, &mesh)?;
             // Per-frame sampling needs only the interpolation metadata.
             for block in &mut k.blocks {
@@ -337,6 +346,7 @@ impl Skin {
             }
             (s.basis, s.deltas)
         } else {
+            animation = None;
             (
                 mesh.positions
                     .iter()

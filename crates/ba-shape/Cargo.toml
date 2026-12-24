@@ -7,9 +7,13 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+ba-core = { path = "../ba-core", default-features = false }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
+blake3.workspace = true
+bytemuck = "1"
 glam = "0.30"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+rayon = "1.12"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

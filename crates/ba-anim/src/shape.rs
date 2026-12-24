@@ -9,6 +9,7 @@ use anyhow::{Result, ensure};
 use ba_blend::mesh::Mesh;
 use ba_blend::shape::{KeyBlock, ShapeKeys};
 use glam::Vec3;
+use std::borrow::Cow;
 
 const INTERP_LINEAR: i32 = 0;
 const INTERP_CARDINAL: i32 = 1;
@@ -21,6 +22,43 @@ const INTERP_CATMULL_ROM: i32 = 3;
 /// frames (absolute evaluation divides by 100 to match KeyBlock.pos).
 pub fn shape_keys(mesh: ba_blend::Value<'_>) -> ba_blend::Result<Option<ShapeKeys>> {
     ba_blend::shape::shape_keys(mesh)
+}
+
+/// Blender stores the locked key index one-based; zero selects the basis.
+pub fn locked_key(object: ba_blend::Value<'_>) -> Option<usize> {
+    (object.int("shapeflag") & 1 != 0)
+        .then(|| usize::try_from(object.int("shapenr").saturating_sub(1)).unwrap_or(0))
+}
+
+/// A locked key ignores the slider but still blends from the basis according
+/// to its vertex group. Blender uses that basis even for non-basis relatives.
+pub fn locked_positions<'a>(
+    keys: &'a ShapeKeys,
+    index: usize,
+    mesh: &Mesh,
+) -> Option<Cow<'a, [[f32; 3]]>> {
+    let basis = keys.blocks.get(keys.basis)?;
+    let block = keys.blocks.get(index).filter(|block| !block.muted).unwrap_or(basis);
+    let positions = block.positions.as_slice();
+    if positions.len() != mesh.positions.len() {
+        return None;
+    }
+    let Some(group) = group_index(mesh, &block.vertex_group).filter(|_| !std::ptr::eq(block, basis)) else {
+        return Some(Cow::Borrowed(positions));
+    };
+    if basis.positions.len() != positions.len() {
+        return None;
+    }
+    let positions = positions
+        .iter()
+        .zip(&basis.positions)
+        .enumerate()
+        .map(|(i, (&p, &b))| {
+            let weight = group_weight(mesh, i, group);
+            std::array::from_fn(|j| b[j] + (p[j] - b[j]) * weight)
+        })
+        .collect();
+    Some(Cow::Owned(positions))
 }
 
 /// Prepared shape-key streams in mesh vertex order. There is one delta stream
@@ -42,6 +80,14 @@ fn slider_range(block: &KeyBlock) -> Result<(f32, f32)> {
         "invalid shape key slider range"
     );
     Ok((min, max))
+}
+
+fn group_index(mesh: &Mesh, name: &str) -> Option<u32> {
+    if name.is_empty() {
+        return None;
+    }
+    mesh.vertex_groups.iter().position(|group| group == name)
+        .and_then(|index| u32::try_from(index).ok())
 }
 
 fn group_weight(mesh: &Mesh, vertex: usize, group: u32) -> f32 {
@@ -91,14 +137,7 @@ pub fn prepare(keys: &ShapeKeys, mesh: &Mesh) -> Result<Shapes> {
                 "shape key relative index out of range"
             );
             let reference = &keys.blocks[block.relative].positions;
-            let group = if block.vertex_group.is_empty() {
-                None
-            } else {
-                mesh.vertex_groups
-                    .iter()
-                    .position(|name| name == &block.vertex_group)
-                    .and_then(|index| u32::try_from(index).ok())
-            };
+            let group = group_index(mesh, &block.vertex_group);
             let mut delta = Vec::with_capacity(vertex_count);
             for (vertex, &reference_position) in reference.iter().enumerate() {
                 let mut d = Vec3::from_array(block.positions[vertex])
