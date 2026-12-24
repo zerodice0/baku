@@ -41,34 +41,36 @@ pub fn particle_export(
     };
     if let Some(cache) = cache_storage(system) {
         match from_cache_indexed(system, part, cache, frame, (&owner, dir)) {
-        Ok(current) => {
-        if current.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Point-cache playback has no integration step. Its preceding
-        // evaluated frame supplies the displacement instead.
-        let previous = from_cache_indexed(system, part, cache, frame - 1., (&owner, dir)).unwrap_or_default();
-        let mut previous = previous.into_iter().peekable();
-        return Ok(current
-            .iter()
-            .filter_map(|(i, p)| {
-                if !visible(p) {
-                    return None;
+            Ok(Some(current)) => {
+                if current.is_empty() {
+                    return Ok(Vec::new());
                 }
-                while previous.peek().is_some_and(|(index, _)| index < i) {
-                    previous.next();
-                }
-                let position = previous
-                    .peek()
-                    .filter(|(index, _)| index == i)
-                    .map_or(p.position, |(_, prev)| prev.position);
-                Some(row(p, position))
-            })
-            .collect());
-        }
-        Err(error) => warnings.push(format!(
-            "Object '{}': particle cache playback unavailable ({error:#}); evaluating live", owner.name
-        )),
+                // Point-cache playback has no integration step. Its preceding
+                // evaluated frame supplies the displacement instead.
+                let previous = from_cache_indexed(system, part, cache, frame - 1., (&owner, dir))
+                    .ok().flatten().unwrap_or_default();
+                let mut previous = previous.into_iter().peekable();
+                return Ok(current
+                    .iter()
+                    .filter_map(|(i, p)| {
+                        if !visible(p) {
+                            return None;
+                        }
+                        while previous.peek().is_some_and(|(index, _)| index < i) {
+                            previous.next();
+                        }
+                        let position = previous
+                            .peek()
+                            .filter(|(index, _)| index == i)
+                            .map_or(p.position, |(_, prev)| prev.position);
+                        Some(row(p, position))
+                    })
+                    .collect());
+            }
+            Ok(None) => {}
+            Err(error) => warnings.push(format!(
+                "Object '{}': particle cache playback unavailable ({error:#}); evaluating live", owner.name
+            )),
         }
     }
     let simulation = simulate_states(file, dir, &owner, system, frame, true, warnings)?;

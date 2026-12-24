@@ -19,11 +19,15 @@ pub(crate) fn cache_storage(system: Value<'_>) -> Option<Value<'_>> {
     })
 }
 
+pub(super) fn cache_is_authoritative(cache: Value<'_>) -> bool {
+    cache.int("flag") & (BAKED | EXTERNAL) != 0
+}
+
 pub fn from_cache(
     system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, source: (&Object, &Path),
-) -> Result<Vec<Particle>> {
+) -> Result<Option<Vec<Particle>>> {
     from_cache_indexed(system, part, cache, frame, source)
-        .map(|rows| rows.into_iter().map(|(_, p)| p).collect())
+        .map(|rows| rows.map(|rows| rows.into_iter().map(|(_, p)| p).collect()))
 }
 
 type Rows = Vec<(usize, CachedParticle)>;
@@ -223,9 +227,20 @@ fn bounds(cache: Value<'_>) -> (i32, i32, i32) {
 }
 
 pub(in crate::blend_bridge) fn from_cache_indexed(
-    system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, (owner, dir): (&Object, &Path),
-) -> Result<Vec<(usize, Particle)>> {
+    system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, source: (&Object, &Path),
+) -> Result<Option<Vec<(usize, Particle)>>> {
     ensure!(frame.is_finite(), "invalid particle cache frame");
+    let authoritative = cache_is_authoritative(cache);
+    match sample_cache(system, part, cache, frame, source) {
+        Ok(None) if authoritative => anyhow::bail!("missing particle point cache frame"),
+        Err(_) if !authoritative => Ok(None),
+        result => result,
+    }
+}
+
+fn sample_cache(
+    system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, (owner, dir): (&Object, &Path),
+) -> Result<Option<Vec<(usize, Particle)>>> {
     let flags = cache.int("flag");
     let baked = flags & BAKED != 0;
     let (start, end, step) = bounds(cache);
@@ -236,7 +251,7 @@ pub(in crate::blend_bridge) fn from_cache_indexed(
         let ceil = lookup.ceil() as i32;
         let read = |f| disk.read(system, part, f).map(|rows| (f as f32, rows));
         if floor == ceil && let Some((_, rows)) = read(floor) {
-            return Ok(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect());
+            return Ok(Some(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect()));
         }
         if !disk.discovered.is_empty() {
             (
@@ -290,9 +305,9 @@ pub(in crate::blend_bridge) fn from_cache_indexed(
             out
         }
         (Some((_, rows)), _) | (None, Some((_, rows))) => rows,
-        (None, None) => anyhow::bail!("missing particle point cache frame"),
+        (None, None) => return Ok(None),
     };
-    Ok(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect())
+    Ok(Some(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect()))
 }
 
 fn embedded(cache: Value<'_>) -> impl Iterator<Item = Value<'_>> {

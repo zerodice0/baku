@@ -1321,7 +1321,8 @@ pub(super) fn render_states<'a>(
 ) -> Result<Option<Vec<Particle>>> {
     if let Some(cache) = cache_storage(system) {
         match from_cache(system, part, cache, frame, (owner, dir)) {
-            Ok(rows) => return Ok(Some(rows)),
+            Ok(Some(rows)) => return Ok(Some(rows)),
+            Ok(None) => {}
             Err(error) => warnings.push(format!(
                 "Object '{}': particle system '{}': cache playback unavailable ({error:#}); evaluating live",
                 owner.name,
