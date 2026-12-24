@@ -40,7 +40,7 @@ impl<'a> Target<'a> {
         Self::new(owner, file.get(owner)?.list("particlesystem").nth(i)?)
     }
     pub fn cache(self) -> Option<Value<'a>> {
-        cache_storage(self.system)
+        cache_storage(self.system).filter(|cache| super::cache_read::cache_is_authoritative(*cache))
     }
 }
 
@@ -179,7 +179,7 @@ impl<'a> Timeline<'a> {
                                     rows: from_cache(
                                         target.system, target.part, *cache, previous,
                                         (owner, root.dir),
-                                    )?,
+                                    )?.context("missing authoritative coupled particle cache")?,
                                 },
                             );
                         }

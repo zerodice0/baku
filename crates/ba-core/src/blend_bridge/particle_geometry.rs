@@ -5,7 +5,7 @@
 //! Emitter states come from baked frames or the native particle solver.
 use super::{Mesh, RenderMesh, geometry};
 use anyhow::{Context, Result, ensure};
-use ba_blend::{Blend, Value, scene::Object};
+use ba_blend::{Blend, Value, hair::particle_birth::{self, Rng, psys_frand}, scene::Object};
 use ba_scene_graph::{Entity, Id, MaterialGraph, Scene};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use std::collections::{HashMap, HashSet};
@@ -603,30 +603,6 @@ fn normalize_state_quat(rot: [f32; 4]) -> Option<Quat> {
     Some(q.normalize())
 }
 
-fn frand_tables() -> &'static ([f32; 1024], [u32; 1024], [u32; 1024]) {
-    static TABLES: std::sync::OnceLock<([f32; 1024], [u32; 1024], [u32; 1024])> =
-        std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut rng = Rng::new_srandom(5831);
-        let mut base = [0f32; 1024];
-        let mut offset = [0u32; 1024];
-        let mut multiplier = [0u32; 1024];
-        for i in 0..1024 {
-            base[i] = rng.float();
-            offset[i] = rng.int() as u32;
-            multiplier[i] = rng.int() as u32;
-        }
-        (base, offset, multiplier)
-    })
-}
-
-fn psys_frand(system_seed: i64, seed: u32) -> f32 {
-    let (base, offset, multiplier) = frand_tables();
-    let index = system_seed.rem_euclid(1024) as usize;
-    let at = offset[index].wrapping_add(seed.wrapping_mul(multiplier[index])) % 1024;
-    base[at as usize]
-}
-
 fn face_normal(mesh: &Mesh, face: usize, fuv: &[f32]) -> Option<Vec3> {
     let verts = mesh.face_verts(face)?;
     if !mesh.sharp_face.get(face).copied().unwrap_or(false)
@@ -969,36 +945,6 @@ fn particle_instances(
     Ok(())
 }
 
-pub(super) struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    pub(super) fn new_srandom(v: u32) -> Self {
-        // RandomNumberGenerator::seed_random: three hash-seeded restarts.
-        fn seed(v: u32) -> u64 {
-            ((u64::from(
-                v.wrapping_add(u32::from(super::noise_geometry::HASH[(v & 255) as usize])),
-            )) << 16)
-                | 0x330e
-        }
-        let mut rng = Self { state: seed(v) };
-        rng.state = seed(rng.step());
-        rng.state = seed(rng.step());
-        rng
-    }
-    fn step(&mut self) -> u32 {
-        self.state = self.state.wrapping_mul(0x5deece66d).wrapping_add(11) & 0xffff_ffff_ffff;
-        (self.state >> 17) as u32
-    }
-    fn int(&mut self) -> i32 {
-        self.step() as i32
-    }
-    pub(super) fn float(&mut self) -> f32 {
-        self.int() as f32 / 2147483648.0
-    }
-}
-
 const PSYS_DELETE: i64 = 1 << 8;
 
 /// Child count percentage in render mode. Old files store the values as
@@ -1063,160 +1009,9 @@ fn collection_order(file: &Blend<'_>, collection: u64) -> Vec<(u64, bool)> {
     order
 }
 
-fn newell_area(positions: &[[f32; 3]], verts: &[i32]) -> f32 {
-    let mut n = [0f32; 3];
-    if verts.len() < 3 {
-        return 0.;
-    }
-    let mut prev = positions[verts[verts.len() - 1] as usize];
-    for &vertex in verts {
-        let curr = positions[vertex as usize];
-        n[0] += (prev[1] - curr[1]) * (prev[2] + curr[2]);
-        n[1] += (prev[2] - curr[2]) * (prev[0] + curr[0]);
-        n[2] += (prev[0] - curr[0]) * (prev[1] + curr[1]);
-        prev = curr;
-    }
-    0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
-}
-
-pub(super) fn binary_search_sum(sum: &[f32], value: f32) -> usize {
-    let mut low = 0usize;
-    let mut high = sum.len() - 1;
-    if high == low || sum[low] >= value {
-        return low;
-    }
-    if sum[high - 1] < value {
-        return high;
-    }
-    while low < high {
-        let mid = (low + high) / 2;
-        if sum[mid] >= value && sum[mid - 1] < value {
-            return mid;
-        }
-        if sum[mid] > value {
-            high = mid - 1;
-        } else {
-            low = mid + 1;
-        }
-    }
-    low
-}
-
-/// Parent face assignment produced by particle_distribute for a hair system.
-fn distribution_faces(
-    part: Value<'_>,
-    mesh: &Mesh,
-    totpart: usize,
-    seed: i64,
-) -> Option<Vec<usize>> {
-    distribution_faces_core(
-        mesh,
-        totpart,
-        part.int("from"),
-        part.int("flag"),
-        seed,
-        part.int("childtype") == 2 && part.float("parents") != 0.,
-    )
-}
-
-pub(super) fn distribution_faces_core(
-    mesh: &Mesh,
-    totpart: usize,
-    from: i64,
-    flag: i64,
-    seed: i64,
-    virtual_parents: bool,
-) -> Option<Vec<usize>> {
-    if !matches!(from, 1 | 2) || totpart == 0 {
-        return None;
-    }
-    let totelem = mesh.face_count();
-    if totelem == 0 {
-        return None;
-    }
-    let area_weighted = flag & (1 << 8) != 0;
-    let mut weight = vec![0f32; totelem];
-    if area_weighted {
-        let mut total = 0f32;
-        for (face, w) in weight.iter_mut().enumerate() {
-            let area = mesh
-                .face_verts(face)
-                .map_or(0., |verts| newell_area(&mesh.positions, verts));
-            *w = area;
-            total += area;
-        }
-        if total == 0. || !total.is_finite() {
-            return None;
-        }
-        for w in &mut weight {
-            *w /= total;
-        }
-    } else {
-        let min = 1. / (totelem.min(totpart) as f32);
-        weight.fill(min);
-    }
-    let mut total_weight = 0f32;
-    for &w in &weight {
-        if w > 0. {
-            total_weight += w;
-        }
-    }
-    if total_weight == 0. {
-        return None;
-    }
-    let inv = 1. / total_weight;
-    let mut sum = Vec::new();
-    let mut map = Vec::new();
-    for (index, &w) in weight.iter().enumerate() {
-        if w > 0. {
-            let next = sum.last().copied().unwrap_or(0.) + w * inv;
-            if sum.last().is_none_or(|&prev| next > prev) {
-                sum.push(next);
-                map.push(index);
-            }
-        }
-    }
-    if sum.is_empty() {
-        return None;
-    }
-    let mut element = vec![0usize; totpart];
-    let mut rng = Rng::new_srandom(31415926u32.wrapping_add(seed as u32));
-    if flag & (1 << 7) != 0 {
-        for item in &mut element {
-            let pos = rng.float() * *sum.last()?;
-            let idx = binary_search_sum(&sum, pos);
-            *item = map[idx];
-        }
-    } else {
-        let step = if totpart < 2 {
-            0.5f64
-        } else {
-            1f64 / totpart as f64
-        };
-        let mut pos = if totpart < map.len() {
-            0.5 / map.len() as f64
-        } else {
-            step * 0.5
-        };
-        let mut i = 0usize;
-        for item in &mut element {
-            while i < map.len() - 1 && pos > f64::from(sum[i]) {
-                i += 1;
-            }
-            *item = map[i];
-            pos += step;
-        }
-    }
-    if !virtual_parents {
-        element.sort_unstable();
-    }
-    Some(element)
-}
-
 pub(super) fn member_pick(draw: i64, particle_index: usize, len: usize, rng: &mut Rng) -> usize {
     if draw & PART_DRAW_RAND_GR != 0 {
-        let value = rng.int();
-        (value as u32) as usize % len
+        rng.get_uint32() as usize % len
     } else {
         particle_index % len
     }
@@ -1244,16 +1039,42 @@ fn load_proto(
     objects: &HashMap<u64, &Object>,
     old: u64,
     remaining: &mut usize,
-) -> Option<InstanceProto> {
-    let object = *objects.get(&old)?;
-    if object.hide_render || object.ty != ba_blend::scene::ObjectType::Mesh {
-        return None;
-    }
-    let data = file.get(object.data)?;
-    if data.ty() != "Mesh" {
-        return None;
-    }
-    let mut source = file.mesh(object.data).ok()?;
+) -> Result<InstanceProto> {
+    let object = *objects.get(&old).context("missing prototype object")?;
+    ensure!(!object.hide_render && object.ty == ba_blend::scene::ObjectType::Mesh, "prototype is hidden or not a mesh");
+    let lowered = scene.entities.get(&key(b"OB", old)).map(|entity| entity.geometry)
+        .filter(|geometry| scene.meshes.get(geometry).is_some_and(|mesh| !mesh.indices.is_empty()));
+    let geometry = match lowered {
+        Some(geometry) => geometry,
+        None => lower_proto_geometry(file, scene, key, object, remaining)?,
+    };
+    let world = scene.entities.get(&key(b"OB", old)).map_or_else(
+        || Mat4::from_cols_array_2d(&object.matrix_world),
+        |entity| {
+            let t = entity.transform;
+            Mat4::from_cols_array(&[
+                t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0.,
+                t[3], t[7], t[11], 1.,
+            ])
+        },
+    );
+    ensure!(world.is_finite() && world.determinant() != 0., "prototype has a singular transform {world:?}");
+    let raw = file.get(old).context("missing prototype data")?;
+    let track = raw.field("trackflag").map_or(1, |v| v.int("") as i16);
+    let up = raw.field("upflag").map_or(2, |v| v.int("") as i16);
+    let name = scene.resources.string(&object.name)?;
+    Ok(InstanceProto { geometry, name, world, translation: world.w_axis.truncate(), track, up,
+        visibility: super::super::visibility(object) })
+}
+
+fn lower_proto_geometry(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    key: &impl Fn(&[u8], u64) -> Id,
+    object: &Object,
+    remaining: &mut usize,
+) -> Result<Id> {
+    let mut source = file.mesh(object.data)?;
     let mut slots: Vec<Id> = object
         .material_slots
         .iter()
@@ -1285,14 +1106,9 @@ fn load_proto(
         Some(&mut eval_cage),
     ) {
         Ok(mesh) => mesh,
-        Err(_) => {
-            let raw_src = file.mesh(object.data).ok()?;
-            geometry::lower(&raw_src, slots.clone()).ok()?
-        }
+        Err(_) => geometry::lower(&file.mesh(object.data)?, slots.clone())?,
     };
-    if mesh.indices.is_empty() {
-        return None;
-    }
+    ensure!(!mesh.indices.is_empty(), "prototype mesh has no faces");
     let color_src = eval_cage.as_ref().unwrap_or(&source);
     if !color_src.colors.is_empty() {
         let _ = geometry::colors(color_src, &mut mesh, scene);
@@ -1310,33 +1126,9 @@ fn load_proto(
     {
         mesh.uv.resize(mesh.indices.len() * 3, [0.; 2]);
     }
-    let geometry = key(b"PT", old);
+    let geometry = key(b"PT", object.old);
     scene.meshes.entry(geometry).or_insert(mesh);
-    let world = Mat4::from_cols_array_2d(&object.matrix_world);
-    if !world.is_finite() || world.determinant() == 0. {
-        return None;
-    }
-    let raw = file.get(old)?;
-    let track = if raw.field("trackflag").is_some() {
-        raw.int("trackflag") as i16
-    } else {
-        1
-    };
-    let up = if raw.field("upflag").is_some() {
-        raw.int("upflag") as i16
-    } else {
-        2
-    };
-    let name = scene.resources.string(&object.name).ok()?;
-    Some(InstanceProto {
-        geometry,
-        name,
-        world,
-        translation: world.w_axis.truncate(),
-        track,
-        up,
-        visibility: super::super::visibility(object),
-    })
+    Ok(geometry)
 }
 
 fn emit_instance(
@@ -1379,6 +1171,7 @@ pub(super) fn instances(
         return Ok(());
     }
     let by_old: HashMap<u64, &Object> = objects.iter().map(|o| (o.old, o)).collect();
+    let mut protos = HashMap::new();
     for owner in objects {
         if owner.hide_render || owner.modifiers.is_empty() {
             continue;
@@ -1413,7 +1206,18 @@ pub(super) fn instances(
             let ren_as = part.int("ren_as");
             let kind = part.int("type");
             let scope = super::super::key(owner_key, b"psys", modifier.old);
-            let mut simulated = if kind == PART_EMITTER && ren_as != 0 && ren_as!=6 {
+            if kind == PART_EMITTER && ren_as == 6 {
+                let material = super::particle_points::material(scene, owner, part, key);
+                let start = warnings.len();
+                if let Err(error) = super::particles::paths::stage(file, dir, scene, owner, owner_key, material, system, part, warnings) {
+                    warnings.push(format!("{error:#}"));
+                }
+                for reason in &mut warnings[start..] {
+                    *reason = format!("Object '{}': particle path '{}': {reason}", owner.name, system.string("name"));
+                }
+                continue;
+            }
+            let mut simulated = if kind == PART_EMITTER && ren_as != 0 {
                 match super::particles::render_states(file, dir, owner, system, part, scene.frame as f32 + scene.subframe, warnings) {
                     Ok(data) => data,
                     Err(error) => {
@@ -1424,7 +1228,7 @@ pub(super) fn instances(
             } else { None };
             if kind == PART_EMITTER && matches!(ren_as,1|5) {
                 if let Some(states) = &simulated {
-                    super::particle_points::render(scene,owner,owner_key,scope,part,states,remaining,key)?;
+                    super::particle_points::render(file,scene,owner,owner_key,scope,part,states,remaining,key)?;
                 }
                 continue;
             }
@@ -1528,13 +1332,19 @@ pub(super) fn instances(
             if oblist.is_empty() {
                 continue;
             }
-            let mut protos: HashMap<u64, Option<InstanceProto>> = HashMap::new();
             for &old in &oblist {
                 protos
                     .entry(old)
-                    .or_insert_with(|| load_proto(file, scene, key, &by_old, old, remaining));
+                    .or_insert_with(|| match load_proto(file, scene, key, &by_old, old, remaining) {
+                        Ok(proto) => Some(proto),
+                        Err(error) => {
+                            warnings.push(format!("Object '{}': particle instance prototype '{}': {error:#}",
+                                owner.name, by_old.get(&old).map_or("", |o| o.name.as_str())));
+                            None
+                        }
+                    });
             }
-            if protos.values().all(Option::is_none) {
+            if oblist.iter().all(|old| protos.get(old).is_none_or(Option::is_none)) {
                 continue;
             }
             let Some(source) = file.mesh(owner.data).ok() else {
@@ -1562,7 +1372,7 @@ pub(super) fn instances(
                 .any(|m| {
                     m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM")
                 });
-            let mut rng = Rng::new_srandom(31415926u32.wrapping_add(system.int("seed") as u32));
+            let mut rng = Rng::from_random(31415926u32.wrapping_add(system.int("seed") as u32));
             let owner_emitted = dupli_order.entry(owner.old).or_default();
 
             if kind == PART_HAIR && (has_prior_mods || totchild > 0 || system.ptr("particles") == 0) {
@@ -1606,7 +1416,7 @@ pub(super) fn instances(
                     emitter.z_axis.truncate().to_array(),
                 ];
                 let mapping=super::particles::influences::Influences::new(part,&emit_mesh,Some(dir),warnings);
-                let sampler=|face,weights:&[f32;4],length|mapping.hair(&emit_mesh,emitter,face,weights,length);
+                let sampler=|face,corners,weights:&[f32;4],length|mapping.hair(&emit_mesh,emitter,face,corners,weights,length);
                 let sampler_opt:Option<ba_blend::hair::HairTexSampler<'_>>=mapping.has_hair().then_some(&sampler);
                 let Some(strands) = ba_blend::hair::particle_dupli_strands(
                     mv,
@@ -1617,7 +1427,7 @@ pub(super) fn instances(
                     use_simplify,
                     &obmat_rot,
                     sampler_opt,
-                    (system.int("flag") & PSYS_HAIR_DYNAMICS!=0).then(||ba_blend::hair::HairFrame {
+                    (system.int("flag") & (PSYS_HAIR_DYNAMICS | 2) != 0).then(||ba_blend::hair::HairFrame {
                         frame:scene.frame as f32+scene.subframe,
                         world_to_local:emitter.inverse().to_cols_array_2d(),
                     }),
@@ -1777,7 +1587,7 @@ pub(super) fn instances(
                 } else {
                     &source
                 };
-                distribution_faces(part, distribution, totpart, system.int("seed"))
+                particle_birth::roots(distribution, system, part, totpart)
             } else {
                 None
             };
@@ -1785,17 +1595,20 @@ pub(super) fn instances(
             let timestep = part.float("timetweak") * 0.04;
             for index in start..totpart {
                 let motion = simulated.as_ref().map(|states| (states[index].velocity,timestep));
-                let (pa, size) = if let Some(states) = &simulated {
+                let (pa, size, visible) = if let Some(states) = &simulated {
                     let p = states[index];
-                    if !p.alive.visible(part.int("flag")) || !p.size.is_finite() { continue; }
-                    (None,p.size)
+                    (None, p.size, p.alive.visible(part.int("flag")))
                 } else {
                     let pa = records.next().filter(|v| v.ty() == "ParticleData").context("invalid particle records")?;
-                    if pa.int("flag") & 1 != 0
-                        || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
-                        || !pa.float("size").is_finite() { continue; }
-                    (Some(pa),pa.float("size"))
+                    if pa.int("flag") & 1 != 0 { continue; }
+                    let visible = kind != PART_EMITTER || visible_state(pa.int("alive"), part.int("flag"));
+                    (Some(pa), pa.float("size"), visible)
                 };
+                // Blender selects the member before requesting the particle's
+                // state. A dead particle must not shift later random picks.
+                let picked = (!whole && ren_as == PART_DRAW_GR)
+                    .then(|| member_pick(draw, index, oblist.len(), &mut rng));
+                if !visible || !size.is_finite() { continue; }
                 let (pamat, path_scale) = if let Some(states) = &simulated {
                     let p = states[index];
                     (Mat4::from_rotation_translation(p.rotation,p.position),1.)
@@ -1805,7 +1618,7 @@ pub(super) fn instances(
                         &emitter_mesh,
                         part,
                         &emitter,
-                        faces.as_ref().and_then(|f| f.get(index).copied()),
+                        faces.as_ref().and_then(|f| f.get(index).map(|root| root.element)),
                         index,
                         system.int("seed"),
                     ) {
@@ -1845,8 +1658,7 @@ pub(super) fn instances(
                         emit_instance(scene,super::super::key(scope,b"PR",old),index as u64,proto,world,motion,owner_emitted)?;
                     }
                 } else {
-                    let pick = member_pick(draw, index, oblist.len(), &mut rng);
-                    let old = oblist[pick];
+                    let old = oblist[picked.unwrap_or(0)];
                     let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
                         continue;
                     };

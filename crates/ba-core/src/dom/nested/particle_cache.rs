@@ -112,8 +112,8 @@ impl NativeEngine {
                 Some(dir),
                 &mut warnings,
             );
-            let sample = |face, weights: &[f32; 4], length| {
-                mapping.hair(&mesh, world, face, weights, length)
+            let sample = |face, corners, weights: &[f32; 4], length| {
+                mapping.hair(&mesh, world, face, corners, weights, length)
             };
             let sampler: Option<ba_blend::hair::HairTexSampler<'_>> =
                 mapping.has_hair().then_some(&sample);
@@ -164,28 +164,29 @@ impl NativeEngine {
         let mut warnings = Vec::new();
         if let Some(cache) = crate::blend_bridge::particles::cache_storage(ps) {
             match from_cache(ps, part, cache, frame, (&object, dir)) {
-            Ok(rows) => {
-            let mut data = json_frame(&rows);
-            crate::blend_bridge::particles::paths::add_paths(
-                &mut data,
-                ps,
-                part,
-                Some(cache),
-                None,
-                &rows,
-                (&object, &mesh, frame, dir),
-                &mut warnings,
-            )
-            .map_err(err)?;
-            return Ok((
-                data,
-                warnings
-                    .into_iter()
-                    .map(|w| format!("Object '{}': {w}", object.name))
-                    .collect(),
-            ));
-            }
-            Err(error) => warnings.push(format!("particle cache playback unavailable ({error:#}); evaluating live")),
+                Ok(Some(rows)) => {
+                    let mut data = json_frame(&rows);
+                    crate::blend_bridge::particles::paths::add_paths(
+                        &mut data,
+                        ps,
+                        part,
+                        Some(cache),
+                        None,
+                        &rows,
+                        (&object, &mesh, frame, dir),
+                        &mut warnings,
+                    )
+                    .map_err(err)?;
+                    return Ok((
+                        data,
+                        warnings
+                            .into_iter()
+                            .map(|w| format!("Object '{}': {w}", object.name))
+                            .collect(),
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => warnings.push(format!("particle cache playback unavailable ({error:#}); evaluating live")),
             }
         }
         let mut sim = Simulation::new(file, dir, &object, ps, &mesh).map_err(err)?;

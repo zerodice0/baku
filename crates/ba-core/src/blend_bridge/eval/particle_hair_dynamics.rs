@@ -265,7 +265,7 @@ pub(crate) fn bake(
         .map_or_else(|| world(file, object.old), |f| f.world(file, object.old));
     let strands = particle_cloth_rest::rest_keys(first_mesh, system, part)
         .context("cloth hair root topology is not evaluated")?;
-    let roots = particle_cloth_rest::root_transforms(first_mesh, &strands)
+    let roots = particle_cloth_rest::root_transforms(first_mesh, &strands, part.int("from") == 0)
         .context("invalid cloth hair root topology")?;
     let points = strands.iter().map(|s| s.keys.len() + 1).sum::<usize>();
     ensure!(
@@ -423,7 +423,7 @@ pub(crate) fn bake(
                         modifier,
                         part.int("use_modifier_stack") != 0,
                     )?;
-                    particle_cloth_rest::root_transforms(&cage, &strands)
+                    particle_cloth_rest::root_transforms(&cage, &strands, part.int("from") == 0)
                         .context("cloth hair root topology changed")
                 })
                 .transpose()?;
