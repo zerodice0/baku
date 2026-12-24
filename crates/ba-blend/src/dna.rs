@@ -19,11 +19,11 @@ const POINTER_SIZE: usize = 8;
 #[derive(Debug, Clone)]
 pub struct Dna {
     names: Vec<String>,
-    bare_names: Vec<Range<usize>>,
     types: Vec<String>,
     type_sizes: Vec<usize>,
     structures: Vec<Structure>,
     by_name: HashMap<String, usize>,
+    fields_by_name: Vec<HashMap<String, usize>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,14 +177,27 @@ impl Dna {
             by_name.entry(structure.name.clone()).or_insert(index);
         }
 
-        let bare_names = names.iter().map(|name| bare_name_range(name)).collect();
+        let bare_names: Vec<_> = names.iter().map(|name| bare_name_range(name)).collect();
+        let fields_by_name = structures.iter().map(|structure| {
+            let mut index = HashMap::with_capacity(structure.fields.len());
+            for (i, member) in structure.fields.iter().enumerate() {
+                let full = &names[member.name];
+                let bare = &full[bare_names[member.name].clone()];
+                for name in [full.as_str(), bare] {
+                    if !index.contains_key(name) {
+                        index.insert(name.to_owned(), i);
+                    }
+                }
+            }
+            index
+        }).collect();
         Ok(Self {
             names,
-            bare_names,
             types,
             type_sizes,
             structures,
             by_name,
+            fields_by_name,
         })
     }
 
@@ -264,11 +277,9 @@ impl Dna {
             return None;
         }
         let structure = self.structure(sdna)?;
-        let field = |name| structure.fields.iter().find(|field| {
-            let full = &self.names[field.name];
-            full == name || &full[self.bare_names[field.name].clone()] == name
-        });
-        field(name).or_else(|| field(vse::member(&structure.name, name)?))
+        let index = &self.fields_by_name[sdna];
+        let field = index.get(name).or_else(|| index.get(vse::member(&structure.name, name)?))?;
+        structure.fields.get(*field)
     }
 
     /// Name of type index `ty`, or the empty string when out of range.
