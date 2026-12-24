@@ -1396,6 +1396,7 @@ pub(super) fn lower_frame_incremental(
     namespace: Id,
     document_id: Id,
     cached: &mut CachedLower,
+    geometry_cache: &super::GeometryCache,
 ) -> Result<Option<IncrementalFrameOutput>> {
     let Some(prev_snap) = cached.snapshot.as_ref().map(Arc::clone) else {
         return Ok(None);
@@ -1988,7 +1989,8 @@ pub(super) fn lower_frame_incremental(
                     let owner_object = &dyn_objects[owner_idx];
                     let worlds_ref = merged_worlds.get_or_insert_with(build_merged_worlds);
                     let nodes_context = eval::NodesContext::new(&dyn_objects, &skins, worlds_ref, &poses)
-                        .with_simzone_dir(dir);
+                        .with_simzone_dir(dir)
+                        .with_geometry_cache(Some(geometry_cache));
                     match eval::lower_in_with_cage_warnings(
                         blend,
                         mesh,

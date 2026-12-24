@@ -13,7 +13,7 @@ mod corner_uv;
 pub use corner_uv::remap_corners_uv;
 mod eval;
 pub(crate) use eval::particles;
-use eval::cache_geometry::{CacheInputCapture, ExternalCacheInputs};
+use eval::{cache_geometry::{CacheInputCapture, ExternalCacheInputs}, evaluated_geometry_cache::GeometryCache};
 pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
@@ -323,6 +323,7 @@ pub(crate) fn install_blend(
         None,
         false,
         false,
+        None,
         None,
     )?;
     let warnings = lowered.warnings;
@@ -710,7 +711,7 @@ fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
 }
 
 #[derive(Default)]
-pub struct EvalCache(std::sync::Mutex<EvalCacheInner>);
+pub struct EvalCache(std::sync::Mutex<EvalCacheInner>, GeometryCache);
 
 impl EvalCache {
     pub fn hits(&self) -> u64 {
@@ -2190,7 +2191,7 @@ pub(crate) fn path_dependent(blend: &Blend<'_>) -> bool {
 }
 
 fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
-    Ok(lower_impl(blend, document_id, namespace, dir, None, None, None, false, false, None)?.scene)
+    Ok(lower_impl(blend, document_id, namespace, dir, None, None, None, false, false, None, None)?.scene)
 }
 
 pub(crate) type VertexGroups = (Vec<String>, Vec<Vec<(u32, f32)>>);
@@ -2208,7 +2209,7 @@ pub(crate) fn lower_for_export(
     let mut weights = HashMap::new();
     let lowered = lower_impl(
         blend, document_id, namespace, dir, None, None, None, false, false,
-        Some((objects, &mut weights)),
+        Some((objects, &mut weights)), None,
     )?;
     Ok((lowered.scene, weights, lowered.warnings))
 }
@@ -2225,6 +2226,7 @@ fn lower_impl(
     preserve_materials: bool,
     collect_cache: bool,
     mut capture_groups: Option<GroupCapture<'_>>,
+    geometry_cache: Option<&GeometryCache>,
 ) -> Result<LoweredScene> {
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
@@ -2442,8 +2444,10 @@ fn lower_impl(
         let l = lower_light_with_context(blend, id, l_data, pose, &mut scene, dir, &mut warnings)?;
         scene.lights.insert(id, l);
     }
-    let nodes_context =
-        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes).with_simzone_dir(dir);
+    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
+        .with_cache_meshes(&cache_meshes)
+        .with_simzone_dir(dir)
+        .with_geometry_cache(geometry_cache);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;
@@ -2567,10 +2571,28 @@ fn lower_impl(
         .ids("ME")
         .map(|id| (id.old(), None))
         .chain(linked_meshes.into_iter().map(|mesh| (mesh.old, Some(mesh))));
-    // Speculate only on independent, local stacks on a cold lower. Keep a
-    // bounded window of decoded cages and commit in authored order so warning
-    // order, failure handling and the scene-wide budget are unchanged.
-    let parallel = reuse.is_none() && rayon::current_num_threads() > 1;
+    let is_local_subdivision = |owner: &Object| {
+        !owner.modifiers.is_empty() && owner.modifiers.iter().all(|m| m.kind == "SUBSURF")
+    };
+    // Prepare independent mesh bindings in a bounded window and commit in
+    // authored order so warning order and the scene-wide budget are unchanged.
+    let parallel = rayon::current_num_threads() > 1
+        && evaluated.values().any(|owner| is_local_subdivision(owner));
+    let input = |mesh_old, binding_id, slots: &[Id], owner| {
+        if collect_cache || reuse.is_some() {
+            mesh_input_hash(
+                blend, mesh_old, binding_id, slots, owner,
+                &object_index, &worlds, &skins, &poses, &material_fps,
+            )
+        } else {
+            (0, false)
+        }
+    };
+    let unchanged = |id: &Id, hash, sensitive: bool| {
+        reuse.filter(|_| !sensitive)
+            .and_then(|cached| cached.meshes.get(id))
+            .filter(|mesh| mesh.reusable && mesh.input_hash == hash)
+    };
     let batch_size = if parallel { 2 * rayon::current_num_threads() } else { 1 };
     let mut batch = Vec::new().into_iter();
     let sources = std::iter::from_fn(|| {
@@ -2588,17 +2610,18 @@ fn lower_impl(
             let Some((id, slots)) = users.first_key_value() else { return };
             let Some(&owner) = evaluated.get(id) else { return };
             if linked.is_some() || skins.contains_key(&owner.old)
-                || owner.modifiers.is_empty()
-                || !owner.modifiers.iter().all(|m| m.kind == "SUBSURF")
+                || !is_local_subdivision(owner)
                 || !blend.get(*old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
             {
                 return;
             }
-            *prepared = Some((|| {
+            let stamp = input(*old, *id, slots, Some(owner));
+            let work = unchanged(id, stamp.0, stamp.1).is_none().then(|| {
                 let mut mesh = blend.mesh(*old).with_context(|| format!("mesh {old}"))?;
                 let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
                     .with_simzone_dir(dir)
-                    .with_cache_meshes(&cache_meshes);
+                    .with_cache_meshes(&cache_meshes)
+                    .with_geometry_cache(geometry_cache);
                 let mut budget = usize::MAX;
                 let mut cage = None;
                 let mut warnings = Vec::new();
@@ -2607,7 +2630,8 @@ fn lower_impl(
                     &nodes, Some(&mut cage), &mut warnings,
                 );
                 Ok::<_, anyhow::Error>((mesh, result, cage, warnings, usize::MAX - budget))
-            })());
+            });
+            *prepared = Some((stamp, work));
         });
         batch = window.into_iter();
         batch.next()
@@ -2623,29 +2647,15 @@ fn lower_impl(
         };
         let mut pending = Vec::new();
         for (id, slots) in users {
+            let slots: Vec<Id> = slots;
             let binding_id = id;
             let owner = evaluated.get(&binding_id).copied();
-            let (input_hash, frame_sensitive) = if collect_cache || reuse.is_some() {
-                mesh_input_hash(
-                    blend,
-                    mesh_old,
-                    binding_id,
-                    &slots,
-                    owner,
-                    &object_index,
-                    &worlds,
-                    &skins,
-                    &poses,
-                    &material_fps,
-                )
-            } else {
-                (0, false)
-            };
+            let (input_hash, frame_sensitive) = prepared.as_ref().map_or_else(
+                || input(mesh_old, binding_id, &slots, owner),
+                |(stamp, _)| *stamp,
+            );
             if let Some(cached) = reuse
-                && !frame_sensitive
-                && let Some(cached_mesh) = cached.meshes.get(&binding_id)
-                && cached_mesh.reusable
-                && cached_mesh.input_hash == input_hash
+                && let Some(cached_mesh) = unchanged(&binding_id, input_hash, frame_sensitive)
             {
                 if let Some(owner) = owner
                     && vertex_parents.contains(&owner.old)
@@ -2676,7 +2686,7 @@ fn lower_impl(
         if pending.is_empty() {
             continue;
         }
-        let (mut mesh, mut prepared) = if let Some(work) = prepared {
+        let (mut mesh, mut prepared) = if let Some((_, Some(work))) = prepared {
             let (mesh, result, cage, warnings, cost) = work?;
             (mesh, Some((result, cage, warnings, cost)))
         } else {
@@ -3091,7 +3101,7 @@ fn lower_cached_snapshot(
     authored_rev: Option<u64>,
 ) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
     let Some(cache) = cache else {
-        let lowered = lower_impl(blend, document_id, namespace, dir, source_stem, None, None, false, false, None)?;
+        let lowered = lower_impl(blend, document_id, namespace, dir, source_stem, None, None, false, false, None, None)?;
         return Ok((
             Arc::new(lowered.scene.build()?),
             lowered.warnings,
@@ -3127,7 +3137,7 @@ fn lower_cached_snapshot(
         }
         let external_cache_inputs = CacheInputCapture::begin(true);
         if let Some((snap, warnings, polygons)) =
-            eval_plan::lower_frame_incremental(blend, dir, namespace, document_id, cached)?
+            eval_plan::lower_frame_incremental(blend, dir, namespace, document_id, cached, &cache.1)?
         {
             if !same_frame {
                 cached.external_cache_inputs = external_cache_inputs.finish();
@@ -3193,9 +3203,10 @@ fn lower_cached_snapshot(
                     false,
                     true,
                     None,
+                    Some(&cache.1),
                 )?
             }
-            _ => lower_impl(blend, document_id, namespace, dir, source_stem, None, None, false, true, None)?,
+            _ => lower_impl(blend, document_id, namespace, dir, source_stem, None, None, false, true, None, Some(&cache.1))?,
         };
         drop(previous);
         guard.last = None;
@@ -3332,6 +3343,7 @@ fn lower_cached_snapshot(
             preserve_materials,
             true,
             None,
+            Some(&cache.1),
         )
     };
     let mut lowered = match result {
@@ -4025,11 +4037,11 @@ impl PolygonFrame {
     }
 
     pub(crate) fn mesh(
-        &self, object: u64, warnings: &mut Vec<String>, slots: Option<&mut Vec<u64>>,
+        &self, object: u64, warnings: &mut Vec<String>, slots: Option<&mut Vec<u64>>, cache: &EvalCache,
     ) -> Option<Arc<ba_blend::mesh::Mesh>> {
         warnings.extend_from_slice(&self.warnings);
         let owner = &self.inputs.objects[*self.by_old.get(&object)?];
-        self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, Some(self.namespace))
+        self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, Some((self.namespace, &cache.1)))
     }
 }
 
@@ -4081,7 +4093,7 @@ impl PolygonInputs {
     #[allow(clippy::too_many_arguments)]
     fn mesh(
         &self, blend: &Blend<'_>, dir: &Path, owner: &Object, warnings: &mut Vec<String>,
-        shapes: bool, output_slots: Option<&mut Vec<u64>>, namespace: Option<Id>,
+        shapes: bool, output_slots: Option<&mut Vec<u64>>, cache: Option<(Id, &GeometryCache)>,
     ) -> Option<Arc<ba_blend::mesh::Mesh>> {
         let rigs::Sample { skins, poses, cache_meshes, .. } = &self.rigs;
         if owner.ty != ObjectType::Mesh || owner.data == 0 {
@@ -4095,7 +4107,7 @@ impl PolygonInputs {
         // Use scene slot IDs so that RNA can borrow the exact viewport cage
         // already evaluated by lowering. Slots never affect polygon topology
         // beyond their count, but do affect the companion render mesh.
-        let slot_id = |old| namespace.map_or([0; 16], |ns| key(ns, b"MA", old));
+        let slot_id = |old| cache.map_or([0; 16], |(namespace, _)| key(namespace, b"MA", old));
         let slots: Vec<Id> = if owner.material_slots.is_empty() {
             vec![slot_id(0)]
         } else {
@@ -4103,8 +4115,9 @@ impl PolygonInputs {
         };
         let mut remaining = 64_000_000usize;
         if has_active && skin.is_none()
+            && let Some((_, cache)) = cache
             && let Some(key) = eval::evaluated_geometry_cache::key(blend, None, owner, &slots)
-            && let Some((_, cage)) = eval::evaluated_geometry_cache::get(key, &mut remaining)
+            && let Some((_, cage)) = cache.get(key, &mut remaining)
         {
             if let Some(output) = output_slots {
                 output.extend(owner.material_slots.iter().map(|slot| slot.material));
@@ -4132,7 +4145,8 @@ impl PolygonInputs {
         }
         let nodes = eval::NodesContext::new(&self.objects, skins, &self.worlds, poses)
             .with_simzone_dir(dir)
-            .with_cache_meshes(cache_meshes);
+            .with_cache_meshes(cache_meshes)
+            .with_geometry_cache(cache.map(|(_, cache)| cache));
         let mut cage = None;
         if let Err(error) = eval::lower_in_with_cage_warnings(
             blend, &mut mesh, owner, &slots, skin, &mut remaining, &nodes, Some(&mut cage), warnings,

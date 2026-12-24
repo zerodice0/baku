@@ -1642,6 +1642,8 @@ pub(crate) struct NodesContext<'a> {
     pub poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
     pub cache_meshes:
         Option<&'a HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>>,
+    pub(in crate::blend_bridge) geometry_cache:
+        Option<&'a crate::blend_bridge::eval::evaluated_geometry_cache::GeometryCache>,
     pub(super) simzone_dir: Option<&'a std::path::Path>,
     pub active: RefCell<Vec<u64>>,
     pub(super) target_cache: std::cell::RefCell<
@@ -1662,10 +1664,19 @@ impl<'a> NodesContext<'a> {
             worlds,
             poses,
             cache_meshes: None,
+            geometry_cache: None,
             simzone_dir: None,
             active: Default::default(),
             target_cache: Default::default(),
         }
+    }
+
+    pub(in crate::blend_bridge) fn with_geometry_cache(
+        mut self,
+        cache: Option<&'a crate::blend_bridge::eval::evaluated_geometry_cache::GeometryCache>,
+    ) -> Self {
+        self.geometry_cache = cache;
+        self
     }
 
     pub(in crate::blend_bridge) fn with_simzone_dir(mut self, dir: &'a std::path::Path) -> Self {

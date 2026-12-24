@@ -1144,13 +1144,11 @@ pub(super) fn lower_in_with_cage_warnings(
 ) -> Result<std::sync::Arc<RenderMesh>> {
     use std::sync::Arc;
     if let Some(cage_out) = evaluated_cage {
-        let key = if skin.is_none() {
-            evaluated_geometry_cache::key(file, Some(mesh), object, slots)
-        } else {
-            None
-        };
-        if let Some(key) = key
-            && let Some(hit) = evaluated_geometry_cache::get(key, remaining)
+        let cache_key = nodes.geometry_cache.filter(|_| skin.is_none()).and_then(|cache| {
+            evaluated_geometry_cache::key(file, Some(mesh), object, slots).map(|key| (cache, key))
+        });
+        if let Some((cache, key)) = cache_key
+            && let Some(hit) = cache.get(key, remaining)
         {
             *cage_out = Some(hit.1);
             return Ok(hit.0);
@@ -1162,11 +1160,11 @@ pub(super) fn lower_in_with_cage_warnings(
             file, mesh, object, slots, skin, remaining, nodes, Some(&mut cage), warnings, true,
         )?);
         *cage_out = cage.map(Arc::new);
-        if let Some(key) = key
+        if let Some((cache, key)) = cache_key
             && let Some(cage) = cage_out
             && warnings.len() == initial_warnings
         {
-            evaluated_geometry_cache::insert(key, &result, cage, initial_budget - *remaining);
+            cache.insert(key, &result, cage, initial_budget - *remaining);
         }
         return Ok(result);
     }

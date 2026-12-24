@@ -6,7 +6,7 @@ use ba_scene_graph::Id;
 use std::{
     collections::HashMap,
     mem::{size_of, size_of_val},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Mutex},
 };
 
 fn local_kind(kind: &str) -> bool {
@@ -127,18 +127,47 @@ impl Cache {
     }
 }
 
-// Scene lowering can run on Rayon workers. Keep a single memory budget
-// and allow the script thread to borrow cages those workers evaluated.
-static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+// The document owns the budget. Rayon workers and its script thread share
+// entries, but a closed document does not pin cages until global eviction.
+#[derive(Default)]
+pub(in crate::blend_bridge) struct GeometryCache(Mutex<Cache>);
 
-pub(in crate::blend_bridge) fn get(key: Key, remaining: &mut usize) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let Cache { entries, clock, .. } = &mut *cache;
-    let entry = entries.get_mut(&key)?;
-    *remaining = remaining.checked_sub(entry.cost)?;
-    *clock += 1;
-    entry.used = *clock;
-    Some((Arc::clone(&entry.render), Arc::clone(&entry.cage)))
+impl GeometryCache {
+    pub(in crate::blend_bridge) fn get(
+        &self, key: Key, remaining: &mut usize,
+    ) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Cache { entries, clock, .. } = &mut *cache;
+        let entry = entries.get_mut(&key)?;
+        *remaining = remaining.checked_sub(entry.cost)?;
+        *clock += 1;
+        entry.used = *clock;
+        Some((Arc::clone(&entry.render), Arc::clone(&entry.cage)))
+    }
+
+    pub(super) fn insert(&self, key: Key, render: &Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
+        const MAX_BYTES: usize = 512 * 1024 * 1024;
+        let bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
+            + render_bytes(render) + cage_bytes(cage);
+        if bytes > MAX_BYTES {
+            return;
+        }
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = cache.entries.remove(&key) {
+            cache.bytes -= old.bytes;
+        }
+        cache.make_room(bytes, MAX_BYTES);
+        cache.bytes += bytes;
+        cache.clock += 1;
+        let used = cache.clock;
+        cache.entries.insert(key, Entry {
+            cost,
+            bytes,
+            used,
+            render: Arc::clone(render),
+            cage: Arc::clone(cage),
+        });
+    }
 }
 
 fn allocation<T>(items: &Vec<T>) -> usize { items.capacity() * size_of::<T>() }
@@ -169,30 +198,6 @@ fn cage_bytes(mesh: &Mesh) -> usize {
         + allocation(&mesh.colors) + mesh.colors.iter().map(|c| c.name.capacity() + allocation(&c.values)).sum::<usize>()
 }
 
-pub(super) fn insert(key: Key, render: &Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
-    const MAX_BYTES: usize = 512 * 1024 * 1024;
-    let bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
-        + render_bytes(render) + cage_bytes(cage);
-    if bytes > MAX_BYTES {
-        return;
-    }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = cache.entries.remove(&key) {
-        cache.bytes -= old.bytes;
-    }
-    cache.make_room(bytes, MAX_BYTES);
-    cache.bytes += bytes;
-    cache.clock += 1;
-    let used = cache.clock;
-    cache.entries.insert(key, Entry {
-        cost,
-        bytes,
-        used,
-        render: Arc::clone(render),
-        cage: Arc::clone(cage),
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +224,9 @@ mod tests {
         let skins = HashMap::new();
         let worlds = HashMap::new();
         let poses = HashMap::new();
-        let nodes = super::super::NodesContext::new(&objects, &skins, &worlds, &poses);
+        let cache = GeometryCache::default();
+        let nodes = super::super::NodesContext::new(&objects, &skins, &worlds, &poses)
+            .with_geometry_cache(Some(&cache));
         let slots = [[0; 16]];
         let mut keys = Vec::new();
         let mut remaining = 64_000_000;
@@ -234,7 +241,7 @@ mod tests {
         }
         assert_eq!(keys.iter().map(|(key, _, _)| *key).collect::<HashSet<_>>().len(),400);
         for (key, render, cage) in &keys {
-            let (cached_render, cached_cage) = get(*key, &mut remaining).expect("unchanged object hits cache");
+            let (cached_render, cached_cage) = cache.get(*key, &mut remaining).expect("unchanged object hits cache");
             assert!(Arc::ptr_eq(render, &cached_render));
             assert!(Arc::ptr_eq(cage, &cached_cage));
         }
@@ -245,7 +252,7 @@ mod tests {
         let mut unchanged = 0;
         for object in file.objects().filter(|o| o.name.starts_with("Subdivided ")) {
             let key = key(file, None, &object, &slots).expect("local, unshaped geometry key");
-            let cached = get(key, &mut remaining);
+            let cached = cache.get(key, &mut remaining);
             if object.old == modified.old() {
                 assert!(cached.is_none(), "changed modifier must be evaluated");
             } else {

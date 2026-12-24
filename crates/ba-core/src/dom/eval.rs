@@ -275,7 +275,7 @@ impl NativeEngine {
                     }
                 };
                 let mut ids = Vec::new();
-                let mesh = frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids));
+                let mesh = frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids), &self.doc.eval_cache);
                 if let Some(slots) = slots {
                     slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
                 }
