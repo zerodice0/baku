@@ -1829,6 +1829,44 @@ mod tests {
     }
 
     #[test]
+    fn explicit_depsgraph_updates_reread_external_ies_files() -> Result<()> {
+        use crate::dom::Kind;
+
+        let folder = tempfile::tempdir()?;
+        let profile = folder.path().join("external.ies");
+        std::fs::write(&profile, b"IES profile A")?;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes_at(&bytes, folder.path().join("scene.blend"), false)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let material = engine.create(Kind::Material, "External")?;
+        engine.append_material(cube, material)?;
+        let tree = engine.node_tree(material)?.unwrap();
+        let bsdf = engine.nodes(tree)?.into_iter().find(|&node|
+            engine.value(node).is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
+        ).unwrap();
+        let node = engine.create_node(tree, "ShaderNodeTexIES", "External IES")?;
+        engine.set_json(node, "mode", serde_json::json!("EXTERNAL"))?;
+        engine.set_json(node, "filepath", serde_json::json!("//external.ies"))?;
+        let factor = engine.find_socket(node, "Factor")?;
+        let roughness = engine.find_socket(bsdf, "Roughness")?;
+        engine.create_link(tree, node, factor, bsdf, roughness)?;
+
+        let contains_profile = |engine: &NativeEngine, encoded: &[u8]| {
+            engine.snapshot().slabs().any(|slab| slab.bytes() == encoded)
+        };
+        engine.depsgraph_update()?;
+        assert!(contains_profile(&engine, b"BAIES001IES profile A"));
+        std::fs::write(&profile, b"IES profile B")?;
+        engine.depsgraph_update()?;
+        assert!(contains_profile(&engine, b"BAIES001IES profile B"));
+        std::fs::write(&profile, b"IES profile C")?;
+        engine.set_vec(cube, "location", &[1.0, 0.0, 0.0])?;
+        engine.depsgraph_update()?;
+        assert!(contains_profile(&engine, b"BAIES001IES profile C"));
+        Ok(())
+    }
+
+    #[test]
     fn sampled_driver_updates_graph_without_baking_channels() -> Result<()> {
         let mut engine = NativeEngine::from_bytes(
             &ResetSpec {
