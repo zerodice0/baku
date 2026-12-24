@@ -317,6 +317,7 @@ impl DependencyPlan {
         objects: &[Object],
         worlds: &HashMap<u64, Mat4>,
         scene: &Scene,
+        authored_materials: &[ba_blend::material::Material],
         membership: Option<HashSet<u64>>,
         namespace: Id,
     ) -> Self {
@@ -562,7 +563,7 @@ impl DependencyPlan {
         let mut dyn_mat_meta = HashMap::<u64, (Vec<u64>, bool)>::new();
         let mut dyn_mat_tex_targets = Vec::<u64>::new();
         let mut tex_coord_obs = Vec::new();
-        for ma in blend.materials() {
+        for ma in authored_materials {
             let mut is_dyn = has_image_sequences;
             let mut has_dyn_groups = false;
             if let Some(raw) = blend.get(ma.old) {
@@ -695,7 +696,8 @@ impl DependencyPlan {
         let mut mat_staged_generic_names: HashMap<u64, BTreeSet<String>> = HashMap::new();
         let mut mat_active_uv_labels: HashMap<u64, BTreeSet<String>> = HashMap::new();
         let mut dyn_unsupported_staged_attrs = false;
-        for &ma_old in &dyn_materials {
+        for authored in authored_materials.iter().filter(|ma| dyn_materials.contains(&ma.old)) {
+            let ma_old = authored.old;
             let mid = key(namespace, b"MA", ma_old);
             let Some(graph) = scene.materials.get(&mid) else {
                 continue;
@@ -720,32 +722,29 @@ impl DependencyPlan {
             }
             // Also detect if any ShaderNodeUVMap on this dynamic material was promoted
             // to active UV (no longer carries `.cycles.uv.<name>` in the base scene).
-            if let Some(raw_ma) = blend.get(ma_old) {
-                let authored_ma = ba_blend::material::Material::from_value(raw_ma);
-                if let Some(tree) = authored_ma.node_tree() {
-                    let mut uv_labels = BTreeSet::new();
-                    for node in tree.nodes_of("ShaderNodeUVMap") {
-                        if node.custom1 == 0
-                            && let Some(raw_node) = blend.get(node.old)
-                            && let Some(storage) = raw_node.follow("storage")
-                        {
-                            let uv_name = storage.string("uv_map");
-                            if !uv_name.is_empty() {
-                                let label = format!(".cycles.uv.{uv_name}");
-                                let still_present = graph.nodes.values().any(|n| {
-                                    n.params
-                                        .get("attribute")
-                                        .is_some_and(|v| matches!(v, graph::shader::Value::Str(s) if s == &label))
-                                });
-                                if !still_present {
-                                    uv_labels.insert(label);
-                                }
+            if let Some(tree) = authored.node_tree() {
+                let mut uv_labels = BTreeSet::new();
+                for node in tree.nodes_of("ShaderNodeUVMap") {
+                    if node.custom1 == 0
+                        && let Some(raw_node) = blend.get(node.old)
+                        && let Some(storage) = raw_node.follow("storage")
+                    {
+                        let uv_name = storage.string("uv_map");
+                        if !uv_name.is_empty() {
+                            let label = format!(".cycles.uv.{uv_name}");
+                            let still_present = graph.nodes.values().any(|n| {
+                                n.params
+                                    .get("attribute")
+                                    .is_some_and(|v| matches!(v, graph::shader::Value::Str(s) if s == &label))
+                            });
+                            if !still_present {
+                                uv_labels.insert(label);
                             }
                         }
                     }
-                    if !uv_labels.is_empty() {
-                        mat_active_uv_labels.insert(ma_old, uv_labels);
-                    }
+                }
+                if !uv_labels.is_empty() {
+                    mat_active_uv_labels.insert(ma_old, uv_labels);
                 }
             }
         }

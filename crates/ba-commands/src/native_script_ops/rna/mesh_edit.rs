@@ -4,7 +4,7 @@ use super::*;
 use ba_core::dom::{
     MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, mesh::MeshGeometry,
 };
-use psychoscript::TypedArray;
+use psychoscript::{HostFunction, TypedArray};
 use super::super::bulk::{f32_array, i32_array};
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
@@ -790,7 +790,7 @@ fn mesh_new_from_object(args: Vec<HostValue>) -> Host {
         let mut warnings = Vec::new();
         let mut materials = Vec::new();
         let mesh = run.engine
-            .object_polygon_mesh_in(object, evaluated, &mut warnings, Some(&mut materials), Some(&mut run.polygon_reads))?
+            .object_polygon_mesh_in(object, evaluated, &mut warnings, Some(&mut materials))?
             .ok_or_else(|| ShimError::value("Object has no mesh geometry"))?
             .mesh;
         let object_name = run.engine.value(object)?.id_name().to_owned();
@@ -824,6 +824,45 @@ fn snapshot_attribute(name: &str, ty: &str, domain: &str, values: HostValue) -> 
     HostValue::array([name.into(), ty.into(), domain.into(), values])
 }
 
+fn snapshot_attributes(
+    document: &ba_blend::Blend<'_>,
+    mesh: &ba_blend::mesh::Mesh,
+    authored: bool,
+) -> Rna<HostValue> {
+    use ba_blend::mesh::{AttributeValues, MeshDomain};
+    let mut attrs = Vec::new();
+    if authored {
+        for attr in document.generic_attributes(mesh)?.0 {
+            if matches!(
+                attr.name.as_str(),
+                "sharp_edge" | "sharp_face" | "material_index" | "custom_normal"
+            ) {
+                continue;
+            }
+            let (ty, values) = match attr.values {
+                AttributeValues::Bool(v) => ("BOOLEAN", snapshot_flags(&v)),
+                AttributeValues::Int(v) => ("INT", i32_array(&v)),
+                AttributeValues::Float(v) => ("FLOAT", f32_array(&v)),
+                AttributeValues::Vector(v) => ("FLOAT_VECTOR", f32_array(v.as_flattened())),
+            };
+            attrs.push(snapshot_attribute(&attr.name, ty, attr.domain.as_str(), values));
+        }
+    }
+    for a in &mesh.float2_attributes {
+        if a.domain != MeshDomain::Corner {
+            attrs.push(snapshot_attribute(
+                &a.name, "FLOAT2", a.domain.as_str(), f32_array(a.values.as_flattened()),
+            ));
+        }
+    }
+    for a in &mesh.colors {
+        attrs.push(snapshot_attribute(
+            &a.name, "FLOAT_COLOR", a.domain.as_str(), f32_array(a.values.as_flattened()),
+        ));
+    }
+    Ok(HostValue::array(attrs))
+}
+
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     step("Object.to_mesh", |run| {
         let object = run.refs.record(number(&args, 0)?)?;
@@ -835,7 +874,6 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             evaluated,
             &mut warnings,
             Some(&mut slots),
-            Some(&mut run.polygon_reads),
         )?;
         mesh_warnings(run, warnings);
         let Some(read) = mesh else {
@@ -844,9 +882,6 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let mesh = &*read.mesh;
         let materials = HostValue::array(slots.into_iter().map(|slot| {
             slot.map_or(HostValue::Null, |mat| HostValue::Number(run.refs.intern(RnaRef::Record(mat))))
-        }));
-        let uvs = HostValue::array(mesh.uv_maps.iter().map(|a| {
-            HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
         }));
         let value = run.engine.value(object)?;
         let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
@@ -857,103 +892,86 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 && original.face_offsets == mesh.face_offsets
                 && original.positions.len() == mesh.positions.len()
             {
-                Some(original.positions.as_slice())
+                true
             } else {
                 let warning = format!(
                     "Object '{}': evaluation cannot yet propagate rest_position through topology-changing modifiers",
                     run.engine.value(object)?.id_name()
                 );
                 mesh_warnings(run, vec![warning]);
-                None
+                false
             }
         } else {
-            None
+            false
         };
-        let document = run.engine.document();
-        let same_source = original_rest.as_ref().filter(|original| original.old == mesh.old);
-        // A topology-changing stack usually changes the vertex count. Check
-        // the ID before decoding the authored buffers just to discard them.
-        let original_topology = if !read.authored && same_source.is_none() {
-            document.get(mesh.old).filter(|raw| {
-                raw.field("verts_num").or_else(|| raw.field("totvert"))
-                    .is_none_or(|count| usize::try_from(count.int("")).ok() == Some(mesh.positions.len()))
-            }).and_then(|_| document.mesh(mesh.old).ok())
-        } else {
-            None
-        };
-        let authored = if read.authored {
-            Some(mesh)
-        } else {
-            same_source.or(original_topology.as_ref()).filter(|source| {
-                source.positions.len() == mesh.positions.len()
-                    && source.edges == mesh.edges
-                    && source.corner_verts == mesh.corner_verts
-                    && source.face_offsets == mesh.face_offsets
-            })
-        };
-        let mut attrs = Vec::new();
-        if let Some(authoring_mesh) = authored {
-            use ba_blend::mesh::AttributeValues;
-            for attr in document.generic_attributes(authoring_mesh)?.0 {
-                if matches!(
-                    attr.name.as_str(),
-                    "sharp_edge" | "sharp_face" | "material_index" | "custom_normal"
-                ) {
-                    continue;
-                }
-                let (ty, values) = match attr.values {
-                    AttributeValues::Bool(v) => ("BOOLEAN", snapshot_flags(&v)),
-                    AttributeValues::Int(v) => ("INT", i32_array(&v)),
-                    AttributeValues::Float(v) => ("FLOAT", f32_array(&v)),
-                    AttributeValues::Vector(v) => ("FLOAT_VECTOR", f32_array(v.as_flattened())),
-                };
-                attrs.push(snapshot_attribute(&attr.name, ty, attr.domain.as_str(), values));
-            }
-        }
-        for a in &mesh.float2_attributes {
-            if a.domain != ba_blend::mesh::MeshDomain::Corner {
-                attrs.push(snapshot_attribute(
-                    &a.name, "FLOAT2", a.domain.as_str(), f32_array(a.values.as_flattened()),
-                ));
-            }
-        }
-        for a in &mesh.colors {
-            attrs.push(snapshot_attribute(
-                &a.name, "FLOAT_COLOR", a.domain.as_str(), f32_array(a.values.as_flattened()),
-            ));
-        }
-        let active_uv = authored
-            .and_then(|m| document.get(m.old))
-            .map(|m| m.string("active_uv_map_attribute"))
-            .filter(|n| !n.is_empty());
-        let custom_normals = mesh
-            .custom_normals
-            .as_ref()
-            .map(|_| ba_core::dom::api_mesh_normals(mesh, "CORNER"))
-            .transpose()?;
         let name: &str = if mesh.name.is_empty() {
             run.engine.value(object)?.id_name()
         } else {
             &mesh.name
         };
+        let name = HostValue::from(name);
+        let lengths = HostValue::array([
+            mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len(), mesh.corner_verts.len(),
+        ].map(|n| HostValue::Number(n as f64)));
+        // Capture the authored stream as well as the evaluated cage, so a
+        // later column read never uses bytes from a subsequent document edit.
+        let document = run.engine.document_arc();
+        let authored = read.authored;
+        let mesh = read.mesh;
+        let matches_authored = std::sync::OnceLock::new();
+        let column = HostFunction::new(move |args, _| -> Host {
+            let Some(HostValue::String(key)) = args.first() else { return Ok(HostValue::Undefined) };
+            let authored = || authored || *matches_authored.get_or_init(|| {
+                let matches = |source: &ba_blend::mesh::Mesh| {
+                    source.positions.len() == mesh.positions.len()
+                        && source.edges == mesh.edges
+                        && source.corner_verts == mesh.corner_verts
+                        && source.face_offsets == mesh.face_offsets
+                };
+                if let Some(source) = original_rest.as_ref().filter(|m| m.old == mesh.old) {
+                    return matches(source);
+                }
+                document.get(mesh.old).is_some_and(|raw| {
+                    raw.field("verts_num").or_else(|| raw.field("totvert"))
+                        .is_none_or(|count| usize::try_from(count.int("")).ok() == Some(mesh.positions.len()))
+                }) && document.mesh(mesh.old).is_ok_and(|source| matches(&source))
+            });
+            Ok(match key.to_string_lossy().as_ref() {
+                "positions" => f32_array(mesh.positions.as_flattened()),
+                "edges" => i32_array(mesh.edges.as_flattened()),
+                "offsets" => i32_array(&mesh.face_offsets),
+                "corners" => i32_array(&mesh.corner_verts),
+                "cornerEdges" => i32_array(&mesh.corner_edges),
+                "normals" => f32_array(mesh.normals.as_flattened()),
+                "materialIndices" => i32_array(&mesh.material_indices),
+                "sharpFaces" => snapshot_flags(&mesh.sharp_face),
+                "sharpEdges" => snapshot_flags(&mesh.sharp_edge),
+                "uvs" => HostValue::array(mesh.uv_maps.iter().map(|a| {
+                    HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
+                })),
+                "customNormals" if mesh.custom_normals.is_some() => {
+                    let normals = ba_core::dom::api_mesh_normals(&mesh, "CORNER").map_err(|e| thrown(&e))?;
+                    f32_array(normals.as_flattened())
+                }
+                "customNormals" => HostValue::Null,
+                "restPosition" if rest_position => {
+                    f32_array(original_rest.as_ref().unwrap_or(&mesh).positions.as_flattened())
+                }
+                "restPosition" => HostValue::Null,
+                "attrs" => snapshot_attributes(&document, &mesh, authored()).map_err(|e| thrown(&e))?,
+                "activeUV" => authored().then(|| document.get(mesh.old)).flatten()
+                    .map(|m| m.string("active_uv_map_attribute"))
+                    .filter(|name| !name.is_empty())
+                    .map_or(HostValue::Null, HostValue::from),
+                "weights" => HostValue::from_json(&json!(mesh.weights)),
+                _ => HostValue::Undefined,
+            })
+        });
         Ok(HostValue::object([
-            ("name", name.into()),
-            ("positions", f32_array(mesh.positions.as_flattened())),
-            ("edges", i32_array(mesh.edges.as_flattened())),
-            ("offsets", i32_array(&mesh.face_offsets)),
-            ("corners", i32_array(&mesh.corner_verts)),
-            ("cornerEdges", i32_array(&mesh.corner_edges)),
-            ("normals", f32_array(mesh.normals.as_flattened())),
-            ("materialIndices", i32_array(&mesh.material_indices)),
-            ("sharpFaces", snapshot_flags(&mesh.sharp_face)),
-            ("sharpEdges", snapshot_flags(&mesh.sharp_edge)),
+            ("name", name),
             ("materials", materials),
-            ("uvs", uvs),
-            ("customNormals", custom_normals.map_or(HostValue::Null, |normals| f32_array(normals.as_flattened()))),
-            ("restPosition", rest_position.map_or(HostValue::Null, |rest| f32_array(rest.as_flattened()))),
-            ("weights", HostValue::from_json(&json!(mesh.weights))),
-            ("attrs", HostValue::array(attrs)),
-            ("activeUV", active_uv.map_or(HostValue::Null, HostValue::from)),
+            ("lengths", lengths),
+            ("column", HostValue::Function(column)),
         ]))
     })
 }

@@ -3954,7 +3954,6 @@ fn stage_glb(
     }
     let mut line_notes = HashMap::new();
     if params.mesh_edges {
-        let mut polygon_reads = ba_core::dom::eval::PolygonReadCache::default();
         for (&id, entity) in &scene.entities {
             if entity.visibility == 0 && entity.flags & 1 == 0 {
                 continue;
@@ -3962,7 +3961,7 @@ fn stage_glb(
             let name = name_of(entity.name);
             let Some(object) = objects.get(&name) else { continue };
             let Some(read) = engine.object_polygon_mesh_in(
-                object, apply_modifiers, warnings, None, Some(&mut polygon_reads),
+                object, apply_modifiers, warnings, None,
             )? else { continue };
             let mesh = read.mesh;
             let mut used = vec![false; mesh.edges.len()];

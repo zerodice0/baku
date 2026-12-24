@@ -417,6 +417,28 @@ impl From<&Block> for BlockMeta {
     }
 }
 
+/// Shared immutable block bytes. A copied DATA block can retain a range of
+/// its source file without retaining the source ID or its relocation address.
+#[derive(Clone)]
+pub struct BlockPayload {
+    bytes: Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl From<Vec<u8>> for BlockPayload {
+    fn from(bytes: Vec<u8>) -> Self {
+        let range = 0..bytes.len();
+        Self { bytes: Arc::new(bytes), range }
+    }
+}
+
+impl std::ops::Deref for BlockPayload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.range.clone()]
+    }
+}
+
 /// One newly added block in a [`BlockDelta`].
 pub struct AddedBlockSpec {
     /// Owning ID address for `DATA` blocks, or `None` for top-level ID blocks.
@@ -425,7 +447,7 @@ pub struct AddedBlockSpec {
     pub old: u64,
     pub sdna: usize,
     pub count: usize,
-    pub payload: Vec<u8>,
+    pub payload: BlockPayload,
 }
 
 /// Incremental structural and payload edit applied to a [`Blend`] in O(|delta|)
@@ -442,6 +464,10 @@ pub struct BlockDelta {
     pub changed_ids: Vec<(u64, Vec<u8>)>,
     /// Same-length payload replacements for surviving DATA blocks: `(owner_old, data_old, payload)`.
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
+    /// Mesh IDs created by copying an existing local, shape-key-free mesh.
+    pub mesh_copies: Vec<(u64, u64)>,
+    /// Newly authored materials with the canonical default shader tree.
+    pub default_materials: Vec<u64>,
 }
 
 impl BlockDelta {
@@ -499,14 +525,14 @@ struct AddedBlock {
     owner_old: u64,
     /// Shared payload so copy-on-write cloning of the overlay never copies
     /// mesh or packed-texture bytes.
-    payload: Arc<[u8]>,
+    payload: BlockPayload,
 }
 
 /// Copy-on-write delta layer over an immutable base `.blend` buffer and layout.
 #[derive(Clone, Default)]
 struct BlockOverlay {
     /// Same-length payload overrides for base blocks, keyed by base `block.start`.
-    base_overrides: CowMap<usize, Arc<[u8]>>,
+    base_overrides: CowMap<usize, BlockPayload>,
     /// Deleted base ID block addresses.
     deleted_ids: CowSet<u64>,
     /// Deleted base DATA blocks as `(owner_old, data_old)`.
@@ -550,6 +576,8 @@ pub struct Blend<'a> {
     overlay: Option<Arc<BlockOverlay>>,
     base_revision: u64,
     id_revisions: CowMap<u64, u64>,
+    mesh_origins: CowMap<u64, (u64, u64)>,
+    default_materials: CowSet<u64>,
     materialized_layout: OnceLock<MaterializedLayout>,
     materialized_bytes: OnceLock<Vec<u8>>,
     layout: Arc<BlockLayout>,
@@ -586,6 +614,8 @@ impl<'a> Blend<'a> {
             overlay: self.overlay.clone(),
             base_revision: self.base_revision,
             id_revisions: self.id_revisions.clone(),
+            mesh_origins: self.mesh_origins.clone(),
+            default_materials: self.default_materials.clone(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::clone(&self.layout),
@@ -625,6 +655,8 @@ impl<'a> Blend<'a> {
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::new(),
+            mesh_origins: CowMap::new(),
+            default_materials: CowSet::new(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout,
@@ -678,6 +710,8 @@ impl<'a> Blend<'a> {
             return Ok(next);
         }
         next.references = OnceLock::new();
+        next.mesh_origins.clear();
+        next.default_materials.clear();
         let owner_at = |raw_start| {
             if raw_start & OVERLAY_START_BIT == 0 {
                 self.layout.owner_old(raw_start)
@@ -703,7 +737,7 @@ impl<'a> Blend<'a> {
             .get_or_insert_with(|| Arc::new(BlockOverlay::default()));
         let ov = Arc::make_mut(ov_arc);
         for (raw_start, data) in resolved {
-            let shared: Arc<[u8]> = Arc::from(data);
+            let shared = BlockPayload::from(data);
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
@@ -832,6 +866,7 @@ impl<'a> Blend<'a> {
         }
 
         // Infallible mutation phase.
+        self.update_authoring_identity(&delta);
         if let Some(mut references) = self.references.take() {
             references.edited(self, &delta);
             self.references = OnceLock::from(references);
@@ -912,7 +947,7 @@ impl<'a> Blend<'a> {
         }
 
         for (raw_start, (_, payload)) in resolved_changed_ids.into_iter().zip(delta.changed_ids) {
-            let shared: Arc<[u8]> = Arc::from(payload);
+            let shared = BlockPayload::from(payload);
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
@@ -926,7 +961,7 @@ impl<'a> Blend<'a> {
         for (raw_start, (_, _, payload)) in
             resolved_changed_data.into_iter().zip(delta.changed_data)
         {
-            let shared: Arc<[u8]> = Arc::from(payload);
+            let shared = BlockPayload::from(payload);
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
@@ -956,7 +991,7 @@ impl<'a> Blend<'a> {
             ov.added.push_back(Some(AddedBlock {
                 block,
                 owner_old,
-                payload: Arc::from(spec.payload),
+                payload: spec.payload,
             }));
             if is_data {
                 ov.added_data_order.entry(owner_old).or_default().push_back(slot);
@@ -1099,6 +1134,8 @@ impl<'a> Blend<'a> {
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::new(),
+            mesh_origins: CowMap::new(),
+            default_materials: CowSet::new(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1231,6 +1268,8 @@ impl<'a> Blend<'a> {
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::new(),
+            mesh_origins: CowMap::new(),
+            default_materials: CowSet::new(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1608,7 +1647,7 @@ impl<'a> Blend<'a> {
                 .as_ref()
                 .and_then(|ov| ov.added.get(slot))
                 .and_then(|entry| entry.as_ref())
-                .map_or(&[], |entry| &entry.payload);
+                .map_or(&[], |entry| &*entry.payload);
         }
         if let Some(ov) = &self.overlay
             && let Some(data) = ov.base_overrides.get(&raw_start)
@@ -1690,6 +1729,86 @@ impl<'a> Blend<'a> {
         base.chain(added)
     }
 
+    /// Address and revision of the original mesh arrays retained by this copy.
+    pub fn mesh_origin(&self, old: u64) -> Option<(u64, u64)> {
+        self.mesh_origins.get(&old).copied()
+    }
+
+    /// The core authored this exact default tree and its shader fields are unchanged.
+    pub fn is_default_material(&self, old: u64) -> bool {
+        self.default_materials.contains(&old)
+    }
+
+    fn update_authoring_identity(&mut self, delta: &BlockDelta) {
+        let mut invalidate = |old| {
+            self.mesh_origins.remove(&old);
+            self.default_materials.remove(&old);
+        };
+        for &old in &delta.deleted_ids {
+            invalidate(old);
+        }
+        for &(old, _) in &delta.deleted_data {
+            invalidate(old);
+        }
+        for (old, _, _) in &delta.changed_data {
+            invalidate(*old);
+        }
+        for spec in &delta.added {
+            if let Some(owner) = spec.owner {
+                invalidate(owner);
+            }
+        }
+        for (old, bytes) in &delta.changed_ids {
+            if !self.mesh_origins.contains_key(old) && !self.default_materials.contains(old) {
+                continue;
+            }
+            // The ID header contains identity, links, user counts and ID properties.
+            // Material ID properties can affect graph resolution, so preserve
+            // the tag only across a user-count change.
+            let unchanged = self.get(*old).and_then(|v| {
+                let header = if self.default_materials.contains(old) { v.field("id.us")? } else { v.field("id")? };
+                let i = header.offset() - v.offset();
+                let end = i + header.bytes().len();
+                let original = v.bytes();
+                Some(bytes.get(..i) == original.get(..i) && bytes.get(end..) == original.get(end..))
+            }).unwrap_or(false);
+            if !unchanged {
+                self.mesh_origins.remove(old);
+                self.default_materials.remove(old);
+            }
+        }
+        for &(copy, source) in &delta.mesh_copies {
+            let origin = self.mesh_origins.get(&source).copied().or_else(|| {
+                Some((source, self.id_revision(source)?))
+            });
+            if let Some(origin) = origin {
+                self.mesh_origins.insert(source, origin);
+                self.mesh_origins.insert(copy, origin);
+            }
+        }
+        self.default_materials.extend(delta.default_materials.iter().copied());
+    }
+
+    /// Owned blocks and the original shared backing for byte-preserving copies.
+    pub fn shared_owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, BlockPayload)> + '_ {
+        self.owned_data_blocks(owner).map(|block| {
+            let payload = self.overlay.as_ref().and_then(|overlay| {
+                if block.start & OVERLAY_START_BIT != 0 {
+                    Some(overlay.added.get(block.start & !OVERLAY_START_BIT)?.as_ref()?.payload.clone())
+                } else {
+                    overlay.base_overrides.get(&block.start).cloned()
+                }
+            }).unwrap_or_else(|| match &self.bytes {
+                BlendBytes::Shared(bytes) => BlockPayload {
+                    bytes: Arc::clone(bytes),
+                    range: block.start..block.start + block.len,
+                },
+                BlendBytes::Borrowed(_) => self.payload_raw(block).to_vec().into(),
+            });
+            (BlockMeta::from(block), payload)
+        })
+    }
+
     /// Collect all live `DATA` block addresses owned by `owner` in O(|owned|).
     pub fn owned_data_olds(&self, owner: u64) -> Vec<u64> {
         self.owned_data(owner).filter_map(|(b, _)| (b.old != 0).then_some(b.old)).collect()
@@ -1764,6 +1883,10 @@ impl<'a> Blend<'a> {
             self.ids = Arc::default();
         }
         self.references = OnceLock::new();
+        if let Some(owner) = affected_owner {
+            self.mesh_origins.remove(&owner);
+            self.default_materials.remove(&owner);
+        }
         Ok(&mut self.bytes.make_mut()[range])
     }
     pub fn patch_f32(&mut self, old: u64, offset: usize, values: &[f32]) -> Result<()> {

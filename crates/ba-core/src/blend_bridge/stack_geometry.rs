@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use glam::Vec3;
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 
 /// A generated cage has corner vertices but no edge indices. Reconstruct
 /// undirected edges in encounter order, without welding coincident vertices.
@@ -24,6 +24,77 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
             });
             mesh.corner_edges.push(*id);
         }
+    }
+    Ok(())
+}
+
+struct CageEdges {
+    corners: Vec<i32>,
+    offsets: Vec<i32>,
+    source_edge_count: usize,
+    edges: Vec<[i32; 2]>,
+    corner_edges: Vec<i32>,
+}
+
+thread_local! {
+    static LAST_CAGE_EDGES: RefCell<Option<CageEdges>> = const { RefCell::new(None) };
+}
+
+/// Equivalent to `edges`, but reuse the last small cage's output when the
+/// complete topology and the preexisting edge order match. Each worker owns
+/// one bounded plan, independent of mesh coordinates and document lifetimes.
+pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
+    const MAX_CACHED_CORNERS: usize = 8_192;
+    if mesh.corner_edges.len() == mesh.corner_verts.len()
+        || !mesh.corner_edges.is_empty()
+        || mesh.corner_verts.len() > MAX_CACHED_CORNERS
+        || mesh.edges.len() > MAX_CACHED_CORNERS
+        || mesh.face_offsets.len() > MAX_CACHED_CORNERS + 1
+    {
+        return edges(mesh);
+    }
+    LAST_CAGE_EDGES.with_borrow_mut(|last| {
+        if let Some(plan) = last
+            && plan.corners == mesh.corner_verts
+            && plan.offsets == mesh.face_offsets
+            && plan.edges[..plan.source_edge_count] == mesh.edges
+        {
+            mesh.edges.extend_from_slice(&plan.edges[plan.source_edge_count..]);
+            mesh.corner_edges.clone_from(&plan.corner_edges);
+            return Ok(());
+        }
+        let source_edge_count = mesh.edges.len();
+        edges(mesh)?;
+        *last = Some(CageEdges {
+            corners: mesh.corner_verts.clone(),
+            offsets: mesh.face_offsets.clone(),
+            source_edge_count,
+            edges: mesh.edges.clone(),
+            corner_edges: mesh.corner_edges.clone(),
+        });
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn cage_edges_preserves_authored_edge_order_when_reusing_topology() -> Result<()> {
+    let src = Mesh {
+        corner_verts: vec![0, 1, 2, 0, 2, 3],
+        face_offsets: vec![0, 3, 6],
+        edges: vec![[3, 2], [4, 5], [2, 0]],
+        ..Default::default()
+    };
+    for (input, expected) in [
+        (src.edges.clone(), vec![3, 4, 2, 2, 0, 5]),
+        (src.edges.clone(), vec![3, 4, 2, 2, 0, 5]),
+        (vec![[2, 0], [4, 5], [3, 2]], vec![3, 4, 0, 0, 2, 5]),
+    ] {
+        let mut cage = Mesh { edges: input.clone(), ..src.clone() };
+        cage_edges(&mut cage)?;
+        assert_eq!(cage.corner_edges, expected);
+        assert_eq!(&cage.edges[..input.len()], input.as_slice());
+        assert_eq!(&cage.edges[input.len()..], &[[0, 1], [1, 2], [3, 0]]);
     }
     Ok(())
 }

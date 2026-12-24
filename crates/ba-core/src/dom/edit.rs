@@ -1,7 +1,7 @@
 //! A scoped SDNA edit. Only changed payloads are materialized while staging.
 //! DATA blocks must follow their ID, and their addresses are only unique within it.
 use super::{Kind, Result, ShimError};
-use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value};
+use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value, codec::BlockPayload};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -79,6 +79,9 @@ pub(super) struct Edit<'a> {
     cache: Option<Arc<super::DomCache>>,
     added_blocks: HashMap<Key, BlockMeta>,
     changed: HashMap<Key, Vec<u8>>,
+    shared: HashMap<Key, BlockPayload>,
+    mesh_copies: Vec<(u64, u64)>,
+    default_materials: Vec<u64>,
     added: Vec<Key>,
     deleted: HashSet<Key>,
     ops: Vec<CacheOp>,
@@ -101,12 +104,15 @@ impl<'a> Edit<'a> {
         Self::with_next(file, Some(cache), next)
     }
 
-    fn with_next(file: &'a Blend<'static>, cache: Option<Arc<super::DomCache>>, next: u64) -> Self {
+    pub(super) fn with_next(file: &'a Blend<'static>, cache: Option<Arc<super::DomCache>>, next: u64) -> Self {
         Self {
             file,
             cache,
             added_blocks: HashMap::new(),
             changed: HashMap::new(),
+            shared: HashMap::new(),
+            mesh_copies: Vec::new(),
+            default_materials: Vec::new(),
             added: Vec::new(),
             deleted: HashSet::new(),
             ops: Vec::new(),
@@ -146,6 +152,12 @@ impl<'a> Edit<'a> {
             .try_reserve_exact(len)
             .map_err(|_| ShimError::range("out of memory allocating block"))?;
         payload.resize(len, 0);
+        let key = self.reserve(owner, code, sdna, count, len)?;
+        self.changed.insert(key, payload);
+        Ok(key)
+    }
+
+    fn reserve(&mut self, owner: Option<u64>, code: [u8; 4], sdna: usize, count: usize, len: usize) -> Result<Key> {
         let old = self.next;
         self.next = old
             .checked_add(8)
@@ -162,7 +174,6 @@ impl<'a> Edit<'a> {
             },
         );
         self.added.push(key);
-        self.changed.insert(key, payload);
         Ok(key)
     }
 
@@ -252,6 +263,29 @@ impl<'a> Edit<'a> {
         Ok(key)
     }
 
+    pub(super) fn default_shader_tree_cache(&self) -> Option<Arc<super::DomCache>> {
+        self.cache.clone()
+    }
+
+    pub(super) fn add_shared_data(
+        &mut self, owner: u64, sdna: usize, count: usize, payload: BlockPayload,
+    ) -> Result<Key> {
+        if !self.exists_id(owner) {
+            return Err(ShimError::removed("unknown DATA owner"));
+        }
+        let key = self.reserve(Some(owner), *b"DATA", sdna, count, payload.len())?;
+        self.shared.insert(key, payload);
+        Ok(key)
+    }
+
+    pub(super) fn note_mesh_copy(&mut self, copy: u64, original: u64) {
+        self.mesh_copies.push((copy, original));
+    }
+
+    pub(super) fn note_default_material(&mut self, old: u64) {
+        self.default_materials.push(old);
+    }
+
     pub fn delete(&mut self, key: Key) -> Result<()> {
         self.block(key)?;
         self.deleted.insert(key);
@@ -294,12 +328,18 @@ impl<'a> Edit<'a> {
         if let Some(buf) = self.changed.get(&key) {
             return Ok(buf.as_slice());
         }
+        if let Some(buf) = self.shared.get(&key) {
+            return Ok(buf);
+        }
         self.existing_payload(key)
     }
     pub fn bytes_mut(&mut self, key: Key) -> Result<&mut [u8]> {
         let _ = self.block(key)?;
         if !self.changed.contains_key(&key) {
-            let copy = self.existing_payload(key)?.to_vec();
+            let copy = match self.shared.remove(&key) {
+                Some(payload) => payload.to_vec(),
+                None => self.existing_payload(key)?.to_vec(),
+            };
             self.changed.insert(key, copy);
         }
         Ok(self.changed.get_mut(&key).unwrap().as_mut_slice())
@@ -567,7 +607,11 @@ impl<'a> Edit<'a> {
     }
 
     pub(super) fn finish_meta(mut self) -> Result<EditFinish> {
-        let mut delta = BlockDelta::default();
+        let mut delta = BlockDelta {
+            mesh_copies: std::mem::take(&mut self.mesh_copies),
+            default_materials: std::mem::take(&mut self.default_materials),
+            ..Default::default()
+        };
         let mut added = Vec::with_capacity(self.added.len());
         let mut deleted = Vec::with_capacity(self.deleted.len());
         let mut changed_keys = Vec::with_capacity(self.changed.len());
@@ -578,9 +622,7 @@ impl<'a> Edit<'a> {
                 continue;
             }
             let meta = self.added_blocks[&key];
-            let payload = self
-                .changed
-                .remove(&key)
+            let payload = self.shared.remove(&key).or_else(|| self.changed.remove(&key).map(BlockPayload::from))
                 .ok_or_else(|| ShimError::removed("missing staged block payload"))?;
             delta.added.push(AddedBlockSpec {
                 owner: key.data.then_some(key.owner),

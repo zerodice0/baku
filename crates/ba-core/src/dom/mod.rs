@@ -159,6 +159,7 @@ impl ViewData {
 pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
+    default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
 }
 
 #[derive(Default)]
@@ -397,6 +398,8 @@ impl DomCache {
 struct LazyDoc {
     flushed: OnceLock<Arc<Document>>,
     published: AtomicU64,
+    polygon_path_dependent: OnceLock<bool>,
+    polygon_frame: OnceLock<crate::blend_bridge::PolygonFrame>,
 }
 
 #[derive(Clone)]
@@ -433,6 +436,7 @@ struct Document {
     pending_writes: Vec<drivers::PendingAnimWrite>,
     pending_rna_warnings: Vec<String>,
     driver_state: Arc<drivers::DriverState>,
+    frame_bindings: OnceLock<bool>,
     stacks: std::collections::BTreeMap<Key, eval::StackHook>,
     // A raw stream already lives in Blend; keep only the original compressed
     // representation separately, until the first actual edit.
@@ -729,6 +733,7 @@ impl Document {
                 .unwrap_or_default(),
             pending_rna_warnings: previous.map(|doc| doc.pending_rna_warnings.clone()).unwrap_or_default(),
             driver_state,
+            frame_bindings: OnceLock::new(),
             stacks: previous.map(|doc| doc.stacks.clone()).unwrap_or_default(),
             file,
             graph,
@@ -905,6 +910,11 @@ impl Document {
         }
 
         self.driver_state = Arc::new(self.driver_state.next(self.file.blend()));
+        // An edit preserving both revisions only samples the current scene
+        // frame; an authored edit can change an object's extension binding.
+        if !(preserve_authored_rev && preserve_plan_rev) {
+            self.frame_bindings.take();
+        }
         self.doc_generation = generation();
         self.graph = empty_graph;
         self.original = None;
@@ -955,6 +965,7 @@ impl Document {
             pending_writes: previous.pending_writes.clone(),
             pending_rna_warnings: previous.pending_rna_warnings.clone(),
             driver_state,
+            frame_bindings: OnceLock::new(),
             stacks: previous.stacks.clone(),
             file: sidecar,
             graph: empty_graph,
@@ -1323,6 +1334,10 @@ impl NativeEngine {
     }
     pub fn document(&self) -> &Blend<'static> {
         self.doc.blend()
+    }
+    /// Own the authored bytes without holding the evaluated scene snapshot.
+    pub fn document_arc(&self) -> Arc<Blend<'static>> {
+        self.doc.file.blend_arc()
     }
     /// Run a batch of authored SDNA edits (such as interactive clip switching or timeline/pose
     /// writes) without re-running CPU mesh deformation on every intermediate edit. Call
@@ -1944,7 +1959,7 @@ impl NativeEngine {
             }
             Ok(())
         });
-        if self.frame_eval_active || !frame_data::has_bindings(self.document()) {
+        if self.frame_eval_active || !self.doc.has_frame_bindings() {
             seek(self)?;
         } else {
             let before = self.doc.clone();

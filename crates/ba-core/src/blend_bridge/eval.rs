@@ -3092,7 +3092,7 @@ fn store_cage(evaluated: &mut Option<&mut Option<Mesh>>, mesh: &Mesh) {
     if let Some(out) = evaluated {
         let mut cage = mesh.clone();
         cage.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
-        let _ = stack_geometry::edges(&mut cage);
+        let _ = stack_geometry::cage_edges(&mut cage);
         **out = Some(cage);
     }
 }

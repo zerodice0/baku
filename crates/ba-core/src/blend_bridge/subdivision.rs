@@ -989,6 +989,50 @@ fn canonical(quad: [i32; 4]) -> ([i32; 4], usize) {
     (std::array::from_fn(|k| quad[(shift + k) % 4]), shift)
 }
 
+struct LoopOrder {
+    levels: u32,
+    coarse_vertices: usize,
+    fine_vertices: usize,
+    coarse_faces: Vec<Vec<u32>>,
+    coarse_edges: Vec<[u32; 2]>,
+    source: Vec<i32>,
+    corners: Vec<usize>,
+    faces: Vec<usize>,
+}
+
+thread_local! {
+    // Meshes with the same authored and refined topology use the same
+    // permutation, regardless of coordinates or face and corner attributes.
+    static LOOP_ORDER: RefCell<Option<LoopOrder>> = const { RefCell::new(None) };
+}
+
+fn loop_order(
+    base: &BaseCage, levels: u32, nverts: usize, quads: &[[i32; 4]],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let max = 1u32 << levels;
+    let starts = inner_starts(base, max, nverts)?;
+    let loops = subdivided_loops(base, max, &starts)?;
+    if loops.len() != quads.len() {
+        return None;
+    }
+    let mut lookup = HashMap::with_capacity(quads.len());
+    for (face, &quad) in quads.iter().enumerate() {
+        let (key, shift) = canonical(quad);
+        if lookup.insert(key, (face, shift)).is_some() {
+            return None;
+        }
+    }
+    let mut corners = Vec::with_capacity(quads.len() * 4);
+    let mut faces = Vec::with_capacity(quads.len());
+    for quad in loops {
+        let (key, shift) = canonical(quad.map(|v| v as i32));
+        let (face, source_shift) = lookup.remove(&key)?;
+        faces.push(face);
+        corners.extend((0..4).map(|k| 4 * face + (source_shift + 4 - shift + k) % 4));
+    }
+    Some((corners, faces))
+}
+
 // Vertices already follow Blender's layout. Reorder the quads, and rotate
 // each one, to the loop stream subdiv_to_mesh writes. Corner and face
 // values move with them.
@@ -996,7 +1040,6 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     if !(1..=11).contains(&levels) {
         return None;
     }
-    let max = 1u32 << levels;
     let corners = output.corner_verts.len();
     let nverts = output.positions.len();
     let (quads, tail) = output.corner_verts.as_chunks::<4>();
@@ -1034,33 +1077,44 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     {
         return None;
     }
-    let starts = inner_starts(base, max, output.positions.len())?;
-    let loops = subdivided_loops(base, max, &starts)?;
-    if loops.len() != quads.len() {
-        return None;
-    }
-    let mut lookup = HashMap::with_capacity(quads.len());
-    for (face, &quad) in quads.iter().enumerate() {
-        let (key, shift) = canonical(quad);
-        if lookup.insert(key, (face, shift)).is_some() {
-            return None;
+    LOOP_ORDER.with_borrow_mut(|cached| {
+        if let Some(plan) = cached.as_ref()
+            && plan.levels == levels
+            && plan.coarse_vertices == base.verts
+            && plan.fine_vertices == nverts
+            && plan.coarse_edges == base.edges
+            && plan.coarse_faces == base.faces
+            && plan.source == output.corner_verts
+        {
+            apply_loop_order(output, &plan.corners, &plan.faces);
+            return Some(());
         }
-    }
-    // Source corner of every output corner.
-    let mut order = Vec::with_capacity(corners);
-    let mut faces = Vec::with_capacity(quads.len());
-    let mut verts = Vec::with_capacity(corners);
-    for quad in loops {
-        let quad = quad.map(|v| v as i32);
-        let (key, shift) = canonical(quad);
-        let (face, source_shift) = lookup.remove(&key)?;
-        faces.push(face);
-        for k in 0..4 {
-            order.push(4 * face + (source_shift + 4 - shift + k) % 4);
+        let (quads, _) = output.corner_verts.as_chunks::<4>();
+        let (order, faces) = loop_order(base, levels, nverts, quads)?;
+        // Keep one bounded plan per worker. A large topology still uses the
+        // same algorithm but cannot pin buffers after the evaluation.
+        if corners <= 32_768 {
+            let plan = LoopOrder {
+                levels,
+                coarse_vertices: base.verts,
+                fine_vertices: nverts,
+                coarse_faces: base.faces.clone(),
+                coarse_edges: base.edges.clone(),
+                source: output.corner_verts.clone(),
+                corners: order,
+                faces,
+            };
+            apply_loop_order(output, &plan.corners, &plan.faces);
+            *cached = Some(plan);
+        } else {
+            apply_loop_order(output, &order, &faces);
         }
-        verts.extend(quad);
-    }
-    output.corner_verts = verts;
+        Some(())
+    })
+}
+
+fn apply_loop_order(output: &mut Mesh, order: &[usize], faces: &[usize]) {
+    output.corner_verts = order.iter().map(|&c| output.corner_verts[c]).collect();
     let active_idx = output
         .uv_maps
         .iter()
@@ -1110,7 +1164,6 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     if !output.sharp_face.is_empty() {
         output.sharp_face = faces.iter().map(|&f| output.sharp_face[f]).collect();
     }
-    Some(())
 }
 
 /// Reorders a subdivided authored cage whose vertices follow Blender's

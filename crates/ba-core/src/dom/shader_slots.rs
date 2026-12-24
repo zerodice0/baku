@@ -823,6 +823,74 @@ fn add_socket(
     Ok(key)
 }
 
+pub(super) struct ShaderTreeTemplate {
+    blocks: Vec<ShaderTreeBlock>,
+}
+
+struct ShaderTreeBlock {
+    sdna: usize,
+    count: usize,
+    payload: ba_blend::codec::BlockPayload,
+    pointers: Vec<(usize, usize)>,
+}
+
+pub(super) fn write_default_shader_tree(edit: &mut Edit<'_>, material: u64) -> Result<Key> {
+    let Some(cache) = edit.default_shader_tree_cache() else {
+        return write_shader_tree(edit, material, [0.8, 0.8, 0.8, 1.0], 0.5, 0.0);
+    };
+    let width = edit.file.header().pointer_size;
+    let endian = edit.file.header().endian;
+    let template = {
+        let mut cache = cache.default_shader_tree.lock().unwrap();
+        if let Some(template) = cache.as_ref() {
+            template.clone()
+        } else {
+            // Generate addresses in a scratch Edit to preserve the authoring
+            // writer's block order and all defaults for this document's SDNA.
+            let mut scratch = Edit::with_next(edit.file, None, 8);
+            let owner = scratch.add_id(Kind::Material, "Template")?;
+            write_shader_tree(&mut scratch, owner.old, [0.8, 0.8, 0.8, 1.0], 0.5, 0.0)?;
+            let blocks = scratch.finish_meta()?.delta.added;
+            let positions: std::collections::HashMap<_, _> = blocks.iter()
+                .enumerate().map(|(idx, b)| (b.old, idx)).collect();
+            let mut rows = Vec::with_capacity(blocks.len() - 1);
+            for block in blocks.into_iter().skip(1) {
+                let mut pointers = Vec::new();
+                if block.sdna != 0 {
+                    super::authoring::walk_pointer_offsets(
+                        edit.file.dna(), block.sdna, block.count, width,
+                        |off, _| {
+                            let bytes = &block.payload[off..off + width];
+                            let ptr = super::authoring::read_uint_slice(endian, bytes);
+                            if let Some(&target) = positions.get(&ptr) {
+                                pointers.push((off, target));
+                            }
+                        },
+                    );
+                }
+                rows.push(ShaderTreeBlock { sdna: block.sdna, count: block.count, payload: block.payload, pointers });
+            }
+            let template = std::sync::Arc::new(ShaderTreeTemplate { blocks: rows });
+            *cache = Some(template.clone());
+            template
+        }
+    };
+    let mut keys = Vec::with_capacity(1 + template.blocks.len());
+    keys.push(Key::id(material));
+    for block in &template.blocks {
+        keys.push(edit.add_shared_data(material, block.sdna, block.count, block.payload.clone())?);
+    }
+    for (block, &key) in template.blocks.iter().zip(&keys[1..]) {
+        if !block.pointers.is_empty() {
+            let bytes = edit.bytes_mut(key)?;
+            for &(off, target) in &block.pointers {
+                write_uint(endian, &mut bytes[off..off + width], keys[target].old)?;
+            }
+        }
+    }
+    Ok(keys[1])
+}
+
 pub(super) fn write_shader_tree(
     edit: &mut Edit,
     material_id: u64,
@@ -1427,6 +1495,47 @@ mod tests {
             }
             .encode()?,
         )
+    }
+
+    #[test]
+    fn relocated_tree_and_copied_geometry_match_reopened_evaluation() -> anyhow::Result<()> {
+        use crate::blend_bridge::{EvalCache, lower_existing_blend_cached};
+        use ba_blend::{Blend, Compression};
+        let mut engine = factory()?;
+        let a = engine.create(Kind::Material, "Paint")?;
+        let b = engine.create(Kind::Material, "Trim")?;
+        let mesh = engine.find(Kind::Mesh, "Cube")?;
+        engine.append_material(mesh, a)?;
+        let copy = engine.copy_id(mesh)?;
+        let sibling = engine.copy_id(mesh)?;
+        engine.create_object("Copied cube", Some(copy))?;
+        engine.create_object("Sibling cube", Some(sibling))?;
+        let cache = EvalCache::default();
+        let evaluation_matches = |engine: &NativeEngine| -> anyhow::Result<_> {
+            let blend = engine.document();
+            let bytes = blend.to_bytes(Compression::Raw)?;
+            let reopened = Blend::parse(&bytes)?;
+            let dir = std::path::Path::new(".");
+            let (cached, _) = lower_existing_blend_cached(blend, dir, [2; 16], [3; 16], Some(&cache))?;
+            let (plain, _) = lower_existing_blend_cached(&reopened, dir, [2; 16], [3; 16], None)?;
+            assert_eq!(cached.root(), plain.root());
+            Ok(cached.root())
+        };
+        let before = evaluation_matches(&engine)?;
+        let tree = engine.node_tree(a)?.unwrap();
+        let shader = engine.find_node(tree, "Principled BSDF")?;
+        let color = engine.find_socket(shader, "Base Color")?;
+        engine.set_socket_color(color, [0.2, 0.5, 0.7, 1.])?;
+        let untouched = engine.document().materials().find(|m| m.old == b.old()).unwrap();
+        assert_eq!(untouched.base_color(), [0.8, 0.8, 0.8, 1.]);
+        let after_material = evaluation_matches(&engine)?;
+        assert_ne!(before, after_material);
+        let mut changed = engine.mesh_geometry(copy)?;
+        changed.positions[0][0] += 0.125;
+        engine.mesh_replace(copy, &changed)?;
+        assert_ne!(engine.mesh_geometry(sibling)?.positions, changed.positions);
+        assert_ne!(after_material, evaluation_matches(&engine)?);
+        Ok(())
     }
 
     #[test]
