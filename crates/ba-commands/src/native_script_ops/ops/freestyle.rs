@@ -135,7 +135,12 @@ fn make_stroke_material(engine: &mut NativeEngine, style: Handle) -> Rna<()> {
     }
     let material = engine.create(ba_core::dom::Kind::Material, "stroke_shader")?;
     engine.set_str(material, "blend_method", "HASHED")?;
-    let tree = engine.create_node_tree(material, "Shader Nodetree")?;
+    let tree = engine
+        .node_tree(material)?
+        .ok_or_else(|| ShimError::missing("Freestyle stroke material node tree"))?;
+    for node in engine.collection_items(tree, "nodes")? {
+        engine.remove_node(tree, node)?;
+    }
     let mut add = |ty: &str, name: &str, xy| -> Rna<Handle> {
         let node = engine.create_node_at(tree, ty, name, xy)?;
         super::super::rna::populate_default_node_sockets(engine, tree, node, ty)?;

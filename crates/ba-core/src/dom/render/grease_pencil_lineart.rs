@@ -16,12 +16,12 @@ pub(super) fn layer_strokes(
     snapshot: &Snapshot,
     side: &BlendSidecar,
     object: Value<'_>,
-    data: Value<'_>,
     layer: Value<'_>,
     mods: &[Value<'_>],
     model: Mat4,
     size: [u32; 2],
     groups: &mut Vec<String>,
+    material_ids: &[u64],
     materials: &[Option<Value<'_>>],
     textures: &[[Option<Arc<material::Texture>>; 2]],
     warnings: &mut Vec<String>,
@@ -57,10 +57,7 @@ pub(super) fn layer_strokes(
                 } else {
                     s.material
                 };
-                let slot = data
-                    .pointers("material_array")
-                    .take(materials.len())
-                    .position(|x| x == mat);
+                let slot = material_ids.iter().position(|&x| x == mat);
                 let Some(slot) = slot else {
                     modifier_warning(
                         warnings,

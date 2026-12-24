@@ -55,7 +55,7 @@ pub fn frames(layer: Value<'_>) -> impl Iterator<Item = Frame> {
         .zip(storage.array("values"))
         .take((storage.int("size").max(0) as usize).min(MAX_RECORDS))
         .map(|(n, f)| Frame {
-            number: i32::from_le_bytes(*n),
+            number: storage.header().endian.u32(*n) as i32,
             index: f.int("drawing_index") as i32,
             flag: f.int("flag") as u32,
             kind: f.int("type") as u8,
@@ -78,8 +78,9 @@ pub fn drawing_at(gp: Value<'_>, i: i32) -> Option<Value<'_>> {
 }
 
 pub fn counts(drawing: Value<'_>) -> Option<(usize, usize)> {
-    let p = usize::try_from(drawing.int("geometry.point_size")).ok()?;
-    let c = usize::try_from(drawing.int("geometry.curve_size")).ok()?;
+    let count = |current, legacy| drawing.field(current).map_or_else(|| drawing.int(legacy), |v| v.int(""));
+    let p = usize::try_from(count("geometry.point_size", "geometry.point_num")).ok()?;
+    let c = usize::try_from(count("geometry.curve_size", "geometry.curve_num")).ok()?;
     (p <= MAX_POINTS && c <= MAX_RECORDS && c <= p).then_some((p, c))
 }
 
@@ -95,7 +96,7 @@ pub fn offsets(drawing: Value<'_>) -> Option<Vec<usize>> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|x| u32::from_le_bytes(*x) as usize)
+        .map(|x| drawing.header().endian.u32(*x) as usize)
         .collect();
     (out[0] == 0 && out[curves] == points && out.windows(2).all(|v| v[0] < v[1])).then_some(out)
 }
@@ -156,10 +157,33 @@ impl<'a> Attribute<'a> {
         self.record.follow("data")
     }
     pub fn single(self) -> bool {
-        self.record.int("storage_type") == 1 || self.data().is_some_and(|d| d.int("is_single") != 0)
+        if self.record.ty() == "CustomDataLayer" { return false; }
+        self.record.int("storage_type") == 1 || self.data().map_or_else(
+            || self.raw_wrapper_field("AttributeArray", "is_single").is_some_and(|v| v.first() == Some(&1)),
+            |d| d.int("is_single") != 0,
+        )
     }
     pub fn bytes(self) -> Option<&'a [u8]> {
-        self.data()?.data("data")
+        if self.record.ty() == "CustomDataLayer" { return self.record.data("data"); }
+        if let Some(value) = self.data() { return value.data("data"); }
+        let ty = match self.record.int("storage_type") {
+            0 => "AttributeArray",
+            1 => "AttributeSingle",
+            _ => return None,
+        };
+        let raw = self.raw_wrapper_field(ty, "data")?;
+        let header = self.record.header();
+        let pointer = match header.pointer_size {
+            4 => u64::from(header.endian.u32(raw.get(..4)?.try_into().ok()?)),
+            8 => header.endian.u64(raw.get(..8)?.try_into().ok()?),
+            _ => return None,
+        };
+        Some(self.record.file().payload(self.record.block(pointer)?))
+    }
+    fn raw_wrapper_field(self, ty: &str, field: &str) -> Option<&'a [u8]> {
+        let dna = self.record.file().dna();
+        let member = dna.field(dna.find(ty)?, field)?;
+        self.record.data("data")?.get(member.offset..)
     }
     pub fn element(self, index: usize) -> Option<&'a [u8]> {
         let width = self.kind.size()?;
@@ -174,16 +198,23 @@ impl<'a> Attribute<'a> {
             return None;
         }
         for (x, b) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
-            *x = f32::from_le_bytes(*b);
+            *x = f32::from_bits(self.record.header().endian.u32(*b));
         }
         Some(out)
+    }
+    pub fn color(self, index: usize) -> Option<[f32; 4]> {
+        if self.kind.0 != 9 { return self.float(index); }
+        let raw: [u8; 4] = self.element(index)?.try_into().ok()?;
+        let [r, g, b, a] = raw.map(|x| f32::from(x) / 255.);
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        Some([linear(r), linear(g), linear(b), a])
     }
     pub fn int(self, index: usize) -> Option<i32> {
         let raw = self.element(index)?;
         match self.kind.0 {
             0 => Some(i32::from(raw[0] != 0)),
             1 => Some(i32::from(raw[0] as i8)),
-            3 => Some(i32::from_le_bytes(raw.try_into().ok()?)),
+            3 => Some(self.record.header().endian.u32(raw.try_into().ok()?) as i32),
             _ => None,
         }
     }
@@ -191,7 +222,7 @@ impl<'a> Attribute<'a> {
 
 pub fn attributes<'a>(owner: Value<'a>, path: &str) -> impl Iterator<Item = Attribute<'a>> {
     let storage = owner.field(path).unwrap_or(owner);
-    storage
+    let current = storage
         .array("dna_attributes")
         .take((storage.int("dna_attributes_num").max(0) as usize).min(MAX_RECORDS))
         .map(|record| Attribute {
@@ -199,11 +230,46 @@ pub fn attributes<'a>(owner: Value<'a>, path: &str) -> impl Iterator<Item = Attr
             domain: record.int("domain") as u8,
             kind: AttrType(record.int("data_type") as u16),
             record,
+        });
+    let legacy = (path == GEOMETRY && storage.field("dna_attributes_num").is_none())
+        .then(|| [
+            (0, owner.field("geometry.point_data")),
+            (1, owner.field("geometry.curve_data_legacy").or_else(|| owner.field("geometry.curve_data"))),
+        ]);
+    current.chain(legacy.into_iter().flatten().flat_map(|(domain, layers)| {
+        layers.into_iter().flat_map(move |layers| {
+            layers.array("layers").take(layers.int("totlayer").clamp(0, MAX_RECORDS as i64) as usize)
+                .filter_map(move |record| {
+                    let kind = match record.int("type") {
+                        50 => 0, 45 => 1, 11 => 3, 10 => 5, 49 => 6, 48 => 7,
+                        17 => 9, 47 => 10, 24 => 13,
+                        _ => return None,
+                    };
+                    Some(Attribute { name: record.string("name"), record, kind: AttrType(kind), domain })
+                })
         })
+    }))
 }
 
 pub fn attr<'a>(owner: Value<'a>, path: &str, name: &str) -> Option<Attribute<'a>> {
     attributes(owner, path).find(|a| a.name == name)
+}
+
+/// Deform vertices cover the complete point domain and use typed weight records.
+pub fn deform_layer(drawing: Value<'_>) -> Result<Option<Value<'_>>, &'static str> {
+    let Some(cd) = drawing.field("geometry.point_data") else { return Ok(None); };
+    let Some(layer) = cd.array("layers").take(cd.int("totlayer").clamp(0, MAX_RECORDS as i64) as usize)
+        .find(|layer| layer.int("type") == 2) else { return Ok(None); };
+    let (count, _) = counts(drawing).ok_or("invalid Grease Pencil point domain")?;
+    let mut vertices = layer.array("data");
+    for _ in 0..count {
+        let vertex = vertices.next().filter(|v| v.ty() == "MDeformVert").ok_or("invalid Grease Pencil deform vertex array")?;
+        let count = usize::try_from(vertex.int("totweight")).map_err(|_| "invalid Grease Pencil deform weight count")?;
+        if count > MAX_RECORDS || vertex.array("dw").take(count).filter(|w| w.ty() == "MDeformWeight").count() != count {
+            return Err("invalid Grease Pencil deform weight array");
+        }
+    }
+    Ok(Some(layer))
 }
 
 /// Neighbor weights from Blender's Gaussian blur on curves. The final

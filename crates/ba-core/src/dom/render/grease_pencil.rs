@@ -304,6 +304,7 @@ fn strokes(
     let fill_opacity = attr("fill_opacity");
     let fill_color = attr("fill_color");
     let hide = attr("hide_stroke");
+    let guides = attr(".is_fill_guide");
     let softness = attr("softness");
     let aspect = attr("aspect_ratio");
     let start = attr("start_cap");
@@ -336,7 +337,7 @@ fn strokes(
                         xyz: Vec3::from_array(position.float(k).unwrap_or([0.; 3])),
                         radius: f(radius, k, 0.01),
                         opacity: f(opacity, k, 1.),
-                        color: Vec4::from_array(color.and_then(|a| a.float(k)).unwrap_or([0.; 4])),
+                        color: Vec4::from_array(color.and_then(|a| a.color(k)).unwrap_or([0.; 4])),
                         rotation: f(rotation, k, 0.),
                         miter: f(miter, k, 0.),
                         u: 0.,
@@ -368,10 +369,10 @@ fn strokes(
                 Stroke {
                     points,
                     material_index,
-                    fill_id: i(fill_id, j, 0),
+                    fill_id: if i(guides, j, 0) == 0 { i(fill_id, j, 0) } else { 0 },
                     spline: Spline::read(v, j, &offset),
                     cyclic: i(cyclic, j, 0) != 0,
-                    hidden: i(hide, j, 0) != 0,
+                    hidden: i(hide, j, 0) != 0 && i(guides, j, 0) == 0,
                     shape: mat.map_or(0, |m| m.int("mode")),
                     placement: stamps::Placement::read(mat),
                     random: stamps::Random::read(mat),
@@ -381,7 +382,7 @@ fn strokes(
                     fill: mat.map_or(Vec4::W, |m| vec4(m, "fill_rgba")),
                     line: mat.map_or(Vec4::W, |m| vec4(m, "stroke_rgba")),
                     fill_vertex: Vec4::from_array(
-                        fill_color.and_then(|a| a.float(j)).unwrap_or([0.; 4]),
+                        fill_color.and_then(|a| a.color(j)).unwrap_or([0.; 4]),
                     ),
                     fill_opacity: f(fill_opacity, j, 1.),
                     hide_material: flag & 2 != 0,
@@ -521,10 +522,9 @@ fn collect<'a>(
             + model.z_axis.truncate().length_squared())
             / 3.)
             .sqrt();
-        let mats: Vec<_> = data
-            .pointers("material_array")
-            .take(data.int("material_array_size").clamp(0, i16::MAX as i64) as usize)
-            .map(|old| file.get(old).and_then(|m| m.follow("gp_style")))
+        let material_ids = crate::dom::shader_slots::object_materials_value(file, object);
+        let mats: Vec<_> = material_ids.iter()
+            .map(|&old| file.get(old).and_then(|m| m.follow("gp_style")))
             .collect();
         let textures = mats
             .iter()
@@ -650,13 +650,13 @@ fn collect<'a>(
             let weight_layer = if groups.is_empty() {
                 None
             } else {
-                drawing
-                    .and_then(|d| d.field("geometry.point_data"))
-                    .and_then(|cd| {
-                        cd.array("layers")
-                            .take(cd.int("totlayer").clamp(0, gp::MAX_RECORDS as i64) as usize)
-                            .find(|l| l.int("type") == 2)
-                    })
+                match drawing.map(gp::deform_layer).transpose() {
+                    Ok(layer) => layer.flatten(),
+                    Err(error) => {
+                        push_warning(warnings, object, error);
+                        None
+                    }
+                }
             };
             let mut strokes = drawing
                 .and_then(|d| strokes(d, &mats, &textures, weight_layer, &groups, false))
@@ -672,12 +672,12 @@ fn collect<'a>(
                     snapshot,
                     side,
                     object,
-                    data,
                     layer,
                     &mods,
                     model,
                     size,
                     &mut lineart_names,
+                    &material_ids,
                     &mats,
                     &textures,
                     warnings,
@@ -766,6 +766,7 @@ fn collect<'a>(
                 &mut poses,
                 &groups,
                 weight_layer.is_some() || !lineart_names.is_empty(),
+                &material_ids,
                 &mats,
                 &textures,
                 &mut lineart,
