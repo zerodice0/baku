@@ -164,15 +164,15 @@ impl Influences {
         mesh: &Mesh,
         world: Mat4,
         face: usize,
+        corners: [u32; 4],
         weights: &[f32; 4],
         length: f32,
     ) -> ba_blend::hair::HairTexture {
-        let position = mesh
-            .face_verts(face)
-            .into_iter()
-            .flatten()
-            .zip(weights)
-            .map(|(&v, &w)| Vec3::from(mesh.positions[v as usize]) * w)
+        let position = corners.into_iter().zip(weights)
+            .filter_map(|(corner, &weight)| {
+                let vertex = *mesh.corner_verts.get(corner as usize)?;
+                Some(Vec3::from(mesh.positions[vertex as usize]) * weight)
+            })
             .sum::<Vec3>();
         let mut out = [1.; 14];
         out[4] = length;
@@ -181,6 +181,7 @@ impl Influences {
             Root {
                 element: face,
                 weights: *weights,
+                corners,
                 position: position.to_array(),
                 normal: [0.; 3],
                 birth_index: 0,
@@ -235,15 +236,13 @@ impl Influences {
                         .uv
                         .and_then(|i| mesh.uv_maps.get(i))
                         .map_or(&*mesh.uvs, |v| v.values.as_ref());
-                    let p = mesh
-                        .face_offsets
-                        .get(root.element..root.element.saturating_add(2))
-                        .and_then(|range| uv.get(range[0] as usize..range[1] as usize));
-                    if let Some(p) = p {
+                    if uv.get(root.corners[0] as usize).is_some() {
                         let mut sum = [0.; 2];
-                        for (p, w) in p.iter().zip(root.weights) {
-                            sum[0] += p[0] * w;
-                            sum[1] += p[1] * w;
+                        for (corner, w) in root.corners.into_iter().zip(root.weights) {
+                            if let Some(p) = uv.get(corner as usize) {
+                                sum[0] += p[0] * w;
+                                sum[1] += p[1] * w;
+                            }
                         }
                         Vec3::new(sum[0] * 2. - 1., sum[1] * 2. - 1., 0.)
                     } else {

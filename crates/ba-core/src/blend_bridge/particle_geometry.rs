@@ -1244,16 +1244,42 @@ fn load_proto(
     objects: &HashMap<u64, &Object>,
     old: u64,
     remaining: &mut usize,
-) -> Option<InstanceProto> {
-    let object = *objects.get(&old)?;
-    if object.hide_render || object.ty != ba_blend::scene::ObjectType::Mesh {
-        return None;
-    }
-    let data = file.get(object.data)?;
-    if data.ty() != "Mesh" {
-        return None;
-    }
-    let mut source = file.mesh(object.data).ok()?;
+) -> Result<InstanceProto> {
+    let object = *objects.get(&old).context("missing prototype object")?;
+    ensure!(!object.hide_render && object.ty == ba_blend::scene::ObjectType::Mesh, "prototype is hidden or not a mesh");
+    let lowered = scene.entities.get(&key(b"OB", old)).map(|entity| entity.geometry)
+        .filter(|geometry| scene.meshes.get(geometry).is_some_and(|mesh| !mesh.indices.is_empty()));
+    let geometry = match lowered {
+        Some(geometry) => geometry,
+        None => lower_proto_geometry(file, scene, key, object, remaining)?,
+    };
+    let world = scene.entities.get(&key(b"OB", old)).map_or_else(
+        || Mat4::from_cols_array_2d(&object.matrix_world),
+        |entity| {
+            let t = entity.transform;
+            Mat4::from_cols_array(&[
+                t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0.,
+                t[3], t[7], t[11], 1.,
+            ])
+        },
+    );
+    ensure!(world.is_finite() && world.determinant() != 0., "prototype has a singular transform {world:?}");
+    let raw = file.get(old).context("missing prototype data")?;
+    let track = raw.field("trackflag").map_or(1, |v| v.int("") as i16);
+    let up = raw.field("upflag").map_or(2, |v| v.int("") as i16);
+    let name = scene.resources.string(&object.name)?;
+    Ok(InstanceProto { geometry, name, world, translation: world.w_axis.truncate(), track, up,
+        visibility: super::super::visibility(object) })
+}
+
+fn lower_proto_geometry(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    key: &impl Fn(&[u8], u64) -> Id,
+    object: &Object,
+    remaining: &mut usize,
+) -> Result<Id> {
+    let mut source = file.mesh(object.data)?;
     let mut slots: Vec<Id> = object
         .material_slots
         .iter()
@@ -1285,14 +1311,9 @@ fn load_proto(
         Some(&mut eval_cage),
     ) {
         Ok(mesh) => mesh,
-        Err(_) => {
-            let raw_src = file.mesh(object.data).ok()?;
-            geometry::lower(&raw_src, slots.clone()).ok()?
-        }
+        Err(_) => geometry::lower(&file.mesh(object.data)?, slots.clone())?,
     };
-    if mesh.indices.is_empty() {
-        return None;
-    }
+    ensure!(!mesh.indices.is_empty(), "prototype mesh has no faces");
     let color_src = eval_cage.as_ref().unwrap_or(&source);
     if !color_src.colors.is_empty() {
         let _ = geometry::colors(color_src, &mut mesh, scene);
@@ -1310,33 +1331,9 @@ fn load_proto(
     {
         mesh.uv.resize(mesh.indices.len() * 3, [0.; 2]);
     }
-    let geometry = key(b"PT", old);
+    let geometry = key(b"PT", object.old);
     scene.meshes.entry(geometry).or_insert(mesh);
-    let world = Mat4::from_cols_array_2d(&object.matrix_world);
-    if !world.is_finite() || world.determinant() == 0. {
-        return None;
-    }
-    let raw = file.get(old)?;
-    let track = if raw.field("trackflag").is_some() {
-        raw.int("trackflag") as i16
-    } else {
-        1
-    };
-    let up = if raw.field("upflag").is_some() {
-        raw.int("upflag") as i16
-    } else {
-        2
-    };
-    let name = scene.resources.string(&object.name).ok()?;
-    Some(InstanceProto {
-        geometry,
-        name,
-        world,
-        translation: world.w_axis.truncate(),
-        track,
-        up,
-        visibility: super::super::visibility(object),
-    })
+    Ok(geometry)
 }
 
 fn emit_instance(
@@ -1379,6 +1376,7 @@ pub(super) fn instances(
         return Ok(());
     }
     let by_old: HashMap<u64, &Object> = objects.iter().map(|o| (o.old, o)).collect();
+    let mut protos = HashMap::new();
     for owner in objects {
         if owner.hide_render || owner.modifiers.is_empty() {
             continue;
@@ -1413,7 +1411,18 @@ pub(super) fn instances(
             let ren_as = part.int("ren_as");
             let kind = part.int("type");
             let scope = super::super::key(owner_key, b"psys", modifier.old);
-            let mut simulated = if kind == PART_EMITTER && ren_as != 0 && ren_as!=6 {
+            if kind == PART_EMITTER && ren_as == 6 {
+                let material = super::particle_points::material(scene, owner, part, key);
+                let start = warnings.len();
+                if let Err(error) = super::particles::paths::stage(file, dir, scene, owner, owner_key, material, system, part, warnings) {
+                    warnings.push(format!("{error:#}"));
+                }
+                for reason in &mut warnings[start..] {
+                    *reason = format!("Object '{}': particle path '{}': {reason}", owner.name, system.string("name"));
+                }
+                continue;
+            }
+            let mut simulated = if kind == PART_EMITTER && ren_as != 0 {
                 match super::particles::render_states(file, dir, owner, system, part, scene.frame as f32 + scene.subframe, warnings) {
                     Ok(data) => data,
                     Err(error) => {
@@ -1424,7 +1433,7 @@ pub(super) fn instances(
             } else { None };
             if kind == PART_EMITTER && matches!(ren_as,1|5) {
                 if let Some(states) = &simulated {
-                    super::particle_points::render(scene,owner,owner_key,scope,part,states,remaining,key)?;
+                    super::particle_points::render(file,scene,owner,owner_key,scope,part,states,remaining,key)?;
                 }
                 continue;
             }
@@ -1528,13 +1537,19 @@ pub(super) fn instances(
             if oblist.is_empty() {
                 continue;
             }
-            let mut protos: HashMap<u64, Option<InstanceProto>> = HashMap::new();
             for &old in &oblist {
                 protos
                     .entry(old)
-                    .or_insert_with(|| load_proto(file, scene, key, &by_old, old, remaining));
+                    .or_insert_with(|| match load_proto(file, scene, key, &by_old, old, remaining) {
+                        Ok(proto) => Some(proto),
+                        Err(error) => {
+                            warnings.push(format!("Object '{}': particle instance prototype '{}': {error:#}",
+                                owner.name, by_old.get(&old).map_or("", |o| o.name.as_str())));
+                            None
+                        }
+                    });
             }
-            if protos.values().all(Option::is_none) {
+            if oblist.iter().all(|old| protos.get(old).is_none_or(Option::is_none)) {
                 continue;
             }
             let Some(source) = file.mesh(owner.data).ok() else {
@@ -1606,7 +1621,7 @@ pub(super) fn instances(
                     emitter.z_axis.truncate().to_array(),
                 ];
                 let mapping=super::particles::influences::Influences::new(part,&emit_mesh,Some(dir),warnings);
-                let sampler=|face,weights:&[f32;4],length|mapping.hair(&emit_mesh,emitter,face,weights,length);
+                let sampler=|face,corners,weights:&[f32;4],length|mapping.hair(&emit_mesh,emitter,face,corners,weights,length);
                 let sampler_opt:Option<ba_blend::hair::HairTexSampler<'_>>=mapping.has_hair().then_some(&sampler);
                 let Some(strands) = ba_blend::hair::particle_dupli_strands(
                     mv,
@@ -1617,7 +1632,7 @@ pub(super) fn instances(
                     use_simplify,
                     &obmat_rot,
                     sampler_opt,
-                    (system.int("flag") & PSYS_HAIR_DYNAMICS!=0).then(||ba_blend::hair::HairFrame {
+                    (system.int("flag") & (PSYS_HAIR_DYNAMICS | 2) != 0).then(||ba_blend::hair::HairFrame {
                         frame:scene.frame as f32+scene.subframe,
                         world_to_local:emitter.inverse().to_cols_array_2d(),
                     }),

@@ -267,33 +267,94 @@ fn hair_all_kink_modes_flat_planes_and_ngon() {
 }
 
 #[test]
+fn stock_531_groom_roots_and_tips() {
+    let expected: serde_json::Value = serde_json::from_str(include_str!("fixtures/particles/grooms-5.3.1.json")).unwrap();
+    let engine = NativeEngine::open_at(fixture("grooms-5.3.1.blend"), Some(1)).unwrap();
+    let scene = rebuild(&engine.snapshot()).unwrap();
+    let grooms: std::collections::HashMap<_, _> = scene.assets.0.values()
+        .filter_map(|bytes| parse_baphar(bytes))
+        .map(|hair| (entity_name(&scene, hair.entity), hair))
+        .collect();
+    let mut differences = Vec::new();
+    for name in ["FaceDensity", "FaceRandom", "Vertex", "Ngon", "BeforeSubsurf", "AfterSubsurf", "Virtual", "Global"] {
+        let Some(groom) = grooms.get(name) else {
+            differences.push(format!("{name}: missing groom"));
+            continue;
+        };
+        let pose = entity_mat(scene.entities[&groom.entity].transform);
+        let reference = &expected["grooms_render"][name];
+        let parents = reference["parents"].as_u64().unwrap() as usize;
+        let point = |value: &serde_json::Value| Vec3::from_array(std::array::from_fn(|i| value[i].as_f64().unwrap() as f32));
+        let reference: Vec<_> = reference["paths"].as_array().unwrap().iter().enumerate()
+            .filter_map(|(i, ends)| {
+                if (name == "Virtual") == (i < parents) { return None; }
+                let root = point(&ends[0]);
+                let tip = point(&ends[1]);
+                (root != tip && tip != Vec3::ZERO).then_some((root, tip))
+            }).collect();
+        let actual: Vec<_> = groom.offsets.windows(2).map(|span| (
+            pose.transform_point3(groom.positions[span[0] as usize]),
+            pose.transform_point3(groom.positions[span[1] as usize - 1]),
+        )).collect();
+        let error = actual.iter().map(|(root, tip)| {
+            reference.iter().map(|(want_root, want_tip)| root.distance(*want_root).max(tip.distance(*want_tip)))
+                .min_by(f32::total_cmp).unwrap_or(f32::INFINITY)
+        }).fold(0., f32::max);
+        if actual.len() != reference.len() || error > 1e-4 {
+            differences.push(format!("{name}: count {}/{}, max endpoint distance {error}; first {:?}, stock {:?}",
+                actual.len(), reference.len(), actual.first(), reference.first()));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+#[test]
+fn stock_531_hair_cloth_exact_and_subframe() {
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/particles/grooms-5.3.1.json")).unwrap();
+    let mut engine = NativeEngine::open_at(fixture("grooms-5.3.1.blend"), Some(1)).unwrap();
+    for (frame, subframe, key) in [(1, 0., "1.0"), (10, 0., "10.0"), (10, 0.5, "10.5"), (11, 0., "11.0")] {
+        engine.frame_set_subframe(frame, subframe).unwrap();
+        let scene = rebuild(&engine.snapshot()).unwrap();
+        let hair = scene.assets.0.values().filter_map(|bytes| parse_baphar(bytes))
+            .find(|hair| entity_name(&scene, hair.entity) == "Cloth")
+            .unwrap_or_else(|| panic!("missing cloth at frame {key}"));
+        let pose = entity_mat(scene.entities[&hair.entity].transform);
+        let want = expected["cloth"][key]["paths"].as_array().unwrap();
+        assert_eq!(hair.curves, want.len(), "frame {key}");
+        for (i, (span, endpoints)) in hair.offsets.windows(2).zip(want).enumerate() {
+            for (j, k) in [span[0] as usize, span[1] as usize - 1].into_iter().enumerate() {
+                let actual = pose.transform_point3(hair.positions[k]);
+                let reference = Vec3::from_array(std::array::from_fn(|a| endpoints[j][a].as_f64().unwrap() as f32));
+                assert!(actual.distance(reference) < 1e-3, "frame {key}, strand {i}, endpoint {j}: {actual:?} vs {reference:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn animated_emitter_object_and_weighted_collection_instancing() {
     let path = fixture("emitter_obj_coll_anim.blend");
     let mut engine = NativeEngine::open_at(&path, Some(1)).unwrap();
-    // Blender 5.3.0 alive counts: f1=(1,1), f10=(26,20), f12=(31,24), f20=(15,24), f30=(0,4)
-    let expected = [(1, 1, 1), (10, 26, 20), (12, 31, 24), (20, 15, 24), (30, 0, 4)];
+    // Blender 5.3.1 instance counts by prototype.
+    let expected = [
+        (1, 0., [1, 0, 1]),
+        (10, 0., [26, 14, 6]),
+        (10, 0.5, [28, 14, 7]),
+        (12, 0., [31, 16, 8]),
+        (20, 0., [15, 16, 8]),
+        (30, 0., [0, 2, 2]),
+    ];
     let mut mean_x_f10 = 0.0f32;
     let mut mean_x_f20 = 0.0f32;
-    for (frame, want_obj, want_coll) in expected {
-        engine.frame_set(frame).unwrap();
+    for (frame, subframe, want) in expected {
+        engine.frame_set_subframe(frame, subframe).unwrap();
         let scene = rebuild(&engine.snapshot()).unwrap();
         let cubes = instance_positions(&scene, "ProtoCube");
         let cones = instance_positions(&scene, "ProtoCone");
         let icos = instance_positions(&scene, "ProtoIco");
-        eprintln!(
-            "emitter f{frame}: cubes={} (want {want_obj}), cones={} icos={} total={} (want {want_coll})",
-            cubes.len(),
-            cones.len(),
-            icos.len(),
-            cones.len() + icos.len()
-        );
-        assert_eq!(cubes.len(), want_obj, "frame {frame} object emitter alive count");
-        assert_eq!(
-            cones.len() + icos.len(),
-            want_coll,
-            "frame {frame} collection emitter alive count"
-        );
-        if frame == 10 {
+        assert_eq!([cubes.len(), cones.len(), icos.len()], want, "frame {frame}+{subframe} instance counts");
+        if frame == 10 && subframe == 0. {
             mean_x_f10 = cubes.iter().map(|p| p.x).sum::<f32>() / cubes.len() as f32;
         }
         if frame == 12 {
@@ -323,25 +384,33 @@ fn animated_emitter_object_and_weighted_collection_instancing() {
 fn baked_ptcache_embedded_and_disk_exact_and_interpolated() {
     // Blender 5.3.0 reference (frame_step=2: cached odd frames 1,3,...,25):
     // f10 (interpolated): 50 alive, min [-0.738312, -0.735206, 0.028608], max [0.849217, 0.713216, 0.908135]
+    // f10.5 (5.3.1):     50 alive, min [-0.740133, -0.733923, 0.105963], max [0.860466, 0.710113, 0.944029]
     // f11 (exact):        50 alive, min [-0.742621, -0.732458, 0.179960], max [0.872111, 0.706885, 0.977179]
     // f22 (interpolated): 33 alive, min [-0.879560, -0.959056, 0.363120], max [1.160835, 0.794410, 1.154207]
     let cases = [
         (
-            10,
+            10.0_f32,
             50usize,
             Vec3::new(-0.738312, -0.735206, 0.028608),
             Vec3::new(0.849217, 0.713216, 0.908135),
             0.02f32,
         ),
         (
-            11,
+            10.5,
+            50usize,
+            Vec3::new(-0.740133, -0.733923, 0.105963),
+            Vec3::new(0.860466, 0.710113, 0.944029),
+            0.02,
+        ),
+        (
+            11.0,
             50usize,
             Vec3::new(-0.742621, -0.732458, 0.179960),
             Vec3::new(0.872111, 0.706885, 0.977179),
             1e-4f32,
         ),
         (
-            22,
+            22.0,
             33usize,
             Vec3::new(-0.879560, -0.959056, 0.363120),
             Vec3::new(1.160835, 0.794410, 1.154207),
@@ -351,7 +420,7 @@ fn baked_ptcache_embedded_and_disk_exact_and_interpolated() {
     for name in ["emitter_ptcache_mem.blend", "emitter_ptcache_disk.blend"] {
         let mut engine = NativeEngine::open_at(fixture(name), Some(1)).unwrap();
         for (frame, want_n, ref_mn, ref_mx, tol) in cases {
-            engine.frame_set(frame).unwrap();
+            engine.frame_set_subframe(frame.floor() as i32, frame.fract()).unwrap();
             let scene = rebuild(&engine.snapshot()).unwrap();
             let pts = instance_positions(&scene, "Proto");
             let (mn, mx) = bbox_of(pts.iter().copied());

@@ -4,6 +4,7 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 pub mod curve;
+mod kdtree;
 mod math;
 pub mod apidata;
 mod noise;
@@ -47,6 +48,7 @@ const KINK_NO: i64 = 0;
 const KINK_CURL: i64 = 1;
 const KINK_RADIAL: i64 = 2;
 const KINK_WAVE: i64 = 3;
+const KINK_BRAID: i64 = 4;
 const KINK_SPIRAL: i64 = 5;
 
 const PSYS_GLOBAL_HAIR: i64 = 1 << 1;
@@ -56,6 +58,8 @@ const PSYS_DISABLED: i64 = 1 << 13;
 #[derive(Clone, Copy)]
 struct Face {
     v: [usize; 4],
+    corners: [u32; 4],
+    poly: usize,
     n: usize,
 }
 
@@ -116,6 +120,8 @@ struct Settings {
     parting_fac: f32,
     parting_min: f32,
     parting_max: f32,
+    virtual_parents: f32,
+    child_display: i64,
     long_hair: bool,
     part_flag: i64,
     mat_slot: usize,
@@ -171,29 +177,8 @@ fn parse_settings(
     if part.ty() != "ParticleSettings" || part.int("type") != 2 || !ren_ok {
         return None;
     }
-    if part.int("from") != 1 || part.int("phystype") == 2 && false {
+    if !matches!(part.int("from"), 0 | 1) {
         return None;
-    }
-    for m_idx in 0..18 {
-        let Some(slot_field) = part.field("mtex").and_then(|f| f.at(m_idx)) else {
-            break;
-        };
-        let slot_ptr = slot_field.ptr("");
-        if slot_ptr == 0 {
-            continue;
-        }
-        let mtex = part.get(slot_ptr).filter(|v| v.ty() == "MTex")?;
-        if mtex.ptr("tex") == 0 {
-            continue;
-        }
-        let mapto = mtex.int("mapto");
-        if mapto == 0 {
-            continue;
-        }
-        // PAMAP_DENS (1 << 2) and PAMAP_LENGTH (1 << 4) are evaluated via the texture sampler.
-        if mapto & !((1 << 2) | (1 << 4)) != 0 {
-            return None;
-        }
     }
     child_settings(part,simplify_child,use_simplify)
 }
@@ -243,7 +228,7 @@ fn child_settings(part:Value<'_>,simplify_child:f32,use_simplify:bool)->Option<S
     let kink = part.int("kink");
     if !matches!(
         kink,
-        KINK_NO | KINK_CURL | KINK_RADIAL | KINK_WAVE | KINK_SPIRAL
+        KINK_NO | KINK_CURL | KINK_RADIAL | KINK_WAVE | KINK_BRAID | KINK_SPIRAL
     ) {
         return None;
     }
@@ -301,6 +286,8 @@ fn child_settings(part:Value<'_>,simplify_child:f32,use_simplify:bool)->Option<S
         parting_fac: float_or(part, "parting_fac", 0.),
         parting_min: float_or(part, "parting_min", 0.),
         parting_max: float_or(part, "parting_max", 0.),
+        virtual_parents: part.float("parents"),
+        child_display: part.int("child_percent"),
         long_hair: part_flag & PART_CHILD_LONG_HAIR != 0,
         part_flag,
         mat_slot: usize::try_from(part.int("omat").max(1) - 1).ok()?,
@@ -313,24 +300,60 @@ fn faces(mesh: &Mesh) -> Option<Vec<Face>> {
         return None;
     }
     let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let verts = mesh.face_verts(i)?;
-        let mut v = [0usize; 4];
-        match verts.len() {
-            3 | 4 => {
-                for (k, &idx) in verts.iter().enumerate() {
-                    let idx = usize::try_from(idx).ok()?;
-                    if idx >= mesh.positions.len() {
-                        return None;
-                    }
-                    v[k] = idx;
-                }
-                out.push(Face { v, n: verts.len() });
+    let mut triangles = Vec::new();
+    for poly in 0..count {
+        let verts = mesh.face_verts(poly)?;
+        let start = u32::try_from(mesh.face_offsets[poly]).ok()?;
+        if verts.iter().any(|&v| v as usize >= mesh.positions.len()) {
+            return None;
+        }
+        let mut push = |local: &[usize]| {
+            let mut v = [0; 4];
+            let mut corners = [u32::MAX; 4];
+            for (i, &k) in local.iter().enumerate() {
+                v[i] = verts[k] as usize;
+                corners[i] = start + k as u32;
             }
-            _ => return None,
+            out.push(Face { v, corners, poly, n: local.len() });
+        };
+        match verts.len() {
+            0..=2 => {}
+            3 => push(&[0, 1, 2]),
+            4 => push(&[0, 1, 2, 3]),
+            n => {
+                crate::triangulate::triangles(
+                    n, |i| mesh.positions[verts[i] as usize], &mut triangles,
+                ).ok()?;
+                for tri in &triangles {
+                    push(tri);
+                }
+            }
         }
     }
     Some(out)
+}
+
+fn vertex_normals<'a>(mesh: &'a Mesh, faces: &[Face]) -> std::borrow::Cow<'a, [V3]> {
+    if mesh.normals.len() == mesh.positions.len() {
+        return std::borrow::Cow::Borrowed(&mesh.normals);
+    }
+    let mut normals = vec![[0.; 3]; mesh.positions.len()];
+    for f in faces {
+        let [a, b, c, d] = f.v.map(|v| mesh.positions[v]);
+        let normal = if f.n == 4 { cross(sub(c, a), sub(d, b)) } else { cross(sub(b, a), sub(c, a)) };
+        for &v in &f.v[..f.n] {
+            normals[v] = add(normals[v], normal);
+        }
+    }
+    std::borrow::Cow::Owned(normals)
+}
+
+fn vert_frame(normal: V3) -> [V3; 3] {
+    let (z, len) = normalize_len(normal);
+    let z = if len > 0. { z } else { [0., 0., 1.] };
+    let up = if z[0].abs() < 0.9 { [1., 0., 0.] } else { [0., 1., 0.] };
+    let y = normalize(cross(z, up));
+    [cross(y, z), y, z]
 }
 
 fn face_mat(pos: &[[f32; 3]], f: &Face) -> ([V3; 3], V3) {
@@ -495,7 +518,8 @@ fn finish_parent_rotations(path: &mut [Key], axes: &[V3; 3]) {
 }
 
 fn shaperadius(shape: f32, root: f32, tip: f32, time: f32) -> f32 {
-    let mut radius = 1. - time;
+    let shape = shape.clamp(-0.999_999, 0.999_999);
+    let mut radius = 1. - time.clamp(0., 1.);
     if shape != 0. {
         if shape < 0. {
             radius = radius.powf(1. + shape);
@@ -587,10 +611,10 @@ fn texspace(mesh_old: u64, file: &crate::Blend<'_>) -> Option<([f32; 3], [f32; 3
 
 fn interpolated_children(
     psys: Value<'_>,
-    mesh: &Mesh,
     rest_pos: &[[f32; 3]],
     faces: &[Face],
     parents: &[ParentData],
+    from_vert: bool,
     num: usize,
     settings: &Settings,
     vg_density: Option<&[f32]>,
@@ -601,75 +625,20 @@ fn interpolated_children(
     if tot == 0 {
         return None;
     }
-    let pos = &mesh.positions;
-    let mut weights = Vec::with_capacity(faces.len());
-    let mut totw = 0f32;
-    for f in faces {
-        let mut w = face_area(pos, f);
+    let mut weights: Vec<_> = faces.iter().map(|f| face_area(rest_pos, f)).collect();
+    let area: f32 = weights.iter().sum();
+    if area <= 0. || !area.is_finite() { return None; }
+    for (w, f) in weights.iter_mut().zip(faces) {
+        *w /= area;
         if let Some(vg) = vg_density {
-            let vals: Vec<f32> = f.v.iter().take(f.n).map(|&i| vg[i]).collect();
-            let mut tw = vals[0] + vals[1] + vals[2];
-            if f.n == 4 {
-                tw += vals[3];
-                tw /= 4.;
-            } else {
-                tw /= 3.;
-            }
-            w *= tw;
-        }
-        weights.push(w);
-        totw += w;
-    }
-    if totw.is_nan() || totw <= 0. {
-        return None;
-    }
-    let inv = 1. / totw;
-    let mut sum = Vec::with_capacity(faces.len());
-    let mut map = Vec::with_capacity(faces.len());
-    let mut acc = 0f32;
-    for (i, w) in weights.iter().enumerate() {
-        if *w > 0. {
-            let prev = acc;
-            acc += *w * inv;
-            if acc > prev {
-                sum.push(acc);
-                map.push(i);
-            }
+            *w *= f.v[..f.n].iter().map(|&i| vg[i]).sum::<f32>() / f.n as f32;
         }
     }
-    let mapped = sum.len();
-    if mapped == 0 {
-        return None;
+    let seed = (psys.int("seed") as u32).wrapping_add(int_or(psys, "child_seed", 0) as u32);
+    let mut elements = particle_birth::distribute(weights, tot, settings.part_flag & PART_TRAND != 0, seed, None)?;
+    if settings.virtual_parents <= 0. {
+        elements.sort_by_key(|&i| faces[i].poly);
     }
-    let mut elements = Vec::with_capacity(tot);
-    if settings.part_flag & PART_TRAND != 0 {
-        let mut rng = Rng::from_random(
-            (31415926u32)
-                .wrapping_add(psys.int("seed") as u32)
-                .wrapping_add(int_or(psys, "child_seed", 0) as u32),
-        );
-        for _ in 0..tot {
-            let p = rng.get_float() * sum[mapped - 1];
-            let idx = binary_search(&sum, p);
-            elements.push(map[idx]);
-        }
-    } else {
-        let step = if tot < 2 { 0.5 } else { 1.0 / tot as f64 };
-        let mut p = if tot < mapped {
-            0.5 / mapped as f64
-        } else {
-            step * 0.5
-        };
-        let mut i = 0usize;
-        for _ in 0..tot {
-            while i < mapped - 1 && p > f64::from(sum[i]) {
-                i += 1;
-            }
-            elements.push(map[i]);
-            p += step;
-        }
-    }
-    elements.sort_by_key(|&f| f);
     let mut rng = Rng::new((31415926u32).wrapping_add(psys.int("seed") as u32));
     let mut out = Vec::with_capacity(tot);
     // The parent tree uses orco transformed by the object's texspace (one
@@ -683,13 +652,13 @@ fn interpolated_children(
             lo[2] + p[2] * sz[2],
         ]
     };
-    let parent_positions: Vec<V3> = parents
-        .iter()
-        .map(|pa| {
-            let f = &faces[pa.face];
-            space_p(face_point(rest_pos, f, &pa.fuv))
-        })
-        .collect();
+    let tree = kdtree::KdTree3::build(parents.iter().enumerate().map(|(i, pa)| {
+        (space_p(if from_vert {
+            rest_pos[pa.face]
+        } else {
+            face_point(rest_pos, &faces[pa.face], &pa.fuv)
+        }), i as u32)
+    }).collect());
     for &face_i in &elements {
         let f = &faces[face_i];
         let randu = rng.get_float();
@@ -699,21 +668,8 @@ fn interpolated_children(
         let point = face_point(rest_pos, f, &fuv);
         let q = space_p(point);
         // Three nearest parents; weights 2^(-6 d / maxd).
-        let mut best: [(f32, usize); 3] = [(f32::MAX, usize::MAX); 3];
-        for (p, &pp) in parent_positions.iter().enumerate() {
-            let d2 = dot(sub(pp, q), sub(pp, q));
-            let d = d2.sqrt();
-            if d < best[2].0 {
-                best[2] = (d, p);
-                if best[2].0 < best[1].0 {
-                    best.swap(2, 1);
-                }
-                if best[1].0 < best[0].0 {
-                    best.swap(1, 0);
-                }
-            }
-        }
-        let maxd = best[2].0;
+        let (count, best) = tree.find_nearest_3(q);
+        let maxd = if count == 3 { best[2].0 } else { f32::MAX };
         let mut cpa = Child {
             parent: 0,
             num: face_i,
@@ -723,9 +679,7 @@ fn interpolated_children(
         };
         let mut tot = 0f32;
         for (k, &(d, p)) in best.iter().enumerate() {
-            if p == usize::MAX || !d.is_finite() || !maxd.is_finite() {
-                break;
-            }
+            if k == count { break; }
             let w = if maxd > 0. {
                 2f32.powf(-6. * d / maxd)
             } else {
@@ -744,32 +698,6 @@ fn interpolated_children(
         out.push(cpa);
     }
     Some(out)
-}
-
-fn binary_search(sum: &[f32], value: f32) -> usize {
-    let n = sum.len();
-    if n == 1 {
-        return 0;
-    }
-    if sum[0] >= value {
-        return 0;
-    }
-    if sum[n - 2] < value {
-        return n - 1;
-    }
-    let (mut low, mut high) = (0usize, n - 1);
-    while low < high {
-        let mid = (low + high) / 2;
-        if sum[mid] >= value && sum[mid - 1] < value {
-            return mid;
-        }
-        if sum[mid] > value {
-            high = mid - 1;
-        } else {
-            low = mid + 1;
-        }
-    }
-    low
 }
 
 fn uv_to_w(u: f32, mut v: f32, quad: bool) -> [f32; 4] {
@@ -886,7 +814,8 @@ fn do_kink(
         return;
     }
     let mut time = time.clamp(0., 1.);
-    if shape != 0. {
+    if shape != 0. && kind != KINK_BRAID {
+        let shape = shape.clamp(-0.999_999, 0.999_999);
         if shape < 0. {
             time = time.powf(1. + shape);
         } else {
@@ -936,6 +865,30 @@ fn do_kink(
             }
             result = out;
         }
+        KINK_BRAID => {
+            use std::f32::consts::{FRAC_PI_3, FRAC_PI_6, TAU};
+            let y = mul_qt_v3(par_rot, [0., 1., 0.]);
+            let z = mul_qt_v3(par_rot, [0., 0., 1.]);
+            let direction = normalize(mul(par_vec, -1.));
+            let (strand, dy, dz) = if dot(y, direction) > 0.5 {
+                (y, t.cos(), 0.5 * (2. * t).sin())
+            } else if dot(z, direction) > 0. {
+                (madd(mul(z, FRAC_PI_3.sin()), y, -0.5),
+                 -(t + FRAC_PI_3).cos(), 0.5 * (2. * t + FRAC_PI_6).cos())
+            } else {
+                (madd(mul(z, -FRAC_PI_3.sin()), y, -0.5),
+                 -(t + FRAC_PI_6).sin(), -0.5 * (2. * t + FRAC_PI_3).sin())
+            };
+            let (offset, distance) = normalize_len(sub(*state, madd(par_co, strand, amplitude)));
+            let target = add(madd(madd(par_co, y, amplitude * dy), z, amplitude * dz),
+                             mul(offset, distance.min(amplitude * 0.5)));
+            let end = TAU * (1. + shape);
+            result = if t < end && end > 0. {
+                interp(*state, target, (t / end).max(0.).sqrt())
+            } else {
+                target
+            };
+        }
         _ => {}
     }
     if dt < 1. {
@@ -979,7 +932,6 @@ fn modifier_parameters(
     fuv: &[f32; 4],
     vg: &BTreeMap<usize, Vec<f32>>,
     sampler: Option<HairTexSampler<'_>>,
-    face_index: usize,
 ) -> Option<HairTexture> {
     let i = child_index;
     let mut length = 1. - s.randlength * psys_frand(psys_seed, (i + 26) as u32);
@@ -987,7 +939,7 @@ fn modifier_parameters(
         length *= s.clength;
     }
     let mut texture = sampler.map_or(HairTexture::new(length), |sample| {
-        sample(face_index, fuv, length)
+        sample(face.poly, face.corners, fuv, length)
     });
     if texture.exist < psys_frand(psys_seed, (i + 24) as u32) {
         return None;
@@ -1345,7 +1297,7 @@ impl HairTexture {
         }
     }
 }
-pub type HairTexSampler<'a> = &'a dyn Fn(usize, &[f32; 4], f32) -> HairTexture;
+pub type HairTexSampler<'a> = &'a dyn Fn(usize, [u32; 4], &[f32; 4], f32) -> HairTexture;
 
 pub fn particle_strands_with_sampler(
     modifier: Value<'_>,
@@ -1422,6 +1374,59 @@ pub fn particle_dupli_strands(
     )
 }
 
+fn interpolated_keys(
+    child: &Child,
+    settings: &Settings,
+    point: V3,
+    parent_paths: &[Vec<Key>],
+    segments: usize,
+    keys: &mut Vec<Key>,
+) {
+    let paths = child.pa.map(|index| &parent_paths[index.max(0) as usize]);
+    let mut weight = child.w;
+    if settings.parting_fac > 0. && settings.virtual_parents <= 0. {
+        let tangent = |path: &[Key]| normalize(sub(path[segments].co, path[0].co));
+        let first = tangent(paths[0]);
+        for i in 1..4 {
+            if weight[i] <= 0. { continue; }
+            let delta = if settings.long_hair {
+                let root_distance = len(sub(paths[0][0].co, paths[i][0].co));
+                let tip_distance = len(sub(paths[0][segments].co, paths[i][segments].co));
+                if root_distance > 0. { tip_distance / root_distance - 1. } else { 10_000. }
+            } else {
+                dot(first, tangent(paths[i])).clamp(-1., 1.).acos().to_degrees()
+            };
+            let min = settings.parting_min;
+            let max = settings.parting_max;
+            let factor = if max > min { (delta - min) / (max - min) } else if delta > min { 1. } else { 0. };
+            weight[i] *= 1. - factor.clamp(0., 1.);
+        }
+        let sum: f32 = weight.iter().sum();
+        if sum > 0. {
+            weight = interp4_scalar(child.w, weight.map(|w| w / sum), settings.parting_fac);
+        }
+    }
+    let root_offsets = paths.map(|path| sub(point, path[0].co));
+    for k in 0..=segments {
+        let time = k as f32 / segments as f32;
+        let points = std::array::from_fn::<_, 4, _>(|i| {
+            let mut offset = root_offsets[i];
+            let key = &paths[i][k];
+            if settings.long_hair {
+                if k > 0 { offset = mul_qt_v3(key.rot, offset); }
+                offset = madd(offset, project(offset, key.vel), -time);
+            }
+            add(offset, key.co)
+        });
+        keys.push(Key {
+            co: interp4(points[0], points[1], points[2], points[3], weight),
+            vel: interp4(paths[0][k].vel, paths[1][k].vel, paths[2][k].vel, paths[3][k].vel, weight),
+            rot: paths[0][k].rot,
+            time,
+        });
+    }
+}
+
 fn eval_particle_strands(
     modifier: Value<'_>,
     mesh: &Mesh,
@@ -1444,13 +1449,15 @@ fn eval_particle_strands(
         return None;
     }
     let flag = system.int("flag");
-    if flag & (PSYS_GLOBAL_HAIR | PSYS_DISABLED) != 0 {
+    if flag & PSYS_DISABLED != 0 {
         return None;
     }
-    let cloth = if flag & PSYS_HAIR_DYNAMICS != 0 {
+    let global = flag & PSYS_GLOBAL_HAIR != 0;
+    let from_vert = part.int("from") == 0;
+    let cloth = if !global && flag & PSYS_HAIR_DYNAMICS != 0 {
         let frame = frame?;
-        let cache = system.follow("pointcache")?;
-        if cache.int("flag") & 5 != 0 && cache.ptr("mem_cache.first") != 0 {
+        let cache = particle_cloth_cache::storage(system)?;
+        if cache.ptr("mem_cache.first") != 0 && cache.int("flag") & 3 != 2 {
             Some((
                 particle_cloth_cache::ClothCache::read(cache, frame.frame)?,
                 frame,
@@ -1469,12 +1476,36 @@ fn eval_particle_strands(
     let s = parse_settings(part, simplify_child, use_simplify, for_dupli)?;
     let faces = faces(mesh)?;
     let pos = &mesh.positions;
-    let rest_pos =
-        if rest_mesh.positions.len() == pos.len() && rest_mesh.face_offsets == mesh.face_offsets {
-            &rest_mesh.positions
-        } else {
-            pos
-        };
+    let distribution_mesh = if rest_mesh.positions.len() == pos.len()
+        && rest_mesh.face_offsets == mesh.face_offsets
+        && rest_mesh.corner_verts == mesh.corner_verts
+    {
+        rest_mesh
+    } else {
+        mesh
+    };
+    let rest_pos = &distribution_mesh.positions;
+    let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let mut vertex_faces = if from_vert {
+        (0..pos.len()).map(|i| Face { v: [i; 4], corners: [u32::MAX; 4], poly: usize::MAX, n: 3 }).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    if from_vert {
+        for f in &faces {
+            for i in 0..f.n {
+                let vertex = &mut vertex_faces[f.v[i]];
+                if vertex.poly == usize::MAX {
+                    vertex.poly = f.poly;
+                    vertex.corners[0] = f.corners[i];
+                }
+            }
+        }
+    }
+    let vertex_normals = from_vert.then(|| vertex_normals(mesh, &faces));
+    let parent_face = |parent: &ParentData| {
+        if from_vert { vertex_faces.get(parent.face) } else { faces.get(parent.face) }
+    };
     let stored = system.ptr("particles") != 0;
     let parent_n = usize::try_from(if stored {
         system.int("totpart")
@@ -1502,22 +1533,33 @@ fn eval_particle_strands(
     let mut parents = if stored {
         Vec::with_capacity(parent_n)
     } else {
-        particle_birth::grow_hair(mesh, system, part, parent_n)?
+        let mut parents = particle_birth::grow_hair(distribution_mesh, system, part, parent_n)?;
+        // An unedited disconnected system saves no HairKey records. Stock
+        // Blender regrows its keys at world origin until they are edited.
+        if global && let Some(frame) = frame {
+            for (key, _) in parents.iter_mut().flat_map(|parent| parent.keys.iter_mut()) {
+                *key = frame.local(*key);
+            }
+        }
+        parents
     };
     let mut arr = system.array("particles");
     for _ in 0..if stored { parent_n } else { 0 } {
         let pa = arr.next().filter(|p| p.ty() == "ParticleData")?;
-        let face_i = if deformed_only || matches!(pa.int("num_dmcache"), -1 | -2) {
+        let mapped = pa.int("num_dmcache");
+        let total = if from_vert { pos.len() } else { faces.len() };
+        let face_i = if deformed_only || matches!(mapped, -1 | -2) {
             pa.int("num")
-        } else if part.int("use_modifier_stack") != 0 {
-            pa.int("num_dmcache")
+        } else if part.int("use_modifier_stack") != 0 || (0..total as i64).contains(&mapped) {
+            mapped
         } else {
-            return None;
+            pa.int("num")
         };
-        let face = usize::try_from(face_i).ok()?;
-        if face >= faces.len() {
-            return None;
-        }
+        let face = if global { usize::try_from(face_i).unwrap_or(usize::MAX) } else {
+            let face = usize::try_from(face_i).ok()?;
+            if face >= total { return None; }
+            face
+        };
         let totkey = usize::try_from(pa.int("totkey")).ok()?;
         if !(2..=4096).contains(&totkey) {
             return None;
@@ -1528,6 +1570,7 @@ fn eval_particle_strands(
                 return None;
             }
             let co = key.floats::<3>("co");
+            let co = if global { frame.map_or(co, |f| f.local(co)) } else { co };
             let time = key.float("time");
             if !co.iter().all(|v| v.is_finite()) || !time.is_finite() {
                 return None;
@@ -1537,10 +1580,15 @@ fn eval_particle_strands(
         if keys.len() != totkey {
             return None;
         }
+        if global && keys[0].1 >= keys[totkey - 1].1 {
+            for (i, key) in keys.iter_mut().enumerate() {
+                key.1 = i as f32 / (totkey - 1) as f32;
+            }
+        }
         parents.push(ParentData {
             keys,
             face,
-            fuv: pa.floats::<4>("fuv"),
+            fuv: if from_vert { [1., 0., 0., 0.] } else { pa.floats::<4>("fuv") },
             flag: pa.int("flag"),
             size: pa.float("size"),
         });
@@ -1564,15 +1612,31 @@ fn eval_particle_strands(
     if vg.contains_key(&VG_EFFECTOR) {
         return None;
     }
+    let parent_n = parents.len();
     let parents_emission: Vec<([V3; 3], V3)> = parents
         .iter()
         .map(|pa| {
-            let f = &faces[pa.face];
-            emission_mat(pos, f, &pa.fuv)
+            if global {
+                (identity, [0.; 3])
+            } else if let Some(normals) = &vertex_normals {
+                (vert_frame(normals[pa.face]), pos[pa.face])
+            } else {
+                emission_mat(pos, &faces[pa.face], &pa.fuv)
+            }
         })
         .collect();
-    let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let mut cloth_index = 0;
+    let cloth_has_pinned_roots = if let Some((cache, _)) = &cloth {
+        let mut real_points = 0;
+        let mut strands = 0;
+        for parent in parents.iter().filter(|p| p.flag & 1 == 0) {
+            real_points += parent.keys.len();
+            strands += 1;
+        }
+        if cache.len() == real_points + strands { true }
+        else if cache.len() == real_points { false }
+        else { return None; }
+    } else { false };
     let parent_paths: Vec<Vec<Key>> = parents
         .iter()
         .zip(&parents_emission)
@@ -1580,17 +1644,22 @@ fn eval_particle_strands(
             if let Some((cache, frame)) = &cloth
                 && pa.flag & 1 == 0
             {
-                cloth_index += 1; // Blender inserts one virtual pinned root per strand.
+                if cloth_has_pinned_roots {
+                    cloth_index += 1; // Blender inserts one virtual pinned root per strand.
+                }
                 let keys = pa
                     .keys
                     .iter()
                     .map(|&(_, time)| {
-                        let co = frame.local(cache.position(cloth_index)?);
+                        let point = cache.position(cloth_index)?;
+                        let co = if cloth_has_pinned_roots { frame.local(point) } else { point };
                         cloth_index += 1;
                         Some((co, time))
                     })
                     .collect::<Option<Vec<_>>>()?;
-                parent_path(&keys, &identity, [0.; 3], s.bspline, segments)
+                let mut path = parent_path(&keys, &identity, [0.; 3], s.bspline, segments)?;
+                finish_parent_rotations(&mut path, axes);
+                Some(path)
             } else {
                 parent_path(&pa.keys, axes, *origin, s.bspline, segments)
             }
@@ -1602,7 +1671,8 @@ fn eval_particle_strands(
     {
         return None;
     }
-    let has_children = s.childtype != 0 && s.child_num > 0;
+    let has_children = !global && s.childtype != 0 && s.child_num > 0
+        && (s.childtype == 1 || !faces.is_empty());
     let children = if has_children {
         let num = usize::try_from(s.child_num).ok()?;
         Some(if s.childtype == 1 {
@@ -1611,10 +1681,10 @@ fn eval_particle_strands(
             let space = texspace(mesh.old, system.file())?;
             interpolated_children(
                 system,
-                mesh,
                 rest_pos,
                 &faces,
                 &parents,
+                from_vert,
                 num,
                 &s,
                 vg.get(&VG_DENSITY).map(Vec::as_slice),
@@ -1630,11 +1700,17 @@ fn eval_particle_strands(
     let mut offsets = Vec::new();
     offsets.push(0u32);
     let mut emission = Vec::new();
+    let mut emission_corners = Vec::new();
+    let mut push_emission = |face: Option<&Face>, fuv| {
+        emission.push((face.map_or(usize::MAX, |f| f.poly), fuv));
+        emission_corners.push(face.map_or([u32::MAX; 4], |f| f.corners));
+    };
     let mut dupli = Vec::new();
     let childsize = float_or(part, "childsize", 1.0);
     let childrandsize = float_or(part, "childrandsize", 0.0);
     let draw_parent = part.int("draw") & (1 << 8) != 0;
     let child_seed = int_or(system, "child_seed", 0);
+    let mut distances = Vec::with_capacity(keys_per_curve);
     let mut push_curve = |pts: &[Key], max_k: isize, do_close: bool| -> Option<()> {
         if max_k <= 0 {
             return Some(());
@@ -1644,10 +1720,9 @@ fn eval_particle_strands(
         } else {
             keys_per_curve
         };
-        let start = positions.len();
         let mut prev = [0f32; 3];
         let mut curve_length = 0f32;
-        let mut times = Vec::with_capacity(out_keys);
+        distances.clear();
         for step in 0..out_keys {
             let co = if (step as isize) <= max_k {
                 pts.get(step)?.co
@@ -1659,11 +1734,11 @@ fn eval_particle_strands(
             }
             prev = co;
             positions.push(co);
-            times.push((co, curve_length));
+            distances.push(curve_length);
         }
         let shape_root = s.root;
         let shape_tip = s.tip;
-        for (i, &(_, distance)) in times.iter().enumerate() {
+        for (i, &distance) in distances.iter().enumerate() {
             let time = if curve_length > 0. {
                 distance / curve_length
             } else {
@@ -1678,17 +1753,36 @@ fn eval_particle_strands(
             }
             radii.push(r);
         }
-        let _ = start;
         offsets.push(u32::try_from(positions.len()).ok()?);
         Some(())
     };
     if let Some(children) = &children {
+        let virtual_count = if s.childtype == 2 && s.virtual_parents > 0. {
+            let count = (children.len() as f32 * s.virtual_parents * 0.3) as usize;
+            let count = if s.child_display > 0 && s.child_num > 0 {
+                (count as f32 * (s.child_display as f32 / s.child_num as f32)) as usize
+            } else { count };
+            count.min(parent_n).min(children.len())
+        } else { 0 };
+        let mut virtual_paths = Vec::with_capacity(virtual_count);
+        let mut virtual_items = Vec::with_capacity(virtual_count);
+        for (i, child) in children[..virtual_count].iter().enumerate() {
+            let face = &faces[child.num];
+            if tex_sampler.is_none_or(|sample| sample(face.poly, face.corners, &child.fuv, 1.).exist >= psys_frand(psys_seed, (i + 24) as u32)) {
+                virtual_items.push((face_point(rest_pos, face, &child.fuv), i as u32));
+            }
+            let mut path = Vec::with_capacity(keys_per_curve);
+            interpolated_keys(child, &s, face_point(pos, face, &child.fuv), &parent_paths, segments, &mut path);
+            virtual_paths.push(path);
+        }
+        let virtual_tree = kdtree::KdTree3::build(virtual_items);
+        let virtual_count = if virtual_tree.is_empty() { 0 } else { virtual_count };
         if keep_parents || draw_parent {
             for (p, path) in parent_paths.iter().enumerate() {
                 if parents[p].flag & 1 != 0 {
                     continue;
                 }
-                emission.push((parents[p].face, parents[p].fuv));
+                push_emission(parent_face(&parents[p]), parents[p].fuv);
                 dupli.push(DupliStrand {
                     particle_index: p,
                     parent_index: p,
@@ -1699,15 +1793,15 @@ fn eval_particle_strands(
                 push_curve(path, segments as isize, s.close_tip)?;
             }
         }
-        let num = children.len();
-        for (child_index, cpa) in children.iter().enumerate() {
+        let mut keys = Vec::with_capacity(keys_per_curve);
+        for (child_index, cpa) in children.iter().enumerate().skip(virtual_count) {
+            keys.clear();
             let parent = &parent_paths[cpa.parent];
             let pdata = &parents[cpa.parent];
             let axes = parents_emission[cpa.parent].0;
-            let parent_face = &faces[pdata.face];
-            let orco = face_point(rest_pos, parent_face, &pdata.fuv);
+            let pface = parent_face(pdata)?;
+            let orco = face_point(rest_pos, pface, &pdata.fuv);
             let par_orco = orco;
-            let mut keys = Vec::with_capacity(keys_per_curve);
             if s.childtype == 1 {
                 for k in 0..=segments {
                     let par_rot = if k > 0 {
@@ -1724,11 +1818,10 @@ fn eval_particle_strands(
                     &s,
                     psys_seed,
                     child_index,
-                    parent_face,
+                    pface,
                     &pdata.fuv,
                     &vg,
                     tex_sampler,
-                    pdata.face,
                 ) else {
                     continue;
                 };
@@ -1754,7 +1847,7 @@ fn eval_particle_strands(
                         csize *=
                             1.0 - childrandsize * psys_frand(psys_seed, (child_index + 26) as u32);
                     }
-                    emission.push((pdata.face, pdata.fuv));
+                    push_emission(Some(pface), pdata.fuv);
                     dupli.push(DupliStrand {
                         particle_index: parent_n + child_index,
                         parent_index: cpa.parent,
@@ -1765,99 +1858,11 @@ fn eval_particle_strands(
                     push_curve(&keys, max_k as isize, s.close_tip)?;
                 }
             } else {
-                // INTERPOLATED children are built between four parent paths.
-                let mut key_ptrs = [&parent_paths[0]; 4];
-                for w in 0..4 {
-                    if cpa.pa[w] >= 0 {
-                        key_ptrs[w] = &parent_paths[cpa.pa[w] as usize];
-                    }
-                }
                 let child_face = cpa.num;
                 let child_fuv = cpa.fuv;
                 let cf = &faces[child_face];
-                let child_point = face_point(pos, cf, &child_fuv);
                 let child_orco = face_point(rest_pos, cf, &child_fuv);
-                let mut weight = cpa.w;
-                if s.parting_fac > 0. {
-                    let p_min = s.parting_min;
-                    let p_max = s.parting_max;
-                    let p_fac = if part.float("parents") > 0. {
-                        0.
-                    } else {
-                        s.parting_fac
-                    };
-                    let mut wsum = 0f32;
-                    let v1 = {
-                        let a = key_ptrs[0][segments].co;
-                        let b = key_ptrs[0][0].co;
-                        normalize(sub(a, b))
-                    };
-                    for w in 0..4 {
-                        if w > 0 && weight[w] > 0. {
-                            let v2 = {
-                                let a = key_ptrs[w][segments].co;
-                                let b = key_ptrs[w][0].co;
-                                normalize(sub(a, b))
-                            };
-                            let mut d = dot(v1, v2).clamp(-1., 1.).acos().to_degrees();
-                            if s.long_hair {
-                                let d1 = len(sub(key_ptrs[0][0].co, key_ptrs[w][0].co));
-                                let d2 =
-                                    len(sub(key_ptrs[0][segments].co, key_ptrs[w][segments].co));
-                                d = if d1 > 0. { d2 / d1 - 1. } else { 10000. };
-                            }
-                            if p_max > p_min {
-                                d = (d - p_min) / (p_max - p_min);
-                            } else {
-                                d = if d - p_min <= 0. { 0. } else { 1. };
-                            }
-                            let d = d.clamp(0., 1.);
-                            if d > 0. {
-                                weight[w] *= 1. - d;
-                            }
-                        }
-                        wsum += weight[w];
-                    }
-                    for w in &mut weight {
-                        *w /= wsum;
-                    }
-                    weight = interp4_scalar(cpa.w, weight, p_fac);
-                }
-                let co = child_point;
-                let off1 = [
-                    sub(co, key_ptrs[0][0].co),
-                    sub(co, key_ptrs[1][0].co),
-                    sub(co, key_ptrs[2][0].co),
-                    sub(co, key_ptrs[3][0].co),
-                ];
-                let hairmat = &axes;
-                for k in 0..=segments {
-                    let mut off2 = off1;
-                    for w in 0..4 {
-                        if s.long_hair {
-                            if k > 0 {
-                                off2[w] = mul_qt_v3(key_ptrs[w][k].rot, off2[w]);
-                            }
-                            let dvec = project(off2[w], key_ptrs[w][k].vel);
-                            off2[w] = madd(off2[w], dvec, -(k as f32) / segments as f32);
-                        }
-                        off2[w] = add(off2[w], key_ptrs[w][k].co);
-                    }
-                    let c = interp4(off2[0], off2[1], off2[2], off2[3], weight);
-                    let v = interp4(
-                        key_ptrs[0][k].vel,
-                        key_ptrs[1][k].vel,
-                        key_ptrs[2][k].vel,
-                        key_ptrs[3][k].vel,
-                        weight,
-                    );
-                    keys.push(Key {
-                        co: c,
-                        time: k as f32 / segments as f32,
-                        vel: v,
-                        rot: key_ptrs[0][k].rot,
-                    });
-                }
+                interpolated_keys(cpa, &s, face_point(pos, cf, &child_fuv), &parent_paths, segments, &mut keys);
                 let Some(texture) = modifier_parameters(
                     &s,
                     psys_seed,
@@ -1866,18 +1871,23 @@ fn eval_particle_strands(
                     &child_fuv,
                     &vg,
                     tex_sampler,
-                    child_face,
                 ) else {
                     continue;
                 };
                 if texture.length <= 0.0 {
                     continue;
                 }
-                let par_idx = cpa.parent;
-                let par_path = &parent_paths[par_idx];
-                let par_data = &parents[par_idx];
-                let par_face = &faces[par_data.face];
-                let par_orco = face_point(rest_pos, par_face, &par_data.fuv);
+                let (par_path, par_orco, hairmat) = if let Some(i) = virtual_tree.find_nearest(child_orco) {
+                    let i = i as usize;
+                    let guide = &children[i];
+                    (
+                        &virtual_paths[i],
+                        face_point(rest_pos, &faces[guide.num], &guide.fuv),
+                        &parents_emission[guide.parent].0,
+                    )
+                } else {
+                    (parent, orco, &axes)
+                };
                 let max_k = apply_child_modifiers(
                     &s,
                     psys_seed,
@@ -1904,7 +1914,7 @@ fn eval_particle_strands(
                             1.0 - childrandsize * psys_frand(psys_seed, (child_index + 26) as u32);
                     }
                     let p0 = cpa.pa[0].max(0) as usize;
-                    emission.push((child_face, child_fuv));
+                    push_emission(Some(cf), child_fuv);
                     dupli.push(DupliStrand {
                         particle_index: parent_n + child_index,
                         parent_index: p0,
@@ -1916,13 +1926,12 @@ fn eval_particle_strands(
                 }
             }
         }
-        let _ = num;
     } else {
         for (p, path) in parent_paths.iter().enumerate() {
             if parents[p].flag & 1 != 0 {
                 continue;
             }
-            emission.push((parents[p].face, parents[p].fuv));
+            push_emission(parent_face(&parents[p]), parents[p].fuv);
             dupli.push(DupliStrand {
                 particle_index: p,
                 parent_index: p,
@@ -1941,11 +1950,7 @@ fn eval_particle_strands(
         radii,
         offsets,
         material_slot: s.mat_slot,
-        emission_corners: emission.iter().map(|&(face, _)| {
-            let begin = mesh.face_offsets[face] as u32;
-            let end = mesh.face_offsets[face + 1] as u32;
-            std::array::from_fn(|i| (begin + i as u32).min(end - 1))
-        }).collect(),
+        emission_corners,
         emission,
         dupli,
     })

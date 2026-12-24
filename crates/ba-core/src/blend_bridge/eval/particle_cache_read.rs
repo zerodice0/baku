@@ -369,6 +369,8 @@ pub(super) fn visit_history(
     mut visit: impl FnMut(f32, usize, Particle) -> Result<()>,
 ) -> Result<()> {
     let mut collect = |frame: i32, rows: Rows| -> Result<()> {
+        // Non-positive cache records carry metadata rather than path keys.
+        if frame <= 0 { return Ok(()); }
         let frame = frame as f32;
         for (id, row) in rows { visit(frame, id, row.at(frame))?; }
         Ok(())
@@ -398,9 +400,9 @@ pub(super) fn sample_history(track: &[(f32, Particle)], frame: f32, timestep: f3
     let hi = track.partition_point(|&(t, _)| t < frame).clamp(1, track.len() - 1);
     let (start, a) = track[hi - 1];
     let (end, b) = track[hi];
-    let start = start.max(a.birth).min(a.death);
-    let end = end.max(a.birth).min(a.death);
-    if end <= start { return a.position; }
-    let t = ((frame - start) / (end - start)).clamp(0.0, 1.0);
+    // PathCache uses the original cache-key times, including extrapolation
+    // from the last two samples to the path's end. State playback clamps to
+    // the particle lifetime instead.
+    let t = (frame - start) / (end - start);
     hermite(&a, &b, t, (end - start) * timestep)
 }

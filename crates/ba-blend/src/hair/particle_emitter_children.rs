@@ -17,6 +17,15 @@ pub struct Paths<'a> {
     pub ids: &'a [usize],
     pub parent_count: usize,
     pub max_points: usize,
+    pub render: bool,
+}
+
+pub struct ChildPath {
+    pub index: usize,
+    pub points: Vec<V3>,
+    pub face: usize,
+    pub weights: [f32; 4],
+    pub corners: [u32; 4],
 }
 
 pub fn evaluated(
@@ -27,10 +36,12 @@ pub fn evaluated(
     world: [[f32; 4]; 4],
     paths: Paths<'_>,
     sampler: Option<HairTexSampler<'_>>,
-) -> Option<Vec<(usize, Vec<V3>)>> {
+) -> Option<Vec<ChildPath>> {
     let s = child_settings(part, 1., false)?;
-    let authored = system.ptr("child") != 0;
-    let count_field = if part.field("child_percent").is_some() {
+    let authored = !paths.render && system.ptr("child") != 0;
+    let count_field = if paths.render {
+        if part.field("child_nbr").is_some() { "child_nbr" } else { "ren_child_nbr" }
+    } else if part.field("child_percent").is_some() {
         "child_percent"
     } else {
         "child_nbr"
@@ -45,7 +56,7 @@ pub fn evaluated(
     if raw_count == 0 || path_len < 2 {
         return Some(Vec::new());
     }
-    let display = part.int("disp").clamp(0, 100) as usize;
+    let display = if paths.render { 100 } else { part.int("disp").clamp(0, 100) as usize };
     let limit = raw_count.checked_mul(display)? / 100;
     if raw_count > 4_000_000 || limit.checked_mul(path_len + s.kink_extra_steps)? > paths.max_points
     {
@@ -136,10 +147,10 @@ pub fn evaluated(
         let space = texspace(mesh.old, file).unwrap_or(([0.; 3], [1.; 3]));
         interpolated_children(
             system,
-            mesh,
             rest,
             &faces,
             &parents,
+            false,
             count,
             &s,
             vg.get(&VG_DENSITY).map(Vec::as_slice),
@@ -206,7 +217,7 @@ pub fn evaluated(
         };
         let texture = if let Some(face) = faces.get(face_i) {
             let Some(texture) =
-                modifier_parameters(&s, seed, index, face, &fuv, &vg, sampler, face_i)
+                modifier_parameters(&s, seed, index, face, &fuv, &vg, sampler)
             else {
                 continue;
             };
@@ -228,10 +239,14 @@ pub fn evaluated(
             texture,
         );
         if end > 0 {
-            result.push((
+            let attachment = faces.get(face_i);
+            result.push(ChildPath {
                 index,
-                keys.into_iter().take(end + 1).map(|k| k.co).collect(),
-            ));
+                points: keys.into_iter().take(end + 1).map(|k| k.co).collect(),
+                face: attachment.map_or(usize::MAX, |face| face.poly),
+                weights: fuv,
+                corners: attachment.map_or([u32::MAX; 4], |face| face.corners),
+            });
         }
     }
     Some(result)

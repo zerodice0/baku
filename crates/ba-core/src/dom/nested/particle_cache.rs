@@ -112,8 +112,8 @@ impl NativeEngine {
                 Some(dir),
                 &mut warnings,
             );
-            let sample = |face, weights: &[f32; 4], length| {
-                mapping.hair(&mesh, world, face, weights, length)
+            let sample = |face, corners, weights: &[f32; 4], length| {
+                mapping.hair(&mesh, world, face, corners, weights, length)
             };
             let sampler: Option<ba_blend::hair::HairTexSampler<'_>> =
                 mapping.has_hair().then_some(&sample);

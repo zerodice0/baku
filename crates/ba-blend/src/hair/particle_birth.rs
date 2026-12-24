@@ -27,6 +27,7 @@ pub fn distribution_count(part: Value<'_>) -> Option<usize> {
 pub struct Root {
     pub element: usize,
     pub weights: [f32; 4],
+    pub corners: [u32; 4],
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub birth_index: usize,
@@ -75,6 +76,8 @@ fn jitter_relax(jit: &mut [[f32; 2]], scratch: &mut [[f32; 2]], radius: f32, rad
     jit.copy_from_slice(scratch);
 }
 
+// Blender's init_mv_jit uses relaxed jitter below 25 samples and a
+// Hammersley sequence above it, then shuffles either sequence by system seed.
 fn jitter(count: usize, seed: u32, amount: f32) -> Vec<[f32; 2]> {
     let base = SEED.wrapping_add(seed);
     let mut jit = Vec::with_capacity(count);
@@ -129,6 +132,52 @@ fn triangle_ray(p: V3, d: V3, a: V3, b: V3, c: V3) -> Option<f32> {
     let v = dot(d, q) / determinant;
     let depth = dot(e2, q) / determinant;
     (u >= 0. && v >= 0. && u + v <= 1. && depth > 1e-6).then_some(depth)
+}
+
+pub(super) fn distribute(
+    weights: Vec<f32>,
+    count: usize,
+    random: bool,
+    seed: u32,
+    mut offsets: Option<&mut [f32]>,
+) -> Option<Vec<usize>> {
+    let total = weights.iter().filter(|w| **w > 0. && w.is_finite()).sum::<f32>();
+    if total == 0. { return Some(Vec::new()); }
+    if !total.is_finite() { return None; }
+    let inverse = 1. / total;
+    let mut cdf = Vec::with_capacity(weights.len());
+    let mut sum = 0.;
+    for (i, w) in weights.into_iter().enumerate() {
+        if w <= 0. || !w.is_finite() { continue; }
+        let next = sum + w * inverse;
+        if next > sum {
+            cdf.push((next, i));
+            sum = next;
+        }
+    }
+    if cdf.is_empty() { return Some(Vec::new()); }
+    let step = if count < 2 { 0.5 } else { 1. / count as f64 };
+    let mut p = if count < cdf.len() { 0.5 / cdf.len() as f64 } else { step * 0.5 };
+    let mut rng = Rng::from_random(SEED.wrapping_add(seed));
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0;
+    let limit = cdf.len() - 1;
+    for _ in 0..count {
+        let sample = if random {
+            let sample = rng.get_float() * sum;
+            i = cdf.partition_point(|&(w, _)| w < sample).min(limit);
+            sample
+        } else {
+            while i < limit && p > f64::from(cdf[i].0) { i += 1; }
+            let sample = p as f32;
+            p += step;
+            sample
+        };
+        let index = cdf[i].1;
+        if let Some(offsets) = offsets.as_deref_mut() { offsets[index] = sample; }
+        out.push(index);
+    }
+    Some(out)
 }
 
 pub fn roots(mesh: &Mesh, system: Value<'_>, part: Value<'_>, count: usize) -> Option<Vec<Root>> {
@@ -195,53 +244,19 @@ pub fn roots(mesh: &Mesh, system: Value<'_>, part: Value<'_>, count: usize) -> O
             };
         }
     }
-    let total = weights.iter().sum::<f32>();
-    if total == 0. {
-        return Some(Vec::new());
-    }
-    let mut cumulative = Vec::with_capacity(n);
-    let mut map = Vec::with_capacity(n);
-    let mut sum = 0.;
-    for (i, w) in weights.into_iter().enumerate() {
-        let next = sum + w * (1. / total);
-        if next > sum {
-            cumulative.push(next);
-            map.push(i);
-            sum = next;
+    let use_jitter = faces.is_some() && distr == 0;
+    let mut offsets = if use_jitter { vec![0.; n] } else { Vec::new() };
+    let mut indices = distribute(weights, count, flag & (1 << 7) != 0, seed,
+        use_jitter.then_some(offsets.as_mut_slice()))?;
+    if hair && !(part.int("childtype") == 2 && part.float("parents") != 0.) {
+        if let Some(faces) = &faces {
+            indices.sort_by_key(|&i| faces[i].poly);
+        } else {
+            indices.sort_unstable();
         }
     }
-    if map.is_empty() {
-        return None;
-    }
-    let mut rng = Rng::from_random(SEED.wrapping_add(seed));
-    let step = if count < 2 { 0.5 } else { 1. / count as f64 };
-    let mut pos = if count < map.len() {
-        0.5 / map.len() as f64
-    } else {
-        step * 0.5
-    };
-    let mut indices = Vec::with_capacity(count);
-    let mut offsets = vec![0.; n];
-    for _ in 0..count {
-        let sample = if flag & (1 << 7) != 0 {
-            f64::from(rng.get_float() * sum)
-        } else {
-            let v = pos;
-            pos += step;
-            v
-        };
-        let k = cumulative
-            .partition_point(|&w| f64::from(w) < sample)
-            .min(map.len() - 1);
-        let index = map[k];
-        indices.push(index);
-        offsets[index] = sample as f32;
-    }
-    if hair && !(part.int("childtype") == 2 && part.float("parents") != 0.) {
-        indices.sort_unstable();
-    }
     let mut rng = Rng::new(SEED.wrapping_add(seed));
-    let jit = if faces.is_some() && distr == 0 {
+    let jit = if use_jitter && !indices.is_empty() {
         let automatic = (count / n * if area_weighted { 2 } else { 1 }).max(3);
         let j = usize::try_from(part.int("userjit")).ok()?;
         let j = if j == 0 { automatic } else { j };
@@ -263,6 +278,7 @@ pub fn roots(mesh: &Mesh, system: Value<'_>, part: Value<'_>, count: usize) -> O
             roots.push(Root {
                 element,
                 weights: [1., 0., 0., 0.],
+                corners: [u32::MAX; 4],
                 position: mesh.positions[element],
                 normal,
                 birth_index: i,
@@ -273,7 +289,7 @@ pub fn roots(mesh: &Mesh, system: Value<'_>, part: Value<'_>, count: usize) -> O
         let (u, v) = if distr == 1 {
             (rng.get_float(), rng.get_float())
         } else if jit.len() == 1 && face.n == 3 {
-            (2. / 3., 1. / 3.)
+            (1. / 3., 1. / 3.)
         } else {
             let [u, v] = jit[((offsets[element] + i as f32) % jit.len() as f32) as usize];
             (u, v)
@@ -306,13 +322,16 @@ pub fn roots(mesh: &Mesh, system: Value<'_>, part: Value<'_>, count: usize) -> O
             if depth.is_finite() {
                 position = add(
                     position,
-                    mul(dir, depth * 0.5 * if distr == 1 { raw_depth } else { u }),
+                    mul(dir, depth * 0.5 * if distr == 1 { raw_depth } else {
+                        jit[(i / 2) % jit.len()][i % 2]
+                    }),
                 );
             }
         }
         roots.push(Root {
             element,
             weights,
+            corners: face.corners,
             position,
             normal,
             birth_index: i,
@@ -327,10 +346,10 @@ pub(super) fn grow_hair(
     part: Value<'_>,
     count: usize,
 ) -> Option<Vec<ParentData>> {
-    if part.int("from") != 1
+    if !matches!(part.int("from"), 0 | 1)
         || part.int("phystype") != 1
         || part.floats::<3>("ob_vel") != [0.; 3]
-        || ["randfac", "tanfac", "brownfac", "dragfac", "dampfac"]
+        || ["tanfac", "brownfac", "dragfac", "dampfac"]
             .iter()
             .any(|n| part.float(n) != 0.)
     {
@@ -340,17 +359,31 @@ pub(super) fn grow_hair(
     if !(2..=1024).contains(&steps) || (steps + 1).checked_mul(count)? > 4_000_000 {
         return None;
     }
-    let len = 4. * part.float("normfac") * part.float("timetweak");
+    let duration = 4. * part.float("timetweak");
+    let length = duration * part.float("normfac");
+    let random = duration * part.float("randfac");
     let seed = system.int("seed");
+    let faces = super::faces(mesh)?;
+    let from_vert = part.int("from") == 0;
     Some(
         roots(mesh, system, part, count)?
             .into_iter()
             .enumerate()
             .map(|(i, root)| {
+                let mut direction = [0., 0., length];
+                if random != 0. {
+                    let axes = if from_vert {
+                        super::vert_frame(root.normal)
+                    } else {
+                        super::face_mat(&mesh.positions, &faces[root.element]).0
+                    };
+                    let vector = normalize(psys_frand_vec(seed, i as u32 + 10).map(|v| v * 2. - 1.));
+                    direction = madd(direction, axes.map(|axis| dot(axis, vector)), random);
+                }
                 let keys = (0..=steps)
                     .map(|j| {
                         let t = j as f32 / steps as f32;
-                        ([0., 0., len * t], t * 100.)
+                        (mul(direction, t), t * 100.)
                     })
                     .collect();
                 ParentData {

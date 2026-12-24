@@ -2377,6 +2377,7 @@ fn lower_impl(
     let object_index: HashMap<u64, &ba_blend::scene::Object> =
         objects.iter().map(|o| (o.old, o)).collect();
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
+    let mut hair_cages = HashMap::new();
     let mut remaining = usize::MAX;
     let mut mesh_meta: HashMap<Id, (u64, bool)> = HashMap::new();
     let mut polygons: HashMap<Id, Arc<PreviewPolygons>> = HashMap::new();
@@ -2625,6 +2626,7 @@ fn lower_impl(
                     }),
                 );
             }
+            eval::particle_hair::retain_emitter_cage(blend, owner, eval_cage, warnings.len() == first_warning, &mut hair_cages);
             scene.meshes.insert(id, lowered);
             used_meshes.insert(id);
         }
@@ -2710,6 +2712,7 @@ fn lower_impl(
         frame,
         &mut remaining,
         &nodes_context,
+        &hair_cages,
         &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;

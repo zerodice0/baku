@@ -121,6 +121,7 @@ pub struct Simulation<'a> {
     steps: usize,
     current: f32,
     pub notices: Vec<String>,
+    path_births: Option<Vec<Option<Particle>>>,
 }
 
 struct EmitterMotion {
@@ -149,25 +150,22 @@ impl EmitterMotion {
                 if let Some(n) = mesh.normals.get(root.element) {
                     root.normal = *n;
                 }
-            } else if let (Some(vertices), Some(orig)) = (
-                mesh.face_verts(root.element),
-                reference.face_verts(root.element),
-            ) {
+            } else {
+                let surface = |mesh: &Mesh| root.corners.map(|i| {
+                    mesh.corner_verts.get(i as usize)
+                        .and_then(|&v| mesh.positions.get(v as usize)).copied().map(Vec3::from)
+                });
+                let points = surface(mesh);
+                let original = surface(reference);
                 let mut position = Vec3::from(root.position);
-                for ((&a, &b), w) in vertices.iter().zip(orig).zip(root.weights) {
-                    position += (Vec3::from(mesh.positions[a as usize])
-                        - Vec3::from(reference.positions[b as usize]))
-                        * w;
+                for ((a, b), w) in points.iter().zip(original).zip(root.weights) {
+                    if let (Some(a), Some(b)) = (a, b) { position += (*a - b) * w; }
                 }
                 root.position = position.into();
-                let [a, b, c] = [vertices[0], vertices[1], vertices[2]]
-                    .map(|i| Vec3::from(mesh.positions[i as usize]));
-                let normal = if vertices.len() == 4 {
-                    (c - a).cross(Vec3::from(mesh.positions[vertices[3] as usize]) - b)
-                } else {
-                    (b - a).cross(c - a)
-                };
-                root.normal = normal.normalize_or_zero().into();
+                if let [Some(a), Some(b), Some(c), d] = points {
+                    let normal = if let Some(d) = d { (c - a).cross(d - b) } else { (b - a).cross(c - a) };
+                    root.normal = normal.normalize_or_zero().into();
+                }
             }
         }
         birth(root, mesh, transform, part, seed, self.count)
@@ -517,6 +515,7 @@ impl<'a> Simulation<'a> {
             steps,
             current,
             notices,
+            path_births: None,
         };
         if sim.history.is_some() {
             sim.prepare_motion(current)?;
@@ -787,6 +786,9 @@ impl<'a> Simulation<'a> {
             if born || moving.is_some() {
                 *p = moving.unwrap_or(self.initial[i]);
             }
+            if born && let Some(births) = &mut self.path_births {
+                births[i] = Some(*p);
+            }
             let end = frame.min(p.death);
             let dt = (end - old.max(p.birth)).max(0.) * self.timestep;
             p.alive = if end == p.death {
@@ -1040,6 +1042,11 @@ impl<'a> Simulation<'a> {
                 };
             }
         }
+        for p in &mut self.particles {
+            if p.alive == Alive::Dying {
+                p.alive = Alive::Dead;
+            }
+        }
         Ok(())
     }
 }
@@ -1098,11 +1105,11 @@ fn birth(
     let axes = [transform.x_axis, transform.y_axis, transform.z_axis]
         .map(|v| v.truncate().normalize_or_zero());
     let mut tangent = Vec3::ZERO;
-    if part.int("from") != 0
-        && let Some(face) = mesh.face_verts(root.element)
-        && face.len() >= 3
+    if part.float("tanfac") != 0.
+        && let [Some(a), Some(b), Some(c), _] = root.corners.map(|i| mesh.corner_verts
+            .get(i as usize).and_then(|&v| mesh.positions.get(v as usize)).copied())
     {
-        let points = [face[0], face[1], face[2]].map(|v| Vec3::from(mesh.positions[v as usize]));
+        let points = [a, b, c].map(Vec3::from);
         let v = (points[1] - points[2]).normalize_or_zero();
         let u = (points[0] - points[1]).normalize_or_zero();
         let angle = std::f32::consts::PI * part.float("tanphase");
