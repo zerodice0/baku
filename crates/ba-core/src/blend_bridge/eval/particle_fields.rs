@@ -84,6 +84,7 @@ impl<'a> Field<'a> {
         object: &Object,
         spec: Value<'a>,
         weight: f32,
+        dir: &std::path::Path,
         notices: &mut Vec<String>,
     ) -> Option<Self> {
         let kind = spec.int("forcefield");
@@ -153,7 +154,7 @@ impl<'a> Field<'a> {
         };
         let texture = if kind == 6 {
             let tex = spec.follow("tex")?;
-            let Some(texture) = Texture::from_tex(tex) else {
+            let Some(texture) = Texture::from_tex(tex, Some(dir)) else {
                 notices.push(format!(
                     "particle force field '{}' has an unsupported texture '{}'",
                     object.name,

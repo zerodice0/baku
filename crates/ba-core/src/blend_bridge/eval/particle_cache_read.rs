@@ -1,0 +1,391 @@
+//! Read embedded PTCacheMem and disk point caches through one sparse sampler.
+use super::{Alive, MAX_PARTICLES, Particle, psys_frand, track};
+use anyhow::{Context, Result, ensure};
+use ba_blend::{Value, mesh::cache, scene::Object};
+use glam::{Quat, Vec3};
+use std::path::{Path, PathBuf};
+
+const BAKED: i64 = 1;
+const OUTDATED: i64 = 2;
+const DISK: i64 = 1 << 6;
+const EXTERNAL: i64 = 1 << 9;
+const MAX_FRAMES: usize = 100_000;
+
+pub(crate) fn cache_storage(system: Value<'_>) -> Option<Value<'_>> {
+    system.follow("pointcache").or_else(|| system.list("ptcaches").next()).filter(|cache| {
+        let flags = cache.int("flag");
+        flags & (BAKED | DISK | EXTERNAL) != 0
+            || flags & OUTDATED == 0 && cache.ptr("mem_cache.first") != 0
+    })
+}
+
+pub fn from_cache(
+    system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, source: (&Object, &Path),
+) -> Result<Vec<Particle>> {
+    from_cache_indexed(system, part, cache, frame, source)
+        .map(|rows| rows.into_iter().map(|(_, p)| p).collect())
+}
+
+type Rows = Vec<(usize, CachedParticle)>;
+
+#[derive(Clone, Copy)]
+struct CachedParticle {
+    particle: Particle,
+    has_velocity: bool,
+    has_size: bool,
+    has_times: bool,
+}
+
+#[derive(Default)]
+struct Channels {
+    position: Vec3,
+    velocity: Option<Vec3>,
+    rotation: Option<[f32; 4]>,
+    angular: Option<Vec3>,
+    size: Option<f32>,
+    times: Option<Vec3>,
+    boid: Option<(Vec3, f32, i16)>,
+}
+
+fn sample(part: Value<'_>, seed: i64, index: usize, row: Channels) -> Option<CachedParticle> {
+    if !row.position.is_finite() || index >= MAX_PARTICLES { return None; }
+    let index = index as u32;
+    let velocity = row.velocity.filter(|v| v.is_finite());
+    let rotation = row.rotation.and_then(|[w, x, y, z]| {
+        let q = Quat::from_xyzw(x, y, z, w);
+        let len_sq = q.length_squared();
+        (len_sq.is_finite() && len_sq > 1e-20).then(|| q.normalize())
+    }).unwrap_or_else(|| {
+        if part.int("flag") & (1 << 9) != 0 { track(velocity.unwrap_or(Vec3::ZERO)) }
+        else { Quat::IDENTITY }
+    });
+    let times = row.times.filter(|t| t.is_finite() && t.y >= t.x);
+    let (birth, death) = if let Some(t) = times { (t.x, t.y) } else {
+        let birth = part.float("sta") + (part.float("end") - part.float("sta"))
+            * (index as f32 / part.int("totpart").max(1) as f32);
+        (birth, birth + part.float("lifetime") * (1. - part.float("randlife") * psys_frand(seed, index + 21)))
+    };
+    let size = row.size.filter(|s| s.is_finite());
+    let (boid_acceleration, boid_health, boid_mode) = row.boid.unwrap_or_else(|| {
+        (Vec3::ZERO, part.follow("boids").map_or(0., |b| b.float("health")), 0)
+    });
+    Some(CachedParticle {
+        has_velocity: velocity.is_some(),
+        has_size: size.is_some(),
+        has_times: times.is_some(),
+        particle: Particle {
+            index,
+            position: row.position,
+            velocity: velocity.unwrap_or(Vec3::ZERO),
+            rotation,
+            angular: row.angular.filter(|v| v.is_finite()).unwrap_or(Vec3::ZERO),
+            boid_acceleration, boid_health, boid_mode,
+            boid_ground: 0,
+            boid_down: -(rotation * Vec3::Z),
+            sph_density: 0.,
+            birth, death,
+            size: size.unwrap_or_else(|| part.float("size") * (1. - part.float("randsize") * psys_frand(seed, index + 1))),
+            alive: Alive::Alive,
+        },
+    })
+}
+
+impl CachedParticle {
+    fn at(mut self, frame: f32) -> Particle {
+        self.particle.alive = if frame < self.particle.birth { Alive::Unborn }
+            else if frame >= self.particle.death { Alive::Dead } else { Alive::Alive };
+        self.particle
+    }
+
+    fn interpolate(mut self, other: Self, start: f32, end: f32, frame: f32, timestep: f32) -> Self {
+        let a = &mut self.particle;
+        let b = other.particle;
+        if !self.has_times && other.has_times {
+            (a.birth, a.death) = (b.birth, b.death);
+        }
+        let start = start.max(a.birth).min(a.death);
+        let end = end.max(a.birth).min(a.death);
+        if end > start {
+            let t = ((frame - start) / (end - start)).clamp(0.0, 1.0);
+            let dt = (end - start) * timestep;
+            if self.has_velocity && other.has_velocity {
+                a.position = hermite(a, &b, t, dt);
+                a.velocity = a.velocity.lerp(b.velocity, t);
+            } else {
+                a.velocity = if dt != 0.0 { (b.position - a.position) / dt } else { Vec3::ZERO };
+                a.position = a.position.lerp(b.position, t);
+            }
+            a.rotation = a.rotation.slerp(b.rotation, t).normalize();
+            a.angular = a.angular.lerp(b.angular, t);
+            a.size = match (self.has_size, other.has_size) {
+                (true, true) => a.size + (b.size - a.size) * t,
+                (false, true) => b.size,
+                _ => a.size,
+            };
+        }
+        self
+    }
+}
+
+fn hermite(a: &Particle, b: &Particle, t: f32, dt: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    a.position * (2. * t3 - 3. * t2 + 1.)
+        + a.velocity * (dt * (t3 - 2. * t2 + t))
+        + b.position * (-2. * t3 + 3. * t2)
+        + b.velocity * (dt * (t3 - t2))
+}
+
+struct Disk<'a> {
+    cache: Value<'a>,
+    owner: &'a Object,
+    dir: &'a Path,
+    discovered: std::collections::BTreeMap<i32, PathBuf>,
+}
+
+impl<'a> Disk<'a> {
+    fn new(cache: Value<'a>, owner: &'a Object, dir: &'a Path) -> Result<Self> {
+        ensure!(crate::blend_bridge::eval::external_reads_allowed(), "external particle cache reads are disabled in file scripts");
+        let mut discovered = std::collections::BTreeMap::new();
+        let stored_document = cache.file().ids("GLOB").next().is_some_and(|g| {
+            [g.string("filepath"), g.string("filename")].iter().any(|path| path.ends_with(".blend"))
+        });
+        // Blender leaves FileGlobal paths empty. In that case identify a local
+        // cache by the emitter name and cache index, confined to the scene root.
+        if !stored_document && cache.int("flag") & EXTERNAL == 0 {
+            let root = dir.canonicalize()?;
+            let mut base = crate::blend_bridge::eval::cache_geometry::c_string(cache, "name");
+            if base.is_empty() {
+                use std::fmt::Write;
+                for byte in owner.name.bytes() { let _ = write!(base, "{byte:02X}"); }
+            }
+            base.push('_');
+            let suffix = format!("_{:02}.bphys", cache.int("index").max(0));
+            let mut dirs = std::fs::read_dir(&root)?.filter_map(Result::ok)
+                .filter_map(|entry| {
+                    if !entry.file_name().to_string_lossy().starts_with("blendcache_") { return None; }
+                    let dir = entry.path().canonicalize().ok()?;
+                    (dir.starts_with(&root) && dir.is_dir()).then_some(dir)
+                }).collect::<Vec<_>>();
+            dirs.sort_unstable();
+            dirs.dedup();
+            for dir in dirs {
+                let frames = std::fs::read_dir(&dir)?.filter_map(Result::ok).filter_map(|entry| {
+                    let name = entry.file_name();
+                    let frame = name.to_str()?.strip_prefix(&base)?.strip_suffix(&suffix)?.parse().ok()?;
+                    let path = entry.path().canonicalize().ok()?;
+                    (path.starts_with(&dir) && path.is_file()).then_some((frame, path))
+                }).collect::<std::collections::BTreeMap<_, _>>();
+                if !frames.is_empty() {
+                    ensure!(discovered.is_empty(), "ambiguous local particle point cache");
+                    discovered = frames;
+                }
+            }
+        }
+        Ok(Self { cache, owner, dir, discovered })
+    }
+
+    fn read(&self, system: Value<'_>, part: Value<'_>, frame: i32) -> Option<Rows> {
+        let decode = |path: &Path| {
+            let bytes = cache::read_file_bounded(path)?;
+            let data = cache::parse_bphys_particles(&bytes)?;
+            if data.totpoint > MAX_PARTICLES { return None; }
+            if data.totpoint == 0 { return Some(Vec::new()); }
+            let locs = data.locations.as_ref()?;
+            let mut rows = Vec::with_capacity(data.totpoint);
+            let seed = system.int("seed");
+            for (i, &position) in locs.iter().enumerate() {
+                let index = data.indices.as_ref().map_or(i, |v| v[i] as usize);
+                let row = Channels {
+                    position: position.into(),
+                    velocity: data.velocities.as_ref().map(|v| v[i].into()),
+                    rotation: data.rotations.as_ref().map(|v| v[i]),
+                    angular: data.avelocities.as_ref().map(|v| v[i].into()),
+                    size: data.sizes.as_ref().map(|v| v[i]),
+                    times: data.times.as_ref().map(|v| v[i].into()),
+                    boid: None,
+                };
+                if let Some(sample) = sample(part, seed, index, row) { rows.push((index, sample)); }
+            }
+            Some(sort_rows(rows))
+        };
+        crate::blend_bridge::eval::cache_geometry::candidate_point_cache_paths(self.cache, self.owner, self.dir, frame)
+            .iter().find_map(|path| decode(path))
+            .or_else(|| self.discovered.get(&frame).and_then(|path| decode(path)))
+    }
+}
+
+fn bounds(cache: Value<'_>) -> (i32, i32, i32) {
+    let start = i32::try_from(cache.int("startframe")).unwrap_or(1);
+    let end = i32::try_from(cache.int("endframe")).unwrap_or(250).max(start);
+    let step = i32::try_from(cache.int("step")).unwrap_or(1).max(1);
+    (start, end, step)
+}
+
+pub(in crate::blend_bridge) fn from_cache_indexed(
+    system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, (owner, dir): (&Object, &Path),
+) -> Result<Vec<(usize, Particle)>> {
+    ensure!(frame.is_finite(), "invalid particle cache frame");
+    let flags = cache.int("flag");
+    let baked = flags & BAKED != 0;
+    let (start, end, step) = bounds(cache);
+    let lookup = frame.clamp(start as f32, end as f32);
+    let (left, right) = if flags & (DISK | EXTERNAL) != 0 {
+        let disk = Disk::new(cache, owner, dir)?;
+        let floor = lookup.floor() as i32;
+        let ceil = lookup.ceil() as i32;
+        let read = |f| disk.read(system, part, f).map(|rows| (f as f32, rows));
+        if floor == ceil && let Some((_, rows)) = read(floor) {
+            return Ok(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect());
+        }
+        if !disk.discovered.is_empty() {
+            (
+                disk.discovered.range(start..=floor).rev().find_map(|(&f, _)| read(f)),
+                disk.discovered.range(ceil..=end).find_map(|(&f, _)| read(f)),
+            )
+        } else {
+            let offset = (i64::from(floor) - i64::from(start)) / i64::from(step) * i64::from(step);
+            let aligned = i64::from(start) + offset;
+            let step = i64::from(step);
+            let left = read(floor).or_else(|| {
+                std::iter::successors(Some(aligned), |&f| Some(f - step))
+                    .take_while(|&f| f >= i64::from(start)).take(MAX_FRAMES)
+                    .filter(|&f| f != i64::from(floor)).find_map(|f| read(f as i32))
+            });
+            let right = (ceil != floor).then(|| read(ceil)).flatten().or_else(|| {
+                std::iter::successors(Some(aligned + step), |&f| Some(f + step))
+                    .take_while(|&f| f <= i64::from(end)).take(MAX_FRAMES)
+                    .filter(|&f| f != i64::from(ceil)).find_map(|f| read(f as i32))
+            }).or_else(|| (end > ceil).then(|| read(end)).flatten());
+            (left, right)
+        }
+    } else {
+        ensure!(baked || flags & OUTDATED == 0, "outdated particle point cache");
+        let mut left = None;
+        let mut right = None;
+        for entry in embedded(cache) {
+            let t = entry.int("frame") as f32;
+            if t <= lookup && left.is_none_or(|(f, _)| f < t) { left = Some((t, entry)); }
+            if t > lookup && right.is_none_or(|(f, _)| f > t) { right = Some((t, entry)); }
+            if t == lookup { right = None; break; }
+        }
+        if !baked && right.is_none() && left.is_some_and(|(f, _)| lookup - f > 1.0) { left = None; }
+        if !baked && left.is_none() { right = None; }
+        let decode = |(t, entry)| embedded_frame(system, part, entry).map(|rows| (t, rows));
+        (left.map(decode).transpose()?, right.map(decode).transpose()?)
+    };
+    let rows = match (left, right) {
+        (Some((start, left)), Some((end, right))) if start < lookup && lookup < end => {
+            let timestep = part.float("timetweak") * 0.04;
+            let mut out = Vec::with_capacity(left.len().max(right.len()));
+            let mut right = right.into_iter().peekable();
+            for (id, a) in left {
+                while right.peek().is_some_and(|(j, _)| *j < id) { out.push(right.next().unwrap()); }
+                let a = if right.peek().is_some_and(|(j, _)| *j == id) {
+                    a.interpolate(right.next().unwrap().1, start, end, lookup, timestep)
+                } else { a };
+                out.push((id, a));
+            }
+            out.extend(right);
+            out
+        }
+        (Some((_, rows)), _) | (None, Some((_, rows))) => rows,
+        (None, None) => anyhow::bail!("missing particle point cache frame"),
+    };
+    Ok(rows.into_iter().map(|(id, p)| (id, p.at(frame))).collect())
+}
+
+fn embedded(cache: Value<'_>) -> impl Iterator<Item = Value<'_>> {
+    cache.list("mem_cache").take(MAX_FRAMES).filter(|v| v.ty() == "PTCacheMem")
+}
+
+fn sort_rows(mut rows: Rows) -> Rows {
+    rows.sort_unstable_by_key(|(id, _)| *id);
+    rows.dedup_by_key(|(id, _)| *id);
+    rows
+}
+
+fn embedded_frame(system: Value<'_>, part: Value<'_>, entry: Value<'_>) -> Result<Rows> {
+    let n = usize::try_from(entry.int("totpoint"))?;
+    ensure!(n <= MAX_PARTICLES, "particle cache row count exceeds evaluation limit");
+    if n == 0 { return Ok(Vec::new()); }
+    let endian = entry.header().endian;
+    let mask = entry.int("data_types");
+    let channel = |i: usize, size: usize| -> Result<Option<&[u8]>> {
+        if mask & (1 << i) == 0 { return Ok(None); }
+        let bytes = entry.field("data").and_then(|v| v.at(i)).and_then(|v| v.data(""))
+            .context("missing particle cache channel")?;
+        ensure!(bytes.len() >= n * size, "short particle cache channel");
+        Ok(Some(bytes))
+    };
+    let index = channel(0, 4)?;
+    let location = channel(1, 12)?.context("missing particle cache positions")?;
+    let velocity = channel(2, 12)?;
+    let rotation = channel(3, 16)?;
+    let angular = channel(4, 12)?;
+    let size = channel(5, 4)?;
+    let times = channel(6, 12)?;
+    let boids = channel(7, 20)?;
+    let float = |bytes: &[u8], offset| endian.f32(bytes[offset..offset + 4].try_into().unwrap());
+    let vec3 = |bytes: &[u8], offset| Vec3::new(float(bytes, offset), float(bytes, offset + 4), float(bytes, offset + 8));
+    let seed = system.int("seed");
+    let mut rows = Vec::with_capacity(n);
+    for i in 0..n {
+        let id = index.map_or(i, |v| endian.u32(v[i * 4..i * 4 + 4].try_into().unwrap()) as usize);
+        let row = Channels {
+            position: vec3(location, i * 12),
+            velocity: velocity.map(|v| vec3(v, i * 12)),
+            rotation: rotation.map(|v| std::array::from_fn(|j| float(v, i * 16 + j * 4))),
+            angular: angular.map(|v| vec3(v, i * 12)),
+            size: size.map(|v| float(v, i * 4)),
+            times: times.map(|v| vec3(v, i * 12)),
+            boid: boids.map(|v| {
+                let p = i * 20;
+                (vec3(v, p + 4), float(v, p), endian.u16(v[p + 18..p + 20].try_into().unwrap()) as i16)
+            }),
+        };
+        if let Some(sample) = sample(part, seed, id, row) { rows.push((id, sample)); }
+    }
+    Ok(sort_rows(rows))
+}
+
+pub(super) fn visit_history(
+    system: Value<'_>, part: Value<'_>, cache: Value<'_>, (owner, dir): (&Object, &Path),
+    mut visit: impl FnMut(f32, usize, Particle) -> Result<()>,
+) -> Result<()> {
+    let mut collect = |frame: i32, rows: Rows| -> Result<()> {
+        let frame = frame as f32;
+        for (id, row) in rows { visit(frame, id, row.at(frame))?; }
+        Ok(())
+    };
+    if cache.int("flag") & (DISK | EXTERNAL) != 0 {
+        let (start, end, step) = bounds(cache);
+        let disk = Disk::new(cache, owner, dir)?;
+        let frames: Box<dyn Iterator<Item = i32>> = if disk.discovered.is_empty() {
+            Box::new((start..=end).step_by(step as usize))
+        } else {
+            Box::new(disk.discovered.range(start..=end).map(|(&f, _)| f))
+        };
+        for frame in frames.take(MAX_FRAMES) {
+            if let Some(rows) = disk.read(system, part, frame) { collect(frame, rows)?; }
+        }
+    } else {
+        for entry in embedded(cache) {
+            let frame = i32::try_from(entry.int("frame"))?;
+            collect(frame, embedded_frame(system, part, entry)?)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sample_history(track: &[(f32, Particle)], frame: f32, timestep: f32) -> Vec3 {
+    if track.len() == 1 { return track[0].1.position; }
+    let hi = track.partition_point(|&(t, _)| t < frame).clamp(1, track.len() - 1);
+    let (start, a) = track[hi - 1];
+    let (end, b) = track[hi];
+    let start = start.max(a.birth).min(a.death);
+    let end = end.max(a.birth).min(a.death);
+    if end <= start { return a.position; }
+    let t = ((frame - start) / (end - start)).clamp(0.0, 1.0);
+    hermite(&a, &b, t, (end - start) * timestep)
+}

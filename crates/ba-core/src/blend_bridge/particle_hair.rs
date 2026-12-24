@@ -366,7 +366,7 @@ pub(in crate::blend_bridge) fn stage(
             };
             let mesh = &emit_mesh;
             let mut mapping_warnings=Vec::new();
-            let mapping=super::particles::influences::Influences::new(part,mesh,&mut mapping_warnings);
+            let mapping=super::particles::influences::Influences::new(part,mesh,nodes.simzone_dir,&mut mapping_warnings);
             for reason in mapping_warnings { warn(warnings,&reason); }
             let ow = nodes
                 .worlds

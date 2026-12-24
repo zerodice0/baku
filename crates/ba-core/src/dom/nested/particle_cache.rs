@@ -109,6 +109,7 @@ impl NativeEngine {
             let mapping = crate::blend_bridge::particles::influences::Influences::new(
                 part,
                 &mesh,
+                Some(dir),
                 &mut warnings,
             );
             let sample = |face, weights: &[f32; 4], length| {
@@ -160,13 +161,11 @@ impl NativeEngine {
                 warnings,
             ));
         }
-        if let Some(cache) = ps
-            .follow("pointcache")
-            .filter(|v| v.int("flag") & BAKED != 0)
-        {
-            let rows = from_cache(ps, part, cache, frame).map_err(err)?;
+        let mut warnings = Vec::new();
+        if let Some(cache) = crate::blend_bridge::particles::cache_storage(ps) {
+            match from_cache(ps, part, cache, frame, (&object, dir)) {
+            Ok(rows) => {
             let mut data = json_frame(&rows);
-            let mut warnings = Vec::new();
             crate::blend_bridge::particles::paths::add_paths(
                 &mut data,
                 ps,
@@ -185,6 +184,9 @@ impl NativeEngine {
                     .map(|w| format!("Object '{}': {w}", object.name))
                     .collect(),
             ));
+            }
+            Err(error) => warnings.push(format!("particle cache playback unavailable ({error:#}); evaluating live")),
+            }
         }
         let mut sim = Simulation::new(file, dir, &object, ps, &mesh).map_err(err)?;
         let rows = sim.advance(frame).map_err(err)?;
@@ -204,9 +206,9 @@ impl NativeEngine {
             )
             .map_err(err)?;
         }
-        let warnings = sim
-            .notices
+        let warnings = warnings
             .into_iter()
+            .chain(sim.notices)
             .chain(path_warnings)
             .map(|w| format!("Object '{}': {w}", object.name))
             .collect();
