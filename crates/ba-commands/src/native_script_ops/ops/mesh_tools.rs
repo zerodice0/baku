@@ -11,6 +11,7 @@ mod loops;
 mod mesh_select;
 mod normals;
 mod primitive;
+mod selection_extra;
 
 type Kw = Map<String, Value>;
 const DONE: Rna<&str> = Ok("FINISHED");
@@ -127,7 +128,9 @@ pub(super) const OPS: &[Op] = &[
     edit!("shortest_path_select", mesh_select::shortest_path, "edge_mode", "use_face_step", "use_topology_distance", "use_fill", "skip", "nth", "offset"),
     Op { id: "mesh.select_ungrouped", keys: &["extend"], poll: |e,t,m| edit_poll(e,t,m) && e.mesh_select_mode().is_ok_and(|m| m & 1 != 0)
         && t.active(e).is_some_and(|o| e.mesh_vertex_group_names(o).is_ok_and(|g| !g.is_empty())), run: mesh_select::ungrouped },
-    edit!("select_random", |_,k,_,_| Err(ShimError::unsupported(format!("'seed={}' cannot reproduce Blender mesh selection", k.get("seed").cloned().unwrap_or(json!(0))))), "ratio", "seed", "action"),
+    edit!("select_random", selection_extra::random, "ratio", "seed", "action"),
+    edit!("select_linked_pick", selection_extra::linked_pick, "deselect", "delimit", "object_index", "index"),
+    Op { id: "mesh.select_by_attribute", keys: &[], poll: selection_extra::attribute_poll, run: selection_extra::by_attribute },
 ];
 
 fn invalid(e: anyhow::Error) -> ShimError { ShimError::value(format!("{e:#}")) }

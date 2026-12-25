@@ -2096,6 +2096,7 @@ impl NativeEngine {
                 };
                 return Ok(json!(name));
             }
+            (Kind::Mesh, "attributes_active_index") => return Ok(json!(v.int(path))),
             (Kind::Scene, "render.bake.uv_layer") => {
                 let name = system_group(v, "bake")
                     .and_then(|group| group_member(group, "uv_layer"))
@@ -2794,6 +2795,11 @@ impl NativeEngine {
             (Kind::ShapeKey, "use_relative") => {
                 let b = boolean()?;
                 return self.edit(move |e| e.int(key, "type", i64::from(b)));
+            }
+            (Kind::Mesh, "attributes_active_index") => {
+                let n = value.as_i64().filter(|&n| n >= -1 && n <= i64::from(i32::MAX))
+                    .ok_or_else(|| ShimError::value("expected an active attribute index"))?;
+                return self.edit(move |e| e.int(key, "attributes_active_index", n));
             }
             (Kind::Object, "active_shape_key_index") => {
                 let n = value

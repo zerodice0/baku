@@ -133,10 +133,15 @@ function __mesh_members(p) {
   }
   __member(p, "attributes", function () {
     const mesh = this;
-    return __attribute_list(mesh, "attributes", () => true, function (...args) {
+    const list = __attribute_list(mesh, "attributes", () => true, function (...args) {
       const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
       return __host.attrnew(mesh.__h, __attr_name("attributes", name, undefined), __attr_choice("attributes", "type", type, ["FLOAT", "INT", "FLOAT_VECTOR", "FLOAT_COLOR", "BYTE_COLOR", "BOOLEAN", "FLOAT2", "QUATERNION"]), __attr_choice("attributes", "domain", domain, ["POINT", "EDGE", "FACE", "CORNER"]), false);
     });
+    __member(list, "active_index", () => __host.get(mesh.__h, "attributes_active_index"),
+      index => __host.set(mesh.__h, "attributes_active_index", index));
+    __member(list, "active", () => list.get(list.active_index) ?? null,
+      a => { list.active_index = a == null ? -1 : list.findIndex(v => v.name === a.name); });
+    return list;
   });
   __member(p, "color_attributes", function () {
     const mesh = this;
