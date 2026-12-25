@@ -35,7 +35,12 @@ fn records<'a>(file: &'a Blend<'_>) -> Records<'a> {
         let end = name.char_indices().nth(2).map_or(name.len(), |(i, _)| i);
         let code = &name[..end];
         category(code)?;
-        Some(((code, value.id_name(), value.ptr("id.lib")), b.old))
+        let id_name = if value.ty() == "ID" {
+            value.id_name()
+        } else {
+            name.get(2..).unwrap_or_default()
+        };
+        Some(((code, id_name, value.ptr("id.lib")), b.old))
     }).collect()
 }
 
@@ -46,8 +51,13 @@ fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bo
     {
         return true;
     }
-    // Use the original byte stream of the individual datablock; ignore
-    // absolute serialized offsets, as before.
+    // A differing prefix already decides the result. The payload stream
+    // below still ignores block boundaries and serialized offsets.
+    if let (Some(a), Some(b)) = (before.id_payload(old), after.id_payload(new))
+        && a.len() == b.len() && a != b
+    {
+        return false;
+    }
     let bytes = |file: &Blend<'_>, owner| -> blake3::Hash {
         let mut hasher = blake3::Hasher::new();
         if let Some(payload) = file.id_payload(owner) {
@@ -69,19 +79,33 @@ fn shown(key: &(&str, &str, u64)) -> String {
     }
 }
 
-fn section(added: &[String], removed: &[String], changed: &[String], cap: usize) -> Value {
-    let listed = |values: &[String]| json!(values.iter().take(cap).collect::<Vec<_>>());
+#[derive(Default)]
+struct Changes {
+    count: usize,
+    names: Vec<String>,
+}
+
+impl Changes {
+    fn record(&mut self, name: &(&str, &str, u64), cap: usize) {
+        self.count += 1;
+        if self.names.len() < cap {
+            self.names.push(shown(name));
+        }
+    }
+}
+
+fn section(added: &Changes, removed: &Changes, changed: &Changes) -> Value {
     let mut block = Map::new();
-    block.insert("added".into(), json!(added.len()));
-    block.insert("removed".into(), json!(removed.len()));
-    block.insert("changed".into(), json!(changed.len()));
-    for (key, names) in [
+    block.insert("added".into(), json!(added.count));
+    block.insert("removed".into(), json!(removed.count));
+    block.insert("changed".into(), json!(changed.count));
+    for (key, changes) in [
         ("added_names", added),
         ("removed_names", removed),
         ("changed_names", changed),
     ] {
-        if !names.is_empty() {
-            block.insert(key.into(), listed(names));
+        if changes.count != 0 {
+            block.insert(key.into(), json!(changes.names));
         }
     }
     Value::Object(block)
@@ -90,19 +114,28 @@ fn section(added: &[String], removed: &[String], changed: &[String], cap: usize)
 /// The compact `changed` block of a run's result, or None when no data-block differs.
 pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Value> {
     let (old, new) = (records(before), records(after));
-    let mut kinds: BTreeMap<&'static str, [Vec<String>; 3]> = BTreeMap::new();
+    let mut kinds: BTreeMap<&'static str, [Changes; 3]> = BTreeMap::new();
     let kind = |key: &(&str, &str, u64)| category(key.0).unwrap_or("other");
+    let mut prior = old.iter().peekable();
     for (key, &owner) in &new {
-        match old.get(key) {
-            None => kinds.entry(kind(key)).or_default()[0].push(shown(key)),
-            Some(&previous) if !same_content(before, previous, after, owner) => {
-                kinds.entry(kind(key)).or_default()[2].push(shown(key))
+        while let Some(&(old_key, _)) = prior.peek() {
+            if old_key >= key {
+                break;
             }
-            Some(_) => {}
+            kinds.entry(kind(old_key)).or_default()[1].record(old_key, cap);
+            prior.next();
+        }
+        if let Some(&(_, &previous)) = prior.peek().filter(|(old_key, _)| *old_key == key) {
+            if !same_content(before, previous, after, owner) {
+                kinds.entry(kind(key)).or_default()[2].record(key, cap);
+            }
+            prior.next();
+        } else {
+            kinds.entry(kind(key)).or_default()[0].record(key, cap);
         }
     }
-    for key in old.keys().filter(|key| !new.contains_key(*key)) {
-        kinds.entry(kind(key)).or_default()[1].push(shown(key));
+    for (key, _) in prior {
+        kinds.entry(kind(key)).or_default()[1].record(key, cap);
     }
     if kinds.is_empty() {
         return None;
@@ -110,13 +143,13 @@ pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Val
     let of = |kind: &str| {
         let empty = Default::default();
         let [added, removed, changed] = kinds.get(kind).unwrap_or(&empty);
-        section(added, removed, changed, cap)
+        section(added, removed, changed)
     };
     let mut changed = json!({"objects": of("objects"), "materials": of("materials")});
     let mut datablocks = Map::new();
     for (kind, [added, removed, changed]) in &kinds {
         if !matches!(*kind, "objects" | "materials") {
-            datablocks.insert((*kind).into(), section(added, removed, changed, cap));
+            datablocks.insert((*kind).into(), section(added, removed, changed));
         }
     }
     if !datablocks.is_empty() {
