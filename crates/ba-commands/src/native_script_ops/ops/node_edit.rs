@@ -33,6 +33,13 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.collapse_hide_unused_toggle", keys: &[], poll: has_tree, run: toggle_display::<2> },
     Op { id: "node.mute_toggle", keys: &[], poll: editable, run: mute_toggle },
     Op { id: "node.duplicate", keys: &["keep_inputs", "linked"], poll: editable, run: duplicate },
+    Op { id: "node.add_color", keys: &["color", "gamma", "has_alpha"], poll: editable, run: background_node_placement::<0> },
+    Op { id: "node.join", keys: &[], poll: editable, run: background_node_placement::<1> },
+    Op { id: "node.duplicate_move", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
+    Op { id: "node.duplicate_move_keep_inputs", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
+    Op { id: "node.duplicate_move_linked", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
+    Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: background_node_placement::<3> },
+    Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.group_make", keys: &[], poll: editable, run: group_make },
     Op { id: "node.delete", keys: &[], poll: editable, run: cut_nodes::<0> },
     Op { id: "node.delete_reconnect", keys: &[], poll: editable, run: cut_nodes::<1> },
@@ -377,6 +384,18 @@ fn duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut
     let linked = operator_bool(kw, "linked", true)?;
     let tree = tree(e, t)?;
     if e.editor_duplicate_nodes(tree, keep, linked)? { Ok(FINISHED) } else { Ok(CANCELLED) }
+}
+
+fn background_node_placement<const KIND: u8>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    if KIND != 0 && nodes_selected(e, tree(e, t)?)?.is_empty() {
+        return Ok(if KIND == 2 { CANCELLED } else { FINISHED });
+    }
+    Err(ShimError::unsupported(format!(
+        "args={}: background Blender node placement requires a nonzero UI scale to keep node locations finite",
+        Value::Object(kw.clone()),
+    )))
 }
 
 fn group_make(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
