@@ -262,6 +262,11 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Extra users held by this session but not represented by an authored ID pointer.
+    pub fn apidata_session_users(&self, old: u64) -> usize {
+        self.doc.apidata_cleared_users.get(&old).map_or(0, |&n| n.saturating_neg().max(0) as usize)
+    }
+
     pub fn apidata_user_clear(&mut self, h: Handle) -> Result<()> {
         self.writable(h)?;
         let record = id(self.value(h)?).ok_or_else(|| ShimError::invalid("expected ID"))?;
