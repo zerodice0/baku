@@ -385,6 +385,13 @@ fn build_geometry<'a>(
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
+    let partition_mask = match edge_order {
+        EdgeOrder::PyData { partition_mask } => partition_mask,
+        _ => 0,
+    };
+    // A generated loop index can encode its three-bit bucket and its rank in
+    // that bucket. Explicit edges retain their original nonnegative indices.
+    let bucketed = partition_mask != 0 && corner_count <= (1 << 28);
     let evaluated_edges = evaluated_edges.filter(|indices| {
         // The edge domain above is unique. Matching both endpoints is enough
         // to prove this column equals the one the writer would build.
@@ -402,16 +409,32 @@ fn build_geometry<'a>(
         Cow::Borrowed(indices)
     } else {
         let mut indices = vec![0; corner_count];
+        let mut buckets: [Vec<[i32; 2]>; 8] = Default::default();
+        let mut generated = 0;
         let mut index_edge = |a: i32, b: i32| {
             match edge_lookup.entry(packed_edge(a, b)) {
                 std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    if edges.len() >= i32::MAX as usize {
-                        return Err(ShimError::range("too many edges"));
-                    }
-                    let index = edges.len() as i32;
+                    let edge = if pydata { [a.min(b), a.max(b)] } else { [a, b] };
+                    let index = if bucketed {
+                        if old_edge_count + generated >= i32::MAX as usize {
+                            return Err(ShimError::range("too many edges"));
+                        }
+                        let bucket = edge[0] as usize & partition_mask;
+                        let rows = &mut buckets[bucket];
+                        let rank = (rows.len() << 3) | bucket;
+                        rows.push(edge);
+                        generated += 1;
+                        !(rank as i32)
+                    } else {
+                        if edges.len() >= i32::MAX as usize {
+                            return Err(ShimError::range("too many edges"));
+                        }
+                        let index = edges.len() as i32;
+                        edges.to_mut().push(edge);
+                        index
+                    };
                     entry.insert(index);
-                    edges.to_mut().push(if pydata { [a.min(b), a.max(b)] } else { [a, b] });
                     Ok(index)
                 }
             }
@@ -433,9 +456,27 @@ fn build_geometry<'a>(
                 }
             }
         }
-        if let EdgeOrder::PyData { partition_mask } = edge_order
-            && partition_mask != 0 && edges.len() > old_edge_count
-        {
+        if generated != 0 {
+            let mut starts = [0; 8];
+            let ordered = edges.to_mut();
+            ordered.reserve_exact(generated);
+            for (bucket, mut part) in buckets.into_iter().enumerate() {
+                starts[bucket] = ordered.len() as i32;
+                ordered.append(&mut part);
+            }
+            use rayon::prelude::*;
+            let resolve = |edge: &mut i32| {
+                if *edge < 0 {
+                    let key = !*edge;
+                    *edge = starts[key as usize & 7] + (key >> 3);
+                }
+            };
+            if indices.len() > 256 * 1024 {
+                indices.par_iter_mut().with_min_len(128 * 1024).for_each(resolve);
+            } else {
+                indices.iter_mut().for_each(resolve);
+            }
+        } else if !bucketed && partition_mask != 0 && edges.len() > old_edge_count {
             partition_pydata_edges(&mut edges.to_mut()[old_edge_count..], &mut indices, old_edge_count, partition_mask);
         }
         Cow::Owned(indices)
@@ -833,7 +874,7 @@ impl ColumnBytes {
     fn write(self, edit: &mut Edit<'_>, owner: u64) -> Result<u64> {
         match self {
             Self::Owned(bytes) if bytes.is_empty() => Ok(0),
-            Self::Owned(bytes) => Ok(edit.raw(owner, &bytes)?.old),
+            Self::Owned(bytes) => Ok(edit.add_owned_raw_data(owner, bytes)?.old),
             Self::Shared(bytes) => Ok(edit.add_shared_data(owner, 0, 1, bytes)?.old),
         }
     }
