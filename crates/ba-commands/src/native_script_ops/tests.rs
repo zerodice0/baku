@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod freestyle;
 mod apidata;
 mod object_edit;
+mod scene_edit;
 
 fn factory() -> NativeEngine {
     static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();

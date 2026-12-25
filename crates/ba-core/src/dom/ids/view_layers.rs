@@ -17,12 +17,25 @@ pub(super) fn create_lc_tree(
     parent: Key,
     info: &CollInfo,
 ) -> Result<Key> {
+    create_lc_tree_with_excluded_children(e, scene_owner, parent, info, false)
+}
+
+fn create_lc_tree_with_excluded_children(
+    e: &mut Edit<'_>,
+    scene_owner: u64,
+    parent: Key,
+    info: &CollInfo,
+    exclude_children: bool,
+) -> Result<Key> {
     let lc = e.add(scene_owner, "LayerCollection", 1)?;
     e.ptr(lc, "collection", info.old)?;
     e.int(lc, "local_collections_bits", -1)?;
     e.push(parent, "layer_collections", lc)?;
     for child in &info.children {
-        create_lc_tree(e, scene_owner, lc, child)?;
+        let child = create_lc_tree(e, scene_owner, lc, child)?;
+        if exclude_children {
+            e.int(child, "flag", 1 << 4)?;
+        }
     }
     Ok(lc)
 }
@@ -83,7 +96,7 @@ fn add_collection_bases(
     Ok(())
 }
 
-fn create_layer(e: &mut Edit<'_>, scene: Key, name: &str, master: &CollInfo) -> Result<Key> {
+fn create_layer(e: &mut Edit<'_>, scene: Key, name: &str, master: &CollInfo, exclude_children: bool) -> Result<Key> {
     let owner = scene.owner;
     let view_layer = e.add(owner, "ViewLayer", 1)?;
     e.string(view_layer, "name", name)?;
@@ -94,9 +107,15 @@ fn create_layer(e: &mut Edit<'_>, scene: Key, name: &str, master: &CollInfo) -> 
     e.int(view_layer, "cryptomatte_flag", 8)?;
     e.int(view_layer, "cryptomatte_levels", 6)?;
     crate::dom::nested::freestyle::init_config(e, view_layer)?;
-    let root = create_lc_tree(e, owner, view_layer, master)?;
+    let root = create_lc_tree_with_excluded_children(e, owner, view_layer, master, exclude_children)?;
     e.ptr(view_layer, "active_collection", root.old())?;
-    add_collection_bases(e, view_layer, master, &mut HashSet::new())?;
+    if exclude_children {
+        for &object in &master.objects {
+            add_base(e, owner, view_layer, object, BASE_FLAG)?;
+        }
+    } else {
+        add_collection_bases(e, view_layer, master, &mut HashSet::new())?;
+    }
     e.push(scene, "view_layers", view_layer)?;
     Ok(view_layer)
 }
@@ -107,7 +126,7 @@ pub(super) fn init_empty(e: &mut Edit<'_>, scene: Key, master: Key) -> Result<()
         objects: Vec::new(),
         children: Vec::new(),
     };
-    create_layer(e, scene, "ViewLayer", &master)?;
+    create_layer(e, scene, "ViewLayer", &master, false)?;
     Ok(())
 }
 
@@ -133,6 +152,28 @@ pub(in crate::dom) fn unique_name<'a>(used: &HashSet<&str>, name: &'a str) -> Co
 impl NativeEngine {
     /// Add a new layer for the scene's collection tree without changing the active layer.
     pub fn new_view_layer(&mut self, scene: Handle, name: &str) -> Result<Handle> {
+        self.create_view_layer(scene, name, false)
+    }
+
+    pub fn add_active_view_layer(&mut self, empty: bool) -> Result<Handle> {
+        let scene = self.active_scene()?;
+        let active = self.value(self.view_layer()?)?;
+        let name = active.string("name");
+        let stem = name.rsplit_once('_')
+            .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+            .map_or(name, |(stem, _)| stem);
+        let prefix = &stem[..stem.floor_char_boundary(stem.len().min(MAX_NAME - 4))];
+        let used: HashSet<_> = self.value(scene)?.list("view_layers").map(|v| v.string("name")).collect();
+        let name = (1..).map(|i| format!("{prefix}_{i:03}"))
+            .find(|name| !used.contains(name.as_str())).unwrap();
+        self.transaction(|e| {
+            let layer = e.create_view_layer(scene, &name, empty)?;
+            e.set_view_layer(layer)?;
+            Ok(layer)
+        })
+    }
+
+    fn create_view_layer(&mut self, scene: Handle, name: &str, empty: bool) -> Result<Handle> {
         self.writable(scene)?;
         if self.value(scene)?.ty() != "Scene" {
             return Err(ShimError::invalid("expected a Scene"));
@@ -153,7 +194,7 @@ impl NativeEngine {
                 .map(|layer| layer.string("name"))
                 .collect();
             let name = unique_name(&names, name);
-            create_layer(e, scene.key, &name, &master)
+            create_layer(e, scene.key, &name, &master, empty)
         })?;
         self.handle(key)
     }
