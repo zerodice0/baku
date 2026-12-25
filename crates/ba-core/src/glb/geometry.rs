@@ -98,8 +98,8 @@ impl<'a> Reusable<'a> {
 
     pub fn matches(self, other: Self) -> bool {
         fn same_floats<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) -> bool {
-            std::ptr::eq(a, b) || (a.len() == b.len() && a.as_flattened().iter()
-                .zip(b.as_flattened()).all(|(&a, &b)| a.to_bits() == b.to_bits()))
+            std::ptr::eq(a, b) || bytemuck::cast_slice::<f32, u8>(a.as_flattened())
+                == bytemuck::cast_slice::<f32, u8>(b.as_flattened())
         }
         let (a, b) = (self.mesh, other.mesh);
         self.fingerprint == other.fingerprint && self.slots == other.slots && self.transform == other.transform
@@ -267,19 +267,31 @@ impl Input<'_> {
             for i in transform.order {
                 let v = mesh.indices[face][i];
                 let c = 3 * face + i;
+                let first = vertices.get_mut(v as usize);
+                let first_vertex = first.as_deref().copied().filter(|&v| v != MISSING);
                 let mut insert = |head: u32, representatives: &mut Vec<(usize, u32)>| -> Result<u32> {
-                    let p = mesh.positions.get(v as usize).context("invalid triangle index")?;
                     let index = u32::try_from(positions.len())?;
-                    let world = transform.linear * DVec3::from_array(p.map(f64::from)) + transform.translation;
-                    positions.push(world.as_vec3().to_array());
+                    let world = if let Some(first) = first_vertex {
+                        positions[first as usize]
+                    } else {
+                        let p = mesh.positions.get(v as usize).context("invalid triangle index")?;
+                        (transform.linear * DVec3::from_array(p.map(f64::from)) + transform.translation)
+                            .as_vec3().to_array()
+                    };
+                    positions.push(world);
                     if self.deformation.is_some() {
                         sources.push(v as usize);
                     }
                     if *push_normals {
-                        let n = mesh.normals[if mesh.corner_normals { c } else { v as usize }];
-                        let n = transform.normal_matrix * DVec3::from_array(n.map(f64::from));
-                        ensure!(n.is_finite(), "invalid normal");
-                        normals.push(n.try_normalize().map_or(Vec3::Y, |n| n.as_vec3()).to_array());
+                        let normal = if let Some(first) = first_vertex.filter(|_| !corner_normals) {
+                            normals[first as usize]
+                        } else {
+                            let n = mesh.normals[if corner_normals { c } else { v as usize }];
+                            let n = transform.normal_matrix * DVec3::from_array(n.map(f64::from));
+                            ensure!(n.is_finite(), "invalid normal");
+                            n.try_normalize().map_or(Vec3::Y, |n| n.as_vec3()).to_array()
+                        };
+                        normals.push(normal);
                     }
                     for (layer, out) in layers.uv.iter().zip(&mut uvs_out) {
                         out.push(Layers::uv_at(layer, c));
@@ -297,7 +309,7 @@ impl Input<'_> {
                     Ok(index)
                 };
                 let mut direct = None;
-                if let Some(first) = vertices.get_mut(v as usize) {
+                if let Some(first) = first {
                     if *first == MISSING {
                         *first = insert(MISSING, &mut representatives)?;
                         direct = Some(*first);
