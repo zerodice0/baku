@@ -953,20 +953,22 @@ fn execute(
     }
     let rna = super::rna::functions();
     let fs = fs_object();
-    let program = Runtime::make()
-        .globals(move |_| {
-            [
+    let runtime = super::modules::runtime(modules).map_err(invalid)?;
+    let modules = modules.clone();
+    let program = runtime
+        .globals(move |run| {
+            let mut globals = psychoscript::Extension::globals(&modules, run);
+            globals.extend([
                 ("ba", ba.clone()),
                 ("bulk", bulk.clone()),
                 ("params", HostValue::from_json(&data)),
                 ("__rna", rna.clone()),
                 ("fs", fs.clone()),
                 ("__ext", ext.clone()),
-            ]
+            ].map(|(name, value)| (name.to_owned(), value)));
+            globals
         })
-        .extension(modules.clone())
         .limits(limits)
-        .offload(false)
         .program_lines(compiled.line_offset() + STUB_LINES + 1, u32::MAX)
         .program(compiled, &ProgramOptions::new());
     let _watch = Watch::start(cancel, Arc::clone(&budget), program.suspender())?;
@@ -1291,9 +1293,6 @@ pub(super) fn run(
         )
         .with_hint("Call the commands the inner program would call from this one."));
     }
-    // The builtin modules are compiled once per process: host work that is no run's, done
-    // before the clock starts.
-    modules::compile_builtins();
     let started = Instant::now();
     let config = session.config;
     let data = params.get("params").cloned().unwrap_or_else(|| json!({}));

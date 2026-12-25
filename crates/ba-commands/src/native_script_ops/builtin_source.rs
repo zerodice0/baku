@@ -1,5 +1,5 @@
 //! Sources and bytecode compilation shared by the build script and runtime fallback.
-use psychoscript::{CompiledModule, Limits};
+use psychoscript::{CompiledModule, Limits, Runtime};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 
@@ -47,17 +47,98 @@ pub(super) fn source(id: &str) -> String {
 
 pub(super) type Compiled = HashMap<&'static str, (CompiledModule, bool)>;
 
+pub(super) const BOOTS: [&str; 3] = ["mathutils.boot", "bl_ops.boot", "bpy.boot"];
+
+const MATHUTILS_EXPORTS: &str = "Vector, Matrix, Euler, Quaternion, Color";
+const OPS_EXPORTS: &str = "bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings";
+const BPY_EXPORTS: &str = "data, context, ops, path, types, __table_has, __table_call, __table_poll";
+
+fn export_aliases(block: &str) -> String {
+    block.split(',').filter_map(|item| {
+        let item = item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        Some(match item.split_once(" as ") {
+            Some((local, public)) => format!("{public}: {local}"),
+            None => item.to_owned(),
+        })
+    }).collect::<Vec<_>>().join(", ")
+}
+
+/// The large modules' bytecode belongs to the shared, copy-on-write VM image.
+/// Only bpy's bind step needs per-run host functions; its factory is compiled
+/// into the image but runs anew so that RNA references cannot leak across runs.
+pub(super) fn boot_modules(operators: &str) -> Result<Vec<CompiledModule>, String> {
+    let (mathutils, _) = MATHUTILS.split_once("\nexport const Vector =")
+        .ok_or("mathutils exports changed")?;
+    let mathutils = format!("return {{__baku_bind_mathutils: function (__rna) {{{mathutils}\nreturn __MU;\n}}}};");
+
+    let (before_ops, exports) = operators.split_once("export {")
+        .ok_or("bl_ops exports changed")?;
+    let (exports, after_ops) = exports.split_once("};")
+        .ok_or("bl_ops exports changed")?;
+    let operators = format!("{}{}{after_ops}\nreturn {{__baku_operators: {{{}, __setMath(m) {{ ({{Vector, Matrix, Euler, Quaternion}} = m); }} }}}};",
+        before_ops.replace(
+            "import { Vector, Matrix, Euler, Quaternion } from \"mathutils\";",
+            "let Vector, Matrix, Euler, Quaternion;",
+        ),
+        "\n".repeat(exports.lines().count() + 1),
+        export_aliases(exports),
+    );
+
+    let (before_bpy, exports) = BPY.split_once("export {")
+        .ok_or("bpy exports changed")?;
+    let (exports, tail) = exports.split_once("};\nexport default ")
+        .ok_or("bpy exports changed")?;
+    let (default, tail) = tail.split_once(";\n")
+        .ok_or("bpy default export changed")?;
+    let bpy = format!("return {{__baku_bind_bpy: function (__rna, fs, math, operators) {{{}{tail}\nreturn {{{}, default: {default}}};\n}}}};",
+        before_bpy.replace(
+            "import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from \"mathutils\";",
+            "const { Vector: __Vector, Matrix: __Matrix, Euler: __Euler, Quaternion: __Quaternion, Color: __Color } = math;",
+        ).replace(
+            "import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from \"bl_ops\";",
+            "const { bind: __blops_bind, has: __blops_has, poll: __blops_poll, call: __blops_call, warnings: __blops_take_warnings, report_warning: __blops_report_warning } = operators;",
+        ),
+        export_aliases(exports),
+    );
+
+    let runtime = Runtime::make().limits(Limits {
+        max_source_bytes: Some(4 << 20),
+        ..Limits::default()
+    });
+    [mathutils, operators, bpy].into_iter().zip(BOOTS).map(|(code, name)| {
+        runtime.compile_module(&code, name)
+            .map_err(|error| format!("script boot module {name}: {}", error.message))
+    }).collect()
+}
+
+fn runtime_source(id: &str) -> String {
+    let (setup, exports, default) = match id {
+        "mathutils" => ("const __rs = __baku_bind_mathutils(__rna);", MATHUTILS_EXPORTS, "export default __rs;"),
+        "bl_ops" => ("import * as math from \"mathutils\"; const __rs = __baku_operators; __rs.__setMath(math);", OPS_EXPORTS, ""),
+        "bpy" => ("import * as math from \"mathutils\"; import * as operators from \"bl_ops\"; const __rs = __baku_bind_bpy(__rna, fs, math, operators);", BPY_EXPORTS, "export default __rs.default;"),
+        _ => return source(id),
+    };
+    let mut code = format!("{setup}\n");
+    for name in exports.split(", ") {
+        code.push_str(&format!("export const {name} = __rs.{name};\n"));
+    }
+    code.push_str(default);
+    code
+}
+
 /// The supplied operator source captures the current install's datafile roots.
-pub(super) fn compile(operators: String) -> Result<Compiled, String> {
+pub(super) fn compile() -> Result<Compiled, String> {
     struct Builtins {
-        operators: String,
         out: Mutex<Compiled>,
     }
     impl ModuleLoader for Builtins {
         fn load(&self, _referrer: Option<&str>, specifier: &str) -> Result<Option<LoadedModule>, String> {
             Ok(BUILTINS.contains(&specifier).then(|| LoadedModule::Source {
                 id: specifier.to_owned(),
-                code: if specifier == "bl_ops" { self.operators.clone() } else { source(specifier) },
+                code: runtime_source(specifier),
                 typescript: false,
             }))
         }
@@ -68,7 +149,7 @@ pub(super) fn compile(operators: String) -> Result<Compiled, String> {
             }
         }
     }
-    let loader = Arc::new(Builtins { operators, out: Mutex::new(HashMap::new()) });
+    let loader = Arc::new(Builtins { out: Mutex::new(HashMap::new()) });
     let system = Modules::from_arc(loader.clone()).with_limits(Limits {
         max_source_bytes: Some(4 << 20),
         ..Limits::default()
