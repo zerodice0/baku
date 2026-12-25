@@ -637,7 +637,7 @@ impl Document {
         namespace: Option<ba_scene_graph::Id>,
         document_id: Option<ba_scene_graph::Id>,
         reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
-        defer_lowering: bool,
+        mesh_columns_validated: bool,
         read_authored: impl FnOnce() -> Result<Blend<'static>>,
     ) -> Result<Self> {
         let authored_rev = next_authored_rev();
@@ -671,7 +671,7 @@ impl Document {
                 .find(|(h, _, _)| *h == digest)
                 .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)))
         });
-        let (file, evaluated, graph, cache_entry) = if defer_lowering {
+        let (file, evaluated, graph, cache_entry) = if mesh_columns_validated {
             let authored = read_authored()?;
             let (namespace, document_id) =
                 crate::blend_bridge::derive_identity(&authored, namespace, document_id);
@@ -820,10 +820,10 @@ impl Document {
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
-            dirty: defer_lowering,
+            dirty: mesh_columns_validated,
             lazy: Arc::new(LazyDoc::default()),
         };
-        if !defer_lowering {
+        if !mesh_columns_validated {
             doc.apply_stacks_only()?;
         }
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
@@ -1369,7 +1369,7 @@ impl NativeEngine {
         path: &Path,
         frame: Option<i32>,
         mut original: Option<Arc<Vec<u8>>>,
-        defer_lowering: bool,
+        allow_validated_mesh_deferral: bool,
     ) -> Result<Self> {
         if let Some(frame) = frame {
             if !(-1_048_574..=1_048_574).contains(&frame) {
@@ -1392,17 +1392,58 @@ impl NativeEngine {
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
-        // The plain session open can publish authored metadata immediately.
-        // Keep the eager path when cache warnings or linked overrides must
-        // be resolved at open, rather than at the first evaluated read.
-        let defer_lowering = defer_lowering && blend.ids("LI").next().is_none()
-            && !blend.ids("CA").any(|camera| camera.int("dof.flag") & 1 != 0)
-            && !blend.ids("OB").any(|object| object.ptr("modifiers.first") != 0);
+        let mesh_columns_validated = allow_validated_mesh_deferral
+            && Self::can_defer_plain_mesh_open(&blend, path);
         let mut doc = Document::parse_input(
-            None, path.to_owned(), None, None, None, None, defer_lowering, || Ok(blend),
+            None, path.to_owned(), None, None, None, None, mesh_columns_validated, || Ok(blend),
         )?;
         doc.original = original;
         Ok(Self::from_document(doc))
+    }
+
+    fn can_defer_plain_mesh_open(blend: &Blend<'static>, path: &Path) -> bool {
+        if blend.ids("ME").next().is_none()
+            || ["AC", "KE", "AR", "PA", "LI"].into_iter().any(|code| blend.ids(code).next().is_some())
+            || crate::blend_bridge::path_dependent(blend)
+            || blend.ids("OB").any(|object| {
+                let ty = object.int("type");
+                !matches!(ty, 1 | 10 | 11) || object.ptr("adt") != 0 || object.ptr("parent") != 0
+                    || object.ptr("modifiers.first") != 0 || object.ptr("constraints.first") != 0
+                    || (ty == 1 && !object.follow("data").is_some_and(|data| data.ty() == "Mesh"))
+            })
+            || !blend.plain_mesh_columns_valid()
+        {
+            return false;
+        }
+        // Keep camera, material, scene and object validation on the ordinary
+        // path. In this projection only the independently validated columns
+        // are omitted. Anything uncertain retries through the unchanged reader
+        // so its original error and diagnostics still win.
+        let validate = || -> Result<()> {
+            let mut edit = Edit::new(blend);
+            for mesh in blend.ids("ME") {
+                let key = Key::id(mesh.old());
+                for (current, legacy) in [
+                    ("verts_num", "totvert"), ("edges_num", "totedge"),
+                    ("faces_num", "totpoly"), ("corners_num", "totloop"),
+                ] {
+                    edit.int(key, if mesh.field(current).is_some() { current } else { legacy }, 0)?;
+                }
+                if mesh.field("attribute_storage.dna_attributes_num").is_some() {
+                    edit.int(key, "attribute_storage.dna_attributes_num", 0)?;
+                }
+            }
+            let metadata = blend.with_delta(edit.finish_meta()?.delta)?;
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let loaded = crate::blend_bridge::load_blend_cached_rev(
+                metadata, dir, path.file_stem(), None, None, None, None,
+            )?;
+            if !loaded.sidecar.warnings().is_empty() {
+                return Err(ShimError::invalid("scene requires evaluation"));
+            }
+            Ok(())
+        };
+        validate().is_ok()
     }
 
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
