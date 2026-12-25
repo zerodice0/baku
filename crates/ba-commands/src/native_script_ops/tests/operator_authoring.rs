@@ -117,6 +117,74 @@ fn operator_authoring_material_is_node_based() {
 }
 
 #[test]
+fn operator_authoring_object_single_user_only_replaces_selected_shared_ids() {
+    let mut bench = Bench::new();
+    let result = bench.result(r#"
+        const cube = D.objects.get('Cube');
+        const mesh = cube.data;
+        const material = D.materials.new('Shared Finish');
+        mesh.materials.clear();
+        mesh.materials.append(material);
+        const peer = D.objects.new('Peer', mesh);
+        C.scene.collection.objects.link(peer);
+        bpy.ops.object.select_all({action:'DESELECT'});
+        cube.select_set(true);
+        C.view_layer.objects.active = cube;
+        bpy.ops.object.make_single_user({obdata:true,material:true});
+        return [C.object.name, cube.data.name, peer.data.name,
+            cube.data.materials[0].name, peer.data.materials[0].name,
+            cube.data.vertices.length, peer.select_get()];
+    "#);
+    assert_eq!(result, json!(["Cube", "Cube.001", "Cube", "Shared Finish.001", "Shared Finish", 8, false]));
+}
+
+#[test]
+fn operator_authoring_material_paste_retains_slots_after_donor_deletion() {
+    let mut bench = Bench::new();
+    let result = bench.result(r#"
+        bpy.ops.material.new();
+        bpy.ops.material.new();
+        const source = D.materials.get('Material');
+        const dest = D.materials.get('Material.001');
+        const ob = D.objects.get('Cube');
+        ob.data.materials.clear();
+        ob.data.materials.append(dest);
+        ob.active_material_index = 0;
+        C.view_layer.objects.active = ob;
+        source.diffuse_color = [0.25,0.5,0.75,1];
+        source.node_tree.nodes.get('Principled BSDF').location = [24,38];
+        bpy.ops.material.copy({}, {material:source});
+        D.materials.remove(source, {do_unlink:true});
+        bpy.ops.material.paste({}, {material:dest});
+        return [dest.name, ob.data.materials[0].session_uid === dest.session_uid,
+            Array.from(dest.diffuse_color),
+            Array.from(dest.node_tree.nodes.get('Principled BSDF').location),
+            dest.node_tree.links.length];
+    "#);
+    assert_eq!(result, json!(["Material.001", true, [0.25, 0.5, 0.75, 1], [24, 38], 1]));
+}
+
+#[test]
+fn operator_authoring_empty_hair_without_assets_keeps_parent_and_selection() {
+    let mut bench = Bench::new();
+    let result = bench.result(r#"
+        const cube = D.objects.get('Cube');
+        C.view_layer.objects.active = cube;
+        cube.select_set(true);
+        const active = C.object.name;
+        const count = C.scene.objects.length;
+        const stack = cube.modifiers.length;
+        const poll = bpy.ops.object.curves_empty_hair_add.poll();
+        let denied = false;
+        try { bpy.ops.object.curves_empty_hair_add(); }
+        catch (e) { denied = String(e).includes('Capture Rest Geometry'); }
+        return [poll, denied, C.object.name === active, C.scene.objects.length === count,
+            cube.modifiers.length === stack, cube.add_rest_position_attribute];
+    "#);
+    assert_eq!(result, json!([true, true, true, true, true, false]));
+}
+
+#[test]
 fn operator_authoring_scene_lightgroup_and_switch() {
     let mut bench = Bench::new();
     let result = bench.result(r#"

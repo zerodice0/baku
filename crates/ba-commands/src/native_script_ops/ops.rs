@@ -1054,6 +1054,7 @@ struct Targets {
     region: Option<Handle>,
     edit_text: Option<Option<Handle>>,
     world: Option<Handle>,
+    material: Option<Option<Handle>>,
     id: Option<Handle>,
     selected_ids: Option<Vec<Handle>>,
     collection: Option<Handle>,
@@ -1156,6 +1157,7 @@ impl Targets {
                 "area" if !value.is_null() => context.area = Some(record(key, value, "ScrArea")?),
                 "region" if !value.is_null() => context.region = Some(record(key, value, "ARegion")?),
                 "world" if !value.is_null() => context.world = Some(record(key, value, "World")?),
+                "material" => context.material = Some(if value.is_null() { None } else { Some(record(key, value, "Material")?) }),
                 "edit_text" => {
                     context.edit_text = Some(if value.is_null() { None } else {
                         Some(record(key, value, "Text")?)
@@ -1177,7 +1179,7 @@ impl Targets {
                 }
                 other => {
                     return Err(ShimError::unsupported(format!(
-                        "context override '{other}': expected scene, sequencer_scene, view_layer, area, region, world, selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, collection, image, mask, edit_text, id, selected_ids, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"
+                        "context override '{other}': expected scene, sequencer_scene, view_layer, area, region, world, material, selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, collection, image, mask, edit_text, id, selected_ids, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"
                     )));
                 }
             }
@@ -1774,7 +1776,8 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 && crate::handlers::asset_operators::object_make_override_poll(run.engine, Some(active)))
                 .then_some((active, selected))
         }).flatten();
-        let export_targets = matches!(op.as_str(), "uv.export_layout" | "export_anim.bvh")
+        let export_targets = matches!(op.as_str(), "uv.export_layout" | "export_anim.bvh"
+            | "object.multires_external_save" | "object.multires_external_pack")
             .then(|| Targets::of(run, &overrides).ok()).flatten();
         let export_active = export_targets.as_ref().and_then(|t| t.active(run.engine));
         let host_context_available = match op.as_str() {
@@ -1783,6 +1786,10 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 .is_some_and(|h| run.engine.value(h).is_ok_and(|v| v.int("type") == 25 && v.ptr("id.lib") == 0)),
             "uv.export_layout" => crate::native_assets_ops::uv_layout::poll(run.engine, export_active),
             "export_anim.bvh" => crate::native_assets_ops::bvh::poll(run.engine, export_active),
+            "object.multires_external_save" | "object.multires_external_pack" => {
+                export_active.is_some_and(|object| run.object_mode(object) != "EDIT"
+                    && run.engine.value(object).is_ok_and(|v| v.int("type") == 1 && v.ptr("id.lib") == 0))
+            }
             _ => true,
         };
         // A poll answers; it does not throw for an operator this run cannot call.

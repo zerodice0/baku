@@ -40,7 +40,7 @@ pub mod eval;
 pub mod geom;
 pub mod gpu_gate;
 mod ids;
-pub use ids::GpSelectionEdit;
+pub use ids::{GpSelectionEdit, SingleUserOptions};
 mod inspect;
 mod library;
 pub mod media;

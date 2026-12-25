@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Linkable ID codes in the order Blender's ID type table reports them,
 /// paired with their bpy.data collection names.
-const LINKABLE: &[(&str, &str)] = &[
+pub(super) const LINKABLE: &[(&str, &str)] = &[
     ("SC", "scenes"),
     ("OB", "objects"),
     ("ME", "meshes"),
@@ -127,7 +127,7 @@ fn lexical_normalize(path: PathBuf) -> String {
 }
 
 /// A library path as stored in the target file; relative stores `//...`.
-fn storage_path(document: &str, absolute: &str, relative: bool) -> String {
+pub(super) fn storage_path(document: &str, absolute: &str, relative: bool) -> String {
     if !relative {
         return absolute.to_string();
     }
@@ -164,7 +164,7 @@ fn storage_path(document: &str, absolute: &str, relative: bool) -> String {
 }
 
 /// Resolve a stored Library.filepath into the absolute form reported in load results.
-fn stored_library_path(document: &str, stored: &str) -> String {
+pub(super) fn stored_library_path(document: &str, stored: &str) -> String {
     if stored.starts_with("//") {
         absolute_path(document, stored)
     } else if Path::new(stored).is_absolute() {
