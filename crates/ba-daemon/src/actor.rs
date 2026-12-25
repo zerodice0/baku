@@ -726,7 +726,13 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         command: req.cmd.clone(),
         since: Instant::now(),
     });
-    let _ = actor.engine.flush_deferred_eval();
+    // Small, validated row edits can stay authored-only until a script reads
+    // evaluated data. In particular, do not lower a cage a restore discards.
+    let defer_preview = matches!(req.cmd.as_str(), "script.run" | "program.run" | "snapshot.restore")
+        && actor.engine.can_defer_mesh_row_evaluation();
+    if !defer_preview {
+        let _ = actor.engine.flush_deferred_eval();
+    }
     let before = actor.state.producer_generation();
     let mut resp = if gone.load(Ordering::SeqCst) {
         let error = CommandError::new(
@@ -737,8 +743,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     } else {
         cmd_jobs::with_request_cancel(gone, || match &work {
             Work::Command(admitted) | Work::Invoke(admitted) => {
+                let revision = |engine: &ba_core::dom::NativeEngine| {
+                    if defer_preview { engine.published_scene_revision() } else { engine.snapshot().revision() }
+                };
                 let before_gen = actor.engine.doc_generation();
-                let before_rev = actor.engine.snapshot().revision();
+                let before_rev = revision(&actor.engine);
                 let before_touch = actor.state.script_touch_epoch;
                 // Only after draining earlier jobs. In particular a script
                 // invoking render.sequence never inherits a request ID.
@@ -746,7 +755,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 let _cloud = CloudPermit::enter(CloudPermit::for_request(&req, &work));
                 let response = actor.dispatch(&req, admitted);
                 if actor.engine.doc_generation() != before_gen
-                    || actor.engine.snapshot().revision() != before_rev
+                    || revision(&actor.engine) != before_rev
                     || actor.state.script_touch_epoch != before_touch
                 {
                     actor.playback.invalidate();

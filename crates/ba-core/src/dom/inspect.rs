@@ -5,7 +5,7 @@
 //! and `ba_external_paths_json`.
 
 use super::{NativeEngine, Result, ShimError};
-use ba_blend::scene::{Camera, Light, Object};
+use ba_blend::scene::{Camera, Light, Object, ObjectType, object_modifier_kinds};
 use ba_blend::{Blend, Value};
 use ba_scene_graph::Snapshot;
 use serde_json::{Map, Value as Json, json};
@@ -432,15 +432,12 @@ fn snapshot_entities_map(
     }
     let members = scene.and_then(|scene| scene_members(file, scene));
     let mut out = HashMap::new();
-    for object in file.objects() {
-        if members
-            .as_ref()
-            .is_some_and(|members| !members.contains(&object.old))
-        {
+    for object in file.ids("OB") {
+        if members.as_ref().is_some_and(|members| !members.contains(&object.old())) {
             continue;
         }
-        if let Some(entity) = by_name.get(&object.name) {
-            out.insert(object.old, entity.clone());
+        if let Some(entity) = by_name.get(object.id_name()) {
+            out.insert(object.old(), entity.clone());
         }
     }
     out
@@ -1019,11 +1016,11 @@ fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
     Json::Array(rows)
 }
 
-fn full_object_row(
+fn full_object_row<'a>(
     file: &Blend<'_>,
     eval_file: &Blend<'_>,
     snapshot: &Snapshot,
-    snap_map: &HashMap<u64, ba_scene_graph::Entity>,
+    snap_map: impl Fn() -> &'a HashMap<u64, ba_scene_graph::Entity>,
     object: &Object,
     include_bounds: bool,
 ) -> Json {
@@ -1082,7 +1079,7 @@ fn full_object_row(
     if object.kind == "CAMERA" && camera_has_world_offset(object, raw) {
         row.insert(
             "matrix_world".into(),
-            world_matrix_json(snapshot, snap_map, object),
+            world_matrix_json(snapshot, snap_map(), object),
         );
     }
     if let Some(data) = raw.and_then(|r| r.follow("data"))
@@ -1090,7 +1087,7 @@ fn full_object_row(
     {
         row.insert("key_blocks_count".into(), json!(keys.blocks.len() as i64));
     }
-    if include_bounds && let Some(bbox) = world_bbox_json(file, snapshot, snap_map, object) {
+    if include_bounds && let Some(bbox) = world_bbox_json(file, snapshot, snap_map(), object) {
         row.insert("world_bbox".into(), bbox);
     }
     Json::Object(row)
@@ -1105,7 +1102,7 @@ fn full_object_rows(
     let snap_map = snapshot_entities_map(file, super::scene(file), snapshot);
     file.objects()
         .map(|object| {
-            full_object_row(file, eval_file, snapshot, &snap_map, &object, include_bounds)
+            full_object_row(file, eval_file, snapshot, || &snap_map, &object, include_bounds)
         })
         .collect()
 }
@@ -1228,17 +1225,17 @@ fn scene_full_value(
     include_bounds: bool,
     include_collections: bool,
     limit: usize,
-    mut select: impl FnMut(&Object) -> bool,
+    select: impl FnMut(&Value<'_>) -> bool,
 ) -> Result<(Json, Vec<u64>)> {
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
     let eval_file = engine.doc.evaluation()?.evaluated().blend();
-    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
-    let (olds, rows): (Vec<_>, Vec<_>) = file.objects()
-        .filter(|object| select(object))
+    let snap_map = std::cell::OnceCell::new();
+    let entities = || snap_map.get_or_init(|| snapshot_entities_map(file, Some(scene), &snapshot));
+    let (olds, rows): (Vec<_>, Vec<_>) = file.objects_matching(select)
         .take(limit)
-        .map(|object| (object.old, full_object_row(file, eval_file, &snapshot, &snap_map, &object, include_bounds)))
+        .map(|object| (object.old, full_object_row(file, eval_file, &snapshot, entities, &object, include_bounds)))
         .unzip();
     let materials: Vec<Json> = file.materials().map(|m| Json::String(m.name)).collect();
     let camera = name_of_old(file, scene.ptr("camera"))
@@ -1301,16 +1298,40 @@ fn rotation_mode_name(mode: i32) -> &'static str {
     }
 }
 
-fn mesh_detail_json(file: &Blend<'_>, object: &Object) -> Option<Map<String, Json>> {
+#[derive(Clone, Copy)]
+pub(super) struct MeshSummary {
+    verts: i64,
+    edges: i64,
+    polys: i64,
+    smooth: bool,
+    has_uv: bool,
+}
+
+pub(super) type MeshSummaries = HashMap<(u64, u64), Option<MeshSummary>>;
+
+fn mesh_detail_json(engine: &NativeEngine, file: &Blend<'_>, object: &Object) -> Option<Map<String, Json>> {
     if object.kind != "MESH" || object.data == 0 {
         return None;
     }
-    let mesh = file.mesh(object.data).ok()?;
-    let verts = mesh.positions.len() as i64;
-    let edges = mesh.edges.len() as i64;
-    let polys = mesh.face_count() as i64;
-    let smooth = polys > 0 && !mesh.sharp_face.first().copied().unwrap_or(false);
-    let has_uv = !mesh.uv_maps.is_empty() || !mesh.uvs.is_empty();
+    let read = || {
+        let mesh = file.mesh(object.data).ok()?;
+        let polys = mesh.face_count() as i64;
+        Some(MeshSummary {
+            verts: mesh.positions.len() as i64,
+            edges: mesh.edges.len() as i64,
+            polys,
+            smooth: polys > 0 && !mesh.sharp_face.first().copied().unwrap_or(false),
+            has_uv: !mesh.uv_maps.is_empty() || !mesh.uvs.is_empty(),
+        })
+    };
+    let summary = if let Some(revision) = file.id_revision(object.data) {
+        let mut cache = engine.doc.cache.inspect_meshes.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 16_384 { cache.clear(); }
+        *cache.entry((object.data, revision)).or_insert_with(read)
+    } else {
+        read()
+    };
+    let MeshSummary { verts, edges, polys, smooth, has_uv } = summary?;
     let mut out = Map::new();
     out.insert("verts".into(), json!(verts));
     out.insert("vertices".into(), json!(verts));
@@ -1492,7 +1513,7 @@ fn object_detail_value(
             out.insert("data".into(), Json::Object(camera_data_json(&cam)));
         }
     }
-    let mesh = mesh_detail_json(file, &object);
+    let mesh = mesh_detail_json(engine, file, &object);
     if let Some(mesh_ref) = &mesh {
         for key in ["vertices", "edges", "polygons", "smooth"] {
             if let Some(value) = mesh_ref.get(key) {
@@ -1628,23 +1649,23 @@ fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
 // Overview
 // ---------------------------------------------------------------------------
 
-fn overview_value(engine: &NativeEngine) -> Result<Json> {
+fn overview_value(engine: &NativeEngine, collection_name_limit: usize) -> Result<Json> {
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
-    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
-    let objects: Vec<Object> = file.objects().collect();
-    let object_cache: HashMap<u64, (String, String)> = objects
-        .iter()
-        .map(|o| (o.old, (o.name.clone(), o.kind.clone())))
-        .collect();
+    let snap_map = std::cell::OnceCell::new();
+    let objects: Vec<_> = file.ids("OB").map(|raw| {
+        (raw, raw.id_name(), ObjectType::from_raw(raw.int("type") as i16).as_str())
+    }).collect();
+    let object_cache: HashMap<_, _> = objects.iter()
+        .map(|&(raw, name, kind)| (raw.old(), (name, kind))).collect();
 
-    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
-    let mut modifier_use: BTreeMap<String, i64> = BTreeMap::new();
-    for object in &objects {
-        *counts.entry(object.kind.clone()).or_insert(0) += 1;
-        for m in &object.modifiers {
-            *modifier_use.entry(m.kind.clone()).or_insert(0) += 1;
+    let mut counts = BTreeMap::<&str, i64>::new();
+    let mut modifier_use = BTreeMap::<&str, i64>::new();
+    for &(raw, _, kind) in &objects {
+        *counts.entry(kind).or_insert(0) += 1;
+        for modifier in object_modifier_kinds(raw) {
+            *modifier_use.entry(modifier).or_insert(0) += 1;
         }
     }
 
@@ -1652,14 +1673,14 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     out.insert("objects_total".into(), json!(objects.len() as i64));
     out.insert(
         "counts".into(),
-        Json::Object(counts.into_iter().map(|(k, v)| (k, json!(v))).collect()),
+        Json::Object(counts.into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect()),
     );
     out.insert(
         "modifiers".into(),
         Json::Object(
             modifier_use
                 .into_iter()
-                .map(|(k, v)| (k, json!(v)))
+                .map(|(k, v)| (k.to_owned(), json!(v)))
                 .collect(),
         ),
     );
@@ -1706,7 +1727,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         if (col.int("flag") & COLLECTION_HIDE_RENDER) != 0 {
             cd.insert("hide_render".into(), Json::Bool(true));
         }
-        let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_type: BTreeMap<&str, Vec<Json>> = BTreeMap::new();
         let mut n = 0i64;
         for link in col.list("gobject").take(MAX_LIST) {
             if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
@@ -1716,8 +1737,11 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
             if old == 0 {
                 continue;
             }
-            if let Some((name, kind)) = object_cache.get(&old) {
-                by_type.entry(kind.clone()).or_default().push(name.clone());
+            if let Some(&(name, kind)) = object_cache.get(&old) {
+                let names = by_type.entry(kind).or_default();
+                if names.len() < collection_name_limit {
+                    names.push(Json::String(name.to_owned()));
+                }
                 linked.insert(old);
                 n += 1;
             }
@@ -1725,12 +1749,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         cd.insert("objects".into(), json!(n));
         let names: Map<String, Json> = by_type
             .into_iter()
-            .map(|(kind, names)| {
-                (
-                    kind,
-                    Json::Array(names.into_iter().map(Json::String).collect()),
-                )
-            })
+            .map(|(kind, names)| (kind.to_owned(), Json::Array(names)))
             .collect();
         cd.insert("names".into(), Json::Object(names));
         for child in col.list("children").take(MAX_LIST) {
@@ -1755,8 +1774,8 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     }
     let unlinked_objs: Vec<Json> = objects
         .iter()
-        .filter(|o| !linked.contains(&o.old))
-        .map(|o| Json::String(o.name.clone()))
+        .filter(|(raw, _, _)| !linked.contains(&raw.old()))
+        .map(|&(_, name, _)| Json::String(name.to_owned()))
         .collect();
     if !unlinked_objs.is_empty() {
         out.insert("objects_unlinked".into(), Json::Array(unlinked_objs));
@@ -1765,30 +1784,24 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     let mut children_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut bone_children_of: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     let mut parents: BTreeSet<String> = BTreeSet::new();
-    for object in &objects {
-        let Some(parent_old) = object.parent else {
+    for &(raw, name, _) in &objects {
+        let Some(pname) = name_of_old(file, raw.ptr("parent")) else {
             continue;
         };
-        let Some(pname) = name_of_old(file, parent_old) else {
-            continue;
-        };
-        let raw = file.get(object.old);
-        let partype = raw.map(|r| r.int("partype")).unwrap_or(0);
-        let bone = raw
-            .map(|r| r.string("parsubstr").to_owned())
-            .unwrap_or_default();
+        let partype = raw.int("partype");
+        let bone = raw.string("parsubstr");
         if (partype & 15) == 7 && !bone.is_empty() {
             bone_children_of
                 .entry(pname.clone())
                 .or_default()
-                .entry(bone)
+                .entry(bone.to_owned())
                 .or_default()
-                .push(object.name.clone());
+                .push(name.to_owned());
         } else {
             children_of
                 .entry(pname.clone())
                 .or_default()
-                .push(object.name.clone());
+                .push(name.to_owned());
         }
         parents.insert(pname);
     }
@@ -1821,13 +1834,13 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     }
 
     let mut armatures = Vec::new();
-    for object in &objects {
-        if object.kind != "ARMATURE" {
+    for &(raw, name, kind) in &objects {
+        if kind != "ARMATURE" {
             continue;
         }
-        let raw = file.get(object.old);
+        let raw = Some(raw);
         let mut ad = Map::new();
-        ad.insert("name".into(), Json::String(object.name.clone()));
+        ad.insert("name".into(), Json::String(name.to_owned()));
         let pose = raw
             .and_then(|r| r.follow("pose"))
             .filter(|p| p.ty() == "bPose");
@@ -1883,24 +1896,18 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
             .or_default()
             .push(scene.id_name().to_owned());
     }
-    for object in &objects {
-        if let Some(raw) = file.get(object.old) {
+    if file.ids("AC").next().is_some() {
+        for &(raw, name, _) in &objects {
             if let Some(adt) = ba_blend::rig::anim_data(raw)
                 && adt.action != 0
             {
-                action_users
-                    .entry(adt.action)
-                    .or_default()
-                    .push(object.name.clone());
+                action_users.entry(adt.action).or_default().push(name.to_owned());
             }
             if let Some(data) = raw.follow("data")
                 && let Some(adt) = ba_blend::rig::anim_data(data)
                 && adt.action != 0
             {
-                action_users
-                    .entry(adt.action)
-                    .or_default()
-                    .push(format!("{} (data)", object.name));
+                action_users.entry(adt.action).or_default().push(format!("{name} (data)"));
             }
         }
     }
@@ -1948,28 +1955,23 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     let lights: HashMap<u64, Light> = file.lights().map(|l| (l.old, l)).collect();
     let mut camera_rows = Vec::new();
     let mut light_rows = Vec::new();
-    for object in &objects {
-        if object.kind == "CAMERA" {
-            if let Some(cam) = cameras.get(&object.data) {
-                let mut cd = Map::new();
-                cd.insert("name".into(), Json::String(object.name.clone()));
-                cd.extend(camera_data_json(cam));
-                if camera_has_world_offset(object, file.get(object.old)) {
-                    cd.insert(
-                        "matrix_world".into(),
-                        world_matrix_json(&snapshot, &snap_map, object),
-                    );
-                }
-                camera_rows.push(Json::Object(cd));
+    for &(raw, name, kind) in &objects {
+        if kind != "CAMERA" && kind != "LIGHT" { continue; }
+        let Some(object) = file.object(raw.old()) else { continue; };
+        let (mut row, group) = if kind == "CAMERA" {
+            let Some(camera) = cameras.get(&object.data) else { continue; };
+            let mut row = camera_data_json(camera);
+            if camera_has_world_offset(&object, Some(raw)) {
+                let entities = snap_map.get_or_init(|| snapshot_entities_map(file, Some(scene), &snapshot));
+                row.insert("matrix_world".into(), world_matrix_json(&snapshot, entities, &object));
             }
-        } else if object.kind == "LIGHT"
-            && let Some(light) = lights.get(&object.data)
-        {
-            let mut ld = Map::new();
-            ld.insert("name".into(), Json::String(object.name.clone()));
-            ld.extend(light_data_json(light));
-            light_rows.push(Json::Object(ld));
-        }
+            (row, &mut camera_rows)
+        } else {
+            let Some(light) = lights.get(&object.data) else { continue; };
+            (light_data_json(light), &mut light_rows)
+        };
+        row.insert("name".into(), Json::String(name.to_owned()));
+        group.push(Json::Object(row));
     }
     if !camera_rows.is_empty() {
         out.insert("cameras".into(), Json::Array(camera_rows));
@@ -1991,10 +1993,12 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     out.insert("view_settings".into(), Json::Object(view_settings));
 
     let mut slot_counts: HashMap<u64, i64> = HashMap::new();
-    for object in &objects {
-        for slot in &object.material_slots {
-            if slot.material != 0 {
-                *slot_counts.entry(slot.material).or_insert(0) += 1;
+    if file.ids("MA").next().is_some() {
+        for &(raw, _, _) in &objects {
+            for slot in file.object_material_slots(raw) {
+                if slot.material != 0 {
+                    *slot_counts.entry(slot.material).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -2011,24 +2015,23 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
 
     let mut custom_props = Vec::new();
     let mut anchors = Vec::new();
-    for object in &objects {
-        let raw = file.get(object.old);
-        let props = object_custom_props_ui(raw);
+    for &(raw, name, kind) in &objects {
+        let props = object_custom_props_ui(Some(raw));
         if !props.is_empty() {
             custom_props.push(json!({
-                "object": object.name,
+                "object": name,
                 "props": props,
             }));
         }
-        if object.kind == "EMPTY"
-            && let Some(root) = raw.and_then(id_property_group)
+        if kind == "EMPTY"
+            && let Some(root) = id_property_group(raw)
             && let Some(anchor) = idprop_members(root)
                 .into_iter()
                 .find(|p| p.string("name") == "anchor")
             && let Some(value) = idprop_with_ui(anchor)
         {
             anchors.push(json!({
-                "name": object.name,
+                "name": name,
                 "anchor": value,
             }));
         }
@@ -2127,8 +2130,11 @@ impl NativeEngine {
         &self, types: Option<&[String]>, prefix: Option<&str>, limit: usize,
     ) -> Result<(Json, Vec<u64>)> {
         scene_full_value(self, false, false, limit, |object| {
-            prefix.is_none_or(|prefix| object.name.starts_with(prefix))
-                && types.is_none_or(|types| types.iter().any(|kind| kind.eq_ignore_ascii_case(&object.kind)))
+            prefix.is_none_or(|prefix| object.id_name().starts_with(prefix))
+                && types.is_none_or(|types| {
+                    let object_kind = ObjectType::from_raw(object.int("type") as i16).as_str();
+                    types.iter().any(|kind| kind.eq_ignore_ascii_case(object_kind))
+                })
         })
     }
 
@@ -2137,7 +2143,25 @@ impl NativeEngine {
     }
 
     pub fn inspect_overview(&self) -> Result<Json> {
-        overview_value(self)
+        overview_value(self, usize::MAX)
+    }
+
+    /// Limit only the names displayed per type, not the collection's actual object count.
+    pub fn inspect_overview_with_name_limit(&self, per_type: usize) -> Result<Json> {
+        overview_value(self, per_type)
+    }
+
+    /// Local facts that the overview joins to its lights and cameras, in file order.
+    pub fn inspect_overview_transform_rows(&self) -> Vec<Json> {
+        let file = self.document();
+        file.objects_matching(|raw| matches!(raw.int("type"), 10 | 11))
+            .map(|object| json!({
+                "name": object.name,
+                "type": object.kind,
+                "location": arr3(object.loc),
+                "rotation_euler": arr3(object.rot),
+                "parent": object.parent.and_then(|old| name_of_old(file, old)),
+            })).collect()
     }
 
     pub fn inspect_objects(&self, include_bounds: bool) -> Result<Vec<Json>> {
@@ -2181,7 +2205,7 @@ impl NativeEngine {
                     .unwrap_or(false);
                 scene_full_value(self, include_bounds, true, usize::MAX, |_| true)?.0
             }
-            "scene_overview" => overview_value(self)?,
+            "scene_overview" => self.inspect_overview()?,
             "object_detail" => {
                 let name = payload.get("name").and_then(Json::as_str).ok_or_else(|| {
                     ShimError::invalid("object_detail requires a name".to_owned())

@@ -229,13 +229,11 @@ fn correct_rows(
     olds: &[u64],
     include_bounds: bool,
 ) -> Result<(), CommandError> {
-    let infos = capture::objects_at(engine, olds, include_bounds);
-    let snapshot = engine.snapshot();
+    let mut geometry = capture::InspectGeometry::new(engine);
     for (index, row) in rows.iter_mut().enumerate() {
         let Some(row) = row.as_object_mut() else {
             continue;
         };
-        let info = infos[index].as_ref();
         for (key, value) in row.iter_mut() {
             if key != "materials" && key != "custom_props" {
                 zero_null_elements(value);
@@ -245,22 +243,18 @@ fn correct_rows(
             zero_nulls(data);
         }
         row.remove("world_bbox");
-        let Some(info) = info else {
+        let (matrix, bounds, counts) = geometry.read(olds[index], row.contains_key("matrix_world"), include_bounds);
+        if let Some(matrix) = matrix {
+            row.insert("matrix_world".into(), matrix_rows(&matrix));
+        } else {
             row.remove("matrix_world");
-            continue;
-        };
-        if row.contains_key("matrix_world") {
-            row.insert("matrix_world".into(), matrix_rows(&info.matrix_world));
         }
-        if info.kind == "MESH"
-            && let Some(entity) = engine.object_entity_id(&info.name).and_then(|id| snapshot.entity(id))
-            && let Some(mesh) = snapshot.mesh(entity.geometry)
-        {
-            row.insert("vertices".into(), json!(mesh.vertices));
-            row.insert("triangles".into(), json!(mesh.triangles));
+        if let Some((vertices, triangles)) = counts {
+            row.insert("vertices".into(), json!(vertices));
+            row.insert("triangles".into(), json!(triangles));
         }
-        if include_bounds && let Some(bbox) = world_bbox(info) {
-            row.insert("world_bbox".into(), bbox);
+        if let Some((min, max)) = bounds {
+            row.insert("world_bbox".into(), json!({"min": round_vec3(min), "max": round_vec3(max)}));
         }
     }
     Ok(())
@@ -276,31 +270,24 @@ fn handle_inspect(
     // Rows are what the call asks for with detail, a filter or bounds to attach; a call that
     // selects no objects gets the overview.
     if !(crate::compact::wants_detail(params) || include_bounds || selects) {
-        let base = scene_facts(engine)?;
-        let mut out = Map::new();
-        for key in [
-            "scene_name",
-            "frame_current",
-            "frame_start",
-            "frame_end",
-            "fps",
-            "engine",
-            "resolution",
-        ] {
-            if let Some(value) = base.get(key) {
-                out.insert(key.to_string(), value.clone());
-            }
+        let scene = scene_record(engine)?;
+        let engine_id = scene.string("r.engine");
+        let mut out = Map::from_iter([
+            ("scene_name".into(), json!(scene.id_name())),
+            ("frame_current".into(), json!(scene.int("r.cfra"))),
+            ("frame_start".into(), json!(scene.int("r.sfra"))),
+            ("frame_end".into(), json!(scene.int("r.efra"))),
+            ("fps".into(), json!(scene.int("r.frs_sec"))),
+            ("engine".into(), json!(engine_id)),
+            ("resolution".into(), json!([scene.int("r.xsch"), scene.int("r.ysch"), scene.int("r.size")])),
+            ("samples".into(), json!(scene_samples(engine, engine_id))),
+        ]);
+        if let Some(camera) = engine.document().get(scene.ptr("camera"))
+            && !camera.id_name().is_empty()
+        {
+            out.insert("camera".into(), json!(camera.id_name()));
         }
-        if let Some(camera) = base.get("camera").filter(|v| !v.is_null()) {
-            out.insert("camera".into(), camera.clone());
-        }
-        let engine_id = out.get("engine").and_then(Value::as_str).unwrap_or("");
-        out.insert("samples".into(), json!(scene_samples(engine, engine_id)));
-        let objects = base["objects"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        overview::sections(engine, &mut out, objects, true)?;
+        overview::sections(engine, &mut out, &engine.inspect_overview_transform_rows(), true)?;
         return Ok(Value::Object(out));
     }
 

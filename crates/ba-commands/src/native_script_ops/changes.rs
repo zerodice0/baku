@@ -174,7 +174,10 @@ fn section(added: &Changes, removed: &Changes, changed: &Changes) -> Value {
 
 /// The compact `changed` block of a run's result, or None when no data-block differs.
 pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Value> {
-    let touched = after.changed_owners_since(before);
+    // Undo is the reverse of an authored edit sequence. The changed block
+    // identities and their byte equality are symmetric; names and order below
+    // still come from the original before and after documents.
+    let touched = after.changed_owners_since(before).or_else(|| before.changed_owners_since(after));
     let (old, new) = touched.as_ref().and_then(|keys| touched_records(before, after, keys))
         .unwrap_or_else(|| (records(before), records(after)));
     let mut kinds: BTreeMap<&'static str, [Changes; 3]> = BTreeMap::new();

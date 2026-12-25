@@ -181,6 +181,7 @@ pub(super) struct DomCache {
     ray_scene: Mutex<rays::SceneCache>,
     ray_meshes: Mutex<rays::MeshCache>,
     position_bounds: Mutex<bulk::PositionBoundsCache>,
+    inspect_meshes: Mutex<inspect::MeshSummaries>,
 }
 
 #[derive(Default)]
@@ -504,11 +505,14 @@ struct Lifetimes {
     data: im::HashMap<(u64, u64), u64, rustc_hash::FxBuildHasher>,
     first_created: u64,
     created: im::HashMap<u64, Arc<LifetimePage>, rustc_hash::FxBuildHasher>,
+    // Reopening a saved document invalidates every previously issued handle,
+    // without re-inserting the unchanged set of tracked keys.
+    generation_floor: u64,
 }
 
 impl Lifetimes {
     fn new(first_created: u64) -> Self {
-        Self { ids: Default::default(), data: Default::default(), first_created, created: Default::default() }
+        Self { ids: Default::default(), data: Default::default(), first_created, created: Default::default(), generation_floor: 0 }
     }
 
     fn location(&self, key: &Key) -> Option<(u64, usize, u64)> {
@@ -522,12 +526,16 @@ impl Lifetimes {
             if key.is_data() { key.owner } else { 0 }))
     }
 
-    fn get(&self, key: &Key) -> Option<&u64> {
-        if let Some((page, index, owner)) = self.location(key) {
-            let (actual_owner, lifetime) = &self.created.get(&page)?.entries[index];
-            return (*actual_owner == owner && *lifetime != 0).then_some(lifetime);
-        }
-        if key.is_data() { self.data.get(&(key.owner, key.old)) } else { self.ids.get(&key.old) }
+    fn get(&self, key: &Key) -> Option<u64> {
+        let lifetime = if let Some((page, index, owner)) = self.location(key) {
+            let (actual_owner, lifetime) = self.created.get(&page)?.entries[index];
+            (actual_owner == owner && lifetime != 0).then_some(lifetime)?
+        } else if key.is_data() {
+            *self.data.get(&(key.owner, key.old))?
+        } else {
+            *self.ids.get(&key.old)?
+        };
+        Some(lifetime.max(self.generation_floor))
     }
 
     fn contains_key(&self, key: &Key) -> bool {
@@ -828,7 +836,6 @@ impl Document {
         for key in keys(file.blend()) {
             let lifetime = previous
                 .and_then(|d| d.lifetimes.get(&key))
-                .copied()
                 .unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
         }
@@ -1113,7 +1120,7 @@ impl Document {
         let next_addr = next_address(&blend);
         let mut lifetimes = Lifetimes::new(next_addr);
         for key in keys(&blend) {
-            let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
+            let lifetime = previous.lifetimes.get(&key).unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
         }
         let driver_state = Arc::new(previous.driver_state.next(&blend));
@@ -1787,15 +1794,10 @@ impl NativeEngine {
         if !self.in_transaction {
             let head = self.store.head();
             if doc.graph.root() != head.root() {
-                let graph = (*doc.graph).clone();
                 if !self.has_live_observers() && self.renderer.is_none() {
-                    let revision = head.revision().checked_add(1)
-                        .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
-                    self.store = SceneStore::new(crate::store::retag(graph, revision)?);
-                    doc.graph = self.store.head();
-                    self.doc = doc;
-                    return Ok(());
+                    return self.publish_restored_snapshot(doc);
                 }
+                let graph = (*doc.graph).clone();
                 return self.publish(doc, graph);
             }
             doc.graph = head;
@@ -1803,9 +1805,30 @@ impl NativeEngine {
         self.doc = doc;
         Ok(())
     }
+    /// Install an already validated graph without diffing it against the discarded head.
+    /// Callers have no live readers of the current store.
+    fn publish_restored_snapshot(&mut self, mut doc: Document) -> Result<()> {
+        let revision = self.store.head().revision().checked_add(1)
+            .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
+        let graph = (*doc.graph).clone();
+        if graph.revision() > revision {
+            return self.publish(doc, graph);
+        }
+        self.store = SceneStore::new(crate::store::retag(graph, revision)?);
+        doc.graph = self.store.head();
+        self.doc = doc;
+        self.epochs = epochs::Epochs::default();
+        Ok(())
+    }
+
     pub fn exact_save(&self) -> &[u8] {
         self.doc.bytes()
     }
+    /// The visible store's revision without evaluating deferred authored edits.
+    pub fn published_scene_revision(&self) -> u64 {
+        self.store.head().revision()
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         if self.doc.dirty {
             match self.doc.flush_document() {
@@ -2038,8 +2061,7 @@ impl NativeEngine {
                             self.doc.graph = head;
                         } else {
                             let doc = self.doc.clone();
-                            let graph = doc.graph.clone();
-                            if let Err(error) = self.publish(doc, (*graph).clone()) {
+                            if let Err(error) = self.publish_evaluation(doc) {
                                 self.freestyle_clipboard = freestyle_clipboard;
                                 self.legacy_curve_row = legacy_curve_row;
                                 self.editor_clipboard = editor_clipboard;
@@ -2393,10 +2415,7 @@ impl NativeEngine {
     }
 
     fn handle(&self, key: Key) -> Result<Handle> {
-        let generation = *self
-            .doc
-            .lifetimes
-            .get(&key)
+        let generation = self.doc.lifetimes.get(&key)
             .ok_or_else(|| ShimError::removed("unknown handle"))?;
         Ok(Handle { key, generation, row: None })
     }

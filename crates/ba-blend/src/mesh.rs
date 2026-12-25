@@ -673,8 +673,12 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     Ok(mesh)
 }
 
+fn is_position_attr(attr: &RawAttr<'_>) -> bool {
+    attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3
+}
+
 fn position_attr<'a, 'b>(attrs: &'a [RawAttr<'b>]) -> Option<&'a RawAttr<'b>> {
-    attrs.iter().find(|attr| attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3)
+    attrs.iter().find(|attr| is_position_attr(attr))
 }
 
 fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Vec<[f32; 3]>> {
@@ -1330,7 +1334,7 @@ fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
 fn storage_position(mesh: Value<'_>) -> Result<Option<RawAttr<'_>>> {
     let mut position = None;
     visit_storage_attrs(mesh, |attr| {
-        if position.is_none() && attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3 {
+        if position.is_none() && is_position_attr(&attr) {
             position = Some(attr);
         }
         // Preserve validation of other attribute records without decoding their contents.
