@@ -1724,6 +1724,43 @@ impl NativeEngine {
             .collect()
     }
 
+    pub fn active_bone_collection(&self, arm: Handle) -> Result<Option<Handle>> {
+        let value = self.value(arm)?;
+        let name = value.string("active_collection_name");
+        Ok(self.bone_collection_items(arm, "collections_all")?.into_iter().find(|&c| {
+            self.value(c).is_ok_and(|v| v.string("name") == name)
+        }))
+    }
+
+    pub fn set_active_bone_collection(
+        &mut self,
+        arm: Handle,
+        collection: Option<Handle>,
+    ) -> Result<()> {
+        self.writable(arm)?;
+        let name = match collection {
+            Some(c) if c.owner() == arm.old() && self.value(c)?.ty() == "BoneCollection" => {
+                self.value(c)?.string("name").to_owned()
+            }
+            None => String::new(),
+            Some(_) => return Err(ShimError::value("collection belongs to another armature")),
+        };
+        self.edit(|edit| edit.string(arm.key, "active_collection_name", &name))
+    }
+
+    pub fn bone_visible_in_collections(&self, bone: Handle) -> Result<bool> {
+        let collections = self.bone_collection_items(bone, "collections")?;
+        if collections.is_empty() {
+            return Ok(true);
+        }
+        for collection in collections {
+            if self.bone_collection_visibility(collection, true)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn bone_collection_parent(&self, collection: Handle) -> Result<Option<Handle>> {
         let c = self.value(collection)?;
         require(c, "BoneCollection")?;
