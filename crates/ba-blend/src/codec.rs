@@ -94,12 +94,54 @@ pub struct NameIndex {
     inner: Mutex<NameInner>,
 }
 
-type ByName = CowMap<String, Vector<NameEntry>>;
+type ByName = CowMap<String, NameEntries>;
 
 #[derive(Clone, Copy)]
 struct NameEntry {
     old: u64,
     local: bool,
+}
+
+/// Most names identify one datablock. Only collisions need a shared list.
+#[derive(Clone)]
+enum NameEntries {
+    One(NameEntry),
+    Many(Arc<Vec<NameEntry>>),
+}
+
+impl NameEntries {
+    fn as_slice(&self) -> &[NameEntry] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries,
+        }
+    }
+
+    fn push(&mut self, entry: NameEntry) {
+        match self {
+            Self::One(first) => *self = Self::Many(Arc::new(vec![*first, entry])),
+            Self::Many(entries) => Arc::make_mut(entries).push(entry),
+        }
+    }
+
+    /// Remove an address and report whether the name has no remaining owners.
+    fn remove(&mut self, old: u64) -> bool {
+        match self {
+            Self::One(entry) => entry.old == old,
+            Self::Many(entries) => {
+                let entries = Arc::make_mut(entries);
+                entries.retain(|entry| entry.old != old);
+                match entries.as_slice() {
+                    [] => true,
+                    [entry] => {
+                        *self = Self::One(*entry);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -140,16 +182,20 @@ impl NameIndex {
     }
 
     fn insert_name(names: &mut ByName, identity: &IdName<'_>, old: u64) {
-        names.entry(identity.name.as_ref().to_owned()).or_default().push_back(NameEntry {
-            old, local: identity.local,
-        });
+        fn insert(names: &mut ByName, name: &str, entry: NameEntry) {
+            match names.entry(name.to_owned()) {
+                im::hashmap::Entry::Vacant(slot) => { slot.insert(NameEntries::One(entry)); }
+                im::hashmap::Entry::Occupied(mut slot) => slot.get_mut().push(entry),
+            }
+        }
+        insert(names, identity.name.as_ref(), NameEntry { old, local: identity.local });
         if let Some(label) = identity.placeholder_label.as_deref() {
-            names.entry(label.to_owned()).or_default().push_back(NameEntry { old, local: false });
+            insert(names, label, NameEntry { old, local: false });
         }
     }
 
     fn local_used(names: &ByName, name: &str) -> bool {
-        names.get(name).is_some_and(|entries| entries.iter().any(|entry| entry.local))
+        names.get(name).is_some_and(|entries| entries.as_slice().iter().any(|entry| entry.local))
     }
 
     /// Return whether `name` is currently used by any ID of `code` (O(1) after
@@ -241,11 +287,8 @@ impl NameIndex {
             for name in std::iter::once(identity.name.as_ref())
                 .chain(identity.placeholder_label.as_deref())
             {
-                if let Some(entries) = names.get_mut(name) {
-                    entries.retain(|entry| entry.old != old);
-                    if entries.is_empty() {
-                        names.remove(name);
-                    }
+                if names.get_mut(name).is_some_and(|entries| entries.remove(old)) {
+                    names.remove(name);
                 }
             }
             if identity.local && identity.name.rsplit_once('.').is_some_and(|(_, suffix)| {
@@ -2468,7 +2511,7 @@ impl<'a> Blend<'a> {
         let key = code_pair(code)?;
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
         NameIndex::ensure(&mut names, self, key);
-        names.names.get(&key)?.get(name)?.iter().filter_map(|entry| {
+        names.names.get(&key)?.get(name)?.as_slice().iter().filter_map(|entry| {
             let block = self.global_raw(entry.old)?;
             let value = Value::from_raw(self, block, 0)?;
             let placeholder = value.ty() == "ID";
@@ -2584,7 +2627,7 @@ impl<'a> Blend<'a> {
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
         NameIndex::ensure(&mut names, self, key);
         if let Some(list) = names.names.get(&key).and_then(|map| map.get(name)) {
-            for entry in list {
+            for entry in list.as_slice() {
                 if let Some(block) = self.global_raw(entry.old)
                     && let Some(value) = Value::from_raw(self, block, 0)
                 {
