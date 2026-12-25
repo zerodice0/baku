@@ -155,8 +155,12 @@ pub fn write_to(model: &Model, ascii: bool, mut out: impl io::Write) -> io::Resu
             let start = corners.len();
             let first = face.start;
             let end = face.end;
-            for c_idx in face {
-                let c_idx = if mirrored && c_idx != first { end - (c_idx - first) } else { c_idx };
+            for original_corner in face {
+                let c_idx = if mirrored && original_corner != first {
+                    end - (original_corner - first)
+                } else {
+                    original_corner
+                };
                 let v = mesh.corners[c_idx];
                 let vi = v as usize;
                 if vi >= vcount {
@@ -170,7 +174,7 @@ pub fn write_to(model: &Model, ascii: bool, mut out: impl io::Write) -> io::Resu
                 };
                 let col = if has_colors
                     && let Some((_, cols)) = mesh.colors.first()
-                    && let Some(&c) = cols.get(c_idx)
+                    && let Some(&c) = cols.get(if cols.len() == mesh.corners.len() { c_idx } else { original_corner })
                 {
                     [
                         (linear_to_srgb(c[0]).clamp(0.0, 1.0) * 255.0) as u8,

@@ -2882,9 +2882,25 @@ pub(super) fn authored_corner_map(
     authored: &ba_blend::mesh::Mesh,
     triangles: &[[u32; 3]],
 ) -> Option<Vec<(usize, usize, usize)>> {
+    let mut map = Vec::new();
+    visit_authored_corners(authored, triangles, |corner, face, vertex| {
+        if map.is_empty() {
+            map.reserve_exact(triangles.len() * 3);
+        }
+        map.push((corner, face, vertex));
+        Some(())
+    })?;
+    Some(map)
+}
+
+fn visit_authored_corners(
+    authored: &ba_blend::mesh::Mesh,
+    triangles: &[[u32; 3]],
+    mut visit: impl FnMut(usize, usize, usize) -> Option<()>,
+) -> Option<()> {
     let offsets = &authored.face_offsets;
     if offsets.len() < 2 {
-        return triangles.is_empty().then(Vec::new);
+        return triangles.is_empty().then_some(());
     }
     if offsets.iter().any(|&value| value < 0) || offsets[0] != 0 {
         return None;
@@ -2898,7 +2914,6 @@ pub(super) fn authored_corner_map(
         return None;
     }
     let faces = offsets.len() - 1;
-    let mut map = Vec::with_capacity(triangles.len() * 3);
     let mut triangle = 0usize;
     let mut corners = HashMap::new();
     for face in 0..faces {
@@ -2921,11 +2936,11 @@ pub(super) fn authored_corner_map(
                 } else {
                     (start..end).find(|&corner| authored.corner_verts.get(corner).copied() == Some(vertex))
                 }?;
-                map.push((corner, face, vertex as usize));
+                visit(corner, face, vertex as usize)?;
             }
         }
     }
-    (triangle == triangles.len()).then_some(map)
+    (triangle == triangles.len()).then_some(())
 }
 
 struct NearestVertex {
@@ -3200,7 +3215,24 @@ fn build_entity_notes(
         {
             let transfer_uvs = params.texcoords && (!authored.uv_maps.is_empty() || !authored.uvs.is_empty());
             let transfer_colors = params.vertex_color != "NONE" && !authored.colors.is_empty();
-            let (map, nearest) = if !(transfer_uvs || transfer_colors || params.attributes) {
+            let shared_uv = transfer_uvs && !transfer_colors && !params.attributes
+                && authored.uv_maps.len() <= 1
+                && bsg_mesh.uv.len() == bsg_mesh.indices.len() * 3
+                && {
+                    let source = match authored.uv_maps.as_slice() {
+                        [] => Some(authored.uvs.as_ref()),
+                        [layer] if layer.domain == ba_blend::mesh::MeshDomain::Corner => Some(layer.values.as_ref()),
+                        _ => None,
+                    };
+                    source.filter(|uv| uv.len() == authored.corner_verts.len()).is_some_and(|uv| {
+                        let mut evaluated = bsg_mesh.uv.iter();
+                        visit_authored_corners(&authored, &bsg_mesh.indices, |corner, _, _| {
+                            let point = uv.get(corner)?.map(f32::to_bits);
+                            (evaluated.next()?.map(f32::to_bits) == point).then_some(())
+                        }).is_some()
+                    })
+                };
+            let (map, nearest) = if shared_uv || !(transfer_uvs || transfer_colors || params.attributes) {
                 (None, false)
             } else if let Some(hit) = topology.iter()
                 .position(|cached| cached.matches(&authored, bsg_mesh))
@@ -3228,6 +3260,9 @@ fn build_entity_notes(
                 }
             }
             let mut mesh_note = MeshNote::default();
+            if shared_uv {
+                mesh_note.uv_layers.push(bsg_mesh.uv.clone());
+            }
             if let Some(map) = &map {
                 if transfer_uvs && !authored.uv_maps.is_empty() {
                     for layer in &authored.uv_maps {
@@ -3237,7 +3272,7 @@ fn build_entity_notes(
                             continue;
                         }
                         if let Some(values) = expand_pairs(&layer.values, layer.domain, map) {
-                            mesh_note.uv_layers.push(values);
+                            mesh_note.uv_layers.push(values.into());
                         }
                     }
                 } else if transfer_uvs
@@ -3248,7 +3283,7 @@ fn build_entity_notes(
                         map,
                     )
                 {
-                    mesh_note.uv_layers.push(values);
+                    mesh_note.uv_layers.push(values.into());
                 }
                 let explicit_active_index = || -> Option<usize> {
                     if let Some(data) = data_handle

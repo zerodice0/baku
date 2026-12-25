@@ -10,7 +10,7 @@ use ba_core::dom::{Kind, NativeEngine, ResetSpec};
 use ba_protocol::CommandError;
 use glam::{Mat4, Vec3};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::{io::Cursor, path::{Path, PathBuf}};
 
 const FIXTURE: &str = r#"#usda 1.0
 (
@@ -182,9 +182,11 @@ fn parity_usd_roundtrip_usda_crate_and_aligned_package() {
         ("usdc", b"PXR-USDC"),
         ("usdz", b"PK\x03\x04"),
     ] {
-        let file = write(&model, ext, "sample").unwrap();
-        assert!(file.stage.starts_with(magic));
-        let roundtrip = read(file.stage, format!("sample.{ext}"), &unavailable, 24.).unwrap();
+        let mut file = Cursor::new(Vec::new());
+        write(&model, ext, "sample", &mut file).unwrap();
+        let stage = file.into_inner();
+        assert!(stage.starts_with(magic));
+        let roundtrip = read(stage, format!("sample.{ext}"), &unavailable, 24.).unwrap();
         let panel = |model: &crate::native_assets_ops::model::Model| {
             model.meshes.iter().position(|m| m.name == "Panel").unwrap()
         };
@@ -294,13 +296,13 @@ fn parity_usd_preview_texture_resolves_from_file_and_package() {
     red.texture = Some(0);
     red.uv_names.insert("base_color".into(), "UVMap".into());
     for ext in ["usda", "usdc", "usdz"] {
-        let written = write(&model, ext, "textured").unwrap();
+        let mut file = Cursor::new(Vec::new());
+        let textures = write(&model, ext, "textured", &mut file).unwrap();
         let parsed = read(
-            written.stage,
+            file.into_inner(),
             format!("textured.{ext}"),
             &|path| {
-                let (_, bytes) = written
-                    .textures
+                let (_, bytes) = textures
                     .iter()
                     .find(|(resource, _)| resource == path)
                     .unwrap_or_else(|| panic!("{ext}: unexpected external read {path}"));
@@ -357,8 +359,9 @@ def Xform "Root"
     assert!(model.usd.nodes[1].samples.is_empty());
     model.usd.fps = Some(24.);
     model.usd.range = Some((1, 5));
-    let written = write(&model, "usdc", "moves").unwrap();
-    let roundtrip = read(written.stage, "moves.usdc", &unavailable, 24.).unwrap();
+    let mut file = Cursor::new(Vec::new());
+    write(&model, "usdc", "moves", &mut file).unwrap();
+    let roundtrip = read(file.into_inner(), "moves.usdc", &unavailable, 24.).unwrap();
     let root = roundtrip
         .usd
         .nodes
