@@ -2103,6 +2103,66 @@ impl NativeEngine {
         })
     }
 
+    /// Update the enum on selected control points without rewriting other keyframe data.
+    pub fn fcurve_set_selected_enum(&mut self, curve: Handle, path: &str, name: &str) -> Result<()> {
+        let PointProperty::Enum(field, names) = point_property(path)? else {
+            return Err(ShimError::value("expected a keyframe enum property"));
+        };
+        let index = names.iter().position(|&item| item == name)
+            .ok_or_else(|| ShimError::value(format!("invalid keyframe {path}: {name}")))?;
+        let record = self.value(curve)?;
+        let count = record.int("totvert").max(0) as usize;
+        if !record.array("bezt").take(count).any(|k| k.int("f2") & 1 != 0 && k.int(field) != index as i64) {
+            return Ok(());
+        }
+        self.writable(curve)?;
+        let key = Key::data(curve.owner(), record.ptr("bezt"));
+        self.edit(|e| {
+            let layout = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let dna = e.file.dna();
+            let sdna = dna.find("BezTriple").ok_or_else(|| ShimError::missing("BezTriple"))?;
+            let point_flags = dna.field(sdna, "f2").ok_or_else(|| ShimError::missing("BezTriple.f2"))?.offset;
+            let member = dna.field(sdna, field).ok_or_else(|| ShimError::missing(field))?;
+            let (offset, size) = (member.offset, member.size);
+            for row in e.bytes_mut(key)?.chunks_exact_mut(layout.size).take(count) {
+                if row[point_flags] & 1 != 0 {
+                    put_uint(row, offset, size, index as u64, endian)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Set or invert key selection as a whole, taking the control point as the
+    /// source for inversion and keeping the two handles in sync with it.
+    pub fn fcurve_select_keys(&mut self, curve: Handle, selected: Option<bool>) -> Result<()> {
+        let record = self.value(curve)?;
+        let count = record.int("totvert").max(0) as usize;
+        if !record.array("bezt").take(count).any(|k| {
+            let bits = [k.int("f1"), k.int("f2"), k.int("f3")];
+            selected.is_none_or(|value| bits.iter().any(|&bits| (bits & 1 != 0) != value))
+        }) {
+            return Ok(());
+        }
+        self.writable(curve)?;
+        let key = Key::data(curve.owner(), record.ptr("bezt"));
+        self.edit(|e| {
+            let layout = bez_layout(e.file)?;
+            let offsets = [layout.f1, layout.f2, layout.f3].map(|field| field.map(|field| field.offset));
+            let [Some(left), Some(point), Some(right)] = offsets else {
+                return Err(ShimError::missing("BezTriple selection fields"));
+            };
+            for row in e.bytes_mut(key)?.chunks_exact_mut(layout.size).take(count) {
+                let bit = u8::from(selected.unwrap_or(row[point] & 1 == 0));
+                for i in [left, point, right] {
+                    row[i] = (row[i] & !1) | bit;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn fcurve_insert_key(&mut self, curve: Handle, frame: f32, value: f32) -> Result<usize> {
         let raw = self.value(curve)?;
         if !frame.is_finite() || !value.is_finite() {

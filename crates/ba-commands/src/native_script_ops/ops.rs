@@ -13,6 +13,7 @@ use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
 mod animation;
+mod animation_editor;
 mod curve_primitives;
 mod grease_pencil;
 mod mesh_edit;
@@ -41,7 +42,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS]
+    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, animation_editor::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)

@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn background_data_operators_edit_only_selected_unlocked_keys() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const override={area,region:area.regions.find(r=>r.type==='WINDOW')};
+const object=C.object;
+const light=D.objects.new('Unanimated light',D.lights.new('Unanimated light','POINT'));
+C.scene.collection.objects.link(light);
+light.select_set(true);
+object.select_set(true);
+for (const frame of [2,5,8]) object.keyframe_insert('location',{frame});
+const curves=object.animation_data.action.fcurves;
+curves[1].lock=true;
+for (const curve of curves) for (const [i,key] of Array.from(curve.keyframe_points).entries()) {
+    key.interpolation='BEZIER';
+    key.select_control_point=i!==1;
+}
+const set=bpy.ops.action.interpolation_type({type:'LINEAR'},override);
+const preview=bpy.ops.action.previewrange_set({},override);
+const jump=bpy.ops.action.frame_jump({},override);
+const select=bpy.ops.action.select_all({action:'INVERT'},override);
+const selected=curves.map(f=>f.keyframe_points.map(k=>[k.select_left_handle,k.select_control_point,k.select_right_handle]));
+return [set,preview,jump,curves.map(f=>f.keyframe_points.map(k=>k.interpolation)),
+        C.scene.frame_current,C.scene.use_preview_range,C.scene.frame_preview_start,C.scene.frame_preview_end,
+        select,selected];
+"#);
+    assert_eq!(actual, json!([
+        ["FINISHED"], ["FINISHED"], ["FINISHED"],
+        [["LINEAR", "BEZIER", "LINEAR"], ["BEZIER", "BEZIER", "BEZIER"], ["LINEAR", "BEZIER", "LINEAR"]],
+        5, true, 2, 8, ["FINISHED"],
+        vec![[[false, false, false], [true, true, true], [false, false, false]]; 3]
+    ]));
+}
+
+#[test]
 fn background_data_operators_create_datablocks() {
     let mut b = Bench::new();
     let actual = b.result(r#"
