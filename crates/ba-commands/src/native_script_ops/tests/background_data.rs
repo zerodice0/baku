@@ -172,6 +172,47 @@ return [insert,before,column,selected,less,points.filter(k=>k.select_control_poi
 }
 
 #[test]
+fn background_animation_operators_move_slots_convert_and_insert_keys() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
+const object=C.object;
+object.select_set(true);
+object.rotation_mode='XYZ';
+object.rotation_euler=[0,0,Math.PI/2];
+object.keyframe_insert('rotation_euler',{frame:3});
+const other=D.objects.new('Other motion',null);
+C.scene.collection.objects.link(other);
+other.select_set(true);
+other.location=[9,4,0];
+other.keyframe_insert('location',{frame:2});
+const source=other.animation_data.action;
+bpy.ops.anim.merge_animation({},ctx);
+const action=object.animation_data.action;
+const merged=[other.animation_data.action===action,source.slots.length,
+ action.layers[0].strips[0].channelbag(other.animation_data.action_slot).fcurves[0].keyframe_points[0].co[1]];
+bpy.ops.anim.rotation_mode_convert({mode:'QUATERNION'},ctx);
+const bag=action.layers[0].strips[0].channelbag(object.animation_data.action_slot);
+const rotation=bag.fcurves.map(f=>[f.data_path,f.array_index,Math.round(f.keyframe_points[0].co[1]*100000)]);
+other.select_set(false);
+C.scene.frame_set(6);
+object.location=[7,8,9];
+bpy.ops.anim.keyframe_insert_by_name({type:'Location'},ctx);
+const location=bag.fcurves.filter(f=>f.data_path==='location').map(f=>[...f.keyframe_points[0].co]);
+return {merged,rotation,location,mode:object.rotation_mode};
+"#);
+    assert_eq!(actual, json!({
+        "merged": [true,0,9],
+        "rotation": [["rotation_quaternion",0,70711],["rotation_quaternion",1,0],
+                     ["rotation_quaternion",2,0],["rotation_quaternion",3,70711]],
+        "location": [[6,7],[6,8],[6,9]],
+        "mode": "QUATERNION",
+    }));
+}
+
+#[test]
 fn background_data_operators_create_datablocks() {
     let mut b = Bench::new();
     let actual = b.result(r#"

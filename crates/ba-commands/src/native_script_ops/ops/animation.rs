@@ -267,7 +267,7 @@ fn keyframe_insert(
     } else {
         targets.selected(engine)?
     };
-    Ok(if engine.native_anim_keying_set(&objects, pose, kind)? {
+    Ok(if engine.native_anim_keying_set(&objects, pose, kind, false)? {
         "FINISHED"
     } else {
         "CANCELLED"

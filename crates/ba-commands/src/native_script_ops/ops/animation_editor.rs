@@ -13,6 +13,9 @@ const SPACE_NLA: i64 = 13;
 const ADS_ONLY_SELECTED: i64 = 1;
 const ADS_ONLY_DRIVERS: i64 = 1 << 1;
 const ADS_ONLY_NLA: i64 = 1 << 2;
+const ADS_NLA_NO_ACTION: i64 = 1 << 25;
+const ADS_NO_DATABLOCK_SORT: i64 = 1 << 3;
+const OB_ADS_COLLAPSED: i64 = 1 << 10;
 const ADS_SHOW_SUMMARY: i64 = 1 << 4;
 const ADS_INCLUDE_HIDDEN: i64 = 1 << 26;
 const ADT_TWEAK_MODE: i64 = 1 << 2;
@@ -100,9 +103,15 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "anim.channels_delete", keys: &[], poll: channels_editor, run: edit_channels::<true> },
     Op { id: "anim.channels_select_all", keys: &["action"], poll: channels_selection, run: select_channels },
     Op { id: "anim.separate_slots", keys: &[], poll: has_active_action, run: separate_slots },
+    Op { id: "anim.merge_animation", keys: &[], poll: can_merge_animation, run: merge_animation },
+    Op { id: "anim.rotation_mode_convert", keys: &["mode", "bake"], poll: |_, _, mode| matches!(mode, "OBJECT" | "POSE"), run: convert_rotation_mode },
+    Op { id: "anim.channels_fcurves_enable", keys: &[], poll: can_enable_fcurves, run: enable_fcurves },
     Op { id: "anim.previewrange_set", keys: &["xmin", "xmax", "ymin", "ymax", "wait_for_input"], poll: animation_region, run: define_preview_range },
+    Op { id: "anim.keyframe_insert_by_name", keys: &["type"], poll: |e, t, _| t.area.is_some() && t.scene(e).is_ok(), run: insert_key_by_name },
     Op { id: "anim.keyframe_clear_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<true> },
     Op { id: "anim.keyframe_delete_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<false> },
+    Op { id: "nla.action_pushdown", keys: &["track_index"], poll: nla_editable, run: nla_action_pushdown },
+    Op { id: "nla.action_unlink", keys: &["force_delete"], poll: nla_action_unlink_poll, run: nla_action_unlink },
     Op { id: "nla.delete", keys: &[], poll: nla_editable, run: edit_nla_strips::<0> },
     Op { id: "nla.actionclip_add", keys: &["action"], poll: nla_editable, run: nla_add_actionclip },
     Op { id: "nla.duplicate", keys: &["linked"], poll: nla_editable, run: nla_duplicate },
@@ -175,7 +184,8 @@ fn animation_data(e: &NativeEngine, t: &Targets, space: Handle) -> Rna<Vec<(Hand
     let record = e.value(space)?;
     let settings = record.follow("ads").or_else(|| record.field("ads"));
     let filter = settings.map_or(0, |s| s.int("filterflag"));
-    let accepted = ADS_ONLY_SELECTED | ADS_ONLY_DRIVERS | ADS_ONLY_NLA | ADS_SHOW_SUMMARY | ADS_INCLUDE_HIDDEN;
+    let accepted = ADS_ONLY_SELECTED | ADS_ONLY_DRIVERS | ADS_ONLY_NLA | ADS_SHOW_SUMMARY | ADS_INCLUDE_HIDDEN
+        | if record.ty() == "SpaceNla" { ADS_NLA_NO_ACTION } else { 0 };
     if settings.is_some_and(|s| {
         s.ptr("filter_grp") != 0 || !s.string("searchstr").is_empty() || s.int("filterflag2") != 0
     }) || filter & !accepted != 0 {
@@ -338,6 +348,124 @@ fn separate_slots(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: 
     let action = active_action(e, t).ok_or_else(|| ShimError::missing("active object action"))?;
     e.separate_action_slots(action)?;
     Ok(FINISHED)
+}
+
+fn can_merge_animation(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    active_action(e, t).is_some_and(|action| e.value(action).is_ok_and(|v| v.ptr("id.lib") == 0))
+}
+
+fn merge_animation(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let target = active_action(e, t).ok_or_else(|| ShimError::missing("active object action"))?;
+    let mut owners = Vec::new();
+    let mut seen = HashSet::new();
+    let one_user = |id| e.value(id).is_ok_and(|raw| {
+        raw.int("id.us") - i64::from(raw.int("id.flag") & (1 << 9) != 0) == 1
+    });
+    for object in t.selected(e)? {
+        let mut related = vec![object];
+        let mut i = 0;
+        while let Some(&owner) = related.get(i) {
+            i += 1;
+            if !seen.insert(owner) { continue; }
+            owners.push(owner);
+            let raw = e.value(owner)?;
+            if raw.field("nodetree").is_some() { related.extend(e.ptr(owner, "nodetree")?); }
+            match raw.ty() {
+                "Object" => {
+                    related.extend(e.ptr(owner, "data")?.filter(|&id| one_user(id)));
+                    for system in e.collection_items(owner, "particle_systems")? {
+                        related.extend(e.ptr(system, "settings")?.filter(|&id| one_user(id)));
+                    }
+                }
+                "Mesh" | "Curve" | "Lattice" => related.extend(e.ptr(owner, "key")?),
+                _ => {}
+            }
+        }
+    }
+    e.transaction(|e| {
+        let mut changed = false;
+        for owner in owners {
+            let Some(ad) = e.ptr(owner, "adt")? else { continue; };
+            let Some(source) = e.action_binding_get(ad, false)? else { continue; };
+            if source == target || e.value(source)?.ptr("id.lib") != 0 { continue; }
+            let Some(slot) = e.action_binding_get(ad, true)? else { continue; };
+            e.merge_action_slot(source, slot, target)?;
+            changed = true;
+        }
+        if !changed { return Err(ShimError::value("Failed to merge any animation; NLA strips cannot be merged")); }
+        Ok(FINISHED)
+    })
+}
+
+fn convert_rotation_mode(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    const MODES: &[&str] = &["AXIS_ANGLE", "QUATERNION", "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
+    let mode = choice(kw, "mode", "QUATERNION", MODES)?;
+    let bake = operator_bool(kw, "bake", false)?;
+    let number = MODES.iter().position(|&item| item == mode).unwrap() as i32 - 1;
+    let mut objects = t.selected(e)?;
+    let active = t.active(e);
+    let pose = active.is_some_and(|h| e.value(h).is_ok_and(|v| v.int("mode") & (1 << 6) != 0));
+    if pose && let Some(active) = active && !objects.contains(&active) { objects.push(active); }
+    e.transaction(|e| {
+        e.editor_convert_rotation_modes(&objects, pose, number, bake)?;
+        Ok(FINISHED)
+    })
+}
+
+fn insert_key_by_name(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let name = kw.get("type").map_or(Ok(""), |value| value.as_str()
+        .ok_or_else(|| ShimError::value(format!("type={value}: expected a keying set name"))))?;
+    let scene = t.scene(e)?;
+    if name.is_empty() || name == "DEFAULT" { return Err(ShimError::value(format!("type={name:?}: keying set not found"))); }
+    let builtin = if name == "__ACTIVE__" {
+        let index = e.value(scene)?.int("active_keyingset");
+        if index < 0 {
+            super::super::rna::apidata::builtin_keying_set((index.unsigned_abs() - 1) as usize)
+                .ok_or_else(|| ShimError::value("type='__ACTIVE__': keying set not found"))?
+        } else {
+            name
+        }
+    } else { name };
+    let pose = t.active(e).is_some_and(|h| e.value(h).is_ok_and(|v| v.int("mode") & (1 << 6) != 0));
+    let objects = if pose { t.active(e).into_iter().collect() } else { t.selected(e)? };
+    let mut actions = HashSet::new();
+    if let Some((ty, space)) = t.area_space(e).filter(|(ty, _)| matches!(*ty, SPACE_GRAPH | SPACE_ACTION)) {
+        for (_, ad) in animation_data(e, t, space)? {
+            if let Some(action) = e.action_binding_get(ad, false)? { actions.insert(action); }
+        }
+        if ty == SPACE_ACTION {
+            actions.extend(e.ptr(space, "action")?);
+        }
+    }
+    e.transaction(|e| {
+        for action in actions {
+            if e.value(action)?.ptr("id.lib") != 0 { continue; }
+            for curve in e.collection_items(action, "fcurves")? {
+                e.fcurve_select_keys(curve, Some(false))?;
+            }
+        }
+        let changed = match e.native_absolute_keying_set(scene, name)? {
+            Some(changed) => changed,
+            None => e.native_anim_keying_set(&objects, pose, builtin, true)?,
+        };
+        Ok(if changed { FINISHED } else { CANCELLED })
+    })
+}
+
+fn can_enable_fcurves(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    editor(e, t, SPACE_ACTION).is_some() || editor(e, t, SPACE_GRAPH).is_some()
+}
+
+fn enable_fcurves(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let (ty, space) = [SPACE_ACTION, SPACE_GRAPH].into_iter().find_map(|ty| editor(e, t, ty).map(|space| (ty, space)))
+        .ok_or_else(|| ShimError::missing("expected a Dope Sheet or Graph Editor"))?;
+    let curves = editor_curve_channels(e, t, space, ty, false, false)?;
+    e.transaction(|e| {
+        for curve in curves {
+            if e.value(curve)?.ptr("driver") != 0 { e.driver_set_valid(curve, true)?; }
+        }
+        Ok(FINISHED)
+    })
 }
 
 fn animdata_fcurves(e: &NativeEngine, ad: Handle, action: Handle) -> Rna<Vec<Handle>> {
@@ -1329,6 +1457,84 @@ fn key_preview_range<const SPACE: i64>(
 fn nla_data(e: &NativeEngine, t: &Targets) -> Rna<Vec<(Handle, Handle)>> {
     let space = editor(e, t, SPACE_NLA).ok_or_else(|| ShimError::missing("expected an NLA Editor"))?;
     animation_data(e, t, space)
+}
+
+fn active_nla_data(e: &NativeEngine, t: &Targets) -> Rna<Option<Handle>> {
+    let mut active = None;
+    for (owner, ad) in nla_data(e, t)? {
+        if e.value(ad)?.list("nla_tracks").any(|track| track.int("flag") & 1 != 0) {
+            return Ok(Some(ad));
+        }
+        if Some(owner) == t.active(e) || e.value(ad)?.int("flag") & (1 << 15) != 0 {
+            active = Some(ad);
+        }
+    }
+    Ok(active)
+}
+
+fn nla_action_unlink_poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    nla_area(e, t, mode) && active_nla_data(e, t).map_or(true, |ad| ad.is_some())
+}
+
+fn nla_action_unlink(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let force = operator_bool(kw, "force_delete", false)?;
+    let Some(ad) = active_nla_data(e, t)? else { return Ok(CANCELLED); };
+    e.transaction(|e| {
+        e.nla_unlink_active_action(ad, force)?;
+        Ok(FINISHED)
+    })
+}
+
+fn indexed_nla_action(e: &NativeEngine, t: &Targets, index: i64) -> Rna<Handle> {
+    let space = editor(e, t, SPACE_NLA).ok_or_else(|| ShimError::missing("expected an NLA Editor"))?;
+    let space = e.value(space)?;
+    let settings = space.follow("ads");
+    let hide_empty = settings.is_some_and(|s| s.int("filterflag") & ADS_NLA_NO_ACTION != 0);
+    let sort = settings.is_none_or(|s| s.int("flag") & ADS_NO_DATABLOCK_SORT == 0);
+    let mut objects = Vec::new();
+    for (owner, ad) in nla_data(e, t)? {
+        let raw = e.value(ad)?;
+        let has_action_row = !hide_empty || raw.ptr("action") != 0;
+        let tracks = raw.list("nla_tracks").count();
+        if !has_action_row && tracks == 0 { continue; }
+        let owner = e.value(owner)?;
+        if owner.ty() != "Object" {
+            return Err(ShimError::unsupported(format!("track_index={index}: NLA index includes non-object animation channels")));
+        }
+        let collapsed = owner.int("nlaflag") & OB_ADS_COLLAPSED != 0;
+        objects.push((owner.id_name(), ad, !collapsed && has_action_row, if collapsed { 1 } else { 1 + usize::from(has_action_row) + tracks }));
+    }
+    if sort {
+        objects.sort_by(|a, b| super::object_weights::natural_cmp(a.0, b.0));
+    }
+    let mut row = index as usize;
+    for (_, ad, action, count) in objects {
+        if row < count {
+            return if row == 1 && action {
+                Ok(ad)
+            } else {
+                Err(ShimError::value(format!("track_index={index}: row is not an NLA Active Action")))
+            };
+        }
+        row -= count;
+    }
+    Err(ShimError::value(format!("track_index={index}: no such NLA row")))
+}
+
+fn nla_action_pushdown(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let index = kw.get("track_index").map_or(Ok(-1), |value| value.as_i64()
+        .ok_or_else(|| ShimError::value(format!("track_index={value}: expected an integer"))))?.clamp(-1, i32::MAX as i64);
+    let ad = if index == -1 {
+        active_nla_data(e, t)?.ok_or_else(|| ShimError::missing("track_index=-1: no active AnimData block"))?
+    } else {
+        indexed_nla_action(e, t, index)?
+    };
+    if e.value(ad)?.int("flag") & ADT_TWEAK_MODE != 0 { return Ok(CANCELLED); }
+    let Some(action) = e.action_binding_get(ad, false)? else { return Ok(CANCELLED); };
+    e.transaction(|e| {
+        e.nla_push_active_action(ad, action)?;
+        Ok(FINISHED)
+    })
 }
 
 fn nla_strips(e: &NativeEngine, t: &Targets, editable: bool) -> Rna<Vec<Handle>> {

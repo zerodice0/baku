@@ -4,6 +4,8 @@ use serde_json::{Value as Json, json};
 #[path = "animation_editor_keys.rs"]
 mod editor_keys;
 pub use editor_keys::KeySegmentEdit;
+#[path = "animation_editor_rotation.rs"]
+mod editor_rotation;
 #[path = "animation_editor_filters.rs"]
 mod editor_filters;
 pub use editor_filters::KeyFilter;
@@ -1437,6 +1439,10 @@ impl NativeEngine {
     }
 
     pub fn nla_strip_try_new(&mut self, track: Handle, name: &str, start: i32, action: Handle) -> Result<Option<Handle>> {
+        self.nla_clip_try_new(track, name, Some(start as f32), action)
+    }
+
+    fn nla_clip_try_new(&mut self, track: Handle, name: &str, start: Option<f32>, action: Handle) -> Result<Option<Handle>> {
         let v = self.value(track)?;
         require(v, "NlaTrack")?;
         let a = self.value(action)?;
@@ -1448,7 +1454,12 @@ impl NativeEngine {
         let adt = owner
             .follow("adt")
             .ok_or_else(|| ShimError::missing("missing NLA animation data"))?;
-        let slot = choose_slot(a, owner, slot_identifier(adt));
+        let slot = if start.is_none() {
+            let (_, field) = animation_binding_fields(adt)?;
+            a.pointers("slot_array").filter_map(|old| a.get(old)).find(|s| s.int("handle") == adt.int(field))
+        } else {
+            choose_slot(a, owner, slot_identifier(adt))
+        };
         let identifier_field = if has_field(a.file(), "NlaStrip", "last_slot_identifier") {
             "last_slot_identifier"
         } else {
@@ -1478,8 +1489,8 @@ impl NativeEngine {
             range.unwrap_or((0.0, 0.0))
         };
         let end = if end <= begin { begin + 1.0 } else { end };
-        let start = start as f32;
-        let stop = start + end - begin;
+        let stop = start.map_or(end, |start| start + end - begin);
+        let start = start.unwrap_or(begin);
         let mut order = Vec::new();
         let mut at = 0;
         for other in v.list("strips") {
@@ -1528,6 +1539,91 @@ impl NativeEngine {
             Ok(s)
         })?;
         self.handle(strip).map(Some)
+    }
+
+    pub fn nla_push_active_action(&mut self, ad: Handle, action: Handle) -> Result<()> {
+        let raw = self.value(ad)?;
+        let influence = raw.float("act_influence");
+        let blend = raw.int("act_blendmode");
+        let extend = raw.int("act_extendmode");
+        let action_name = self.value(action)?.id_name().to_owned();
+        let owner = self.document().get(ad.owner()).ok_or_else(|| ShimError::missing("NLA owner"))?;
+        let library_override = owner.ptr("id.override_library") != 0;
+        let last = self.collection_items(ad, "nla_tracks")?.last().copied();
+        let mut strip = None;
+        if let Some(track) = last {
+            let flags = self.value(track)?.int("flag");
+            if flags & (1 << 4) == 0 && (!library_override || flags & (1 << 16) != 0) {
+                strip = self.nla_clip_try_new(track, "", None, action)?;
+            }
+        }
+        let strip = if let Some(strip) = strip {
+            strip
+        } else {
+            let track = self.nla_track_new(ad, last)?;
+            self.edit(|e| {
+                e.string(track.key, "name", &action_name)?;
+                if library_override { e.int(track.key, "flag", 3 | (1 << 16))?; }
+                Ok(())
+            })?;
+            self.nla_clip_try_new(track, "", None, action)?
+                .ok_or_else(|| ShimError::invalid("new NLA track already overlaps the action range"))?
+        };
+        let mut strips = Vec::new();
+        for track in self.collection_items(ad, "nla_tracks")? {
+            strips.extend(self.collection_items(track, "strips")?);
+        }
+        self.edit(|e| {
+            for candidate in strips {
+                let flags = e.value(candidate.key)?.int("flag");
+                let next = (flags & !1) | i64::from(candidate == strip);
+                if flags != next { e.int(candidate.key, "flag", next)?; }
+            }
+            e.floats(strip.key, "influence", &[influence])?;
+            e.int(strip.key, "blendmode", blend)?;
+            e.int(strip.key, "extendmode", extend)
+        })?;
+        if influence < 1. {
+            let raw = self.value(strip)?;
+            let flags = raw.int("flag") | (1 << 5);
+            let mut key = KeyData::new(raw.float("start"), influence);
+            key.handle_left = [0.; 2];
+            key.handle_right = [0.; 2];
+            key.f1 = 0;
+            key.f2 = 0;
+            key.f3 = 0;
+            self.edit(|e| {
+                let curve = create_fcurve(e, strip.owner(), "influence", 0, &[key])?.key;
+                e.int(curve, "flag", 3)?;
+                e.int(strip.key, "flag", flags)?;
+                e.push(strip.key, "fcurves", curve)
+            })?;
+        }
+        self.action_binding_set(ad, None, false)
+    }
+
+    pub fn nla_unlink_active_action(&mut self, ad: Handle, force_delete: bool) -> Result<()> {
+        let Some(action) = self.action_binding_get(ad, false)? else { return Ok(()); };
+        if force_delete {
+            self.set_bool(action, "use_fake_user", false)?;
+            for track in self.collection_items(ad, "nla_tracks")? {
+                if !self.value(track)?.string("name").contains("[Action Stash]") { continue; }
+                for strip in self.collection_items(track, "strips")? {
+                    let raw = self.value(strip)?;
+                    if raw.ptr("act") == action.old() {
+                        self.nla_strip_remove(track, strip)?;
+                    }
+                }
+                if self.value(track)?.ptr("strips.first") == 0 {
+                    self.nla_track_remove(ad, track)?;
+                }
+            }
+        }
+        if self.value(ad)?.int("flag") & (1 << 2) != 0 {
+            self.nla_tweak(ad, false, false)
+        } else {
+            self.action_binding_set(ad, None, false)
+        }
     }
 
     pub fn nla_strip_move_track(
