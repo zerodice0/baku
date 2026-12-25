@@ -576,6 +576,51 @@ return [before.vertices[0].co.z === firstZ, before.uv_layers.active.data[0].uv.x
 }
 
 #[test]
+fn evaluated_packed_columns_fill_the_requested_view_without_mutating_the_cage() {
+    let actual = js(r#"
+const cube = D.objects.get("Cube");
+cube.modifiers.new("Sub", "SUBSURF").levels = 1;
+const evaluated = cube.evaluated_get(C.evaluated_depsgraph_get()).data;
+const n = evaluated.vertices.length, m = evaluated.edges.length;
+const vertices = new Float32Array(n*3+2); vertices[0]=123;vertices[vertices.length-1]=321;
+const view=vertices.subarray(1,vertices.length-1);
+evaluated.vertices.foreach_get("co",view);
+const edges=new Int32Array(m*2);
+evaluated.edges.foreach_get("vertices",edges);
+const ob= cube.evaluated_get(C.evaluated_depsgraph_get());
+const temporary=ob.to_mesh();
+const first=temporary.vertices[0].co.x;
+const written=view[0]===first;
+view[0]=100;
+const unchanged=temporary.vertices[0].co.x===first && evaluated.vertices[0].co.x===first;
+let short=false;
+try { evaluated.vertices.foreach_get("co",new Float32Array(n*3-1)); }
+catch (e) { short=e instanceof RangeError; }
+return [vertices[0]===123 && vertices[vertices.length-1]===321,
+        n===26 && m===48, edges[0]===evaluated.edges[0].vertices[0], written, unchanged, short];
+"#);
+    assert_eq!(actual, json!([true, true, true, true, true, true]));
+}
+
+#[test]
+fn evaluated_topology_preserves_attributes_after_lazy_edge_reads() {
+    let actual = js(r#"
+bpy.ops.mesh.primitive_uv_sphere_add({segments:16,ring_count:8});
+const obj=C.object, mesh=obj.data;
+mesh.materials.append(D.materials.new("A"));
+mesh.materials.append(D.materials.new("B"));
+mesh.polygons.forEach((face,i)=>{face.material_index=i%2;face.use_smooth=i%3===0;});
+const modifier=obj.modifiers.new("Displace","DISPLACE");
+modifier.strength=0.2;
+const e=obj.evaluated_get(C.evaluated_depsgraph_get()).data;
+const n=e.vertices.length;
+const attr=e.attributes;
+return [n,e.edges.length,attr.length];
+"#);
+    assert_eq!(actual, json!([114, 240, 13]));
+}
+
+#[test]
 fn parity_apimesh_hair_mutation_and_normals() {
     let actual = js(r#"
 const hair=D.hair_curves.new('Hair');

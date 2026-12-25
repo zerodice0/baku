@@ -1474,7 +1474,7 @@ impl NativeEngine {
         self.check_driven(h, &data_path(key))?;
         let metadata_only = target_key == Key::id(owner_old)
             && pointer.is_none() && (value.is_number() || value.is_boolean())
-            && (!self.has_deferred_eval() || self.can_defer_mesh_row_evaluation())
+            && (!self.has_deferred_eval() || self.can_defer_graph_render())
             && (if self.doc.plain_mesh_validated {
                 self.value(h).is_ok_and(|object| object.ty() == "Object" && object.ptr("id.lib") == 0)
                     && !["MA", "WO", "LA", "SC", "NT"].into_iter().any(|code| self.document().ids(code).any(|id| {

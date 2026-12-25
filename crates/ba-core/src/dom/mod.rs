@@ -427,7 +427,9 @@ struct LazyDoc {
     flushed: OnceLock<Arc<Document>>,
     published: AtomicU64,
     polygon_path_dependent: OnceLock<bool>,
-    polygon_frame: OnceLock<crate::blend_bridge::PolygonFrame>,
+    polygon_frame: Arc<OnceLock<crate::blend_bridge::PolygonFrame>>,
+    row_dependencies: Arc<OnceLock<Option<Vec<u64>>>>,
+    row_validation: Arc<OnceLock<bool>>,
 }
 
 #[derive(Clone)]
@@ -1081,7 +1083,16 @@ impl Document {
         // Release any lazily cached flushed copy so `Arc::get_mut` / `Arc::make_mut`
         // can mutate `self.file` and `self.lifetimes` in place when no checkpoint
         // holds a reference.
-        self.lazy = Arc::new(LazyDoc::default());
+        self.lazy = Arc::new(if metadata_only {
+            LazyDoc {
+                polygon_frame: Arc::clone(&self.lazy.polygon_frame),
+                row_dependencies: Arc::clone(&self.lazy.row_dependencies),
+                row_validation: Arc::clone(&self.lazy.row_validation),
+                ..Default::default()
+            }
+        } else {
+            LazyDoc::default()
+        });
         self.evaluated = None;
 
         if metadata_only {
@@ -1270,10 +1281,6 @@ impl Document {
         })?;
         guard.active = false;
         Ok(Some(staged.doc))
-    }
-
-    pub(super) fn mesh_row_edits(&self, base_plan_rev: u64) -> Option<&MeshRowEdits> {
-        self.mesh_rows.as_ref().filter(|edits| edits.base_plan_rev() == base_plan_rev)
     }
 
     fn lower_document(&self, refresh: bool) -> Result<Document> {
@@ -1961,39 +1968,56 @@ impl NativeEngine {
         self.doc.doc_generation != checkpoint.document.doc_generation
             || !Arc::ptr_eq(&self.store.head(), &checkpoint.store_head)
     }
-    /// Changes to validated mesh rows need no renderer or graph rebuild to
-    /// establish that the edit is valid.
-    pub fn can_defer_mesh_row_evaluation(&self) -> bool {
-        let validate = |edits: &MeshRowEdits, safe: &dyn Fn(u64) -> bool| {
-            edits.iter().all(|(old, kind, rows)| {
-                let Some(mesh) = self.doc.blend().get(old).filter(|v| {
-                    v.ty() == "Mesh" && v.ptr("key") == 0
-                }) else { return false };
+    fn deferred_mesh_dependencies(&self) -> Option<&[u64]> {
+        if !self.doc.dirty || !self.doc.stacks.is_empty() || self.doc.pending_frame.is_some()
+            || self.doc.pending_bind.is_some() || !self.doc.pending_studio_props.is_empty()
+            || self.transaction_pending_link.is_some() || self.has_live_observers() || self.renderer.is_some()
+        {
+            return None;
+        }
+        self.doc.lazy.row_dependencies.get_or_init(|| {
+            let Some(edits) = self.doc.mesh_rows.as_ref() else {
+                return self.doc.plain_mesh_validated.then(Vec::new);
+            };
+            if !edits.iter().all(|(old, kind, rows)| {
+                let Some(mesh) = self.doc.blend().get(old).filter(|v| v.ty() == "Mesh") else { return false };
                 match kind {
-                    // These edits cannot change topology in the validated scene.
-                    MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
-                    MeshEditKind::UnlinkedCopy => self.doc.blend().mesh_origin(old).is_some()
+                    MeshEditKind::Uv => true,
+                    MeshEditKind::Positions => bulk::validated_position_rows(mesh, rows),
+                    MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => self.doc.plain_mesh_validated && mesh.ptr("key") == 0,
+                    MeshEditKind::UnlinkedCopy => self.doc.plain_mesh_validated && self.doc.blend().mesh_origin(old).is_some()
                         && self.doc.blend().object_data_users(old).is_empty(),
-                    MeshEditKind::Positions => safe(old) && bulk::validated_position_rows(mesh, rows),
                     _ => false,
                 }
-            })
-        };
-        self.doc.dirty
-            && self.doc.stacks.is_empty()
-            && self.doc.pending_frame.is_none()
-            && self.doc.pending_bind.is_none()
-            && self.doc.pending_studio_props.is_empty()
-            && self.transaction_pending_link.is_none()
-            && !self.has_live_observers()
-            && self.renderer.is_none()
-            && (if self.doc.plain_mesh_validated {
-                self.doc.mesh_rows.as_ref().is_none_or(|edits| validate(edits, &|_| true))
+            }) {
+                return None;
+            }
+            if self.doc.plain_mesh_validated {
+                Some(Vec::new())
             } else {
-                self.doc.eval_cache.can_defer_mesh_rows(&self.doc.file, &self.doc.path, |base, safe| {
-                    self.doc.mesh_row_edits(base).is_some_and(|edits| validate(edits, safe))
+                self.doc.eval_cache.mesh_row_dependencies(&self.doc.file, &self.doc.path, edits)
+            }
+        }).as_deref()
+    }
+
+    /// Reading the dependency graph does not consume the render graph.
+    pub fn can_defer_graph_render(&self) -> bool {
+        self.deferred_mesh_dependencies().is_some()
+    }
+
+    /// Confirm the inputs and any changed cages before dropping the rollback point.
+    pub fn can_defer_mesh_row_evaluation(&self) -> bool {
+        self.deferred_mesh_dependencies().is_some_and(|owners| owners.is_empty()
+            || *self.doc.lazy.row_validation.get_or_init(|| {
+                let mut warnings = Vec::new();
+                owners.iter().all(|&old| {
+                    let Ok(object) = self.handle(Key::id(old)) else { return false };
+                    self.object_polygon_columns(object, true, &mut warnings, None)
+                        .is_ok_and(|read| read.is_some_and(|read| {
+                            crate::blend_bridge::EvalCache::cage_valid_without_lowering(&read.mesh)
+                        })) && warnings.is_empty()
                 })
-            })
+            }))
     }
 
     /// Validate at the command boundary while its rollback point is still
