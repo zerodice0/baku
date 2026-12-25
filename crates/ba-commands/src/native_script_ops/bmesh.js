@@ -1,7 +1,6 @@
 import { Vector } from "mathutils";
 
 const handles = new WeakMap();
-const elements = new WeakMap();
 const collections = new WeakMap();
 const empty = new Int32Array(0);
 
@@ -11,21 +10,33 @@ function meshHandle(bm) {
   return state;
 }
 
-function elementInfo(element, state, type = -1) {
-  const info = elements.get(element);
-  if (!info || info.state !== state || info.revision !== state.revision || (type >= 0 && info.type !== type)) {
+/** The domain of a current element of this BMesh; `type` requires that domain. */
+function elementType(element, state, type = -1) {
+  const found = element ? state.prototypes.indexOf(Object.getPrototypeOf(element)) : -1;
+  if (found < 0 || (type >= 0 && found !== type) || state.elements[found].get(element.index) !== element) {
     throw new TypeError("Expected an element of this BMesh");
   }
-  return info;
+  return found;
 }
 
-function readElement(element, kind) {
-  const stored = elements.get(element);
-  const info = elementInfo(element, meshHandle(stored.state.owner));
-  const row = kind === "verts" && info.type === 1
-    ? edgeVertices(info.state, info.index)
-    : __rna.bmesh(kind, info.state.id, info.type, info.index);
-  return kind === "co" ? Vector(row) : Array.from(row, i => at(info.state, kind === "edges" ? 1 : 0, i));
+// An element holds only its index. Its prototype, made once per BMesh, names
+// the mesh and domain, and the index cache tells whether it is still current.
+function createPrototypes(state) {
+  const live = (element, type) => {
+    const index = element.index;
+    if (state.elements[type].get(index) !== element) {
+      meshHandle(state.owner);
+      throw new TypeError("Expected an element of this BMesh");
+    }
+    return index;
+  };
+  const list = (element, kind, type) =>
+    Array.from(__rna.bmesh(kind, state.id, 2, live(element, 2)), i => at(state, type, i));
+  return [
+    { get co() { return Vector(__rna.bmesh("co", state.id, 0, live(this, 0))); } },
+    { get verts() { return edgeVertices(state, live(this, 1)); } },
+    { get verts() { return list(this, "verts", 0); }, get edges() { return list(this, "edges", 1); } },
+  ];
 }
 
 function edgeVertices(state, index) {
@@ -33,30 +44,94 @@ function edgeVertices(state, index) {
   const sequential = index === state.lastEdge + 1;
   state.lastEdge = index;
   if (state.edgePage !== null && offset >= 0 && offset * 2 < state.edgePage.length) {
-    return [state.edgePage[offset * 2], state.edgePage[offset * 2 + 1]];
+    return [at(state, 0, state.edgePage[offset * 2]), at(state, 0, state.edgePage[offset * 2 + 1])];
   }
   if (sequential) {
     state.edgePageStart = index;
     state.edgePage = __rna.bmesh("edge_page", state.id, index);
-    return [state.edgePage[0], state.edgePage[1]];
+    return [at(state, 0, state.edgePage[0]), at(state, 0, state.edgePage[1])];
   }
-  return __rna.bmesh("verts", state.id, 1, index);
+  const ids = __rna.bmesh("verts", state.id, 1, index);
+  return [at(state, 0, ids[0]), at(state, 0, ids[1])];
 }
 
-const vertex = { get co() { return readElement(this, "co"); } };
-const edge = { get verts() { return readElement(this, "verts"); } };
-const face = { get verts() { return readElement(this, "verts"); }, get edges() { return readElement(this, "edges"); } };
-const prototypes = [vertex, edge, face];
+const indexProperty = {value: 0, enumerable: true};
 
 function at(state, type, index) {
-  let element = state.elements[type].get(index);
+  const cache = state.elements[type];
+  let element = cache.get(index);
   if (element === undefined) {
-    element = Object.create(prototypes[type]);
-    Object.defineProperty(element, "index", {value: index, enumerable: true});
-    state.elements[type].set(index, element);
-    elements.set(element, {state, type, index, revision: state.revision});
+    element = Object.create(state.prototypes[type]);
+    indexProperty.value = index;
+    Object.defineProperty(element, "index", indexProperty);
+    cache.set(index, element);
   }
   return element;
+}
+
+function elementView(length, atIndex, live) {
+  const bound = (x, n) => {
+    const i = Math.trunc(Number(x)) || 0;
+    return i < 0 ? Math.max(0, n + i) : Math.min(n, i);
+  };
+  const proto = {
+    get length() { return length(); },
+    ensure_lookup_table() { length(); },
+    at(index) {
+      const n = length();
+      const i = Math.trunc(Number(index)) || 0;
+      const j = i < 0 ? n + i : i;
+      return j >= 0 && j < n ? atIndex(j) : undefined;
+    },
+    *[Symbol.iterator]() {
+      const n = length();
+      const check = live();
+      for (let i = 0; i < n; ++i) {
+        check();
+        yield atIndex(i);
+      }
+      check();
+    },
+    slice(start = 0, end = undefined) {
+      const n = length();
+      const stop = end === undefined ? n : bound(end, n);
+      const out = [];
+      for (let i = bound(start, n); i < stop; ++i) out.push(atIndex(i));
+      return out;
+    },
+  };
+  for (const method of ["forEach", "map", "filter", "every", "some", "find", "findIndex"]) {
+    proto[method] = function(fn, thisArg) {
+      const n = length();
+      const check = live();
+      const out = method === "map" || method === "filter" ? [] : undefined;
+      for (let i = 0; i < n; ++i) {
+        check();
+        const item = atIndex(i);
+        const value = thisArg === undefined ? fn(item, i, this) : fn.call(thisArg, item, i, this);
+        if (method === "filter" && value) out.push(item);
+        if (method === "map") out.push(value);
+        if (method === "every" && !value) return false;
+        if (method === "some" && value) return true;
+        if (method === "find" && value) return item;
+        if (method === "findIndex" && value) return i;
+      }
+      if (method === "every") return true;
+      if (method === "some") return false;
+      if (method === "findIndex") return -1;
+      return out;
+    };
+  }
+  return __rna.hi(proto, k => {
+    if (typeof k !== "string" || k === "") return undefined;
+    const n = Number(k);
+    if (!Number.isInteger(n) || String(n) !== k) return undefined;
+    return proto.at(n);
+  }, () => { throw new TypeError("BMesh element collection is read-only"); });
+}
+
+function checkRevision(state, revision) {
+  if (state.revision !== revision) throw new TypeError("BMesh changed since this operation");
 }
 
 function collection(bm, type) {
@@ -66,45 +141,10 @@ function collection(bm, type) {
     if (live.lengths === null) live.lengths = __rna.bmesh("lengths", live.id);
     return live.lengths[type];
   };
-  const proto = {
-    get length() { return length(); },
-    ensure_lookup_table() { length(); },
-    [Symbol.iterator]() {
-      const n = length();
-      const revision = state.revision;
-      let i = 0;
-      return {
-        [Symbol.iterator]() { return this; },
-        next() {
-          if (state.revision !== revision) throw new TypeError("BMesh changed during iteration");
-          return i < n ? {value: at(state, type, i++), done: false} : {done: true};
-        },
-      };
-    },
-    slice(start = 0, end = length()) {
-      const n = length();
-      const bound = x => { const i = Math.trunc(Number(x)) || 0; return i < 0 ? Math.max(0, n + i) : Math.min(n, i); };
-      const out = [];
-      const stop = bound(end);
-      for (let i = bound(start); i < stop; ++i) out.push(at(state, type, i));
-      return out;
-    },
-    map(fn) { return Array.from(this, fn); },
-    forEach(fn) { let i = 0; for (const item of this) fn(item, i++, this); },
-    filter(fn) {
-      const out = [];
-      this.forEach((item, i) => { if (fn(item, i, this)) out.push(item); });
-      return out;
-    },
-  };
-  const view = __rna.hi(proto, k => {
-    if (typeof k !== "string" || k === "") return undefined;
-    const n = Number(k);
-    if (!Number.isInteger(n) || String(n) !== k) return undefined;
-    const len = length();
-    const i = n < 0 ? n + len : n;
-    return i >= 0 && i < len ? at(state, type, i) : undefined;
-  }, () => { throw new TypeError("BMesh element collection is read-only"); });
+  const view = elementView(length, i => at(state, type, i), () => {
+    const revision = state.revision;
+    return () => checkRevision(state, revision);
+  });
   collections.set(view, {state, type});
   return view;
 }
@@ -139,6 +179,7 @@ function create() {
   };
   handles.set(bm, state);
   state.owner = bm;
+  state.prototypes = createPrototypes(state);
   state.views = [0, 1, 2].map(type => collection(bm, type));
   return bm;
 }
@@ -149,21 +190,33 @@ function indices(state, sequence = [], type) {
   if (sequence.length === 0) return empty;
   const list = Array.isArray(sequence) ? sequence : Array.from(sequence);
   const row = new Int32Array(list.length);
-  for (let i = 0; i < list.length; ++i) row[i] = elementInfo(list[i], state, type).index;
+  for (let i = 0; i < list.length; ++i) {
+    elementType(list[i], state, type);
+    row[i] = list[i].index;
+  }
   return row;
 }
 
 function geometry(state, sequence = []) {
+  const view = collections.get(sequence);
+  if (view && view.state === state) {
+    const rows = [empty, empty, empty];
+    rows[view.type] = null;
+    return rows;
+  }
   const list = Array.isArray(sequence) ? sequence : Array.from(sequence);
- const counts = [0, 0, 0];
- for (const item of list) counts[elementInfo(item, state).type]++;
- const rows = counts.map(n => n === 0 ? empty : new Int32Array(n));
- const next = [0, 0, 0];
- for (const item of list) {
-   const info = elements.get(item);
-   rows[info.type][next[info.type]++] = info.index;
- }
- return rows;
+  let tagged = list.length === 0 ? empty : new Int32Array(list.length);
+  let n = 0;
+  for (const item of list) {
+    const type = elementType(item, state);
+    if (n === tagged.length) {
+      const grown = new Int32Array((n + 1) * 2);
+      grown.set(tagged);
+      tagged = grown;
+    }
+    tagged[n++] = item.index * 4 + type;
+  }
+  return [n === tagged.length ? tagged : tagged.subarray(0, n)];
 }
 
 function optionsFor(name, options, defaults) {
@@ -185,27 +238,30 @@ function unsupported(name, value) {
 
 function run(bm, name, settings, rows, changesIndices = true) {
   const state = meshHandle(bm);
-  const output = __rna.bmesh("operate", state.id, name, JSON.stringify(settings), ...rows);
+  const output = __rna.bmesh(rows.length === 1 ? "operate_geom" : "operate", state.id, name, JSON.stringify(settings), ...rows);
   if (changesIndices) invalidate(state);
   if (output.length === 0) return undefined;
   const result = {};
   const revision = state.revision;
   for (const [name, verts, edges, faces] of output) {
-    let resultItems;
+    let items;
     Object.defineProperty(result, name, {enumerable: true, get() {
-      meshHandle(bm);
-      if (state.revision !== revision) throw new TypeError("BMesh changed since this operation");
-      if (resultItems === undefined) {
-        resultItems = [];
-        const domains = [verts, edges, faces];
-        for (let type = 0; type < domains.length; ++type) {
-          for (const i of domains[type]) resultItems.push(at(state, type, i));
-        }
-      }
-      return resultItems;
+      checkRevision(state, revision);
+      return items ??= resultView(state, revision, [verts, edges, faces]);
     }});
   }
   return result;
+}
+
+function resultView(state, revision, [verts, edges, faces]) {
+  const endEdges = verts.length + edges.length;
+  const n = endEdges + faces.length;
+  const check = () => checkRevision(state, revision);
+  return elementView(() => { check(); return n; }, i => {
+    if (i < verts.length) return at(state, 0, verts[i]);
+    if (i < endEdges) return at(state, 1, edges[i - verts.length]);
+    return at(state, 2, faces[i - endEdges]);
+  }, () => check);
 }
 
 const ops = Object.freeze({
@@ -217,10 +273,10 @@ const ops = Object.freeze({
     if (affect !== "VERTICES" && affect !== "EDGES") throw new TypeError("Invalid bevel affect");
     const ids = new Set();
     for (const element of geom) {
-      const info = elementInfo(element, state);
-      if (affect === "EDGES" && info.type === 1) ids.add(info.index);
-      if (affect === "VERTICES" && info.type === 0) ids.add(info.index);
-      if (affect === "VERTICES" && info.type === 1) for (const v of element.verts) ids.add(v.index);
+      const type = elementType(element, state);
+      if (affect === "EDGES" && type === 1) ids.add(element.index);
+      if (affect === "VERTICES" && type === 0) ids.add(element.index);
+      if (affect === "VERTICES" && type === 1) for (const v of element.verts) ids.add(v.index);
     }
     if (ids.size === 0 || offset === 0) return {verts: [], edges: [], faces: []};
     const rows = __rna.bmesh("bevel", state.id, JSON.stringify({

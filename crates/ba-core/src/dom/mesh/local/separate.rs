@@ -1,6 +1,14 @@
 use super::*;
 
-fn remove_rows(payload: BlockPayload, width: usize, removed: &[i32]) -> ColumnBytes {
+pub(super) fn remove_span(payload: BlockPayload, width: usize, span: std::ops::Range<usize>) -> ColumnBytes {
+    let left = payload.slice(0..span.start * width).unwrap();
+    let right = payload.slice(span.end * width..payload.len()).unwrap();
+    let mut out = Vec::with_capacity((left.len() + right.len()).next_multiple_of(4));
+    for chunk in left.chunks().chain(right.chunks()) { out.extend_from_slice(chunk); }
+    out.into()
+}
+
+pub(super) fn remove_rows(payload: BlockPayload, width: usize, removed: &[i32]) -> ColumnBytes {
     if removed.is_empty() { return payload_copy(payload, None, &[]); }
     let mut out = Vec::with_capacity((payload.len() - width * removed.len()).next_multiple_of(4));
     let mut start = 0;
@@ -24,17 +32,108 @@ fn unselected_boundary(source: &DenseColumns<'_>, domain: i8, name: &str, bounda
     Some(keep)
 }
 
-struct Split {
-    selected: MeshGeometry,
-    retained: Vec<OutAttr>,
+/// Columns of the mesh left after removing one face and its dropped boundary.
+struct Retained {
+    attrs: Vec<OutAttr>,
+    uv: Option<OutAttr>,
+    extra: Vec<OutAttr>,
     counts: [usize; 4],
     offsets: Option<ColumnBytes>,
     state: EditSelection,
 }
 
-impl Split {
-    fn read(source: &DenseColumns<'_>, input: FaceInput, face: usize) -> Option<Self> {
+impl Retained {
+    fn read(
+        source: &DenseColumns<'_>, input: &FaceInput, layers: &Layers, face: usize,
+        drop_verts: &[i32], drop_edges: &[i32],
+    ) -> Option<Self> {
         let [nv, ne, nf, nc] = source.counts;
+        let start = usize::try_from(i32::from_le_bytes(row(&input.offsets, face)?)).ok()?;
+        let end = usize::try_from(i32::from_le_bytes(row(&input.offsets, face + 1)?)).ok()?;
+        if end < start || end > nc { return None; }
+        let n = end - start;
+        let new_verts = nv - drop_verts.len();
+        let new_edges = ne - drop_edges.len();
+        let new_loops = nc - n;
+        // The original keeps an active face, remapping it by coordinates if it
+        // was the removed one.
+        let mut active_face = usize::try_from(source.mesh.int("act_face")).ok().filter(|&i| i < nf);
+        if active_face == Some(face) {
+            let mut signature = Vec::with_capacity(n);
+            input.signature(face, &mut signature)?;
+            active_face = input.find_signature_face(nf, &signature, |i| i == face)?;
+        }
+        let active_face = active_face.map(|i| i - usize::from(i > face));
+        let split_edges = if drop_verts.is_empty() {
+            remove_rows(input.edges.clone(), 8, drop_edges)
+        } else {
+            let mut bytes = Vec::with_capacity(new_edges * 8);
+            let mut skipped = drop_edges.iter().copied().peekable();
+            let mut cursor = 0;
+            for span in input.edges.chunks() {
+                for (i, endpoints) in number_rows::<2>(span).enumerate() {
+                    if skipped.peek() == Some(&((cursor + i) as i32)) { skipped.next(); continue; }
+                    for v in endpoints { bytes.extend_from_slice(&compact(v, drop_verts).to_le_bytes()); }
+                }
+                cursor += span.len() / 8;
+            }
+            bytes.into()
+        };
+        let end_columns = |source: &BlockPayload, removed: &[i32]| -> Option<ColumnBytes> {
+            let left = source.slice(0..start * 4)?;
+            let right = source.slice(end * 4..source.len())?;
+            let mut out = Vec::with_capacity(new_loops * 4);
+            for span in left.chunks().chain(right.chunks()) {
+                if removed.is_empty() { out.extend_from_slice(span); continue; }
+                for [i] in number_rows::<1>(span) { out.extend_from_slice(&compact(i, removed).to_le_bytes()); }
+            }
+            Some(out.into())
+        };
+        let new_corners = end_columns(&input.corners, drop_verts)?;
+        let new_corner_edges = end_columns(&input.corner_edges, drop_edges)?;
+        let offsets = if nf == 1 { None } else {
+            let mut out = Vec::with_capacity(4 * nf);
+            for span in input.offsets.slice(0..(face + 1) * 4)?.chunks() { out.extend_from_slice(span); }
+            for span in input.offsets.slice((face + 2) * 4..input.offsets.len())?.chunks() {
+                for [offset] in number_rows::<1>(span) { out.extend_from_slice(&(offset - n as i32).to_le_bytes()); }
+            }
+            Some(out.into())
+        };
+        let mut attrs = vec![
+            attribute("position", DT_FLOAT3, DOMAIN_POINT, new_verts, remove_rows(input.position.clone(), 12, drop_verts)),
+            attribute(".edge_verts", DT_INT32_2D, DOMAIN_EDGE, new_edges, split_edges),
+            attribute(".corner_vert", DT_INT32, DOMAIN_CORNER, new_loops, new_corners),
+            attribute(".corner_edge", DT_INT32, DOMAIN_CORNER, new_loops, new_corner_edges),
+        ];
+        if nf > 1 {
+            if let Some(p) = &input.material { attrs.push(attribute("material_index", DT_INT32, DOMAIN_FACE, nf - 1, remove_rows(p.clone(), 4, &[face as i32]))); }
+            if let Some(p) = &input.sharp { attrs.push(attribute("sharp_face", DT_BOOL, DOMAIN_FACE, nf - 1, remove_rows(p.clone(), 1, &[face as i32]))); }
+        }
+        let (uv, extra) = layers.retained(drop_verts, drop_edges, face as i32, start..end);
+        Some(Self {
+            attrs, uv, extra, counts: [new_verts, new_edges, nf - 1, new_loops], offsets,
+            state: EditSelection { active_face, ..Default::default() },
+        })
+    }
+
+    fn plan(self, engine: &NativeEngine, source: DenseColumns<'_>) -> Result<(RewritePlan, EditSelection)> {
+        // Removing rows adds no positions, so the kept ones stay in range.
+        let plan = source.plan_with_layers(engine, self.attrs, self.extra, self.counts, self.offsets, self.uv, true)?;
+        Ok((plan, self.state))
+    }
+}
+
+struct Split {
+    selected: MeshGeometry,
+    selected_layers: Vec<OutAttr>,
+    selected_verts: Vec<i32>,
+    dropped_verts: Vec<i32>,
+    retained: Retained,
+}
+
+impl Split {
+    fn read(source: &DenseColumns<'_>, input: FaceInput, layers: &Layers, face: usize) -> Option<Self> {
+        let [nv, ne, _, nc] = source.counts;
         let start = usize::try_from(i32::from_le_bytes(row(&input.offsets, face)?)).ok()?;
         let end = usize::try_from(i32::from_le_bytes(row(&input.offsets, face + 1)?)).ok()?;
         if end < start + 3 || end > nc { return None; }
@@ -80,10 +179,9 @@ impl Split {
             }
         }
         let drop_verts: Vec<_> = verts.iter().zip(shared_verts).filter_map(|(&v, keep)| (!keep).then_some(v)).collect();
-        let new_verts = nv - drop_verts.len();
-        let new_edges = ne - drop_edges.len();
-        let new_loops = nc - n;
+        let (uvs, selected_layers) = layers.selected(&verts, &edges, face, start..end)?;
         let selected = MeshGeometry {
+            uvs,
             positions: verts.iter().map(|&v| ints::<3, 12>(&input.position, v as usize).map(|p| p.map(|i| f32::from_bits(i as u32)))).collect::<Option<_>>()?,
             edges: edges.iter().map(|&e| ints::<2, 8>(&input.edges, e as usize).map(|ids| ids.map(|v| verts.binary_search(&v).unwrap() as i32))).collect::<Option<_>>()?,
             face_offsets: vec![0, n as i32],
@@ -92,103 +190,8 @@ impl Split {
             sharp_face: input.sharp.as_ref().map(|p| row::<1>(p, face).map(|r| vec![r[0] != 0])).unwrap_or(Some(Vec::new()))?,
             ..Default::default()
         };
-        let split_edges = if drop_verts.is_empty() {
-            remove_rows(input.edges, 8, &drop_edges)
-        } else {
-            let mut bytes = Vec::with_capacity(new_edges * 8);
-            let mut skipped = drop_edges.iter().copied().peekable();
-            let mut cursor = 0;
-            for span in input.edges.chunks() {
-                for (i, endpoints) in number_rows::<2>(span).enumerate() {
-                    if skipped.peek() == Some(&((cursor + i) as i32)) { skipped.next(); continue; }
-                    for v in endpoints { bytes.extend_from_slice(&compact(v, &drop_verts).to_le_bytes()); }
-                }
-                cursor += span.len() / 8;
-            }
-            bytes.into()
-        };
-        let end_columns = |source: BlockPayload, removed: &[i32]| -> Option<ColumnBytes> {
-            let left = source.slice(0..start * 4)?;
-            let right = source.slice(end * 4..source.len())?;
-            let mut out = Vec::with_capacity(new_loops * 4);
-            for span in left.chunks().chain(right.chunks()) {
-                if removed.is_empty() { out.extend_from_slice(span); continue; }
-                for [i] in number_rows::<1>(span) { out.extend_from_slice(&compact(i, removed).to_le_bytes()); }
-            }
-            Some(out.into())
-        };
-        let new_corners = end_columns(input.corners.clone(), &drop_verts)?;
-        let new_corner_edges = end_columns(input.corner_edges, &drop_edges)?;
-        let offsets = if nf == 1 { None } else {
-            let mut out = Vec::with_capacity(4 * nf);
-            for span in input.offsets.slice(0..(face + 1) * 4)?.chunks() { out.extend_from_slice(span); }
-            for span in input.offsets.slice((face + 2) * 4..input.offsets.len())?.chunks() {
-                for [offset] in number_rows::<1>(span) { out.extend_from_slice(&(offset - n as i32).to_le_bytes()); }
-            }
-            Some(out.into())
-        };
-        let mut retained = vec![
-            attribute("position", DT_FLOAT3, DOMAIN_POINT, new_verts, remove_rows(input.position.clone(), 12, &drop_verts)),
-            attribute(".edge_verts", DT_INT32_2D, DOMAIN_EDGE, new_edges, split_edges),
-            attribute(".corner_vert", DT_INT32, DOMAIN_CORNER, new_loops, new_corners),
-            attribute(".corner_edge", DT_INT32, DOMAIN_CORNER, new_loops, new_corner_edges),
-        ];
-        if nf > 1 {
-            if let Some(p) = input.material { retained.push(attribute("material_index", DT_INT32, DOMAIN_FACE, nf - 1, remove_rows(p, 4, &[face as i32]))); }
-            if let Some(p) = input.sharp { retained.push(attribute("sharp_face", DT_BOOL, DOMAIN_FACE, nf - 1, remove_rows(p, 1, &[face as i32]))); }
-        }
-        // Selection is not part of the geometry extracted by BMesh. The
-        // separated object is fully selected; the original is deselected.
-        let mut active_face = usize::try_from(source.mesh.int("act_face")).ok().filter(|&i| i < nf);
-        if active_face == Some(face) {
-            // History is keyed by coordinate signatures, not topology IDs.
-            // A coincident copy in the retained mesh may take over as active.
-            let mut signature: Vec<_> = selected.positions.iter().map(|p| p.map(f32::to_bits)).collect();
-            signature.sort_unstable();
-            let mut candidate = Vec::with_capacity(n);
-            let position = signature[0];
-            let mut matches = Vec::new();
-            let mut at = 0;
-            for chunk in input.position.chunks() {
-                if chunk.len() % 12 != 0 { return None; }
-                for (i, p) in number_rows::<3>(chunk).enumerate() {
-                    if p.map(|b| b as u32) == position { matches.push((at + i) as i32); }
-                }
-                at += chunk.len() / 12;
-            }
-            let mut candidates = Vec::new();
-            let mut at = 0;
-            for chunk in input.corners.chunks() {
-                for (i, [v]) in number_rows::<1>(chunk).enumerate() {
-                    let loop_id = at + i;
-                    if (start..end).contains(&loop_id) || matches.binary_search(&v).is_err() { continue; }
-                    let mut lo = 0;
-                    let mut hi = nf;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let offset = i32::from_le_bytes(row(&input.offsets, mid + 1)?);
-                        if offset as usize <= loop_id { lo = mid + 1; } else { hi = mid; }
-                    }
-                    if candidates.last() != Some(&lo) { candidates.push(lo); }
-                }
-                at += chunk.len() / 4;
-            }
-            active_face = candidates.into_iter().find(|&i| {
-                let Some(start) = row(&input.offsets, i).map(i32::from_le_bytes) else { return false; };
-                let Some(end) = row(&input.offsets, i + 1).map(i32::from_le_bytes) else { return false; };
-                if end - start != n as i32 { return false; }
-                candidate.clear();
-                for c in start..end {
-                    let Some(v) = row(&input.corners, c as usize).map(i32::from_le_bytes) else { return false; };
-                    let Some(p) = ints::<3, 12>(&input.position, v as usize) else { return false; };
-                    candidate.push(p.map(|b| b as u32));
-                }
-                candidate.sort_unstable();
-                candidate == signature
-            });
-        }
-        let active_face = active_face.map(|i| i - usize::from(i > face));
-        Some(Self { selected, retained, counts: [new_verts, new_edges, nf - 1, new_loops], offsets, state: EditSelection { active_face, ..Default::default() } })
+        let retained = Retained::read(source, &input, layers, face, &drop_verts, &drop_edges)?;
+        Some(Self { selected, selected_layers, selected_verts: verts, dropped_verts: drop_verts, retained })
     }
 }
 
@@ -212,10 +215,12 @@ mod tests {
         e.mesh_replace(object, &input)?;
         e.set_i32(object, "mode", 1)?;
         e.mesh_set_select_mode(4)?;
-        let cage = e.bmesh_read(object)?;
-        let original = e.checkpoint();
-        for boundary in [true, false] {
-            e.restore(&original)?;
+        let plain = e.checkpoint();
+        add_test_layers(&mut e, object)?;
+        let layered = e.checkpoint();
+        for (boundary, layers) in [(true, false), (false, false), (true, true), (false, true)] {
+            e.restore(if layers { &layered } else { &plain })?;
+            let cage = e.bmesh_read(object)?;
             let mut state = e.mesh_edit_selection(object)?;
             for flags in &mut state.flags { flags.fill(0); }
             state.select_element(&cage, 2, 0, true)?;
@@ -228,8 +233,9 @@ mod tests {
 
             assert!(e.mesh_separate_face_flat(object)?);
             let part = e.find(Kind::Object, "Split.001")?;
-            let fast_pair = [object, part].map(|h| e.mesh_read(h).unwrap());
+            let fast_pair = [object, part].map(|h| column_bytes(&e, h).unwrap());
             let fast_states = [object, part].map(|h| e.mesh_edit_selection(h).unwrap());
+            let fast_meshes = [object, part].map(|h| e.bmesh_read(h).unwrap());
             e.restore(&selected)?;
 
             let [v, ed, f] = [0, 1, 2].map(|d| state.domain_ids(d).collect::<Vec<_>>());
@@ -250,15 +256,9 @@ mod tests {
             state.remap_captured_history(&retained, history);
             e.mesh_write_edit_geometry(object, retained, &state, false)?;
             for (i, h) in [object, new_object].into_iter().enumerate() {
-                let baseline = e.mesh_read(h)?;
-                let fast = &fast_pair[i];
-                assert_eq!(fast.positions, baseline.positions);
-                assert_eq!(fast.edges, baseline.edges);
-                assert_eq!(fast.face_offsets, baseline.face_offsets);
-                assert_eq!(fast.corner_verts, baseline.corner_verts);
-                assert_eq!(fast.corner_edges, baseline.corner_edges);
-                assert_eq!(fast.sharp_face, baseline.sharp_face);
+                assert_eq!(fast_pair[i], column_bytes(&e, h)?);
                 assert_eq!(fast_states[i], e.mesh_edit_selection(h)?);
+                assert_eq!(fast_meshes[i], e.bmesh_read(h)?);
             }
         }
         Ok(())
@@ -272,22 +272,49 @@ impl NativeEngine {
         let Some(source) = DenseColumns::open(self, target)? else { return Ok(false); };
         let Some(face) = source.single_face() else { return Ok(false); };
         let Some(input) = FaceInput::load(&source) else { return Ok(false); };
-        let Some(split) = Split::read(&source, input, face) else { return Ok(false); };
-        let Split { selected, retained, counts, offsets, state } = split;
-        let plan = source.plan(retained, counts, offsets)?;
+        let Some(layers) = Layers::load(&source) else { return Ok(false); };
+        let Some(split) = Split::read(&source, input, &layers, face) else { return Ok(false); };
+        let Split { selected, selected_layers: mut extra, selected_verts, dropped_verts, retained } = split;
+        let weights = source.has_weights().then(|| self.mesh_weight_rows(target, &selected_verts)).transpose()?;
+        // The copy gets only its own weights, so leave the source's blocks behind.
+        let weight_blocks = self.mesh_weight_blocks(target)?;
+        let preserve = !source.plain();
+        let (plan, state) = retained.plan(self, source)?;
         self.transaction(move |e| {
+            let basis = e.topology_rewrite_basis();
             let copy = e.object_copy_linked(object)?;
-            let data = e.copy_id(target)?;
+            let data = e.copy_id_without(target, &weight_blocks)?;
             e.set_i32(copy, "mode", 0)?;
             e.set_ptr(copy, "data", Some(data))?;
             let flags = [selected.positions.len(), selected.edges.len(), 1];
-            let extra = [".select_vert", ".select_edge", ".select_poly"].into_iter().zip(flags).enumerate()
-                .map(|(domain, (name, count))| selected_column(name, domain as i8, count, 0..count)).collect();
-            let copy_plan = e.build_replace_plan(data, &selected, false, extra, false, GeometrySharing::None, EdgeOrder::FaceLoops)?;
+            extra.extend([".select_vert", ".select_edge", ".select_poly"].into_iter().zip(flags).enumerate()
+                .map(|(domain, (name, count))| selected_column(name, domain as i8, count, 0..count)));
+            extra.sort_by_key(|a| a.domain);
+            let copy_plan = e.build_replace_plan(data, &selected, false, extra, preserve, GeometrySharing::None, EdgeOrder::FaceLoops)?;
+            let proof = copy_plan.topology_proof.unwrap();
             e.apply_plan(copy_plan)?;
+            if let Some(weights) = &weights { e.set_copied_mesh_weights(data, weights)?; }
             e.mesh_write_history(data, &EditSelection::default())?;
+            e.finish_topology_rewrite(basis, data, proof);
             e.apply_plan(plan)?;
+            if !dropped_verts.is_empty() { e.splice_mesh_weights(target, &dropped_verts, &[])?; }
             e.mesh_write_history(target, &state)?;
+            Ok(true)
+        })
+    }
+
+    /// Remove a uniquely selected face of a mesh with extra layers, keeping its
+    /// vertices and edges.
+    pub(in crate::dom::mesh) fn mesh_delete_layered_face(&mut self, target: Handle) -> Result<bool> {
+        let Some(source) = DenseColumns::open(self, target)? else { return Ok(false); };
+        let Some(face) = source.single_face() else { return Ok(false); };
+        let Some(input) = FaceInput::load(&source) else { return Ok(false); };
+        let Some(layers) = Layers::load(&source) else { return Ok(false); };
+        let Some(retained) = Retained::read(&source, &input, &layers, face, &[], &[]) else { return Ok(false); };
+        let (plan, state) = retained.plan(self, source)?;
+        self.transaction(|e| {
+            e.apply_plan(plan)?;
+            if state.active_face.is_some() { e.mesh_write_history(target, &state)?; }
             Ok(true)
         })
     }

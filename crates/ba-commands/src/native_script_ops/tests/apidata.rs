@@ -381,12 +381,15 @@ C.scene.tool_settings.mesh_select_mode = [false,false,true];
 bpy.ops.object.mode_set({mode:"EDIT"});
 return true;
 "#);
+    // The first edit of a script writes columns directly; a repeat uses the cage.
     let extrude = r#"
-const status = [...bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}})];
+const op = () => [...bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}})];
+op();
+const status = op();
 const m = D.meshes.get("Cage");
 return [status, m.vertices.length, m.polygons.length, Array.from(m.vertices[m.vertices.length-1].co)];
 "#;
-    assert_eq!(b.result(extrude), json!([["FINISHED"], 10, 6, [1,1,0.125]]));
+    assert_eq!(b.result(extrude), json!([["FINISHED"], 14, 10, [1,1,0.25]]));
     assert!(b.engine.edit_cage_deadline().is_some());
     let after_one = b.engine.checkpoint();
     let twice = b.result(extrude);
