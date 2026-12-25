@@ -1,5 +1,24 @@
 use super::*;
 
+#[derive(Hash, Eq, PartialEq)]
+enum FaceKey {
+    Short([usize; 4]),
+    Long(Vec<usize>),
+}
+
+fn face_key(face: &Face) -> FaceKey {
+    if face.corners.len() <= 4 {
+        let mut vertices = [usize::MAX; 4];
+        for (slot, c) in vertices.iter_mut().zip(&face.corners) { *slot = c.vertex; }
+        vertices.sort_unstable();
+        FaceKey::Short(vertices)
+    } else {
+        let mut vertices: Vec<_> = face.corners.iter().map(|c| c.vertex).collect();
+        vertices.sort_unstable();
+        FaceKey::Long(vertices)
+    }
+}
+
 impl Mesh {
     pub(super) fn loose(&self) -> Vec<bool> {
         let mut loose = vec![true; self.positions.len()];
@@ -8,13 +27,20 @@ impl Mesh {
         }
         loose
     }
-    pub(super) fn remove_unused(&mut self, mut keep: Vec<bool>) {
+    pub(super) fn remove_unused(&mut self, keep: Vec<bool>) {
+        self.compact_vertices(keep);
+    }
+
+    pub(super) fn compact_vertices(&mut self, mut keep: Vec<bool>) -> Option<Vec<usize>> {
         keep.resize(self.positions.len(), false);
         for &i in self.edges.iter().flatten() {
             keep[i] = true;
         }
         for f in &self.faces {
             for c in &f.corners { keep[c.vertex] = true; }
+        }
+        if keep.iter().all(|&used| used) {
+            return None;
         }
         let mut map = vec![usize::MAX; keep.len()];
         let mut n = 0;
@@ -28,6 +54,7 @@ impl Mesh {
         self.positions.truncate(n);
         self.attrs.compact_verts(&keep);
         self.remap(&map);
+        Some(map)
     }
     fn remap(&mut self, map: &[usize]) {
         for i in self.edges.iter_mut().flatten() {
@@ -49,18 +76,22 @@ impl Mesh {
         radius: f32,
         use_centroid: bool,
     ) -> Result<()> {
-        ensure!(radius.is_finite() && radius > 0., "invalid weld distance");
-        let mut cells = BTreeMap::<[i64; 3], Vec<usize>>::new();
+        ensure!(radius.is_finite() && radius >= 0., "invalid weld distance");
+        let mut cells = FxHashMap::<[i64; 3], Vec<usize>>::default();
         let mut map = (0..self.positions.len()).collect::<Vec<_>>();
         let mut keep = self.loose();
         let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &i in ids {
             let p = self.positions[i].as_dvec3();
-            let cell = (p / radius as f64).floor().as_i64vec3().to_array();
+            let (cell, reach) = if radius == 0. {
+                (self.positions[i].to_array().map(|v| if v == 0. { 0 } else { i64::from(v.to_bits()) }), 0)
+            } else {
+                ((p / radius as f64).floor().as_i64vec3().to_array(), 1)
+            };
             let mut target = i;
-            for x in -1..=1 {
-                for y in -1..=1 {
-                    for z in -1..=1 {
+            for x in -reach..=reach {
+                for y in -reach..=reach {
+                    for z in -reach..=reach {
                         let at = [
                             cell[0].saturating_add(x),
                             cell[1].saturating_add(y),
@@ -83,6 +114,12 @@ impl Mesh {
                 keep[target] |= keep[i];
                 keep[i] = false;
                 clusters.entry(target).or_insert_with(|| vec![target]).push(i);
+            }
+        }
+        if clusters.is_empty() {
+            let mut seen = FxHashSet::with_capacity_and_hasher(self.faces.len(), Default::default());
+            if self.faces.iter().all(|face| seen.insert(face_key(face))) {
+                return Ok(());
             }
         }
         for (anchor, members) in clusters {
@@ -141,6 +178,60 @@ impl Mesh {
         Ok(())
     }
 
+    pub(super) fn weld_connected(&mut self, ids: Option<&[i32]>, distance: f32) -> Result<()> {
+        let n = self.positions.len();
+        let count = ids.map_or(n, <[i32]>::len);
+        let selected = || (0..count).map(move |i| ids.map_or(i, |ids| ids[i] as usize));
+        ensure!(selected().all(|i| i < n), "BMesh element index out of bounds");
+        if count < 2 || distance <= 0. {
+            return Ok(());
+        }
+        let mut pending = vec![false; n];
+        for i in selected() { pending[i] = true; }
+        let mut links = vec![(Vec::new(), Vec::new()); n];
+        for &[a, b] in &self.edges {
+            if pending[a] && pending[b] {
+                links[a].0.push(b);
+                links[b].0.push(a);
+            }
+        }
+        for (i, face) in self.faces.iter().enumerate().filter(|(_, face)| face.corners.len() > 3) {
+            for c in &face.corners {
+                if pending[c.vertex] { links[c.vertex].1.push(i); }
+            }
+        }
+        let mut map: Vec<_> = (0..n).collect();
+        let mut keep = vec![true; n];
+        let mut seen_faces = vec![usize::MAX; self.faces.len()];
+        let mut stack = Vec::new();
+        let mut changed = false;
+        let distance_squared = distance * distance;
+        for root in selected() {
+            if !std::mem::take(&mut pending[root]) { continue; }
+            let origin = self.positions[root];
+            stack.push(root);
+            while let Some(vertex) = stack.pop() {
+                let mut visit = |other: usize| {
+                    if pending[other] && origin.distance_squared(self.positions[other]) < distance_squared {
+                        pending[other] = false;
+                        map[other] = root;
+                        keep[other] = false;
+                        changed = true;
+                        stack.push(other);
+                    }
+                };
+                for &other in &links[vertex].0 { visit(other); }
+                for &i in &links[vertex].1 {
+                    if seen_faces[i] == root { continue; }
+                    seen_faces[i] = root;
+                    for c in &self.faces[i].corners { visit(c.vertex); }
+                }
+            }
+        }
+        if changed { self.weld_map(&map, keep); }
+        Ok(())
+    }
+
     pub(super) fn weld_map(&mut self, map: &[usize], keep: Vec<bool>) {
         self.weld_map_with_wires(map, keep, false);
     }
@@ -148,7 +239,7 @@ impl Mesh {
     pub(super) fn weld_map_with_wires(&mut self, map: &[usize], keep: Vec<bool>, preserve_wires: bool) {
         // Merge operators strip collapsed polygon edges; the edge-collapse operator keeps them.
         let old = if preserve_wires {
-            BTreeSet::new()
+            FxHashSet::default()
         } else {
             self.face_edges()
                 .into_iter()
@@ -157,37 +248,42 @@ impl Mesh {
         };
         self.remap(map);
         self.edges.retain(|[a, b]| a != b);
-        let old_faces = std::mem::take(&mut self.faces);
-        let old_face_attrs: Vec<_> = (0..old_faces.len())
-            .map(|fi| self.attrs.capture_face(fi))
-            .collect();
-        let old_corner_attrs: Vec<_> = old_faces
-            .iter()
-            .enumerate()
-            .map(|(fi, f)| self.attrs.capture_face_corners(fi, f.corners.len()))
-            .collect();
-        self.attrs.clear_faces();
-        let mut seen = BTreeSet::new();
-        for ((mut f, f_attr), c_attrs) in old_faces
-            .into_iter()
-            .zip(old_face_attrs)
-            .zip(old_corner_attrs)
-        {
-            let mut verts = BTreeSet::new();
-            let mut new_corners = Vec::with_capacity(f.corners.len());
-            let mut new_c_attrs = Vec::with_capacity(f.corners.len());
-            for (c, ca) in f.corners.into_iter().zip(c_attrs) {
-                if verts.insert(c.vertex) {
-                    new_corners.push(c);
-                    new_c_attrs.push(ca);
+        let mut seen = FxHashSet::with_capacity_and_hasher(self.faces.len(), Default::default());
+        let mut removed = FxHashSet::default();
+        let mut local = FxHashSet::default();
+        for (i, face) in self.faces.iter_mut().enumerate() {
+            let corners = &mut face.corners;
+            if corners.len() <= 8 {
+                let mut j = 0;
+                while j < corners.len() {
+                    if corners[..j].iter().any(|c| c.vertex == corners[j].vertex) {
+                        corners.remove(j);
+                        for layer in &mut self.attrs.corner_attrs { layer.values[i].remove(j); }
+                    } else { j += 1; }
+                }
+            } else {
+                local.clear();
+                let mut dropped = Vec::new();
+                let mut j = 0;
+                corners.retain(|c| {
+                    let unique = local.insert(c.vertex);
+                    if !unique { dropped.push(j); }
+                    j += 1;
+                    unique
+                });
+                for layer in &mut self.attrs.corner_attrs {
+                    let mut j = 0;
+                    let mut next = dropped.iter().peekable();
+                    layer.values[i].retain(|_| {
+                        let keep = next.next_if(|&&i| i == j).is_none();
+                        j += 1;
+                        keep
+                    });
                 }
             }
-            if verts.len() >= 3 && seen.insert(verts) {
-                f.corners = new_corners;
-                self.faces.push(f);
-                self.attrs.push_face(&f_attr, &new_c_attrs);
-            }
+            if corners.len() < 3 || !seen.insert(face_key(face)) { removed.insert(i); }
         }
+        if !removed.is_empty() { self.retain_faces(|i| !removed.contains(&i)); }
         self.rebuild(&old);
         self.remove_unused(keep);
     }
@@ -260,22 +356,32 @@ impl Mesh {
     // connected component, using local coordinates for translated meshes.
     // Reverses all CORNER attributes in lockstep with reversed face corners!
     pub(super) fn orient(&mut self, ids: &BTreeSet<usize>) -> Result<()> {
-        let mut uses = BTreeMap::<Edge, Vec<(usize, bool)>>::new();
+        const MISSING: u32 = u32::MAX;
+        const NONMANIFOLD: u32 = u32::MAX - 1;
+        let mut uses = FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
         for (i, face) in self.faces.iter().enumerate() {
             for (a, b) in face.pairs() {
-                uses.entry(key(a.vertex, b.vertex))
-                    .or_default()
-                    .push((i, a.vertex < b.vertex));
+                let row = uses.entry(key(a.vertex, b.vertex)).or_insert([MISSING; 2]);
+                let tag = ((i as u32) << 1) | u32::from(a.vertex < b.vertex);
+                if row[0] == MISSING { row[0] = tag; }
+                else if row[1] == MISSING { row[1] = tag; }
+                else { row[1] = NONMANIFOLD; }
             }
         }
-        let mut flips = vec![None; self.faces.len()];
+        const OUTSIDE: u8 = 0;
+        const UNVISITED: u8 = 1;
+        const FORWARD: u8 = 2;
+        const FLIP: u8 = 3;
+        let mut flips = vec![OUTSIDE; self.faces.len()];
+        for &i in ids { flips[i] = UNVISITED; }
+        let mut reverse = Vec::new();
         for &root in ids {
-            if flips[root].is_some() {
+            if flips[root] != UNVISITED {
                 continue;
             }
             let origin = self.positions[self.faces[root].corners[0].vertex].as_dvec3();
             let mut component = vec![root];
-            flips[root] = Some(false);
+            flips[root] = FORWARD;
             let mut volume = 0.;
             let mut closed = true;
             let mut anchors = 0isize;
@@ -284,39 +390,40 @@ impl Mesh {
                 let i = component[at];
                 at += 1;
                 let f = &self.faces[i];
-                let flip = flips[i].unwrap();
+                let flip = flips[i] == FLIP;
                 let p = |c: Corner| self.positions[c.vertex].as_dvec3() - origin;
                 for (a, b) in f.pairs() {
-                    let incident = &uses[&key(a.vertex, b.vertex)];
-                    closed &= incident.len() == 2;
-                    ensure!(incident.len() <= 2, "nonmanifold edge");
+                    let incident = uses[&key(a.vertex, b.vertex)];
+                    closed &= incident[1] != MISSING;
+                    ensure!(incident[1] != NONMANIFOLD, "nonmanifold edge");
                     volume += p(f.corners[0]).dot(p(a).cross(p(b))) * if flip { -1. } else { 1. };
-                    for &(j, dir) in incident {
+                    for tag in incident.into_iter().take_while(|&tag| tag != MISSING) {
+                        let j = (tag >> 1) as usize;
+                        let dir = tag & 1 != 0;
                         if i == j {
                             continue;
                         }
                         let invert = flip ^ (dir == (a.vertex < b.vertex));
-                        if !ids.contains(&j) {
-                            closed = false;
-                            anchors += if invert { 1 } else { -1 };
-                            continue;
-                        }
                         match flips[j] {
-                            Some(v) => ensure!(v == invert, "non-orientable surface"),
-                            None => {
-                                component.push(j);
-                                flips[j] = Some(invert);
+                            OUTSIDE => {
+                                closed = false;
+                                anchors += if invert { 1 } else { -1 };
                             }
+                            UNVISITED => {
+                                component.push(j);
+                                flips[j] = if invert { FLIP } else { FORWARD };
+                            }
+                            direction => ensure!((direction == FLIP) == invert, "non-orientable surface"),
                         }
                     }
                 }
             }
-            for i in component {
-                if flips[i].unwrap() ^ (if closed { volume < 0. } else { anchors > 0 }) {
-                    self.faces[i].corners.reverse();
-                    self.attrs.reverse_face_corners(i);
-                }
-            }
+            let invert = if closed { volume < 0. } else { anchors > 0 };
+            reverse.extend(component.into_iter().filter(|&i| (flips[i] == FLIP) ^ invert));
+        }
+        for i in reverse {
+            self.faces[i].corners.reverse();
+            self.attrs.reverse_face_corners(i);
         }
         Ok(())
     }

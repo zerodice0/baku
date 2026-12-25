@@ -16,7 +16,7 @@ mod apimesh;
 mod geometry;
 mod grease_pencil;
 mod library;
-mod mesh_edit;
+pub(super) mod mesh_edit;
 mod modifiers;
 mod render;
 pub(super) mod vse;
@@ -2770,7 +2770,13 @@ pub(super) fn functions() -> HostValue {
         .copied()
         .map(|(name, f)| {
             // `new Vector(...)` makes one as `Vector(...)` does.
-            let function = HostFunction::direct(f);
+            let pure = matches!(name, "hi" | "Vector" | "global" | "gget" | "gset");
+            let function = HostFunction::direct(move |cx, args| {
+                if !pure && let Some(Err(error)) = with_run(|run| run.flush_edit_cage()) {
+                    return Err(cx.error(&error.message));
+                }
+                f(cx, args)
+            });
             let function = if name == "Vector" {
                 function.constructible()
             } else {
@@ -2795,7 +2801,14 @@ pub(super) fn functions() -> HostValue {
     entries.extend(plain.iter().chain(lanes.into_iter().flatten()).copied().map(|(name, f)| {
         (
             name.into(),
-            HostValue::Function(HostFunction::new(move |args, _| f(args))),
+            HostValue::Function(HostFunction::new(move |args, _| {
+                if !matches!(name, "opcheck" | "fnrefuse" | "cwd" | "warn")
+                    && let Some(Err(error)) = with_run(|run| run.flush_edit_cage())
+                {
+                    return Err(thrown(&error));
+                }
+                f(args)
+            })),
         )
     }));
     entries.push((

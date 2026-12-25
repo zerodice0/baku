@@ -1,7 +1,8 @@
 use super::{Corner, EditSelection, Face, Mesh, attrs::{AttrElem,EdgeDomainAttr}, key, LIMIT};
 use anyhow::{ensure, Result};
 use glam::Vec3;
-use std::collections::{BTreeMap,BTreeSet};
+use rustc_hash::FxHashSet;
+use std::collections::BTreeMap;
 
 pub struct WireframeOptions {
     pub thickness:f32,
@@ -85,7 +86,7 @@ impl Mesh {
             for on in &mut verts {*on=!*on;}
             self.remove_unused(verts);
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(true)
     }
 }

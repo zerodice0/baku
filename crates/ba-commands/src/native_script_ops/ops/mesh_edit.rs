@@ -548,7 +548,7 @@ pub(super) fn run_edit(
                 continue;
             }
             "separate" => {
-                done |= separate_object(e, o, k, &mesh, &state)?;
+                done |= separate_object(e, o, k, mesh, &state)?;
                 continue;
             }
             _ => {
@@ -589,7 +589,8 @@ pub(super) fn run_edit(
                         });
                         index
                     });
-                let mut output = mesh.apply(std::slice::from_ref(&op)).map_err(mesh_error)?;
+                let history = state.capture_history(&mesh, marker.is_none());
+                let mut output = mesh.apply_owned(std::slice::from_ref(&op)).map_err(mesh_error)?;
                 let active = marker.map(|index| output.attrs.face_attrs.remove(index).values);
                 let mut after = EditSelection::from_mesh(&output);
                 if op["op"] == "loop_cut" {
@@ -653,7 +654,7 @@ pub(super) fn run_edit(
                 } else {
                     after.reconcile(&output, mode);
                 }
-                after.remap_history(&mesh, &output, &state);
+                after.remap_captured_history(&output, history);
                 if let Some(active) = active {
                     use ba_core::bmesh::attrs::AttrElem;
                     let mut candidates = active
@@ -706,6 +707,38 @@ pub(super) fn json_vec(v: Option<&Value>, default: DVec3) -> Rna<DVec3> {
     })
 }
 
+pub(super) fn local_edit_candidate(op: &str, k: &Map<String, Value>) -> bool {
+    matches!(op, "mesh.inset" | "mesh.extrude_region" | "mesh.extrude_region_move"
+        | "mesh.extrude_faces_move" | "mesh.extrude_faces_indiv" | "mesh.extrude_context"
+        | "mesh.extrude_context_move")
+        || (op == "mesh.delete" && k.get("type").and_then(Value::as_str) == Some("ONLY_FACE"))
+}
+
+pub(super) fn run_local_edit(
+    run: &mut super::super::scope::Run<'_>, op: &str, k: &Map<String, Value>, targets: &Targets,
+) -> Rna<Option<&'static str>> {
+    let e = &mut *run.engine;
+    if e.mesh_select_mode()? != 4 {
+        return Ok(None);
+    }
+    let objects = edit_objects(e, targets)?;
+    let &[object] = objects.as_slice() else { return Ok(None); };
+    if run.edit_cage.as_ref().is_some_and(|(target, _)| *target != object) {
+        run.flush_edit_cage()?;
+    }
+    let e = &mut *run.engine;
+    if run.edit_cage.is_none() {
+        run.edit_cage = e.mesh_edit_cage(object)?.map(|cage| (object, cage));
+    }
+    let Some((_, cage)) = &mut run.edit_cage else { return Ok(None); };
+    let Some(face) = cage.face() else { return Ok(Some("CANCELLED")); };
+    let Some(kernel) = edit_kernel_with_ids(e, object, &op[5..], k, cage.mesh(),
+        [Vec::new(), Vec::new(), vec![face]], &[], &mut Vec::new())? else {
+        return Ok(Some("CANCELLED"));
+    };
+    Ok(cage.apply(&kernel).map_err(mesh_error)?.then_some("FINISHED"))
+}
+
 fn edit_kernel(
     e: &NativeEngine,
     o: Handle,
@@ -715,9 +748,14 @@ fn edit_kernel(
     state: &EditSelection,
     warnings: &mut Vec<String>,
 ) -> Rna<Option<Value>> {
-    let v: Vec<_> = state.domain_ids(0).collect();
-    let edges: Vec<_> = state.domain_ids(1).collect();
-    let f: Vec<_> = state.domain_ids(2).collect();
+    edit_kernel_with_ids(e, o, name, k, mesh,
+        [0, 1, 2].map(|d| state.domain_ids(d).collect()), &state.history, warnings)
+}
+
+fn edit_kernel_with_ids(
+    e: &NativeEngine, o: Handle, name: &str, k: &Map<String, Value>, mesh: &Mesh,
+    [v, edges, f]: [Vec<usize>; 3], history: &[[usize; 2]], warnings: &mut Vec<String>,
+) -> Rna<Option<Value>> {
     let mut domain = "faces";
     let mut op = Value::Object(k.clone());
     let kernel = match name {
@@ -794,9 +832,9 @@ fn edit_kernel(
             if matches!(kind, "FIRST" | "LAST") {
                 let filter = |pair: &&[usize; 2]| pair[0] == 0 && v.contains(&pair[1]);
                 let target = if kind == "FIRST" {
-                    state.history.iter().find(filter)
+                    history.iter().find(filter)
                 } else {
-                    state.history.iter().rev().find(filter)
+                    history.iter().rev().find(filter)
                 };
                 let Some(&[_, i]) = target else {
                     return Ok(None);
@@ -1172,7 +1210,7 @@ fn separate_object(
     e: &mut NativeEngine,
     o: Handle,
     k: &Map<String, Value>,
-    mesh: &Mesh,
+    mesh: Mesh,
     selection: &EditSelection,
 ) -> Rna<bool> {
     let kind = super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])?;
@@ -1250,8 +1288,8 @@ fn separate_object(
         ));
     }
     let mut parts = groups.into_values();
-    let [v, ed, f] = parts.next().unwrap();
-    let retained = mesh.extract_geometry(&v, &ed, &f);
+    let retained = parts.next().unwrap();
+    let history = selection.capture_history(&mesh, true);
     for [v, ed, f] in parts {
         let new = e.object_copy_linked(o)?;
         let newdata = e.copy_id(data)?;
@@ -1262,8 +1300,10 @@ fn separate_object(
         state.flags.iter_mut().for_each(|flags| flags.fill(1));
         e.mesh_write_edit_geometry(new, part, &state, false)?;
     }
+    let [v, ed, f] = retained;
+    let retained = mesh.retain_geometry(&v, &ed, &f);
     let mut state = EditSelection::from_mesh(&retained);
-    state.remap_history(mesh, &retained, selection);
+    state.remap_captured_history(&retained, history);
     e.mesh_write_edit_geometry(o, retained, &state, false)?;
     Ok(true)
 }
