@@ -119,7 +119,7 @@ pub(super) fn placement(e: &NativeEngine, a: &Map<String, Value>) -> Rna<Placeme
     let location = vector3(a, "location")?.or_else(|| Some(json!(cursor.floats::<3>("cursor.location"))));
     let rotation = vector3(a, "rotation")?.or_else(|| (align == "CURSOR").then(|| json!(cursor.floats::<3>("cursor.rotation_euler"))));
     let scale = vector3(a, "scale")?.filter(|v| v.as_array().is_some_and(|a| a.iter().any(|x| x.as_f64() != Some(0.0))));
-    Ok(Placement { location, rotation, scale, enter_editmode: flag(a, "enter_editmode", false)? })
+    Ok(Placement { location, rotation, scale, matrix: None, enter_editmode: flag(a, "enter_editmode", false)? })
 }
 
 pub(super) fn place(e: &mut NativeEngine, name: &str, data: Option<Handle>, p: &Placement) -> Rna<Handle> {
