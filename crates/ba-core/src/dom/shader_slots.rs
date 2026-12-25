@@ -825,6 +825,7 @@ fn add_socket(
 
 pub(super) struct ShaderTreeTemplate {
     blocks: Vec<ShaderTreeBlock>,
+    relocated_size: usize,
 }
 
 struct ShaderTreeBlock {
@@ -870,7 +871,9 @@ pub(super) fn write_default_shader_tree(edit: &mut Edit<'_>, material: u64) -> R
                 }
                 rows.push(ShaderTreeBlock { sdna: block.sdna, count: block.count, payload: block.payload, pointers });
             }
-            let template = std::sync::Arc::new(ShaderTreeTemplate { blocks: rows });
+            let relocated_size = rows.iter().filter(|b| !b.pointers.is_empty())
+                .map(|b| b.payload.len()).sum();
+            let template = std::sync::Arc::new(ShaderTreeTemplate { blocks: rows, relocated_size });
             *cache = Some(template.clone());
             template
         }
@@ -880,13 +883,24 @@ pub(super) fn write_default_shader_tree(edit: &mut Edit<'_>, material: u64) -> R
     for block in &template.blocks {
         keys.push(edit.add_shared_data(material, block.sdna, block.count, block.payload.clone())?);
     }
-    for (block, &key) in template.blocks.iter().zip(&keys[1..]) {
-        if !block.pointers.is_empty() {
-            let bytes = edit.bytes_mut(key)?;
-            for &(off, target) in &block.pointers {
-                write_uint(endian, &mut bytes[off..off + width], keys[target].old)?;
-            }
+    // Only blocks with pointers need private bytes. Pack those into one
+    // allocation while continuing to share the pointer-free template blocks.
+    let relocations = template.blocks.iter().zip(&keys[1..])
+        .filter(|(block, _)| !block.pointers.is_empty());
+    let mut bytes = Vec::with_capacity(template.relocated_size);
+    for (block, _) in relocations.clone() {
+        let start = bytes.len();
+        bytes.extend_from_slice(&block.payload);
+        for &(off, target) in &block.pointers {
+            write_uint(endian, &mut bytes[start + off..start + off + width], keys[target].old)?;
         }
+    }
+    let shared = ba_blend::codec::BlockPayload::from(bytes);
+    let mut start = 0;
+    for (block, &key) in relocations {
+        let end = start + block.payload.len();
+        edit.replace_shared_data(key, shared.slice(start..end).expect("packed shader block"));
+        start = end;
     }
     Ok(keys[1])
 }

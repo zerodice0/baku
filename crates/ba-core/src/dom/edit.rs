@@ -276,6 +276,12 @@ impl<'a> Edit<'a> {
         Ok(key)
     }
 
+    pub(super) fn replace_shared_data(&mut self, key: Key, payload: BlockPayload) {
+        let entry = self.shared.get_mut(&key).expect("new shared DATA block");
+        debug_assert_eq!(entry.len(), payload.len());
+        *entry = payload;
+    }
+
     pub(super) fn note_mesh_copy(&mut self, copy: u64, original: u64) {
         self.mesh_copies.push((copy, original));
     }

@@ -436,6 +436,19 @@ impl From<Vec<u8>> for BlockPayload {
     }
 }
 
+impl BlockPayload {
+    /// Share a subrange of this payload without copying the backing bytes.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Option<Self> {
+        if range.start > range.end || range.end > self.len() {
+            return None;
+        }
+        Some(Self {
+            bytes: Arc::clone(&self.bytes),
+            range: self.range.start + range.start..self.range.start + range.end,
+        })
+    }
+}
+
 impl std::ops::Deref for BlockPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -550,7 +563,7 @@ struct BlockOverlay {
     /// Added ID lookup: `id_old -> slot_idx`.
     added_ids: CowMap<u64, usize>,
     /// Added DATA slot indices per owning ID in insertion order.
-    added_data_order: CowMap<u64, Vector<usize>>,
+    added_data_order: CowMap<u64, Arc<Vec<usize>>>,
     /// DATA address to arena slot; `SCOPED_DATA` marks a collided address.
     added_data: CowMap<u64, usize>,
     scoped_added_data: CowMap<(u64, u64), usize>,
@@ -960,7 +973,7 @@ impl<'a> Blend<'a> {
                 }
             }
             if let Some(dslots) = ov.added_data_order.remove(&id_old) {
-                for dslot in dslots {
+                for &dslot in dslots.iter() {
                     if let Some(entry) = ov.added.get_mut(dslot).and_then(Option::take) {
                         ov.remove_data(id_old, entry.block.old, dslot);
                         ov.live_added_count -= 1;
@@ -1036,7 +1049,7 @@ impl<'a> Blend<'a> {
                 payload: spec.payload,
             }));
             if is_data {
-                ov.added_data_order.entry(owner_old).or_default().push_back(slot);
+                Arc::make_mut(ov.added_data_order.entry(owner_old).or_default()).push(slot);
                 if spec.old != 0 {
                     ov.insert_data(owner_old, spec.old, slot);
                 }
@@ -1389,7 +1402,7 @@ impl<'a> Blend<'a> {
                         && !ov.deleted_ids.contains(&owner)
                         && let Some(dslots) = ov.added_data_order.get(&owner)
                     {
-                        for &dslot in dslots {
+                        for &dslot in dslots.iter() {
                             if let Some(entry) = &ov.added[dslot] {
                                 push_block(entry.block, entry.block.start);
                             }
@@ -1405,7 +1418,7 @@ impl<'a> Blend<'a> {
                             };
                             push_block(id_entry.block, id_entry.block.start);
                             if let Some(dslots) = ov.added_data_order.get(&id_entry.block.old) {
-                                for &dslot in dslots {
+                                for &dslot in dslots.iter() {
                                     if let Some(d_entry) = &ov.added[dslot] {
                                         push_block(d_entry.block, d_entry.block.start);
                                     }
@@ -1761,7 +1774,7 @@ impl<'a> Blend<'a> {
             !ov.is_some_and(|ov| ov.deleted_data.contains(&(owner, b.old)))
         });
         let added = ov.into_iter().filter(move |_| live).flat_map(move |ov| {
-            ov.added_data_order.get(&owner).into_iter().flatten().filter_map(|&slot| {
+            ov.added_data_order.get(&owner).into_iter().flat_map(|slots| slots.iter()).filter_map(|&slot| {
                 ov.added.get(slot)?.as_ref().map(|entry| &entry.block)
             })
         });
