@@ -1592,14 +1592,14 @@ impl NativeEngine {
         self.copy_id_blocks(source, target, None)
     }
 
-    /// Copy an ID without the listed DATA blocks, for a caller that replaces
-    /// the data they hold before anything reads the copy.
-    pub(super) fn copy_id_without(&mut self, source: Handle, omit: &HashSet<u64>) -> Result<Handle> {
+    /// Copy an ID without the listed DATA blocks (sorted by address), for a
+    /// caller that replaces the data they hold before anything reads the copy.
+    pub(super) fn copy_id_without(&mut self, source: Handle, omit: &[u64]) -> Result<Handle> {
         self.copy_id_blocks(source, None, Some(omit))
     }
 
     fn copy_id_blocks(
-        &mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>, omit: Option<&HashSet<u64>>,
+        &mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>, omit: Option<&[u64]>,
     ) -> Result<Handle> {
         let src_val = self.value(source)?;
         if src_val.field("id.name").is_none() || source.key.old != source.key.owner {
@@ -1635,10 +1635,22 @@ impl NativeEngine {
 
             let mut remap = HashMap::from([(src_old, new_id.old)]);
             let mut cloned_data = Vec::new();
-            for (b, payload) in file.shared_owned_data(src_old) {
-                if omit.is_some_and(|omit| omit.contains(&b.old)) {
-                    continue;
-                }
+            // Blocks mostly arrive in address order, so try the next omitted one first.
+            let mut next_omitted = 0;
+            let kept = |old| {
+                let Some(omit) = omit else { return true };
+                let at = if omit.get(next_omitted) == Some(&old) {
+                    next_omitted
+                } else {
+                    match omit.binary_search(&old) {
+                        Ok(at) => at,
+                        Err(_) => return true,
+                    }
+                };
+                next_omitted = at + 1;
+                false
+            };
+            for (b, payload) in file.shared_owned_data(src_old, kept) {
                 let dk = if b.sdna == 0 && b.len.is_multiple_of(4) {
                     e.add_shared_data(new_id.old, 0, 1, payload)?
                 } else if b.sdna == 0 {

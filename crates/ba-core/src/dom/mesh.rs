@@ -867,17 +867,6 @@ impl From<Vec<u8>> for ColumnBytes {
 }
 
 impl ColumnBytes {
-    fn uniform_flag(&self, count: usize) -> bool {
-        let uniform = |chunks: &mut dyn Iterator<Item = &[u8]>| {
-            let mut values = chunks.flatten().take(count);
-            values.next().is_none_or(|flag| *flag <= 1 && values.all(|other| other == flag))
-        };
-        match self {
-            Self::Owned(bytes) => uniform(&mut std::iter::once(bytes.as_slice())),
-            Self::Shared(bytes) => uniform(&mut bytes.chunks()),
-        }
-    }
-
     fn write(self, edit: &mut Edit<'_>, owner: u64) -> Result<u64> {
         match self {
             Self::Owned(bytes) if bytes.is_empty() => Ok(0),
@@ -1281,13 +1270,13 @@ fn is_proven_render_column(attr: &OutAttr) -> bool {
         | (".edge_verts", DOMAIN_EDGE, DT_INT32_2D)
         | (".corner_vert" | ".corner_edge", DOMAIN_CORNER, DT_INT32)
         | ("material_index", DOMAIN_FACE, DT_INT32)
-        | ("sharp_face", DOMAIN_FACE, DT_BOOL)
-        | ("sharp_edge", DOMAIN_EDGE, DT_BOOL)
         | (".select_vert", DOMAIN_POINT, DT_BOOL)
         | (".select_edge", DOMAIN_EDGE, DT_BOOL)
-        | (".select_poly", DOMAIN_FACE, DT_BOOL))
-        || (attr.name == "sharp_face" && attr.data_type == DT_BOOL && attr.domain == DOMAIN_FACE
-            && attr.existing.is_none() && attr.bytes.uniform_flag(attr.count))
+        | (".select_poly", DOMAIN_FACE, DT_BOOL)
+        // Sharp flags only steer normal fans, which cannot fail on the edge
+        // columns a topology writer keeps consistent.
+        | ("sharp_face", DOMAIN_FACE, DT_BOOL)
+        | ("sharp_edge", DOMAIN_EDGE, DT_BOOL))
 }
 
 fn mesh_key(owner: u64) -> Key {
@@ -3928,7 +3917,7 @@ impl NativeEngine {
         // Shape keys are written as absolute positions and read back as
         // relative deltas. Re-read those instead of reusing unrounded deltas.
         if cage.mesh().attrs.shape_keys.is_empty() {
-            let source = self.document().shared_owned_data(target.old()).map(|(_, b)| b.len()).sum::<usize>();
+            let source = self.document().shared_owned_data(target.old(), |_| true).map(|(_, b)| b.len()).sum::<usize>();
             if cage.resident_bytes() <= source.saturating_mul(6).min(512 << 20) {
                 self.edit_cage_cache = Some(CachedEditCage {
                     mesh: target,

@@ -106,7 +106,8 @@ impl<'a> DenseColumns<'a> {
     }
 
     /// `bounded_rows` is true when every appended position is in the range the
-    /// renderer accepts without rechecking; layered meshes are always rechecked.
+    /// renderer accepts without rechecking, and every appended value lowering
+    /// checks (primary UVs, custom normals) is finite.
     #[allow(clippy::too_many_arguments)]
     fn plan_with_layers(
         self, engine: &NativeEngine, mut attrs: Vec<OutAttr>, extra: Vec<OutAttr>,
@@ -128,6 +129,13 @@ impl<'a> DenseColumns<'a> {
         if history != 0 && !plan.delete_addrs.contains(&history) {
             plan.delete_addrs.push(history);
         }
+        // Retained rows come from the validated revision; colors, weights and
+        // other data layers cannot make the render mesh invalid.
+        plan.topology_proof = Some(if bounded_rows && counts[3] - 2 * counts[2] <= i32::MAX as usize / 3 {
+            super::super::MeshTopologyProof::Local
+        } else {
+            super::super::MeshTopologyProof::Inspect
+        });
         Ok(plan)
     }
 
@@ -147,7 +155,7 @@ impl<'a> DenseColumns<'a> {
     }
 
     fn payload(&self, address: u64, len: usize) -> Option<BlockPayload> {
-        let block = self.mesh.block(address)?;
+        let block = self.mesh.local_block_meta(address)?;
         if block.sdna != 0 || block.count != 1 { return None; }
         let raw = self.doc.shared_local_payload(self.mesh.old(), address)?;
         (raw.len() == len.next_multiple_of(4)).then(|| raw.slice(0..len)).flatten()
@@ -175,7 +183,7 @@ impl<'a> DenseColumns<'a> {
         let mut seen = HashSet::new();
         let delete_addrs = self.inspect.attrs.iter().flat_map(OldAttr::refs).chain([
             self.inspect.array_old, self.mesh.ptr("poly_offset_indices"), self.mesh.ptr("mselect"),
-        ]).filter(|&old| old != 0 && self.mesh.block(old).is_some() && seen.insert(old)).collect();
+        ]).filter(|&old| old != 0 && self.mesh.has_local_block(old) && seen.insert(old)).collect();
         let proof = if bounded_rows && counts[3] - 2 * counts[2] <= i32::MAX as usize / 3
             && attrs.iter().all(is_proven_render_column)
         {
@@ -489,7 +497,11 @@ impl Region {
         let copies = self.local.attrs.vertex_weights.get(original..).unwrap_or_default().iter()
             .map(|tag| self.global_vertices[tag[0].0 as usize] as usize).collect();
         let bounded_rows = self.local.positions[original..].iter().all(|p| p.to_array()
-            .into_iter().all(crate::blend_bridge::safe_local_position));
+            .into_iter().all(crate::blend_bridge::safe_local_position))
+            && self.local.faces.iter().all(|f| f.corners.iter().all(|c| c.uv.is_finite()))
+            && self.local.attrs.corner_attrs.iter().filter(|a| a.name == "custom_normal")
+                .flat_map(|a| a.values.iter().flatten())
+                .all(|v| !matches!(v, crate::bmesh::attrs::AttrElem::Float3(n) if !n.iter().all(|c| c.is_finite())));
         let (uv, mut extra) = layers.region_columns(&self, &add_edges, counts);
         extra.append(&mut selected);
         // The cage writes each domain's layers before its selection flags.
@@ -516,9 +528,12 @@ impl NativeEngine {
         if op["blender_side_uv"] == true { return Ok(None); }
         let (plan, state, copies) = region.apply(self, source, input, layers, face, &op)?;
         self.transaction(|e| {
+            let basis = e.topology_rewrite_basis();
+            let proof = plan.topology_proof;
             e.apply_plan(plan)?;
             if !copies.is_empty() { e.splice_mesh_weights(target, &[], &copies)?; }
             if state.active_face.is_some() || !state.history.is_empty() { e.mesh_write_history(target, &state)?; }
+            if let Some(proof) = proof { e.finish_topology_rewrite(basis, target, proof); }
             Ok(Some(true))
         })
     }

@@ -2074,7 +2074,8 @@ impl TopologyBasis {
 /// features in the scene. Unknown consumers retain command-boundary validation
 /// through the full bridge.
 pub(crate) fn topology_dependencies(
-    blend: &Blend<'_>, mesh: ba_blend::Value<'_>, typed: bool, cages: &mut Vec<u64>,
+    blend: &Blend<'_>, referrers: &ba_blend::codec::IdReferrers<'_, '_>, mesh: ba_blend::Value<'_>,
+    typed: bool, cages: &mut Vec<u64>,
 ) -> bool {
     let old = mesh.old();
     let schema = |block: ba_blend::codec::PointerBlock| {
@@ -2083,7 +2084,7 @@ pub(crate) fn topology_dependencies(
     let driver_target = |ty| matches!(ty, "DriverVar" | "DriverTarget" | "FCurve");
     let mut users = blend.object_data_users(old);
     let direct = users.len();
-    for block in blend.pointer_blocks(old) {
+    for block in referrers.of(old) {
         if block.owner == old || (block.meta.code == *b"OB\0\0" && users[..direct].contains(&block.owner))
             || (block.owner == mesh.ptr("key") && schema(block) == Some("Key"))
         {
@@ -2115,11 +2116,14 @@ pub(crate) fn topology_dependencies(
         {
             return false;
         }
-        let active = decoded.modifiers.iter().any(|modifier| eval::modifier_visible(blend, modifier));
+        // An armature only moves vertices; bounded inputs under an already
+        // validated pose stay finite, so it needs no cage of its own.
+        let active = decoded.modifiers.iter().any(|modifier| modifier.kind != "ARMATURE"
+            && eval::modifier_visible(blend, modifier));
         if !is_direct || !typed || active || mesh.ptr("key") != 0 || mesh.ptr("adt") != 0 || raw.ptr("adt") != 0 {
             cages.push(object);
         }
-        for block in blend.pointer_blocks(object) {
+        for block in referrers.of(object) {
             if block.owner == object {
                 continue;
             }
@@ -2151,7 +2155,7 @@ pub(crate) fn topology_dependencies(
             if !seen_collections.insert(collection) {
                 continue;
             }
-            for block in blend.pointer_blocks(collection) {
+            for block in referrers.of(collection) {
                 if block.owner == collection {
                     continue;
                 }
@@ -3246,9 +3250,10 @@ fn isolated_modifier_apply(blend: &Blend<'_>, object: &Object) -> bool {
     let ty = |block: ba_blend::codec::PointerBlock| {
         blend.dna().structure(block.meta.sdna).map(|s| s.name.as_str())
     };
-    blend.pointer_blocks(old).all(|block| {
+    let referrers = blend.id_referrers();
+    referrers.of(old).into_iter().all(|block| {
         block.owner == old || matches!(ty(block), Some("Base" | "CollectionObject"))
-    }) && blend.pointer_blocks(object.data).all(|block| {
+    }) && referrers.of(object.data).into_iter().all(|block| {
         block.owner == object.data || block.owner == old && block.meta.code == *b"OB\0\0"
     })
 }

@@ -611,7 +611,7 @@ impl NativeEngine {
         blend.get(old).is_some_and(|object| {
             object.ptr("modifiers.first") == 0 && object.ptr("constraints.first") == 0
                 && object.ptr("particlesystem.first") == 0 && object.ptr("adt") == 0
-        }) && blend.pointer_blocks(old).all(|block| {
+        }) && blend.id_referrers().of(old).into_iter().all(|block| {
             block.owner == old || blend.dna().structure(block.meta.sdna)
                 .is_some_and(|structure| matches!(structure.name.as_str(), "Base" | "CollectionObject"))
         })
@@ -2207,6 +2207,8 @@ impl NativeEngine {
             .unwrap_or(MeshTopologyProof::Inspect)
     }
 
+    /// Restore the proofs that later non-topology writes of the same operation
+    /// (weights, selection) dropped, adding what was proved about `mesh`.
     fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle, proof: MeshTopologyProof) {
         if let Some(mut basis) = basis {
             basis.record(mesh.old(), proof);
@@ -2229,15 +2231,19 @@ impl NativeEngine {
                 .or_else(|| cache.topology_basis(&self.doc.file, &self.doc.path, edits.base).map(Some));
             let Some(basis) = basis else { return false };
             let mut evaluate = Vec::new();
+            let referrers = file.id_referrers();
             for (&old, &proof) in &edits.meshes {
                 let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
+                // The basis revision validated the retained rows; positions
+                // only need to stay in the range lowering never rechecks.
                 let typed = matches!(proof, MeshTopologyProof::Typed)
                     || (proof == MeshTopologyProof::Local && (edits.plain_base
-                        || basis.as_ref().is_some_and(|b| b.bounded_positions(old))));
+                        || basis.as_ref().is_some_and(|b| b.bounded_positions(old))
+                        || bulk::all_positions_bounded(mesh)));
                 if edits.plain_base && typed && mesh.ptr("key") == 0 {
                     continue;
                 }
-                if !crate::blend_bridge::topology_dependencies(file, mesh, typed, &mut evaluate) {
+                if !crate::blend_bridge::topology_dependencies(file, &referrers, mesh, typed, &mut evaluate) {
                     return false;
                 }
             }

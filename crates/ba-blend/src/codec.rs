@@ -5,7 +5,7 @@ use im::{OrdMap, Vector};
 use rustc_hash::FxBuildHasher;
 
 mod references;
-pub use references::PointerBlock;
+pub use references::{IdReferrers, PointerBlock};
 use references::References;
 use std::{
     borrow::Cow,
@@ -917,6 +917,13 @@ struct MaterializedLayout {
     raw_to_real: HashMap<usize, usize>,
 }
 
+/// Serialized block order of a structurally edited file, without the lookup
+/// maps a full materialization also builds.
+struct SerializedOrder {
+    blocks: Vec<Block>,
+    raw_starts: Vec<usize>,
+}
+
 pub struct Blend<'a> {
     header: Header,
     bytes: BlendBytes<'a>,
@@ -930,6 +937,7 @@ pub struct Blend<'a> {
     mesh_origins: CowMap<u64, (u64, u64)>,
     default_materials: CowSet<u64>,
     materialized_layout: OnceLock<Arc<MaterializedLayout>>,
+    serialized_order: OnceLock<Arc<SerializedOrder>>,
     materialized_bytes: OnceLock<Vec<u8>>,
     layout: Arc<BlockLayout>,
     dna: Arc<Dna>,
@@ -969,6 +977,7 @@ impl<'a> Blend<'a> {
             mesh_origins: self.mesh_origins.clone(),
             default_materials: self.default_materials.clone(),
             materialized_layout: self.materialized_layout.clone(),
+            serialized_order: self.serialized_order.clone(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::clone(&self.layout),
             dna: Arc::clone(&self.dna),
@@ -1011,6 +1020,7 @@ impl<'a> Blend<'a> {
             mesh_origins: CowMap::default(),
             default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
+            serialized_order: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout,
             dna: Arc::clone(&self.dna),
@@ -1448,6 +1458,7 @@ impl<'a> Blend<'a> {
 
         if has_structural {
             self.materialized_layout = OnceLock::new();
+            self.serialized_order = OnceLock::new();
         }
         self.materialized_bytes = OnceLock::new();
         let inserted = added.into_iter().filter_map(|old| Some((old, id_identity(self, old)?))).collect::<Vec<_>>();
@@ -1597,6 +1608,7 @@ impl<'a> Blend<'a> {
             mesh_origins: CowMap::default(),
             default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
+            serialized_order: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
                 blocks,
@@ -1732,6 +1744,7 @@ impl<'a> Blend<'a> {
             mesh_origins: CowMap::default(),
             default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
+            serialized_order: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
                 blocks,
@@ -1886,55 +1899,10 @@ impl<'a> Blend<'a> {
                 raw_to_real.insert(raw_start, start);
             };
 
-            let mut owner = 0u64;
-            let mut owner_tracked = false;
-            let mut ids_emitted = false;
-
-            for b in &self.layout.blocks {
-                if b.code != *b"DATA" {
-                    if owner_tracked
-                        && !ov.deleted_ids.contains(&owner)
-                        && let Some(dslots) = ov.added_data_order.get(&owner)
-                    {
-                        for &dslot in dslots.iter() {
-                            if let Some(entry) = &ov.added[dslot] {
-                                push_block(entry.block, entry.block.start);
-                            }
-                        }
-                    }
-                    owner = b.old;
-                    owner_tracked = is_tracked_id(b.code, b.old);
-                    if !ids_emitted && matches!(&b.code, b"DNA1" | b"ENDB") {
-                        ids_emitted = true;
-                        for &slot in &ov.added_id_order {
-                            let Some(id_entry) = &ov.added[slot] else {
-                                continue;
-                            };
-                            push_block(id_entry.block, id_entry.block.start);
-                            if let Some(dslots) = ov.added_data_order.get(&id_entry.block.old) {
-                                for &dslot in dslots.iter() {
-                                    if let Some(d_entry) = &ov.added[dslot] {
-                                        push_block(d_entry.block, d_entry.block.start);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if is_tracked_id(b.code, b.old) {
-                    if b.code == *b"DATA" {
-                        if owner_tracked
-                            && (ov.deleted_ids.contains(&owner)
-                                || ov.deleted_data.contains(&(owner, b.old)))
-                        {
-                            continue;
-                        }
-                    } else if ov.deleted_ids.contains(&b.old) {
-                        continue;
-                    }
-                }
-                push_block(*b, b.start);
-            }
+            let Ok(()) = self.for_each_live_block::<std::convert::Infallible>(ov, |block, raw_start| {
+                push_block(block, raw_start);
+                Ok(())
+            });
 
             let mut scoped = HashMap::new();
             if has_duplicate_data {
@@ -1963,6 +1931,63 @@ impl<'a> Blend<'a> {
         })
     }
 
+    /// Visit a structurally edited file's blocks in serialized order, each with
+    /// the start that locates its payload.
+    fn for_each_live_block<E>(
+        &self, ov: &BlockOverlay, mut visit: impl FnMut(Block, usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut owner = 0u64;
+        let mut owner_tracked = false;
+        let mut ids_emitted = false;
+
+        for b in &self.layout.blocks {
+            if b.code != *b"DATA" {
+                if owner_tracked
+                    && !ov.deleted_ids.contains(&owner)
+                    && let Some(dslots) = ov.added_data_order.get(&owner)
+                {
+                    for &dslot in dslots.iter() {
+                        if let Some(entry) = &ov.added[dslot] {
+                            visit(entry.block, entry.block.start)?;
+                        }
+                    }
+                }
+                owner = b.old;
+                owner_tracked = is_tracked_id(b.code, b.old);
+                if !ids_emitted && matches!(&b.code, b"DNA1" | b"ENDB") {
+                    ids_emitted = true;
+                    for &slot in &ov.added_id_order {
+                        let Some(id_entry) = &ov.added[slot] else {
+                            continue;
+                        };
+                        visit(id_entry.block, id_entry.block.start)?;
+                        if let Some(dslots) = ov.added_data_order.get(&id_entry.block.old) {
+                            for &dslot in dslots.iter() {
+                                if let Some(d_entry) = &ov.added[dslot] {
+                                    visit(d_entry.block, d_entry.block.start)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_tracked_id(b.code, b.old) {
+                if b.code == *b"DATA" {
+                    if owner_tracked
+                        && (ov.deleted_ids.contains(&owner)
+                            || ov.deleted_data.contains(&(owner, b.old)))
+                    {
+                        continue;
+                    }
+                } else if ov.deleted_ids.contains(&b.old) {
+                    continue;
+                }
+            }
+            visit(*b, b.start)?;
+        }
+        Ok(())
+    }
+
     fn flatten_in_place(&mut self) {
         let Some(ov) = self.overlay.as_ref() else {
             return;
@@ -1980,6 +2005,7 @@ impl<'a> Blend<'a> {
             self.bytes = BlendBytes::Shared(Arc::new(bytes));
             self.layout = Arc::clone(&ml.layout);
             self.overlay = None;
+            self.serialized_order = OnceLock::new();
             self.ids = Arc::default();
             self.references = OnceLock::new();
             return;
@@ -1994,6 +2020,7 @@ impl<'a> Blend<'a> {
             }
         }
         self.materialized_layout = OnceLock::new();
+        self.serialized_order = OnceLock::new();
         self.materialized_bytes = OnceLock::new();
     }
 
@@ -2046,9 +2073,33 @@ impl<'a> Blend<'a> {
     }
     pub fn blocks(&self) -> &[Block] {
         if self.is_structural() {
-            return &self.materialize_layout().layout.blocks;
+            return self.serialized_order().0;
         }
         &self.layout.blocks
+    }
+
+    /// `blocks` and their raw starts for a structurally edited file.
+    fn serialized_order(&self) -> (&[Block], &[usize]) {
+        if let Some(ml) = self.materialized_layout.get() {
+            return (&ml.layout.blocks, &ml.raw_starts);
+        }
+        let order = self.serialized_order.get_or_init(|| {
+            let ov = self.overlay.as_deref().expect("structural overlay");
+            let head_size = self.header.block_size();
+            let cap = self.layout.blocks.len() + ov.live_added_count;
+            let mut blocks = Vec::with_capacity(cap);
+            let mut raw_starts = Vec::with_capacity(cap);
+            let mut cursor = self.header.len_bytes();
+            let Ok(()) = self.for_each_live_block::<std::convert::Infallible>(ov, |block, raw_start| {
+                let start = cursor + head_size;
+                cursor = start + block.len;
+                blocks.push(Block { start, ..block });
+                raw_starts.push(raw_start);
+                Ok(())
+            });
+            Arc::new(SerializedOrder { blocks, raw_starts })
+        });
+        (&order.blocks, &order.raw_starts)
     }
 
     pub(crate) fn real_start(&self, raw_start: usize) -> usize {
@@ -2066,13 +2117,9 @@ impl<'a> Blend<'a> {
         if !self.is_structural() {
             return Some(real_start);
         }
-        let ml = self.materialize_layout();
-        let idx = ml
-            .layout
-            .blocks
-            .binary_search_by_key(&real_start, |b| b.start)
-            .ok()?;
-        Some(ml.raw_starts[idx])
+        let (blocks, raw_starts) = self.serialized_order();
+        let idx = blocks.binary_search_by_key(&real_start, |b| b.start).ok()?;
+        Some(raw_starts[idx])
     }
 
     pub(crate) fn global_raw(&self, old: u64) -> Option<&Block> {
@@ -2411,8 +2458,8 @@ impl<'a> Blend<'a> {
 
     pub(crate) fn shared_payload_at(&self, index: usize) -> Option<BlockPayload> {
         let (start, len) = if self.is_structural() {
-            let layout = self.materialize_layout();
-            (*layout.raw_starts.get(index)?, layout.layout.blocks.get(index)?.len)
+            let (blocks, raw_starts) = self.serialized_order();
+            (*raw_starts.get(index)?, blocks.get(index)?.len)
         } else {
             let block = self.layout.blocks.get(index)?;
             (block.start, block.len)
@@ -2438,8 +2485,12 @@ impl<'a> Blend<'a> {
     }
 
     /// Owned blocks and the original shared backing for byte-preserving copies.
-    pub fn shared_owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, BlockPayload)> + '_ {
+    /// Blocks whose address `keep` rejects are skipped without sharing them.
+    pub fn shared_owned_data<'s>(
+        &'s self, owner: u64, mut keep: impl FnMut(u64) -> bool + 's,
+    ) -> impl Iterator<Item = (BlockMeta, BlockPayload)> + 's {
         self.owned_data_blocks(owner)
+            .filter(move |block| keep(block.old))
             .map(|block| (BlockMeta::from(block), self.shared_raw_payload(block.start, block.len)))
     }
 
@@ -2466,10 +2517,9 @@ impl<'a> Blend<'a> {
     /// resolving its serialized offset back to an overlay slot.
     pub fn block_payload_at(&self, index: usize) -> Option<&[u8]> {
         if self.is_structural() {
-            let layout = self.materialize_layout();
-            let block = layout.layout.blocks.get(index)?;
-            let raw_start = layout.raw_starts[index];
-            return Some(self.payload_by_raw_start(raw_start, block.len));
+            let (blocks, raw_starts) = self.serialized_order();
+            let block = blocks.get(index)?;
+            return Some(self.payload_by_raw_start(raw_starts[index], block.len));
         }
         Some(self.payload_raw(self.layout.blocks.get(index)?))
     }
@@ -2846,9 +2896,13 @@ impl<'a> Blend<'a> {
         &self.bytes.as_slice()[..self.header.len_bytes()]
     }
 
+    fn raw_start_at(&self, i: usize, block: &Block) -> usize {
+        if self.is_structural() { self.serialized_order().1[i] } else { block.start }
+    }
+
     pub(crate) fn serialized_block_header(&self, i: usize) -> Result<SerializedChunk<'_>> {
         let block = &self.blocks()[i];
-        let raw_start = self.materialized_layout.get().map_or(block.start, |layout| layout.raw_starts[i]);
+        let raw_start = self.raw_start_at(i, block);
         if raw_start & OVERLAY_START_BIT != 0 {
             Ok(SerializedChunk::Header(block.encoded(self.header)?))
         } else {
@@ -2864,7 +2918,7 @@ impl<'a> Blend<'a> {
         for i in range {
             let block = &self.blocks()[i];
             chunks.push(self.serialized_block_header(i)?);
-            let raw_start = self.materialized_layout.get().map_or(block.start, |layout| layout.raw_starts[i]);
+            let raw_start = self.raw_start_at(i, block);
             if let Some(overlay) = self.overlay.as_ref() {
                 let payload = if raw_start & OVERLAY_START_BIT != 0 {
                     overlay.added[raw_start & !OVERLAY_START_BIT].as_ref().map(|entry| &entry.payload)
@@ -2913,23 +2967,22 @@ impl<'a> Blend<'a> {
         }
         let h = self.header;
         let head_size = h.block_size();
-        let ml = self.materialize_layout();
         let mut run = 0..h.len_bytes();
-        for (block, &raw_start) in ml.layout.blocks.iter().zip(&ml.raw_starts) {
+        self.for_each_live_block(ov, |block, raw_start| {
             if raw_start & OVERLAY_START_BIT != 0 {
                 emit(bytes(&raw[run.clone()]))?;
                 run = 0..0;
                 let slot = raw_start & !OVERLAY_START_BIT;
-                let entry = ov.added[slot].as_ref().expect("materialized overlay slot is live");
+                let entry = ov.added[slot].as_ref().expect("live overlay slot");
                 emit(SerializedChunk::Header(block.encoded(h)?))?;
                 for chunk in entry.payload.chunks() {
                     emit(bytes(chunk))?;
                 }
-                continue;
+                return Ok(());
             }
             let old_head = raw_start - head_size;
             if run.end != old_head {
-                emit(bytes(&raw[run]))?;
+                emit(bytes(&raw[run.clone()]))?;
                 run = old_head..old_head;
             }
             if let Some(data) = ov.base_overrides.get(&raw_start) {
@@ -2941,7 +2994,8 @@ impl<'a> Blend<'a> {
             } else {
                 run.end = raw_start + block.len;
             }
-        }
+            Ok::<_, Error>(())
+        })?;
         emit(bytes(&raw[run]))
     }
     pub(crate) fn materialize_mut(&mut self) -> &mut [u8] {

@@ -1697,6 +1697,10 @@ pub(super) fn validated_position_rows(mesh: Value<'_>, rows: std::ops::Range<usi
         }))
 }
 
+pub(super) fn all_positions_bounded(mesh: Value<'_>) -> bool {
+    position_payload(mesh).is_some_and(|column| validated_position_rows(mesh, 0..column.len() / 12))
+}
+
 type PositionBounds = ([f32; 3], [f32; 3]);
 
 /// Keep the most recently used position column, not an entire old document.
@@ -4942,21 +4946,24 @@ impl NativeEngine {
         }).collect()
     }
 
-    /// Every block of a mesh's deform layer: the record array and its weights.
-    pub(super) fn mesh_weight_blocks(&self, mesh: Handle) -> Result<HashSet<u64>> {
+    /// Every block of a mesh's deform layer, the record array and its weights,
+    /// sorted by address.
+    pub(super) fn mesh_weight_blocks(&self, mesh: Handle) -> Result<Vec<u64>> {
         let value = self.value(mesh)?;
         let Some((layer, records)) = deform_payload(value)? else {
-            return Ok(HashSet::new());
+            return Ok(Vec::new());
         };
         let layout = DeformLayout::new(value.file())?;
-        let mut blocks = HashSet::with_capacity(records.len() / layout.vert_size + 1);
-        blocks.insert(layer.data_old);
+        let mut blocks = Vec::with_capacity(records.len() / layout.vert_size + 1);
+        blocks.push(layer.data_old);
         for chunk in records.chunks_exact(layout.vert_size) {
             let old = draw_ptr(layout.endian, layout.pointer, chunk, layout.dw)?;
             if old != 0 {
-                blocks.insert(old);
+                blocks.push(old);
             }
         }
+        // Weight rows are usually allocated in vertex order already.
+        blocks.sort_unstable();
         Ok(blocks)
     }
 

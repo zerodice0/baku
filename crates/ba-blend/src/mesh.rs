@@ -952,7 +952,7 @@ fn find_deform_verts<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Option
         return Err(Error::Invalid("missing custom data layers"));
     }
     let block = custom
-        .block(ptr)
+        .local_block_meta(ptr)
         .ok_or(Error::Invalid("missing custom data layers"))?;
     if block.sdna != 0 {
         if count > block.count {
@@ -965,8 +965,7 @@ fn find_deform_verts<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Option
                     return Ok(Some(&[]));
                 }
                 let data = custom
-                    .block(data_ptr)
-                    .map(|b| blend.payload(b))
+                    .local_payload(data_ptr)
                     .ok_or(Error::Invalid("missing custom data layer data"))?;
                 return Ok(Some(data));
             }
@@ -977,7 +976,7 @@ fn find_deform_verts<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Option
     let need = count
         .checked_mul(stride)
         .ok_or(Error::Invalid("custom data layers too large"))?;
-    let bytes = blend.payload(block);
+    let bytes = custom.local_payload(ptr).ok_or(Error::Invalid("missing custom data layers"))?;
     if bytes.len() < need {
         return Err(Error::Invalid("truncated custom data layers"));
     }
@@ -989,8 +988,7 @@ fn find_deform_verts<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Option
                 return Ok(Some(&[]));
             }
             let data = custom
-                .block(data_ptr)
-                .map(|b| blend.payload(b))
+                .local_payload(data_ptr)
                 .ok_or(Error::Invalid("missing custom data layer data"))?;
             return Ok(Some(data));
         }
@@ -1060,8 +1058,7 @@ fn extract_weights(
             return Err(Error::Invalid("missing vertex weights"));
         }
         let dw_bytes = id
-            .block(dw_ptr)
-            .map(|b| blend.payload(b))
+            .local_payload(dw_ptr)
             .ok_or(Error::Invalid("missing vertex weights"))?;
         let need = totweight
             .checked_mul(8)
