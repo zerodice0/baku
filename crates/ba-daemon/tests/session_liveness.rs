@@ -177,6 +177,42 @@ fn a_removed_runtime_folder_ends_its_daemon_and_the_next_start_runs_one() {
     assert!(manager.stop(&session).unwrap());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn moving_the_runtime_ancestor_ends_the_old_daemon() {
+    let tmp = Tmp::new("move");
+    let manager = manager(&tmp.0);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-move");
+    manager.ensure_running(&session).expect("daemon");
+    let pid = daemon_pid(&manager, &session);
+    let moved = tmp.0.join("moved");
+    std::fs::rename(&manager.runtime_root, &moved).unwrap();
+
+    wait_for("the daemon exits", Duration::from_secs(10), || process_gone(pid));
+    assert!(moved.join("sessions").is_dir(), "daemon touched the old runtime");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_config_wakes_an_idle_session() {
+    let tmp = Tmp::new("config");
+    let manager = manager(&tmp.0);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-config");
+    let client = manager.ensure_running(&session).expect("daemon");
+    let config = || client.call("config.get", json!({})).expect("config.get");
+    assert_ne!(config()["config"]["log_level"], "debug");
+
+    let replacement = tmp.0.join("next.json");
+    std::fs::write(&replacement, br#"{"gpu":false,"log_level":"debug"}"#).unwrap();
+    std::fs::rename(replacement, tmp.0.join("config.json")).unwrap();
+
+    wait_for("the idle daemon reloads its config", Duration::from_secs(5), || {
+        config()["config"]["log_level"] == "debug"
+    });
+}
+
 #[test]
 fn stop_waits_for_a_busy_daemon_without_signalling_it() {
     let tmp = Tmp::new("busy");

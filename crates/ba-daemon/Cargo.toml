@@ -65,5 +65,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "fs", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["net"] }
