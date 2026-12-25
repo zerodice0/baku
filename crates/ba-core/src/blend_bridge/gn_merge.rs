@@ -445,21 +445,26 @@ pub(super) fn merge_by_distance_all(
     selection: &[bool],
     distance: f32,
 ) -> Result<Option<Geo>> {
-    let nverts = geo.positions.len();
-    ensure!(selection.len() == nverts, "merge selection size");
-    let selected: Vec<usize> = selection
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &s)| s.then_some(i))
-        .collect();
-    if selected.is_empty() {
+    let Some(targets) = distance_targets(&geo.positions, selection, distance)? else {
         return Ok(None);
-    }
+    };
+    weld_targets(geo, targets)
+}
+
+fn distance_targets(
+    positions: &[[f32; 3]],
+    selection: &[bool],
+    distance: f32,
+) -> Result<Option<Vec<i32>>> {
+    let nverts = positions.len();
+    ensure!(selection.len() == nverts, "merge selection size");
+    let selected = || selection.iter().enumerate().filter_map(|(i, &s)| s.then_some(i));
     if distance.is_nan() {
         return Ok(None);
     }
     let radius_sq = distance * distance;
     let mut vert_target = vec![-1i32; nverts];
+    let mut merged = false;
     let within = |a: [f32; 3], b: [f32; 3]| -> bool {
         let dx = a[0] - b[0];
         let dy = a[1] - b[1];
@@ -471,24 +476,12 @@ pub(super) fn merge_by_distance_all(
             let norm = |v: f32| (if v == 0.0 { 0.0f32 } else { v }).to_bits();
             (norm(p[0]), norm(p[1]), norm(p[2]))
         };
-        let mut buckets: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::new();
-        for &j in &selected {
-            buckets.entry(key(geo.positions[j])).or_default().push(j);
-        }
-        for &i in &selected {
-            if vert_target[i] != -1 && vert_target[i] != i as i32 {
-                continue;
-            }
-            let mut found = false;
-            let p = geo.positions[i];
-            for &j in &buckets[&key(p)] {
-                if j != i && vert_target[j] == -1 {
-                    vert_target[j] = i as i32;
-                    found = true;
-                }
-            }
-            if found {
-                vert_target[i] = i as i32;
+        let mut buckets = rustc_hash::FxHashMap::default();
+        for i in selected() {
+            let first = *buckets.entry(key(positions[i])).or_insert(i);
+            if i != first {
+                vert_target[i] = first as i32;
+                merged = true;
             }
         }
     } else {
@@ -503,58 +496,60 @@ pub(super) fn merge_by_distance_all(
             };
             (f(p[0]), f(p[1]), f(p[2]))
         };
-        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
-        for &j in &selected {
-            grid.entry(cell_of(geo.positions[j])).or_default().push(j);
+        // Each bucket is a chain of vertex IDs in a single dense allocation.
+        // A representative always claims *all* still-unmapped neighbors, so
+        // iteration order within an individual bucket does not affect targets.
+        let mut grid = rustc_hash::FxHashMap::with_capacity_and_hasher(nverts, Default::default());
+        let mut next = vec![usize::MAX; nverts];
+        for j in selected() {
+            if let Some(prev) = grid.insert(cell_of(positions[j]), j) {
+                next[j] = prev;
+            }
         }
-        for &i in &selected {
+        for i in selected() {
             if vert_target[i] != -1 && vert_target[i] != i as i32 {
                 continue;
             }
-            let p = geo.positions[i];
+            let p = positions[i];
             let (cx, cy, cz) = cell_of(p);
             let mut found = false;
-            let cells: Vec<(i64, i64, i64)> = if cell.is_infinite() {
-                vec![(cx, cy, cz)]
+            let mut visit = |c| {
+                let Some(&head) = grid.get(&c) else { return };
+                let mut j = head;
+                while j != usize::MAX {
+                    if j != i && vert_target[j] == -1 && within(p, positions[j]) {
+                        vert_target[j] = i as i32;
+                        found = true;
+                    }
+                    j = next[j];
+                }
+            };
+            if cell.is_infinite() {
+                visit((cx, cy, cz));
             } else {
-                let mut cells = Vec::with_capacity(27);
                 for dx in -1..=1i64 {
                     for dy in -1..=1i64 {
                         for dz in -1..=1i64 {
-                            cells.push((
-                                cx.saturating_add(dx),
-                                cy.saturating_add(dy),
-                                cz.saturating_add(dz),
-                            ));
-                        }
-                    }
-                }
-                cells
-            };
-            for c in cells {
-                if let Some(list) = grid.get(&c) {
-                    for &j in list {
-                        if j == i || vert_target[j] != -1 {
-                            continue;
-                        }
-                        if within(p, geo.positions[j]) {
-                            vert_target[j] = i as i32;
-                            found = true;
+                            visit((cx.saturating_add(dx), cy.saturating_add(dy), cz.saturating_add(dz)));
                         }
                     }
                 }
             }
             if found {
                 vert_target[i] = i as i32;
+                merged = true;
             }
         }
+    }
+    if !merged {
+        return Ok(None);
     }
     for (v, target) in vert_target.iter_mut().enumerate() {
         if *target == -1 {
             *target = v as i32;
         }
     }
-    weld_targets(geo, vert_target)
+    Ok(Some(vert_target))
 }
 
 fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {

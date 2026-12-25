@@ -195,12 +195,15 @@ fn no_copy() -> CommandError {
 /// keeps such an object as its base mesh, without its modifiers.
 fn any_disabled(engine: &NativeEngine, names: &[String]) -> bool {
     let file = engine.document();
-    names.iter().any(|name| {
-        author::object_handle(engine, name)
-            .ok()
-            .and_then(|object| file.object(object.old()))
-            .is_some_and(|object| object.hide_viewport && object.hide_render)
-    })
+    let hidden = |old| file.object(old).is_some_and(|object| object.hide_viewport && object.hide_render);
+    match names {
+        [] => false,
+        [name] => author::object_handle(engine, name).is_ok_and(|object| hidden(object.old())),
+        _ => {
+            let objects = capture::named_objects(engine);
+            names.iter().any(|name| objects.get(name.as_str()).is_some_and(|&old| hidden(old)))
+        }
+    }
 }
 
 /// Runs `read` at each of `frames`, or on the scene as it stands when there are none, with

@@ -1,18 +1,32 @@
 //! STL, binary and ASCII. Triangles in the file's own Z-up frame; a facet's
 //! stored normal becomes the normal of its three corners.
 use super::model::{Mesh, Model};
-use glam::Vec3;
-use std::collections::HashMap;
+use glam::{DMat3, Vec3};
+use std::{borrow::Cow, collections::HashMap, io::{self, Write}};
+
+#[derive(Default)]
+struct Triangulation {
+    points: Vec<(f64, f64)>,
+    indices: Vec<usize>,
+    output: Vec<[u32; 3]>,
+}
 
 /// Ear-clipping triangulation for a polygon ring in 3D (handles concave n-gons
 /// without producing inverted/overlapping fan triangles).
-fn triangulate_ring(ring: &[u32], positions: &[[f32; 3]]) -> Vec<[u32; 3]> {
+fn triangulate_ring<'a>(
+    ring: &[u32],
+    positions: &[[f32; 3]],
+    scratch: &'a mut Triangulation,
+) -> &'a [[u32; 3]] {
+    let Triangulation { points: pts, indices: idx, output: out } = scratch;
+    out.clear();
     let n = ring.len();
     if n < 3 {
-        return Vec::new();
+        return out;
     }
     if n == 3 {
-        return vec![[ring[0], ring[1], ring[2]]];
+        out.push([ring[0], ring[1], ring[2]]);
+        return out;
     }
     // Newell normal for projection plane.
     let mut normal = Vec3::ZERO;
@@ -43,7 +57,8 @@ fn triangulate_ring(ring: &[u32], positions: &[[f32; 3]]) -> Vec<[u32; 3]> {
             (f64::from(p[1]), f64::from(p[0]))
         }
     };
-    let pts: Vec<(f64, f64)> = ring.iter().map(|&v| project(positions[v as usize])).collect();
+    pts.clear();
+    pts.extend(ring.iter().map(|&v| project(positions[v as usize])));
     let cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
         (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
     };
@@ -53,8 +68,8 @@ fn triangulate_ring(ring: &[u32], positions: &[[f32; 3]]) -> Vec<[u32; 3]> {
         let c3 = cross(c, a, p);
         c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
     };
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut out = Vec::with_capacity(n - 2);
+    idx.clear();
+    idx.extend(0..n);
     let mut guard = 0usize;
     while idx.len() > 3 && guard < idx.len() * idx.len() + 4 {
         guard += 1;
@@ -92,67 +107,76 @@ fn triangulate_ring(ring: &[u32], positions: &[[f32; 3]]) -> Vec<[u32; 3]> {
     out
 }
 
-/// Binary STL of every mesh in world space. Polygons are triangulated.
-pub fn write(model: &Model) -> Result<Vec<u8>, String> {
-    let count = u32::try_from(model.triangle_count())
-        .map_err(|_| "an STL file holds at most 4294967295 triangles".to_string())?;
-    let mut out = Vec::with_capacity(84 + count as usize * 50);
-    let mut header = [0u8; 80];
-    header[..15].copy_from_slice(b"Baku binary STL");
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&count.to_le_bytes());
-    for source in &model.meshes {
-        let mut mesh = source.clone();
-        mesh.bake();
+/// STL uses only positions and face winding. Transform the position array
+/// once when necessary, without touching any other mesh attribute.
+fn facets(model: &Model, mut emit: impl FnMut([Vec3; 4]) -> io::Result<()>) -> io::Result<()> {
+    let mut scratch = Triangulation::default();
+    let mut reversed = Vec::new();
+    for mesh in &model.meshes {
+        let transform = mesh.matrix();
+        let mirrored = DMat3::from_mat4(transform.as_dmat4()).determinant() < 0.;
+        let positions: Cow<'_, [[f32; 3]]> = if mesh.transform == ba_scene_graph::IDENTITY {
+            Cow::Borrowed(&mesh.positions)
+        } else {
+            Cow::Owned(mesh.positions.iter().map(|&p| transform.transform_point3(p.into()).to_array()).collect())
+        };
         for face in mesh.faces() {
-            let ring = &mesh.corners[face];
-            for tri in triangulate_ring(ring, &mesh.positions) {
-                let [a, b, c] = tri.map(|v| Vec3::from_array(mesh.positions[v as usize]));
+            let mut ring = &mesh.corners[face];
+            if mirrored && ring.len() > 1 {
+                reversed.clear();
+                reversed.push(ring[0]);
+                reversed.extend(ring[1..].iter().rev().copied());
+                ring = &reversed;
+            }
+            for tri in triangulate_ring(ring, &positions, &mut scratch) {
+                let [a, b, c] = tri.map(|v| Vec3::from_array(positions[v as usize]));
                 let normal = (b - a).cross(c - a).normalize_or_zero();
-                for v in [normal, a, b, c] {
-                    for value in v.to_array() {
-                        out.extend_from_slice(&value.to_le_bytes());
-                    }
-                }
-                out.extend_from_slice(&[0, 0]);
+                emit([normal, a, b, c])?;
             }
         }
     }
+    Ok(())
+}
+
+pub fn write(model: &Model) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_binary_to(model, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
-/// ASCII STL of every mesh in world space. Polygons are fanned.
-pub fn write_ascii(model: &Model, solid_name: &str) -> Result<Vec<u8>, String> {
-    use std::fmt::Write as _;
-    let clean = solid_name
-        .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
-        .collect::<String>();
-    let name = if clean.trim().is_empty() {
-        "Baku".to_owned()
-    } else {
-        clean.trim().to_owned()
-    };
-    let mut out = format!("solid {name}\n");
-    for source in &model.meshes {
-        let mut mesh = source.clone();
-        mesh.bake();
-        for face in mesh.faces() {
-            let ring = &mesh.corners[face];
-            for tri in triangulate_ring(ring, &mesh.positions) {
-                let [a, b, c] = tri.map(|v| Vec3::from_array(mesh.positions[v as usize]));
-                let n = (b - a).cross(c - a).normalize_or_zero();
-                let _ = writeln!(out, "  facet normal {:e} {:e} {:e}", n.x, n.y, n.z);
-                out.push_str("    outer loop\n");
-                for v in [a, b, c] {
-                    let _ = writeln!(out, "      vertex {:e} {:e} {:e}", v.x, v.y, v.z);
-                }
-                out.push_str("    endloop\n  endfacet\n");
-            }
+/// Binary STL of every mesh in world space. Polygons are triangulated.
+pub fn write_binary_to(model: &Model, mut out: impl Write) -> io::Result<()> {
+    let count = u32::try_from(model.triangle_count()).map_err(|_| io::Error::new(
+        io::ErrorKind::InvalidInput, "an STL file holds at most 4294967295 triangles",
+    ))?;
+    let mut header = [0u8; 84];
+    header[..15].copy_from_slice(b"Baku binary STL");
+    header[80..].copy_from_slice(&count.to_le_bytes());
+    out.write_all(&header)?;
+    facets(model, |vertices| {
+        let mut wire = [0; 50];
+        for (slot, value) in wire[..48].as_chunks_mut::<4>().0.iter_mut()
+            .zip(vertices.iter().flat_map(Vec3::to_array))
+        {
+            *slot = value.to_le_bytes();
         }
-    }
-    let _ = writeln!(out, "endsolid {name}");
-    Ok(out.into_bytes())
+        out.write_all(&wire)
+    })
+}
+
+/// ASCII STL of every mesh in world space.
+pub fn write_ascii_to(model: &Model, solid_name: &str, mut out: impl Write) -> io::Result<()> {
+    let clean = solid_name.chars().map(|c| if c.is_control() { '_' } else { c }).collect::<String>();
+    let name = if clean.trim().is_empty() { "Baku" } else { clean.trim() };
+    writeln!(out, "solid {name}")?;
+    facets(model, |[n, a, b, c]| {
+        writeln!(out, "  facet normal {:e} {:e} {:e}\n    outer loop", n.x, n.y, n.z)?;
+        for v in [a, b, c] {
+            writeln!(out, "      vertex {:e} {:e} {:e}", v.x, v.y, v.z)?;
+        }
+        out.write_all(b"    endloop\n  endfacet\n")
+    })?;
+    writeln!(out, "endsolid {name}")
 }
 
 struct Soup {

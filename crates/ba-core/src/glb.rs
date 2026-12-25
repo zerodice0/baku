@@ -9,7 +9,7 @@ mod stats;
 pub use material::{MaterialNote, MaterialNotes, SamplerNote, TextureNote, TextureTransform};
 
 use anyhow::{Context, Result, ensure};
-use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
+use ba_scene_graph::{Entity, Id, Mesh, MeshArray, NULL, Scene};
 use glam::DVec3;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ pub struct MeshNote {
     pub name: Option<String>,
     pub lines: Option<LineNote>,
     /// UV layers in authored `mesh.uv_maps` order, per BSG1 triangle corner.
-    pub uv_layers: Vec<Vec<[f32; 2]>>,
+    pub uv_layers: Vec<MeshArray<[f32; 2]>>,
     /// Linear RGBA vertex color layers, per BSG1 triangle corner.
     pub colors: Vec<Vec<[f32; 4]>>,
     pub custom: Vec<CustomAttributeNote>,

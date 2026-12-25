@@ -160,8 +160,8 @@ fn save_into(
     let identity = read_identity(engine)?;
     // The semantic digest complements the supervisor's file checksums. It is of the stream
     // the scene file is written from.
-    let digest = digest_of(engine.document().as_bytes(), &identity.cameras)
-        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?;
+    let digest = digest_metadata(crate::blend_digest::digest_document(engine.document(), &identity.cameras)
+        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?);
 
     let started = Instant::now();
     let tmp = staged.tmp.as_path();
@@ -532,18 +532,21 @@ fn verify_identity(expected: &Identity, got: &Identity) -> Result<(), String> {
 /// The checkpoint's content digest: the scene hash `session.info digest=true` reports for the
 /// same camera list, and the number of hashed datablocks.
 fn digest_of(raw: &[u8], cameras: &[String]) -> Result<Value, String> {
-    let digest = crate::blend_digest::digest_blend(raw, cameras)?;
+    Ok(digest_metadata(crate::blend_digest::digest_blend(raw, cameras)?))
+}
+
+fn digest_metadata(digest: crate::blend_digest::SceneDigest) -> Value {
     let cameras: Map<String, Value> = digest
         .cameras
         .iter()
         .filter(|(_, camera)| camera.isolated)
         .map(|(name, camera)| (name.clone(), json!(format!("{:016x}", camera.local))))
         .collect();
-    Ok(json!({
+    json!({
         "scene": format!("{:016x}", digest.global),
         "cameras": cameras,
         "datablocks": digest.datablocks,
-    }))
+    })
 }
 
 /// After the load, the recorded digest must describe this copy and the camera set that came

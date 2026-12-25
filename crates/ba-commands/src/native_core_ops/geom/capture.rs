@@ -241,6 +241,61 @@ pub fn surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
     Ok(out)
 }
 
+/// Positions, triangles and shading IDs used for render visibility and lint.
+pub(crate) fn render_surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
+    let snapshot = engine.snapshot();
+    let file = engine.document();
+    let known = named_objects(engine);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entity in ba_core::scene::entities(&snapshot) {
+        let Some(name) = entity_name(&snapshot, &entity) else { continue; };
+        if engine.object_entity_id(&name).is_some_and(|direct| direct != entity.id) {
+            continue;
+        }
+        let Some(&old) = known.get(name.as_str()) else { continue; };
+        if snapshot.mesh(entity.geometry).is_none_or(|mesh| mesh.triangles == 0) { continue; }
+        let view = snapshot.mesh_view(entity.geometry)
+            .ok_or_else(|| shim(ShimError::invalid("missing evaluated mesh")))?;
+        if !seen.insert(old) { continue; }
+        let matrix_world = entity_matrix(&entity.transform, entity.visibility, entity.flags, || {
+            Authored::of(file, old)
+        });
+        let local_positions: Vec<_> = (0..view.positions.len())
+            .filter_map(|i| view.position(i)).map(v3).collect();
+        out.push(Surface {
+            name,
+            positions: local_positions.iter().map(|&p| transform_point(&matrix_world, p)).collect(),
+            local_positions,
+            matrix_world,
+            triangles: (0..view.indices.len()).filter_map(|i| view.triangle(i)).collect(),
+            normals: Vec::new(),
+            corner_normals: view.record.flags & 1 != 0,
+            uvs: view.uv.unwrap_or_default().iter().map(|row| {
+                row.as_chunks::<4>().0.first_chunk::<2>().unwrap().map(f32::from_le_bytes).map(f64::from)
+            }).collect(),
+            tri_material: view.tri_material.iter().copied().map(u32::from_le_bytes).collect(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// The same names as `surfaces`, without decoding any vertex or corner stream.
+pub fn surface_names(engine: &NativeEngine) -> HashSet<String> {
+    let snapshot = engine.snapshot();
+    let known = named_objects(engine);
+    ba_core::scene::entities(&snapshot)
+        .filter(|entity| snapshot.mesh(entity.geometry).is_some_and(|m| m.triangles != 0))
+        .filter_map(|entity| {
+            let name = entity_name(&snapshot, &entity)?;
+            (known.contains_key(name.as_str())
+                && engine.object_entity_id(&name).is_none_or(|id| id == entity.id))
+                .then_some(name)
+        })
+        .collect()
+}
+
 /// What the scene knows about one object.
 #[derive(Clone, Debug)]
 pub struct ObjectInfo {
@@ -369,7 +424,7 @@ fn name_rank(members: &Option<HashSet<u64>>, object: Value<'_>) -> (bool, bool) 
 }
 
 /// The address of the object each name stands for ([`name_rank`]).
-fn named_objects(engine: &NativeEngine) -> HashMap<&str, u64> {
+pub(crate) fn named_objects(engine: &NativeEngine) -> HashMap<&str, u64> {
     let members = scene_members(active_scene(engine));
     let mut best: HashMap<&str, ((bool, bool), u64)> = HashMap::new();
     for object in engine.document().ids("OB") {
@@ -421,12 +476,12 @@ pub fn shared_scene_names(engine: &NativeEngine) -> HashSet<String> {
 /// One object per name, in the document's order: the object each name stands for.
 pub fn objects_by_name(engine: &NativeEngine) -> Result<Vec<ObjectInfo>, CommandError> {
     let file = engine.document();
-    let index = SceneIndex::new(engine);
+    let mut index = SceneIndex::new(engine);
     let named = named_objects(engine);
     Ok(file
         .objects()
         .filter(|object| named.get(object.name.as_str()) == Some(&object.old))
-        .map(|object| object_info(file, &index, &object))
+        .map(|object| object_info(file, &mut index, &object, true))
         .collect())
 }
 
@@ -471,6 +526,40 @@ struct SceneIndex {
     /// `None` when the file has no view layer to read.
     render_enabled: Option<HashSet<u64>>,
     collections: HashMap<u64, Vec<String>>,
+    // Identical position streams can belong to different mesh records.
+    bounds: HashMap<ba_scene_graph::H, Option<(V3, V3)>>,
+    base_bounds: HashMap<u64, Option<(V3, V3)>>,
+}
+
+fn point_bounds(mut points: impl Iterator<Item = V3>) -> Option<(V3, V3)> {
+    let first = points.next()?;
+    Some(points.fold((first, first), |(mut lo, mut hi), p| {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+        (lo, hi)
+    }))
+}
+
+/// Visibility data needed by camera queries without building full object rows.
+pub(crate) struct RenderMembership {
+    members: Option<HashSet<u64>>,
+    enabled: Option<HashSet<u64>>,
+}
+
+impl RenderMembership {
+    pub(crate) fn new(engine: &NativeEngine) -> Self {
+        Self {
+            members: scene_members(active_scene(engine)),
+            enabled: render_enabled(engine),
+        }
+    }
+
+    pub(crate) fn contains(&self, object: u64) -> bool {
+        self.members.as_ref().is_none_or(|members| members.contains(&object))
+            && self.enabled.as_ref().is_none_or(|enabled| enabled.contains(&object))
+    }
 }
 
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
@@ -519,33 +608,37 @@ impl SceneIndex {
             members: scene_members(scene),
             render_enabled: render_enabled(engine),
             collections: collections_by_object(file, scene),
+            bounds: HashMap::new(),
+            base_bounds: HashMap::new(),
         }
     }
 }
 
 fn object_info(
     file: &Blend<'_>,
-    index: &SceneIndex,
+    index: &mut SceneIndex,
     object: &ba_blend::scene::Object,
+    with_bounds: bool,
 ) -> ObjectInfo {
     let in_scene = index
         .members
         .as_ref()
         .is_none_or(|members| members.contains(&object.old));
     let entity = index.entities.get(&object.name).filter(|_| in_scene);
-    let evaluated_bounds = entity
+    let evaluated_bounds = entity.filter(|_| with_bounds)
         .and_then(|entity| index.snapshot.mesh_view(entity.geometry))
         .and_then(|view| {
-            let points: Vec<V3> = (0..view.positions.len())
-                .filter_map(|i| view.position(i))
-                .map(v3)
-                .collect();
-            aabb_of(&points)
+            *index.bounds.entry(view.record.positions).or_insert_with(|| {
+                point_bounds((0..view.positions.len()).filter_map(|i| view.position(i)).map(v3))
+            })
         });
-    let base_bounds = || {
-        let mesh = file.mesh(object.data).ok()?;
-        let points: Vec<V3> = mesh.positions.iter().map(|&p| v3(p)).collect();
-        aabb_of(&points)
+    let base_bounds = if with_bounds && object.kind == "MESH" && entity.is_none() {
+        *index.base_bounds.entry(object.data).or_insert_with(|| {
+            let mesh = file.mesh(object.data).ok()?;
+            point_bounds(mesh.positions.iter().copied().map(v3))
+        })
+    } else {
+        None
     };
     ObjectInfo {
         name: object.name.clone(),
@@ -566,8 +659,7 @@ fn object_info(
         location: v3(object.loc),
         rotation_euler: v3(object.rot),
         scale: v3(object.scale),
-        bounds_local: evaluated_bounds
-            .or_else(|| (object.kind == "MESH" && entity.is_none()).then(base_bounds)?),
+        bounds_local: evaluated_bounds.or(base_bounds),
         hide_viewport: object.hide_viewport,
         hide_render: object.hide_render,
         renders: in_scene
@@ -594,11 +686,21 @@ fn object_info(
 /// [`objects_by_name`] say which object a name stands for.
 pub fn objects(engine: &NativeEngine) -> Result<Vec<ObjectInfo>, CommandError> {
     let file = engine.document();
-    let index = SceneIndex::new(engine);
+    let mut index = SceneIndex::new(engine);
     Ok(file
         .objects()
-        .map(|object| object_info(file, &index, &object))
+        .map(|object| object_info(file, &mut index, &object, true))
         .collect())
+}
+
+/// Object facts in a caller's order, optionally without scanning position streams.
+pub(crate) fn objects_at(engine: &NativeEngine, olds: &[u64], with_bounds: bool) -> Vec<Option<ObjectInfo>> {
+    if olds.is_empty() { return Vec::new(); }
+    let file = engine.document();
+    let mut index = SceneIndex::new(engine);
+    olds.iter().map(|&old| {
+        file.object(old).map(|object| object_info(file, &mut index, &object, with_bounds))
+    }).collect()
 }
 
 /// The object `name` stands for, or `NotFound`. Each call reads the whole scene's
@@ -609,7 +711,7 @@ pub fn object(engine: &NativeEngine, name: &str) -> Result<ObjectInfo, CommandEr
     let object = file
         .object(handle.old())
         .ok_or_else(|| object_missing(name))?;
-    Ok(object_info(file, &SceneIndex::new(engine), &object))
+    Ok(object_info(file, &mut SceneIndex::new(engine), &object, true))
 }
 
 /// Which side of the frame the sensor size applies to.

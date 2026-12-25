@@ -4,6 +4,7 @@ pub(in crate::blend_bridge) mod decimate;
 mod hook;
 mod normal;
 mod remesh;
+pub(super) mod repeat;
 mod screw;
 pub(super) mod triangulate;
 mod uv;
@@ -244,7 +245,7 @@ impl Remap {
     fn edges(&mut self, src: &Mesh, out: &mut Mesh) -> Result<()> {
         stack_geometry::edges(out)?;
         let ordered = |a, b| if a < b { (a, b) } else { (b, a) };
-        let source: std::collections::HashMap<_, _> = src
+        let source: rustc_hash::FxHashMap<_, _> = src
             .edges
             .iter()
             .enumerate()

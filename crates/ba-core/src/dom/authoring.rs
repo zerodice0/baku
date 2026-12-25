@@ -1391,45 +1391,44 @@ impl NativeEngine {
 
     // ---- Object bounds, dimensions and local ray_cast ----
 
-    fn object_local_positions(&self, object: Handle, evaluated: bool) -> Result<Vec<[f32; 3]>> {
+    fn object_local_bounds(&self, object: Handle, evaluated: bool) -> Result<([f32; 3], [f32; 3])> {
+        fn bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+            if points.is_empty() {
+                return ([0.0; 3], [0.0; 3]);
+            }
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for p in points {
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(p[axis]);
+                    hi[axis] = hi[axis].max(p[axis]);
+                }
+            }
+            (lo, hi)
+        }
+
         let ob = self.value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
-        if evaluated
-            && let Ok(mesh) = self.evaluated_mesh_named(ob.id_name())
-        {
-            return Ok(mesh.positions);
+        if evaluated && let Ok(mesh) = self.evaluated_mesh_named(ob.id_name()) {
+            return Ok(bounds(&mesh.positions));
         }
         if let Some(data) = ob.follow("data") {
             if data.ty() == "Mesh" {
-                let mh = self.handle(Key::id(data.old()))?;
-                return Ok(self.mesh_read(mh)?.positions);
+                return Ok(self.document().mesh_position_bounds(data.old())?);
             }
             if let Some(mesh) = crate::blend_bridge::conversion_mesh(
                 self.document(), data.old(), ob.int("type"),
             ) {
-                return Ok(mesh.positions);
+                return Ok(bounds(&mesh.positions));
             }
         }
-        Ok(Vec::new())
+        Ok(([0.0; 3], [0.0; 3]))
     }
 
     pub fn object_bound_box(&self, object: Handle, evaluated: bool) -> Result<[[f32; 3]; 8]> {
-        let positions = self.object_local_positions(object, evaluated)?;
-        let (min, max) = if positions.is_empty() {
-            ([0.0_f32; 3], [0.0_f32; 3])
-        } else {
-            let mut lo = [f32::INFINITY; 3];
-            let mut hi = [f32::NEG_INFINITY; 3];
-            for p in &positions {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-            }
-            (lo, hi)
-        };
+        let (min, max) = self.object_local_bounds(object, evaluated)?;
         Ok([
             [min[0], min[1], min[2]],
             [min[0], min[1], max[2]],
@@ -1634,16 +1633,21 @@ impl NativeEngine {
 
             let ptr_size = e.file.header().pointer_size;
             let endian = e.file.header().endian;
-            let pointer_offsets = |dna: &ba_blend::Dna, sdna, count| {
+            let mut pointer_layouts = HashMap::new();
+            let pointer_layout = |sdna| {
                 let mut offsets = Vec::new();
-                walk_pointer_offsets(dna, sdna, count, ptr_size, |off, array| offsets.push((off, array)));
-                offsets
+                walk_pointer_offsets(file.dna(), sdna, 1, ptr_size, |off, array| offsets.push((off, array)));
+                let stride = file.dna().structure(sdna).map_or(0, |s| s.size);
+                (stride, offsets)
             };
 
             // Track raw (sdna == 0) DATA blocks referenced by pointer-to-pointer (`**`)
             // fields so raw geometry/index/pixel buffers are never rewritten as pointers.
             let mut ptr_array_blocks: HashSet<u64> = HashSet::new();
-            let id_offs = pointer_offsets(e.file.dna(), id_block.sdna, id_block.count);
+            let (id_stride, id_fields) = pointer_layout(id_block.sdna);
+            let id_offs = (0..id_block.count).flat_map(|i| {
+                id_fields.iter().map(move |&(off, array)| (i * id_stride + off, array))
+            });
             {
                 let buf = e.bytes_mut(new_id)?;
                 for (off, is_ptr_array) in id_offs {
@@ -1661,7 +1665,14 @@ impl NativeEngine {
 
             for &(dk, b) in &cloned_data {
                 if b.sdna != 0 {
-                    let offs = pointer_offsets(e.file.dna(), b.sdna, b.count);
+                    let (stride, fields) = pointer_layouts.entry(b.sdna).or_insert_with(|| pointer_layout(b.sdna));
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    let stride = *stride;
+                    let offs = (0..b.count).flat_map(|i| {
+                        fields.iter().map(move |&(off, array)| (i * stride + off, array))
+                    });
                     for (off, is_ptr_array) in offs {
                         if let Some(slice) = e.bytes(dk)?.get(off..off + ptr_size) {
                             let old_ptr = read_uint_slice(endian, slice);

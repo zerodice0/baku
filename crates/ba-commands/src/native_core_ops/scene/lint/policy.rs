@@ -1,11 +1,11 @@
 //! One suppression policy for scene health codes and evaluated lint kinds.
 //! Count distinct rows, not per-frame samples, before ranking and escalation.
 use super::selection::Entry;
-use crate::native_core_ops::geom;
+use crate::native_core_ops::geom::capture;
 use ba_blend::Value as Record;
 use ba_core::dom::NativeEngine;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// Object types that render a surface, and so a default material without one of their own.
@@ -78,17 +78,17 @@ impl<'a> Suppression<'a> {
         engine: &NativeEngine,
         params: &Value,
         objects: &[Entry],
-        surfaces: &HashMap<&str, &geom::Surface>,
     ) {
         if self.codes.contains("no_material") {
             let listed = params["objects"].as_array();
             let file = engine.document();
+            let surfaces = capture::surface_names(engine);
             // An object that renders a surface with no material on any slot
             // and none assigned by its geometry nodes.
             for Entry { info: object, old } in objects {
                 if object.renders
                     && SURFACE_TYPES.contains(&object.kind.as_str())
-                    && surfaces.contains_key(object.name.as_str())
+                    && surfaces.contains(object.name.as_str())
                     && object.materials.iter().all(Option::is_none)
                     && listed.is_none_or(|names| names.iter().any(|n| n == object.name.as_str()))
                     && !file.get(*old).is_some_and(nodes_set_material)

@@ -5,13 +5,13 @@ use super::model::{
     matrix,
 };
 use ba_core::dom::{
-    Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField, eval::EvaluatedMesh,
+    Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField,
     mesh::MeshGeometry,
 };
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 
 /// `Entity::AUTHORED_HIDDEN`: a real object whose render rays are all off.
 const AUTHORED_HIDDEN: u32 = 1;
@@ -24,7 +24,7 @@ pub struct Selection {
 }
 
 /// A BSG1 string resource: a count of one, a length, then UTF-8.
-pub(super) fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
+pub(crate) fn resource_name(bytes: Option<&[u8]>) -> Option<String> {
     let bytes = bytes?;
     let len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
     String::from_utf8(bytes.get(8..8usize.checked_add(len)?)?.to_vec()).ok()
@@ -319,9 +319,32 @@ fn normal_of(n: &[f32; 3]) -> Vec3 {
     Vec3::from_array(*n)
 }
 
+struct ExportMesh<'a> {
+    name: &'a str,
+    positions: Cow<'a, [[f32; 3]]>,
+    triangles: Cow<'a, [[u32; 3]]>,
+    normals: Cow<'a, [[f32; 3]]>,
+    corner_normals: bool,
+    uvs: Cow<'a, [[f32; 2]]>,
+    tri_material: Cow<'a, [u32]>,
+}
+
+/// The scene graph stores little-endian arrays; borrow them when the host
+/// byte order and the slab's alignment agree. The decoder is the same on
+/// other hosts and when a field starts at an unaligned offset.
+fn evaluated_array<I: bytemuck::NoUninit, O: bytemuck::AnyBitPattern>(
+    rows: &[I],
+    decode: impl FnMut(&I) -> O,
+) -> Cow<'_, [O]> {
+    if cfg!(target_endian = "little") && let Ok(native) = bytemuck::try_cast_slice(rows) {
+        return Cow::Borrowed(native);
+    }
+    Cow::Owned(rows.iter().map(decode).collect())
+}
+
 /// Corner normals for polygons from the evaluated triangles, which follow the
 /// faces in order with a fan each.
-fn evaluated_normals(mesh: &Mesh, em: &EvaluatedMesh) -> Option<Vec<[f32; 3]>> {
+fn evaluated_normals(mesh: &Mesh, em: &ExportMesh<'_>) -> Option<Vec<[f32; 3]>> {
     if em.normals.is_empty() {
         return None;
     }
@@ -338,7 +361,7 @@ fn evaluated_normals(mesh: &Mesh, em: &EvaluatedMesh) -> Option<Vec<[f32; 3]>> {
 
 /// A value per polygon corner from one per evaluated triangle corner. The
 /// triangles follow the faces in order with a fan each.
-fn fan_corners<T: Copy>(mesh: &Mesh, em: &EvaluatedMesh, values: &[T]) -> Option<Vec<T>> {
+fn fan_corners<T: Copy>(mesh: &Mesh, em: &ExportMesh<'_>, values: &[T]) -> Option<Vec<T>> {
     if values.len() != em.triangles.len() * 3 || em.triangles.len() != mesh.triangle_count() {
         return None;
     }
@@ -384,7 +407,7 @@ fn shaded_normals(mesh: &Mesh, sharp_face: &[bool]) -> Vec<[f32; 3]> {
 
 /// Whether the evaluated triangles are the polygons' own fans: face after
 /// face, each triangle on its face's vertices in the face's winding.
-fn fans(mesh: &Mesh, em: &EvaluatedMesh) -> bool {
+fn fans(mesh: &Mesh, em: &ExportMesh<'_>) -> bool {
     if em.triangles.len() != mesh.triangle_count() {
         return false;
     }
@@ -418,11 +441,11 @@ fn fans(mesh: &Mesh, em: &EvaluatedMesh) -> bool {
 fn polygons(
     engine: &NativeEngine,
     object: Handle,
-    em: &EvaluatedMesh,
+    em: &ExportMesh<'_>,
+    geometry: &mut ba_blend::mesh::Mesh,
     apply_modifiers: bool,
     preserve_skin: bool,
 ) -> Option<Mesh> {
-    let geometry = engine.mesh_read(object).ok()?;
     if geometry.face_offsets.len() < 2 {
         return None;
     }
@@ -433,7 +456,7 @@ fn polygons(
             !preserve_skin || !engine.modifier_kind(modifier).is_ok_and(|kind| kind == "ARMATURE")
         })
     });
-    let same_points = geometry.positions == em.positions;
+    let same_points = geometry.positions.as_slice() == em.positions.as_ref();
     if apply_modifiers && (modified || !same_points) {
         return None;
     }
@@ -441,14 +464,14 @@ fn polygons(
 }
 
 fn polygon_geometry(
-    em: &EvaluatedMesh,
-    geometry: ba_blend::mesh::Mesh,
+    em: &ExportMesh<'_>,
+    geometry: &mut ba_blend::mesh::Mesh,
     apply_modifiers: bool,
     preserve_skin: bool,
     evaluated: bool,
 ) -> Option<Mesh> {
-    let mut mesh = Mesh::named(em.name.as_str());
-    mesh.positions = geometry.positions;
+    let mut mesh = Mesh::named(em.name);
+    mesh.positions = std::mem::take(&mut geometry.positions);
     mesh.face_offsets = geometry.face_offsets.iter().map(|&o| o as u32).collect();
     mesh.corners = geometry.corner_verts.iter().map(|&v| v as u32).collect();
     if geometry.uvs.len() == mesh.corners.len() {
@@ -501,15 +524,14 @@ fn polygon_geometry(
     Some(mesh)
 }
 
-fn triangles(em: &EvaluatedMesh) -> Mesh {
-    let mut mesh = Mesh::named(em.name.as_str());
-    mesh.positions = em.positions.clone();
-    for triangle in &em.triangles {
-        mesh.push_face(triangle);
-    }
+fn triangles(em: &mut ExportMesh<'_>) -> Mesh {
+    let mut mesh = Mesh::named(em.name);
+    mesh.positions = std::mem::take(&mut em.positions).into_owned();
+    mesh.corners = em.triangles.iter().flatten().copied().collect();
+    mesh.face_offsets = (0..=em.triangles.len()).map(|i| (i * 3) as u32).collect();
     let corners = mesh.corners.len();
     if em.normals.len() == corners && em.corner_normals {
-        mesh.normals = em.normals.clone();
+        mesh.normals = std::mem::take(&mut em.normals).into_owned();
     } else if em.normals.len() == mesh.positions.len() {
         mesh.normals = mesh
             .corners
@@ -518,12 +540,12 @@ fn triangles(em: &EvaluatedMesh) -> Mesh {
             .collect();
     }
     if em.uvs.len() == corners {
-        mesh.uvs = em.uvs.clone();
+        mesh.uvs = std::mem::take(&mut em.uvs).into_owned();
     } else if !em.uvs.is_empty() && em.uvs.len() == mesh.positions.len() {
         mesh.uvs = mesh.corners.iter().map(|&v| em.uvs[v as usize]).collect();
     }
     if em.tri_material.iter().any(|&slot| slot != 0) {
-        mesh.face_slots = em.tri_material.clone();
+        mesh.face_slots = std::mem::take(&mut em.tri_material).into_owned();
     }
     mesh
 }
@@ -550,29 +572,58 @@ pub(super) fn collect_deformed(
     append_warnings(&mut model.warnings, engine.warnings());
     let mut names = Vec::new();
     let mut materials: HashMap<u64, usize> = HashMap::new();
-    for mut em in engine.evaluated_meshes()? {
-        let exportable = em.visibility != 0 || em.flags & AUTHORED_HIDDEN != 0;
-        if !exportable || wanted.is_some_and(|w| !w.contains(&em.name)) {
+    let snapshot = engine.snapshot();
+    for entity in ba_core::scene::entities(&snapshot) {
+        let exportable = entity.visibility != 0 || entity.flags & AUTHORED_HIDDEN != 0;
+        if !exportable || entity.geometry == [0; 16] {
             continue;
         }
-        let object = engine.find(Kind::Object, &em.name).ok();
-        let mut deformation = deform.meshes.get_mut(&em.entity);
-        if let Some(bind) = deformation.as_mut().and_then(|d| d.bind.take()) {
-            em.positions = bind.positions.into_vec();
-            em.triangles = bind.indices.into_vec();
-            em.normals = bind.normals.into_vec();
-            em.corner_normals = bind.corner_normals;
-            em.uvs = bind.uv.into_vec();
-            em.tri_material = bind.tri_material.into_vec();
+        let name = resource_name(snapshot.bytes(entity.name)).unwrap_or_default();
+        if wanted.is_some_and(|w| !w.contains(&name)) {
+            continue;
         }
+        let Some(view) = snapshot.mesh_view(entity.geometry) else {
+            continue;
+        };
+        let object = engine.find(Kind::Object, &name).ok();
+        let mut deformation = deform.meshes.get_mut(&entity.id);
+        let mut em = if let Some(bind) = deformation.as_mut().and_then(|d| d.bind.take()) {
+            ExportMesh {
+                name: &name,
+                positions: Cow::Owned(bind.positions.into_vec()),
+                triangles: Cow::Owned(bind.indices.into_vec()),
+                normals: Cow::Owned(bind.normals.into_vec()),
+                corner_normals: bind.corner_normals,
+                uvs: Cow::Owned(bind.uv.into_vec()),
+                tri_material: Cow::Owned(bind.tri_material.into_vec()),
+            }
+        } else {
+            let vec3 = |b: &[u8; 12]| b.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(f32::from_le_bytes);
+            ExportMesh {
+                name: &name,
+                positions: evaluated_array(view.positions, vec3),
+                triangles: evaluated_array(view.indices, |b| {
+                    b.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(u32::from_le_bytes)
+                }),
+                normals: evaluated_array(view.normals.unwrap_or_default(), vec3),
+                corner_normals: view.record.flags & 1 != 0,
+                uvs: evaluated_array(view.uv.unwrap_or_default(), |b| {
+                    b.as_chunks::<4>().0.first_chunk::<2>().unwrap().map(f32::from_le_bytes)
+                }),
+                tri_material: evaluated_array(view.tri_material, |&b| u32::from_le_bytes(b)),
+            }
+        };
         let preserve_skin = deformation.as_ref().is_some_and(|d| d.rig.is_some());
+        let mut authored_mesh = object.and_then(|object| engine.mesh_read(object).ok());
         let authored = object.and_then(|object| {
-            polygons(engine, object, &em, selection.apply_modifiers, preserve_skin).or_else(|| {
+            authored_mesh.as_mut().and_then(|geometry| {
+                polygons(engine, object, &em, geometry, selection.apply_modifiers, preserve_skin)
+            }).or_else(|| {
                 if !fbx || !selection.apply_modifiers || preserve_skin {
                     return None;
                 }
-                let geometry = engine.evaluated_polygon_mesh(object, &mut model.warnings).ok()??;
-                polygon_geometry(&em, geometry, false, false, true)
+                let mut geometry = engine.evaluated_polygon_mesh(object, &mut model.warnings).ok()??;
+                polygon_geometry(&em, &mut geometry, false, false, true)
             })
         });
         // Unapplied, a mesh object is its base mesh: exported even when its
@@ -582,9 +633,9 @@ pub(super) fn collect_deformed(
         let mut mesh = match authored {
             Some(mesh) => mesh,
             None if base || em.triangles.is_empty() => continue,
-            None => triangles(&em),
+            None => triangles(&mut em),
         };
-        mesh.transform = em.transform;
+        mesh.transform = entity.transform;
         if let Some(deformation) = deformation {
             mesh.rig = deformation.rig;
             mesh.weights = std::mem::take(&mut deformation.weights);
@@ -618,8 +669,8 @@ pub(super) fn collect_deformed(
             };
             mesh.slots.push(index);
         }
-        if let Some(obj) = object
-            && let Ok(authored_mesh) = engine.mesh_read(obj)
+        if let Some(authored_mesh) = authored_mesh.as_ref()
+            && (authored_mesh.uv_maps.len() > 1 || !authored_mesh.colors.is_empty())
         {
             let identical = mesh.corners.len() == authored_mesh.corner_verts.len()
                 && mesh.corners.iter().zip(&authored_mesh.corner_verts).all(|(&a, &b)| a == b as u32)
@@ -627,7 +678,7 @@ pub(super) fn collect_deformed(
             let corner_map = if identical {
                 None
             } else {
-                super::export::authored_corner_map(&authored_mesh, &em.triangles)
+                super::export::authored_corner_map(authored_mesh, &em.triangles)
                     .filter(|map| mesh.corners.len() == map.len())
             };
             if identical || corner_map.is_some() {
@@ -657,7 +708,7 @@ pub(super) fn collect_deformed(
                 }
             }
         }
-        names.push(em.name.clone());
+        names.push(name);
         model.meshes.push(mesh);
     }
     model.rigs = std::mem::take(&mut deform.rigs);

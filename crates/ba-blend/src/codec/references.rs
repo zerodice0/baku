@@ -23,6 +23,10 @@ pub(super) struct References {
 }
 
 impl References {
+    pub(super) fn records_pointers(&self, sdna: usize) -> bool {
+        self.offsets.get(sdna).is_some_and(|offsets| !offsets.is_empty())
+    }
+
     fn build(file: &Blend<'_>) -> Self {
         let dna = file.dna();
         let mut offsets = Vec::new();
@@ -108,7 +112,9 @@ impl References {
 
     pub(super) fn edited(&mut self, file: &Blend<'_>, delta: &BlockDelta) {
         let mut update = |block: &Block, owner, payload| {
-            self.update(file.header, file.dna(), *block, owner, file.payload_raw(block), payload);
+            if block.sdna != 0 {
+                self.update(file.header, file.dna(), *block, owner, file.payload_raw(block), payload);
+            }
         };
         for &old in &delta.deleted_ids {
             if let Some(id) = file.global_raw(old) {

@@ -7,13 +7,10 @@ use openusd::{sdf, usdc, usdz};
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Display, Write},
-    io::Cursor,
+    io::{self, Cursor, Seek},
 };
 
-pub(in super::super) struct Written {
-    pub stage: Vec<u8>,
-    pub textures: Vec<(String, Vec<u8>)>,
-}
+type Textures = Vec<(String, Vec<u8>)>;
 
 pub(super) fn ident(name: &str) -> String {
     let mut id = String::with_capacity(name.len());
@@ -835,7 +832,8 @@ pub(in super::super) fn write(
     model: &Model,
     extension: &str,
     stem: &str,
-) -> Result<Written, String> {
+    out: &mut (impl io::Write + Seek),
+) -> io::Result<Textures> {
     let name = ident(stem);
     let image_names: Vec<_> = model
         .textures
@@ -854,34 +852,26 @@ pub(in super::super) fn write(
             format!("{name}_texture_{i}.{ext}")
         })
         .collect();
-    let mut stage = stage(model, &image_names)?;
-    if extension != "usda" {
-        let layer = sdf::Layer::from_bytes("baku.usda", stage).map_err(|e| e.to_string())?;
-        let mut binary = Cursor::new(Vec::new());
-        usdc::CrateWriter::write(layer.data(), &mut binary).map_err(|e| e.to_string())?;
-        stage = binary.into_inner();
-    }
-    if extension == "usdz" {
-        let mut archive = usdz::ArchiveWriter::new(Cursor::new(Vec::new()));
-        archive
-            .add_layer(&format!("{name}.usdc"), &stage)
-            .map_err(|e| e.to_string())?;
-        for (name, texture) in image_names.iter().zip(&model.textures) {
-            archive
-                .add_layer(name, &texture.bytes)
-                .map_err(|e| e.to_string())?;
-        }
-        let stage = archive.finish().map_err(|e| e.to_string())?.into_inner();
-        Ok(Written {
-            stage,
-            textures: Vec::new(),
-        })
+    let text = stage(model, &image_names).map_err(io::Error::other)?;
+    if extension == "usda" {
+        out.write_all(&text)?;
     } else {
-        let textures = image_names
-            .into_iter()
-            .zip(&model.textures)
-            .map(|(name, texture)| (name, texture.bytes.clone()))
-            .collect();
-        Ok(Written { stage, textures })
+        let layer = sdf::Layer::from_bytes("baku.usda", text).map_err(|e| io::Error::other(e.to_string()))?;
+        if extension == "usdz" {
+            // The archive API needs the individual crate member as bytes,
+            // but its output can go directly to the staging file.
+            let mut binary = Cursor::new(Vec::new());
+            usdc::CrateWriter::write(layer.data(), &mut binary).map_err(|e| io::Error::other(e.to_string()))?;
+            let mut archive = usdz::ArchiveWriter::new(out);
+            archive.add_layer(&format!("{name}.usdc"), binary.get_ref()).map_err(|e| io::Error::other(e.to_string()))?;
+            for (name, texture) in image_names.iter().zip(&model.textures) {
+                archive.add_layer(name, &texture.bytes).map_err(|e| io::Error::other(e.to_string()))?;
+            }
+            archive.finish().map_err(|e| io::Error::other(e.to_string()))?;
+            return Ok(Vec::new());
+        }
+        usdc::CrateWriter::write(layer.data(), out).map_err(|e| io::Error::other(e.to_string()))?;
     }
+    Ok(image_names.into_iter().zip(&model.textures)
+        .map(|(name, texture)| (name, texture.bytes.clone())).collect())
 }

@@ -1260,21 +1260,29 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
         .map_err(|error| scene::shim(&format!("reading bake target '{object}'"), error))?;
     let active_name = mesh_value.string("active_uv_map_attribute").to_owned();
     let default_name = mesh_value.string("default_uv_map_attribute").to_owned();
-    let evaluated = engine
-        .evaluated_mesh_named(object)
-        .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
-    let failed = |what: &str, error: &dyn std::fmt::Display| {
-        CommandError::new(ErrorCode::BlenderError, format!("{what}: {error}"))
+    let snapshot = engine.snapshot();
+    let bake_entity = |name: &str| {
+        ba_core::scene::entities(&snapshot).find(|entity| {
+            crate::native_assets_ops::scene::resource_name(snapshot.bytes(entity.name))
+                .as_deref() == Some(name)
+        }).filter(|entity| snapshot.mesh_view(entity.geometry).is_some())
     };
-    let mut scene = ba_core::scene::rebuild(&engine.snapshot())
-        .map_err(|error| failed("Reading the evaluated scene", &format!("{error:#}")))?;
-    let (mut geometry, generated) = place_uvs(
-        &mut scene,
-        evaluated.entity,
-        evaluated.geometry,
-        has_uv_map,
-        request,
-    )?;
+    let target = bake_entity(object).ok_or_else(|| {
+        scene::shim(&format!("evaluating bake target '{object}'"), ba_core::dom::ShimError::missing(format!("mesh object {object:?}")))
+    })?;
+    let mut scene = ba_core::scene::rebuild(&snapshot).map_err(|error| {
+        CommandError::new(ErrorCode::BlenderError, format!("Reading the evaluated scene: {error:#}"))
+    })?;
+    let (mut geometry, generated) = place_uvs(&mut scene, target.id, target.geometry, has_uv_map, request)?;
+    let mut evaluation = std::cell::OnceCell::new();
+    let uv_layer = |evaluation: &mut std::cell::OnceCell<EvaluatedMesh>, name: &str, carried: Option<&str>| {
+        if evaluation.get().is_none() {
+            let mesh = ba_core::dom::eval::evaluated_mesh(&snapshot, target.id)
+                .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
+            let _ = evaluation.set(mesh);
+        }
+        layer_triangle_uvs(object, &authored, evaluation.get().unwrap(), name, carried)
+    };
     let carried = carried_uv_name(&authored);
     let render_uv_candidate = |bake_name: &str| -> Option<String> {
         let render = if !default_name.is_empty() {
@@ -1297,7 +1305,7 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     let mut new_uv = None;
     let mut render_uv_name = None;
     if let Some(name) = request.uv_map.as_deref() {
-        let uvs = layer_triangle_uvs(object, &authored, &evaluated, name, carried.as_deref())?;
+        let uvs = uv_layer(&mut evaluation, name, carried.as_deref())?;
         new_uv = Some(uvs);
         render_uv_name = render_uv_candidate(name);
     } else if request.uv.is_none() && !generated {
@@ -1310,24 +1318,23 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
         };
         if let Some(bake_name) = target_uv {
             if carried.as_deref() != Some(bake_name) {
-                let uvs =
-                    layer_triangle_uvs(object, &authored, &evaluated, bake_name, carried.as_deref())?;
+                let uvs = uv_layer(&mut evaluation, bake_name, carried.as_deref())?;
                 new_uv = Some(uvs);
             }
             render_uv_name = render_uv_candidate(bake_name);
         }
     }
     if let Some(uv) = new_uv {
-        geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
+        geometry = ensure_private_geometry(&mut scene, target.id, geometry);
         if let Some(mesh) = scene.meshes.get_mut(&geometry) {
             mesh.uv = uv.into();
         }
     }
     let mut render_attribute = None;
     if let Some(render_uv) = &render_uv_name {
-        let uvs = layer_triangle_uvs(object, &authored, &evaluated, render_uv, carried.as_deref())?;
-        geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
-        if rewrite_materials(&mut scene, evaluated.entity, geometry, render_uv) {
+        let uvs = uv_layer(&mut evaluation, render_uv, carried.as_deref())?;
+        geometry = ensure_private_geometry(&mut scene, target.id, geometry);
+        if rewrite_materials(&mut scene, target.id, geometry, render_uv) {
             render_attribute = Some((render_uv.clone(), uvs));
         }
     }
@@ -1344,12 +1351,11 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
             if scene::object_type(engine, src_handle)? != "MESH" {
                 continue;
             }
-            let src_eval = engine.evaluated_mesh_named(src_name).map_err(|error| {
-                scene::shim(&format!("evaluating bake source '{src_name}'"), error)
+            let src = bake_entity(src_name).ok_or_else(|| {
+                scene::shim(&format!("evaluating bake source '{src_name}'"), ba_core::dom::ShimError::missing(format!("mesh object {src_name:?}")))
             })?;
-            if src_eval.entity != evaluated.entity && scene.entities.contains_key(&src_eval.entity)
-            {
-                source_entities.push(src_eval.entity);
+            if src.id != target.id && scene.entities.contains_key(&src.id) {
+                source_entities.push(src.id);
             }
         }
         if let Some(cage_name) = &request.cage_object {
@@ -1365,10 +1371,10 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
                     "Choose a mesh object with matching topology as the cage.",
                 ));
             }
-            if let Ok(cage_eval) = engine.evaluated_mesh_named(cage_name)
-                && scene.entities.contains_key(&cage_eval.entity)
+            if let Some(cage_eval) = bake_entity(cage_name)
+                && scene.entities.contains_key(&cage_eval.id)
             {
-                cage_entity = Some(cage_eval.entity);
+                cage_entity = Some(cage_eval.id);
             } else {
                 // Support hidden-for-render cage objects by inserting their authored
                 // geometry with visibility = 0 into the exported scene.
@@ -1427,7 +1433,7 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
                 let mut cage_geo: Id = [0; 16];
                 cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
                 let mut sg_mesh = ba_scene_graph::Mesh {
-                    positions: cage_mesh.positions.clone().into(),
+                    positions: cage_mesh.positions.into(),
                     indices: indices.into(),
                     ..Default::default()
                 };
@@ -1444,7 +1450,7 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     }
     finish_export(
         scene,
-        evaluated.entity,
+        target.id,
         geometry,
         generated,
         source_entities,

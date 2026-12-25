@@ -226,21 +226,18 @@ fn evaluated_slots(snapshot: &Snapshot) -> HashMap<String, Vec<Id>> {
 
 /// Every object's evaluated surface, in name order, with how a render shows it.
 pub(crate) fn shown(engine: &NativeEngine) -> Result<Vec<Shown>, CommandError> {
-    let surfaces = capture::surfaces(engine)?;
-    let renders: HashSet<String> = capture::objects_by_name(engine)?
-        .into_iter()
-        .filter(|object| object.renders)
-        .map(|object| object.name)
-        .collect();
+    let surfaces = capture::render_surfaces(engine)?;
+    let renders = capture::RenderMembership::new(engine);
     let named = named_objects(engine);
-    let unseen = |name: &str| named.get(name).is_some_and(|object| object.hide_camera);
     let snapshot = engine.snapshot();
     let haze = Haze::of(engine, &snapshot, &named);
     let slots = evaluated_slots(&snapshot);
     Ok(surfaces
         .into_iter()
         .map(|surface| Shown {
-            camera: renders.contains(&surface.name) && !unseen(&surface.name),
+            camera: named.get(&surface.name).is_some_and(|object| {
+                renders.contains(object.old) && !object.hide_render && !object.hide_camera
+            }),
             haze: haze.slots(
                 &surface.name,
                 slots.get(&surface.name).map_or(&[], Vec::as_slice),

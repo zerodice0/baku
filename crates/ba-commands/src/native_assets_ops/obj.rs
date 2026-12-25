@@ -2,8 +2,8 @@
 //! groups are kept as written; the file is Y up with -Z forward, as Blender's
 //! own OBJ operators read and write it by default.
 use super::model::{Mesh, Model, Texture, y_up_to_z_up, z_up_to_y_up};
-use std::collections::HashMap;
-use std::fmt::Write;
+use glam::{DMat3, Mat4, Vec3};
+use std::{collections::HashMap, fmt::Write as _, io};
 
 /// A name on one OBJ line: a line break would start another statement, '#' a
 /// comment and a trailing backslash a continuation.
@@ -43,33 +43,82 @@ fn material_name(name: &str) -> String {
 
 pub struct Written {
     pub obj: Vec<u8>,
+    pub mtl: Vec<u8>,
+    pub textures: Vec<(String, Vec<u8>)>,
+}
+
+pub struct Sidecars {
     /// The referenced material library, with just its header when there are no materials.
     pub mtl: Vec<u8>,
     /// Sidecar texture files referenced by the .mtl (filename, bytes).
     pub textures: Vec<(String, Vec<u8>)>,
 }
 
-/// World-space geometry of every mesh; `mtl_name` is the library's file name.
 pub fn write(model: &Model, mtl_name: &str) -> Written {
-    let mut out = String::from("# Baku OBJ\n");
+    let mut obj = Vec::new();
+    let Sidecars { mtl, textures } = write_to(model, mtl_name, &mut obj).unwrap();
+    Written { obj, mtl, textures }
+}
+
+fn normal_transform(m: Mat4) -> (DMat3, bool) {
+    let m = DMat3::from_mat4(m.as_dmat4());
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+    let mirrored = m.determinant() < 0.;
+    (DMat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * if mirrored { -1. } else { 1. }, mirrored)
+}
+
+fn normal(m: DMat3, n: Vec3) -> Vec3 {
+    (m * n.as_dvec3()).normalize_or_zero().as_vec3()
+}
+
+/// World-space geometry of every mesh; `mtl_name` is the library's file name.
+pub fn write_to(model: &Model, mtl_name: &str, mut out: impl io::Write) -> io::Result<Sidecars> {
+    out.write_all(b"# Baku OBJ\n")?;
     // A name the line cannot hold is written as near as a line gets; the
     // caller reports that readers will not find the library.
-    let _ = writeln!(out, "mtllib {}", line_name(mtl_name));
+    writeln!(out, "mtllib {}", line_name(mtl_name))?;
     let (mut v0, mut vt0, mut vn0) = (1usize, 1usize, 1usize);
     let mut current: Option<usize> = None;
-    for source in &model.meshes {
-        let mut mesh = source.clone();
-        mesh.bake();
-        mesh.apply(z_up_to_y_up());
-        let _ = writeln!(out, "o {}", line_name(&mesh.name));
-        for p in &mesh.positions {
-            let _ = writeln!(out, "v {} {} {}", p[0], p[1], p[2]);
+    let axis = z_up_to_y_up();
+    let (axis_normal, _) = normal_transform(axis);
+    for mesh in &model.meshes {
+        let bake = (mesh.transform != ba_scene_graph::IDENTITY).then(|| mesh.matrix());
+        let world_normal = bake.map(normal_transform);
+        let mirrored = world_normal.is_some_and(|(_, mirrored)| mirrored);
+        writeln!(out, "o {}", line_name(&mesh.name))?;
+        for &position in &mesh.positions {
+            let p = Vec3::from_array(position);
+            let [x, y, z] = axis.transform_point3(bake.map_or(p, |m| m.transform_point3(p))).to_array();
+            writeln!(out, "v {x} {y} {z}")?;
         }
-        for uv in &mesh.uvs {
-            let _ = writeln!(out, "vt {} {}", uv[0], uv[1]);
+        let corner_sources = || mesh.faces().flat_map(|face| {
+            let (start, end) = (face.start, face.end);
+            face.map(move |i| if i == start { i } else { end - (i - start) })
+        });
+        let mut uv = |[u, v]: [f32; 2]| writeln!(out, "vt {u} {v}");
+        if mirrored && !mesh.uvs.is_empty() {
+            for index in corner_sources() {
+                uv(mesh.uvs[index])?;
+            }
+        } else {
+            for &value in &mesh.uvs {
+                uv(value)?;
+            }
         }
-        for n in &mesh.normals {
-            let _ = writeln!(out, "vn {} {} {}", n[0], n[1], n[2]);
+        let mut write_normal = |value| {
+            let n = Vec3::from_array(value);
+            let n = world_normal.map_or(n, |(m, _)| normal(m, n));
+            let [x, y, z] = normal(axis_normal, n).to_array();
+            writeln!(out, "vn {x} {y} {z}")
+        };
+        if mirrored && !mesh.normals.is_empty() {
+            for index in corner_sources() {
+                write_normal(mesh.normals[index])?;
+            }
+        } else {
+            for &value in &mesh.normals {
+                write_normal(value)?;
+            }
         }
         for (index, face) in mesh.faces().enumerate() {
             let material = mesh
@@ -80,23 +129,25 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
             if material != current {
                 match material {
                     Some(m) => {
-                        let _ = writeln!(out, "usemtl {}", material_name(&model.materials[m].name));
+                        writeln!(out, "usemtl {}", material_name(&model.materials[m].name))?;
                     }
-                    None => out.push_str("usemtl None\n"),
+                    None => out.write_all(b"usemtl None\n")?,
                 }
                 current = material;
             }
-            out.push('f');
+            out.write_all(b"f")?;
+            let (start, end) = (face.start, face.end);
             for corner in face {
-                let v = mesh.corners[corner] as usize + v0;
-                let _ = match (mesh.uvs.is_empty(), mesh.normals.is_empty()) {
+                let source = if mirrored && corner != start { end - (corner - start) } else { corner };
+                let v = mesh.corners[source] as usize + v0;
+                match (mesh.uvs.is_empty(), mesh.normals.is_empty()) {
                     (true, true) => write!(out, " {v}"),
                     (false, true) => write!(out, " {v}/{}", corner + vt0),
                     (true, false) => write!(out, " {v}//{}", corner + vn0),
                     (false, false) => write!(out, " {v}/{}/{}", corner + vt0, corner + vn0),
-                };
+                }?;
             }
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
         v0 += mesh.positions.len();
         vt0 += mesh.uvs.len();
@@ -181,11 +232,7 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
         }
         text.into_bytes()
     };
-    Written {
-        obj: out.into_bytes(),
-        mtl,
-        textures,
-    }
+    Ok(Sidecars { mtl, textures })
 }
 
 fn numbers<const N: usize>(fields: &[&str], line: usize) -> Result<[f32; N], String> {

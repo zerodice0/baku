@@ -1979,24 +1979,9 @@ return result;
 fn shade(engine: &mut NativeEngine, targets: &Targets, smooth: bool) -> Rna<&'static str> {
     let mut any = false;
     for object in targets.selected(engine)? {
-        let (is_mesh, faces) = {
-            let value = engine.value(object)?;
-            let is_mesh = value.int("type") == 1;
-            let faces = if is_mesh {
-                engine.mesh_read(object)?.face_count()
-            } else {
-                0
-            };
-            (is_mesh, faces)
-        };
-        if is_mesh && faces > 0 {
-            // By handle: a linked object may share the name.
-            engine.foreach_set_ints(
-                object,
-                "polygons",
-                "use_smooth",
-                &vec![i32::from(smooth); faces],
-            )?;
+        let is_mesh = engine.value(object)?.int("type") == 1;
+        if is_mesh {
+            engine.mesh_set_smooth_by_handle(object, smooth)?;
         }
         any |= is_mesh;
     }

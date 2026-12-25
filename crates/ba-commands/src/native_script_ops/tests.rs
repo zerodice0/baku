@@ -323,6 +323,39 @@ fn library() -> (tempfile::TempDir, String) {
 }
 
 #[test]
+fn buffered_keyframes_publish_on_read_and_respect_script_rollback() {
+    let program = r#"
+        const o = D.objects['Cube'];
+        for (let f=1; f<=17; f++) {
+            o.location.x = f % 6;
+            o.keyframe_insert('location', {index:0, frame:f});
+            BARRIER
+        }
+        return o.animation_data.action.fcurves[0].keyframe_points.length;
+    "#;
+    let mut eager = Bench::new();
+    let mut buffered = Bench::new();
+    assert_eq!(eager.result(&program.replace("BARRIER", "void o.animation_data;")), 17);
+    assert_eq!(buffered.result(&program.replace("BARRIER", "")), 17);
+    assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
+
+    let extra = r#"
+        const o = D.objects['Cube'];
+        for (let f=18; f<=22; f++) {
+            o.location.x = f;
+            o.keyframe_insert('location', {index:0, frame:f});
+        }
+        throw Error('stop');
+    "#;
+    buffered.fails(extra);
+    assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
+    assert!(buffered.request(json!({"code": extra, "atomic": false})).is_err());
+    assert_eq!(buffered.result(
+        "return D.objects['Cube'].animation_data.action.fcurves[0].keyframe_points.length;"
+    ), 22);
+}
+
+#[test]
 fn data_and_context_read_the_document() {
     let mut bench = Bench::new();
     assert_eq!(
@@ -853,6 +886,28 @@ fn mesh_columns_read_and_write_in_place() {
         let error = bench.fails(code);
         assert!(error.message.contains(needle), "{code}: {}", error.message);
     }
+}
+
+#[test]
+fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.result(r#"
+const o = D.objects.get("Cube"), m = o.data;
+const uv = m.uv_layers.new({name:"Rows",do_init:false});
+uv.data[1].uv = [0.25,0.75];
+const t = o.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+const before = t.vertices[1].co.toArray();
+const small = t.uv_layers.get("Rows").data[1].uv.toArray();
+const offsets = [t.polygons[0].loop_start,t.polygons[0].loop_total,
+  t.loops[1].vertex_index===m.loops[1].vertex_index];
+const values = new Float32Array(3*t.vertices.length);
+t.vertices.foreach_get("co",values);
+t.vertices[1].co.z = 6;
+const uvValues = new Float32Array(t.loops.length*2);
+t.uv_layers.get("Rows").data.foreach_get("uv",uvValues);
+return [before.every((x,i)=>x===values[3+i]),small,[uvValues[2],uvValues[3]],offsets,
+  t.vertices[1].co.z,m.vertices[1].co.z===before[2]];
+"#), json!([true, [0.25, 0.75], [0.25, 0.75], [0, 4, true], 6, true]));
 }
 
 #[test]
@@ -2563,6 +2618,28 @@ fn records_describe_themselves() {
     assert_eq!(
         bench.result("const out = []; for (const f of [() => D.images.load('/a.png'), () => D.libraries.write('/a.blend', [])]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return out;"),
         json!(["RNA_ERROR", "RNA_VALUE"])
+    );
+}
+
+#[test]
+fn script_boot_does_not_keep_the_previous_run_s_bindings() {
+    let mut first = Bench::new();
+    first.result(
+        "import { report_warning } from 'bl_ops'; \
+         report_warning('from the first run'); Vector.prototype.marker = 12; \
+         const first = D.objects.new('First', null); C.collection.objects.link(first);",
+    );
+
+    let mut second = Bench::new();
+    assert_eq!(
+        second.result(
+            "import { drain_warnings } from 'bl_ops'; \
+             import { Vector as ImportedVector } from 'mathutils'; \
+             const v = new Vector([1, 2, 3]); \
+             return [ImportedVector === Vector, v.marker ?? null, v.toArray(), \
+                     drain_warnings(), D.objects.get('First')?.name ?? null];"
+        ),
+        json!([true, null, [1, 2, 3], [], null])
     );
 }
 

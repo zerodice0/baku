@@ -119,8 +119,12 @@ fn number(args: &[HostValue], index: usize) -> Rna<f64> {
 }
 
 fn text(args: &[HostValue], index: usize) -> Rna<String> {
+    Ok(text_ref(args, index)?.into_owned())
+}
+
+fn text_ref(args: &[HostValue], index: usize) -> Rna<std::borrow::Cow<'_, str>> {
     match args.get(index) {
-        Some(HostValue::String(s)) => Ok(s.to_string_lossy().into_owned()),
+        Some(HostValue::String(s)) => Ok(s.to_string_lossy()),
         _ => Err(ShimError::invalid(format!(
             "expected a string as argument {}",
             index + 1
@@ -225,6 +229,14 @@ fn wrap(run: &mut Run<'_>, reference: RnaRef) -> HostValue {
 
 fn wrap_record(run: &mut Run<'_>, handle: Handle) -> HostValue {
     HostValue::Number(run.refs.intern(RnaRef::Record(handle)))
+}
+
+fn float_value(value: f32) -> HostValue {
+    if value.is_finite() {
+        HostValue::Number(f64::from(value))
+    } else {
+        HostValue::Null
+    }
 }
 
 /// The name bpy gives a record's type.
@@ -363,6 +375,13 @@ fn root(args: Vec<HostValue>) -> Host {
 fn info(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
+        if matches!(args.get(1), Some(HostValue::Bool(true)))
+            && let RnaRef::Record(handle) = reference
+            && run.engine.value(handle)?.ty() == "Object"
+        {
+            run.refs.record_names.entry(handle).or_insert_with(|| "Object".into());
+            return Ok(HostValue::from("Object"));
+        }
         let (kind, of) = match &reference {
             RnaRef::Data => ("data", String::new()),
             RnaRef::Context => ("context", String::new()),
@@ -411,7 +430,22 @@ fn info(args: Vec<HostValue>) -> Host {
 fn get(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
-        let key = text(&args, 1)?;
+        let key = text_ref(&args, 1)?;
+        if matches!(key.as_ref(), "name" | "matrix_world")
+            && let RnaRef::Record(handle) = reference
+        {
+            let value = run.engine.value(handle).map_err(|e| at(run, &reference, &key, e))?;
+            if value.ty() == "Object" {
+                if key == "name" {
+                    return Ok(HostValue::from(value.id_name()));
+                }
+                if value.ptr("adt") == 0 {
+                    let columns = run.engine.object_world_matrix(handle)
+                        .map_err(|e| at(run, &reference, &key, e))?;
+                    return Ok(HostValue::array(columns.map(float_value)));
+                }
+            }
+        }
         if key == "bakes" && let RnaRef::Record(handle) = &reference
             && run.engine.value(*handle)?.ty() == "NodesModifierData"
         {
@@ -429,7 +463,8 @@ fn get(args: Vec<HostValue>) -> Host {
         if matches!(reference, RnaRef::Context) && key == "mode" {
             return Ok(HostValue::from(context_mode(run)));
         }
-        if let RnaRef::Record(handle) = &reference
+        if matches!(key.as_ref(), "mode" | "pose")
+            && let RnaRef::Record(handle) = &reference
             && run.engine.kind(*handle).ok() == Some(Kind::Object)
         {
             if key == "mode" {
@@ -510,7 +545,7 @@ fn get(args: Vec<HostValue>) -> Host {
         }
         // A node link's ends, which its record keeps under other names.
         if let RnaRef::Record(handle) = &reference
-            && let Some(field) = match key.as_str() {
+            && let Some(field) = match key.as_ref() {
                 "from_node" => Some("fromnode"),
                 "to_node" => Some("tonode"),
                 "from_socket" => Some("fromsock"),
@@ -843,23 +878,48 @@ fn items(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
         let handles = reference.items(run.engine)?;
+        let object_list = matches!(args.get(1), Some(HostValue::Bool(true)))
+            && (matches!(reference, RnaRef::Ids(Kind::Object))
+                || matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects")));
         Ok(HostValue::array(
-            handles.into_iter().map(|handle| wrap_record(run, handle)),
+            handles.into_iter().map(|handle| {
+                let id = run.refs.intern(RnaRef::Record(handle));
+                if object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object") {
+                    run.refs.record_names.entry(handle).or_insert_with(|| "Object".into());
+                    // u32 handles occupy the lower half. Tag a validated object
+                    // so bpy can build it without another metadata call.
+                    HostValue::Number(id + f64::from(u32::MAX) + 1.0)
+                } else {
+                    HostValue::Number(id)
+                }
+            }),
         ))
     })
 }
 
-/// The node of a tree that owns a socket, and whether the socket is one of its outputs.
-fn socket_node(run: &Run<'_>, tree: Handle, socket: Handle) -> Rna<(Handle, bool)> {
+/// Find both socket owners in one walk, without building each node's socket arrays.
+fn socket_nodes(run: &Run<'_>, tree: Handle, sockets: [Handle; 2]) -> Rna<[(Handle, bool); 2]> {
+    let missing = || ShimError::value("the socket is not in this node tree");
+    if sockets.iter().any(|&socket| socket.owner() != tree.owner() || run.engine.value(socket).is_err()) {
+        return Err(missing());
+    }
+    let mut found = [None; 2];
     for node in run.engine.nodes(tree)? {
-        if run.engine.outputs(node)?.contains(&socket) {
-            return Ok((node, true));
+        let value = run.engine.value(node)?;
+        for (field, output) in [("outputs", true), ("inputs", false)] {
+            for socket in value.list(field) {
+                for (result, requested) in found.iter_mut().zip(sockets) {
+                    if result.is_none() && socket.old() == requested.old() {
+                        *result = Some((node, output));
+                    }
+                }
+            }
         }
-        if run.engine.inputs(node)?.contains(&socket) {
-            return Ok((node, false));
+        if let [Some(a), Some(b)] = found {
+            return Ok([a, b]);
         }
     }
-    Err(ShimError::value("the socket is not in this node tree"))
+    Err(missing())
 }
 
 /// `collection.new(...)`: a data-block, or a record under its owner.
@@ -1150,8 +1210,7 @@ fn create(args: Vec<HostValue>) -> Host {
                 "links" => {
                     let a = record_of(run, args.get(1))?;
                     let b = record_of(run, args.get(2))?;
-                    let (a_node, a_out) = socket_node(run, *owner, a)?;
-                    let (b_node, b_out) = socket_node(run, *owner, b)?;
+                    let [(a_node, a_out), (b_node, b_out)] = socket_nodes(run, *owner, [a, b])?;
                     // bpy takes the two sockets in either order.
                     let (from, to) = match (a_out, b_out) {
                         (true, false) => ((a_node, a), (b_node, b)),
@@ -1554,15 +1613,8 @@ fn idprop_keys(args: Vec<HostValue>) -> Host {
 fn select_set(args: Vec<HostValue>) -> Host {
     step("select_set", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        run.engine.value(handle)?;
         let on = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let mut selected = run.engine.selected_objects()?;
-        selected.retain(|other| *other != handle);
-        if on {
-            selected.push(handle);
-        }
-        let active = run.engine.active_object();
-        run.engine.select(&selected, active)?;
+        run.engine.set_object_selected(handle, on)?;
         run.touched = true;
         Ok(HostValue::Undefined)
     })
@@ -1571,10 +1623,7 @@ fn select_set(args: Vec<HostValue>) -> Host {
 fn select_get(args: Vec<HostValue>) -> Host {
     step("select_get", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        run.engine.value(handle)?;
-        Ok(HostValue::Bool(
-            run.engine.selected_objects()?.contains(&handle),
-        ))
+        Ok(HostValue::Bool(run.engine.object_selected(handle)?))
     })
 }
 
@@ -1594,9 +1643,9 @@ fn set_active(args: Vec<HostValue>) -> Host {
             Some(_) => return Err(ShimError::value("expected an object or null")),
             None => None,
         };
-        let selected = run.engine.selected_objects()?;
+        let layer = run.engine.view_layer()?;
+        run.engine.set_view_layer_active_object(layer, target)?;
         run.touched = true;
-        run.engine.select(&selected, target)?;
         Ok(HostValue::Undefined)
     })
 }
@@ -2649,6 +2698,27 @@ fn repair_utf8(_args: Vec<HostValue>) -> Host {
     }).unwrap_or_else(|| Err(not_serving("text repair")))
 }
 
+/// Keep ascending keys buffered across plain reads and writes of the same
+/// authored channel. Other host calls can observe the Action or change its
+/// binding, so they see a published document.
+fn flush_keyframes_before(name: &str, args: &[HostValue]) -> Result<(), HostValue> {
+    if matches!(name, "kf" | "root" | "info" | "opcheck" | "fnrefuse" | "cwd" | "warn" | "utf8val") {
+        return Ok(());
+    }
+    with_run(|run| {
+        let Some((handle, path, index)) = run.engine.pending_keyframe_target() else {
+            return Ok(());
+        };
+        let same_channel = matches!(name, "get" | "set" | "seti")
+            && number(args, 0).is_ok_and(|id| run.refs.record(id).ok() == Some(handle))
+            && matches!(args.get(1), Some(HostValue::String(key)) if key.to_string_lossy() == path);
+        if same_channel && (name != "get" || run.keyframe_value_is_held(handle, path, index)) {
+            return Ok(());
+        }
+        run.flush_keyframes().map_err(|error| thrown(&error))
+    }).unwrap_or(Ok(()))
+}
+
 pub(super) fn functions() -> HostValue {
     let direct: &[(&str, Direct)] = &[
         ("cvforeach", curves_foreach),
@@ -2723,7 +2793,10 @@ pub(super) fn functions() -> HostValue {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let pure = matches!(name, "hi" | "Vector" | "global" | "gget" | "gset");
             let function = HostFunction::direct(move |cx, args| {
-                if !pure && let Some(Err(error)) = with_run(|run| run.flush_edit_cage()) {
+                if !pure
+                    && let Some(Err(error)) =
+                        with_run(|run| run.flush_edit_cage().and_then(|()| run.flush_keyframes()))
+                {
                     return Err(cx.error(&error.message));
                 }
                 f(cx, args)
@@ -2758,6 +2831,7 @@ pub(super) fn functions() -> HostValue {
                 {
                     return Err(thrown(&error));
                 }
+                flush_keyframes_before(name, &args)?;
                 f(args)
             })),
         )

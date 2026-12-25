@@ -1003,11 +1003,6 @@ fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
             .and_then(|old| name_of_old(file, old))
             .map(Json::String)
             .unwrap_or(Json::Null);
-        let modifiers = object
-            .modifiers
-            .iter()
-            .map(|m| json!({"name": m.name, "type": m.kind}))
-            .collect::<Vec<_>>();
         let drivers = driver_count(raw).unwrap_or(0) as i64;
         rows.push(json!({
             "name": object.name,
@@ -1016,7 +1011,7 @@ fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
             "rotation_euler": arr3(object.rot),
             "scale": arr3(object.scale),
             "parent": parent,
-            "modifiers_count": modifiers.len() as i64,
+            "modifiers_count": object.modifiers.len() as i64,
             "drivers_count": drivers,
             "custom_props": object_custom_props(raw),
         }));
@@ -1222,23 +1217,34 @@ fn scene_inspect_value(engine: &NativeEngine) -> Result<Json> {
         "fps": scene.int("r.frs_sec"),
         "resolution": [scene.int("r.xsch"), scene.int("r.ysch"), scene.int("r.size")],
         "camera": camera,
-        "objects_total": file.objects().count() as i64,
-        "materials_total": file.materials().count() as i64,
+        "objects_total": rows.as_array().map_or(0, Vec::len),
+        "materials_total": file.materials().count(),
         "objects": rows,
     }))
 }
 
-fn scene_full_value(engine: &NativeEngine, include_bounds: bool) -> Result<Json> {
+fn scene_full_value(
+    engine: &NativeEngine,
+    include_bounds: bool,
+    include_collections: bool,
+    limit: usize,
+    mut select: impl FnMut(&Object) -> bool,
+) -> Result<(Json, Vec<u64>)> {
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
     let eval_file = engine.doc.evaluation()?.evaluated().blend();
-    let rows = full_object_rows(file, eval_file, &snapshot, include_bounds);
+    let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
+    let (olds, rows): (Vec<_>, Vec<_>) = file.objects()
+        .filter(|object| select(object))
+        .take(limit)
+        .map(|object| (object.old, full_object_row(file, eval_file, &snapshot, &snap_map, &object, include_bounds)))
+        .unzip();
     let materials: Vec<Json> = file.materials().map(|m| Json::String(m.name)).collect();
     let camera = name_of_old(file, scene.ptr("camera"))
         .map(Json::String)
         .unwrap_or(Json::Null);
-    Ok(json!({
+    Ok((json!({
         "scene_name": scene.id_name(),
         "engine": scene.string("r.engine"),
         "frame_current": scene.int("r.cfra"),
@@ -1249,11 +1255,11 @@ fn scene_full_value(engine: &NativeEngine, include_bounds: bool) -> Result<Json>
         "resolution": [scene.int("r.xsch"), scene.int("r.ysch"), scene.int("r.size")],
         "camera": camera,
         "world": world_value(file, scene),
-        "collections": scene_full_collections(file, scene),
+        "collections": if include_collections { scene_full_collections(file, scene) } else { Json::Null },
         "materials": materials,
+        "objects_total": file.ids("OB").count(),
         "objects": rows,
-        "objects_total": file.objects().count() as i64,
-    }))
+    }), olds))
 }
 
 fn collection_has_object(collection: Value<'_>, object_old: u64) -> bool {
@@ -1570,21 +1576,23 @@ fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
     let camera_ok = camera_old != 0 && file.object(camera_old).is_some_and(|o| o.kind == "CAMERA");
     let mut zero_lights = Vec::new();
     let mut empty_meshes = Vec::new();
+    let mut mesh_empty = HashMap::new();
+    let mut dark = HashMap::new();
     for object in file.objects() {
         if object.data == 0 {
             continue;
         }
         if object.kind == "LIGHT"
-            && let Some(light) = file.lights().find(|l| l.old == object.data)
-            && light.energy <= 0.0
+            && *dark.entry(object.data).or_insert_with(|| {
+                file.light(object.data).is_some_and(|light| light.energy <= 0.0)
+            })
         {
             zero_lights.push(Json::String(object.name.clone()));
         }
         if object.kind == "MESH" {
-            let empty = file
-                .mesh(object.data)
-                .map(|mesh| mesh.positions.is_empty())
-                .unwrap_or(false);
+            let empty = *mesh_empty.entry(object.data).or_insert_with(|| {
+                file.mesh(object.data).is_ok_and(|mesh| mesh.positions.is_empty())
+            });
             if !empty {
                 continue;
             }
@@ -2107,8 +2115,25 @@ fn external_paths(engine: &NativeEngine) -> Vec<String> {
 
 impl NativeEngine {
     pub fn scene_inspect_json(&self) -> Result<String> {
-        let value = scene_inspect_value(self)?;
-        Ok(serde_json::to_string(&value)?)
+        Ok(serde_json::to_string(&self.scene_inspect_value()?)?)
+    }
+
+    pub fn scene_inspect_value(&self) -> Result<Json> {
+        scene_inspect_value(self)
+    }
+
+    /// Detailed command rows; the caller supplies the collection tree and corrected bounds.
+    pub fn scene_inspect_command_rows(
+        &self, types: Option<&[String]>, prefix: Option<&str>, limit: usize,
+    ) -> Result<(Json, Vec<u64>)> {
+        scene_full_value(self, false, false, limit, |object| {
+            prefix.is_none_or(|prefix| object.name.starts_with(prefix))
+                && types.is_none_or(|types| types.iter().any(|kind| kind.eq_ignore_ascii_case(&object.kind)))
+        })
+    }
+
+    pub fn scene_validate_facts(&self) -> Result<Json> {
+        validate_facts_value(self)
     }
 
     pub fn inspect_overview(&self) -> Result<Json> {
@@ -2154,7 +2179,7 @@ impl NativeEngine {
                     .get("include_bounds")
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
-                scene_full_value(self, include_bounds)?
+                scene_full_value(self, include_bounds, true, usize::MAX, |_| true)?.0
             }
             "scene_overview" => overview_value(self)?,
             "object_detail" => {
