@@ -710,7 +710,13 @@ Frame Time: 0.041667
     assert_eq!(created.len(), 3, "{created:?}");
     let logo = svg_eng.find(Kind::Object, "Logo").unwrap();
     let logo_cv = svg_eng.ptr(logo, "data").unwrap().unwrap();
-    assert!(svg_eng.curves_point_count(logo_cv).unwrap() >= 4);
+    assert_eq!(svg_eng.value(logo).unwrap().int("type"), 2, "Blender imports SVG as CURVE");
+    assert_eq!(svg_eng.get_json(logo_cv, "dimensions").unwrap(), "2D");
+    let splines = svg_eng.collection_items(logo_cv, "splines").unwrap();
+    assert_eq!(splines.len(), 1);
+    let spline = splines[0];
+    assert_eq!(svg_eng.legacy_point_count(spline, true).unwrap(), 3);
+    assert_eq!(svg_eng.get_json(spline, "use_cyclic_u").unwrap(), true);
 
     // 3. UV Layout export in PNG, SVG, and EPS!
     let uv_eng = factory();

@@ -1,8 +1,7 @@
 //! Native Blender 5.3 `import_curve.svg` over `NativeEngine`.
 //!
 //! Uses Blender's SVG geometry/path/color/unit rules (`colors.rs`, `geometry.rs`, `util.rs`)
-//! and creates Blender `Curves` datablocks inside a collection named after the SVG file,
-//! with fill materials and sampled smooth Bezier geometry.
+//! and creates editable legacy Curve splines in a collection named after the SVG file.
 
 #![allow(dead_code)]
 
@@ -17,9 +16,9 @@ use crate::handlers::assets::{Journal, SessionFiles};
 use crate::native_assets_ops::files::FileHost;
 #[cfg(feature = "script")]
 use crate::native_script_ops::HostIoCall;
-use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_core::dom::{Handle, Kind, LegacyBezierPoint, LegacySplineGeometry, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::{DMat3, DVec2};
+use glam::DMat3;
 #[cfg(feature = "script")]
 use serde_json::Value;
 use serde_json::json;
@@ -105,56 +104,42 @@ fn style_prop(node: &parser::Node, key: &str) -> Option<String> {
     node.attr(key).map(|s| s.trim().to_owned())
 }
 
-fn eval_cubic(p0: DVec2, p1: DVec2, p2: DVec2, p3: DVec2, t: f64) -> DVec2 {
-    let u = 1.0 - t;
-    p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+fn bezier_spline(spline: geometry::Spline, xform: DMat3, scale: f64) -> ExtractedSpline {
+    let to_bl = |pt: (f64, f64)| {
+        let v = xform * glam::DVec3::new(pt.0, pt.1, 1.);
+        [(v.x * scale) as f32, (-v.y * scale) as f32, 0.]
+    };
+    ExtractedSpline {
+        cyclic: spline.closed,
+        points: spline.points.into_iter().map(|p| {
+            let co = (p.x, p.y);
+            LegacyBezierPoint {
+                coordinates: [p.handle_left.unwrap_or(co), co, p.handle_right.unwrap_or(co)].map(to_bl),
+                handle_types: [p.handle_left_type, p.handle_right_type].map(|kind| {
+                    if kind == "VECTOR" { 2 } else { 0 }
+                }),
+                softbody_weight: 0.,
+            }
+        }).collect(),
+    }
 }
 
-/// Convert a `geometry::Spline` into sampled 3D curve points (transformed into Blender XY plane).
-fn sample_spline(spline: &geometry::Spline, xform: DMat3, scale: f64) -> Vec<[f32; 3]> {
-    let n = spline.points.len();
-    if n == 0 {
-        return Vec::new();
+struct ExtractedSpline {
+    cyclic: bool,
+    points: Vec<LegacyBezierPoint>,
+}
+
+fn vector_point(x: f64, y: f64) -> geometry::SvgPoint {
+    geometry::SvgPoint {
+        x, y, handle_left: None, handle_right: None,
+        handle_left_type: "VECTOR", handle_right_type: "VECTOR",
     }
-    let to_bl = |pt: (f64, f64)| -> DVec2 {
-        let v = xform * glam::DVec3::new(pt.0, pt.1, 1.0);
-        DVec2::new(v.x * scale, -v.y * scale)
-    };
-    let steps = 8usize;
-    let mut out = Vec::new();
-    let seg_count = if spline.closed { n } else { n.saturating_sub(1) };
-    if seg_count == 0 {
-        let p = to_bl((spline.points[0].x, spline.points[0].y));
-        return vec![[p.x as f32, p.y as f32, 0.0]];
-    }
-    for i in 0..seg_count {
-        let a = &spline.points[i];
-        let b = &spline.points[(i + 1) % n];
-        let p0 = to_bl((a.x, a.y));
-        let p1 = to_bl(a.handle_right.unwrap_or((a.x, a.y)));
-        let p2 = to_bl(b.handle_left.unwrap_or((b.x, b.y)));
-        let p3 = to_bl((b.x, b.y));
-        let straight = p0.distance_squared(p1) < 1e-12 && p2.distance_squared(p3) < 1e-12;
-        let sub = if straight { 1 } else { steps };
-        for s in 0..sub {
-            let t = s as f64 / sub as f64;
-            let p = if straight { p0.lerp(p3, t) } else { eval_cubic(p0, p1, p2, p3, t) };
-            out.push([p.x as f32, p.y as f32, 0.0]);
-        }
-    }
-    let last_pt = if spline.closed {
-        to_bl((spline.points[0].x, spline.points[0].y))
-    } else {
-        to_bl((spline.points[n - 1].x, spline.points[n - 1].y))
-    };
-    out.push([last_pt.x as f32, last_pt.y as f32, 0.0]);
-    out
 }
 
 struct ExtractedCurve {
     name: String,
     fill: Option<String>,
-    splines: Vec<Vec<[f32; 3]>>,
+    splines: Vec<ExtractedSpline>,
 }
 
 fn local_tag(name: &str) -> &str {
@@ -255,16 +240,16 @@ fn walk_dom(
                 for sp in &mut splines {
                     sp.fix_up_closing_handles();
                 }
-                let sampled: Vec<Vec<[f32; 3]>> = splines
-                    .iter()
-                    .map(|sp| sample_spline(sp, next_ctx.transform, scale))
-                    .filter(|pts| pts.len() >= 2)
+                let splines: Vec<_> = splines
+                    .into_iter()
+                    .filter(|sp| !sp.points.is_empty())
+                    .map(|sp| bezier_spline(sp, next_ctx.transform, scale))
                     .collect();
-                if !sampled.is_empty() {
+                if !splines.is_empty() {
                     out.push(ExtractedCurve {
                         name: base_name,
                         fill: next_ctx.fill.clone(),
-                        splines: sampled,
+                        splines,
                     });
                 }
             }
@@ -295,22 +280,24 @@ fn walk_dom(
                     .attr("ry")
                     .and_then(|s| util::parse_coord(s, next_ctx.height).ok())
                     .unwrap_or(rx);
-                let (corners, _) = geometry::rect_corners(x, y, w, h, rx, ry);
-                let mut pts = Vec::with_capacity(corners.len() + 1);
-                for (cx, cy, _) in corners {
-                    let v = next_ctx.transform * glam::DVec3::new(cx, cy, 1.0);
-                    pts.push([(v.x * scale) as f32, (-v.y * scale) as f32, 0.0]);
-                }
-                if let Some(&first) = pts.first() {
-                    pts.push(first);
-                }
-                if pts.len() >= 2 {
-                    out.push(ExtractedCurve {
-                        name: base_name,
-                        fill: next_ctx.fill.clone(),
-                        splines: vec![pts],
-                    });
-                }
+                let (corners, rounded) = geometry::rect_corners(x, y, w, h, rx.min(w * 0.5), ry.min(h * 0.5));
+                let points = corners.into_iter().map(|(x, y, right)| {
+                    let mut p = vector_point(x, y);
+                    if let Some(handle) = right {
+                        p.handle_right = Some(handle);
+                        p.handle_right_type = "FREE";
+                    } else if rounded {
+                        p.handle_left = Some((x, y));
+                        p.handle_left_type = "FREE";
+                    }
+                    p
+                }).collect();
+                let spline = geometry::Spline { points, closed: true };
+                out.push(ExtractedCurve {
+                    name: base_name,
+                    fill: next_ctx.fill.clone(),
+                    splines: vec![bezier_spline(spline, next_ctx.transform, scale)],
+                });
             }
         }
         "circle" | "ellipse" => {
@@ -354,14 +341,11 @@ fn walk_dom(
                         .collect(),
                     closed: true,
                 };
-                let pts = sample_spline(&sp, next_ctx.transform, scale);
-                if pts.len() >= 2 {
-                    out.push(ExtractedCurve {
-                        name: base_name,
-                        fill: next_ctx.fill.clone(),
-                        splines: vec![pts],
-                    });
-                }
+                out.push(ExtractedCurve {
+                    name: base_name,
+                    fill: next_ctx.fill.clone(),
+                    splines: vec![bezier_spline(sp, next_ctx.transform, scale)],
+                });
             }
         }
         "line" => {
@@ -381,33 +365,23 @@ fn walk_dom(
                 .attr("y2")
                 .and_then(|s| util::parse_coord(s, next_ctx.height).ok())
                 .unwrap_or(0.0);
-            let p1 = next_ctx.transform * glam::DVec3::new(x1, y1, 1.0);
-            let p2 = next_ctx.transform * glam::DVec3::new(x2, y2, 1.0);
+            let spline = geometry::Spline { points: vec![vector_point(x1, y1), vector_point(x2, y2)], closed: false };
             out.push(ExtractedCurve {
                 name: base_name,
-                fill: next_ctx.fill.clone(),
-                splines: vec![vec![
-                    [(p1.x * scale) as f32, (-p1.y * scale) as f32, 0.0],
-                    [(p2.x * scale) as f32, (-p2.y * scale) as f32, 0.0],
-                ]],
+                fill: None,
+                splines: vec![bezier_spline(spline, next_ctx.transform, scale)],
             });
         }
         "polyline" | "polygon" => {
             if let Some(raw) = node.attr("points") {
                 let coords = util::parse_array_of_floats(raw);
-                let mut pts = Vec::new();
-                for pair in coords.as_chunks::<2>().0 {
-                    let v = next_ctx.transform * glam::DVec3::new(pair[0], pair[1], 1.0);
-                    pts.push([(v.x * scale) as f32, (-v.y * scale) as f32, 0.0]);
-                }
-                if tag == "polygon" && pts.len() >= 2 {
-                    pts.push(pts[0]);
-                }
-                if pts.len() >= 2 {
+                let points: Vec<_> = coords.as_chunks::<2>().0.iter().map(|&[x, y]| vector_point(x, y)).collect();
+                if points.len() >= 2 {
+                    let spline = geometry::Spline { points, closed: tag == "polygon" || use_fill };
                     out.push(ExtractedCurve {
                         name: base_name,
                         fill: next_ctx.fill.clone(),
-                        splines: vec![pts],
+                        splines: vec![bezier_spline(spline, next_ctx.transform, scale)],
                     });
                 }
             }
@@ -418,7 +392,7 @@ fn walk_dom(
 }
 
 /// Import an SVG string into `engine`, creating a Collection named `collection_name` with
-/// Blender `Curves` objects and fill materials. Returns created object names.
+/// Blender Curve objects and fill materials. Returns created object names.
 pub fn import_svg_str(
     engine: &mut NativeEngine,
     text: &str,
@@ -456,15 +430,18 @@ pub fn import_svg_str(
             let mut mat_cache: HashMap<String, Handle> = HashMap::new();
             let mut created = Vec::new();
             for item in extracted {
-                let cv = engine.create(Kind::Curves, &item.name)?;
-                let sizes: Vec<i32> = item.splines.iter().map(|s| s.len() as i32).collect();
-                engine.curves_add(cv, &sizes)?;
-                let flat: Vec<f32> = item
-                    .splines
-                    .iter()
-                    .flat_map(|s| s.iter().flat_map(|p| *p))
-                    .collect();
-                engine.curves_attribute_set_floats(cv, "position", "POINT", 3, &flat)?;
+                let cv = engine.legacy_curve_new(&item.name, "CURVE")?;
+                if item.fill.is_some() {
+                    engine.set_json(cv, "dimensions", json!("2D"))?;
+                    engine.set_json(cv, "fill_mode", json!("BOTH"))?;
+                } else {
+                    engine.set_json(cv, "dimensions", json!("3D"))?;
+                }
+                for spline in item.splines {
+                    engine.legacy_spline_append(cv, LegacySplineGeometry::Bezier {
+                        points: &spline.points, cyclic: spline.cyclic,
+                    }, false)?;
+                }
                 if let Some(fill_str) = &item.fill
                     && let Some((mat_key, (r, g, b))) = colors::parse_color(fill_str)
                 {
