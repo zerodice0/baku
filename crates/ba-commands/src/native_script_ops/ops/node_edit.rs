@@ -72,7 +72,9 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.test_inlining_shader_nodes", keys: &[], poll: editable, run: inline_shader_nodes },
-    Op { id: "node.group_make", keys: &[], poll: editable, run: group_make },
+    Op { id: "node.group_make", keys: &[], poll: editable, run: group_make::<false> },
+    Op { id: "node.group_insert", keys: &[], poll: editable, run: group_make::<true> },
+    Op { id: "node.group_ungroup", keys: &[], poll: editable, run: ungroup },
     Op { id: "node.delete", keys: &[], poll: editable, run: cut_nodes::<0> },
     Op { id: "node.delete_reconnect", keys: &[], poll: editable, run: cut_nodes::<1> },
     Op { id: "node.links_detach", keys: &[], poll: editable, run: cut_nodes::<2> },
@@ -588,14 +590,24 @@ fn inline_shader_nodes(
     })
 }
 
-fn group_make(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn group_make<const INSERT:bool>(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let tree = tree(e, t)?;
     let space = space(e, t);
+    let existing = if INSERT {
+        let Some(node) = t.active_node.or(e.node_tree_active_get(tree)?) else { return Ok(CANCELLED); };
+        if e.value(node)?.string("idname") != "GeometryNodeGroup" { return Ok(CANCELLED); }
+        Some(node)
+    } else { None };
     e.transaction(|e| {
-        let Some(wrapper) = e.editor_group_geometry_nodes(tree)? else { return Ok(CANCELLED); };
+        let Some(wrapper) = e.editor_group_geometry_nodes(tree,existing)? else { return Ok(CANCELLED); };
         if let Some(space) = space { e.editor_enter_node_group(space, wrapper)?; }
         Ok(FINISHED)
     })
+}
+
+fn ungroup(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    Ok(if e.editor_ungroup_nodes(graph)? { FINISHED } else { CANCELLED })
 }
 
 fn cut_nodes<const KIND: u8>(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {

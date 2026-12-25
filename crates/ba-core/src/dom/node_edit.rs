@@ -10,6 +10,7 @@ pub(super) use clipboard::NodeClipboard;
 const SELECTED: i64 = 1;
 const ACTIVE: i64 = 1 << 4;
 const ACTIVE_TEXTURE: i64 = 1 << 14;
+const SOCKET_HIDDEN: i64 = 1 << 1;
 const SOCKET_LINKED: i64 = 1 << 2;
 const SOCKET_UNAVAILABLE: i64 = 1 << 3;
 
@@ -21,6 +22,17 @@ static META: LazyLock<HashMap<(&'static str, &'static str), (&'static str, bool)
         ((kind, id), (name, mute == "1"))
     }).collect()
 });
+
+fn socket_used_by_menu(engine: &NativeEngine, node: Handle, socket: &str, links: &[Link]) -> Result<bool> {
+    let expected = match (engine.value(node)?.string("idname"),socket) {
+        ("GeometryNodeTransform","Translation"|"Rotation"|"Scale") => 0,
+        ("GeometryNodeTransform","Transform") => 1,
+        _ => return Ok(true),
+    };
+    let mode = find_port(engine,node,true,"Mode")?;
+    if links.iter().any(|l| l.input == mode && !l.muted) { return Ok(true); }
+    Ok(engine.value(mode)?.follow("default_value").is_none_or(|m| m.int("value") == expected))
+}
 
 #[derive(Clone, Copy)]
 struct Link {
@@ -218,14 +230,31 @@ impl NativeEngine {
 
     /// Wrap selected geometry nodes in an editable group, preserving the links that
     /// cross its boundary. Frames and animated trees need additional remapping.
-    pub fn editor_group_geometry_nodes(&mut self, tree: Handle) -> Result<Option<Handle>> {
+    pub fn editor_group_geometry_nodes(&mut self, tree: Handle, existing: Option<Handle>) -> Result<Option<Handle>> {
         let raw = self.value(tree)?;
         if raw.string("idname") != "GeometryNodeTree" {
             return Err(ShimError::unsupported("group_make currently requires a GeometryNodeTree"));
         }
+        let destination = existing.map(|wrapper| self.ptr(wrapper,"node_tree")).transpose()?.flatten();
+        if existing.is_some() && destination.is_none() { return Ok(None); }
         let mut selected = self.node_editor_selected(tree, false)?;
-        selected.retain(|&h| self.value(h).is_ok_and(|r| !matches!(r.string("idname"), "NodeGroupInput" | "NodeGroupOutput")));
+        selected.retain(|&h| Some(h) != existing && self.value(h).is_ok_and(|r| !matches!(r.string("idname"), "NodeGroupInput" | "NodeGroupOutput")));
         if selected.is_empty() { return Ok(None); }
+        if let Some(group) = destination {
+            self.writable(group)?;
+            for &node in &selected {
+                let Some(child) = self.ptr(node,"node_tree")? else { continue; };
+                let mut nested = vec![child];
+                let mut examined = HashSet::new();
+                while let Some(child) = nested.pop() {
+                    if child == group { return Ok(None); }
+                    if !examined.insert(child) { continue; }
+                    for n in self.nodes(child)? {
+                        if let Some(g) = self.ptr(n,"node_tree")? { nested.push(g); }
+                    }
+                }
+            }
+        }
         if raw.ptr("adt") != 0 {
             return Err(ShimError::unsupported("moving animation paths into a new node group"));
         }
@@ -250,6 +279,7 @@ impl NativeEngine {
         let grid = |n: f32| (n / 20.).round() * 20.;
         let shift = center.map(grid);
         let single = selected.len() == 1;
+        let make_single = single && existing.is_none();
         let picked: HashSet<_> = selected.iter().copied().collect();
         let links = self.node_editor_links(tree)?;
         let first = self.value(selected[0])?;
@@ -263,30 +293,45 @@ impl NativeEngine {
         for &node in &selected {
             let inputs = self.collection_items(node, "inputs")?;
             let mut outputs = self.collection_items(node, "outputs")?;
-            if single && let Some(&input) = inputs.first() && let Some(&output) = outputs.first()
+            if make_single && let Some(&input) = inputs.first() && let Some(&output) = outputs.first()
                 && self.value(input)?.string("name") == self.value(output)?.string("name")
             {
                 port_sockets.push((node, input, false));
                 port_sockets.push((node, outputs.remove(0), true));
                 port_sockets.extend(inputs.into_iter().skip(1).map(|h| (node, h, false)));
             } else {
-                if single { port_sockets.extend(outputs.drain(..).map(|h| (node, h, true))); }
+                if make_single { port_sockets.extend(outputs.drain(..).map(|h| (node, h, true))); }
                 port_sockets.extend(inputs.into_iter().map(|h| (node, h, false)));
             }
             port_sockets.extend(outputs.into_iter().map(|h| (node, h, true)));
         }
         self.transaction(|e| {
-            let group = e.create_node_group(&group_name, "GeometryNodeTree")?;
+            let group = if let Some(group) = destination { group } else { e.create_node_group(&group_name, "GeometryNodeTree")? };
             let map = e.edit(|edit| {
                 let mut copy = NodeCopy::new(tree.owner(), group.owner());
                 for node in &selected { copy.add(edit, node.old(), false)?; }
                 copy.fix(edit)?;
-                for (i, &node) in selected.iter().enumerate() {
+                let mut names = Vec::new();
+                let mut identifier = 0;
+                for node in edit.value(group.key)?.list("nodes") {
+                    names.push(node.string("name").to_owned());
+                    identifier = identifier.max(node.int("identifier"));
+                    if node.int("flag") & SELECTED != 0 {
+                        edit.int(Key::data(group.owner(),node.old()),"flag",node.int("flag") & !SELECTED)?;
+                    }
+                }
+                for &node in &selected {
                     let r = edit.value(node.key)?;
                     let key = copy.blocks[&node.old()].0;
                     let at = r.floats::<2>("location");
                     edit.floats(key, "location", &[at[0]-shift[0], at[1]-shift[1]])?;
-                    edit.int(key, "identifier", i as i64+1)?;
+                    identifier = identifier.checked_add(1).filter(|&id| id < i64::from(i32::MAX)).ok_or_else(|| ShimError::range("node identifier space exhausted"))?;
+                    edit.int(key, "identifier", identifier)?;
+                    if destination.is_some() {
+                        let name = unique_child_name(r.string("name"),63,&names);
+                        edit.string(key,"name",&name)?;
+                        names.push(name);
+                    }
                     edit.ptr(key, "next", 0)?;
                     edit.ptr(key, "prev", 0)?;
                     edit.push(group.key, "nodes", key)?;
@@ -306,7 +351,10 @@ impl NativeEngine {
                     if output { l.output == socket && !picked.contains(&l.to) }
                     else { l.input == socket && !picked.contains(&l.from) }
                 });
-                if !single && !outside { continue; }
+                if destination.is_some() && r.int("flag") & (SOCKET_UNAVAILABLE | SOCKET_HIDDEN) != 0 { continue; }
+                if !outside && (!single || destination.is_some() && !output && !socket_used_by_menu(e,node,r.string("identifier"),&links)?) {
+                    continue;
+                }
                 if r.int("flag") & (1 << 11) != 0 && outside {
                     return Err(ShimError::unsupported(format!("moving multi-input socket {:?} across a group boundary", r.string("identifier"))));
                 }
@@ -317,11 +365,22 @@ impl NativeEngine {
                 let id = e.get_json(created, "identifier")?.as_str().unwrap_or_default().to_owned();
                 ports.insert(socket, (id, node, output));
             }
-            let group_out = e.create_node_at(group, "NodeGroupOutput", "Group Output", [right - shift[0] + 60., grid(center[1] - shift[1])])?;
+            let out_location = [right - shift[0] + 60., grid(center[1] - shift[1])];
+            let old_outputs = e.nodes(group)?.into_iter().filter(|&h| e.value(h).is_ok_and(|r| r.string("idname") == "NodeGroupOutput")).collect::<Vec<_>>();
+            let active_output = old_outputs.iter().find(|&&node| e.value(node).is_ok_and(|v| v.int("flag") & (1<<6) != 0)).copied().or_else(|| old_outputs.first().copied());
+            let group_out = if let Some(out) = active_output {
+                let mut old = e.value(out)?.floats::<2>("location");
+                old[0] = old[0].max(out_location[0]);
+                e.set_json(out,"location_absolute",serde_json::json!(old))?;
+                out
+            } else {
+                let out = e.create_node_at(group, "NodeGroupOutput", "Group Output", out_location)?;
+                e.set_bool(out, "select", true)?;
+                out
+            };
             let group_in = e.create_node_at(group, "NodeGroupInput", "Group Input", [min[0] - shift[0] - 200., grid(center[1] - shift[1])])?;
             e.sync_group_node_sockets(group_out, Some(group))?;
             e.sync_group_node_sockets(group_in, Some(group))?;
-            e.set_bool(group_out, "select", true)?;
             e.set_bool(group_in, "select", true)?;
             let copied = |e: &NativeEngine, h: Handle| e.handle(map[&h.old()].0);
             for &link in &links {
@@ -339,9 +398,14 @@ impl NativeEngine {
             }
             // Preserve the wrapper's public name when replacing a single node.
             e.remove_nodes(tree, &selected)?;
-            let wrapper = e.create_node_at(tree, "GeometryNodeGroup", if single { &first_name } else { "Group" }, if single { center } else { shift })?;
-            if single { e.set_json(wrapper, "width", serde_json::json!(width.max(140.)))?; }
-            e.set_ptr(wrapper, "node_tree", Some(group))?;
+            let wrapper = if let Some(wrapper) = existing {
+                wrapper
+            } else {
+                let wrapper = e.create_node_at(tree, "GeometryNodeGroup", if single { &first_name } else { "Group" }, if single { center } else { shift })?;
+                if single { e.set_json(wrapper, "width", serde_json::json!(width.max(140.)))?; }
+                e.set_ptr(wrapper, "node_tree", Some(group))?;
+                wrapper
+            };
             for link in links {
                 let source = picked.contains(&link.from);
                 let target = picked.contains(&link.to);
@@ -357,6 +421,173 @@ impl NativeEngine {
             }
             e.node_tree_active_set(tree, Some(wrapper))?;
             Ok(Some(wrapper))
+        })
+    }
+
+    pub fn editor_ungroup_nodes(&mut self, tree: Handle) -> Result<bool> {
+        self.writable(tree)?;
+        let kind = self.value(tree)?.string("idname");
+        let group_id = match kind {
+            "GeometryNodeTree" => "GeometryNodeGroup",
+            "ShaderNodeTree" => "ShaderNodeGroup",
+            "CompositorNodeTree" => "CompositorNodeGroup",
+            "TextureNodeTree" => "TextureNodeGroup",
+            _ => return Ok(false),
+        };
+        let groups = self.node_editor_selected(tree,false)?.into_iter().filter(|&h| {
+            self.value(h).is_ok_and(|v| v.string("idname") == group_id && v.ptr("id") != 0)
+        }).collect::<Vec<_>>();
+        if groups.is_empty() { return Ok(false); }
+        self.transaction(|e| {
+            for h in e.node_editor_selected(tree,false)? { e.set_bool(h,"select",false)?; }
+            for wrapper in groups { e.editor_ungroup_instance(tree,wrapper)?; }
+            Ok(true)
+        })
+    }
+
+    fn editor_ungroup_instance(&mut self, tree: Handle, wrapper: Handle) -> Result<()> {
+        let group = self.ptr(wrapper,"node_tree")?.ok_or_else(|| ShimError::missing("group has no node tree"))?;
+        if self.value(group)?.ptr("adt") != 0 {
+            return Err(ShimError::unsupported("ungrouping a node tree with animation data"));
+        }
+        let outer_parent = self.ptr(wrapper,"parent")?;
+        let at = self.value(wrapper)?.floats::<2>("location");
+        let nodes = self.nodes(group)?;
+        let mut input_nodes = HashSet::new();
+        let mut active_output = None;
+        let mut inner = Vec::new();
+        for node in nodes {
+            let raw = self.value(node)?;
+            match raw.string("idname") {
+                "NodeGroupInput" => { input_nodes.insert(node); }
+                "NodeGroupOutput" => {
+                    if active_output.is_none() || raw.int("flag") & (1<<6) != 0 {
+                        active_output = Some(node);
+                    }
+                }
+                _ => inner.push(node),
+            }
+        }
+        let mut lo = [f32::INFINITY;2];
+        let mut hi = [f32::NEG_INFINITY;2];
+        for &node in &inner {
+            let at = self.value(node)?.floats::<2>("location");
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(at[axis]);
+                hi[axis] = hi[axis].max(at[axis]);
+            }
+        }
+        let offset = if inner.is_empty() { at } else {
+            [0,1].map(|axis| at[axis] - ((lo[axis]+hi[axis])/40.).round()*20.)
+        };
+        let outer = self.node_editor_links(tree)?;
+        let links = self.node_editor_links(group)?;
+        let incoming = outer.iter().filter(|l| l.to == wrapper)
+            .map(|l| Ok((self.value(l.input)?.string("identifier").to_owned(),*l)))
+            .collect::<Result<HashMap<_,_>>>()?;
+        let outgoing = outer.iter().filter(|l| l.from == wrapper)
+            .map(|l| Ok((self.value(l.output)?.string("identifier").to_owned(),*l)))
+            .collect::<Result<Vec<_>>>()?;
+        let outputs = links.iter().filter(|l| Some(l.to) == active_output)
+            .map(|l| Ok((self.value(l.input)?.string("identifier").to_owned(),*l)))
+            .collect::<Result<HashMap<_,_>>>()?;
+        let map = self.edit(|edit| {
+            let mut copy = NodeCopy::new(group.owner(),tree.owner());
+            let mut identifiers = HashMap::new();
+            let mut names = Vec::new();
+            let mut identifier = 0;
+            for raw in edit.value(tree.key)?.list("nodes") {
+                identifier = identifier.max(raw.int("identifier"));
+                names.push(raw.string("name").to_owned());
+            }
+            for &node in &inner {
+                copy.add(edit,node.old(),false)?;
+                identifier = identifier.checked_add(1).filter(|&id| id < i64::from(i32::MAX)).ok_or_else(|| ShimError::range("node identifier space exhausted"))?;
+                identifiers.insert(edit.value(node.key)?.int("identifier"),identifier);
+            }
+            copy.fix(edit)?;
+            for &node in &inner {
+                let raw = edit.value(node.key)?;
+                let dst = copy.blocks[&node.old()].0;
+                let name = unique_child_name(raw.string("name"),63,&names);
+                edit.string(dst,"name",&name)?;
+                names.push(name);
+                edit.int(dst,"identifier",identifiers[&raw.int("identifier")])?;
+                edit.int(dst,"flag",(raw.int("flag") | SELECTED) & !(ACTIVE|ACTIVE_TEXTURE))?;
+                let local = raw.floats::<2>("location");
+                edit.floats(dst,"location",&[local[0]+offset[0],local[1]+offset[1]])?;
+                if raw.ptr("parent") == 0 {
+                    edit.ptr(dst,"parent",outer_parent.map_or(0,|p| p.old()))?;
+                }
+                if let Some(storage) = raw.follow("storage").filter(|s| s.field("output_node_id").is_some()) {
+                    let paired = identifiers.get(&storage.int("output_node_id")).copied().unwrap_or(0);
+                    edit.int(copy.blocks[&storage.old()].0,"output_node_id",paired)?;
+                }
+                edit.ptr(dst,"next",0)?;
+                edit.ptr(dst,"prev",0)?;
+                edit.push(tree.key,"nodes",dst)?;
+                for socket in raw.list("inputs").chain(raw.list("outputs")) {
+                    let target = copy.blocks[&socket.old()].0;
+                    edit.int(target,"flag",socket.int("flag") & !SOCKET_LINKED)?;
+                    edit.ptr(target,"link",0)?;
+                }
+            }
+            Ok(copy.blocks)
+        })?;
+        let copied = |e: &Self, h: Handle| e.handle(map[&h.old()].0);
+        let source = |e: &Self, link: Link| -> Result<Option<(Handle,Handle,bool)>> {
+            if input_nodes.contains(&link.from) {
+                let id = e.value(link.output)?.string("identifier");
+                Ok(incoming.get(id).map(|l| (l.from,l.output,l.muted||link.muted)))
+            } else if map.contains_key(&link.from.old()) {
+                Ok(Some((copied(e,link.from)?,copied(e,link.output)?,link.muted)))
+            } else { Ok(None) }
+        };
+        let mut reconnect = Vec::new();
+        for link in links {
+            if !map.contains_key(&link.to.old()) { continue; }
+            let (to,input) = (copied(self,link.to)?,copied(self,link.input)?);
+            if let Some((from,out,mute)) = source(self,link)? {
+                reconnect.push((from,out,to,input,mute));
+            } else if input_nodes.contains(&link.from) {
+                let id = self.value(link.output)?.string("identifier");
+                let external = find_port(self,wrapper,true,id)?;
+                self.editor_ungroup_copy_default(external,input)?;
+            }
+        }
+        for (id,link) in outgoing {
+            if let Some(&inside) = outputs.get(&id)
+                && let Some((node,socket,muted)) = source(self,inside)?
+            {
+                reconnect.push((node,socket,link.to,link.input,muted||link.muted));
+            } else {
+                self.editor_ungroup_copy_default(link.output,link.input)?;
+            }
+        }
+        self.remove_nodes(tree,&[wrapper])?;
+        for (from,out,to,input,muted) in reconnect {
+            let link = self.create_link(tree,from,out,to,input)?;
+            if muted { self.set_bool(link,"is_muted",true)?; }
+        }
+        Ok(())
+    }
+
+    fn editor_ungroup_copy_default(&mut self, source: Handle, target: Handle) -> Result<()> {
+        let (Some(a),Some(b)) = (self.value(source)?.follow("default_value"),self.value(target)?.follow("default_value")) else { return Ok(()); };
+        if a.bytes() == b.bytes() { return Ok(()); }
+        let mut references = false;
+        let file = self.document();
+        if let Some(sdna) = file.dna().find(a.ty()) {
+            walk_pointer_offsets(file.dna(),sdna,1,file.header().pointer_size,|_,_| references = true);
+        }
+        if a.ty() != b.ty() || references {
+            return Err(ShimError::unsupported("ungrouping incompatible or referenced socket defaults"));
+        }
+        let keys = [Key::data(source.owner(),a.old()),Key::data(target.owner(),b.old())];
+        self.edit(|e| {
+            let bytes = e.value(keys[0])?;
+            e.bytes_mut(keys[1])?.copy_from_slice(bytes.bytes());
+            Ok(())
         })
     }
 
