@@ -1878,6 +1878,30 @@ mod tests {
     }
 
     #[test]
+    fn renamed_unlinked_mesh_copy_retains_geometry_without_lowering_the_scene() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = patch_eval_scene()?;
+        let object = engine.find(Kind::Object, "Patch")?;
+        let mesh = engine.ptr(object, "data")?.unwrap();
+        let expected = engine.mesh_read(mesh)?;
+        let checkpoint = engine.checkpoint();
+        let (_, counts) = count_eval(|| {
+            engine.defer_edit_no_flush(|engine| {
+                let copy = engine.copy_id(mesh)?;
+                engine.set_str(copy, "name", "PatchCopy")
+            })?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let copy = reopened.mesh_read(reopened.find(Kind::Mesh, "PatchCopy")?)?;
+        assert_eq!(copy.positions, expected.positions);
+        assert_eq!(copy.face_offsets, expected.face_offsets);
+        assert_eq!(copy.uvs, expected.uvs);
+        Ok(())
+    }
+
+    #[test]
     fn incremental_edits_match_a_fresh_blend_evaluation() -> Result<()> {
         use crate::dom::Kind;
         use serde_json::json;

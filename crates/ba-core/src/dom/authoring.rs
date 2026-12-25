@@ -1748,6 +1748,7 @@ impl NativeEngine {
                 && file.get(src_old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
             {
                 e.note_mesh_copy(new_id.old, src_old);
+                e.note_mesh_row(new_id.old, super::MeshEditKind::UnlinkedCopy, 0..0);
             }
             Ok(new_id)
         })?;

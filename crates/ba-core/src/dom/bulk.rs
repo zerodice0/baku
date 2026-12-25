@@ -2216,6 +2216,14 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
     }
 }
 
+fn finite_column<T>(items: &[T], decode: impl Fn(&T) -> f32) -> bool {
+    // Reduce a cache-sized block without a data-dependent branch per value.
+    let (blocks, tail) = items.as_chunks::<256>();
+    blocks.iter().all(|block| {
+        block.iter().fold(true, |finite, value| finite & decode(value).is_finite())
+    }) && tail.iter().all(|value| decode(value).is_finite())
+}
+
 #[derive(Clone, Copy)]
 enum ColumnInput<'a> {
     Floats(&'a [f32]),
@@ -2290,8 +2298,8 @@ impl<'a> ColumnInput<'a> {
             return Err(ShimError::value(format!("expected {expected} {ty}, got {len}")));
         }
         let finite = match self {
-            Self::Floats(values) => values.iter().all(|v| v.is_finite()),
-            Self::LeFloats(bytes) => bytes.as_chunks::<4>().0.iter().all(|v| f32::from_le_bytes(*v).is_finite()),
+            Self::Floats(values) => finite_column(values, |&v| v),
+            Self::LeFloats(bytes) => finite_column(bytes.as_chunks::<4>().0, |&v| f32::from_le_bytes(v)),
             _ => true,
         };
         if !finite {

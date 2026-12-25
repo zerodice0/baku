@@ -796,6 +796,9 @@ struct BlockOverlay {
     /// DATA address to arena slot; `SCOPED_DATA` marks a collided address.
     added_data: CowMap<u64, usize>,
     scoped_added_data: CowMap<(u64, u64), usize>,
+    /// Consecutive unique DATA addresses share one index entry per run.
+    added_data_runs: OrdMap<u64, std::ops::Range<usize>>,
+    highest_added_data: u64,
     /// Number of currently live added blocks.
     live_added_count: usize,
     /// True once any block has been added or deleted.
@@ -809,8 +812,19 @@ impl BlockOverlay {
         self.added.get(*self.added_ids.get(&old)?)?.as_ref()
     }
 
+    fn run_data_slot(&self, old: u64) -> Option<usize> {
+        let (&first, run) = self.added_data_runs.range(..=old).next_back()?;
+        let offset = old - first;
+        let index = usize::try_from(offset / 8).ok()?;
+        (offset.is_multiple_of(8) && index < run.len()).then(|| run.start + index)
+    }
+
+    fn data_slot(&self, old: u64) -> Option<usize> {
+        self.added_data.get(&old).copied().or_else(|| self.run_data_slot(old))
+    }
+
     fn data_entry(&self, owner: u64, old: u64) -> Option<&AddedBlock> {
-        let mut slot = *self.added_data.get(&old)?;
+        let mut slot = self.data_slot(old)?;
         if slot == SCOPED_DATA {
             slot = *self.scoped_added_data.get(&(owner, old))?;
         }
@@ -821,7 +835,12 @@ impl BlockOverlay {
     fn insert_data(&mut self, owner: u64, old: u64, slot: usize) {
         // `entry().insert()` walks the persistent map again to return a
         // mutable reference. A plain insert needs only one walk for new addresses.
-        if let Some(previous) = self.added_data.insert(old, slot) {
+        let previous = self.added_data.insert(old, slot).or_else(|| {
+            let previous = self.run_data_slot(old)?;
+            self.added.get(previous)?.as_ref()?;
+            Some(previous)
+        });
+        if let Some(previous) = previous {
             if previous != SCOPED_DATA {
                 let previous_owner = self.added[previous].as_ref().unwrap().owner_old;
                 self.scoped_added_data.insert((previous_owner, old), previous);
@@ -1092,10 +1111,14 @@ impl<'a> Blend<'a> {
         }
         let deleted_id_set: Option<HashSet<u64>> = (delta.deleted_ids.len() > 8)
             .then(|| delta.deleted_ids.iter().copied().collect());
+        let mut last_owner = None;
         for spec in &delta.added {
             if let Some(owner_old) = spec.owner {
                 if spec.code != *b"DATA" {
                     return Err(Error::Invalid("owned block must have DATA code"));
+                }
+                if last_owner == Some(owner_old) {
+                    continue;
                 }
                 let deleted = match &deleted_id_set {
                     Some(set) => set.contains(&owner_old),
@@ -1105,6 +1128,7 @@ impl<'a> Blend<'a> {
                 {
                     return Err(Error::Invalid("unknown DATA owner"));
                 }
+                last_owner = Some(owner_old);
             }
         }
         let mut resolved_changed_ids = Vec::with_capacity(delta.changed_ids.len());
@@ -1319,9 +1343,20 @@ impl<'a> Blend<'a> {
         }
 
         let mut start = ov.added.len();
-        for run in delta.added.chunk_by(|a, b| a.owner.is_some() && a.owner == b.owner) {
+        let mut indexed_runs = Vec::new();
+        for run in delta.added.chunk_by(|a, b| {
+            a.owner.is_some() && a.owner == b.owner && a.old.checked_add(8) == Some(b.old)
+        }) {
             let end = start + run.len();
             if let Some(owner) = run[0].owner {
+                let first = run[0].old;
+                let last = run[run.len() - 1].old;
+                if run.len() >= 64 && first > ov.highest_added_data {
+                    let slots = start..end;
+                    ov.added_data_runs.insert(first, slots.clone());
+                    indexed_runs.push(slots);
+                }
+                ov.highest_added_data = ov.highest_added_data.max(last);
                 if let Some(order) = ov.added_data_order.get_mut(&owner) {
                     order.extend(start..end);
                 } else {
@@ -1330,8 +1365,12 @@ impl<'a> Blend<'a> {
             }
             start = end;
         }
+        let mut indexed_runs = indexed_runs.into_iter().peekable();
         for spec in delta.added {
             let slot = ov.added.len();
+            if indexed_runs.peek().is_some_and(|run| run.end == slot) {
+                indexed_runs.next();
+            }
             let raw_start = OVERLAY_START_BIT | slot;
             let len = spec.payload.len();
             let block = Block {
@@ -1352,7 +1391,7 @@ impl<'a> Blend<'a> {
                 payload: spec.payload,
             }));
             if is_data {
-                if spec.old != 0 {
+                if spec.old != 0 && !indexed_runs.peek().is_some_and(|run| run.contains(&slot)) {
                     ov.insert_data(owner_old, spec.old, slot);
                 }
             } else {
@@ -1771,7 +1810,7 @@ impl<'a> Blend<'a> {
             let mut raw_to_real = HashMap::with_capacity(cap);
             let mut index = HashMap::with_capacity(self.layout.index.len() + ov.added_ids.len());
             let mut unique_data = HashMap::with_capacity(
-                self.layout.unique_data.len() + ov.added_data.len(),
+                self.layout.unique_data.len() + ov.live_added_count,
             );
             let mut owners = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut owner_indices = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
@@ -2075,12 +2114,14 @@ impl<'a> Blend<'a> {
 
     fn unique_data_raw(&self, old: u64) -> Option<&Block> {
         if let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural)
-            && let Some(&slot) = ov.added_data.get(&old)
+            && let Some(slot) = ov.data_slot(old)
         {
-            if slot == SCOPED_DATA || self.base_unique_data_live(old).is_some() {
+            if slot == SCOPED_DATA {
                 return None;
             }
-            return ov.added.get(slot)?.as_ref().map(|a| &a.block);
+            if let Some(Some(added)) = ov.added.get(slot) {
+                return self.base_unique_data_live(old).is_none().then_some(&added.block);
+            }
         }
         self.base_unique_data_live(old)
     }
@@ -3130,6 +3171,39 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert!(!checkpoint.same_bytes(&edited));
     let reopened = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
     assert_eq!(groups(&edited), groups(&reopened));
+}
+
+#[test]
+fn dense_data_addresses_survive_collisions_deletions_and_reload() -> Result<()> {
+    let mut blend = Blend::parse(include_bytes!("../tests/instances.blend"))?;
+    let object = blend.ids("OB").next().unwrap().old();
+    let scene = blend.ids("SC").next().unwrap().old();
+    let first = blend.blocks().iter().map(|block| block.old).max().unwrap() + 8;
+    let data = |owner, old, byte| AddedBlockSpec {
+        owner: Some(owner), code: *b"DATA", old, count: 1, sdna: 0, payload: vec![byte; 4].into(),
+    };
+    blend.apply_delta_in_place(BlockDelta {
+        added: (0..96).map(|i| data(object, first + i * 8, i as u8)).collect(),
+        ..Default::default()
+    })?;
+    let checkpoint = blend.clone_shared();
+    let collision = first + 64 * 8;
+    let deleted = first + 65 * 8;
+    blend.apply_delta_in_place(BlockDelta {
+        added: vec![data(scene, collision, 99)],
+        deleted_data: vec![(object, deleted)],
+        ..Default::default()
+    })?;
+    let reopened = Blend::from_raw(blend.to_bytes(Compression::Raw)?)?;
+    for file in [&blend, &reopened] {
+        assert_eq!(file.local_payload(object, collision), Some(&[64; 4][..]));
+        assert_eq!(file.local_payload(scene, collision), Some(&[99; 4][..]));
+        assert_eq!(file.local_payload(object, deleted), None);
+        assert_eq!(file.local_payload(object, first + 66 * 8), Some(&[66; 4][..]));
+    }
+    assert_eq!(checkpoint.local_payload(object, deleted), Some(&[65; 4][..]));
+    assert_eq!(checkpoint.local_payload(scene, collision), None);
+    Ok(())
 }
 
 #[cfg(test)]

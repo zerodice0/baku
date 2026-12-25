@@ -463,6 +463,7 @@ pub(super) enum MeshEditKind {
     Color,
     Shading,
     Weights,
+    UnlinkedCopy,
     Points,
     Edges,
     Faces,
@@ -1870,6 +1871,8 @@ impl NativeEngine {
                             // The cached plan excludes modifiers and animation.
                             // These checked attributes cannot change topology.
                             MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
+                            MeshEditKind::UnlinkedCopy => self.doc.blend().mesh_origin(old).is_some()
+                                && self.doc.blend().object_data_users(old).is_empty(),
                             MeshEditKind::Positions => {
                                 // Large writes are better validated by the
                                 // ordinary sequential lowering path.
