@@ -224,9 +224,14 @@ pub(in crate::native_script_ops) fn numeric_property_default(ty: &str, path: &st
     }
 }
 
+static NODES: LazyLock<MetadataTable> =
+    LazyLock::new(|| MetadataTable::new(include_str!("apidata_nodes.json")));
+
+pub(in crate::native_script_ops) fn builtin_keying_set(index: usize) -> Option<&'static str> {
+    NODES.get("$keying_sets")?.get(index)?.get(0)?.as_str()
+}
+
 fn metadata(args: Vec<HostValue>) -> Host {
-    static NODES: LazyLock<MetadataTable> =
-        LazyLock::new(|| MetadataTable::new(include_str!("apidata_nodes.json")));
     let table = optional_text(&args, 0).unwrap_or_default();
     let key = optional_text(&args, 1).unwrap_or_default();
     let find_type = |name: &str| TYPES.get(name).or_else(|| CYCLES_TYPES.get(name));

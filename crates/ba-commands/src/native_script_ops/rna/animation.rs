@@ -760,6 +760,10 @@ fn driver_is_simple(args: Vec<HostValue>) -> Host {
 fn driver_is_valid(args: Vec<HostValue>) -> Host {
     step("driver", |run| {
         let curve = run.refs.record(number(&args, 0)?)?;
+        if let Some(HostValue::Bool(value)) = args.get(1) {
+            run.engine.driver_set_valid(curve, *value)?;
+            return Ok(HostValue::Null);
+        }
         Ok(HostValue::Bool(run.engine.driver_is_valid(curve)?))
     })
 }

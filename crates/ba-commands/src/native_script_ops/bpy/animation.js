@@ -148,7 +148,7 @@ function __fcurve_members(p) {
     const driver = {};
     __member(driver, "type", function () { return __host.drvtype(curve.__h); }, function (v) { __host.drvtype(curve.__h, String(v)); });
     __member(driver, "expression", function () { return __host.drvexpr(curve.__h); }, function (text) { __host.drvexpr(curve.__h, String(text)); });
-    __member(driver, "is_valid", function () { return __host.drvvalid(curve.__h); });
+    __member(driver, "is_valid", function () { return __host.drvvalid(curve.__h); }, function (v) { __host.drvvalid(curve.__h, !!v); });
     __member(driver, "is_simple_expression", function () { return __host.drvsimple(curve.__h); });
     __member(driver, "use_self", function () { return __host.drvself(curve.__h); }, function (v) { __host.drvself(curve.__h, !!v); });
     __member(driver, "variables", function () {
