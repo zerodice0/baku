@@ -901,6 +901,7 @@ const SNAPSHOT_NODE_TYPES: [(&str, &str); 4] = [
 fn snapshot_attribute_layout(
     mesh: &ba_blend::mesh::Mesh,
     source: Option<ba_blend::Value<'_>>,
+    object: Option<ba_blend::Value<'_>>,
     same_topology: bool,
     rest_position: bool,
 ) -> Rna<HostValue> {
@@ -968,6 +969,36 @@ fn snapshot_attribute_layout(
     }
     if rest_position && names.insert("rest_position") {
         layers.push(("rest_position", "FLOAT_VECTOR", "POINT", "restPosition"));
+    }
+    if !same_topology
+        && let Some(modifier) = object.and_then(|ob| ob.list("modifiers")
+            .filter(|m| m.int("modifier.mode") & 1 != 0).last())
+    {
+        let is_topology = |name| SNAPSHOT_BUILTINS[..4].iter().any(|row| row.0 == name);
+        match modifier.ty() {
+            // BMesh transfers UVs and shading layers before writing topology.
+            "BevelModifierData" => layers.sort_by_key(|&(name, ty, domain, _)| {
+                match (name, ty, domain) {
+                    (_, "FLOAT2", "CORNER") => 0,
+                    ("sharp_edge", _, _) => 1,
+                    ("sharp_face", _, _) => 2,
+                    _ if is_topology(name) => 4,
+                    _ => 3,
+                }
+            }),
+            // Subdivision writes its topology first, then interpolates each domain.
+            "SubsurfModifierData" => layers.sort_by_key(|&(name, ty, domain, _)| {
+                match (ty, domain) {
+                    _ if is_topology(name) => 0,
+                    (_, "POINT") => 1,
+                    (_, "EDGE") => 2,
+                    (_, "FACE") => 3,
+                    ("FLOAT2", "CORNER") => 5,
+                    _ => 4,
+                }
+            }),
+            _ => {}
+        }
     }
     let active = if layers.is_empty() { -1 } else { active };
     let rows = HostValue::array(layers.into_iter().map(|(name, ty, domain, key)| {
@@ -1058,6 +1089,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let document = run.engine.document_arc();
         let authored = read.authored;
         let source_old = read.source_old;
+        let object_old = object.old();
         let mesh = read.mesh;
         let matches_authored = std::sync::OnceLock::new();
         let column = HostFunction::new(move |args, _| -> Host {
@@ -1112,7 +1144,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 "restPosition" => HostValue::Null,
                 "attributeLayout" => snapshot_attribute_layout(
                     &mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
-                    same_topology(), rest_position,
+                    document.get(object_old), same_topology(), rest_position,
                 ).map_err(|e| thrown(&e))?,
                 "activeUV" => same_topology().then(|| document.get(source_old)).flatten()
                     .map(|m| m.string("active_uv_map_attribute"))

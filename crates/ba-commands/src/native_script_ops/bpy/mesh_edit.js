@@ -586,7 +586,7 @@ function __meshSnapshot(raw, frame, graph) {
     const items=__array_collection(Array.from(attributeDirectory().values()));
     for (const layer of items) if (!(layer.name in items)) __hidden(items,layer.name,layer);
     __member(items,"active_index",()=>{check();return activeAttributeIndex;},i=>{check();activeAttributeIndex=i;});
-    __member(items,"active",()=>{check();return items.get(activeAttributeIndex)??null;},
+    __member(items,"active",()=>{check();return activeAttributeIndex<0?null:items.get(activeAttributeIndex)??null;},
       entry=>{check();activeAttributeIndex=entry==null?-1:items.findIndex(a=>a.name===entry.name);});
     __method(items,"new",(name,type,domain)=>{
       const width=__meshAttributeWidths[type];

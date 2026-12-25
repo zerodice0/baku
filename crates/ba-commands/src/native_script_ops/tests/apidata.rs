@@ -49,7 +49,6 @@ m.materials.append(D.materials.new('One'));
 m.materials.append(D.materials.new('Two'));
 m.polygons.forEach((p,i)=>{p.material_index=i%2;p.use_smooth=i%2===0;});
 m.edges[0].use_edge_sharp=true;
-m.attributes.active=m.attributes.get('UVMap');
 const named=[['sample','FLOAT','POINT',2.5],['wide','INT','FACE',16777217],['selected','BOOLEAN','EDGE',true]];
 let out=[];
 for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
@@ -73,8 +72,11 @@ for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
      t.links.new(socket,z.inputs.get('Geometry'));
      mod.node_group=t;
    }
+   if(kind==='NONE'||kind==='NODES') m.attributes.active=m.attributes.get('UVMap');
+   else m.attributes.active_index=0;
    const e=o.evaluated_get(C.evaluated_depsgraph_get()), d=e.data, temp=e.to_mesh();
    eq(check(d,true),check(temp,false),kind+' data/to_mesh');
+   eq(d.attributes.active.name,['SUBSURF','ARRAY'].includes(kind)?'position':'UVMap',kind+' active attribute');
    if(kind==='NONE') {
       eq(Array.from(d.attributes.keys()),Array.from(m.attributes.keys()),'source order');
       eq(d.attributes.active.name,'UVMap','source active');
@@ -104,8 +106,10 @@ for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
    const m=D.meshes.new('No faces'), o=D.objects.new('No faces',m);
    C.scene.collection.objects.link(o);
    m.from_pydata(points,[],[],false);
+   m.attributes.active=null;
    const a=o.evaluated_get(C.evaluated_depsgraph_get()).data.attributes;
    for(const name of ['.edge_verts','.corner_vert','.corner_edge']) eq(a.get(name),null,name);
+   eq(a.active,null,'no active attribute');
    if(points.length) eq(Array.from(a.get('position').data[0].vector),points[0],'point only');
    else eq(a.get('position'),null,'no points');
  }
