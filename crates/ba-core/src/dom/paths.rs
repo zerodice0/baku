@@ -334,7 +334,7 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
         ("Camera", "focus_object") => push_candidate(&mut out, "dof.focus_object"),
         ("bNode", "image") => push_candidate(&mut out, "id"),
         ("bNode", "object") => push_candidate(&mut out, "id"),
-        ("bNode", "node_tree") => push_candidate(&mut out, "id"),
+        ("bNode", "node_tree") if group_tree_type(v).is_some() => push_candidate(&mut out, "id"),
         ("ViewLayer", "active_layer_collection") => push_candidate(&mut out, "active_collection"),
         _ => {}
     }
@@ -366,6 +366,16 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
     }
     push_candidate(&mut out, key);
     out
+}
+
+fn group_tree_type(node: Value<'_>) -> Option<&'static str> {
+    match node.string("idname") {
+        "ShaderNodeGroup" => Some("ShaderNodeTree"),
+        "GeometryNodeGroup" => Some("GeometryNodeTree"),
+        "CompositorNodeGroup" => Some("CompositorNodeTree"),
+        "TextureNodeGroup" => Some("TextureNodeTree"),
+        _ => None,
+    }
 }
 
 fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
@@ -869,6 +879,15 @@ impl NativeEngine {
         if let Some(target) = particles::computed_pointer(self, h, value, key)? {
             return Ok(target);
         }
+        if value.ty() == "ActionChannelBag" && key == "slot" {
+            let slot_handle = value.int("slot_handle");
+            let slot = value.get(h.owner()).and_then(|action| {
+                action.pointers("slot_array").find(|&address| {
+                    action.get(address).is_some_and(|slot| slot.int("handle") == slot_handle)
+                })
+            });
+            return slot.map(|address| self.paths_owned_data_handle(h.owner(), address)).transpose();
+        }
         if value.ty() == "RigidBodyWorld" && key == "point_cache" {
             let cache = value.follow("shared").and_then(|s| s.follow("pointcache"))
                 .or_else(|| value.follow("pointcache"));
@@ -1168,13 +1187,7 @@ impl NativeEngine {
 
     /// A group node takes a tree of its own type that does not contain the node's tree.
     fn validate_node_group(&self, node: Handle, group: Handle) -> Result<()> {
-        let expected = match self.value(node)?.string("idname") {
-            "ShaderNodeGroup" => "ShaderNodeTree",
-            "GeometryNodeGroup" => "GeometryNodeTree",
-            "CompositorNodeGroup" => "CompositorNodeTree",
-            "TextureNodeGroup" => "TextureNodeTree",
-            _ => return Ok(()),
-        };
+        let Some(expected) = group_tree_type(self.value(node)?) else { return Ok(()); };
         let actual = self.value(group)?.string("idname");
         if actual != expected {
             return Err(ShimError::value(format!(

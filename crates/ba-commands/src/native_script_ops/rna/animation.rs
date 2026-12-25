@@ -25,6 +25,7 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("actbag", action_channelbag),
     ("actbind", action_binding),
     ("bonecollparent", bone_collection_parent),
+    ("bonecollsolo", bone_collections_solo),
     ("armboneactive", armature_active_bone),
     ("bonecollassign", bone_collection_assign),
     ("drvtype", driver_type),
@@ -472,6 +473,19 @@ fn driver_expression(args: Vec<HostValue>) -> Host {
                 Ok(HostValue::Undefined)
             }
         }
+    })
+}
+
+fn bone_collections_solo(args: Vec<HostValue>) -> Host {
+    step("BoneCollections.is_solo_active", |run| {
+        let RnaRef::Children(arm, key) = run.refs.get(number(&args, 0)?)? else {
+            return Err(ShimError::invalid("expected a bone collection list"));
+        };
+        if key != "collections" {
+            return Err(ShimError::invalid("expected the armature's root collections"));
+        }
+        // ARM_BCOLLECTION_SOLO_ACTIVE is maintained when a collection's solo flag is set.
+        Ok(HostValue::Bool(run.engine.value(arm)?.int("flag") & 64 != 0))
     })
 }
 
