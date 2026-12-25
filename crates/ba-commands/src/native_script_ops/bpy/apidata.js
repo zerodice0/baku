@@ -393,10 +393,9 @@ function __adScene(p) {
     __adRna(cursor,"View3DCursor");
     __member(cursor,"matrix",()=>__Matrix(__host.get(s.__h,"cursor.matrix")),
       v=>__host.set(s.__h,"cursor.matrix",__rnaMatrixRows(v)));
-    const mode=["QUATERNION","XYZ","XZY","YXZ","YZX","ZXY","ZYX"];
     const get=()=>__host.get(s.__h,"cursor.location"),set=v=>__host.set(s.__h,"cursor.location",__unwrap(v));
     __member(cursor,"location",()=>__custom_vec(3,"v",get,set),set);
-    __member(cursor,"rotation_mode",()=>mode[__adRaw(s,"cursor_rotation_mode")]??"AXIS_ANGLE",v=>{const n=mode.indexOf(v);if(n<0&&v!=="AXIS_ANGLE")throw __err(TypeError,"unknown rotation mode","RNA_VALUE");__adRaw(s,"cursor_rotation_mode",n);});
+    __member(cursor,"rotation_mode",()=>__host.get(s.__h,"cursor.rotation_mode"),v=>__host.set(s.__h,"cursor.rotation_mode",v));
     for(const [key,len,style] of [["rotation_euler",3,"v"],["rotation_quaternion",4,"q"]]){
       const f="cursor_"+key;__member(cursor,key,()=>__custom_vec(len,style,()=>__adRaw(s,f),v=>__adRaw(s,f,v)),v=>__adRaw(s,f,v));
     }

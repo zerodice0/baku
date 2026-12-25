@@ -209,6 +209,23 @@ a.left_handle=-2;
 }
 
 #[test]
+fn rna_persistence_motion_path_adjusts_frame_range() {
+    let actual = roundtrip(
+        r#"
+const p=D.objects["Cube"].animation_visualization.motion_path;
+p.frame_end=25;
+p.frame_start=30;
+p.frame_before=8;
+p.frame_after=12;
+p.frame_step=3;
+"#,
+        r#"const p=D.objects["Cube"].animation_visualization.motion_path;
+return [p.frame_start,p.frame_end,p.frame_before,p.frame_after,p.frame_step];"#,
+    );
+    compare(&actual, &json!([30, 31, 8, 12, 3]), "motion path");
+}
+
+#[test]
 fn rna_persistence_collision_and_force_damping_use_distinct_fields() {
     let actual = roundtrip(
         r#"
@@ -234,6 +251,20 @@ lattice.points_u=3;
         r#"const l=D.lattices["Grid"];return [l.points_u,l.points[0].co.toArray(),l.points[0].co_deform.toArray(),l.points[1].co_deform.toArray()];"#,
     );
     compare(&actual, &json!([3, [-0.5,-0.5,-0.5], [-0.375,-0.5,-0.5], [0.0625,-0.5,-0.5]]), "linked lattice");
+}
+
+#[test]
+fn rna_persistence_cursor_rotation_mode_preserves_orientation() {
+    let actual = roundtrip(
+        r#"
+const c=C.scene.cursor;
+c.rotation_quaternion=[1,.125,.125,.125];
+c.matrix=[[0,1,0,0],[-1,0,0,0],[0,0,1,0],[4,5,6,1]];
+c.rotation_mode="QUATERNION";
+"#,
+        r#"const c=C.scene.cursor;return [c.rotation_mode,c.matrix[0][1],c.matrix[1][0],Array.from(c.location)];"#,
+    );
+    compare(&actual, &json!(["QUATERNION", -1, 1, [4, 5, 6]]), "cursor rotation mode");
 }
 
 #[test]
