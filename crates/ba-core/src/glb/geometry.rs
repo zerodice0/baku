@@ -144,10 +144,14 @@ impl Layers<'_> {
         }
     }
 
+    #[inline]
     fn same_corner(&self, mesh: &Mesh, corner_normals: bool, a: usize, b: usize) -> bool {
-        (!corner_normals || mesh.normals[a].map(bits) == mesh.normals[b].map(bits))
-            && self.uv.iter().all(|layer| Self::uv_at(layer, a).map(bits) == Self::uv_at(layer, b).map(bits))
-            && self.colors.iter().all(|layer| Self::color_at(layer, a).map(bits) == Self::color_at(layer, b).map(bits))
+        fn same<const N: usize>(a: [f32; N], b: [f32; N]) -> bool {
+            (0..N).all(|i| a[i] == b[i] || a[i].to_bits() == b[i].to_bits())
+        }
+        (!corner_normals || same(mesh.normals[a], mesh.normals[b]))
+            && self.uv.iter().all(|layer| same(Self::uv_at(layer, a), Self::uv_at(layer, b)))
+            && self.colors.iter().all(|layer| same(Self::color_at(layer, a), Self::color_at(layer, b)))
             && self.custom.iter().all(|attr| {
                 let a = a * attr.width;
                 let b = b * attr.width;
@@ -185,6 +189,41 @@ fn attribute(
         accessor["max"] = json!(max);
     }
     Ok(Accessor { morph: name.is_none(), name, len: bin.len() - start, json: accessor })
+}
+
+fn float_bytes(bin: &mut Vec<u8>, values: &[f32]) {
+    #[cfg(target_endian = "little")]
+    bin.extend_from_slice(bytemuck::cast_slice(values));
+    #[cfg(target_endian = "big")]
+    for &v in values {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn slice_attribute(
+    bin: &mut Vec<u8>, name: String, values: &[f32], count: usize, kind: &str,
+) -> Result<Accessor> {
+    ensure!(values.iter().all(|v| v.is_finite()), "non-finite GLB attribute");
+    float_bytes(bin, values);
+    Ok(Accessor {
+        morph: false, name: Some(name), len: size_of_val(values),
+        json: json!({"bufferView":0,"componentType":5126,"count":count,"type":kind}),
+    })
+}
+
+fn position_attribute(bin: &mut Vec<u8>, positions: &[[f32; 3]]) -> Result<Accessor> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &[x, y, z] in positions {
+        ensure!(x.is_finite() && y.is_finite() && z.is_finite(), "non-finite GLB attribute");
+        min = [min[0].min(x), min[1].min(y), min[2].min(z)];
+        max = [max[0].max(x), max[1].max(y), max[2].max(z)];
+    }
+    float_bytes(bin, positions.as_flattened());
+    Ok(Accessor {
+        morph: false, name: Some("POSITION".into()), len: size_of_val(positions),
+        json: json!({"bufferView":0,"componentType":5126,"count":positions.len(),"type":"VEC3","min":min,"max":max}),
+    })
 }
 
 struct Input<'a> {
@@ -228,8 +267,8 @@ impl Input<'_> {
             for i in transform.order {
                 let v = mesh.indices[face][i];
                 let c = 3 * face + i;
-                let p = mesh.positions.get(v as usize).context("invalid triangle index")?;
                 let mut insert = |head: u32, representatives: &mut Vec<(usize, u32)>| -> Result<u32> {
+                    let p = mesh.positions.get(v as usize).context("invalid triangle index")?;
                     let index = u32::try_from(positions.len())?;
                     let world = transform.linear * DVec3::from_array(p.map(f64::from)) + transform.translation;
                     positions.push(world.as_vec3().to_array());
@@ -257,19 +296,37 @@ impl Input<'_> {
                     }
                     Ok(index)
                 };
-                let first = vertices.get_mut(v as usize);
-                let direct = if let Some(first) = first {
+                let mut direct = None;
+                if let Some(first) = vertices.get_mut(v as usize) {
                     if *first == MISSING {
                         *first = insert(MISSING, &mut representatives)?;
-                        Some(*first)
-                    } else if !seams || layers.same_corner(mesh, corner_normals, c, representatives[*first as usize].0) {
-                        Some(*first)
+                        direct = Some(*first);
+                    } else if !seams {
+                        direct = Some(*first);
                     } else {
-                        None
+                        // Most positions split into only a few corners. Use
+                        // their existing representatives as a short list and
+                        // retain the hash table for high-valence cases.
+                        let mut tail = *first;
+                        const DIRECT_SEAMS: usize = 4;
+                        for depth in 1..=DIRECT_SEAMS {
+                            let (old, next) = representatives[tail as usize];
+                            if layers.same_corner(mesh, corner_normals, c, old) {
+                                direct = Some(tail);
+                                break;
+                            }
+                            if next == MISSING {
+                                if depth < DIRECT_SEAMS {
+                                    let index = insert(MISSING, &mut representatives)?;
+                                    representatives[tail as usize].1 = index;
+                                    direct = Some(index);
+                                }
+                                break;
+                            }
+                            tail = next;
+                        }
                     }
-                } else {
-                    None
-                };
+                }
                 let index = if let Some(index) = direct {
                     index
                 } else {
@@ -314,26 +371,23 @@ impl Input<'_> {
         let start = out.bytes.len();
         let mut accessors = Vec::with_capacity(4 + uvs_out.len() + colors_out.len() + custom_out.len());
         let tan = (*tangents || has_normal_texture) && !normals.is_empty() && !uvs_out.is_empty();
-        let mut floats = |name, values: &[[f32; 3]], bounds| {
-            attribute(&mut out.bytes, Some(name), values.iter().flatten().copied(), values.len(), "VEC3", bounds)
-        };
-        accessors.push(floats("POSITION".into(), &positions, true)?);
+        accessors.push(position_attribute(&mut out.bytes, &positions)?);
         if !normals.is_empty() {
-            accessors.push(floats("NORMAL".into(), &normals, false)?);
+            accessors.push(slice_attribute(&mut out.bytes, "NORMAL".into(), normals.as_flattened(), normals.len(), "VEC3")?);
         }
         for (i, layer) in uvs_out.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
-            accessors.push(attribute(&mut out.bytes, Some(format!("TEXCOORD_{i}")), layer.iter().flatten().copied(), layer.len(), "VEC2", false)?);
+            accessors.push(slice_attribute(&mut out.bytes, format!("TEXCOORD_{i}"), layer.as_flattened(), layer.len(), "VEC2")?);
         }
         for (i, layer) in colors_out.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
-            accessors.push(attribute(&mut out.bytes, Some(format!("COLOR_{i}")), layer.iter().flatten().copied(), layer.len(), "VEC4", false)?);
+            accessors.push(slice_attribute(&mut out.bytes, format!("COLOR_{i}"), layer.as_flattened(), layer.len(), "VEC4")?);
         }
         for (attr, values) in layers.custom.iter().zip(&custom_out).filter(|(_, v)| !v.is_empty()) {
             let kind = ["SCALAR", "VEC2", "VEC3", "VEC4"][attr.width - 1];
-            accessors.push(attribute(&mut out.bytes, Some(attr.name.clone()), values.iter().copied(), values.len() / attr.width, kind, false)?);
+            accessors.push(slice_attribute(&mut out.bytes, attr.name.clone(), values, values.len() / attr.width, kind)?);
         }
         if tan && let Some(uvs) = uvs_out.get(tangent_uv) && uvs.len() == positions.len() {
             let tangents = compute_tangents(&positions, &normals, uvs, &indices);
-            accessors.push(attribute(&mut out.bytes, Some("TANGENT".into()), tangents.iter().flatten().copied(), tangents.len(), "VEC4", false)?);
+            accessors.push(slice_attribute(&mut out.bytes, "TANGENT".into(), tangents.as_flattened(), tangents.len(), "VEC4")?);
         }
         if let Some(deformation) = self.deformation {
             for set in 0..self.joint_sets {
@@ -374,6 +428,9 @@ impl Input<'_> {
                 )?);
             }
         }
+        #[cfg(target_endian = "little")]
+        out.bytes.extend_from_slice(bytemuck::cast_slice(&indices));
+        #[cfg(target_endian = "big")]
         for i in &indices {
             out.bytes.extend_from_slice(&i.to_le_bytes());
         }
@@ -444,7 +501,7 @@ pub(super) fn prepare(
         mesh, layers, normals: push_normals, tangents: options.tangents, deformation, joint_sets, joint_short,
         transform: Transform { linear, normal_matrix: linear.inverse().transpose(), translation: col(3), order: if det < 0. { [0, 2, 1] } else { [0, 1, 2] } },
     };
-    let mut weld = with_stats.then(|| stats::Weld::new(mesh.positions.len().min(corners), corners));
+    let mut weld = with_stats.then(|| stats::Weld::new(mesh.positions.len().min(corners)));
     let tangent = |s: usize| {
         let texture = slots.get(s).and_then(|id| notes.get(id)).and_then(|note| note.normal.as_ref());
         (texture.is_some_and(|texture| texture.bytes.is_some()), texture.map(|t| t.tex_coord as usize).filter(|&i| i < input.layers.uv.len()).unwrap_or(0))

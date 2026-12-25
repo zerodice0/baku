@@ -18,29 +18,58 @@ pub(super) struct Stats {
 #[derive(Default)]
 pub(super) struct Weld {
     vertices: FxHashMap<[u32; 3], u32>,
-    edges: FxHashMap<u64, u32>,
+    // Four forward neighbours fit the common low-valence case. The
+    // remaining edges use a hash table; high-valence fans stay linear.
+    adjacent: Vec<[u32; 4]>,
+    overflow: FxHashMap<u64, u8>,
     ids: Vec<u32>,
+    non_manifold: usize,
 }
 
 impl Weld {
-    pub fn new(vertices: usize, corners: usize) -> Self {
+    pub fn new(vertices: usize) -> Self {
         Self {
             vertices: FxHashMap::with_capacity_and_hasher(vertices, Default::default()),
-            edges: FxHashMap::with_capacity_and_hasher(corners, Default::default()),
+            adjacent: Vec::with_capacity(vertices),
             ids: Vec::with_capacity(vertices),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn edge(&mut self, a: u32, b: u32) {
+        let (a, b) = (a.min(b), a.max(b));
+        if b <= u32::MAX >> 2 {
+            let key = b << 2;
+            for entry in &mut self.adjacent[a as usize] {
+                if *entry == 0 {
+                    *entry = key | 1;
+                    self.non_manifold += 1;
+                    return;
+                }
+                if *entry & !3 == key {
+                    match *entry & 3 {
+                        1 => { *entry += 1; self.non_manifold -= 1; }
+                        2 => { *entry += 1; self.non_manifold += 1; }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+        }
+        let count = self.overflow.entry((u64::from(a) << 32) | u64::from(b)).or_default();
+        match *count {
+            0 | 2 => { *count += 1; self.non_manifold += 1; }
+            1 => { *count += 1; self.non_manifold -= 1; }
+            _ => {}
         }
     }
 }
 
 impl Stats {
     pub fn primitive(&mut self, weld: &mut Weld, positions: &[[f32; 3]], indices: &[u32]) {
-        let Weld {
-            vertices,
-            edges,
-            ids,
-        } = weld;
-        ids.clear();
-        ids.reserve(positions.len());
+        weld.ids.clear();
+        weld.ids.reserve(positions.len());
         if self.vertices == 0 && let Some(&p) = positions.first() {
             self.min = Vec3::from_array(p);
             self.max = self.min;
@@ -48,9 +77,12 @@ impl Stats {
         self.vertices += positions.len();
         for &p in positions {
             let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
-            let next = vertices.len() as u32;
-            let id = *vertices.entry(key).or_insert(next);
-            ids.push(id);
+            let next = weld.vertices.len() as u32;
+            let id = *weld.vertices.entry(key).or_insert_with(|| {
+                weld.adjacent.push([0; 4]);
+                next
+            });
+            weld.ids.push(id);
             let v = Vec3::from_array(p);
             self.min = self.min.min(v);
             self.max = self.max.max(v);
@@ -63,27 +95,23 @@ impl Stats {
                 .max(ac.length_squared())
                 .max((b - c).length_squared());
             self.degenerate += usize::from(ab.cross(ac).length() <= 64. * f64::EPSILON * scale);
-            let [a, b, c] = tri.map(|i| ids[i as usize]);
-            let mut count_edge = |x: u32, y: u32| {
-                let edge = (u64::from(x.min(y)) << 32) | u64::from(x.max(y));
-                *edges.entry(edge).or_default() += 1;
-            };
+            let [a, b, c] = tri.map(|i| weld.ids[i as usize]);
             // If a triangle collapses, count its one remaining edge only once.
             if a != b {
-                count_edge(a, b);
+                weld.edge(a, b);
                 if a != c && b != c {
-                    count_edge(b, c);
-                    count_edge(c, a);
+                    weld.edge(b, c);
+                    weld.edge(c, a);
                 }
             } else if a != c {
-                count_edge(a, c);
+                weld.edge(a, c);
             }
         }
         self.triangles += indices.len() / 3;
     }
     pub fn node(&mut self, weld: Weld) {
         self.objects += 1;
-        self.non_manifold += weld.edges.values().filter(|&&n| n != 2).count();
+        self.non_manifold += weld.non_manifold;
     }
     pub fn merge(&mut self, mesh: &Self) {
         if self.vertices == 0 {
@@ -99,6 +127,10 @@ impl Stats {
         self.degenerate += mesh.degenerate;
         self.non_manifold += mesh.non_manifold;
     }
+    pub fn has_triangles(&self) -> bool {
+        self.triangles != 0
+    }
+
     pub fn report(&self, path: &Path, bytes: u64) -> Value {
         json!({"path":path,"bytes":bytes,"objects":self.objects,"vertices":self.vertices,
             "triangles":self.triangles,"degenerate_tris":self.degenerate,"non_manifold_edges":self.non_manifold,
@@ -111,6 +143,22 @@ impl Stats {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn repeated_fan_edges_cross_primitive_boundaries() {
+        let mut stats = Stats::default();
+        let mut weld = Weld::default();
+        let positions = [
+            [0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [-1., 0., 0.],
+            [0., -1., 0.], [0., 0., 1.], [0., 0., -1.],
+        ];
+        let fan = [0, 1, 2, 0, 3, 4, 0, 5, 6];
+        stats.primitive(&mut weld, &positions, &fan);
+        stats.primitive(&mut weld, &positions, &fan);
+        stats.primitive(&mut weld, &positions, &[0, 5, 6]);
+        stats.node(weld);
+        assert_eq!(stats.report(Path::new("fan.glb"), 0)["non_manifold_edges"], 3);
+    }
 
     #[test]
     fn collapsed_triangle_does_not_double_count_edge() {

@@ -214,18 +214,22 @@ fn compute_tangents(
     uvs: &[[f32; 2]],
     indices: &[u32],
 ) -> Vec<[f32; 4]> {
-    let mut t_acc = vec![DVec3::ZERO; positions.len()];
-    let mut b_acc = vec![DVec3::ZERO; positions.len()];
-    let mut w_pos = vec![0.0_f64; positions.len()];
-    let mut w_neg = vec![0.0_f64; positions.len()];
+    fn point(p: [f32; 3]) -> DVec3 {
+        DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    }
+    // Tangent, bitangent and the two handedness weights share one dense
+    // zero-initialized allocation.
+    let mut frames = vec![[0.0_f64; 8]; positions.len()];
+    let unit_normals: Vec<_> = normals.iter().map(|&n| point(n).normalize_or_zero()).collect();
 
-    for tri in indices.as_chunks::<3>().0 {
-        let idx = tri.map(|i| i as usize);
-        if idx.iter().any(|&i| i >= positions.len()) {
-            continue;
-        }
-        let p = idx.map(|i| DVec3::from_array(positions[i].map(f64::from)));
-        let uv = idx.map(|i| [f64::from(uvs[i][0]), f64::from(uvs[i][1])]);
+    for &[a, b, c] in indices.as_chunks::<3>().0 {
+        // The primitive builds indices exclusively from its emitted vertices.
+        let idx = [a as usize, b as usize, c as usize];
+        let [a, b, c] = idx;
+        let p = [point(positions[a]), point(positions[b]), point(positions[c])];
+        let [u0, v0] = uvs[a];
+        let [u1, v1] = uvs[b];
+        let [u2, v2] = uvs[c];
 
         let e1 = p[1] - p[0];
         let e2 = p[2] - p[0];
@@ -234,10 +238,10 @@ fn compute_tangents(
         if !area2.is_finite() || area2 <= 1e-18 {
             continue;
         }
-        let du1 = uv[1][0] - uv[0][0];
-        let dv1 = uv[1][1] - uv[0][1];
-        let du2 = uv[2][0] - uv[0][0];
-        let dv2 = uv[2][1] - uv[0][1];
+        let du1 = f64::from(u1) - f64::from(u0);
+        let dv1 = f64::from(v1) - f64::from(v0);
+        let du2 = f64::from(u2) - f64::from(u0);
+        let dv2 = f64::from(v2) - f64::from(v0);
         let det = du1 * dv2 - dv1 * du2;
         if !det.is_finite() || det.abs() <= 1e-18 {
             continue;
@@ -251,32 +255,48 @@ fn compute_tangents(
             continue;
         }
 
-        // Compute interior corner angle at each of the 3 corners (MikkTSpace angular weighting).
-        for c in 0..3 {
-            let v_curr = idx[c];
-            let a_edge = (p[(c + 1) % 3] - p[c]).normalize_or_zero();
-            let b_edge = (p[(c + 2) % 3] - p[c]).normalize_or_zero();
-            let angle = a_edge.dot(b_edge).clamp(-1.0, 1.0).acos();
-            let weight = if angle.is_finite() && angle > 0.0 {
-                angle
+        // Reversing an edge may change a zero's sign, but acos maps both
+        // signs of zero to the same angle.
+        let ab = e1.normalize_or_zero();
+        let ac = e2.normalize_or_zero();
+        let bc = (p[2] - p[1]).normalize_or_zero();
+        let angles = [ab.dot(ac), bc.dot(-ab), (-ac).dot(-bc)];
+        let project = |n: DVec3| {
+            let t = (face_t_unit - n * n.dot(face_t_unit)).normalize_or_zero();
+            let b = (face_b_unit - n * n.dot(face_b_unit)).normalize_or_zero();
+            let negative = n.cross(t).dot(b) < 0.0;
+            (t, b, t.length_squared() > 1e-18, b.length_squared() > 1e-18, negative)
+        };
+        let same_normal = |a: DVec3, b: DVec3| {
+            a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+                && a.z.to_bits() == b.z.to_bits()
+        };
+        let n0 = unit_normals[a];
+        let projection = project(n0);
+        for (c, (vertex, cosine)) in idx.into_iter().zip(angles).enumerate() {
+            let angle = cosine.clamp(-1.0, 1.0).acos();
+            let weight = if angle.is_finite() && angle > 0.0 { angle } else { 1.0 };
+            let n = unit_normals[vertex];
+            let (t, b, tangent, bitangent, negative) = if c == 0 || same_normal(n, n0) {
+                projection
             } else {
-                1.0
+                project(n)
             };
-            let n = DVec3::from_array(normals[v_curr].map(f64::from)).normalize_or_zero();
-            // Project face tangent onto the corner's normal tangent plane before accumulating.
-            let proj_t = (face_t_unit - n * n.dot(face_t_unit)).normalize_or_zero();
-            let proj_b = (face_b_unit - n * n.dot(face_b_unit)).normalize_or_zero();
-            if proj_t.length_squared() > 1e-18 {
-                t_acc[v_curr] += proj_t * weight;
+            let [tx, ty, tz, bx, by, bz, positive, negative_weight] = &mut frames[vertex];
+            if tangent {
+                *tx += t.x * weight;
+                *ty += t.y * weight;
+                *tz += t.z * weight;
             }
-            if proj_b.length_squared() > 1e-18 {
-                b_acc[v_curr] += proj_b * weight;
+            if bitangent {
+                *bx += b.x * weight;
+                *by += b.y * weight;
+                *bz += b.z * weight;
             }
-            let sign_dot = n.cross(proj_t).dot(proj_b);
-            if sign_dot < 0.0 {
-                w_neg[v_curr] += weight;
+            if negative {
+                *negative_weight += weight;
             } else {
-                w_pos[v_curr] += weight;
+                *positive += weight;
             }
         }
     }
@@ -285,15 +305,14 @@ fn compute_tangents(
         let axis = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
         n.cross(axis).normalize_or_zero()
     };
-    (0..positions.len())
-        .map(|i| {
-            let raw_n = DVec3::from_array(normals[i].map(f64::from));
+    frames.into_iter().zip(normals).map(|([tx, ty, tz, bx, by, bz, positive, negative], &normal)| {
+            let raw_n = point(normal);
             let n = if raw_n.is_finite() && raw_n.length_squared() > 1e-18 {
                 raw_n.normalize()
             } else {
                 DVec3::Y
             };
-            let mut t = t_acc[i];
+            let mut t = DVec3::new(tx, ty, tz);
             if t.is_finite() && t.length_squared() > 1e-18 {
                 t -= n * n.dot(t);
             }
@@ -303,12 +322,12 @@ fn compute_tangents(
                 let f = fallback(n);
                 if f.length_squared() > 1e-18 { f } else { DVec3::X }
             };
-            let sign = if w_neg[i] > w_pos[i] {
+            let sign = if negative > positive {
                 -1.0_f32
-            } else if w_pos[i] > w_neg[i] {
+            } else if positive > negative {
                 1.0_f32
             } else {
-                let bt = b_acc[i];
+                let bt = DVec3::new(bx, by, bz);
                 if bt.is_finite() && bt.length_squared() > 1e-18 && n.cross(t).dot(bt) < 0.0 {
                     -1.0_f32
                 } else {
@@ -397,12 +416,12 @@ impl Document {
         Ok(value)
     }
 
-    fn finish<W: Write>(mut self, mut root: Value, output: impl FnOnce(u32) -> W) -> Result<W> {
+    fn json_text(&mut self, mut root: Value) -> Result<Vec<u8>> {
         if self.size != 0 {
             root["buffers"] = json!([{"byteLength": self.size}]);
         }
         if !self.textures.is_empty() {
-            root["textures"] = Value::Array(self.textures);
+            root["textures"] = Value::Array(std::mem::take(&mut self.textures));
         } else if !self.images.is_empty() {
             root["textures"] = Value::Array(
                 (0..self.images.len())
@@ -411,7 +430,7 @@ impl Document {
             );
         }
         if !self.samplers.is_empty() {
-            root["samplers"] = Value::Array(self.samplers);
+            root["samplers"] = Value::Array(std::mem::take(&mut self.samplers));
         }
         let mut used = self.extensions_used.clone();
         if let Some(list) = root["extensionsUsed"].as_array() {
@@ -426,10 +445,10 @@ impl Document {
                 json!(used.into_iter().collect::<Vec<String>>());
         }
         for (key, list) in [
-            ("bufferViews", self.views),
-            ("accessors", self.accessors),
-            ("materials", self.materials),
-            ("images", self.images),
+            ("bufferViews", std::mem::take(&mut self.views)),
+            ("accessors", std::mem::take(&mut self.accessors)),
+            ("materials", std::mem::take(&mut self.materials)),
+            ("images", std::mem::take(&mut self.images)),
         ] {
             if !list.is_empty() {
                 root[key] = Value::Array(list);
@@ -437,6 +456,11 @@ impl Document {
         }
         let mut text = serde_json::to_vec(&root)?;
         text.resize(text.len().next_multiple_of(4), b' ');
+        Ok(text)
+    }
+
+    fn finish<W: Write>(mut self, root: Value, output: impl FnOnce(u32) -> W) -> Result<W> {
+        let text = self.json_text(root)?;
         let total = 20
             + text.len() as u64
             + if self.size > 0 {
@@ -546,7 +570,8 @@ impl<'a> ExportCache<'a> {
 
     fn insert(&mut self, key: geometry::Reusable<'a>, geometry: &Arc<geometry::Prepared>) {
         const MAX_BYTES: usize = 16 << 20;
-        const MAX_ENTRIES: usize = 16;
+        // Keep more small meshes without raising the retained-byte budget.
+        const MAX_ENTRIES: usize = 128;
         let size = geometry.retained_bytes();
         if size > MAX_BYTES {
             return;
@@ -655,6 +680,53 @@ pub fn export_with(
     )
 }
 
+/// A GLB's JSON and disk-backed BIN before container assembly.
+pub struct FileDraft {
+    pub text: Vec<u8>,
+    pub bin: File,
+    pub bin_len: usize,
+    pub stats: Option<GeometryStats>,
+}
+
+pub struct GeometryStats(stats::Stats);
+
+impl GeometryStats {
+    pub fn has_triangles(&self) -> bool {
+        self.0.has_triangles()
+    }
+
+    pub fn report(self, path: &Path, bytes: u64) -> Value {
+        self.0.report(path, bytes)
+    }
+}
+
+/// Assemble geometry without writing a container that the caller would have
+/// to unpack again to add animation, variants or compression.
+pub fn file_draft(
+    scene: &Scene,
+    path: &Path,
+    notes: MaterialNotes,
+    entities: EntityNotes,
+    options: ExportOptions,
+    qa: bool,
+) -> Result<FileDraft> {
+    let bin = disk_binary(path)?;
+    let (mut doc, root) = assemble(
+        scene, bin, qa.then(stats::Stats::default), notes, entities, options, None, true,
+    )?;
+    let text = doc.json_text(root)?;
+    let Binary::Disk(bin) = doc.bin else { unreachable!() };
+    Ok(FileDraft {
+        text, bin: bin.into_inner()?, bin_len: doc.size as usize, stats: doc.stats.map(GeometryStats),
+    })
+}
+
+fn disk_binary(path: &Path) -> Result<Binary> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    Ok(Binary::Disk(BufWriter::new(tempfile::tempfile_in(dir)?)))
+}
+
 /// Use immutable mesh streams shared with the authoring document. The
 /// scene's corresponding mesh records still supply the material slots.
 pub fn export_shared(
@@ -685,8 +757,7 @@ fn publish(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let bin = Binary::Disk(BufWriter::new(tempfile::tempfile_in(dir)?));
+    let bin = disk_binary(path)?;
     let (mut doc, root) = assemble(scene, bin, stats, notes, entities, options, None, parallel)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let stats = doc.stats.take();
@@ -758,7 +829,21 @@ fn assemble(
     let mut reuse = ExportCache::default();
     // Assign mesh indices first so parallel preparation skips repeated instances.
     const BATCH_SIZE: usize = 8;
-    for batch in jobs.chunks(BATCH_SIZE) {
+    const BATCH_TRIANGLES: usize = 16_384;
+    let mut jobs = jobs.as_slice();
+    while !jobs.is_empty() {
+        let (mut len, mut triangles) = (0, 0usize);
+        for &(_, record, raw) in jobs.iter().take(BATCH_SIZE) {
+            let count = raw.map(Arc::as_ref).or(record).map_or(0, |m| m.indices.len());
+            let next = triangles.saturating_add(count);
+            if len > 0 && next > BATCH_TRIANGLES {
+                break;
+            }
+            len += 1;
+            triangles = next;
+        }
+        let (batch, remaining) = jobs.split_at(len);
+        jobs = remaining;
         let mut plan = [(0, false, false); BATCH_SIZE];
         let mut keys = [None; BATCH_SIZE];
         let mut from_batch = [None; BATCH_SIZE];
@@ -801,7 +886,9 @@ fn assemble(
             large |= raw.map(Arc::as_ref).or(record).is_some_and(|m| m.indices.len() >= 1024);
         }
         let mut prepared = (parallel && large && work_count > 1).then(|| {
-            batch.par_iter().enumerate()
+            // These are short per-mesh jobs. Coarse splits avoid waking one
+            // Rayon worker per mesh while retaining overlapping preparation.
+            batch.par_iter().with_min_len(batch.len().div_ceil(3)).enumerate()
                 .map(|(i, job)| (plan[i].2 && from_batch[i].is_none() && ready[i].is_none())
                     .then(|| build_job(scene, &doc, &entities, job)))
                 .collect::<Vec<_>>().into_iter().flatten()
@@ -988,6 +1075,29 @@ mod tests {
         let primitives = root["meshes"][0]["primitives"].as_array().unwrap();
         assert_eq!(primitives.len(), 4);
         assert!(primitives.iter().all(|p| p.get("material").is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_corner_after_many_uv_seams_uses_the_original_vertex() -> Result<()> {
+        let mut mesh = Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+            ..Mesh::default()
+        };
+        for x in [0., 0.125, 0.25, 0.375, 0.5, 0.625, 0.5] {
+            mesh.indices.push([0, 1, 2]);
+            mesh.uv.extend([[x, 0.], [1., 0.], [0., 1.]]);
+        }
+        let work = geometry::prepare(
+            &Entity::new([1; 16]), &mesh, &[], None, &ExportOptions::default(),
+            &MaterialNotes::new(), false,
+        )?;
+        assert!(work.error.is_none());
+        let primitive = &work.geometry.primitives[0];
+        assert_eq!(primitive.accessors[0].json["count"], 8);
+        let end = primitive.bytes.end;
+        let indices = &work.geometry.bytes[end - 3 * 4..end];
+        assert_eq!(indices, [6u32, 1, 2].map(u32::to_le_bytes).as_flattened());
         Ok(())
     }
 

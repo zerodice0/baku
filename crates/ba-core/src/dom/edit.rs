@@ -276,10 +276,16 @@ impl<'a> Edit<'a> {
         Ok(key)
     }
 
-    pub(super) fn replace_shared_data(&mut self, key: Key, payload: BlockPayload) {
-        let entry = self.shared.get_mut(&key).expect("new shared DATA block");
-        debug_assert_eq!(entry.len(), payload.len());
-        *entry = payload;
+    /// Reserve staging capacity and return the start of the next sequential
+    /// DATA addresses, so a template can relocate before inserting payloads.
+    pub(super) fn prepare_shared_data(&mut self, count: usize) -> Result<u64> {
+        let bytes = u64::try_from(count).ok().and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        self.next.checked_add(bytes).ok_or_else(|| ShimError::range("address space exhausted"))?;
+        self.added_blocks.reserve(count);
+        self.added.reserve(count);
+        self.shared.reserve(count);
+        Ok(self.next)
     }
 
     pub(super) fn note_mesh_copy(&mut self, copy: u64, original: u64) {

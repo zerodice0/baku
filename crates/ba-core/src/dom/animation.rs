@@ -82,7 +82,7 @@ impl KeyData {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CurveSpec {
     addr: u64,
     path_old: u64,
@@ -197,12 +197,12 @@ fn decode_ptr(bytes: &[u8], endian: Endian, width: usize) -> Option<u64> {
     }
 }
 
-fn encode_ptr(value: u64, endian: Endian, width: usize) -> Vec<u8> {
-    match (endian, width) {
-        (Endian::Little, 4) => (value as u32).to_le_bytes().to_vec(),
-        (Endian::Big, 4) => (value as u32).to_be_bytes().to_vec(),
-        (Endian::Little, _) => value.to_le_bytes().to_vec(),
-        (Endian::Big, _) => value.to_be_bytes().to_vec(),
+fn encode_ptr(value: u64, endian: Endian, dst: &mut [u8]) {
+    match (endian, dst.len()) {
+        (Endian::Little, 4) => dst.copy_from_slice(&(value as u32).to_le_bytes()),
+        (Endian::Big, 4) => dst.copy_from_slice(&(value as u32).to_be_bytes()),
+        (Endian::Little, _) => dst.copy_from_slice(&value.to_le_bytes()),
+        (Endian::Big, _) => dst.copy_from_slice(&value.to_be_bytes()),
     }
 }
 
@@ -242,14 +242,15 @@ fn write_ptr_array(
 ) -> Result<()> {
     let header = e.file.header();
     let old_ptr = read_addr(e, key, ptr_field)?;
-    let mut bytes = Vec::with_capacity(addrs.len() * header.pointer_size);
-    for &addr in addrs {
-        bytes.extend_from_slice(&encode_ptr(addr, header.endian, header.pointer_size));
-    }
     let new_ptr = if addrs.is_empty() {
         0
     } else {
-        e.raw(namespace_owner, &bytes)?.old
+        let data = e.raw_zeroed(namespace_owner, addrs.len() * header.pointer_size)?;
+        let bytes = e.bytes_mut(data)?;
+        for (dst, &addr) in bytes.chunks_exact_mut(header.pointer_size).zip(addrs) {
+            encode_ptr(addr, header.endian, dst);
+        }
+        data.old
     };
     e.ptr(key, ptr_field, new_ptr)?;
     e.int(key, num_field, addrs.len() as i64)?;
@@ -715,16 +716,15 @@ fn upsert_curve(
         .iter()
         .position(|curve| curve.path == path && curve_matches(curve.array_index, array_index))
     {
-        let mut curve = container.curves[index].clone();
+        let curve = &mut container.curves[index];
         insert_key(&mut curve.keys, frame, value);
-        update_fcurve(e, container.namespace_owner, &mut curve)?;
+        update_fcurve(e, container.namespace_owner, curve)?;
         let flags = render_curve_flags(path);
         if flags != 0 {
             let key = Key::data(container.namespace_owner, curve.addr);
             let old = e.value(key)?.int("flag");
             e.int(key, "flag", old | flags)?;
         }
-        container.curves[index] = curve;
     } else {
         let keys = vec![KeyData::new(frame, value)];
         let curve = create_fcurve(e, container.namespace_owner, path, array_index, &keys)?;
@@ -771,14 +771,11 @@ fn insert_curve_keys(
         .iter()
         .position(|curve| curve.path == path && curve_matches(curve.array_index, array_index))
     {
-        let mut curve = container.curves[index].clone();
-        curve
-            .keys
-            .retain(|old| !keys.iter().any(|key| key.frame == old.frame));
+        let curve = &mut container.curves[index];
+        curve.keys.retain(|old| !keys.iter().any(|key| key.frame == old.frame));
         curve.keys.extend(keys);
         curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
-        update_fcurve(e, container.namespace_owner, &mut curve)?;
-        container.curves[index] = curve;
+        update_fcurve(e, container.namespace_owner, curve)?;
     } else {
         let curve = create_fcurve(e, container.namespace_owner, path, array_index, &keys)?;
         if !container.layered {
@@ -964,9 +961,7 @@ fn delete_keys(
                 curve.path_old,
             )?;
         } else {
-            let mut curve = container.curves[index].clone();
-            update_fcurve(e, container.namespace_owner, &mut curve)?;
-            container.curves[index] = curve;
+            update_fcurve(e, container.namespace_owner, &mut container.curves[index])?;
             index += 1;
         }
     }
@@ -1008,12 +1003,12 @@ fn curve_spec_from_file(
 
 fn plan_layered(
     file: &Blend<'_>,
-    action_old: Option<u64>,
+    action: Option<(Value<'_>, &ba_blend::rig::Action)>,
     slot_hint: i32,
     code: &str,
     owner_name: &str,
 ) -> Result<LayeredPlan> {
-    let Some(action_old) = action_old else {
+    let Some((action_value, parsed)) = action else {
         return Ok(LayeredPlan {
             action_is_new: true,
             action_old: 0,
@@ -1031,12 +1026,7 @@ fn plan_layered(
             alias_curves: HashSet::new(),
         });
     };
-    let action_value = file
-        .get(action_old)
-        .filter(|value| value.ty() == "bAction")
-        .ok_or_else(|| ShimError::missing(format!("missing action {action_old:#x}")))?;
-    let parsed = ba_blend::rig::action(action_value)
-        .ok_or_else(|| ShimError::invalid("invalid action block"))?;
+    let action_old = action_value.old();
     let path_field = fcurve_path_field(file)?;
     let slot_addrs = value_addr_array(file, action_value, "slot_array", "slot_array_num");
     let layer_addrs = value_addr_array(file, action_value, "layer_array", "layer_array_num");
@@ -1053,16 +1043,11 @@ fn plan_layered(
             .slots
             .iter()
             .find(|slot| slot.handle == slot_hint)
-            .cloned()
     } else {
         None
     }
     .or_else(|| {
-        parsed
-            .slots
-            .iter()
-            .find(|slot| slot.name == desired)
-            .cloned()
+        parsed.slots.iter().find(|slot| slot.name == desired)
     });
     let last_slot_handle = action_value.int("last_slot_handle") as i32;
     let max_handle = parsed
@@ -1768,11 +1753,10 @@ impl NativeEngine {
         }
         let targets = self.read_property_components(h, path, index)?;
         let owner = self.animation_owner(h, path)?;
-        let action_path = owner.action_path.clone();
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
             for (array_index, value) in targets {
-                upsert_curve(e, &mut container, &action_path, array_index, frame, value)?;
+                upsert_curve(e, &mut container, &owner.action_path, array_index, frame, value)?;
             }
             finalize_container(e, &container)?;
             Ok(())
@@ -2670,7 +2654,7 @@ fn prepared_container(e: &mut Edit<'_>, owner: &AnimOwner) -> Result<Container> 
         }
         let plan = plan_layered(
             file,
-            Some(owner.action_old),
+            Some((action_value, &parsed)),
             owner.slot_handle,
             owner.code,
             &owner.owner_name,
@@ -2733,7 +2717,7 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         } else if has_field(e.file, "ActionSlot", "flag") {
             e.int(slot, "flag", 1)?;
         }
-        let mut addrs = plan.slot_addrs.clone();
+        let mut addrs = plan.slot_addrs;
         addrs.push(slot.old);
         write_ptr_array(
             e,
@@ -2749,7 +2733,7 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         let last = plan.last_slot_handle.max(handle);
         e.int(action_key, "last_slot_handle", i64::from(last))?;
     }
-    let (layer_key, layer_strips) = if let Some((old, addrs)) = plan.chosen_layer.clone() {
+    let (layer_key, layer_strips) = if let Some((old, addrs)) = plan.chosen_layer {
         (Key::data(action_old, old), addrs)
     } else {
         let layer = e.add(action_old, "ActionLayer", 1)?;
@@ -2759,7 +2743,7 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         if has_field(e.file, "ActionLayer", "influence") {
             e.floats(layer, "influence", &[1.0])?;
         }
-        let mut addrs = plan.layer_addrs.clone();
+        let mut addrs = plan.layer_addrs;
         addrs.push(layer.old);
         write_ptr_array(
             e,
@@ -2771,11 +2755,11 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         )?;
         (layer, Vec::new())
     };
-    let (_strip_key, strip_data_key, channelbag_addrs) = if let Some(strip) = &plan.chosen_strip {
+    let (_strip_key, strip_data_key, channelbag_addrs) = if let Some(strip) = plan.chosen_strip {
         (
             Key::data(action_old, strip.old),
             Key::data(action_old, strip.strip_data_old),
-            strip.channelbag_addrs.clone(),
+            strip.channelbag_addrs,
         )
     } else {
         let data_index = plan.strip_data_addrs.len() as i32;
@@ -2802,7 +2786,7 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
             &strip_addrs,
         )?;
         let strip_data = e.add(action_old, "ActionStripKeyframeData", 1)?;
-        let mut data_addrs = plan.strip_data_addrs.clone();
+        let mut data_addrs = plan.strip_data_addrs;
         data_addrs.push(strip_data.old);
         write_ptr_array(
             e,
@@ -2874,7 +2858,7 @@ fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Cont
     }
     let plan = plan_layered(
         file,
-        Some(owner.action_old),
+        Some((action_value, &parsed)),
         owner.slot_handle,
         owner.code,
         &owner.owner_name,

@@ -52,16 +52,7 @@ pub fn container(bytes: &[u8]) -> Result<Container, String> {
     Ok(Container { json, bin: bin.map(|range| bytes[range].to_vec()) })
 }
 
-/// Locate the existing BIN on disk; animation only appends accessors to it.
-pub(super) fn read_staged_glb(path: &Path) -> Result<(Value, Range<usize>, u64), String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let (json, bin) = glb_index(std::io::BufReader::new(file), len)?;
-    Ok((json, bin.unwrap_or_default(), len))
-}
-
-pub(super) fn read_bin(path: &Path, range: Range<usize>) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+pub(super) fn read_bin(mut file: &std::fs::File, range: Range<usize>) -> Result<Vec<u8>, String> {
     file.seek(SeekFrom::Start(range.start as u64)).map_err(|e| e.to_string())?;
     let mut data = vec![0; range.len()];
     file.read_exact(&mut data).map_err(|e| e.to_string())?;
@@ -2413,7 +2404,10 @@ struct GlbChunks {
 
 impl GlbChunks {
     fn new(json: &Value, bin_len: usize) -> Result<Self, String> {
-        let mut text = serde_json::to_vec(json).map_err(|e| e.to_string())?;
+        Self::from_text(serde_json::to_vec(json).map_err(|e| e.to_string())?, bin_len)
+    }
+
+    fn from_text(mut text: Vec<u8>, bin_len: usize) -> Result<Self, String> {
         text.resize(text.len().next_multiple_of(4), b' ');
         let chunk = if bin_len == 0 { 0 } else { 8 + bin_len.next_multiple_of(4) };
         let total = u32::try_from(12 + 8 + text.len() + chunk)
@@ -2446,27 +2440,22 @@ pub fn pack(json: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Rewrite a private staged GLB. The caller publishes it only after validation.
-pub(super) fn rewrite_staged_glb(
-    path: &Path, json: &Value, base: Range<usize>, bin: &[u8],
+/// Write the staged container once. Its existing BIN stays on disk unless
+/// compression or texture resizing required a replacement.
+pub(super) fn write_staged_glb(
+    path: &Path, text: Vec<u8>, mut base: &std::fs::File, base_len: usize, bin: &[u8],
 ) -> Result<u64, String> {
-    let chunks = GlbChunks::new(json, base.len() + bin.len())?;
-    let write = || -> std::io::Result<()> {
-        let mut pending = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        chunks.write(pending.as_file_mut(), |out| {
-            if !base.is_empty() {
-                let mut source = std::fs::File::open(path)?;
-                source.seek(SeekFrom::Start(base.start as u64))?;
-                if std::io::copy(&mut source.take(base.len() as u64), out)? != base.len() as u64 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
+    let chunks = GlbChunks::from_text(text, base_len + bin.len())?;
+    let mut out = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    chunks.write(&mut out, |out| {
+        if base_len > 0 {
+            base.rewind()?;
+            if std::io::copy(&mut base.take(base_len as u64), out)? != base_len as u64 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
-            out.write_all(bin)
-        })?;
-        pending.persist(path).map_err(|e| e.error)?;
-        Ok(())
-    };
-    write().map_err(|e| e.to_string())?;
+        }
+        out.write_all(bin)
+    }).map_err(|e| e.to_string())?;
     Ok(u64::from(chunks.total))
 }
 
@@ -2523,9 +2512,11 @@ mod import_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("staged.glb");
-        std::fs::write(&path, fixture).unwrap();
+        let mut base = tempfile::tempfile_in(dir.path()).unwrap();
+        base.write_all(&fixture[range]).unwrap();
         let json = json!({"buffers":[{"byteLength":7}]});
-        rewrite_staged_glb(&path, &json, range, &[4, 5, 6]).unwrap();
+        let text = serde_json::to_vec(&json).unwrap();
+        write_staged_glb(&path, text, &base, 4, &[4, 5, 6]).unwrap();
         assert_eq!(
             std::fs::read(&path).unwrap(),
             pack(&json, &[1, 2, 3, 0, 4, 5, 6]).unwrap()
