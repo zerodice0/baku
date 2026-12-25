@@ -7,10 +7,11 @@
 //! or attributes whose element count would change) are refused before editing.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Endian, Header, Value};
+use ba_blend::{Blend, Endian, Header, Value, codec::BlockPayload};
 use glam::{Vec2, Vec3};
+use rustc_hash::FxHashMap;
 use serde_json::{Value as Json, json};
-use std::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 const CD_MDEFORMVERT: i64 = 2;
 const DT_BOOL: i16 = 0;
@@ -56,20 +57,20 @@ impl MeshGeometry {
     }
 }
 
-struct BuiltGeometry {
-    positions: Vec<[f32; 3]>,
-    edges: Vec<[i32; 2]>,
-    corner_verts: Vec<i32>,
+struct BuiltGeometry<'a> {
+    positions: &'a [[f32; 3]],
+    edges: Cow<'a, [[i32; 2]]>,
+    corner_verts: &'a [i32],
     corner_edges: Vec<i32>,
-    face_offsets: Vec<i32>,
+    face_offsets: &'a [i32],
     face_count: usize,
-    uvs: Vec<[f32; 2]>,
-    material_indices: Vec<i32>,
-    sharp_face: Vec<bool>,
-    sharp_edge: Vec<bool>,
+    uvs: &'a [[f32; 2]],
+    material_indices: &'a [i32],
+    sharp_face: &'a [bool],
+    sharp_edge: Cow<'a, [bool]>,
 }
 
-impl BuiltGeometry {
+impl BuiltGeometry<'_> {
     fn counts(&self) -> [usize; 4] {
         [
             self.positions.len(),
@@ -275,7 +276,7 @@ fn edge_key(a: i32, b: i32) -> (i32, i32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeometry> {
+fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeometry<'_>> {
     let n = input.positions.len();
     if n > i32::MAX as usize
         || input.corner_verts.len() > i32::MAX as usize
@@ -294,19 +295,16 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         return Err(ShimError::value("non-finite uv"));
     }
 
-    let mut edges: Vec<[i32; 2]> = Vec::with_capacity(input.edges.len());
-    let mut edge_lookup: HashMap<(i32, i32), i32> = HashMap::new();
-    for &[a, b] in &input.edges {
+    let mut edges: Cow<'_, [[i32; 2]]> = Cow::Borrowed(&input.edges);
+    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(input.edges.len(), Default::default());
+    for (index, &[a, b]) in input.edges.iter().enumerate() {
         if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
             return Err(ShimError::value("edge vertex index out of range"));
         }
         let key = edge_key(a, b);
-        if edge_lookup.contains_key(&key) {
+        if edge_lookup.insert(key, index as i32).is_some() {
             return Err(ShimError::value("duplicate edge"));
         }
-        let index = i32::try_from(edges.len()).map_err(|_| ShimError::range("too many edges"))?;
-        edge_lookup.insert(key, index);
-        edges.push([a, b]);
     }
 
     let corner_count = input.corner_verts.len();
@@ -358,12 +356,8 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         }
     }
 
-    let corner_verts = input.corner_verts.clone();
-    let face_offsets = if face_count == 0 {
-        Vec::new()
-    } else {
-        input.face_offsets.clone()
-    };
+    let corner_verts = &input.corner_verts;
+    let face_offsets: &[i32] = if face_count == 0 { &[] } else { &input.face_offsets };
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
@@ -383,40 +377,32 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
                 }
                 let index = i32::try_from(edges.len()).unwrap();
                 edge_lookup.insert(key, index);
-                edges.push([a, b]);
+                edges.to_mut().push([a, b]);
                 index
             };
             corner_edges.push(index);
         }
     }
-    let sharp_edge = if input.sharp_edge.is_empty() {
-        Vec::new()
-    } else if input.sharp_edge.len() == edges.len()
-        || input.sharp_edge.len() == old_edge_count
-    {
+    let sharp_edge = if input.sharp_edge.is_empty() || input.sharp_edge.len() == edges.len() {
+        Cow::Borrowed(input.sharp_edge.as_slice())
+    } else if input.sharp_edge.len() == old_edge_count {
         let mut flags = input.sharp_edge.clone();
-        if flags.len() < edges.len() {
-            flags.resize(edges.len(), false);
-        }
-        flags
+        flags.resize(edges.len(), false);
+        Cow::Owned(flags)
     } else {
         return Err(ShimError::value("sharp edge count does not match edges"));
     };
 
-    let material_indices = input.material_indices.clone();
-    let sharp_face = input.sharp_face.clone();
-    let uvs = input.uvs.clone();
-
     Ok(BuiltGeometry {
-        positions: input.positions.clone(),
+        positions: &input.positions,
         edges,
         corner_verts,
         corner_edges,
         face_offsets,
         face_count,
-        uvs,
-        material_indices,
-        sharp_face,
+        uvs: &input.uvs,
+        material_indices: &input.material_indices,
+        sharp_face: &input.sharp_face,
         sharp_edge,
     })
 }
@@ -731,6 +717,7 @@ struct RewritePlan {
     delete_addrs: Vec<u64>,
     counts: Vec<(&'static str, i64)>,
     poly_data: Option<Vec<u8>>,
+    shared_geometry: [Option<BlockPayload>; 2],
     geometry_update: bool,
     uv: UvPlan,
     uv_fields: [bool; 4],
@@ -1034,7 +1021,7 @@ impl NativeEngine {
         drop_incompatible: bool,
     ) -> Result<()> {
         let plan =
-            self.build_replace_plan(mesh, geometry, drop_incompatible, Vec::new(), false)?;
+            self.build_replace_plan(mesh, geometry, drop_incompatible, Vec::new(), false, false)?;
         self.apply_plan(plan)
     }
 
@@ -1217,7 +1204,7 @@ impl NativeEngine {
     /// `Mesh.from_pydata`: authors selected vertices, edges and polygons.
     pub fn mesh_replace_from_pydata(&mut self, h: Handle, geometry: &MeshGeometry) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
-        let mut plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false)?;
+        let mut plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false, false)?;
         for &(field, count) in &plan.counts {
             if count == 0 { continue; }
             let (name, domain) = match field {
@@ -1536,6 +1523,7 @@ impl NativeEngine {
             delete_addrs,
             counts: Vec::new(),
             poly_data: None,
+            shared_geometry: [None, None],
             geometry_update: false,
             uv: UvPlan::Unchanged,
             uv_fields,
@@ -1561,6 +1549,7 @@ impl NativeEngine {
         drop_incompatible: bool,
         extra_attrs: Vec<OutAttr>,
         preserve_bmesh_layers: bool,
+        reuse_vertices_and_edges: bool,
     ) -> Result<RewritePlan> {
         let doc = self.document();
         let me = self.value(mesh)?;
@@ -1608,13 +1597,28 @@ impl NativeEngine {
             });
 
         let endian = schema.header.endian;
+        let mut shared_geometry = [None, None];
+        if reuse_vertices_and_edges {
+            let columns = [("position", built.positions.len(), 12), (".edge_verts", built.edges.len(), 8)];
+            let olds = columns.map(|(name, count, _)| {
+                inspect.attrs.iter().find(|a| a.is_core() && a.name == name && !a.is_single
+                    && a.array_size == count as i64).map(|attr| attr.values_ptr)
+            });
+            for (block, payload) in doc.shared_owned_data(mesh.old()) {
+                for (i, old) in olds.iter().enumerate() {
+                    if *old == Some(block.old) && payload.len() == columns[i].1 * columns[i].2 {
+                        shared_geometry[i] = Some(payload.clone());
+                    }
+                }
+            }
+        }
         let mut attrs = vec![
             OutAttr {
                 name: "position".into(),
                 data_type: DT_FLOAT3,
                 domain: DOMAIN_POINT,
                 count: built.positions.len(),
-                bytes: encode_positions(&built.positions, endian),
+                bytes: if shared_geometry[0].is_some() { Vec::new() } else { encode_positions(built.positions, endian) },
                 existing: None,
             },
             OutAttr {
@@ -1622,7 +1626,7 @@ impl NativeEngine {
                 data_type: DT_INT32_2D,
                 domain: DOMAIN_EDGE,
                 count: built.edges.len(),
-                bytes: encode_i32_pairs(&built.edges, endian),
+                bytes: if shared_geometry[1].is_some() { Vec::new() } else { encode_i32_pairs(&built.edges, endian) },
                 existing: None,
             },
             OutAttr {
@@ -1630,7 +1634,7 @@ impl NativeEngine {
                 data_type: DT_INT32,
                 domain: DOMAIN_CORNER,
                 count: built.corner_verts.len(),
-                bytes: encode_i32(&built.corner_verts, endian),
+                bytes: encode_i32(built.corner_verts, endian),
                 existing: None,
             },
             OutAttr {
@@ -1648,7 +1652,7 @@ impl NativeEngine {
                 data_type: DT_FLOAT2,
                 domain: DOMAIN_CORNER,
                 count: built.uvs.len(),
-                bytes: encode_uvs(&built.uvs, endian),
+                bytes: encode_uvs(built.uvs, endian),
                 existing: None,
             });
         }
@@ -1658,7 +1662,7 @@ impl NativeEngine {
                 data_type: DT_INT32,
                 domain: DOMAIN_FACE,
                 count: built.material_indices.len(),
-                bytes: encode_i32(&built.material_indices, endian),
+                bytes: encode_i32(built.material_indices, endian),
                 existing: None,
             });
         }
@@ -1668,7 +1672,7 @@ impl NativeEngine {
                 data_type: DT_BOOL,
                 domain: DOMAIN_FACE,
                 count: built.sharp_face.len(),
-                bytes: encode_bools(&built.sharp_face),
+                bytes: encode_bools(built.sharp_face),
                 existing: None,
             });
         }
@@ -1886,15 +1890,16 @@ impl NativeEngine {
             poly_data: if built.face_offsets.is_empty() {
                 None
             } else {
-                Some(encode_i32(&built.face_offsets, endian))
+                Some(encode_i32(built.face_offsets, endian))
             },
+            shared_geometry,
             geometry_update: true,
             uv,
             uv_fields,
         })
     }
 
-    fn apply_plan(&mut self, plan: RewritePlan) -> Result<()> {
+    fn apply_plan(&mut self, mut plan: RewritePlan) -> Result<()> {
         let owner = plan.owner;
         let key = mesh_key(owner);
         self.edit(move |e| {
@@ -1907,7 +1912,7 @@ impl NativeEngine {
                 if me.field("act_face").is_some() { e.int(key,"act_face",-1)?; }
             }
             let mut records = Vec::with_capacity(plan.attrs.len());
-            for attr in &plan.attrs {
+            for (i, attr) in plan.attrs.iter().enumerate() {
                 if let Some(record) = &attr.existing {
                     records.push(record.clone());
                     continue;
@@ -1915,7 +1920,9 @@ impl NativeEngine {
                 let mut name = attr.name.as_bytes().to_vec();
                 name.push(0);
                 let name_key = e.raw(owner, &name)?;
-                let data_addr = if attr.bytes.is_empty() {
+                let data_addr = if let Some(payload) = plan.shared_geometry.get_mut(i).and_then(Option::take) {
+                    e.add_shared_data(owner, 0, 1, payload)?.old
+                } else if attr.bytes.is_empty() {
                     0
                 } else {
                     e.raw(owner, &attr.bytes)?.old
@@ -2600,17 +2607,17 @@ impl NativeEngine {
     }
 
     fn bmesh_write_on(&mut self, target: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
-        self.bmesh_write_on_with_uv(target, mesh, false)
+        self.bmesh_write_on_with_uv(target, mesh, false, false)
     }
 
-    fn bmesh_write_on_with_uv(&mut self, target: Handle, mesh: &crate::bmesh::Mesh, ensure_uv: bool) -> Result<()> {
+    fn bmesh_write_on_with_uv(&mut self, target: Handle, mesh: &crate::bmesh::Mesh, ensure_uv: bool, reuse_vertices_and_edges: bool) -> Result<()> {
         let mut summary = self.mesh_summary_for(target)?;
         summary.has_uv |= ensure_uv;
         let geometry = bmesh_to_geometry(mesh, &summary)?;
         let endian = self.document().header().endian;
         let extra_attrs = encode_bmesh_extra_attrs(mesh, endian)?;
         let preserve = !mesh.attrs.is_empty();
-        let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve)?;
+        let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve, reuse_vertices_and_edges)?;
         self.apply_plan(plan)?;
         if !mesh.attrs.vertex_weights.is_empty() || !mesh.attrs.vertex_group_names.is_empty() {
             let mut weights = mesh.attrs.vertex_weights.clone();
@@ -2744,14 +2751,39 @@ impl NativeEngine {
         })
     }
 
+    /// Start a local edit buffer when exactly one visible face is selected.
+    pub fn mesh_edit_cage(&self, h: Handle) -> Result<Option<crate::bmesh::EditCage>> {
+        let target = self.mesh_target_write(h)?;
+        let selection = self.mesh_edit_selection(target)?;
+        if selection.domain_ids(2).take(2).count() != 1 {
+            return Ok(None);
+        }
+        let mesh = self.bmesh_read(target)?;
+        Ok(crate::bmesh::EditCage::new(mesh, selection))
+    }
+
+    pub fn mesh_commit_edit_cage(&mut self, h: Handle, cage: crate::bmesh::EditCage) -> Result<()> {
+        if let Some((mesh, state, reuse_vertices_and_edges)) = cage.finish() {
+            self.mesh_write_edit_geometry_inner(h, mesh, &state, false, reuse_vertices_and_edges)?;
+        }
+        Ok(())
+    }
+
     pub fn mesh_write_edit_geometry(
-        &mut self, h: Handle, mut output: crate::bmesh::Mesh,
+        &mut self, h: Handle, output: crate::bmesh::Mesh,
         state: &crate::bmesh::EditSelection, ensure_uv: bool,
+    ) -> Result<()> {
+        self.mesh_write_edit_geometry_inner(h, output, state, ensure_uv, false)
+    }
+
+    fn mesh_write_edit_geometry_inner(
+        &mut self, h: Handle, mut output: crate::bmesh::Mesh,
+        state: &crate::bmesh::EditSelection, ensure_uv: bool, reuse_vertices_and_edges: bool,
     ) -> Result<()> {
         let target = self.mesh_target_write(h)?;
         state.attach(&mut output);
         self.transaction(|e| {
-            e.bmesh_write_on_with_uv(target, &output, ensure_uv)?;
+            e.bmesh_write_on_with_uv(target, &output, ensure_uv, reuse_vertices_and_edges)?;
             e.mesh_write_history(target, state)
         })
     }

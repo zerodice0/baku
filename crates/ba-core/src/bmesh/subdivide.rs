@@ -6,6 +6,14 @@ impl Mesh {
     }
 
     pub(super) fn subdivide_directed(&mut self, op: &Value, ids: &BTreeSet<usize>, directions: Option<&BTreeMap<Edge,Edge>>) -> Result<()> {
+        self.subdivide_tagged(op, ids, directions, None)
+    }
+
+    pub(super) fn subdivide_tagged(
+        &mut self, op: &Value, ids: &BTreeSet<usize>,
+        directions: Option<&BTreeMap<Edge, Edge>>,
+        mut tags: Option<&mut super::stock::SubdivisionTags>,
+    ) -> Result<()> {
         let n = count(op, "cuts", 1, 64)? + 1;
         let slide = number(op,"slide",0.);
         ensure!(slide.is_finite() && (-1. ..=1.).contains(&slide),"invalid edge slide fraction");
@@ -22,7 +30,7 @@ impl Mesh {
             start + (n - 1) * ids.len() <= LIMIT,
             "subdivision budget exceeded"
         );
-        let mut splits = BTreeMap::new();
+        let mut splits = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
         for (i, [a, b]) in std::mem::take(&mut self.edges).into_iter().enumerate() {
             if !ids.contains(&i) {
                 self.edges.push([a, b]);
@@ -36,6 +44,9 @@ impl Mesh {
             }
             chain.push(b);
             self.attrs.propagate_edge_split(key(a, b), &chain);
+            if let Some(tags) = &mut tags {
+                tags.split_edges.extend(chain.windows(2).map(|w| key(w[0], w[1])));
+            }
             self.edges.extend(chain.windows(2).map(|w| [w[0], w[1]]));
             if a > b {
                 chain.reverse();
@@ -43,6 +54,9 @@ impl Mesh {
             splits.insert(key(a, b), chain);
         }
 
+        if let Some(tags) = &mut tags {
+            tags.split_vert_end = self.positions.len();
+        }
         let old_faces = std::mem::take(&mut self.faces);
         let old_face_attrs: Vec<_> = (0..old_faces.len())
             .map(|fi| self.attrs.capture_face(fi))
@@ -83,6 +97,7 @@ impl Mesh {
                 }
             }
             let cut = cuts.len();
+            let start_face = self.faces.len();
             if cut == 0 {
                 self.faces.push(f);
                 self.attrs.push_face(&f_attr, &c_attrs);
@@ -137,10 +152,13 @@ impl Mesh {
                     );
                 }
             }
+            if cut != 0 && let Some(tags) = &mut tags {
+                tags.face_groups.push(start_face..self.faces.len());
+            }
         }
         let smoothness = number(op, "smoothness", 0.);
         if smoothness != 0. {
-            self.rebuild(&BTreeSet::new());
+            self.rebuild(&FxHashSet::default());
             self.relax(&(start..self.positions.len()).collect(), smoothness, 1);
         }
         let strength = number(op, "fractal", 0.);

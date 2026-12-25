@@ -9,6 +9,26 @@ pub struct EditSelection {
     pub active_face: Option<usize>,
 }
 
+type ElementSignature = (usize, usize, Vec<[u32; 3]>);
+
+pub struct EditHistory {
+    elements: Vec<ElementSignature>,
+    active_face: Option<ElementSignature>,
+}
+
+pub(super) fn signature(mesh: &Mesh, domain: usize, index: usize) -> Option<Vec<[u32; 3]>> {
+    let vertices: Vec<_> = match domain {
+        0 => vec![index],
+        1 => mesh.edges.get(index)?.to_vec(),
+        _ => mesh.faces.get(index)?.corners.iter().map(|c| c.vertex).collect(),
+    };
+    let mut coords = vertices.into_iter().map(|j| {
+        mesh.positions.get(j).map(|p| p.to_array().map(f32::to_bits))
+    }).collect::<Option<Vec<_>>>()?;
+    coords.sort_unstable();
+    Some(coords)
+}
+
 impl EditSelection {
     pub fn domain_ids(&self, domain: usize) -> impl Iterator<Item = usize> + '_ {
         self.flags[domain]
@@ -21,7 +41,27 @@ impl EditSelection {
     pub fn reconcile(&mut self, mesh: &Mesh, mode: u8) {
         let [verts, edges, faces] = &mut self.flags;
         let [hv, he, hf] = &self.hidden;
-        let edge_index: BTreeMap<_, _> = mesh
+        if mode == 4 {
+            verts.fill(0);
+            edges.fill(0);
+            let mut boundary = FxHashSet::default();
+            for (i, flag) in faces.iter_mut().enumerate() {
+                if hf[i] != 0 { *flag = 0; }
+                if *flag == 0 { continue; }
+                for (a,b) in mesh.faces[i].pairs() {
+                    if hv[a.vertex] == 0 { verts[a.vertex] = 1; }
+                    boundary.insert(key(a.vertex,b.vertex));
+                }
+            }
+            if !boundary.is_empty() {
+                for (i, &[a,b]) in mesh.edges.iter().enumerate() {
+                    edges[i] = i32::from(he[i] == 0 && boundary.contains(&key(a,b)));
+                }
+            }
+            self.validate_history();
+            return;
+        }
+        let edge_index: FxHashMap<_, _> = mesh
             .edges
             .iter()
             .enumerate()
@@ -365,16 +405,15 @@ impl EditSelection {
             let e = mesh.attrs.edge_attrs.iter().find(|a| a.name == names[1]);
             let f = mesh.attrs.face_attrs.iter().find(|a| a.name == names[2]);
             [
-                (0..mesh.positions.len())
-                    .map(|i| flag(p.and_then(|a| a.values.get(i))))
-                    .collect(),
-                mesh.edges
-                    .iter()
-                    .map(|&[a, b]| flag(e.and_then(|d| d.values.get(&key(a, b)))))
-                    .collect(),
-                (0..mesh.faces.len())
-                    .map(|i| flag(f.and_then(|a| a.values.get(i))))
-                    .collect(),
+                p.map_or_else(|| vec![0; mesh.positions.len()], |a| {
+                    (0..mesh.positions.len()).map(|i| flag(a.values.get(i))).collect()
+                }),
+                e.map_or_else(|| vec![0; mesh.edges.len()], |a| {
+                    mesh.edges.iter().map(|&[x,y]| flag(a.values.get(&key(x,y)))).collect()
+                }),
+                f.map_or_else(|| vec![0; mesh.faces.len()], |a| {
+                    (0..mesh.faces.len()).map(|i| flag(a.values.get(i))).collect()
+                }),
             ]
         };
         Self {
@@ -384,46 +423,32 @@ impl EditSelection {
         }
     }
 
-    pub fn remap_history(&mut self, before: &Mesh, after: &Mesh, previous: &Self) {
-        let signature = |mesh: &Mesh, d: usize, i: usize| -> Option<Vec<[u32; 3]>> {
-            let vertices: Vec<_> = match d {
-                0 => vec![i],
-                1 => mesh.edges.get(i)?.to_vec(),
-                _ => mesh
-                    .faces
-                    .get(i)?
-                    .corners
-                    .iter()
-                    .map(|c| c.vertex)
-                    .collect(),
-            };
-            let mut coords = vertices
-                .into_iter()
-                .map(|j| {
-                    mesh.positions
-                        .get(j)
-                        .map(|p| p.to_array().map(f32::to_bits))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            coords.sort_unstable();
-            Some(coords)
-        };
-        let remap = |d, i| {
-            let sig = signature(before, d, i)?;
+    pub fn capture_history(&self, before: &Mesh, preserve_active: bool) -> EditHistory {
+        let capture = |d, i| signature(before, d, i).map(|coords| (d, i, coords));
+        EditHistory {
+            elements: self.history.iter().filter_map(|&[d, i]| capture(d, i)).collect(),
+            active_face: preserve_active.then_some(self.active_face).flatten().and_then(|i| capture(2, i)),
+        }
+    }
+
+    pub fn remap_captured_history(&mut self, after: &Mesh, previous: EditHistory) {
+        let remap = |(d, i, sig): ElementSignature| {
             if signature(after, d, i).as_ref() == Some(&sig) {
                 return Some(i);
             }
             (0..self.flags[d].len()).find(|&j| signature(after, d, j).as_ref() == Some(&sig))
         };
-        let history = previous
-            .history
-            .iter()
-            .filter_map(|&[d, i]| remap(d, i).map(|j| [d, j]))
-            .collect();
-        let active_face = previous.active_face.and_then(|i| remap(2, i));
-        self.history = history;
-        self.active_face = active_face;
+        self.history = previous.elements.into_iter()
+            .filter_map(|row| {
+                let d = row.0;
+                remap(row).map(|j| [d, j])
+            }).collect();
+        self.active_face = previous.active_face.and_then(remap);
         self.validate_history();
+    }
+
+    pub fn remap_history(&mut self, before: &Mesh, after: &Mesh, previous: &Self) {
+        self.remap_captured_history(after, previous.capture_history(before, true));
     }
 
     pub fn non_manifold(&mut self, mesh: &Mesh, options: &Value) {
@@ -607,7 +632,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        mesh.rebuild(&BTreeSet::new());
+        mesh.rebuild(&FxHashSet::default());
         let mut sel = EditSelection::from_mesh(&mesh);
         sel.select_element(&mesh, 2, 0, true).unwrap();
         sel.select_element(&mesh, 2, 1, true).unwrap();

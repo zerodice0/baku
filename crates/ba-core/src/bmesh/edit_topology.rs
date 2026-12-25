@@ -244,16 +244,25 @@ impl Mesh {
     }
 
     pub(super) fn join_faces_across(&mut self, edges: &BTreeSet<Edge>) -> Result<BTreeSet<Edge>> {
-        // Merge regions across allowed internal edges, then trace each outer boundary once.
-        let uses = self.uses();
-        let mut parents: Vec<_> = (0..self.faces.len()).collect();
-        fn root(parents: &mut [usize], mut i: usize) -> usize {
-            while parents[i] != i {
-                parents[i] = parents[parents[i]];
-                i = parents[i];
+        self.join_faces_tagged(edges, &self.uses(), None)
+    }
+
+    fn join_faces_tagged(
+        &mut self, edges: &BTreeSet<Edge>, uses: &BTreeMap<Edge, Vec<(usize, usize)>>,
+        mut output: Option<&mut Vec<usize>>,
+    ) -> Result<BTreeSet<Edge>> {
+        // Merge only the incident regions, then trace each outer boundary once.
+        let mut parents = BTreeMap::new();
+        fn root(parents: &mut BTreeMap<usize, usize>, mut i: usize) -> usize {
+            while let Some(&parent) = parents.get(&i) {
+                if parent == i { break; }
+                let grandparent = parents.get(&parent).copied().unwrap_or(parent);
+                parents.insert(i, grandparent);
+                i = grandparent;
             }
             i
         }
+        let mut touched = BTreeSet::new();
         for e in edges {
             let Some(&[(a, ai), (b, bi)]) = uses.get(e).map(Vec::as_slice) else {
                 continue;
@@ -262,11 +271,12 @@ impl Mesh {
                 self.faces[a].corners[ai].vertex != self.faces[b].corners[bi].vertex,
                 "cannot dissolve an edge between inconsistently oriented faces"
             );
+            touched.extend([a, b]);
             let (a, b) = (root(&mut parents, a), root(&mut parents, b));
-            parents[a.max(b)] = a.min(b);
+            parents.insert(a.max(b), a.min(b));
         }
         let mut faces = BTreeMap::<usize, Vec<usize>>::new();
-        for i in 0..self.faces.len() {
+        for i in touched {
             faces.entry(root(&mut parents, i)).or_default().push(i);
         }
         let mut removed = BTreeSet::new();
@@ -327,8 +337,21 @@ impl Mesh {
             }
             removed.extend(group[1..].iter().copied());
             internal.extend(removed_edges);
+            if let Some(out) = &mut output {
+                out.push(first);
+            }
         }
         if !removed.is_empty() {
+            if let Some(out) = output {
+                let mut deleted = removed.iter().peekable();
+                let mut offset = 0;
+                for i in out {
+                    while deleted.next_if(|&&j| j < *i).is_some() {
+                        offset += 1;
+                    }
+                    *i -= offset;
+                }
+            }
             self.retain_faces(|i| !removed.contains(&i));
             self.retain_edges(|_, e| !internal.contains(&e));
         }
@@ -336,7 +359,18 @@ impl Mesh {
     }
 
     pub(super) fn dissolve(&mut self, op: &Value, sel: &Selection) -> Result<()> {
-        let edges = match op["op"].as_str().unwrap_or("") {
+        self.dissolve_tagged(op, sel, None)
+    }
+
+    pub(super) fn dissolve_tagged(
+        &mut self, op: &Value, sel: &Selection, out: Option<&mut Vec<usize>>,
+    ) -> Result<()> {
+        let name = op["op"].as_str().unwrap_or("");
+        if name == "dissolve_limited" {
+            return self.dissolve_planar(op, sel);
+        }
+        let uses = self.uses();
+        let edges = match name {
             "dissolve_edges" => sel
                 .ids
                 .iter()
@@ -345,22 +379,13 @@ impl Mesh {
                     key(a, b)
                 })
                 .collect(),
-            "dissolve_faces" => self
-                .uses()
-                .into_iter()
-                .filter_map(|(e, f)| {
-                    (f.len() == 2 && f.iter().all(|&(i, _)| sel.ids.contains(&i))).then_some(e)
-                })
-                .collect(),
-            "dissolve_limited" => return self.dissolve_planar(op, sel),
-            "dissolve_verts" => self
-                .uses()
-                .into_keys()
-                .filter(|e| e.iter().any(|i| sel.ids.contains(i)))
-                .collect(),
+            "dissolve_faces" => uses.iter().filter_map(|(&e, f)| {
+                (f.len() == 2 && f.iter().all(|&(i, _)| sel.ids.contains(&i))).then_some(e)
+            }).collect(),
+            "dissolve_verts" => uses.keys().filter(|e| e.iter().any(|i| sel.ids.contains(i))).copied().collect(),
             _ => unreachable!(),
         };
-        let removed = self.join_faces_across(&edges)?;
+        let removed = self.join_faces_tagged(&edges, &uses, out)?;
         if op["op"] == "dissolve_verts" {
             self.dissolve_corners(&sel.ids, flag(op, "use_face_split", false));
         } else if flag(op, "use_verts", op["op"] != "dissolve_faces") && !removed.is_empty() {
@@ -474,7 +499,7 @@ impl Mesh {
         for (attr, values) in self.attrs.edge_attrs.iter_mut().zip(edge_data) {
             attr.values.extend(values);
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         self.remove_unused(keep);
     }
 
@@ -518,6 +543,13 @@ impl Mesh {
     }
 
     pub(super) fn bisect(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
+        self.bisect_tagged(op, ids, None)
+    }
+
+    pub(super) fn bisect_tagged(
+        &mut self, op: &Value, ids: &BTreeSet<usize>,
+        mut tags: Option<&mut super::stock::BisectTags>,
+    ) -> Result<()> {
         let origin = vector(op, "plane_co", Vec3::ZERO)?;
         let normal = vector(op, "plane_no", Vec3::Z)?
             .try_normalize()
@@ -535,11 +567,23 @@ impl Mesh {
                 if v.abs() <= eps { 0. } else { v }
             })
             .collect();
+        if flag(op, "use_snap_center", false) && normal.abs().max_element() == 1. {
+            for &i in ids {
+                if d[i] == 0. {
+                    let p = &mut self.positions[i];
+                    *p -= normal * normal.dot(*p - origin);
+                }
+            }
+        }
         let orig_edges = std::mem::take(&mut self.edges);
-        let mut cuts = BTreeMap::new();
+        let mut cuts = FxHashMap::default();
         let mut cut_edges = BTreeSet::new();
-        for [a, b] in orig_edges {
-            let selected = ids.contains(&a) && ids.contains(&b);
+        let mut output_edges = FxHashSet::default();
+        for (i, [a, b]) in orig_edges.into_iter().enumerate() {
+            let selected = tags.as_ref().map_or_else(
+                || ids.contains(&a) && ids.contains(&b),
+                |tags| tags.edges.contains(&i),
+            );
             if selected && d[a] * d[b] < 0. {
                 ensure!(self.positions.len() < LIMIT, "bisect exceeds mesh budget");
                 let t = d[a] / (d[a] - d[b]);
@@ -548,12 +592,15 @@ impl Mesh {
                 cuts.insert(key(a, b), v);
                 if !remove(d[a]) {
                     self.edges.push([a, v]);
+                    if tags.is_some() { output_edges.insert(key(a, v)); }
                 }
                 if !remove(d[b]) {
                     self.edges.push([v, b]);
+                    if tags.is_some() { output_edges.insert(key(v, b)); }
                 }
             } else if !selected || (!remove(d[a]) && !remove(d[b])) {
                 self.edges.push([a, b]);
+                if selected && tags.is_some() { output_edges.insert(key(a, b)); }
             }
         }
         let old_faces = std::mem::take(&mut self.faces);
@@ -568,8 +615,11 @@ impl Mesh {
             })
             .collect();
         self.attrs.clear_faces();
-        for (face, (fa, ca)) in old_faces.into_iter().zip(face_attrs) {
-            let selected = face.corners.iter().all(|c| ids.contains(&c.vertex));
+        for (i, (face, (fa, ca))) in old_faces.into_iter().zip(face_attrs).enumerate() {
+            let selected = tags.as_ref().map_or_else(
+                || face.corners.iter().all(|c| ids.contains(&c.vertex)),
+                |tags| tags.faces.contains(&i),
+            );
             let positive = face.corners.iter().any(|c| d[c.vertex] > 0.);
             let negative = face.corners.iter().any(|c| d[c.vertex] < 0.);
             let mut poly = Vec::with_capacity(face.corners.len() + 2);
@@ -592,6 +642,9 @@ impl Mesh {
             let mut add = |corners: Vec<_>, rows: Vec<_>| -> Result<()> {
                 if corners.len() >= 3 {
                     ensure!(self.faces.len() < LIMIT, "bisect exceeds mesh budget");
+                    if selected && let Some(tags) = &mut tags {
+                        tags.geom[2].push(self.faces.len());
+                    }
                     self.faces.push(face.child(corners));
                     self.attrs.push_face(&fa, &rows);
                 }
@@ -654,8 +707,32 @@ impl Mesh {
             .map(|(i, &x)| !ids.contains(&i) || !remove(x))
             .collect();
         keep.resize(self.positions.len(), true);
-        self.rebuild(&BTreeSet::new());
-        self.remove_unused(keep);
+        self.rebuild(&FxHashSet::default());
+        if let Some(tags) = tags {
+            for (i, &[a, b]) in self.edges.iter().enumerate() {
+                let edge = key(a, b);
+                let on_plane = |v| d.get(v).copied().unwrap_or(0.) == 0.;
+                if cut_edges.contains(&edge) || (output_edges.contains(&edge) && on_plane(a) && on_plane(b)) {
+                    tags.cut[1].push(i);
+                    tags.geom[1].push(i);
+                } else if output_edges.contains(&edge) {
+                    tags.geom[1].push(i);
+                }
+            }
+            let size = self.positions.len();
+            let map = self.compact_vertices(keep);
+            for i in ids.iter().copied().chain(d.len()..size) {
+                let next = map.as_ref().map_or(i, |m| m[i]);
+                if next != usize::MAX {
+                    tags.geom[0].push(next);
+                    if d.get(i).copied().unwrap_or(0.) == 0. {
+                        tags.cut[0].push(next);
+                    }
+                }
+            }
+        } else {
+            self.remove_unused(keep);
+        }
         Ok(())
     }
 
@@ -935,7 +1012,7 @@ impl Mesh {
             }
             _ => unreachable!(),
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 
@@ -951,7 +1028,7 @@ impl Mesh {
         let mut opts = op.clone();
         opts["ring_only"] = Value::Bool(true);
         self.subdivide_directed(&opts, &cuts, Some(&ring))?;
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 
@@ -1082,7 +1159,7 @@ impl Mesh {
             );
             self.faces.push(wall);
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 
@@ -1218,7 +1295,7 @@ impl Mesh {
             }
             previous = current;
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 
@@ -1295,24 +1372,67 @@ impl Mesh {
             self.attrs.push_face(&data, &rows);
             self.faces.push(f);
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 
     /// Extract a face/edge/vertex subset, retaining the chosen faces' boundaries.
     pub fn extract_geometry(&self, verts: &[usize], edges: &[usize], faces: &[usize]) -> Mesh {
-        let mut result = self.clone();
+        let faces: BTreeSet<_> = faces.iter().copied().collect();
+        let boundary = self.face_edges_for(&faces);
+        let wanted_edges: FxHashSet<_> = edges.iter().copied().collect();
+        let edges: Vec<_> = self.edges.iter().enumerate().filter_map(|(i, &[a,b])| {
+            (wanted_edges.contains(&i) || boundary.contains(&key(a,b))).then_some([a,b])
+        }).collect();
+        let verts: BTreeSet<_> = verts.iter().copied().chain(edges.iter().flatten().copied())
+            .chain(faces.iter().flat_map(|&i| self.faces[i].corners.iter().map(|c| c.vertex))).collect();
+        let indices: FxHashMap<_, _> = verts.iter().enumerate().map(|(i, &old)| (old,i)).collect();
+        let positions = verts.iter().map(|&i| self.positions[i]).collect();
+        let faces_out = faces.iter().map(|&i| {
+            let mut face = self.faces[i].clone();
+            for c in &mut face.corners { c.vertex = indices[&c.vertex]; }
+            face
+        }).collect();
+        let rows = |a: &attrs::DomainAttr, members: &BTreeSet<usize>| attrs::DomainAttr {
+            name: a.name.clone(), data_type: a.data_type,
+            values: members.iter().filter_map(|&i| a.values.get(i).copied()).collect(),
+        };
+        let attrs = MeshAttrs {
+            vertex_group_names: self.attrs.vertex_group_names.clone(),
+            vertex_weights: verts.iter().filter_map(|&i| self.attrs.vertex_weights.get(i).cloned()).collect(),
+            shape_keys: self.attrs.shape_keys.iter().map(|sk| attrs::ShapeKeyLayer {
+                name: sk.name.clone(), block_old: sk.block_old, is_basis: sk.is_basis,
+                deltas: verts.iter().filter_map(|&i| sk.deltas.get(i).copied()).collect(),
+            }).collect(),
+            point_attrs: self.attrs.point_attrs.iter().map(|a| rows(a, &verts)).collect(),
+            face_attrs: self.attrs.face_attrs.iter().map(|a| rows(a, &faces)).collect(),
+            corner_attrs: self.attrs.corner_attrs.iter().map(|a| attrs::CornerDomainAttr {
+                name: a.name.clone(), data_type: a.data_type, default: a.default,
+                values: faces.iter().filter_map(|&i| a.values.get(i).cloned()).collect(),
+            }).collect(),
+            edge_attrs: self.attrs.edge_attrs.iter().map(|a| attrs::EdgeDomainAttr {
+                name: a.name.clone(), data_type: a.data_type, default: a.default,
+                values: edges.iter().filter_map(|&[p,q]| {
+                    a.values.get(&key(p,q)).map(|&v| (key(indices[&p],indices[&q]),v))
+                }).collect(),
+            }).collect(),
+        };
+        Mesh { positions, edges: edges.into_iter().map(|[a,b]| [indices[&a],indices[&b]]).collect(), faces: faces_out, attrs }
+    }
+
+    /// Compact the original cage in place after copying the other parts.
+    pub fn retain_geometry(mut self, verts: &[usize], edges: &[usize], faces: &[usize]) -> Mesh {
         let wanted: BTreeSet<_> = faces.iter().copied().collect();
         let kept_boundary = self.face_edges_for(&wanted);
-        let edges: BTreeSet<_> = edges.iter().copied().collect();
+        let edges: FxHashSet<_> = edges.iter().copied().collect();
         let mut keep = vec![false; self.positions.len()];
         for &i in verts {
             keep[i] = true;
         }
-        result.retain_faces(|i| wanted.contains(&i));
-        result.retain_edges(|i, e| kept_boundary.contains(&e) || edges.contains(&i));
-        result.remove_unused(keep);
-        result
+        self.retain_faces(|i| wanted.contains(&i));
+        self.retain_edges(|i, e| kept_boundary.contains(&e) || edges.contains(&i));
+        self.remove_unused(keep);
+        self
     }
 
     pub(super) fn contextual_create(&mut self, verts: &BTreeSet<usize>) -> Result<()> {
@@ -1323,7 +1443,7 @@ impl Mesh {
             let mut iter = verts.iter().copied();
             let [a, b] = [iter.next().unwrap(), iter.next().unwrap()];
             self.edges.push([a, b]);
-            self.rebuild(&BTreeSet::new());
+            self.rebuild(&FxHashSet::default());
             return Ok(());
         }
         // Order isolated coplanar points radially in their own plane.
@@ -1346,7 +1466,7 @@ impl Mesh {
         };
         row.sort_by(|&a, &b| angle(a).total_cmp(&angle(b)));
         self.push_blank_face(Face::new(row));
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 
@@ -1419,7 +1539,7 @@ mod tests {
     #[test]
     fn parity_mesh_edit_dissolve_shared_edge_removes_degree_two_vertices() {
         let mut mesh = panels();
-        mesh.rebuild(&BTreeSet::new());
+        mesh.rebuild(&FxHashSet::default());
         let seam = mesh
             .edges
             .iter()
@@ -1543,7 +1663,7 @@ mod tests {
     fn parity_mesh_edit_single_loop_cut_slides_both_sides_of_a_quad() {
         let mut mesh = panels();
         mesh.faces.truncate(1);
-        mesh.rebuild(&BTreeSet::new());
+        mesh.rebuild(&FxHashSet::default());
         let edge = mesh.edges.iter().position(|&e| e == [0, 1]).unwrap();
         let out = mesh
             .apply(&[json!({"op":"loop_cut","selection":{"edges":[edge]},"slide":0.5})])

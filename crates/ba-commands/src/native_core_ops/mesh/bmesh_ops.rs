@@ -208,9 +208,15 @@ fn selection_fault(mesh: &Mesh, index: usize, op: &Value) -> Option<String> {
     })
 }
 
-/// Runs the pipeline on a copy of `mesh`.
-fn run_pipeline(mesh: Mesh, ops: &[Value]) -> Result<Mesh, CommandError> {
-    mesh.apply(ops).map_err(|error| failure(mesh, ops, &error))
+fn run_pipeline(
+    mesh: Mesh,
+    ops: &[Value],
+    read_original: impl FnOnce() -> Result<Mesh, CommandError>,
+) -> Result<Mesh, CommandError> {
+    match mesh.apply_owned(ops) {
+        Ok(output) => Ok(output),
+        Err(error) => Err(failure(read_original()?, ops, &error)),
+    }
 }
 
 /// Why the pipeline fails on `mesh`: it is run again one step at a time, so that the failing
@@ -323,7 +329,7 @@ fn handle_bmesh_ops(
     let ops = validate_ops(params)?;
     let object = author::object_handle(ctx.engine, name)?;
     let input = ctx.engine.bmesh_read(object).map_err(shim)?;
-    let output = run_pipeline(input, ops)?;
+    let output = run_pipeline(input, ops, || ctx.engine.bmesh_read(object).map_err(shim))?;
     ctx.engine
         .bmesh_write(object, &output)
         .map_err(write_error)?;
@@ -1310,7 +1316,7 @@ mod tests {
             json!({"op": "noise_displace", "strength": 0.1, "seed": 5}),
             json!({"op": "recalc_normals"}),
         ];
-        let whole = run_pipeline(mesh.clone(), &ops).unwrap();
+        let whole = run_pipeline(mesh.clone(), &ops, || Ok(mesh.clone())).unwrap();
         let mut stepped = mesh;
         for op in &ops {
             stepped = stepped.apply(std::slice::from_ref(op)).unwrap();
