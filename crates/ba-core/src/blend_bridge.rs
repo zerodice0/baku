@@ -64,7 +64,7 @@ pub(crate) use surface::light_settings::check_links as check_light_links;
 pub(crate) use surface::stage_vector_motion;
 pub(crate) use surface::spectral::blackbody_rgb as light_temperature_rgb;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
-mod modifiers;
+pub(crate) mod modifiers;
 mod operations;
 pub mod osl;
 pub(crate) mod ramp;
@@ -1285,7 +1285,7 @@ impl EvalCache {
         Ok(Some((snapshot, Vec::new(), polygons)))
     }
 
-    pub(crate) fn lower_first_modifiers(
+    pub(crate) fn lower_modifier_edits(
         &self,
         sidecar: &BlendSidecar,
         dir: &Path,
@@ -1293,6 +1293,7 @@ impl EvalCache {
         base: u64,
         plan_rev: u64,
         owners: &im::HashSet<u64>,
+        applied: bool,
     ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None); };
@@ -1314,55 +1315,70 @@ impl EvalCache {
         let (Some(plan), Some(previous)) = (&last.plan, &last.snapshot) else {
             return Ok(None);
         };
+        if applied && (!plan.can_incremental || polygon_path_dependent(blend)) {
+            return Ok(None);
+        }
         let mut patch = graph::SnapshotPatch::default();
         let mut polygons = Vec::new();
         let mut switched = HashSet::new();
         for &old in owners {
-            if !plan.isolated_transforms.contains(&old) {
-                return Ok(None);
-            }
-            let Some(object) = blend.object(old).filter(|object| object.ty == ObjectType::Mesh
-                && object.modifiers.len() == 1 && is_local_subdivision(object))
-            else {
+            let Some(object) = blend.object(old).filter(|o| o.ty == ObjectType::Mesh) else {
                 return Ok(None);
             };
-            if !eval::object_geometry_binding(blend, &object)
-                || !blend.get(object.data).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
+            let evaluated = eval::object_geometry_binding(blend, &object);
+            if !blend.get(object.data).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0) {
+                return Ok(None);
+            }
+            if applied {
+                if plan.geometry_targets.contains(&old) || !isolated_modifier_apply(blend, &object) {
+                    return Ok(None);
+                }
+            } else if !plan.isolated_transforms.contains(&old)
+                || object.modifiers.len() != 1 || !is_local_subdivision(&object) || !evaluated
             {
                 return Ok(None);
             }
             let Some(mut entity) = previous.entity(sidecar.object_key(old)) else { continue; };
             let Some(cached) = last.meshes.get(&entity.geometry) else { return Ok(None); };
-            let mut mesh = blend.mesh(object.data)?;
+            let Ok(mut mesh) = blend.mesh(object.data) else { return Ok(None); };
             if !mesh.colors.is_empty() {
                 return Ok(None);
             }
-            let worlds = HashMap::new();
-            let skins = HashMap::new();
-            let poses = HashMap::new();
-            let nodes = eval::NodesContext::new(std::slice::from_ref(&object), &skins, &worlds, &poses)
-                .with_geometry_cache(Some(&self.1));
-            let mut warnings = Vec::new();
-            let mut cage = None;
-            let mut remaining = usize::MAX;
-            let Ok(mesh) = eval::lower_in_with_cage_warnings(
-                blend, &mut mesh, &object, &cached.mesh.slots, None, &mut remaining,
-                &nodes, Some(&mut cage), &mut warnings,
-            ) else {
-                return Ok(None);
+            let (id, mut mesh, polygon) = if evaluated {
+                let worlds = HashMap::new();
+                let skins = HashMap::new();
+                let poses = HashMap::new();
+                let nodes = eval::NodesContext::new(std::slice::from_ref(&object), &skins, &worlds, &poses)
+                    .with_geometry_cache(Some(&self.1));
+                let mut warnings = Vec::new();
+                let mut cage = None;
+                let mut remaining = usize::MAX;
+                let Ok(result) = eval::lower_in_with_cage_warnings(
+                    blend, &mut mesh, &object, &cached.mesh.slots, None, &mut remaining,
+                    &nodes, Some(&mut cage), &mut warnings,
+                ) else {
+                    return Ok(None);
+                };
+                if !warnings.is_empty() || !result.attrs.is_empty() || (result.indices.is_empty()
+                    && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
+                {
+                    return Ok(None);
+                }
+                let polygon = cage.as_deref().and_then(|cage| preview_polygons(cage, &result));
+                (key(last.namespace, b"evaluated", old), Arc::unwrap_or_clone(result), polygon)
+            } else {
+                let id = if object.material_slots.iter().any(|s| s.linked_to_object) {
+                    key(last.namespace, b"override", old)
+                } else {
+                    key(last.namespace, b"ME", object.data)
+                };
+                let Ok(result) = geometry::lower(&mesh, cached.mesh.slots.clone()) else { return Ok(None); };
+                let polygon = preview_polygons(&mesh, &result);
+                (id, result, polygon)
             };
-            if !warnings.is_empty() || !mesh.attrs.is_empty() || (mesh.indices.is_empty()
-                && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
-            {
-                return Ok(None);
-            }
-            let mut mesh = Arc::unwrap_or_clone(mesh);
             ensure_material_uv(&mut mesh, &last.base_scene);
-            let id = key(last.namespace, b"evaluated", old);
-            if let Some(cage) = cage.filter(|cage| {
-                cage.positions.len() == mesh.positions.len() && cage.face_offsets.len() >= 2
-            }) {
-                polygons.push((id, Arc::new(PreviewPolygons::copy_from(&cage))));
+            if let Some(polygon) = polygon {
+                polygons.push((id, polygon));
             }
             switched.insert(entity.id);
             patch.meshes_remove.push(entity.geometry);
@@ -1395,8 +1411,8 @@ impl EvalCache {
                 safe_local_positions: false, warnings: Vec::new(),
             });
         }
-        // Adding a stack changes the dependency proof. Rebuild it on the next
-        // edit that cannot directly reuse this snapshot.
+        // A changed stack invalidates the old dependency proof. Rebuild it
+        // on the next edit that cannot directly reuse this snapshot.
         last.plan = None;
         last.non_scene_hash = None;
         last.authored_rev = Some(plan_rev);
@@ -2662,6 +2678,29 @@ pub(crate) struct EvalCounts {
 #[cfg(test)]
 thread_local! {
     pub(crate) static EVAL_COUNTS: std::cell::RefCell<EvalCounts> = Default::default();
+}
+
+fn isolated_modifier_apply(blend: &Blend<'_>, object: &Object) -> bool {
+    let old = object.old;
+    let Some(raw) = blend.get(old) else { return false };
+    let Some(mesh) = blend.get(object.data) else { return false };
+    if raw.ptr("constraints.first") != 0 || raw.ptr("adt") != 0
+        || mesh.ptr("adt") != 0 || mesh.ptr("id.lib") != 0
+        || !eval::evaluated_geometry_cache::object_local(blend, object)
+    {
+        return false;
+    }
+    // Only collection/view-layer membership may refer to the object and
+    // only its own Object record may refer to the mesh. Constraint targets,
+    // driver variables and vertex parents are real dependency edges.
+    let ty = |block: ba_blend::codec::PointerBlock| {
+        blend.dna().structure(block.meta.sdna).map(|s| s.name.as_str())
+    };
+    blend.pointer_blocks(old).all(|block| {
+        block.owner == old || matches!(ty(block), Some("Base" | "CollectionObject"))
+    }) && blend.pointer_blocks(object.data).all(|block| {
+        block.owner == object.data || block.owner == old && block.meta.code == *b"OB\0\0"
+    })
 }
 
 fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {

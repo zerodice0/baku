@@ -7,6 +7,7 @@
 //! or attributes whose element count would change) are refused before editing.
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+use crate::blend_bridge::modifiers::DirectModifier;
 use ba_blend::{Blend, Endian, Header, Value, codec::BlockPayload};
 use glam::{Vec2, Vec3};
 use rustc_hash::FxHashMap;
@@ -87,16 +88,6 @@ impl BuiltGeometry<'_> {
             self.face_count,
             self.corner_verts.len(),
         ]
-    }
-
-    fn domain_count(&self, domain: i8) -> Option<usize> {
-        match domain {
-            DOMAIN_POINT => Some(self.positions.len()),
-            DOMAIN_EDGE => Some(self.edges.len()),
-            DOMAIN_FACE => Some(self.face_count),
-            DOMAIN_CORNER => Some(self.corner_verts.len()),
-            _ => None,
-        }
     }
 }
 
@@ -922,6 +913,229 @@ enum UvPlan {
     Allocate {
         name: String,
     },
+}
+
+// The generic deformation reconstructs edges from the polygon stream. Only
+// reuse authored columns when each edge has the exact output index and
+// orientation, and every face is valid for the ordinary Apply operation.
+type SourceColumn<'a> = (&'a [u8], BlockPayload);
+
+struct CanonicalModifierCage<'a> {
+    counts: [usize; 4],
+    topology: [SourceColumn<'a>; 4],
+}
+
+impl<'a> CanonicalModifierCage<'a> {
+    fn new(
+        counts: [usize; 4],
+        edge_rows: SourceColumn<'a>,
+        offsets: SourceColumn<'a>,
+        vertices: SourceColumn<'a>,
+        corner_edges: SourceColumn<'a>,
+    ) -> Option<Self> {
+        let [points, edges, faces, corners] = counts;
+        const LIMIT: usize = 8_000_000; // Same limit as the polygon Apply path.
+        if points > LIMIT || faces > LIMIT || edges > 3 * LIMIT || corners > 4 * faces
+            || edge_rows.0.len() != 8 * edges || offsets.0.len() != 4 * (faces + 1)
+            || vertices.0.len() != 4 * corners || corner_edges.0.len() != 4 * corners
+        {
+            return None;
+        }
+        let point_rows = vertices.0.as_chunks::<4>().0;
+        let loop_edges = corner_edges.0.as_chunks::<4>().0;
+        let edge_verts = edge_rows.0.as_chunks::<8>().0;
+        let face_offsets = offsets.0.as_chunks::<4>().0;
+        let index = |word: [u8; 4]| u32::from_le_bytes(word) as usize;
+        if index(face_offsets[0]) != 0 || index(face_offsets[faces]) != corners {
+            return None;
+        }
+        // Bounded flat adjacency checks the uniqueness of each first encounter
+        // without a hash lookup for every loop. Unusual high-valence input can
+        // still use the general cage builder.
+        let mut heads = vec![u32::MAX; points];
+        let mut next: Vec<u32> = Vec::with_capacity(edges);
+        for face in face_offsets.windows(2) {
+            let span = index(face[0])..index(face[1]);
+            let row = point_rows.get(span.clone())?;
+            let links = loop_edges.get(span)?;
+            if !matches!(row.len(), 3 | 4) {
+                return None;
+            }
+            for (i, (&a, &edge)) in row.iter().zip(links).enumerate() {
+                let a = index(a);
+                let b = index(row[(i + 1) % row.len()]);
+                let e = index(edge);
+                if a >= points || b >= points || row[..i].iter().any(|&v| index(v) == a) {
+                    return None;
+                }
+                let [v, w] = edge_verts.get(e)?.as_chunks::<4>().0 else { unreachable!() };
+                let v = index(*v);
+                let w = index(*w);
+                if e < next.len() {
+                    if !((a == v && b == w) || (a == w && b == v)) {
+                        return None;
+                    }
+                } else {
+                    if e != next.len() || (a, b) != (v, w) {
+                        return None;
+                    }
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let mut cursor = heads[lo];
+                    for _ in 0..8 {
+                        if cursor == u32::MAX {
+                            break;
+                        }
+                        let [v, w] = edge_verts[cursor as usize].as_chunks::<4>().0 else { unreachable!() };
+                        if index(*v).max(index(*w)) == hi {
+                            return None;
+                        }
+                        cursor = next[cursor as usize];
+                    }
+                    if cursor != u32::MAX {
+                        return None;
+                    }
+                    next.push(heads[lo]);
+                    heads[lo] = e as u32;
+                }
+            }
+        }
+        (next.len() == edges).then_some(Self {
+            counts,
+            topology: [edge_rows, offsets, vertices, corner_edges],
+        })
+    }
+
+    fn repeat(self, copies: usize, reflect: bool) -> [ColumnBytes; 4] {
+        let [points, edges, _, corners] = self.counts;
+        let [(edge_rows, old_edges), (offsets, old_offsets), (vertices, old_vertices), (links, old_links)] = self.topology;
+        if copies == 1 {
+            return [old_edges, old_offsets, old_vertices, old_links].map(ColumnBytes::Shared);
+        }
+        debug_assert!(copies > 1 && (!reflect || copies == 2));
+        let mut out_edges = Vec::with_capacity(edge_rows.len() * copies);
+        let mut out_offsets = Vec::with_capacity((offsets.len() - 4) * copies + 4);
+        let mut out_vertices = Vec::with_capacity(vertices.len() * copies);
+        let mut out_links = Vec::with_capacity(links.len() * copies);
+        out_edges.extend_from_slice(edge_rows);
+        out_offsets.extend_from_slice(offsets);
+        out_vertices.extend_from_slice(vertices);
+        out_links.extend_from_slice(links);
+        let offset_rows = offsets.as_chunks::<4>().0;
+        let vertex_rows = vertices.as_chunks::<4>().0;
+        let link_rows = links.as_chunks::<4>().0;
+        for copy in 1..copies {
+            let add = |word: &[u8; 4], delta: usize| {
+                let index = u32::from_le_bytes(*word) as usize + delta;
+                debug_assert!(index <= i32::MAX as usize);
+                (index as u32).to_le_bytes()
+            };
+            for endpoint in edge_rows.as_chunks::<4>().0 {
+                out_edges.extend_from_slice(&add(endpoint, copy * points));
+            }
+            for offset in &offset_rows[1..] {
+                out_offsets.extend_from_slice(&add(offset, copy * corners));
+            }
+            if reflect {
+                for span in offset_rows.windows(2) {
+                    let lo = u32::from_le_bytes(span[0]) as usize;
+                    let hi = u32::from_le_bytes(span[1]) as usize;
+                    out_vertices.extend_from_slice(&add(&vertex_rows[lo], copy * points));
+                    for vertex in vertex_rows[lo + 1..hi].iter().rev() {
+                        out_vertices.extend_from_slice(&add(vertex, copy * points));
+                    }
+                    for link in link_rows[lo..hi].iter().rev() {
+                        out_links.extend_from_slice(&add(link, copy * edges));
+                    }
+                }
+            } else {
+                for vertex in vertex_rows {
+                    out_vertices.extend_from_slice(&add(vertex, copy * points));
+                }
+                for link in link_rows {
+                    out_links.extend_from_slice(&add(link, copy * edges));
+                }
+            }
+        }
+        [out_edges, out_offsets, out_vertices, out_links].map(ColumnBytes::Owned)
+    }
+}
+
+fn apply_position_column(
+    modifier: &DirectModifier, raw: SourceColumn<'_>, copies: usize,
+) -> Option<ColumnBytes> {
+    let (raw, payload) = raw;
+    let points = || raw.as_chunks::<12>().0.iter().map(|row| {
+        let [x, y, z] = row.as_chunks::<4>().0 else { unreachable!() };
+        Vec3::new(f32::from_le_bytes(*x), f32::from_le_bytes(*y), f32::from_le_bytes(*z))
+    });
+    let safe = crate::blend_bridge::safe_local_position;
+    if let DirectModifier::Displace(None) = modifier {
+        return points().all(|p| p.to_array().into_iter().all(safe)).then_some(ColumnBytes::Shared(payload));
+    }
+    let mut out = Vec::with_capacity(raw.len() * copies);
+    let mut append = |position: Vec3| {
+        let row = position.to_array();
+        if !row.into_iter().all(safe) {
+            return None;
+        }
+        for coordinate in row {
+            out.extend_from_slice(&coordinate.to_le_bytes());
+        }
+        Some(())
+    };
+    match modifier {
+        DirectModifier::Displace(Some(shift)) => {
+            for p in points() {
+                append(p + *shift)?;
+            }
+        }
+        DirectModifier::Displace(None) => unreachable!("unchanged position column"),
+        DirectModifier::Array(array) => {
+            let (reverse, transforms) = array.replication_transforms(points()).ok()?;
+            debug_assert!(!reverse);
+            for transform in transforms {
+                for p in points() {
+                    append((transform * p.extend(1.)).truncate())?;
+                }
+            }
+        }
+        DirectModifier::Mirror(matrix) => {
+            for p in points() {
+                append(p)?;
+            }
+            for p in points() {
+                append((*matrix * p.extend(1.)).truncate())?;
+            }
+        }
+    }
+    Some(ColumnBytes::Owned(out))
+}
+
+struct GeometryColumns {
+    attrs: Vec<OutAttr>,
+    extra_start: usize,
+    counts: [usize; 4],
+    poly_data: Option<ColumnBytes>,
+    uv_name: String,
+    sharp_edge: bool,
+}
+
+fn active_uv_valid(me: Value<'_>, inspect: &Inspect) -> bool {
+    inspect.uv.active != 0
+        && me.block(inspect.uv.active).is_some()
+        && !inspect.uv.active_name.is_empty()
+        && inspect.uv.active_name.len() < 256
+        && !inspect.uv.active_name.contains('\0')
+}
+
+fn rewrite_uv_name(me: Value<'_>, inspect: &Inspect, has_uv: bool) -> String {
+    if !has_uv {
+        String::new()
+    } else if active_uv_valid(me, inspect) {
+        inspect.uv.active_name.clone()
+    } else {
+        "UVMap".into()
+    }
 }
 
 struct RewritePlan {
@@ -1780,42 +1994,7 @@ impl NativeEngine {
         require_rewritable_mesh(me, built.counts(), preserve_bmesh_layers)?;
         let inspect = inspect_attrs(doc, me, &schema)?;
 
-        let active_ok = inspect.uv.active != 0
-            && me.block(inspect.uv.active).is_some()
-            && !inspect.uv.active_name.is_empty()
-            && inspect.uv.active_name.len() < 256
-            && !inspect.uv.active_name.contains('\0');
-        let default_name_ok = inspect.uv.default != 0
-            && me.block(inspect.uv.default).is_some()
-            && inspect.uv.default_name == inspect.uv.active_name;
-
-        let uv_name = if !built.uvs.is_empty() {
-            if active_ok {
-                inspect.uv.active_name.clone()
-            } else {
-                inspect
-                    .attrs
-                    .iter()
-                    .find(|attr| {
-                        attr.domain == DOMAIN_CORNER
-                            && attr.data_type == DT_FLOAT2
-                            && attr.name == "UVMap"
-                    })
-                    .map(|attr| attr.name.clone())
-                    .unwrap_or_else(|| "UVMap".into())
-            }
-        } else {
-            String::new()
-        };
-        let default_layer_survives = inspect.uv.default != 0
-            && me.block(inspect.uv.default).is_some()
-            && !inspect.uv.default_name.is_empty()
-            && inspect.uv.default_name != uv_name
-            && inspect.attrs.iter().any(|attr| {
-                attr.domain == DOMAIN_CORNER
-                    && attr.data_type == DT_FLOAT2
-                    && attr.name == inspect.uv.default_name
-            });
+        let uv_name = rewrite_uv_name(me, &inspect, !built.uvs.is_empty());
 
         let endian = schema.header.endian;
         let native = matches!(endian, Endian::Little) == cfg!(target_endian = "little");
@@ -1925,10 +2104,7 @@ impl NativeEngine {
                 existing: None,
             });
         }
-        let extra_keys: HashSet<(String, i8)> = extra_attrs
-            .iter()
-            .map(|a| (a.name.clone(), a.domain))
-            .collect();
+        let extra_start = attrs.len();
         attrs.extend(extra_attrs.into_iter().map(|mut attr| {
             if matching_columns
                 && let ColumnBytes::Owned(bytes) = &attr.bytes
@@ -1939,7 +2115,47 @@ impl NativeEngine {
             }
             attr
         }));
+        let poly_data = if built.face_offsets.is_empty() {
+            None
+        } else {
+            let bytes = (matching_columns && native).then(|| {
+                share_column(payload(me.ptr("poly_offset_indices"))?, bytemuck::cast_slice(built.face_offsets))
+            }).flatten();
+            Some(bytes.unwrap_or_else(|| encode_i32(built.face_offsets, endian).into()))
+        };
 
+        self.finish_geometry_plan(me, schema, inspect, GeometryColumns {
+            attrs, extra_start, counts: built.counts(), poly_data, uv_name,
+            sharp_edge: !built.sharp_edge.is_empty(),
+        }, drop_incompatible)
+    }
+
+    fn finish_geometry_plan(
+        &self,
+        me: Value<'_>,
+        schema: AttrSchema,
+        inspect: Inspect,
+        columns: GeometryColumns,
+        drop_incompatible: bool,
+    ) -> Result<RewritePlan> {
+        let GeometryColumns { mut attrs, extra_start, counts: lengths, poly_data, uv_name, sharp_edge } = columns;
+        let doc = self.document();
+        let keep_active = active_uv_valid(me, &inspect);
+        let default_name_ok = inspect.uv.default != 0
+            && me.block(inspect.uv.default).is_some()
+            && inspect.uv.default_name == inspect.uv.active_name;
+        let default_layer_survives = inspect.uv.default != 0
+            && me.block(inspect.uv.default).is_some()
+            && !inspect.uv.default_name.is_empty()
+            && inspect.uv.default_name != uv_name
+            && inspect.attrs.iter().any(|attr| {
+                attr.domain == DOMAIN_CORNER
+                    && attr.data_type == DT_FLOAT2
+                    && attr.name == inspect.uv.default_name
+            });
+        let extra_keys: HashSet<(&str, i8)> = attrs[extra_start..].iter()
+            .map(|a| (a.name.as_str(), a.domain)).collect();
+        let mut preserved = Vec::new();
         let mut keep = HashSet::new();
         let mut superseded = Vec::new();
         for attr in &inspect.attrs {
@@ -1953,14 +2169,14 @@ impl NativeEngine {
                 && attr.domain == DOMAIN_EDGE
                 && attr.data_type == DT_BOOL;
             let is_uv = attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2;
-            let is_extra_replaced = extra_keys.contains(&(attr.name.clone(), attr.domain));
+            let is_extra_replaced = extra_keys.contains(&(attr.name.as_str(), attr.domain));
             let replaced = attr.is_core()
                 || is_transient_selection(attr)
                 || is_material
                 || is_sharp_face
                 || is_extra_replaced
-                || (is_sharp_edge && !built.sharp_edge.is_empty())
-                || (is_uv && (built.uvs.is_empty() || attr.name == uv_name));
+                || (is_sharp_edge && sharp_edge)
+                || (is_uv && (uv_name.is_empty() || attr.name == uv_name));
             if replaced {
                 if !attr.known {
                     return Err(ShimError::unsupported(format!(
@@ -1981,9 +2197,7 @@ impl NativeEngine {
                 true
             } else {
                 match attr.domain {
-                    DOMAIN_POINT..=DOMAIN_CORNER => built
-                        .domain_count(attr.domain)
-                        .is_some_and(|count| attr.array_size == count as i64),
+                    DOMAIN_POINT..=DOMAIN_CORNER => attr.array_size == lengths[attr.domain as usize] as i64,
                     _ => false,
                 }
             };
@@ -1997,7 +2211,7 @@ impl NativeEngine {
                 )));
             }
             keep.extend(attr.refs());
-            attrs.push(OutAttr {
+            preserved.push(OutAttr {
                 name: attr.name.clone(),
                 data_type: attr.data_type,
                 domain: attr.domain,
@@ -2007,6 +2221,7 @@ impl NativeEngine {
             });
         }
 
+        attrs.extend(preserved);
         keep.extend([
             me.ptr("mat"),
             me.ptr("active_color_attribute"),
@@ -2019,7 +2234,7 @@ impl NativeEngine {
         if old_poly != 0 {
             superseded.push(old_poly);
         }
-        let uv = if built.uvs.is_empty() {
+        let uv = if uv_name.is_empty() {
             for address in [
                 inspect.uv.active,
                 inspect.uv.default,
@@ -2031,7 +2246,7 @@ impl NativeEngine {
                 }
             }
             UvPlan::Clear
-        } else if active_ok {
+        } else if keep_active {
             let active = inspect.uv.active;
             let default_kept = (default_name_ok || default_layer_survives)
                 && inspect.uv.default != 0
@@ -2095,15 +2310,16 @@ impl NativeEngine {
             .find("Mesh")
             .ok_or_else(|| ShimError::unsupported("blend schema has no Mesh type"))?;
         let mut counts = Vec::new();
+        let [vertices, edges, faces, corners] = lengths;
         for (field, value) in [
-            ("totvert", built.positions.len()),
-            ("totedge", built.edges.len()),
-            ("totpoly", built.face_count),
-            ("totloop", built.corner_verts.len()),
-            ("verts_num", built.positions.len()),
-            ("edges_num", built.edges.len()),
-            ("faces_num", built.face_count),
-            ("corners_num", built.corner_verts.len()),
+            ("totvert", vertices),
+            ("totedge", edges),
+            ("totpoly", faces),
+            ("totloop", corners),
+            ("verts_num", vertices),
+            ("edges_num", edges),
+            ("faces_num", faces),
+            ("corners_num", corners),
         ] {
             if doc.dna().field(mesh_sdna, field).is_some() {
                 counts.push((field, i64::try_from(value).unwrap()));
@@ -2130,19 +2346,12 @@ impl NativeEngine {
                 .is_some(),
         ];
         Ok(RewritePlan {
-            owner: mesh.old(),
+            owner: me.old(),
             schema,
             attrs,
             delete_addrs,
             counts,
-            poly_data: if built.face_offsets.is_empty() {
-                None
-            } else {
-                let bytes = (matching_columns && native).then(|| {
-                    share_column(payload(old_poly)?, bytemuck::cast_slice(built.face_offsets))
-                }).flatten();
-                Some(bytes.unwrap_or_else(|| encode_i32(built.face_offsets, endian).into()))
-            },
+            poly_data,
             geometry_update: true,
             uv,
             uv_fields,
@@ -2847,6 +3056,145 @@ fn encode_bmesh_extra_attrs(
     Ok(out)
 }
 impl NativeEngine {
+    // The shared writer assigns DATA addresses in the ordinary Apply order.
+    pub(super) fn try_write_direct_modifier(&mut self, mesh: Handle, modifier: &DirectModifier) -> Result<bool> {
+        let plan = (|| -> Option<Result<RewritePlan>> {
+            let doc = self.document();
+            let me = self.value(mesh).ok()?;
+            let schema = require_modern_mesh(doc, me).ok()?;
+            if schema.header.endian != Endian::Little || me.ptr("dvert") != 0
+                || me.ptr("vertex_group_names.first") != 0 || me.ptr("vdata.layers") != 0
+            {
+                return None;
+            }
+            let count = |field, legacy| {
+                usize::try_from(me.int(if me.field(field).is_some() { field } else { legacy })).ok()
+            };
+            let counts = [
+                count("verts_num", "totvert")?,
+                count("edges_num", "totedge")?,
+                count("faces_num", "totpoly")?,
+                count("corners_num", "totloop")?,
+            ];
+            let [points, edges, faces, corners] = counts;
+            if faces == 0 || points == 0 || edges == 0 || corners == 0 {
+                return None;
+            }
+            require_rewritable_mesh(me, counts, false).ok()?;
+            let inspect = inspect_attrs(doc, me, &schema).ok()?;
+            let mut uv = None;
+            let mut sharp_face = false;
+            for attr in &inspect.attrs {
+                if attr.is_core() {
+                    continue;
+                }
+                match (attr.name.as_str(), attr.domain, attr.data_type) {
+                    ("sharp_face", DOMAIN_FACE, DT_BOOL) if !sharp_face => sharp_face = true,
+                    (_, DOMAIN_CORNER, DT_FLOAT2) if uv.is_none() => uv = Some(attr),
+                    _ => return None,
+                }
+            }
+
+            let data = |old| {
+                let block = me.block(old)?;
+                if block.sdna != 0 || block.count != 1 {
+                    return None;
+                }
+                Some((doc.payload(block), doc.shared_local_payload(mesh.old(), old)?))
+            };
+            let rows = |name: &str, domain, ty, n: usize, width| {
+                let mut matches = inspect.attrs.iter().filter(|a| a.name == name && a.domain == domain && a.data_type == ty);
+                let a = matches.next()?;
+                if matches.next().is_some() || !a.known || a.is_single || a.array_size != n as i64 {
+                    return None;
+                }
+                let (bytes, payload) = data(a.values_ptr)?;
+                let len = n.checked_mul(width)?;
+                if bytes.len() != len.next_multiple_of(4) || bytes[len..].iter().any(|&b| b != 0) {
+                    return None;
+                }
+                Some((&bytes[..len], payload))
+            };
+            let copies = match modifier {
+                DirectModifier::Displace(_) => 1,
+                DirectModifier::Mirror(_) => 2,
+                DirectModifier::Array(array) => array.count as usize,
+            };
+            if copies == 0 || (!matches!(modifier, DirectModifier::Displace(_)) && uv.is_some())
+                || points.max(corners).checked_mul(copies + 1)? > 64_000_000
+            {
+                return None;
+            }
+            let points_out = points.checked_mul(copies)?;
+            let edges_out = edges.checked_mul(copies)?;
+            let faces_out = faces.checked_mul(copies)?;
+            let corners_out = corners.checked_mul(copies)?;
+            if points_out > 8_000_000 || faces_out > 8_000_000 || edges_out > 24_000_000 {
+                return None;
+            }
+            let raw_positions = rows("position", DOMAIN_POINT, DT_FLOAT3, points, 12)?;
+            let topology = CanonicalModifierCage::new(
+                counts,
+                rows(".edge_verts", DOMAIN_EDGE, DT_INT32_2D, edges, 8)?,
+                data(me.ptr("poly_offset_indices"))?,
+                rows(".corner_vert", DOMAIN_CORNER, DT_INT32, corners, 4)?,
+                rows(".corner_edge", DOMAIN_CORNER, DT_INT32, corners, 4)?,
+            )?;
+            let uv_name = rewrite_uv_name(me, &inspect, uv.is_some());
+            let uv = match uv {
+                Some(attr) if attr.name == uv_name => {
+                    let (bytes, payload) = rows(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, 8)?;
+                    if !bytes.as_chunks::<4>().0.iter().all(|&v| f32::from_le_bytes(v).is_finite()) {
+                        return None;
+                    }
+                    Some(payload)
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            let positions = apply_position_column(modifier, raw_positions, copies)?;
+            let [edge_rows, offsets, corner_rows, links] =
+                topology.repeat(copies, matches!(modifier, DirectModifier::Mirror(_)));
+            let attr = |name: &str, domain, data_type, count, bytes| OutAttr {
+                name: name.into(), data_type, domain, count, bytes, existing: None,
+            };
+            let mut attrs = vec![
+                attr("position", DOMAIN_POINT, DT_FLOAT3, points_out, positions),
+                attr(".edge_verts", DOMAIN_EDGE, DT_INT32_2D, edges_out, edge_rows),
+                attr(".corner_vert", DOMAIN_CORNER, DT_INT32, corners_out, corner_rows),
+                attr(".corner_edge", DOMAIN_CORNER, DT_INT32, corners_out, links),
+            ];
+            if let Some(uv) = uv {
+                attrs.push(attr(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, ColumnBytes::Shared(uv)));
+            }
+            if sharp_face {
+                let (bytes, payload) = rows("sharp_face", DOMAIN_FACE, DT_BOOL, faces, 1)?;
+                if bytes.iter().any(|&value| value > 1) {
+                    return None;
+                }
+                let column = if copies == 1 {
+                    ColumnBytes::Shared(payload)
+                } else {
+                    ColumnBytes::Owned(bytes.repeat(copies))
+                };
+                attrs.push(attr("sharp_face", DOMAIN_FACE, DT_BOOL, faces_out, column));
+            }
+            Some(self.finish_geometry_plan(me, schema, inspect, GeometryColumns {
+                extra_start: attrs.len(),
+                attrs,
+                counts: [points_out, edges_out, faces_out, corners_out],
+                poly_data: Some(offsets),
+                uv_name,
+                sharp_edge: false,
+            }, false))
+        })().transpose()?;
+        if let Some(plan) = plan {
+            self.apply_plan(plan)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn mesh_summary_for(&self, mesh: Handle) -> Result<MeshSummary> {
         let doc = self.document();
         let me = self.value(mesh)?;

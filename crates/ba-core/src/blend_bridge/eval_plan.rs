@@ -81,6 +81,8 @@ pub(super) struct DependencyPlan {
     /// Authored transforms that affect only their own entity in a scene with
     /// no disk-backed evaluation inputs. Empty when that proof is unavailable.
     pub isolated_transforms: HashSet<u64>,
+    /// Object geometry consumed by another object, including collection operands.
+    pub geometry_targets: HashSet<u64>,
     pub has_object_slot_overrides: bool,
     pub isolated_materials: bool,
     /// Active scene block address.
@@ -1165,10 +1167,16 @@ impl DependencyPlan {
             && !objects.iter().any(|o| o.modifiers.iter().any(|m| m.kind == "NODES"))
             && !["AR", "KE", "ME"].into_iter().any(|code| blend.ids(code).any(value_has_adt));
 
+        let mut geometry_targets: HashSet<_> = mod_targets.values().flatten().copied().collect();
+        geometry_targets.extend(con_targets.values().flatten().copied());
+        geometry_targets.extend(parent_info.values().filter_map(|&(parent, ty)| {
+            matches!(ty, 5 | 6).then_some(parent)
+        }));
         Self {
             can_incremental,
             path_dependent,
             isolated_transforms,
+            geometry_targets,
             has_object_slot_overrides: objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object)),
             isolated_materials,
             scene_old,

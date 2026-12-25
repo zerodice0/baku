@@ -452,6 +452,7 @@ enum LocalEditKind {
     Transform,
     ObjectName,
     FirstModifier,
+    ApplyModifier,
     Material,
 }
 
@@ -2019,6 +2020,22 @@ impl NativeEngine {
                         })) && warnings.is_empty()
                 })
             }))
+    }
+
+    fn modifier_apply_base(&self) -> Option<u64> {
+        (self.transaction_pending_link.is_none()
+            && (!self.doc.dirty || self.doc.lazy.flushed.get().is_some()))
+            .then_some(self.doc.plan_rev)
+    }
+
+    fn note_modifier_apply(&mut self, base: Option<u64>, object: Handle) {
+        if let Some(base) = base {
+            self.doc.local_edits = Some(LocalEdits {
+                kind: LocalEditKind::ApplyModifier,
+                base,
+                owners: [object.old()].into_iter().collect(),
+            });
+        }
     }
 
     /// Validate at the command boundary while its rollback point is still
