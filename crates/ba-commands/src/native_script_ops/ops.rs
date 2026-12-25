@@ -16,6 +16,7 @@ mod animation;
 mod curve_primitives;
 mod grease_pencil;
 mod mesh_edit;
+mod object_edit;
 mod uv;
 mod modifiers;
 mod render;
@@ -36,7 +37,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS]
+    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
