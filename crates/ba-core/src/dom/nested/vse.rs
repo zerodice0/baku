@@ -65,6 +65,7 @@ pub(crate) const BLENDS: &[(&str, i64)] = &[
     ("EXCLUSION", 60),
 ];
 pub(crate) const MODS: &[(&str, i64, &str)] = &[
+    ("", 0, "StripModifierData"),
     ("COLOR_BALANCE", 1, "ColorBalanceModifierData"),
     ("CURVES", 2, "CurvesModifierData"),
     ("HUE_CORRECT", 3, "HueCorrectModifierData"),
@@ -847,28 +848,29 @@ impl NativeEngine {
             .copied()
             .find(|m| m.0 == kind)
             .ok_or_else(|| ShimError::value("unknown strip modifier"))?;
-        if (v.int("type") == 4) != matches!(ty, 8 | 10 | 11) {
+        if ty != 0 && (v.int("type") == 4) != matches!(ty, 8 | 10 | 11) {
             return Err(ShimError::value("strip modifier incompatible with source"));
         }
         let name = unique_name(
             name,
             &v.list("modifiers")
-                .map(|m| m.string("modifier.name"))
+                .map(|m| m.field("modifier").unwrap_or(m).string("name"))
                 .collect(),
         )?;
         let uid = v
             .list("modifiers")
-            .map(|m| m.int("modifier.persistent_uid"))
+            .map(|m| m.field("modifier").unwrap_or(m).int("persistent_uid"))
             .max()
             .unwrap_or(0)
             + 1;
         let key = self.edit(|e| {
-            let key = e.add(strip.owner(), sdna, 1)?;
+            let key = e.add(strip.owner(), e.file.dna().vse_disk_type(sdna), 1)?;
             e.push(strip.key, "modifiers", key)?;
-            e.string(key, "modifier.name", &name)?;
-            e.int(key, "modifier.type", ty)?;
-            e.int(key, "modifier.flag", 2 | 4 | 8)?;
-            e.int(key, "modifier.persistent_uid", uid)?;
+            let prefix = if ty == 0 { "" } else { "modifier." };
+            e.string(key, &format!("{prefix}name"), &name)?;
+            e.int(key, &format!("{prefix}type"), ty)?;
+            e.int(key, &format!("{prefix}flag"), 2 | 4 | 8)?;
+            e.int(key, &format!("{prefix}persistent_uid"), uid)?;
             match ty {
                 1 => {
                     for field in [

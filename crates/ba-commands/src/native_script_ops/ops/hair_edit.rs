@@ -268,7 +268,7 @@ fn change(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
     let (ob,h)=target(e,t)?;
     if op=="sculptmode_toggle" {
         let prev=e.value(ob)?.int("mode");
-        e.set_i32(ob,"mode",if prev==1<<15{0}else{1<<15})?;
+        e.set_i32(ob,"mode",if prev==1<<12{0}else{1<<12})?;
         return Ok(FINISHED);
     }
     let sel=Selection::read(e,h)?;

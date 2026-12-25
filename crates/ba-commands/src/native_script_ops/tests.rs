@@ -13,6 +13,7 @@ mod apidata;
 mod object_edit;
 mod scene_edit;
 mod background_data;
+mod timeline_context;
 
 fn factory() -> NativeEngine {
     static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();

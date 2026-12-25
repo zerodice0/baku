@@ -29,6 +29,7 @@ pub(super) fn pointer(ty: &str, key: &str) -> Option<(&'static str, bool)> {
         ("Tex", "image") => ("ima", true),
         ("Tex", "node_tree") => ("nodetree", false),
         ("Speaker", "sound") => ("sound", true),
+        ("ToolSettings", "image_paint.palette") => ("imapaint.paint.palette", true),
         ("ImagePackedFile", "packed_file") => ("packedfile", false),
         _ => return None,
     })
@@ -1614,6 +1615,16 @@ impl NativeEngine {
                 e.delete(exporter.key)?;
                 e.int(collection.key, "active_exporter_index", active)
             })
+        })
+    }
+
+    pub fn apidata_palette_reorder(&mut self, palette: Handle, sorted: &[Handle]) -> Result<()> {
+        self.writable(palette)?;
+        let original = self.collection_items(palette, "colors")?;
+        self.edit(|e| {
+            for h in original { e.unlink(palette.key, "colors", h.key)?; }
+            for h in sorted { e.push(palette.key, "colors", h.key)?; }
+            e.int(palette.key, "active_color", -1)
         })
     }
 

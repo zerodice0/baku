@@ -231,6 +231,13 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("EchoModifierData", "delay") => Number("delay", 0.0, 10.0),
         ("EchoModifierData", "feedback") => Number("feedback", 0.0, 1.0),
         ("EchoModifierData", "mix") => Number("mix", 0.0, 1.0),
+        ("StripModifierData", "name") => Text("name"),
+        ("StripModifierData", "mute") => Bit("flag", 1),
+        ("StripModifierData", "show_expanded") => Bit("layout_panel_open_flag", 1),
+        ("StripModifierData", "is_active") => Bit("flag", 4),
+        ("StripModifierData", "show_preview") => Bit("flag", 8),
+        ("StripModifierData", "input_mask_type") => Enum("mask_input_type", ZERO_ONE),
+        ("StripModifierData", "mask_time") => Enum("mask_time", &[("RELATIVE", 0), ("ABSOLUTE", 1)]),
         (ty, key) if MODS.iter().any(|m| m.2 == ty) => match key {
             "name" => Text("modifier.name"),
             "mute" => Bit("modifier.flag", 1),

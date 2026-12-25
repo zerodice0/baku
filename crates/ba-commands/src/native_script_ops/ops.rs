@@ -22,6 +22,7 @@ mod font_edit;
 mod grease_pencil;
 mod hair_edit;
 mod lattice_meta_edit;
+mod grease_pencil_selection;
 mod mesh_edit;
 mod mesh_tools;
 mod object_edit;
@@ -32,6 +33,8 @@ mod modifiers;
 mod render;
 mod simzone;
 mod vse;
+mod vse_timeline;
+mod wm_context;
 mod freestyle;
 mod particles;
 mod parenting;
@@ -39,6 +42,8 @@ mod pose_edit;
 mod rigid;
 mod scene_edit;
 mod data_blocks;
+mod editor_data;
+mod editor_navigation;
 mod node_edit;
 mod markers;
 mod text_edit;
@@ -55,7 +60,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS, mesh_tools::OPS, transform::OPS, uv_edit::OPS]
+    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS, mesh_tools::OPS, transform::OPS, uv_edit::OPS, vse_timeline::OPS, wm_context::OPS, grease_pencil_selection::OPS, editor_data::OPS, editor_navigation::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
@@ -971,6 +976,10 @@ struct Targets {
     edit_text: Option<Option<Handle>>,
     world: Option<Handle>,
     id: Option<Handle>,
+    selected_ids: Option<Vec<Handle>>,
+    collection: Option<Handle>,
+    image: Option<Handle>,
+    mask: Option<Handle>,
 }
 
 impl Targets {
@@ -1001,6 +1010,15 @@ impl Targets {
             let id = value.get("__r").and_then(Value::as_f64).ok_or_else(wrong)?;
             let handle = run.refs.record(id)?;
             if run.engine.value(handle)?.ty() != ty {
+                return Err(wrong());
+            }
+            Ok(handle)
+        };
+        let datablock = |key: &str, value: &Value| -> Rna<Handle> {
+            let wrong = || ShimError::value(format!("context override '{key}': expected an ID reference"));
+            let id = value.get("__r").and_then(Value::as_f64).ok_or_else(wrong)?;
+            let handle = run.refs.record(id)?;
+            if handle.old() != handle.owner() || run.engine.value(handle)?.field("id.name").is_none() {
                 return Err(wrong());
             }
             Ok(handle)
@@ -1064,15 +1082,15 @@ impl Targets {
                         Some(record(key, value, "Text")?)
                     });
                 }
-                "id" if !value.is_null() => {
-                    let handle = run.refs.record(value.get("__r").and_then(Value::as_f64)
-                        .ok_or_else(|| ShimError::value("context override 'id': expected an ID reference"))?)?;
-                    if handle.old() != handle.owner() || run.engine.value(handle)?.field("id.name").is_none() {
-                        return Err(ShimError::value("context override 'id': expected an ID reference"));
-                    }
-                    context.id = Some(handle);
+                "id" if !value.is_null() => context.id = Some(datablock(key, value)?),
+                "selected_ids" => {
+                    let values = value.as_array().ok_or_else(|| ShimError::value("selected_ids expects a list of ID references"))?;
+                    context.selected_ids = Some(values.iter().map(|v| datablock(key, v)).collect::<Rna<_>>()?);
                 }
-                "area" | "region" | "world" | "id" => {}
+                "collection" if !value.is_null() => context.collection = Some(record(key, value, "Collection")?),
+                "image" if !value.is_null() => context.image = Some(record(key, value, "Image")?),
+                "mask" if !value.is_null() => context.mask = Some(record(key, value, "Mask")?),
+                "area" | "region" | "world" | "id" | "collection" | "image" | "mask" => {}
                 "view_layer" if context.scene.is_some() || overrides.contains_key("scene") => {
                     // temp_override supplies a view layer for a scene; scene-data operators
                     // below use only the scene and explicit object references.
@@ -1808,6 +1826,10 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         "WEIGHT_PAINT",
                         "TEXTURE_PAINT",
                         "SCULPT_CURVES",
+                        "PAINT_GREASE_PENCIL",
+                        "SCULPT_GREASE_PENCIL",
+                        "WEIGHT_GREASE_PENCIL",
+                        "VERTEX_GREASE_PENCIL",
                     ],
                 )?;
                 let toggle = match kwargs.get("toggle") {
@@ -1827,6 +1849,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                     "EDIT" => matches!(ob_type, 1 | 2 | 3 | 4 | 5 | 22 | 25 | 27 | 30),
                     "SCULPT_CURVES" => ob_type == 27,
                     "SCULPT" | "VERTEX_PAINT" | "WEIGHT_PAINT" | "TEXTURE_PAINT" => ob_type == 1,
+                    "PAINT_GREASE_PENCIL" | "SCULPT_GREASE_PENCIL" | "WEIGHT_GREASE_PENCIL" | "VERTEX_GREASE_PENCIL" => ob_type == 30,
                     _ => false,
                 };
                 if !ok {
@@ -1845,7 +1868,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                     "WEIGHT_PAINT" => 8,
                     "TEXTURE_PAINT" => 16,
                     "POSE" => 64,
-                    "SCULPT_CURVES" => 1 << 15,
+                    "SCULPT_CURVES" => 1 << 12,
+                    "PAINT_GREASE_PENCIL" => 1 << 8,
+                    "SCULPT_GREASE_PENCIL" => 1 << 9,
+                    "WEIGHT_GREASE_PENCIL" => 1 << 10,
+                    "VERTEX_GREASE_PENCIL" => 1 << 11,
                     _ => 0,
                 };
                 let mut affected = vec![target];

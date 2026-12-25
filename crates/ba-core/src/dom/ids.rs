@@ -3,6 +3,7 @@ use ba_blend::Blend;
 use std::collections::HashSet;
 
 mod grease_pencil;
+pub use grease_pencil::GpSelectionEdit;
 pub(super) mod apidata;
 mod unlink;
 pub(super) mod view_layers;

@@ -383,17 +383,33 @@ impl NativeEngine {
         })?;
         self.handle(k).map(Some)
     }
+    pub fn toggle_authored_object_mode(&mut self, object: Handle, mode: i32, back: bool) -> Result<()> {
+        self.writable(object)?;
+        let record = self.value(object)?;
+        if record.ty() != "Object" {
+            return Err(ShimError::value("expected an Object for a mode change"));
+        }
+        let old = record.int("mode");
+        let restore = record.int("restore_mode");
+        let mode = i64::from(mode);
+        let next = if old == mode { if back { restore } else { 0 } } else { mode };
+        self.edit(|e| {
+            e.int(object.key, "mode", next)?;
+            e.int(object.key, "restore_mode", old)
+        })
+    }
+
     pub fn apidata_brush_mode(&mut self, h: Handle, mode: &str) -> Result<()> {
         let bits = match mode {
             "SCULPT" => 2,
             "VERTEX_PAINT" => 4,
             "WEIGHT_PAINT" => 8,
             "TEXTURE_PAINT" => 16,
-            "PAINT_GREASE_PENCIL" => 1 << 9,
-            "SCULPT_GREASE_PENCIL" => 1 << 10,
-            "WEIGHT_GREASE_PENCIL" => 1 << 11,
-            "VERTEX_GREASE_PENCIL" => 1 << 12,
-            "SCULPT_CURVES" => 1 << 15,
+            "PAINT_GREASE_PENCIL" => 1 << 8,
+            "SCULPT_GREASE_PENCIL" => 1 << 9,
+            "WEIGHT_GREASE_PENCIL" => 1 << 10,
+            "VERTEX_GREASE_PENCIL" => 1 << 11,
+            "SCULPT_CURVES" => 1 << 12,
             _ => return Err(ShimError::value("unknown brush paint mode")),
         };
         self.writable(h)?;

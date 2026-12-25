@@ -38,6 +38,7 @@ pub mod eval;
 pub mod geom;
 pub mod gpu_gate;
 mod ids;
+pub use ids::GpSelectionEdit;
 mod inspect;
 mod library;
 pub mod media;
