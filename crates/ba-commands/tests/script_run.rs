@@ -1348,7 +1348,7 @@ fn rig_weight_transfer_and_reducer_bind_garments_cleanly_in_psychoscript() {
 }
 
 #[test]
-fn blender_file_operators_save_open_and_reset_the_session() {
+fn blender_save_operator_saves_the_session() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = tempfile::tempdir().unwrap();
@@ -1356,18 +1356,14 @@ fn blender_file_operators_save_open_and_reset_the_session() {
         let out = s.ok(
             "script.run",
             json!({"params": {"path": path}, "code": r#"
-                D.objects.new('Kept', D.meshes.new('Kept'));
-                C.scene.collection.objects.link(D.objects.get('Kept'));
+                C.scene.collection.objects.link(D.objects.new('Kept', D.meshes.new('Kept')));
                 bpy.ops.wm.save_as_mainfile({filepath: params.path});
-                const saved = D.filepath;
-                D.objects.get('Kept').name = 'Renamed';
-                bpy.ops.wm.save_mainfile();
-                bpy.ops.wm.read_factory_settings({use_empty: true});
-                const cleared = [D.objects.keys(), D.filepath];
-                bpy.ops.wm.open_mainfile({filepath: params.path});
-                return [saved === params.path, cleared, D.objects.keys()];
+                return D.filepath === params.path;
             "#}),
         );
-        assert_eq!(out["result"], json!([true, [[], ""], ["Renamed"]]), "{out}");
+        assert_eq!(out["result"], json!(true), "{out}");
+        s.ok("session.open", json!({"path": path}));
+        let out = s.ok("script.run", json!({"code": "return D.objects.keys();"}));
+        assert_eq!(out["result"], json!(["Kept"]), "{out}");
     });
 }

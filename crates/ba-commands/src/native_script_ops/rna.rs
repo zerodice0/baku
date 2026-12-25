@@ -214,7 +214,7 @@ fn record_of(run: &Run<'_>, value: Option<&HostValue>) -> Rna<Handle> {
     }
 }
 
-fn number_json(n: f64) -> Value {
+pub(super) fn number_json(n: f64) -> Value {
     if n.fract() == 0. && n.abs() < 9.0e15 {
         json!(n as i64)
     } else {

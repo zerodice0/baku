@@ -742,7 +742,7 @@ fn fs_write(
 
 fn write_bytes_type(path: &str) -> CommandError {
     invalid(format!(
-        "fs.write_bytes('{path}', data): expected an ArrayBuffer or typed array view"
+        "fs.write_bytes('{path}', data): expected an ArrayBuffer or typed array view, or an array of bytes"
     ))
 }
 
@@ -1744,6 +1744,7 @@ pub(super) fn run(
         shapes: Default::default(),
         shape_pending_pose: Default::default(),
         shape_pending_presentation: None,
+        shape_bounds: Default::default(),
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,

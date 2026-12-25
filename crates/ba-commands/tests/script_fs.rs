@@ -127,7 +127,7 @@ fn binary_views_respect_roots_limits_and_atomic_rollback() {
                 kit.join("frame.bin")
             ),
             "fs.write_bytes('.baku/extensions/x',new Uint8Array(1))".into(),
-            "fs.write_bytes('x', [1,2])".into(),
+            "fs.write_bytes('x', [1,256])".into(),
             "fs.read_bytes('frame.bin',{offset:-1})".into(),
             "fs.read_bytes('frame.bin',{length:1.5})".into(),
             "fs.read_bytes('frame.bin',{length:8})".into(),
