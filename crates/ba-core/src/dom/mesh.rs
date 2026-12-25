@@ -3274,6 +3274,9 @@ impl NativeEngine {
         let mut uv_name = None;
         let mut has_material = false;
         let mut has_sharp_face = false;
+        // Float colours are evaluated in their stored space. Byte colours are
+        // decoded to linear, so the general path keeps their interpolation.
+        let mut colors = Vec::new();
         for attr in &inspect.attrs {
             if attr.is_core() || attr.known && is_transient_selection(attr) {
                 continue;
@@ -3283,6 +3286,9 @@ impl NativeEngine {
                 ("material_index", DOMAIN_FACE, DT_INT32) if !has_material => has_material = true,
                 ("sharp_edge", DOMAIN_EDGE, DT_BOOL) if attr.known && !cage.sharp_edge.is_empty() => (),
                 (name, DOMAIN_CORNER, DT_FLOAT2) if uv_name.is_none() => uv_name = Some(name),
+                (name, domain @ (DOMAIN_POINT | DOMAIN_CORNER), DT_COLOR_FLOAT) if attr.known => {
+                    colors.push((name, domain));
+                }
                 _ => return Ok(false),
             }
         }
@@ -3292,6 +3298,8 @@ impl NativeEngine {
         let unexpected_color = cage.colors.iter().any(|carrier| {
             use ba_blend::mesh::MeshDomain;
             match (carrier.name.as_str(), carrier.domain) {
+                (name, domain) if domain != MeshDomain::Other
+                    && colors.contains(&(name, modifier_domain(domain))) => false,
                 (".ba_pi.material_index" | ".ba_pb.sharp_face", MeshDomain::Face) => false,
                 (".ba_pb.sharp_edge", MeshDomain::Edge) if !cage.sharp_edge.is_empty() => false,
                 (name, domain) if domain != MeshDomain::Other => !name.strip_prefix(".ba_pb.").is_some_and(|name| {
@@ -3362,11 +3370,6 @@ impl NativeEngine {
         } else {
             Cow::Borrowed(&[][..])
         };
-        let sharp_edge = if cage.sharp_edge.is_empty() {
-            Cow::Borrowed(&[][..])
-        } else {
-            pad(&cage.sharp_edge, edges.len(), false)
-        };
         let built = BuiltGeometry {
             positions: &cage.positions,
             edges: Cow::Borrowed(edges),
@@ -3377,13 +3380,36 @@ impl NativeEngine {
             uvs: if uv_name.is_some() { uvs } else { &[] },
             material_indices: &materials,
             sharp_face: &sharp_face,
-            sharp_edge,
+            sharp_edge: Cow::Borrowed(&[]),
         };
         if require_rewritable_mesh(me, built.counts(), false).is_err() {
             return Ok(false);
         }
+        let mut extra_layers = Vec::with_capacity(colors.len() + 1);
+        for &(name, domain) in &colors {
+            let count = built.counts()[domain as usize];
+            let Some(color) = cage.colors.iter().find(|color| {
+                color.name == name && color.values.len() == count
+                    && color.domain != ba_blend::mesh::MeshDomain::Other
+                    && modifier_domain(color.domain) == domain
+            }) else {
+                return Ok(false);
+            };
+            extra_layers.push(OutAttr {
+                name: name.into(), data_type: DT_COLOR_FLOAT, domain, count,
+                bytes: encode_words(&color.values, schema.header.endian).into(), existing: None,
+            });
+        }
+        if !cage.sharp_edge.is_empty() {
+            extra_layers.push(OutAttr {
+                name: "sharp_edge".into(), data_type: DT_BOOL, domain: DOMAIN_EDGE, count: edges.len(),
+                bytes: encode_bools(&pad(&cage.sharp_edge, edges.len(), false)).into(), existing: None,
+            });
+        }
+        // The general path writes these layers grouped by domain.
+        extra_layers.sort_by_key(|attr| attr.domain);
         let plan = self.build_column_plan(
-            me, schema, inspect, built, Vec::new(), GeometrySharing::MatchingColumns(links), false,
+            me, schema, inspect, built, extra_layers, GeometrySharing::MatchingColumns(links), false,
         )?;
         self.apply_plan(plan)?;
         if empty_weights {

@@ -640,7 +640,7 @@ impl NativeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dom::{Kind, ResetSpec};
+    use crate::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, ResetSpec};
     use serde_json::json;
 
     fn arrange() -> Result<(NativeEngine, Handle, Handle, Handle)> {
@@ -811,6 +811,15 @@ mod tests {
                 sharp_face: vec![true, false],
                 ..Default::default()
             })?;
+            for (name, domain, rows) in [
+                ("Corner tint", MeshAttributeDomain::Corner, 8),
+                ("Point tint", MeshAttributeDomain::Point, 6),
+            ] {
+                let colors: Vec<f32> = (0..rows * 4).map(|i| i as f32 / 37.).collect();
+                authored.mesh_attribute_set(
+                    mesh, name, domain, MeshAttributeType::FloatColor, MeshAttributeValues::Floats(&colors),
+                )?;
+            }
             let modifier = authored.add_object_modifier(object, kind, Some("Bake"))?;
             if kind == "MIRROR" {
                 authored.set_json(modifier, "use_mirror_merge", json!(false))?;
@@ -841,7 +850,7 @@ mod tests {
                 cage.edges.len(), cage.corner_edges.len(), cage.corner_verts.len(), cage.uvs.len(),
                 cage.sharp_edge.len(), cage.custom_normals.is_some());
             actual.remove_object_modifier(object, modifier)?;
-            assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
+            assert!(actual.exact_save() == expected.exact_save(), "{kind} weld_pair={weld_pair} changed the saved columns");
         }
         Ok(())
     }
@@ -973,7 +982,6 @@ mod tests {
 
     #[test]
     fn parity_modifiers_multi_user_and_authored_layers() -> Result<()> {
-        use crate::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
         let (mut engine, cube, copies, _) = arrange()?;
         let mesh = engine.handle(Key::id(engine.value(cube)?.ptr("data")))?;
         let blue = engine.create(Kind::Material, "Blue")?;
