@@ -31,12 +31,18 @@ impl Mesh {
             "subdivision budget exceeded"
         );
         let mut splits = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
-        for (i, [a, b]) in std::mem::take(&mut self.edges).into_iter().enumerate() {
-            if !ids.contains(&i) {
+        let old_edges = std::mem::take(&mut self.edges);
+        self.edges.reserve_exact(old_edges.len() + (n - 1) * ids.len());
+        let mut selected = ids.iter().copied().peekable();
+        let mut chain = Vec::with_capacity(n + 1);
+        for (i, [a, b]) in old_edges.into_iter().enumerate() {
+            if selected.next_if_eq(&i).is_none() {
                 self.edges.push([a, b]);
                 continue;
             }
-            let mut chain = vec![a];
+            let first = self.positions.len() as u32;
+            chain.clear();
+            chain.push(a);
             for j in 1..n {
                 let t = factor(a,b,j);
                 let p = self.positions[a].lerp(self.positions[b], t);
@@ -48,46 +54,44 @@ impl Mesh {
                 tags.split_edges.extend(chain.windows(2).map(|w| key(w[0], w[1])));
             }
             self.edges.extend(chain.windows(2).map(|w| [w[0], w[1]]));
-            if a > b {
-                chain.reverse();
-            }
-            splits.insert(key(a, b), chain);
+            // New vertices for one edge occupy a contiguous run.
+            splits.insert(packed_edge(key(a, b)), (first << 1) | u32::from(a < b));
         }
 
         if let Some(tags) = &mut tags {
             tags.split_vert_end = self.positions.len();
         }
         let old_faces = std::mem::take(&mut self.faces);
-        let old_face_attrs: Vec<_> = (0..old_faces.len())
-            .map(|fi| self.attrs.capture_face(fi))
-            .collect();
-        let old_corner_attrs: Vec<_> = old_faces
-            .iter()
-            .enumerate()
-            .map(|(fi, f)| self.attrs.capture_face_corners(fi, f.corners.len()))
-            .collect();
-        self.attrs.clear_faces();
-
-        for ((f, f_attr), c_attrs) in old_faces
-            .into_iter()
-            .zip(old_face_attrs)
-            .zip(old_corner_attrs)
-        {
-            let mut ring = vec![];
-            let mut ring_ca: Vec<Vec<attrs::AttrElem>> = vec![];
-            let mut cuts = Vec::new();
+        let old_attrs = attrs::MeshAttrs {
+            face_attrs: self.attrs.face_attrs.iter_mut().map(|a| attrs::DomainAttr {
+                name: String::new(), data_type: a.data_type, values: std::mem::take(&mut a.values),
+            }).collect(),
+            corner_attrs: self.attrs.corner_attrs.iter_mut().map(|a| attrs::CornerDomainAttr {
+                name: String::new(), data_type: a.data_type, default: a.default, values: std::mem::take(&mut a.values),
+            }).collect(),
+            ..Default::default()
+        };
+        let mut cuts = Vec::new();
+        for (fi, f) in old_faces.into_iter().enumerate() {
             let sides = f.corners.len();
+            let f_attr = old_attrs.capture_face(fi);
+            let c_attrs = old_attrs.capture_face_corners(fi, sides);
+            let mut ring = Vec::with_capacity(sides);
+            let mut ring_ca = Vec::with_capacity(sides);
+            cuts.clear();
             for ci in 0..sides {
                 let ni = (ci + 1) % sides;
                 let a = f.corners[ci];
                 let b = f.corners[ni];
                 ring.push(a);
                 ring_ca.push(c_attrs[ci].clone());
-                if let Some(chain) = splits.get(&key(a.vertex, b.vertex)) {
+                if let Some(&split) = splits.get(&packed_edge(key(a.vertex, b.vertex))) {
                     cuts.push((ci, ring.len() - 1));
+                    let first = (split >> 1) as usize;
+                    let forward = (a.vertex < b.vertex) == (split & 1 != 0);
                     for j in 1..n {
                         let t = factor(a.vertex,b.vertex,j);
-                        let vertex = chain[if a.vertex < b.vertex { j } else { n - j }];
+                        let vertex = first + if forward { j - 1 } else { n - j - 1 };
                         ring.push(Corner {
                             vertex,
                             uv: a.uv.lerp(b.uv, t),
