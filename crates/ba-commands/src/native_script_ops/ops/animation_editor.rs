@@ -426,7 +426,7 @@ fn action_or_graph(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
 }
 
 fn select_key_type(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let kinds = ["KEYFRAME","BREAKDOWN","MOVING_HOLD","EXTREME","JITTER","GENERATED"];
+    let kinds = ["KEYFRAME","EXTREME","BREAKDOWN","JITTER","MOVING_HOLD","GENERATED"];
     let kind = choice(kw,"type",kinds[0],&kinds)?;
     let ty = kinds.iter().position(|k| *k == kind).unwrap() as u8;
     let extend = operator_bool(kw,"extend",true)?;
@@ -475,8 +475,13 @@ fn expand_selection<const SPACE:i64,const LINKED:bool>(e: &mut NativeEngine, _: 
 fn extrapolate<const SPACE:i64>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let ty = choice(kw,"type","CONSTANT",&["CONSTANT","LINEAR","MAKE_CYCLIC","CLEAR_CYCLIC"])?;
     let space = editor(e,t,SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
-    for curve in editor_curves(e,t,space,SPACE,true)? {
-        if e.value(curve)?.int("flag") & 2 == 0 { continue; }
+    for curve in editor_curve_channels(e,t,space,SPACE,true,SPACE == SPACE_GRAPH)? {
+        let record = e.value(curve)?;
+        if record.int("flag") & 2 == 0
+            && !(SPACE == SPACE_ACTION && record.array("bezt").any(|key| key.int("f2") & 1 != 0))
+        {
+            continue;
+        }
         if matches!(ty,"CONSTANT"|"LINEAR") { e.set_json(curve,"extrapolation",Value::String(ty.to_owned()))?; }
         else {
             let mods = e.collection_items(curve,"modifiers")?;
@@ -1424,7 +1429,7 @@ fn nla_clear_scale(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: 
         if e.value(ad)?.int("flag") & (1<<2) != 0 { continue; }
         for strip in e.collection_items(track,"strips")? {
             let raw = e.value(strip)?;
-            if raw.int("type") == 0 && raw.int("flag") & 1 != 0 {
+            if raw.int("type") == 0 && raw.int("flag") & STRIP_SELECTED != 0 {
                 e.set_json(strip,"scale",serde_json::json!(1.0))?;
             }
         }

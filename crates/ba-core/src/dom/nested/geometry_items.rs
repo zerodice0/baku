@@ -345,6 +345,22 @@ fn item_name<'a>(
         }
         sanitized = safe;
         (sanitized.as_str(), '_')
+    } else if spec.row == "NodeFunctionFormatStringItem" {
+        let mut value = String::with_capacity(base.len() + 1);
+        if base.as_bytes().first().is_some_and(|&b| !b.is_ascii_alphabetic() && b != b'_') {
+            value.push('_');
+        }
+        for c in base.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                value.push(c);
+            } else if matches!(c, '-' | '.' | ' ' | '\t') {
+                value.push('_');
+            }
+        }
+        sanitized = value;
+        (sanitized.as_str(), '_')
+    } else if matches!(spec.row, "NodeCombineBundleItem" | "NodeSeparateBundleItem") {
+        (base, '_')
     } else {
         (base, '.')
     };
@@ -801,27 +817,41 @@ impl NativeEngine {
         let count = storage.int(spec.count);
         let active = spec.active.map_or(-1, |field| storage.int(field));
         let to = if (0..count).contains(&active) { active + 1 } else { count };
-        let mut ty = ty.to_owned();
-        let mut name = name.to_owned();
+        let mut ty = ty;
+        let mut name = std::borrow::Cow::Borrowed(name);
         if init_from_active {
-            if let Some(row) = usize::try_from(active).ok().and_then(|i| rows(storage,&spec).nth(i)) {
-                name = row.string("name").to_owned();
-                if let Some(code) = spec.code {
-                    let raw = row.int(code);
-                    ty = if code == "data_type" {
-                        capture_socket(raw).map(|(ty,_)| ty)
-                    } else {
-                        usize::try_from(raw).ok().and_then(|i| SOCKET_NAMES.get(i).copied())
-                    }.unwrap_or("FLOAT").to_owned();
+            let row = usize::try_from(active).ok().and_then(|i| rows(storage,&spec).nth(i));
+            name = std::borrow::Cow::Borrowed(row.map_or("", |row| row.string("name")));
+            if spec.row == "NodeFunctionFormatStringItem" {
+                let first = name.as_bytes().first().copied().unwrap_or(b'a').to_ascii_lowercase();
+                let first = if first.is_ascii_lowercase() { first - b'a' } else { 0 };
+                let mut used = [false; 26];
+                for item in rows(storage,&spec) {
+                    if let [letter] = item.string("name").as_bytes()
+                        && letter.is_ascii_lowercase()
+                    {
+                        used[(letter - b'a') as usize] = true;
+                    }
                 }
+                if let Some(letter) = (0..26).map(|i| (first+i)%26).find(|&i| !used[i as usize]) {
+                    name = std::borrow::Cow::Owned(char::from(b'a'+letter).to_string());
+                }
+            }
+            if let (Some(row),Some(code)) = (row,spec.code) {
+                let raw = row.int(code);
+                ty = if code == "data_type" {
+                    capture_socket(raw).map(|(ty,_)| ty)
+                } else {
+                    usize::try_from(raw).ok().and_then(|i| SOCKET_NAMES.get(i).copied())
+                }.unwrap_or("FLOAT");
+            } else if spec.code.is_some() && item_value(&spec,"GEOMETRY",self.value(node_tree(self,node)?)?.string("idname")).is_ok() {
+                ty = "GEOMETRY";
             } else {
-                name.clear();
-                ty = if item_value(&spec,"GEOMETRY",self.value(node_tree(self,node)?)?.string("idname")).is_ok()
-                    && spec.code.is_some()
-                { "GEOMETRY" } else { "FLOAT" }.to_owned();
+                ty = "FLOAT";
             }
         }
-        let item = self.geometry_node_new_item(node,key,&ty,&name)?;
+        let name = name.into_owned();
+        let item = self.geometry_node_new_item(node,key,ty,&name)?;
         if to != count {
             let id = item.get("identifier").and_then(Value::as_i64).ok_or_else(|| ShimError::missing("socket item identifier"))?;
             self.geometry_item_edit(node,key,"move",id,to,"")?;
