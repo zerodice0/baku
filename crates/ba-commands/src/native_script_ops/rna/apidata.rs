@@ -191,10 +191,23 @@ fn cycles_member(args: Vec<HostValue>) -> Host {
     })
 }
 
+static TYPES: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("apidata_rna.json")).expect("Blender RNA metadata")
+});
+
+pub(in crate::native_script_ops) fn numeric_property_default(ty: &str, path: &str, index: usize) -> Option<f32> {
+    let mut ty = TYPES.get(ty)?;
+    loop {
+        if let Some(property) = ty["properties"].get(path) {
+            if property["type"] != "FLOAT" { return Some(0.); }
+            let value = property.get("default_array").and_then(|v| v.get(index)).or_else(|| property.get("default"))?;
+            return value.as_f64().map(|v| v as f32);
+        }
+        ty = TYPES.get(ty["base"].as_str()?)?;
+    }
+}
+
 fn metadata(args: Vec<HostValue>) -> Host {
-    static TYPES: LazyLock<Value> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("apidata_rna.json")).expect("Blender RNA metadata")
-    });
     static NODES: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("apidata_nodes.json")).expect("Blender node metadata")
     });

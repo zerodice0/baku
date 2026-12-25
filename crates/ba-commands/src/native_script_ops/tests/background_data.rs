@@ -96,6 +96,44 @@ return [set,preview,jump,curves.map(f=>f.keyframe_points.map(k=>k.interpolation)
 }
 
 #[test]
+fn background_animation_operators_merge_and_copy_selected_keys() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
+const ob=C.object;
+ob.select_set(true);
+for(const [frame,x] of [[2,2],[5,5],[8,4]]){
+ ob.location=[x,x*2,0];
+ ob.keyframe_insert('location',{frame});
+}
+const curves=ob.animation_data.action.fcurves;
+curves[1].lock=true;
+curves[2].lock=true;
+for(const curve of curves)for(let i=0;i<curve.keyframe_points.length;i++){
+ const k=curve.keyframe_points[i];
+ k.handle_left_type=k.handle_right_type='FREE';
+ k.select_left_handle=k.select_control_point=k.select_right_handle=i!==1;
+}
+C.scene.frame_set(3);
+const snap=bpy.ops.action.snap({},ctx);
+const points=()=>curves[0].keyframe_points.map(k=>[Array.from(k.co),k.select_control_point]);
+const snapped=points();
+const duplicate=bpy.ops.action.duplicate({},ctx);
+const duplicated=points();
+const deleted=bpy.ops.action.delete({confirm:false},ctx);
+return [snap,snapped,duplicate,duplicated,deleted,points(),
+ curves[1].keyframe_points.map(k=>Array.from(k.co))];
+"#);
+    assert_eq!(actual, json!([
+        ["FINISHED"], [[[3,3],true],[[5,5],false]],
+        ["FINISHED"], [[[3,3],false],[[3,3],true],[[5,5],false]],
+        ["FINISHED"], [[[3,3],false],[[5,5],false]], [[2,4],[5,10],[8,8]]
+    ]));
+}
+
+#[test]
 fn background_data_operators_create_datablocks() {
     let mut b = Bench::new();
     let actual = b.result(r#"
