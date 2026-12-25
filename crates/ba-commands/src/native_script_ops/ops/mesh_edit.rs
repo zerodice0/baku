@@ -1216,15 +1216,15 @@ fn separate_object(
     let kind = super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])?;
     let mut groups = std::collections::BTreeMap::<usize, [Vec<usize>; 3]>::new();
     if kind == "SELECTED" {
-        for d in 0..3 {
-            for (i, &on) in selection.flags[d].iter().enumerate() {
-                groups.entry(usize::from(on != 0)).or_default()[d].push(i);
+        let mut parts = <[[Vec<usize>; 3]; 2]>::default();
+        for (d, flags) in selection.flags.iter().enumerate() {
+            for (i, &on) in flags.iter().enumerate() {
+                parts[usize::from(on != 0)][d].push(i);
             }
         }
-        if !groups.contains_key(&1) {
-            return Ok(false);
-        }
-        groups.entry(0).or_default();
+        let [retained, selected] = parts;
+        if selected.iter().all(Vec::is_empty) { return Ok(false); }
+        groups.extend([(0, retained), (1, selected)]);
     } else if kind == "MATERIAL" {
         let mut used = std::collections::BTreeSet::new();
         let mut verts = std::collections::BTreeSet::new();
