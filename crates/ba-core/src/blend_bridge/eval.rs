@@ -660,27 +660,29 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         uv.is_empty() || uv.len() == topo.indices.len(),
         "invalid UV domain"
     );
-    let mut cage = Cage::from_parts(
-        &engine,
-        engine.upload_owned(
-            mesh.positions
-                .iter()
-                .map(|&p| Vec3::from(p).extend(1.))
-                .collect::<Vec<_>>(),
-        )?,
-        engine.upload(&[])?,
-        topo,
-        engine.upload_owned(
-            (0..mesh.face_count())
-                .map(|i| mesh.material_indices.get(i).copied().unwrap_or(0).max(0) as u32)
-                .collect::<Vec<_>>(),
-        )?,
-        engine.upload_owned(
-            (0..mesh.face_count())
-                .map(|i| u32::from(!mesh.sharp_face.get(i).copied().unwrap_or(false)))
-                .collect::<Vec<_>>(),
-        )?,
+    let positions = engine.upload_owned(
+        mesh.positions.iter().map(|&p| Vec3::from(p).extend(1.)).collect(),
     )?;
+    let materials = engine.upload_owned(
+        (0..mesh.face_count())
+            .map(|i| mesh.material_indices.get(i).copied().unwrap_or(0).max(0) as u32)
+            .collect(),
+    )?;
+    let smooth = engine.upload_owned(
+        (0..mesh.face_count())
+            .map(|i| u32::from(!mesh.sharp_face.get(i).copied().unwrap_or(false)))
+            .collect(),
+    )?;
+    let mut cage = if stack.iter().all(|step| matches!(
+        step,
+        Step::Geometry(Modifier::Subsurf(_), _)
+            | Step::Subdivision(Modifier::Subsurf(_), _)
+            | Step::SubdivisionUv(Modifier::Subsurf(_), _, _)
+    )) {
+        Cage::subdivision_cage(&engine, positions, topo, materials, smooth)?
+    } else {
+        Cage::from_parts(&engine, positions, engine.upload(&[])?, topo, materials, smooth)?
+    };
     let mut sharp = Vec::new();
     if mesh.sharp_edge.contains(&true)
         && stack.iter().all(|step| match step {
@@ -1167,13 +1169,13 @@ pub(super) fn lower_in_with_cage_warnings(
         if let (Some((cache, revision)), Some((_, key))) = (cache_key, content)
             && let Some(hit) = cache.get(key, remaining)
         {
-            cache.alias(revision, key);
+            cache.alias(revision, key, object.old);
             return Ok(return_hit(hit, cage_out));
         }
         let initial_budget = *remaining;
         let initial_warnings = warnings.len();
         let mut cage = None;
-        let result = Arc::new(lower_in_with_cage_impl(
+        let mut result = Arc::new(lower_in_with_cage_impl(
             file, mesh, object, slots, skin, remaining, nodes, Some(&mut cage), warnings, true,
         )?);
         *cage_out = cage.map(Arc::new);
@@ -1182,10 +1184,8 @@ pub(super) fn lower_in_with_cage_warnings(
             && warnings.len() == initial_warnings
         {
             let key = content.map_or(revision, |(_, key)| key);
-            cache.insert(key, &result, cage, initial_budget - *remaining);
-            if key != revision {
-                cache.alias(revision, key);
-            }
+            cache.insert(key, &mut result, cage, initial_budget - *remaining);
+            cache.alias(revision, key, object.old);
         }
         return Ok(result);
     }

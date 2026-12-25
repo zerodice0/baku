@@ -2,7 +2,7 @@
 //! can use this cache only when all of its inputs are represented in the key.
 use super::{RenderMesh, modifier_visible};
 use ba_blend::{Blend, mesh::{CustomNormals, Mesh}, scene::Object};
-use ba_scene_graph::Id;
+use ba_scene_graph::{Id, MeshArray};
 use std::{
     collections::HashMap,
     mem::{size_of, size_of_val},
@@ -84,6 +84,7 @@ pub(in crate::blend_bridge) fn key(
     let mut hash = blake3::Hasher::new();
     // An owned mesh revision is stable across object edits, frame seeks and
     // block overrides for sampled modifier/driver channels.
+    hash.update(&object.old.to_le_bytes());
     hash.update(&mesh_old.to_le_bytes());
     hash.update(&file.id_revision(mesh_old)?.to_le_bytes());
     hash.update(&[u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render)]);
@@ -203,6 +204,16 @@ fn hash_render_input(hash: &mut blake3::Hasher, mesh: &Mesh) {
     }
 }
 
+pub(in crate::blend_bridge) fn preview_key(mesh: &Mesh) -> Key {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&mesh.positions.len().to_le_bytes());
+    slice(&mut hash, &mesh.face_offsets);
+    slice(&mut hash, &mesh.corner_verts);
+    slice(&mut hash, &mesh.sharp_face);
+    slice(&mut hash, &mesh.material_indices);
+    *hash.finalize().as_bytes()
+}
+
 pub(in crate::blend_bridge) fn authored_key(mesh: &Mesh, slot_count: usize) -> Key {
     let mut hash = blake3::Hasher::new();
     hash.update(&slot_count.to_le_bytes());
@@ -218,10 +229,24 @@ struct Entry {
     cage: Arc<Mesh>,
 }
 
+struct Alias {
+    entry: Key,
+    owner: u64,
+}
+
+#[derive(Default)]
+struct RenderStreams {
+    indices: HashMap<Key, Key>,
+    uv: HashMap<Key, Key>,
+    materials: HashMap<Key, Key>,
+    flags: HashMap<Key, Key>,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Entry>,
-    aliases: HashMap<Key, Key>,
+    aliases: HashMap<Key, Alias>,
+    streams: RenderStreams,
     bytes: usize,
     clock: u64,
 }
@@ -263,7 +288,7 @@ impl GeometryCache {
     ) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let Cache { entries, aliases, clock, .. } = &mut *cache;
-        let entry = entries.get_mut(aliases.get(&key).unwrap_or(&key))?;
+        let entry = entries.get_mut(aliases.get(&key).map_or(&key, |alias| &alias.entry))?;
         *remaining = remaining.checked_sub(entry.cost)?;
         *clock += 1;
         entry.used = *clock;
@@ -273,7 +298,7 @@ impl GeometryCache {
     /// Materialize the edge domain only when the polygon mesh is observed.
     pub(in crate::blend_bridge) fn polygon(&self, key: Key, remaining: Option<&mut usize>) -> Option<Arc<Mesh>> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let key = *cache.aliases.get(&key).unwrap_or(&key);
+        let key = cache.aliases.get(&key).map_or(key, |alias| alias.entry);
         let entry = cache.entries.get(&key)?;
         if let Some(remaining) = remaining {
             *remaining = remaining.checked_sub(entry.cost)?;
@@ -302,29 +327,62 @@ impl GeometryCache {
         self.flights[key[0] as usize % self.flights.len()].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn alias(&self, revision: Key, shared: Key) {
+    pub(super) fn alias(&self, revision: Key, shared: Key, owner: u64) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.aliases.len() >= 8192 {
             let Cache { aliases, entries, .. } = &mut *cache;
-            aliases.retain(|_, key| entries.contains_key(key));
+            aliases.retain(|_, alias| entries.contains_key(&alias.entry));
             if aliases.len() >= 8192 {
                 aliases.clear();
+                entries.clear();
+                cache.bytes = 0;
             }
         }
-        cache.aliases.insert(revision, shared);
+        if cache.entries.contains_key(&shared) {
+            cache.aliases.insert(revision, Alias { entry: shared, owner });
+        }
     }
 
-    pub(super) fn insert(&self, key: Key, render: &Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
+    pub(in crate::blend_bridge) fn retain_owners(&self, contains: impl Fn(u64) -> bool) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let before = cache.aliases.len();
+        cache.aliases.retain(|_, alias| contains(alias.owner));
+        if cache.aliases.len() == before {
+            return;
+        }
+        let live: std::collections::HashSet<_> =
+            cache.aliases.values().map(|alias| alias.entry).collect();
+        let Cache { entries, bytes, .. } = &mut *cache;
+        entries.retain(|key, entry| {
+            if live.contains(key) {
+                return true;
+            }
+            *bytes -= entry.bytes;
+            false
+        });
+    }
+
+    pub(super) fn insert(&self, key: Key, render: &mut Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
         let bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
             + render_bytes(render) + cage_bytes(cage);
         if bytes > MAX_BYTES {
             return;
         }
+        let [indices, uv, materials, flags] = [
+            stream_key(&render.indices), stream_key(&render.uv),
+            stream_key(&render.tri_material), stream_key(&render.tri_flags),
+        ];
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = cache.entries.remove(&key) {
             cache.bytes -= old.bytes;
         }
         cache.make_room(bytes, MAX_BYTES);
+        let Cache { streams, entries, .. } = &mut *cache;
+        let mesh = Arc::make_mut(render);
+        share_stream(&mut streams.indices, entries, &mut mesh.indices, indices, key, |source| &source.indices);
+        share_stream(&mut streams.uv, entries, &mut mesh.uv, uv, key, |source| &source.uv);
+        share_stream(&mut streams.materials, entries, &mut mesh.tri_material, materials, key, |source| &source.tri_material);
+        share_stream(&mut streams.flags, entries, &mut mesh.tri_flags, flags, key, |source| &source.tri_flags);
         cache.bytes += bytes;
         cache.clock += 1;
         let used = cache.clock;
@@ -336,6 +394,39 @@ impl GeometryCache {
             cage: Arc::clone(cage),
         });
     }
+}
+
+fn stream_key<T: bytemuck::NoUninit>(stream: &MeshArray<T>) -> Option<Key> {
+    let bytes = bytemuck::cast_slice(stream.as_slice());
+    (bytes.len() >= 256).then(|| *blake3::hash(bytes).as_bytes())
+}
+
+fn share_stream<T: bytemuck::NoUninit>(
+    lookup: &mut HashMap<Key, Key>,
+    entries: &HashMap<Key, Entry>,
+    stream: &mut MeshArray<T>,
+    hash: Option<Key>,
+    owner: Key,
+    get: impl Fn(&RenderMesh) -> &MeshArray<T>,
+) {
+    let Some(hash) = hash else { return; };
+    if let Some(source) = lookup.get(&hash).and_then(|key| entries.get(key)) {
+        let existing = get(&source.render);
+        if bytemuck::cast_slice::<T, u8>(existing.as_slice())
+            == bytemuck::cast_slice::<T, u8>(stream.as_slice())
+        {
+            *stream = existing.clone();
+            return;
+        }
+    }
+    if lookup.len() >= 4096 {
+        lookup.retain(|_, key| entries.contains_key(key));
+        if lookup.len() >= 4096 {
+            lookup.clear();
+        }
+    }
+    // Store only an entry key, never a second owner of an evicted stream.
+    lookup.insert(hash, owner);
 }
 
 fn allocation<T>(items: &Vec<T>) -> usize { items.capacity() * size_of::<T>() }
@@ -375,6 +466,53 @@ mod tests {
     use super::*;
     use crate::dom::{Kind, NativeEngine, ResetSpec};
     use std::collections::HashSet;
+
+    #[test]
+    fn distinct_positions_share_only_matching_render_streams() {
+        let cache = GeometryCache::default();
+        let cage = Arc::new(Mesh::default());
+        let render = |z| Arc::new(RenderMesh {
+            positions: vec![[0., 0., z], [1., 0., z], [0., 1., z]].into(),
+            indices: vec![[0, 1, 2]; 256].into(),
+            uv: vec![[0., 0.], [1., 0.], [0., 1.]].repeat(256).into(),
+            tri_material: vec![0; 256].into(),
+            tri_flags: vec![1; 256].into(),
+            ..Default::default()
+        });
+        let mut a = render(1.);
+        let mut b = render(2.);
+        Arc::make_mut(&mut b).uv[1][0] = 0.5;
+        cache.insert([1; 32], &mut a, &cage, 1);
+        cache.insert([2; 32], &mut b, &cage, 1);
+        assert!(a.indices.is_shared_with(&b.indices));
+        assert!(a.tri_material.is_shared_with(&b.tri_material));
+        assert!(a.tri_flags.is_shared_with(&b.tri_flags));
+        assert!(!a.uv.is_shared_with(&b.uv));
+        assert_ne!(a.positions, b.positions);
+    }
+
+    #[test]
+    fn removing_an_owner_releases_only_its_unshared_evaluation() {
+        let cache = GeometryCache::default();
+        let mut render = Arc::new(RenderMesh::default());
+        let cage = Arc::new(Mesh::default());
+        cache.insert([1; 32], &mut render, &cage, 7);
+        cache.alias([2; 32], [1; 32], 2);
+        cache.alias([3; 32], [1; 32], 3);
+        let mut other = Arc::new(RenderMesh::default());
+        cache.insert([4; 32], &mut other, &cage, 8);
+        cache.alias([5; 32], [4; 32], 5);
+
+        cache.retain_owners(|owner| owner == 3);
+        assert!(cache.polygon([3; 32], None).is_some());
+        assert!(cache.polygon([2; 32], None).is_none());
+        assert!(cache.polygon([5; 32], None).is_none());
+        assert!(cache.polygon([4; 32], None).is_none());
+
+        cache.retain_owners(|_| false);
+        assert_eq!(Arc::strong_count(&render), 1);
+        assert_eq!(Arc::strong_count(&cage), 1);
+    }
 
     #[test]
     fn shares_equal_subdivision_results_and_invalidates_changed_stacks() -> crate::dom::Result<()> {

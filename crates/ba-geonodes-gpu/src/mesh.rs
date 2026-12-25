@@ -169,7 +169,22 @@ impl Mesh {
         materials: Buf<u32>,
         smooth: Buf<u32>,
     ) -> Result<Mesh> {
-        Self::from_parts_with_topology(e, positions, uvs, topology.into(), materials, smooth, None)
+        Self::from_parts_with_topology(e, positions, uvs, topology.into(), materials, smooth, None, true)
+    }
+
+    /// CPU polygon cage for a subdivision-only pipeline that computes its own
+    /// final shading normals. Do not pass it to operations that read normals.
+    pub fn subdivision_cage(
+        e: &Engine,
+        positions: Buf<Vec4>,
+        topology: Topology,
+        materials: Buf<u32>,
+        smooth: Buf<u32>,
+    ) -> Result<Mesh> {
+        ensure!(!e.is_gpu(), "position-only subdivision cage requires CPU");
+        Self::from_parts_with_topology(
+            e, positions, Buf::from_cpu(Vec::new()), Arc::new(topology), materials, smooth, None, false,
+        )
     }
 
     pub(crate) fn from_parts_with_topology(
@@ -180,16 +195,17 @@ impl Mesh {
         materials: Buf<u32>,
         smooth: Buf<u32>,
         buffers: Option<(Buf<u32>, Buf<u32>)>,
+        build_normals: bool,
     ) -> Result<Mesh> {
         let vertex_count = positions.len();
         check_size(vertex_count)?;
         validate_topology(topology.as_ref(), vertex_count)?;
 
-        let uvs = if vertex_count > 0 && uvs.is_empty() {
+        let uvs = if vertex_count > 0 && uvs.is_empty() && build_normals {
             e.upload_owned(vec![Vec2::ZERO; vertex_count])?
         } else {
             ensure!(
-                uvs.len() == vertex_count,
+                uvs.len() == vertex_count || (!build_normals && uvs.is_empty()),
                 "uv count {} must match vertex count {}",
                 uvs.len(),
                 vertex_count
@@ -216,13 +232,11 @@ impl Mesh {
         } else {
             (e.upload(&topology.indices)?, e.upload(&topology.face_offsets)?)
         };
-        let normals_buf = compute_normals(
-            e,
-            &positions,
-            &indices_buf,
-            &face_offsets_buf,
-            topology.as_ref(),
-        )?;
+        let normals_buf = if build_normals {
+            compute_normals(e, &positions, &indices_buf, &face_offsets_buf, topology.as_ref())?
+        } else {
+            Buf::from_cpu(Vec::new())
+        };
 
         Ok(Mesh {
             positions,
@@ -246,13 +260,11 @@ impl Mesh {
             vertex_count
         );
 
-        let normals = compute_normals(
-            e,
-            &positions,
-            &self.indices,
-            &self.face_offsets,
-            self.topology.as_ref(),
-        )?;
+        let normals = if self.normals.is_empty() {
+            self.normals.clone()
+        } else {
+            compute_normals(e, &positions, &self.indices, &self.face_offsets, self.topology.as_ref())?
+        };
 
         Ok(Mesh {
             positions,
@@ -276,13 +288,13 @@ impl Mesh {
         validate_topology(self.topology.as_ref(), vertex_count)?;
 
         ensure!(
-            self.normals.len() == vertex_count,
-            "normal count {} must match vertex count {}",
+            self.normals.is_empty() || self.normals.len() == vertex_count,
+            "normal count {} must be 0 or match vertex count {}",
             self.normals.len(),
             vertex_count
         );
         ensure!(
-            self.uvs.len() == vertex_count,
+            self.uvs.len() == vertex_count || (self.normals.is_empty() && self.uvs.is_empty()),
             "uv count {} must match vertex count {}",
             self.uvs.len(),
             vertex_count

@@ -89,19 +89,11 @@ pub use surface::world_settings::{SceneColorSettings, extract_color_settings};
 /// n-gons) without internal triangulation diagonals.
 #[derive(Debug)]
 pub struct PreviewPolygons {
-    data: PreviewPolygonData,
     vertex_count: usize,
-}
-
-#[derive(Debug)]
-enum PreviewPolygonData {
-    Owned {
-        face_offsets: Vec<i32>,
-        corner_verts: Vec<i32>,
-        sharp_face: Vec<bool>,
-        material_indices: Vec<i32>,
-    },
-    Evaluated(Arc<ba_blend::mesh::Mesh>),
+    face_offsets: Vec<i32>,
+    corner_verts: Vec<i32>,
+    sharp_face: Vec<bool>,
+    material_indices: Vec<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -115,29 +107,48 @@ pub struct PreviewPolygonView<'a> {
 
 impl PreviewPolygons {
     pub fn view(&self) -> PreviewPolygonView<'_> {
-        let (face_offsets, corner_verts, sharp_face, material_indices) = match &self.data {
-            PreviewPolygonData::Owned { face_offsets, corner_verts, sharp_face, material_indices } =>
-                (face_offsets, corner_verts, sharp_face, material_indices),
-            PreviewPolygonData::Evaluated(mesh) =>
-                (&mesh.face_offsets, &mesh.corner_verts, &mesh.sharp_face, &mesh.material_indices),
-        };
         PreviewPolygonView {
-            vertex_count: self.vertex_count, face_offsets, corner_verts, sharp_face, material_indices,
+            vertex_count: self.vertex_count,
+            face_offsets: &self.face_offsets,
+            corner_verts: &self.corner_verts,
+            sharp_face: &self.sharp_face,
+            material_indices: &self.material_indices,
         }
     }
 
-    fn from_cage(cage: Arc<ba_blend::mesh::Mesh>) -> Arc<Self> {
-        let vertex_count = cage.positions.len();
-        let data = match Arc::try_unwrap(cage) {
-            Ok(mesh) => PreviewPolygonData::Owned {
-                face_offsets: mesh.face_offsets,
-                corner_verts: mesh.corner_verts,
-                sharp_face: mesh.sharp_face,
-                material_indices: mesh.material_indices,
-            },
-            Err(cage) => PreviewPolygonData::Evaluated(cage),
-        };
-        Arc::new(Self { data, vertex_count })
+    fn copy_from(mesh: &ba_blend::mesh::Mesh) -> Self {
+        Self {
+            vertex_count: mesh.positions.len(),
+            face_offsets: mesh.face_offsets.clone(),
+            corner_verts: mesh.corner_verts.clone(),
+            sharp_face: mesh.sharp_face.clone(),
+            material_indices: mesh.material_indices.clone(),
+        }
+    }
+}
+
+/// Share topology across previews whose positions differ. The preview never
+/// keeps a full cage alive after its document or geometry cache is replaced.
+#[derive(Default)]
+struct PreviewTopology {
+    entries: HashMap<[u8; 32], Arc<PreviewPolygons>>,
+}
+
+impl PreviewTopology {
+    fn lower(&mut self, mesh: Arc<ba_blend::mesh::Mesh>) -> Arc<PreviewPolygons> {
+        let key = eval::evaluated_geometry_cache::preview_key(&mesh);
+        Arc::clone(self.entries.entry(key).or_insert_with(|| {
+            Arc::new(match Arc::try_unwrap(mesh) {
+                Ok(mesh) => PreviewPolygons {
+                    vertex_count: mesh.positions.len(),
+                    face_offsets: mesh.face_offsets,
+                    corner_verts: mesh.corner_verts,
+                    sharp_face: mesh.sharp_face,
+                    material_indices: mesh.material_indices,
+                },
+                Err(mesh) => PreviewPolygons::copy_from(&mesh),
+            })
+        }))
     }
 }
 
@@ -1919,15 +1930,7 @@ fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {
 
 fn preview_polygons(mesh: &ba_blend::mesh::Mesh, lowered: &graph::Mesh) -> Option<Arc<PreviewPolygons>> {
     (mesh.positions.len() == lowered.positions.len() && mesh.face_offsets.len() >= 2)
-        .then(|| Arc::new(PreviewPolygons {
-            vertex_count: mesh.positions.len(),
-            data: PreviewPolygonData::Owned {
-                face_offsets: mesh.face_offsets.clone(),
-                corner_verts: mesh.corner_verts.clone(),
-                sharp_face: mesh.sharp_face.clone(),
-                material_indices: mesh.material_indices.clone(),
-            },
-        }))
+        .then(|| Arc::new(PreviewPolygons::copy_from(mesh)))
 }
 
 fn tree_has_object_tex_coord(tree: &ba_blend::material::NodeTree) -> bool {
@@ -2791,6 +2794,9 @@ fn lower_impl(
     };
     let object_index: HashMap<u64, &ba_blend::scene::Object> =
         objects.iter().map(|o| (o.old, o)).collect();
+    if let Some(cache) = geometry_cache {
+        cache.retain_owners(|old| object_index.contains_key(&old));
+    }
     let vertex_parents: HashSet<_> = objects.iter().filter_map(|object| {
         let raw = blend.get(object.old)?;
         matches!(raw.int("partype") & 15, 5 | 6).then(|| raw.ptr("parent"))
@@ -2804,6 +2810,7 @@ fn lower_impl(
     let volume_frame = (scene.frame,scene.subframe.to_bits());
     let mut evaluated_hair = HashMap::new();
     let mut polygons: HashMap<Id, Arc<PreviewPolygons>> = HashMap::new();
+    let mut preview_topology = PreviewTopology::default();
     let mut cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)> = Vec::new();
     let material_fps = if collect_cache || reuse.is_some() {
         material_fingerprints(blend, namespace)
@@ -3190,7 +3197,7 @@ fn lower_impl(
             );
             let polygon = if let Some(cage) = eval_cage {
                 (cage.positions.len() == lowered.positions.len() && cage.face_offsets.len() >= 2)
-                    .then(|| PreviewPolygons::from_cage(cage))
+                    .then(|| preview_topology.lower(cage))
             } else {
                 authored_polygon.or_else(|| preview_polygons(mesh, &lowered))
             };
