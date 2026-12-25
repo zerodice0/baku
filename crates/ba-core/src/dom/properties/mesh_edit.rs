@@ -1,6 +1,10 @@
 //! Mesh editing and UV state.
 
-use super::{Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value, json};
+use super::{
+    Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value,
+    axis_angle_to_mat3, euler_to_mat3_mode, json, matrix_euler, object_matrix, quat_wxyz_to_mat3,
+};
+use glam::{Mat3, Mat4, Quat, Vec3};
 
 pub(super) fn mapping(v: Record<'_>, path: &str) -> Option<Field> {
     match (v.ty(), path) {
@@ -24,8 +28,23 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
             _ => "OBJECT",
         })));
     }
-    if path == "cursor.location" && e.value(h)?.ty() == "Scene" {
-        return Ok(Some(json!(e.value(h)?.floats::<3>("cursor.location"))));
+    if path.starts_with("cursor.") && e.value(h)?.ty() == "Scene" {
+        let scene = e.value(h)?;
+        let loc = scene.floats::<3>("cursor.location");
+        if path == "cursor.location" {
+            return Ok(Some(json!(loc)));
+        }
+        if path == "cursor.matrix" {
+            let mode = scene.int("cursor.rotation_mode") as i32;
+            let rot = match mode {
+                -1 => axis_angle_to_mat3(scene.floats("cursor.rotation_axis"), scene.float("cursor.rotation_angle")),
+                0 => quat_wxyz_to_mat3(scene.floats("cursor.rotation_quaternion")),
+                _ => euler_to_mat3_mode(scene.floats("cursor.rotation_euler"), mode),
+            };
+            let mat = Mat4::from_cols(rot.x_axis.extend(0.), rot.y_axis.extend(0.),
+                rot.z_axis.extend(0.), Vec3::from_array(loc).extend(1.));
+            return Ok(Some(json!(mat.to_cols_array())));
+        }
     }
     if path == "mesh_select_mode" && e.value(h)?.ty() == "ToolSettings" {
         let mask = (e.value(h)?.int("selectmode") as u8 & 7).max(1);
@@ -63,6 +82,35 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
 }
 
 pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) -> Result<bool> {
+    if path == "cursor.matrix" && e.value(h)?.ty() == "Scene" {
+        let matrix = object_matrix(value)?;
+        let mode = e.value(h)?.int("cursor.rotation_mode") as i32;
+        let mut rot = Mat3::from_cols(matrix.x_axis.truncate().normalize_or_zero(),
+            matrix.y_axis.truncate().normalize_or_zero(), matrix.z_axis.truncate().normalize_or_zero());
+        let determinant = rot.determinant();
+        if determinant.abs() < 1e-8 {
+            return Err(ShimError::value("cursor.matrix requires an invertible rotation"));
+        }
+        if determinant < 0.0 {
+            rot = -rot;
+        }
+        e.edit(|edit| {
+            edit.floats(h.key, "cursor.location", &matrix.w_axis.truncate().to_array())?;
+            match mode {
+                -1 => {
+                    let (axis, angle) = Quat::from_mat3(&rot).normalize().to_axis_angle();
+                    edit.floats(h.key, "cursor.rotation_axis", &axis.to_array())?;
+                    edit.floats(h.key, "cursor.rotation_angle", &[angle])
+                }
+                0 => {
+                    let [x, y, z, w] = Quat::from_mat3(&rot).normalize().to_array();
+                    edit.floats(h.key, "cursor.rotation_quaternion", &[w, x, y, z])
+                }
+                _ => edit.floats(h.key, "cursor.rotation_euler", &matrix_euler(&rot, mode)),
+            }
+        })?;
+        return Ok(true);
+    }
     if path == "cursor.location" && e.value(h)?.ty() == "Scene" {
         let position: [f32; 3] = serde_json::from_value(value.clone())
             .map_err(|_| ShimError::value("cursor.location expects three finite numbers"))?;
@@ -84,8 +132,8 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
             mask | (u8::from(v.as_bool().unwrap()) << i)
         });
         if mask != 0 {
-            e.mesh_set_select_mode(mask)?;
-            if let Some(o) = e.active_object().filter(|&o| {
+            e.edit(|edit| edit.int(h.key, "selectmode", mask.into()))?;
+            if e.active_scene()?.old() == h.owner() && let Some(o) = e.active_object().filter(|&o| {
                 e.value(o)
                     .is_ok_and(|v| v.int("type") == 1 && v.int("mode") == 1)
             }) {

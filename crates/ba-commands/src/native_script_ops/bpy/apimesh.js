@@ -60,7 +60,8 @@ function __apiAuthoredMeshMembers(p) {
   __member(p, "loop_triangle_polygons", function () { return __apiArray(() => __apiMeshCall(this.__h, "triangle_polygons"), value => ({value})); });
   for (const [name, domain] of [["vertex_normals", "POINT"], ["polygon_normals", "FACE"], ["corner_normals", "CORNER"]]) {
     __member(p, name, function () {
-      return __apiArray(() => __apiMeshCall(this.__h, "normals", domain), (v) => ({ vector: __apiVector(v) }));
+      return __apiArray(() => __apiMeshCall(this.__h, "normals", domain), v =>
+        __typedValue({vector: __apiVector(v)}, "MeshNormalValue"));
     });
   }
   for (const name of ["normals_domain", "has_custom_normals"]) __member(p, name, function () { return __apiMeshCall(this.__h, name); });
@@ -147,7 +148,19 @@ const __apiMeshElementTypes={vertices:"MeshVertex",edges:"MeshEdge",loops:"MeshL
 function __apiMeshElement(e, h, type, i) {
   __adRna(e,__apiMeshElementTypes[type]);
   if (type === "vertices") {
-    __member(e, "groups", () => __array_collection((__apiMeshColumn(h,"weights")[i]??[]).map(([group,weight]) => ({group, weight}))));
+    __member(e, "groups", () => {
+      const groups = () => __apiMeshColumn(h, "weights")[i] ?? [];
+      return __indexed_view({}, () => groups().length, index => {
+        const item = {};
+        __adRna(item, "VertexGroupElement");
+        __member(item, "group", () => groups()[index][0]);
+        __member(item, "weight", () => groups()[index][1], weight => {
+          if (typeof h === "function") throw __err(TypeError, "evaluated vertex group weights are read-only", "RNA_READ_ONLY");
+          __apiMeshCall(h, "weight_set", i, index, __adType(weight, "number", "weight"));
+        });
+        return Object.preventExtensions(item);
+      });
+    });
     __member(e, "undeformed_co", () => __apiVector(__apiMeshCall(h, "undeformed", i)));
   } else if (type === "edges") {
     __member(e, "key", () => { const [a,b] = e.vertices; return a < b ? [a,b] : [b,a]; });
@@ -294,13 +307,22 @@ function __apiCurveMembers(p, type) {
   __method(p, "resize_curves", function (sizes, indices) { __host.apimeshCurve(this.__h,"resize",__unwrap(sizes?.sizes ?? sizes),__unwrap(sizes?.indices ?? indices?.indices ?? indices)); });
   __method(p, "reorder_curves", function (indices) { __host.apimeshCurve(this.__h,"reorder",__unwrap(indices?.new_indices ?? indices)); });
   __method(p, "set_types", function (type, indices) { __host.apimeshCurve(this.__h,"set_types",type?.type ?? type,__unwrap(type?.indices ?? indices)); });
-  __member(p, "curve_offset_data", function () { return __apiArray(() => __host.apimeshCurve(this.__h,"offsets"), value => ({value})); });
-  __member(p, "normals", function () { return __apiArray(() => __host.apimeshCurve(this.__h,"normals"), v => ({vector: __apiVector(v)})); });
+  __member(p, "curve_offset_data", function () {
+    return __apiArray(() => __host.apimeshCurve(this.__h,"offsets"), value => {
+      const item = __typedValue({}, "IntAttributeValue");
+      __member(item, "value", () => value, () => {
+        throw __err(TypeError, "Curve offsets require a topology edit; use Curves.resize_curves()", "RNA_READ_ONLY");
+      });
+      return item;
+    });
+  });
+  __member(p, "normals", function () { return __apiArray(() => __host.apimeshCurve(this.__h,"normals"), v =>
+    __typedValue({vector: __apiVector(v)}, "FloatVectorAttributeValue")); });
   __member(p, "position_data", function () {
     const h = this.__h;
     const base = __curves_attr_view(this, "position", "POINT", 3, "vector");
     return __indexed_view(base, () => __host.cvlen(h,"POINT"), index => {
-      const item = {};
+      const item = __typedValue({}, "FloatVectorAttributeValue");
       const get = () => __host.apimeshCurve(h,"point_value",index,"position");
       const set = v => __host.apimeshCurve(h,"point_value",index,"position",__unwrap(v));
       __member(item, "vector", () => __custom_vec(3,"v",get,set),set);

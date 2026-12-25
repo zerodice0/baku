@@ -882,6 +882,15 @@ fn driver_target_prop(args: Vec<HostValue>) -> Host {
         let var = run.refs.record(number(&args, 0)?)?;
         let idx = number(&args, 1)? as usize;
         let prop = text(&args, 2)?;
+        if matches!(prop.as_str(), "fallback_value" | "use_fallback_value" | "is_fallback_used") {
+            let value = args.get(3)
+                .filter(|v| !matches!(v, HostValue::Undefined))
+                .map(to_json)
+                .transpose()?;
+            let result = run.engine.driver_target_fallback(var, idx, &prop, value.as_ref())?;
+            run.touched |= value.is_some();
+            return Ok(HostValue::from_json(&result));
+        }
         match args.get(3) {
             None | Some(HostValue::Undefined) => {
                 let val = match prop.as_str() {

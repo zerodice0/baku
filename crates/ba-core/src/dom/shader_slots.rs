@@ -760,6 +760,11 @@ impl SocketSpec {
         self
     }
 
+    fn unavailable(mut self) -> Self {
+        self.flag |= super::nested::geometry::SOCK_UNAVAILABLE;
+        self
+    }
+
     fn linked(mut self) -> Self {
         self.linked = true;
         self.flag |= 4;
@@ -977,7 +982,9 @@ pub(super) fn write_shader_tree(
         SocketSpec::input("Alpha", "Alpha", 0, "NodeSocketFloatFactor").value(factor(1.0)),
         SocketSpec::input("Thin Wall", "Thin Wall", 4, "NodeSocketBool").value(boolv(false)),
         SocketSpec::input("Normal", "Normal", 1, "NodeSocketVector").value(vector([0.0; 3])),
-        SocketSpec::input("Weight", "Weight", 0, "NodeSocketFloat").value(scalar(0.0)),
+        SocketSpec::input("Weight", "Weight", 0, "NodeSocketFloat")
+            .value(scalar(0.0))
+            .unavailable(),
         SocketSpec::input(
             "Diffuse Roughness",
             "Diffuse Roughness",

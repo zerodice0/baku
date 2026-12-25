@@ -4,8 +4,8 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use serde_json::{Value, json};
 
-fn js(code: &str) -> Value {
-    let mut engine = NativeEngine::from_bytes(
+fn factory() -> NativeEngine {
+    NativeEngine::from_bytes(
         &ResetSpec {
             factory: true,
             ..Default::default()
@@ -13,12 +13,26 @@ fn js(code: &str) -> Value {
         .encode()
         .unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn js(code: &str) -> Value {
+    run_js(&mut factory(), code)
+}
+
+fn roundtrip(write: &str, read: &str) -> Value {
+    let mut authored = factory();
+    run_js(&mut authored, write);
+    let mut reopened = NativeEngine::from_bytes(authored.exact_save()).unwrap();
+    run_js(&mut reopened, read)
+}
+
+fn run_js(engine: &mut NativeEngine, code: &str) -> Value {
     let result = HandlerRegistry::new()
         .dispatch(
             "script.run",
             &json!({"code":code}),
-            &mut engine,
+            engine,
             &mut SessionState::new("parity-apimesh"),
             &mut BaConfig::default(),
             &SpecRegistry::load_all(),
@@ -46,6 +60,274 @@ fn compare(actual: &Value, expected: &Value, path: &str) {
         ),
         _ => assert_eq!(actual, expected, "{path}"),
     }
+}
+
+#[test]
+fn rna_persistence_vertex_group_weight() {
+    let actual = roundtrip(
+        r#"
+const cube=D.objects["Cube"], group=cube.vertex_groups.new("Bone");
+group.add([0,1], .75, "REPLACE");
+cube.data.vertices[0].groups[0].weight=.875;
+"#,
+        r#"const v=D.objects["Cube"].data.vertices; return [v[0].groups[0].weight,v[1].groups[0].weight];"#,
+    );
+    compare(&actual, &json!([0.875, 0.75]), "vertex group weights");
+}
+
+#[test]
+fn rna_persistence_cycles_previews_and_object_settings() {
+    let actual = roundtrip(
+        r#"
+C.scene.cycles.preview_dicing_rate=9;
+D.objects["Cube"].cycles.motion_steps=3;
+D.objects["Cube"].cycles.use_motion_blur=false;
+D.objects["Cube"].cycles.shadow_terminator_offset=.125;
+"#,
+        r#"const c=D.objects["Cube"].cycles; return [C.scene.cycles.preview_dicing_rate,c.motion_steps,c.use_motion_blur,c.shadow_terminator_offset];"#,
+    );
+    compare(&actual, &json!([9, 3, false, 0.125]), "Cycles registry");
+}
+
+#[test]
+fn rna_persistence_modifier_storage_fields() {
+    let actual = roundtrip(
+        r#"
+const ob=D.objects["Cube"];
+ob.modifiers.new("Solid","SOLIDIFY").use_flat_faces=true;
+ob.modifiers.new("Skinning","ARMATURE").use_multi_modifier=true;
+ob.modifiers.new("Warp","WARP").invert_vertex_group=true;
+"#,
+        r#"
+const m=D.objects["Cube"].modifiers;
+return [m.Solid.use_flat_faces,m.Solid.use_flip_normals,m.Skinning.use_multi_modifier,m.Warp.invert_vertex_group];
+"#,
+    );
+    assert_eq!(actual, json!([true, false, true, true]));
+}
+
+#[test]
+fn rna_persistence_driver_target_fallback() {
+    let actual = roundtrip(
+        r#"
+const ob=D.objects["Cube"], fc=ob.driver_add("location",0);
+const target=fc.driver.variables.new().targets[0];
+target.fallback_value=.125; target.use_fallback_value=true;
+"#,
+        r#"
+const t=D.objects["Cube"].animation_data.drivers[0].driver.variables[0].targets[0];
+return [t.fallback_value,t.use_fallback_value,t.rna_type.identifier];
+"#,
+    );
+    compare(&actual, &json!([0.125, true, "DriverTarget"]), "driver fallback");
+}
+
+#[test]
+fn rna_persistence_aperture_blades_coercion() {
+    let actual = roundtrip(
+        r#"
+const dof=D.cameras["Camera"].dof;
+dof.aperture_blades=2;
+if(dof.aperture_blades!==3)throw new Error("expected at least three blades");
+dof.aperture_blades=2;
+if(dof.aperture_blades!==0)throw new Error("expected circular aperture");
+dof.aperture_blades=1;
+"#,
+        r#"const d=D.cameras["Camera"].dof; return [d.aperture_blades,d.rna_type.identifier];"#,
+    );
+    compare(&actual, &json!([3, "CameraDOFSettings"]), "camera aperture");
+}
+
+#[test]
+fn rna_persistence_child_of_nested_sequence_uses_columns() {
+    let actual = roundtrip(
+        r#"
+const c=D.objects["Cube"].constraints.new("CHILD_OF");
+c.inverse_matrix=[[1,0,0,.125],[0,1,0,0],[0,0,1,0],[0,0,0,1]];
+"#,
+        r#"return D.objects["Cube"].constraints[0].inverse_matrix;"#,
+    );
+    compare(&actual, &json!([[1,0,0,0],[0,1,0,0],[0,0,1,0],[0.125,0,0,1]]), "Child Of matrix");
+}
+
+#[test]
+fn rna_persistence_unknown_operator_poll_raises() {
+    let actual = js(r#"
+let reason=null;
+try { bpy.ops.object.no_such_rna_operator.poll(); } catch(e) { reason=e.message; }
+return [reason,bpy.ops.object.mode_set.poll()];
+"#);
+    assert_eq!(
+        actual,
+        json!(["Polling operator \"bpy.ops.object.no_such_rna_operator\" error, could not be found", true]),
+    );
+}
+
+#[test]
+fn rna_persistence_curve_mapping_point_and_settings() {
+    let actual = roundtrip(
+        r#"
+const m=D.materials.new("Mapping");
+m.use_fake_user=true; m.use_nodes=true;
+const node=m.node_tree.nodes.new("ShaderNodeRGBCurve");
+const map=node.mapping;
+map.tone="FILMLIKE"; map.clip_max_x=1.25; map.black_level=[.125,.25,.5];
+map.curves[0].points[0].select=true;
+"#,
+        r#"
+const map=D.materials["Mapping"].node_tree.nodes["RGB Curves"].mapping;
+const curve=map.curves[0], point=curve.points[0];
+return [map.tone,map.clip_max_x,map.black_level.toArray(),point.select,point.rna_type.identifier,curve.rna_type.identifier];
+"#,
+    );
+    compare(&actual, &json!(["FILMLIKE", 1.25, [0.125, 0.25, 0.5], true, "CurveMapPoint", "CurveMap"]), "curve mapping");
+}
+
+#[test]
+fn rna_persistence_sequence_channel_name_and_number() {
+    let actual = roundtrip(
+        r#"C.scene.sequence_editor_create().channels[1].name="Dialogue";"#,
+        r#"const ch=C.scene.sequence_editor.channels["Dialogue"];return [ch.name,ch.number,ch.rna_type.identifier];"#,
+    );
+    compare(&actual, &json!(["Dialogue", 1, "SequenceTimelineChannel"]), "timeline channel");
+}
+
+#[test]
+fn rna_persistence_strip_color_and_channel_overlap() {
+    let actual = roundtrip(
+        r#"
+const strips=C.scene.sequence_editor_create().strips;
+const a=strips.new_effect("A","COLOR",{channel:1,frame_start:1,length:24});
+strips.new_effect("B","COLOR",{channel:2,frame_start:1,length:24});
+a.color_tag="COLOR_09";
+a.channel=2;
+a.left_handle=-2;
+"#,
+        r#"const a=C.scene.sequence_editor.strips["A"];return [a.color_tag,a.channel,a.left_handle,a.right_handle];"#,
+    );
+    compare(&actual, &json!(["COLOR_09", 3, -2, 25]), "strip timeline");
+}
+
+#[test]
+fn rna_persistence_collision_and_force_damping_use_distinct_fields() {
+    let actual = roundtrip(
+        r#"
+const o=D.objects["Cube"], m=o.modifiers.new("Collider","COLLISION");
+m.settings.damping=.25;
+o.field.damping=.75;
+"#,
+        r#"const o=D.objects["Cube"], c=o.modifiers["Collider"].settings;
+return [c.damping,o.collision.damping,o.field.damping,c.rna_type.identifier];"#,
+    );
+    compare(&actual, &json!([0.25, 0.25, 0.75, "CollisionSettings"]), "collision damping");
+}
+
+#[test]
+fn rna_persistence_linked_lattice_resize_preserves_deformation() {
+    let actual = roundtrip(
+        r#"
+const lattice=D.lattices.new("Grid"), ob=D.objects.new("Deform",lattice);
+C.scene.collection.objects.link(ob);
+lattice.points[0].co_deform=[-.375,-.5,-.5];
+lattice.points_u=3;
+"#,
+        r#"const l=D.lattices["Grid"];return [l.points_u,l.points[0].co.toArray(),l.points[0].co_deform.toArray(),l.points[1].co_deform.toArray()];"#,
+    );
+    compare(&actual, &json!([3, [-0.5,-0.5,-0.5], [-0.375,-0.5,-0.5], [0.0625,-0.5,-0.5]]), "linked lattice");
+}
+
+#[test]
+fn rna_persistence_cursor_matrix_and_parent_inverse() {
+    let actual = roundtrip(
+        r#"
+const cols=[[0,1,0,0],[-1,0,0,0],[0,0,1,0],[4,5,6,1]];
+C.scene.cursor.matrix=cols;
+D.objects["Cube"].matrix_parent_inverse=cols;
+"#,
+        r#"const c=C.scene.cursor, m=c.matrix,n=D.objects["Cube"].matrix_parent_inverse;
+return [m[0][1],m[1][0],Array.from(c.location),n[0][3],n[1][0]];"#,
+    );
+    compare(&actual, &json!([-1, 1, [4, 5, 6], 4, 1]), "matrix columns");
+}
+
+#[test]
+fn rna_persistence_interface_index_and_material_blend_compatibility() {
+    let actual = roundtrip(
+        r#"
+const t=D.node_groups.new("Active", "GeometryNodeTree");
+t.interface.new_socket("First"); t.interface.new_socket("Second");
+t.interface.active_index=1;
+const m=D.materials.new("Blended"); m.blend_method="BLEND";
+"#,
+        r#"const i=D.node_groups["Active"].interface, m=D.materials["Blended"];
+return [i.active_index,i.active.name,m.blend_method,m.surface_render_method];"#,
+    );
+    compare(&actual, &json!([1, "Second", "BLEND", "BLENDED"]), "interface/material");
+}
+
+#[test]
+fn rna_persistence_disabled_socket_is_addressable_by_name() {
+    let actual = js(r#"
+const m=D.materials.new("Sockets");m.use_nodes=true;
+const s=m.node_tree.nodes["Principled BSDF"].inputs["Weight"];
+return [s.name,s.enabled,s.is_icon_visible,s.label,s.bl_label,s.rna_type.identifier,s.inferred_structure_type];
+"#);
+    assert_eq!(actual, json!(["Weight", false, false, "Weight", "Float", "NodeSocketFloat", "DYNAMIC"]));
+}
+
+#[test]
+fn rna_persistence_keying_builtin_runtime_properties() {
+    let actual = js(r#"
+const k=C.scene.keying_sets_all.get("BUILTIN_KSI_VisualLoc");
+const before=k.use_insertkey_visual;
+k.use_insertkey_visual=false;
+return [before,k.use_insertkey_visual,k.type_info.rna_type.identifier,k.name??null,k.paths.active_index];
+"#);
+    assert_eq!(actual,json!([true,false,"BUILTIN_KSI_VisualLoc",null,0]));
+}
+
+#[test]
+fn rna_persistence_geometry_socket_structure_and_visibility() {
+    let actual = js(r#"
+const nt=D.node_groups.new("Structures","GeometryNodeTree");
+const cube=nt.nodes.new("GeometryNodeMeshCube");
+const uv=cube.outputs["UV Map"];
+const before=uv.is_icon_visible;
+uv.hide=true;
+return [cube.inputs["Size"].inferred_structure_type,uv.inferred_structure_type,before,uv.is_icon_visible];
+"#);
+    assert_eq!(actual,json!(["SINGLE","FIELD",true,false]));
+}
+
+#[test]
+fn rna_persistence_transform_orientation_slot_usage() {
+    let actual = roundtrip(
+        r#"
+const slot=C.scene.transform_orientation_slots[1];
+slot.type="LOCAL"; slot.use=false;
+if(slot.type!=="DEFAULT")throw new Error("disabled slot did not inherit orientation");
+slot.use=true;
+"#,
+        r#"const slot=C.scene.transform_orientation_slots[1];return [slot.use,slot.type];"#,
+    );
+    assert_eq!(actual,json!([true,"LOCAL"]));
+}
+
+#[test]
+fn rna_persistence_unified_paint_brush_size() {
+    let actual = roundtrip(
+        r#"
+const ups=C.scene.tool_settings.image_paint.unified_paint_settings;
+ups.unprojected_size=.5;
+ups.size=ups.size*2;
+ups.strength=.75;
+"#,
+        r#"
+const ups=C.scene.tool_settings.image_paint.unified_paint_settings;
+return [ups.unprojected_size,ups.strength,ups.rna_type.identifier];
+"#,
+    );
+    compare(&actual, &json!([1.0, 0.75, "UnifiedPaintSettings"]), "unified paint");
 }
 
 #[test]
@@ -268,4 +550,44 @@ return {empty,points,curve,sample,manual:action.frame_range.toArray(),auto:actio
         }),
         "animation",
     );
+}
+
+#[test]
+fn rna_persistence_evaluated_view_layer_and_read_only_records() {
+    let actual = js(r#"
+const original=C.view_layer;
+const other=C.scene.view_layers.new("Other");
+const graph=C.evaluated_depsgraph_get();
+const ev=graph.objects.get("Cube"), originalName=ev.original.name;
+const refusals=[];
+for(const write of [
+  ()=>{ev.name="Mutated";},
+  ()=>{ev["custom"]=7;},
+  ()=>{graph.scene_eval.render.resolution_x=3;},
+  ()=>{graph.view_layer_eval.name="Mutated Layer";},
+]){
+  try{write();refusals.push(null);}catch(e){refusals.push(e.code);}
+}
+return [other.depsgraph===null,graph.view_layer===original,
+        graph.view_layer_eval!==original,graph.view_layer_eval.name,
+        graph.scene_eval.camera===graph.objects.get("Camera"),
+        ev.is_evaluated,ev.original===D.objects["Cube"],
+        ev.original.name===originalName,refusals];
+"#);
+    assert_eq!(actual,json!([true,true,true,"ViewLayer",true,true,true,true,
+        ["RNA_READ_ONLY","RNA_READ_ONLY","RNA_READ_ONLY","RNA_READ_ONLY"]]));
+}
+
+#[test]
+fn rna_persistence_evaluated_id_dependencies_precede_object_data() {
+    let actual = js(r#"
+const data=D.meshes.new("Child Data");
+const child=D.objects.new("Child",data);
+const parent=D.objects.new("Dependency",null);
+C.scene.collection.objects.link(child);
+child.parent=parent;
+const graph=C.evaluated_depsgraph_get();
+return graph.ids.map(id=>id.name).filter(name=>["Child","Child Data","Dependency"].includes(name));
+"#);
+    assert_eq!(actual,json!(["Child","Dependency","Child Data"]));
 }

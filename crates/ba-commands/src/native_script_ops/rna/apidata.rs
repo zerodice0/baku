@@ -158,7 +158,7 @@ fn cycles_member(args: Vec<HostValue>) -> Host {
                 }
                 _ => return Err(wrong_type()),
             };
-            run.engine.set_group_value(owner, &group, &key, stored)?;
+            run.engine.set_registered_group_value(owner, &group, &key, stored)?;
             run.touched = true;
             return Ok(HostValue::Undefined);
         }
@@ -301,6 +301,20 @@ pub(super) fn get(run: &mut Run<'_>, reference: &RnaRef, k: &str) -> Rna<Option<
     let RnaRef::Record(h) = *reference else {
         return Ok(None);
     };
+    if matches!(k.rsplit('.').next(), Some("brush" | "brush_asset_reference" | "cavity_curve" | "mesh_automasking_settings" | "palette"))
+        && let Some(target) = run.engine.apidata_paint_pointer(h, k)?
+    {
+        return Ok(Some(match target {
+            Some(h) => wrap(run, RnaRef::Record(h)),
+            None => HostValue::Null,
+        }));
+    }
+    if matches!(k, "unified_paint_settings" | "image_paint.unified_paint_settings")
+        && (run.engine.value(h)?.field("paint.unified_paint_settings").is_some()
+            || run.engine.value(h)?.field("imapaint.paint.unified_paint_settings").is_some())
+    {
+        return Ok(Some(HostValue::from_json(&json!({"__rna_subrecord": true}))));
+    }
     let json = match k {
         "users" => return Ok(None),
         "name_full"
@@ -762,6 +776,14 @@ fn call(args: Vec<HostValue>) -> Host {
                 let owner = run.engine.apidata_node_for_socket(h)?;
                 pointer(run, owner)
             }
+            "curve_mapping_property" => {
+                let property = text(&args, 2)?;
+                let field = optional_text(&args, 3);
+                let set = args.get(4).map(to_json).transpose()?;
+                let value = run.engine.curve_mapping_property(h, field.as_deref(), &property, set.as_ref())?;
+                run.touched |= set.is_some();
+                HostValue::from_json(&value)
+            }
             "preview_field" => {
                 let field = text(&args, 2)?;
                 if args.len() > 3 {
@@ -805,6 +827,10 @@ fn call(args: Vec<HostValue>) -> Host {
                     HostValue::from_json(&json!(co.into_iter().zip(radius).collect::<Vec<_>>()))
                 }
             }
+            "graph_present" => HostValue::Bool(
+                run.engine.view_layer().is_ok_and(|active| active == h)
+                    || run.apidata_graphs.snapshots.contains_key(&h),
+            ),
             "graph_ids" => {
                 let ids = run.engine.apidata_graph_ids(h)?;
                 handles(run, ids)
@@ -901,6 +927,13 @@ fn call(args: Vec<HostValue>) -> Host {
                     run.touched = true;
                 }
                 pointer(run, color)
+            }
+            "orientation_use" => {
+                let index = integer(&args, 2)?.max(0) as usize;
+                let set = args.get(3).map(|_| boolean(&args, 3));
+                let value = run.engine.apidata_orientation_use(h, index, set)?;
+                run.touched |= set.is_some();
+                HostValue::Bool(value)
             }
             "orientation" => {
                 let (name, custom) = run.engine.apidata_orientation(

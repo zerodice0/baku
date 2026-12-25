@@ -855,29 +855,38 @@ impl NativeEngine {
         let scene_value = self.value(scene)?;
         let layer_value = self.value(layer)?;
         let mut roots = self.apidata_context_objects(layer, "depsgraph")?;
-        for (owner, path) in [
-            (scene_value, "master_collection"),
-            (scene_value, "world"),
-            (layer_value, "freestyle_config.linesets.first.linestyle"),
+        let world = scene_value.follow("world");
+        for (key, address) in [
+            (Some(scene.old()), scene_value.ptr("master_collection")),
+            (None, scene_value.ptr("camera")),
+            (None, scene_value.follow("rigidbody_world").map_or(0, |r| r.ptr("group"))),
+            (None, scene_value.follow("adt").map_or(0, |a| a.ptr("action"))),
+            (None, world.map_or(0, |w| w.old())),
         ] {
-            if let Some(id) = owner.follow(path).or_else(|| {
-                if path.starts_with("freestyle") {
-                    owner
-                        .follow("freestyle_config.linesets.first")
-                        .and_then(|v| v.follow("linestyle"))
-                } else {
-                    None
-                }
-            }) {
-                let key = if path == "master_collection" {
-                    Key::data(scene.old(), id.old())
-                } else {
-                    Key::id(id.old())
-                };
-                if let Ok(id) = self.handle(key) {
-                    roots.push(id);
-                }
+            if address != 0 && let Ok(id) = self.handle(key.map_or(Key::id(address), |owner| Key::data(owner, address))) {
+                roots.push(id);
             }
+        }
+        for kind in [crate::dom::Kind::CacheFile, crate::dom::Kind::Mask, crate::dom::Kind::MovieClip] {
+            roots.extend(crate::dom::RnaRef::Ids(kind).items(self)?);
+        }
+        let extra = [
+            layer_value.ptr("mat_override"),
+            layer_value.ptr("world_override"),
+        ].into_iter().chain(layer_value.list("freestyle_config.linesets").map(|v| v.ptr("linestyle")));
+        roots.extend(extra.filter_map(|address| self.handle(Key::id(address)).ok()));
+        if let Some(editor) = scene_value.follow("ed") {
+            for (_, strip) in crate::dom::nested::vse::tree(editor) {
+                let dependencies = [strip.ptr("sound"), strip.ptr("scene"),
+                    strip.follow("effectdata").map_or(0, |data| data.ptr("node_group"))]
+                    .into_iter().chain(strip.list("modifiers").map(|modifier| modifier.ptr("node_group")));
+                roots.extend(dependencies.filter_map(|address| self.handle(Key::id(address)).ok()));
+            }
+        }
+        if let Some(tree) = scene_value.follow("compositing_node_group")
+            && let Ok(tree) = self.handle(Key::id(tree.old()))
+        {
+            roots.push(tree);
         }
         let mut stack: Vec<_> = roots.into_iter().rev().map(|h| (h, false)).collect();
         let mut seen = HashSet::from([scene]);
@@ -897,7 +906,7 @@ impl NativeEngine {
             }
             if matches!(
                 v.ty(),
-                "Library" | "wmWindowManager" | "WorkSpace" | "bScreen"
+                "Library" | "wmWindowManager" | "WorkSpace" | "bScreen" | "VFont"
             ) {
                 continue;
             }
@@ -905,7 +914,8 @@ impl NativeEngine {
                 ids.push(h);
             }
             if v.ty() == "Collection" {
-                for node in v.list("children") {
+                let children: Vec<_> = v.list("children").collect();
+                for node in children.into_iter().rev() {
                     if let Some(child) = node.follow("collection") {
                         if instance || self.apidata_layer_has_collection(layer, child.old())? {
                             stack.push((self.handle(Key::id(child.old()))?, instance));
@@ -919,22 +929,39 @@ impl NativeEngine {
                         }
                     }
                 }
-            } else {
-                stack.extend(
-                    refs.get(&h.old())
-                        .into_iter()
-                        .flatten()
-                        .rev()
-                        .filter_map(|&o| self.handle(Key::id(o)).ok())
-                        .map(|id| {
-                            (
-                                id,
-                                v.ty() == "Object" && v.ptr("instance_collection") == id.old(),
-                            )
-                        }),
-                );
-                if let Some(collection) = v.follow("instance_collection") {
-                    stack.push((self.handle(Key::id(collection.old()))?, true));
+            } else if v.ty() != "Scene" {
+                let instance_collection = if v.ty() == "Object" { v.ptr("instance_collection") } else { 0 };
+                let parent = if v.ty() == "Object" { v.ptr("parent") } else { 0 };
+                let data = if v.ty() == "Object" { v.ptr("data") } else { 0 };
+                let dependencies = refs.get(&h.old()).map_or(&[][..], Vec::as_slice);
+                let id = |old| self.handle(Key::id(old)).ok();
+                if let Some(collection) = id(instance_collection) {
+                    stack.push((collection, true));
+                }
+                // Build an object's transform and modifier dependencies before its data.
+                let modifier_dependencies: HashSet<_> = if v.ty() == "Object" {
+                    ["modifiers", "greasepencil_modifiers", "shader_fx", "constraints"]
+                        .into_iter().flat_map(|list| v.list(list))
+                        .flat_map(|item| {
+                            ["object", "target", "tar", "ob", "ob_source", "object_from", "object_to",
+                                "node_group", "texture", "collection", "mirror_ob", "origin"]
+                                .into_iter().map(move |field| item.ptr(field))
+                        }).filter(|&address| address != 0).collect()
+                } else {
+                    HashSet::new()
+                };
+                stack.extend(dependencies.iter().rev().copied()
+                    .filter(|old| ![instance_collection, parent, data].contains(old)
+                        && !modifier_dependencies.contains(old))
+                    .filter_map(id).map(|dep| (dep, false)));
+                if let Some(data) = id(data) {
+                    stack.push((data, false));
+                }
+                stack.extend(dependencies.iter().rev().copied()
+                    .filter(|old| modifier_dependencies.contains(old))
+                    .filter_map(id).map(|dep| (dep, false)));
+                if let Some(parent) = id(parent) {
+                    stack.push((parent, false));
                 }
             }
             if let Some(tree) = v.follow("nodetree").filter(|t| t.ty() == "bNodeTree") {

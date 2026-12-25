@@ -283,7 +283,7 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("SolidifyModifierData", "use_even_offset") => Bit("flag", 1 << 1),
         ("SolidifyModifierData", "use_quality_normals") => Bit("flag", 1 << 2),
         ("SolidifyModifierData", "invert_vertex_group") => Bit("flag", 1 << 3),
-        ("SolidifyModifierData", "use_flat_faces") => Bit("flag", 1 << 4),
+        ("SolidifyModifierData", "use_flat_faces") => Bit("flag", 1 << 8),
         ("SolidifyModifierData", "use_flip_normals") => Bit("flag", 1 << 5),
         ("SolidifyModifierData", "use_rim_only") => Bit("flag", 1 << 6),
         ("SolidifyModifierData", "material_offset") => Int("mat_ofs", -32768, 32767),
@@ -380,7 +380,7 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("ArmatureModifierData", "use_vertex_groups") => Bit("deformflag", 1 << 0),
         ("ArmatureModifierData", "use_bone_envelopes") => Bit("deformflag", 1 << 1),
         ("ArmatureModifierData", "use_deform_preserve_volume") => Bit("deformflag", 1 << 2),
-        ("ArmatureModifierData", "use_multi_modifier") => Bit("deformflag", 1 << 3),
+        ("ArmatureModifierData", "use_multi_modifier") => Bit("multi", 1),
         ("ArmatureModifierData", "invert_vertex_group") => Bit("deformflag", 1 << 4),
         ("OceanModifierData", "geometry_mode") => {
             Enum("geometry_mode", &[("GENERATE", 0), ("DISPLACE", 1)])
@@ -473,13 +473,10 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         {
             Text("defgrp_name")
         }
+        ("WarpModifierData", "invert_vertex_group") => Bit("flag", 1 << 1),
         (ty, "invert_vertex_group")
-            if ty.ends_with("ModifierData")
-                && record.field("flag").is_some()
-                && matches!(
-                    ty,
-                    "MaskModifierData" | "WarpModifierData" | "WaveModifierData"
-                ) =>
+            if record.field("flag").is_some()
+                && matches!(ty, "MaskModifierData" | "WaveModifierData") =>
         {
             Bit("flag", 1)
         }

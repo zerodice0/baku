@@ -27,7 +27,134 @@ fn text_position(lines: &[String], [line, ch]: TextPos, negative: bool) -> (usiz
     (row, offset(&lines[row], ch))
 }
 
+pub(in crate::dom) fn paint_radius_path(paint: ba_blend::Value<'_>) -> &'static str {
+    if paint.field("unified_paint_settings.unprojected_size").is_some() {
+        "unified_paint_settings.unprojected_size"
+    } else {
+        "unified_paint_settings.unprojected_radius"
+    }
+}
+
+pub(in crate::dom) fn paint_curve_visibility(name: &str) -> Option<i64> {
+    Some(1 << match name {
+        "show_strength_curve" => 0,
+        "show_size_curve" => 1,
+        "show_jitter_curve" => 2,
+        "show_hardness_curve" => 3,
+        "show_auto_smooth_curve" => 4,
+        "show_spacing_curve" => 5,
+        _ => return None,
+    })
+}
+
+pub(in crate::dom) fn paint_record<'a>(
+    record: ba_blend::Value<'a>,
+    path: &str,
+) -> Option<(ba_blend::Value<'a>, &'static str)> {
+    if record.ty() == "ToolSettings" && path.starts_with("image_paint.") {
+        let paint = record.field("imapaint.paint")?;
+        return Some((paint, "imapaint.paint"));
+    }
+    Some((record.field("paint").filter(|v| v.ty() == "Paint")?, "paint"))
+}
+
 impl NativeEngine {
+    pub fn apidata_orientation_use(
+        &mut self, scene: Handle, index: usize, set: Option<bool>,
+    ) -> Result<bool> {
+        let scene_record = self.value(scene)?;
+        let slots = scene_record.field("orientation_slots")
+            .ok_or_else(|| ShimError::missing("transform orientation slots"))?;
+        let flag = slots.at(index).and_then(|slot| slot.field("flag"))
+            .ok_or_else(|| ShimError::range("transform orientation slot index"))?;
+        let old = flag.int("") as u8;
+        let Some(enabled) = set else { return Ok(old & 1 != 0) };
+        self.writable(scene)?;
+        let offset = flag.offset() - slots.offset();
+        self.edit(|edit| {
+            edit.field(scene.key, "orientation_slots")?[offset] = (old & !1) | u8::from(enabled);
+            Ok(())
+        })?;
+        Ok(enabled)
+    }
+
+    pub fn apidata_paint_pointer(&self, h: Handle, path: &str) -> Result<Option<Option<Handle>>> {
+        let Some((paint, _)) = paint_record(self.value(h)?, path) else {
+            return Ok(None);
+        };
+        let name = path.strip_prefix("image_paint.").unwrap_or(path);
+        let field = match name {
+            "brush" | "brush_asset_reference" | "cavity_curve" | "mesh_automasking_settings" | "palette" => name,
+            _ => return Ok(None),
+        };
+        let address = paint.ptr(field);
+        Ok(Some(if address == 0 {
+            None
+        } else if let Some(local) = paint.local_get(address) {
+            Some(self.handle(Key::data(h.owner(), local.old()))?)
+        } else {
+            Some(self.handle(Key::id(address))?)
+        }))
+    }
+
+    pub fn apidata_set_vertex_weight(
+        &mut self,
+        mesh: Handle,
+        vertex: usize,
+        index: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.writable(mesh)?;
+        let record = self.value(mesh)?;
+        if record.ty() != "Mesh" {
+            return Err(ShimError::invalid("expected a Mesh"));
+        }
+        let dvert = record
+            .field("vert_data")
+            .or_else(|| record.field("vdata"))
+            .and_then(|data| {
+                data.array("layers")
+                    .take(data.int("totlayer").max(0) as usize)
+                    .find(|layer| layer.int("type") == 2)
+            })
+            .map_or_else(|| record.ptr("dvert"), |layer| layer.ptr("data"));
+        let weight = value.as_f64().filter(|n| n.is_finite())
+            .ok_or_else(|| ShimError::value("expected a finite vertex weight"))?.clamp(0., 1.) as f32;
+        let owner = mesh.owner();
+        self.edit(|e| {
+            let mesh = e.value(mesh.key)?;
+            let layout = |ty, field| super::geometry::field_layout(e, ty, field);
+            let (ptr, width, stride) = layout("MDeformVert", "dw")?;
+            let (count, _, _) = layout("MDeformVert", "totweight")?;
+            let (field, _, weight_stride) = layout("MDeformWeight", "weight")?;
+            let verts = mesh.local_block_meta(dvert)
+                .filter(|b| b.count > vertex && e.file.dna().structure(b.sdna).is_some_and(|s| s.name == "MDeformVert"))
+                .ok_or_else(|| ShimError::missing("vertex deform weights"))?;
+            let data = e.bytes(Key::data(owner, verts.old))?;
+            let row = data.get(vertex * stride..(vertex + 1) * stride)
+                .ok_or_else(|| ShimError::range("vertex deform record"))?;
+            let little = e.file.header().endian == ba_blend::Endian::Little;
+            let count = row[count..count + 4].try_into().unwrap();
+            let count = if little { i32::from_le_bytes(count) } else { i32::from_be_bytes(count) };
+            if index >= count.max(0) as usize {
+                return Err(ShimError::range("vertex weight index"));
+            }
+            let mut bytes = [0; 8];
+            let target = if little { &mut bytes[..width] } else { &mut bytes[8 - width..] };
+            target.copy_from_slice(&row[ptr..ptr + width]);
+            let address = if little { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) };
+            let weights = mesh.local_block_meta(address)
+                .filter(|b| b.count > index && e.file.dna().structure(b.sdna).is_some_and(|s| s.name == "MDeformWeight"))
+                .ok_or_else(|| ShimError::missing("vertex group weight"))?;
+            let offset = index * weight_stride + field;
+            let dest = e.bytes_mut(Key::data(owner, weights.old))?.get_mut(offset..offset + 4)
+                .ok_or_else(|| ShimError::range("vertex weight field"))?;
+            let bytes = if little { weight.to_le_bytes() } else { weight.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+            Ok(())
+        })
+    }
+
     pub fn apidata_text_positions(&self, h: Handle) -> Result<[TextPos; 2]> {
         let v = self.value(h)?;
         let mut pairs = [[0, 0]; 2];
@@ -171,17 +298,23 @@ impl NativeEngine {
     }
 }
 
-fn uniform_axis(n: usize) -> (f32, f32) {
-    if n <= 1 {
-        (0., 0.)
-    } else {
-        (-(n as f32 - 1.) / 2., 1.)
-    }
+fn lattice_axes(ns: [usize; 3], linked: bool, grid: bool) -> [(f32, f32); 3] {
+    ns.map(|n| match n {
+        0 | 1 => (0., 0.),
+        _ if linked => (-0.5, 1. / (n - 1) as f32),
+        _ if grid => (-0.5 * (n - 1) as f32, 1.),
+        _ => (-1., 2. / (n - 1) as f32),
+    })
+}
+
+fn saved_lattice_axes(v: ba_blend::Value<'_>) -> [(f32, f32); 3] {
+    [("fu", "du"), ("fv", "dv"), ("fw", "dw")].map(|(f, d)| (v.float(f), v.float(d)))
 }
 fn write_lattice(
     e: &mut Edit<'_>,
     key: Key,
     ns: [usize; 3],
+    axes: [(f32, f32); 3],
     points: impl Iterator<Item = [f32; 3]>,
 ) -> Result<()> {
     let dna = e.file.dna();
@@ -199,8 +332,7 @@ fn write_lattice(
             point[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&f.to_le_bytes());
         }
     }
-    for (axis, n) in ["u", "v", "w"].into_iter().zip(ns) {
-        let (start, step) = uniform_axis(n);
+    for ((axis, n), (start, step)) in ["u", "v", "w"].into_iter().zip(ns).zip(axes) {
         e.int(key, &format!("pnts{axis}"), n as i64)?;
         e.floats(key, &format!("f{axis}"), &[start])?;
         e.floats(key, &format!("d{axis}"), &[step])?;
@@ -208,13 +340,38 @@ fn write_lattice(
     e.int(key, "actbp", -1)?;
     e.ptr(key, "def", k.old)
 }
-fn coords(ns: [usize; 3], index: usize) -> [f32; 3] {
+fn coords(ns: [usize; 3], axes: [(f32, f32); 3], index: usize) -> [f32; 3] {
     let [u, v, _] = ns;
     let a = [index % u, index / u % v, index / (u * v)];
-    std::array::from_fn(|i| {
-        let (start, step) = uniform_axis(ns[i]);
-        start + a[i] as f32 * step
-    })
+    std::array::from_fn(|i| axes[i].0 + a[i] as f32 * axes[i].1)
+}
+
+fn sample_lattice(
+    mut co: [f32; 3],
+    dims: [usize; 3],
+    axes: [(f32, f32); 3],
+    offsets: &[[f32; 3]],
+) -> [f32; 3] {
+    let weights: [[(usize, f32); 2]; 3] = std::array::from_fn(|i| {
+        let (start, step) = axes[i];
+        let idx = if step == 0.0 { 0.0 } else { (co[i] - start) / step };
+        let idx = idx.clamp(0.0, (dims[i] - 1) as f32);
+        let lo = idx as usize;
+        let frac = idx - lo as f32;
+        [(lo, 1. - frac), ((lo + 1).min(dims[i] - 1), frac)]
+    });
+    for (w, wz) in weights[2] {
+        for (v, wy) in weights[1] {
+            for (u, wx) in weights[0] {
+                let amount = wx * wy * wz;
+                let offset = offsets[(w * dims[1] + v) * dims[0] + u];
+                for (c, delta) in co.iter_mut().zip(offset) {
+                    *c += amount * delta;
+                }
+            }
+        }
+    }
+    co
 }
 
 pub(crate) fn init_lattice(e: &mut Edit<'_>, k: Key) -> Result<()> {
@@ -222,7 +379,8 @@ pub(crate) fn init_lattice(e: &mut Edit<'_>, k: Key) -> Result<()> {
     for axis in ["u", "v", "w"] {
         e.int(k, &format!("type{axis}"), 2)?;
     }
-    write_lattice(e, k, [2; 3], (0..8).map(|i| coords([2; 3], i)))
+    let axes = lattice_axes([2; 3], false, true);
+    write_lattice(e, k, [2; 3], axes, (0..8).map(|i| coords([2; 3], axes, i)))
 }
 
 impl NativeEngine {
@@ -249,15 +407,35 @@ impl NativeEngine {
                 2
             }] -= 1;
         }
+        let dims = self.apidata_lattice_dims(h)?;
+        if ns == dims {
+            return Ok(());
+        }
         let v = self.value(h)?;
         let old = v.ptr("def");
+        let linked = self.document().ids("OB").any(|ob| ob.ptr("data") == h.old());
+        let axes = lattice_axes(ns, linked, v.int("flag") & 1 != 0);
+        let previous_axes = saved_lattice_axes(v);
+        let offsets = if linked {
+            let count = dims.into_iter().product();
+            let offsets: Vec<_> = v.array("def").take(count).enumerate().map(|(i, point)| {
+                let base = coords(dims, previous_axes, i);
+                let deformed = point.floats::<3>("vec");
+                std::array::from_fn(|axis| deformed[axis] - base[axis])
+            }).collect();
+            if offsets.len() != count {
+                return Err(ShimError::range("truncated lattice points"));
+            }
+            offsets
+        } else {
+            Vec::new()
+        };
         self.edit(|e| {
-            write_lattice(
-                e,
-                h.key,
-                ns,
-                (0..ns.into_iter().product()).map(|i| coords(ns, i)),
-            )?;
+            let points = (0..ns.into_iter().product()).map(|i| {
+                let co = coords(ns, axes, i);
+                if linked { sample_lattice(co, dims, previous_axes, &offsets) } else { co }
+            });
+            write_lattice(e, h.key, ns, axes, points)?;
             if old != 0 {
                 e.delete(Key::data(h.owner(), old))?;
             }
@@ -324,7 +502,7 @@ impl NativeEngine {
             return Ok(json!(groups));
         }
         let (field, len) = match prop {
-            "co" => return Ok(json!(coords(ns, index))),
+            "co" => return Ok(json!(coords(ns, saved_lattice_axes(v), index))),
             "co_deform" => ("vec", 3),
             "weight_softbody" => ("weight", 1),
             "select" => ("f1", 0),

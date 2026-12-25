@@ -129,7 +129,12 @@ function __driver_var_members(p) {
       __member(t, "transform_space", function () { return __host.drvtgtprop(vh, i, "transform_space"); }, function (v) { __host.drvtgtprop(vh, i, "transform_space", String(v)); });
       __member(t, "rotation_mode", function () { return __host.drvtgtprop(vh, i, "rotation_mode"); }, function (v) { __host.drvtgtprop(vh, i, "rotation_mode", String(v)); });
       __member(t, "context_property", function () { return __host.drvtgtprop(vh, i, "context_property"); }, function (v) { __host.drvtgtprop(vh, i, "context_property", String(v)); });
-      list.push(t);
+      for (const prop of ["fallback_value", "use_fallback_value"]) {
+        __member(t, prop, () => __host.drvtgtprop(vh, i, prop), v => __host.drvtgtprop(vh, i, prop, __adType(v, prop === "fallback_value" ? "number" : "boolean", prop)));
+      }
+      __member(t, "is_fallback_used", () => __host.drvtgtprop(vh, i, "is_fallback_used"));
+      __adRna(t, "DriverTarget");
+      list.push(Object.preventExtensions(t));
     }
     return list;
   });

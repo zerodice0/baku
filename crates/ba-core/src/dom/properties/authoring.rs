@@ -14,6 +14,14 @@ static METADATA: LazyLock<Metadata> = LazyLock::new(|| {
         .expect("generated Blender node metadata")
 });
 
+// Blender 5.3's unconnected geometry sockets, indexed by node class, direction and identifier.
+// Single-valued declarations are omitted. Load this only for an inferred-structure query.
+static SOCKET_STRUCTURE: LazyLock<BTreeMap<String, [BTreeMap<String, String>; 2]>> =
+    LazyLock::new(|| {
+        serde_json::from_str(include_str!("../nested/socket_structure53.json"))
+            .expect("generated Blender socket structures")
+    });
+
 const PREVIEW: i64 = 1;
 const AUDIO_MUTE: i64 = 1;
 const AUDIO_SYNC: i64 = 2;
@@ -40,6 +48,9 @@ pub(super) fn get(
             json!(rgb)
         }
         ("Material", "is_grease_pencil") => json!(record.ptr("gp_style") != 0),
+        ("Material", "blend_method") if record.field("surface_render_method").is_some() => {
+            json!(if record.int("surface_render_method") == 1 { "BLEND" } else { "HASHED" })
+        }
         ("Image", "is_multiview") => json!(
             record
                 .list("views")
@@ -181,34 +192,51 @@ pub(super) fn get(
         ("bNode", "height") => json!(record.float("height")),
         ("bNodeSocket", "bl_subtype_label") => json!(METADATA.2.get(record.string("idname"))?),
         ("bNodeSocket", "inferred_structure_type" | "is_icon_visible") => {
-            let owner = engine.document().get(h.owner())?;
+            let owner = record.file().get(h.owner())?;
             let tree = if owner.ty() == "bNodeTree" {
                 owner
             } else {
-                owner
-                    .follow("nodetree")
-                    .or_else(|| owner.follow("compositing_node_group"))?
+                owner.follow("nodetree").or_else(|| owner.follow("compositing_node_group"))?
             };
-            if tree.string("idname") == "GeometryNodeTree" {
-                // The geometry depsgraph, not the saved socket flags, infers these states.
-                return None;
-            }
             if path == "inferred_structure_type" {
-                json!("DYNAMIC")
-            } else {
-                let flags = record.int("flag");
-                let socket_owner = tree.list("nodes").find(|node| {
-                    node.list(if record.int("in_out") == 1 {
-                        "inputs"
-                    } else {
-                        "outputs"
-                    })
+                match tree.string("idname") {
+                    "GeometryNodeTree" => (),
+                    "CompositorNodeTree" => return Some(json!("SINGLE")),
+                    _ => return Some(json!("DYNAMIC")),
+                }
+            }
+            let output = record.int("in_out") == 2;
+            let socket_owner = tree.list("nodes").find(|node| {
+                node.list(if output { "outputs" } else { "inputs" })
                     .any(|socket| socket.old() == h.old())
-                })?;
+            })?;
+            let flags = record.int("flag");
+            if path == "is_icon_visible" {
                 json!(
                     flags & ((1 << 1) | (1 << 3)) == 0
                         && (socket_owner.int("flag") & (1 << 3) != 0 || flags & (1 << 14) == 0)
                 )
+            } else {
+                let shape = record.int("display_shape");
+                let id = record.string("identifier");
+                let node = socket_owner.string("idname");
+                let structure = match shape {
+                    6 => "SINGLE",
+                    0 | 2 | 7 | 8 if !tree.list("links").any(|link| {
+                        [link.ptr("fromnode"), link.ptr("tonode")].contains(&socket_owner.old())
+                    }) => {
+                        if id == "__extend__" || matches!(node, "NodeGroupInput" | "NodeGroupOutput") {
+                            "DYNAMIC"
+                        } else {
+                            SOCKET_STRUCTURE.get(node)
+                                .and_then(|sides| sides[usize::from(output)].get(id))
+                                .map_or("SINGLE", String::as_str)
+                        }
+                    }
+                    // Dynamic socket structures depend on live node topology.
+                    _ => return None,
+                };
+                json!(structure)
             }
         }
         ("bNode", "dimensions") => {
@@ -298,6 +326,26 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
     };
     let key = h.key;
     match (record.ty(), path) {
+        ("MeshAutomaskingSettings", "use_automasking_cavity" | "use_automasking_cavity_inverted") => {
+            let mask = if path == "use_automasking_cavity" { 1 << 4 } else { 1 << 5 };
+            let old = record.int("flags");
+            let updated = if boolean()? { (old & !(3 << 4)) | mask } else { old & !mask };
+            engine.edit(|edit| edit.int(key, "flags", updated))?;
+        }
+        ("Object", "animation_visualization.motion_path.frame_start" | "animation_visualization.motion_path.frame_end") => {
+            const MAX: i64 = 1_048_574 / 2;
+            let frame = integer()?.clamp(-MAX, MAX);
+            let (start, end) = if path.ends_with("frame_start") {
+                let start = frame.min(MAX - 1);
+                (start, record.int("avs.path_ef").clamp(start + 1, MAX))
+            } else {
+                (record.int("avs.path_sf").min(frame - 1), frame)
+            };
+            engine.edit(|edit| {
+                edit.int(key, "avs.path_sf", start)?;
+                edit.int(key, "avs.path_ef", end)
+            })?;
+        }
         ("bNode", "height") => {
             let (_, min, max) = METADATA
                 .1
@@ -442,6 +490,14 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
                 }
                 Ok(())
             })?;
+        }
+        ("Material", "blend_method") if record.field("surface_render_method").is_some() => {
+            let method = match value.as_str() {
+                Some("OPAQUE" | "CLIP" | "HASHED") => 0,
+                Some("BLEND") => 1,
+                _ => return Err(ShimError::value("unknown material blend method")),
+            };
+            engine.edit(|edit| edit.int(key, "surface_render_method", method))?;
         }
         ("Material", "use_transparent_shadow") => {
             let enable = boolean()?;

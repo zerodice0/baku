@@ -650,9 +650,13 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
                 _ => return Ok(false),
             };
             if r.int("type") != ty {
+                let render_as = r.int("ren_as");
                 engine.edit(|e| {
                     e.int(key, "type", ty)?;
-                    e.int(key, "ren_as", if ty == 2 { 6 } else { 1 })
+                    if ty == 2 && !matches!(render_as, 0 | 6 | 7 | 8) {
+                        e.int(key, "ren_as", 6)?;
+                    }
+                    Ok(())
                 })?;
             }
             return Ok(true);

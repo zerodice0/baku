@@ -5,6 +5,74 @@ use super::{Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value, 
 #[path = "animation_fields.rs"]
 mod fields;
 
+impl NativeEngine {
+    pub fn driver_target_fallback(
+        &mut self,
+        variable: Handle,
+        index: usize,
+        property: &str,
+        set: Option<&Value>,
+    ) -> Result<Value> {
+        if index >= self.driver_target_count(variable)? {
+            return Err(ShimError::range("driver target index"));
+        }
+        let targets = self.value(variable)?
+            .field("targets")
+            .ok_or_else(|| ShimError::missing("driver targets"))?;
+        let target = targets.at(index).ok_or_else(|| ShimError::missing("driver target"))?;
+        let (field, mask): (&str, i16) = match property {
+            "fallback_value" => ("fallback_value", 0),
+            "use_fallback_value" => ("options", 1),
+            "is_fallback_used" => ("flag", 32),
+            _ => return Err(ShimError::missing(property)),
+        };
+        let data = target.field(field).ok_or_else(|| ShimError::missing(property))?;
+        if let Some(value) = set {
+            self.writable(variable)?;
+            let bits = match property {
+                "fallback_value" => number(value)? as f32,
+                "use_fallback_value" => {
+                    let enabled = value.as_bool().ok_or_else(|| ShimError::value("expected boolean"))?;
+                    let options = data.int("") as i16;
+                    let options = if enabled { options | mask } else { options & !mask };
+                    let bytes = match data.header().endian {
+                        ba_blend::Endian::Little => options.to_le_bytes(),
+                        ba_blend::Endian::Big => options.to_be_bytes(),
+                    };
+                    if data.bytes().len() != bytes.len() {
+                        return Err(ShimError::value("invalid DriverTarget.options width"));
+                    }
+                    let offset = data.offset() - targets.offset();
+                    self.edit(|e| {
+                        e.field(variable.key, "targets")?[offset..offset + bytes.len()]
+                            .copy_from_slice(&bytes);
+                        Ok(())
+                    })?;
+                    return Ok(Value::Null);
+                }
+                _ => return Err(ShimError::read_only(property)),
+            };
+            if !bits.is_finite() || data.bytes().len() != 4 {
+                return Err(ShimError::range(property));
+            }
+            let bytes = match data.header().endian {
+                ba_blend::Endian::Little => bits.to_le_bytes(),
+                ba_blend::Endian::Big => bits.to_be_bytes(),
+            };
+            let offset = data.offset() - targets.offset();
+            self.edit(|e| {
+                e.field(variable.key, "targets")?[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                Ok(())
+            })?;
+            Ok(Value::Null)
+        } else if mask == 0 {
+            Ok(json!(data.float("")))
+        } else {
+            Ok(json!(data.int("") & i64::from(mask) != 0))
+        }
+    }
+}
+
 const TRACK: &[(&str, i64)] = &[
     ("TRACK_X", 0),
     ("TRACK_Y", 1),
@@ -325,10 +393,15 @@ fn constraint_data_mapping(record: Record<'_>, name: &str) -> Option<Field> {
             "yScaleMode",
             &[("NONE", 0), ("FIT_CURVE", 1), ("BONE_ORIGINAL", 2)],
         ),
-        ("bTransformConstraint", "mix_mode") => Enum("mix_mode_loc", &[("REPLACE", 0), ("ADD", 1)]),
+        ("Object", "animation_visualization.motion_path.frame_start") => Int("avs.path_sf", i32::MIN.into(), i32::MAX.into()),
+        ("Object", "animation_visualization.motion_path.frame_end") => Int("avs.path_ef", i32::MIN.into(), i32::MAX.into()),
+        ("Object", "animation_visualization.motion_path.frame_before") => Int("avs.path_bc", 1, 524_287),
+        ("Object", "animation_visualization.motion_path.frame_after") => Int("avs.path_ac", 1, 524_287),
+        ("Object", "animation_visualization.motion_path.frame_step") => Int("avs.path_step", 1, 100),
+        ("bTransformConstraint", "mix_mode") => Enum("mix_mode_loc", &[("REPLACE", 1), ("ADD", 0)]),
         ("bTransformConstraint", "mix_mode_rot") => Enum(
             "mix_mode_rot",
-            &[("REPLACE", 0), ("ADD", 1), ("BEFORE", 2), ("AFTER", 3)],
+            &[("REPLACE", 1), ("ADD", 0), ("BEFORE", 2), ("AFTER", 3)],
         ),
         ("bTransformConstraint", "mix_mode_scale") => {
             Enum("mix_mode_scale", &[("REPLACE", 0), ("MULTIPLY", 1)])

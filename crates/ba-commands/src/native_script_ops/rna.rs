@@ -250,6 +250,8 @@ fn type_name(sdna: &str) -> String {
         "Tex" => "Texture".into(),
         "MetaElem" => "MetaElement".into(),
         "CameraBGImage" => "CameraBackgroundImage".into(),
+        "VPaint" => "VertexPaint".into(),
+        "ImagePaintSettings" => "ImagePaint".into(),
         "bMotionPath" => "MotionPath".into(),
         "CharInfo" => "TextCharacterFormat".into(),
         "KS_Path" => "KeyingSetPath".into(),
@@ -815,6 +817,14 @@ fn item_named(args: Vec<HostValue>) -> Host {
                 ("Object", "modifiers") => modifiers::item_named(run, *owner, &name)?,
                 ("FCurve" | "NlaStrip", "modifiers") => animation::item_named(run, *owner, key, &name)?,
                 ("LayerCollection", "children") => render::item_named(run, *owner, key, &name)?,
+                ("bNode", "inputs" | "outputs") => match reference.named(run.engine, &name)? {
+                    Some(socket) => Some(socket),
+                    None => reference.items(run.engine)?.into_iter().find(|&socket| {
+                        run.engine.value(socket).is_ok_and(|v| {
+                            v.string("name") == name || v.string("identifier") == name
+                        })
+                    }),
+                },
                 _ => reference.named(run.engine, &name)?,
             },
             _ => reference.named(run.engine, &name)?,
@@ -1798,7 +1808,8 @@ fn color_ramp_set(args: Vec<HostValue>) -> Host {
 fn curve_mapping_get(args: Vec<HostValue>) -> Host {
     step("CurveMapping", |run| {
         let node = run.refs.record(number(&args, 0)?)?;
-        let (use_clip, extend, clip, curves) = run.engine.read_curve_mapping(node)?;
+        let field = optional_text(&args, 1);
+        let (use_clip, extend, clip, curves) = run.engine.read_curve_mapping_at(node, field.as_deref())?;
         let out = serde_json::json!({
             "use_clip": use_clip,
             "extend": extend,
@@ -1864,8 +1875,8 @@ fn curve_mapping_set(args: Vec<HostValue>) -> Host {
             }
         }
         run.touched = true;
-        run.engine
-            .write_curve_mapping(node, use_clip, extend, &curves)?;
+        let field = optional_text(&args, 2);
+        run.engine.write_curve_mapping_at(node, field.as_deref(), use_clip, extend, &curves)?;
         Ok(HostValue::Undefined)
     })
 }

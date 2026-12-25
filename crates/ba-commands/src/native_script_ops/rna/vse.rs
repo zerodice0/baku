@@ -281,7 +281,7 @@ pub(super) fn type_name(sdna: &str) -> Option<&'static str> {
         "Sequence" => "Strip",
         "MaskLayer" => "MaskLayer",
         "MaskSpline" => "MaskSpline",
-        "SeqTimelineChannel" => "SequencerTimelineChannel",
+        "SeqTimelineChannel" => "SequenceTimelineChannel",
         "StripElem" => "StripElement",
         "bSound" => "Sound",
         "ColorBalanceModifierData" => "ColorBalanceModifier",

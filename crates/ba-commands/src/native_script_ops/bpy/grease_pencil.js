@@ -167,6 +167,7 @@ function __gpMembers(p,type) {
     if(type==="ShadowShaderFxData"||type==="SwirlShaderFxData") __gpPtr(p,"object",true);
   } else if(type==="Material") __gpPtr(p,"grease_pencil",false);
   else if(type==="MaterialGPencilStyle") {
+    __color_ramp_member(p, () => true, undefined, "gradient");
     __gpFields(p,[["color",4],["fill_color",4],["mix_color",4],"show_stroke","show_fill","mode","stroke_style","fill_style","alignment_mode","alignment_rotation","gradient_type","mix_factor","mix_stroke_factor","texture_angle",["texture_scale",2],["texture_offset",2],"pixel_size","placement_mode","placement_count","placement_radius_spacing","placement_density","pass_index","hide","lock","use_stroke_holdout","use_fill_holdout"]);
     __gpFields(p,["use_randomization","random_size_factor","random_strength_factor","random_rotation_factor","random_hue_factor","random_saturation_factor","random_value_factor","random_noise_scale"]);
     __gpFields(p,["is_stroke_visible","is_fill_visible"],true);
