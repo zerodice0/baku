@@ -76,12 +76,21 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "graph.breakdown", keys: &["factor"], poll: graph_editable, run: graph_adjust_segment::<0> },
     Op { id: "graph.ease", keys: &["factor", "sharpness"], poll: graph_editable, run: graph_adjust_segment::<1> },
     Op { id: "graph.scale_from_neighbor", keys: &["factor", "anchor"], poll: graph_editable, run: graph_adjust_segment::<2> },
+    Op { id: "graph.blend_offset", keys: &["factor"], poll: graph_editable, run: graph_adjust_segment::<3> },
+    Op { id: "graph.blend_to_ease", keys: &["factor"], poll: graph_editable, run: graph_adjust_segment::<4> },
+    Op { id: "graph.blend_to_neighbor", keys: &["factor"], poll: graph_editable, run: graph_adjust_segment::<5> },
+    Op { id: "graph.shear", keys: &["factor", "direction"], poll: graph_editable, run: graph_adjust_segment::<6> },
+    Op { id: "graph.blend_to_default", keys: &["factor"], poll: graph_editable, run: graph_blend_default },
+    Op { id: "graph.euler_filter", keys: &[], poll: graph_editable, run: graph_euler_filter },
+    Op { id: "graph.fmodifier_add", keys: &["type","only_active"], poll: graph_selected, run: graph_modifier::<true> },
+    Op { id: "graph.fmodifier_delete", keys: &["mode","type"], poll: graph_selected, run: graph_modifier::<false> },
     Op { id: "graph.equalize_handles", keys: &["side", "handle_length", "flatten"], poll: graph_editable, run: graph_equalize_handles },
     Op { id: "graph.decimate", keys: &["mode", "factor", "remove_error_margin"], poll: graph_editable, run: graph_decimate },
     Op { id: "graph.gaussian_smooth", keys: &["factor", "sigma", "filter_width"], poll: graph_editable, run: graph_smooth::<true> },
     Op { id: "graph.butterworth_smooth", keys: &["cutoff_frequency", "filter_order", "samples_per_frame", "blend", "blend_in_out"], poll: graph_editable, run: graph_smooth::<false> },
     Op { id: "graph.select_all", keys: &["action"], poll: graph_visible, run: graph_select_all },
     Op { id: "graph.hide", keys: &["unselected"], poll: graph_area, run: graph_hide },
+    Op { id: "graph.reveal", keys: &["select"], poll: graph_area, run: graph_reveal },
     Op { id: "graph.cursor_set", keys: &["frame", "value"], poll: graph_area, run: graph_cursor_set },
     Op { id: "graph.frame_jump", keys: &[], poll: graph_visible, run: graph_frame_jump },
     Op { id: "graph.previewrange_set", keys: &[], poll: graph_area, run: graph_preview_range },
@@ -477,11 +486,10 @@ fn extrapolate<const SPACE:i64>(e: &mut NativeEngine, kw: &Map<String,Value>, t:
     let space = editor(e,t,SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
     for curve in editor_curve_channels(e,t,space,SPACE,true,SPACE == SPACE_GRAPH)? {
         let record = e.value(curve)?;
-        if record.int("flag") & 2 == 0
-            && !(SPACE == SPACE_ACTION && record.array("bezt").any(|key| key.int("f2") & 1 != 0))
-        {
-            continue;
-        }
+        let selected = if SPACE == SPACE_ACTION && let Some(group) = record.follow("grp").filter(|g| g.int("flag") & 8 == 0) {
+            group.int("flag") & 1 != 0
+        } else { record.int("flag") & 2 != 0 };
+        if !selected { continue; }
         if matches!(ty,"CONSTANT"|"LINEAR") { e.set_json(curve,"extrapolation",Value::String(ty.to_owned()))?; }
         else {
             let mods = e.collection_items(curve,"modifiers")?;
@@ -820,6 +828,10 @@ fn graph_adjust_segment<const OP: u8>(e: &mut NativeEngine, kw: &Map<String, Val
             factor,
             from_left: choice(kw, "anchor", "LEFT", &["LEFT", "RIGHT"])? == "LEFT",
         },
+        3 => KeySegmentEdit::BlendOffset { factor },
+        4 => KeySegmentEdit::BlendToEase { factor },
+        5 => KeySegmentEdit::BlendToNeighbor { factor },
+        6 => KeySegmentEdit::Shear { factor, from_left: choice(kw,"direction","FROM_LEFT",&["FROM_LEFT","FROM_RIGHT"])? == "FROM_LEFT" },
         _ => unreachable!(),
     };
     let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
@@ -829,6 +841,100 @@ fn graph_adjust_segment<const OP: u8>(e: &mut NativeEngine, kw: &Map<String, Val
             if e.value(curve)?.int("flag") & 2 != 0 { e.fcurve_adjust_segments(curve, adjustment)?; }
         }
         Ok(FINISHED)
+    })
+}
+
+fn graph_blend_default(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let factor = number(kw,"factor",0.)?;
+    let space = editor(e,t,SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    if factor == 0. { return Ok(FINISHED); }
+    let owners = animation_data(e,t,space)?;
+    let curves = editor_curves(e,t,space,SPACE_GRAPH,true)?;
+    e.transaction(|e| {
+        for curve in curves {
+            let raw = e.value(curve)?;
+            if raw.int("flag") & 2 == 0 || !raw.array("bezt").any(|key| key.int("f2") & 1 != 0) { continue; }
+            let path = raw.string("rna_path");
+            let index = raw.int("array_index").max(0) as usize;
+            let mut value = None;
+            for &(owner,ad) in &owners {
+                if owner.old() != curve.owner() && e.ptr(ad,"action")?.is_none_or(|a| a.old() != curve.owner()) { continue; }
+                let ty = e.value(owner)?.ty();
+                let Some(next) = super::super::rna::apidata::numeric_property_default(ty,path,index) else {
+                    if e.get_json(owner,path).is_ok() {
+                        return Err(ShimError::unsupported(format!("factor={factor}: unknown RNA default for {ty}.{path}")));
+                    }
+                    continue;
+                };
+                if value.is_some_and(|v| v != next) {
+                    return Err(ShimError::unsupported(format!("factor={factor}: ambiguous RNA default for {path}")));
+                }
+                value = Some(next);
+            }
+            if let Some(value) = value {
+                e.fcurve_adjust_segments(curve,KeySegmentEdit::BlendToDefault { factor,value })?;
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_modifier<const ADD:bool>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let mode = if ADD { "ALL" } else { choice(kw,"mode","ALL",&["ALL","FIRST","TYPE"])? };
+    let active = ADD && operator_bool(kw,"only_active",false)?;
+    let type_ = choice(kw,"type","NULL",&["NULL","GENERATOR","FNGENERATOR","ENVELOPE","CYCLES","NOISE","LIMITS","STEPPED","SMOOTH"])?;
+    let space = editor(e,t,SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let curves = editor_curve_channels(e,t,space,SPACE_GRAPH,true,!active)?;
+    e.transaction(|e| {
+        for curve in curves {
+            if e.value(curve)?.int("flag") & (if active { 4 } else { 2 }) == 0 { continue; }
+            if ADD {
+                if type_ == "NULL" { return Err(ShimError::value("type=NULL: modifier could not be added")); }
+                let modifier = e.fmodifier_new(curve,type_)?;
+                e.editor_activate_fmodifier(curve,modifier)?;
+            } else {
+                for modifier in e.collection_items(curve,"modifiers")? {
+                    if mode != "TYPE" || e.get_json(modifier,"type")?.as_str() == Some(type_) {
+                        e.fmodifier_remove(curve,modifier)?;
+                        if mode == "FIRST" { break; }
+                    }
+                }
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_reveal(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let select = operator_bool(kw,"select",true)?;
+    let space = editor(e,t,SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let curves = editor_curve_channels(e,t,space,SPACE_GRAPH,false,false)?;
+    e.transaction(|e| {
+        for curve in curves { e.editor_reveal_fcurve(curve,select)?; }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_euler_filter(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let space = editor(e,t,SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let mut groups: Vec<(u64,String,[Option<Handle>;3])> = Vec::new();
+    for curve in editor_curves(e,t,space,SPACE_GRAPH,true)? {
+        let raw = e.value(curve)?;
+        let path = raw.string("rna_path");
+        let index = raw.int("array_index") as usize;
+        if raw.int("flag") & 2 == 0 || index >= 3 || !path.contains("rotation_euler") { continue; }
+        if let Some((_,_,curves)) = groups.last_mut().filter(|(owner,other,_)| *owner == curve.owner() && other == path) {
+            curves[index] = Some(curve);
+        } else {
+            let mut axes = [None;3];
+            axes[index] = Some(curve);
+            groups.push((curve.owner(),path.to_owned(),axes));
+        }
+    }
+    e.transaction(|e| {
+        let mut filtered = false;
+        for (_,_,axes) in groups { filtered |= e.fcurve_filter_euler(axes)?; }
+        Ok(if filtered { FINISHED } else { CANCELLED })
     })
 }
 

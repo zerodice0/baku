@@ -7,15 +7,43 @@ pub enum KeySegmentEdit {
     Breakdown { factor: f32 },
     Ease { factor: f32, sharpness: f32 },
     ScaleFromNeighbor { factor: f32, from_left: bool },
+    BlendOffset { factor: f32 },
+    BlendToDefault { factor: f32, value: f32 },
+    BlendToEase { factor: f32 },
+    BlendToNeighbor { factor: f32 },
+    Shear { factor: f32, from_left: bool },
 }
 
 impl KeySegmentEdit {
-    fn value(self, key: KeyData, left: KeyData, right: KeyData) -> f32 {
+    fn value(self, key: KeyData, left: KeyData, right: KeyData, first: f32, last: f32) -> f32 {
         let lerp = |a, b, t| a * (1. - t) + b * t;
         match self {
             Self::Breakdown { factor } => lerp(left.value, right.value, (factor + 1.) * 0.5),
             Self::ScaleFromNeighbor { factor, from_left } => {
                 lerp(if from_left { left.value } else { right.value }, key.value, factor)
+            }
+            Self::BlendOffset { factor } => {
+                key.value + (if factor > 0. { right.value-last } else { left.value-first }) * factor.abs()
+            }
+            Self::BlendToDefault { factor, value } => lerp(key.value,value,factor),
+            Self::BlendToNeighbor { factor } => {
+                lerp(key.value,if factor < 0. { left.value } else { right.value },factor.abs())
+            }
+            Self::BlendToEase { factor } => {
+                let span = right.frame-left.frame;
+                if span.abs() <= f32::EPSILON { return key.value; }
+                let shift = if factor > 0. { -1. } else { 0. };
+                let x = (key.frame-left.frame)/span-shift;
+                let a = x*x*x;
+                let t = 2.-x;
+                let b = t*t*t;
+                lerp(key.value,left.value+(right.value-left.value)*(2.*a/(a+b)+shift),factor.abs())
+            }
+            Self::Shear { factor, from_left } => {
+                let span = right.frame-left.frame;
+                if span.abs() <= f32::EPSILON { return key.value; }
+                let x = if from_left { key.frame-left.frame } else { right.frame-key.frame };
+                key.value + (right.value-left.value)*(x/span)*factor
             }
             Self::Ease { factor, sharpness } => {
                 let span = right.frame - left.frame;
@@ -173,8 +201,9 @@ impl NativeEngine {
             let end = begin + points[begin..].iter().take_while(|p| selected(p)).count();
             let left = points[begin.saturating_sub(1)].1;
             let right = points[end.min(points.len() - 1)].1;
+            let [first,last] = [points[begin].1.value,points[end-1].1.value];
             for (_, key) in &mut points[begin..end] {
-                let y = adjustment.value(*key, left, right);
+                let y = adjustment.value(*key,left,right,first,last);
                 if !y.is_finite() {
                     return Err(ShimError::invalid("graph adjustment produces a non-finite key value"));
                 }
@@ -187,6 +216,58 @@ impl NativeEngine {
         }
         self.editor_write_keys(curve, &points)?;
         self.editor_recalculate_handles(curve)
+    }
+
+    pub fn fcurve_filter_euler(&mut self, curves: [Option<Handle>;3]) -> Result<bool> {
+        let mut points: [Vec<(usize,KeyData)>;3] = std::array::from_fn(|_| Vec::new());
+        for (axis,curve) in curves.iter().enumerate() {
+            if let Some(curve) = curve {
+                let raw = self.value(*curve)?;
+                if raw.ptr("bezt") == 0 { continue; }
+                let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+                points[axis].extend(decoded_keys(Some(raw),&data).enumerate());
+            }
+        }
+        let n = points[0].len();
+        let full = n >= 2 && points.iter().all(|k| k.len() == n);
+        let mut changed = [false;3];
+        let move_key = |key: &mut KeyData, value: f32| {
+            if value == key.value { return false; }
+            let delta = value-key.value;
+            key.value = value;
+            key.handle_left[1] += delta;
+            key.handle_right[1] += delta;
+            true
+        };
+        if full {
+            let mut previous = std::array::from_fn(|axis| points[axis][0].1.value);
+            for i in 1..n {
+                let [x,y,z] = std::array::from_fn(|axis| points[axis][i].1.frame);
+                if (x-y).abs() > 1e-5 || (x-z).abs() > 1e-5 || (y-z).abs() > 1e-5 { continue; }
+                previous = ba_anim::constraints::compatible_xyz_euler(
+                    std::array::from_fn(|axis| points[axis][i].1.value),previous);
+                for axis in 0..3 { changed[axis] |= move_key(&mut points[axis][i].1,previous[axis]); }
+            }
+        }
+        for axis in 0..3 {
+            let keys = &mut points[axis];
+            if keys.len() > 2 {
+                for i in 1..keys.len() {
+                    let diff = keys[i-1].1.value-keys[i].1.value;
+                    if diff.abs() >= std::f32::consts::PI {
+                        let count = ((diff.abs()+std::f32::consts::PI)/std::f32::consts::TAU).floor();
+                        let value = keys[i].1.value+diff.signum()*count*std::f32::consts::TAU;
+                        changed[axis] |= move_key(&mut keys[i].1,value);
+                    }
+                }
+            }
+            if changed[axis] {
+                let curve = curves[axis].unwrap();
+                self.editor_write_keys(curve,keys)?;
+                self.editor_recalculate_handles(curve)?;
+            }
+        }
+        Ok(full || changed.into_iter().any(|b| b))
     }
 
     pub fn fcurve_equalize_handles(&mut self, curve: Handle, left: bool, right: bool, length: f32, flatten: bool) -> Result<()> {
