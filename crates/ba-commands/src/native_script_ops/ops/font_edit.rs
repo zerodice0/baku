@@ -13,6 +13,7 @@ fn font_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
         &&e.value(data).is_ok_and(|v|v.ptr("id.lib")==0))
 }
 fn edit_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool {mode=="EDIT"&&font_poll(e,t,mode)}
+fn open_poll(_:&NativeEngine,_:&Targets,_:&str)->bool {true}
 
 fn word_next(chars:&[LegacyFontChar], i:usize)->usize {
     let mut i=i;
@@ -63,29 +64,18 @@ fn explicit_path(e:&NativeEngine,k:&Map<String,Value>,op:&str)->Rna<std::path::P
 }
 
 fn open_font(e:&mut NativeEngine,k:&Map<String,Value>)->Rna<&'static str> {
-    let path=explicit_path(e,k,"font.open")?;
-    let path_text=path.to_str().ok_or_else(||ShimError::value("'filepath' is not UTF-8"))?;
-    let relative=boolean(k,"relative_path",true)?;
-    let current=e.file_path();
-    let base=std::path::Path::new(&current).parent().filter(|_|!current.is_empty());
-    if boolean(k,"check_existing",false)? && e.items(Kind::Font).into_iter().any(|h|e.font_filepath(h).is_ok_and(|f|{
-        if let Some(rel)=f.strip_prefix("//") {
-            base.is_some_and(|base| std::fs::canonicalize(base.join(rel)).is_ok_and(|file|file==path))
-        } else {
-            f==path_text || std::fs::canonicalize(f).is_ok_and(|file|file==path)
-        }
-    })) {
-        return Ok(FINISHED);
-    }
-    let data=std::fs::read(&path).map_err(|err|ShimError::value(format!("'filepath' = {path_text:?}: {err}")))?;
+    let filepath=text(k,"filepath","")?;
+    // Blender's EXEC path always loads a new ID and preserves the supplied path.
+    // File-selector properties do not change background loads.
+    boolean(k,"relative_path",true)?;
+    boolean(k,"check_existing",false)?;
+    if filepath.is_empty() {return Ok(CANCELLED);}
+    let path=super::super::rna::resolve_operator_media_path(e,filepath,"font.open")?;
+    let data=std::fs::read(&path).map_err(|err|ShimError::value(format!("'filepath' = {filepath:?}: {err}")))?;
     let name=ba_blend::font::sfnt_display_name(&data)
-        .ok_or_else(||ShimError::unsupported(format!("'filepath' = {path_text:?} is not a supported SFNT font")))?;
-    let stored=if relative {
-        base.and_then(|base|path.strip_prefix(base).ok())
-            .map_or_else(||path_text.to_owned(),|suffix|format!("//{}",suffix.display()))
-    } else { path_text.to_owned() };
+        .ok_or_else(||ShimError::unsupported(format!("'filepath' = {filepath:?} is not a supported SFNT font")))?;
     let font=e.create(Kind::Font,&name)?;
-    e.set_font_filepath(font,&stored)?;
+    e.set_font_filepath(font,filepath)?;
     Ok(FINISHED)
 }
 
@@ -210,7 +200,7 @@ ops!{
     "text_cut"=>[] edit_poll;
     "text_paste"=>["selection"] edit_poll;
     "text_paste_from_file"=>["filepath"] edit_poll;
-    "open"=>["filepath","check_existing","relative_path"] font_poll;
+    "open"=>["filepath","check_existing","relative_path"] open_poll;
     "textbox_add"=>[] font_poll;
     "textbox_remove"=>["index"] font_poll;
 }
