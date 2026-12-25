@@ -920,6 +920,19 @@ enum UvPlan {
 
 type SourceColumn<'a> = (&'a [u8], BlockPayload);
 
+/// Marks an edge of `ModifierCageColumns::edge_order` whose endpoints swap.
+const EDGE_REVERSED: u32 = 1 << 31;
+
+/// Per-edge rows of `width` bytes moved to the new edge order.
+fn reorder_edge_rows(order: &[u32], rows: &[u8], width: usize) -> Vec<u8> {
+    let mut out = vec![0; rows.len()];
+    for (&mapped, row) in order.iter().zip(rows.chunks_exact(width)) {
+        let start = (mapped & !EDGE_REVERSED) as usize * width;
+        out[start..start + width].copy_from_slice(row);
+    }
+    out
+}
+
 struct ModifierCageColumns<'a> {
     counts: [usize; 4],
     topology: [SourceColumn<'a>; 4],
@@ -985,7 +998,7 @@ impl<'a> ModifierCageColumns<'a> {
                 }
                 if deform && order[e] == u32::MAX {
                     reordered |= e != seen || a != v;
-                    order[e] = (seen as u32) | (u32::from(a != v) << 31);
+                    order[e] = (seen as u32) | if a != v { EDGE_REVERSED } else { 0 };
                     seen += 1;
                 }
             }
@@ -1001,20 +1014,17 @@ impl<'a> ModifierCageColumns<'a> {
         let [points, edges, _, corners] = self.counts;
         let [(edge_rows, old_edges), (offsets, old_offsets), (vertices, old_vertices), (links, old_links)] = self.topology;
         if copies == 1 {
-            const REVERSE: u32 = 1 << 31;
             if let Some(order) = self.edge_order {
-                let mut edges = vec![0; edge_rows.len()];
-                for (&mapped, edge) in order.iter().zip(edge_rows.as_chunks::<8>().0) {
-                    let start = (mapped & !REVERSE) as usize * 8;
-                    if mapped & REVERSE != 0 {
-                        edges[start..start + 4].copy_from_slice(&edge[4..]);
-                        edges[start + 4..start + 8].copy_from_slice(&edge[..4]);
-                    } else {
-                        edges[start..start + 8].copy_from_slice(edge);
+                let mut edges = reorder_edge_rows(&order, edge_rows, 8);
+                for &mapped in &order {
+                    if mapped & EDGE_REVERSED != 0 {
+                        let start = (mapped & !EDGE_REVERSED) as usize * 8;
+                        let (a, b) = edges[start..start + 8].split_at_mut(4);
+                        a.swap_with_slice(b);
                     }
                 }
                 let edges_at_corners = links.as_chunks::<4>().0.iter().flat_map(|&edge| {
-                    (order[u32::from_le_bytes(edge) as usize] & !REVERSE).to_le_bytes()
+                    (order[u32::from_le_bytes(edge) as usize] & !EDGE_REVERSED).to_le_bytes()
                 }).collect();
                 return [
                     ColumnBytes::Owned(edges), ColumnBytes::Shared(old_offsets),
@@ -1182,6 +1192,10 @@ fn apply_position_column(
         Vec3::new(f32::from_le_bytes(*x), f32::from_le_bytes(*y), f32::from_le_bytes(*z))
     });
     let safe = crate::blend_bridge::safe_local_position;
+    if let DirectModifier::Positions(values) = modifier {
+        let valid = values.len() * 12 == raw.len() && values.iter().flatten().copied().all(safe);
+        return valid.then(|| encode_words(values, Endian::Little).into());
+    }
     if let DirectModifier::Displace(None) = modifier {
         return points().all(|p| p.to_array().into_iter().all(safe)).then_some(ColumnBytes::Shared(payload));
     }
@@ -1202,7 +1216,7 @@ fn apply_position_column(
                 append(p + *shift)?;
             }
         }
-        DirectModifier::Displace(None) => unreachable!("unchanged position column"),
+        DirectModifier::Positions(_) | DirectModifier::Displace(None) => unreachable!("handled above"),
         DirectModifier::Array(array) => {
             let (reverse, transforms) = array.replication_transforms(points()).ok()?;
             debug_assert!(!reverse);
@@ -3247,14 +3261,36 @@ fn encode_bmesh_extra_attrs(
     Ok(out)
 }
 impl NativeEngine {
+    /// The stored point positions of a mesh.
+    pub(super) fn stored_positions(&self, mesh: Handle) -> Option<Vec<[f32; 3]>> {
+        let doc = self.document();
+        let me = self.value(mesh).ok()?;
+        let schema = require_modern_mesh(doc, me).ok()?;
+        if schema.header.endian != Endian::Little {
+            return None;
+        }
+        let inspect = inspect_attrs(me, &schema).ok()?;
+        let stored = StoredColumns { doc, me, owner: mesh.old(), attrs: &inspect.attrs };
+        let [points, ..] = element_counts(me)?;
+        let (bytes, _) = stored.rows("position", DOMAIN_POINT, DT_FLOAT3, points, 12)?;
+        Some(bytes.as_chunks::<12>().0.iter().map(|row| {
+            let [x, y, z] = row.as_chunks::<4>().0 else { unreachable!() };
+            [f32::from_le_bytes(*x), f32::from_le_bytes(*y), f32::from_le_bytes(*z)]
+        }).collect())
+    }
+
     // The shared writer assigns DATA addresses in the ordinary Apply order.
     pub(super) fn try_write_direct_modifier(&mut self, mesh: Handle, modifier: &DirectModifier) -> Result<bool> {
         let plan = (|| -> Option<Result<RewritePlan>> {
             let doc = self.document();
             let me = self.value(mesh).ok()?;
             let schema = require_modern_mesh(doc, me).ok()?;
-            if schema.header.endian != Endian::Little || me.ptr("dvert") != 0
-                || me.ptr("vertex_group_names.first") != 0 || me.ptr("vdata.layers") != 0
+            // A deformation keeps every element, so weights and attributes
+            // stay valid as they are.
+            let deform = matches!(modifier, DirectModifier::Displace(_) | DirectModifier::Positions(_));
+            if schema.header.endian != Endian::Little
+                || !deform && (me.ptr("dvert") != 0 || me.ptr("vertex_group_names.first") != 0
+                    || me.ptr("vdata.layers") != 0)
             {
                 return None;
             }
@@ -3265,26 +3301,45 @@ impl NativeEngine {
             }
             require_rewritable_mesh(me, counts, false).ok()?;
             let inspect = inspect_attrs(me, &schema).ok()?;
-            let mut uv = None;
+            let corner_maps = inspect.attrs.iter()
+                .filter(|a| a.domain == DOMAIN_CORNER && a.data_type == DT_FLOAT2 && !is_transient_selection(a))
+                .count();
+            // With several maps only a valid active name picks the same one as
+            // the mesh decoder.
+            if corner_maps > 1 && !(deform && active_uv_valid(me, &inspect)) {
+                return None;
+            }
+            let uv_name = rewrite_uv_name(me, &inspect, corner_maps > 0);
+            let mut uv = false;
+            let mut material = false;
             let mut sharp_face = false;
+            let mut extras = Vec::new();
             for attr in &inspect.attrs {
                 if attr.is_core() || attr.known && is_transient_selection(attr) {
                     continue;
                 }
                 match (attr.name.as_str(), attr.domain, attr.data_type) {
                     ("sharp_face", DOMAIN_FACE, DT_BOOL) if !sharp_face => sharp_face = true,
-                    (_, DOMAIN_CORNER, DT_FLOAT2) if uv.is_none() => uv = Some(attr),
-                    _ => return None,
+                    ("material_index", DOMAIN_FACE, DT_INT32) if deform && !material => material = true,
+                    (name, DOMAIN_CORNER, DT_FLOAT2) if !uv && name == uv_name => uv = true,
+                    ("custom_normal", ..) => return None,
+                    _ if !deform => return None,
+                    // Apply leaves layers it cannot decode where they are.
+                    _ if !attr.known || attr.data_type > DT_COLOR_FLOAT => (),
+                    _ => extras.push(attr),
                 }
+            }
+            if uv != (corner_maps > 0) {
+                return None;
             }
 
             let stored = StoredColumns { doc, me, owner: mesh.old(), attrs: &inspect.attrs };
             let copies = match modifier {
-                DirectModifier::Displace(_) => 1,
+                DirectModifier::Positions(_) | DirectModifier::Displace(_) => 1,
                 DirectModifier::Mirror(_) => 2,
                 DirectModifier::Array(array) => array.count as usize,
             };
-            if copies == 0 || (!matches!(modifier, DirectModifier::Displace(_)) && uv.is_some())
+            if copies == 0 || (!deform && uv)
                 || points.max(corners).checked_mul(copies + 1)? > 64_000_000
             {
                 return None;
@@ -3297,18 +3352,46 @@ impl NativeEngine {
                 return None;
             }
             let (raw_positions, topology) = stored.cage(counts, matches!(modifier, DirectModifier::Displace(_)))?;
-            let uv_name = rewrite_uv_name(me, &inspect, uv.is_some());
-            let uv = match uv {
-                Some(attr) if attr.name == uv_name => {
-                    let (bytes, payload) = stored.rows(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, 8)?;
-                    if !finite_floats(bytes) {
-                        return None;
-                    }
-                    Some(payload)
+            let uv = if uv {
+                let (bytes, payload) = stored.rows(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, 8)?;
+                if !finite_floats(bytes) {
+                    return None;
                 }
-                Some(_) => return None,
-                None => None,
+                Some(payload)
+            } else {
+                None
             };
+            let material = if material {
+                let (bytes, payload) = stored.rows("material_index", DOMAIN_FACE, DT_INT32, faces, 4)?;
+                let slots = me.int("totcol").max(1);
+                let valid = |row: &[u8; 4]| (0..slots).contains(&i64::from(i32::from_le_bytes(*row)));
+                if !bytes.as_chunks::<4>().0.iter().all(valid) {
+                    return None;
+                }
+                Some(payload)
+            } else {
+                None
+            };
+            let mut layers = Vec::with_capacity(extras.len());
+            for attr in extras {
+                let count = *counts.get(usize::try_from(attr.domain).ok()?)?;
+                let width = attr_elem_size(attr.data_type)?;
+                let (bytes, payload) = stored.rows(&attr.name, attr.domain, attr.data_type, count, width)?;
+                if attr.data_type == DT_BOOL && bytes.iter().any(|&value| value > 1) {
+                    return None;
+                }
+                let column = match (&topology.edge_order, attr.domain) {
+                    (Some(order), DOMAIN_EDGE) => ColumnBytes::Owned(reorder_edge_rows(order, bytes, width)),
+                    _ => ColumnBytes::Shared(payload),
+                };
+                layers.push(OutAttr {
+                    name: attr.name.clone(), data_type: attr.data_type, domain: attr.domain, count,
+                    bytes: column, existing: None,
+                });
+            }
+            // The general path writes layers grouped by domain and `sharp_edge`
+            // after the other edge layers.
+            layers.sort_by_key(|a| (a.domain, a.domain == DOMAIN_EDGE && a.name == "sharp_edge"));
             let positions = apply_position_column(modifier, raw_positions, copies)?;
             let [edge_rows, offsets, corner_rows, links] =
                 topology.repeat(copies, matches!(modifier, DirectModifier::Mirror(_)));
@@ -3324,6 +3407,9 @@ impl NativeEngine {
             if let Some(uv) = uv {
                 attrs.push(attr(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, ColumnBytes::Shared(uv)));
             }
+            if let Some(material) = material {
+                attrs.push(attr("material_index", DOMAIN_FACE, DT_INT32, faces, ColumnBytes::Shared(material)));
+            }
             if sharp_face {
                 let (bytes, payload) = stored.rows("sharp_face", DOMAIN_FACE, DT_BOOL, faces, 1)?;
                 if bytes.iter().any(|&value| value > 1) {
@@ -3336,8 +3422,10 @@ impl NativeEngine {
                 };
                 attrs.push(attr("sharp_face", DOMAIN_FACE, DT_BOOL, faces_out, column));
             }
+            let extra_start = attrs.len();
+            attrs.extend(layers);
             Some(self.finish_geometry_plan(me, schema, inspect, GeometryColumns {
-                extra_start: attrs.len(),
+                extra_start,
                 attrs,
                 counts: [points_out, edges_out, faces_out, corners_out],
                 poly_data: Some(offsets),
@@ -3346,7 +3434,14 @@ impl NativeEngine {
                 bounded_positions: true,
             }, false))
         })().transpose()?;
-        if let Some(plan) = plan {
+        if let Some(mut plan) = plan {
+            // A deformation keeps the other layers of the validated mesh, and
+            // they cannot make the render mesh invalid.
+            if matches!(modifier, DirectModifier::Displace(_) | DirectModifier::Positions(_))
+                && plan.topology_proof == Some(super::MeshTopologyProof::Inspect)
+            {
+                plan.topology_proof = Some(super::MeshTopologyProof::Local);
+            }
             self.apply_plan(plan)?;
             return Ok(true);
         }
@@ -3573,7 +3668,8 @@ impl NativeEngine {
         mut geometry: MeshGeometry,
         corner_edges: &[i32],
         layers: Vec<ModifierLayer>,
-        mut weights: Vec<Vec<(u32, f32)>>,
+        // `None` keeps the stored vertex groups as they are.
+        weights: Option<Vec<Vec<(u32, f32)>>>,
         has_groups: bool,
         shapes: &[crate::bmesh::attrs::ShapeKeyLayer],
     ) -> Result<()> {
@@ -3589,7 +3685,8 @@ impl NativeEngine {
             geometry.sharp_face.clear();
         }
         let endian = self.document().header().endian;
-        let preserve = !layers.is_empty() || !weights.is_empty() || has_groups || !shapes.is_empty();
+        let preserve = !layers.is_empty() || weights.as_ref().is_none_or(|w| !w.is_empty())
+            || has_groups || !shapes.is_empty();
         let mut attrs: Vec<_> = layers.into_iter().map(|layer| OutAttr {
             name: layer.name,
             data_type: layer.data_type,
@@ -3604,7 +3701,7 @@ impl NativeEngine {
             EdgeOrder::FaceLoops,
         )?;
         self.apply_plan(plan)?;
-        if !weights.is_empty() || has_groups {
+        if let Some(mut weights) = weights && (!weights.is_empty() || has_groups) {
             weights.resize_with(geometry.positions.len(), Vec::new);
             self.replace_mesh_weights(target, &weights)?;
         }

@@ -876,6 +876,10 @@ impl Rig {
     pub fn palette_rest(&self) -> &[Mat4] {
         self.segments.rest()
     }
+    /// Whether any bone is segmented, so weights also depend on positions.
+    pub fn segmented(&self) -> bool {
+        self.segments.enabled()
+    }
     pub fn deformation_palette(&self, frame: &Frame) -> Result<Vec<Mat4>> {
         self.segments.matrices(self.pose.armature(), &frame.bones,
             (!self.rest_position).then_some(&frame.bone_values))

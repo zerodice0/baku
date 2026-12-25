@@ -10,7 +10,8 @@ use ba_blend::{
     scene::{Object, ObjectType},
 };
 use ba_geonodes_gpu::{AnimatedRig, Armature, Engine, Mesh as Cage, Topology};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
+use rayon::prelude::*;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -99,7 +100,7 @@ pub(super) fn evaluate_with_programs(
     file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32,
     programs: Option<(u64, &SkinPrograms)>,
 ) -> Sample {
-    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs);
+    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs, true);
     super::eval::cache_geometry::stage(
         file,
         dir,
@@ -123,6 +124,16 @@ pub(super) fn evaluate_pose(
     evaluate_pose_with_targets(file, dir, objects, frame, std::iter::empty())
 }
 
+/// [`evaluate_pose`] without binding or deforming any skin.
+pub(super) fn evaluate_poses(
+    file: &Blend<'_>,
+    dir: &Path,
+    objects: &[Object],
+    frame: f32,
+) -> Sample {
+    evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, false)
+}
+
 pub(super) fn evaluate_pose_with_targets(
     file: &Blend<'_>,
     dir: &Path,
@@ -130,7 +141,7 @@ pub(super) fn evaluate_pose_with_targets(
     frame: f32,
     extra_targets: impl Iterator<Item = u64>,
 ) -> Sample {
-    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None)
+    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None, true)
 }
 
 #[derive(Default)]
@@ -194,6 +205,7 @@ fn evaluate_pose_impl(
     frame: f32,
     extra_targets: impl Iterator<Item = u64>,
     programs: Option<(u64, &SkinPrograms)>,
+    skins: bool,
 ) -> Sample {
     let mut sample = Sample::default();
     super::eval::nonmesh::collect(file, objects, &mut sample.linked);
@@ -253,7 +265,8 @@ fn evaluate_pose_impl(
         let Some(first) = active().next() else {
             continue;
         };
-        if first.kind != "ARMATURE"
+        if !skins
+            || first.kind != "ARMATURE"
             || active().filter(|m| m.kind == "ARMATURE").count() != 1
         {
             continue;
@@ -438,6 +451,9 @@ pub(super) fn generated_skin_cost(file: &Blend<'_>, object: &Object) -> Result<u
 /// Deform a mesh generated earlier in the object's stack with its armature
 /// modifier at the saved frame. The base mesh skin of `evaluate` cannot be
 /// reused: the generated vertices carry their own weights.
+///
+/// Without `bind_mesh` the object's stored mesh is not decoded for the rig;
+/// segmented bones and unevaluated object spaces are rejected then.
 pub(super) fn skin_generated(
     file: &Blend<'_>,
     object: &Object,
@@ -445,6 +461,7 @@ pub(super) fn skin_generated(
     mesh: &Mesh,
     prev_positions: Option<&[[f32; 3]]>,
     nodes: &super::eval::nodes_mesh::NodesContext,
+    bind_mesh: bool,
 ) -> Result<Vec<[f32; 3]>> {
     ensure!(
         file.get(object.old).is_some_and(|v| v.ptr("id.lib") == 0),
@@ -536,8 +553,10 @@ pub(super) fn skin_generated(
         }
     }
 
-    let rig = Rig::read(file, &arm.name, &[&object.name])?;
-    let skin = rig.skins().first().context("missing skin")?;
+    let skinned = [object.name.as_str()];
+    let rig = Rig::read(file, &arm.name, if bind_mesh { &skinned } else { &[] })?;
+    let skin = rig.skins().first();
+    ensure!(skin.is_some() || !bind_mesh, "missing skin");
     let use_multi = raw.int("multi") != 0
         && prev_positions.is_some_and(|prev| prev.len() == mesh.positions.len());
     let input_coords = if use_multi {
@@ -546,46 +565,82 @@ pub(super) fn skin_generated(
         mesh.positions.as_slice()
     };
     let positions: Vec<Vec3> = input_coords.iter().map(|&p| Vec3::from(p)).collect();
-    let weights = rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?;
+    ensure!(bind_mesh || !rig.segmented(), "segmented bones bind through the stored mesh");
     let world = |old| nodes.worlds.get(&old).copied()
         .or_else(|| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m)));
     let pose = evaluate_rig_in(file, &rig, arm.old, frame, &world, nodes.poses)?;
-    let space = pose.skins.first().context("missing skin frame")?;
-    let (to_armature, to_mesh) = if let (Some(&obj_w), Some(&arm_w)) =
+    let evaluated_space = if let (Some(&obj_w), Some(&arm_w)) =
         (nodes.worlds.get(&object.old), nodes.worlds.get(&arm.old))
         && obj_w.determinant() != 0.0
         && arm_w.determinant() != 0.0
     {
         let arm_to_obj = obj_w.inverse() * arm_w;
         let obj_to_arm = arm_to_obj.inverse();
-        if arm_to_obj.is_finite() && obj_to_arm.is_finite() {
-            (obj_to_arm, arm_to_obj)
-        } else {
+        (arm_to_obj.is_finite() && obj_to_arm.is_finite()).then_some((obj_to_arm, arm_to_obj))
+    } else {
+        None
+    };
+    let frame_space = pose.skins.first();
+    let (to_armature, to_mesh) = match evaluated_space {
+        Some(spaces) => spaces,
+        None => {
+            let space = frame_space.context("missing skin frame")?;
             (space.to_armature, space.to_mesh)
         }
-    } else {
-        (space.to_armature, space.to_mesh)
+    };
+    let generated_palette;
+    let palette = match frame_space {
+        Some(space) => &space.palette,
+        None => {
+            generated_palette = rig.deformation_palette(&pose)?;
+            &generated_palette
+        }
     };
 
-    let engine = Engine::cpu();
-    let topology = Topology {
-        indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
-        face_offsets: if mesh.corner_verts.is_empty() {
-            vec![0]
-        } else {
-            mesh.face_offsets.iter().map(|&i| i as u32).collect()
-        },
+    let dual_quaternion = match skin {
+        Some(skin) => skin.dual_quaternion,
+        None => raw.int("deformflag") & 4 != 0,
     };
-    let cage = Cage::new(&engine, &positions, topology, &[])?;
-    let armature = Armature {
-        bones: vec![Mat4::IDENTITY; rig.palette_rest().len()],
-        weights,
-        dual_quaternion: skin.dual_quaternion,
+    let bones = rig.palette_rest();
+    // Skinning moves points alone; faces only feed normals.
+    let deform = |positions: &[Vec3], weights, topology| -> Result<Vec<Vec4>> {
+        let engine = Engine::cpu();
+        let cage = Cage::new(&engine, positions, topology, &[])?;
+        let armature = Armature { bones: vec![Mat4::IDENTITY; bones.len()], weights, dual_quaternion };
+        let mut program = armature.prepare_deform(&engine, &cage, &[])?;
+        program.bind_rest(bones.iter().copied());
+        let deformed = program.run_in_space(&engine, palette, &[], to_armature, to_mesh)?;
+        Ok(deformed.positions.cpu()?.to_vec())
     };
-    let mut program = armature.prepare_deform(&engine, &cage, &[])?;
-    program.bind_rest(rig.palette_rest().iter().copied());
-    let deformed = program.run_in_space(&engine, &space.palette, &[], to_armature, to_mesh)?;
-    let points = deformed.positions.cpu()?;
+    let points = if bind_mesh {
+        let weights = rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?;
+        let topology = Topology {
+            indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
+            face_offsets: if mesh.corner_verts.is_empty() {
+                vec![0]
+            } else {
+                mesh.face_offsets.iter().map(|&i| i as u32).collect()
+            },
+        };
+        deform(&positions, weights, topology)?
+    } else {
+        // Points skin independently of each other, so chunks of them run in
+        // parallel without faces.
+        const CHUNK: usize = 1 << 16;
+        ensure!(mesh.weights.len() == positions.len(), "vertex weight count");
+        let chunks: Vec<Result<Vec<Vec4>>> = positions.par_chunks(CHUNK)
+            .zip(mesh.weights.par_chunks(CHUNK))
+            .map(|(positions, weights)| {
+                let weights = rig.bind_point_weights(Mat4::IDENTITY, &mesh.vertex_groups, weights, positions)?;
+                deform(positions, weights, Topology { indices: Vec::new(), face_offsets: vec![0] })
+            })
+            .collect();
+        let mut points = Vec::with_capacity(positions.len());
+        for chunk in chunks {
+            points.extend(chunk?);
+        }
+        points
+    };
     ensure!(points.iter().all(|p| p.is_finite()), "non-finite skin");
 
     let defgrp_name = raw.string("defgrp_name");
@@ -611,6 +666,8 @@ pub(super) fn skin_generated(
                 .get(i)
                 .and_then(|l| l.iter().find(|&&(idx, _)| idx == g).map(|&(_, w)| w))
                 .unwrap_or(0.0);
+            // Binding a skin rejects these through its modifier mask.
+            ensure!(bind_mesh || mask_w.is_finite(), "vertex group mask weight is not finite");
             if use_multi {
                 let prevco_w = if invert_vg { mask_w } else { 1.0 - mask_w };
                 let cur = Vec3::from(mesh.positions[i]);
