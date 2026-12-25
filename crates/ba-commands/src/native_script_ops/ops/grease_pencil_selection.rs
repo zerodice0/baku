@@ -42,9 +42,19 @@ fn gp_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     matches!(mode, "EDIT" | "PAINT_GREASE_PENCIL" | "SCULPT_GREASE_PENCIL") && gp_object(e, t, mode)
 }
 
-fn select_random(_: &mut NativeEngine, k: &Map<String, Value>, _: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let seed = operator_int(k, "seed", 0)?;
-    Err(ShimError::unsupported(format!("'seed'={seed}: matching Blender's random selection is not supported")))
+fn select_random(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    use super::blender_random::{BlenderRandom, seed};
+    let seed = seed(k)?;
+    let ratio = number(k, "ratio", 0.5, 0., 1.)? as f32;
+    choice(k, "action", "SELECT", &["SELECT", "DESELECT"])?;
+    let scene = e.value(t.scene(e)?)?;
+    let mode = scene.follow("toolsettings").map_or(0, |settings| settings.int("gpencil_selectmode_edit"));
+    let (data, drawings) = drawings(e, t)?;
+    for (index, (_, drawing)) in drawings.into_iter().enumerate() {
+        let mut rng = BlenderRandom::new(seed ^ (index as u32).wrapping_mul(0x12740a5));
+        e.gp_random_selection(data, drawing, mode == 1, mode == 2, || rng.probability() <= ratio)?;
+    }
+    Ok(FINISHED)
 }
 
 fn layers(e: &NativeEngine, t: &Targets) -> Rna<(Handle, Vec<Handle>)> {

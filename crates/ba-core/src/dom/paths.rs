@@ -372,6 +372,9 @@ fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
     if matches!(v.ty(), "SpaceImage" | "SpaceClip") && key == "mask" {
         return Some("mask_info.mask".to_owned());
     }
+    if v.ty() == "Scene" && key == "active_clip" {
+        return Some("clip".to_owned());
+    }
     // Legacy Scene.nodetree remains in saved DNA but isn't in Blender 5.3 RNA.
     if v.ty() == "Scene" && key == "node_tree" { return None; }
     if let Some(field) = render::pointer_field(v, key)
@@ -418,6 +421,7 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
         "ToolSettings" if key == "image_paint.palette" => kinds(&[Kind::Palette]),
         "Scene" => match key {
             "camera" => kinds(OBJECT_KINDS),
+            "active_clip" => kinds(&[Kind::MovieClip]),
             "world" => kinds(WORLD_KINDS),
             "collection" | "master_collection" => None,
             "set" => kinds(SCENE_KINDS),
