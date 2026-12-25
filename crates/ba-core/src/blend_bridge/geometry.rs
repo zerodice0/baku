@@ -949,8 +949,9 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         }
     }
 
-    let any_smooth = (0..face_count).any(|i| is_smooth(m, i));
-    let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
+    let sharp = &m.sharp_face[..m.sharp_face.len().min(face_count)];
+    let any_smooth = sharp.len() < face_count || sharp.contains(&false);
+    let any_flat = sharp.contains(&true);
     let fans = if custom_point.is_none()
         && custom_corner.is_none()
         && custom_face.is_none()
@@ -987,9 +988,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         )
     };
 
-    let triangle_capacity = m.face_offsets.windows(2).fold(0usize, |sum, pair| {
-        sum.saturating_add((pair[1] - pair[0]) as usize - 2)
-    });
+    // Validated face spans cover the corner stream and have at least three vertices.
+    let triangle_capacity = m.corner_verts.len() - 2 * face_count;
     if triangle_capacity > i32::MAX as usize / 3 {
         bail!("too many triangles");
     }
@@ -1037,7 +1037,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             tri_material.push(material);
             tri_flags.push(flag);
             if has_uvs {
-                uvs.extend(corners.map(|corner| m.uvs[corner]));
+                uvs.extend_from_slice(&corners.map(|corner| m.uvs[corner]));
             }
             if corner_normals {
                 let values = if let Some(normal) = flat_normal {
@@ -1055,7 +1055,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
                 } else {
                     verts.map(|vertex| vertex_normals[vertex as usize])
                 };
-                corner_normal_values.extend(values);
+                corner_normal_values.extend_from_slice(&values);
             }
         }
     }
