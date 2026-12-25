@@ -166,6 +166,16 @@ impl NativeEngine {
         })
     }
 
+    pub fn apidata_text_editor_unlink(&mut self, space: Handle, text: Handle) -> Result<()> {
+        if self.value(space)?.ty() != "SpaceText" || self.value(text)?.ty() != "Text" {
+            return Err(ShimError::value("expected a text editor and Text data-block"));
+        }
+        if self.value(space)?.ptr("text") == text.old() {
+            self.edit(|e| e.ptr(space.key, "text", 0))?;
+        }
+        self.remove_unlinking(text).map(|_| ())
+    }
+
     pub fn apidata_text_make_internal(&mut self, h: Handle) -> Result<()> {
         let record = self.value(h)?;
         if record.ty() != "Text" {

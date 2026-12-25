@@ -209,8 +209,8 @@ fn denied_operator(canonical: &str) -> Option<&'static str> {
     if FILE_DENIED_OP_ROOTS.contains(&root) {
         return Some("it renders or bakes output, which runs the scene for a file it writes");
     }
-    if matches!(canonical, "grease_pencil.trace_image" | "file.pack_all" | "file.autopack_toggle") {
-        return Some("it can read external files named by the scene, not by a checked filepath");
+    if matches!(canonical, "grease_pencil.trace_image" | "file.pack_all" | "file.autopack_toggle" | "image.pack" | "image.unpack") {
+        return Some("it can access external files named by the scene, not by a checked filepath");
     }
     if canonical == "object.volume_import" {
         return Some("it opens an external volume file");

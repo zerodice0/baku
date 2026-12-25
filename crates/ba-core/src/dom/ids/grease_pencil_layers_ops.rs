@@ -33,7 +33,7 @@ impl NativeEngine {
         Err(ShimError::range("Grease Pencil layer group nesting budget"))
     }
 
-    pub(super) fn gp_editable_layer_frames(
+    pub fn gp_editable_layer_frames(
         &self,
         layer: Handle,
         frame: i32,

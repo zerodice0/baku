@@ -1167,7 +1167,7 @@ fn legacy_random() -> u32 {
     thread_local! { static RNG:RefCell<ba_blend::hair::apidata::TextureRng>=RefCell::new(ba_blend::hair::apidata::TextureRng::new()); }
     RNG.with(|r| r.borrow_mut().sample())
 }
-pub(super) fn read_bounded(p: &Path) -> Rna<Vec<u8>> {
+pub(in crate::native_script_ops) fn read_bounded(p: &Path) -> Rna<Vec<u8>> {
     use std::io::Read;
     const MAX: u64 = 32 << 20;
     let f = std::fs::File::open(p)?;

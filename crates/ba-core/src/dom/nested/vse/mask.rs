@@ -10,6 +10,37 @@ const HANDLES: &[(&str, i64)] = &[
 ];
 
 impl NativeEngine {
+    pub fn vse_mask_editor_assign(&mut self, space: Handle, mask: Handle) -> Result<()> {
+        if !matches!(self.value(space)?.ty(), "SpaceImage" | "SpaceClip") || self.value(mask)?.ty() != "Mask" {
+            return Err(ShimError::value("expected a mask editor and a Mask"));
+        }
+        self.edit(|e| e.ptr(space.key, "mask_info.mask", mask.old()))
+    }
+
+    pub fn vse_mask_start_spline(&mut self, mask: Handle, xy: [f32; 2]) -> Result<()> {
+        let record = self.value(mask)?;
+        let index = record.int("masklay_act").max(0) as usize;
+        let active = record.list("masklayers").nth(index);
+        let layer = if let Some(l) = active {
+            if l.ptr("act_point") != 0 {
+                return Err(ShimError::unsupported(format!("'location'={xy:?} cannot extend or split the active mask spline")));
+            }
+            self.handle(Key::data(mask.owner(), l.old()))?
+        } else {
+            self.vse_mask_child(mask, "MaskLayer")?
+        };
+        let spline = self.vse_mask_child(layer, "")?;
+        self.edit(|e| {
+            let s = e.value(spline.key)?;
+            let p = Key::data(spline.owner(), s.ptr("points"));
+            e.floats(p, "bezt.vec", &[xy[0], xy[1], 0., xy[0], xy[1], 0., xy[0], xy[1], 0.])?;
+            e.floats(p, "bezt.weight", &[1.])?;
+            for name in ["bezt.f1", "bezt.f2", "bezt.f3"] { e.int(p, name, 1)?; }
+            e.ptr(layer.key, "act_spline", spline.old())?;
+            e.ptr(layer.key, "act_point", p.old)
+        })
+    }
+
     pub fn vse_mask_new(&mut self, name: &str) -> Result<Handle> {
         let key = self.edit(|e| {
             let name = crate::dom::unique_name(

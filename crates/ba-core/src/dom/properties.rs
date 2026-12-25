@@ -273,6 +273,20 @@ pub(super) fn modifier_animation_field<'a>(
     Some((record.field(field)?.at(index)?, value))
 }
 
+pub(super) fn operator_enum(record: Record<'_>, name: &str) -> Option<&'static [(&'static str, i64)]> {
+    match mapping(record, name)? {
+        Field::Enum(_, items) | Field::MaskedEnum(_, _, items) => Some(items),
+        _ => None,
+    }
+}
+
+pub(super) fn operator_int_bounds(record: Record<'_>, name: &str) -> Option<(i64, i64)> {
+    match mapping(record, name)? {
+        Field::Int(_, min, max) => Some((min, max)),
+        _ => None,
+    }
+}
+
 fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
     if let Some(field) = render::mapping(record, name)
         .or_else(|| freestyle::mapping(record, name))

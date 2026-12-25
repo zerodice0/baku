@@ -21,6 +21,12 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "text.unindent", keys: &[], poll: editable, run: unindent },
     Op { id: "text.comment_toggle", keys: &["type"], poll: editable, run: comment_toggle },
     Op { id: "text.move_lines", keys: &["direction"], poll: editable, run: move_lines },
+    Op { id: "text.convert_whitespace", keys: &["type"], poll: space_editable, run: convert_whitespace },
+    Op { id: "text.indent_or_autocomplete", keys: &[], poll: space_editable, run: indent_or_autocomplete },
+    Op { id: "text.move", keys: &["type"], poll: space_editable, run: move_cursor::<false> },
+    Op { id: "text.move_select", keys: &["type"], poll: space_editable, run: move_cursor::<true> },
+    Op { id: "text.select_word", keys: &[], poll: space_editable, run: select_word },
+    Op { id: "text.unlink", keys: &[], poll: space_editable, run: unlink },
 ];
 
 fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
@@ -281,5 +287,157 @@ fn delete(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Ve
 
 fn make_internal(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     e.apidata_text_make_internal(text(e, t)?)?;
+    Ok(FINISHED)
+}
+
+fn tab_width(e: &NativeEngine, t: &Targets) -> Rna<usize> {
+    let space = space(e, t).ok_or_else(|| ShimError::missing("expected a Text Editor"))?;
+    Ok(e.value(space)?.int("tabnumber").max(1) as usize)
+}
+
+fn advance(column: usize, ch: char, tabs: usize) -> usize {
+    column + if ch == '\t' { tabs - column % tabs } else { 1 }
+}
+
+fn convert_whitespace(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    ensure_not_live(e, t)?;
+    let tabs = tab_width(e, t)?;
+    let to_tabs = choice(kw, "type", "SPACES", &["SPACES", "TABS"])? == "TABS";
+    let h = text(e, t)?;
+    let mut cursor = e.apidata_text_positions(h)?;
+    let mut lines = e.text_lines(h)?;
+    for (row, line) in lines.iter_mut().enumerate() {
+        if !to_tabs && !line.contains('\t') { continue; }
+        let mut col = 0;
+        let mut output = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let next = advance(col, ch, tabs);
+            if to_tabs && matches!(ch, '\t' | ' ') {
+                let mut end = next;
+                while let Some(next) = chars.next_if(|ch| matches!(ch, ' ' | '\t')) {
+                    end = advance(end, next, tabs);
+                }
+                while col + (tabs - col % tabs) <= end {
+                    let width = tabs - col % tabs;
+                    output.push(if width > 1 { '\t' } else { ' ' });
+                    col += width;
+                }
+                output.extend(std::iter::repeat_n(' ', end - col));
+                col = end;
+            } else {
+                if ch == '\t' { output.extend(std::iter::repeat_n(' ', next - col)); }
+                else { output.push(ch); }
+                col = next;
+            }
+        }
+        if output != *line {
+            for pos in cursor.iter_mut().filter(|p| p[0] == row as i64) {
+                let visual = line.chars().take(pos[1] as usize).fold(0, |col, ch| advance(col, ch, tabs));
+                pos[1] = character_at_column(&output, visual, tabs);
+            }
+            *line = output;
+        }
+    }
+    e.set_text_lines(h, &lines)?;
+    e.apidata_text_cursor(h, cursor[0], cursor[1], false)?;
+    Ok(FINISHED)
+}
+
+fn character_at_column(line: &str, visual: usize, tabs: usize) -> i64 {
+    let mut x = 0;
+    let mut col = 0;
+    for ch in line.chars() {
+        if x >= visual { break; }
+        x = advance(x, ch, tabs);
+        col += 1;
+    }
+    col
+}
+
+fn indent_or_autocomplete(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, warnings: &mut Vec<String>) -> Rna<&'static str> {
+    let h = text(e, t)?;
+    let [a, b] = e.apidata_text_positions(h)?;
+    let lines = e.text_lines(h)?;
+    if a != b || lines[a[0] as usize].chars().take(a[1] as usize).all(char::is_whitespace) {
+        ensure_not_live(e, t)?;
+        return indent(e, kw, t, warnings);
+    }
+    // Completion suggestions do not edit the text in a background editor.
+    Ok(FINISHED)
+}
+
+fn word_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn move_cursor<const EXTEND: bool>(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let direction = choice(kw, "type", "LINE_BEGIN", &["LINE_BEGIN", "LINE_END", "FILE_TOP", "FILE_BOTTOM", "PREVIOUS_CHARACTER", "NEXT_CHARACTER", "PREVIOUS_WORD", "NEXT_WORD", "PREVIOUS_LINE", "NEXT_LINE", "PREVIOUS_PAGE", "NEXT_PAGE"])?;
+    let h = text(e, t)?;
+    let [a, b] = e.apidata_text_positions(h)?;
+    let [row, col] = b;
+    let lines = e.text_lines(h)?;
+    if lines.is_empty() { return Ok(FINISHED); }
+    let last = lines.len() as i64 - 1;
+    let line = &lines[row as usize];
+    let len = line.chars().count() as i64;
+    let move_row = |other| -> Rna<[i64; 2]> {
+        let tabs = tab_width(e, t)?;
+        let visual = line.chars().take(col as usize).fold(0, |x, ch| advance(x, ch, tabs));
+        Ok([other, character_at_column(&lines[other as usize], visual, tabs)])
+    };
+    let next = match direction {
+        "LINE_BEGIN" => [row, 0],
+        "LINE_END" => [row, len],
+        "FILE_TOP" => [0, 0],
+        "FILE_BOTTOM" => [last, i64::MAX],
+        "PREVIOUS_CHARACTER" if col > 0 => [row, col - 1],
+        "PREVIOUS_CHARACTER" | "PREVIOUS_WORD" if col == 0 && row > 0 => [row - 1, i64::MAX],
+        "NEXT_CHARACTER" if col < len => [row, col + 1],
+        "NEXT_CHARACTER" | "NEXT_WORD" if col == len && row < last => [row + 1, 0],
+        "PREVIOUS_WORD" => {
+            let mut chars = line.chars().take(col as usize).collect::<Vec<_>>();
+            while chars.last().is_some_and(|ch| !word_char(*ch)) { chars.pop(); }
+            while chars.last().is_some_and(|ch| word_char(*ch)) { chars.pop(); }
+            [row, (chars.len() as i64 - 1).max(0)]
+        }
+        "NEXT_WORD" => {
+            let mut chars = line.chars().skip(col as usize).peekable();
+            let mut at = col;
+            while chars.next_if(|ch| !word_char(*ch)).is_some() { at += 1; }
+            while chars.next_if(|ch| word_char(*ch)).is_some() { at += 1; }
+            [row, at]
+        }
+        "PREVIOUS_LINE" if row > 0 => move_row(row - 1)?,
+        "NEXT_LINE" if row < last => move_row(row + 1)?,
+        "PREVIOUS_PAGE" | "NEXT_PAGE" => {
+            let area = space(e, t).ok_or_else(|| ShimError::missing("expected a Text Editor"))?;
+            let lines = e.value(area)?.int("viewlines");
+            move_row((row + if direction == "NEXT_PAGE" { lines } else { -lines }).clamp(0, last))?
+        }
+        _ => b,
+    };
+    e.apidata_text_cursor(h, if EXTEND { a } else { next }, next, false)?;
+    Ok(FINISHED)
+}
+
+fn select_word(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let h = text(e, t)?;
+    let [[row, col], _] = e.apidata_text_positions(h)?;
+    let lines = e.text_lines(h)?;
+    let Some(line) = lines.get(row as usize) else { return Ok(FINISHED); };
+    let chars = line.chars().collect::<Vec<_>>();
+    let mut start = col as usize;
+    let mut end = start;
+    while start > 0 && word_char(chars[start - 1]) { start -= 1; }
+    while end < chars.len() && word_char(chars[end]) { end += 1; }
+    e.apidata_text_cursor(h, [row, start as i64], [row, end as i64], false)?;
+    Ok(FINISHED)
+}
+
+fn unlink(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let h = text(e, t)?;
+    let editor = space(e, t).ok_or_else(|| ShimError::missing("expected a Text Editor"))?;
+    e.apidata_text_editor_unlink(editor, h)?;
     Ok(FINISHED)
 }
