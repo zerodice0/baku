@@ -42,6 +42,7 @@ mod library;
 pub mod media;
 pub mod mesh;
 mod nested;
+mod node_edit;
 mod simzone;
 pub use simzone::{SimzoneBake, SimzoneTarget};
 pub mod vse {

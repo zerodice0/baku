@@ -1176,7 +1176,7 @@ impl NativeEngine {
                 return Ok(Some(n));
             }
         }
-        Ok(nodes.last().copied())
+        Ok(None)
     }
 
     pub fn node_tree_active_set(&mut self, tree: Handle, active: Option<Handle>) -> Result<()> {

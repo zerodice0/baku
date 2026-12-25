@@ -238,6 +238,111 @@ impl NativeEngine {
             .transpose()
     }
 
+    pub fn node_editor_interface_active(&self, tree: Handle) -> Result<Option<Handle>> {
+        let raw = self.value(tree)?;
+        let active = usize::try_from(raw.int("tree_interface.active_index")).ok();
+        let items = walk(raw)?;
+        active.and_then(|i| items.get(i)).map(|&(_, old)| self.handle(Key::data(tree.owner(), old))).transpose()
+    }
+
+    pub fn node_editor_interface_add(&mut self, tree: Handle, kind: &str) -> Result<()> {
+        let active = self.node_editor_interface_active(tree)?;
+        let (parent, after) = match active {
+            Some(h) if self.value(h)?.ty() == "bNodeTreeInterfacePanel" => (Some(h), None),
+            Some(h) => (self.geometry_interface_parent(h)?, Some(h)),
+            None => (None, None),
+        };
+        let socket = match kind {
+            "INPUT" => Some(("NodeSocketFloat", false)),
+            "OUTPUT" => Some(("NodeSocketFloat", true)),
+            "PANEL" => None,
+            _ => return Err(ShimError::value(format!("unknown item_type={kind:?}"))),
+        };
+        self.transaction(|e| {
+            let item = e.geometry_interface_new(tree, parent, if socket.is_some() { "Socket" } else { "Panel" }, "", socket, false)?;
+            if let Some(after) = after {
+                e.node_editor_place_interface_after(tree, item, parent, after)?;
+            }
+            e.node_editor_set_active_interface(tree, item)
+        })
+    }
+
+    pub fn node_editor_interface_duplicate(&mut self, tree: Handle) -> Result<()> {
+        let item = self.node_editor_interface_active(tree)?
+            .ok_or_else(|| ShimError::missing("node interface has no active item"))?;
+        let parent = self.geometry_interface_parent(item)?;
+        self.transaction(|e| {
+            let copied = e.copy_editor_interface_item(tree, item, parent)?;
+            e.node_editor_place_interface_after(tree, copied, parent, item)?;
+            e.node_editor_set_active_interface(tree, copied)
+        })
+    }
+
+    pub fn node_editor_interface_remove(&mut self, tree: Handle) -> Result<()> {
+        let item = self.node_editor_interface_active(tree)?
+            .ok_or_else(|| ShimError::missing("node interface has no active item"))?;
+        let original = self.value(tree)?.int("tree_interface.active_index");
+        self.transaction(|e| {
+            e.geometry_interface_remove(tree, item, true)?;
+            let total = walk(e.value(tree)?)?.len().saturating_sub(1) as i64;
+            e.edit(|edit| edit.int(tree.key, "tree_interface.active_index", original.clamp(0, total)))
+        })
+    }
+
+    fn node_editor_place_interface_after(&mut self, tree: Handle, item: Handle, parent: Option<Handle>, after: Handle) -> Result<()> {
+        let view = self.value(tree)?;
+        let children = children(panel(view, parent.map(Handle::old))?);
+        let position = children.into_iter().filter(|&old| old != item.old())
+            .position(|old| old == after.old())
+            .ok_or_else(|| ShimError::missing("active item is not in the interface panel"))?;
+        self.geometry_interface_move(tree, item, parent, position + 1)
+    }
+
+    fn node_editor_set_active_interface(&mut self, tree: Handle, item: Handle) -> Result<()> {
+        let index = walk(self.value(tree)?)?.iter().position(|&(_, old)| old == item.old())
+            .ok_or_else(|| ShimError::missing("new interface item is missing"))?;
+        self.edit(|e| e.int(tree.key, "tree_interface.active_index", index as i64))
+    }
+
+    fn copy_editor_interface_item(&mut self, tree: Handle, item: Handle, parent: Option<Handle>) -> Result<Handle> {
+        let raw = self.value(item)?;
+        let name = self.get_json(item, "name")?;
+        let description = self.get_json(item, "description")?;
+        let flags = raw.int("flag");
+        let nested = if raw.ty() == "bNodeTreeInterfacePanel" { children(raw) } else { Vec::new() };
+        let socket_type = (raw.ty() == "bNodeTreeInterfaceSocket")
+            .then(|| self.get_json(item, "socket_type"))
+            .transpose()?;
+        let default_attr = if socket_type.is_some() { self.get_json(item, "default_attribute_name")? } else { serde_json::Value::Null };
+        let copy = self.geometry_interface_new(
+            tree, parent, name.as_str().unwrap_or_default(), description.as_str().unwrap_or_default(),
+            socket_type.as_ref().and_then(|v| v.as_str()).map(|ty| (ty, flags & OUTPUT != 0)), flags & 1 != 0,
+        )?;
+        self.edit(|e| {
+            let source = e.value(item.key)?;
+            e.int(copy.key, "flag", flags)?;
+            for field in ["attribute_domain", "structure_type", "default_input", "default_input_quaternion"] {
+                if let Some(value) = source.field(field) {
+                    e.field(copy.key, field)?.copy_from_slice(value.bytes());
+                }
+            }
+            if let (Some(input), Some(output)) = (source.follow("socket_data"), e.value(copy.key)?.follow("socket_data")) {
+                let bytes = e.bytes_mut(Key::data(copy.owner(), output.old()))?;
+                if bytes.len() != input.bytes().len() { return Err(ShimError::unsupported("cannot duplicate this interface default layout")); }
+                bytes.copy_from_slice(input.bytes());
+            }
+            if let Some(text) = default_attr.as_str().filter(|x| !x.is_empty()) {
+                set_text(e, copy.key, "default_attribute_name", text, 0)?;
+            }
+            Ok(())
+        })?;
+        for old in nested {
+            self.copy_editor_interface_item(tree, self.handle(Key::data(tree.owner(), old))?, Some(copy))?;
+        }
+        self.refresh_geometry_interface(tree)?;
+        Ok(copy)
+    }
+
     /// Add a socket when `socket` is Some((idname, output)), or a panel otherwise.
     pub fn geometry_interface_new(
         &mut self,

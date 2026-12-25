@@ -27,6 +27,7 @@ mod particles;
 mod parenting;
 mod rigid;
 mod data_blocks;
+mod node_edit;
 mod markers;
 mod text_edit;
 mod constraint_edit;
@@ -42,7 +43,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, animation_editor::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS]
+    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, animation_editor::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, data_blocks::OPS, node_edit::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
