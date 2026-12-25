@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn individual_lookup_agrees_with_the_index() {
         let registry = SpecRegistry::load_all();
-        for spec in registry.all().into_iter().chain(specs::script_function_specs()) {
+        for spec in registry.index.values().copied().chain(specs::script_function_specs()) {
             let expected = serde_json::to_value(spec).unwrap();
             let lookup = |name: &str| {
                 serde_json::to_value(SpecRegistry::lookup_describable(name).unwrap()).unwrap()
