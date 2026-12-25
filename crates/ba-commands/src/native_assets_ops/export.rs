@@ -1565,15 +1565,14 @@ fn collect_extras(engine: &NativeEngine, handle: Handle) -> Option<Value> {
 
 fn analyze_material(
     engine: &NativeEngine,
-    material_ids: &HashMap<String, ba_scene_graph::Id>,
+    id: Id,
     handle: Handle,
+    value: ba_blend::Value<'_>,
     uv_names: &[String],
     active_uv: usize,
     export_extras: bool,
     warnings: &mut Vec<String>,
 ) -> Option<PlannedMaterial> {
-    let value = engine.value(handle).ok()?;
-    let id = *material_ids.get(value.id_name())?;
     let name = value.id_name().to_owned();
     let double_sided = engine
         .idprop_get(handle, "gltf_double_sided")
@@ -2845,16 +2844,26 @@ fn material_notes(
     warnings: &mut Vec<String>,
 ) -> Result<MaterialNotes, CommandError> {
     let mut plans = Vec::new();
+    let mut defaults: Option<usize> = None;
     for handle in engine.items(Kind::Material) {
-        if let Some(plan) = analyze_material(
-            engine,
-            material_ids,
-            handle,
-            uv_names,
-            active_uv,
-            export_extras,
-            warnings,
-        ) {
+        let Ok(value) = engine.value(handle) else { continue };
+        let Some(&id) = material_ids.get(value.id_name()) else { continue };
+        // This tag certifies unchanged authored defaults, including the
+        // absence of custom properties; only the export name and ID vary.
+        let canonical = engine.document().is_default_material(value.old());
+        if canonical && let Some(index) = defaults {
+            let mut plan = PlannedMaterial::clone(&plans[index]);
+            plan.id = id;
+            plan.name.clear();
+            plan.name.push_str(value.id_name());
+            plans.push(plan);
+            continue;
+        }
+        let warnings_before = warnings.len();
+        if let Some(plan) = analyze_material(engine, id, handle, value, uv_names, active_uv, export_extras, warnings) {
+            if canonical && warnings.len() == warnings_before {
+                defaults = Some(plans.len());
+            }
             plans.push(plan);
         }
     }
@@ -2945,7 +2954,7 @@ fn nearest_vertex(
     let (left, tail) = vertices.split_at(vertices.len() / 2);
     let (&index, right) = tail.split_first().unwrap();
     let other = positions[index];
-    let [dx, dy, dz] = std::array::from_fn(|i| p[i] - other[i]);
+    let [dx, dy, dz] = [p[0] - other[0], p[1] - other[1], p[2] - other[2]];
     let d2 = dx * dx + dy * dy + dz * dz;
     // The exhaustive search chose the first vertex for exact ties.
     if d2 < best.0 || (d2 == best.0 && index < best.1) {
@@ -2954,8 +2963,10 @@ fn nearest_vertex(
     let d = [dx, dy, dz][axis];
     let (near, far) = if d <= 0.0 { (left, right) } else { (right, left) };
     let next = (axis + 1) % 3;
-    nearest_vertex(positions, near, p, next, best);
-    if d * d <= best.0 {
+    if !near.is_empty() {
+        nearest_vertex(positions, near, p, next, best);
+    }
+    if !far.is_empty() && d * d <= best.0 {
         nearest_vertex(positions, far, p, next, best);
     }
 }
@@ -2972,24 +2983,16 @@ fn nearest_corner_map(
         return None;
     }
     // Precompute one representative (corner, face) per authored vertex.
-    let mut vert_rep = vec![(0usize, 0usize); authored.positions.len()];
-    let mut has_rep = vec![false; authored.positions.len()];
+    let mut vert_rep = vec![(usize::MAX, 0usize); authored.positions.len()];
     let face_count = authored.face_offsets.len() - 1;
     for f in 0..face_count {
         let start = authored.face_offsets[f].max(0) as usize;
         let end = authored.face_offsets[f + 1].max(0) as usize;
-        for (offset, &cv) in authored
-            .corner_verts
-            .iter()
-            .enumerate()
-            .take(end)
-            .skip(start)
-        {
-            let v = cv as usize;
-            let c = offset;
-            if v < vert_rep.len() && !has_rep[v] {
-                vert_rep[v] = (c, f);
-                has_rep[v] = true;
+        let start = start.min(authored.corner_verts.len());
+        let end = end.clamp(start, authored.corner_verts.len());
+        for (offset, &cv) in authored.corner_verts[start..end].iter().enumerate() {
+            if let Some(rep) = vert_rep.get_mut(cv as usize) && rep.0 == usize::MAX {
+                *rep = (start + offset, f);
             }
         }
     }
@@ -3017,7 +3020,10 @@ fn nearest_corner_map(
             } else {
                 find([0.0; 3])
             };
-            let (corner, face) = vert_rep[authored_vertex];
+            let (corner, face) = match vert_rep[authored_vertex] {
+                (usize::MAX, _) => (0, 0),
+                pair => pair,
+            };
             map.push((corner, face, authored_vertex));
         }
     }
@@ -3845,7 +3851,7 @@ fn bsg_from_authored(
 
 struct StagedGlb {
     file: tempfile::TempPath,
-    report: Value,
+    draft: ba_core::glb::FileDraft,
     written: Vec<String>,
     node_ids: Vec<Id>,
     mesh_nodes: Vec<(usize, Id)>,
@@ -4179,10 +4185,10 @@ fn stage_glb(
         copyright: params.copyright.clone(),
         scene_extras,
     };
-    let staged = stage_beside(destination)?;
-    let report = ba_core::glb::export_with(&scene, &staged, true, notes, entities, options)
+    let file = stage_beside(destination)?;
+    let draft = ba_core::glb::file_draft(&scene, &file, notes, entities, options, qa)
         .map_err(error)?;
-    Ok(StagedGlb { file: staged, report, written, node_ids, mesh_nodes, variants })
+    Ok(StagedGlb { file, draft, written, node_ids, mesh_nodes, variants })
 }
 
 fn violations(receipt: &Value, budget: &Map<String, Value>, contributors: &gltf::Contributors) -> Vec<Value> {
@@ -4446,7 +4452,13 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         if let Some(checkpoint) = checkpoint {
             ctx.engine.restore(&checkpoint)?;
         }
-        let StagedGlb { file: staged, mut report, written, mesh_nodes, node_ids, variants } = staged_result?;
+        let StagedGlb { file: staged, draft, written, mesh_nodes, node_ids, variants } = staged_result?;
+        let ba_core::glb::FileDraft { text, bin: base, bin_len: mut base_len, mut report } = draft;
+        let stage = |text, base_len, bin: &[u8]| {
+            let len = gltf::write_staged_glb(&staged, text, &base, base_len, bin)
+                .map_err(|e| failed(format!("Could not write the exported glTF: {e}")))?;
+            Ok::<_, CommandError>((staged, len))
+        };
         objects = written;
         if qa && objects.iter().any(|name| {
             object_index.get(name).is_some_and(|object| {
@@ -4459,7 +4471,9 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             if report["triangles"].as_u64() == Some(0) {
                 return Err(failed("GLB export: no triangles in exported scene"));
             }
+            let (staged, len) = stage(text, base_len, &[])?;
             report["path"] = json!(path);
+            report["bytes"] = json!(len);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
             }
@@ -4470,26 +4484,26 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             return Ok(report);
         }
         let read_back = |e: String| failed(format!("Could not read back the exported glTF: {e}"));
-        let (mut json, mut base, glb_len) = gltf::read_staged_glb(&staged).map_err(read_back)?;
+        let mut json: Value = serde_json::from_slice(&text).map_err(|e| read_back(e.to_string()))?;
         // Only operations that rewrite existing views need the entire BIN in
         // memory. Plain and animated GLB exports leave geometry on disk.
         let mut bin = if format == Format::Gltf || policy.max_texture_edge.is_some() || compression != "none" {
-            gltf::read_bin(&staged, std::mem::take(&mut base)).map_err(read_back)?
+            gltf::read_bin(&base, 0..std::mem::take(&mut base_len)).map_err(read_back)?
         } else {
             Vec::new()
         };
-        let rewrite = |json, bin| gltf::rewrite_staged_glb(&staged, json, base.clone(), bin)
-            .map_err(|e| failed(format!("Could not update the exported glTF: {e}")));
+        let edited_text = |json| serde_json::to_vec(json)
+            .map_err(|e| failed(format!("Could not write the exported glTF: {e}")));
         // Textures are resized before the geometry is compressed: a
         // compressed file's views cannot be moved.
         let mut rewritten = !mesh_nodes.is_empty();
         if animate || rewritten {
             let animated = if mode == Some(animation::AnimationMode::NlaTracks) {
-                animation::write_nla(ctx.engine, &object_index, &mut json, &mut bin, base.len(), &mut deformation,
+                animation::write_nla(ctx.engine, &object_index, &mut json, &mut bin, base_len, &mut deformation,
                     &mesh_nodes, &node_ids, gltf_params.y_up, camera_fovs, gltf_params.force_sampling, &mut warnings)?
             } else {
                 animation::write(
-                    ctx.engine, &mut json, &mut bin, base.len(), &deformation, &mesh_nodes,
+                    ctx.engine, &mut json, &mut bin, base_len, &deformation, &mesh_nodes,
                     &node_ids, &samples, mode, gltf_params.force_sampling, ranged.then_some(span), &object_index, gltf_params.y_up, &mut warnings,
                 )?
             };
@@ -4505,7 +4519,8 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         }
         rewritten |= attach_variants(&mut json, variants);
         if qa {
-            report["bytes"] = json!(rewrite(&json, &bin)?);
+            let (staged, len) = stage(edited_text(&json)?, base_len, &bin)?;
+            report["bytes"] = json!(len);
             report["path"] = json!(path);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
@@ -4535,10 +4550,10 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             &json,
             |range| {
                 let outside = || "image lies outside the binary chunk".to_string();
-                if base.is_empty() {
+                if base_len == 0 {
                     bin.get(range).map(std::borrow::Cow::Borrowed).ok_or_else(outside)
-                } else if range.end <= base.len() {
-                    gltf::read_bin(&staged, base.start + range.start..base.start + range.end)
+                } else if range.end <= base_len {
+                    gltf::read_bin(&base, range)
                         .map(std::borrow::Cow::Owned)
                 } else {
                     Err(outside())
@@ -4547,7 +4562,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             policy.budget.as_ref(),
         ).map_err(read_back)?;
         let (file_bytes, total) = if format == Format::Glb {
-            let len = if rewritten { rewrite(&json, &bin)? } else { glb_len };
+            let (staged, len) = stage(if rewritten { edited_text(&json)? } else { text }, base_len, &bin)?;
             outputs.push(Output {
                 path: path.clone(),
                 data: Payload::Staged(staged),
