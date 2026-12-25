@@ -15,6 +15,7 @@ use ba_blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
 mod attributes;
+mod paint;
 mod groups;
 
 const CD_MDEFORMVERT: i64 = 2;

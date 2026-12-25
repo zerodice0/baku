@@ -1,5 +1,8 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, Value, unique_name};
 
+#[path = "mask_batch.rs"]
+mod batch;
+
 const VECTOR: i64 = 2;
 const HANDLES: &[(&str, i64)] = &[
     ("FREE", 0),
@@ -359,6 +362,7 @@ struct PointLayout {
     weight: usize,
     h1: usize,
     h2: usize,
+    selection: [usize; 3],
 }
 impl PointLayout {
     fn new(s: Value<'_>) -> Result<Self> {
@@ -378,6 +382,7 @@ impl PointLayout {
             weight: base + offset(b, "weight")?,
             h1: base + offset(b, "h1")?,
             h2: base + offset(b, "h2")?,
+            selection: [base+offset(b,"f1")?,base+offset(b,"f2")?,base+offset(b,"f3")?],
         })
     }
     fn calculate_handles(&self, data: &mut [u8], cyclic: bool) {

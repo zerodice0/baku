@@ -23,6 +23,12 @@ pub(super) const OPS: &[Op] = &[
     op!("unmute", has_editor, edit_flag::<false, false>, "unselected"),
     op!("select_all", has_editor, select_all, "action"),
     op!("select_by_type", has_editor, select_type, "type", "extend", "use_active_channel"),
+    op!("select_grouped", has_active, select_grouped, "type", "extend", "use_active_channel"),
+    op!("strip_color_tag_set", has_editor, color_tag, "color"),
+    op!("change_effect_type", has_effect, change_effect, "type"),
+    op!("reassign_inputs", has_effect, reassign_inputs),
+    op!("movieclip_strip_add", has_editor, add_movieclip, "clip", "frame_start", "channel", "replace_sel", "overlap", "overlap_mode", "move_strips_after_add", "skip_locked_or_muted_channels"),
+    op!("strip_modifier_add_node_group", has_active, add_modifier_group, "asset_library_type", "asset_library_identifier", "relative_asset_identifier", "session_uid"),
     op!("select_handles", has_editor, select_handles, "side"),
     op!("select_side_of_frame", has_editor, select_side, "extend", "side"),
     op!("snap", has_editor, snap, "frame", "side", "keep_offset"),
@@ -138,6 +144,109 @@ fn select_type(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mu
             let bits = if matches { SELECT | if extend { strip.flag & SELECTION } else { 0 } } else { 0 };
             set_selection(e, &strip, bits)?;
         }
+    }
+    Ok(FINISHED)
+}
+
+fn has_effect(e:&NativeEngine,t:&Targets,_:&str)->bool{
+    active(e,t).ok().flatten().is_some_and(|h|e.value(h).is_ok_and(|v|v.int("type")>=8))
+}
+fn change_effect(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let h=active(e,t)?.ok_or_else(||ShimError::missing("no active effect strip"))?;
+    e.vse_change_effect_type(h,operator_string(k,"type","CROSS")?)?;
+    Ok(FINISHED)
+}
+fn reassign_inputs(e:&mut NativeEngine,_:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let h=active(e,t)?.ok_or_else(||ShimError::missing("no active effect strip"))?;
+    let selection=strips(e,t)?.into_iter().filter(|s|s.selected()&&s.handle!=h).map(|s|s.handle).collect::<Vec<_>>();
+    Ok(if e.vse_effect_reassign(h,&selection)?{FINISHED}else{CANCELLED})
+}
+fn add_movieclip(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let name=operator_string(k,"clip","")?;
+    let clip=e.find(ba_core::dom::Kind::MovieClip,name).map_err(|_|ShimError::missing(format!("'clip'={name:?} was not found")))?;
+    let replace=operator_bool(k,"replace_sel",true)?;
+    let keep_overlap=operator_bool(k,"overlap",false)?;
+    let skip=operator_bool(k,"skip_locked_or_muted_channels",false)?;
+    let overlap_mode=choice(k,"overlap_mode","SHUFFLE",&["SHUFFLE","RIPPLE","OVERWRITE"])?;
+    let mut channel=operator_int(k,"channel",1)?.clamp(1,128);
+    let start=operator_int(k,"frame_start",0)?.clamp(-1_048_574,1_048_574);
+    let range=[start,start.saturating_add(e.value(clip)?.int("len").max(1) as i32)];
+    let previous=strips(e,t)?;
+    let ed=editor(e,t)?;
+    let blocked=e.collection_items(ed,"channels")?.into_iter().filter_map(|h|e.value(h).ok()).filter(|v|v.int("flag")&3!=0)
+        .map(|v|v.int("index") as i32).collect::<std::collections::HashSet<_>>();
+    loop {
+        let collision=!keep_overlap&&previous.iter().any(|s|s.channel==i64::from(channel)&&s.bounds[0]<range[1]&&range[0]<s.bounds[1]);
+        if !collision&&(!skip||!blocked.contains(&channel)){break;}
+        if collision&&overlap_mode!="SHUFFLE"{
+            return Err(ShimError::unsupported(format!("'overlap_mode'={overlap_mode:?} is unsupported for an overlapping movie clip")));
+        }
+        if channel==128{return Err(ShimError::range("no available clip strip channel"));}
+        channel+=1;
+    }
+    operator_bool(k,"move_strips_after_add",true)?;
+    let strip=e.vse_new_strip(ed,ba_core::dom::vse::NewStrip{name,kind:"MOVIECLIP",channel,start,length:1,source:Some(clip),fit:"ORIGINAL",..Default::default()})?;
+    if replace {
+        for s in previous.iter().filter(|s|s.selected()){set_selection(e,s,0)?;}
+        e.set_ptr(ed,"active_strip",Some(strip))?;
+    }
+    Ok(FINISHED)
+}
+fn add_modifier_group(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let strip=active(e,t)?.ok_or_else(||ShimError::missing("no active strip"))?;
+    let library=operator_string(k,"asset_library_type","LOCAL")?;
+    let identifier=operator_string(k,"asset_library_identifier","")?;
+    let relative=operator_string(k,"relative_asset_identifier","")?;
+    let uid=operator_int(k,"session_uid",0)?;
+    if library!="LOCAL"||!identifier.is_empty(){
+        return Err(ShimError::unsupported(format!("'asset_library_type'={library:?}, 'asset_library_identifier'={identifier:?} must identify a local group")));
+    }
+    let name=relative.strip_prefix("NodeTree/").unwrap_or(relative);
+    let n=e.find(ba_core::dom::Kind::ShaderNodeTree,name).map_err(|_|ShimError::missing(format!("'relative_asset_identifier'={relative:?}, 'session_uid'={uid} did not resolve to a local node group")))?;
+    if e.value(n)?.int("type")!=1 && e.value(n)?.string("idname")!="CompositorNodeTree"{
+        return Err(ShimError::value(format!("'relative_asset_identifier'={relative:?} is not a compositor node group")));
+    }
+    let modifier=e.vse_modifier_new(strip,name,"COMPOSITOR")?;
+    e.vse_set_link(modifier,"node_group",Some(n))?;
+    Ok(FINISHED)
+}
+
+fn color_tag(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let color = choice(k, "color", "NONE", &["NONE","COLOR_01","COLOR_02","COLOR_03","COLOR_04","COLOR_05","COLOR_06","COLOR_07","COLOR_08","COLOR_09"])?;
+    for s in strips(e,t)?.into_iter().filter(Strip::selected) {
+        e.set_json(s.handle,"color_tag",json!(color))?;
+    }
+    Ok(FINISHED)
+}
+
+fn select_grouped(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let group = choice(k,"type","TYPE",&["TYPE","DATA","STRIPS_UNDER_EFFECT","TIME_OVERLAP","VISUAL_OVERLAP"])?;
+    let extend = operator_bool(k,"extend",false)?;
+    let same_channel = operator_bool(k,"use_active_channel",false)?;
+    let Some(active) = active(e,t)? else {return Ok(CANCELLED);};
+    let strips = strips(e,t)?;
+    let Some(anchor)=strips.iter().find(|s|s.handle==active) else {return Ok(CANCELLED);};
+    let a=e.value(active)?;
+    let data_keys=["scene","clip","mask","sound"];
+    let data=data_keys.into_iter().find_map(|key| (a.ptr(key)!=0).then(||(key,a.ptr(key))));
+    let directory=a.follow("data").map(|v|v.string("dir")).filter(|x|!x.is_empty());
+    if group=="DATA" && data.is_none() && directory.is_none() {return Ok(CANCELLED);}
+    let a_input=[a.ptr("input1"),a.ptr("input2")];
+    let mut decisions=Vec::with_capacity(strips.len());
+    for s in &strips {
+        let item=e.value(s.handle)?;
+        let overlap=anchor.bounds[0]<s.bounds[1] && s.bounds[0]<anchor.bounds[1];
+        let matched=(!same_channel||s.channel==anchor.channel)&&match group {
+            "TYPE"=>s.kind==anchor.kind,
+            "DATA"=>s.kind==anchor.kind&&if let Some((key,id))=data{item.ptr(key)==id}else{item.follow("data").map(|x|x.string("dir"))==directory},
+            "STRIPS_UNDER_EFFECT"=>a_input.contains(&s.handle.old()),
+            "TIME_OVERLAP"=>overlap,
+            _=>overlap&&s.kind!=4&&anchor.kind!=4,
+        };
+        decisions.push(matched);
+    }
+    for (s,matched) in strips.iter().zip(decisions) {
+        if matched||!extend {set_selection(e,s,if matched {SELECT|if extend {s.flag&SELECTION}else{0}}else{0})?;}
     }
     Ok(FINISHED)
 }

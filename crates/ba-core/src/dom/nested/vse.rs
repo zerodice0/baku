@@ -837,6 +837,62 @@ impl NativeEngine {
         Ok(true)
     }
 
+    pub fn vse_change_effect_type(&mut self, strip: Handle, kind: &str) -> Result<()> {
+        self.writable(strip)?;
+        let v=self.value(strip)?;
+        let ty=TYPES.iter().find(|&&(name,_)|name==kind).map(|&(_,ty)|ty)
+            .filter(|&ty|ty>=8).ok_or_else(||ShimError::value(format!("invalid effect 'type'={kind:?}")))?;
+        let old=v.int("type");
+        if old==ty{return Ok(());}
+        if old<8||input_count(old)!=input_count(ty) {
+            return Err(ShimError::unsupported(format!("'type'={kind:?} has a different number of effect inputs")));
+        }
+        let old_data=v.ptr("effectdata");
+        let raw=v.follow("effectdata").map_or(0,|data|data.ptr("text_ptr"));
+        let refs=v.follow("effectdata").map(|data|[data.ptr("text_font"),data.ptr("node_group")]).unwrap_or([0;2]);
+        self.edit(|e|{
+            e.int(strip.key,"type",ty)?;
+            if raw!=0{e.delete(Key::data(strip.owner(),raw))?;}
+            for id in refs.into_iter().filter(|&id|id!=0){adjust_user(e,id,-1)?;}
+            if old_data!=0{e.ptr(strip.key,"effectdata",0)?;e.delete(Key::data(strip.owner(),old_data))?;}
+            effect(e,strip.key,ty)
+        })
+    }
+
+    pub fn vse_effect_reassign(&mut self, strip: Handle, selection: &[Handle]) -> Result<bool> {
+        let v=self.value(strip)?;
+        let needed=input_count(v.int("type"));
+        if needed==0||needed!=selection.len(){return Ok(false);}
+        let scene=self.document().get(strip.owner()).ok_or_else(||ShimError::missing("no strip scene"))?;
+        let editor=scene.follow("ed").ok_or_else(||ShimError::missing("no sequence editor"))?;
+        let all=tree(editor);
+        let Some((parent,_))=all.into_iter().find(|(_,s)|s.old()==strip.old()) else{return Ok(false);};
+        let mut old=[0;2];
+        let mut range=[i32::MIN,i32::MAX];
+        let rate=fps(scene);
+        for (i,&h) in selection.iter().enumerate(){
+            let v=self.value(h)?;
+            if h.owner()!=strip.owner()||!parent.list("seqbase").any(|s|s.old()==h.old())||v.int("type")==4||reaches(v,strip.old(),0){
+                return Err(ShimError::value("selected effect inputs must be acyclic visual siblings"));
+            }
+            old[i]=h.old();
+            let [l,r]=bounds(v,rate);
+            range=[range[0].max(l),range[1].min(r)];
+        }
+        if old==[v.ptr("input1"),v.ptr("input2")]{return Ok(true);}
+        range.sort_unstable();
+        self.writable(strip)?;
+        self.edit(|e|{
+            e.ptr(strip.key,"input1",old[0])?;
+            e.ptr(strip.key,"input2",old[1])?;
+            e.floats(strip.key,"start",&[range[0] as f32])?;
+            e.int(strip.key,"startdisp",range[0].into())?;
+            e.int(strip.key,"enddisp",range[1].into())?;
+            e.int(strip.key,"len",i64::from(range[1]-range[0]))
+        })?;
+        Ok(true)
+    }
+
     pub fn vse_modifier_new(&mut self, strip: Handle, name: &str, kind: &str) -> Result<Handle> {
         self.writable(strip)?;
         let v = self.value(strip)?;

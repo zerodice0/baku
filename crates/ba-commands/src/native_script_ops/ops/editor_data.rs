@@ -26,6 +26,7 @@ pub(super) const OPS: &[Op] = &[
     op!("palette.color_add", has_palette, palette_add),
     op!("palette.color_delete", has_palette, palette_remove),
     op!("palette.sort", has_palette, palette_sort, "type"),
+    op!("palette.color_move", has_palette, palette_move, "type"),
     op!("outliner.collection_new", area::<OUTLINER>, collection_new, "nested"),
     op!("texture.new", |_, _, _| true, texture_new),
     op!("paint.texture_paint_toggle", mesh_mode, toggle_mesh_mode::<16>),
@@ -226,6 +227,21 @@ fn hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
     let h = if d == 0. { 0. } else if v == r { ((g - b) / d).rem_euclid(6.) }
         else if v == g { (b - r) / d + 2. } else { (r - g) / d + 4. };
     [h, if v == 0. { 0. } else { d / v }, v]
+}
+
+fn palette_move(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let palette=context_palette(e,t)?;
+    let delta=match operator_string(k,"type","UP")?{
+        "UP"=>-1,"DOWN"=>1,v=>return Err(ShimError::value(format!("invalid 'type'={v:?}"))),
+    };
+    let mut colors=e.collection_items(palette,"colors")?;
+    let index=e.value(palette)?.int("active_color");
+    let next=index+delta;
+    if index<0||next<0||index as usize>=colors.len()||next as usize>=colors.len(){return Ok(CANCELLED);}
+    colors.swap(index as usize,next as usize);
+    e.apidata_palette_reorder(palette,&colors)?;
+    e.apidata_palette_color(palette,"set_active",Some(colors[next as usize]))?;
+    Ok(FINISHED)
 }
 
 fn palette_sort(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {

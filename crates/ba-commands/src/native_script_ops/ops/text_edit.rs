@@ -1,7 +1,7 @@
 //! Data edits in a Text Editor, without invoking Blender's Python runtime.
 
-use super::data_blocks::{operator_int, operator_string};
-use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
+use super::data_blocks::{operator_bool, operator_int, operator_string};
+use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, json};
 
 const FINISHED: &str = "FINISHED";
 const SPACE_TEXT: i64 = 9;
@@ -27,7 +27,119 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "text.move_select", keys: &["type"], poll: space_editable, run: move_cursor::<true> },
     Op { id: "text.select_word", keys: &[], poll: space_editable, run: select_word },
     Op { id: "text.unlink", keys: &[], poll: space_editable, run: unlink },
+    Op { id: "text.find", keys: &[], poll: space_editable, run: find },
+    Op { id: "text.find_set_selected", keys: &[], poll: space_editable, run: set_selected::<false> },
+    Op { id: "text.overwrite_toggle", keys: &[], poll: space_editable, run: overwrite_toggle },
+    Op { id: "text.replace", keys: &["all"], poll: space_editable, run: replace },
+    Op { id: "text.replace_set_selected", keys: &[], poll: space_editable, run: set_selected::<true> },
+    Op { id: "text.to_3d_object", keys: &["split_lines"], poll: space_editable, run: to_3d_object },
 ];
+
+fn text_editor(e:&NativeEngine,t:&Targets)->Rna<Handle>{
+    space(e,t).ok_or_else(||ShimError::missing("expected a Text Editor"))
+}
+fn overwrite_toggle(e:&mut NativeEngine,_:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let sp=text_editor(e,t)?;
+    let overwrite=e.value(sp)?.int("overwrite")&1!=0;
+    e.set_bool(sp,"use_overwrite",!overwrite)?;
+    Ok(FINISHED)
+}
+fn ranges<'a>(line:&'a str,needle:&'a str,case:bool)->impl Iterator<Item=(usize,usize)>+'a{
+    line.char_indices().filter_map(move |(i,_)|{
+        let end=i+needle.len();
+        let chunk=line.get(i..end)?;
+        (if case{chunk==needle}else{chunk.eq_ignore_ascii_case(needle)}).then_some((i,end))
+    })
+}
+fn search(e:&mut NativeEngine,h:Handle,sp:Handle)->Rna<&'static str>{
+    let v=e.value(sp)?;
+    let term=v.string("findstr").to_owned();
+    if term.is_empty(){return Ok(FINISHED);}
+    let flags=v.int("flags");
+    if flags&64!=0{return Err(ShimError::unsupported("'use_find_all'=true searches across text blocks"));}
+    let case=flags&256!=0;
+    let wrap=flags&32!=0;
+    let cursor=e.apidata_text_positions(h)?.into_iter().max().unwrap();
+    let lines=e.text_lines(h)?;
+    let all=||lines.iter().enumerate().flat_map(|(row,line)|ranges(line,&term,case).map(move |(a,b)|{
+        [[row as i64,line[..a].chars().count() as i64],[row as i64,line[..b].chars().count() as i64]]
+    }));
+    let found=all().find(|[from,_]|*from>=cursor).or_else(||wrap.then(||all().next()).flatten());
+    if let Some([from,to])=found {e.apidata_text_cursor(h,from,to,false)?;}
+    Ok(FINISHED)
+}
+fn find(e:&mut NativeEngine,_:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    search(e,text(e,t)?,text_editor(e,t)?)
+}
+fn set_selected<const REPLACE:bool>(e:&mut NativeEngine,_:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let h=text(e,t)?;
+    let sp=text_editor(e,t)?;
+    let selected=e.apidata_text_region(h,None,None,false)?;
+    if !selected.is_empty(){
+        let mut end=selected.len().min(255);
+        while !selected.is_char_boundary(end){end-=1;}
+        e.set_json(sp,if REPLACE{"replace_text"}else{"find_text"},json!(&selected[..end]))?;
+    }
+    if REPLACE{Ok(FINISHED)}else{search(e,h,sp)}
+}
+fn replace(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let h=text(e,t)?;
+    let sp=text_editor(e,t)?;
+    let v=e.value(sp)?;
+    let flags=v.int("flags");
+    let needle=v.string("findstr").to_owned();
+    if needle.is_empty(){return Ok(FINISHED);}
+    let replacement=v.string("replacestr").to_owned();
+    let case=flags&256!=0;
+    if !operator_bool(k,"all",false)?{
+        let current=e.apidata_text_region(h,None,None,false)?;
+        if if case{current==needle}else{current.eq_ignore_ascii_case(&needle)}{
+            e.apidata_text_region(h,None,Some(&replacement),false)?;
+        }
+        return search(e,h,sp);
+    }
+    if flags&64!=0{return Err(ShimError::unsupported("'use_find_all'=true replaces across text blocks"));}
+    if replacement.contains('\n'){return Err(ShimError::unsupported(format!("'replace_text'={replacement:?} contains a line break for 'all'=true")));}
+    let mut lines=e.text_lines(h)?;
+    let mut end=None;
+    for (row,line) in lines.iter_mut().enumerate(){
+        let mut offset=0;
+        let mut next=String::new();
+        for (a,b) in ranges(line,&needle,case){
+            if a<offset{continue;}
+            next.push_str(&line[offset..a]);
+            next.push_str(&replacement);
+            offset=b;
+            end=Some([row as i64,next.chars().count() as i64]);
+        }
+        if offset!=0 {next.push_str(&line[offset..]);*line=next;}
+    }
+    if let Some(end)=end{e.set_text_lines(h,&lines)?;e.apidata_text_cursor(h,end,end,false)?;}
+    Ok(FINISHED)
+}
+fn to_3d_object(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
+    let h=text(e,t)?;
+    let scene=t.scene(e)?;
+    let cursor=e.value(scene)?.floats::<3>("cursor.location");
+    let split=operator_bool(k,"split_lines",false)?;
+    let lines=e.text_lines(h)?;
+    let rows=if split{lines}else{vec![lines.join("\n")]};
+    let count=rows.len();
+    let master=e.ptr(scene,"master_collection")?.ok_or_else(||ShimError::missing("no scene collection"))?;
+    let dest=e.ptr(e.view_layer()?,"active_layer_collection")?.map(|layer|e.ptr(layer,"collection")).transpose()?.flatten().unwrap_or(master);
+    let mut last=None;
+    for (i,mut row) in rows.into_iter().enumerate(){
+        if split&&i+1<count{row.push('\n');}
+        let font=e.legacy_curve_new("Text","FONT")?;
+        e.set_json(font,"body",json!(row))?;
+        let object=e.create_object("Text",Some(font))?;
+        if dest!=master {e.link_object(dest,object)?;e.unlink_object(master,object)?;}
+        e.set_json(object,"location",json!([cursor[0],cursor[1]-i as f32,cursor[2]]))?;
+        last=Some(object);
+    }
+    if let Some(object)=last {e.select(&[object],Some(object))?;}
+    Ok(FINISHED)
+}
 
 fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
     t.area_space(e).and_then(|(ty, area)| (ty == SPACE_TEXT).then_some(area))
