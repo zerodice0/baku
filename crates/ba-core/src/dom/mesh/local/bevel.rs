@@ -370,7 +370,7 @@ impl NativeEngine {
         &mut self, object: Handle, kernel: impl FnOnce(&Self, [Vec<usize>; 3]) -> Result<Option<Json>>,
     ) -> Result<bool> {
         let target = self.mesh_target_write(object)?;
-        let Some(source) = DenseColumns::open(self, target)? else { return Ok(false); };
+        let Some(source) = DenseColumns::open(self, target)?.filter(DenseColumns::plain) else { return Ok(false); };
         let Some(flags) = scan_selection(&source) else { return Ok(false); };
         let Some(mut op) = kernel(self, flags.clone())? else { return Ok(false); };
         if op["offset"].as_f64().is_none_or(|n| n <= 0.0) { return Ok(false); }

@@ -4897,6 +4897,84 @@ impl NativeEngine {
         self.edit(|e| rebuild_weights(e, mesh_old, weights, &cleanup, layer))
     }
 
+    /// Weight rows of the given vertices, empty for unassigned ones.
+    pub(super) fn mesh_weight_rows(&self, mesh: Handle, vertices: &[i32]) -> Result<Vec<Vec<(u32, f32)>>> {
+        let value = self.value(mesh)?;
+        let Some((_, records)) = deform_payload(value)? else {
+            return Ok(vec![Vec::new(); vertices.len()]);
+        };
+        let layout = DeformLayout::new(value.file())?;
+        let mut record = vec![0; layout.vert_size];
+        vertices.iter().map(|&vertex| {
+            let (old, count) = layout.vertex(&records, vertex as usize, &mut record)?;
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(layout.weights(value, old, count)?.chunks_exact(layout.weight_size)
+                .map(|weight| layout.weight(weight)).collect())
+        }).collect()
+    }
+
+    /// Renumber vertex weights after a local topology edit: retained records keep
+    /// their weight blocks and each appended vertex gets a copy of its source's.
+    /// `removed` is sorted; `copies` are the source indices of appended vertices.
+    pub(super) fn splice_mesh_weights(&mut self, mesh: Handle, removed: &[i32], copies: &[usize]) -> Result<()> {
+        let mesh_old = mesh.old();
+        let value = self.value(mesh)?;
+        let Some((layer, records)) = deform_payload(value)? else {
+            return Ok(());
+        };
+        let layout = DeformLayout::new(value.file())?;
+        let size = layout.vert_size;
+        let mut record = vec![0; size];
+        let mut cleanup = vec![layer.data_old];
+        for &vertex in removed {
+            layout.vertex(&records, vertex as usize, &mut record)?;
+            let old = draw_ptr(layout.endian, layout.pointer, &record, layout.dw)?;
+            if old != 0 {
+                cleanup.push(old);
+            }
+        }
+        let sources = copies.iter().map(|&vertex| {
+            let (old, count) = layout.vertex(&records, vertex, &mut record)?;
+            let weights = if count == 0 {
+                None
+            } else {
+                Some(BlockPayload::from(layout.weights(value, old, count)?.to_vec()))
+            };
+            Ok((count, weights))
+        }).collect::<Result<Vec<_>>>()?;
+        self.edit(|e| {
+            let first = e.next_address();
+            let mut appended = vec![0; copies.len() * size];
+            let mut blocks = Vec::new();
+            for (row, (count, weights)) in appended.chunks_exact_mut(size).zip(sources) {
+                if let Some(weights) = weights {
+                    layout.write_vertex(row, first + blocks.len() as u64 * 8, count)?;
+                    blocks.push((count, weights));
+                }
+            }
+            e.append_data_batch(mesh_old, layout.weight_sdna, blocks.into_iter())?;
+            let old_count = records.len() / size;
+            let mut vertices = Vec::with_capacity((old_count - removed.len() + copies.len()) * size);
+            let mut start = 0;
+            for end in removed.iter().map(|&i| i as usize).chain([old_count]) {
+                let kept = records.slice(start * size..end * size)
+                    .ok_or_else(|| ShimError::value("truncated vertex weights"))?;
+                for chunk in kept.chunks() {
+                    vertices.extend_from_slice(chunk);
+                }
+                start = end + 1;
+            }
+            vertices.extend_from_slice(&appended);
+            let count = vertices.len() / size;
+            let dvert = if count == 0 { 0 } else {
+                e.add_shared_data(mesh_old, layout.vert_sdna, count, vertices.into())?.old
+            };
+            set_deform_layer(e, mesh_old, dvert, &cleanup, Some(layer))
+        })
+    }
+
     pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {
         let (mesh, object) = self.mesh_and_object(h)?;
         Ok(group_names(mesh, object).0)
