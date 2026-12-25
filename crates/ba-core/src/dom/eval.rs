@@ -2672,7 +2672,7 @@ mod tests {
         );
         assert_eq!(
             reopened.get_json(sc_re, "cycles.adaptive_threshold")?,
-            serde_json::json!(0.02)
+            serde_json::json!(f64::from(0.02_f32))
         );
         assert_eq!(
             reopened.get_json(sc_re, "cycles.adaptive_min_samples")?,

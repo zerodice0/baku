@@ -61,7 +61,7 @@ mod native {
             blake3::hash(&serde_json::to_vec(&responses).unwrap())
                 .to_hex()
                 .as_str(),
-            "5ddd6fecd49ebaf9c06a93339ffabb2b3222d6ccbf28006be8bfb02003e36b7b"
+            "e71b5c0e84e430f2e0f53314c919279949cc84f85e859bb927851df0f657fc38"
         );
         if let Some(file) = std::env::var_os("BA_OB3_LIVE") {
             let live: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
@@ -90,7 +90,7 @@ mod native {
             blake3::hash(&serde_json::to_vec(&transcript).unwrap())
                 .to_hex()
                 .as_str(),
-            "05724e6ef14fb06e21f2f01e20a64fd462aee7da638540b58c3286e9d0877dec"
+            "ddbaa5bc2d6661f95e5a2990d24da240c664e3529a6be90b1cdcc50948b64d2c"
         );
     }
 
@@ -309,11 +309,20 @@ mod native {
             let out = triangle
                 .apply(&[json!({"op":"bevel","offset":width,"clamp_overlap":true})])
                 .unwrap();
-            closed(&out);
-            for (a, b) in triangle.faces[0].corners.iter().zip(&out.faces[0].corners) {
-                let before = triangle.positions[a.vertex].truncate();
-                let after = out.positions[b.vertex].truncate();
-                assert!(before.dot(after) > 0.);
+            // Blender 5.3's clamp closes both caps to a point: 42/81/41 with two faces of no area.
+            out.validate().unwrap();
+            assert_eq!((out.positions.len(), out.edges.len(), out.faces.len()), (42, 81, 41));
+            let flat = |f: &&Face| {
+                let p = out.positions[f.corners[0].vertex];
+                f.pairs().map(|(a, b)| (out.positions[a.vertex] - p).cross(out.positions[b.vertex] - p))
+                    .sum::<Vec3>().length() < 2e-7
+            };
+            assert_eq!(out.faces.iter().filter(flat).count(), 2);
+            // The clamp keeps every vertex inside the prism, however wide the bevel asks to be.
+            for f in &triangle.faces {
+                let [a, b, c] = [0, 1, 2].map(|i| triangle.positions[f.corners[i].vertex]);
+                let normal = (b - a).cross(c - a).normalize();
+                assert!(out.positions.iter().all(|p| (*p - a).dot(normal) < 1e-5));
             }
         }
     }

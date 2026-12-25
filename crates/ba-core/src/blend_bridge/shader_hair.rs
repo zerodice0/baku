@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_negative_radius_and_single_point_strand_loudly() {
+    fn rejects_negative_radius_and_leaves_single_point_strands_out() {
         let mut engine = NativeEngine::new().expect("engine");
         let cv = engine.create(Kind::Curves, "BadRadius").expect("cv");
         engine.curves_add(cv, &[2]).expect("add");
@@ -465,11 +465,23 @@ mod tests {
             .and_then(|()| engine.flush_deferred());
         assert!(err.is_err(), "negative strand radius must fail loudly");
 
-        let mut engine2 = NativeEngine::new().expect("engine2");
-        let cv2 = engine2.create(Kind::Curves, "OnePoint").expect("cv2");
-        let err2 = engine2
-            .curves_add(cv2, &[1])
-            .and_then(|()| engine2.flush_deferred());
-        assert!(err2.is_err(), "single-point strand must fail loudly");
+        // Blender keeps a strand of one point in the file and draws nothing for it.
+        let staged = |sizes: &[i32]| {
+            let mut engine = NativeEngine::new().expect("engine2");
+            let cv = engine.create(Kind::Curves, "OnePoint").expect("cv2");
+            engine.curves_add(cv, sizes).expect("add2");
+            let n = sizes.iter().map(|&s| s as usize).sum::<usize>();
+            let points: Vec<f32> = (0..n * 3).map(|i| i as f32).collect();
+            engine.curves_attribute_set_floats(cv, "position", "POINT", 3, &points).expect("pos2");
+            engine.flush_deferred().expect("flush");
+            let mut scene = Scene::default();
+            stage(engine.document(), &mut scene).expect("stage");
+            scene.assets.0.values().find(|b| b.starts_with(b"BAHAIR01")).map(|hair| {
+                let at = |o: usize| u32::from_le_bytes(hair[o..o + 4].try_into().unwrap());
+                (at(72), at(76))
+            })
+        };
+        assert_eq!(staged(&[1]), None);
+        assert_eq!(staged(&[1, 2]), Some((2, 1)));
     }
 }
