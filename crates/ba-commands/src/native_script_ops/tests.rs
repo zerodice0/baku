@@ -936,6 +936,95 @@ fn topology_local_face_edits_keep_the_render_graph_deferred_across_commands() {
 }
 
 #[test]
+fn topology_edits_of_a_layered_skinned_mesh_defer_and_match_eager_evaluation() {
+    let setup = r#"
+        for (const object of [...D.objects]) D.objects.remove(object);
+        const mesh = D.meshes.new("Grid"), object = D.objects.new("Grid", mesh);
+        const co = [], faces = [];
+        for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) co.push([x, y, 0]);
+        for (let y = 0; y < 3; y++) for (let x = 0; x < 3; x++) {
+            const a = y * 4 + x;
+            faces.push([a, a + 1, a + 5, a + 4]);
+        }
+        mesh.from_pydata(co, [], faces);
+        C.scene.collection.objects.link(object);
+        for (const name of ["UVMap", "Second"]) {
+            mesh.uv_layers.new({name});
+            const uv = new Float32Array(mesh.loops.length * 2);
+            for (let i = 0; i < uv.length; i++) uv[i] = (i % 17) / 32;
+            mesh.uv_layers[name].uv.foreach_set("vector", uv);
+        }
+        mesh.color_attributes.new({name: "Col", type: "FLOAT_COLOR", domain: "POINT"});
+        mesh.materials.append(D.materials.new("A"));
+        mesh.materials.append(D.materials.new("B"));
+        const material = new Int32Array(mesh.polygons.length);
+        for (let i = 0; i < material.length; i++) material[i] = i & 1;
+        mesh.polygons.foreach_set("material_index", material);
+        const group = object.vertex_groups.new({name: "All"});
+        group.add([...Array(mesh.vertices.length).keys()], 0.5, "REPLACE");
+        const armature = D.objects.new("Rig", D.armatures.new("Rig"));
+        C.collection.objects.link(armature);
+        C.view_layer.objects.active = armature;
+        bpy.ops.object.mode_set({mode: "EDIT"});
+        const bone = armature.data.edit_bones.new("All");
+        bone.head = [0, 0, 0]; bone.tail = [0, 0, 1];
+        bpy.ops.object.mode_set({mode: "OBJECT"});
+        armature.location = [0, 0, 0.25];
+        object.modifiers.new("Rig", "ARMATURE").object = armature;
+        C.view_layer.objects.active = object;
+        object.select_set(true);
+    "#;
+    let select = r#"
+        const object = D.objects.get("Grid"), m = object.data;
+        C.view_layer.objects.active = object;
+        C.scene.tool_settings.mesh_select_mode = [false, false, true];
+        for (const column of [m.vertices, m.edges, m.polygons])
+            column.foreach_set("select", new Uint8Array(column.length));
+        m.polygons[0].select = true;
+        bpy.ops.object.mode_set({mode: "EDIT"});
+    "#;
+    let operations = [
+        r#"bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}});"#,
+        r#"bpy.ops.mesh.inset({thickness:0.05,use_individual:true});"#,
+        r#"bpy.ops.mesh.separate({type:"SELECTED"});"#,
+        r#"bpy.ops.mesh.delete({type:"ONLY_FACE"});"#,
+    ];
+    let readback = r#"
+        const graph = C.evaluated_depsgraph_get();
+        return [...D.objects].filter(o => o.type === "MESH").map(o => {
+            const t = o.evaluated_get(graph).to_mesh();
+            const co = new Float32Array(t.vertices.length * 3), loops = new Int32Array(t.loops.length);
+            const uv = new Float32Array(t.loops.length * 2);
+            t.vertices.foreach_get("co", co);
+            t.loops.foreach_get("vertex_index", loops);
+            t.uv_layers.get("Second").data.foreach_get("uv", uv);
+            return [o.name, Array.from(new Uint8Array(co.buffer)), Array.from(loops), Array.from(new Uint8Array(uv.buffer))];
+        });
+    "#;
+    for operation in operations {
+        let run = |eager| {
+            let mut bench = Bench::new();
+            bench.result(setup);
+            bench.result(select);
+            bench.engine.flush_deferred_eval().unwrap();
+            bench.result(operation);
+            if eager {
+                bench.engine.flush_deferred_eval().unwrap();
+            } else {
+                assert!(bench.engine.has_deferred_eval(), "{operation}");
+            }
+            let mesh = bench.result(readback);
+            let path = bench.scratch.path().join("layered.glb");
+            let mut files = crate::native_assets_ops::files::DirectFiles;
+            let mut context = crate::native_assets_ops::NativeContext { engine: &mut bench.engine, files: &mut files };
+            crate::native_assets_ops::dispatch(&mut context, "export.glb", &json!({"path": path})).unwrap();
+            (mesh, std::fs::read(path).unwrap(), bench.engine.snapshot().root())
+        };
+        assert!(run(false) == run(true), "{operation}");
+    }
+}
+
+#[test]
 fn topology_from_pydata_on_a_new_linked_mesh_defers_graph_publication() {
     let mut bench = Bench::new();
     bench.engine.flush_deferred_eval().unwrap();

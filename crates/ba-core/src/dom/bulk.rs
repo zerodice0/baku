@@ -1680,6 +1680,10 @@ pub(super) fn validated_position_rows(mesh: Value<'_>, rows: std::ops::Range<usi
         }))
 }
 
+pub(super) fn all_positions_bounded(mesh: Value<'_>) -> bool {
+    position_payload(mesh).is_some_and(|column| validated_position_rows(mesh, 0..column.len() / 12))
+}
+
 type PositionBounds = ([f32; 3], [f32; 3]);
 
 /// Keep the most recently used position column, not an entire old document.

@@ -1739,7 +1739,7 @@ pub(crate) fn topology_dependencies(
     let driver_target = |ty| matches!(ty, "DriverVar" | "DriverTarget" | "FCurve");
     let mut users = blend.object_data_users(old);
     let direct = users.len();
-    for block in blend.pointer_blocks(old) {
+    for block in blend.id_referrers(old) {
         if block.owner == old || (block.meta.code == *b"OB\0\0" && users[..direct].contains(&block.owner))
             || (block.owner == mesh.ptr("key") && schema(block) == Some("Key"))
         {
@@ -1771,11 +1771,14 @@ pub(crate) fn topology_dependencies(
         {
             return false;
         }
-        let active = decoded.modifiers.iter().any(|modifier| eval::modifier_visible(blend, modifier));
+        // An armature only moves vertices; bounded inputs under an already
+        // validated pose stay finite, so it needs no cage of its own.
+        let active = decoded.modifiers.iter().any(|modifier| modifier.kind != "ARMATURE"
+            && eval::modifier_visible(blend, modifier));
         if !is_direct || !typed || active || mesh.ptr("key") != 0 || mesh.ptr("adt") != 0 || raw.ptr("adt") != 0 {
             cages.push(object);
         }
-        for block in blend.pointer_blocks(object) {
+        for block in blend.id_referrers(object) {
             if block.owner == object {
                 continue;
             }
@@ -1807,7 +1810,7 @@ pub(crate) fn topology_dependencies(
             if !seen_collections.insert(collection) {
                 continue;
             }
-            for block in blend.pointer_blocks(collection) {
+            for block in blend.id_referrers(collection) {
                 if block.owner == collection {
                     continue;
                 }

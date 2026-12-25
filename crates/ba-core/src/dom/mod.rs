@@ -517,6 +517,14 @@ impl MeshTopologyEdits {
     fn new(base: u64, plain_base: bool) -> Self {
         Self { base, plain_base, meshes: im::HashMap::new(), new_objects: im::HashSet::new() }
     }
+
+    /// A local rewrite keeps what was already required of the mesh.
+    fn note(&mut self, mesh: u64, proof: MeshTopologyProof) {
+        let old = self.meshes.entry(mesh).or_insert(proof);
+        if proof != MeshTopologyProof::Local {
+            *old = proof;
+        }
+    }
 }
 
 const LIFETIME_PAGE_SIZE: usize = 32;
@@ -1151,10 +1159,7 @@ impl Document {
             }
             if let Some(edits) = &mut self.mesh_topology {
                 if let Some((mesh, proof)) = finished.mesh_topology {
-                    let old = edits.meshes.entry(mesh).or_insert(proof);
-                    if proof != MeshTopologyProof::Local {
-                        *old = proof;
-                    }
+                    edits.note(mesh, proof);
                 }
                 if finished.topology_neutral {
                     edits.new_objects.extend(finished.ops.iter().filter_map(|op| match op {
@@ -2076,9 +2081,11 @@ impl NativeEngine {
             .unwrap_or(MeshTopologyProof::Inspect)
     }
 
+    /// Restore the proofs that later non-topology writes of the same operation
+    /// (weights, selection) dropped, adding what was proved about `mesh`.
     fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle, proof: MeshTopologyProof) {
         if let Some(mut basis) = basis {
-            basis.meshes.insert(mesh.old(), proof);
+            basis.note(mesh.old(), proof);
             self.doc.mesh_topology = Some(basis);
         }
     }
@@ -2100,9 +2107,12 @@ impl NativeEngine {
             let mut evaluate = Vec::new();
             for (&old, &proof) in &edits.meshes {
                 let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
+                // The basis revision validated the retained rows; positions
+                // only need to stay in the range lowering never rechecks.
                 let typed = matches!(proof, MeshTopologyProof::Typed)
                     || (proof == MeshTopologyProof::Local && (edits.plain_base
-                        || basis.as_ref().is_some_and(|b| b.bounded_positions(old))));
+                        || basis.as_ref().is_some_and(|b| b.bounded_positions(old))
+                        || bulk::all_positions_bounded(mesh)));
                 if edits.plain_base && typed && mesh.ptr("key") == 0 {
                     continue;
                 }

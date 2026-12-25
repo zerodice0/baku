@@ -217,6 +217,77 @@ impl Blend<'_> {
             })
     }
 
+    /// `pointer_blocks` for an ID address, in no particular order. Without an
+    /// index this scans the live records once, which is far cheaper than
+    /// materializing and indexing a heavily edited file for a few questions.
+    pub fn id_referrers(&self, target: u64) -> Vec<PointerBlock> {
+        if self.references.get().is_some() {
+            return self.pointer_blocks(target).collect();
+        }
+        let dna = self.dna();
+        let size = self.header.pointer_size;
+        // Indexed by SDNA: files with vertex groups have a record per vertex.
+        let mut fields: Vec<Option<Vec<usize>>> = Vec::new();
+        let mut found = Vec::new();
+        let mut scan = |block: &Block, owner: u64| {
+            if block.sdna == 0 {
+                return;
+            }
+            if block.sdna >= fields.len() {
+                fields.resize(block.sdna + 1, None);
+            }
+            let offsets = fields[block.sdna].get_or_insert_with(|| {
+                let mut offsets = Vec::new();
+                // Weight rows only point at their own DATA, never at an ID.
+                if dna.structure(block.sdna).is_none_or(|s| s.name != "MDeformVert") {
+                    collect_offsets(dna, size, block.sdna, 0, 0, &mut offsets);
+                }
+                offsets
+            });
+            if offsets.is_empty() {
+                return;
+            }
+            let record = dna.structure(block.sdna).expect("indexed SDNA").size;
+            let payload = self.payload_by_raw_start(block.start, block.len);
+            let points = payload.chunks_exact(record).take(block.count).any(|item| offsets.iter().any(|&at| {
+                let raw = &item[at..at + size];
+                target == if size == 4 {
+                    u64::from(self.header.endian.u32(raw.try_into().unwrap()))
+                } else {
+                    self.header.endian.u64(raw.try_into().unwrap())
+                }
+            }));
+            if points {
+                found.push(PointerBlock { owner, meta: block.into(), start: block.start });
+            }
+        };
+        let overlay = self.overlay.as_deref();
+        let mut owner = 0;
+        let mut owner_deleted = false;
+        for block in &self.layout.blocks {
+            if block.code != *b"DATA" {
+                owner = block.old;
+                owner_deleted = overlay.is_some_and(|ov| ov.deleted_ids.contains(&owner));
+            }
+            if owner_deleted || (block.code == *b"DATA"
+                && overlay.is_some_and(|ov| ov.deleted_data.contains(&(owner, block.old))))
+            {
+                continue;
+            }
+            scan(block, owner);
+        }
+        if let Some(ov) = overlay {
+            for entry in ov.added.iter().flatten() {
+                if entry.block.code != *b"DATA" {
+                    scan(&entry.block, entry.block.old);
+                } else if !ov.deleted_ids.contains(&entry.owner_old) {
+                    scan(&entry.block, entry.owner_old);
+                }
+            }
+        }
+        found
+    }
+
     /// Read the exact indexed block, including DATA with a reused or zero address.
     pub fn pointer_block_payload(&self, block: PointerBlock) -> &[u8] {
         self.payload_by_raw_start(block.start, block.meta.len)

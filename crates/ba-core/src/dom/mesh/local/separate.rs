@@ -282,6 +282,7 @@ impl NativeEngine {
         let (plan, state) = retained.plan(self, source)?;
         self.transaction(move |e| {
             let basis = e.topology_rewrite_basis();
+            let source_proof = plan.topology_proof;
             let copy = e.object_copy_linked(object)?;
             let data = e.copy_id_without(target, &weight_blocks)?;
             e.set_i32(copy, "mode", 0)?;
@@ -296,9 +297,11 @@ impl NativeEngine {
             if let Some(weights) = &weights { e.set_copied_mesh_weights(data, weights)?; }
             e.mesh_write_history(data, &EditSelection::default())?;
             e.finish_topology_rewrite(basis, data, proof);
+            let basis = e.topology_rewrite_basis();
             e.apply_plan(plan)?;
             if !dropped_verts.is_empty() { e.splice_mesh_weights(target, &dropped_verts, &[])?; }
             e.mesh_write_history(target, &state)?;
+            if let Some(proof) = source_proof { e.finish_topology_rewrite(basis, target, proof); }
             Ok(true)
         })
     }
