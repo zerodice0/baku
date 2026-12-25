@@ -12,6 +12,7 @@ mod split;
 pub mod usd;
 
 use crate::{Blend, Dna, Error, Result, Value};
+use rayon::{iter::ParallelIterator, slice::ParallelSlice};
 
 const DT_BOOL: i16 = 0;
 const DT_INT16_2D: i16 = 2;
@@ -1457,10 +1458,49 @@ fn visit_storage_attrs<'a>(mesh: Value<'a>, mut visit: impl FnMut(RawAttr<'a>) -
     Ok(true)
 }
 
+/// The conditions `extract_weights` reports, checked without copying weights.
+fn plain_weights_valid(blend: &Blend<'_>, mesh: Value<'_>, verts: usize) -> Result<bool> {
+    let Some(bytes) = find_deform_verts(blend, mesh)? else {
+        return Ok(true);
+    };
+    const STRIDE: usize = POINTER_SIZE + 8;
+    let Some(records) = verts.checked_mul(STRIDE).and_then(|need| bytes.get(..need)) else {
+        return Ok(false);
+    };
+    // Weight blocks are normally stored in vertex order, so walk them alongside
+    // the records and look up only the ones which are elsewhere.
+    let weight_sdna = blend.dna().find("MDeformWeight");
+    let mut stored = blend.owned_data(mesh.old())
+        .filter(|(block, _)| Some(block.sdna) == weight_sdna)
+        .map(|(block, payload)| (block.old, payload.len()))
+        .peekable();
+    for record in records.chunks_exact(STRIDE) {
+        let pointer = u64_at(record, 0)?;
+        let total = i32_at(record, POINTER_SIZE)?;
+        if total == 0 {
+            continue;
+        }
+        let Ok(total) = usize::try_from(total) else {
+            return Ok(false);
+        };
+        let len = stored.next_if(|&(old, _)| old == pointer).map(|(_, len)| len)
+            .or_else(|| mesh.local_payload(pointer).map(<[u8]>::len));
+        if pointer == 0 || len.is_none_or(|len| total > len / 8) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every word of a column passes, checked across threads.
+fn all_words(bytes: &[u8], valid: impl Fn(u32) -> bool + Sync) -> bool {
+    bytes.par_chunks(1 << 18).all(|chunk| {
+        chunk.as_chunks::<4>().0.iter().all(|&word| valid(u32::from_le_bytes(word)))
+    })
+}
+
 fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> {
-    if mesh.ptr("key") != 0 || mesh.ptr("vertex_group_names.first") != 0
-        || mesh.int("totcol") != 0 || find_deform_verts(blend, mesh)?.is_some()
-    {
+    if mesh.ptr("key") != 0 {
         return Ok(false);
     }
     let (Some(verts), Some(edges), Some(faces), Some(corners)) = (
@@ -1471,6 +1511,7 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
     ) else { return Ok(false) };
     if verts > i32::MAX as usize || faces > corners / 3
         || corners - 2 * faces > i32::MAX as usize / 3
+        || !plain_weights_valid(blend, mesh, verts)?
     {
         return Ok(false);
     }
@@ -1500,19 +1541,21 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
             (".select_edge" | ".hide_edge" | ".uv_seam", 1, DT_BOOL) => return attr.len(Some(edges)).is_ok(),
             (".select_poly" | ".hide_poly" | ".uv_select_face", 2, DT_BOOL) => return attr.len(Some(faces)).is_ok(),
             (".uv_select_vert" | ".uv_select_edge", 3, DT_BOOL) => return attr.len(Some(corners)).is_ok(),
+            (_, domain @ 0..=3, DT_COLOR_BYTE | DT_COLOR_FLOAT) => {
+                return attr.len(Some([verts, edges, faces, corners][domain as usize])).is_ok();
+            }
             _ => return false,
         };
         if (flag != UV && found & flag != 0) || attr.len(Some(rows)).is_err() {
             return false;
         }
         found |= flag;
-        let words = || attr.bytes[..attr.count * attr.stride].as_chunks::<4>().0.iter()
-            .copied().map(u32::from_le_bytes);
+        let words = || &attr.bytes[..attr.count * attr.stride];
         match flag {
-            POSITION => words().map(f32::from_bits).all(safe_local_position),
+            POSITION => all_words(words(), |word| safe_local_position(f32::from_bits(word))),
             EDGE_VERTS | CORNER_VERT | CORNER_EDGE => {
                 let bound = if flag == CORNER_EDGE { edges } else { verts };
-                words().all(|index| (index as usize) < bound)
+                all_words(words(), |index| (index as usize) < bound)
             }
             SHARP_FACE => {
                 let data = &attr.bytes[..attr.count];
@@ -1523,7 +1566,7 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
                 sharp_edges = attr.bytes[..attr.count].iter().any(|&value| value != 0);
                 true
             }
-            UV => words().map(f32::from_bits).all(f32::is_finite),
+            UV => all_words(words(), |word| f32::from_bits(word).is_finite()),
             _ => true,
         }
     })? {
