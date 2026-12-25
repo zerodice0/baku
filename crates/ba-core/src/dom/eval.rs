@@ -1883,7 +1883,7 @@ mod tests {
     #[test]
     fn material_edits_keep_geometry_node_material_assignment() -> Result<()> {
         let (mut engine, cube, mesh, material, tree) = material_edit_scene()?;
-        engine.defer_evaluation(|engine| {
+        let selection = engine.defer_evaluation(|engine| {
             engine.clear_materials(mesh)?;
             let group = engine.create_node_group("Assign from geometry", "GeometryNodeTree")?;
             let (id, ..) = engine.tree_interface_new_socket(group, "Geometry", "OUTPUT", "NodeSocketGeometry", "")?;
@@ -1901,7 +1901,8 @@ mod tests {
             let value = engine.value(socket)?.ptr("default_value");
             engine.edit(|edit| edit.ptr(Key::data(group.old(), value), "value", material.old()))?;
             let modifier = engine.create_modifier(cube, "NODES", "Assign")?;
-            engine.set_ptr(modifier, "node_group", Some(group))
+            engine.set_ptr(modifier, "node_group", Some(group))?;
+            engine.find_socket(set, "Selection")
         })?;
         let (_, material_id, before) = material_snapshot(&engine, "Surface")?;
         let assigned = engine.evaluated_mesh_named("Cube")?;
@@ -1918,6 +1919,11 @@ mod tests {
         assert_eq!(engine.doc.lower_document(true)?.graph.root(), snapshot.root());
         assert_eq!(counts.material_patches, 0);
         assert!(counts.full_lowers > 0);
+
+        engine.defer_evaluation(|engine| engine.set_bool(selection, "default_value", false))?;
+        let unselected = engine.evaluated_mesh_named("Cube")?;
+        assert!(!unselected.tri_material.is_empty());
+        assert!(unselected.tri_material.iter().all(|&slot| unselected.slots[slot as usize] != material_id));
         Ok(())
     }
 
@@ -1962,9 +1968,15 @@ mod tests {
 
     #[test]
     fn keyframe_insert_at_same_pose_reuses_mesh_streams() -> Result<()> {
-        let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        let (mut engine, cube, _, _, tree) = material_edit_scene()?;
         engine.create_modifier(cube, "SUBSURF", "Sub")?;
         assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
+        let shader = engine.find_node(tree, "Principled BSDF")?;
+        let roughness = engine.find_socket(shader, "Roughness")?;
+        let (_, patch) = count_eval(|| {
+            engine.defer_evaluation(|engine| engine.set_socket_float(roughness, 0.25))
+        })?;
+        assert_eq!(patch.material_patches, 1);
         let before = engine.snapshot();
         let checkpoint = engine.checkpoint();
         let (_, counts) = count_eval(|| {

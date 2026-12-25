@@ -908,6 +908,7 @@ impl EvalCache {
         };
         let mut warnings = Vec::new();
         let mut materials = Vec::with_capacity(owners.len());
+        let mut fingerprint_updates = Vec::with_capacity(owners.len());
         let mut unalias = HashSet::new();
         for &owner in owners {
             let id = key(last.namespace, b"MA", owner);
@@ -938,6 +939,12 @@ impl EvalCache {
             if &graph != old {
                 materials.push((id, graph));
             }
+            if let Some(previous) = last.material_fingerprints.get(&id) {
+                fingerprint_updates.push((id, MaterialFingerprint {
+                    authored: material_fingerprint(blend, owner),
+                    geometry: previous.geometry,
+                }));
+            }
             if !last.canonical_materials.is_empty() && !blend.is_default_material(owner) {
                 unalias.insert(id);
             }
@@ -955,6 +962,7 @@ impl EvalCache {
             })?)
         };
         last.base_scene.materials.extend(materials);
+        last.material_fingerprints.extend(fingerprint_updates);
         // The old graph may have shared the canonical default shader. An
         // edited ID cannot be emitted through that alias on a later rebuild.
         if !unalias.is_empty() {
@@ -1115,6 +1123,7 @@ struct CachedLower {
     has_time_mods: bool,
     external_cache_inputs: ExternalCacheInputs,
     meshes: HashMap<Id, CachedMesh>,
+    material_fingerprints: HashMap<Id, MaterialFingerprint>,
     /// Preserve these sidecars whenever their evaluated mesh binding is reused.
     evaluated_volumes: HashMap<Id,surface::volume_grid::CachedVolumes>,
     evaluated_hair: HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
@@ -1153,6 +1162,7 @@ impl CachedLower {
             has_time_mods,
             external_cache_inputs,
             mesh_meta,
+            material_fingerprints,
             evaluated_volumes,
             evaluated_hair,
             mesh_warnings,
@@ -1198,6 +1208,7 @@ impl CachedLower {
             has_time_mods,
             external_cache_inputs,
             meshes,
+            material_fingerprints,
             evaluated_volumes,
             evaluated_hair,
             polygons: Arc::new(polygons),
@@ -1245,6 +1256,7 @@ impl CachedLower {
 
 struct CachedReuse<'a> {
     meshes: &'a HashMap<Id, CachedMesh>,
+    material_fingerprints: &'a HashMap<Id, MaterialFingerprint>,
     /// Restore the volume sidecar together with its reused mesh binding.
     evaluated_volumes: &'a HashMap<Id,surface::volume_grid::CachedVolumes>,
     evaluated_hair: &'a HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
@@ -1262,6 +1274,7 @@ struct LoweredScene {
     has_time_mods: bool,
     external_cache_inputs: ExternalCacheInputs,
     mesh_meta: HashMap<Id, (u64, bool)>,
+    material_fingerprints: HashMap<Id, MaterialFingerprint>,
     evaluated_volumes: HashMap<Id,surface::volume_grid::CachedVolumes>,
     evaluated_hair: HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
     mesh_warnings: HashMap<Id, Vec<String>>,
@@ -1750,15 +1763,32 @@ fn hash_id_and_owned_data(
     }
 }
 
-fn material_fingerprints(blend: &Blend<'_>, namespace: Id) -> HashMap<Id, [u8; 32]> {
-    let mut out = HashMap::new();
-    for material in blend.ids("MA") {
-        let mut hasher = blake3::Hasher::new();
-        let mut seen = HashSet::new();
-        hash_id_and_owned_data(&mut hasher, blend, material.old(), &mut seen);
-        out.insert(key(namespace, b"MA", material.old()), *hasher.finalize().as_bytes());
-    }
-    out
+struct MaterialFingerprint {
+    authored: [u8; 32],
+    // A certified surface-only edit keeps the mesh inputs unchanged. Keep
+    // that geometry stamp only while the authored dependency digest matches.
+    geometry: [u8; 32],
+}
+
+fn material_fingerprint(blend: &Blend<'_>, old: u64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hash_id_and_owned_data(&mut hasher, blend, old, &mut HashSet::new());
+    *hasher.finalize().as_bytes()
+}
+
+fn material_fingerprints(
+    blend: &Blend<'_>,
+    namespace: Id,
+    previous: Option<&HashMap<Id, MaterialFingerprint>>,
+) -> HashMap<Id, MaterialFingerprint> {
+    blend.ids("MA").map(|material| {
+        let id = key(namespace, b"MA", material.old());
+        let authored = material_fingerprint(blend, material.old());
+        let geometry = previous.and_then(|p| p.get(&id))
+            .filter(|stamp| stamp.authored == authored)
+            .map_or(authored, |stamp| stamp.geometry);
+        (id, MaterialFingerprint { authored, geometry })
+    }).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1787,7 +1817,7 @@ fn mesh_input_hash(
     worlds: &HashMap<u64, Mat4>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     poses: &HashMap<u64, rigs::Pose>,
-    material_fps: &HashMap<Id, [u8; 32]>,
+    material_fps: &HashMap<Id, MaterialFingerprint>,
 ) -> (u64, bool) {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&id);
@@ -1801,7 +1831,7 @@ fn mesh_input_hash(
     for slot in slots {
         hasher.update(slot);
         if let Some(fp) = material_fps.get(slot) {
-            hasher.update(fp);
+            hasher.update(&fp.geometry);
         } else {
             hasher.update(&[0u8; 32]);
         }
@@ -2952,7 +2982,7 @@ fn lower_impl(
     let mut preview_topology = PreviewTopology::default();
     let mut cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)> = Vec::new();
     let material_fps = if collect_cache || reuse.is_some() {
-        material_fingerprints(blend, namespace)
+        material_fingerprints(blend, namespace, reuse.map(|cache| cache.material_fingerprints))
     } else {
         HashMap::new()
     };
@@ -3534,6 +3564,7 @@ fn lower_impl(
         has_time_mods,
         external_cache_inputs: external_cache_inputs.finish(),
         mesh_meta,
+        material_fingerprints: material_fps,
         evaluated_volumes,
         evaluated_hair,
         mesh_warnings,
@@ -3658,6 +3689,7 @@ fn lower_cached_snapshot(
             {
                 let reuse = CachedReuse {
                     meshes: &last.meshes,
+                    material_fingerprints: &last.material_fingerprints,
                     evaluated_volumes: &last.evaluated_volumes,
                     evaluated_hair: &last.evaluated_hair,
                     polygons: &last.polygons,
@@ -3800,6 +3832,7 @@ fn lower_cached_snapshot(
         let seed = std::mem::take(&mut cached.base_scene);
         let reuse = CachedReuse {
             meshes: &cached.meshes,
+            material_fingerprints: &cached.material_fingerprints,
             evaluated_volumes: &cached.evaluated_volumes,
             evaluated_hair: &cached.evaluated_hair,
             polygons: &cached.polygons,
@@ -3840,6 +3873,7 @@ fn lower_cached_snapshot(
         std::mem::take(&mut lowered.scene.meshes), &lowered.shared_meshes,
         &lowered.mesh_meta, std::mem::take(&mut lowered.mesh_warnings),
     );
+    cached.material_fingerprints = lowered.material_fingerprints;
     cached.evaluated_volumes = lowered.evaluated_volumes;
     cached.evaluated_hair = lowered.evaluated_hair;
     cached.base_scene = lowered.scene;
