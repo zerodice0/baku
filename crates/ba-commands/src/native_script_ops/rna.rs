@@ -1804,12 +1804,20 @@ fn color_ramp_set(args: Vec<HostValue>) -> Host {
     })
 }
 
+fn embedded_curve_field(args: &[HostValue], index: usize) -> Result<Option<&'static str>, ShimError> {
+    match optional_text(args, index).as_deref() {
+        None => Ok(None),
+        Some("render.motion_blur_shutter_curve") => Ok(Some("r.mblur_shutter_curve")),
+        Some(path) => Err(ShimError::missing(path)),
+    }
+}
+
 /// Read a `CurveMapping` node's curves as JSON string.
 fn curve_mapping_get(args: Vec<HostValue>) -> Host {
     step("CurveMapping", |run| {
         let node = run.refs.record(number(&args, 0)?)?;
-        let field = optional_text(&args, 1);
-        let (use_clip, extend, clip, curves) = run.engine.read_curve_mapping_at(node, field.as_deref())?;
+        let field = embedded_curve_field(&args, 1)?;
+        let (use_clip, extend, clip, curves) = run.engine.read_curve_mapping_at(node, field)?;
         let out = serde_json::json!({
             "use_clip": use_clip,
             "extend": extend,
@@ -1875,8 +1883,8 @@ fn curve_mapping_set(args: Vec<HostValue>) -> Host {
             }
         }
         run.touched = true;
-        let field = optional_text(&args, 2);
-        run.engine.write_curve_mapping_at(node, field.as_deref(), use_clip, extend, &curves)?;
+        let field = embedded_curve_field(&args, 2)?;
+        run.engine.write_curve_mapping_at(node, field, use_clip, extend, &curves)?;
         Ok(HostValue::Undefined)
     })
 }

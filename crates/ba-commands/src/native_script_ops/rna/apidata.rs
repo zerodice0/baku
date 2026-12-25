@@ -807,9 +807,9 @@ fn call(args: Vec<HostValue>) -> Host {
             }
             "curve_mapping_property" => {
                 let property = text(&args, 2)?;
-                let field = optional_text(&args, 3);
+                let field = embedded_curve_field(&args, 3)?;
                 let set = args.get(4).map(to_json).transpose()?;
-                let value = run.engine.curve_mapping_property(h, field.as_deref(), &property, set.as_ref())?;
+                let value = run.engine.curve_mapping_property(h, field, &property, set.as_ref())?;
                 run.touched |= set.is_some();
                 HostValue::from_json(&value)
             }

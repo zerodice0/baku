@@ -209,6 +209,8 @@ fn missing_operator(op: &str, name: &str) -> CommandError {
     };
     let message = if op.starts_with("fluid.") {
         format!("{name} is not available: Baku does not support Blender's Mantaflow solver")
+    } else if matches!(op, "script.execute_preset" | "wm.context_set_value") {
+        format!("{name} is not available: this operator requires Blender's Python runtime, which Baku does not load")
     } else {
         format!("{name} is not available: Baku does not support this Blender operator")
     };
