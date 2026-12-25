@@ -1169,7 +1169,17 @@ pub fn incident_vertex_normal(
     positions: &[[f32; 3]], corners: &[i32], offsets: &[i32],
     vertex: usize, faces: &[u32],
 ) -> Result<[f32; 3]> {
-    let p = positions[vertex];
+    incident_vertex_normal_with(
+        |v| position_at(positions, v), corners, offsets, vertex, faces,
+    )
+}
+
+/// Compute a normal without decoding unrelated position rows.
+pub fn incident_vertex_normal_with(
+    position: impl Fn(i32) -> Result<[f32; 3]>, corners: &[i32], offsets: &[i32],
+    vertex: usize, faces: &[u32],
+) -> Result<[f32; 3]> {
+    let p = position(vertex as i32)?;
     if faces.is_empty() {
         return Ok(normalize(p));
     }
@@ -1179,10 +1189,10 @@ pub fn incident_vertex_normal(
         let verts = &corners[offsets[face] as usize..offsets[face + 1] as usize];
         let i = verts.iter().position(|&v| v as usize == vertex)
             .ok_or(Error::Invalid("missing incident vertex"))?;
-        let prev = position_at(positions, verts[(i + verts.len() - 1) % verts.len()])?;
-        let next = position_at(positions, verts[(i + 1) % verts.len()])?;
+        let prev = position(verts[(i + verts.len() - 1) % verts.len()])?;
+        let next = position(verts[(i + 1) % verts.len()])?;
         let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
-        for (dst, value) in sum.iter_mut().zip(face_normal(positions, verts)?) {
+        for (dst, value) in sum.iter_mut().zip(face_normal_with(&position, verts)?) {
             *dst += value * angle;
         }
     }
@@ -1190,10 +1200,14 @@ pub fn incident_vertex_normal(
 }
 
 pub fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {
+    face_normal_with(|v| position_at(positions, v), verts)
+}
+
+fn face_normal_with(position: impl Fn(i32) -> Result<[f32; 3]>, verts: &[i32]) -> Result<[f32; 3]> {
     let mut n = [0.; 3];
-    let mut a = position_at(positions, verts[verts.len() - 1])?;
+    let mut a = position(verts[verts.len() - 1])?;
     for &v in verts {
-        let b = position_at(positions, v)?;
+        let b = position(v)?;
         n[0] += (a[1] - b[1]) * (a[2] + b[2]);
         n[1] += (a[2] - b[2]) * (a[0] + b[0]);
         n[2] += (a[0] - b[0]) * (a[1] + b[1]);

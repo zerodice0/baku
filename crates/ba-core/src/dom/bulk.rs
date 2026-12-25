@@ -1663,6 +1663,234 @@ struct AttrTarget {
     kind: Option<MeshEditKind>,
 }
 
+fn position_payload(mesh: Value<'_>) -> Option<BlockPayload> {
+    let plan = resolve_write_target(mesh, "vertices", "co").ok()?;
+    let Location::Existing { old, offset, stride: 12, .. } = plan.location else { return None };
+    if plan.single || plan.endian != Endian::Little || plan.encoding != Encoding::F32 {
+        return None;
+    }
+    let end = offset.checked_add(plan.count.checked_mul(12)?)?;
+    mesh.file().shared_local_payload(mesh.old(), old)?.slice(offset..end)
+}
+
+pub(super) fn validated_position_rows(mesh: Value<'_>, rows: std::ops::Range<usize>) -> bool {
+    position_payload(mesh).and_then(|column| column.slice(rows.start.checked_mul(12)?..rows.end.checked_mul(12)?))
+        .is_some_and(|column| column.chunks().all(|chunk| {
+            let (words, trailing) = chunk.as_chunks::<4>();
+            trailing.is_empty() && words.iter().all(|&word| {
+                crate::blend_bridge::safe_local_position(f32::from_le_bytes(word))
+            })
+        }))
+}
+
+type PositionBounds = ([f32; 3], [f32; 3]);
+
+/// Keep the most recently used position column, not an entire old document.
+#[derive(Default)]
+pub(super) struct PositionBoundsCache {
+    previous: Option<(BlockPayload, Vec<PositionBounds>)>,
+    last: Option<(u64, u64, PositionBounds)>,
+}
+
+impl PositionBoundsCache {
+    pub(super) fn bounds(&mut self, mesh: Value<'_>) -> Result<PositionBounds> {
+        let owner = mesh.old();
+        let revision = mesh.file().id_revision(owner);
+        if let Some((cached_owner, cached_revision, bounds)) = self.last
+            && cached_owner == owner && revision == Some(cached_revision)
+        {
+            return Ok(bounds);
+        }
+        let bounds = match self.raw_bounds(mesh) {
+            Some(bounds) => bounds,
+            None => mesh.file().mesh_position_bounds(owner)?,
+        };
+        self.last = revision.map(|revision| (owner, revision, bounds));
+        Ok(bounds)
+    }
+
+    fn raw_bounds(&mut self, mesh: Value<'_>) -> Option<PositionBounds> {
+        const GROUP: usize = 12 * 341;
+        const EMPTY: PositionBounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        let payload = position_payload(mesh)?;
+        if payload.is_empty() {
+            return Some(([0.; 3], [0.; 3]));
+        }
+        let mut prior = self.previous.take().filter(|(old, _)| old.len() == payload.len());
+        let mut groups = prior.as_mut().map(|(_, groups)| std::mem::take(groups))
+            .unwrap_or_else(|| vec![EMPTY; payload.len().div_ceil(GROUP)]);
+        let mut total = EMPTY;
+        let mut bytes = [0; GROUP];
+        for (i, group) in groups.iter_mut().enumerate() {
+            let start = i * GROUP;
+            let end = (start + GROUP).min(payload.len());
+            let current = payload.slice(start..end)?;
+            let same = prior.as_ref().and_then(|(old, _)| old.slice(start..end)).is_some_and(|old| {
+                let mut old = old.chunks();
+                current.chunks().all(|current| old.next().is_some_and(|old| std::ptr::eq(old, current)))
+                    && old.next().is_none()
+            });
+            if !same {
+                let raw = &mut bytes[..end - start];
+                current.read_at(0, raw)?;
+                *group = EMPTY;
+                for point in raw.as_chunks::<12>().0 {
+                    for (axis, &word) in point.as_chunks::<4>().0.iter().enumerate() {
+                        let value = f32::from_le_bytes(word);
+                        group.0[axis] = group.0[axis].min(value);
+                        group.1[axis] = group.1[axis].max(value);
+                    }
+                }
+            }
+            for axis in 0..3 {
+                total.0[axis] = total.0[axis].min(group.0[axis]);
+                total.1[axis] = total.1[axis].max(group.1[axis]);
+            }
+        }
+        self.previous = Some((payload, groups));
+        Some(total)
+    }
+}
+
+/// Fixed-width columns of a validated, undeformed mesh. The column views
+/// retain the authored DATA allocation, including any copy-on-write pages.
+pub struct AuthoredMeshColumns {
+    lengths: [usize; 4],
+    columns: [Option<BlockPayload>; 5],
+    uvs: Vec<(String, BlockPayload)>,
+    geometric_normals: bool,
+    normal_topology: Option<std::sync::Arc<crate::blend_bridge::PreviewPolygons>>,
+}
+
+impl AuthoredMeshColumns {
+    pub(super) fn new(mesh: Value<'_>) -> Option<Self> {
+        let counts = mesh_counts(mesh).ok()?;
+        let attrs = collect_attrs(mesh, &counts).ok()?;
+        let endian = mesh.header().endian;
+        if endian != Endian::Little { return None; }
+        let payload = |attr: &AttrInfo, count, width| {
+            let plan = existing_attr_plan(attr, Some(count), endian, false).ok()?;
+            let Location::Existing { old, offset, stride, .. } = plan.location else {
+                return None;
+            };
+            if plan.single || stride != width { return None; }
+            let end = stride.checked_mul(count)?.checked_add(offset)?;
+            mesh.file().shared_local_payload(mesh.old(), old)?.slice(offset..end)
+        };
+        let column = |name, domain, ty, count, width| {
+            if count == 0 { return Some(None); }
+            let attr = find_attr(&attrs, name, Some(domain), Some(ty))?;
+            payload(&attr, count, width).map(Some)
+        };
+        let offsets_count = if counts.faces == 0 { 0 } else { counts.faces.checked_add(1)? };
+        let offsets = if offsets_count == 0 {
+            None
+        } else {
+            let old = match mesh.ptr("poly_offset_indices") {
+                0 => mesh.ptr("face_offset_indices"),
+                old => old,
+            };
+            Some(mesh.file().shared_local_payload(mesh.old(), old)?
+                .slice(0..offsets_count.checked_mul(4)?)?)
+        };
+        let columns = [
+            column("position", DOMAIN_POINT, DT_FLOAT3, counts.verts, 12)?,
+            column(".edge_verts", DOMAIN_EDGE, DT_INT32_2D, counts.edges, 8)?,
+            offsets,
+            column(".corner_vert", DOMAIN_CORNER, DT_INT32, counts.corners, 4)?,
+            column(".corner_edge", DOMAIN_CORNER, DT_INT32, counts.corners, 4)?,
+        ];
+        let mut uvs = Vec::new();
+        for attr in attrs.iter().filter(|a| a.domain == DOMAIN_CORNER && a.data_type == DT_FLOAT2) {
+            let bytes = payload(attr, counts.corners, 8)?;
+            if uvs.iter().any(|(name, _)| *name == attr.name) {
+                return None;
+            }
+            uvs.push((attr.name.clone(), bytes));
+        }
+        Some(Self {
+            lengths: [counts.verts, counts.edges, offsets_count, counts.corners],
+            columns, uvs, geometric_normals: attrs.iter().all(|attr| attr.name != "custom_normal"),
+            normal_topology: None,
+        })
+    }
+
+    pub(super) fn with_normal_topology(
+        mut self, topology: impl FnOnce() -> Option<std::sync::Arc<crate::blend_bridge::PreviewPolygons>>,
+    ) -> Self {
+        if self.geometric_normals {
+            self.normal_topology = topology().filter(|topology| topology.view().vertex_count == self.lengths[0]);
+        }
+        self
+    }
+
+    fn position(&self, index: i32) -> ba_blend::Result<[f32; 3]> {
+        let invalid = || ba_blend::Error::Invalid("invalid vertex position");
+        let start = usize::try_from(index).ok().and_then(|index| index.checked_mul(12)).ok_or_else(invalid)?;
+        let mut bytes = [0; 12];
+        self.columns[0].as_ref().and_then(|column| column.read_at(start, &mut bytes)).ok_or_else(invalid)?;
+        Ok(std::array::from_fn(|i| f32::from_le_bytes(bytes.as_chunks::<4>().0[i])))
+    }
+
+    fn read_normals(&self, (start, count): (usize, usize)) -> Option<Vec<u8>> {
+        let len = self.lengths[0] * 3;
+        let end = start.saturating_add(count).min(len);
+        if end <= start { return Some(Vec::new()); }
+        let topology = self.normal_topology.as_ref();
+        let mut bytes = Vec::with_capacity((end - start) * 4);
+        for vertex in start / 3..end.div_ceil(3) {
+            let normal = if let Some(topology) = topology {
+                topology.vertex_normal(vertex, |index| self.position(index))?
+            } else if self.lengths[2] == 0 && self.geometric_normals {
+                ba_blend::mesh::incident_vertex_normal_with(
+                    |index| self.position(index), &[], &[], vertex, &[],
+                ).ok()?
+            } else {
+                return None;
+            };
+            let begin = start.saturating_sub(vertex * 3);
+            let finish = (end - vertex * 3).min(3);
+            for value in &normal[begin..finish] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        Some(bytes)
+    }
+
+    pub fn lengths(&self) -> [usize; 4] { self.lengths }
+
+    pub fn uv_names(&self) -> impl Iterator<Item = &str> { self.uvs.iter().map(|(name, _)| name.as_str()) }
+
+    /// Transfer the requested span as little-endian 32-bit words, without
+    /// decoding or flattening other pages.
+    pub fn read_words(&self, key: &str, range: Option<(usize, usize)>) -> Option<Vec<u8>> {
+        let index = match key {
+            "normals" => return self.read_normals(range.filter(|&(_, count)| count <= 192)?),
+            "positions" | "restPosition" => Some(0),
+            "edges" => Some(1),
+            "offsets" => Some(2),
+            "corners" => Some(3),
+            "cornerEdges" => Some(4),
+            _ => None,
+        };
+        let data = if let Some(index) = index {
+            let Some(data) = self.columns[index].as_ref() else { return Some(Vec::new()); };
+            data
+        } else {
+            let name = key.strip_prefix("attribute:")?;
+            &self.uvs.iter().find(|(uv, _)| uv == name)?.1
+        };
+        let count = data.len() / 4;
+        let (start, end) = range.map_or((0, count), |(start, len)| {
+            (start.min(count), start.saturating_add(len).min(count))
+        });
+        let span = data.slice(start * 4..end * 4)?;
+        let mut bytes = Vec::with_capacity(span.len());
+        for chunk in span.chunks() { bytes.extend_from_slice(chunk); }
+        Some(bytes)
+    }
+}
+
 fn mesh_row_kind(name: &str, domain: i64, data_type: i64) -> Option<MeshEditKind> {
     Some(match (name, domain, data_type) {
         (".edge_verts" | ".corner_vert" | ".corner_edge", _, _) => return None,

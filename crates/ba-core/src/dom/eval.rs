@@ -225,7 +225,40 @@ impl PolygonRead {
     }
 }
 
+fn undeformed_mesh(value: ba_blend::Value<'_>, mesh: ba_blend::Value<'_>) -> bool {
+    mesh.ptr("key") == 0 && value.list("modifiers").all(|md| {
+        matches!(md.ty(), "CollisionModifierData" | "ParticleSystemModifierData")
+            || (md.ty() == "SubsurfModifierData"
+                && mesh.int("edges_num").max(mesh.int("totedge")) == 0
+                && mesh.int("faces_num").max(mesh.int("totpoly")) == 0)
+    })
+}
+
 impl NativeEngine {
+    /// Borrow validated authored streams when this object needs no deformed cage.
+    pub fn object_authored_mesh_columns(
+        &self, object: Handle, evaluated: bool,
+    ) -> Result<Option<(ba_blend::Value<'_>, super::AuthoredMeshColumns)>> {
+        let value = self.value(object)?;
+        let Some(mesh) = value.follow("data").filter(|mesh| {
+            value.int("type") == 1 && mesh.ty() == "Mesh" && (!evaluated || undeformed_mesh(value, *mesh))
+        }) else {
+            return Ok(None);
+        };
+        if self.has_deferred_eval() && self.doc.lazy.flushed.get().is_none()
+            && !self.can_defer_mesh_row_evaluation()
+        {
+            // The eager reader still diagnoses any invalid, unvalidated edit.
+            return Ok(None);
+        }
+        let column_base = self.doc.mesh_rows.as_ref().map_or(self.doc.plan_rev, |edits| edits.base_plan_rev());
+        Ok(super::AuthoredMeshColumns::new(mesh).map(|columns| {
+            (mesh, columns.with_normal_topology(|| self.doc.eval_cache.authored_normal_topology(
+                &self.doc.file, column_base, mesh.old(),
+            )))
+        }))
+    }
+
     /// Extract the object-local polygon cage used by Object.to_mesh and conversion.
     pub fn object_polygon_mesh(&self, object: Handle, evaluated: bool, warnings: &mut Vec<String>) -> Result<Option<ba_blend::mesh::Mesh>> {
         self.object_polygon_mesh_and_slots(object, evaluated, warnings, None)
@@ -258,14 +291,7 @@ impl NativeEngine {
             1 if evaluated => {
                 // An undeformed mesh uses its authored cage, including loose edges
                 // and repeated corners. Subdivision also leaves isolated points intact.
-                if value.follow("data").is_some_and(|mesh| {
-                    mesh.ptr("key") == 0 && value.list("modifiers").all(|md| {
-                        matches!(md.ty(), "CollisionModifierData" | "ParticleSystemModifierData")
-                            || (md.ty() == "SubsurfModifierData"
-                                && mesh.int("edges_num").max(mesh.int("totedge")) == 0
-                                && mesh.int("faces_num").max(mesh.int("totpoly")) == 0)
-                    })
-                }) {
+                if value.follow("data").is_some_and(|mesh| undeformed_mesh(value, mesh)) {
                     if let Some(slots) = slots {
                         *slots = self.object_conversion_materials(object)?;
                     }
@@ -1896,6 +1922,13 @@ mod tests {
         })?;
         assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
         assert!(engine.has_deferred_eval());
+        engine.idprop_set(object, "annotation", serde_json::json!(12))?;
+        engine.validate_command_edits(&checkpoint)?;
+        assert!(engine.has_deferred_eval());
+        let (source, columns) = engine.object_authored_mesh_columns(object, true)?.unwrap();
+        let normals = engine.document().mesh(source.old())?.normals;
+        assert_eq!(columns.read_words("normals", Some((2, 5))).unwrap(),
+            normals.as_flattened()[2..7].iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>());
         let (edit, counts) = count_eval(|| engine.evaluated_mesh_named("Patch"))?;
         assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
         let fresh = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Patch")?;
@@ -1907,6 +1940,46 @@ mod tests {
         assert_eq!(edit.uvs, before.uvs);
         engine.restore(&checkpoint)?;
         assert_eq!(engine.evaluated_mesh_named("Patch")?.positions, before.positions);
+        Ok(())
+    }
+
+    #[test]
+    fn position_page_reads_keep_old_bounds_and_cover_page_boundaries() -> Result<()> {
+        use ba_blend::writer::{Geometry, MeshObject, Scene};
+        let mut positions = vec![[0., 0., 0.]; 700];
+        positions[341] = [2., 3., 4.];
+        positions[699] = [1., 1., 1.];
+        let bytes = Scene {
+            meshes: vec![MeshObject {
+                name: "Points".into(),
+                geometry: Geometry { positions, ..Default::default() },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }.encode(ba_blend::Compression::Raw)?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let object = engine.find(crate::dom::Kind::Object, "Points")?;
+        let (_, before) = engine.object_authored_mesh_columns(object, true)?.unwrap();
+        let old_bounds = engine.object_bound_box(object, true)?;
+        assert_eq!(old_bounds[6], [2., 3., 4.]);
+        let checkpoint = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| {
+            engine.mesh_set_float_row(object, "vertices", "co", 341, &[-5., 0., 0.])
+        })?;
+        engine.validate_command_edits(&checkpoint)?;
+        let (_, current) = engine.object_authored_mesh_columns(object, true)?.unwrap();
+        let old_row = before.read_words("positions", Some((3 * 341, 3))).unwrap();
+        let current_row = current.read_words("positions", Some((3 * 341, 3))).unwrap();
+        assert_eq!(old_row, [2.0_f32, 3., 4.].map(f32::to_le_bytes).concat());
+        assert_eq!(current_row, [-5.0_f32, 0., 0.].map(f32::to_le_bytes).concat());
+        let actual = engine.object_bound_box(object, true)?;
+        let rebuilt = NativeEngine::from_bytes(engine.exact_save())?;
+        let rebuilt_object = rebuilt.find(crate::dom::Kind::Object, "Points")?;
+        assert_eq!(actual, rebuilt.object_bound_box(rebuilt_object, true)?);
+        assert_eq!(actual[0], [-5., 0., 0.]);
+        assert_eq!(actual[6], [1., 1., 1.]);
+        engine.restore(&checkpoint)?;
+        assert_eq!(engine.object_bound_box(object, true)?, old_bounds);
         Ok(())
     }
 
@@ -2228,6 +2301,48 @@ mod tests {
             engine.frame_set(frame)?;
             for entity in crate::scene::entities(&engine.snapshot()) {
                 assert_eq!(transforms[&entity.id], entity.transform, "frame {frame}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_modifier_cage_matches_render_with_and_without_shared_modes() -> Result<()> {
+        use crate::dom::Kind;
+        use serde_json::json;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for (kind, property, value) in [
+            ("DISPLACE", "strength", json!(0.25)),
+            ("ARRAY", "count", json!(3)),
+            ("MIRROR", "merge_threshold", json!(0.01)),
+            ("SOLIDIFY", "thickness", json!(0.25)),
+            ("WELD", "merge_threshold", json!(0.25)),
+            ("SUBSURF", "levels", json!(1)),
+        ] {
+            let mut engine = NativeEngine::from_bytes(&bytes)?;
+            let cube = engine.find(Kind::Object, "Cube")?;
+            let modifier = engine.defer_edit_no_flush(|engine| {
+                let modifier = engine.create_modifier(cube, kind, "Test")?;
+                engine.set_json(modifier, property, value)?;
+                if kind == "SUBSURF" {
+                    engine.set_json(modifier, "render_levels", json!(1))?;
+                }
+                Ok(modifier)
+            })?;
+            for visible in [true, false] {
+                engine.defer_edit_no_flush(|engine| engine.set_json(modifier, "show_render", json!(visible)))?;
+                let mut warnings = Vec::new();
+                let viewport = engine.evaluated_polygon_mesh(cube, &mut warnings)?.unwrap();
+                assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+                let actual = engine.evaluated_mesh_named("Cube")?;
+                let expected = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Cube")?;
+                assert_eq!(actual.positions, expected.positions, "{kind}, {visible}");
+                assert_eq!(actual.normals, expected.normals, "{kind}, {visible}");
+                assert_eq!(actual.triangles, expected.triangles, "{kind}, {visible}");
+                assert_eq!(actual.uvs, expected.uvs, "{kind}, {visible}");
+                if visible {
+                    assert_eq!(viewport.positions, actual.positions, "{kind}");
+                }
             }
         }
         Ok(())

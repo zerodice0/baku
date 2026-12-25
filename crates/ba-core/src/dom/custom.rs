@@ -1472,6 +1472,27 @@ impl NativeEngine {
         let owner_old = h.owner();
         let target_key = h.key;
         self.check_driven(h, &data_path(key))?;
+        let metadata_only = target_key == Key::id(owner_old)
+            && pointer.is_none() && (value.is_number() || value.is_boolean())
+            && (!self.has_deferred_eval() || self.can_defer_mesh_row_evaluation())
+            && (if self.doc.plain_mesh_validated {
+                self.value(h).is_ok_and(|object| object.ty() == "Object" && object.ptr("id.lib") == 0)
+                    && !["MA", "WO", "LA", "SC", "NT"].into_iter().any(|code| self.document().ids(code).any(|id| {
+                        id.ptr("adt") != 0 || (code == "NT").then_some(id).or_else(|| id.follow("nodetree"))
+                            .is_some_and(|tree| tree.ptr("adt") != 0 || tree.list("nodes")
+                                .any(|node| node.string("idname") == "ShaderNodeAttribute"))
+                    }))
+            } else {
+                self.doc.eval_cache.object_property_is_metadata(
+                    &self.doc.file, &self.doc.path,
+                    self.doc.mesh_rows.as_ref().map_or(self.doc.plan_rev, |edits| edits.base_plan_rev()),
+                    owner_old, key,
+                )
+            })
+            && self.read_prop_root(h).and_then(|root| root.map_or(Ok(None), |root| read_only_find_child(root, key)))
+                .is_ok_and(|old| old.is_none_or(|prop| {
+                    matches!(prop.int("type"), 1 | 2 | 8 | 10)
+                }));
         let key_owned = key.to_owned();
         self.edit(move |e| {
             let layout = Layout::load(e.file.dna())?;
@@ -1532,6 +1553,9 @@ impl NativeEngine {
                 let users = e.value(target)?.int("id.us");
                 e.ptr(child, "data.pointer", target.old)?;
                 e.int(target, "id.us", users + 1)?;
+            }
+            if metadata_only {
+                e.note_metadata_only();
             }
             Ok(())
         })?;

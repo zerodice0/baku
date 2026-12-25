@@ -874,7 +874,7 @@ impl MeshRowPlan {
         Some(Self { vertex_offsets, incident_faces, triangle_offsets })
     }
 
-    fn faces(&self, vertex: usize) -> &[u32] {
+    pub(super) fn faces(&self, vertex: usize) -> &[u32] {
         &self.incident_faces[self.vertex_offsets[vertex] as usize..self.vertex_offsets[vertex + 1] as usize]
     }
 
