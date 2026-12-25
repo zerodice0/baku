@@ -234,6 +234,9 @@ fn missing_operator(op: &str, name: &str) -> CommandError {
         return CommandError::new(ErrorCode::NotFound, format!("Operator not found: {name} is not available"));
     }
     let hint = match op {
+        "wm.save_mainfile" | "wm.save_as_mainfile" => Some("Use ba.session.save({path: ...})."),
+        "wm.open_mainfile" => Some("Use ba.session.open({path: ...})."),
+        "wm.read_factory_settings" => Some("Use ba.session.reset()."),
         "wm.quit_blender" => Some("Use the CLI command ba daemon stop."),
         "render.render" => Some("Use ba.render.frame() or ba.render.sequence()."),
         _ => None,
