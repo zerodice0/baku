@@ -594,6 +594,19 @@ pub(super) fn hull(src: &Geo, budget: &mut usize) -> Result<Geo> {
     Ok(out)
 }
 
+/// Return hull polygons indexed into the original point set for destructive edits.
+pub(crate) fn edit_hull(positions: Vec<[f32;3]>) -> Result<Vec<Vec<usize>>> {
+    let key=|p:[f32;3]|p.map(|v|if v==0. {0}else{v.to_bits()});
+    let indices:HashMap<_,_>=positions.iter().copied().enumerate().map(|(i,p)|(key(p),i)).collect();
+    ensure!(positions.len()==indices.len(), "coincident input points need Blender's hull attribute ownership");
+    let input=Geo{positions, ..Geo::default()};
+    let mut budget=usize::MAX;
+    let result=hull(&input, &mut budget)?;
+    let verts=result.positions.iter().map(|&p|indices.get(&key(p)).copied().context("convex hull added a non-input point")).collect::<Result<Vec<_>>>()?;
+    Ok(result.face_offsets.windows(2).map(|span|result.corner_verts[span[0] as usize..span[1] as usize]
+        .iter().map(|&i|verts[i as usize]).collect()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::gn_instances::{InstanceInput, instance_on_points, realize_instances};

@@ -1949,7 +1949,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         run.warnings.push(line);
                     }
                 }
-                Ok(HostValue::array([HostValue::from(status)]))
+                Ok(HostValue::array(status.split('|').map(HostValue::from)))
             }
             Err(error) => Err(thrown(&error)),
         }

@@ -91,7 +91,7 @@ mod smooth_modifier;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
 #[path = "stack_ops/mod.rs"]
-mod stack_ops;
+pub(super) mod stack_ops;
 #[path = "subdiv_order.rs"]
 mod subdiv_order;
 #[path = "subdivision.rs"]

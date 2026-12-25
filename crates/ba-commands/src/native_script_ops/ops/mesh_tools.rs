@@ -8,9 +8,11 @@ use glam::{DVec3, Vec3};
 use serde_json::{Map, Value, json};
 
 mod loops;
+mod modeling;
 mod mesh_select;
 mod normals;
 mod primitive;
+mod selection_extra;
 
 type Kw = Map<String, Value>;
 const DONE: Rna<&str> = Ok("FINISHED");
@@ -22,6 +24,52 @@ const FACE_STRENGTH: &str = "__mod_weightednormals_faceweight";
 mod tests {
     use super::*;
     use ba_core::dom::Kind;
+
+    #[test]
+    fn parity_background_mesh_linked_vertex_pick_in_face_mode_does_not_select_faces() -> Rna<()> {
+        let mut e = NativeEngine::new()?;
+        e.mesh_upload("Patch",
+            &[0.,0.,0., 1.,0.,0., 1.,1.,0., 0.,1.,0., 2.,0.,0., 2.,1.,0.],
+            &[0,1,2,3, 1,4,5,2], &[4,4], false)?;
+        let object = e.find(Kind::Object,"Patch")?;
+        let mesh = e.ptr(object,"data")?.unwrap();
+        e.set_i32(object,"mode",1)?;
+        e.mesh_set_select_mode(4)?;
+        let target=Targets{override_active:Some(object),..Targets::default()};
+        let args=json!({"object_index":0,"index":1,"delimit":[]});
+        assert_eq!(selection_extra::linked_pick(&mut e,args.as_object().unwrap(),&target,&mut Vec::new())?,"FINISHED");
+        assert_eq!(e.foreach_get_ints(mesh,"vertices","select",1)?,[1;6]);
+        assert_eq!(e.foreach_get_ints(mesh,"edges","select",1)?,[1;7]);
+        assert_eq!(e.foreach_get_ints(mesh,"polygons","select",1)?,[0;2]);
+        Ok(())
+    }
+
+    #[test]
+    fn parity_background_mesh_unsubdivide_preserves_surviving_point_data() -> Rna<()> {
+        use ba_core::dom::{MeshAttributeDomain,MeshAttributeType,MeshAttributeValues};
+        let mut e=NativeEngine::new()?;
+        let positions:Vec<_>=(0..16).flat_map(|i|[(i%4) as f32-1.,(i/4) as f32-1.,0.]).collect();
+        let faces:Vec<_>=(0..3).flat_map(|y|(0..3).flat_map(move |x|{
+            let i=4*y+x;[i,i+1,i+5,i+4]
+        })).collect();
+        e.mesh_upload("Ring",&positions,&faces,&[4;9],false)?;
+        let object=e.find(Kind::Object,"Ring")?;
+        let mesh=e.ptr(object,"data")?.unwrap();
+        let data:Vec<_>=(0..16).map(|i|i as f32).collect();
+        e.mesh_attribute_set(mesh,"Probe",MeshAttributeDomain::Point,MeshAttributeType::Float,
+            MeshAttributeValues::Floats(&data))?;
+        e.set_i32(object,"mode",1)?;
+        e.mesh_set_select_mode(1)?;
+        let target=Targets{override_active:Some(object),..Targets::default()};
+        let mut selection=e.mesh_edit_selection(object)?;
+        for row in &mut selection.flags {row.fill(1);}
+        e.mesh_write_edit_selection(object,&selection)?;
+        let args=json!({"iterations":1});
+        assert_eq!(modeling::reduce(&mut e,args.as_object().unwrap(),&target,false)?,"FINISHED");
+        assert_eq!(e.foreach_get_floats(mesh,"attributes","Probe",1)?,[0.,1.,3.,4.,6.,9.,11.,12.,14.,15.]);
+        assert_eq!(e.foreach_get_ints(mesh,"polygons","select",1)?,[1;8]);
+        Ok(())
+    }
 
     #[test]
     fn parity_background_mesh_duplicate_poke_and_split_selection() -> Rna<()> {
@@ -80,6 +128,26 @@ pub(super) const OPS: &[Op] = &[
     topology!("edge_split", |m,s,k| Ok(m.split_edit_fans(s, choice(k,"type","EDGE",&["EDGE","VERT"])?=="VERT") || s.domain_ids(0).next().is_some()), "type"),
     topology!("edge_rotate", |m,s,k| m.rotate_selected_edges(s, flag(k,"use_ccw",false)?).map_err(invalid), "use_ccw"),
     topology!("vert_connect", |m,s,_| m.connect_selected_vertices(s).map_err(invalid)),
+    topology!("vert_connect_path", |m,s,_|m.connect_edit_path(s).map_err(|err|ShimError::unsupported(err.to_string()))),
+    topology!("vert_connect_nonplanar", |m,s,k|{m.connect_edit_nonplanar(s,number(k,"angle_limit",std::f64::consts::PI/36.,0.,std::f64::consts::PI)?) .map_err(invalid)?;Ok(true)},"angle_limit"),
+    topology!("vert_connect_concave", |m,s,_|{m.connect_edit_concave(s).map_err(invalid)?;Ok(true)}),
+    topology!("delete_edgeloop", |m,s,k|m.delete_edit_loop(s,flag(k,"use_face_split",true)?).map_err(|err|ShimError::unsupported(err.to_string())), "use_face_split"),
+    topology!("convex_hull", modeling::convex_hull, "delete_unused","use_existing_faces","make_holes","join_triangles",
+        "face_threshold","shape_threshold","topology_influence","uvs","vcols","seam","sharp","materials","deselect_joined"),
+    topology!("tris_convert_to_quads", modeling::tris_to_quads, "face_threshold","shape_threshold","topology_influence",
+        "uvs","vcols","seam","sharp","materials","deselect_joined"),
+    topology!("fill_holes", modeling::fill_holes,"sides"),
+    edit!("unsubdivide", |e,k,t,_|modeling::reduce(e,k,t,false),"iterations"),
+    edit!("decimate", |e,k,t,_|modeling::reduce(e,k,t,true),"ratio","use_vertex_group","vertex_group_factor","invert_vertex_group","use_symmetry","symmetry_axis"),
+    topology!("wireframe", modeling::wireframe,"use_boundary","use_even_offset","use_relative_offset","use_replace","thickness","offset","use_crease","crease_weight"),
+    edit!("screw",modeling::screw,"steps","turns","center","axis"),
+    topology!("subdivide_edgering", modeling::edge_ring,"number_cuts","interpolation","smoothness","profile_shape_factor","profile_shape"),
+    edit!("face_make_planar",modeling::planar,"factor","repeat"),
+    edit!("vertices_smooth_laplacian",modeling::smooth_laplacian,"repeat","lambda_factor","lambda_border","use_x","use_y","use_z","preserve_volume"),
+    edit!("flatten",modeling::flatten,"factor","method","lock"),
+    edit!("blend_from_shape",|e,k,t,_|modeling::shape(e,k,t,false),"shape","blend","add"),
+    edit!("shape_propagate_to_all",|e,k,t,_|modeling::shape(e,k,t,true)),
+    edit!("symmetry_snap",modeling::symmetry,"direction","threshold","factor","use_center","use_topology"),
     edit!("dissolve_mode", dissolve_mode, "use_verts", "angle_threshold", "use_preserve_quads", "use_face_split", "use_boundary_tear"),
     edit!("extrude_region_shrink_fatten", extrude_shrink_fatten, "MESH_OT_extrude_region", "TRANSFORM_OT_shrink_fatten"),
     edit!("extrude_manifold", extrude_manifold, "MESH_OT_extrude_region", "TRANSFORM_OT_translate"),
@@ -123,10 +191,13 @@ pub(super) const OPS: &[Op] = &[
     edit!("faces_select_linked_flat", mesh_select::flat, "sharpness"),
     edit!("select_boundary_loop_multi", mesh_select::boundary, "extend", "delimit_edge_loop"),
     edit!("loop_to_region", mesh_select::loop_region, "select_bigger"),
+    edit!("shortest_path_pick", |e,k,t,_| mesh_select::shortest_path_edit(e,k,t,true), "edge_mode", "use_face_step", "use_topology_distance", "use_fill", "skip", "nth", "offset", "index"),
     edit!("shortest_path_select", mesh_select::shortest_path, "edge_mode", "use_face_step", "use_topology_distance", "use_fill", "skip", "nth", "offset"),
     Op { id: "mesh.select_ungrouped", keys: &["extend"], poll: |e,t,m| edit_poll(e,t,m) && e.mesh_select_mode().is_ok_and(|m| m & 1 != 0)
         && t.active(e).is_some_and(|o| e.mesh_vertex_group_names(o).is_ok_and(|g| !g.is_empty())), run: mesh_select::ungrouped },
-    edit!("select_random", |_,k,_,_| Err(ShimError::unsupported(format!("'seed={}' cannot reproduce Blender mesh selection", k.get("seed").cloned().unwrap_or(json!(0))))), "ratio", "seed", "action"),
+    edit!("select_random", selection_extra::random, "ratio", "seed", "action"),
+    edit!("select_linked_pick", selection_extra::linked_pick, "deselect", "delimit", "object_index", "index"),
+    Op { id: "mesh.select_by_attribute", keys: &[], poll: selection_extra::attribute_poll, run: selection_extra::by_attribute },
 ];
 
 fn invalid(e: anyhow::Error) -> ShimError { ShimError::value(format!("{e:#}")) }

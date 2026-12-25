@@ -1,6 +1,6 @@
 //! Mesh kernels which consume the evaluated result of the preceding stage.
 mod build;
-mod decimate;
+pub(in crate::blend_bridge) mod decimate;
 mod hook;
 mod normal;
 mod remesh;
@@ -9,7 +9,7 @@ pub(super) mod triangulate;
 mod uv;
 mod weights;
 mod weld;
-mod wireframe;
+pub(in crate::blend_bridge) mod wireframe;
 
 use super::{nodes_mesh::NodesContext, stack_geometry};
 use anyhow::{Context, Result};
@@ -142,11 +142,11 @@ fn original_cage(mesh: &Mesh) -> Result<std::borrow::Cow<'_, Mesh>> {
 
 /// Destination-to-source indices. New elements take the attribute's default.
 #[derive(Default)]
-struct Remap {
-    point: Vec<usize>,
-    edge: Vec<usize>,
-    face: Vec<usize>,
-    corner: Vec<usize>,
+pub(crate) struct Remap {
+    pub(crate) point: Vec<usize>,
+    pub(crate) edge: Vec<usize>,
+    pub(crate) face: Vec<usize>,
+    pub(crate) corner: Vec<usize>,
 }
 
 fn gather<T: Clone + Default>(src: &[T], map: &[usize]) -> Vec<T> {
