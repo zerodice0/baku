@@ -2162,6 +2162,16 @@ impl<'a> Blend<'a> {
         if self.header != other.header {
             return false;
         }
+        let known_count = |file: &Blend<'_>| match &file.overlay {
+            None => Some(file.layout.blocks.len()),
+            Some(ov) if ov.deleted_ids.is_empty() && ov.deleted_data.is_empty() => {
+                Some(file.layout.blocks.len() + ov.live_added_count)
+            }
+            _ => None,
+        };
+        if known_count(self).zip(known_count(other)).is_some_and(|(a, b)| a != b) {
+            return false;
+        }
         let a = self.blocks();
         let b = other.blocks();
         // Parsing requires ENDB to be the last byte range in the stream.

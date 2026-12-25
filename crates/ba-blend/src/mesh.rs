@@ -198,7 +198,7 @@ impl Blend<'_> {
         let Some(id) = self.get(mesh.old).filter(|v| v.ty() == "Mesh") else {
             return Ok(None);
         };
-        let attrs = read_storage_attrs(self, id)?;
+        let attrs = read_storage_attrs(id)?;
         let Some(attr) = attrs.iter().find(|a| a.name == "custom_normal"
             && a.data_type == DT_INT16_2D && MeshDomain::from_attr(a.domain) == MeshDomain::Corner)
         else { return Ok(None); };
@@ -217,7 +217,7 @@ impl Blend<'_> {
         if !has_storage {
             return Ok((Vec::new(), true));
         }
-        let attrs = read_storage_attrs(self, id)?;
+        let attrs = read_storage_attrs(id)?;
         let stored = id
             .field("attribute_storage")
             .map_or(0, |storage| storage.int("dna_attributes_num"));
@@ -285,7 +285,7 @@ impl Blend<'_> {
         } else {
             name
         };
-        let attrs = read_storage_attrs(self, id)?;
+        let attrs = read_storage_attrs(id)?;
         if let Some(attr) = attrs
             .iter()
             .find(|a| a.name == name && a.domain == 1 && a.data_type == DT_FLOAT)
@@ -303,7 +303,7 @@ impl Blend<'_> {
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
         let faces = mesh.face_count();
-        let attrs = read_storage_attrs(self, id)?;
+        let attrs = read_storage_attrs(id)?;
         let Some(attr) = attrs.iter().find(|attr| {
             attr.name == ".select_poly" && attr.domain == 2 && attr.data_type == DT_BOOL
         }) else {
@@ -342,7 +342,7 @@ impl Blend<'_> {
 
         let (target_old, single) = {
             let mesh = self.get(old).ok_or(Error::Invalid("missing mesh block"))?;
-            let attrs = read_storage_attrs(self, mesh)?;
+            let attrs = read_storage_attrs(mesh)?;
             let attr = attrs
                 .iter()
                 .find(|attr| {
@@ -465,7 +465,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let faces_n = optional_count(id, "faces_num", "totpoly")?;
     let corners_n = optional_count(id, "corners_num", "totloop")?;
 
-    let attrs = read_storage_attrs(blend, id)?;
+    let attrs = read_storage_attrs(id)?;
 
     let positions = extract_positions(&attrs, verts_n)?;
     let edges = extract_edges(&attrs, edges_n)?;
@@ -1205,7 +1205,7 @@ fn attr_stride(data_type: i16) -> Option<usize> {
     }
 }
 
-fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<RawAttr<'a>>> {
+fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
     let Some(storage) = mesh.field("attribute_storage") else {
         return Ok(Vec::new());
     };
@@ -1219,7 +1219,7 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
         return Err(Error::Invalid("missing mesh attributes"));
     }
     let block = storage
-        .block(ptr)
+        .local_block_meta(ptr)
         .ok_or(Error::Invalid("missing mesh attributes"))?;
     if count > block.count {
         return Err(Error::Invalid("bad attribute count"));
@@ -1242,17 +1242,15 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
         }
         let (vals_ptr, size, is_single) = match storage_type {
             0 => {
-                let array_block = attr
-                    .block(data_ptr)
-                    .ok_or(Error::Invalid("missing attribute array"))?;
-                if let Some(array) = attr.get(data_ptr) {
+                if let Some(array) = attr.local_get(data_ptr) {
                     (
                         array.ptr("data"),
                         array.int("size"),
                         array.int("is_single") != 0,
                     )
                 } else {
-                    let bytes = blend.payload(array_block);
+                    let bytes = attr.local_payload(data_ptr)
+                        .ok_or(Error::Invalid("missing attribute array"))?;
                     let vals = u64_at(bytes, 0)?;
                     let size = i64_at(bytes, 16)?;
                     let single = bytes.get(24).is_some_and(|&byte| byte != 0);
@@ -1260,13 +1258,11 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
                 }
             }
             1 => {
-                let single_block = attr
-                    .block(data_ptr)
-                    .ok_or(Error::Invalid("missing attribute single"))?;
-                let vals = if let Some(single) = attr.get(data_ptr) {
+                let vals = if let Some(single) = attr.local_get(data_ptr) {
                     single.ptr("data")
                 } else {
-                    u64_at(blend.payload(single_block), 0)?
+                    u64_at(attr.local_payload(data_ptr)
+                        .ok_or(Error::Invalid("missing attribute single"))?, 0)?
                 };
                 (vals, 1, true)
             }
@@ -1285,8 +1281,7 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
                 return Err(Error::Invalid("missing attribute data"));
             }
             let data = attr
-                .block(vals_ptr)
-                .map(|b| blend.payload(b))
+                .local_payload(vals_ptr)
                 .ok_or(Error::Invalid("missing attribute data"))?;
             let need = stored
                 .checked_mul(stride)
