@@ -41,19 +41,19 @@ impl Stats {
         } = weld;
         ids.clear();
         ids.reserve(positions.len());
+        if self.vertices == 0 && let Some(&p) = positions.first() {
+            self.min = Vec3::from_array(p);
+            self.max = self.min;
+        }
+        self.vertices += positions.len();
         for &p in positions {
             let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
             let next = vertices.len() as u32;
             let id = *vertices.entry(key).or_insert(next);
             ids.push(id);
             let v = Vec3::from_array(p);
-            if self.vertices == 0 {
-                self.min = v;
-                self.max = v;
-            }
             self.min = self.min.min(v);
             self.max = self.max.max(v);
-            self.vertices += 1;
         }
         for tri in indices.as_chunks::<3>().0 {
             let [a, b, c] = tri.map(|i| DVec3::from_array(positions[i as usize].map(f64::from)));
@@ -78,8 +78,8 @@ impl Stats {
             } else if a != c {
                 count_edge(a, c);
             }
-            self.triangles += 1;
         }
+        self.triangles += indices.len() / 3;
     }
     pub fn node(&mut self, weld: Weld) {
         self.objects += 1;
