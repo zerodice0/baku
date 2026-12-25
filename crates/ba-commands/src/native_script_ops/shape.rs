@@ -20,11 +20,12 @@ pub(super) const BIND: &str = concat!(
     "const expose = key => ({enumerable:true, configurable:true, get:() => key === 'shape' ? shape() : shape()[key]}); ",
     "for (const key of ['shape','mat','studio']) Object.defineProperty(api,key,expose(key)); ",
     "Object.defineProperty(globalThis,'shape',expose('shape')); ",
-    "const guarded = path => ({enumerable:true,configurable:true,get:()=>requireNative('ba.'+path)}); ",
+    "let bridge; const bridged = path => ({enumerable:true,configurable:true,get:()=>",
+    "(bridge ??= __baku_native_compat()(bpy, api))[path] ?? requireNative('ba.'+path)}); ",
     "for (const path of __baku_native_aliases) { ",
     "const [group, name] = path.split('.'); ",
-    "if (name === undefined) { if (!(group in api)) Object.defineProperty(api,group,guarded(path)); } ",
-    "else { api[group] ??= {}; if (!(name in api[group])) Object.defineProperty(api[group],name,guarded(path)); } ",
+    "if (name === undefined) { if (!(group in api)) Object.defineProperty(api,group,bridged(path)); } ",
+    "else { api[group] ??= {}; if (!(name in api[group])) Object.defineProperty(api[group],name,bridged(path)); } ",
     "} ",
     "}"
 );
@@ -66,6 +67,19 @@ pub(super) fn native_operator() -> HostValue {
             })
         });
         Ok(known.into())
+    }))
+}
+
+/// The native stage's calls without a session command: decoded at a run's first use.
+pub(super) fn compat() -> HostValue {
+    static MODULE: std::sync::LazyLock<Result<CompiledModule, String>> =
+        std::sync::LazyLock::new(|| {
+            CompiledModule::from_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/native_compat.psbc")))
+                .map_err(|error| error.to_string())
+        });
+    HostValue::Function(HostFunction::direct(|ctx, _| {
+        let module = MODULE.as_ref().map_err(|error| ctx.error(error))?;
+        ctx.eval_compiled(module)
     }))
 }
 

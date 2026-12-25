@@ -127,6 +127,7 @@ fn native_core_session_hands_off_to_daemon_before_cloud_preflight() {
         return;
     };
     env.ok(&[
+        "--native",
         "--session",
         "film",
         "session.reset",
@@ -140,7 +141,7 @@ fn native_core_session_hands_off_to_daemon_before_cloud_preflight() {
         ba.camera.add({location:[0,-4,2],lens:50});
         return true;
     "#;
-    env.ok(&["--session", "film", "script.run", "--code", scene]);
+    env.ok(&["--native", "--session", "film", "script.run", "--code", scene]);
 
     let store = env.store();
     let owner: Value =
@@ -225,8 +226,9 @@ fn no_start_leaves_a_native_core_session_in_place() {
         eprintln!("skipping: ba-daemon binary not built beside ba");
         return;
     };
-    env.ok(&["--session", "film", "session.reset"]);
+    env.ok(&["--native", "--session", "film", "session.reset"]);
     env.ok(&[
+        "--native",
         "--session",
         "film",
         "script.run",

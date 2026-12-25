@@ -614,9 +614,8 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
             uv,
         });
     }
-    // Owner-scoped lookups: serialized offsets would materialize the whole file.
-    let owned = |old| doc.local_payload(me.old(), old);
-    let payload = owned(array_old)
+    let payload = me
+        .local_payload(array_old)
         .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;
     let needed = count
         .checked_mul(schema.attr_size)
@@ -632,7 +631,8 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
         let name = if name_ptr == 0 {
             String::new()
         } else {
-            let bytes = owned(name_ptr)
+            let bytes = me
+                .local_payload(name_ptr)
                 .ok_or_else(|| ShimError::invalid("missing mesh attribute name"))?;
             let end = bytes
                 .iter()
@@ -651,7 +651,8 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
                 if data_ptr == 0 {
                     return Err(ShimError::invalid("missing mesh attribute storage"));
                 }
-                let bytes = owned(data_ptr)
+                let bytes = me
+                    .local_payload(data_ptr)
                     .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;
                 if bytes.len() < schema.array_size {
                     return Err(ShimError::invalid("truncated attribute array record"));
@@ -665,7 +666,8 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
                 if data_ptr == 0 {
                     return Err(ShimError::invalid("missing mesh attribute storage"));
                 }
-                let bytes = owned(data_ptr)
+                let bytes = me
+                    .local_payload(data_ptr)
                     .ok_or_else(|| ShimError::invalid("missing mesh attribute single"))?;
                 if bytes.len() < schema.single_size {
                     return Err(ShimError::invalid("truncated attribute single record"));
@@ -745,7 +747,8 @@ fn vdata_only_holds_weights(me: Value<'_>) -> Result<bool> {
         .field(layer_sdna, "type")
         .map(|field| field.offset)
         .ok_or_else(|| ShimError::unsupported("missing SDNA field CustomDataLayer.type"))?;
-    let bytes = me.file().local_payload(me.old(), layers)
+    let bytes = me
+        .local_payload(layers)
         .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
     let header = me.header();
     for index in 0..count {
@@ -1089,7 +1092,7 @@ impl<'a> StoredColumns<'a, '_> {
         if block.sdna != 0 || block.count != 1 {
             return None;
         }
-        Some((self.doc.local_payload(self.owner, old)?, self.doc.shared_local_payload(self.owner, old)?))
+        Some((self.me.local_payload(old)?, self.doc.shared_local_payload(self.owner, old)?))
     }
 
     fn rows(&self, name: &str, domain: i8, data_type: i16, n: usize, width: usize) -> Option<SourceColumn<'a>> {
@@ -1560,9 +1563,8 @@ impl NativeEngine {
                     0 if old_count == 0 || attr.is_single => &[][..],
                     old => {
                         let size = if attr.is_single { stride } else { old_count * stride };
-                        e.file.local_payload(record.old(), old)
-                            .ok_or_else(|| ShimError::invalid("missing point attribute data"))?
-                            .get(..size).ok_or_else(|| ShimError::invalid("truncated point attribute data"))?
+                        let data = record.local_payload(old).ok_or_else(|| ShimError::invalid("missing point attribute data"))?;
+                        data.get(..size).ok_or_else(|| ShimError::invalid("truncated point attribute data"))?
                     }
                 };
                 if !attr.is_single && attr.array_size != old_count as i64 {
@@ -1663,12 +1665,11 @@ impl NativeEngine {
             let mut grow_weights = |e: &mut Edit<'_>, old: u64| -> Result<u64> {
                 if old == 0 { return Ok(0); }
                 if let Some(&dest) = moved.get(&old) { return Ok(dest); }
+                let data = record.local_payload(old).ok_or_else(|| ShimError::invalid("missing deform vertex data"))?;
                 let dna = e.file.dna();
                 let stride = dna.find("MDeformVert").and_then(|i| dna.structure(i)).map(|s| s.size)
                     .ok_or_else(|| ShimError::unsupported("missing deform vertex SDNA"))?;
-                let source = e.file.local_payload(record.old(), old)
-                    .ok_or_else(|| ShimError::invalid("missing deform vertex data"))?
-                    .get(..old_count * stride)
+                let source = data.get(..old_count * stride)
                     .ok_or_else(|| ShimError::invalid("truncated deform vertex data"))?;
                 let dest = e.add(owner, "MDeformVert", count)?;
                 e.bytes_mut(dest)?[..source.len()].copy_from_slice(source);
@@ -2935,9 +2936,9 @@ fn visit_mesh_extra_attrs(
         if !attr.is_single && attr.array_size as usize != count {
             continue;
         }
-        let Some(payload) = doc.local_payload(me.old(), attr.values_ptr) else { continue };
+        let Some(data) = me.local_payload(attr.values_ptr) else { continue };
         if let Some(values) = decode_attr_elems(
-            attr.data_type, payload, count, attr.is_single, schema.header.endian,
+            attr.data_type, data, count, attr.is_single, schema.header.endian,
         ) {
             visit(attr, values);
         }

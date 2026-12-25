@@ -47,7 +47,8 @@ pub(super) fn source(id: &str) -> String {
 
 pub(super) type Compiled = HashMap<&'static str, (CompiledModule, bool)>;
 
-pub(super) const BOOTS: [&str; 3] = ["mathutils.boot", "bl_ops.boot", "bpy.boot"];
+pub(super) const BOOTS: [&str; 2] = ["mathutils.boot", "bpy.boot"];
+pub(super) const OPERATORS: &str = "bl_ops.boot";
 
 const MATHUTILS_EXPORTS: &str = "Vector, Matrix, Euler, Quaternion, Color";
 const OPS_EXPORTS: &str = "bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings";
@@ -69,23 +70,11 @@ fn export_aliases(block: &str) -> String {
 /// The large modules' bytecode belongs to the shared, copy-on-write VM image.
 /// Only bpy's bind step needs per-run host functions; its factory is compiled
 /// into the image but runs anew so that RNA references cannot leak across runs.
-pub(super) fn boot_modules(operators: &str) -> Result<Vec<CompiledModule>, String> {
+#[allow(dead_code)] // Only build.rs calls this: these two factories depend on no install paths.
+pub(super) fn boot_modules() -> Result<Vec<CompiledModule>, String> {
     let (mathutils, _) = MATHUTILS.split_once("\nexport const Vector =")
         .ok_or("mathutils exports changed")?;
     let mathutils = format!("return {{__baku_bind_mathutils: function (__rna) {{{mathutils}\nreturn __MU;\n}}}};");
-
-    let (before_ops, exports) = operators.split_once("export {")
-        .ok_or("bl_ops exports changed")?;
-    let (exports, after_ops) = exports.split_once("};")
-        .ok_or("bl_ops exports changed")?;
-    let operators = format!("{}{}{after_ops}\nreturn {{__baku_operators: {{{}, __setMath(m) {{ ({{Vector, Matrix, Euler, Quaternion}} = m); }} }}}};",
-        before_ops.replace(
-            "import { Vector, Matrix, Euler, Quaternion } from \"mathutils\";",
-            "let Vector, Matrix, Euler, Quaternion;",
-        ),
-        "\n".repeat(exports.lines().count() + 1),
-        export_aliases(exports),
-    );
 
     let (before_bpy, exports) = BPY.split_once("export {")
         .ok_or("bpy exports changed")?;
@@ -108,16 +97,33 @@ pub(super) fn boot_modules(operators: &str) -> Result<Vec<CompiledModule>, Strin
         max_source_bytes: Some(4 << 20),
         ..Limits::default()
     });
-    [mathutils, operators, bpy].into_iter().zip(BOOTS).map(|(code, name)| {
+    [mathutils, bpy].into_iter().zip(BOOTS).map(|(code, name)| {
         runtime.compile_module(&code, name)
             .map_err(|error| format!("script boot module {name}: {}", error.message))
     }).collect()
 }
 
+pub(super) fn operator_module() -> Result<CompiledModule, String> {
+    let operators = source("bl_ops");
+    let (body, exports) = operators.split_once("export {").ok_or("bl_ops exports changed")?;
+    let (exports, tail) = exports.split_once("};").ok_or("bl_ops exports changed")?;
+    let body = body
+        .replace(
+            "import { Vector, Matrix, Euler, Quaternion } from \"mathutils\";",
+            "const { Vector, Matrix, Euler, Quaternion } = math;",
+        )
+        .replace("const __bl_parse = JSON.parse;", "const __bl_parse = parse;");
+    let code = format!("return function (math, Map, parse) {{{body}{}{tail}\nreturn {{{}}};\n}};",
+        "\n".repeat(exports.lines().count() + 1), export_aliases(exports));
+    Runtime::make().limits(Limits { max_source_bytes: Some(4 << 20), ..Limits::default() })
+        .compile_module(&code, OPERATORS)
+        .map_err(|error| format!("script operators: {}", error.message))
+}
+
 fn runtime_source(id: &str) -> String {
     let (setup, exports, default) = match id {
         "mathutils" => ("const __rs = __baku_bind_mathutils(__rna);", MATHUTILS_EXPORTS, "export default __rs;"),
-        "bl_ops" => ("import * as math from \"mathutils\"; const __rs = __baku_operators; __rs.__setMath(math);", OPS_EXPORTS, ""),
+        "bl_ops" => (include_str!("operator_bindings.js"), OPS_EXPORTS, ""),
         "bpy" => ("import * as math from \"mathutils\"; import * as operators from \"bl_ops\"; const __rs = __baku_bind_bpy(__rna, fs, math, operators);", BPY_EXPORTS, "export default __rs.default;"),
         _ => return source(id),
     };
