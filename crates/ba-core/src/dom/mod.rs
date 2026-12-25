@@ -19,7 +19,7 @@ pub use undo::SavedScene;
 mod animation;
 pub use animation::author::{KeyFilter, KeySegmentEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset};
 mod bulk;
-pub use bulk::{MeshAttributeColumn, MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
+pub use bulk::{AuthoredMeshColumns, MeshAttributeColumn, MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
 pub use crate::blend_bridge::MeshDataTransfer;
 mod custom;
 pub mod drivers;
@@ -180,6 +180,7 @@ pub(super) struct DomCache {
     action_reads: animation::ActionReads,
     ray_scene: Mutex<rays::SceneCache>,
     ray_meshes: Mutex<rays::MeshCache>,
+    position_bounds: Mutex<bulk::PositionBoundsCache>,
 }
 
 #[derive(Default)]
@@ -614,6 +615,7 @@ struct Document {
     plan_rev: u64,
     local_edits: Option<LocalEdits>,
     mesh_rows: Option<MeshRowEdits>,
+    plain_mesh_validated: bool,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
     editor_undo: Option<Arc<undo::History>>,
@@ -874,6 +876,7 @@ impl Document {
             plan_rev,
             local_edits: None,
             mesh_rows: None,
+            plain_mesh_validated: mesh_columns_validated,
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
@@ -975,7 +978,10 @@ impl Document {
             (deleted_ids, changed_kinds, deleted_kinds)
         };
 
-        let base = (!self.dirty || self.lazy.flushed.get().is_some()).then_some(self.plan_rev);
+        let metadata_only = finished.metadata_only;
+        let preserve_plan_rev = preserve_plan_rev || metadata_only;
+        let base = (!self.dirty || self.lazy.flushed.get().is_some()
+            || (self.plain_mesh_validated && self.mesh_rows.is_none())).then_some(self.plan_rev);
         let keys = || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys);
         let kind = if preserve_plan_rev || (base.is_none() && self.local_edits.is_none()) {
             None
@@ -1009,7 +1015,9 @@ impl Document {
         self.lazy = Arc::new(LazyDoc::default());
         self.evaluated = None;
 
-        if let Some(sidecar) = Arc::get_mut(&mut self.file) {
+        if metadata_only {
+            self.file = Arc::new(self.file.with_view_delta(finished.delta)?);
+        } else if let Some(sidecar) = Arc::get_mut(&mut self.file) {
             sidecar.apply_delta_unlowered(finished.delta, Arc::clone(&empty_graph))?;
         } else {
             let new_blend = self.file.blend().with_delta(finished.delta)?;
@@ -1032,7 +1040,7 @@ impl Document {
             if let Some(edits) = &mut self.local_edits {
                 edits.owners.extend(keys().map(|key| key.owner));
             }
-        } else {
+        } else if !metadata_only {
             self.local_edits = None;
         }
 
@@ -1045,8 +1053,9 @@ impl Document {
                 range.start = range.start.min(rows.start);
                 range.end = range.end.max(rows.end);
             }
-        } else {
+        } else if !metadata_only {
             self.mesh_rows = None;
+            self.plain_mesh_validated = false;
         }
 
         if !finished.added.is_empty() || !finished.deleted.is_empty() {
@@ -1084,7 +1093,10 @@ impl Document {
             old_generation, self.doc_generation, finished.object_transforms_only,
             finished.changed_keys.iter().map(|key| key.owner),
         );
-        self.graph = empty_graph;
+        if !metadata_only {
+            self.graph = empty_graph;
+            self.dirty = true;
+        }
         self.original = None;
         if self.object_ids.get().is_some() || Arc::strong_count(&self.object_ids) > 1 {
             self.object_ids = Arc::new(OnceLock::new());
@@ -1099,7 +1111,6 @@ impl Document {
             self.plan_rev = next_authored_rev();
         }
         self.next_addr = finished.next_addr;
-        self.dirty = true;
         Ok(())
     }
     fn from_replacement(blend: Blend<'static>, original: Option<Arc<Vec<u8>>>, previous: &Document) -> Document {
@@ -1143,6 +1154,7 @@ impl Document {
             plan_rev: next_authored_rev(),
             local_edits: None,
             mesh_rows: None,
+            plain_mesh_validated: false,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
             editor_undo: previous.editor_undo.clone(),
@@ -1206,6 +1218,7 @@ impl Document {
         doc.evaluated = None;
         doc.local_edits = None;
         doc.mesh_rows = None;
+        doc.plain_mesh_validated = false;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
         if !refresh && self.stacks.is_empty()
@@ -1706,6 +1719,7 @@ impl NativeEngine {
     fn invalidate_staged_evaluation(&mut self) {
         self.doc.local_edits = None;
         self.doc.mesh_rows = None;
+        self.doc.plain_mesh_validated = false;
         self.doc.doc_generation = generation();
         self.doc.dirty = true;
         self.doc.lazy = Arc::new(LazyDoc::default());
@@ -1866,6 +1880,18 @@ impl NativeEngine {
     /// Small changes to validated mesh rows need no renderer or graph rebuild
     /// to establish that the edit is valid.
     pub fn can_defer_mesh_row_evaluation(&self) -> bool {
+        let validate = |edits: &MeshRowEdits, safe: &dyn Fn(u64) -> bool| {
+            edits.iter().all(|(old, kind, rows)| {
+                let Some(mesh) = self.doc.blend().get(old).filter(|v| {
+                    v.ty() == "Mesh" && v.ptr("key") == 0
+                }) else { return false };
+                match kind {
+                    MeshEditKind::Uv => true,
+                    MeshEditKind::Positions => safe(old) && bulk::validated_position_rows(mesh, rows),
+                    _ => false,
+                }
+            })
+        };
         self.doc.dirty
             && self.doc.stacks.is_empty()
             && self.doc.pending_frame.is_none()
@@ -1874,26 +1900,11 @@ impl NativeEngine {
             && self.transaction_pending_link.is_none()
             && !self.has_live_observers()
             && self.renderer.is_none()
-            && self.doc.eval_cache.can_defer_mesh_rows(&self.doc.file, &self.doc.path, |base, safe| {
-                self.doc.mesh_row_edits(base).is_some_and(|edits| {
-                    edits.iter().all(|(old, kind, mut rows)| {
-                        let Some(mesh) = self.doc.blend().get(old).filter(|v| {
-                            v.ty() == "Mesh" && v.ptr("key") == 0
-                        }) else { return false };
-                        match kind {
-                            MeshEditKind::Uv => true,
-                            MeshEditKind::Positions => {
-                                // Large writes are better validated by the
-                                // ordinary sequential lowering path.
-                                safe(old) && rows.len() <= 256 && rows.all(|index| {
-                                    let mut values = [0.; 3];
-                                    Self::read_mesh_float_row(mesh, "vertices", "co", index, &mut values).is_ok()
-                                        && values.into_iter().all(crate::blend_bridge::safe_local_position)
-                                })
-                            }
-                            _ => false,
-                        }
-                    })
+            && (if self.doc.plain_mesh_validated {
+                self.doc.mesh_rows.as_ref().is_none_or(|edits| validate(edits, &|_| true))
+            } else {
+                self.doc.eval_cache.can_defer_mesh_rows(&self.doc.file, &self.doc.path, |base, safe| {
+                    self.doc.mesh_row_edits(base).is_some_and(|edits| validate(edits, safe))
                 })
             })
     }
@@ -2278,6 +2289,7 @@ impl NativeEngine {
         if prev != value {
             self.doc.local_edits = None;
             self.doc.mesh_rows = None;
+            self.doc.plain_mesh_validated = false;
             self.doc.denoise_use_gpu_override = value;
             self.doc.dirty = true;
             self.doc.lazy = Arc::new(LazyDoc::default());
@@ -2644,6 +2656,7 @@ impl NativeEngine {
         self.doc.lazy = Arc::new(LazyDoc::default());
         self.doc.local_edits = None;
         self.doc.mesh_rows = None;
+        self.doc.plain_mesh_validated = false;
         self.doc.dirty = true;
         self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
             self.doc.file.blend().clone_shared(), self.doc.file.namespace(),

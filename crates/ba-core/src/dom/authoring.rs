@@ -1411,12 +1411,28 @@ impl NativeEngine {
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
-        if evaluated && let Ok(mesh) = self.evaluated_mesh_named(ob.id_name()) {
-            return Ok(bounds(&mesh.positions));
+        let data = ob.follow("data");
+        let authored_bounds = || data.filter(|mesh| mesh.ty() == "Mesh").map(|mesh| {
+            let mut cache = self.doc.cache.position_bounds.lock().unwrap_or_else(|error| error.into_inner());
+            cache.bounds(mesh).map_or_else(
+                || self.document().mesh_position_bounds(mesh.old()).map_err(Into::into), Ok,
+            )
+        });
+        if evaluated {
+            if self.doc.stacks.is_empty() && ob.int("type") == 1 && ob.ptr("modifiers.first") == 0
+                && data.is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0 && mesh.ptr("id.lib") == 0)
+                && (!self.has_deferred_eval() || self.can_defer_mesh_row_evaluation())
+                && let Some(bounds) = authored_bounds()
+            {
+                return bounds;
+            }
+            if let Ok(mesh) = self.evaluated_mesh_named(ob.id_name()) {
+                return Ok(bounds(&mesh.positions));
+            }
         }
-        if let Some(data) = ob.follow("data") {
-            if data.ty() == "Mesh" {
-                return Ok(self.document().mesh_position_bounds(data.old())?);
+        if let Some(data) = data {
+            if let Some(bounds) = authored_bounds() {
+                return bounds;
             }
             if let Some(mesh) = crate::blend_bridge::conversion_mesh(
                 self.document(), data.old(), ob.int("type"),
