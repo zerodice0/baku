@@ -428,16 +428,39 @@ impl From<&Block> for BlockMeta {
 pub struct BlockPayload {
     bytes: Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
+    pages: Option<Arc<PayloadPages>>,
+}
+
+const PAYLOAD_PAGE: usize = 4096;
+
+struct PayloadPages {
+    root: std::ops::Range<usize>,
+    overrides: OrdMap<usize, Arc<Vec<u8>>>,
+    flat: OnceLock<Vec<u8>>,
+}
+
+impl Clone for PayloadPages {
+    fn clone(&self) -> Self {
+        Self { root: self.root.clone(), overrides: self.overrides.clone(), flat: OnceLock::new() }
+    }
 }
 
 impl From<Vec<u8>> for BlockPayload {
     fn from(bytes: Vec<u8>) -> Self {
         let range = 0..bytes.len();
-        Self { bytes: Arc::new(bytes), range }
+        Self { bytes: Arc::new(bytes), range, pages: None }
     }
 }
 
 impl BlockPayload {
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
     /// Share a subrange of this payload without copying the backing bytes.
     pub fn slice(&self, range: std::ops::Range<usize>) -> Option<Self> {
         if range.start > range.end || range.end > self.len() {
@@ -446,14 +469,99 @@ impl BlockPayload {
         Some(Self {
             bytes: Arc::clone(&self.bytes),
             range: self.range.start + range.start..self.range.start + range.end,
+            pages: self.pages.clone(),
         })
+    }
+
+    /// Contiguous spans in payload order, without flattening edited pages.
+    pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        self.chunks_at(self.range.clone())
+    }
+
+    fn chunks_at(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
+        let mut start = range.start;
+        let end = range.end;
+        let mut pages = self.pages.as_ref().map(|pages| {
+            let first = pages.root.start + (start - pages.root.start) / PAYLOAD_PAGE * PAYLOAD_PAGE;
+            pages.overrides.range(first..end.max(first)).peekable()
+        });
+        std::iter::from_fn(move || {
+            if start == end {
+                return None;
+            }
+            if let Some(pages) = &mut pages
+                && let Some(&(&at, _)) = pages.peek()
+            {
+                if start < at {
+                    let span = &self.bytes[start..at];
+                    start = at;
+                    return Some(span);
+                }
+                let (_, page) = pages.next().unwrap();
+                let limit = (at + page.len()).min(end);
+                let span = &page[start - at..limit - at];
+                start = limit;
+                return Some(span);
+            }
+            let span = &self.bytes[start..end];
+            start = end;
+            Some(span)
+        })
+    }
+
+    /// Read a bounded range without materializing any other bytes.
+    pub fn read_at(&self, offset: usize, mut out: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(out.len()).filter(|&end| end <= self.len())?;
+        for span in self.chunks_at(self.range.start + offset..self.range.start + end) {
+            let (head, tail) = out.split_at_mut(span.len());
+            head.copy_from_slice(span);
+            out = tail;
+        }
+        Some(())
+    }
+
+    /// Replace bytes while sharing every unmodified page with existing copies.
+    pub fn write_at(&mut self, offset: usize, mut input: &[u8]) -> Option<()> {
+        offset.checked_add(input.len()).filter(|&end| end <= self.len())?;
+        if input.is_empty() {
+            return Some(());
+        }
+        let pages = Arc::make_mut(self.pages.get_or_insert_with(|| Arc::new(PayloadPages {
+            root: self.range.clone(),
+            overrides: OrdMap::new(),
+            flat: OnceLock::new(),
+        })));
+        pages.flat.take();
+        let mut at = self.range.start + offset;
+        while !input.is_empty() {
+            let start = pages.root.start + (at - pages.root.start) / PAYLOAD_PAGE * PAYLOAD_PAGE;
+            let end = start.saturating_add(PAYLOAD_PAGE).min(pages.root.end);
+            let page = pages.overrides.entry(start)
+                .or_insert_with(|| Arc::new(self.bytes[start..end].to_vec()));
+            let len = input.len().min(end - at);
+            Arc::make_mut(page)[at - start..at - start + len].copy_from_slice(&input[..len]);
+            at += len;
+            input = &input[len..];
+        }
+        Some(())
     }
 }
 
 impl std::ops::Deref for BlockPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.bytes[self.range.clone()]
+        let Some(pages) = &self.pages else {
+            return &self.bytes[self.range.clone()];
+        };
+        let flat = pages.flat.get_or_init(|| {
+            let mut bytes = self.bytes[pages.root.clone()].to_vec();
+            for (&at, page) in &pages.overrides {
+                let start = at - pages.root.start;
+                bytes[start..start + page.len()].copy_from_slice(page);
+            }
+            bytes
+        });
+        &flat[self.range.start - pages.root.start..self.range.end - pages.root.start]
     }
 }
 
@@ -482,6 +590,8 @@ pub struct BlockDelta {
     pub changed_ids: Vec<(u64, Vec<u8>)>,
     /// Same-length payload replacements for surviving DATA blocks: `(owner_old, data_old, payload)`.
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
+    /// Same-length shared replacements for raw DATA blocks (no SDNA references).
+    pub shared_data: Vec<(u64, u64, BlockPayload)>,
     /// Mesh IDs created by copying an existing local, shape-key-free mesh.
     pub mesh_copies: Vec<(u64, u64)>,
     /// Newly authored materials with the canonical default shader tree.
@@ -495,6 +605,7 @@ impl BlockDelta {
             && self.deleted_data.is_empty()
             && self.changed_ids.is_empty()
             && self.changed_data.is_empty()
+            && self.shared_data.is_empty()
     }
 }
 
@@ -890,6 +1001,16 @@ impl<'a> Blend<'a> {
             resolved_changed_data.push(b.start);
         }
 
+        let mut resolved_shared_data = Vec::with_capacity(delta.shared_data.len());
+        for (owner, old, payload) in &delta.shared_data {
+            let block = self.local_data_by_owner_raw(*owner, *old)
+                .ok_or(Error::Invalid("missing edited DATA block"))?;
+            if block.len != payload.len() || block.sdna != 0 {
+                return Err(Error::Invalid("shared replacement needs same-length raw DATA"));
+            }
+            resolved_shared_data.push(block.start);
+        }
+
         let identity = |old| id_identity(self, old);
         let removed: Vec<_> = delta.deleted_ids.iter().filter_map(|&old| {
             Some((old, identity(old)?))
@@ -939,6 +1060,9 @@ impl<'a> Blend<'a> {
             revisions.insert(*old, revision);
         }
         for (old, _, _) in &delta.changed_data {
+            revisions.insert(*old, revision);
+        }
+        for (old, _, _) in &delta.shared_data {
             revisions.insert(*old, revision);
         }
         let mut last_owner = None;
@@ -1015,17 +1139,18 @@ impl<'a> Blend<'a> {
             }
         }
 
-        for (raw_start, (_, _, payload)) in
-            resolved_changed_data.into_iter().zip(delta.changed_data)
-        {
-            let shared = BlockPayload::from(payload);
+        let data = resolved_changed_data.into_iter().zip(delta.changed_data)
+            .map(|(start, (_, _, payload))| (start, BlockPayload::from(payload)))
+            .chain(resolved_shared_data.into_iter().zip(delta.shared_data)
+                .map(|(start, (_, _, payload))| (start, payload)));
+        for (raw_start, payload) in data {
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
-                    entry.payload = shared;
+                    entry.payload = payload;
                 }
             } else {
-                ov.base_overrides.insert(raw_start, shared);
+                ov.base_overrides.insert(raw_start, payload);
             }
         }
 
@@ -1900,6 +2025,9 @@ impl<'a> Blend<'a> {
         for (old, _, _) in &delta.changed_data {
             invalidate(*old);
         }
+        for (old, _, _) in &delta.shared_data {
+            invalidate(*old);
+        }
         for spec in &delta.added {
             if let Some(owner) = spec.owner {
                 invalidate(owner);
@@ -1936,24 +2064,58 @@ impl<'a> Blend<'a> {
         self.default_materials.extend(delta.default_materials.iter().copied());
     }
 
+    fn overlay_payload(&self, start: usize) -> Option<&BlockPayload> {
+        let overlay = self.overlay.as_ref()?;
+        if start & OVERLAY_START_BIT != 0 {
+            Some(&overlay.added.get(start & !OVERLAY_START_BIT)?.as_ref()?.payload)
+        } else {
+            overlay.base_overrides.get(&start)
+        }
+    }
+
+    fn shared_raw_payload(&self, start: usize, len: usize) -> BlockPayload {
+        self.overlay_payload(start).cloned().unwrap_or_else(|| match &self.bytes {
+            BlendBytes::Shared(bytes) => BlockPayload {
+                bytes: Arc::clone(bytes),
+                range: start..start + len,
+                pages: None,
+            },
+            BlendBytes::Borrowed(_) => self.payload_by_raw_start(start, len).to_vec().into(),
+        })
+    }
+
+    pub(crate) fn shared_payload_at(&self, index: usize) -> Option<BlockPayload> {
+        let (start, len) = if self.is_structural() {
+            let layout = self.materialize_layout();
+            (*layout.raw_starts.get(index)?, layout.layout.blocks.get(index)?.len)
+        } else {
+            let block = self.layout.blocks.get(index)?;
+            (block.start, block.len)
+        };
+        Some(self.shared_raw_payload(start, len))
+    }
+
+    /// Share one scoped block, including any unflattened replacement pages.
+    pub fn shared_local_payload(&self, owner: u64, old: u64) -> Option<BlockPayload> {
+        let block = self.local_data_by_owner_raw(owner, old)?;
+        Some(self.shared_raw_payload(block.start, block.len))
+    }
+
+    /// Read a range from a scoped DATA block without flattening it.
+    pub fn read_local_payload(&self, owner: u64, old: u64, offset: usize, out: &mut [u8]) -> Option<()> {
+        let block = self.local_data_by_owner_raw(owner, old)?;
+        if let Some(payload) = self.overlay_payload(block.start) {
+            return payload.read_at(offset, out);
+        }
+        let end = offset.checked_add(out.len())?;
+        out.copy_from_slice(self.payload_raw(block).get(offset..end)?);
+        Some(())
+    }
+
     /// Owned blocks and the original shared backing for byte-preserving copies.
     pub fn shared_owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, BlockPayload)> + '_ {
-        self.owned_data_blocks(owner).map(|block| {
-            let payload = self.overlay.as_ref().and_then(|overlay| {
-                if block.start & OVERLAY_START_BIT != 0 {
-                    Some(overlay.added.get(block.start & !OVERLAY_START_BIT)?.as_ref()?.payload.clone())
-                } else {
-                    overlay.base_overrides.get(&block.start).cloned()
-                }
-            }).unwrap_or_else(|| match &self.bytes {
-                BlendBytes::Shared(bytes) => BlockPayload {
-                    bytes: Arc::clone(bytes),
-                    range: block.start..block.start + block.len,
-                },
-                BlendBytes::Borrowed(_) => self.payload_raw(block).to_vec().into(),
-            });
-            (BlockMeta::from(block), payload)
-        })
+        self.owned_data_blocks(owner)
+            .map(|block| (BlockMeta::from(block), self.shared_raw_payload(block.start, block.len)))
     }
 
     /// Collect all live `DATA` block addresses owned by `owner` in O(|owned|).
@@ -2331,6 +2493,22 @@ impl Blend<'static> {
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
         Self::index(Cow::Owned(compression::read(source, limit)?), None)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn payload_range_writes_cross_pages_without_changing_existing_copies() {
+    let original = BlockPayload::from(vec![19; PAYLOAD_PAGE * 3]);
+    let mut edited = original.clone();
+    edited.write_at(PAYLOAD_PAGE - 2, &[1, 2, 3, 4]).unwrap();
+    let mut sample = [0; 6];
+    edited.read_at(PAYLOAD_PAGE - 3, &mut sample).unwrap();
+    assert_eq!(sample, [19, 1, 2, 3, 4, 19]);
+    let mut slice = edited.slice(PAYLOAD_PAGE - 3..PAYLOAD_PAGE + 3).unwrap();
+    slice.write_at(1, &[7]).unwrap();
+    assert_eq!(&*slice, &[19, 7, 2, 3, 4, 19]);
+    assert_eq!(&edited[PAYLOAD_PAGE - 3..PAYLOAD_PAGE + 3], &sample);
+    assert_eq!(&original[PAYLOAD_PAGE - 3..PAYLOAD_PAGE + 3], &[19; 6]);
 }
 
 #[cfg(test)]
