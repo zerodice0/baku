@@ -137,6 +137,124 @@ fn write_body(e: &mut Edit<'_>, key: Key, body: &str) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
+pub struct LegacyFontChar {
+    pub ch: char,
+    pub style: i64,
+    pub material: i64,
+    pub kern: f32,
+}
+
+pub struct LegacyFontEdit {
+    pub chars: Vec<LegacyFontChar>,
+    pub current: LegacyFontChar,
+    pub cursor: usize,
+    pub anchor: usize,
+}
+
+impl LegacyFontEdit {
+    pub fn selection(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+}
+
+impl NativeEngine {
+    pub fn legacy_font_edit(&self, font: Handle) -> Result<LegacyFontEdit> {
+        let v = self.value(font)?;
+        let string = get(v, "body").ok_or_else(|| ShimError::value("expected a TextCurve"))?;
+        let mut formats = v.array("strinfo");
+        let style_of = |ch, p: Option<Record<'_>>| LegacyFontChar {
+            ch, style: p.map_or(0, |p|p.int("flag")) & 23,
+            material: p.map_or(0, |p|p.int("mat_nr")),
+            kern: p.map_or(0., |p|p.float("kern")),
+        };
+        let chars: Vec<_> = string.as_str().unwrap_or_default().chars()
+            .map(|ch| style_of(ch, formats.next())).collect();
+        let cursor = (v.int("pos").max(0) as usize).min(chars.len());
+        let start = (v.int("selstart").saturating_sub(1).max(0) as usize).min(chars.len());
+        let end = (v.int("selend").max(0) as usize).min(chars.len());
+        let anchor = if v.int("selstart")==0 || v.int("selend")==0 { cursor }
+            else if cursor == start { end } else { start };
+        Ok(LegacyFontEdit { chars, current: style_of('\0',v.field("curinfo")),cursor,anchor })
+    }
+
+    pub fn legacy_write_font_edit(&mut self, font: Handle, value: &LegacyFontEdit, text_changed: bool) -> Result<()> {
+        self.writable(font)?;
+        self.edit(|e| {
+            if text_changed {
+                let text: String = value.chars.iter().map(|c|c.ch).collect();
+                write_body(e,font.key,&text)?;
+            }
+            e.int(font.key,"pos",value.cursor as i64)?;
+            let range=value.selection();
+            if range.is_empty() {
+                e.int(font.key,"selstart",0)?;
+                e.int(font.key,"selend",0)?;
+            } else {
+                e.int(font.key,"selstart",range.start as i64+1)?;
+                e.int(font.key,"selend",range.end as i64)?;
+            }
+            e.int(font.key,"curinfo.flag",value.current.style)?;
+            e.int(font.key,"curinfo.mat_nr",value.current.material)?;
+            e.floats(font.key,"curinfo.kern",&[value.current.kern])?;
+            if !text_changed {return Ok(())}
+            let old = staged_uint(e,font.key,"strinfo")?;
+            let info=Key::data(font.old(),old);
+            let dna=e.file.dna();
+            let schema=dna.find("CharInfo").ok_or_else(||ShimError::missing("CharInfo schema"))?;
+            let stride=dna.structure(schema).unwrap().size;
+            let field=|f|dna.field(schema,f).map(|v|(v.offset,v.size)).ok_or_else(||ShimError::missing(f));
+            let (flag,flag_len)=field("flag")?;
+            let (material,mat_len)=field("mat_nr")?;
+            let (kern,_)=field("kern")?;
+            let endian=e.file.header().endian;
+            for (row,c) in e.bytes_mut(info)?.chunks_exact_mut(stride).zip(&value.chars) {
+                super::generated_rna::store(&mut row[flag..flag+flag_len],c.style as u64,endian);
+                super::generated_rna::store(&mut row[material..material+mat_len],c.material as u64,endian);
+                write_float(row,kern,c.kern,endian);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn legacy_font_textbox_edit(&mut self, font: Handle, remove: Option<usize>) -> Result<bool> {
+        self.writable(font)?;
+        let v=self.value(font)?;
+        let count=v.int("totbox").max(0) as usize;
+        let active=v.int("actbox").clamp(1,count.max(1) as i64) as usize;
+        if let Some(i)=remove {
+            if count<=1||i>=count{return Ok(false)}
+        } else if count>=256 {
+            return Err(ShimError::range("text cannot have more than 256 text boxes"));
+        }
+        let old=v.ptr("tb");
+        self.edit(|e|{
+            let stride=e.file.dna().find("TextBox").and_then(|s|e.file.dna().structure(s)).ok_or_else(||ShimError::missing("TextBox schema"))?.size;
+            let next=if remove.is_some(){count-1}else{count+1};
+            let block=e.add(font.old(),"TextBox",next)?;
+            let key=Key::data(font.old(),old);
+            let existing=if old==0 {Vec::new()} else {
+                e.bytes(key)?.get(..count*stride).ok_or_else(||ShimError::invalid("truncated text boxes"))?.to_vec()
+            };
+            let dest=e.bytes_mut(block)?;
+            let mut i=0;
+            for (index,row) in existing.chunks_exact(stride).enumerate() {
+                if remove==Some(index){continue}
+                dest[i..i+stride].copy_from_slice(row);i+=stride;
+                if remove.is_none()&&index+1==active {
+                    dest[i..i+stride].copy_from_slice(row);i+=stride;
+                }
+            }
+            e.ptr(font.key,"tb",block.old)?;
+            e.int(font.key,"totbox",next as i64)?;
+            let focus=if let Some(index)=remove {(active-usize::from(index<active)).clamp(1,next)}else{(active+1).min(next)};
+            e.int(font.key,"actbox",focus as i64)?;
+            if old!=0{e.delete(key)?;}
+            Ok(true)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Field {
     Bool(&'static str, i64),
     Int(&'static str, i64, i64),
@@ -541,7 +659,7 @@ fn convert_spline(e: &mut Edit<'_>, key: Key, kind: i64) -> Result<()> {
                     let a = v.floats::<4>("vec");
                     [a[0], a[1], a[2]]
                 };
-                (vec, v.float("radius"), v.float("tilt"), v.float("weight"))
+                (vec, v.float("radius"), v.float(saved_field(v,"alfa","tilt")), v.float("weight"))
             })
             .collect();
         if points.len() != count || count == 0 {
@@ -551,7 +669,7 @@ fn convert_spline(e: &mut Edit<'_>, key: Key, kind: i64) -> Result<()> {
         let (stride, vec, radius) = point_layout(e, kind == BEZIER)?;
         let dna = e.file.dna();
         let sdna = dna.find(ty).unwrap();
-        let tilt = dna.field(sdna, "tilt").map(|v| v.offset);
+        let tilt = dna.field(sdna, "alfa").or_else(||dna.field(sdna,"tilt")).map(|v| v.offset);
         let weight = dna.field(sdna, "weight").map(|v| v.offset);
         let handles = ["h1", "h2"].map(|f| dna.field(sdna, f).map(|v| v.offset));
         let endian = e.file.header().endian;
@@ -648,6 +766,167 @@ pub enum LegacySplineGeometry<'a> {
         flags: [u8; 2],
         radius_and_softbody_weight: f32,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct LegacyEditPoint {
+    pub co: Vec3,
+    pub handles: [Vec3; 2],
+    pub handle_types: [i64; 2],
+    pub selection: [bool; 3],
+    pub hidden: bool,
+    pub nurbs_weight: f32,
+    pub radius: f32,
+    pub tilt: f32,
+    pub softbody_weight: f32,
+}
+
+impl LegacyEditPoint {
+    pub fn selected(self) -> bool {
+        !self.hidden && self.selection.iter().any(|&value| value)
+    }
+
+    pub fn select(&mut self, select: bool) {
+        self.selection = [select; 3];
+    }
+
+    pub fn translate(&mut self, delta: Vec3) {
+        self.co += delta;
+        self.handles.iter_mut().for_each(|h| *h += delta);
+    }
+}
+
+pub struct LegacyEditSpline {
+    pub kind: i64,
+    pub size: [usize; 2],
+    pub flags: [i64; 2],
+    pub order: [i64; 2],
+    pub resolution: [i64; 2],
+    pub material: i64,
+    pub smooth: bool,
+    pub points: Vec<LegacyEditPoint>,
+}
+
+impl NativeEngine {
+    pub fn legacy_edit_spline(&self, spline: Handle) -> Result<LegacyEditSpline> {
+        let v = self.value(spline)?;
+        let kind = v.int("type");
+        let bezier = kind == BEZIER;
+        let size = ["pntsu", "pntsv"].map(|k| v.int(k).max(0) as usize);
+        let count = size[0] * size[1].max(1);
+        let points = v.array(point_storage(bezier).0).take(count).map(|p| {
+            let mut selection = [p.int("f1") & 1 != 0; 3];
+            let (co, handles, nurbs_weight) = if bezier {
+                selection[1] = p.int("f2") & 1 != 0;
+                selection[2] = p.int("f3") & 1 != 0;
+                let [a,b,c,d,e,f,g,h,i] = p.floats::<9>("vec");
+                (Vec3::new(d,e,f), [Vec3::new(a,b,c),Vec3::new(g,h,i)], 1.0)
+            } else {
+                let [a,b,c,d] = p.floats::<4>("vec");
+                (Vec3::new(a,b,c), [Vec3::ZERO;2], d)
+            };
+            LegacyEditPoint {
+                co, handles, selection, nurbs_weight,
+                handle_types: [p.int("h1"), p.int("h2")],
+                hidden: p.int("hide") != 0,
+                radius: p.float("radius"),
+                tilt: p.float(saved_field(p,"alfa","tilt")),
+                softbody_weight: p.float("weight"),
+            }
+        }).collect::<Vec<_>>();
+        if points.len() != count {
+            return Err(ShimError::invalid("truncated legacy spline"));
+        }
+        Ok(LegacyEditSpline {
+            kind, size, points,
+            flags: [v.int("flagu"),v.int("flagv")],
+            order: [v.int("orderu"),v.int("orderv")],
+            resolution: [v.int("resolu"),v.int("resolv")],
+            material: v.int("mat_nr"), smooth: v.int("flag") & 1 != 0,
+        })
+    }
+
+    /// Replace or append one spline without rebuilding unrelated spline blocks.
+    pub fn legacy_write_edit_spline(
+        &mut self,
+        curve: Handle,
+        spline: Option<Handle>,
+        value: &LegacyEditSpline,
+        recalc: bool,
+    ) -> Result<Handle> {
+        self.writable(curve)?;
+        if value.size[0] == 0 || value.size[0].checked_mul(value.size[1].max(1)) != Some(value.points.len())
+            || value.size.iter().any(|&n| n > i16::MAX as usize)
+        {
+            return Err(ShimError::range("invalid spline dimensions"));
+        }
+        let old = spline.map(|h| self.value(h)).transpose()?;
+        let bezier = value.kind == BEZIER;
+        let (field, ty) = point_storage(bezier);
+        let other = point_storage(!bezier).0;
+        let old_points = old.map_or(0, |v| v.ptr(field));
+        let old_other = old.map_or(0, |v| v.ptr(other));
+        let same_size = old.is_some_and(|v| v.int("pntsu") as usize == value.size[0] && v.int("pntsv") as usize == value.size[1]) && old_points != 0;
+        let key = self.edit(|e| {
+            let key = if let Some(h) = spline { h.key } else {
+                let n = e.add(curve.old(),"Nurb",1)?;
+                e.push(curve.key,"nurb",n)?;
+                n
+            };
+            for (field,v) in [("type",value.kind),("pntsu",value.size[0] as i64),("pntsv",value.size[1] as i64),
+                ("flagu",value.flags[0]),("flagv",value.flags[1]),("orderu",value.order[0]),("orderv",value.order[1]),
+                ("resolu",value.resolution[0]),("resolv",value.resolution[1]),("mat_nr",value.material),
+                ("flag",i64::from(value.smooth))] {
+                e.int(key,field,v)?;
+            }
+            let points = if same_size { Key::data(curve.old(),old_points) } else {
+                let points = e.add(curve.old(),ty,value.points.len())?;
+                e.ptr(key,field,points.old)?;
+                if old_points != 0 { e.delete(Key::data(curve.old(),old_points))?; }
+                points
+            };
+            if old_other != 0 {
+                e.ptr(key, other, 0)?;
+                e.delete(Key::data(curve.old(),old_other))?;
+            }
+            let (stride, vec, radius) = point_layout(e,bezier)?;
+            let dna = e.file.dna();
+            let schema = dna.find(ty).unwrap();
+            let offset = |name| dna.field(schema,name).map(|f| (f.offset,f.size)).ok_or_else(|| ShimError::missing(name));
+            let (tilt,_) = offset("alfa").or_else(|_|offset("tilt"))?;
+            let (soft,_) = offset("weight")?;
+            let (hide,hide_size) = offset("hide")?;
+            let flags = if bezier { [offset("f1")?,offset("f2")?,offset("f3")?] } else { [offset("f1")?;3] };
+            let handle_types = if bezier { [offset("h1")?.0,offset("h2")?.0] } else { [0;2] };
+            let endian = e.file.header().endian;
+            let least_significant = |at: usize, width: usize| if endian == Endian::Little { at } else { at+width-1 };
+            let bytes = e.bytes_mut(points)?;
+            for (bytes,p) in bytes.chunks_exact_mut(stride).zip(&value.points) {
+                if bezier {
+                    for (i,x) in [p.handles[0],p.co,p.handles[1]].iter().flat_map(|v|v.to_array()).enumerate() {
+                        write_float(bytes,vec+4*i,x,endian);
+                    }
+                    for (at, value) in handle_types.into_iter().zip(p.handle_types) { bytes[at]=value as u8; }
+                } else {
+                    for (i,x) in p.co.to_array().into_iter().chain([p.nurbs_weight]).enumerate() { write_float(bytes,vec+4*i,x,endian); }
+                }
+                for (at,x) in [(radius,p.radius),(tilt,p.tilt),(soft,p.softbody_weight)] { write_float(bytes,at,x,endian); }
+                for ((at,width),selected) in flags.into_iter().zip(p.selection).take(if bezier {3} else {1}) {
+                    let f=&mut bytes[least_significant(at,width)];
+                    *f=(*f&!1)|u8::from(selected);
+                }
+                bytes[hide..hide+hide_size].fill(0);
+                bytes[least_significant(hide,hide_size)]=u8::from(p.hidden);
+            }
+            if !same_size || old_other != 0 || recalc {
+                recalc_knots(e,key,"u")?;
+                recalc_knots(e,key,"v")?;
+            }
+            if recalc { recalc_handles(e,key)?; }
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
 }
 
 impl NativeEngine {
@@ -899,7 +1178,7 @@ impl NativeEngine {
                     json!(&vector[offset..offset + len])
                 }
             }
-            PointField::Float(f) => json!(v.float(f)),
+            PointField::Float(f) => json!(v.float(if f=="tilt" {saved_field(v,"alfa","tilt")} else {f})),
             PointField::Handle(f) => {
                 json!(HANDLES.get(v.int(f) as usize).copied().unwrap_or("ALIGNED"))
             }
@@ -954,6 +1233,7 @@ impl NativeEngine {
                 PointField::Float(f) => {
                     let offset = dna
                         .field(sdna, f)
+                        .or_else(|| if f=="tilt" { dna.field(sdna,"alfa") } else {None})
                         .ok_or_else(|| ShimError::missing(name))?
                         .offset;
                     let n = scalar(&value)?;

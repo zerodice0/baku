@@ -547,41 +547,8 @@ impl NativeEngine {
         {
             return Ok(());
         }
-        let mut new_offsets = Vec::with_capacity(mapping.len() + 1);
-        new_offsets.push(0usize);
-        for &(_, size) in &mapping {
-            let end = new_offsets
-                .last()
-                .unwrap()
-                .checked_add(size)
-                .filter(|&x| x <= MAX_POINTS)
-                .ok_or_else(|| ShimError::range("too many hair points"))?;
-            new_offsets.push(end);
-        }
-        let cv = self.value(h)?;
-        let old_points = offsets[n];
-        let points = *new_offsets.last().unwrap();
-        let count = cv.int(STORAGE_LEN).clamp(0, 65536) as usize;
-        let endian = cv.header().endian;
-        let mut layers = Vec::new();
-        let mut old_arrays = BTreeSet::new();
-        let mut payloads = HashMap::new();
-        for attr in cv.array(STORAGE).take(count) {
-            if let Some(array) = attr.follow("data") {
-                *payloads.entry(array.ptr("data")).or_insert(0usize) += 1;
-            }
-        }
-        for attr in cv.array(STORAGE).take(count) {
-            let layer = Layer::load(attr, old_points, n)?;
-            if op == "resize" && layer.domain == 4 {
-                continue;
-            }
-            let size = if layer.domain == 0 {
-                points
-            } else {
-                mapping.len()
-            };
-            let mut raw = Vec::with_capacity(size * layer.width);
+        self.curves_rewrite_arrays(h, &offsets, mapping.iter().map(|&(_, n)|n), op, |layer, raw| {
+            let endian=layer.record.header().endian;
             let default =
                 if layer.record.string("name") == "resolution" && layer.width == 4 && op == "add" {
                     match endian {
@@ -620,6 +587,151 @@ impl NativeEngine {
                     });
                 }
             }
+            Ok(())
+        })
+    }
+
+    pub fn curves_int_attribute(&self,h:Handle,name:&str,domain:&str,default:u8)->Result<Vec<u8>>{
+        let v=self.value(h)?;
+        let (p,n)=(self.curves_point_count(h)?,self.curves_curve_count(h)?);
+        let per_curve=domain=="CURVE";
+        let length=if per_curve{n}else{p};
+        let Some(attr)=v.array(STORAGE).find(|a|a.string("name")==name) else{return Ok(vec![default;length])};
+        let layer=Layer::load(attr,p,n)?;
+        if layer.domain!=if per_curve{4}else{0}{return Err(ShimError::value(format!("curves attribute {name:?} has an unexpected domain")))}
+        if layer.ty==5&&name==".selection" {
+            return Ok((0..length).map(|i|u8::from(layer.float(i).unwrap_or(0.)!=0.)).collect());
+        }
+        if layer.width!=1 {return Err(ShimError::value(format!("curves attribute {name:?} is not a byte array")))}
+        Ok((0..length).map(|i|layer.int(i).unwrap_or(default as usize) as u8).collect())
+    }
+
+    pub fn curves_ensure_resolution(&mut self,h:Handle)->Result<()> {
+        if self.value(h)?.array(STORAGE).any(|a| a.string("name")=="resolution") {
+            return Ok(());
+        }
+        let n=self.curves_curve_count(h)?;
+        let resolution=match self.document().header().endian {
+            Endian::Little=>12i32.to_le_bytes(),
+            Endian::Big=>12i32.to_be_bytes(),
+        };
+        self.curves_attribute_write(h,"resolution",3,4,n,resolution.repeat(n))
+    }
+
+    pub fn curves_bool_attribute_set(&mut self,h:Handle,name:&str,per_curve:bool,values:Vec<u8>)->Result<()> {
+        let (domain,count)=if per_curve {(4,self.curves_curve_count(h)?)}else{(0,self.curves_point_count(h)?)};
+        if values.len()!=count {return Err(ShimError::value("wrong curves attribute length"))}
+        self.curves_attribute_write(h,name,0,domain,count,values)
+    }
+
+    pub fn curves_copy_point_map(
+        &mut self,
+        h:Handle,
+        curves:&[(usize, Vec<(usize,usize,f32)>, bool)],
+    )->Result<()> {
+        self.writable(h)?;
+        let offsets=self.api_curves_offsets(h)?;
+        let n=offsets.len()-1;
+        let cv=self.value(h)?;
+        if cv.int("geometry.custom_knot_num")!=0 {
+            return Err(ShimError::unsupported("editing topology of curves with custom knots is not supported"));
+        }
+        let p=offsets[n];
+        let old=cv.array(STORAGE).map(|a|Ok((a.string("name"),Layer::load(a,p,n)?)))
+            .collect::<Result<HashMap<_,_>>>()?;
+        for (i,points,_) in curves {
+            if *i>=n || points.iter().any(|&(a,b,t)|a>=p||b>=p||!(0.0..=1.0).contains(&t)) {
+                return Err(ShimError::range("curve point map is out of range"));
+            }
+        }
+        let flipped: HashMap<_,_> = old.iter().filter_map(|(&name,&layer)| {
+            let pair=if let Some(prefix)=name.strip_suffix("_left"){format!("{prefix}_right")}
+                else if let Some(prefix)=name.strip_suffix("_right"){format!("{prefix}_left")}
+                else{return None};
+            old.get(pair.as_str()).filter(|other|other.ty==layer.ty&&other.domain==layer.domain).map(|&other|(name,other))
+        }).collect();
+        let mut payloads=HashMap::new();
+        for (&name,&layer) in &old {
+            let mut raw=Vec::new();
+            let endian=layer.record.header().endian;
+            for (i,points,reverse) in curves {
+                let src=if *reverse{flipped.get(name).copied().unwrap_or(layer)}else{layer};
+                let err=||ShimError::invalid(format!("hair attribute {name:?} has truncated storage"));
+                if layer.domain==4 {raw.extend_from_slice(src.raw(*i).ok_or_else(err)?);continue}
+                for &(a,b,t) in points {
+                    let left=src.raw(a).ok_or_else(err)?;
+                    if a==b||t==0. || !matches!(src.ty,5|6|7|10|11) {
+                        let sample=if a==b||t<0.5{left}else{src.raw(b).ok_or_else(err)?};
+                        if *reverse && src.ty==5 && name=="tilt" {
+                            let x=-endian.f32(sample.try_into().unwrap());
+                            raw.extend_from_slice(&match endian{Endian::Little=>x.to_le_bytes(),Endian::Big=>x.to_be_bytes()});
+                        } else {raw.extend_from_slice(sample);}
+                    }else{
+                        let right=src.raw(b).ok_or_else(err)?;
+                        for (aa,bb) in left.chunks_exact(4).zip(right.chunks_exact(4)){
+                            let a=endian.f32(aa.try_into().unwrap());
+                            let b=endian.f32(bb.try_into().unwrap());
+                            let x=a+(b-a)*t;
+                            raw.extend_from_slice(&match endian{Endian::Little=>x.to_le_bytes(),Endian::Big=>x.to_be_bytes()});
+                        }
+                    }
+                }
+            }
+            payloads.insert(name.to_owned(),raw);
+        }
+        self.curves_rewrite_arrays(h,&offsets,curves.iter().map(|(_,p,_)|p.len()),"map",|layer,raw|{
+            *raw=payloads.remove(layer.record.string("name")).unwrap();
+            Ok(())
+        })
+    }
+
+    fn curves_rewrite_arrays(
+        &mut self,
+        h:Handle,
+        offsets:&[usize],
+        lengths:impl ExactSizeIterator<Item=usize>,
+        op:&str,
+        mut copy:impl FnMut(Layer<'_>,&mut Vec<u8>)->Result<()>,
+    )->Result<()> {
+        let n=offsets.len()-1;
+        let n_curves=lengths.len();
+        let mut new_offsets = Vec::with_capacity(n_curves + 1);
+        new_offsets.push(0usize);
+        for size in lengths {
+            if size==0 {return Err(ShimError::range("a curve must contain at least one point"))}
+            let end = new_offsets
+                .last()
+                .unwrap()
+                .checked_add(size)
+                .filter(|&x| x <= MAX_POINTS)
+                .ok_or_else(|| ShimError::range("too many hair points"))?;
+            new_offsets.push(end);
+        }
+        let cv = self.value(h)?;
+        let old_points = offsets[n];
+        let points = *new_offsets.last().unwrap();
+        let count = cv.int(STORAGE_LEN).clamp(0, 65536) as usize;
+        let endian = cv.header().endian;
+        let mut layers = Vec::new();
+        let mut old_arrays = BTreeSet::new();
+        let mut payloads = HashMap::new();
+        for attr in cv.array(STORAGE).take(count) {
+            if let Some(array) = attr.follow("data") {
+                *payloads.entry(array.ptr("data")).or_insert(0usize) += 1;
+            }
+        }
+        for attr in cv.array(STORAGE).take(count) {
+            let layer = Layer::load(attr, old_points, n)?;
+            if op == "resize" && layer.domain == 4 {
+                continue;
+            }
+            let size = if layer.domain == 0 {
+                points
+            } else {
+                n_curves
+            };
+            let mut raw = if op=="map" {Vec::new()} else {Vec::with_capacity(size * layer.width)};
+            copy(layer,&mut raw)?;
             old_arrays.insert((layer.array.old(), layer.array.ptr("data")));
             layers.push((
                 attr.string("name").to_owned(),
@@ -650,7 +762,7 @@ impl NativeEngine {
             e.ptr(h.key, "geometry.curve_offsets", offsets.old)?;
             for (optional, base, count) in [
                 ("geometry.point_size", "geometry.point_num", points),
-                ("geometry.curve_size", "geometry.curve_num", mapping.len()),
+                ("geometry.curve_size", "geometry.curve_num", n_curves),
             ] {
                 let path = if e.value(h.key)?.field(optional).is_some() {
                     optional

@@ -14,8 +14,14 @@ use std::time::Instant;
 
 mod animation;
 mod animation_editor;
+mod armature_edit;
+mod blender_random;
+mod curve_edit;
 mod curve_primitives;
+mod font_edit;
 mod grease_pencil;
+mod hair_edit;
+mod lattice_meta_edit;
 mod mesh_edit;
 mod object_edit;
 mod uv;
@@ -26,6 +32,7 @@ mod vse;
 mod freestyle;
 mod particles;
 mod parenting;
+mod pose_edit;
 mod rigid;
 mod scene_edit;
 mod data_blocks;
@@ -45,7 +52,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS]
+    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
@@ -1797,6 +1804,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         "VERTEX_PAINT",
                         "WEIGHT_PAINT",
                         "TEXTURE_PAINT",
+                        "SCULPT_CURVES",
                     ],
                 )?;
                 let toggle = match kwargs.get("toggle") {
@@ -1813,7 +1821,8 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 let ok = match next {
                     "OBJECT" => true,
                     "POSE" => ob_type == 25,
-                    "EDIT" => matches!(ob_type, 1 | 2 | 3 | 4 | 5 | 22 | 25 | 30),
+                    "EDIT" => matches!(ob_type, 1 | 2 | 3 | 4 | 5 | 22 | 25 | 27 | 30),
+                    "SCULPT_CURVES" => ob_type == 27,
                     "SCULPT" | "VERTEX_PAINT" | "WEIGHT_PAINT" | "TEXTURE_PAINT" => ob_type == 1,
                     _ => false,
                 };
@@ -1833,6 +1842,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                     "WEIGHT_PAINT" => 8,
                     "TEXTURE_PAINT" => 16,
                     "POSE" => 64,
+                    "SCULPT_CURVES" => 1 << 15,
                     _ => 0,
                 };
                 let mut affected = vec![target];
