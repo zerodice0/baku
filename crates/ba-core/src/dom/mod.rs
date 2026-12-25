@@ -11,7 +11,7 @@ pub use actions::BoundAction;
 mod authoring;
 mod assets;
 mod legacy_curves;
-pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry};
+pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry, fit_draw_stroke};
 mod rays;
 mod animation;
 mod bulk;

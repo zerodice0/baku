@@ -807,7 +807,50 @@ pub struct LegacyEditSpline {
     pub points: Vec<LegacyEditPoint>,
 }
 
+/// Adjacent equal samples coalesce only when all fitted channels, including pressure, agree.
+pub fn fit_draw_stroke(
+    samples: &mut Vec<[f32; 4]>, pressure: bool, error: f32, angle: f32, refit: bool, cyclic: bool,
+) -> Result<(Vec<([[f32; 4]; 3], bool)>, bool)> {
+    samples.dedup_by(|a, b| {
+        let channels = if pressure { 4 } else { 3 };
+        a[..channels].iter().zip(&b[..channels]).all(|(a, b)| a.to_bits() == b.to_bits())
+    });
+    let cyclic = cyclic && samples.len() > 2;
+    let fitted = if pressure {
+        crate::grease_pencil_curve_fit::fit_stroke(samples, error, angle, refit, cyclic)?
+    } else {
+        let locations: Vec<_> = samples.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        crate::grease_pencil_curve_fit::fit_stroke(&locations, error, angle, refit, cyclic)?
+            .into_iter().map(|(controls, c)| (controls.map(|[x,y,z]| [x,y,z,0.]), c)).collect()
+    };
+    Ok((fitted, cyclic))
+}
+
 impl NativeEngine {
+    /// Append the stroke, deselect the old splines and set the active point.
+    pub fn legacy_draw_spline(&mut self, curve: Handle, value: &LegacyEditSpline) -> Result<()> {
+        let mut updates = Vec::new();
+        let splines = self.collection_items(curve, "splines")?;
+        let next = splines.len() as i64;
+        for h in splines {
+            let mut spline = self.legacy_edit_spline(h)?;
+            if spline.points.iter().any(|p| p.selection.iter().any(|&on| on)) {
+                for p in &mut spline.points { p.select(false); }
+                updates.push((h, spline));
+            }
+        }
+        self.defer_evaluation(|e| {
+            e.legacy_write_edit_spline(curve, None, value, false)?;
+            for (h, spline) in updates {
+                e.legacy_write_edit_spline(curve, Some(h), &spline, false)?;
+            }
+            e.edit(|edit| {
+                edit.int(curve.key, "actnu", next)?;
+                edit.int(curve.key, "actvert", value.size[0] as i64 - 1)
+            })
+        })
+    }
+
     pub fn legacy_next_select_row(&mut self, curve: Handle, spline: usize, point: usize) -> (bool,bool) {
         let id=(curve,spline,point);
         let repeated=self.legacy_curve_row.is_some_and(|(old,_)|old==id);

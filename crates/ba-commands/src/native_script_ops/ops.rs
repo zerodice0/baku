@@ -17,6 +17,7 @@ mod animation_editor;
 mod armature_edit;
 mod blender_random;
 mod curve_edit;
+mod curve_draw;
 mod curve_primitives;
 mod font_edit;
 mod grease_pencil;
