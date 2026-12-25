@@ -112,13 +112,15 @@ pub(crate) fn scene_python_script_warnings(engine: &NativeEngine) -> Vec<String>
 /// Python auto-execute / `bpy.app.handlers` text blocks.
 fn scene_open_warnings(engine: &NativeEngine) -> Vec<String> {
     let mut warnings = Vec::new();
-    for warning in engine.warnings() {
-        if (warning.contains("MESH_SEQUENCE_CACHE")
-            || warning.contains("MESH_CACHE")
-            || warning.contains("unresolved saved cache"))
-            && !warnings.iter().any(|seen| seen == warning)
-        {
-            warnings.push(warning.clone());
+    if engine.document().ids("OB").any(|object| object.ptr("modifiers.first") != 0) {
+        for warning in engine.warnings() {
+            if (warning.contains("MESH_SEQUENCE_CACHE")
+                || warning.contains("MESH_CACHE")
+                || warning.contains("unresolved saved cache"))
+                && !warnings.iter().any(|seen| seen == warning)
+            {
+                warnings.push(warning.clone());
+            }
         }
     }
     for warning in scene_python_script_warnings(engine) {

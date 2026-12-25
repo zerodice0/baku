@@ -414,6 +414,13 @@ impl WritePlan {
         self.0.is_empty()
     }
 
+    pub(super) fn write_zstd(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {
+        file.write_zstd_spliced(
+            out,
+            self.0.iter().map(|s| (s.start..s.end, &s.replacement[..s.len])),
+        )
+    }
+
     pub(super) fn write(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {
         if self.unchanged() {
             file.write(out, ba_blend::Compression::Raw)

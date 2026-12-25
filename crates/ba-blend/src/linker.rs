@@ -9,7 +9,8 @@
 //! Inspect lists an ID's two-letter code, unprefixed name and asset metadata stored
 //! in its `AssetMetaData` data-block, including catalog UUID/simple name and tags.
 
-use crate::{Blend, Block, Dna, Endian, Error, Header, Result, Value};
+use crate::codec::BlockPayload;
+use crate::{AddedBlockSpec, Blend, Block, BlockDelta, Compression, Dna, Endian, Error, Header, Result, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -329,8 +330,25 @@ pub fn merge_into(
     roots: &[u64],
     mode: Mode,
     target_path: Option<&str>,
-    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Merge> {
+    let (file, roots) = merge_document(target, source, source_path, stored_path, roots, mode, target_path, read)?;
+    Ok(Merge { bytes: file.into_bytes(Compression::Raw)?, roots })
+}
+
+/// Graft the dependency closure onto the target block overlay without
+/// serializing it. Relocated headers own their bytes; unchanged DATA blocks
+/// can keep a reference to the original source buffer.
+pub fn merge_document(
+    target: &Blend<'_>,
+    source: &Blend<'_>,
+    source_path: &str,
+    stored_path: &str,
+    roots: &[u64],
+    mode: Mode,
+    target_path: Option<&str>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<(Blend<'static>, Vec<u64>)> {
     let mut out = Output::new(target, target_path);
     let mut context = Context {
         read: &mut read,
@@ -338,10 +356,7 @@ pub fn merge_into(
         imported: HashMap::new(),
     };
     let roots = context.import(&mut out, source, source_path, stored_path, roots, mode, None)?;
-    Ok(Merge {
-        bytes: out.finish()?,
-        roots,
-    })
+    Ok((out.finish()?, roots))
 }
 
 /// Replace a previously expanded library, keeping ID addresses used by local records.
@@ -387,7 +402,7 @@ pub fn reload(
     roots.sort_unstable();
     let mut context = Context { read: &mut read, visiting: HashSet::new(), imported: HashMap::new() };
     context.import(&mut out, source, source_path, &library.path, &roots, Mode::Link, None)?;
-    out.finish()
+    out.finish()?.into_bytes(Compression::Raw)
 }
 
 struct Context<'a> {
@@ -462,11 +477,10 @@ impl Context<'_> {
             if missing.is_empty() {
                 continue;
             }
-            let bytes = match packed.get(&resolved) {
-                Some(&data) => Cow::Borrowed(data),
-                None => Cow::Owned((self.read)(&resolved)?),
+            let nested = match packed.get(&resolved) {
+                Some(&data) => Blend::parse(data)?,
+                None => Blend::from_owned((self.read)(&resolved)?)?,
             };
-            let nested = Blend::parse(&bytes)?;
             let targets = missing
                 .iter()
                 .map(|(_, name)| {
@@ -546,17 +560,13 @@ impl Context<'_> {
                     let size = i32::try_from(bytes.len()).map_err(|_| Error::Invalid("packed library is too large"))?;
                     write_int_field(dna, pf_sdna, &mut header, "size", size as u64, h.endian)?;
                     write_ptr_field(dna, pf_sdna, &mut header, "data", raw, h)?;
-                    out.emit(*b"LI\0\0", addr, sdna, 1, &payload)?;
-                    out.emit(*b"DATA", pf, pf_sdna, 1, &header)?;
-                    if bytes.len().is_multiple_of(4) {
-                        out.emit(*b"DATA", raw, 0, 1, bytes)?;
-                    } else {
-                        let mut aligned = bytes.to_vec();
-                        aligned.resize(aligned.len().next_multiple_of(4), 0);
-                        out.emit(*b"DATA", raw, 0, 1, &aligned)?;
-                    }
+                    out.emit(*b"LI\0\0", addr, sdna, 1, payload)?;
+                    out.emit(*b"DATA", pf, pf_sdna, 1, header)?;
+                    let mut aligned = bytes.to_vec();
+                    aligned.resize(aligned.len().next_multiple_of(4), 0);
+                    out.emit(*b"DATA", raw, 0, 1, aligned)?;
                 } else {
-                    out.emit(*b"LI\0\0", addr, sdna, 1, &payload)?;
+                    out.emit(*b"LI\0\0", addr, sdna, 1, payload)?;
                 }
                 out.libraries.insert(source_key, addr);
                 addr
@@ -673,19 +683,12 @@ struct Output<'a> {
     replacing: HashMap<(u64, String, String), u64>,
     replace_existing: HashSet<u64>,
     next: u64,
-    bytes: Vec<u8>,
-    insertion: usize,
+    added: Vec<AddedBlockSpec>,
+    current_owner: Option<u64>,
 }
 
 impl<'a> Output<'a> {
     fn new(file: &'a Blend<'a>, target_path: Option<&str>) -> Self {
-        let insertion = file
-            .blocks()
-            .iter()
-            .find(|b| b.code == *b"DNA1")
-            .unwrap()
-            .start
-            - file.header().block_size();
         let names = file
             .blocks()
             .iter()
@@ -715,8 +718,8 @@ impl<'a> Output<'a> {
             replacing: HashMap::new(),
             replace_existing: HashSet::new(),
             next: 0x10000,
-            bytes: file.as_bytes()[..insertion].to_vec(),
-            insertion,
+            added: Vec::new(),
+            current_owner: None,
         }
     }
     fn ty(&self, ty: &str) -> Result<usize> {
@@ -765,42 +768,28 @@ impl<'a> Output<'a> {
         old: u64,
         sdna: usize,
         count: usize,
-        payload: &[u8],
+        payload: impl Into<BlockPayload>,
     ) -> Result<()> {
-        let block = Block {
-            code,
-            old,
-            sdna,
-            count,
-            len: payload.len(),
-            start: 0,
+        let owner = if code == *b"DATA" {
+            Some(self.current_owner.ok_or(Error::Invalid("missing library data owner"))?)
+        } else {
+            self.current_owner = Some(old);
+            None
         };
-        self.bytes.extend(block.encode(self.file.header())?);
-        self.bytes.extend_from_slice(payload);
+        self.added.push(AddedBlockSpec { owner, code, old, sdna, count, payload: payload.into() });
         Ok(())
     }
-    fn finish(mut self) -> Result<Vec<u8>> {
+
+    fn finish(self) -> Result<Blend<'static>> {
+        let mut file = self.file.clone_shared();
         if !self.replace_existing.is_empty() {
-            let size = self.file.header().block_size();
-            let mut begin = 0;
-            let mut end = 0;
-            let blocks = self.file.blocks();
-            let plan = Plan::new(self.file);
-            for (i, b) in blocks.iter().enumerate().filter(|(_, b)| b.code != *b"DATA"
-                && self.replace_existing.contains(&b.old))
-            {
-                let head = b.start - size;
-                let count = head - begin;
-                self.bytes.copy_within(begin..head, end);
-                end += count;
-                let last = &blocks[plan.group(i).end - 1];
-                begin = last.start + last.len;
-            }
-            self.bytes.copy_within(begin.., end);
-            self.bytes.truncate(end + self.bytes.len() - begin);
+            file.apply_delta_in_place(BlockDelta {
+                deleted_ids: self.replace_existing.into_iter().collect(),
+                ..Default::default()
+            })?;
         }
-        self.bytes.extend_from_slice(&self.file.as_bytes()[self.insertion..]);
-        Ok(self.bytes)
+        file.apply_delta_in_place(BlockDelta { added: self.added, ..Default::default() })?;
+        Ok(file)
     }
 }
 
@@ -1092,13 +1081,20 @@ impl<'a> Plan<'a> {
             };
             for i in self.group(owner) {
                 let b = &self.file.blocks()[i];
-                let mut payload = self.file.payload(b).to_vec();
                 let sdna = if b.sdna == 0 {
                     0
                 } else {
                     compatible_type(self.file.dna(), dna, b.sdna, &mut checked)?
                 };
-                if let Some(reloc) = self.reloc.get(&i) {
+                let reloc = self.reloc.get(&i).filter(|reloc| !reloc.is_empty());
+                if i != owner && reloc.is_none() {
+                    let payload = self.file.shared_payload_at(i)
+                        .ok_or(Error::Invalid("missing library data payload"))?;
+                    out.emit(b.code, map[&i], sdna, b.count, payload)?;
+                    continue;
+                }
+                let mut payload = self.file.payload(b).to_vec();
+                if let Some(reloc) = reloc {
                     for &(offset, dest) in reloc {
                         let addr = match dest {
                             Some(index) => *map
@@ -1161,10 +1157,10 @@ impl<'a> Plan<'a> {
                             .or_insert(map[&i]);
                     }
                 }
-                out.emit(b.code, map[&i], sdna, b.count, &payload)?;
+                out.emit(b.code, map[&i], sdna, b.count, payload)?;
             }
             if let Some((address, ty, payload)) = weak {
-                out.emit(*b"DATA", address, ty, 1, &payload)?;
+                out.emit(*b"DATA", address, ty, 1, payload)?;
             }
             if let Some((linked, standalone)) = overrides.filter(|_| override_addr != 0) {
                 let hierarchy_root = if standalone { owner } else { root };
@@ -1176,7 +1172,7 @@ impl<'a> Plan<'a> {
                     override_addr,
                     out.ty("IDOverrideLibrary")?,
                     1,
-                    &payload,
+                    payload,
                 )?;
             }
         }
@@ -1314,14 +1310,14 @@ pub fn materialize_file_links(file: &mut Blend<'static>, path: &Path) -> Result<
             }).map_err(std::io::Error::other)?
                 .ok_or_else(|| Error::Invalid("linked library is not available"))
         };
-        let bytes = if let Some(bytes) = library.packed_bytes(file) {
-            Cow::Borrowed(bytes)
+        let source = if let Some(bytes) = library.packed_bytes(file) {
+            Blend::parse(bytes)
         } else if let Ok(bytes) = read(&resolved) {
-            Cow::Owned(bytes)
+            Blend::from_owned(bytes)
         } else {
             continue;
         };
-        let Ok(source) = Blend::parse(&bytes) else {
+        let Ok(source) = source else {
             continue;
         };
         let roots: Vec<_> = ids.iter().filter_map(|(address, code, name)| {
@@ -1335,10 +1331,10 @@ pub fn materialize_file_links(file: &mut Blend<'static>, path: &Path) -> Result<
         if roots.is_empty() {
             continue;
         }
-        if let Ok(merged) = merge_into(
+        if let Ok((merged, _)) = merge_document(
             file, &source, &resolved, &library.path, &roots, Mode::Link, Some(&document), read,
         ) {
-            *file = Blend::from_edit_bytes(merged.bytes, file)?;
+            *file = merged;
         }
     }
     Ok(())

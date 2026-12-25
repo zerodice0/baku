@@ -133,8 +133,12 @@ fn write_scene(engine: &NativeEngine, dest: &Path, compress: bool) -> Result<u64
     let plan = unused::write_plan(authored, |id| engine.apidata_session_users(id));
     let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
     write_file(dest, |out| {
-        if !linked && !compress {
-            return Ok(plan.write(authored, out)?);
+        if !linked {
+            return if compress {
+                Ok(plan.write_zstd(authored, out)?)
+            } else {
+                Ok(plan.write(authored, out)?)
+            };
         }
         let mode = if compress { Compression::Zstd } else { Compression::Raw };
         let filtered;
