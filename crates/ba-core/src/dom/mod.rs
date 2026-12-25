@@ -172,9 +172,17 @@ impl ViewData {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AuthoredBounds {
+    owner: u64,
+    revision: u64,
+    bounds: ([f32; 3], [f32; 3]),
+}
+
 #[derive(Default)]
 pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
+    authored_bounds: Mutex<Option<AuthoredBounds>>,
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
     default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
     action_reads: animation::ActionReads,
@@ -263,6 +271,7 @@ impl DomCache {
         inner.views.clear();
         inner.object_collections.clear();
         drop(inner);
+        self.authored_bounds.lock().unwrap_or_else(|e| e.into_inner()).take();
         *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 
@@ -446,6 +455,8 @@ struct PendingBindAction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalEditKind {
     Transform,
+    ObjectName,
+    FirstModifier,
     Material,
 }
 
@@ -973,6 +984,10 @@ impl Document {
             None
         } else if finished.object_transforms_only {
             Some(LocalEditKind::Transform)
+        } else if finished.object_names_only {
+            Some(LocalEditKind::ObjectName)
+        } else if finished.first_modifier_only {
+            Some(LocalEditKind::FirstModifier)
         } else if keys().all(|key| {
             // Creation/deletion of the Material ID may change binding lookup;
             // only edits to an existing ID and its owned records qualify.

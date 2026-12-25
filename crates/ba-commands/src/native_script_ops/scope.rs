@@ -8,6 +8,7 @@ use super::{CancelCheck, CommandHost};
 use ba_core::dom::{Handle, Kind, NativeEngine, RnaRef, ShimError};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ pub(super) struct Refs {
     records: HashMap<Handle, u32>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
-    pub(super) record_names: HashMap<Handle, String>,
+    pub(super) record_names: HashMap<Handle, Cow<'static, str>>,
     fixed: [Option<u32>; 3],
 }
 

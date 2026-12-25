@@ -242,8 +242,7 @@ impl Blend<'_> {
         let id = self.get(old).filter(|value| value.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
         let expected = optional_count(id, "verts_num", "totvert")?;
-        let attrs = read_storage_attrs(id)?;
-        let Some(attr) = position_attr(&attrs) else {
+        let Some(attr) = storage_position(id)? else {
             return if expected.unwrap_or(0) == 0 {
                 Ok(([0.0; 3], [0.0; 3]))
             } else {
@@ -259,11 +258,11 @@ impl Blend<'_> {
         }
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
-        for i in 0..if attr.single { 1 } else { count } {
-            let p = decode_f32::<3>(attr.elem(i)?)?;
-            for axis in 0..3 {
-                lo[axis] = lo[axis].min(p[axis]);
-                hi[axis] = hi[axis].max(p[axis]);
+        for p in attr.bytes.as_chunks::<12>().0.iter().take(if attr.single { 1 } else { count }) {
+            for (axis, word) in p.as_chunks::<4>().0.iter().enumerate() {
+                let component = f32::from_le_bytes(*word);
+                lo[axis] = lo[axis].min(component);
+                hi[axis] = hi[axis].max(component);
             }
         }
         Ok((lo, hi))
@@ -1326,6 +1325,18 @@ fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
         true
     })?;
     Ok(attrs)
+}
+
+fn storage_position(mesh: Value<'_>) -> Result<Option<RawAttr<'_>>> {
+    let mut position = None;
+    visit_storage_attrs(mesh, |attr| {
+        if position.is_none() && attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3 {
+            position = Some(attr);
+        }
+        // Preserve validation of other attribute records without decoding their contents.
+        true
+    })?;
+    Ok(position)
 }
 
 fn visit_storage_attrs<'a>(mesh: Value<'a>, mut visit: impl FnMut(RawAttr<'a>) -> bool) -> Result<bool> {

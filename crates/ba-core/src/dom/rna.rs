@@ -155,14 +155,18 @@ impl RnaRef {
             },
             Self::Record(h) => {
                 let record = engine.value(*h)?;
+                // These collection properties are not SDNA pointers; defer
+                // reading their members until iteration, indexing or length.
+                if matches!((record.ty(), key),
+                    ("Scene" | "ViewLayer" | "Collection" | "Group", "objects")
+                    | ("Collection" | "Group", "all_objects"))
+                {
+                    return Ok(Ref(Self::Children(*h, key.to_owned())));
+                }
                 if let Ok(value) = engine.ptr(*h, key) {
                     return Ok(ptr(value));
                 }
-                // Accessing a collection (for example to set objects.active)
-                // does not need to resolve every one of its member handles.
-                let object_collection = matches!((record.ty(), key),
-                    ("Scene" | "ViewLayer" | "Collection", "objects") | ("Collection", "all_objects"));
-                if object_collection || engine.collection_items(*h, key).is_ok() {
+                if engine.collection_items(*h, key).is_ok() {
                     return Ok(Ref(Self::Children(*h, key.to_owned())));
                 }
                 Ok(Json(engine.get_json(*h, key)?))
