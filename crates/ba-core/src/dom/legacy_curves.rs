@@ -808,6 +808,127 @@ pub struct LegacyEditSpline {
 }
 
 impl NativeEngine {
+    pub fn legacy_next_select_row(&mut self, curve: Handle, spline: usize, point: usize) -> (bool,bool) {
+        let id=(curve,spline,point);
+        let repeated=self.legacy_curve_row.is_some_and(|(old,_)|old==id);
+        let by_row=self.legacy_curve_row.is_some_and(|(_,by_row)|by_row)^repeated;
+        self.legacy_curve_row=Some((id,by_row));
+        (by_row,repeated)
+    }
+
+    pub fn legacy_decimate_spline(&mut self, curve: Handle, spline: Handle, ratio: f32) -> Result<bool> {
+        use std::cmp::Ordering;
+        use std::collections::BinaryHeap;
+
+        let mut s=self.legacy_edit_spline(spline)?;
+        let len=s.points.len();
+        let target=((len as f32*ratio) as usize).max(2);
+        if s.kind!=BEZIER || len<=target || !s.points.iter().any(|p|p.selection[1]) {return Ok(false);}
+        let cyclic=s.flags[0]&1!=0;
+        let resolution=usize::try_from(self.value(curve)?.int("resolu")).ok().filter(|&n|n>0)
+            .ok_or_else(||ShimError::value("Bézier decimation requires positive resolution_u"))?;
+        let segments=if cyclic {len}else{len-1};
+        let sample_count=segments.checked_mul(resolution)
+            .and_then(|n|if cyclic {n.checked_mul(2)}else{n.checked_add(1)})
+            .filter(|&n|n<=8_000_000)
+            .ok_or_else(||ShimError::range("Bézier decimation exceeds the sample budget"))?;
+        let mut samples=Vec::with_capacity(sample_count);
+        let f=resolution as f32;
+        let f2=f*f;
+        let f3=f2*f;
+        for i in 0..segments {
+            let a=s.points[i];
+            let b=s.points[(i+1)%len];
+            let q1=3.*(a.handles[1]-a.co)/f;
+            let q2=3.*(a.co-2.*a.handles[1]+b.handles[0])/f2;
+            let q3=(b.co-a.co+3.*(a.handles[1]-b.handles[0]))/f3;
+            let mut q=a.co;
+            let mut delta=q1+q2+q3;
+            let mut dd=2.*q2+6.*q3;
+            let ddd=6.*q3;
+            for _ in 0..resolution {
+                samples.push(q.to_array());
+                q+=delta; delta+=dd; dd+=ddd;
+            }
+        }
+        if cyclic {samples.extend_from_within(..);}else{samples.push(s.points[len-1].co.to_array());}
+        let mut neighbors:Vec<_>=(0..len).map(|i|[
+            if i>0 {Some(i-1)}else{cyclic.then_some(len-1)},
+            if i+1<len {Some(i+1)}else{cyclic.then_some(0)},
+        ]).collect();
+        let tangents:Vec<_>=s.points.iter().map(|p|[(p.handles[0]-p.co).normalize_or_zero(),(p.co-p.handles[1]).normalize_or_zero()]).collect();
+        struct Candidate {error:f32, index:usize, adjacent:[usize;2], handles:[[f32;3];2]}
+        impl PartialEq for Candidate {fn eq(&self,b:&Self)->bool { self.error==b.error&&self.index==b.index }}
+        impl Eq for Candidate {}
+        impl PartialOrd for Candidate {fn partial_cmp(&self,b:&Self)->Option<Ordering>{Some(self.cmp(b))}}
+        impl Ord for Candidate {fn cmp(&self,b:&Self)->Ordering{b.error.total_cmp(&self.error).then_with(||b.index.cmp(&self.index))}}
+        let fit=|i:usize,neighbors:&[[Option<usize>;2]],points:&[LegacyEditPoint]|->Result<Option<Candidate>> {
+            let [Some(a),Some(b)]=neighbors[i] else{return Ok(None);};
+            if !points[i].selection[1] {return Ok(None);}
+            let end=(if b<=a {b+len}else{b})*resolution;
+            let start=a*resolution;
+            let end=end.min(samples.len()-1);
+            let (handles,error)=crate::grease_pencil_curve_fit::fit_between(
+                &samples[start..=end],[tangents[a][1].to_array(),tangents[b][0].to_array()],
+            ).ok_or_else(||ShimError::unsupported("Bézier decimation could not fit the selected segment"))?;
+            Ok(Some(Candidate{error,index:i,adjacent:[a,b],handles}))
+        };
+        let mut queue=BinaryHeap::new();
+        for i in 0..len {if let Some(candidate)=fit(i,&neighbors,&s.points)? {queue.push(candidate);}}
+        let mut removed=vec![false;len];
+        let mut remaining=len;
+        while remaining>target {
+            let Some(c)=queue.pop() else{break;};
+            let [a,b]=c.adjacent;
+            if removed[c.index] || neighbors[c.index]!=[Some(a),Some(b)] {continue;}
+            removed[c.index]=true;
+            neighbors[a][1]=Some(b);
+            neighbors[b][0]=Some(a);
+            for (i,side,h) in [(a,1,c.handles[0]),(b,0,c.handles[1])] {
+                let p=&mut s.points[i];
+                let tangent=tangents[i][side];
+                p.handles[side]=p.co+tangent*(Vec3::from(h)-p.co).dot(tangent);
+                p.handle_types[side]=match p.handle_types[side] {2=>0,1|4=>3,v=>v};
+                if matches!(p.handle_types[1-side],1|4) {p.handle_types[1-side]=3;}
+            }
+            remaining-=1;
+            for i in [a,b] { if let Some(candidate)=fit(i,&neighbors,&s.points)? {queue.push(candidate);} }
+        }
+        if remaining==len {return Ok(false);}
+        let mut index=0;
+        s.points.retain(|_| {let keep=!removed[index];index+=1;keep});
+        s.size[0]=remaining;
+        self.legacy_write_edit_spline(curve,Some(spline),&s,false)?;
+        self.edit(|e|{
+            for field in ["actnu","actvert"] {
+                if e.value(curve.key)?.field(field).is_some() {e.int(curve.key,field,-1)?;}
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    pub fn legacy_match_texture_space(&mut self, curve: Handle) -> Result<()> {
+        self.writable(curve)?;
+        let value=self.value(curve)?;
+        let flag=saved_field(value,"texflag","texspace_flag");
+        let loc=saved_field(value,"loc","texspace_location");
+        let size=saved_field(value,"size","texspace_size");
+        let flags=value.int(flag)&!1;
+        let mesh=if object_type(value)==FONT { ba_blend::font::tessellate(&self.document(),curve.old()) }
+            else { ba_blend::curves::tessellate(&self.document(),curve.old()) };
+        let mesh=mesh.ok_or_else(||ShimError::unsupported("the curve display geometry could not be evaluated"))?;
+        let mut bounds=mesh.positions.iter().map(|p|Vec3::from(*p));
+        let first=bounds.next().ok_or_else(||ShimError::unsupported("the curve display geometry is empty"))?;
+        let (min,max)=bounds.fold((first,first),|(lo,hi),p|(lo.min(p),hi.max(p)));
+        let extents=((max-min)*0.5).to_array().map(|v|if v==0. {1.} else {v.max(0.00001)});
+        self.edit(|e| {
+            e.int(curve.key,flag,flags)?;
+            e.floats(curve.key,loc,&((max+min)*0.5).to_array())?;
+            e.floats(curve.key,size,&extents)
+        })
+    }
+
     pub fn legacy_edit_spline(&self, spline: Handle) -> Result<LegacyEditSpline> {
         let v = self.value(spline)?;
         let kind = v.int("type");
