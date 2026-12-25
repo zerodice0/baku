@@ -8,7 +8,7 @@ use psychoscript::{CompiledModule, Limits};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// bpy's JavaScript side over the `__rna` host functions.
 const BPY: &str = concat!(
@@ -62,25 +62,35 @@ pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __
 pub(super) const STUB_LINES: u32 = 1;
 
 /// The builtin modules in dependency order, by the specifier an import names each by.
+const BUILTINS: [&str; 5] = [
+    "bpy",
+    "mathutils",
+    "bpy_extras.object_utils",
+    "bl_ops",
+    BL_OPS_PROGRAM_ID,
+];
+
+fn source(id: &str) -> String {
+    match id {
+        "bpy" => BPY.to_owned(),
+        "mathutils" => MATHUTILS.to_owned(),
+        "bpy_extras.object_utils" => BPY_EXTRAS_OBJECT_UTILS.to_owned(),
+        "bl_ops" => ba_bl_ops::js_module_source(),
+        BL_OPS_PROGRAM_ID => BL_OPS_PROGRAM.to_owned(),
+        _ => unreachable!("unknown builtin module"),
+    }
+}
+
+/// Source introspection is independent of module compilation in the daemon.
 pub(super) fn sources() -> &'static [(&'static str, String)] {
-    static SOURCES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
-    SOURCES.get_or_init(|| {
-        vec![
-            ("bpy", BPY.to_string()),
-            ("mathutils", MATHUTILS.to_string()),
-            (
-                "bpy_extras.object_utils",
-                BPY_EXTRAS_OBJECT_UTILS.to_string(),
-            ),
-            ("bl_ops", ba_bl_ops::js_module_source()),
-            (BL_OPS_PROGRAM_ID, BL_OPS_PROGRAM.to_string()),
-        ]
-    })
+    static SOURCES: LazyLock<Vec<(&'static str, String)>> =
+        LazyLock::new(|| BUILTINS.into_iter().map(|id| (id, source(id))).collect());
+    &SOURCES
 }
 
 /// Whether a stack frame's file is one of this host's modules rather than the program's.
 pub(super) fn builtin_frame(file: &str) -> bool {
-    sources().iter().any(|(id, _)| *id == file) || file == "fs" || file.starts_with("std:")
+    BUILTINS.contains(&file) || file == "fs" || file.starts_with("std:")
 }
 
 /// The builtins' sources are this host's own code, and the operator table alone is past the
@@ -90,8 +100,7 @@ const BUILTIN_SOURCE_BYTES: usize = 4 << 20;
 type Compiled = HashMap<&'static str, (CompiledModule, bool)>;
 
 fn compiled() -> &'static Result<Compiled, String> {
-    static COMPILED: OnceLock<Result<Compiled, String>> = OnceLock::new();
-    COMPILED.get_or_init(|| {
+    static COMPILED: LazyLock<Result<Compiled, String>> = LazyLock::new(|| {
         struct Builtins {
             out: Mutex<Compiled>,
         }
@@ -101,18 +110,17 @@ fn compiled() -> &'static Result<Compiled, String> {
                 _referrer: Option<&str>,
                 specifier: &str,
             ) -> Result<Option<LoadedModule>, String> {
-                Ok(sources()
-                    .iter()
-                    .find(|(id, _)| *id == specifier)
-                    .map(|(id, source)| LoadedModule::Source {
-                        id: (*id).to_string(),
-                        code: source.clone(),
+                Ok(BUILTINS
+                    .contains(&specifier)
+                    .then(|| LoadedModule::Source {
+                        id: specifier.to_owned(),
+                        code: source(specifier),
                         typescript: false,
                     }))
             }
 
             fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
-                if let Some((name, _)) = sources().iter().find(|(name, _)| *name == id) {
+                if let Some(&name) = BUILTINS.iter().find(|&&name| name == id) {
                     self.out
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -127,21 +135,22 @@ fn compiled() -> &'static Result<Compiled, String> {
             max_source_bytes: Some(BUILTIN_SOURCE_BYTES),
             ..Limits::default()
         });
-        let entry: String = sources()
+        let entry: String = BUILTINS
             .iter()
-            .map(|(id, _)| format!("import {id:?};\n"))
+            .map(|id| format!("import {id:?};\n"))
             .collect();
         system
             .prepare_entry(&entry, "<baku-builtins>", false)
             .map_err(|error| format!("builtin modules: {error}"))?;
-        let compiled = loader.out.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for (id, _) in sources() {
+        let compiled = std::mem::take(&mut *loader.out.lock().unwrap_or_else(|e| e.into_inner()));
+        for id in BUILTINS {
             if !compiled.contains_key(id) {
                 return Err(format!("builtin module '{id}' was not compiled"));
             }
         }
         Ok(compiled)
-    })
+    });
+    &COMPILED
 }
 
 /// Compile the builtin modules now if no run has yet: the process's one-time work, not a run's.
@@ -168,7 +177,7 @@ impl ModuleLoader for NativeLoader {
             ("bl_ops", _) => BL_OPS_PROGRAM_ID,
             _ => specifier,
         };
-        if sources().iter().any(|(id, _)| *id == specifier) {
+        if BUILTINS.contains(&specifier) {
             let compiled = compiled().as_ref().map_err(Clone::clone)?;
             let (module, has_tla) = compiled
                 .get(specifier)
