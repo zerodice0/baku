@@ -1777,6 +1777,11 @@ impl NativeEngine {
     pub fn exact_save(&self) -> &[u8] {
         self.doc.bytes()
     }
+    /// The visible store's revision without evaluating deferred authored edits.
+    pub fn published_scene_revision(&self) -> u64 {
+        self.store.head().revision()
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         if self.doc.dirty {
             match self.doc.flush_document() {
