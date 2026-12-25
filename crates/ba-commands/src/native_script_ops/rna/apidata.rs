@@ -891,7 +891,7 @@ fn call(args: Vec<HostValue>) -> Host {
                 // The graph has already observed these validated rows even
                 // though nobody has requested a render snapshot for them.
                 let already_observed_rows = op == "graph_ensure" && !tagged
-                    && previous == Some(revision) && run.engine.can_defer_mesh_row_evaluation();
+                    && previous == Some(revision) && run.engine.can_defer_graph_render();
                 let changed = tagged
                     || previous.is_some_and(|rev| rev != revision)
                     || (run.engine.has_deferred_eval() && !already_observed_rows);
@@ -906,7 +906,7 @@ fn call(args: Vec<HostValue>) -> Host {
                         return Ok(HostValue::Bool(false));
                     }
                     run.engine.refresh_compositor_render_layers()?;
-                    deferred_rows = run.engine.can_defer_mesh_row_evaluation();
+                    deferred_rows = run.engine.can_defer_graph_render();
                     if !deferred_rows {
                         run.engine.flush_deferred_eval()?;
                     }

@@ -755,6 +755,7 @@ fn snapshot_attribute_layout(
     object: Option<ba_blend::Value<'_>>,
     same_topology: bool,
     rest_position: bool,
+    (edge_count, corner_edges): (usize, usize),
 ) -> Rna<HostValue> {
     use ba_core::dom::NativeEngine;
     let source_attrs = source.map(NativeEngine::mesh_attributes_from_data).transpose()?.unwrap_or_default();
@@ -763,8 +764,8 @@ fn snapshot_attribute_layout(
     let active = source.map_or(-1, |m| m.int("attributes_active_index"));
     let builtin = |name: &str| geometry.clone().find(|b| b.0 == name);
     let required = [
-        !mesh.positions.is_empty(), !mesh.edges.is_empty(),
-        !mesh.corner_verts.is_empty(), !mesh.corner_edges.is_empty(),
+        !mesh.positions.is_empty(), edge_count != 0,
+        !mesh.corner_verts.is_empty(), corner_edges != 0,
     ].into_iter().zip(geometry.clone()).filter_map(|(present, row)| present.then_some(row));
     if !same_topology {
         layers.extend(required.clone());
@@ -774,7 +775,7 @@ fn snapshot_attribute_layout(
         if let Some(row) = builtin(name) {
             let has_elements = match row.2 {
                 "POINT" => !mesh.positions.is_empty(),
-                "EDGE" => !mesh.edges.is_empty(),
+                "EDGE" => edge_count != 0,
                 "FACE" => mesh.face_count() != 0,
                 _ => !mesh.corner_verts.is_empty(),
             };
@@ -900,8 +901,57 @@ fn snapshot_slice<T>(values: &[T], range: Option<(usize, usize)>) -> &[T] {
 
 enum MeshSnapshotBacking {
     Authored(ba_core::dom::AuthoredMeshColumns, std::sync::OnceLock<Rna<ba_blend::mesh::Mesh>>),
-    Cage(std::sync::Arc<ba_blend::mesh::Mesh>),
+    Cage(std::sync::Arc<ba_blend::mesh::Mesh>, GeneratedEdges),
 }
+
+type GeneratedEdges = std::sync::OnceLock<std::sync::Arc<ba_core::blend_bridge::CageEdgeColumns>>;
+
+fn edges_are_lazy(mesh: &ba_blend::mesh::Mesh) -> bool {
+    mesh.corner_edges.is_empty() && !mesh.corner_verts.is_empty()
+}
+
+fn edge_columns<'a>(
+    mesh: &'a ba_blend::mesh::Mesh, generated: &'a GeneratedEdges,
+) -> (&'a [[i32; 2]], &'a [i32]) {
+    if !edges_are_lazy(mesh) {
+        return (&mesh.edges, &mesh.corner_edges);
+    }
+    let columns = generated.get_or_init(|| ba_core::blend_bridge::cage_edge_columns(mesh));
+    (&columns.edges, &columns.corners)
+}
+
+impl MeshSnapshotBacking {
+    fn copy_words(&self, key: &str, out: &TypedArray) -> bool {
+        let integers = matches!(key, "edges" | "offsets" | "corners" | "cornerEdges");
+        if !match out.kind() {
+            TypedKind::I32 | TypedKind::U32 => integers,
+            TypedKind::F32 => !integers,
+            _ => false,
+        } {
+            return false;
+        }
+        out.with_bytes_mut(|out| match self {
+            Self::Authored(columns, _) => columns.copy_words(key, out),
+            Self::Cage(mesh, edges) if cfg!(target_endian = "little") => {
+                let source = match key {
+                    "positions" => bytemuck::cast_slice(&mesh.positions),
+                    "edges" => bytemuck::cast_slice(edge_columns(mesh, edges).0),
+                    "offsets" => bytemuck::cast_slice(&mesh.face_offsets),
+                    "corners" => bytemuck::cast_slice(&mesh.corner_verts),
+                    "cornerEdges" => bytemuck::cast_slice(edge_columns(mesh, edges).1),
+                    _ => return false,
+                };
+                if source.len() != out.len() {
+                    return false;
+                }
+                out.copy_from_slice(source);
+                true
+            }
+            Self::Cage(..) => false,
+        })
+    }
+}
+
 
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     step("Object.to_mesh", |run| {
@@ -919,7 +969,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             } else {
                 let mut warnings = Vec::new();
                 let mut slots = Vec::new();
-                let read = run.engine.object_polygon_mesh_in(object, evaluated, &mut warnings, Some(&mut slots))?;
+                let read = run.engine.object_polygon_columns(object, evaluated, &mut warnings, Some(&mut slots))?;
                 let Some(read) = read else {
                     mesh_warnings(run, warnings);
                     return Ok(HostValue::Null);
@@ -941,13 +991,16 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 let name = HostValue::from(name);
                 let lengths = [mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len(), mesh.corner_verts.len()];
                 mesh_warnings(run, warnings);
-                (MeshSnapshotBacking::Cage(read.mesh), read.source_old, read.authored,
+                (MeshSnapshotBacking::Cage(read.mesh, Default::default()), read.source_old, read.authored,
                     original_rest, rest_position, name, lengths, slots)
             };
         let materials = HostValue::array(slots.into_iter().map(|slot| {
             slot.map_or(HostValue::Null, |mat| HostValue::Number(run.refs.intern(RnaRef::Record(mat))))
         }));
-        let lengths = HostValue::array(lengths.map(|n| HostValue::Number(n as f64)));
+        let lazy_edges = matches!(&backing, MeshSnapshotBacking::Cage(mesh, _) if edges_are_lazy(mesh));
+        let lengths = HostValue::array(lengths.into_iter().enumerate().map(|(i, n)| {
+            if i == 1 && lazy_edges { HostValue::Null } else { HostValue::Number(n as f64) }
+        }));
         // Capture the authored stream as well as the evaluated cage, so a
         // later column read never uses bytes from a subsequent document edit.
         let document = run.engine.document_arc();
@@ -973,8 +1026,11 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             };
             let key = key.to_string_lossy();
             let key = key.as_ref();
+            if let Some(HostValue::TypedArray(out)) = args.get(1) {
+                return Ok(HostValue::Bool(backing.copy_words(key, out)));
+            }
             let mesh = match backing {
-                MeshSnapshotBacking::Cage(mesh) => mesh.as_ref(),
+                MeshSnapshotBacking::Cage(mesh, _) => mesh.as_ref(),
                 MeshSnapshotBacking::Authored(columns, mesh) => {
                     match key {
                         "uvNames" => return Ok(HostValue::array(columns.uv_names().map(HostValue::from))),
@@ -994,15 +1050,19 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                         .as_ref().map_err(|error| thrown(error))?
                 }
             };
+            let edges = || match backing {
+                MeshSnapshotBacking::Cage(_, generated) => edge_columns(mesh, generated),
+                MeshSnapshotBacking::Authored(..) => (mesh.edges.as_slice(), mesh.corner_edges.as_slice()),
+            };
             let f32_column = |values: &[f32]| f32_array(snapshot_slice(values, range));
             let i32_column = |values: &[i32]| i32_array(snapshot_slice(values, range));
             let flags = |values: &[bool]| snapshot_flags(snapshot_slice(values, range));
             let same_topology = || authored || *matches_authored.get_or_init(|| {
                 let matches = |source: &ba_blend::mesh::Mesh| {
                     source.positions.len() == mesh.positions.len()
-                        && source.edges == mesh.edges
                         && source.corner_verts == mesh.corner_verts
                         && source.face_offsets == mesh.face_offsets
+                        && source.edges == edges().0
                 };
                 if let Some(source) = original_rest.as_ref().filter(|m| m.old == source_old) {
                     return matches(source);
@@ -1014,10 +1074,11 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             });
             Ok(match key {
                 "positions" => f32_column(mesh.positions.as_flattened()),
-                "edges" => i32_column(mesh.edges.as_flattened()),
+                "edgeCount" => HostValue::Number(edges().0.len() as f64),
+                "edges" => i32_column(edges().0.as_flattened()),
                 "offsets" => i32_column(&mesh.face_offsets),
                 "corners" => i32_column(&mesh.corner_verts),
-                "cornerEdges" => i32_column(&mesh.corner_edges),
+                "cornerEdges" => i32_column(edges().1),
                 "normals" => f32_column(mesh.normals.as_flattened()),
                 "materialIndices" => {
                     // The authored index can exceed the number of bound slots.
@@ -1047,7 +1108,10 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 "restPosition" => HostValue::Null,
                 "attributeLayout" => snapshot_attribute_layout(
                     mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
-                    document.get(object_old), same_topology(), rest_position,
+                    document.get(object_old), same_topology(), rest_position, {
+                        let (edges, corner_edges) = edges();
+                        (edges.len(), corner_edges.len())
+                    },
                 ).map_err(|e| thrown(&e))?,
                 "activeUV" => same_topology().then(|| document.get(source_old)).flatten()
                     .map(|m| m.string("active_uv_map_attribute"))

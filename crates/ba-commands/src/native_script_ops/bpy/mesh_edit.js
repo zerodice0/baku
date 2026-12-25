@@ -309,6 +309,13 @@ function __meshSnapshot(raw, frame, graph) {
   };
   const expanded = {};
   const flat = key => expanded[key] ? undefined : column(key);
+  const packed = (key,out) => {
+    if (expanded[key]) return undefined;
+    if (columns[key] === undefined &&
+        (out instanceof Float32Array || out instanceof Int32Array || out instanceof Uint32Array) &&
+        columns.column(key,out)) return out;
+    return column(key);
+  };
   const span = (key, start, width) => {
     const cached=columns[key];
     return cached===undefined ? columns.column(key,start,width) : cached?.subarray(start,start+width)??null;
@@ -320,7 +327,10 @@ function __meshSnapshot(raw, frame, graph) {
     delete columns[key];
     Object.defineProperty(data,key,{value,writable:true,enumerable:true,configurable:true});
   };
-  const count = (d,key) => lengths[key] ?? d[key].length;
+  const count = (d,key) => {
+    if (key === "edges" && lengths.edges === null) lengths.edges=column("edgeCount");
+    return lengths[key] ?? d[key].length;
+  };
   const release = () => {
     columns?.column();
     data = columns = null;
@@ -395,6 +405,7 @@ function __meshSnapshot(raw, frame, graph) {
       check();
       const values=bulk?.(attribute,out);
       if (values !== undefined) {
+        if (values === out) return;
         if (width>1 && Array.isArray(values[0])) {
           if (out.length !== values.length*width) throw new RangeError("mesh column buffer length does not match");
           let at=0;
@@ -642,14 +653,14 @@ function __meshSnapshot(raw, frame, graph) {
       const pt=elem({ index:()=>i, co:get,
         normal:()=>__Vector((pointNormals ??= geometry("normals","POINT"))[i] || [0,0,0]),select:()=>false }, {co:set}, "MeshVertex");
       __apiMeshElement(pt,geometry,"vertices",i);return pt;
-    }, attr=>attr==="co"?flat("positions"):undefined),
+    }, (attr,out)=>attr==="co"?packed("positions",out):undefined),
     edges: () => list(d => count(d,"edges"), i => {
       const edge=elem({ index:()=>i, vertices:()=>{
         const d=live();
         return __meshIndexArray(expanded.edges?d.edges[i].slice():Array.from(span("edges",2*i,2)));
       },use_edge_sharp:()=>!!scalarAt(live(),"sharpEdges",i),select:()=>false }, {}, "MeshEdge");
       __apiMeshElement(edge,(...args)=>{live("MeshEdge");return geometry(...args);},"edges",i);return edge;
-    }, attr=>attr==="vertices"?flat("edges"):undefined),
+    }, (attr,out)=>attr==="vertices"?packed("edges",out):undefined),
     polygons: () => list(d => Math.max(count(d,"offsets") - 1,0), i => {
       const offsets=d=>expanded.offsets ? d.offsets.slice(i,i+2) : span("offsets",i,2);
       const face=elem({index:()=>i,vertices:()=>{
@@ -660,11 +671,11 @@ function __meshSnapshot(raw, frame, graph) {
         loop_start:()=>offsets(live())[0],loop_total:()=>{const [s,e]=offsets(live());return e-s;},
         material_index:()=>scalarAt(live(),"materialIndices",i) || 0,use_smooth:()=>!scalarAt(live(),"sharpFaces",i),select:()=>false}, {}, "MeshPolygon");
       __apiMeshElement(face,(...args)=>{live("MeshPolygon");return geometry(...args);},"polygons",i);return face;
-    }, attr=>attr==="vertices"?flat("corners"):undefined),
+    }, (attr,out)=>attr==="vertices"?packed("corners",out):undefined),
     loops: () => list(d => count(d,"corners"), i => {
       const loop=elem({index:()=>i,vertex_index:()=>scalarAt(live(),"corners",i),edge_index:()=>scalarAt(live(),"cornerEdges",i)}, {}, "MeshLoop");
       __apiMeshElement(loop,(...args)=>{live("MeshLoop");return geometry(...args);},"loops",i);return loop;
-    }, attr=>attr==="vertex_index"?flat("corners"):attr==="edge_index"?flat("cornerEdges"):undefined),
+    }, (attr,out)=>attr==="vertex_index"?packed("corners",out):attr==="edge_index"?packed("cornerEdges",out):undefined),
   };
   for (const [key,makeView] of Object.entries(views)) {
     let view;

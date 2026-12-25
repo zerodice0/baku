@@ -1421,7 +1421,7 @@ impl NativeEngine {
         if evaluated {
             if self.doc.stacks.is_empty() && ob.int("type") == 1 && ob.ptr("modifiers.first") == 0
                 && data.is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0 && mesh.ptr("id.lib") == 0)
-                && (!self.has_deferred_eval() || self.can_defer_mesh_row_evaluation())
+                && (!self.has_deferred_eval() || self.can_defer_graph_render())
                 && let Some(bounds) = authored_bounds()
             {
                 return bounds;

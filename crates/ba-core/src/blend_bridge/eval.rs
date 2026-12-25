@@ -89,7 +89,7 @@ mod smooth_geometry;
 #[path = "smooth_modifier.rs"]
 mod smooth_modifier;
 #[path = "stack_geometry.rs"]
-mod stack_geometry;
+pub(super) mod stack_geometry;
 #[path = "stack_ops/mod.rs"]
 pub(super) mod stack_ops;
 #[path = "subdiv_order.rs"]
@@ -1267,9 +1267,7 @@ pub(super) fn polygon_cage(
     };
     let conversion = reusable_polygon_conversion(&mesh, conversion);
     mesh.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
-    let mut cage = Arc::new(mesh);
-    complete_cage(&mut cage);
-    Ok((cage, conversion))
+    Ok((Arc::new(mesh), conversion))
 }
 
 pub(super) fn subdivision_polygon(
@@ -1302,8 +1300,7 @@ pub(super) fn subdivision_polygon(
     let conversion = reusable_polygon_conversion(&cage, conversion)
         .filter(|_| evaluated_geometry_cache::mode_independent(file, owner));
     cage.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
-    let mut cage = Arc::new(cage);
-    complete_cage(&mut cage);
+    let cage = Arc::new(cage);
 
     if let Some((cache, revision)) = cache_key
         && warnings.len() == warnings_before
@@ -1556,10 +1553,9 @@ pub(super) enum CageRender {
 }
 
 fn reusable_polygon_conversion(mesh: &Mesh, conversion: Option<CageRender>) -> Option<CageRender> {
-    // The polygon reader completes missing edges and removes its internal
-    // point map. Do not use that changed cage as a render input.
-    conversion.filter(|_| mesh.corner_edges.len() == mesh.corner_verts.len()
-        && mesh.colors.iter().all(|c| c.name != stack_ops::ORIGINAL_POINT))
+    // RNA reads the raw cage until an edge column is requested. The only
+    // difference from the renderer's input is the removed internal point map.
+    conversion.filter(|_| mesh.colors.iter().all(|c| c.name != stack_ops::ORIGINAL_POINT))
 }
 
 enum StackResult {

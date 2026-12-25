@@ -1844,25 +1844,36 @@ impl AuthoredMeshColumns {
 
     pub fn uv_names(&self) -> impl Iterator<Item = &str> { self.uvs.iter().map(|(name, _)| name.as_str()) }
 
+    fn word_column(&self, key: &str) -> Option<Option<&BlockPayload>> {
+        let index = match key {
+            "positions" | "restPosition" => 0,
+            "edges" => 1,
+            "offsets" => 2,
+            "corners" => 3,
+            "cornerEdges" => 4,
+            _ => {
+                let name = key.strip_prefix("attribute:")?;
+                return self.uvs.iter().find(|(uv, _)| uv == name).map(|(_, data)| Some(data));
+            }
+        };
+        Some(self.columns[index].as_ref())
+    }
+
+    /// Fill a caller-owned, little-endian buffer without creating a second copy.
+    pub fn copy_words(&self, key: &str, out: &mut [u8]) -> bool {
+        self.word_column(key).is_some_and(|data| match data {
+            Some(data) => data.len() == out.len() && data.read_at(0, out).is_some(),
+            None => out.is_empty(),
+        })
+    }
+
     /// Transfer the requested span as little-endian 32-bit words, without
     /// decoding or flattening other pages.
     pub fn read_words(&self, key: &str, range: Option<(usize, usize)>) -> Option<Vec<u8>> {
-        let index = match key {
-            "normals" => return self.read_normals(range.filter(|&(_, count)| count <= 192)?),
-            "positions" | "restPosition" => Some(0),
-            "edges" => Some(1),
-            "offsets" => Some(2),
-            "corners" => Some(3),
-            "cornerEdges" => Some(4),
-            _ => None,
-        };
-        let data = if let Some(index) = index {
-            let Some(data) = self.columns[index].as_ref() else { return Some(Vec::new()); };
-            data
-        } else {
-            let name = key.strip_prefix("attribute:")?;
-            &self.uvs.iter().find(|(uv, _)| uv == name)?.1
-        };
+        if key == "normals" {
+            return self.read_normals(range.filter(|&(_, count)| count <= 192)?);
+        }
+        let Some(data) = self.word_column(key)? else { return Some(Vec::new()) };
         let count = data.len() / 4;
         let (start, end) = range.map_or((0, count), |(start, len)| {
             (start.min(count), start.saturating_add(len).min(count))
