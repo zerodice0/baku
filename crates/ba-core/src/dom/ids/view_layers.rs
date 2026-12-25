@@ -393,10 +393,8 @@ impl NativeEngine {
             return Ok(None);
         };
         let object = self.handle(Key::id(base.ptr("object")))?;
-        Ok(self
-            .collection_items(layer, "objects")?
-            .contains(&object)
-            .then_some(object))
+        let data = super::super::view_data(Some(&self.doc.cache), layer.key, record);
+        Ok(data.contains_object(object.old()).then_some(object))
     }
 
     pub fn set_view_layer_active_object(
@@ -404,26 +402,26 @@ impl NativeEngine {
         layer: Handle,
         object: Option<Handle>,
     ) -> Result<()> {
+        self.materialize_pending_link()?;
         self.writable(layer)?;
         let record = self.value(layer)?;
         if record.ty() != "ViewLayer" {
             return Err(ShimError::value("expected a ViewLayer"));
         }
         let base = if let Some(object) = object {
-            if self.kind(object)? != Kind::Object
-                || !self.collection_items(layer, "objects")?.contains(&object)
-            {
+            if self.kind(object)? != Kind::Object {
                 return Err(ShimError::value("object outside view layer"));
             }
-            record
-                .list("object_bases")
-                .find(|base| base.ptr("object") == object.old())
-                .map(|base| base.old())
-                .ok_or_else(|| ShimError::missing("object base"))?
+            let data = super::super::view_data(Some(&self.doc.cache), layer.key, record);
+            *data.bases_for(object.old()).first()
+                .ok_or_else(|| ShimError::value("object outside view layer"))?
         } else {
             0
         };
-        self.edit(|e| e.ptr(layer.key, "basact", base))
+        if record.ptr("basact") == base {
+            return Ok(());
+        }
+        self.edit_view_state(|e| e.ptr(layer.key, "basact", base))
     }
 }
 
@@ -573,6 +571,37 @@ mod tests {
             .remove_view_layer_pass(layer, "aovs", aov)
             .expect("remove the reopened AOV");
         assert!(saved.collection_items(layer, "aovs")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn selection_preserves_flushed_edit_and_checkpoint() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let scene = engine.active_scene()?;
+        let layer = engine.view_layer()?;
+        let first = engine.create(Kind::Object, "First")?;
+        let second = engine.create(Kind::Object, "Second")?;
+        engine.link_object(scene, first)?;
+        engine.link_object(scene, second)?;
+        engine.flush_deferred()?;
+        engine.set_object_selected(first, true)?;
+        let checkpoint = engine.checkpoint();
+
+        engine.set_vec(second, "location", &[7.0, 0.0, 0.0])?;
+        let snapshot = engine.doc.flush_document()?.graph.clone();
+        engine.set_view_layer_active_object(layer, Some(second))?;
+        engine.set_object_selected(second, true)?;
+        assert_eq!(engine.selected_objects()?, vec![first, second]);
+        assert_eq!(engine.active_object(), Some(second));
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &engine.doc.flush_document()?.graph));
+        engine.flush_deferred()?;
+        assert!(engine.object_selected(second)?);
+        assert_eq!(engine.active_object(), Some(second));
+
+        engine.restore(&checkpoint)?;
+        assert!(!engine.object_selected(second)?);
+        assert!(engine.object_selected(first)?);
+        assert_ne!(engine.active_object(), Some(second));
         Ok(())
     }
 

@@ -1554,15 +1554,8 @@ fn idprop_keys(args: Vec<HostValue>) -> Host {
 fn select_set(args: Vec<HostValue>) -> Host {
     step("select_set", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        run.engine.value(handle)?;
         let on = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let mut selected = run.engine.selected_objects()?;
-        selected.retain(|other| *other != handle);
-        if on {
-            selected.push(handle);
-        }
-        let active = run.engine.active_object();
-        run.engine.select(&selected, active)?;
+        run.engine.set_object_selected(handle, on)?;
         run.touched = true;
         Ok(HostValue::Undefined)
     })
@@ -1571,10 +1564,7 @@ fn select_set(args: Vec<HostValue>) -> Host {
 fn select_get(args: Vec<HostValue>) -> Host {
     step("select_get", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        run.engine.value(handle)?;
-        Ok(HostValue::Bool(
-            run.engine.selected_objects()?.contains(&handle),
-        ))
+        Ok(HostValue::Bool(run.engine.object_selected(handle)?))
     })
 }
 
@@ -1594,9 +1584,9 @@ fn set_active(args: Vec<HostValue>) -> Host {
             Some(_) => return Err(ShimError::value("expected an object or null")),
             None => None,
         };
-        let selected = run.engine.selected_objects()?;
+        let layer = run.engine.view_layer()?;
+        run.engine.set_view_layer_active_object(layer, target)?;
         run.touched = true;
-        run.engine.select(&selected, target)?;
         Ok(HostValue::Undefined)
     })
 }
