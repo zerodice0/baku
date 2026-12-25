@@ -2,7 +2,7 @@
 //! Immutable per-script mesh handles live in Rust; only explicit commits mutate `Draft`.
 pub(crate) mod blend_import;
 mod import;
-pub use import::{blender_mesh, import_into, publish_mesh};
+pub use import::{PublishedMesh, blender_mesh, import_into, publish_mesh};
 mod physics;
 mod qa;
 mod rig;
@@ -163,12 +163,28 @@ fn object_bounds(draft: &Draft, name: &Value, obj: Option<&Object>) -> Result<Va
         let names = user_part_names(draft);
         diag::unknown("BA202", "part", name, &names, |h| format!("doc.get(\"{h}\")"))
     })?;
-    let (lo, hi) = obj.world_bounds();
-    Ok(if lo.is_finite() {
+    Ok(bounds_row(obj.world_bounds()))
+}
+
+fn bounds_row((lo, hi): (Vec3, Vec3)) -> Value {
+    if lo.is_finite() {
         json!({"min": lo.to_array(), "max": hi.to_array(), "size": (hi - lo).to_array(), "center": ((lo + hi) * 0.5).to_array()})
     } else {
         Value::Null
-    })
+    }
+}
+
+/// `obj_bounds` of a part whose positions are already in world space, as the
+/// arena computes it for an input with the identity transform.
+pub fn placed_bounds(positions: &[[f32; 3]]) -> Value {
+    let matrix = crate::Transform::default().matrix();
+    bounds_row(positions.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), &p| {
+            let p = matrix.transform_point3(p.into());
+            (lo.min(p), hi.max(p))
+        },
+    ))
 }
 
 #[derive(Clone)]

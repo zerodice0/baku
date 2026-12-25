@@ -675,8 +675,10 @@ pub fn blender_mesh(positions: Vec<[f32; 3]>, indices: &[[u32; 3]], uvs: Vec<[f3
 }
 
 /// Replace only the authored object. Other instances keep the original geometry.
+/// Publish `geometry` as the part `name`. Returns the object, whether it was
+/// replaced, its mesh and whether the write checked every render input column.
 pub fn publish_mesh(engine: &mut NativeEngine, name: &str, geometry: &MeshGeometry, replace: bool)
-    -> ba_core::dom::Result<(Handle, bool)>
+    -> ba_core::dom::Result<PublishedMesh>
 {
     if replace && let Ok(object) = engine.find(Kind::Object,name) {
         let mut data = engine.ptr(object,"data")?.filter(|&h| engine.kind(h) == Ok(Kind::Mesh))
@@ -686,12 +688,30 @@ pub fn publish_mesh(engine: &mut NativeEngine, name: &str, geometry: &MeshGeomet
             engine.set_ptr(object,"data",Some(data))?;
         }
         engine.mesh_replace_dropping_attrs(data, geometry)?;
+        let typed = engine.mesh_write_is_typed(data);
         engine.set_json(object,"matrix_world",json!(Mat4::IDENTITY.to_cols_array()))?;
-        return Ok((object, true));
+        return Ok(PublishedMesh { object, replaced: true, mesh: data, typed });
     }
     let data = engine.create(Kind::Mesh,name)?;
-    engine.mesh_replace(data,geometry)?;
-    Ok((engine.create_object(name,Some(data))?, false))
+    let created = engine.mesh_replace(data,geometry).and_then(|()| {
+        let typed = engine.mesh_write_is_typed(data);
+        Ok((engine.create_object(name,Some(data))?, typed))
+    });
+    match created {
+        Ok((object, typed)) => Ok(PublishedMesh { object, replaced: false, mesh: data, typed }),
+        // A new part is published whole, with or without a transaction around it.
+        Err(error) => {
+            engine.remove(data)?;
+            Err(error)
+        }
+    }
+}
+
+pub struct PublishedMesh {
+    pub object: Handle,
+    pub replaced: bool,
+    pub mesh: Handle,
+    pub typed: bool,
 }
 
 /// Compare two committed meshes (vertex/tri counts, AABB delta, bidirectional nearest-vertex Hausdorff/mean mm).

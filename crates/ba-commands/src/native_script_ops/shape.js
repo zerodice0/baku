@@ -118,6 +118,59 @@ function findObject(name) {
     return ob ? wrapObject(ob) : undefined;
 }
 function registerMesh(name) { return findObject(name); }
+// Host hooks of the shared API: one call per write, without listing the scene.
+function __publishShapePart(shape, name, replace, material) {
+    const part = {
+        material, smooth: shape.angle !== null,
+        angle: shape.angle === null ? null : shape.angle * Math.PI / 180,
+        anchors: JSON.stringify(shape.anchors), anchorKeys: Object.keys(shape.anchors).length,
+    };
+    return kernel({ kind: "commit", id: shape.id, name, replace, part }).object;
+}
+function __newShapeInstances(proto) {
+    const anchors = proto.shapeAnchors ?? {};
+    const fields = { anchors: JSON.stringify(anchors), anchorKeys: Object.keys(anchors).length };
+    let rows = [];
+    return {
+        add(name, location, rotation, scale, material) {
+            rows.push({ name, location, rotation, scale, material, ...fields });
+        },
+        flush() {
+            if (!rows.length) return;
+            kernel({ kind: "instances", proto: proto.name, rows });
+            rows = [];
+        },
+    };
+}
+function __appendRnaObject(rec) {
+    const ob = D.objects.new(rec.name,D.meshes.get(rec.data));
+    C.collection.objects.link(ob);
+    const row = wrapObject(ob);
+    row.location=rec.location; row.rotation=rec.rotation; row.scale=rec.scale;
+    row.material=rec.material; row.shapeAnchors=rec.shapeAnchors;
+}
+function __uniqueRnaName(name) {
+    if (!D.objects.get(name)) return name;
+    let i = 1;
+    while (D.objects.get(`${name}.${String(i).padStart(3,"0")}`)) ++i;
+    return `${name}.${String(i).padStart(3,"0")}`;
+}
+function __armatureRow(ob) {
+    return {
+        name:ob.name, bones:Array.from(ob.data.bones,b=>({
+            name:b.name, head:Array.from(b.head_local), tail:Array.from(b.tail_local),
+            parent:b.parent?.name ?? null,
+        }))
+    };
+}
+function __findRnaArmature(name) {
+    const ob = name === undefined ? null : D.objects.get(name);
+    return ob?.type === "ARMATURE" ? __armatureRow(ob) : undefined;
+}
+function __taggedRnaObjects(view, ruler) {
+    const keys = [...(view ? ["_baku_studio_view"] : []), ...(ruler ? ["_baku_ruler"] : [])];
+    return kernel({ kind: "tagged", keys }).map(findObject);
+}
 function __publishShapeImport(result, opts) {
     const names = result.parts.map(item => {
         const row = findObject(item.name);
@@ -335,14 +388,6 @@ function append(items, rec) {
             if (rec.tree) applyTree(m,rec.tree);
             return;
         }
-        case "objects": {
-            const ob = D.objects.new(rec.name,D.meshes.get(rec.data));
-            C.collection.objects.link(ob);
-            const row = wrapObject(ob);
-            row.location=rec.location; row.rotation=rec.rotation; row.scale=rec.scale;
-            row.material=rec.material; row.shapeAnchors=rec.shapeAnchors;
-            return;
-        }
         case "worlds": {
             const w = D.worlds.new(rec.name);
             if (rec.use_nodes) w.use_nodes = true;
@@ -356,12 +401,7 @@ function append(items, rec) {
 }
 const state = {
     get armatures() {
-        return Array.from(D.objects).filter(o=>o.type === "ARMATURE").map(o=>({
-            name:o.name, bones:Array.from(o.data.bones,b=>({
-                name:b.name, head:Array.from(b.head_local), tail:Array.from(b.tail_local),
-                parent:b.parent?.name ?? null,
-            }))
-        }));
+        return Array.from(D.objects).filter(o=>o.type === "ARMATURE").map(__armatureRow);
     },
     get objects() { return rows(D.objects,"objects",wrapObject); },
     get materials() { return rows(D.materials,"materials",m=>({name:m.name,shape_sig:m.get("_baku_shape_sig",null)})); },

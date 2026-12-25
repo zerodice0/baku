@@ -213,7 +213,7 @@ fn scan(
         }
     }
 
-    for ob in file.ids("OB") {
+    for ob in file.objects_with_modifiers() {
         for md in ob.list("modifiers") {
             let ty = md.int("modifier.type");
             if is_simulation_modifier_type(ty) {
