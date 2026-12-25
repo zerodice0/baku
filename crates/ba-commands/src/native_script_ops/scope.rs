@@ -8,6 +8,7 @@ use super::{CancelCheck, CommandHost};
 use ba_core::dom::{Handle, Kind, NativeEngine, RnaRef, ShimError};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ pub(super) struct Refs {
     records: HashMap<Handle, u32>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
-    pub(super) record_names: HashMap<Handle, String>,
+    pub(super) record_names: HashMap<Handle, Cow<'static, str>>,
     fixed: [Option<u32>; 3],
 }
 
@@ -120,7 +121,8 @@ pub(super) struct Run<'a> {
     pub(super) refs: Refs,
     pub(super) apidata_mains: super::rna::apidata::TempMains,
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
-    pub(super) bmeshes: Vec<Option<ba_core::bmesh::Mesh>>,
+    pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
+    pub(super) edit_cage: Option<(Handle, ba_core::bmesh::EditCage)>,
     pub(super) shapes: ba_native_script::ShapeArena,
     pub(super) shape_pending_pose: std::collections::HashMap<ba_core::dom::Handle, [f32; 16]>,
     pub(super) shape_pending_presentation: Option<Value>,
@@ -162,6 +164,23 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
+    pub(super) fn flush_edit_cage(&mut self) -> ba_core::dom::Result<()> {
+        if let Some((object, cage)) = self.edit_cage.take() {
+            self.engine.mesh_commit_edit_cage(object, cage)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_keyframes(&mut self) -> ba_core::dom::Result<()> {
+        self.engine.flush_pending_keyframes()
+    }
+
+    pub(super) fn keyframe_value_is_held(&self, handle: Handle, path: &str, index: i32) -> bool {
+        let key = path.to_owned();
+        self.held.contains(&(handle, key.clone(), -1))
+            || (index >= 0 && self.held.contains(&(handle, key, index)))
+    }
+
     /// Whether the run was cancelled or used its budget: every host call ends it then.
     pub(super) fn cancelled(&self) -> bool {
         self.budget.spent() || self.cancel.as_ref().is_some_and(|check| check())

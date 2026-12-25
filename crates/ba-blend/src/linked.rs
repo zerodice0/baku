@@ -27,6 +27,15 @@ pub fn serialize_library_references<'a>(blend: &'a Blend<'_>) -> crate::Result<s
 }
 
 
+/// Write Blender's per-library ID references without flattening local block payloads.
+pub fn write_library_references(
+    blend: &Blend<'_>,
+    out: impl std::io::Write,
+    mode: crate::Compression,
+) -> crate::Result<()> {
+    crate::linker::write_library_stream(blend, out, mode)
+}
+
 /// Library flag: library is a virtual archive containing embedded IDs.
 pub const LIBRARY_FLAG_IS_ARCHIVE: u16 = 1 << 0;
 /// Library flag: library is a virtual external (non-blend) archive.

@@ -112,13 +112,15 @@ pub(crate) fn scene_python_script_warnings(engine: &NativeEngine) -> Vec<String>
 /// Python auto-execute / `bpy.app.handlers` text blocks.
 fn scene_open_warnings(engine: &NativeEngine) -> Vec<String> {
     let mut warnings = Vec::new();
-    for warning in engine.warnings() {
-        if (warning.contains("MESH_SEQUENCE_CACHE")
-            || warning.contains("MESH_CACHE")
-            || warning.contains("unresolved saved cache"))
-            && !warnings.iter().any(|seen| seen == warning)
-        {
-            warnings.push(warning.clone());
+    if !engine.has_deferred_eval() {
+        for warning in engine.warnings() {
+            if (warning.contains("MESH_SEQUENCE_CACHE")
+                || warning.contains("MESH_CACHE")
+                || warning.contains("unresolved saved cache"))
+                && !warnings.iter().any(|seen| seen == warning)
+            {
+                warnings.push(warning.clone());
+            }
         }
     }
     for warning in scene_python_script_warnings(engine) {
@@ -189,6 +191,50 @@ pub(super) fn handle_open(
     params: &Value,
 ) -> Result<Value, CommandError> {
     open_with(ctx, params, TEXT_SCRIPT_RUNNER.get().copied())
+}
+
+#[test]
+fn open_checks_mesh_columns_before_replacing_the_scene() {
+    use ba_blend::{Blend, Compression, writer::{Geometry, MeshObject, Scene}};
+
+    let mut h = super::super::testkit::Harness::factory();
+    let path = h.path("triangle.blend");
+    let mut raw = Scene {
+        meshes: vec![MeshObject {
+            name: "Triangle".into(),
+            geometry: Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                corner_verts: vec![0, 1, 2],
+                face_offsets: vec![0, 3],
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    }.encode(Compression::Raw).unwrap();
+    std::fs::write(&path, &raw).unwrap();
+    let eager = NativeEngine::open(&path).unwrap();
+    h.ok("session.open", json!({"path": path}));
+    assert!(h.engine.has_deferred_eval(), "checked mesh should not need eager evaluation");
+    assert_eq!(
+        h.engine.evaluated_mesh_named("Triangle").unwrap().positions,
+        eager.evaluated_mesh_named("Triangle").unwrap().positions,
+    );
+    let start = {
+        let file = Blend::parse(&raw).unwrap();
+        let mesh = file.ids("ME").next().unwrap();
+        let column = mesh.array("attribute_storage.dna_attributes")
+            .find(|attr| attr.string("name") == "position").unwrap();
+        let address = column.follow("data").unwrap().ptr("data");
+        mesh.block(address).unwrap().start
+    };
+    raw[start..start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let broken = h.path("broken.blend");
+    std::fs::write(&broken, raw).unwrap();
+    let expected = NativeEngine::open(&broken).err().unwrap();
+    let refused = h.err("session.open", json!({"path": broken}));
+    assert_eq!(refused.message, expected.message);
+    assert_eq!(h.engine.file_path(), path);
 }
 
 /// session.open with `runner` for the file's registered blocks.

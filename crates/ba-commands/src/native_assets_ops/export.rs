@@ -2882,9 +2882,25 @@ pub(super) fn authored_corner_map(
     authored: &ba_blend::mesh::Mesh,
     triangles: &[[u32; 3]],
 ) -> Option<Vec<(usize, usize, usize)>> {
+    let mut map = Vec::new();
+    visit_authored_corners(authored, triangles, |corner, face, vertex| {
+        if map.is_empty() {
+            map.reserve_exact(triangles.len() * 3);
+        }
+        map.push((corner, face, vertex));
+        Some(())
+    })?;
+    Some(map)
+}
+
+fn visit_authored_corners(
+    authored: &ba_blend::mesh::Mesh,
+    triangles: &[[u32; 3]],
+    mut visit: impl FnMut(usize, usize, usize) -> Option<()>,
+) -> Option<()> {
     let offsets = &authored.face_offsets;
     if offsets.len() < 2 {
-        return triangles.is_empty().then(Vec::new);
+        return triangles.is_empty().then_some(());
     }
     if offsets.iter().any(|&value| value < 0) || offsets[0] != 0 {
         return None;
@@ -2898,7 +2914,6 @@ pub(super) fn authored_corner_map(
         return None;
     }
     let faces = offsets.len() - 1;
-    let mut map = Vec::with_capacity(triangles.len() * 3);
     let mut triangle = 0usize;
     let mut corners = HashMap::new();
     for face in 0..faces {
@@ -2921,11 +2936,11 @@ pub(super) fn authored_corner_map(
                 } else {
                     (start..end).find(|&corner| authored.corner_verts.get(corner).copied() == Some(vertex))
                 }?;
-                map.push((corner, face, vertex as usize));
+                visit(corner, face, vertex as usize)?;
             }
         }
     }
-    (triangle == triangles.len()).then_some(map)
+    (triangle == triangles.len()).then_some(())
 }
 
 struct NearestVertex {
@@ -3200,7 +3215,24 @@ fn build_entity_notes(
         {
             let transfer_uvs = params.texcoords && (!authored.uv_maps.is_empty() || !authored.uvs.is_empty());
             let transfer_colors = params.vertex_color != "NONE" && !authored.colors.is_empty();
-            let (map, nearest) = if !(transfer_uvs || transfer_colors || params.attributes) {
+            let shared_uv = transfer_uvs && !transfer_colors && !params.attributes
+                && authored.uv_maps.len() <= 1
+                && bsg_mesh.uv.len() == bsg_mesh.indices.len() * 3
+                && {
+                    let source = match authored.uv_maps.as_slice() {
+                        [] => Some(authored.uvs.as_ref()),
+                        [layer] if layer.domain == ba_blend::mesh::MeshDomain::Corner => Some(layer.values.as_ref()),
+                        _ => None,
+                    };
+                    source.filter(|uv| uv.len() == authored.corner_verts.len()).is_some_and(|uv| {
+                        let mut evaluated = bsg_mesh.uv.iter();
+                        visit_authored_corners(&authored, &bsg_mesh.indices, |corner, _, _| {
+                            let point = uv.get(corner)?.map(f32::to_bits);
+                            (evaluated.next()?.map(f32::to_bits) == point).then_some(())
+                        }).is_some()
+                    })
+                };
+            let (map, nearest) = if shared_uv || !(transfer_uvs || transfer_colors || params.attributes) {
                 (None, false)
             } else if let Some(hit) = topology.iter()
                 .position(|cached| cached.matches(&authored, bsg_mesh))
@@ -3228,6 +3260,9 @@ fn build_entity_notes(
                 }
             }
             let mut mesh_note = MeshNote::default();
+            if shared_uv {
+                mesh_note.uv_layers.push(bsg_mesh.uv.clone());
+            }
             if let Some(map) = &map {
                 if transfer_uvs && !authored.uv_maps.is_empty() {
                     for layer in &authored.uv_maps {
@@ -3237,7 +3272,7 @@ fn build_entity_notes(
                             continue;
                         }
                         if let Some(values) = expand_pairs(&layer.values, layer.domain, map) {
-                            mesh_note.uv_layers.push(values);
+                            mesh_note.uv_layers.push(values.into());
                         }
                     }
                 } else if transfer_uvs
@@ -3248,7 +3283,7 @@ fn build_entity_notes(
                         map,
                     )
                 {
-                    mesh_note.uv_layers.push(values);
+                    mesh_note.uv_layers.push(values.into());
                 }
                 let explicit_active_index = || -> Option<usize> {
                     if let Some(data) = data_handle
@@ -4260,6 +4295,20 @@ fn sidecar(
     Ok((destination, name))
 }
 
+fn stage_encoded<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<T>,
+) -> Result<(Output, u64, T), CommandError> {
+    use std::io::Write as _;
+    let staged = stage_beside(path)?;
+    let io = |e| failed(format!("Cannot write '{}': {e}", path.display()));
+    let mut out = std::io::BufWriter::with_capacity(128 * 1024, std::fs::File::create(&staged).map_err(io)?);
+    let info = write(&mut out).map_err(io)?;
+    out.flush().map_err(io)?;
+    let len = out.get_ref().metadata().map_err(io)?.len();
+    Ok((Output { path: path.to_owned(), data: Payload::Staged(staged) }, len, info))
+}
+
 pub fn asset_export(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     export(ctx, params, false)
 }
@@ -4691,10 +4740,10 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                             &out_dir.join(format!("{base}{sign}{number:0digits$}.obj")),
                         )?;
                         let (mtl_path, mtl_name) = sidecar(ctx, &frame_obj_path, "mtl")?;
-                        let written = obj::write(&frame_model, &mtl_name);
-                        total_bytes += written.obj.len() as u64;
+                        let (obj, len, written) = stage_encoded(&frame_obj_path, |out| obj::write_to(&frame_model, &mtl_name, out))?;
+                        total_bytes += len;
                         frame_files.push(frame_obj_path.to_string_lossy().into_owned());
-                        outputs.push(Output::bytes(frame_obj_path, written.obj));
+                        outputs.push(obj);
                         outputs.push(Output::bytes(mtl_path, written.mtl));
                         for (tname, tbytes) in written.textures {
                             if emitted_tex.insert(tname.clone()) {
@@ -4710,14 +4759,14 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                     result.insert("files".into(), json!(frame_files));
                 } else {
                     let (mtl_path, mtl_name) = sidecar(ctx, &path, "mtl")?;
-                    let written = obj::write(&model, &mtl_name);
+                    let (obj, len, written) = stage_encoded(&path, |out| obj::write_to(&model, &mtl_name, out))?;
                     if !obj::representable(&mtl_name) {
                         warnings.push(format!(
                             "an OBJ line cannot name '{mtl_name}': readers will not find the material library"
                         ));
                     }
-                    bytes = written.obj.len() as u64;
-                    outputs.push(Output::bytes(path.clone(), written.obj));
+                    bytes = len;
+                    outputs.push(obj);
                     outputs.push(Output::bytes(mtl_path, written.mtl));
                     for (tname, tbytes) in written.textures {
                         let tpath = ctx.files.destination(&out_dir.join(&tname))?;
@@ -4727,23 +4776,22 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             }
             Format::Stl => {
                 let ascii = flag(params, "ascii", false)? || flag(params, "ascii_format", false)?;
-                let data = if ascii {
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Baku".into());
-                    stl::write_ascii(&model, &stem).map_err(failed)?
-                } else {
-                    stl::write(&model).map_err(failed)?
-                };
-                bytes = data.len() as u64;
-                outputs.push(Output::bytes(path.clone(), data));
+                let (stl, len, ()) = stage_encoded(&path, |out| {
+                    if ascii {
+                        let stem = path.file_stem().map_or(std::borrow::Cow::Borrowed("Baku"), |s| s.to_string_lossy());
+                        stl::write_ascii_to(&model, &stem, out)
+                    } else {
+                        stl::write_binary_to(&model, out)
+                    }
+                })?;
+                bytes = len;
+                outputs.push(stl);
             }
             Format::Ply => {
                 let ascii = flag(params, "ascii", false)? || flag(params, "ascii_format", false)?;
-                let data = ply::write(&model, ascii).map_err(failed)?;
-                bytes = data.len() as u64;
-                outputs.push(Output::bytes(path.clone(), data));
+                let (ply, len, ()) = stage_encoded(&path, |out| ply::write_to(&model, ascii, out))?;
+                bytes = len;
+                outputs.push(ply);
             }
             Format::Usd => {
                 usd::collect_hierarchy(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), animate.then_some(span), &mut warnings)?;
@@ -4761,11 +4809,11 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                     return Err(invalid("Nothing to export: no selected USD prims", "Select an object or omit 'objects'."));
                 }
                 let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("stage");
-                let mut written = usd::write(&model, &path_ext, stem).map_err(failed)?;
-                bytes = written.stage.len() as u64;
-                outputs.push(Output::bytes(path.clone(), std::mem::take(&mut written.stage)));
+                let (usd, len, textures) = stage_encoded(&path, |out| usd::write(&model, &path_ext, stem, out))?;
+                bytes = len;
+                outputs.push(usd);
                 let dir = path.parent().unwrap_or(Path::new("."));
-                for (name, data) in written.textures {
+                for (name, data) in textures {
                     let resource = ctx.files.destination(&dir.join(name))?;
                     outputs.push(Output::bytes(resource, data));
                 }

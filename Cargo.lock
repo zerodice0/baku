@@ -392,7 +392,6 @@ dependencies = [
  "image",
  "manifold-rust",
  "memmap2",
- "meshopt-pure",
  "parry3d",
  "rayon",
  "rustc-hash 2.1.4",
@@ -405,6 +404,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "wide",
  "windows-sys 0.61.2",
 ]
 

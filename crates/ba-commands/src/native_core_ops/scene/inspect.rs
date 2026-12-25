@@ -129,20 +129,7 @@ pub(super) fn scene_record(engine: &NativeEngine) -> Result<Record<'_>, CommandE
 
 /// The scene's facts with one basic row per object.
 pub(super) fn scene_facts(engine: &NativeEngine) -> Result<Value, CommandError> {
-    let raw = engine.scene_inspect_json().map_err(shim)?;
-    serde_json::from_str(&raw).map_err(|e| internal(format!("scene inspect JSON: {e}")))
-}
-
-/// One of the engine's inspect walks, parsed.
-pub(super) fn inspect_op(
-    engine: &NativeEngine,
-    op: &str,
-    payload: Value,
-) -> Result<Value, CommandError> {
-    let raw = engine
-        .inspect_op_json(op, &payload.to_string())
-        .map_err(shim)?;
-    serde_json::from_str(&raw).map_err(|e| internal(format!("Invalid {op} JSON: {e}")))
+    engine.scene_inspect_value().map_err(shim)
 }
 
 /// Cycles' sample count: the add-on keeps its settings in a property group on the scene, and
@@ -233,42 +220,22 @@ pub(super) fn current_frame(engine: &NativeEngine) -> Result<f64, CommandError> 
 /// Parameters that pick objects, so the result lists object rows instead of the overview.
 const ROW_PARAMS: [&str; 3] = ["type_filter", "name_prefix", "limit"];
 
-fn filter_object_rows(rows: &mut Vec<Value>, params: &Value) {
-    if let Some(types) = str_list(params, "type_filter") {
-        rows.retain(|row| {
-            row.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| types.iter().any(|wanted| wanted.eq_ignore_ascii_case(t)))
-        });
-    }
-    if let Some(prefix) = str_param(params, "name_prefix") {
-        rows.retain(|row| {
-            row.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.starts_with(prefix))
-        });
-    }
-    if let Some(limit) = i64_param(params, "limit") {
-        rows.truncate(usize::try_from(limit).unwrap_or(0));
-    }
-}
-
 /// The engine's rows with what it gets wrong or cannot say put right: the world matrix and
 /// bounds of an object as the scene evaluates it (one scaled to nothing included), and zeros
 /// where a transform or a camera's or light's setting is not a number.
 fn correct_rows(
     engine: &NativeEngine,
     rows: &mut [Value],
+    olds: &[u64],
     include_bounds: bool,
 ) -> Result<(), CommandError> {
-    // The rows and the scene's objects are both in the document's order.
-    let infos = capture::objects(engine)?;
+    let infos = capture::objects_at(engine, olds, include_bounds);
     let snapshot = engine.snapshot();
     for (index, row) in rows.iter_mut().enumerate() {
         let Some(row) = row.as_object_mut() else {
             continue;
         };
-        let info = infos.get(index).filter(|info| row["name"] == info.name);
+        let info = infos[index].as_ref();
         for (key, value) in row.iter_mut() {
             if key != "materials" && key != "custom_props" {
                 zero_null_elements(value);
@@ -337,13 +304,15 @@ fn handle_inspect(
         return Ok(Value::Object(out));
     }
 
-    let mut out = inspect_op(engine, "scene_full", json!({"include_bounds": false}))?;
+    let types = str_list(params, "type_filter");
+    let prefix = str_param(params, "name_prefix");
+    let limit = i64_param(params, "limit").map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(0));
+    let (mut out, olds) = engine.scene_inspect_command_rows(types.as_deref(), prefix, limit).map_err(shim)?;
     let Value::Array(mut rows) = out["objects"].take() else {
         return Err(internal("Missing scene objects"));
     };
-    correct_rows(engine, &mut rows, include_bounds)?;
+    correct_rows(engine, &mut rows, &olds, include_bounds)?;
     rows.iter_mut().for_each(round_json_value);
-    filter_object_rows(&mut rows, params);
     if let Some(world) = out.get_mut("world") {
         round_json_value(world);
         overview::drop_unset_deep(world);

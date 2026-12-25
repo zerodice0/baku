@@ -323,6 +323,39 @@ fn library() -> (tempfile::TempDir, String) {
 }
 
 #[test]
+fn buffered_keyframes_publish_on_read_and_respect_script_rollback() {
+    let program = r#"
+        const o = D.objects['Cube'];
+        for (let f=1; f<=17; f++) {
+            o.location.x = f % 6;
+            o.keyframe_insert('location', {index:0, frame:f});
+            BARRIER
+        }
+        return o.animation_data.action.fcurves[0].keyframe_points.length;
+    "#;
+    let mut eager = Bench::new();
+    let mut buffered = Bench::new();
+    assert_eq!(eager.result(&program.replace("BARRIER", "void o.animation_data;")), 17);
+    assert_eq!(buffered.result(&program.replace("BARRIER", "")), 17);
+    assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
+
+    let extra = r#"
+        const o = D.objects['Cube'];
+        for (let f=18; f<=22; f++) {
+            o.location.x = f;
+            o.keyframe_insert('location', {index:0, frame:f});
+        }
+        throw Error('stop');
+    "#;
+    buffered.fails(extra);
+    assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
+    assert!(buffered.request(json!({"code": extra, "atomic": false})).is_err());
+    assert_eq!(buffered.result(
+        "return D.objects['Cube'].animation_data.action.fcurves[0].keyframe_points.length;"
+    ), 22);
+}
+
+#[test]
 fn data_and_context_read_the_document() {
     let mut bench = Bench::new();
     assert_eq!(
@@ -359,6 +392,25 @@ fn writes_reach_the_document_and_live_vectors_write_through() {
         bench.result("C.scene.render.resolution_x = 640; C.scene.frame_start = 10; return [C.scene.render.resolution_x, C.scene.frame_start, C.scene.render.engine];"),
         json!([640, 10, "BLENDER_EEVEE"])
     );
+}
+
+#[test]
+fn direct_object_reads_preserve_live_matrices_bounds_and_removal_errors() {
+    let mut bench = Bench::new();
+    let out = bench.result(
+        "const ob = D.objects.get('Cube'), matrix = ob.matrix_world;\
+         const before = ob.bound_box[6];\
+         ob.location.x = 3;\
+         const x = matrix[0][3];\
+         matrix.translation.y = 4;\
+         const y = ob.location.y;\
+         D.objects.remove(ob);\
+         const errors = ['name','bound_box','matrix_world'].map(key => {\
+             try { return ob[key]; } catch (e) { return e.code; }\
+         });\
+         return [before, x, y, errors];",
+    );
+    assert_eq!(out, json!([[1, 1, 1], 3, 4, ["RNA_REMOVED", "RNA_REMOVED", "RNA_REMOVED"]]));
 }
 
 #[test]
@@ -853,6 +905,28 @@ fn mesh_columns_read_and_write_in_place() {
         let error = bench.fails(code);
         assert!(error.message.contains(needle), "{code}: {}", error.message);
     }
+}
+
+#[test]
+fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.result(r#"
+const o = D.objects.get("Cube"), m = o.data;
+const uv = m.uv_layers.new({name:"Rows",do_init:false});
+uv.data[1].uv = [0.25,0.75];
+const t = o.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+const before = t.vertices[1].co.toArray();
+const small = t.uv_layers.get("Rows").data[1].uv.toArray();
+const offsets = [t.polygons[0].loop_start,t.polygons[0].loop_total,
+  t.loops[1].vertex_index===m.loops[1].vertex_index];
+const values = new Float32Array(3*t.vertices.length);
+t.vertices.foreach_get("co",values);
+t.vertices[1].co.z = 6;
+const uvValues = new Float32Array(t.loops.length*2);
+t.uv_layers.get("Rows").data.foreach_get("uv",uvValues);
+return [before.every((x,i)=>x===values[3+i]),small,[uvValues[2],uvValues[3]],offsets,
+  t.vertices[1].co.z,m.vertices[1].co.z===before[2]];
+"#), json!([true, [0.25, 0.75], [0.25, 0.75], [0, 4, true], 6, true]));
 }
 
 #[test]

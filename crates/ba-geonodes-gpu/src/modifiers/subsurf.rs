@@ -61,6 +61,7 @@ struct Plan {
     topology: Arc<Topology>,
     face_owner: Vec<u32>,
     vertex_count: usize,
+    source_has_two_faces_per_edge: bool,
     cpu_topology: OnceLock<(Buf<u32>, Buf<u32>)>,
 }
 
@@ -150,10 +151,19 @@ fn normalize_atom(atom: &mut Vec<(u32, f32)>) {
 
 fn append_composed(
     atom: &[(u32, f32)],
-    (cur_off, cur_ids, cur_w): (&[u32], &[u32], &[f32]),
+    previous: Option<(&[u32], &[u32], &[f32])>,
     (new_off, new_ids, new_w): (&mut Vec<u32>, &mut Vec<u32>, &mut Vec<f32>),
     entries: &mut Vec<(u32, f32)>,
 ) -> Result<()> {
+    let Some((cur_off, cur_ids, cur_w)) = previous else {
+        let end = new_ids.len().checked_add(atom.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| anyhow!("subsurf: stencil table index overflow"))?;
+        new_ids.extend(atom.iter().map(|&(id, _)| id));
+        new_w.extend(atom.iter().map(|&(_, w)| w));
+        new_off.push(end);
+        return Ok(());
+    };
     entries.clear();
     for &(old_v, aw) in atom {
         let ov = old_v as usize;
@@ -284,13 +294,14 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     let mut cur_face_offsets = m.topology.face_offsets.clone();
     let mut cur_owner: Vec<u32> = (0..orig_faces).map(|i| i as u32).collect();
 
-    let mut off: Vec<u32> = (0..=orig_v).map(|i| i as u32).collect();
-    let mut ids: Vec<u32> = (0..orig_v as u32).collect();
-    let mut weights: Vec<f32> = vec![1.0; orig_v];
+    let mut off = Vec::<u32>::new();
+    let mut ids = Vec::<u32>::new();
+    let mut weights = Vec::<f32>::new();
     let mut atom = Vec::new();
     let mut composed = Vec::new();
+    let mut source_has_two_faces_per_edge = false;
 
-    for _ in 0..levels {
+    for level in 0..levels {
         let topo = Topology {
             indices: cur_indices,
             face_offsets: cur_face_offsets,
@@ -302,7 +313,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         );
 
         let mut edge_map: DetHashMap<(u32, u32), u32> = DetHashMap::default();
-        let mut edges: Vec<EdgeRec> = Vec::new();
+        let mut edges: Vec<EdgeRec> = Vec::with_capacity(topo.indices.len() / 2);
+        let mut corner_edges = Vec::with_capacity(topo.indices.len());
         for (fi, face) in faces.iter().enumerate() {
             ensure!(
                 face.len() >= 3,
@@ -335,6 +347,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                     });
                     idx
                 };
+                corner_edges.push(idx);
                 let ed = edges
                     .get_mut(idx as usize)
                     .ok_or_else(|| anyhow!("subsurf: invalid edge index"))?;
@@ -351,6 +364,9 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             }
         }
 
+        if level == 0 {
+            source_has_two_faces_per_edge = edges.iter().all(|e| e.face_count == 2);
+        }
         let e_count = edges.len();
         let f_count = faces.len();
         let new_v = cur_v
@@ -413,6 +429,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         new_off.push(0);
         let mut new_ids: Vec<u32> = Vec::new();
         let mut new_w: Vec<f32> = Vec::new();
+        let previous = (level != 0).then_some((off.as_slice(), ids.as_slice(), weights.as_slice()));
 
         for vi in 0..cur_v {
             let v = vi as u32;
@@ -487,7 +504,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             }
             append_composed(
                 &atom,
-                (&off, &ids, &weights),
+                previous,
                 (&mut new_off, &mut new_ids, &mut new_w),
                 &mut composed,
             )?;
@@ -517,7 +534,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             }
             append_composed(
                 &atom,
-                (&off, &ids, &weights),
+                previous,
                 (&mut new_off, &mut new_ids, &mut new_w),
                 &mut composed,
             )?;
@@ -530,7 +547,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             normalize_atom(&mut atom);
             append_composed(
                 &atom,
-                (&off, &ids, &weights),
+                previous,
                 (&mut new_off, &mut new_ids, &mut new_w),
                 &mut composed,
             )?;
@@ -550,23 +567,17 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                 .ok_or_else(|| anyhow!("subsurf: missing face owner"))?;
             let fi_u = u32::try_from(fi).map_err(|_| anyhow!("subsurf: too many faces"))?;
             let fp = cur_v_u + e_count_u + fi_u;
-            let n = face.len();
-            for i in 0..n {
-                let v = face[i];
-                let v_next = face[(i + 1) % n];
-                let v_prev = face[(i + n - 1) % n];
-                let e_next = *edge_map
-                    .get(&edge_key(v, v_next))
-                    .ok_or_else(|| anyhow!("subsurf: missing edge"))?;
-                let e_prev = *edge_map
-                    .get(&edge_key(v_prev, v))
-                    .ok_or_else(|| anyhow!("subsurf: missing edge"))?;
+            let start = topo.face_offsets[fi] as usize;
+            let face_edges = &corner_edges[start..start + face.len()];
+            let mut e_prev = *face_edges.last().unwrap();
+            for (&v, &e_next) in face.iter().zip(face_edges) {
                 new_indices.extend_from_slice(&[v, cur_v_u + e_next, fp, cur_v_u + e_prev]);
                 new_face_offsets.push(
                     u32::try_from(new_indices.len())
                         .map_err(|_| anyhow!("subsurf: index overflow"))?,
                 );
                 new_owner.push(owner);
+                e_prev = e_next;
             }
         }
         ensure!(
@@ -598,16 +609,23 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         }),
         face_owner: cur_owner,
         vertex_count: cur_v,
+        source_has_two_faces_per_edge,
         cpu_topology: OnceLock::new(),
     })
 }
 
 impl Subsurf {
     pub fn apply(&self, e: &Engine, m: &Mesh) -> Result<Mesh> {
+        self.apply_with_source_domain(e, m).map(|(mesh, _)| mesh)
+    }
+
+    /// Also report whether every used source edge has exactly two faces,
+    /// a necessary condition for closed-manifold limit patch evaluation.
+    pub fn apply_with_source_domain(&self, e: &Engine, m: &Mesh) -> Result<(Mesh, bool)> {
         m.validate()?;
         let orig_v = m.vertex_count();
         if self.levels == 0 || orig_v == 0 || m.topology.face_count() == 0 {
-            return Ok(m.clone());
+            return Ok((m.clone(), false));
         }
         ensure!(
             m.uvs.is_empty() || m.uvs.len() == orig_v,
@@ -694,10 +712,11 @@ impl Subsurf {
                 Buf::from_cpu(plan.topology.face_offsets.clone()),
             )).clone()
         });
-        Mesh::from_parts_with_topology(
+        let mesh = Mesh::from_parts_with_topology(
             e, out_pos, out_uv, Arc::clone(&plan.topology), out_materials, out_smooth, topology_buffers,
             !m.normals.is_empty(),
-        )
+        )?;
+        Ok((mesh, plan.source_has_two_faces_per_edge))
     }
 
     /// Source face index of every face produced by this subdivision.

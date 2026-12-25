@@ -686,6 +686,15 @@ impl std::ops::Deref for CornerUvs {
 fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     // Charge every stage before allocating, including unsuccessful attempts.
     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+    if let [step] = stack
+        && let Some(result) = stack_ops::repeat::evaluate(mesh, step, remaining)?
+    {
+        return Ok(result);
+    }
+    polygon_mesh_general(mesh, stack, remaining)
+}
+
+fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     let engine = Engine::cpu();
     let topo = Topology {
         indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
@@ -715,7 +724,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         Step::Geometry(Modifier::Subsurf(_), _)
             | Step::Subdivision(Modifier::Subsurf(_), _)
             | Step::SubdivisionUv(Modifier::Subsurf(_), _, _)
-    )) {
+    )) || matches!(stack, [Step::QualityShell(..) | Step::Shell { even: true, .. }]) {
         Cage::subdivision_cage(&engine, positions, topo, materials, smooth)?
     } else {
         Cage::from_parts(&engine, positions, engine.upload(&[])?, topo, materials, smooth)?
@@ -782,16 +791,14 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             }
             Step::Shell { op, even, flip } | Step::QualityShell(op, even, flip) => {
                 charge_factor(6, &cage, remaining)?;
-                let next = if matches!(step, Step::QualityShell(..)) {
-                    even_shell::offset_shell(&engine, &cage, op, *flip, *even, true)?
-                } else if *even {
-                    if *flip {
-                        even_shell::apply_with_flip(&engine, &cage, op, true)?
-                    } else {
-                        even_shell::apply(&engine, &cage, op)?
-                    }
+                let normals = index + 1 != stack.len();
+                let next = if matches!(step, Step::QualityShell(..)) || *even {
+                    even_shell::offset_shell(
+                        &engine, &cage, op, *flip, *even,
+                        matches!(step, Step::QualityShell(..)), normals,
+                    )?
                 } else {
-                    op.apply_flipped(&engine, &cage)?
+                    op.apply_cage(&engine, &cage, true, normals)?
                 };
                 next.validate()?;
                 let solidify_mod = Modifier::Solidify(op.clone());
@@ -924,7 +931,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     Step::SubdivisionUv(_, quality, uv_smooth) => Some((uv_smooth & 7, *quality)),
                     _ => None,
                 };
-                let mut next = op.apply(&engine, &cage)?;
+                let (mut next, source_has_two_faces_per_edge) = match op {
+                    Modifier::Subsurf(subsurf) => subsurf.apply_with_source_domain(&engine, &cage)?,
+                    Modifier::Solidify(shell) if index + 1 == stack.len() => {
+                        (shell.apply_cage(&engine, &cage, false, false)?, false)
+                    }
+                    _ => (op.apply(&engine, &cage)?, false),
+                };
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
                     && !s.simple
@@ -939,7 +952,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         alembic_subd::project(&engine, mesh, &cage, &mut next, s.levels, *quality, *flags)?
                     } else { false };
                     if !creased {
-                        subdivision::project(&engine, &mut next, corners)?;
+                        subdivision::project(&engine, &mut next, corners, source_has_two_faces_per_edge)?;
                     }
                 }
                 next.validate()?;
@@ -1153,18 +1166,10 @@ pub(super) fn lower_in_with_cage(
     mut evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<RenderMesh> {
     let mut warnings = Vec::new();
-    let result = lower_in_with_cage_impl(
-        file,
-        mesh,
-        object,
-        slots,
-        skin,
-        remaining,
-        nodes,
-        evaluated_cage.as_deref_mut(),
-        &mut warnings,
-        false,
-    );
+    let result = lower_stack(
+        file, CageInput::Mutable(mesh), object, slots, skin, remaining, nodes,
+        StackEnd::Render, evaluated_cage.as_deref_mut(), &mut warnings, false,
+    ).map(StackResult::render);
     if let Some(mesh) = evaluated_cage.and_then(Option::as_mut) {
         let _ = stack_geometry::cage_edges(mesh);
     }
@@ -1216,9 +1221,10 @@ pub(super) fn lower_in_with_cage_warnings(
         let initial_budget = *remaining;
         let initial_warnings = warnings.len();
         let mut cage = None;
-        let mut result = Arc::new(lower_in_with_cage_impl(
-            file, mesh, object, slots, skin, remaining, nodes, Some(&mut cage), warnings, true,
-        )?);
+        let mut result = Arc::new(lower_stack(
+            file, CageInput::Mutable(mesh), object, slots, skin, remaining, nodes,
+            StackEnd::Render, Some(&mut cage), warnings, true,
+        )?.render());
         *cage_out = cage.map(Arc::new);
         if let Some((cache, revision)) = cache_key
             && let Some(cage) = cage_out
@@ -1230,7 +1236,27 @@ pub(super) fn lower_in_with_cage_warnings(
         }
         return Ok(result);
     }
-    lower_in_with_cage_impl(file, mesh, object, slots, skin, remaining, nodes, None, warnings, true).map(Arc::new)
+    lower_stack(
+        file, CageInput::Mutable(mesh), object, slots, skin, remaining, nodes,
+        StackEnd::Render, None, warnings, true,
+    ).map(|result| Arc::new(result.render()))
+}
+
+pub(super) fn polygon_cage(
+    file: &Blend<'_>, mesh: Arc<Mesh>, object: &Object, slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Arc<Mesh>> {
+    let StackResult::Mesh(mut mesh) = lower_stack(
+        file, CageInput::Shared(mesh), object, slots, skin, remaining, nodes,
+        StackEnd::Cage { charge_base: true }, None, warnings, true,
+    )? else {
+        anyhow::bail!("the modifiers leave no polygon mesh");
+    };
+    mesh.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
+    let mut cage = Arc::new(mesh);
+    complete_cage(&mut cage);
+    Ok(cage)
 }
 
 pub(super) fn subdivision_polygon(
@@ -1302,19 +1328,36 @@ fn armature_moves_nothing(
                 .any(|bone| reaches(bone, (by & 2 == 0).then_some(&mesh.vertex_groups))))
 }
 
+enum CageInput<'a> {
+    Mutable(&'a mut Mesh),
+    Shared(Arc<Mesh>),
+}
+
+impl std::ops::Deref for CageInput<'_> {
+    type Target = Mesh;
+
+    fn deref(&self) -> &Mesh {
+        match self {
+            Self::Mutable(mesh) => mesh,
+            Self::Shared(mesh) => mesh,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn lower_in_with_cage_impl(
+fn lower_stack(
     file: &Blend<'_>,
-    mesh: &mut Mesh,
+    mesh: CageInput<'_>,
     object: &Object,
     slots: &[Id],
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
-    mut evaluated_cage: Option<&mut Option<Mesh>>,
+    end: StackEnd,
+    evaluated_cage: Option<&mut Option<Mesh>>,
     warnings: &mut Vec<String>,
     partial_on_unsupported: bool,
-) -> Result<RenderMesh> {
+) -> Result<StackResult> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
     ensure!(
@@ -1341,7 +1384,7 @@ fn lower_in_with_cage_impl(
                 !(p.int("type") == 2 && p.int("ren_as") == 6) && matches!(p.int("ren_as"), 7 | 8)
             });
         if instanced {
-            return particle_geometry::lower(raw, object, mesh, slots, remaining);
+            return particle_geometry::lower(raw, object, &mesh, slots, remaining).map(StackResult::Render);
         }
     }
     // A particle system modifier records the emitter at its stack position
@@ -1358,7 +1401,7 @@ fn lower_in_with_cage_impl(
             .is_some_and(|m| m.kind == "ARMATURE")
     {
         let skipped = active_modifiers.remove(0);
-        if !armature_moves_nothing(file, mesh, skipped) {
+        if !armature_moves_nothing(file, &mesh, skipped) {
             warnings.push(format!(
                 "Object '{}': unsupported modifier '{}' (ARMATURE): unsupported armature settings (e.g. bone envelopes)",
                 object.name, skipped.name
@@ -1401,7 +1444,7 @@ fn lower_in_with_cage_impl(
     }
     // A full mesh-sequence cache (e.g. USD) can change vertex and face topology
     // on every frame; run any remaining modifiers on top of the cached frame mesh.
-    let result = if let Some(cached_mesh) = full_cache {
+    if let Some(cached_mesh) = full_cache {
         let mut working = cached_mesh.clone();
         working.old = mesh.old;
         working.name = mesh.name.clone();
@@ -1432,7 +1475,7 @@ fn lower_in_with_cage_impl(
             slots,
             remaining,
             nodes,
-            StackEnd::Render,
+            end,
             Some(&mut cage_slot),
             warnings,
             partial_on_unsupported,
@@ -1442,55 +1485,67 @@ fn lower_in_with_cage_impl(
         }
         out
     } else if armature || cached {
-        let mut positions = skin.context("unresolved armature or saved cache")?;
+        let positions = skin.context("unresolved armature or saved cache")?;
         ensure!(
             positions.len() == mesh.positions.len(),
             "skin vertex count mismatch"
         );
-        std::mem::swap(&mut mesh.positions, &mut positions);
-        let normals = std::mem::take(&mut mesh.normals);
-        let custom = mesh.custom_normals.take();
-        let result = run_stack(
-            file,
-            object,
-            mesh,
-            active,
-            slots,
-            remaining,
-            nodes,
-            StackEnd::Render,
-            evaluated_cage.as_deref_mut(),
-            warnings,
-            partial_on_unsupported,
-        );
-        mesh.custom_normals = custom;
-        mesh.normals = normals;
-        mesh.positions = positions;
-        result
+        let mut active = active;
+        match mesh {
+            CageInput::Mutable(mesh) => {
+                let old_positions = std::mem::replace(&mut mesh.positions, positions);
+                let normals = std::mem::take(&mut mesh.normals);
+                let custom = mesh.custom_normals.take();
+                let result = run_stack(
+                    file, object, mesh, active, slots, remaining, nodes, end,
+                    evaluated_cage, warnings, partial_on_unsupported,
+                );
+                mesh.custom_normals = custom;
+                mesh.normals = normals;
+                mesh.positions = old_positions;
+                result
+            }
+            CageInput::Shared(mesh) => {
+                let mesh = mesh.with_deformed_positions(positions);
+                if matches!(end, StackEnd::Cage { .. }) && active.peek().is_none() {
+                    charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+                    return Ok(StackResult::Mesh(mesh));
+                }
+                run_stack(
+                    file, object, &mesh, active, slots, remaining, nodes, end,
+                    evaluated_cage, warnings, partial_on_unsupported,
+                )
+            }
+        }
     } else {
         run_stack(
             file,
             object,
-            mesh,
+            &mesh,
             active,
             slots,
             remaining,
             nodes,
-            StackEnd::Render,
+            end,
             evaluated_cage,
             warnings,
             partial_on_unsupported,
         )
-    }?;
-    match result {
-        StackResult::Render(mesh) => Ok(mesh),
-        StackResult::Mesh(_) => unreachable!("complete stack has a render mesh"),
     }
 }
 
 enum StackResult {
     Render(RenderMesh),
     Mesh(Mesh),
+}
+
+impl StackResult {
+    fn render(self) -> RenderMesh {
+        match self {
+            Self::Render(mesh) => mesh,
+            Self::Mesh(_) => unreachable!("render stack has a render mesh"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1508,17 +1563,17 @@ pub(crate) fn apply_modifier_cage(
     file: &Blend<'_>,
     object_old: u64,
     modifier_old: u64,
-    prepare: impl FnOnce(&mut Mesh),
+    source: &Mesh,
 ) -> Result<Mesh> {
-    modifier_cage(file, object_old, modifier_old, false, true, prepare)
+    modifier_cage(file, object_old, modifier_old, false, true, Some(source))
 }
 
 pub(crate) fn decimate_face_count(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<usize> {
-    Ok(modifier_cage(file, object_old, modifier_old, true, true, |_| {})?.face_count())
+    Ok(modifier_cage(file, object_old, modifier_old, true, true, None)?.face_count())
 }
 
 pub(crate) fn mesh_before_modifier(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<Mesh> {
-    modifier_cage(file, object_old, modifier_old, true, false, |_| {})
+    modifier_cage(file, object_old, modifier_old, true, false, None)
 }
 
 fn modifier_cage(
@@ -1527,22 +1582,28 @@ fn modifier_cage(
     modifier_old: u64,
     include_prefix: bool,
     include_modifier: bool,
-    prepare: impl FnOnce(&mut Mesh),
+    source: Option<&Mesh>,
 ) -> Result<Mesh> {
-    let file = Blend::parse(file.as_bytes())?.with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+    let file = file.clone_shared().with_root_bound(None)
+        .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
     let mut objects: Vec<_> = file.objects().collect();
     let frame = nodes_mesh::saved_frame(&file)?;
     super::animation::sample(&file, &mut objects, frame);
     let object = objects.iter().find(|o| o.old == object_old).context("missing modifier owner")?;
     let modifier = object.modifiers.iter().find(|m| m.old == modifier_old).context("modifier is not on the owner")?;
     ensure!(!skip_in_stack(&modifier.kind), "modifier is not a mesh operation");
-    let mut source = file.mesh(object.data)?;
-    if include_prefix && file.get(source.old).is_some_and(|v| v.ptr("key") != 0) {
-        source.positions = super::shapes::positions_for_object(&file, object_old, &source, frame)?;
-        source.normals.clear();
-        source.custom_normals = None;
-    }
-    prepare(&mut source);
+    let mut decoded;
+    let source = if let Some(source) = source {
+        source
+    } else {
+        decoded = file.mesh(object.data)?;
+        if include_prefix && file.get(decoded.old).is_some_and(|v| v.ptr("key") != 0) {
+            decoded.positions = super::shapes::positions_for_object(&file, object_old, &decoded, frame)?;
+            decoded.normals.clear();
+            decoded.custom_normals = None;
+        }
+        &decoded
+    };
     let worlds = objects.iter().map(|o| (o.old, glam::Mat4::from_cols_array_2d(&o.matrix_world))).collect();
     let active = object.modifiers.iter().take_while(|m| m.old != modifier_old)
         .filter(|m| include_prefix && modifier_visible(&file, m) && !skip_in_stack(&m.kind))
@@ -1557,7 +1618,7 @@ fn modifier_cage(
     let mut warnings = Vec::new();
     nodes.active.borrow_mut().push(object.old);
     match run_stack(
-        &file, object, &source, active, &slots, &mut 64_000_000,
+        &file, object, source, active, &slots, &mut 64_000_000,
         &nodes, StackEnd::Cage { charge_base: false }, None, &mut warnings, false,
     )? {
         StackResult::Mesh(mut mesh) => {
@@ -3433,6 +3494,61 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_replication_matches_full_stack_after_coordinate_edits() -> anyhow::Result<()> {
+        use super::*;
+        use ba_blend::mesh::{Float2Attribute, MeshDomain};
+        use ba_geonodes_gpu::{Array, Direction, Displace, Texture};
+        let uv: std::sync::Arc<[[f32; 2]]> = (0..7)
+            .map(|i| [i as f32 / 8., i as f32 / 16.])
+            .collect::<Vec<_>>()
+            .into();
+        let mut mesh = Mesh {
+            corner_verts: vec![0, 1, 2, 3, 1, 4, 2],
+            face_offsets: vec![0, 4, 7],
+            edges: vec![[1, 2], [2, 3], [3, 0], [0, 1], [1, 4], [4, 2], [3, 4]],
+            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [2., 0., 0.]],
+            material_indices: vec![2, 3],
+            sharp_face: vec![true, false],
+            uvs: uv.clone(),
+            uv_maps: vec![Float2Attribute { name: "UV".to_owned(), domain: MeshDomain::Corner, values: uv }],
+            ..Mesh::default()
+        };
+        let matrix = glam::Mat4::from_scale(Vec3::new(-1., 1., 1.));
+        let steps = [
+            Step::Reflection(matrix, None, true),
+            Step::Geometry(Modifier::Array(Array {
+                count: 3, constant: Vec3::Y, relative: Vec3::X,
+                object: matrix, merge: None,
+            }), None),
+            Step::Geometry(Modifier::Displace(Displace {
+                direction: Direction::Z, strength: 0.125, midlevel: 0.5,
+                texture: Texture::Height { size: [1, 1], pixels: vec![1.] },
+            }), None),
+        ];
+        let bits = |mesh: &Mesh| mesh.positions.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        let mut seed = 17u32;
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            mesh.positions[(seed as usize) % 5][2] += (seed >> 24) as f32 / 128.;
+            for step in &steps {
+                let stack = std::slice::from_ref(step);
+                let cached = polygon_mesh(&mesh, stack, &mut 4096)?;
+                let expected = polygon_mesh_general(&mesh, stack, &mut 4096)?;
+                assert_eq!(bits(&cached), bits(&expected));
+                assert_eq!(cached.corner_verts, expected.corner_verts);
+                assert_eq!(cached.face_offsets, expected.face_offsets);
+                assert_eq!(cached.edges, expected.edges);
+                assert_eq!(cached.corner_edges, expected.corner_edges);
+                assert_eq!(cached.material_indices, expected.material_indices);
+                assert_eq!(cached.sharp_face, expected.sharp_face);
+                assert_eq!(cached.uvs, expected.uvs);
+                assert_eq!(cached.uv_maps[0].values, expected.uv_maps[0].values);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn parity_modifiers_geometry_nodes_report_the_first_decoder_error() -> anyhow::Result<()> {
         use crate::dom::{Kind, NativeEngine, ResetSpec};

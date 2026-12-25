@@ -1,9 +1,86 @@
 //! Object-local and depsgraph scene surface queries.
-use super::geom::bvh::TriBvh;
+use super::geom::{bvh::TriBvh, math::V3};
 use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
-use ba_blend::{mesh::Mesh, scene::InstanceMode};
+use ba_blend::{Value, mesh::Mesh, scene::InstanceMode};
 use glam::{DMat4, DVec3};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+mod index;
+pub(super) use index::SceneCache;
+
+#[derive(Clone, Copy)]
+struct RayBounds {
+    min: DVec3,
+    max: DVec3,
+}
+
+impl RayBounds {
+    fn of(mesh: &Mesh) -> Option<Self> {
+        let first = point(*mesh.positions.first()?);
+        let bounds = mesh.positions.iter().skip(1).fold(Self { min: first, max: first }, |b, &p| {
+            b.union(Self { min: point(p), max: point(p) })
+        });
+        bounds.is_finite().then_some(bounds)
+    }
+
+    fn is_finite(self) -> bool {
+        self.min.is_finite() && self.max.is_finite()
+    }
+
+    fn arrays(self) -> (V3, V3) {
+        (self.min.to_array(), self.max.to_array())
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self { min: self.min.min(other.min), max: self.max.max(other.max) }
+    }
+
+    fn world(self, rows: [f32; 16]) -> Self {
+        let m = DMat4::from_cols_array(&rows.map(f64::from));
+        let centre = m.transform_point3((self.min + self.max) * 0.5);
+        let half = (self.max - self.min) * 0.5;
+        let ax = m.x_axis.truncate().abs();
+        let ay = m.y_axis.truncate().abs();
+        let az = m.z_axis.truncate().abs();
+        let extent = ax * half.x + ay * half.y + az * half.z;
+        // Expand in world units, including axes parallel to the ray and translation cancellation.
+        let max_abs = self.max.abs().max(self.min.abs());
+        let error = (ax * max_abs.x + ay * max_abs.y + az * max_abs.z
+            + m.w_axis.truncate().abs() + DVec3::ONE) * 1e-12;
+        Self { min: centre - extent - error, max: centre + extent + error }
+    }
+}
+
+type MeshRevision = (u64, u64);
+
+#[derive(Default)]
+pub(super) struct MeshCache {
+    bounds: HashMap<MeshRevision, Option<RayBounds>>,
+    surfaces: HashMap<MeshRevision, Arc<Surface>>,
+    triangles: usize,
+}
+
+impl MeshCache {
+    fn remember(&mut self, key: MeshRevision, surface: Arc<Surface>) {
+        const MAX_TRIANGLES: usize = 250_000;
+        if surface.faces.len() > MAX_TRIANGLES { return; }
+        if self.surfaces.len() >= 8192 || self.triangles + surface.faces.len() > MAX_TRIANGLES {
+            self.surfaces.clear();
+            self.triangles = 0;
+        }
+        self.triangles += surface.faces.len();
+        self.surfaces.insert(key, surface);
+    }
+
+    fn bounds(&mut self, key: MeshRevision, mesh: impl FnOnce() -> Option<Mesh>) -> Option<RayBounds> {
+        if let Some(bounds) = self.bounds.get(&key) { return *bounds; }
+        if self.bounds.len() >= 16_384 { self.bounds.clear(); }
+        let bounds = RayBounds::of(&mesh()?);
+        self.bounds.insert(key, bounds);
+        bounds
+    }
+}
 
 type LocalHit = (bool, [f32; 3], [f32; 3], i32);
 const MISS: LocalHit = (false, [0.; 3], [0.; 3], -1);
@@ -14,7 +91,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn of(mesh: Mesh) -> Result<Self> {
+    fn of(mesh: &Mesh) -> Result<Self> {
         let positions: Vec<_> = mesh.positions.iter().map(|v| v.map(f64::from)).collect();
         let mut triangles = Vec::new();
         let mut faces = Vec::new();
@@ -62,22 +139,96 @@ fn narrow(p: [f64; 3]) -> [f32; 3] {
 }
 
 impl NativeEngine {
-    fn ray_surface(&self, object: Handle) -> Result<Option<Surface>> {
-        let v = self.value(object)?;
-        let mesh = if v.ty() == "Object"
-            && v.int("type") == 1
-            && v.ptr("modifiers.first") == 0
-            && v.follow("data").is_some_and(|data| data.ptr("key") == 0)
-        {
-            // Evaluating the scene cannot change this object's local topology or vertices.
-            Some(self.mesh_read(object)?)
-        } else {
-            self.object_polygon_mesh(object, true, &mut Vec::new())?
-        };
-        mesh.map(Surface::of).transpose()
+    fn ray_cage(&self, object: Value<'_>) -> Option<MeshRevision> {
+        if object.ty() != "Object" || object.int("type") != 1 || object.ptr("modifiers.first") != 0 {
+            return None;
+        }
+        let data = object.follow("data")?;
+        if data.ty() != "Mesh" || data.ptr("key") != 0 { return None; }
+        Some((data.old(), self.document().id_revision(data.old())?))
     }
 
-    fn object_surface(&self, object: Handle) -> Result<Surface> {
+    fn ray_surface(&self, object: Handle) -> Result<Option<Arc<Surface>>> {
+        if let Some(key) = self.ray_cage(self.value(object)?) {
+            let mut cache = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(surface) = cache.surfaces.get(&key) {
+                return Ok(Some(Arc::clone(surface)));
+            }
+            let surface = Arc::new(Surface::of(&self.mesh_read(object)?)?);
+            cache.remember(key, Arc::clone(&surface));
+            return Ok(Some(surface));
+        }
+        self.object_polygon_mesh_in(object, true, &mut Vec::new(), None)?
+            .map(|read| Surface::of(&read.mesh).map(Arc::new))
+            .transpose()
+    }
+
+    fn ray_index_item(&self, object: Handle, v: Value<'_>, order: usize) -> Result<Option<index::Item>> {
+        let Some(key) = self.ray_cage(v) else { return Ok(None); };
+        if v.ptr("parent") != 0 || v.ptr("adt") != 0 || v.ptr("constraints.first") != 0
+            || v.ptr("rigidbody_object") != 0 || v.ptr("id.lib") != 0
+        {
+            return Ok(None);
+        }
+        let bounds = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner())
+            .bounds(key, || self.document().mesh(key.0).ok());
+        let Some(bounds) = bounds else { return Ok(None); };
+        let rows = self.ray_matrix(object)?;
+        let bounds = bounds.world(rows);
+        Ok(bounds.is_finite().then_some(index::Item { object, order, rows, bounds }))
+    }
+
+    fn ray_matrix(&self, object: Handle) -> Result<[f32; 16]> {
+        let doc = self.doc.evaluation()?;
+        let Some(entity) = doc.graph.entity(doc.evaluated().object_key(object.old())) else {
+            return Ok(glam::Mat4::IDENTITY.to_cols_array());
+        };
+        if let Some(matrix) = self.world_matrix_with_held_animation(object) {
+            return Ok(matrix.to_cols_array().map(|x| if x.is_finite() { x } else { 0. }));
+        }
+        let a = entity.transform;
+        Ok([a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3], a[7], a[11], 1.])
+    }
+
+    fn build_ray_index(&self, layer: Handle) -> Result<index::SceneIndex> {
+        let objects = self.apidata_context_objects(layer, "depsgraph")?;
+        let mut roots = HashSet::new();
+        let mut has_instances = false;
+        let mut items = Vec::new();
+        let mut fallback = Vec::new();
+        for (order, object) in objects.into_iter().enumerate() {
+            let v = self.value(object)?;
+            let flags = if v.field("visibility_flag").is_some() {
+                v.int("visibility_flag")
+            } else {
+                v.int("restrictflag")
+            };
+            if flags & (1 | (1 << 14) | (1 << 15)) != 0 { continue; }
+            roots.insert(object.old());
+            has_instances |= v.int("transflag") & (1 << 8) != 0;
+            if !matches!(v.int("type"), 1..=5) { continue; }
+            if let Some(item) = self.ray_index_item(object, v, order)? {
+                items.push(item);
+            } else {
+                fallback.push((order, object));
+            }
+        }
+        let incremental = fallback.is_empty() && !has_instances;
+        Ok(index::SceneIndex::new(layer, items, roots, has_instances, fallback, incremental))
+    }
+
+    fn refit_ray_index(&self, scene: &mut index::SceneIndex, moved: &HashSet<u64>) -> Result<bool> {
+        for &old in moved {
+            let Some(object) = scene.can_refit(old) else { continue; };
+            let Some(item) = self.ray_index_item(object, self.value(object)?, 0)? else {
+                return Ok(false);
+            };
+            scene.refit(old, item.rows, item.bounds);
+        }
+        Ok(true)
+    }
+
+    fn object_surface(&self, object: Handle) -> Result<Arc<Surface>> {
         self.ray_surface(object)?.ok_or_else(|| {
             ShimError::value(format!(
                 "Object '{}' has no evaluated mesh data",
@@ -160,10 +311,20 @@ impl NativeEngine {
             return Ok(None);
         };
         let origin = point(origin);
-        let objects = self.apidata_context_objects(view_layer, "depsgraph")?;
-        let mut roots = HashSet::new();
-        let mut has_instances = false;
-        let mut surfaces = HashMap::<Handle, Option<Surface>>::new();
+        let mut cache = std::mem::take(&mut *self.doc.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()));
+        cache.select(self.doc_generation(), view_layer);
+        let SceneCache { scene, moved, .. } = &mut cache;
+        if let Some(index) = scene
+            && !self.refit_ray_index(index, moved)?
+        {
+            *scene = None;
+        }
+        moved.clear();
+        if scene.is_none() {
+            *scene = Some(self.build_ray_index(view_layer)?);
+        }
+        let scene = scene.as_ref().expect("ray index was built");
+        let mut surfaces = HashMap::<Handle, Option<Arc<Surface>>>::new();
         let mut closest = None;
         let mut limit = f64::from(distance);
         let mut test = |object: Handle, rows: [f32; 16]| -> Result<()> {
@@ -210,34 +371,26 @@ impl NativeEngine {
             }
             Ok(())
         };
-        for object in objects {
-            let v = self.value(object)?;
-            let flags = if v.field("visibility_flag").is_some() {
-                v.int("visibility_flag")
-            } else {
-                v.int("restrictflag")
-            };
-            if flags & (1 | (1 << 14) | (1 << 15)) != 0 {
-                continue;
+        let candidates = scene.candidates(origin.to_array(), dir.to_array(), f64::from(distance));
+        let mut fallback = scene.fallback.iter().peekable();
+        for i in candidates {
+            let item = scene.items[i];
+            while let Some(&&(order, object)) = fallback.peek() {
+                if order >= item.order { break; }
+                fallback.next();
+                test(object, self.ray_matrix(object)?)?;
             }
-            roots.insert(object.old());
-            has_instances |= v.int("transflag") & (1 << 8) != 0;
-            if !matches!(v.int("type"), 1..=5) {
-                continue;
-            }
-            let value = self.get_json(object, "matrix_world")?;
-            let rows = value.as_array().expect("Object.matrix_world is an array");
-            test(
-                object,
-                std::array::from_fn(|i| rows[i].as_f64().unwrap_or_default() as f32),
-            )?;
+            test(item.object, item.rows)?;
         }
-        if has_instances {
+        for &(_, object) in fallback {
+            test(object, self.ray_matrix(object)?)?;
+        }
+        if scene.has_instances {
             let file = self.document();
             let all: Vec<_> = file.objects().collect();
             for instance in file.collection_instances_with(
                 &all,
-                &roots,
+                &scene.root_objects,
                 InstanceMode::Viewport,
                 Default::default(),
             )? {
@@ -260,6 +413,52 @@ impl NativeEngine {
                 }
             }
         }
+        *self.doc.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = cache;
         Ok(closest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::ResetSpec;
+
+    type Hit = (String, [f32; 3], [f32; 3], i32, [f32; 16]);
+
+    fn hit(engine: &NativeEngine, x: f32, y: f32) -> Result<Option<Hit>> {
+        let hit = engine.scene_ray_cast([x, y, 8.], [0., 0., -1.], 20.)?;
+        hit.map(|h| {
+            let name = engine.value(h.object)?.id_name().to_string();
+            Ok((name, h.position, h.normal, h.polygon, h.matrix))
+        }).transpose()
+    }
+
+    #[test]
+    fn refitted_scene_rays_match_fresh_evaluation() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(&ResetSpec {
+            factory: true,
+            ..Default::default()
+        }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let data = engine.ptr(cube, "data")?.unwrap();
+        let copy = engine.create_object("Other", Some(data))?;
+        engine.set_vec(copy, "location", &[5., 0., 0.])?;
+        assert_eq!(hit(&engine, 0., 0.)?.unwrap().0, "Cube");
+        let start = engine.checkpoint();
+        let mut seed = 19_u32;
+        for _ in 0..16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = ((seed >> 24) % 11) as f32 - 5.;
+            engine.set_vec(cube, "location", &[x, 0., 0.])?;
+            engine.set_vec(cube, "scale", &[2., 0.5, 1.])?;
+            let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+            for p in [-5.0, -2.0, 0.0, 2.0, 5.0] {
+                assert_eq!(hit(&engine, p, 0.)?, hit(&reopened, p, 0.)?);
+            }
+        }
+        engine.restore(&start)?;
+        assert_eq!(hit(&engine, 0., 0.)?.unwrap().0, "Cube");
+        assert_eq!(hit(&engine, 5., 0.)?.unwrap().0, "Other");
+        Ok(())
     }
 }

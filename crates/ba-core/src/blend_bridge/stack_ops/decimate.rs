@@ -7,7 +7,8 @@ use ba_blend::{
     scene::{ModifierSummary, Object},
 };
 use glam::Vec3;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 type Corner = (i32, usize);
 
@@ -40,10 +41,6 @@ pub(super) fn apply(
     );
     let mesh = original_cage(mesh)?;
     let flags = raw.int("flag");
-    charge(
-        budget,
-        mesh.positions.len() + mesh.corner_verts.len() + mesh.edges.len(),
-    )?;
     match mode {
         0 => {
             ensure!(flags & 8 == 0, "symmetric Decimate collapse is unsupported");
@@ -58,10 +55,14 @@ pub(super) fn apply(
                         })
                         .collect()
                 });
-            collapse(&mesh, ratio, flags & 2 != 0, weights, factor, budget, None)
+            collapse(&mesh, ratio, flags & 2 != 0, weights, factor, None)
         }
-        1 => unsubdivide(&mesh, iters, budget, None),
+        1 => unsubdivide(&mesh, iters, None),
         2 => {
+            charge(
+                budget,
+                mesh.positions.len() + mesh.corner_verts.len() + mesh.edges.len(),
+            )?;
             let delimit = raw.int("delimit");
             let seam = if delimit & 4 != 0 && authored {
                 file.generic_attributes(&mesh)?.0.into_iter().find_map(|a| {
@@ -105,12 +106,11 @@ pub(crate) fn edit_reduction(
     weight_factor: f32,
     apply: MappedStep<'_>,
 ) -> Result<()> {
-    let mut budget = 32_000_000;
     if let Some(ratio) = ratio {
         let weights = vec![1.; mesh.positions.len()];
-        collapse(mesh, ratio, false, Some(weights), weight_factor, &mut budget, Some(apply))?;
+        collapse(mesh, ratio, false, Some(weights), weight_factor, Some(apply))?;
     } else {
-        unsubdivide(mesh, iterations, &mut budget, Some(apply))?;
+        unsubdivide(mesh, iterations, Some(apply))?;
     }
     Ok(())
 }
@@ -182,12 +182,13 @@ fn sorted(a: i32, b: i32) -> (i32, i32) {
     (a.min(b), a.max(b))
 }
 fn loose(mesh: &Mesh) -> Vec<[i32; 2]> {
-    let used: HashSet<_> = mesh.corner_edges.iter().copied().collect();
-    mesh.edges
-        .iter()
-        .enumerate()
-        .filter_map(|(e, &v)| (!used.contains(&(e as i32))).then_some(v))
-        .collect()
+    let mut used = vec![false; mesh.edges.len()];
+    for &e in &mesh.corner_edges {
+        if let Some(used) = used.get_mut(e as usize) {
+            *used = true;
+        }
+    }
+    mesh.edges.iter().zip(used).filter_map(|(&e, used)| (!used).then_some(e)).collect()
 }
 
 fn collapse(
@@ -196,7 +197,6 @@ fn collapse(
     triangulate: bool,
     weights: Option<Vec<f32>>,
     factor: f32,
-    budget: &mut usize,
     edit: Option<MappedStep<'_>>,
 ) -> Result<Mesh> {
     let mut triangles = Vec::new();
@@ -255,7 +255,6 @@ fn collapse(
         ratio,
         weights,
         factor,
-        budget,
     )?;
     if result.steps.is_empty() {
         return Ok(mesh.clone());
@@ -393,7 +392,7 @@ mod tests {
 
     #[test]
     fn parity_modifiers_decimate_collapse_tetrahedron() {
-        let cage = collapse(&cube(), 0.45, true, None, 1., &mut 10_000, None).unwrap();
+        let cage = collapse(&cube(), 0.45, true, None, 1., None).unwrap();
         assert_eq!(
             (cage.positions.len(), cage.face_count(), cage.edges.len()),
             (4, 4, 6)
@@ -412,7 +411,7 @@ mod tests {
 
     #[test]
     fn parity_modifiers_decimate_unsubdivide_cube() {
-        let cage = unsubdivide(&cube(), 1, &mut 10_000, None).unwrap();
+        let cage = unsubdivide(&cube(), 1, None).unwrap();
         assert_eq!(
             (cage.positions.len(), cage.face_count(), cage.edges.len()),
             (4, 4, 6)
@@ -629,15 +628,49 @@ fn dissolve(
     compact(mesh, &mesh.positions, &keep, &polys, wire)
 }
 
-fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Option<MappedStep<'_>>) -> Result<Mesh> {
-    let mut mesh = input.clone();
+/// Most faces fit in the inline key. Sort the vertices, not the source
+/// corners, so this ignores winding without affecting attribute provenance.
+#[derive(Eq, Hash, PartialEq)]
+enum FaceKey {
+    Tri([i32; 3]),
+    Quad([i32; 4]),
+    Ngon(Vec<i32>),
+}
+
+impl FaceKey {
+    fn new(corners: &[Corner]) -> Self {
+        fn key<const N: usize>(corners: &[Corner]) -> [i32; N] {
+            let mut key = std::array::from_fn(|i| corners[i].0);
+            key.sort_unstable();
+            key
+        }
+        match corners.len() {
+            3 => Self::Tri(key(corners)),
+            4 => Self::Quad(key(corners)),
+            _ => {
+                let mut key: Vec<_> = corners.iter().map(|c| c.0).collect();
+                key.sort_unstable();
+                Self::Ngon(key)
+            }
+        }
+    }
+}
+
+fn unsubdivide(input: &Mesh, iterations: usize, mut edit: Option<MappedStep<'_>>) -> Result<Mesh> {
+    let mut mesh = std::borrow::Cow::Borrowed(input);
     for _ in 0..iterations {
-        charge(
-            budget,
-            mesh.positions.len() + mesh.corner_verts.len() + mesh.edges.len(),
-        )?;
         let mut faces = polygons(&mesh).into_iter().map(Some).collect::<Vec<_>>();
+        let mut keys = FxHashMap::<FaceKey, usize>::with_capacity_and_hasher(faces.len(), Default::default());
+        for face in faces.iter().flatten() {
+            *keys.entry(FaceKey::new(&face.corners)).or_default() += 1;
+        }
         let mut wire = loose(&mesh);
+        let mut wire_users = FxHashMap::<i32, Vec<usize>>::default();
+        for (i, edge) in wire.iter().enumerate() {
+            for &v in edge {
+                wire_users.entry(v).or_default().push(i);
+            }
+        }
         let mut users = vec![0u32; mesh.edges.len()];
         for &e in &mesh.corner_edges {
             users[e as usize] += 1;
@@ -687,6 +720,7 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Op
         }
         let mut keep = vec![true; tags.len()];
         let mut spawned = Vec::new();
+        let mut fan = FxHashMap::<i32, (i32, usize, usize)>::default();
         for (v, tag) in tags.into_iter().enumerate() {
             if tag != -1 {
                 continue;
@@ -698,12 +732,19 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Op
                 let [(a, _), (b, _)] = adj.as_slice() else {
                     continue;
                 };
-                wire.retain(|e| !e.contains(&(v as i32)));
+                if let Some(ids) = wire_users.remove(&(v as i32)) {
+                    for id in ids {
+                        wire[id] = [-1; 2];
+                    }
+                }
+                for &u in [a, b] {
+                    wire_users.entry(u).or_default().push(wire.len());
+                }
                 wire.push([*a, *b]);
                 keep[v] = false;
                 continue;
             }
-            let mut fan = HashMap::<i32, (i32, usize, usize)>::new();
+            fan.clear();
             let mut ok = true;
             for &f in fids {
                 let Some(face) = &faces[f] else {
@@ -752,15 +793,11 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Op
             }
             if corners.len() >= 3 {
                 let owner = faces[fids[0]].as_ref().unwrap().owner;
-                let duplicates = |other: &Polygon| {
-                    other.corners.len() == corners.len()
-                        && corners
-                            .iter()
-                            .all(|(v, _)| other.corners.iter().any(|(p, _)| p == v))
-                };
-                if faces.iter().flatten().any(duplicates) || spawned.iter().any(duplicates) {
+                let slot = keys.entry(FaceKey::new(&corners)).or_default();
+                if *slot != 0 {
                     continue;
                 }
+                *slot = 1;
                 // Neighboring faces keep their orientation on the shortened
                 // boundary. The new fan face traverses it in reverse.
                 corners.reverse();
@@ -768,10 +805,20 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Op
             }
             for &f in fids {
                 let face = faces[f].as_mut().unwrap();
+                let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    keys.entry(FaceKey::new(&face.corners))
+                else {
+                    unreachable!("a live face has a counted key");
+                };
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
                 if face.corners.len() == 3 {
                     faces[f] = None;
                 } else {
                     face.corners.retain(|&(i, _)| i as usize != v);
+                    *keys.entry(FaceKey::new(&face.corners)).or_default() += 1;
                 }
             }
             keep[v] = false;
@@ -780,13 +827,14 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Op
             break;
         }
         let faces: Vec<_> = faces.into_iter().flatten().chain(spawned).collect();
-        mesh = if let Some(edit) = edit.as_deref_mut() {
-            let (out,map)=compact_mapped(&mesh,&mesh.positions,&keep,&faces,wire)?;
-            edit(&out,map,&[]);
+        let wire = wire.into_iter().filter(|e| e[0] >= 0);
+        mesh = std::borrow::Cow::Owned(if let Some(edit) = edit.as_deref_mut() {
+            let (out, map) = compact_mapped(&mesh, &mesh.positions, &keep, &faces, wire)?;
+            edit(&out, map, &[]);
             out
         } else {
             compact(&mesh, &mesh.positions, &keep, &faces, wire)?
-        };
+        });
     }
-    Ok(mesh)
+    Ok(mesh.into_owned())
 }

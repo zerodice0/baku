@@ -441,6 +441,8 @@ pub(super) fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Va
             ));
         }
     }
+    run.flush_edit_cage().map_err(super::rna::shim_command_error)?;
+    run.flush_keyframes().map_err(super::rna::shim_command_error)?;
     // A background job is a client's handle on a call, not something a program can wait on.
     if params.get("background") == Some(&Value::Bool(true)) {
         return Err(invalid(
@@ -1686,6 +1688,7 @@ pub(super) fn run(
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
         bmeshes: Vec::new(),
+        edit_cage: None,
         shapes: Default::default(),
         shape_pending_pose: Default::default(),
         shape_pending_presentation: None,
@@ -1743,8 +1746,16 @@ pub(super) fn run(
     let cancelled = || CommandError::new(ErrorCode::JobCancelled, "script.run cancelled");
     let is_cancelled = run.cancel.as_ref().is_some_and(|check| check());
     let timed_out = || budget.timed_out(&shape.program, calls, errors);
-    let mut evaluation_failed = false;
-    let result = match outcome {
+    let publish_keys = !atomic || matches!(&outcome, Ok(Ok(Some(o))) if o.result.is_ok())
+        && !budget.spent() && !is_cancelled;
+    let keyframes = if publish_keys {
+        run.flush_keyframes()
+    } else {
+        run.engine.discard_pending_keyframes();
+        Ok(())
+    };
+    let mut evaluation_failed = keyframes.is_err();
+    let result = keyframes.map_err(crate::deferred_edit_error).and_then(|()| match outcome {
         Ok(Ok(Some(outcome))) if outcome.result.is_err() && budget.spent() => Err(timed_out()),
         Ok(Ok(Some(outcome))) if outcome.result.is_err() && is_cancelled => Err(cancelled()),
         // A program that returned but used more than its budget is a timeout: a synchronous
@@ -1754,7 +1765,7 @@ pub(super) fn run(
         Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
         Ok(Ok(Some(outcome))) => {
             let validation = if outcome.result.is_ok() || !atomic {
-                run.engine.validate_command_edits(&checkpoint)
+                run.flush_edit_cage().and_then(|()| run.engine.validate_command_edits(&checkpoint))
             } else {
                 Ok(())
             };
@@ -1788,7 +1799,7 @@ pub(super) fn run(
             ErrorCode::InternalError,
             "the script VM panicked; the session is unaffected",
         )),
-    };
+    });
     let result = after_run(&mut run, &checkpoint, result, atomic || evaluation_failed, rollback);
     run.commands.files().end();
     result

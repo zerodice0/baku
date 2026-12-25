@@ -4,7 +4,7 @@ use super::*;
 use ba_core::dom::{
     MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, mesh::MeshGeometry,
 };
-use psychoscript::{HostFunction, TypedArray};
+use psychoscript::{HostFunction, TypedArray, TypedKind};
 use super::super::bulk::{f32_array, i32_array};
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
@@ -13,6 +13,7 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("meshcolint", mesh_column_is_integer),
     ("mget", mesh_elem_get),
     ("mset", mesh_elem_set),
+    ("mshade", mesh_shade),
     ("meshactface", mesh_active_face),
     ("meshselhistory", mesh_selection_history),
     ("bmeshSelectHistoryStep", mesh_history_step),
@@ -21,10 +22,8 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("attrs", mesh_attributes),
     ("attrnew", mesh_attribute_new),
     ("attrrem", mesh_attribute_remove),
-    ("pydata", mesh_from_pydata),
     ("meshnewfromobject", mesh_new_from_object),
     ("objectmeshsnapshot", object_mesh_snapshot),
-    ("obbb", ob_bound_box_fn),
     ("obdim", ob_dimensions_fn),
     ("obray", ob_ray_cast_fn),
     ("obclosest", ob_closest_fn),
@@ -35,14 +34,29 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("vgrem", vg_remove_fn),
     ("vgw", vg_weight_fn),
 ];
-pub(super) const DIRECT: &[(&str, Direct)] = &[("foreach", mesh_foreach)];
+pub(super) const DIRECT: &[(&str, Direct)] = &[
+    ("foreach", mesh_foreach),
+    ("pydata", mesh_from_pydata),
+    ("obbb", ob_bound_box_fn),
+];
+
+#[derive(Default)]
+pub(in crate::native_script_ops) struct ScriptBMesh {
+    mesh: ba_core::bmesh::Mesh,
+    last_write: Option<(Handle, u64)>,
+}
+
+fn bmesh_indices(indices: impl Iterator<Item = usize>) -> HostValue {
+    let bytes = indices.flat_map(|i| (i as i32).to_le_bytes()).collect();
+    HostValue::TypedArray(TypedArray::new(TypedKind::I32, bytes).expect("whole elements"))
+}
 
 fn bmesh(args: Vec<HostValue>) -> Host {
     step("bmesh", |run| {
         let action = text(&args, 0)?;
         if action == "new" {
             let id = run.bmeshes.len();
-            run.bmeshes.push(Some(ba_core::bmesh::Mesh::default()));
+            run.bmeshes.push(Some(ScriptBMesh::default()));
             return Ok(HostValue::Number(id as f64));
         }
         let id = number(&args, 1)?;
@@ -51,7 +65,7 @@ fn bmesh(args: Vec<HostValue>) -> Host {
         }
         let slot = run.bmeshes.get_mut(id as usize).filter(|slot| slot.is_some())
             .ok_or_else(|| ShimError::value("expected a live BMesh"))?;
-        let mesh = slot.as_mut().unwrap();
+        let ScriptBMesh { mesh, last_write } = slot.as_mut().unwrap();
         match action.as_str() {
             "free" => {
                 *slot = None;
@@ -63,6 +77,7 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                 }
                 if action == "from_mesh" {
                     let input = run.engine.bmesh_read(source)?;
+                    *last_write = None;
                     if mesh.positions.is_empty() {
                         *mesh = input;
                     } else {
@@ -72,27 +87,77 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                         mesh.append_geometry(input).map_err(|error| ShimError::invalid(error.to_string()))?;
                     }
                 } else {
-                    run.engine.bmesh_write(source, mesh)?;
+                    if *last_write != Some((source, run.engine.doc_generation())) {
+                        run.engine.bmesh_write(source, mesh)?;
+                        *last_write = Some((source, run.engine.doc_generation()));
+                    }
                     run.touched = true;
                     run.wrote = true;
                 }
             }
-            "snapshot" => {
-                let verts = HostValue::array(mesh.positions.iter().map(|point| {
-                    HostValue::array(point.to_array().into_iter().map(|v| HostValue::Number(v.into())))
-                }));
-                let indices = |slice: &[usize]| {
-                    HostValue::array(slice.iter().map(|&i| HostValue::Number(i as f64)))
+            "lengths" => return Ok(HostValue::array([
+                mesh.positions.len(), mesh.edges.len(), mesh.faces.len(),
+            ].map(|len| HostValue::Number(len as f64)))),
+            "edge_page" => {
+                // Pages are only used for sequential iteration. Direct indexing reads one edge.
+                let start = number(&args, 2)?;
+                if start < 0. || start.fract() != 0. {
+                    return Err(ShimError::range("BMesh edge index out of range"));
+                }
+                let start = start as usize;
+                let rows = mesh.edges.get(start..).ok_or_else(|| ShimError::range("BMesh edge index out of range"))?;
+                return Ok(bmesh_indices(rows.iter().take(1024).flatten().copied()));
+            }
+            "co" | "verts" | "edges" => {
+                let domain = number(&args, 2)?;
+                let index = number(&args, 3)?;
+                if index < 0. || index.fract() != 0. {
+                    return Err(ShimError::range("BMesh element index out of range"));
+                }
+                let index = index as usize;
+                let missing = || ShimError::range("BMesh element index out of range");
+                return match (action.as_str(), domain) {
+                    ("co", 0.) => Ok(HostValue::array(
+                        mesh.positions.get(index).ok_or_else(missing)?
+                            .to_array().map(|v| HostValue::Number(v.into())),
+                    )),
+                    ("verts", 1.) => Ok(HostValue::array(
+                        mesh.edges.get(index).ok_or_else(missing)?
+                            .map(|v| HostValue::Number(v as f64)),
+                    )),
+                    ("verts", 2.) => Ok(HostValue::array(
+                        mesh.faces.get(index).ok_or_else(missing)?
+                            .corners.iter().map(|c| HostValue::Number(c.vertex as f64)),
+                    )),
+                    ("edges", 2.) => Ok(HostValue::array(
+                        mesh.stock_face_edges(index).ok_or_else(missing)?
+                            .into_iter().map(|i| HostValue::Number(i as f64)),
+                    )),
+                    _ => Err(ShimError::value("invalid BMesh element property")),
                 };
-                let edges = HostValue::array(mesh.edges.iter().map(|e| indices(e)));
-                let faces = HostValue::array(mesh.faces.iter().map(|face| {
-                    HostValue::array(face.corners.iter().map(|p| HostValue::Number(p.vertex as f64)))
-                }));
-                return Ok(HostValue::array([verts, edges, faces]));
+            }
+            "operate" => {
+                let name = text(&args, 2)?;
+                let settings: Value = serde_json::from_str(&text(&args, 3)?)
+                    .map_err(|error| ShimError::value(error.to_string()))?;
+                let indices = |i| match args.get(i) {
+                    Some(HostValue::Null) => Ok(None),
+                    Some(HostValue::TypedArray(array)) => Ok(Some(array.with_bytes(int_column))),
+                    _ => Err(ShimError::value("expected a BMesh index buffer")),
+                };
+                let rows = [indices(4)?, indices(5)?, indices(6)?];
+                *last_write = None;
+                let outputs = mesh.stock_operator(&name, &settings, rows.each_ref().map(Option::as_deref))
+                    .map_err(|error| ShimError::invalid(error.to_string()))?;
+                return Ok(HostValue::array(outputs.into_iter().map(|(key, indices)| {
+                    let [verts, edges, faces] = indices.map(|ids| bmesh_indices(ids.into_iter()));
+                    HostValue::array([HostValue::from(key), verts, edges, faces])
+                })));
             }
             "bevel" => {
                 let settings: Value = serde_json::from_str(&text(&args, 2)?)
                     .map_err(|error| ShimError::value(error.to_string()))?;
+                *last_write = None;
                 let output = mesh.bevel_stock(&settings)
                     .map_err(|error| ShimError::invalid(error.to_string()))?;
                 return Ok(HostValue::array(output.into_iter().map(|ids| {
@@ -109,12 +174,7 @@ fn bmesh(args: Vec<HostValue>) -> Host {
 fn uv_names(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        let mesh = run.engine.mesh_read(handle)?;
-        Ok(HostValue::array(
-            mesh.uv_maps
-                .iter()
-                .map(|layer| HostValue::from(layer.name.as_str())),
-        ))
+        Ok(HostValue::array(run.engine.mesh_uv_names(handle)?.into_iter().map(HostValue::from)))
     })
 }
 
@@ -147,179 +207,49 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
         let handle = run.refs.record(number(&args, 0)?)?;
         let collection = text(&args, 1)?;
         let attr = text(&args, 2)?;
-        let index = number(&args, 3)?;
-        if !index.is_finite() || index.fract() != 0. || index < 0. {
-            return Err(ShimError::range("mesh element index out of range"));
+        let index = row_index(&args)?;
+        let floats = |field: &str, width: usize| -> Rna<HostValue> {
+            let mut row = [0.; 4];
+            run.engine.mesh_float_row(handle, &collection, field, index, &mut row[..width])?;
+            Ok(if width == 1 { HostValue::Number(f64::from(row[0])) }
+                else { HostValue::from_json(&json!(&row[..width])) })
+        };
+        let ints = |width: usize, boolean: bool| -> Rna<HostValue> {
+            let mut row = [0; 2];
+            run.engine.mesh_int_row(handle, &collection, &attr, index, &mut row[..width])?;
+            Ok(if boolean { HostValue::Bool(row[0] != 0) }
+                else if width == 1 { HostValue::Number(f64::from(row[0])) }
+                else { HostValue::from_json(&json!(&row[..width])) })
+        };
+        if collection.starts_with("uv_layers.") {
+            return floats("uv", 2);
         }
-        let idx = index as usize;
-        if let Some(layer) = collection.strip_prefix("uv_layers.") {
-            let _ = layer;
-            let vals = run
-                .engine
-                .foreach_get_floats(handle, &collection, "uv", 2)?;
-            let start = idx
-                .checked_mul(2)
-                .filter(|&s| s + 2 <= vals.len())
-                .ok_or_else(|| ShimError::range("UV index out of range"))?;
-            return Ok(HostValue::from_json(&json!([vals[start], vals[start + 1]])));
-        }
-        if let Some(attr_name) = collection.strip_prefix("attributes.") {
-            let info = run
-                .engine
-                .mesh_attributes(handle)?
-                .into_iter()
-                .find(|a| a.name == attr_name)
-                .ok_or_else(|| ShimError::missing(format!("attribute '{attr_name}'")))?;
-            if idx >= info.len {
-                return Err(ShimError::range("attribute element index out of range"));
-            }
+        if let Some(name) = collection.strip_prefix("attributes.") {
+            let info = mesh_element_attribute(run, handle, name, index)?;
             return match info.data_type {
-                "FLOAT_COLOR" | "BYTE_COLOR" => {
-                    let field = if attr == "color_srgb" {
-                        "color_srgb"
-                    } else {
-                        "color"
-                    };
-                    let vals = run
-                        .engine
-                        .foreach_get_floats(handle, &collection, field, 4)?;
-                    Ok(HostValue::from_json(&json!(&vals[idx * 4..idx * 4 + 4])))
-                }
-                "FLOAT_VECTOR" => {
-                    let vals = run
-                        .engine
-                        .foreach_get_floats(handle, &collection, "vector", 3)?;
-                    Ok(HostValue::from_json(&json!(&vals[idx * 3..idx * 3 + 3])))
-                }
-                "FLOAT2" => {
-                    let vals = run
-                        .engine
-                        .foreach_get_floats(handle, &collection, "vector", 2)?;
-                    Ok(HostValue::from_json(&json!(&vals[idx * 2..idx * 2 + 2])))
-                }
-                "QUATERNION" => {
-                    let vals = run
-                        .engine
-                        .foreach_get_floats(handle, &collection, "value", 4)?;
-                    Ok(HostValue::from_json(&json!(&vals[idx * 4..idx * 4 + 4])))
-                }
-                "FLOAT" => {
-                    let vals = run
-                        .engine
-                        .foreach_get_floats(handle, &collection, "value", 1)?;
-                    Ok(HostValue::Number(f64::from(vals[idx])))
-                }
-                "INT" => {
-                    let vals = run
-                        .engine
-                        .foreach_get_ints(handle, &collection, "value", 1)?;
-                    Ok(HostValue::Number(f64::from(vals[idx])))
-                }
-                "BOOLEAN" => {
-                    let vals = run
-                        .engine
-                        .foreach_get_ints(handle, &collection, "value", 1)?;
-                    Ok(HostValue::Bool(vals[idx] != 0))
-                }
+                "FLOAT_COLOR" | "BYTE_COLOR" => floats(color_field(&attr), 4),
+                "FLOAT_VECTOR" => floats("vector", 3),
+                "FLOAT2" => floats("vector", 2),
+                "QUATERNION" => floats("value", 4),
+                "FLOAT" => floats("value", 1),
+                "INT" => ints(1, false),
+                "BOOLEAN" => ints(1, true),
                 other => Err(ShimError::unsupported(format!("attribute type '{other}'"))),
             };
         }
         match (collection.as_str(), attr.as_str()) {
-            ("vertices", "co") => {
-                let mesh = run.engine.mesh_read(handle)?;
-                let p = *mesh
-                    .positions
-                    .get(idx)
-                    .ok_or_else(|| ShimError::range("vertex index out of range"))?;
-                Ok(HostValue::from_json(&json!(p)))
-            }
-            ("vertices", "normal") => {
-                let vals = run
-                    .engine
-                    .foreach_get_floats(handle, "vertices", "normal", 3)?;
-                let s = idx
-                    .checked_mul(3)
-                    .filter(|&s| s + 3 <= vals.len())
-                    .ok_or_else(|| ShimError::range("vertex index out of range"))?;
-                Ok(HostValue::from_json(&json!(&vals[s..s + 3])))
-            }
-            ("polygons", "normal" | "center") => {
-                let vals = run
-                    .engine
-                    .foreach_get_floats(handle, "polygons", &attr, 3)?;
-                let s = idx
-                    .checked_mul(3)
-                    .filter(|&s| s + 3 <= vals.len())
-                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
-                Ok(HostValue::from_json(&json!(&vals[s..s + 3])))
-            }
-            ("polygons", "area") => {
-                let vals = run
-                    .engine
-                    .foreach_get_floats(handle, "polygons", "area", 1)?;
-                let &v = vals
-                    .get(idx)
-                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
-                Ok(HostValue::Number(f64::from(v)))
-            }
-            ("polygons", "material_index" | "use_smooth") => {
-                let vals = run.engine.foreach_get_ints(handle, "polygons", &attr, 1)?;
-                let &v = vals
-                    .get(idx)
-                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
-                Ok(if attr == "use_smooth" {
-                    HostValue::Bool(v != 0)
-                } else {
-                    HostValue::Number(f64::from(v))
-                })
-            }
-            ("polygons", "loop_start" | "loop_total" | "vertices") => {
-                let mesh = run.engine.mesh_read(handle)?;
-                if idx >= mesh.face_count() {
-                    return Err(ShimError::range("polygon index out of range"));
-                }
-                let s = mesh.face_offsets[idx] as usize;
-                let e = mesh.face_offsets[idx + 1] as usize;
-                Ok(match attr.as_str() {
-                    "loop_start" => HostValue::Number(s as f64),
-                    "loop_total" => HostValue::Number((e - s) as f64),
-                    _ => HostValue::from_json(&json!(&mesh.corner_verts[s..e])),
-                })
-            }
-            ("edges", "vertices") => {
-                let mesh = run.engine.mesh_read(handle)?;
-                let e = *mesh
-                    .edges
-                    .get(idx)
-                    .ok_or_else(|| ShimError::range("edge index out of range"))?;
-                Ok(HostValue::from_json(&json!(e)))
-            }
-            ("edges", "crease" | "bevel_weight") => {
-                let values = run.engine.foreach_get_floats(handle, "edges", &attr, 1)?;
-                let value = values.get(idx).ok_or_else(|| ShimError::range("edge index out of range"))?;
-                Ok(HostValue::Number(f64::from(*value)))
-            }
+            ("vertices", "co" | "normal") | ("polygons", "normal" | "center") => floats(&attr, 3),
+            ("polygons", "area") | ("edges", "crease" | "bevel_weight") => floats(&attr, 1),
+            ("polygons", "loop_start" | "loop_total" | "material_index")
+            | ("loops", "vertex_index" | "edge_index") => ints(1, false),
             ("vertices" | "edges" | "polygons", "select" | "hide")
+            | ("polygons", "use_smooth")
             | ("edges", "use_seam" | "use_edge_sharp")
-            | ("edges" | "polygons", "use_freestyle_mark") => {
-                let vals = run.engine.foreach_get_ints(handle, &collection, &attr, 1)?;
-                let &v = vals
-                    .get(idx)
-                    .ok_or_else(|| ShimError::range("edge index out of range"))?;
-                Ok(HostValue::Bool(v != 0))
-            }
-            ("loops", "vertex_index" | "edge_index") => {
-                let mesh = run.engine.mesh_read(handle)?;
-                if idx >= mesh.corner_verts.len() {
-                    return Err(ShimError::range("loop index out of range"));
-                }
-                let v = if attr == "vertex_index" {
-                    mesh.corner_verts[idx]
-                } else {
-                    mesh.corner_edges.get(idx).copied().unwrap_or(0)
-                };
-                Ok(HostValue::Number(f64::from(v)))
-            }
+            | ("edges" | "polygons", "use_freestyle_mark") => ints(1, true),
+            ("edges", "vertices") => ints(2, false),
+            ("polygons", "vertices") => Ok(HostValue::from_json(&json!(
+                run.engine.mesh_face_vertices(handle, index)?
+            ))),
             _ => Err(ShimError::unsupported(format!(
                 "unsupported mesh element property '{collection}.{attr}'"
             ))),
@@ -327,171 +257,80 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
     })
 }
 
+fn row_index(args: &[HostValue]) -> Rna<usize> {
+    let index = number(args, 3)?;
+    if !index.is_finite() || index.fract() != 0. || index < 0. {
+        return Err(ShimError::range("mesh element index out of range"));
+    }
+    Ok(index as usize)
+}
+
+fn color_field(attr: &str) -> &str {
+    if attr == "color_srgb" { "color_srgb" } else { "color" }
+}
+
+fn mesh_element_attribute(
+    run: &Run<'_>, handle: Handle, name: &str, index: usize,
+) -> Rna<ba_core::dom::MeshAttributeInfo> {
+    let info = run.engine.mesh_attributes(handle)?
+        .into_iter().find(|a| a.name == name)
+        .ok_or_else(|| ShimError::missing(format!("attribute '{name}'")))?;
+    if index >= info.len {
+        return Err(ShimError::range("attribute element index out of range"));
+    }
+    Ok(info)
+}
+
 fn mesh_elem_set(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
         let collection = text(&args, 1)?;
         let attr = text(&args, 2)?;
-        let index = number(&args, 3)?;
-        if !index.is_finite() || index.fract() != 0. || index < 0. {
-            return Err(ShimError::range("mesh element index out of range"));
-        }
-        let idx = index as usize;
-        let val = to_json(
-            args.get(4)
-                .ok_or_else(|| ShimError::value("missing value"))?,
-        )?;
-        let parse_floats = |expected: usize| -> Rna<Vec<f32>> {
-            let arr = val
-                .as_array()
-                .filter(|a| a.len() == expected)
-                .ok_or_else(|| ShimError::value(format!("expected {expected} numbers")))?;
-            arr.iter()
-                .map(|x| {
-                    x.as_f64()
-                        .filter(|n| n.is_finite())
-                        .map(|n| n as f32)
-                        .ok_or_else(|| ShimError::value("non-finite number"))
-                })
-                .collect()
+        let index = row_index(&args)?;
+        let val = to_json(args.get(4).ok_or_else(|| ShimError::value("missing value"))?)?;
+        let float = |v: &Value| v.as_f64().filter(|n| n.is_finite()).map(|n| n as f32)
+            .ok_or_else(|| ShimError::value("non-finite number"));
+        let int = || val.as_i64().and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| ShimError::value("expected an integer"));
+        let flag = || val.as_bool().map(i32::from).or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
+            .ok_or_else(|| ShimError::value("expected a boolean"));
+        let floats = |run: &mut Run<'_>, field: &str, width: usize| -> Rna<()> {
+            let mut row = [0.; 4];
+            if width == 1 {
+                row[0] = float(&val).map_err(|_| ShimError::value("expected a finite number"))?;
+            } else {
+                let values = val.as_array().filter(|values| values.len() == width)
+                    .ok_or_else(|| ShimError::value(format!("expected {width} numbers")))?;
+                for (slot, value) in row.iter_mut().zip(values) {
+                    *slot = float(value)?;
+                }
+            }
+            run.engine.mesh_set_float_row(handle, &collection, field, index, &row[..width])
         };
         run.touched = true;
         if collection.starts_with("uv_layers.") {
-            let pair = parse_floats(2)?;
-            let mut vals = run
-                .engine
-                .foreach_get_floats(handle, &collection, "uv", 2)?;
-            let s = idx
-                .checked_mul(2)
-                .filter(|&s| s + 2 <= vals.len())
-                .ok_or_else(|| ShimError::range("UV index out of range"))?;
-            vals[s..s + 2].copy_from_slice(&pair);
-            run.engine
-                .foreach_set_floats(handle, &collection, "uv", &vals)?;
+            floats(run, "uv", 2)?;
             return Ok(HostValue::Undefined);
         }
-        if let Some(attr_name) = collection.strip_prefix("attributes.") {
-            let info = run
-                .engine
-                .mesh_attributes(handle)?
-                .into_iter()
-                .find(|a| a.name == attr_name)
-                .ok_or_else(|| ShimError::missing(format!("attribute '{attr_name}'")))?;
-            if idx >= info.len {
-                return Err(ShimError::range("attribute element index out of range"));
-            }
+        if let Some(name) = collection.strip_prefix("attributes.") {
+            let info = mesh_element_attribute(run, handle, name, index)?;
             match info.data_type {
-                "FLOAT_COLOR" | "BYTE_COLOR" => {
-                    let field = if attr == "color_srgb" {
-                        "color_srgb"
-                    } else {
-                        "color"
-                    };
-                    let item = parse_floats(4)?;
-                    let mut vals = run
-                        .engine
-                        .foreach_get_floats(handle, &collection, field, 4)?;
-                    vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
-                    run.engine
-                        .foreach_set_floats(handle, &collection, field, &vals)?;
-                }
-                "FLOAT_VECTOR" => {
-                    let item = parse_floats(3)?;
-                    let mut vals =
-                        run.engine
-                            .foreach_get_floats(handle, &collection, "vector", 3)?;
-                    vals[idx * 3..idx * 3 + 3].copy_from_slice(&item);
-                    run.engine
-                        .foreach_set_floats(handle, &collection, "vector", &vals)?;
-                }
-                "FLOAT2" => {
-                    let item = parse_floats(2)?;
-                    let mut vals =
-                        run.engine
-                            .foreach_get_floats(handle, &collection, "vector", 2)?;
-                    vals[idx * 2..idx * 2 + 2].copy_from_slice(&item);
-                    run.engine
-                        .foreach_set_floats(handle, &collection, "vector", &vals)?;
-                }
-                "QUATERNION" => {
-                    let item = parse_floats(4)?;
-                    let mut vals =
-                        run.engine
-                            .foreach_get_floats(handle, &collection, "value", 4)?;
-                    vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
-                    run.engine
-                        .foreach_set_floats(handle, &collection, "value", &vals)?;
-                }
-                "FLOAT" => {
-                    let f = val
-                        .as_f64()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| ShimError::value("expected a finite number"))?
-                        as f32;
-                    let mut vals =
-                        run.engine
-                            .foreach_get_floats(handle, &collection, "value", 1)?;
-                    vals[idx] = f;
-                    run.engine
-                        .foreach_set_floats(handle, &collection, "value", &vals)?;
-                }
-                "INT" => {
-                    let n = val
-                        .as_i64()
-                        .and_then(|n| i32::try_from(n).ok())
-                        .ok_or_else(|| ShimError::value("expected an integer"))?;
-                    let mut vals = run
-                        .engine
-                        .foreach_get_ints(handle, &collection, "value", 1)?;
-                    vals[idx] = n;
-                    run.engine
-                        .foreach_set_ints(handle, &collection, "value", &vals)?;
-                }
-                "BOOLEAN" => {
-                    let b = val
-                        .as_bool()
-                        .map(i32::from)
-                        .or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
-                        .ok_or_else(|| ShimError::value("expected a boolean"))?;
-                    let mut vals = run
-                        .engine
-                        .foreach_get_ints(handle, &collection, "value", 1)?;
-                    vals[idx] = b;
-                    run.engine
-                        .foreach_set_ints(handle, &collection, "value", &vals)?;
-                }
+                "FLOAT_COLOR" | "BYTE_COLOR" => floats(run, color_field(&attr), 4)?,
+                "FLOAT_VECTOR" => floats(run, "vector", 3)?,
+                "FLOAT2" => floats(run, "vector", 2)?,
+                "QUATERNION" => floats(run, "value", 4)?,
+                "FLOAT" => floats(run, "value", 1)?,
+                "INT" => run.engine.mesh_set_int_row(handle, &collection, "value", index, &[int()?])?,
+                "BOOLEAN" => run.engine.mesh_set_int_row(handle, &collection, "value", index, &[flag()?])?,
                 other => return Err(ShimError::unsupported(format!("attribute type '{other}'"))),
             }
             return Ok(HostValue::Undefined);
         }
         match (collection.as_str(), attr.as_str()) {
-            ("vertices", "co" | "normal") => {
-                let item = parse_floats(3)?;
-                let mut vals = run
-                    .engine
-                    .foreach_get_floats(handle, "vertices", &attr, 3)?;
-                let s = idx
-                    .checked_mul(3)
-                    .filter(|&s| s + 3 <= vals.len())
-                    .ok_or_else(|| ShimError::range("vertex index out of range"))?;
-                vals[s..s + 3].copy_from_slice(&item);
-                run.engine
-                    .foreach_set_floats(handle, "vertices", &attr, &vals)?;
-            }
+            ("vertices", "co" | "normal") => floats(run, &attr, 3)?,
+            ("edges", "crease" | "bevel_weight") => floats(run, &attr, 1)?,
             ("polygons", "material_index") => {
-                let n = val
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| ShimError::value("expected an integer"))?;
-                let mut vals =
-                    run.engine
-                        .foreach_get_ints(handle, "polygons", "material_index", 1)?;
-                let slot = vals
-                    .get_mut(idx)
-                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
-                *slot = n;
-                run.engine
-                    .foreach_set_ints(handle, "polygons", "material_index", &vals)?;
+                run.engine.mesh_set_int_row(handle, &collection, &attr, index, &[int()?])?;
             }
             ("vertices" | "edges" | "polygons", "select")
                 if run.engine.active_object().is_some_and(|o| {
@@ -499,9 +338,7 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                         && run.engine.ptr(o, "data").ok().flatten() == Some(handle)
                 }) =>
             {
-                let selected = val
-                    .as_bool()
-                    .ok_or_else(|| ShimError::value("expected a boolean"))?;
+                let selected = val.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
                 let mesh = run.engine.bmesh_read(handle)?;
                 let mut state = run.engine.mesh_edit_selection(handle)?;
                 let domain = match collection.as_str() {
@@ -509,43 +346,31 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                     "edges" => 1,
                     _ => 2,
                 };
-                state
-                    .select_element(&mesh, domain, idx, selected)
+                state.select_element(&mesh, domain, index, selected)
                     .map_err(|e| ShimError::value(e.to_string()))?;
                 if domain == 0 && selected {
                     state.reconcile(&mesh, 1);
                 }
                 run.engine.mesh_write_edit_selection(handle, &state)?;
             }
-            ("edges", "crease" | "bevel_weight") => {
-                let value = val.as_f64().filter(|v| v.is_finite())
-                    .ok_or_else(|| ShimError::value("expected a finite number"))?;
-                let mut values = run.engine.foreach_get_floats(handle, "edges", &attr, 1)?;
-                let slot = values.get_mut(idx).ok_or_else(|| ShimError::range("edge index out of range"))?;
-                *slot = value as f32;
-                run.engine.foreach_set_floats(handle, "edges", &attr, &values)?;
-            }
             ("vertices" | "edges" | "polygons", "select" | "hide")
             | ("polygons", "use_smooth")
             | ("edges", "use_seam" | "use_edge_sharp")
             | ("edges" | "polygons", "use_freestyle_mark") => {
-                let b = val
-                    .as_bool()
-                    .map(i32::from)
-                    .or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
-                    .ok_or_else(|| ShimError::value("expected a boolean"))?;
-                let mut vals = run.engine.foreach_get_ints(handle, &collection, &attr, 1)?;
-                let slot = vals
-                    .get_mut(idx)
-                    .ok_or_else(|| ShimError::range("element index out of range"))?;
-                *slot = b;
-                run.engine
-                    .foreach_set_ints(handle, &collection, &attr, &vals)?;
+                run.engine.mesh_set_int_row(handle, &collection, &attr, index, &[flag()?])?;
             }
-            _ => {
-                return Err(ShimError::read_only(format!("{collection}.{attr}")));
-            }
+            _ => return Err(ShimError::read_only(format!("{collection}.{attr}"))),
         }
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn mesh_shade(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let mesh = run.refs.record(number(&args, 0)?)?;
+        let smooth = matches!(args.get(1), Some(HostValue::Bool(true)));
+        run.engine.mesh_set_smooth_by_handle(mesh, smooth)?;
+        run.touched = true;
         Ok(HostValue::Undefined)
     })
 }
@@ -705,13 +530,13 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
         }
         let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
         let name = unique_attribute_name(&taken, &name);
-        let mesh = run.engine.mesh_read(handle)?;
-        let elements = match domain {
-            MeshAttributeDomain::Point => mesh.positions.len(),
-            MeshAttributeDomain::Edge => mesh.edges.len(),
-            MeshAttributeDomain::Face => mesh.face_count(),
-            MeshAttributeDomain::Corner => mesh.corner_verts.len(),
+        let collection = match domain {
+            MeshAttributeDomain::Point => "vertices",
+            MeshAttributeDomain::Edge => "edges",
+            MeshAttributeDomain::Face => "polygons",
+            MeshAttributeDomain::Corner => "loops",
         };
+        let elements = run.engine.mesh_collection_len(handle, collection)?;
         let count = elements
             .checked_mul(ty.width())
             .ok_or_else(|| ShimError::range("attribute too large"))?;
@@ -740,8 +565,13 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
                         .cycle()
                         .take(count)
                         .collect(),
-                    MeshAttributeType::Float2 if copy_active_uv && mesh.uvs.len() == elements => {
-                        mesh.uvs.iter().flatten().copied().collect()
+                    MeshAttributeType::Float2 if copy_active_uv => {
+                        let mesh = run.engine.mesh_read(handle)?;
+                        if mesh.uvs.len() == elements {
+                            mesh.uvs.iter().flatten().copied().collect()
+                        } else {
+                            vec![0.; count]
+                        }
                     }
                     _ => vec![0.; count],
                 };
@@ -771,21 +601,41 @@ fn mesh_attribute_remove(args: Vec<HostValue>) -> Host {
 }
 
 /// `mesh.from_pydata(vertices, edges, faces)`, as flat columns.
-fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
-    step("from_pydata", |run| {
-        let handle = run.refs.record(number(&args, 0)?)?;
-        let positions = floats(typed(args.get(1))?);
-        let corners = ints(typed(args.get(2))?);
-        let sizes = ints(typed(args.get(3))?);
-        let edges = ints(typed(args.get(4))?);
-        if positions.iter().any(|v| !v.is_finite()) {
+fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let fail = |cx: &mut HostCtx<'a>, error: ShimError| {
+        let thrown = cx.error(&error.message);
+        let code = cx.string(error.kind);
+        let _ = cx.set(thrown, "code", code);
+        thrown
+    };
+    let Some(id) = args.get(0).as_f64() else { return Err(cx.error("expected a mesh handle")); };
+    let Some(positions) = cx.bytes_mut(args.get(1)) else { return Err(cx.error("expected position buffer")); };
+    let positions = positions.as_chunks::<12>().0.iter().map(|row| {
+        let [x, y, z]: &[[u8; 4]; 3] = row.as_chunks::<4>().0.try_into().unwrap();
+        [x, y, z].map(|bytes| f32::from_le_bytes(*bytes))
+    }).collect::<Vec<_>>();
+    let Some(corners) = cx.bytes_mut(args.get(2)) else { return Err(cx.error("expected corner buffer")); };
+    let corners = int_column(corners);
+    let Some(sizes) = cx.bytes_mut(args.get(3)) else { return Err(cx.error("expected face-size buffer")); };
+    let sizes = int_column(sizes);
+    let Some(edges) = cx.bytes_mut(args.get(4)) else { return Err(cx.error("expected edge buffer")); };
+    let mut edges: Vec<_> = edges.as_chunks::<8>().0.iter().map(|row| {
+        let [a, b]: &[[u8; 4]; 2] = row.as_chunks::<4>().0.try_into().unwrap();
+        [i32::from_le_bytes(*a), i32::from_le_bytes(*b)]
+    }).collect();
+    let outcome = with_run(|run| {
+        if run.cancelled() {
+            return Err(ShimError::invalid("script.run cancelled"));
+        }
+        let handle = run.refs.record(id)?;
+        if positions.iter().flatten().any(|v| !v.is_finite()) {
             return Err(ShimError::value(
                 "from_pydata(): non-finite vertex position",
             ));
         }
-        let vertices = positions.len() / 3;
+        let vertices = positions.len();
         let inside = |index: &i32| *index >= 0 && (*index as usize) < vertices;
-        if !corners.iter().all(inside) || !edges.iter().all(inside) {
+        if !corners.iter().all(inside) || !edges.iter().flatten().all(inside) {
             return Err(ShimError::value(
                 "from_pydata(): a face or edge names a vertex outside vertices",
             ));
@@ -807,7 +657,6 @@ fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
                 ));
             }
         }
-        let mut edges = edges.as_chunks::<2>().0.to_vec();
         let key = |a: i32, b: i32| [a.min(b), a.max(b)];
         let mut seen: std::collections::HashSet<_> =
             edges.iter().map(|&[a, b]| key(a, b)).collect();
@@ -834,11 +683,11 @@ fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
             }
         }
         let geometry = MeshGeometry {
-            positions: positions.as_chunks::<3>().0.to_vec(),
+            positions,
             edges,
             face_offsets,
             corner_verts: corners,
-            sharp_face: if matches!(args.get(5), Some(HostValue::Bool(false))) {
+            sharp_face: if args.get(5).as_bool() == Some(false) {
                 Vec::new()
             } else {
                 vec![true; sizes.len()]
@@ -847,8 +696,13 @@ fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
         };
         run.engine.mesh_replace_from_pydata(handle, &geometry)?;
         run.touched = true;
-        Ok(HostValue::Undefined)
-    })
+        Ok(())
+    });
+    match outcome {
+        Some(Ok(())) => Ok(Val::undefined()),
+        Some(Err(e)) => Err(fail(cx, e)),
+        None => Err(cx.error("from_pydata is only available during script.run")),
+    }
 }
 
 /// `D.meshes.new_from_object(object, preserve_all_data_layers=False, depsgraph=None)`.
@@ -1007,31 +861,44 @@ fn snapshot_attribute_layout(
     Ok(HostValue::array([HostValue::Number(active as f64), rows]))
 }
 
-fn snapshot_attribute_column(
-    mesh: &ba_blend::mesh::Mesh, source: Option<ba_blend::Value<'_>>, name: &str,
+fn snapshot_attribute_column<'a>(
+    mesh: &ba_blend::mesh::Mesh,
+    source: impl FnOnce() -> Option<ba_blend::Value<'a>>,
+    name: &str, range: Option<(usize, usize)>,
 ) -> Rna<HostValue> {
     use ba_core::dom::{MeshAttributeColumn, NativeEngine};
     for (prefix, ty) in SNAPSHOT_NODE_TYPES {
         if let Some(attr) = mesh.colors.iter().find(|attr| attr.name.strip_prefix(prefix) == Some(name)) {
+            let width = if ty == "FLOAT_VECTOR" { 3 } else { 1 };
+            let rows = snapshot_slice(&attr.values, range.map(|(at, len)| (at / width, len / width)));
             return Ok(match ty {
-                "INT" => i32_array(&attr.values.iter().map(|v| v[0].to_bits() as i32).collect::<Vec<_>>()),
-                "BOOLEAN" => HostValue::Bytes(attr.values.iter().map(|v| u8::from(v[0] != 0.0)).collect()),
-                "FLOAT_VECTOR" => f32_array(&attr.values.iter().flat_map(|v| [v[0], v[1], v[2]]).collect::<Vec<_>>()),
-                _ => f32_array(&attr.values.iter().map(|v| v[0]).collect::<Vec<_>>()),
+                "INT" => i32_array(&rows.iter().map(|v| v[0].to_bits() as i32).collect::<Vec<_>>()),
+                "BOOLEAN" => HostValue::Bytes(rows.iter().map(|v| u8::from(v[0] != 0.0)).collect()),
+                "FLOAT_VECTOR" => f32_array(&rows.iter().flat_map(|v| [v[0], v[1], v[2]]).collect::<Vec<_>>()),
+                _ => f32_array(&rows.iter().map(|v| v[0]).collect::<Vec<_>>()),
             });
         }
     }
     if let Some(a) = mesh.uv_map(name).or_else(|| mesh.float2_attributes.iter().find(|a| a.name == name)) {
-        return Ok(f32_array(a.values.as_flattened()));
+        return Ok(f32_array(snapshot_slice(a.values.as_flattened(), range)));
     }
     if let Some(a) = mesh.colors.iter().find(|a| a.name == name) {
-        return Ok(f32_array(a.values.as_flattened()));
+        return Ok(f32_array(snapshot_slice(a.values.as_flattened(), range)));
     }
-    Ok(match source.map(|m| NativeEngine::mesh_attribute_column(m, name)).transpose()?.flatten() {
-        Some(MeshAttributeColumn::Floats(values)) => f32_array(&values),
-        Some(MeshAttributeColumn::Ints(values)) => i32_array(&values),
+    Ok(match source().map(|m| NativeEngine::mesh_attribute_column(m, name)).transpose()?.flatten() {
+        Some(MeshAttributeColumn::Floats(values)) => f32_array(snapshot_slice(&values, range)),
+        Some(MeshAttributeColumn::Ints(values)) => i32_array(snapshot_slice(&values, range)),
         None => HostValue::Null,
     })
+}
+
+fn snapshot_slice<T>(values: &[T], range: Option<(usize, usize)>) -> &[T] {
+    if let Some((start, len)) = range {
+        let end = start.saturating_add(len).min(values.len());
+        &values[start.min(end)..end]
+    } else {
+        values
+    }
 }
 
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
@@ -1090,10 +957,28 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let authored = read.authored;
         let source_old = read.source_old;
         let object_old = object.old();
-        let mesh = read.mesh;
+        let captured = std::sync::Mutex::new(Some((read.mesh, document, original_rest)));
         let matches_authored = std::sync::OnceLock::new();
         let column = HostFunction::new(move |args, _| -> Host {
-            let Some(HostValue::String(key)) = args.first() else { return Ok(HostValue::Undefined) };
+            let mut captured = captured.lock().unwrap();
+            // The VM retains registered host functions until the run ends.
+            // A no-argument call releases the buffers without keeping a second callback.
+            if args.is_empty() {
+                drop(captured.take());
+                return Ok(HostValue::Undefined);
+            }
+            let (Some(HostValue::String(key)), Some((mesh, document, original_rest))) =
+                (args.first(), captured.as_ref())
+            else {
+                return Ok(HostValue::Undefined);
+            };
+            let range = match (args.get(1), args.get(2)) {
+                (Some(HostValue::Number(start)), Some(HostValue::Number(len))) => Some((*start as usize, *len as usize)),
+                _ => None,
+            };
+            let f32_column = |values: &[f32]| f32_array(snapshot_slice(values, range));
+            let i32_column = |values: &[i32]| i32_array(snapshot_slice(values, range));
+            let flags = |values: &[bool]| snapshot_flags(snapshot_slice(values, range));
             let same_topology = || authored || *matches_authored.get_or_init(|| {
                 let matches = |source: &ba_blend::mesh::Mesh| {
                     source.positions.len() == mesh.positions.len()
@@ -1110,12 +995,12 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 }) && document.mesh(source_old).is_ok_and(|source| matches(&source))
             });
             Ok(match key.to_string_lossy().as_ref() {
-                "positions" => f32_array(mesh.positions.as_flattened()),
-                "edges" => i32_array(mesh.edges.as_flattened()),
-                "offsets" => i32_array(&mesh.face_offsets),
-                "corners" => i32_array(&mesh.corner_verts),
-                "cornerEdges" => i32_array(&mesh.corner_edges),
-                "normals" => f32_array(mesh.normals.as_flattened()),
+                "positions" => f32_column(mesh.positions.as_flattened()),
+                "edges" => i32_column(mesh.edges.as_flattened()),
+                "offsets" => i32_column(&mesh.face_offsets),
+                "corners" => i32_column(&mesh.corner_verts),
+                "cornerEdges" => i32_column(&mesh.corner_edges),
+                "normals" => f32_column(mesh.normals.as_flattened()),
                 "materialIndices" => {
                     // The authored index can exceed the number of bound slots.
                     let stored = if authored {
@@ -1126,24 +1011,24 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                         None
                     };
                     match stored {
-                        Some(ba_core::dom::MeshAttributeColumn::Ints(values)) => i32_array(&values),
-                        _ => i32_array(&mesh.material_indices),
+                        Some(ba_core::dom::MeshAttributeColumn::Ints(values)) => i32_column(&values),
+                        _ => i32_column(&mesh.material_indices),
                     }
                 }
-                "sharpFaces" => snapshot_flags(&mesh.sharp_face),
-                "sharpEdges" => snapshot_flags(&mesh.sharp_edge),
+                "sharpFaces" => flags(&mesh.sharp_face),
+                "sharpEdges" => flags(&mesh.sharp_edge),
                 "uvNames" => HostValue::array(mesh.uv_maps.iter().map(|a| HostValue::from(a.name.as_str()))),
                 "customNormals" if mesh.custom_normals.is_some() => {
-                    let normals = ba_core::dom::api_mesh_normals(&mesh, "CORNER").map_err(|e| thrown(&e))?;
+                    let normals = ba_core::dom::api_mesh_normals(mesh, "CORNER").map_err(|e| thrown(&e))?;
                     f32_array(normals.as_flattened())
                 }
                 "customNormals" => HostValue::Null,
                 "restPosition" if rest_position => {
-                    f32_array(original_rest.as_ref().unwrap_or(&mesh).positions.as_flattened())
+                    f32_column(original_rest.as_ref().unwrap_or(mesh).positions.as_flattened())
                 }
                 "restPosition" => HostValue::Null,
                 "attributeLayout" => snapshot_attribute_layout(
-                    &mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
+                    mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
                     document.get(object_old), same_topology(), rest_position,
                 ).map_err(|e| thrown(&e))?,
                 "activeUV" => same_topology().then(|| document.get(source_old)).flatten()
@@ -1152,8 +1037,8 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                     .map_or(HostValue::Null, HostValue::from),
                 "weights" => HostValue::from_json(&json!(mesh.weights)),
                 key if key.starts_with("attribute:") => snapshot_attribute_column(
-                    &mesh, same_topology().then(|| document.get(source_old)).flatten(),
-                    &key["attribute:".len()..],
+                    mesh, || same_topology().then(|| document.get(source_old)).flatten(),
+                    &key["attribute:".len()..], range,
                 ).map_err(|e| thrown(&e))?,
                 _ => HostValue::Undefined,
             })
@@ -1167,12 +1052,14 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     })
 }
 
-fn ob_bound_box_fn(args: Vec<HostValue>) -> Host {
-    step("Object", |run| {
-        let ob = run.refs.record(number(&args, 0)?)?;
-        let eval = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let bb = run.engine.object_bound_box(ob, eval)?;
-        Ok(HostValue::from_json(&json!(bb)))
+fn ob_bound_box_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let ob = run.refs.record(vm_number(&args, 0)?)?;
+        let evaluated = args.get(1).as_bool() == Some(true);
+        let rows = run.engine.object_bound_box(ob, evaluated)?.map(|row| {
+            cx.array(&row.map(vm_float))
+        });
+        Ok(cx.array(&rows))
     })
 }
 
@@ -1312,21 +1199,7 @@ fn vg_add_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
         let (obj, gname, _) = vg_owner_object(run, vg)?;
-        let idx_json = to_json(
-            args.get(1)
-                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
-        )?;
-        let arr = idx_json.as_array().ok_or_else(|| {
-            ShimError::rna_type("VertexGroup.add: index expects an array of integers")
-        })?;
-        let mut indices = Vec::with_capacity(arr.len());
-        for item in arr {
-            let i = item
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| ShimError::value("vertex index expects integer"))?;
-            indices.push(i);
-        }
+        let indices = vg_indices(&args, "add")?;
         let weight = number(&args, 2)? as f32;
         if !weight.is_finite() {
             return Err(ShimError::value("weight must be finite"));
@@ -1345,10 +1218,8 @@ fn vg_add_fn(args: Vec<HostValue>) -> Host {
         if indices.is_empty() {
             return Ok(HostValue::Undefined);
         }
-        let weights = vec![weight.clamp(0.0, 1.0); indices.len()];
         run.touched = true;
-        run.engine
-            .vertex_group_assign(obj, &gname, &indices, &weights, mode)?;
+        run.engine.vertex_group_assign(obj, &gname, &indices, &[weight.clamp(0.0, 1.0)], mode)?;
         Ok(HostValue::Undefined)
     })
 }
@@ -1357,44 +1228,43 @@ fn vg_remove_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
         let (obj, gname, _) = vg_owner_object(run, vg)?;
-        let idx_json = to_json(
-            args.get(1)
-                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
-        )?;
-        let arr = idx_json.as_array().ok_or_else(|| {
-            ShimError::value("VertexGroup.remove: index expects an array of integers")
-        })?;
-        let mut indices = Vec::with_capacity(arr.len());
-        for item in arr {
-            let i = item
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| ShimError::value("vertex index expects integer"))?;
-            indices.push(i);
-        }
+        let indices = vg_indices(&args, "remove")?;
         if indices.is_empty() {
             return Ok(HostValue::Undefined);
         }
-        let zeros = vec![0.0_f32; indices.len()];
         run.touched = true;
-        run.engine
-            .vertex_group_assign(obj, &gname, &indices, &zeros, 0)?;
+        run.engine.vertex_group_assign(obj, &gname, &indices, &[0.0], 0)?;
         Ok(HostValue::Undefined)
     })
+}
+
+fn vg_indices(args: &[HostValue], operation: &str) -> Rna<Vec<i32>> {
+    let value = args.get(1).ok_or_else(|| ShimError::value("expected vertex indices"))?;
+    let HostValue::Array(items) = value else {
+        let message = format!("VertexGroup.{operation}: index expects an array of integers");
+        return Err(if operation == "add" { ShimError::rna_type(message) } else { ShimError::value(message) });
+    };
+    items.iter().map(|item| {
+        let Some(HostValue::Number(n)) = item else {
+            return Err(ShimError::value("vertex index expects integer"));
+        };
+        if *n == f64::from(*n as i32) {
+            Ok(*n as i32)
+        } else {
+            Err(ShimError::value("vertex index expects integer"))
+        }
+    }).collect()
 }
 
 fn vg_weight_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
-        let (obj, gname, _) = vg_owner_object(run, vg)?;
+        let (obj, _, group) = vg_owner_object(run, vg)?;
         let v_idx = number(&args, 1)?;
         if !v_idx.is_finite() || v_idx.fract() != 0.0 || v_idx < 0.0 {
             return Err(ShimError::range("vertex index out of range"));
         }
-        let weights = run.engine.mesh_vertex_group_weights(obj, &gname)?;
-        let Some(&w) = weights.get(v_idx as usize) else {
-            return Err(ShimError::range("vertex index out of range"));
-        };
+        let w = run.engine.mesh_vertex_group_weight(obj, group, v_idx as usize)?;
         Ok(HostValue::Number(f64::from(w)))
     })
 }
@@ -1545,23 +1415,6 @@ fn unique_attribute_name(taken: &[String], name: &str) -> String {
     }
 }
 
-fn typed(value: Option<&HostValue>) -> Rna<&TypedArray> {
-    match value {
-        Some(HostValue::TypedArray(array)) => Ok(array),
-        _ => Err(ShimError::value(
-            "expected a typed array (e.g. new Float32Array([...]))",
-        )),
-    }
-}
-
-fn floats(array: &TypedArray) -> Vec<f32> {
-    array.with_bytes(float_column)
-}
-
-fn ints(array: &TypedArray) -> Vec<i32> {
-    array.with_bytes(int_column)
-}
-
 fn int_column(bytes: &[u8]) -> Vec<i32> {
     bytes
         .as_chunks::<4>()
@@ -1631,23 +1484,10 @@ fn column(
             return run.engine.mesh_write_edit_selection(handle, &state);
         }
         return match layout {
-            Column::Float => {
-                let values = float_column(bytes);
-                if values.iter().any(|v| !v.is_finite()) {
-                    return Err(ShimError::value("non-finite number"));
-                }
-                run.engine
-                    .foreach_set_floats(handle, collection, attribute, &values)
-            }
-            Column::Int => {
-                run.engine
-                    .foreach_set_ints(handle, collection, attribute, &int_column(bytes))
-            }
-            Column::Byte => {
-                let values: Vec<i32> = bytes.iter().map(|v| i32::from(*v)).collect();
-                run.engine
-                    .foreach_set_ints(handle, collection, attribute, &values)
-            }
+            Column::Float => run.engine.foreach_set_float_bytes(handle, collection, attribute, bytes),
+            Column::Int | Column::Byte => run.engine.foreach_set_int_bytes(
+                handle, collection, attribute, bytes, layout == Column::Byte,
+            ),
         };
     }
     let base = collection.split(['.', '[', ':']).next().unwrap_or("");
@@ -1678,6 +1518,11 @@ fn column(
     } else {
         (items / count).max(1)
     };
+    if layout != Column::Byte
+        && run.engine.mesh_copy_column_to_le_bytes(handle, collection, attribute, layout == Column::Float, bytes)?
+    {
+        return Ok(());
+    }
     let short = |expected: usize| {
         ShimError::value(format!(
             "foreach_get('{attribute}'): expected an array of {expected} items, got {items}"

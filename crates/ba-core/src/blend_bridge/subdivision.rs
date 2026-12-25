@@ -224,10 +224,17 @@ struct Ring {
     non_manifold: u32,
 }
 
+enum LimitRow {
+    Identity,
+    Boundary { vertices: [u32; 2], control: bool },
+    Interior { from: u32, valence: u32 },
+}
+
 struct RingPlan {
     refined: Arc<Topology>,
-    rings: Vec<Ring>,
-    pins: Vec<bool>,
+    rows: Vec<LimitRow>,
+    /// For each interior row, incident quad-corner indices in face order.
+    incidences: Vec<u32>,
     bytes: usize,
 }
 
@@ -238,12 +245,14 @@ struct RingKey {
     coarse_vertices: usize,
 }
 
-static RING_PLANS: SharedPlans<RingKey, Option<Arc<RingPlan>>> = SharedPlans::new(16 << 20, 16);
+static RING_PLANS: SharedPlans<RingKey, Option<Arc<RingPlan>>> = SharedPlans::new(32 << 20, 16);
 
 impl RingPlan {
     fn compile(mesh: &Cage, coarse: Option<&Cage>) -> Result<Self> {
         let mut rings = vec![Ring::default(); mesh.vertex_count()];
-        let mut incidence = HashMap::new();
+        let mut incidence = rustc_hash::FxHashMap::with_capacity_and_hasher(
+            mesh.topology.indices.len() / 2, Default::default(),
+        );
         for face in mesh.topology.faces() {
             ensure!(face.len() == 4, "invalid subdivision quad");
             for i in 0..4 {
@@ -269,45 +278,68 @@ impl RingPlan {
             }
         }
         let pins = coarse.map(ba_geonodes_gpu::subdivision_junctions).transpose()?.unwrap_or_default();
+        let mut size = 0;
+        let rows: Vec<_> = rings.iter_mut().enumerate().map(|(index, ring)| {
+            match ring.ends {
+                _ if pins.get(index) == Some(&true) => LimitRow::Identity,
+                0 if ring.valence >= 3 => {
+                    let from = size;
+                    let valence = std::mem::take(&mut ring.valence);
+                    size += valence;
+                    LimitRow::Interior { from, valence }
+                }
+                2 if ring.non_manifold != 1 => {
+                    LimitRow::Boundary { vertices: ring.boundary, control: ring.valence == 1 }
+                }
+                _ => LimitRow::Identity,
+            }
+        }).collect();
+        let mut incidences = vec![0; size as usize];
+        for (corner, &vertex) in mesh.topology.indices.iter().enumerate() {
+            let vertex = vertex as usize;
+            if let LimitRow::Interior { from, .. } = rows[vertex] {
+                let cursor = &mut rings[vertex].valence;
+                incidences[(from + *cursor) as usize] = corner as u32;
+                *cursor += 1;
+            }
+        }
         let topology_bytes = |topology: &Topology| {
             (topology.indices.capacity() + topology.face_offsets.capacity()) * size_of::<u32>()
         };
-        let bytes = size_of::<Self>() + rings.capacity() * size_of::<Ring>() + pins.capacity()
+        let bytes = size_of::<Self>() + rows.capacity() * size_of::<LimitRow>()
+            + incidences.capacity() * size_of::<u32>()
             + topology_bytes(&mesh.topology) + coarse.map_or(0, |cage| topology_bytes(&cage.topology));
-        Ok(Self {
-            refined: Arc::clone(&mesh.topology),
-            rings,
-            pins,
-            bytes,
-        })
+        Ok(Self { refined: Arc::clone(&mesh.topology), rows, incidences, bytes })
     }
 
     fn project(&self, positions: &[Vec4], controls: Option<(&[Vec4], f32)>) -> Result<Vec<Vec4>> {
-        let mut sums = vec![[Vec3::ZERO; 2]; positions.len()];
-        for face in self.refined.faces() {
-            for i in 0..4 {
-                let r = &mut sums[face[i] as usize];
-                r[0] += positions[face[(i + 1) % 4] as usize].truncate();
-                r[1] += positions[face[(i + 2) % 4] as usize].truncate();
-            }
-        }
+        let corners = &self.refined.indices;
         let mut result = Vec::with_capacity(positions.len());
-        for (index, ((p, r), [neighbors, diagonal])) in positions.iter().zip(&self.rings).zip(sums).enumerate() {
+        for (index, (p, row)) in positions.iter().zip(&self.rows).enumerate() {
             let p = p.truncate();
-            let n = r.valence as f32;
-            let point = match r.ends {
-                _ if self.pins.get(index) == Some(&true) => p,
-                0 if r.valence >= 3 => (p * (n * n) + 4. * neighbors + diagonal) / (n * (n + 5.)),
-                // A crease ending at an open edge is a pinned junction.
-                2 if r.non_manifold != 1 => {
+            let point = match *row {
+                LimitRow::Identity => p,
+                LimitRow::Interior { from, valence } => {
+                    let mut neighbors = Vec3::ZERO;
+                    let mut diagonal = Vec3::ZERO;
+                    for &corner in &self.incidences[from as usize..(from + valence) as usize] {
+                        let q = corner as usize;
+                        let quad = q & !3;
+                        neighbors += positions[corners[quad | ((q + 1) & 3)] as usize].truncate();
+                        diagonal += positions[corners[quad | ((q + 2) & 3)] as usize].truncate();
+                    }
+                    let n = valence as f32;
+                    (p * (n * n) + 4. * neighbors + diagonal) / (n * (n + 5.))
+                }
+                LimitRow::Boundary { vertices, control } => {
                     let mut boundary = Vec3::ZERO;
-                    for v in r.boundary {
+                    for v in vertices {
                         boundary += positions[v as usize].truncate();
                     }
                     let limit = (4. * p + boundary) / 6.;
                     // A single-face corner's displacement from the cubic
                     // limit shrinks by 1/4 per isolation step.
-                    if r.valence == 1
+                    if control
                         && let Some((source, weight)) = controls
                         && let Some(original) = source.get(index)
                     {
@@ -316,7 +348,6 @@ impl RingPlan {
                         limit
                     }
                 }
-                _ => p,
             };
             ensure!(point.is_finite(), "non-finite subdivision limit");
             result.push(point.extend(1.));
@@ -329,8 +360,9 @@ pub(super) fn project(
     engine: &Engine,
     mesh: &mut Cage,
     corners: Option<(&Cage, u32, u32)>,
+    source_has_two_faces_per_edge: bool,
 ) -> Result<()> {
-    if !CAPTURE_TANGENTS.with(Cell::get)
+    if source_has_two_faces_per_edge && !CAPTURE_TANGENTS.with(Cell::get)
         && let Some((coarse, levels, quality)) = corners
         && super::osd_limit::try_project(engine, coarse, mesh, levels, quality)?
     {

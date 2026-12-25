@@ -154,7 +154,15 @@ impl RnaRef {
                 _ => Err(ShimError::missing(key)),
             },
             Self::Record(h) => {
-                engine.value(*h)?;
+                let record = engine.value(*h)?;
+                // These collection properties are not SDNA pointers; defer
+                // reading their members until iteration, indexing or length.
+                if matches!((record.ty(), key),
+                    ("Scene" | "ViewLayer" | "Collection" | "Group", "objects")
+                    | ("Collection" | "Group", "all_objects"))
+                {
+                    return Ok(Ref(Self::Children(*h, key.to_owned())));
+                }
                 if let Ok(value) = engine.ptr(*h, key) {
                     return Ok(ptr(value));
                 }

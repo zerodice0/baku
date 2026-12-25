@@ -3,7 +3,7 @@
 //! Matches Blender's MOD_solidify_extrude.cc even-offset angle weighting while
 //! reusing the engine Solidify pass for topology, rim, materials and UVs.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ba_geonodes_gpu::{Engine, Mesh, Solidify, Topology, Vec3};
 
 const SMALL_NUMBER: f32 = 1e-8;
@@ -131,17 +131,9 @@ fn shell_distance(a: Vec3, b: Vec3) -> f32 {
     }
 }
 
-pub(super) fn apply(engine: &Engine, cage: &Mesh, op: &Solidify) -> Result<Mesh> {
-    apply_with_flip(engine, cage, op, false)
-}
-
-pub(super) fn apply_with_flip(
-    engine: &Engine,
-    cage: &Mesh,
-    op: &Solidify,
-    flip: bool,
-) -> Result<Mesh> {
-    offset_shell(engine, cage, op, flip, true, false)
+#[cfg(test)]
+fn apply(engine: &Engine, cage: &Mesh, op: &Solidify) -> Result<Mesh> {
+    offset_shell(engine, cage, op, false, true, false, true)
 }
 
 pub(super) fn offset_shell(
@@ -151,19 +143,17 @@ pub(super) fn offset_shell(
     flip: bool,
     even: bool,
     quality: bool,
+    normals: bool,
 ) -> Result<Mesh> {
-    let base = if flip {
-        op.apply_flipped(engine, cage)?
-    } else {
-        op.apply(engine, cage)?
-    };
     let v = cage.vertex_count();
     if v == 0 {
-        return Ok(base);
+        return Ok(cage.clone());
     }
+    ba_geonodes_gpu::check_size(v.checked_mul(2).context("solidify vertex count overflow")?)?;
     ensure!(
-        v <= usize::MAX / 2 && base.vertex_count() == v * 2,
-        "solidify vertex count mismatch"
+        (op.thickness * (0.5 + 0.5 * op.offset)).is_finite()
+            && (op.thickness * (0.5 - 0.5 * op.offset)).is_finite(),
+        "solidify shell offset overflow"
     );
     let positions = cage.positions.cpu()?;
     ensure!(positions.len() == v, "positions length mismatch");
@@ -237,15 +227,7 @@ pub(super) fn offset_shell(
         let p = points[i] + vert_normals[i] * (second_offset * scales[i]);
         output.push(p.extend(1.0));
     }
-    let positions = engine.upload(&output)?;
-    Mesh::from_parts(
-        engine,
-        positions,
-        base.uvs,
-        base.topology,
-        base.materials,
-        base.smooth,
-    )
+    op.shell_from_positions(engine, cage, engine.upload_owned(output)?, normals)
 }
 
 #[cfg(test)]

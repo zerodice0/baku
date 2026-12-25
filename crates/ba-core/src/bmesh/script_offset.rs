@@ -1,5 +1,6 @@
 use super::{Corner, EditSelection, Mesh, attrs::AttrElem, key};
 use anyhow::{Result, ensure};
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap,BTreeSet};
 
 impl Mesh {
@@ -32,7 +33,7 @@ impl Mesh {
             self.attrs.blend_vert_into(i,&[(a,1.-slide),(b,slide)]);
             ([a,b],i)
         }).collect();
-        let rails:BTreeSet<_>=ids.keys().map(|&[a,b]|key(a,b)).collect();
+        let rails: FxHashSet<_> = ids.keys().map(|&[a,b]|key(a,b)).collect();
         self.edges.retain(|&[a,b]|!rails.contains(&key(a,b)));
         for (&[a,b],&i) in &ids {
             self.edges.extend([[a,i],[i,b]]);

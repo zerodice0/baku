@@ -37,12 +37,22 @@ impl<'a> Value<'a> {
         if b.sdna == 0 {
             return None;
         }
+        Self::from_payload(file, b, raw_start, i, file.payload_by_raw_start(raw_start, b.len))
+    }
+
+    pub(crate) fn from_payload(
+        file: &'a Blend<'a>,
+        b: &Block,
+        raw_start: usize,
+        i: usize,
+        payload: &'a [u8],
+    ) -> Option<Self> {
+        if b.sdna == 0 {
+            return None;
+        }
         let st = file.dna().structure(b.sdna)?;
         let offset = i.checked_mul(st.size)?;
-        let data = file
-            .payload_by_raw_start(raw_start, b.len)
-            .get(offset..)?
-            .get(..st.size)?;
+        let data = payload.get(offset..)?.get(..st.size)?;
         Some(Self {
             file,
             old: b.old,
@@ -107,7 +117,7 @@ impl<'a> Value<'a> {
             self.offset += f.offset;
             self.count = f.count;
             self.ty = dna.type_name(f.ty);
-            self.sdna = Self::UNKNOWN_SDNA;
+            self.sdna = dna.structure_index_for_type(f.ty).map_or(Self::UNKNOWN_SDNA, |sdna| sdna as u16);
             self.pointer = f.pointer;
         }
         Some(self)
@@ -179,13 +189,19 @@ impl<'a> Value<'a> {
         } else {
             v.data
         };
+        Self::c_string(data)
+    }
+    fn c_string(data: &'a [u8]) -> &'a str {
         let len = data.iter().position(|&x| x == 0).unwrap_or(data.len());
         std::str::from_utf8(&data[..len]).unwrap_or_default()
     }
     pub fn id_name(self) -> &'a str {
-        self.string(if self.ty == "ID" { "name" } else { "id.name" })
-            .get(2..)
-            .unwrap_or_default()
+        let name = self.file.dna().id_name_range(usize::from(self.sdna))
+            .filter(|_| !self.pointer)
+            .and_then(|range| self.data.get(range))
+            .map(Self::c_string)
+            .unwrap_or_else(|| self.string(if self.ty == "ID" { "name" } else { "id.name" }));
+        name.get(2..).unwrap_or_default()
     }
     /// Resolve an address in this ID's DATA namespace with its serialized file offset.
     pub fn block(self, old: u64) -> Option<&'a Block> {
@@ -209,11 +225,11 @@ impl<'a> Value<'a> {
     }
     /// Read an element of an owned typed DATA block.
     pub fn owned_at(self, old: u64, index: usize) -> Option<Self> {
-        let block = self.block(old)?;
+        let block = self.file.local_data_raw(self.start, old)?;
         if index >= block.count {
             return None;
         }
-        Self::new(self.file, block, index)
+        Self::from_raw(self.file, block, index)
     }
     pub fn follow(self, name: &str) -> Option<Self> {
         let field = self.field(name)?;

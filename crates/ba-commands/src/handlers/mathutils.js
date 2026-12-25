@@ -10,6 +10,12 @@ function __ord(o) { if (o === undefined || o === null) return __ORDERS.XYZ; cons
 function __seq(v) { if (v === null || v === undefined) return null; if (v.c !== undefined) return v.c; if (v.q !== undefined) return v.q; if (v.v !== undefined && typeof v.v !== "number") return v.v; if (typeof v.toArray === "function" && !ArrayBuffer.isView(v)) return v.toArray(); return v; }
 function __arr(n) { return new Float32Array(n); }
 function __copyOf(f) { const c = __arr(f.length); c.set(f); return c; }
+function __matrixRow(m, n, r) {
+  if (n === 4) return Float32Array.of(m[r], m[4 + r], m[8 + r], m[12 + r]);
+  const out = __arr(n);
+  for (let c = 0; c < n; c++) out[c] = m[n * c + r];
+  return out;
+}
 function __toArray(f) { const a = []; for (let i = 0; i < f.length; i++) a.push(f[i]); return a; }
 function __callable(C) {
   const make = function (...a) { return new C(...a); };
@@ -151,12 +157,12 @@ class __Matrix {
   }
   static of(m, n) { const o = Object.create(__Matrix.prototype); o.m = m; o.n = n; return o; }
   /* A Matrix property's value (bpy's owned Matrix): read() is its column-major floats, write(a) stores them. */
-  static __owned(read, write) { const o = Object.create(__Matrix.prototype); o.n = Math.round(Math.sqrt(read().length)); return __own(o, "m", read, write); }
+  static __owned(read, write, size) { const o = Object.create(__Matrix.prototype); o.n = size ?? Math.round(Math.sqrt(read().length)); return __own(o, "m", read, write); }
   static identity(n) { n = n === undefined ? 4 : n | 0; const m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1; return __Matrix.of(m, n); }
   static Identity(n) { return __Matrix.identity(n); }
   get length() { return this.n; }
   [Symbol.iterator]() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this[r]); return rows[Symbol.iterator](); }
-  row(r) { const n = this.n, m = this.m, out = __arr(n); for (let c = 0; c < n; c++) out[c] = m[n * c + r]; return new __Vector(out); }
+  row(r) { const out = Object.create(__Vector.prototype); out.v = __matrixRow(this.m, this.n, r); return out; }
   col(c) { const n = this.n, m = this.m, out = __arr(n); for (let r = 0; r < n; r++) out[r] = m[n * c + r]; return new __Vector(out); }
   toArray() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this.row(r).toArray()); return rows; }
   to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); }
@@ -407,7 +413,7 @@ for (let i = 0; i < 4; i++) {
   Object.defineProperty(__Color.prototype, i, { configurable: true, get() { return this.c[i]; }, set(n) { this.c[i] = n; } });
 }
 /* m[r] is the matrix's row r as a Vector that writes through to the matrix, as bpy's. */
-for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { if (i >= this.n) return undefined; const self = this; return __own(Object.create(__Vector.prototype), "v", () => self.row(i).v, (a) => { self[i] = a; }); }, set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); } });
+for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { if (i >= this.n) return undefined; const self = this; return __own(Object.create(__Vector.prototype), "v", () => __matrixRow(self.m, self.n, i), (a) => { self[i] = a; }); }, set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); } });
 [[__Vector, "Vector"], [__Matrix, "Matrix"], [__Euler, "Euler"], [__Quaternion, "Quaternion"], [__Color, "Color"]].forEach(([C, name]) => { Object.defineProperty(C.prototype, "__mu", { value: name }); Object.defineProperty(C.prototype, Symbol.toPrimitive, { value: __prim }); });
 export const Vector = __MU.Vector;
 export const Matrix = __MU.Matrix;

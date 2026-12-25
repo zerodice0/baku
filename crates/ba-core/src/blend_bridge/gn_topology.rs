@@ -421,14 +421,12 @@ pub(super) fn subsurf(
     let engine = ba_geonodes_gpu::Engine::cpu();
     let mesh = source.to_mesh(&source.materials, &source.materials)?;
     let cage = nodes_geometry::build_input(&engine, &mesh, source.materials.len())?;
-    let op = ba_geonodes_gpu::Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
-        levels,
-        simple: false,
-    });
-    let mut refined = op.apply(&engine, &cage)?;
+    let subdiv = ba_geonodes_gpu::Subsurf { levels, simple: false };
+    let (mut refined, source_has_two_faces_per_edge) = subdiv.apply_with_source_domain(&engine, &cage)?;
     if limit {
-        subdivision::project(&engine, &mut refined, Some((&cage, levels, quality)))?;
+        subdivision::project(&engine, &mut refined, Some((&cage, levels, quality)), source_has_two_faces_per_edge)?;
     }
+    let op = ba_geonodes_gpu::Modifier::Subsurf(subdiv);
     let mut out = nodes_geometry::lower_output(&engine, &refined)?;
     if !mesh.uvs.is_empty() {
         out.uvs = super::super::super::corner_uv::remap_corners_uv(
