@@ -83,6 +83,47 @@ impl NativeEngine {
         Ok(all.into_iter().filter(|node| selected.contains(node)).collect())
     }
 
+    pub fn editor_parent_nodes(&mut self, tree: Handle, parent: Option<Handle>) -> Result<()> {
+        self.writable(tree)?;
+        let selected = self.node_editor_selected(tree,false)?;
+        if selected.is_empty() { return Ok(()); }
+        let mut nodes = Vec::with_capacity(selected.len());
+        let mut attached_to = HashMap::new();
+        for node in self.nodes(tree)? {
+            attached_to.insert(node.old(),self.value(node)?.ptr("parent"));
+        }
+        let picked = selected.iter().map(|h| h.old()).collect::<HashSet<_>>();
+        let frame = parent.map_or(0,|p| p.old());
+        for node in selected {
+            if node.old() == frame { continue; }
+            let previous = attached_to[&node.old()];
+            let mut seen = HashSet::new();
+            let mut ancestor = if frame == 0 { previous } else { frame };
+            while ancestor != 0 {
+                if !seen.insert(ancestor) { return Err(ShimError::value("node frame parent cycle")); }
+                if ancestor == node.old() || frame == 0 && picked.contains(&ancestor) { break; }
+                ancestor = attached_to.get(&ancestor).copied().unwrap_or(0);
+            }
+            if frame == 0 && ancestor != 0 { continue; }
+            let target = if ancestor == 0 { frame } else { 0 };
+            if previous != target {
+                if self.value(node)?.field("location").is_none() {
+                    return Err(ShimError::unsupported("node frame editing requires canvas-space node coordinates"));
+                }
+                nodes.push((node,target));
+                // During parenting Blender graph order matters for preventing cycles.
+                if frame != 0 { attached_to.insert(node.old(),target); }
+            }
+        }
+        if nodes.is_empty() { return Ok(()); }
+        self.edit(|e| {
+            for (node,parent) in nodes {
+                e.ptr(node.key,"parent",parent)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Copy a selected subgraph without duplicating or saving the containing file.
     pub fn editor_duplicate_nodes(&mut self, tree: Handle, keep_inputs: bool, linked: bool) -> Result<bool> {
         self.writable(tree)?;

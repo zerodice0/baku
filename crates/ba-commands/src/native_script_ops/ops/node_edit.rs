@@ -76,8 +76,12 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.delete", keys: &[], poll: editable, run: cut_nodes::<0> },
     Op { id: "node.delete_reconnect", keys: &[], poll: editable, run: cut_nodes::<1> },
     Op { id: "node.links_detach", keys: &[], poll: editable, run: cut_nodes::<2> },
+    Op { id: "node.parent_set", keys: &[], poll: editable, run: parent_set },
+    Op { id: "node.detach", keys: &[], poll: editable, run: detach },
+    Op { id: "node.detach_translate_attach", keys: &["NODE_OT_detach", "TRANSFORM_OT_translate", "NODE_OT_attach"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.interface_item_new", keys: &["item_type"], poll: editable, run: interface_item::<0> },
     Op { id: "node.interface_item_duplicate", keys: &[], poll: interface_active, run: interface_item::<1> },
+    Op { id: "node.interface_item_new_panel_toggle", keys: &[], poll: panel_without_toggle, run: panel_toggle },
     Op { id: "node.interface_item_remove", keys: &[], poll: interface_active, run: interface_item::<2> },
     Op { id: "node.duplicate_compositing_node_group", keys: &["SCENE_OT_duplicate_compositor_effect_node_group"], poll: has_compositing_tree, run: duplicate_compositing_tree },
     Op { id: "node.new_compositor_sequencer_node_group", keys: &["name"], poll: |_, _, _| true, run: new_sequencer_compositor },
@@ -598,6 +602,29 @@ fn cut_nodes<const KIND: u8>(e: &mut NativeEngine, _: &Map<String, Value>, t: &T
     let tree = tree(e, t)?;
     e.editor_cut_nodes(tree, KIND != 0, KIND != 2)?;
     Ok(FINISHED)
+}
+
+fn parent_set(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    let Some(frame) = t.active_node.or(e.node_tree_active_get(graph)?) else { return Ok(CANCELLED); };
+    if e.value(frame)?.string("idname") != "NodeFrame" { return Ok(CANCELLED); }
+    e.editor_parent_nodes(graph,Some(frame))?;
+    Ok(FINISHED)
+}
+
+fn detach(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    e.editor_parent_nodes(graph,None)?;
+    Ok(FINISHED)
+}
+
+fn panel_without_toggle(e: &NativeEngine, t: &Targets, op: &str) -> bool {
+    editable(e,t,op) && tree(e,t).and_then(|tree| e.node_editor_interface_panel_without_toggle(tree)).is_ok_and(|p| p.is_some())
+}
+
+fn panel_toggle(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    Ok(if e.node_editor_interface_add_panel_toggle(graph)? { FINISHED } else { CANCELLED })
 }
 
 fn interface_active(e: &NativeEngine, t: &Targets, op: &str) -> bool {

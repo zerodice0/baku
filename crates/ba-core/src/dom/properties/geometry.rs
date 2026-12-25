@@ -208,6 +208,7 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
             Ok(Some(json!(v.string(path))))
         }
         ("bNodeTreeInterfacePanel", "default_closed") => Ok(Some(json!(v.int("flag") & 1 != 0))),
+        ("bNodeTreeInterfaceSocket", "is_panel_toggle") => Ok(Some(json!(v.int("flag") & (1 << 8) != 0))),
         ("bNodeTreeInterfaceSocket", "identifier" | "socket_type" | "default_attribute_name") => {
             Ok(Some(json!(v.string(path))))
         }
@@ -464,7 +465,7 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
         ("bNodeSocket", "type" | "label" | "is_multi_input" | "is_linked" | "is_output")
         | (
             "bNodeTreeInterfaceSocket",
-            "identifier" | "socket_type" | "bl_socket_idname" | "in_out" | "item_type",
+            "identifier" | "socket_type" | "bl_socket_idname" | "in_out" | "item_type" | "is_panel_toggle",
         )
         | ("bNodeTreeInterfacePanel", "item_type") => Err(ShimError::read_only(path)),
         _ => Ok(false),
