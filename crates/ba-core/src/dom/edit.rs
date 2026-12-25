@@ -1,7 +1,7 @@
 //! A scoped SDNA edit. Only changed payloads are materialized while staging.
 //! DATA blocks must follow their ID, and their addresses are only unique within it.
 use super::{Kind, Result, ShimError};
-use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value, codec::BlockPayload};
+use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value, codec::{BlockPayload, SharedDataRun}};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
@@ -82,6 +82,8 @@ pub(super) struct Edit<'a> {
     mesh_copies: Vec<(u64, u64)>,
     mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
     default_materials: Vec<u64>,
+    appended_data: Vec<AddedBlockSpec>,
+    shared_data_runs: Vec<SharedDataRun>,
     added: Vec<Key>,
     deleted: HashSet<Key>,
     ops: Vec<CacheOp>,
@@ -114,6 +116,8 @@ impl<'a> Edit<'a> {
             mesh_copies: Vec::new(),
             mesh_row: None,
             default_materials: Vec::new(),
+            appended_data: Vec::new(),
+            shared_data_runs: Vec::new(),
             added: Vec::new(),
             deleted: HashSet::default(),
             ops: Vec::new(),
@@ -291,6 +295,33 @@ impl<'a> Edit<'a> {
         let key = self.reserve(Some(owner), *b"DATA", sdna, count, payload.len())?;
         self.shared.insert(key, payload);
         Ok(key)
+    }
+
+    /// Append DATA that will not be edited again in this transaction. Store it
+    /// directly in delta order instead of staging each new address in maps.
+    pub(super) fn append_data_batch(
+        &mut self, owner: u64, sdna: usize, blocks: impl ExactSizeIterator<Item = (usize, BlockPayload)>,
+    ) -> Result<u64> {
+        if !self.exists_id(owner) {
+            return Err(ShimError::removed("unknown DATA owner"));
+        }
+        let first = self.next;
+        let bytes = u64::try_from(blocks.len()).ok().and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        self.next = self.next.checked_add(bytes)
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        self.appended_data.extend(blocks.enumerate().map(|(index, (count, payload))| AddedBlockSpec {
+            owner: Some(owner), code: *b"DATA", old: first + index as u64 * 8, sdna, count, payload,
+        }));
+        Ok(first)
+    }
+
+    pub(super) fn set_shared_data_run(&mut self, run: SharedDataRun) {
+        self.shared_data_runs.push(run);
+    }
+
+    pub(super) fn next_address(&self) -> u64 {
+        self.next
     }
 
     /// Reserve staging capacity and return the start of the next sequential
@@ -723,6 +754,7 @@ impl<'a> Edit<'a> {
         let mut delta = BlockDelta {
             mesh_copies: std::mem::take(&mut self.mesh_copies),
             default_materials: std::mem::take(&mut self.default_materials),
+            shared_data_runs: std::mem::take(&mut self.shared_data_runs),
             ..Default::default()
         };
         let mut added = std::mem::take(&mut self.added);
@@ -750,6 +782,15 @@ impl<'a> Edit<'a> {
                 count: meta.count,
                 payload,
             });
+        }
+
+        if !self.appended_data.is_empty() {
+            self.appended_data.retain(|spec| !self.deleted.contains(&Key::id(spec.owner.unwrap())));
+            if let Some(first) = self.appended_data.first() {
+                let at = added.partition_point(|key| key.old < first.old);
+                added.splice(at..at, self.appended_data.iter().map(|spec| Key::data(spec.owner.unwrap(), spec.old)));
+                delta.added.splice(at..at, std::mem::take(&mut self.appended_data));
+            }
         }
 
         let mut changed_keys = Vec::with_capacity(self.changed.len() + self.shared.len());
@@ -795,10 +836,12 @@ impl<'a> Edit<'a> {
             delta.shared_data.push((key.owner, key.old, payload));
             changed_keys.push(key);
         }
+        changed_keys.extend(delta.shared_data_runs.iter().map(|run| Key::id(run.owner)));
         let object_transforms_only = added.is_empty()
             && deleted.is_empty()
             && delta.changed_data.is_empty()
             && delta.shared_data.is_empty()
+            && delta.shared_data_runs.is_empty()
             && delta.changed_ids.iter().all(|(old, bytes)| {
                 let Some(value) = self.file.get(*old).filter(|value| value.ty() == "Object") else {
                     return false;

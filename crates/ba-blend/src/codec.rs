@@ -603,6 +603,15 @@ pub struct AddedBlockSpec {
     pub payload: BlockPayload,
 }
 
+/// Equal-sized replacement payloads for an owner's contiguous DATA run.
+pub struct SharedDataRun {
+    pub owner: u64,
+    pub first: u64,
+    pub sdna: usize,
+    pub rows: usize,
+    pub payload: BlockPayload,
+}
+
 /// Incremental structural and payload edit applied to a [`Blend`] in O(|delta|)
 /// time without copying untouched blocks or flattening the `.blend` buffer.
 #[derive(Default)]
@@ -619,6 +628,8 @@ pub struct BlockDelta {
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
     /// Same-length DATA replacements, retaining shared backing or sparse pages.
     pub shared_data: Vec<(u64, u64, BlockPayload)>,
+    /// Dense, address-ordered DATA updates. Every record gets the same payload.
+    pub shared_data_runs: Vec<SharedDataRun>,
     /// Mesh IDs created by copying an existing local, shape-key-free mesh.
     pub mesh_copies: Vec<(u64, u64)>,
     /// Newly authored materials with the canonical default shader tree.
@@ -633,6 +644,7 @@ impl BlockDelta {
             && self.changed_ids.is_empty()
             && self.changed_data.is_empty()
             && self.shared_data.is_empty()
+            && self.shared_data_runs.is_empty()
     }
 }
 
@@ -1040,6 +1052,14 @@ impl<'a> Blend<'a> {
             resolved_shared_data.push(block.start);
         }
 
+        let mut resolved_runs = Vec::with_capacity(delta.shared_data_runs.len());
+        for run in &delta.shared_data_runs {
+            let start = self.overlay_data_run(run.owner, run.first, run.sdna, run.rows, run.payload.len(), |_| true)
+                .ok_or(Error::Invalid("missing shared DATA run"))?;
+            shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(run.sdna));
+            resolved_runs.push(start);
+        }
+
         let identity = |old| id_identity(self, old);
         let removed: Vec<_> = delta.deleted_ids.iter().filter_map(|&old| {
             Some((old, identity(old)?))
@@ -1096,6 +1116,9 @@ impl<'a> Blend<'a> {
         }
         for (old, _, _) in &delta.shared_data {
             revisions.insert(*old, revision);
+        }
+        for run in &delta.shared_data_runs {
+            revisions.insert(run.owner, revision);
         }
         let mut last_owner = None;
         for spec in &delta.added {
@@ -1183,6 +1206,20 @@ impl<'a> Blend<'a> {
                 }
             } else {
                 ov.base_overrides.insert(raw_start, payload);
+            }
+        }
+
+        for (start, run) in resolved_runs.into_iter().zip(delta.shared_data_runs) {
+            let end = start + run.rows;
+            let mut slot = start;
+            let mut focus = ov.added.focus_mut();
+            while slot < end {
+                let (range, entries) = focus.chunk_at(slot);
+                let next = end.min(range.end);
+                for entry in entries[slot - range.start..next - range.start].iter_mut().flatten() {
+                    entry.payload = run.payload.clone();
+                }
+                slot = next;
             }
         }
 
@@ -2003,6 +2040,43 @@ impl<'a> Blend<'a> {
             .map(BlockMeta::from)
     }
 
+    fn overlay_data_run(
+        &self, owner: u64, first: u64, sdna: usize, rows: usize, len: usize,
+        mut matches: impl FnMut(&[u8]) -> bool,
+    ) -> Option<usize> {
+        let overlay = self.overlay.as_deref()?;
+        let start = overlay.data_entry(owner, first)?.block.start & !OVERLAY_START_BIT;
+        let end = start.checked_add(rows)?;
+        if rows == 0 || end > overlay.added.len() {
+            return None;
+        }
+        let mut focus = overlay.added.focus();
+        let mut slot = start;
+        while slot < end {
+            let (range, entries) = focus.chunk_at(slot);
+            let next = end.min(range.end);
+            for (i, entry) in entries[slot - range.start..next - range.start].iter().enumerate() {
+                let entry = entry.as_ref()?;
+                let old = first.checked_add((slot - start + i) as u64 * 8)?;
+                if entry.owner_old != owner || entry.block.old != old || entry.block.sdna != sdna
+                    || entry.block.len != len || entry.block.code != *b"DATA" || !matches(&entry.payload)
+                {
+                    return None;
+                }
+            }
+            slot = next;
+        }
+        Some(start)
+    }
+
+    /// Test a contiguous editor-owned run in arena order without looking up each address.
+    pub fn shared_data_run_matches(
+        &self, owner: u64, first: u64, sdna: usize, rows: usize, len: usize,
+        matches: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        self.overlay_data_run(owner, first, sdna, rows, len, matches).is_some()
+    }
+
     /// O(1) payload lookup for a DATA block owned by `owner`.
     pub fn local_payload(&self, owner: u64, old: u64) -> Option<&[u8]> {
         Some(self.payload_raw(self.local_data_by_owner_raw(owner, old)?))
@@ -2059,6 +2133,9 @@ impl<'a> Blend<'a> {
         }
         for (old, _, _) in &delta.shared_data {
             invalidate(*old);
+        }
+        for run in &delta.shared_data_runs {
+            invalidate(run.owner);
         }
         for spec in &delta.added {
             if let Some(owner) = spec.owner {

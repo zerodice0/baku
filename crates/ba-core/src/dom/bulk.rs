@@ -12,7 +12,7 @@
 use super::edit::{Edit, Key};
 use super::MeshEditKind;
 use super::{Handle, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Endian, Value, codec::BlockPayload};
+use ba_blend::{Blend, Endian, Value, codec::{BlockPayload, SharedDataRun}};
 use std::collections::HashSet;
 
 mod attributes;
@@ -2946,26 +2946,65 @@ fn rebuild_weight_rows<'a>(
     let mut dense_vertices = if sparse { Vec::new() } else { vec![0; bytes] };
     let mut row = if sparse { vec![0; layout.vert_size] } else { Vec::new() };
     let mut recent = None;
+    let mut blocks = Vec::new();
+    let first = e.next_address();
     for (i, entries) in rows {
         let encoded = if let [(group, weight)] = entries {
             layout.one(&mut recent, *group, *weight)?
         } else {
             layout.encode(entries)?
         };
-        let data = e.add_shared_data(mesh_old, layout.weight_sdna, entries.len(), encoded)?;
+        let old = first.checked_add(blocks.len() as u64 * 8)
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        blocks.push((entries.len(), encoded));
         let at = i * layout.vert_size;
         if let Some(vertices) = &mut sparse_vertices {
-            layout.write_vertex(&mut row, data.old, entries.len())?;
+            layout.write_vertex(&mut row, old, entries.len())?;
             vertices.write_at(at, &row).unwrap();
         } else {
-            layout.write_vertex(&mut dense_vertices[at..], data.old, entries.len())?;
+            layout.write_vertex(&mut dense_vertices[at..], old, entries.len())?;
         }
     }
+    e.append_data_batch(mesh_old, layout.weight_sdna, blocks.into_iter())?;
     let dvert_old = if nverts == 0 { 0 } else {
         let vertices = sparse_vertices.unwrap_or_else(|| dense_vertices.into());
         e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices)?.old
     };
     set_deform_layer(e, mesh_old, dvert_old, cleanup, layer)
+}
+
+// An owned consecutive run avoids a per-vertex address lookup or allocation.
+// Different groups, sparse rows and imported storage continue to use row edits.
+fn replace_full_weight_run(
+    e: &mut Edit, mesh_old: u64, vertices: &BlockPayload, nverts: usize, group: u32, weight: f32,
+) -> Result<bool> {
+    let layout = DeformLayout::new(e.file)?;
+    let mut record = vec![0; layout.vert_size];
+    let (first, count) = layout.vertex(vertices, 0, &mut record)?;
+    if count != 1 {
+        return Ok(false);
+    }
+    let rows = vertices.chunks_exact(layout.vert_size);
+    if rows.len() != nverts || !rows.enumerate().all(|(i, record)| {
+        draw_i32(layout.endian, record, layout.count) == 1
+            && draw_ptr(layout.endian, layout.pointer, record, layout.dw).ok() ==
+                first.checked_add(i as u64 * 8)
+    }) {
+        return Ok(false);
+    }
+    let mut changed = false;
+    if !e.file.shared_data_run_matches(mesh_old, first, layout.weight_sdna, nverts, layout.weight_size, |bytes| {
+        let (index, old_weight) = layout.weight(bytes);
+        changed |= old_weight.to_bits() != weight.to_bits();
+        index == group
+    }) {
+        return Ok(false);
+    }
+    if changed {
+        let payload = layout.encode(&[(group, weight)])?;
+        e.set_shared_data_run(SharedDataRun { owner: mesh_old, first, sdna: layout.weight_sdna, rows: nverts, payload });
+    }
+    Ok(true)
 }
 
 fn weight_after(mut current: f32, updates: &[(usize, f32)], mode: i32) -> f32 {
@@ -4806,6 +4845,13 @@ impl NativeEngine {
                 }
             }
             if let Some((existing, vertices)) = source {
+                if mode == 0 && nverts != 0 && updates.len() == nverts
+                    && weights.len() == 1 && weights[0] > 0.0
+                    && updates.iter().enumerate().all(|(i, &(vertex, _))| i == vertex)
+                    && replace_full_weight_run(e, mesh_old, &vertices, nverts, gidx, weights[0])?
+                {
+                    return Ok(nverts as i32);
+                }
                 return patch_weight_rows(e, mesh_old, existing, vertices, gidx, &updates, mode);
             }
             let rows: Vec<_> = updates.chunk_by(|a, b| a.0 == b.0).filter_map(|rows| {
@@ -5168,6 +5214,26 @@ mod tests {
             .take(count)
             .map(|attr| attr.string("name").to_string())
             .collect())
+    }
+
+    #[test]
+    fn dense_vertex_group_run_is_independent_of_a_checkpoint() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        let indices = [0, 1, 2];
+        engine.vertex_group_assign(mesh, "Weights", &indices, &[0.25], 0)?;
+        let checkpoint = engine.checkpoint();
+        engine.vertex_group_assign(mesh, "Weights", &indices, &[0.5], 0)?;
+        engine.vertex_group_assign(mesh, "Weights", &[1], &[0.75], 0)?;
+        let updated = engine.exact_save();
+        for (snapshot, expected) in [(checkpoint.exact_save(), [0.25, 0.25]), (updated, [0.5, 0.75])] {
+            let reopened = NativeEngine::from_bytes(snapshot)?;
+            let mesh = reopened.find(Kind::Mesh, "Tri")?;
+            assert_eq!([
+                reopened.mesh_vertex_group_weight(mesh, 0, 0)?,
+                reopened.mesh_vertex_group_weight(mesh, 0, 1)?,
+            ], expected);
+        }
+        Ok(())
     }
 
     #[test]
