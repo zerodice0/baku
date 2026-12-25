@@ -140,6 +140,7 @@ fn missing(name: &str, domain: MeshDomain) -> ShimError {
 
 struct FlatBake {
     geometry: MeshGeometry,
+    corner_edges: Vec<i32>,
     layers: Vec<ModifierLayer>,
     weights: Vec<Vec<(u32, f32)>>,
     has_groups: bool,
@@ -410,6 +411,7 @@ fn bake_flat(
             sharp_face: evaluated.sharp_face,
             sharp_edge: Vec::new(),
         },
+        corner_edges: evaluated.corner_edges,
         layers,
         weights: evaluated.weights,
         has_groups: !source.vertex_groups.is_empty(),
@@ -525,7 +527,7 @@ impl NativeEngine {
                 }
             }
             engine.write_modifier_geometry(
-                target, baked.geometry, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+                target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
             engine.remove_object_modifier(object, modifier)?;
             Ok(warning)

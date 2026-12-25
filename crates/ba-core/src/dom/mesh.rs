@@ -61,7 +61,7 @@ struct BuiltGeometry<'a> {
     positions: &'a [[f32; 3]],
     edges: Cow<'a, [[i32; 2]]>,
     corner_verts: &'a [i32],
-    corner_edges: Vec<i32>,
+    corner_edges: Cow<'a, [i32]>,
     face_offsets: &'a [i32],
     face_count: usize,
     uvs: &'a [[f32; 2]],
@@ -276,7 +276,11 @@ fn edge_key(a: i32, b: i32) -> (i32, i32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeometry<'_>> {
+fn build_geometry<'a>(
+    input: &'a MeshGeometry,
+    material_slots: i64,
+    evaluated_edges: Option<&'a [i32]>,
+) -> Result<BuiltGeometry<'a>> {
     let n = input.positions.len();
     if n > i32::MAX as usize
         || input.corner_verts.len() > i32::MAX as usize
@@ -361,28 +365,44 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
-    let mut corner_edges = Vec::with_capacity(corner_verts.len());
-    for pair in face_offsets.windows(2) {
-        let start = usize::try_from(pair[0]).unwrap();
-        let end = usize::try_from(pair[1]).unwrap();
-        for corner in start..end {
-            let a = corner_verts[corner];
-            let b = corner_verts[if corner + 1 == end { start } else { corner + 1 }];
-            let key = edge_key(a, b);
-            let index = if let Some(&index) = edge_lookup.get(&key) {
-                index
-            } else {
-                if edges.len() >= i32::MAX as usize {
-                    return Err(ShimError::range("too many edges"));
-                }
-                let index = i32::try_from(edges.len()).unwrap();
-                edge_lookup.insert(key, index);
-                edges.to_mut().push([a, b]);
-                index
-            };
-            corner_edges.push(index);
+    let evaluated_edges = evaluated_edges.filter(|indices| {
+        // The edge domain above is unique. Matching both endpoints is enough
+        // to prove this column equals the one the writer would build.
+        indices.len() == corner_count && face_offsets.windows(2).all(|pair| {
+            let span = pair[0] as usize..pair[1] as usize;
+            let face = &corner_verts[span.clone()];
+            face.iter().zip(face.iter().cycle().skip(1)).zip(&indices[span]).all(
+                |((&a, &b), &e)| edges.get(e as usize).is_some_and(|&[u, v]| {
+                    (a == u && b == v) || (a == v && b == u)
+                }),
+            )
+        })
+    });
+    let corner_edges = if let Some(indices) = evaluated_edges {
+        Cow::Borrowed(indices)
+    } else {
+        let mut indices = Vec::with_capacity(corner_verts.len());
+        for pair in face_offsets.windows(2) {
+            let face = &corner_verts[pair[0] as usize..pair[1] as usize];
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                let index = match edge_lookup.entry(edge_key(a, b)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let index = i32::try_from(edges.len())
+                            .map_err(|_| ShimError::range("too many edges"))?;
+                        if index == i32::MAX {
+                            return Err(ShimError::range("too many edges"));
+                        }
+                        entry.insert(index);
+                        edges.to_mut().push([a, b]);
+                        index
+                    }
+                };
+                indices.push(index);
+            }
         }
-    }
+        Cow::Owned(indices)
+    };
     let sharp_edge = if input.sharp_edge.is_empty() || input.sharp_edge.len() == edges.len() {
         Cow::Borrowed(input.sharp_edge.as_slice())
     } else if input.sharp_edge.len() == old_edge_count {
@@ -723,10 +743,10 @@ fn share_column(source: BlockPayload, mut bytes: &[u8]) -> Option<ColumnBytes> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GeometrySharing {
+enum GeometrySharing<'a> {
     None,
     UnchangedVerticesAndEdges,
-    MatchingColumns,
+    MatchingColumns(&'a [i32]),
 }
 
 struct OutAttr {
@@ -1584,13 +1604,18 @@ impl NativeEngine {
         drop_incompatible: bool,
         extra_attrs: Vec<OutAttr>,
         preserve_bmesh_layers: bool,
-        sharing: GeometrySharing,
+        sharing: GeometrySharing<'_>,
     ) -> Result<RewritePlan> {
         let doc = self.document();
         let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
         let material_slots = me.int("totcol").max(0);
-        let built = build_geometry(geometry, material_slots)?;
+        let evaluated_edges = match sharing {
+            GeometrySharing::MatchingColumns(indices) => Some(indices),
+            _ => None,
+        };
+        let built = build_geometry(geometry, material_slots, evaluated_edges)?;
+        let matching_columns = evaluated_edges.is_some();
         require_rewritable_mesh(me, built.counts(), preserve_bmesh_layers)?;
         let inspect = inspect_attrs(doc, me, &schema)?;
 
@@ -1653,7 +1678,7 @@ impl NativeEngine {
                 let values = $values;
                 let unchanged = sharing == GeometrySharing::UnchangedVerticesAndEdges
                     && matches!($name, "position" | ".edge_verts");
-                let compare = sharing == GeometrySharing::MatchingColumns && native;
+                let compare = matching_columns && native;
                 (unchanged || compare).then(|| {
                     let source = by_name($name, $domain, $type, values.len())?;
                     let bytes = bytemuck::cast_slice(values);
@@ -1744,7 +1769,7 @@ impl NativeEngine {
             .map(|a| (a.name.clone(), a.domain))
             .collect();
         attrs.extend(extra_attrs.into_iter().map(|mut attr| {
-            if sharing == GeometrySharing::MatchingColumns
+            if matching_columns
                 && let ColumnBytes::Owned(bytes) = &attr.bytes
                 && let Some(source) = by_name(&attr.name, attr.domain, attr.data_type, attr.count)
                 && let Some(payload) = share_column(source, bytes)
@@ -1952,7 +1977,7 @@ impl NativeEngine {
             poly_data: if built.face_offsets.is_empty() {
                 None
             } else {
-                let bytes = (sharing == GeometrySharing::MatchingColumns && native).then(|| {
+                let bytes = (matching_columns && native).then(|| {
                     share_column(payload(old_poly)?, bytemuck::cast_slice(built.face_offsets))
                 }).flatten();
                 Some(bytes.unwrap_or_else(|| encode_i32(built.face_offsets, endian).into()))
@@ -2690,6 +2715,7 @@ impl NativeEngine {
         &mut self,
         target: Handle,
         mut geometry: MeshGeometry,
+        corner_edges: &[i32],
         layers: Vec<ModifierLayer>,
         mut weights: Vec<Vec<(u32, f32)>>,
         has_groups: bool,
@@ -2717,7 +2743,9 @@ impl NativeEngine {
             existing: None,
         }).collect();
         attrs.sort_by_key(|attr| attr.domain);
-        let plan = self.build_replace_plan(target, &geometry, false, attrs, preserve, GeometrySharing::MatchingColumns)?;
+        let plan = self.build_replace_plan(
+            target, &geometry, false, attrs, preserve, GeometrySharing::MatchingColumns(corner_edges),
+        )?;
         self.apply_plan(plan)?;
         if !weights.is_empty() || has_groups {
             weights.resize_with(geometry.positions.len(), Vec::new);
