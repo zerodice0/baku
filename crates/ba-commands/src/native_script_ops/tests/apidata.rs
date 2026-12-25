@@ -171,6 +171,44 @@ return {before,region,replaced,written,img,gen,tiles,preview};
 }
 
 #[test]
+fn parity_mesh_region_selection_and_visibility_match_stock() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+const m = D.meshes.new('Region');
+m.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0],[3,0,0]], [],
+  [[0,1,4,3],[1,2,5,4]]);
+const o = D.objects.new('Region', m);
+C.scene.collection.objects.link(o);
+C.view_layer.objects.active = o;
+bpy.ops.object.mode_set({mode:"EDIT"});
+bpy.ops.mesh.select_all({action:"DESELECT"});
+m.vertices[0].select = true;
+const points = () => Array.from(m.vertices).filter(v => v.select).map(v => v.index);
+const hidden = () => Array.from(m.vertices).filter(v => v.hide).map(v => v.index);
+bpy.ops.mesh.select_more({use_face_step:false});
+const edgesOnly = points();
+bpy.ops.mesh.select_less({use_face_step:false});
+const contracted = points();
+bpy.ops.mesh.select_loose();
+const isolated = points();
+bpy.ops.mesh.select_mode({type:"FACE",action:"ENABLE"});
+bpy.ops.mesh.select_all({action:"DESELECT"});
+m.polygons[0].select = true;
+bpy.ops.mesh.hide();
+const hiddenFace = [hidden(), Array.from(m.polygons, f => f.hide)];
+bpy.ops.mesh.reveal();
+bpy.ops.mesh.faces_shade_smooth();
+const smooth = Array.from(m.polygons,f => f.use_smooth);
+bpy.ops.mesh.region_to_loop();
+return [edgesOnly,contracted,isolated,hiddenFace,smooth,Array.from(C.tool_settings.mesh_select_mode),
+        Array.from(m.edges).filter(e => e.select).length, Array.from(m.polygons).filter(f => f.select).length];
+"#);
+    assert_eq!(result, json!([
+        [0,1,3], [0], [6], [[0,3],[true,false]], [true,false], [false,true,false], 4,0
+    ]));
+}
+
+#[test]
 fn parity_bmesh_bevel_default_profile_matches_stock() {
     let mut b = Bench::new();
     let actual = b.result(r#"

@@ -580,6 +580,14 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
 
 impl NativeEngine {
     pub fn add_render_view(&mut self, scene: Handle, name: &str) -> Result<Handle> {
+        self.create_render_view(scene, name, false)
+    }
+
+    pub fn add_active_render_view(&mut self, scene: Handle) -> Result<Handle> {
+        self.create_render_view(scene, "RenderView", true)
+    }
+
+    fn create_render_view(&mut self, scene: Handle, name: &str, make_active: bool) -> Result<Handle> {
         self.writable(scene)?;
         if name.contains('\0') || self.value(scene)?.ty() != "Scene" {
             return Err(ShimError::value("expected a scene and render view name"));
@@ -588,17 +596,32 @@ impl NativeEngine {
         let name = &name[..name.floor_char_boundary(name.len().min(63))];
         let new = self.edit(|edit| {
             let record = edit.value(scene.key)?;
-            let names = record
+            let names: std::collections::HashSet<_> = record
                 .list("r.views")
                 .map(|view| view.string("name"))
                 .collect();
+            let index = names.len() as i64;
             let name = super::super::ids::view_layers::unique_name(&names, name).into_owned();
             let new = edit.add(scene.owner(), "SceneRenderView", 1)?;
             edit.string(new, "name", &name)?;
             edit.push(scene.key, "r.views", new)?;
+            if make_active {
+                edit.int(scene.key, "r.actview", index)?;
+            }
             Ok(new)
         })?;
         self.handle(new)
+    }
+
+    pub fn active_removable_render_view(&self, scene: Handle) -> Result<Option<Handle>> {
+        let record = self.value(scene)?;
+        let index = record.int("r.actview");
+        if index < 2 {
+            return Ok(None);
+        }
+        record.list("r.views").nth(index as usize)
+            .map(|v| self.handle(Key::data(scene.owner(), v.old())))
+            .transpose()
     }
 
     pub fn remove_render_view(&mut self, scene: Handle, view: Handle) -> Result<()> {

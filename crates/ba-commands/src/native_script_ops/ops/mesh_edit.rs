@@ -27,6 +27,15 @@ pub(super) const OPS: &[Op] = &[
         "use_verts"
     ),
     mesh_op!("select_linked", "delimit"),
+    mesh_op!("select_more", "use_face_step"),
+    mesh_op!("select_less", "use_face_step"),
+    mesh_op!("select_loose", "extend"),
+    mesh_op!("select_face_by_sides", "number", "type", "extend"),
+    mesh_op!("region_to_loop"),
+    mesh_op!("hide", "unselected"),
+    mesh_op!("reveal", "select"),
+    mesh_op!("faces_shade_smooth"),
+    mesh_op!("faces_shade_flat"),
     mesh_op!("loop_multi_select", "ring", "edge_index"),
     mesh_op!("select_edge_loop_multi"),
     mesh_op!("select_edge_ring_multi"),
@@ -392,6 +401,7 @@ fn run_edit(
         opts["delimit"] = json!(["SEAM"]);
     }
     let mut done = false;
+    let mut boundary_changed = false;
     for o in edit_objects(e, targets)? {
         let mut mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
@@ -423,6 +433,45 @@ fn run_edit(
                 state.validate_history();
             }
             "select_linked" => state.linked(&mesh, &opts, mode).map_err(mesh_error)?,
+            "select_more" | "select_less" => {
+                let face_step = boolean(k, "use_face_step", true)?;
+                state.step_region(&mesh, mode, face_step, name == "select_more");
+            }
+            "select_loose" => state.select_loose(&mesh, mode, boolean(k, "extend", false)?),
+            "select_face_by_sides" => {
+                let number = super::count(k, "number", 4, 3, i32::MAX as u32)?;
+                let comparison = super::choice(k, "type", "EQUAL", &["LESS", "EQUAL", "GREATER", "NOTEQUAL"])?;
+                let extend = boolean(k, "extend", true)?;
+                state.select_face_sides(&mesh, mode, extend, |sides| match comparison {
+                    "LESS" => sides < number,
+                    "GREATER" => sides > number,
+                    "NOTEQUAL" => sides != number,
+                    _ => sides == number,
+                });
+            }
+            "region_to_loop" => {
+                let next_mode = mode & !4;
+                boundary_changed |= state.region_boundary(&mesh, if next_mode == 0 { 2 } else { next_mode });
+            }
+            "hide" => {
+                if !state.hide_region(&mesh, mode, boolean(k, "unselected", false)?) {
+                    continue;
+                }
+            }
+            "reveal" => state.reveal_region(&mesh, mode, boolean(k, "select", true)?),
+            "faces_shade_smooth" | "faces_shade_flat" => {
+                let mut selected = state.domain_ids(2).peekable();
+                if selected.peek().is_some() {
+                    let value = i32::from(name == "faces_shade_smooth");
+                    let mut smooth = e.foreach_get_ints(o, "polygons", "use_smooth", 1)?;
+                    for i in selected {
+                        smooth[i] = value;
+                    }
+                    e.foreach_set_ints(o, "polygons", "use_smooth", &smooth)?;
+                }
+                done = true;
+                continue;
+            }
             "select_non_manifold" => {
                 state.non_manifold(&mesh, &opts);
                 state.reconcile(&mesh, mode);
@@ -635,6 +684,10 @@ fn run_edit(
         }
         e.mesh_write_edit_selection(o, &state)?;
         done = true;
+    }
+    if boundary_changed && mode & 4 != 0 {
+        let next_mode = mode & !4;
+        e.mesh_set_select_mode(if next_mode == 0 { 2 } else { next_mode })?;
     }
     Ok(if done { "FINISHED" } else { "CANCELLED" })
 }

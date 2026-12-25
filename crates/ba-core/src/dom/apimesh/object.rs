@@ -84,6 +84,90 @@ fn write_rot(e: &mut Edit<'_>, key: Key, mode: i64, q: Quat, object: bool) -> Re
         }
     }
 }
+impl NativeEngine {
+    pub fn clear_object_transform(&mut self, h: Handle, component: &str, delta: bool) -> Result<()> {
+        self.writable(h)?;
+        let object = self.value(h)?;
+        let locks = object.int("protectflag");
+        let mode = object.int("rotmode");
+        let masked3 = |field, shift, identity| {
+            let mut value = object.floats::<3>(field);
+            for (i, x) in value.iter_mut().enumerate() {
+                if locks & (1_i64 << (shift + i)) == 0 {
+                    *x = identity;
+                }
+            }
+            value
+        };
+        if component == "rotation" && locks & (7 << 3 | 1 << 9) != 0
+            && locks & (1 << 10) == 0 && mode <= 0
+        {
+            let rotation = read_rot(object, mode, false);
+            let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+            let [x, y, z] = std::array::from_fn(|i| {
+                if locks & (1 << (3 + i)) == 0 { 0.0 } else { [x, y, z][i] }
+            });
+            let mut rotation = Quat::from_euler(EulerRot::ZYX, z, y, x);
+            if mode == 0 && object.floats::<4>("quat")[0].is_sign_negative() != rotation.w.is_sign_negative() {
+                rotation = -rotation;
+            }
+            return self.edit(|e| write_rot(e, h.key, mode, rotation, true));
+        }
+        let (normal, offset, shift, identity) = match component {
+            "location" => ("loc", "dloc", 0, 0.0),
+            "scale" => (if object.field("scale").is_some() { "scale" } else { "size" }, "dscale", 6, 1.0),
+            "rotation" if mode > 0 => ("rot", "drot", 3, 0.0),
+            "rotation" if mode == 0 => {
+                let zero = |field| {
+                    let mut q = object.floats::<4>(field);
+                    if locks & (1 << 9) == 0 { q[0] = 1.0; }
+                    for (i, x) in q[1..].iter_mut().enumerate() {
+                        if locks & (1 << (3 + i)) == 0 { *x = 0.0; }
+                    }
+                    q
+                };
+                let q = zero("quat");
+                let dq = delta.then(|| zero("dquat"));
+                return self.edit(|e| {
+                    e.floats(h.key, "quat", &q)?;
+                    if let Some(dq) = dq { e.floats(h.key, "dquat", &dq)?; }
+                    Ok(())
+                });
+            }
+            "rotation" => {
+                let axis = |field| {
+                    let mut axis = masked3(field, 3, 0.0);
+                    if (axis[0] - axis[1]).abs() <= f32::EPSILON
+                        && (axis[1] - axis[2]).abs() <= f32::EPSILON
+                    {
+                        axis[1] = 1.0;
+                    }
+                    axis
+                };
+                let normal = axis("rotAxis");
+                let offset = delta.then(|| axis("drotAxis"));
+                return self.edit(|e| {
+                    e.floats(h.key, "rotAxis", &normal)?;
+                    if locks & (1 << 9) == 0 { e.floats(h.key, "rotAngle", &[0.0])?; }
+                    if let Some(offset) = offset {
+                        e.floats(h.key, "drotAxis", &offset)?;
+                        if locks & (1 << 9) == 0 { e.floats(h.key, "drotAngle", &[0.0])?; }
+                    }
+                    Ok(())
+                });
+            }
+            _ => return Err(ShimError::value("unknown transform component")),
+        };
+        let value = masked3(normal, shift, identity);
+        let delta = delta.then(|| masked3(offset, shift, identity));
+        self.edit(|e| {
+            e.floats(h.key, normal, &value)?;
+            if let Some(delta) = delta { e.floats(h.key, offset, &delta)?; }
+            Ok(())
+        })
+    }
+}
+
 fn flag_spec(name: &str) -> Option<(&'static str, i64, usize, bool)> {
     Some(match name {
         "add_rest_position_attribute" => ("modifier_flag", 1, 1, false),
@@ -622,6 +706,7 @@ impl NativeEngine {
         let mut present = false;
         let mut holdout = false;
         let mut indirect = false;
+        let mut selectable = false;
         let mut todo: Vec<_> = view.list("layer_collections").map(|v| (v, 0, 0)).collect();
         let mut seen = std::collections::HashSet::new();
         while let Some((node, inherited, col_flags)) = todo.pop() {
@@ -640,7 +725,9 @@ impl NativeEngine {
                 .any(|o| o.ptr("ob") == h.old() || o.ptr("object") == h.old())
             {
                 present = true;
-                visible |= flags & 128 == 0 && col_flags & 1 == 0;
+                let show = flags & 128 == 0 && col_flags & 1 == 0;
+                visible |= show;
+                selectable |= show && col_flags & 2 == 0;
                 holdout |= flags & 32 != 0;
                 indirect |= flags & 64 != 0;
             }
@@ -660,6 +747,8 @@ impl NativeEngine {
         Ok(match name {
             "holdout" => holdout || visibility & (1 << 9) != 0,
             "indirect" => indirect,
+            "selectable" => selectable && visibility & 3 == 0
+                && base.is_some_and(|b| b.int("flag") & (1 << 8) == 0),
             _ => {
                 visible && visibility & 1 == 0 && base.is_none_or(|b| b.int("flag") & (1 << 8) == 0)
             }
