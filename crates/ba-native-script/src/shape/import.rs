@@ -1,7 +1,8 @@
 //! Native pure-Rust scene importer (`.blend`, `.glb`, `.gltf`, `.obj`, `.stl`) and mesh compare.
 //! Zero `libbaku` / daemon dependency; enforces `--root` confinement when `draft.root` is set.
 use super::diag;
-use crate::{Draft, Geometry, Transform};
+use crate::{Draft, Geometry, Material, Object, Transform};
+use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, mesh::MeshGeometry};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::{Mat4, Quat, Vec3};
@@ -535,6 +536,161 @@ pub(super) fn import_file(draft: &mut Draft, p: &Value) -> Result<Value> {
         "materials": materials,
         "warnings": warnings,
     }))
+}
+
+/// Append the same import to an already open Blender document, without converting
+/// any of the destination meshes to studio records.
+pub fn import_into(
+    engine: &mut NativeEngine, root: Option<&Path>, params: &Value,
+) -> Result<Value> {
+    let mut draft = Draft { root: root.map(Path::to_owned), ..Default::default() };
+    let mut names = Vec::new();
+    for object in engine.document().objects() {
+        let mesh = object.ty == ba_blend::scene::ObjectType::Mesh;
+        names.push(json!({"name":object.name,"type":if mesh { "MESH" } else { "OTHER" }}));
+        if mesh && params["replace"] == true {
+            draft.doc.meshes.push(Object { name:object.name, ..Default::default() });
+        }
+    }
+    let collections = engine.document().ids("GR")
+        .map(|coll| json!({"name":coll.id_name()})).collect::<Vec<_>>();
+    draft.doc.materials.extend(engine.document().ids("MA")
+        .map(|mat| Material { name:mat.id_name().to_owned(), ..Default::default() }));
+    let scene = engine.active_scene()?;
+    let previous = engine.idprop_get(scene,"_baku_shape_imports").ok()
+        .and_then(|json| serde_json::from_str::<Value>(json.as_str()?).ok())
+        .unwrap_or_else(|| json!([]));
+    draft.doc.studio = json!({"objects":names,"collections":collections,"shapeImports":previous}).into();
+    let mut result = import_file(&mut draft, params)?;
+    let Some(parts) = result["parts"].as_array() else { bail!("shape import did not report its parts"); };
+    if parts.is_empty() && result["metadata"].is_null() {
+        return Ok(result);
+    }
+    let rich = result["format"] == "blend";
+    let record = result["metadata"].clone();
+    let names: HashSet<_> = parts.iter().filter_map(|part| part["name"].as_str()).collect();
+    draft.doc.meshes.retain(|obj| names.contains(obj.name.as_str()));
+    engine.transaction_with(|engine| -> Result<()> {
+        if rich {
+                let mut imports = previous.as_array().cloned().unwrap_or_default();
+                if let Some(old) = imports.iter().position(|old| {
+                    params["replace"] == true && old["source"] == record["source"]
+                        && old["prefix"] == record["prefix"]
+                }) {
+                    let old = imports.remove(old);
+                    for row in old["objects"].as_array().into_iter().flatten() {
+                        if let Some(name) = row["name"].as_str()
+                            && let Ok(object) = engine.find(Kind::Object,name)
+                            && engine.idprop_get(object,"_baku_shape_import").ok() == Some(old["id"].clone())
+                        {
+                            engine.remove_object_unlinking(object)?;
+                        }
+                    }
+                    for row in old["collections"].as_array().into_iter().flatten().rev() {
+                        if let Some(name) = row["name"].as_str()
+                            && let Ok(collection) = engine.find(Kind::Collection,name)
+                            && engine.idprop_get(collection,"_baku_shape_import").ok() == Some(old["id"].clone())
+                        {
+                            engine.remove_unlinking(collection)?;
+                        }
+                    }
+                }
+                if params["replace"] == true {
+                    for &name in &names {
+                        if let Ok(object) = engine.find(Kind::Object,name) {
+                            engine.remove_object_unlinking(object)?;
+                        }
+                    }
+                }
+                let mut records = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let mut item = part["record"].clone();
+                    item["name"] = part["name"].clone();
+                    records.push(item);
+                }
+                draft.doc.studio = json!({"shapeImports":[record],"objects":records}).into();
+                let base = ba_blend::Blend::from_raw(
+                    engine.document().to_bytes(ba_blend::Compression::Raw)?
+                )?;
+                let appended = super::blend_import::restore(base, &draft.doc)?;
+                engine.replace_bytes(appended.into_bytes(ba_blend::Compression::Raw)?)?;
+                for row in record["objects"].as_array().into_iter().flatten() {
+                    if let Some(name) = row["name"].as_str()
+                        && let Ok(object) = engine.find(Kind::Object,name)
+                    {
+                        engine.idprop_set(object,"_baku_shape_import",record["id"].clone())?;
+                    }
+                }
+                for row in record["collections"].as_array().into_iter().flatten() {
+                    if let Some(name) = row["name"].as_str()
+                        && let Ok(collection) = engine.find(Kind::Collection,name)
+                    {
+                        engine.idprop_set(collection,"_baku_shape_import",record["id"].clone())?;
+                    }
+                }
+                imports.push(record.clone());
+                let scene = engine.active_scene()?;
+                engine.idprop_set(scene,"_baku_shape_imports",json!(Value::Array(imports).to_string()))?;
+                return Ok(());
+        }
+        let mut meshes: HashMap<_,_> = std::mem::take(&mut draft.doc.meshes).into_iter()
+            .map(|mut mesh| (std::mem::take(&mut mesh.name), mesh)).collect();
+        for part in parts {
+            let name = part["name"].as_str().expect("shape importer part name");
+            let imported = meshes.remove(name).expect("shape importer geometry");
+            let uvs = serde_json::from_value(part["uv"].clone())
+                .map_err(|error| ShimError::invalid(error.to_string()))?;
+            let geometry = blender_mesh(&imported.geometry, uvs);
+            publish_mesh(engine, name, &geometry, params["replace"] == true)?;
+        }
+        Ok(())
+    }, anyhow::Error::from)?;
+    if rich {
+        let object = result.as_object_mut().expect("shape import receipt");
+        object.remove("metadata");
+        object.remove("materials");
+        for part in object.get_mut("parts").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(row) = part.as_object_mut() {
+                row.remove("record");
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub fn blender_mesh(mesh: &Geometry, uvs: Vec<[f32; 2]>) -> MeshGeometry {
+    let mut geometry = MeshGeometry {
+        positions:mesh.positions.clone(), uvs,
+        face_offsets:Vec::with_capacity(mesh.indices.len()+1),
+        corner_verts:Vec::with_capacity(mesh.indices.len()*3),
+        ..Default::default()
+    };
+    geometry.face_offsets.push(0);
+    for face in &mesh.indices {
+        geometry.corner_verts.extend(face.map(|i| i as i32));
+        geometry.face_offsets.push(geometry.corner_verts.len() as i32);
+    }
+    geometry
+}
+
+/// Replace only the authored object. Other instances keep the original geometry.
+pub fn publish_mesh(engine: &mut NativeEngine, name: &str, geometry: &MeshGeometry, replace: bool)
+    -> ba_core::dom::Result<(Handle, bool)>
+{
+    if replace && let Ok(object) = engine.find(Kind::Object,name) {
+        let mut data = engine.ptr(object,"data")?.filter(|&h| engine.kind(h) == Ok(Kind::Mesh))
+            .ok_or_else(|| ShimError::invalid("existing part is not a mesh"))?;
+        if engine.value(data)?.int("id.us") > 1 {
+            data = engine.copy_id(data)?;
+            engine.set_ptr(object,"data",Some(data))?;
+        }
+        engine.mesh_replace_dropping_attrs(data, geometry)?;
+        engine.set_json(object,"matrix_world",json!(Mat4::IDENTITY.to_cols_array()))?;
+        return Ok((object, true));
+    }
+    let data = engine.create(Kind::Mesh,name)?;
+    engine.mesh_replace(data,geometry)?;
+    Ok((engine.create_object(name,Some(data))?, false))
 }
 
 /// Compare two committed meshes (vertex/tri counts, AABB delta, bidirectional nearest-vertex Hausdorff/mean mm).

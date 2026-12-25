@@ -2567,6 +2567,82 @@ fn records_describe_themselves() {
 }
 
 #[test]
+fn native_stage_namespace_names_are_present_or_guarded_on_the_daemon() {
+    let names: Value = serde_json::from_str(ba_native_script::API_NAMES).unwrap();
+    let check = r#"
+        import { __table_has } from "bpy";
+        const own = (obj, key) => Object.hasOwn(obj, key);
+        const missing = [];
+        for (const key of params.globals)
+            if (key !== "shape" && globalThis[key] === undefined) missing.push(key);
+        if (!own(globalThis, "shape")) missing.push("shape");
+        for (const [group, keys] of Object.entries(params.ba)) {
+            if (!own(ba, group)) missing.push(`ba.${group}`);
+            else if (keys) for (const key of keys)
+                if (!own(ba[group], key)) missing.push(`ba.${group}.${key}`);
+        }
+        for (const key of params.shape) if (!own(ba.shape,key)) missing.push(`ba.shape.${key}`);
+        for (const key of params.doc) if (!own(ba.shape.doc,key)) missing.push(`ba.shape.doc.${key}`);
+        for (const key of params.bpy) if (!own(bpy,key)) missing.push(`bpy.${key}`);
+        for (const key of params.data) if (D[key] === undefined) missing.push(`bpy.data.${key}`);
+        for (const [group, keys] of Object.entries(params.ops))
+            for (const key of keys) if (!__table_has(`${group}.${key}`)) missing.push(`bpy.ops.${group}.${key}`);
+        return missing;
+    "#;
+    let mut daemon = Bench::new();
+    let out = daemon.request(json!({"code": check, "params": names})).unwrap();
+    assert_eq!(out["result"], json!([]));
+}
+
+#[test]
+fn native_stage_import_and_spatial_queries_agree_with_the_daemon() {
+    let mut daemon = Bench::new();
+    let root = real(daemon.scratch.path());
+    let author = root.join("author");
+    let mut fixture = ba_native_script::open(&author).unwrap();
+    fixture.run("script.run", &json!({"code":"ba.shape.box(2).put('Fixture');"})).unwrap();
+    fixture.save_blend(&root.join("fixture.blend")).unwrap();
+    std::fs::write(root.join("tri.obj"), "o Tri\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let params = json!({"root": root, "code": r#"
+        const b = ba.shape.import('fixture.blend', {prefix:'B_', at:[3,0,0]});
+        const o = ba.shape.doc.import('tri.obj', {prefix:'O_', scale:-2, at:[3,0,1]});
+        return {
+            names:[b.names,o.names],
+            parts:ba.shape.doc.list().filter(p=>p.name.startsWith('B_') || p.name.startsWith('O_')),
+            comparison:ba.shape.compare('B_Fixture','B_Fixture'),
+            clearance:ba.shape.clearance('B_Fixture','O_Tri'),
+            surfaces:ba.shape._surfaces(['O_Tri']),
+        };
+    "#});
+    let mut native = ba_native_script::open(&root.join("reference")).unwrap();
+    let expected = native.run("script.run",&params).unwrap();
+    let actual = daemon.request(params).unwrap();
+    assert_eq!(actual["result"], expected["result"]);
+}
+
+#[test]
+fn solid_boolean_and_linked_instances_agree_with_the_native_stage() {
+    let code = r#"
+        const tool = ba.shape.box(1).move(1, 0, 0);
+        const solid = ba.shape.box(2).cut(tool);
+        const prototype = solid.put("Part");
+        const copies = ba.shape.inst(prototype, [[0, 0, 0], [3, 0, 0]]);
+        const a = D.objects.get(copies[0].name);
+        const b = D.objects.get(copies[1].name);
+        return {
+            solid: solid.stats(),
+            parts: ba.shape.doc.list("Part"),
+            shared: a.data === b.data,
+            centers: copies.map(copy => copy.center)
+        };
+    "#;
+    let mut daemon = Bench::new();
+    let mut stage = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let native = stage.run("script.run", &json!({"code": code})).unwrap();
+    assert_eq!(daemon.result(code), native["result"]);
+}
+
+#[test]
 fn script_boot_does_not_keep_the_previous_run_s_bindings() {
     let mut first = Bench::new();
     first.result(

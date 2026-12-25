@@ -1544,12 +1544,18 @@ function __key(target, frame, pose = {}, opts = {}) {
     const tName = target === "camera" ? (state.scene.camera || "Studio Camera") : (typeof target === "string" ? target : target.name);
     const groups = __ensureGroups();
     const interp = opts.ease === "linear" ? "LINEAR" : opts.ease === "step" ? "CONSTANT" : "BEZIER";
+    const keys = typeof __writeShapeKeys === "function" ? [] : null;
     const setCurve = (owner, path, idx, val) => {
+        if (keys) { keys.push([owner, path, idx, val]); return; }
         let c = state.curves.find(x => x.owner === owner && x.path === path && x.index === idx);
         if (!c) { c = { owner, kind: "OBJECT", path, index: idx, keys: [] }; state.curves.push(c); }
         c.keys = c.keys.filter(k => k.frame !== frame);
         c.keys.push({ frame, value: val, interpolation: interp });
         c.keys.sort((a, b) => a.frame - b.frame);
+    };
+    const finish = () => {
+        if (keys?.length) __writeShapeKeys(keys, frame, interp);
+        changed();
     };
     if (groups[tName]) {
         const g = groups[tName];
@@ -1566,7 +1572,7 @@ function __key(target, frame, pose = {}, opts = {}) {
         } else if (pose.at) {
             for (const cn of g.children) for (let i = 0; i < 3; i++) setCurve(cn, "location", i, pose.at[i] - g.at[i]);
         }
-        changed();
+        finish();
         return;
     }
     if (target && target.__shapeRig || (state.armatures && state.armatures.some(a => a.name === tName))) {
@@ -1581,7 +1587,7 @@ function __key(target, frame, pose = {}, opts = {}) {
             if (bp.scale) { const s = Array.isArray(bp.scale) ? bp.scale : [bp.scale, bp.scale, bp.scale]; for (let i = 0; i < 3; i++) setCurve(tName, `pose.bones[${q}].scale`, i, s[i]); }
         }
         if (state.scene.frame_end < frame) state.scene.frame_end = frame;
-        changed();
+        finish();
         return;
     }
     const obj = findObject(tName);
@@ -1589,7 +1595,7 @@ function __key(target, frame, pose = {}, opts = {}) {
     if (pose.at) { const p = __toPt(pose.at); for (let i = 0; i < 3; i++) setCurve(tName, "location", i, p[i]); }
     if (pose.rot) { const r = pose.rot.map(v => v * Math.PI / 180); for (let i = 0; i < 3; i++) setCurve(tName, "rotation_euler", i, r[i]); }
     if (pose.scale) { const s = Array.isArray(pose.scale) ? pose.scale : [pose.scale, pose.scale, pose.scale]; for (let i = 0; i < 3; i++) setCurve(tName, "scale", i, s[i]); }
-    changed();
+    finish();
 }
 
 function __turntable(frames = 24, opts = {}) {
@@ -1697,6 +1703,8 @@ function __solvePhysics(opts = {}) {
 function __import(path, opts = {}) {
     __flush();
     const res = __call("shape", { kind: "import", opts: { ...opts, path: String(path) } });
+    if (typeof __publishShapeImport === "function" && res.format === "blend")
+        return __publishShapeImport(res, opts);
     const names = [];
     for (const material of res.materials ?? []) {
         const existing = find(state.materials, material.name);

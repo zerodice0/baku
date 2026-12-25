@@ -1,0 +1,253 @@
+//! The shape builders share the native geometry kernels. Publishing a shape writes
+//! only its target Mesh in the live DOM, never a second stage or a temporary blend.
+use super::{rna, scope::{Run, with_run}};
+use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_native_script::{Geometry, ShapeInput, Transform};
+use ba_protocol::{CommandError, ErrorCode};
+use psychoscript::{CompiledModule, HostFunction, HostValue};
+use serde_json::{Value, json};
+
+// Use an accessor so scripts that only use bpy never allocate shape helpers.
+pub(super) const BIND: &str = concat!(
+    "if (__baku_shape_host !== undefined) { ",
+    "const host = __baku_shape_host, api = ba, bpy = __ba_bpy.default, load = __baku_shape_factory; ",
+    "const requireNative = name => { throw new TypeError(name + ' is not implemented by the daemon'); }; ",
+    "let sdk; const shape = () => sdk ??= load()(bpy, api, host, requireNative); ",
+    "const expose = key => ({enumerable:true, configurable:true, get:() => key === 'shape' ? shape() : shape()[key]}); ",
+    "for (const key of ['shape','mat','studio']) Object.defineProperty(api,key,expose(key)); ",
+    "Object.defineProperty(globalThis,'shape',expose('shape')); ",
+    "const guarded = path => ({enumerable:true,configurable:true,get:()=>requireNative('ba.'+path)}); ",
+    "for (const path of __baku_native_aliases) { ",
+    "const [group, name] = path.split('.'); ",
+    "if (name === undefined) { if (!(group in api)) Object.defineProperty(api,group,guarded(path)); } ",
+    "else { api[group] ??= {}; if (!(name in api[group])) Object.defineProperty(api[group],name,guarded(path)); } ",
+    "} ",
+    "}"
+);
+
+pub(super) fn api_names() -> &'static Value {
+    static NAMES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| serde_json::from_str(ba_native_script::API_NAMES)
+        .expect("valid native API inventory"))
+}
+
+/// Install only absent native spelling variants, not another copy of the command tree.
+pub(super) fn native_aliases(commands: &[String]) -> HostValue {
+    let mut absent = Vec::new();
+    for (name, children) in api_names()["ba"].as_object().expect("native command groups") {
+        if matches!(name.as_str(), "mat" | "studio" | "bulk") {
+            continue;
+        }
+        if let Some(children) = children.as_array() {
+            for child in children.iter().filter_map(Value::as_str) {
+                let path = format!("{name}.{child}");
+                if commands.binary_search(&path).is_err() {
+                    absent.push(Some(path.into()));
+                }
+            }
+        } else if commands.binary_search(name).is_err() {
+            absent.push(Some(name.as_str().into()));
+        }
+    }
+    HostValue::Array(absent)
+}
+
+pub(super) fn native_operator() -> HostValue {
+    HostValue::Function(HostFunction::new(|args, _| {
+        let known = args.first().and_then(HostValue::to_json).is_some_and(|id| {
+            id.as_str().and_then(|id| id.split_once('.')).is_some_and(|(group, name)| {
+                api_names()["ops"][group].as_array().is_some_and(|ops| {
+                    ops.iter().any(|op| op.as_str() == Some(name))
+                })
+            })
+        });
+        Ok(known.into())
+    }))
+}
+
+pub(super) fn factory() -> HostValue {
+    static MODULE: std::sync::LazyLock<Result<CompiledModule, String>> =
+        std::sync::LazyLock::new(|| {
+            CompiledModule::from_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/shape.psbc")))
+                .map_err(|error| error.to_string())
+        });
+    HostValue::Function(HostFunction::direct(|ctx, _| {
+        let module = MODULE.as_ref().map_err(|error| ctx.error(error))?;
+        ctx.eval_compiled(module)
+    }))
+}
+
+fn invalid(message: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::ValidationError, message)
+}
+
+fn input(engine: &NativeEngine, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
+    let Some(data) = engine.ptr(object, "data")? else { return Ok(None); };
+    if engine.kind(data)? != Kind::Mesh {
+        return Ok(None);
+    }
+    let name = engine.value(object)?.id_name().to_owned();
+    let mesh = engine.mesh_geometry(data)?;
+    let mut indices = Vec::with_capacity(mesh.face_offsets.len().saturating_sub(1));
+    let mut tris = Vec::new();
+    for offsets in mesh.face_offsets.windows(2) {
+        let corners = &mesh.corner_verts[offsets[0] as usize..offsets[1] as usize];
+        if let &[a, b, c] = corners {
+            indices.push([a as u32, b as u32, c as u32]);
+        } else {
+            ba_blend::triangulate::triangles(corners.len(), |i| mesh.positions[corners[i] as usize], &mut tris)?;
+            indices.extend(tris.iter().map(|tri| tri.map(|i| corners[i] as u32)));
+        }
+    }
+    let cols: [f32; 16] = serde_json::from_value(engine.get_json(object, "matrix_world")?)?;
+    let matrix = glam::Mat4::from_cols_array(&cols);
+    let mut positions = mesh.positions;
+    if matrix != glam::Mat4::IDENTITY {
+        for point in &mut positions {
+            *point = matrix.transform_point3((*point).into()).to_array();
+        }
+    }
+    if matrix.determinant() < 0. {
+        for face in &mut indices {
+            face.swap(1, 2);
+        }
+    }
+    let obj = engine.value(object)?;
+    let material = engine.material_slots(object)?.first().and_then(|slot| *slot)
+        .and_then(|material| engine.value(material).ok())
+        .map(|material| material.id_name().to_owned());
+    let metadata = json!({
+        "name": name,
+        "type": "MESH",
+        "linked": obj.int("restrictflag") & 4 == 0,
+        "studioRig": engine.idprop_get(object,"_baku_studio_rig").ok() == Some(json!(true)),
+        "isDecal": engine.idprop_get(object,"_baku_decal").ok() == Some(json!(true)),
+        "isCloth": engine.idprop_get(object,"_baku_cloth").ok() == Some(json!(true)),
+        "material": material,
+    });
+    Ok(Some(ShapeInput { name, geometry: Geometry { positions, indices }, transform: Transform::default(), metadata }))
+}
+
+fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
+    let name = params["name"].as_str().ok_or_else(|| invalid("error[BA201]: supply a part name"))?;
+    let (mesh, uv) = run.shapes.mesh(&params["id"], true).map_err(|e| invalid(e.to_string()))?;
+    let geom = ba_native_script::blender_mesh(mesh, uv.to_vec());
+    let (name, replaced) = run.engine.transaction(|engine| {
+        let (object, replaced) = ba_native_script::publish_mesh(engine,name,&geom,params["replace"] == true)?;
+        Ok((engine.value(object)?.id_name().to_owned(), replaced))
+    }).map_err(rna::shim_command_error)?;
+    run.wrote = true;
+    run.touched = true;
+    Ok(json!({"object":name,"replaced":replaced}))
+}
+
+fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
+    let kind = params["kind"].as_str().unwrap_or("");
+    match kind {
+        "commit" => return commit(run, params),
+        "import" => {
+            let mut options = params["opts"].clone();
+            let path = options["path"].as_str().ok_or_else(|| invalid("shape.import requires a file path"))?;
+            let path = run.jail.resolve("read",path,false).map_err(invalid)?;
+            options["path"] = json!(path);
+            let root = run.policy.root.as_deref().filter(|root| path.starts_with(root)).or_else(|| path.parent());
+            let result = ba_native_script::import_into(run.engine,root,&options)
+                .map_err(|error| invalid(format!("{error:#}")))?;
+            run.wrote = true;
+            run.touched = true;
+            return Ok(result);
+        }
+        "smooth" => {
+            let name = params["name"].as_str().ok_or_else(|| invalid("missing name"))?;
+            run.engine.mesh_set_smooth(name, params["value"] == true).map_err(rna::shim_command_error)?;
+            run.wrote = true;
+            run.touched = true;
+            return Ok(Value::Null);
+        }
+        _ => {}
+    }
+    let mut inputs = Vec::new();
+    let mut borrow = |name: &str| -> Result<(), CommandError> {
+        if let Ok(object) = run.engine.find(Kind::Object, name)
+            && let Some(mesh) = input(run.engine, object).map_err(|e| invalid(e.to_string()))?
+        {
+            inputs.push(mesh);
+        }
+        Ok(())
+    };
+    match kind {
+        "from_object" | "obj_bounds" => borrow(params["name"].as_str().unwrap_or(""))?,
+        "obj_bounds_many" => {
+            for name in params["names"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                borrow(name)?;
+            }
+        }
+        "bounds" | "qa" | "exact_overlaps" | "surfaces" => {
+            for object in run.engine.items(Kind::Object) {
+                if let Some(mesh) = input(run.engine,object).map_err(|e| invalid(e.to_string()))? {
+                    inputs.push(mesh);
+                }
+            }
+        }
+        "clearance" | "exact_clearance" => {
+            borrow(params["a"].as_str().unwrap_or(""))?;
+            borrow(params["b"].as_str().unwrap_or(""))?;
+        }
+        "compare" => {
+            borrow(params["opts"]["a"].as_str().unwrap_or(""))?;
+            borrow(params["opts"]["b"].as_str().unwrap_or(""))?;
+        }
+        "skin" => borrow(params["opts"]["part"].as_str().unwrap_or(""))?,
+        // These calls carry file or solver authority in the native host. Do
+        // not let a geometry helper bypass the daemon's command admission.
+        "cloth" | "fluid" | "rigid" => {
+            return Err(invalid(format!("shape.{kind} must use the document engine's asset or solver command")));
+        }
+        _ => {}
+    }
+    if kind == "png_size" {
+        let path = params["path"].as_str().ok_or_else(|| invalid("missing image path"))?;
+        let data = run.jail.read_bytes("read_bytes", path, 0, Some(24), run.max_array_length, run.max_heap_bytes)?;
+        let png = data.as_slice();
+        if png.len() != 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+            return Err(invalid(format!("error[BA105]: '{path}' is truncated or not a valid PNG image")));
+        }
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        if width == 0 || height == 0 {
+            return Err(invalid(format!("error[BA105]: '{path}' has zero dimensions")));
+        }
+        return Ok(json!({"width":width,"height":height}));
+    }
+    let metadata = if kind == "qa" {
+        let lights = run.engine.document().objects()
+            .filter(|object| object.ty == ba_blend::scene::ObjectType::Light && !object.hide_render)
+            .map(|_| json!({"type":"LIGHT"})).collect::<Vec<_>>();
+        // The QA kernel recognizes a sky node without needing the rest of its shader tree.
+        let sky = run.engine.document().ids("WO").any(|world| world.follow("nodetree")
+            .is_some_and(|tree| tree.list("nodes").any(|node| node.string("idname") == "ShaderNodeTexSky")));
+        json!({"objects":lights,"worlds":if sky { json!([{"tree":{"nodes":[{"type":"ShaderNodeTexSky"}]}}]) } else { Value::Null }})
+    } else {
+        Value::Null
+    };
+    run.shapes.evaluate(params, inputs, metadata).map_err(|e| invalid(e.to_string()))
+}
+
+pub(super) fn function() -> HostValue {
+    HostValue::Function(HostFunction::new(|args, _| {
+        let params = args.first().and_then(HostValue::to_json).ok_or_else(|| {
+            HostValue::from(psychoscript::Failure::new("TypeError", "shape expects an operation object"))
+        })?;
+        match with_run(|run| {
+            if run.cancelled() {
+                return Err(CommandError::new(ErrorCode::JobCancelled, "shape operation cancelled"));
+            }
+            kernel(run, &params)
+        }) {
+            Some(Ok(value)) => Ok(HostValue::from_json(&value)),
+            Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
+            Some(Err(error)) => Err(psychoscript::Failure::new("TypeError", error.message).into()),
+            None => Err(psychoscript::Failure::new("TypeError", "shape has no active document").into()),
+        }
+    }))
+}

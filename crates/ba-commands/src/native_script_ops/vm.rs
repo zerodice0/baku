@@ -409,7 +409,7 @@ fn collect(run: &mut Run<'_>, cmd: &str, value: &Value) {
 
 /// One ba call from the program: the authority boundary below JavaScript. A program the .blend
 /// carries reaches only the commands of its closed profile, whatever name it reaches them by.
-fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, CommandError> {
+pub(super) fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, CommandError> {
     if let Some(error) = run.policy.command_refusal(cmd) {
         return Err(error);
     }
@@ -953,6 +953,16 @@ fn execute(
     }
     let rna = super::rna::functions();
     let fs = fs_object();
+    let (shape_host, shape_factory) = if file_carried {
+        (HostValue::Undefined, HostValue::Undefined)
+    } else {
+        (super::shape::function(), super::shape::factory())
+    };
+    let (native_aliases, native_operator) = if file_carried {
+        (HostValue::Undefined, HostValue::Undefined)
+    } else {
+        (super::shape::native_aliases(commands), super::shape::native_operator())
+    };
     let runtime = super::modules::runtime(modules).map_err(invalid)?;
     let modules = modules.clone();
     let program = runtime
@@ -965,6 +975,10 @@ fn execute(
                 ("__rna", rna.clone()),
                 ("fs", fs.clone()),
                 ("__ext", ext.clone()),
+                ("__baku_shape_host", shape_host.clone()),
+                ("__baku_shape_factory", shape_factory.clone()),
+                ("__baku_native_aliases", native_aliases.clone()),
+                ("__baku_native_operator", native_operator.clone()),
             ].map(|(name, value)| (name.to_owned(), value)));
             globals
         })
@@ -1450,7 +1464,7 @@ pub(super) fn run(
         super::extensions::unbound_lockfile(ext_project.as_deref(), root.as_deref());
     let extensions = ba_ext::Registry::new(ext_project.clone(), params)
         .map_err(|error| super::extensions::command_error(&error))?;
-    let source = format!("{STUB}\n{code}");
+    let source = format!("{STUB} {} \n{code}", super::shape::BIND);
     let stub_bytes = source.len() - code.len();
     let (module_system, imports) = modules::system(
         &roots,
@@ -1637,6 +1651,7 @@ pub(super) fn run(
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
         bmeshes: Vec::new(),
+        shapes: Default::default(),
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,

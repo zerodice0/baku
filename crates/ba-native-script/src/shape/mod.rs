@@ -2,6 +2,7 @@
 //! Immutable per-script mesh handles live in Rust; only explicit commits mutate `Draft`.
 pub(crate) mod blend_import;
 mod import;
+pub use import::{blender_mesh, import_into, publish_mesh};
 mod physics;
 mod qa;
 mod rig;
@@ -13,6 +14,58 @@ use anyhow::{Context, Result, ensure};
 use glam::Vec3;
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::Read, sync::{LazyLock, Mutex}};
+
+/// A mesh explicitly borrowed from the document for a shape operation.
+pub struct ShapeInput {
+    pub name: String,
+    pub geometry: Geometry,
+    pub transform: ba_shape::Transform,
+    pub metadata: Value,
+}
+
+/// Kernel state belonging to one script run. It does not hold a scene or write
+/// a file; the caller supplies the records an operation actually reads.
+#[derive(Default)]
+pub struct ShapeArena(Arena);
+
+impl ShapeArena {
+    pub fn evaluate(
+        &mut self,
+        params: &Value,
+        inputs: impl IntoIterator<Item = ShapeInput>,
+        metadata: Value,
+    ) -> Result<Value> {
+        let mut draft = Draft::default();
+        let mut metadata = match metadata { Value::Object(map) => map, _ => Default::default() };
+        let mut records = metadata.remove("objects")
+            .and_then(|v| match v { Value::Array(records) => Some(records), _ => None })
+            .unwrap_or_default();
+        for input in inputs {
+            let material = input.metadata["material"].as_str().map(str::to_owned);
+            records.push(input.metadata);
+            draft.doc.meshes.push(Object {
+                name: input.name,
+                transform: input.transform,
+                geometry: input.geometry.into(),
+                material,
+            });
+        }
+        if !records.is_empty() {
+            metadata.insert("objects".into(), Value::Array(records));
+        }
+        if !metadata.is_empty() {
+            draft.doc.studio = Value::Object(metadata).into();
+        }
+        self.0.call(&mut draft, params)
+    }
+
+    /// The same triangle order and corner UVs as the native-stage authoring path.
+    pub fn mesh(&self, id: &Value, uv: bool) -> Result<(&Geometry, &[[f32; 2]])> {
+        let mesh = &self.0.get(id)?.geometry;
+        let uvs = if uv { crate::studio::Uv::Shape.get(mesh) } else { &[] };
+        Ok((mesh, uvs))
+    }
+}
 
 pub(crate) fn uv(g: &Mesh) -> Vec<[f32; 2]> {
     kernels::uv(g, g.local_bounds())
