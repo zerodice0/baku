@@ -11,7 +11,7 @@ use crate::{Endian, Error, Header, Result};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::OnceLock;
 
 /// SDNA table indices are signed shorts in Blender.
 const MAX_IDS: usize = i16::MAX as usize;
@@ -26,7 +26,7 @@ pub struct Dna {
     structures: Vec<Structure>,
     by_name: HashMap<String, usize>,
     by_type: Box<[Option<NonZeroU16>]>,
-    fields_by_name: Vec<HashMap<Arc<str>, usize>>,
+    fields_by_name: Vec<OnceLock<HashMap<Box<str>, usize>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -180,25 +180,8 @@ impl Dna {
             by_name.entry(structure.name.clone()).or_insert(index);
         }
 
-        fn intern<'a>(table: &mut HashMap<&'a str, Arc<str>>, name: &'a str) -> Arc<str> {
-            Arc::clone(table.entry(name).or_insert_with(|| Arc::from(name)))
-        }
-        let mut spellings = HashMap::with_capacity(names.len());
-        let spellings_by_member: Vec<_> = names.iter().map(|full| {
-            let bare = &full[bare_name_range(full)];
-            (intern(&mut spellings, full), (bare != full).then(|| intern(&mut spellings, bare)))
-        }).collect();
-        drop(spellings);
-        let fields_by_name = structures.iter().map(|structure| {
-            let mut index = HashMap::with_capacity(structure.fields.len());
-            for (i, member) in structure.fields.iter().enumerate() {
-                let (full, bare) = &spellings_by_member[member.name];
-                for name in std::iter::once(full).chain(bare) {
-                    index.entry(Arc::clone(name)).or_insert(i);
-                }
-            }
-            index
-        }).collect();
+        // Most Blender structures are never queried in a given session.
+        let fields_by_name = (0..struct_count).map(|_| OnceLock::new()).collect();
         Ok(Self {
             names,
             types,
@@ -291,7 +274,18 @@ impl Dna {
             return None;
         }
         let structure = self.structure(sdna)?;
-        let index = &self.fields_by_name[sdna];
+        let index = self.fields_by_name[sdna].get_or_init(|| {
+            let mut index = HashMap::with_capacity(structure.fields.len());
+            for (i, member) in structure.fields.iter().enumerate() {
+                let full = self.member_name(member.name);
+                let bare = &full[bare_name_range(full)];
+                index.entry(Box::from(full)).or_insert(i);
+                if bare != full {
+                    index.entry(Box::from(bare)).or_insert(i);
+                }
+            }
+            index
+        });
         let field = index.get(name).or_else(|| index.get(vse::member(&structure.name, name)?))?;
         structure.fields.get(*field)
     }
