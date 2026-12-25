@@ -154,16 +154,25 @@ function indices(state, sequence = [], type) {
 }
 
 function geometry(state, sequence = []) {
+  const view = collections.get(sequence);
+  if (view && view.state === state) {
+    const rows = [empty, empty, empty];
+    rows[view.type] = null;
+    return rows;
+  }
   const list = Array.isArray(sequence) ? sequence : Array.from(sequence);
- const counts = [0, 0, 0];
- for (const item of list) counts[elementInfo(item, state).type]++;
- const rows = counts.map(n => n === 0 ? empty : new Int32Array(n));
- const next = [0, 0, 0];
- for (const item of list) {
-   const info = elements.get(item);
-   rows[info.type][next[info.type]++] = info.index;
- }
- return rows;
+  let tagged = list.length === 0 ? empty : new Int32Array(list.length);
+  let n = 0;
+  for (const item of list) {
+    const info = elementInfo(item, state);
+    if (n === tagged.length) {
+      const grown = new Int32Array((n + 1) * 2);
+      grown.set(tagged);
+      tagged = grown;
+    }
+    tagged[n++] = info.index * 4 + info.type;
+  }
+  return [n === tagged.length ? tagged : tagged.subarray(0, n)];
 }
 
 function optionsFor(name, options, defaults) {
@@ -185,7 +194,7 @@ function unsupported(name, value) {
 
 function run(bm, name, settings, rows, changesIndices = true) {
   const state = meshHandle(bm);
-  const output = __rna.bmesh("operate", state.id, name, JSON.stringify(settings), ...rows);
+  const output = __rna.bmesh(rows.length === 1 ? "operate_geom" : "operate", state.id, name, JSON.stringify(settings), ...rows);
   if (changesIndices) invalidate(state);
   if (output.length === 0) return undefined;
   const result = {};

@@ -410,6 +410,17 @@ pub(super) fn run_edit(
             done = true;
             continue;
         }
+        if name == "bevel" {
+            let mut local_warnings = Vec::new();
+            if e.mesh_bevel_patch_flat(o, |e, flags| {
+                edit_kernel_with_ids(e, o, name, k, || e.mesh_collection_len(o, "edges"),
+                    flags, &[], &mut local_warnings)
+            })? {
+                warnings.extend(local_warnings);
+                done = true;
+                continue;
+            }
+        }
         let mut mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
         match name {
@@ -622,7 +633,7 @@ pub(super) fn run_edit(
                     }
                     after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "bevel" {
-                    after.reconcile(&output, 1);
+                    after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "spin" {
                     let count = state.domain_ids(0).count();
                     let steps = op["steps"].as_f64().unwrap_or(12.) as usize;
@@ -665,6 +676,8 @@ pub(super) fn run_edit(
                         *v = 1;
                     }
                     after.reconcile(&output, mode | 4);
+                } else if mode == 1 && (winding_only || op["op"] == "merge_by_distance" || op["op"] == "triangulate") {
+                    after.reconcile_rebuilt_vertices(&output);
                 } else {
                     after.reconcile(&output, mode);
                 }
