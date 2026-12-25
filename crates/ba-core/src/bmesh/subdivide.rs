@@ -102,7 +102,7 @@ impl Mesh {
                 );
                 self.grid(&f, &f_attr, &ring, &ring_ca, n);
             } else if flag(op, "ring_only", false)
-                || (cut == 1 && flag(op, "keep_single_edge_face", false))
+                || (cut == 1 && flag(op, "keep_single_edge_face", true))
             {
                 self.faces.push(f.child(ring));
                 self.attrs.push_face(&f_attr, &ring_ca);

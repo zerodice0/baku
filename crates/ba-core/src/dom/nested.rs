@@ -1137,7 +1137,28 @@ impl NativeEngine {
             floats_if(e, node, "bNode", "location", &location)?;
             floats_if(e, node, "bNode", "locx", &[location[0]])?;
             floats_if(e, node, "bNode", "locy", &[location[1]])?;
-            e.floats(node, "width", &[160.0_f32])?;
+            let tree_type = view.string("idname");
+            let width = if tree_type == "ShaderNodeTree" {
+                match idname.as_str() {
+                    "ShaderNodeBsdfHairPrincipled" | "ShaderNodeBsdfMetallic"
+                    | "ShaderNodeBsdfPrincipled" | "ShaderNodeFloatCurve"
+                    | "ShaderNodeRGBCurve" | "ShaderNodeTexEnvironment" | "ShaderNodeTexImage"
+                    | "ShaderNodeValToRGB" | "ShaderNodeVectorCurve"
+                    | "ShaderNodeVolumeCoefficients" | "ShaderNodeVolumePrincipled" => 240.0,
+                    "ShaderNodeTexBrick" => 180.0,
+                    "ShaderNodeBlackbody" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfDiffuse"
+                    | "ShaderNodeBsdfGlass" | "ShaderNodeBsdfHair" | "ShaderNodeBsdfRefraction"
+                    | "ShaderNodeBsdfToon" | "ShaderNodeHueSaturation" | "ShaderNodeLightFalloff"
+                    | "ShaderNodeNormalMap" | "ShaderNodeSubsurfaceScattering"
+                    | "ShaderNodeTangent" | "ShaderNodeTexNoise" | "ShaderNodeTexSky"
+                    | "ShaderNodeTexVoronoi" | "ShaderNodeTexWave" | "ShaderNodeUVMap"
+                    | "ShaderNodeVolumeScatter" | "ShaderNodeWavelength" => 160.0,
+                    _ => 140.0,
+                }
+            } else {
+                160.0
+            };
+            e.floats(node, "width", &[width])?;
             e.floats(node, "height", &[100.0_f32])?;
             e.floats(node, "color", &[0.608_f32, 0.608, 0.608])?;
             if has_seed {
@@ -1147,7 +1168,6 @@ impl NativeEngine {
                     identifier.saturating_add(1).min(i64::from(i32::MAX)),
                 )?;
             }
-            let tree_type = view.string("idname");
             if tree_type == "GeometryNodeTree" && Self::geometry_node_name(&idname).is_some() {
                 if idname.starts_with("GeometryNode") || idname.starts_with("FunctionNode") {
                     geometry::init_node(e, node, &idname)?;

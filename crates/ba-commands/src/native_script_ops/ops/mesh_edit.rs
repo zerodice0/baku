@@ -963,7 +963,6 @@ fn edit_kernel(
             reject(k, "smooth_falloff", json!("SMOOTH"))?;
             op["cuts"] = k.get("number_cuts").cloned().unwrap_or(json!(1));
             op["ring_only"] = json!(boolean(k, "ngon", true)?);
-            op["keep_single_edge_face"] = json!(true);
             name
         }
         "loopcut" | "loopcut_slide" => {
@@ -1157,9 +1156,10 @@ pub(super) fn add_edit_primitive(
     Ok("FINISHED")
 }
 
-pub(super) fn select_primitive(e: &mut NativeEngine, mesh: Handle) -> Rna<()> {
+pub(super) fn select_primitive(e: &mut NativeEngine, mesh: Handle, active_face: Option<usize>) -> Rna<()> {
     let mut state = e.mesh_edit_selection(mesh)?;
     state.flags.iter_mut().for_each(|f| f.fill(1));
+    state.active_face = active_face;
     e.mesh_write_edit_selection(mesh, &state)
 }
 

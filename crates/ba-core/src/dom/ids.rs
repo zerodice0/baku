@@ -676,7 +676,7 @@ fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<St
     None
 }
 
-fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
+fn set_object_defaults(e: &mut Edit<'_>, key: Key, empty: bool) -> Result<()> {
     const IDENT4: [f32; 16] = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
@@ -687,7 +687,9 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     }
     floats_if(e, key, "Object", "dsize", &[0.0, 0.0, 0.0])?;
     floats_if(e, key, "Object", "dscale", &[1.0, 1.0, 1.0])?;
-    floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
+    if empty {
+        floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
+    }
     floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
     e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
@@ -699,7 +701,7 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
     e.floats(key, "empty_drawsize", &[1.0])?;
     floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
-    e.int(key, "empty_drawtype", 1)?;
+    e.int(key, "empty_drawtype", 2)?; // OB_EMPTY_PLAINAXES
     int_if(e, key, "Object", "dt", 5)?;
     int_if(e, key, "Object", "duplicator_visibility_flag", 3)?;
     e.int(key, "trackflag", 1)?;
@@ -728,7 +730,7 @@ fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
 
 fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()> {
     match kind {
-        Kind::Object => set_object_defaults(e, key)?,
+        Kind::Object => set_object_defaults(e, key, true)?,
         Kind::ParticleSettings => super::nested::particles::defaults(e, key)?,
         Kind::Texture => super::nested::particles::texture_defaults(e, key)?,
         Kind::GreasePencil => grease_pencil::defaults(e, key)?,
@@ -1118,7 +1120,7 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
-            set_object_defaults(e, object)?;
+            set_object_defaults(e, object, object_type == 0)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
@@ -1159,7 +1161,7 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
-            set_object_defaults(e, object)?;
+            set_object_defaults(e, object, object_type == 0)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
