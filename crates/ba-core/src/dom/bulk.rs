@@ -12,7 +12,7 @@
 use super::edit::{Edit, Key};
 use super::MeshEditKind;
 use super::{Handle, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Endian, Value, codec::BlockPayload};
+use ba_blend::{Blend, Endian, Value, codec::{BlockPayload, SharedDataRun}};
 use std::collections::HashSet;
 
 mod attributes;
@@ -98,11 +98,8 @@ fn mesh_counts(mesh: Value<'_>) -> Result<MeshCounts> {
 }
 
 fn local_payload<'a>(mesh: Value<'a>, old: u64) -> Result<&'a [u8]> {
-    let file: &'a Blend<'a> = mesh.file();
-    let block = mesh
-        .block(old)
-        .ok_or_else(|| ShimError::removed("missing mesh data block"))?;
-    Ok(file.payload(block))
+    mesh.file().local_payload(mesh.old(), old)
+        .ok_or_else(|| ShimError::removed("missing mesh data block"))
 }
 
 fn draw_i16(endian: Endian, bytes: &[u8], offset: usize) -> i16 {
@@ -1180,7 +1177,7 @@ fn find_layer(
         return Ok(None);
     }
     let block = mesh
-        .block(layers_old)
+        .local_block_meta(layers_old)
         .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
     if block.sdna != 0 {
         for (index, layer) in custom.array("layers").take(count).enumerate() {
@@ -1689,10 +1686,27 @@ type PositionBounds = ([f32; 3], [f32; 3]);
 #[derive(Default)]
 pub(super) struct PositionBoundsCache {
     previous: Option<(BlockPayload, Vec<PositionBounds>)>,
+    last: Option<(u64, u64, PositionBounds)>,
 }
 
 impl PositionBoundsCache {
-    pub(super) fn bounds(&mut self, mesh: Value<'_>) -> Option<PositionBounds> {
+    pub(super) fn bounds(&mut self, mesh: Value<'_>) -> Result<PositionBounds> {
+        let owner = mesh.old();
+        let revision = mesh.file().id_revision(owner);
+        if let Some((cached_owner, cached_revision, bounds)) = self.last
+            && cached_owner == owner && revision == Some(cached_revision)
+        {
+            return Ok(bounds);
+        }
+        let bounds = match self.raw_bounds(mesh) {
+            Some(bounds) => bounds,
+            None => mesh.file().mesh_position_bounds(owner)?,
+        };
+        self.last = revision.map(|revision| (owner, revision, bounds));
+        Ok(bounds)
+    }
+
+    fn raw_bounds(&mut self, mesh: Value<'_>) -> Option<PositionBounds> {
         const GROUP: usize = 12 * 341;
         const EMPTY: PositionBounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         let payload = position_payload(mesh)?;
@@ -1844,25 +1858,36 @@ impl AuthoredMeshColumns {
 
     pub fn uv_names(&self) -> impl Iterator<Item = &str> { self.uvs.iter().map(|(name, _)| name.as_str()) }
 
+    fn word_column(&self, key: &str) -> Option<Option<&BlockPayload>> {
+        let index = match key {
+            "positions" | "restPosition" => 0,
+            "edges" => 1,
+            "offsets" => 2,
+            "corners" => 3,
+            "cornerEdges" => 4,
+            _ => {
+                let name = key.strip_prefix("attribute:")?;
+                return self.uvs.iter().find(|(uv, _)| uv == name).map(|(_, data)| Some(data));
+            }
+        };
+        Some(self.columns[index].as_ref())
+    }
+
+    /// Fill a caller-owned, little-endian buffer without creating a second copy.
+    pub fn copy_words(&self, key: &str, out: &mut [u8]) -> bool {
+        self.word_column(key).is_some_and(|data| match data {
+            Some(data) => data.len() == out.len() && data.read_at(0, out).is_some(),
+            None => out.is_empty(),
+        })
+    }
+
     /// Transfer the requested span as little-endian 32-bit words, without
     /// decoding or flattening other pages.
     pub fn read_words(&self, key: &str, range: Option<(usize, usize)>) -> Option<Vec<u8>> {
-        let index = match key {
-            "normals" => return self.read_normals(range.filter(|&(_, count)| count <= 192)?),
-            "positions" | "restPosition" => Some(0),
-            "edges" => Some(1),
-            "offsets" => Some(2),
-            "corners" => Some(3),
-            "cornerEdges" => Some(4),
-            _ => None,
-        };
-        let data = if let Some(index) = index {
-            let Some(data) = self.columns[index].as_ref() else { return Some(Vec::new()); };
-            data
-        } else {
-            let name = key.strip_prefix("attribute:")?;
-            &self.uvs.iter().find(|(uv, _)| uv == name)?.1
-        };
+        if key == "normals" {
+            return self.read_normals(range.filter(|&(_, count)| count <= 192)?);
+        }
+        let Some(data) = self.word_column(key)? else { return Some(Vec::new()) };
         let count = data.len() / 4;
         let (start, end) = range.map_or((0, count), |(start, len)| {
             (start.min(count), start.saturating_add(len).min(count))
@@ -1878,6 +1903,7 @@ fn mesh_row_kind(name: &str, domain: i64, data_type: i64) -> Option<MeshEditKind
     Some(match (name, domain, data_type) {
         (".edge_verts" | ".corner_vert" | ".corner_edge", _, _) => return None,
         ("position", DOMAIN_POINT, DT_FLOAT3) => MeshEditKind::Positions,
+        ("sharp_face", DOMAIN_FACE, DT_BOOL) => MeshEditKind::Shading,
         (_, DOMAIN_CORNER, DT_FLOAT2) => MeshEditKind::Uv,
         (_, _, DT_FLOAT_COLOR | DT_BYTE_COLOR) => MeshEditKind::Color,
         (_, DOMAIN_POINT, _) => MeshEditKind::Points,
@@ -2426,6 +2452,14 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
     }
 }
 
+fn finite_column<T>(items: &[T], decode: impl Fn(&T) -> f32) -> bool {
+    // Reduce a cache-sized block without a data-dependent branch per value.
+    let (blocks, tail) = items.as_chunks::<256>();
+    blocks.iter().all(|block| {
+        block.iter().fold(true, |finite, value| finite & decode(value).is_finite())
+    }) && tail.iter().all(|value| decode(value).is_finite())
+}
+
 #[derive(Clone, Copy)]
 enum ColumnInput<'a> {
     Floats(&'a [f32]),
@@ -2500,8 +2534,8 @@ impl<'a> ColumnInput<'a> {
             return Err(ShimError::value(format!("expected {expected} {ty}, got {len}")));
         }
         let finite = match self {
-            Self::Floats(values) => values.iter().all(|v| v.is_finite()),
-            Self::LeFloats(bytes) => bytes.as_chunks::<4>().0.iter().all(|v| f32::from_le_bytes(*v).is_finite()),
+            Self::Floats(values) => finite_column(values, |&v| v),
+            Self::LeFloats(bytes) => finite_column(bytes.as_chunks::<4>().0, |&v| f32::from_le_bytes(v)),
             _ => true,
         };
         if !finite {
@@ -2871,7 +2905,11 @@ fn apply_plan(
         Location::Existing { old, offset, stride, attr } => {
             if plan.single && payload.promote {
                 let attr = attr.ok_or_else(|| ShimError::invalid("missing attribute record"))?;
-                return promote_single_attribute(e, mesh_old, &plan, payload, old, attr);
+                promote_single_attribute(e, mesh_old, &plan, payload, old, attr)?;
+                if attr.kind == Some(MeshEditKind::Shading) {
+                    e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+                }
+                return Ok(());
             }
             let key = Key::data(mesh_old, old);
             let items = if plan.single { 1 } else { plan.count };
@@ -2890,7 +2928,9 @@ fn apply_plan(
                     payload.bytes.extend_from_slice(&tail[..pad]);
                 }
                 e.replace_raw_data(key, payload.bytes)?;
-                if !plan.single && let Some(kind) = attr.and_then(|target| target.kind) {
+                if let Some(kind) = attr.and_then(|target| target.kind)
+                    && (!plan.single || kind == MeshEditKind::Shading)
+                {
                     e.note_mesh_row(mesh_old, kind, 0..plan.count);
                 }
             } else {
@@ -2905,7 +2945,13 @@ fn apply_plan(
             }
             Ok(())
         }
-        Location::Create { .. } => create_attribute(e, mesh_old, &plan, payload),
+        Location::Create { ref name, domain, data_type, .. } => {
+            create_attribute(e, mesh_old, &plan, payload)?;
+            if mesh_row_kind(name, domain, data_type) == Some(MeshEditKind::Shading) {
+                e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+            }
+            Ok(())
+        }
     })
 }
 
@@ -3157,26 +3203,81 @@ fn rebuild_weight_rows<'a>(
     let mut dense_vertices = if sparse { Vec::new() } else { vec![0; bytes] };
     let mut row = if sparse { vec![0; layout.vert_size] } else { Vec::new() };
     let mut recent = None;
+    let mut blocks = Vec::new();
+    let first = e.next_address();
     for (i, entries) in rows {
         let encoded = if let [(group, weight)] = entries {
             layout.one(&mut recent, *group, *weight)?
         } else {
             layout.encode(entries)?
         };
-        let data = e.add_shared_data(mesh_old, layout.weight_sdna, entries.len(), encoded)?;
+        let old = first.checked_add(blocks.len() as u64 * 8)
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        blocks.push((entries.len(), encoded));
         let at = i * layout.vert_size;
         if let Some(vertices) = &mut sparse_vertices {
-            layout.write_vertex(&mut row, data.old, entries.len())?;
+            layout.write_vertex(&mut row, old, entries.len())?;
             vertices.write_at(at, &row).unwrap();
         } else {
-            layout.write_vertex(&mut dense_vertices[at..], data.old, entries.len())?;
+            layout.write_vertex(&mut dense_vertices[at..], old, entries.len())?;
         }
     }
+    e.append_data_batch(mesh_old, layout.weight_sdna, blocks.into_iter())?;
     let dvert_old = if nverts == 0 { 0 } else {
         let vertices = sparse_vertices.unwrap_or_else(|| dense_vertices.into());
         e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices)?.old
     };
     set_deform_layer(e, mesh_old, dvert_old, cleanup, layer)
+}
+
+fn create_full_weight_run(
+    e: &mut Edit, mesh_old: u64, nverts: usize, group: u32, weight: f32, cleanup: &[u64], layer: Option<LayerInfo>,
+) -> Result<()> {
+    let layout = DeformLayout::new(e.file)?;
+    let bytes = nverts.checked_mul(layout.vert_size)
+        .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+    let encoded = layout.encode(&[(group, weight)])?;
+    let first = e.append_data_batch(mesh_old, layout.weight_sdna, std::iter::repeat_n((1, encoded), nverts))?;
+    let mut vertices = vec![0; bytes];
+    for (i, row) in vertices.chunks_exact_mut(layout.vert_size).enumerate() {
+        layout.write_vertex(row, first + i as u64 * 8, 1)?;
+    }
+    let dvert = e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices.into())?;
+    set_deform_layer(e, mesh_old, dvert.old, cleanup, layer)
+}
+
+// An owned consecutive run avoids a per-vertex address lookup or allocation.
+// Different groups, sparse rows and imported storage continue to use row edits.
+fn replace_full_weight_run(
+    e: &mut Edit, mesh_old: u64, vertices: &BlockPayload, nverts: usize, group: u32, weight: f32,
+) -> Result<bool> {
+    let layout = DeformLayout::new(e.file)?;
+    let mut record = vec![0; layout.vert_size];
+    let (first, count) = layout.vertex(vertices, 0, &mut record)?;
+    if count != 1 {
+        return Ok(false);
+    }
+    let rows = vertices.chunks_exact(layout.vert_size);
+    if rows.len() != nverts || !rows.enumerate().all(|(i, record)| {
+        draw_i32(layout.endian, record, layout.count) == 1
+            && draw_ptr(layout.endian, layout.pointer, record, layout.dw).ok() ==
+                first.checked_add(i as u64 * 8)
+    }) {
+        return Ok(false);
+    }
+    let mut changed = false;
+    if !e.file.shared_data_run_matches(mesh_old, first, layout.weight_sdna, nverts, layout.weight_size, |bytes| {
+        let (index, old_weight) = layout.weight(bytes);
+        changed |= old_weight.to_bits() != weight.to_bits();
+        index == group
+    }) {
+        return Ok(false);
+    }
+    if changed {
+        let payload = layout.encode(&[(group, weight)])?;
+        e.set_shared_data_run(SharedDataRun { owner: mesh_old, first, sdna: layout.weight_sdna, rows: nverts, payload });
+    }
+    Ok(true)
 }
 
 fn weight_after(mut current: f32, updates: &[(usize, f32)], mode: i32) -> f32 {
@@ -4296,7 +4397,7 @@ impl NativeEngine {
                 index,
                 superseded: refs
                     .into_iter()
-                    .filter(|old| *old != 0 && !kept.contains(old) && mesh.block(*old).is_some())
+                    .filter(|old| *old != 0 && !kept.contains(old) && mesh.has_local_block(*old))
                     .collect(),
             });
             (
@@ -4391,7 +4492,7 @@ impl NativeEngine {
             };
             let superseded: Vec<u64> = refs
                 .into_iter()
-                .filter(|old| *old != 0 && !kept.contains(old) && mesh.block(*old).is_some())
+                .filter(|old| *old != 0 && !kept.contains(old) && mesh.has_local_block(*old))
                 .collect();
             (
                 mesh.old(),
@@ -4970,14 +5071,18 @@ impl NativeEngine {
         let (mesh, object) = self.mesh_and_object(h)?;
         let mesh_old = mesh.old();
         let nverts = mesh_counts(mesh)?.verts;
-        let updates: Vec<(usize, f32)> = if indices.is_empty() {
-            if weights.len() != nverts {
-                return Err(ShimError::value(format!(
-                    "expected {nverts} weights (one per vertex), got {}", weights.len()
-                )));
+        let uniform = mode == 0 && nverts != 0 && indices.len() == nverts
+            && weights.len() == 1 && weights[0] > 0.0
+            && indices.iter().enumerate().all(|(i, &vertex)| i32::try_from(i) == Ok(vertex));
+        let build_updates = || -> Result<Vec<(usize, f32)>> {
+            if indices.is_empty() {
+                if weights.len() != nverts {
+                    return Err(ShimError::value(format!(
+                        "expected {nverts} weights (one per vertex), got {}", weights.len()
+                    )));
+                }
+                return Ok(weights.iter().copied().enumerate().collect());
             }
-            weights.iter().copied().enumerate().collect()
-        } else {
             if weights.is_empty() || (weights.len() != 1 && weights.len() != indices.len()) {
                 return Err(ShimError::value("weights must match indices, or be one scalar weight"));
             }
@@ -4991,8 +5096,9 @@ impl NativeEngine {
             if !updates.is_sorted_by_key(|&(index, _)| index) {
                 updates.sort_by_key(|&(index, _)| index);
             }
-            updates
+            Ok(updates)
         };
+        let updates = (!uniform).then(&build_updates).transpose()?;
         let (names, placement, object_old) = group_names(mesh, object);
         let group_index = names.iter().position(|name| name == group).unwrap_or(names.len());
         let gidx = u32::try_from(group_index).map_err(|_| ShimError::range("too many vertex groups"))?;
@@ -5016,9 +5122,21 @@ impl NativeEngine {
                     }
                 }
             }
+            e.note_mesh_row(mesh_old, MeshEditKind::Weights, 0..nverts);
             if let Some((existing, vertices)) = source {
+                if uniform && replace_full_weight_run(e, mesh_old, &vertices, nverts, gidx, weights[0])? {
+                    return Ok(nverts as i32);
+                }
+                let updates = match updates {
+                    Some(updates) => updates,
+                    None => build_updates()?,
+                };
                 return patch_weight_rows(e, mesh_old, existing, vertices, gidx, &updates, mode);
             }
+            let Some(updates) = updates else {
+                create_full_weight_run(e, mesh_old, nverts, gidx, weights[0], &cleanup, layer)?;
+                return Ok(nverts as i32);
+            };
             let rows: Vec<_> = updates.chunk_by(|a, b| a.0 == b.0).filter_map(|rows| {
                 let value = weight_after(0.0, rows, mode);
                 (value > 0.0).then_some((rows[0].0, (gidx, value)))
@@ -5379,6 +5497,27 @@ mod tests {
             .take(count)
             .map(|attr| attr.string("name").to_string())
             .collect())
+    }
+
+    #[test]
+    fn dense_vertex_group_run_is_independent_of_a_checkpoint() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        let indices = [0, 1, 2];
+        engine.vertex_group_assign(mesh, "Weights", &indices, &[0.25], 0)?;
+        let checkpoint = engine.checkpoint();
+        engine.vertex_group_assign(mesh, "Weights", &indices, &[0.5], 0)?;
+        assert!(engine.authored_changed_since(&checkpoint));
+        engine.vertex_group_assign(mesh, "Weights", &[1], &[0.75], 0)?;
+        let updated = engine.exact_save();
+        for (snapshot, expected) in [(checkpoint.exact_save(), [0.25, 0.25]), (updated, [0.5, 0.75])] {
+            let reopened = NativeEngine::from_bytes(snapshot)?;
+            let mesh = reopened.find(Kind::Mesh, "Tri")?;
+            assert_eq!([
+                reopened.mesh_vertex_group_weight(mesh, 0, 0)?,
+                reopened.mesh_vertex_group_weight(mesh, 0, 1)?,
+            ], expected);
+        }
+        Ok(())
     }
 
     #[test]

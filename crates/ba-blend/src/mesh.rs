@@ -673,8 +673,12 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     Ok(mesh)
 }
 
+fn is_position_attr(attr: &RawAttr<'_>) -> bool {
+    attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3
+}
+
 fn position_attr<'a, 'b>(attrs: &'a [RawAttr<'b>]) -> Option<&'a RawAttr<'b>> {
-    attrs.iter().find(|attr| attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3)
+    attrs.iter().find(|attr| is_position_attr(attr))
 }
 
 fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Vec<[f32; 3]>> {
@@ -1330,7 +1334,7 @@ fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
 fn storage_position(mesh: Value<'_>) -> Result<Option<RawAttr<'_>>> {
     let mut position = None;
     visit_storage_attrs(mesh, |attr| {
-        if position.is_none() && attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3 {
+        if position.is_none() && is_position_attr(&attr) {
             position = Some(attr);
         }
         // Preserve validation of other attribute records without decoding their contents.
@@ -1458,43 +1462,67 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
         return Ok(false);
     }
 
-    let mut found = 0u8;
+    const POSITION: u8 = 1 << 0;
+    const EDGE_VERTS: u8 = 1 << 1;
+    const CORNER_VERT: u8 = 1 << 2;
+    const CORNER_EDGE: u8 = 1 << 3;
+    const SHARP_FACE: u8 = 1 << 4;
+    const SHARP_EDGE: u8 = 1 << 5;
+    const UV: u8 = 1 << 6;
+    const MATERIAL_INDEX: u8 = 1 << 7;
+    let mut found = 0;
+    let mut face_shading = (false, false);
+    let mut sharp_edges = false;
     if !visit_storage_attrs(mesh, |attr| {
         let (flag, rows) = match (attr.name, attr.domain, attr.data_type) {
-            ("position", 0, DT_FLOAT3) => (1, verts),
-            (".edge_verts", 1, DT_INT32_2D) => (2, edges),
-            (".corner_vert", 3, DT_INT32) => (4, corners),
-            (".corner_edge", 3, DT_INT32) => (8, corners),
-            ("sharp_face", 2, DT_BOOL) => (16, faces),
-            ("sharp_edge", 1, DT_BOOL) => (32, edges),
-            (_, 3, DT_FLOAT2) => (64, corners),
-            ("material_index", 2, DT_INT32) => (128, faces),
+            ("position", 0, DT_FLOAT3) => (POSITION, verts),
+            (".edge_verts", 1, DT_INT32_2D) => (EDGE_VERTS, edges),
+            (".corner_vert", 3, DT_INT32) => (CORNER_VERT, corners),
+            (".corner_edge", 3, DT_INT32) => (CORNER_EDGE, corners),
+            ("sharp_face", 2, DT_BOOL) => (SHARP_FACE, faces),
+            ("sharp_edge", 1, DT_BOOL) => (SHARP_EDGE, edges),
+            (_, 3, DT_FLOAT2) => (UV, corners),
+            ("material_index", 2, DT_INT32) => (MATERIAL_INDEX, faces),
             (".select_vert" | ".hide_vert", 0, DT_BOOL) => return attr.len(Some(verts)).is_ok(),
-            (".select_edge" | ".hide_edge", 1, DT_BOOL) => return attr.len(Some(edges)).is_ok(),
-            (".select_poly" | ".hide_poly", 2, DT_BOOL) => return attr.len(Some(faces)).is_ok(),
+            (".select_edge" | ".hide_edge" | ".uv_seam", 1, DT_BOOL) => return attr.len(Some(edges)).is_ok(),
+            (".select_poly" | ".hide_poly" | ".uv_select_face", 2, DT_BOOL) => return attr.len(Some(faces)).is_ok(),
+            (".uv_select_vert" | ".uv_select_edge", 3, DT_BOOL) => return attr.len(Some(corners)).is_ok(),
             _ => return false,
         };
-        if (flag != 64 && found & flag != 0) || attr.len(Some(rows)).is_err() {
+        if (flag != UV && found & flag != 0) || attr.len(Some(rows)).is_err() {
             return false;
         }
         found |= flag;
         let words = || attr.bytes[..attr.count * attr.stride].as_chunks::<4>().0.iter()
             .copied().map(u32::from_le_bytes);
         match flag {
-            1 => words().map(f32::from_bits).all(safe_local_position),
-            2 | 4 | 8 => {
-                let bound = if flag == 8 { edges } else { verts };
+            POSITION => words().map(f32::from_bits).all(safe_local_position),
+            EDGE_VERTS | CORNER_VERT | CORNER_EDGE => {
+                let bound = if flag == CORNER_EDGE { edges } else { verts };
                 words().all(|index| (index as usize) < bound)
             }
-            16 | 32 => attr.bytes[..attr.count].iter().all(|&value| value == 0),
-            64 => words().map(f32::from_bits).all(f32::is_finite),
+            SHARP_FACE => {
+                let data = &attr.bytes[..attr.count];
+                face_shading = (data.contains(&0), data.iter().any(|&value| value != 0));
+                true
+            }
+            SHARP_EDGE => {
+                sharp_edges = attr.bytes[..attr.count].iter().any(|&value| value != 0);
+                true
+            }
+            UV => words().map(f32::from_bits).all(f32::is_finite),
             _ => true,
         }
     })? {
         return Ok(false);
     }
-    if (verts != 0 && found & 1 == 0) || (edges != 0 && found & 2 == 0)
-        || (corners != 0 && found & 12 != 12)
+    let (smooth, flat) = face_shading;
+    if (smooth || found & SHARP_FACE == 0) && (flat || sharp_edges) {
+        return Ok(false);
+    }
+    let corner_flags = CORNER_VERT | CORNER_EDGE;
+    if (verts != 0 && found & POSITION == 0) || (edges != 0 && found & EDGE_VERTS == 0)
+        || (corners != 0 && found & corner_flags != corner_flags)
     {
         return Ok(false);
     }

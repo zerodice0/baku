@@ -15,6 +15,9 @@ fn compile_script_builtins() {
         "src/native_script_ops/bpy.js",
         "src/native_script_ops/bpy",
         "src/native_script_ops/bmesh.js",
+        "src/native_script_ops/shape.js",
+        "../ba-native-script/src/shape/api.js",
+        "../ba-native-script/src/node_api.js",
         "src/handlers/mathutils.js",
         "src/handlers/bpy_extras_object_utils.js",
     ] {
@@ -30,6 +33,8 @@ fn compile_script_builtins() {
         std::fs::write(out.join(format!("{name}.psbc")), compiled.to_bytes())
             .expect("write script boot module");
     }
+    let shape = compile_shape();
+    std::fs::write(out.join("shape.psbc"), shape.to_bytes()).expect("write shape module");
     let modules = builtin_source::compile().expect("compile Baku script builtins");
     for (name, (compiled, has_tla)) in modules {
         use std::io::Write;
@@ -38,4 +43,17 @@ fn compile_script_builtins() {
         file.write_all(&[u8::from(has_tla)]).expect("write builtin await flag");
         file.write_all(&compiled.to_bytes()).expect("write compiled script builtin");
     }
+}
+
+#[cfg(feature = "script")]
+fn compile_shape() -> psychoscript::CompiledModule {
+    const ADAPTER: &str = include_str!("src/native_script_ops/shape.js");
+    const SHAPES: &str = include_str!("../ba-native-script/src/shape/api.js");
+    const SHADERS: &str = include_str!("../ba-native-script/src/node_api.js");
+    let code = format!(
+        "return function(bpy, ba, kernel) {{\n{ADAPTER}\n{SHADERS}\n{SHAPES}\n\
+         __shapeInit(); return {{ api: __shapeApi, finish: __finishDeferredPresentation }};\n}};"
+    );
+    psychoscript::Runtime::make().compile_module(&code, "shape")
+        .unwrap_or_else(|error| panic!("compile shape module: {}", error.message))
 }

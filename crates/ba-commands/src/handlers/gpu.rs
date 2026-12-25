@@ -711,7 +711,7 @@ pub fn acquire() -> Result<(), CommandError> {
 /// The editor can be CPU-only while the script invokes a wgpu solver.
 /// Borrow an existing slot, or release our own before a subsequent render
 /// dispatches to a separate process (which must acquire its own slot).
-pub(super) struct SolverSlot(bool);
+pub(crate) struct SolverSlot(bool);
 
 impl Drop for SolverSlot {
     fn drop(&mut self) {
@@ -721,7 +721,7 @@ impl Drop for SolverSlot {
     }
 }
 
-pub(super) fn solver_slot(config: &BaConfig) -> Result<SolverSlot, CommandError> {
+pub(crate) fn solver_slot(config: &BaConfig) -> Result<SolverSlot, CommandError> {
     if SCOPE.with(|s| {
         s.borrow()
             .as_ref()

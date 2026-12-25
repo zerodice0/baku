@@ -116,21 +116,52 @@ impl Mesh {
                 if domain == Domain::Vert {
                     // Standalone input vertices duplicate and get a connecting
                     // edge; that edge is not part of Blender's output slot.
-                    self.region_faces(op, &sel, None)?;
+                    self.region_faces(op, &sel, None, None)?;
                     result[0].extend(start_vert..self.positions.len());
                     return Ok(vec![("geom", result)]);
                 }
-                let old = self.face_edges();
-                let loose = self.loose();
+                let stock_faces = !inset && domain == Domain::Face;
+                let mut input_edges = FxHashMap::default();
+                let keep_originals = if stock_faces && !flag(op, "use_keep_orig", false) {
+                    // Only explicitly provided edges participate in Blender's
+                    // original-geometry deletion decision, not implied edges.
+                    for i in edges()? {
+                        let [a, b] = self.edges[i];
+                        input_edges.insert(packed_edge(key(a, b)), 0usize);
+                    }
+                    if !input_edges.is_empty() {
+                        for (i, f) in self.faces.iter().enumerate() {
+                            let input = sel.ids.contains(&i);
+                            for (a, b) in f.pairs() {
+                                if let Some(users) = input_edges.get_mut(&packed_edge(key(a.vertex, b.vertex))) {
+                                    *users = if input { users.saturating_add(1) } else { usize::MAX };
+                                }
+                            }
+                        }
+                    }
+                    !input_edges.values().any(|&users| users == usize::MAX)
+                } else {
+                    true
+                };
+                let loose = (inset || (stock_faces && !keep_originals)).then(|| self.loose());
+                let old = if stock_faces { FxHashSet::default() } else { self.face_edges() };
                 let mut tops = Vec::new();
-                self.region_faces(op, &sel, (!inset).then_some(&mut tops))?;
+                self.region_faces(op, &sel, (!inset).then_some(&mut tops), stock_faces.then_some(keep_originals))?;
                 if !inset && flag(op, "use_normal_flip", false) {
-                    self.flip_faces(&(start..self.faces.len()).chain(tops.iter().copied()).collect());
+                    let top_ids: FxHashSet<_> = tops.iter().copied().collect();
+                    self.flip_faces(&(start..self.faces.len()).filter(|i| !top_ids.contains(i)).collect());
+                }
+                if stock_faces && !keep_originals {
+                    self.retain_faces(|i| !sel.ids.contains(&i));
+                    for i in &mut tops { *i -= sel.ids.len(); }
+                    self.edges.retain(|&[a, b]| {
+                        !input_edges.get(&packed_edge(key(a, b))).is_some_and(|&users| (2..usize::MAX).contains(&users))
+                    });
                 }
                 self.rebuild(&old);
                 if inset {
                     result[2].extend(start..self.faces.len());
-                    self.remove_unused(loose);
+                    self.remove_unused(loose.unwrap());
                 } else if domain == Domain::Face {
                     let mut boundary = FxHashSet::default();
                     let mut vertices = BTreeSet::new();
@@ -140,7 +171,7 @@ impl Mesh {
                             boundary.insert(key(a.vertex, b.vertex));
                         }
                     }
-                    let remap = self.compact_vertices(loose);
+                    let remap = loose.and_then(|loose| self.compact_vertices(loose));
                     let vertex = |i| remap.as_ref().map_or(i, |m| m[i]);
                     result[0].extend(vertices.into_iter().map(vertex));
                     let boundary: FxHashSet<_> = boundary.into_iter().map(|[a,b]| key(vertex(a), vertex(b))).collect();

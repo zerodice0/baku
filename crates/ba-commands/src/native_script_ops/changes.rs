@@ -103,8 +103,8 @@ fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bo
     // original streams without hashing more bytes after the first mismatch.
     let (a, b) = if a.len() == b.len() { (&[][..], &[][..]) } else { (a, b) };
     equal_bytes(
-        std::iter::once(a).chain(before.owned_data(old).map(|(_, payload)| payload)),
-        std::iter::once(b).chain(after.owned_data(new).map(|(_, payload)| payload)),
+        std::iter::once(a).chain(before.owned_data_chunks(old)),
+        std::iter::once(b).chain(after.owned_data_chunks(new)),
     )
 }
 
@@ -124,7 +124,7 @@ fn equal_bytes<'a>(
             return left.is_empty() && right.is_empty();
         }
         let n = left.len().min(right.len());
-        if left[..n] != right[..n] {
+        if left.as_ptr() != right.as_ptr() && left[..n] != right[..n] {
             return false;
         }
         left = &left[n..];
@@ -174,7 +174,10 @@ fn section(added: &Changes, removed: &Changes, changed: &Changes) -> Value {
 
 /// The compact `changed` block of a run's result, or None when no data-block differs.
 pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Value> {
-    let touched = after.changed_owners_since(before);
+    // Undo is the reverse of an authored edit sequence. The changed block
+    // identities and their byte equality are symmetric; names and order below
+    // still come from the original before and after documents.
+    let touched = after.changed_owners_since(before).or_else(|| before.changed_owners_since(after));
     let (old, new) = touched.as_ref().and_then(|keys| touched_records(before, after, keys))
         .unwrap_or_else(|| (records(before), records(after)));
     let mut kinds: BTreeMap<&'static str, [Changes; 3]> = BTreeMap::new();

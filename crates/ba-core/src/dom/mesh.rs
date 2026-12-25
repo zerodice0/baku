@@ -14,6 +14,8 @@ use rustc_hash::FxHashMap;
 use serde_json::{Value as Json, json};
 use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
+mod local;
+
 const CD_MDEFORMVERT: i64 = 2;
 const DT_BOOL: i16 = 0;
 const DT_INT16_2D: i16 = 2;
@@ -29,6 +31,13 @@ const DOMAIN_POINT: i8 = 0;
 const DOMAIN_EDGE: i8 = 1;
 const DOMAIN_FACE: i8 = 2;
 const DOMAIN_CORNER: i8 = 3;
+
+pub(super) struct CachedEditCage {
+    mesh: Handle,
+    revision: u64,
+    deadline: std::time::Instant,
+    cage: crate::bmesh::EditCage,
+}
 
 /// Validated polygon geometry used to replace a mesh's topology and layers.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -267,9 +276,16 @@ fn edge_key(a: i32, b: i32) -> (i32, i32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
+#[derive(Clone, Copy)]
+enum EdgeOrder {
+    FaceLoops,
+    PyData { partition_mask: usize },
+}
+
 fn build_geometry<'a>(
     input: &'a MeshGeometry,
     material_slots: i64,
+    edge_order: EdgeOrder,
     evaluated_edges: Option<&'a [i32]>,
 ) -> Result<BuiltGeometry<'a>> {
     let n = input.positions.len();
@@ -291,13 +307,19 @@ fn build_geometry<'a>(
     }
 
     let mut edges: Cow<'_, [[i32; 2]]> = Cow::Borrowed(&input.edges);
-    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(input.edges.len(), Default::default());
+    let pydata = matches!(edge_order, EdgeOrder::PyData { .. });
+    let expected_edges = if pydata {
+        input.edges.len().max(input.corner_verts.len() / 2)
+    } else {
+        input.edges.len()
+    };
+    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(expected_edges, Default::default());
+    let packed_edge = |a: i32, b: i32| u64::from(a.min(b) as u32) << 32 | u64::from(a.max(b) as u32);
     for (index, &[a, b]) in input.edges.iter().enumerate() {
         if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
             return Err(ShimError::value("edge vertex index out of range"));
         }
-        let key = edge_key(a, b);
-        if edge_lookup.insert(key, index as i32).is_some() {
+        if edge_lookup.insert(packed_edge(a, b), index as i32).is_some() {
             return Err(ShimError::value("duplicate edge"));
         }
     }
@@ -356,6 +378,13 @@ fn build_geometry<'a>(
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
+    let partition_mask = match edge_order {
+        EdgeOrder::PyData { partition_mask } => partition_mask,
+        _ => 0,
+    };
+    // A generated loop index can encode its three-bit bucket and its rank in
+    // that bucket. Explicit edges retain their original nonnegative indices.
+    let bucketed = partition_mask != 0 && corner_count <= (1 << 28);
     let evaluated_edges = evaluated_edges.filter(|indices| {
         // The edge domain above is unique. Matching both endpoints is enough
         // to prove this column equals the one the writer would build.
@@ -372,25 +401,76 @@ fn build_geometry<'a>(
     let corner_edges = if let Some(indices) = evaluated_edges {
         Cow::Borrowed(indices)
     } else {
-        let mut indices = Vec::with_capacity(corner_verts.len());
-        for pair in face_offsets.windows(2) {
-            let face = &corner_verts[pair[0] as usize..pair[1] as usize];
-            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
-                let index = match edge_lookup.entry(edge_key(a, b)) {
-                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let index = i32::try_from(edges.len())
-                            .map_err(|_| ShimError::range("too many edges"))?;
-                        if index == i32::MAX {
+        let mut indices = vec![0; corner_count];
+        let mut buckets: [Vec<[i32; 2]>; 8] = Default::default();
+        let mut generated = 0;
+        let mut index_edge = |a: i32, b: i32| {
+            match edge_lookup.entry(packed_edge(a, b)) {
+                std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let edge = if pydata { [a.min(b), a.max(b)] } else { [a, b] };
+                    let index = if bucketed {
+                        if old_edge_count + generated >= i32::MAX as usize {
                             return Err(ShimError::range("too many edges"));
                         }
-                        entry.insert(index);
-                        edges.to_mut().push([a, b]);
+                        let bucket = edge[0] as usize & partition_mask;
+                        let rows = &mut buckets[bucket];
+                        let rank = (rows.len() << 3) | bucket;
+                        rows.push(edge);
+                        generated += 1;
+                        !(rank as i32)
+                    } else {
+                        if edges.len() >= i32::MAX as usize {
+                            return Err(ShimError::range("too many edges"));
+                        }
+                        let index = edges.len() as i32;
+                        edges.to_mut().push(edge);
                         index
-                    }
-                };
-                indices.push(index);
+                    };
+                    entry.insert(index);
+                    Ok(index)
+                }
             }
+        };
+        for pair in face_offsets.windows(2) {
+            let [start, end] = [pair[0] as usize, pair[1] as usize];
+            if pydata {
+                // from_pydata inserts the closing edge first while each loop
+                // still points to the edge connecting it to the next loop.
+                let mut prev = end - 1;
+                for corner in start..end {
+                    indices[prev] = index_edge(corner_verts[prev], corner_verts[corner])?;
+                    prev = corner;
+                }
+            } else {
+                for corner in start..end {
+                    let next = if corner + 1 == end { start } else { corner + 1 };
+                    indices[corner] = index_edge(corner_verts[corner], corner_verts[next])?;
+                }
+            }
+        }
+        if generated != 0 {
+            let mut starts = [0; 8];
+            let ordered = edges.to_mut();
+            ordered.reserve_exact(generated);
+            for (bucket, mut part) in buckets.into_iter().enumerate() {
+                starts[bucket] = ordered.len() as i32;
+                ordered.append(&mut part);
+            }
+            use rayon::prelude::*;
+            let resolve = |edge: &mut i32| {
+                if *edge < 0 {
+                    let key = !*edge;
+                    *edge = starts[key as usize & 7] + (key >> 3);
+                }
+            };
+            if indices.len() > 256 * 1024 {
+                indices.par_iter_mut().with_min_len(128 * 1024).for_each(resolve);
+            } else {
+                indices.iter_mut().for_each(resolve);
+            }
+        } else if !bucketed && partition_mask != 0 && edges.len() > old_edge_count {
+            partition_pydata_edges(&mut edges.to_mut()[old_edge_count..], &mut indices, old_edge_count, partition_mask);
         }
         Cow::Owned(indices)
     };
@@ -416,6 +496,79 @@ fn build_geometry<'a>(
         sharp_face: &input.sharp_face,
         sharp_edge,
     })
+}
+
+fn partition_pydata_edges(edges: &mut [[i32; 2]], loops: &mut [i32], prefix: usize, mask: usize) {
+    use rayon::prelude::*;
+
+    const CHUNK: usize = 128 * 1024;
+    let partition = |e: [i32; 2]| e[0] as usize & mask;
+    let count = |chunk: &[[i32; 2]]| {
+        let mut counts = [0; 8];
+        for &edge in chunk { counts[partition(edge)] += 1; }
+        counts
+    };
+    let mut ordered = vec![[0; 2]; edges.len()];
+    let mut remap = vec![0; edges.len()];
+    if edges.len() <= CHUNK {
+        let counts = count(edges);
+        let mut next = [0; 8];
+        for i in 1..next.len() { next[i] = next[i - 1] + counts[i - 1]; }
+        for (&edge, dst) in edges.iter().zip(&mut remap) {
+            let i = &mut next[partition(edge)];
+            ordered[*i] = edge;
+            *dst = (prefix + *i) as i32;
+            *i += 1;
+        }
+        for edge in loops {
+            if *edge as usize >= prefix { *edge = remap[*edge as usize - prefix]; }
+        }
+    } else {
+        // Prefix sums give each worker a disjoint slice of each bucket.
+        // Keeping chunk order in the prefix scan preserves insertion order.
+        let counts = edges.par_chunks(CHUNK).map(count).collect::<Vec<_>>();
+        let mut totals = [0; 8];
+        for counts in &counts {
+            for (total, n) in totals.iter_mut().zip(counts) { *total += n; }
+        }
+        let mut offset = prefix;
+        let mut remaining = ordered.as_mut_slice();
+        let mut buckets: [(_, _); 8] = std::array::from_fn(|i| {
+            let (bucket, rest) = std::mem::take(&mut remaining).split_at_mut(totals[i]);
+            remaining = rest;
+            let start = offset;
+            offset += totals[i];
+            (bucket, start)
+        });
+        let destinations = counts.into_iter().map(|counts| {
+            std::array::from_fn::<_, 8, _>(|i| {
+                let (bucket, offset) = &mut buckets[i];
+                let (span, rest) = std::mem::take(bucket).split_at_mut(counts[i]);
+                *bucket = rest;
+                let start = *offset;
+                *offset += counts[i];
+                (span, start)
+            })
+        }).collect::<Vec<_>>();
+        edges.par_chunks(CHUNK).zip(remap.par_chunks_mut(CHUNK)).zip(destinations)
+            .for_each(|((edges, remap), mut destinations)| {
+                let mut next = [0; 8];
+                for (&edge, dst) in edges.iter().zip(remap) {
+                    let bucket = partition(edge);
+                    let (span, start) = &mut destinations[bucket];
+                    let i = &mut next[bucket];
+                    span[*i] = edge;
+                    *dst = (*start + *i) as i32;
+                    *i += 1;
+                }
+            });
+        loops.par_chunks_mut(CHUNK).for_each(|chunk| {
+            for edge in chunk {
+                if *edge as usize >= prefix { *edge = remap[*edge as usize - prefix]; }
+            }
+        });
+    }
+    edges.copy_from_slice(&ordered);
 }
 
 struct OldAttr {
@@ -1295,7 +1448,7 @@ impl NativeEngine {
         drop_incompatible: bool,
     ) -> Result<()> {
         let plan =
-            self.build_replace_plan(mesh, geometry, drop_incompatible, Vec::new(), false, GeometrySharing::None)?;
+            self.build_replace_plan(mesh, geometry, drop_incompatible, Vec::new(), false, GeometrySharing::None, EdgeOrder::FaceLoops)?;
         self.apply_plan(plan)
     }
 
@@ -1478,7 +1631,14 @@ impl NativeEngine {
     /// `Mesh.from_pydata`: authors selected vertices, edges and polygons.
     pub fn mesh_replace_from_pydata(&mut self, h: Handle, geometry: &MeshGeometry) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
-        let mut plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false, GeometrySharing::None)?;
+        let partition_mask = if geometry.face_offsets.len() > 1000 {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+            (1 << threads.ilog2()) - 1
+        } else {
+            0
+        };
+        let order = EdgeOrder::PyData { partition_mask };
+        let mut plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false, GeometrySharing::None, order)?;
         for &(field, count) in &plan.counts {
             if count == 0 { continue; }
             let (name, domain) = match field {
@@ -1819,6 +1979,7 @@ impl NativeEngine {
         extra_attrs: Vec<OutAttr>,
         preserve_bmesh_layers: bool,
         sharing: GeometrySharing<'_>,
+        edge_order: EdgeOrder,
     ) -> Result<RewritePlan> {
         let doc = self.document();
         let me = self.value(mesh)?;
@@ -1828,7 +1989,7 @@ impl NativeEngine {
             GeometrySharing::MatchingColumns(indices) => Some(indices),
             _ => None,
         };
-        let built = build_geometry(geometry, material_slots, evaluated_edges)?;
+        let built = build_geometry(geometry, material_slots, edge_order, evaluated_edges)?;
         let matching_columns = evaluated_edges.is_some();
         require_rewritable_mesh(me, built.counts(), preserve_bmesh_layers)?;
         let inspect = inspect_attrs(doc, me, &schema)?;
@@ -2796,31 +2957,48 @@ fn populate_bmesh_attrs(
     })
 }
 
-fn encode_bmesh_extra_attrs(mesh: &crate::bmesh::Mesh, endian: Endian) -> Result<Vec<OutAttr>> {
+fn encode_bmesh_extra_attrs(
+    mesh: &crate::bmesh::Mesh,
+    endian: Endian,
+    selection: Option<&crate::bmesh::EditSelection>,
+) -> Result<Vec<OutAttr>> {
+    use crate::bmesh::attrs::AttrElem;
     let mut out = Vec::new();
     let n_verts = mesh.positions.len();
     let n_edges = mesh.edges.len();
     let n_faces = mesh.faces.len();
-    let n_corners: usize = mesh.faces.iter().map(|f| f.corners.len()).sum();
+    let selected = |out: &mut Vec<OutAttr>, domain: i8, name: &str, count: usize| {
+        let Some(flags) = selection.map(|state| &state.flags[domain as usize]) else { return; };
+        if flags.iter().any(|&x| x != 0) {
+            let mut bytes: Vec<_> = flags.iter().take(count).map(|&x| u8::from(x != 0)).collect();
+            bytes.resize(count, 0);
+            out.push(OutAttr { name: String::from(name), data_type: DT_BOOL, domain, count, bytes: bytes.into(), existing: None });
+        }
+    };
+    let encode_domain = |attr: &crate::bmesh::attrs::DomainAttr, count| {
+        if attr.values.len() == count {
+            return encode_attr_elems(attr.data_type, &attr.values, endian);
+        }
+        let fallback = attr.values.first().copied().map(AttrElem::zero_like).unwrap_or(AttrElem::Float(0.));
+        let mut vals = attr.values.iter().copied().take(count).collect::<Vec<_>>();
+        vals.resize(count, fallback);
+        encode_attr_elems(attr.data_type, &vals, endian)
+    };
 
     for attr in &mesh.attrs.point_attrs {
-        let mut vals = attr.values.clone();
-        let fallback = vals
-            .first()
-            .copied()
-            .map(crate::bmesh::attrs::AttrElem::zero_like)
-            .unwrap_or(crate::bmesh::attrs::AttrElem::Float(0.0));
-        vals.resize(n_verts, fallback);
+        if selection.is_some() && attr.name == ".select_vert" { continue; }
         out.push(OutAttr {
             name: attr.name.clone(),
             data_type: attr.data_type,
             domain: DOMAIN_POINT,
             count: n_verts,
-            bytes: encode_attr_elems(attr.data_type, &vals, endian).into(),
+            bytes: encode_domain(attr, n_verts).into(),
             existing: None,
         });
     }
+    selected(&mut out, DOMAIN_POINT, ".select_vert", n_verts);
     for attr in &mesh.attrs.edge_attrs {
+        if selection.is_some() && attr.name == ".select_edge" { continue; }
         let vals: Vec<_> = mesh
             .edges
             .iter()
@@ -2840,23 +3018,21 @@ fn encode_bmesh_extra_attrs(mesh: &crate::bmesh::Mesh, endian: Endian) -> Result
             existing: None,
         });
     }
+    selected(&mut out, DOMAIN_EDGE, ".select_edge", n_edges);
     for attr in &mesh.attrs.face_attrs {
-        let mut vals = attr.values.clone();
-        let fallback = vals
-            .first()
-            .copied()
-            .map(crate::bmesh::attrs::AttrElem::zero_like)
-            .unwrap_or(crate::bmesh::attrs::AttrElem::Float(0.0));
-        vals.resize(n_faces, fallback);
+        if selection.is_some() && attr.name == ".select_poly" { continue; }
         out.push(OutAttr {
             name: attr.name.clone(),
             data_type: attr.data_type,
             domain: DOMAIN_FACE,
             count: n_faces,
-            bytes: encode_attr_elems(attr.data_type, &vals, endian).into(),
+            bytes: encode_domain(attr, n_faces).into(),
             existing: None,
         });
     }
+    selected(&mut out, DOMAIN_FACE, ".select_poly", n_faces);
+    if mesh.attrs.corner_attrs.is_empty() { return Ok(out); }
+    let n_corners: usize = mesh.faces.iter().map(|f| f.corners.len()).sum();
     for attr in &mesh.attrs.corner_attrs {
         let mut flat = Vec::with_capacity(n_corners);
         for (fi, f) in mesh.faces.iter().enumerate() {
@@ -3093,6 +3269,7 @@ impl NativeEngine {
         attrs.sort_by_key(|attr| attr.domain);
         let plan = self.build_replace_plan(
             target, &geometry, false, attrs, preserve, GeometrySharing::MatchingColumns(corner_edges),
+            EdgeOrder::FaceLoops,
         )?;
         self.apply_plan(plan)?;
         if !weights.is_empty() || has_groups {
@@ -3113,22 +3290,26 @@ impl NativeEngine {
     }
 
     fn bmesh_write_on(&mut self, target: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
-        self.bmesh_write_on_with_uv(target, mesh, false, false)
+        self.bmesh_write_on_with_uv(target, mesh, false, false, None)
     }
 
-    fn bmesh_write_on_with_uv(&mut self, target: Handle, mesh: &crate::bmesh::Mesh, ensure_uv: bool, reuse_vertices_and_edges: bool) -> Result<()> {
+    fn bmesh_write_on_with_uv(
+        &mut self, target: Handle, mesh: &crate::bmesh::Mesh, ensure_uv: bool,
+        reuse_vertices_and_edges: bool, selection: Option<&crate::bmesh::EditSelection>,
+    ) -> Result<()> {
         let mut summary = self.mesh_summary_for(target)?;
         summary.has_uv |= ensure_uv;
         let geometry = bmesh_to_geometry(mesh, &summary)?;
         let endian = self.document().header().endian;
-        let extra_attrs = encode_bmesh_extra_attrs(mesh, endian)?;
-        let preserve = !mesh.attrs.is_empty();
+        let extra_attrs = encode_bmesh_extra_attrs(mesh, endian, selection)?;
+        let preserve = !extra_attrs.is_empty() || !mesh.attrs.vertex_group_names.is_empty()
+            || !mesh.attrs.vertex_weights.is_empty() || !mesh.attrs.shape_keys.is_empty();
         let sharing = if reuse_vertices_and_edges {
             GeometrySharing::UnchangedVerticesAndEdges
         } else {
             GeometrySharing::None
         };
-        let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve, sharing)?;
+        let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve, sharing, EdgeOrder::FaceLoops)?;
         self.apply_plan(plan)?;
         if !mesh.attrs.vertex_weights.is_empty() || !mesh.attrs.vertex_group_names.is_empty() {
             let mut weights = mesh.attrs.vertex_weights.clone();
@@ -3262,9 +3443,120 @@ impl NativeEngine {
         })
     }
 
-    /// Start a local edit buffer when exactly one visible face is selected.
-    pub fn mesh_edit_cage(&self, h: Handle) -> Result<Option<crate::bmesh::EditCage>> {
+    /// Remove a single selected face directly from the authored polygon columns.
+    /// Meshes with additional layers stay on the BMesh path.
+    pub fn mesh_delete_selected_face_flat(&mut self, h: Handle) -> Result<bool> {
         let target = self.mesh_target_write(h)?;
+        let doc = self.document();
+        let me = self.value(target)?;
+        if me.ptr("key") != 0 || me.ptr("dvert") != 0
+            || me.list("vertex_group_names").next().is_some()
+        {
+            return Ok(false);
+        }
+        let schema = require_modern_mesh(doc, me)?;
+        let inspect = inspect_attrs(doc, me, &schema)?;
+        if inspect.attrs.iter().any(|attr| {
+            !attr.is_core() && !matches!(
+                (attr.name.as_str(), attr.domain, attr.data_type),
+                (".select_vert", DOMAIN_POINT, DT_BOOL)
+                    | (".select_edge", DOMAIN_EDGE, DT_BOOL)
+                    | (".select_poly", DOMAIN_FACE, DT_BOOL)
+                    | ("sharp_face", DOMAIN_FACE, DT_BOOL)
+                    | ("material_index", DOMAIN_FACE, DT_INT32)
+            )
+        }) {
+            return Ok(false);
+        }
+        let flags = self.foreach_get_ints(target, "polygons", "select", 1)?;
+        let mut selected = flags.iter().enumerate().filter(|&(_, &flag)| flag != 0);
+        let Some((face, _)) = selected.next() else { return Ok(false); };
+        if selected.next().is_some() { return Ok(false); }
+        let mut mesh = doc.mesh(target.old())?;
+        if mesh.positions.len() > crate::bmesh::LIMIT || mesh.edges.len() > crate::bmesh::LIMIT * 3
+            || mesh.face_count() > crate::bmesh::LIMIT || mesh.face_count() != flags.len()
+            || mesh.edges.iter().any(|[a, b]| a == b)
+        {
+            return Ok(false);
+        }
+        let mut vertices = HashSet::new();
+        for pair in mesh.face_offsets.windows(2) {
+            let row = &mesh.corner_verts[pair[0] as usize..pair[1] as usize];
+            if row.len() < 3 || row.iter().any(|&v| v as usize >= mesh.positions.len()) { return Ok(false); }
+            if row.len() <= 8 {
+                if row.iter().enumerate().any(|(i, v)| row[..i].contains(v)) { return Ok(false); }
+            } else {
+                vertices.clear();
+                if row.iter().any(|&v| !vertices.insert(v)) { return Ok(false); }
+            }
+        }
+        if mesh.material_indices.iter().any(|&i| i < 0) { return Ok(false); }
+        let [start, end] = [mesh.face_offsets[face], mesh.face_offsets[face + 1]];
+        let mut active = self.mesh_active_face(target)?;
+        if active == Some(face) {
+            let mut previous = Vec::new();
+            let mut next = Vec::new();
+            let signature = |row: &[i32], sig: &mut Vec<[u32; 3]>| {
+                sig.clear();
+                for &v in row {
+                    let Some(p) = mesh.positions.get(v as usize) else { return false; };
+                    sig.push(p.map(f32::to_bits));
+                }
+                sig.sort_unstable();
+                true
+            };
+            if !signature(&mesh.corner_verts[start as usize..end as usize], &mut previous) {
+                return Ok(false);
+            }
+            active = mesh.face_offsets.windows(2).enumerate().find_map(|(i, pair)| {
+                (i != face && pair[1] - pair[0] == end - start
+                    && signature(&mesh.corner_verts[pair[0] as usize..pair[1] as usize], &mut next)
+                    && next == previous).then_some(i)
+            });
+        }
+        let active_face = active.map(|i| i - usize::from(i > face));
+        mesh.corner_verts.drain(start as usize..end as usize);
+        mesh.face_offsets.remove(face + 1);
+        for offset in &mut mesh.face_offsets[face + 1..] { *offset -= end - start; }
+        if flags.len() == 1 { mesh.face_offsets.clear(); }
+        if inspect.attrs.iter().any(|a| a.name == "material_index") {
+            mesh.material_indices.remove(face);
+        } else {
+            mesh.material_indices.clear();
+        }
+        if inspect.attrs.iter().any(|a| a.name == "sharp_face") {
+            mesh.sharp_face.remove(face);
+        } else {
+            mesh.sharp_face.clear();
+        }
+        let input = MeshGeometry {
+            positions: mesh.positions,
+            edges: mesh.edges,
+            face_offsets: mesh.face_offsets,
+            corner_verts: mesh.corner_verts,
+            material_indices: mesh.material_indices,
+            sharp_face: mesh.sharp_face,
+            ..Default::default()
+        };
+        let plan = self.build_replace_plan(
+            target, &input, false, Vec::new(), false, GeometrySharing::UnchangedVerticesAndEdges, EdgeOrder::FaceLoops,
+        )?;
+        self.transaction(|e| {
+            e.apply_plan(plan)?;
+            if active_face.is_some() {
+                e.mesh_write_history(target, &crate::bmesh::EditSelection { active_face, ..Default::default() })?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Start or resume a local edit buffer for the current authored revision.
+    pub fn mesh_edit_cage(&mut self, h: Handle) -> Result<Option<crate::bmesh::EditCage>> {
+        let target = self.mesh_target_write(h)?;
+        self.expire_edit_cage(std::time::Instant::now());
+        if let Some(cached) = self.edit_cage_cache.take().filter(|cache| cache.mesh == target) {
+            return Ok(Some(cached.cage));
+        }
         let selection = self.mesh_edit_selection(target)?;
         if selection.domain_ids(2).take(2).count() != 1 {
             return Ok(None);
@@ -3273,28 +3565,53 @@ impl NativeEngine {
         Ok(crate::bmesh::EditCage::new(mesh, selection))
     }
 
-    pub fn mesh_commit_edit_cage(&mut self, h: Handle, cage: crate::bmesh::EditCage) -> Result<()> {
-        if let Some((mesh, state, reuse_vertices_and_edges)) = cage.finish() {
-            self.mesh_write_edit_geometry_inner(h, mesh, &state, false, reuse_vertices_and_edges)?;
+    pub fn mesh_commit_edit_cage(&mut self, h: Handle, mut cage: crate::bmesh::EditCage) -> Result<()> {
+        let target = self.mesh_target_write(h)?;
+        if let Some((state, reuse_vertices_and_edges)) = cage.finish() {
+            self.transaction(|e| {
+                e.bmesh_write_on_with_uv(target, cage.mesh(), false, reuse_vertices_and_edges, Some(&state))?;
+                e.mesh_write_history(target, &state)
+            })?;
+        }
+        // Shape keys are written as absolute positions and read back as
+        // relative deltas. Re-read those instead of reusing unrounded deltas.
+        if cage.mesh().attrs.shape_keys.is_empty() {
+            let source = self.document().shared_owned_data(target.old()).map(|(_, b)| b.len()).sum::<usize>();
+            if cage.resident_bytes() <= source.saturating_mul(6).min(512 << 20) {
+                self.edit_cage_cache = Some(CachedEditCage {
+                    mesh: target,
+                    revision: self.doc_generation(),
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    cage,
+                });
+            }
         }
         Ok(())
+    }
+
+    /// The daemon wakes at the deadline even when no more commands arrive.
+    pub fn edit_cage_deadline(&self) -> Option<std::time::Instant> {
+        self.edit_cage_cache.as_ref().map(|cache| cache.deadline)
+    }
+
+    /// Return whether an idle or superseded edit buffer was released.
+    pub fn expire_edit_cage(&mut self, now: std::time::Instant) -> bool {
+        let revision = self.doc_generation();
+        if self.edit_cage_cache.as_ref().is_some_and(|c| c.revision != revision || now >= c.deadline) {
+            self.edit_cage_cache = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn mesh_write_edit_geometry(
         &mut self, h: Handle, output: crate::bmesh::Mesh,
         state: &crate::bmesh::EditSelection, ensure_uv: bool,
     ) -> Result<()> {
-        self.mesh_write_edit_geometry_inner(h, output, state, ensure_uv, false)
-    }
-
-    fn mesh_write_edit_geometry_inner(
-        &mut self, h: Handle, mut output: crate::bmesh::Mesh,
-        state: &crate::bmesh::EditSelection, ensure_uv: bool, reuse_vertices_and_edges: bool,
-    ) -> Result<()> {
         let target = self.mesh_target_write(h)?;
-        state.attach(&mut output);
         self.transaction(|e| {
-            e.bmesh_write_on_with_uv(target, &output, ensure_uv, reuse_vertices_and_edges)?;
+            e.bmesh_write_on_with_uv(target, &output, ensure_uv, false, Some(state))?;
             e.mesh_write_history(target, state)
         })
     }
@@ -3429,6 +3746,42 @@ mod tests {
     };
     use serde_json::json;
 
+    #[test]
+    fn parallel_pydata_partitions_preserve_edge_order_and_loop_ids() {
+        let input: Vec<_> = (0..132_001).map(|i| [((i * 29) ^ (i >> 3)) & 15, i + 16]).collect();
+        let prefix = 2;
+        let mut edges = input.clone();
+        let mut loops: Vec<_> = (0..input.len() + prefix).rev().map(|i| i as i32).collect();
+        partition_pydata_edges(&mut edges, &mut loops, prefix, 7);
+
+        for (i, &edge) in input.iter().rev().enumerate() {
+            assert_eq!(edge, edges[loops[i] as usize - prefix]);
+        }
+        assert_eq!(&loops[input.len()..], &[1, 0]);
+        for group in edges.chunk_by(|a, b| a[0] & 7 == b[0] & 7) {
+            assert!(group.windows(2).all(|p| p[0][1] < p[1][1]));
+        }
+        assert!(edges.windows(2).all(|p| (p[0][0] & 7) <= (p[1][0] & 7)));
+    }
+
+    #[test]
+    fn pydata_edges_preserve_explicit_prefix_and_partition_loop_indices() -> Result<()> {
+        let input = MeshGeometry {
+            positions: vec![[0.; 3]; 6],
+            edges: vec![[4, 1]],
+            face_offsets: vec![0, 4, 8],
+            corner_verts: vec![0, 1, 4, 3, 1, 2, 5, 4],
+            ..MeshGeometry::default()
+        };
+        let built = build_geometry(&input, 0, EdgeOrder::PyData { partition_mask: 0 }, None)?;
+        assert_eq!(built.edges.as_ref(), &[[4, 1], [0, 3], [0, 1], [3, 4], [1, 2], [2, 5], [4, 5]]);
+        assert_eq!(built.corner_edges.as_ref(), &[2, 0, 3, 1, 4, 5, 6, 0]);
+        let built = build_geometry(&input, 0, EdgeOrder::PyData { partition_mask: 1 }, None)?;
+        assert_eq!(built.edges.as_ref(), &[[4, 1], [0, 3], [0, 1], [2, 5], [4, 5], [3, 4], [1, 2]]);
+        assert_eq!(built.corner_edges.as_ref(), &[2, 0, 5, 1, 6, 3, 4, 0]);
+        Ok(())
+    }
+
     fn triangle_upload(engine: &mut NativeEngine) -> Result<Handle> {
         engine.mesh_upload(
             "Tri",
@@ -3438,6 +3791,128 @@ mod tests {
             false,
         )?;
         engine.find(Kind::Object, "Tri")
+    }
+
+    #[test]
+    fn flat_face_region_keeps_cage_loop_order_and_selection() -> Result<()> {
+        for adjacent in [false, true] {
+            let mut engine = NativeEngine::new()?;
+            let object = triangle_upload(&mut engine)?;
+            engine.set_i32(object, "mode", 1)?;
+            engine.mesh_set_select_mode(4)?;
+            let geometry = MeshGeometry {
+                positions: vec![[0.,0.,0.],[1.,0.,0.],[2.,0.,0.],[0.,1.,0.],[1.,1.,0.],[2.,1.,0.]],
+                face_offsets: if adjacent { vec![0,4,8] } else { vec![0,4] },
+                corner_verts: if adjacent { vec![0,1,4,3,1,2,5,4] } else { vec![0,1,4,3] },
+                sharp_face: if adjacent { vec![true,false] } else { vec![true] },
+                ..Default::default()
+            };
+            engine.mesh_replace(object, &geometry)?;
+            let original = engine.bmesh_read(object)?;
+            let mut state = engine.mesh_edit_selection(object)?;
+            for flags in &mut state.flags { flags.fill(0); }
+            state.select_element(&original, 2, 0, true)?;
+            engine.mesh_write_edit_selection(object, &state)?;
+            let checkpoint = engine.checkpoint();
+            for op in [
+                json!({"op":"extrude", "offset":[0,0,0.25]}),
+                json!({"op":"extrude", "offset":[0,0,0], "individual":true}),
+                json!({"op":"inset", "thickness":0.125}),
+                json!({"op":"inset", "thickness":0}),
+            ] {
+                assert_eq!(engine.mesh_edit_face_region_flat(object, |_, face| {
+                    assert_eq!(face, 0);
+                    Ok(Some(op.clone()))
+                })?, Some(true));
+                let fast = engine.mesh_read(object)?;
+                let fast_state = engine.mesh_edit_selection(object)?;
+                engine.restore(&checkpoint)?;
+
+                let mut cage = engine.mesh_edit_cage(object)?.unwrap();
+                assert!(cage.apply(&op).unwrap());
+                engine.mesh_commit_edit_cage(object, cage)?;
+                let regular = engine.mesh_read(object)?;
+                assert_eq!(fast.positions, regular.positions, "{op}");
+                assert_eq!(fast.edges, regular.edges, "{op}");
+                assert_eq!(fast.corner_verts, regular.corner_verts, "{op}");
+                assert_eq!(fast.corner_edges, regular.corner_edges, "{op}");
+                assert_eq!(fast.face_offsets, regular.face_offsets, "{op}");
+                assert_eq!(fast.sharp_face, regular.sharp_face, "{op}");
+                assert_eq!(fast_state, engine.mesh_edit_selection(object)?, "{op}");
+                engine.restore(&checkpoint)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flat_face_deletion_matches_cage_and_keeps_duplicated_active_face() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = triangle_upload(&mut engine)?;
+        engine.set_i32(object, "mode", 1)?;
+        engine.mesh_set_select_mode(4)?;
+        engine.mesh_replace(object, &MeshGeometry {
+            positions: vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],
+            face_offsets: vec![0,3,6],
+            corner_verts: vec![0,1,2,3,4,5],
+            sharp_face: vec![false,true],
+            ..Default::default()
+        })?;
+        let original = engine.bmesh_read(object)?;
+        let mut selection = engine.mesh_edit_selection(object)?;
+        selection.select_element(&original, 2, 0, true)?;
+        engine.mesh_write_edit_selection(object, &selection)?;
+        let checkpoint = engine.checkpoint();
+
+        assert!(engine.mesh_delete_selected_face_flat(object)?);
+        let geometry = engine.bmesh_read(object)?;
+        let state = engine.mesh_edit_selection(object)?;
+        assert_eq!(state.active_face, Some(0));
+        assert_eq!(geometry.faces.len(), 1);
+        assert!(!geometry.faces[0].smooth);
+        engine.restore(&checkpoint)?;
+
+        let mut cage = engine.mesh_edit_cage(object)?.unwrap();
+        assert!(cage.apply(&json!({"op":"delete", "type":"ONLY_FACE"})).unwrap());
+        engine.mesh_commit_edit_cage(object, cage)?;
+        assert_eq!(engine.bmesh_read(object)?, geometry);
+        assert_eq!(engine.mesh_edit_selection(object)?, state);
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_edit_cage_expires_without_losing_edits_and_rejects_rolled_back_geometry() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = triangle_upload(&mut engine)?;
+        engine.set_i32(object, "mode", 1)?;
+        engine.mesh_set_select_mode(4)?;
+        let original = engine.bmesh_read(object)?;
+        let mut selection = engine.mesh_edit_selection(object)?;
+        selection.select_element(&original, 2, 0, true)?;
+        engine.mesh_write_edit_selection(object, &selection)?;
+        let before = engine.checkpoint();
+        let extrude = json!({"op":"extrude", "offset":[0,0,0.25]});
+
+        let mut cage = engine.mesh_edit_cage(object)?.unwrap();
+        assert!(cage.apply(&extrude).unwrap());
+        engine.mesh_commit_edit_cage(object, cage)?;
+        let committed = engine.bmesh_read(object)?;
+        let mut resumed = engine.mesh_edit_cage(object)?.unwrap();
+        assert!(resumed.apply(&extrude).unwrap());
+        engine.mesh_commit_edit_cage(object, resumed)?;
+        let deadline = engine.edit_cage_deadline().expect("cage fits source block budget");
+        assert!(engine.expire_edit_cage(deadline));
+        assert_eq!(engine.bmesh_read(object)?.positions.len(), committed.positions.len() + 3);
+
+        let mut rebuilt = engine.mesh_edit_cage(object)?.unwrap();
+        assert!(rebuilt.apply(&extrude).unwrap());
+        engine.mesh_commit_edit_cage(object, rebuilt)?;
+        assert!(engine.edit_cage_deadline().is_some());
+        engine.restore(&before)?;
+        assert!(engine.edit_cage_deadline().is_none());
+        let restored = engine.mesh_edit_cage(object)?.unwrap();
+        assert_eq!(restored.mesh(), &original);
+        Ok(())
     }
 
     #[test]

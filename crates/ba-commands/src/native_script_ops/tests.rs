@@ -2641,6 +2641,223 @@ fn records_describe_themselves() {
 }
 
 #[test]
+fn native_stage_namespace_names_are_present_or_guarded_on_the_daemon() {
+    let names: Value = serde_json::from_str(ba_native_script::API_NAMES).unwrap();
+    let check = r#"
+        import { __table_has } from "bpy";
+        const own = (obj, key) => Object.hasOwn(obj, key);
+        const missing = [];
+        for (const key of params.globals)
+            if (key !== "shape" && globalThis[key] === undefined) missing.push(key);
+        if (!own(globalThis, "shape")) missing.push("shape");
+        for (const [group, keys] of Object.entries(params.ba)) {
+            if (!own(ba, group)) missing.push(`ba.${group}`);
+            else if (keys) for (const key of keys)
+                if (!own(ba[group], key)) missing.push(`ba.${group}.${key}`);
+        }
+        for (const key of params.shape)
+            if (key === "doc" || key === "sketch"
+                ? !own(ba.shape,key) || typeof ba.shape[key] !== "object"
+                : typeof ba.shape[key] !== "function") missing.push(`ba.shape.${key}`);
+        for (const key of params.doc)
+            if (typeof ba.shape.doc[key] !== "function") missing.push(`ba.shape.doc.${key}`);
+        for (const key of params.bpy) if (!own(bpy,key)) missing.push(`bpy.${key}`);
+        for (const key of params.data) if (D[key] === undefined) missing.push(`bpy.data.${key}`);
+        for (const [group, keys] of Object.entries(params.ops))
+            for (const key of keys) if (!__table_has(`${group}.${key}`)) missing.push(`bpy.ops.${group}.${key}`);
+        return missing;
+    "#;
+    let mut daemon = Bench::new();
+    let out = daemon.request(json!({"code": check, "params": names})).unwrap();
+    assert_eq!(out["result"], json!([]));
+}
+
+#[test]
+fn native_stage_import_and_spatial_queries_agree_with_the_daemon() {
+    let mut daemon = Bench::new();
+    let root = real(daemon.scratch.path());
+    let author = root.join("author");
+    let mut fixture = ba_native_script::open(&author).unwrap();
+    fixture.run("script.run", &json!({"code":"ba.shape.box(2).put('Fixture');"})).unwrap();
+    fixture.save_blend(&root.join("fixture.blend")).unwrap();
+    std::fs::write(root.join("tri.obj"), "o Tri\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let params = json!({"root": root, "code": r#"
+        const b = ba.shape.import('fixture.blend', {prefix:'B_', at:[3,0,0]});
+        const o = ba.shape.doc.import('tri.obj', {prefix:'O_', scale:-2, at:[3,0,1]});
+        return {
+            names:[b.names,o.names],
+            parts:ba.shape.doc.list().filter(p=>p.name.startsWith('B_') || p.name.startsWith('O_')),
+            comparison:ba.shape.compare('B_Fixture','B_Fixture'),
+            clearance:ba.shape.clearance('B_Fixture','O_Tri'),
+            surfaces:ba.shape._surfaces(['O_Tri']),
+        };
+    "#});
+    let mut native = ba_native_script::open(&root.join("reference")).unwrap();
+    let expected = native.run("script.run",&params).unwrap();
+    let actual = daemon.request(params).unwrap();
+    assert_eq!(actual["result"], expected["result"]);
+}
+
+#[test]
+fn native_stage_document_edits_and_keyframes_agree_across_runs() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const s = ba.shape;
+        const part = s.box(2).put('Original');
+        s.inst(part, [[4,0,0]]);
+        s.timeline({fps:24,start:1,end:9});
+        s.key('Original',1,{at:[0,0,0]},{ease:'linear'});
+        s.key('Original',9,{at:[4,0,0]},{ease:'linear'});
+        s.key('Original',1,{scale:1});
+        s.key('Original',9,{scale:3});
+        return s.doc.get('Original').center;
+    "#;
+    let expected = native.run("script.run", &json!({"code":setup})).unwrap();
+    assert_eq!(daemon.result(setup), expected["result"]);
+    let edit = r#"
+        const s = ba.shape;
+        const doc = s.doc;
+        const eased = s._evalFrame(3) && Array.from(D.objects.get('Original').scale);
+        const sampled = s._evalFrame(5);
+        const frame = C.scene.frame_current;
+        const animated = Array.from(D.objects.get('Original').location);
+        doc.clearKeys('Original');
+        const afterClear = s._evalFrame(7);
+        doc.update('Original',{move:[0,1,0]});
+        doc.rename('Original','Renamed');
+        doc.cut('Renamed',s.box(0.5).move(2,1,0));
+        return [eased,sampled,frame,animated,afterClear,doc.get('Renamed').center,doc.get('Inst_0').center];
+    "#;
+    let expected = native.run("script.run", &json!({"code":edit})).unwrap();
+    assert_eq!(daemon.result(edit), expected["result"]);
+}
+
+#[test]
+fn native_stage_studio_finishes_a_deferred_frame_after_await_and_return() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const shape = ba.shape;
+        shape._setRes(400,300);
+        shape.sky({model:'nishita',sunElevation:25});
+        shape.studio('product');
+        const box = shape.box(2).put('Hero');
+        shape.group('Figures', [box]);
+        shape.frame(box, {view:'front', dof:{focus:box, fstop:4}});
+        await Promise.resolve();
+        shape.doc.update('Figures',{move:[0,0,0.25]});
+        return shape.doc.has('Studio Camera');
+    "#;
+    let expected = native.run("script.run", &json!({"code":setup})).unwrap();
+    assert_eq!(expected["result"], false);
+    assert_eq!(daemon.result(setup), expected["result"]);
+    let review = r#"
+        const shape = ba.shape;
+        const camera = D.objects.get('Studio Camera');
+        const approx = xyz => Array.from(xyz,x=>Math.round(x*10000)/10000);
+        return {
+            lights: ['Fill','Key','Rim'].filter(n=>D.objects.get(n)?.type === 'LIGHT'),
+            floor: shape.doc.has('Studio Ground'),
+            world: C.scene.world.name,
+            camera: approx(camera.location),
+            resolution: [C.scene.render.resolution_x,C.scene.render.resolution_y],
+            groups: shape.doc.info().groups,
+        };
+    "#;
+    let expected = native.run("script.run", &json!({"code":review})).unwrap();
+    assert_eq!(daemon.result(review), expected["result"]);
+}
+
+#[test]
+fn native_stage_shape_rig_and_skin_agree_with_the_daemon() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const shape = ba.shape;
+        const rig = shape.rig("Rig",{
+            Root:{head:[0,0,0],tail:[0,0,1]},
+            Tip:{parent:"Root",tail:[1,0,1],roll:20},
+        });
+        const body = shape.box(1).put("Body");
+        const skin = shape.doc.skin(body,rig,"Root");
+        rig.constrain("Root","limit_rotation",{x:[-20,20]});
+        rig.ik("Tip",{target:[0,1,1],pole:[1,0,2],chainLen:2});
+        rig.pose({Root:{rot:[15,0,0]}});
+        rig.key(1,{Tip:{loc:[0,0,0]}},{ease:"linear"});
+        rig.key(3,{Tip:{loc:[1,0,0]}},{ease:"linear"});
+        return {bones:rig.bones.map(b=>b.name), skin};
+    "#;
+    let expected = native.run("script.run",&json!({"code":setup})).unwrap();
+    assert_eq!(daemon.result(setup),expected["result"]);
+    let review = r#"
+        const ob = D.objects.get("Rig");
+        const body = D.objects.get("Body");
+        return {
+            parents:Array.from(ob.data.bones,b=>[b.name,b.parent?.name ?? null]),
+            constraints:Array.from(ob.pose.bones,b=>Array.from(b.constraints,c=>c.type)),
+            skin:body.modifiers.get("Armature").object.name,
+            evaluated:ba.shape._evalFrame(2),
+            shift:Array.from(ob.pose.bones.get("Tip").location),
+        };
+    "#;
+    assert_eq!(daemon.result(review),json!({
+        "parents":[["Root",null],["Tip","Root"]],
+        "constraints":[["LIMIT_ROTATION"],["IK"]],
+        "skin":"Rig","evaluated":true,"shift":[0.5,0,0]
+    }));
+}
+
+#[test]
+fn native_stage_shape_solvers_publish_to_the_same_scene() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const s = ba.shape;
+        s.box(0.5).move(0,0,1).put("Shard");
+        s.plane(0.5,0.5,{segs:3}).move(1,0,1).put("Fabric");
+        s.physics("Shard",{kind:"rigid"});
+        const cloth = s.cloth("Fabric",{frames:1,colliders:[]});
+        const [rigid] = s.solvePhysics({frames:3,floor:false});
+        const fluid = s.fluid({name:"Drop",frames:1,res:16,center:[2,0,0.5],size:0.5});
+        return [cloth.vertices,cloth.triangles,rigid.final,fluid.vertices,fluid.triangles];
+    "#;
+    let expected = native.run("script.run",&json!({"code":setup})).unwrap();
+    assert_eq!(daemon.result(setup),expected["result"]);
+    let review = r#"
+        const s = ba.shape;
+        return ['Shard','Fabric','Drop'].map(name=>{
+            const b = s.doc.get(name).bbox;
+            return [b.min,b.max].map(c=>c.map(x=>Math.round(x*100000)/100000));
+        });
+    "#;
+    let expected = native.run("script.run",&json!({"code":review})).unwrap();
+    assert_eq!(daemon.result(review),expected["result"]);
+}
+
+#[test]
+fn solid_boolean_and_linked_instances_agree_with_the_native_stage() {
+    let code = r#"
+        const tool = ba.shape.box(1).move(1, 0, 0);
+        const solid = ba.shape.box(2).cut(tool);
+        const prototype = solid.put("Part");
+        const copies = ba.shape.inst(prototype, [[0, 0, 0], [3, 0, 0]]);
+        const a = D.objects.get(copies[0].name);
+        const b = D.objects.get(copies[1].name);
+        return {
+            solid: solid.stats(),
+            parts: ba.shape.doc.list("Part"),
+            shared: a.data === b.data,
+            centers: copies.map(copy => copy.center)
+        };
+    "#;
+    let mut daemon = Bench::new();
+    let mut stage = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let native = stage.run("script.run", &json!({"code": code})).unwrap();
+    assert_eq!(daemon.result(code), native["result"]);
+}
+
+#[test]
 fn script_boot_does_not_keep_the_previous_run_s_bindings() {
     let mut first = Bench::new();
     first.result(

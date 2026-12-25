@@ -1414,14 +1414,12 @@ impl NativeEngine {
         let data = ob.follow("data");
         let authored_bounds = || data.filter(|mesh| mesh.ty() == "Mesh").map(|mesh| {
             let mut cache = self.doc.cache.position_bounds.lock().unwrap_or_else(|error| error.into_inner());
-            cache.bounds(mesh).map_or_else(
-                || self.document().mesh_position_bounds(mesh.old()).map_err(Into::into), Ok,
-            )
+            cache.bounds(mesh)
         });
         if evaluated {
             if self.doc.stacks.is_empty() && ob.int("type") == 1 && ob.ptr("modifiers.first") == 0
                 && data.is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0 && mesh.ptr("id.lib") == 0)
-                && (!self.has_deferred_eval() || self.can_defer_mesh_row_evaluation())
+                && (!self.has_deferred_eval() || self.can_defer_graph_render())
                 && let Some(bounds) = authored_bounds()
             {
                 return bounds;
@@ -1764,6 +1762,7 @@ impl NativeEngine {
                 && file.get(src_old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
             {
                 e.note_mesh_copy(new_id.old, src_old);
+                e.note_mesh_row(new_id.old, super::MeshEditKind::UnlinkedCopy, 0..0);
             }
             Ok(new_id)
         })?;

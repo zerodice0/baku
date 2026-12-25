@@ -16,10 +16,10 @@ struct RayBounds {
 }
 
 impl RayBounds {
-    fn of(mesh: &Mesh) -> Option<Self> {
-        let first = point(*mesh.positions.first()?);
-        let bounds = mesh.positions.iter().skip(1).fold(Self { min: first, max: first }, |b, &p| {
-            b.union(Self { min: point(p), max: point(p) })
+    fn of(mut points: impl Iterator<Item = DVec3>) -> Option<Self> {
+        let first = points.next()?;
+        let bounds = points.fold(Self { min: first, max: first }, |b, p| {
+            b.union(Self { min: p, max: p })
         });
         bounds.is_finite().then_some(bounds)
     }
@@ -54,9 +54,15 @@ impl RayBounds {
 
 type MeshRevision = (u64, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BoundsRevision {
+    Authored(MeshRevision),
+    PositionSlab(ba_scene_graph::H),
+}
+
 #[derive(Default)]
 pub(super) struct MeshCache {
-    bounds: HashMap<MeshRevision, Option<RayBounds>>,
+    bounds: HashMap<BoundsRevision, Option<RayBounds>>,
     surfaces: HashMap<MeshRevision, Arc<Surface>>,
     triangles: usize,
 }
@@ -73,10 +79,10 @@ impl MeshCache {
         self.surfaces.insert(key, surface);
     }
 
-    fn bounds(&mut self, key: MeshRevision, mesh: impl FnOnce() -> Option<Mesh>) -> Option<RayBounds> {
+    fn bounds(&mut self, key: BoundsRevision, read: impl FnOnce() -> Option<RayBounds>) -> Option<RayBounds> {
         if let Some(bounds) = self.bounds.get(&key) { return *bounds; }
         if self.bounds.len() >= 16_384 { self.bounds.clear(); }
-        let bounds = RayBounds::of(&mesh()?);
+        let bounds = read();
         self.bounds.insert(key, bounds);
         bounds
     }
@@ -163,64 +169,115 @@ impl NativeEngine {
             .transpose()
     }
 
-    fn ray_index_item(&self, object: Handle, v: Value<'_>, order: usize) -> Result<Option<index::Item>> {
-        let Some(key) = self.ray_cage(v) else { return Ok(None); };
+    fn ray_index_item(
+        &self, doc: &super::Document, cache: &mut MeshCache, object: Handle, v: Value<'_>, order: usize,
+    ) -> Option<index::Item> {
+        let key = self.ray_cage(v)?;
         if v.ptr("parent") != 0 || v.ptr("adt") != 0 || v.ptr("constraints.first") != 0
             || v.ptr("rigidbody_object") != 0 || v.ptr("id.lib") != 0
         {
-            return Ok(None);
+            return None;
         }
-        let bounds = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner())
-            .bounds(key, || self.document().mesh(key.0).ok());
-        let Some(bounds) = bounds else { return Ok(None); };
-        let rows = self.ray_matrix(object)?;
+        let entity = doc.graph.entity(doc.evaluated().object_key(object.old()));
+        let positions = if doc.evaluated.is_none() && doc.stacks.is_empty() {
+            // With no modifier, shape key, sampled document or stack hook,
+            // lowering copies authored positions unchanged into the graph.
+            entity.as_ref().and_then(|e| doc.graph.mesh(e.geometry)).map(|mesh| mesh.positions)
+        } else { None };
+        let bounds = if let Some(positions) = positions {
+            cache.bounds(BoundsRevision::PositionSlab(positions), || {
+                let rows = doc.graph.bytes(positions)?.as_chunks::<12>().0;
+                RayBounds::of(rows.iter().map(|row| {
+                    let (words, _) = row.as_chunks::<4>();
+                    point(std::array::from_fn(|axis| f32::from_le_bytes(words[axis])))
+                }))
+            })
+        } else {
+            cache.bounds(BoundsRevision::Authored(key), || {
+                // A lowered surface already passed topology decoding. Keep
+                // the normal reader for legacy or rejected Blender records.
+                if entity.as_ref().is_some_and(|e| e.geometry != [0; 16])
+                    && let Ok((min, max)) = self.document().mesh_position_bounds(key.0)
+                {
+                    let bounds = RayBounds { min: point(min), max: point(max) };
+                    if bounds.is_finite() {
+                        return Some(bounds);
+                    }
+                }
+                RayBounds::of(self.document().mesh(key.0).ok()?.positions.iter().copied().map(point))
+            })
+        }?;
+        let rows = self.ray_matrix_for(object, entity);
         let bounds = bounds.world(rows);
-        Ok(bounds.is_finite().then_some(index::Item { object, order, rows, bounds }))
+        bounds.is_finite().then_some(index::Item { object, order, rows, bounds })
     }
 
     fn ray_matrix(&self, object: Handle) -> Result<[f32; 16]> {
         let doc = self.doc.evaluation()?;
-        let Some(entity) = doc.graph.entity(doc.evaluated().object_key(object.old())) else {
-            return Ok(glam::Mat4::IDENTITY.to_cols_array());
+        Ok(self.ray_matrix_for(object, doc.graph.entity(doc.evaluated().object_key(object.old()))))
+    }
+
+    fn ray_matrix_for(&self, object: Handle, entity: Option<ba_scene_graph::Entity>) -> [f32; 16] {
+        let Some(entity) = entity else {
+            return glam::Mat4::IDENTITY.to_cols_array();
         };
         if let Some(matrix) = self.world_matrix_with_held_animation(object) {
-            return Ok(matrix.to_cols_array().map(|x| if x.is_finite() { x } else { 0. }));
+            return matrix.to_cols_array().map(|x| if x.is_finite() { x } else { 0. });
         }
         let a = entity.transform;
-        Ok([a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3], a[7], a[11], 1.])
+        [a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3], a[7], a[11], 1.]
     }
 
     fn build_ray_index(&self, layer: Handle) -> Result<index::SceneIndex> {
-        let objects = self.apidata_context_objects(layer, "depsgraph")?;
+        let view = self.value(layer)?;
+        if view.ty() != "ViewLayer" {
+            return Err(ShimError::value("expected a ViewLayer"));
+        }
         let mut roots = HashSet::new();
         let mut has_instances = false;
         let mut items = Vec::new();
         let mut fallback = Vec::new();
-        for (order, object) in objects.into_iter().enumerate() {
-            let v = self.value(object)?;
+        let mut evaluated = None;
+        let mut cache = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner());
+        for (order, base) in view.list("object_bases").enumerate() {
+            if base.int("flag") & (1 << 6) == 0 { continue; }
+            let Some(v) = base.follow("object") else { continue; };
             let flags = if v.field("visibility_flag").is_some() {
                 v.int("visibility_flag")
             } else {
                 v.int("restrictflag")
             };
-            if flags & (1 | (1 << 14) | (1 << 15)) != 0 { continue; }
+            if flags & 1 != 0 { continue; }
+            let object = self.handle(Key::id(v.old()))?;
+            if flags & ((1 << 14) | (1 << 15)) != 0 { continue; }
             roots.insert(object.old());
             has_instances |= v.int("transflag") & (1 << 8) != 0;
             if !matches!(v.int("type"), 1..=5) { continue; }
-            if let Some(item) = self.ray_index_item(object, v, order)? {
+            let doc = match evaluated {
+                Some(doc) => doc,
+                None => *evaluated.insert(self.doc.evaluation()?),
+            };
+            if let Some(item) = self.ray_index_item(doc, &mut cache, object, v, order) {
                 items.push(item);
             } else {
                 fallback.push((order, object));
             }
         }
+        drop(cache);
         let incremental = fallback.is_empty() && !has_instances;
         Ok(index::SceneIndex::new(layer, items, roots, has_instances, fallback, incremental))
     }
 
     fn refit_ray_index(&self, scene: &mut index::SceneIndex, moved: &HashSet<u64>) -> Result<bool> {
+        let mut evaluated = None;
+        let mut cache = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner());
         for &old in moved {
             let Some(object) = scene.can_refit(old) else { continue; };
-            let Some(item) = self.ray_index_item(object, self.value(object)?, 0)? else {
+            let doc = match evaluated {
+                Some(doc) => doc,
+                None => *evaluated.insert(self.doc.evaluation()?),
+            };
+            let Some(item) = self.ray_index_item(doc, &mut cache, object, self.value(object)?, 0) else {
                 return Ok(false);
             };
             scene.refit(old, item.rows, item.bounds);

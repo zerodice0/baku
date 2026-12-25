@@ -94,12 +94,54 @@ pub struct NameIndex {
     inner: Mutex<NameInner>,
 }
 
-type ByName = CowMap<String, Vector<NameEntry>>;
+type ByName = CowMap<String, NameEntries>;
 
 #[derive(Clone, Copy)]
 struct NameEntry {
     old: u64,
     local: bool,
+}
+
+/// Most names identify one datablock. Only collisions need a shared list.
+#[derive(Clone)]
+enum NameEntries {
+    One(NameEntry),
+    Many(Arc<Vec<NameEntry>>),
+}
+
+impl NameEntries {
+    fn as_slice(&self) -> &[NameEntry] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries,
+        }
+    }
+
+    fn push(&mut self, entry: NameEntry) {
+        match self {
+            Self::One(first) => *self = Self::Many(Arc::new(vec![*first, entry])),
+            Self::Many(entries) => Arc::make_mut(entries).push(entry),
+        }
+    }
+
+    /// Remove an address and report whether the name has no remaining owners.
+    fn remove(&mut self, old: u64) -> bool {
+        match self {
+            Self::One(entry) => entry.old == old,
+            Self::Many(entries) => {
+                let entries = Arc::make_mut(entries);
+                entries.retain(|entry| entry.old != old);
+                match entries.as_slice() {
+                    [] => true,
+                    [entry] => {
+                        *self = Self::One(*entry);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -140,16 +182,20 @@ impl NameIndex {
     }
 
     fn insert_name(names: &mut ByName, identity: &IdName<'_>, old: u64) {
-        names.entry(identity.name.as_ref().to_owned()).or_default().push_back(NameEntry {
-            old, local: identity.local,
-        });
+        fn insert(names: &mut ByName, name: &str, entry: NameEntry) {
+            match names.entry(name.to_owned()) {
+                im::hashmap::Entry::Vacant(slot) => { slot.insert(NameEntries::One(entry)); }
+                im::hashmap::Entry::Occupied(mut slot) => slot.get_mut().push(entry),
+            }
+        }
+        insert(names, identity.name.as_ref(), NameEntry { old, local: identity.local });
         if let Some(label) = identity.placeholder_label.as_deref() {
-            names.entry(label.to_owned()).or_default().push_back(NameEntry { old, local: false });
+            insert(names, label, NameEntry { old, local: false });
         }
     }
 
     fn local_used(names: &ByName, name: &str) -> bool {
-        names.get(name).is_some_and(|entries| entries.iter().any(|entry| entry.local))
+        names.get(name).is_some_and(|entries| entries.as_slice().iter().any(|entry| entry.local))
     }
 
     /// Return whether `name` is currently used by any ID of `code` (O(1) after
@@ -241,11 +287,8 @@ impl NameIndex {
             for name in std::iter::once(identity.name.as_ref())
                 .chain(identity.placeholder_label.as_deref())
             {
-                if let Some(entries) = names.get_mut(name) {
-                    entries.retain(|entry| entry.old != old);
-                    if entries.is_empty() {
-                        names.remove(name);
-                    }
+                if names.get_mut(name).is_some_and(|entries| entries.remove(old)) {
+                    names.remove(name);
                 }
             }
             if identity.local && identity.name.rsplit_once('.').is_some_and(|(_, suffix)| {
@@ -629,6 +672,15 @@ pub struct AddedBlockSpec {
     pub payload: BlockPayload,
 }
 
+/// Equal-sized replacement payloads for an owner's contiguous DATA run.
+pub struct SharedDataRun {
+    pub owner: u64,
+    pub first: u64,
+    pub sdna: usize,
+    pub rows: usize,
+    pub payload: BlockPayload,
+}
+
 /// Incremental structural and payload edit applied to a [`Blend`] in O(|delta|)
 /// time without copying untouched blocks or flattening the `.blend` buffer.
 #[derive(Default)]
@@ -645,6 +697,8 @@ pub struct BlockDelta {
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
     /// Same-length DATA replacements, retaining shared backing or sparse pages.
     pub shared_data: Vec<(u64, u64, BlockPayload)>,
+    /// Dense, address-ordered DATA updates. Every record gets the same payload.
+    pub shared_data_runs: Vec<SharedDataRun>,
     /// Mesh IDs created by copying an existing local, shape-key-free mesh.
     pub mesh_copies: Vec<(u64, u64)>,
     /// Newly authored materials with the canonical default shader tree.
@@ -659,6 +713,7 @@ impl BlockDelta {
             && self.changed_ids.is_empty()
             && self.changed_data.is_empty()
             && self.shared_data.is_empty()
+            && self.shared_data_runs.is_empty()
     }
 }
 
@@ -680,7 +735,8 @@ impl EditHistory {
         const MAX_BLOCKS: usize = 256;
         const MAX_EDITS: usize = 64;
         let count = delta.added.len() + delta.deleted_ids.len() + delta.deleted_data.len()
-            + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len();
+            + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len()
+            + delta.shared_data_runs.iter().map(|run| run.rows).sum::<usize>();
         let parent = std::mem::replace(&mut self.revision, revision);
         if count > MAX_BLOCKS || delta.added.iter().any(|block| {
             block.old == 0 || (block.owner.is_none() && !is_tracked_id(block.code, block.old))
@@ -694,6 +750,9 @@ impl EditHistory {
         blocks.extend(delta.deleted_data.iter().map(|&(id, old)| (id, Some(old), true)));
         blocks.extend(delta.changed_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
         blocks.extend(delta.shared_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
+        blocks.extend(delta.shared_data_runs.iter().flat_map(|run| {
+            (0..run.rows).map(|i| (run.owner, Some(run.first + i as u64 * 8), false))
+        }));
         blocks.extend(delta.added.iter().map(|block| match block.owner {
             Some(owner) => (owner, Some(block.old), true),
             None => (block.old, None, true),
@@ -780,6 +839,9 @@ struct BlockOverlay {
     /// DATA address to arena slot; `SCOPED_DATA` marks a collided address.
     added_data: CowMap<u64, usize>,
     scoped_added_data: CowMap<(u64, u64), usize>,
+    /// Consecutive unique DATA addresses share one index entry per run.
+    added_data_runs: OrdMap<u64, std::ops::Range<usize>>,
+    highest_added_data: u64,
     /// Number of currently live added blocks.
     live_added_count: usize,
     /// True once any block has been added or deleted.
@@ -793,8 +855,19 @@ impl BlockOverlay {
         self.added.get(*self.added_ids.get(&old)?)?.as_ref()
     }
 
+    fn run_data_slot(&self, old: u64) -> Option<usize> {
+        let (&first, run) = self.added_data_runs.range(..=old).next_back()?;
+        let offset = old - first;
+        let index = usize::try_from(offset / 8).ok()?;
+        (offset.is_multiple_of(8) && index < run.len()).then(|| run.start + index)
+    }
+
+    fn data_slot(&self, old: u64) -> Option<usize> {
+        self.added_data.get(&old).copied().or_else(|| self.run_data_slot(old))
+    }
+
     fn data_entry(&self, owner: u64, old: u64) -> Option<&AddedBlock> {
-        let mut slot = *self.added_data.get(&old)?;
+        let mut slot = self.data_slot(old)?;
         if slot == SCOPED_DATA {
             slot = *self.scoped_added_data.get(&(owner, old))?;
         }
@@ -805,7 +878,12 @@ impl BlockOverlay {
     fn insert_data(&mut self, owner: u64, old: u64, slot: usize) {
         // `entry().insert()` walks the persistent map again to return a
         // mutable reference. A plain insert needs only one walk for new addresses.
-        if let Some(previous) = self.added_data.insert(old, slot) {
+        let previous = self.added_data.insert(old, slot).or_else(|| {
+            let previous = self.run_data_slot(old)?;
+            self.added.get(previous)?.as_ref()?;
+            Some(previous)
+        });
+        if let Some(previous) = previous {
             if previous != SCOPED_DATA {
                 let previous_owner = self.added[previous].as_ref().unwrap().owner_old;
                 self.scoped_added_data.insert((previous_owner, old), previous);
@@ -1076,10 +1154,14 @@ impl<'a> Blend<'a> {
         }
         let deleted_id_set: Option<HashSet<u64>> = (delta.deleted_ids.len() > 8)
             .then(|| delta.deleted_ids.iter().copied().collect());
+        let mut last_owner = None;
         for spec in &delta.added {
             if let Some(owner_old) = spec.owner {
                 if spec.code != *b"DATA" {
                     return Err(Error::Invalid("owned block must have DATA code"));
+                }
+                if last_owner == Some(owner_old) {
+                    continue;
                 }
                 let deleted = match &deleted_id_set {
                     Some(set) => set.contains(&owner_old),
@@ -1089,6 +1171,7 @@ impl<'a> Blend<'a> {
                 {
                     return Err(Error::Invalid("unknown DATA owner"));
                 }
+                last_owner = Some(owner_old);
             }
         }
         let mut resolved_changed_ids = Vec::with_capacity(delta.changed_ids.len());
@@ -1122,6 +1205,14 @@ impl<'a> Blend<'a> {
             }
             shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(block.sdna));
             resolved_shared_data.push(block.start);
+        }
+
+        let mut resolved_runs = Vec::with_capacity(delta.shared_data_runs.len());
+        for run in &delta.shared_data_runs {
+            let start = self.overlay_data_run(run.owner, run.first, run.sdna, run.rows, run.payload.len(), |_| true)
+                .ok_or(Error::Invalid("missing shared DATA run"))?;
+            shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(run.sdna));
+            resolved_runs.push(start);
         }
 
         let identity = |old| id_identity(self, old);
@@ -1187,6 +1278,9 @@ impl<'a> Blend<'a> {
         }
         for (old, _, _) in &delta.shared_data {
             revisions.insert(*old, revision);
+        }
+        for run in &delta.shared_data_runs {
+            revisions.insert(run.owner, revision);
         }
         let mut last_owner = None;
         for spec in &delta.added {
@@ -1277,10 +1371,35 @@ impl<'a> Blend<'a> {
             }
         }
 
+        for (start, run) in resolved_runs.into_iter().zip(delta.shared_data_runs) {
+            let end = start + run.rows;
+            let mut slot = start;
+            let mut focus = ov.added.focus_mut();
+            while slot < end {
+                let (range, entries) = focus.chunk_at(slot);
+                let next = end.min(range.end);
+                for entry in entries[slot - range.start..next - range.start].iter_mut().flatten() {
+                    entry.payload = run.payload.clone();
+                }
+                slot = next;
+            }
+        }
+
         let mut start = ov.added.len();
-        for run in delta.added.chunk_by(|a, b| a.owner.is_some() && a.owner == b.owner) {
+        let mut indexed_runs = Vec::new();
+        for run in delta.added.chunk_by(|a, b| {
+            a.owner.is_some() && a.owner == b.owner && a.old.checked_add(8) == Some(b.old)
+        }) {
             let end = start + run.len();
             if let Some(owner) = run[0].owner {
+                let first = run[0].old;
+                let last = run[run.len() - 1].old;
+                if run.len() >= 64 && first > ov.highest_added_data {
+                    let slots = start..end;
+                    ov.added_data_runs.insert(first, slots.clone());
+                    indexed_runs.push(slots);
+                }
+                ov.highest_added_data = ov.highest_added_data.max(last);
                 if let Some(order) = ov.added_data_order.get_mut(&owner) {
                     order.extend(start..end);
                 } else {
@@ -1289,8 +1408,12 @@ impl<'a> Blend<'a> {
             }
             start = end;
         }
+        let mut indexed_runs = indexed_runs.into_iter().peekable();
         for spec in delta.added {
             let slot = ov.added.len();
+            if indexed_runs.peek().is_some_and(|run| run.end == slot) {
+                indexed_runs.next();
+            }
             let raw_start = OVERLAY_START_BIT | slot;
             let len = spec.payload.len();
             let block = Block {
@@ -1311,7 +1434,7 @@ impl<'a> Blend<'a> {
                 payload: spec.payload,
             }));
             if is_data {
-                if spec.old != 0 {
+                if spec.old != 0 && !indexed_runs.peek().is_some_and(|run| run.contains(&slot)) {
                     ov.insert_data(owner_old, spec.old, slot);
                 }
             } else {
@@ -1730,7 +1853,7 @@ impl<'a> Blend<'a> {
             let mut raw_to_real = HashMap::with_capacity(cap);
             let mut index = HashMap::with_capacity(self.layout.index.len() + ov.added_ids.len());
             let mut unique_data = HashMap::with_capacity(
-                self.layout.unique_data.len() + ov.added_data.len(),
+                self.layout.unique_data.len() + ov.live_added_count,
             );
             let mut owners = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut owner_indices = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
@@ -2034,12 +2157,14 @@ impl<'a> Blend<'a> {
 
     fn unique_data_raw(&self, old: u64) -> Option<&Block> {
         if let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural)
-            && let Some(&slot) = ov.added_data.get(&old)
+            && let Some(slot) = ov.data_slot(old)
         {
-            if slot == SCOPED_DATA || self.base_unique_data_live(old).is_some() {
+            if slot == SCOPED_DATA {
                 return None;
             }
-            return ov.added.get(slot)?.as_ref().map(|a| &a.block);
+            if let Some(Some(added)) = ov.added.get(slot) {
+                return self.base_unique_data_live(old).is_none().then_some(&added.block);
+            }
         }
         self.base_unique_data_live(old)
     }
@@ -2122,6 +2247,43 @@ impl<'a> Blend<'a> {
             .map(BlockMeta::from)
     }
 
+    fn overlay_data_run(
+        &self, owner: u64, first: u64, sdna: usize, rows: usize, len: usize,
+        mut matches: impl FnMut(&[u8]) -> bool,
+    ) -> Option<usize> {
+        let overlay = self.overlay.as_deref()?;
+        let start = overlay.data_entry(owner, first)?.block.start & !OVERLAY_START_BIT;
+        let end = start.checked_add(rows)?;
+        if rows == 0 || end > overlay.added.len() {
+            return None;
+        }
+        let mut focus = overlay.added.focus();
+        let mut slot = start;
+        while slot < end {
+            let (range, entries) = focus.chunk_at(slot);
+            let next = end.min(range.end);
+            for (i, entry) in entries[slot - range.start..next - range.start].iter().enumerate() {
+                let entry = entry.as_ref()?;
+                let old = first.checked_add((slot - start + i) as u64 * 8)?;
+                if entry.owner_old != owner || entry.block.old != old || entry.block.sdna != sdna
+                    || entry.block.len != len || entry.block.code != *b"DATA" || !matches(&entry.payload)
+                {
+                    return None;
+                }
+            }
+            slot = next;
+        }
+        Some(start)
+    }
+
+    /// Test a contiguous editor-owned run in arena order without looking up each address.
+    pub fn shared_data_run_matches(
+        &self, owner: u64, first: u64, sdna: usize, rows: usize, len: usize,
+        matches: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        self.overlay_data_run(owner, first, sdna, rows, len, matches).is_some()
+    }
+
     /// O(1) payload lookup for a DATA block owned by `owner`.
     pub fn local_payload(&self, owner: u64, old: u64) -> Option<&[u8]> {
         Some(self.payload_raw(self.local_data_by_owner_raw(owner, old)?))
@@ -2131,6 +2293,15 @@ impl<'a> Blend<'a> {
     /// file-wide layout. Raw blocks (including address zero) are preserved.
     pub fn owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, &[u8])> {
         self.owned_data_blocks(owner).map(|block| (BlockMeta::from(block), self.payload_raw(block)))
+    }
+
+    /// Visit an owner's DATA bytes without flattening shared or patched blocks.
+    pub fn owned_data_chunks(&self, owner: u64) -> impl Iterator<Item = &[u8]> {
+        self.owned_data_blocks(owner).flat_map(|block| {
+            let shared = self.overlay_payload(block.start);
+            shared.into_iter().flat_map(BlockPayload::chunks)
+                .chain(shared.is_none().then(|| self.payload_raw(block)))
+        })
     }
 
     fn owned_data_blocks(&self, owner: u64) -> impl Iterator<Item = &Block> {
@@ -2178,6 +2349,9 @@ impl<'a> Blend<'a> {
         }
         for (old, _, _) in &delta.shared_data {
             invalidate(*old);
+        }
+        for run in &delta.shared_data_runs {
+            invalidate(run.owner);
         }
         for spec in &delta.added {
             if let Some(owner) = spec.owner {
@@ -2468,7 +2642,7 @@ impl<'a> Blend<'a> {
         let key = code_pair(code)?;
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
         NameIndex::ensure(&mut names, self, key);
-        names.names.get(&key)?.get(name)?.iter().filter_map(|entry| {
+        names.names.get(&key)?.get(name)?.as_slice().iter().filter_map(|entry| {
             let block = self.global_raw(entry.old)?;
             let value = Value::from_raw(self, block, 0)?;
             let placeholder = value.ty() == "ID";
@@ -2584,7 +2758,7 @@ impl<'a> Blend<'a> {
         let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
         NameIndex::ensure(&mut names, self, key);
         if let Some(list) = names.names.get(&key).and_then(|map| map.get(name)) {
-            for entry in list {
+            for entry in list.as_slice() {
                 if let Some(block) = self.global_raw(entry.old)
                     && let Some(value) = Value::from_raw(self, block, 0)
                 {
@@ -3040,6 +3214,39 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert!(!checkpoint.same_bytes(&edited));
     let reopened = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
     assert_eq!(groups(&edited), groups(&reopened));
+}
+
+#[test]
+fn dense_data_addresses_survive_collisions_deletions_and_reload() -> Result<()> {
+    let mut blend = Blend::parse(include_bytes!("../tests/instances.blend"))?;
+    let object = blend.ids("OB").next().unwrap().old();
+    let scene = blend.ids("SC").next().unwrap().old();
+    let first = blend.blocks().iter().map(|block| block.old).max().unwrap() + 8;
+    let data = |owner, old, byte| AddedBlockSpec {
+        owner: Some(owner), code: *b"DATA", old, count: 1, sdna: 0, payload: vec![byte; 4].into(),
+    };
+    blend.apply_delta_in_place(BlockDelta {
+        added: (0..96).map(|i| data(object, first + i * 8, i as u8)).collect(),
+        ..Default::default()
+    })?;
+    let checkpoint = blend.clone_shared();
+    let collision = first + 64 * 8;
+    let deleted = first + 65 * 8;
+    blend.apply_delta_in_place(BlockDelta {
+        added: vec![data(scene, collision, 99)],
+        deleted_data: vec![(object, deleted)],
+        ..Default::default()
+    })?;
+    let reopened = Blend::from_raw(blend.to_bytes(Compression::Raw)?)?;
+    for file in [&blend, &reopened] {
+        assert_eq!(file.local_payload(object, collision), Some(&[64; 4][..]));
+        assert_eq!(file.local_payload(scene, collision), Some(&[99; 4][..]));
+        assert_eq!(file.local_payload(object, deleted), None);
+        assert_eq!(file.local_payload(object, first + 66 * 8), Some(&[66; 4][..]));
+    }
+    assert_eq!(checkpoint.local_payload(object, deleted), Some(&[65; 4][..]));
+    assert_eq!(checkpoint.local_payload(scene, collision), None);
+    Ok(())
 }
 
 #[cfg(test)]

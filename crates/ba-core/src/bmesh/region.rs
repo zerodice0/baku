@@ -31,7 +31,7 @@ fn miter(v: Vec3, even: bool) -> Vec3 {
 }
 impl Mesh {
     pub(super) fn region(&mut self, op: &Value, sel: &Selection) -> Result<()> {
-        self.region_faces(op, sel, None)
+        self.region_faces(op, sel, None, None)
     }
 
     pub(super) fn region_faces(
@@ -39,6 +39,7 @@ impl Mesh {
         op: &Value,
         sel: &Selection,
         mut tops: Option<&mut Vec<usize>>,
+        stock_keep_originals: Option<bool>,
     ) -> Result<()> {
         let delta = vector(op, "offset", Vec3::ZERO)?;
         let scale = number(op, "scale", 1.);
@@ -119,14 +120,16 @@ impl Mesh {
         }
         let individual = flag(op, "individual", false);
         let mut all = FxHashMap::<Edge, usize>::default();
-        for f in &self.faces {
-            for (a, b) in f.pairs() {
-                *all.entry(key(a.vertex, b.vertex)).or_default() += 1;
+        if stock_keep_originals.is_none() {
+            for f in &self.faces {
+                for (a, b) in f.pairs() {
+                    *all.entry(key(a.vertex, b.vertex)).or_default() += 1;
+                }
             }
         }
         if individual {
             for &i in &sel.ids {
-                self.offset_region(op, &[i], |edge| all[&edge], tops.as_deref_mut())?;
+                self.offset_region(op, &[i], |edge| all[&edge], tops.as_deref_mut(), stock_keep_originals)?;
             }
         } else {
             let mut incident = BTreeMap::<Edge, Vec<usize>>::new();
@@ -149,17 +152,18 @@ impl Mesh {
                     }
                     j += 1;
                 }
-                self.offset_region(op, &island, |edge| all[&edge], tops.as_deref_mut())?;
+                self.offset_region(op, &island, |edge| all[&edge], tops.as_deref_mut(), stock_keep_originals)?;
             }
         }
         Ok(())
     }
-    pub(super) fn offset_region(
+    pub(crate) fn offset_region(
         &mut self,
         op: &Value,
         ids: &[usize],
         face_uses: impl Fn(Edge) -> usize,
         mut output_tops: Option<&mut Vec<usize>>,
+        stock_keep_originals: Option<bool>,
     ) -> Result<()> {
         let extrude = op["op"] == "extrude";
         let mut delta = vector(op, "offset", Vec3::ZERO)?;
@@ -195,16 +199,18 @@ impl Mesh {
                 border.push((i, j, a, b));
             }
         }
-        let cap = extrude
+        let cap = stock_keep_originals.unwrap_or_else(|| extrude
             && (flag(op, "use_keep_orig", false) || (!flag(op, "no_base", false)
                 && !flag(op, "individual", false)
-                && border.iter().all(|(_, _, a, b)| face_uses(key(a.vertex, b.vertex)) == 1)));
+                && border.iter().all(|(_, _, a, b)| face_uses(key(a.vertex, b.vertex)) == 1))));
         let center =
             normals.keys().map(|&v| self.positions[v]).sum::<Vec3>() / normals.len() as f32;
         let mut copy = BTreeMap::new();
         for (v, n) in normals {
             let p = self.positions[v];
-            let q = if extrude {
+            let q = if stock_keep_originals.is_some() {
+                p
+            } else if extrude {
                 center + (p - center) * number(op, "scale", 1.) + delta
             } else {
                 let dir = miter(
@@ -222,7 +228,7 @@ impl Mesh {
                 p + dir * (number(op, "thickness", 0.05) * relative)
                     + n.normalize_or_zero() * number(op, "depth", 0.)
             };
-            let next = if cap || inward.contains_key(&v) {
+            let next = if stock_keep_originals.is_some() || cap || inward.contains_key(&v) {
                 self.add_copy(v, q)
             } else {
                 self.positions[v] = q;
@@ -253,12 +259,12 @@ impl Mesh {
         let select = self.attrs.face_attrs.iter().position(|a| a.name==".select_poly");
         for &i in ids {
             let orig_ca = &orig_corners_ca[&i];
-            let target = if cap {
+            let target = if cap || stock_keep_originals.is_some() {
                 let f_attr = self.attrs.capture_face(i);
                 let target = self.faces.len();
                 self.faces.push(self.faces[i].clone());
                 self.attrs.push_face(&f_attr,orig_ca);
-                if !flag(op, "skip_input_flip", false) {
+                if cap && !flag(op, "skip_input_flip", false) {
                     self.faces[i].corners[1..].reverse();
                     for attr in &mut self.attrs.corner_attrs { attr.values[i][1..].reverse(); }
                 }

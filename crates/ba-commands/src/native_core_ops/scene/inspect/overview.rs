@@ -252,7 +252,11 @@ pub(super) fn sections(
         .get("frame_end")
         .and_then(Value::as_i64)
         .unwrap_or(250);
-    let mut raw = engine.inspect_overview().map_err(shim)?;
+    let mut raw = if compact {
+        engine.inspect_overview_with_name_limit(crate::compact::COLLECTION_NAMES_PER_TYPE)
+    } else {
+        engine.inspect_overview()
+    }.map_err(shim)?;
     let mut out = Map::new();
     if let Some(map) = raw.as_object_mut() {
         // The walk and the rows list objects in the same order: join by object name.

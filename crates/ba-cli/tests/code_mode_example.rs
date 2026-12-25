@@ -284,8 +284,16 @@ fn key_parser_reads_literals() {
 /// The daemon and the CLI run with a cleared environment, so forward the dynamic library
 /// search path the test was started with.
 #[cfg(unix)]
-fn forward_lib_env(command: &mut Command) {
-    for key in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+fn forward_runtime_env(command: &mut Command) {
+    for key in [
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "BAKU_DAEMON_BIN",
+        "BA_CORE_CYCLES_WORKER",
+        "BA_CYCLES_WORKER",
+        "BA_CCL_WORKER",
+        "OCIO",
+    ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -341,7 +349,7 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
         .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", &runtime);
     // After env_clear: it drops what is set before it.
-    forward_lib_env(&mut command);
+    forward_runtime_env(&mut command);
     let output = command.output().unwrap();
     let mut stop = Command::new(ba);
     stop.args(["daemon", "stop", "--session", &session])
@@ -352,7 +360,7 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
         .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", &runtime);
     // After env_clear: it drops what is set before it.
-    forward_lib_env(&mut stop);
+    forward_runtime_env(&mut stop);
     let _ = stop.output();
     let _ = std::fs::remove_dir_all(&runtime);
     let stdout = String::from_utf8_lossy(&output.stdout);

@@ -635,7 +635,13 @@ function __faceBasis(side) {
 
 // Tracked world-space metadata for parts & groups
 let __shapeRig, __shapeView, __shapeWorldSet, __shapeTargetRes, __shapeCommitted;
-function __shapeReset() { __shapeRig = null; __shapeView = null; __shapeWorldSet = false; }
+function __shapeReset() {
+    __shapeRig = null; __shapeView = null; __shapeWorldSet = false;
+    __rememberShapePresentation();
+}
+function __rememberShapePresentation() {
+    if (typeof __saveShapePresentation === "function") __saveShapePresentation();
+}
 function __shapeInit() {
     __shapeReset();
     __shapeTargetRes = null;
@@ -842,7 +848,7 @@ class __Shape {
         let rec;
         if (existing && replace) {
             rec = existing;
-            rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1];
+            __resetPublishedShape(rec);
             rec.material = material;
             rec.shape = true;
             rec.smooth = this.angle !== null;
@@ -1150,6 +1156,7 @@ function __shapeWorld(opts = {}) {
     w.tree = tree;
     state.scene.world = name;
     changed();
+    __rememberShapePresentation();
 }
 
 function __shapeSky(modelOrOpts = "nishita", opts = {}) {
@@ -1198,6 +1205,7 @@ function __shapeStudio(preset = "product", opts = {}) {
         __shapeRulers(opts.rulers);
     }
     __shapeRig = { preset, opts };
+    __rememberShapePresentation();
 }
 
 function __shapeRulers(enabled = true) {
@@ -1254,6 +1262,7 @@ function __shapeFrame(target = "all", opts = {}) {
         offset = opts.offset.slice();
     }
     __shapeView = { box, deferred: target === "all" || target == null, azimuth, elevation, fov, fill, offset, dof: opts.dof ?? null, exclude: opts.exclude ?? null };
+    __rememberShapePresentation();
 }
 
 function __applyDof(camData, dof, at, defaultDist) {
@@ -1289,6 +1298,7 @@ function __shapeCamera(opts = {}) {
     __applyDof(cData, opts.dof, at, Math.hypot(lp[0] - at[0], lp[1] - at[1], lp[2] - at[2]));
     __shapeView = null;
     changed();
+    __rememberShapePresentation();
     return cam.object;
 }
 
@@ -1412,10 +1422,11 @@ function __shapeFinish() {
         if (!__shapeView.deferred) __shapeView = null;
         changed();
     }
+    __rememberShapePresentation();
 }
 
 // Groups (world-pose-preserving pivot capture + active delta), Instancing, Animation, Physics, Surgical doc.*
-function __ensureGroups() { if (!state.shapeGroups) state.shapeGroups = {}; return state.shapeGroups; }
+function __ensureGroups() { return state.shapeGroups ?? {}; }
 
 function __shapeGroup(name, children, opts = {}) {
     const groups = __ensureGroups();
@@ -1429,13 +1440,15 @@ function __shapeGroup(name, children, opts = {}) {
         : (opts.pivot === "center" || opts.pivot === undefined) ? bb.center
         : __toPt(opts.pivot);
     groups[name] = { name, children: names, pivot, rot: [0, 0, 0], at: [0, 0, 0] };
+    state.shapeGroups = groups;
     changed();
     if (opts.rot || opts.at) __applyGroupDelta(name, opts.at ?? [0, 0, 0], opts.rot ?? [0, 0, 0]);
     return { __shapeGroup: true, name, pivot, children: names, key: (f, pose, ko) => __key(name, f, pose, ko) };
 }
 
 function __applyGroupDelta(name, at, rot) {
-    const g = __ensureGroups()[name];
+    const groups = __ensureGroups();
+    const g = groups[name];
     if (!g) throw __shapeErr("BA202", `group '${name}' not found`);
     const drot = [rot[0] - g.rot[0], rot[1] - g.rot[1], rot[2] - g.rot[2]];
     const dat = [at[0] - g.at[0], at[1] - g.at[1], at[2] - g.at[2]];
@@ -1446,11 +1459,21 @@ function __applyGroupDelta(name, at, rot) {
         if (dat[0] || dat[1] || dat[2]) next = next.move(dat[0], dat[1], dat[2]);
         const r = findObject(cn);
         __call("shape", { kind: "commit", id: next.id, name: cn, replace: true });
-        if (r) { r.location = [0, 0, 0]; r.rotation = [0, 0, 0]; delete r.rotation_euler; r.scale = [1, 1, 1]; }
+        if (r) __resetPublishedShape(r);
     }
     g.rot = rot.slice();
     g.at = at.slice();
+    state.shapeGroups = groups;
     changed();
+}
+
+function __resetPublishedShape(rec) {
+    // Live publication has already set matrix_world, including parent space.
+    if (typeof __liveShapeDocument !== "undefined") return;
+    rec.location = [0, 0, 0];
+    rec.rotation = [0, 0, 0];
+    delete rec.rotation_euler;
+    rec.scale = [1, 1, 1];
 }
 
 function __shapeInst(shapeOrName, transforms, opts = {}) {
@@ -1544,12 +1567,18 @@ function __key(target, frame, pose = {}, opts = {}) {
     const tName = target === "camera" ? (state.scene.camera || "Studio Camera") : (typeof target === "string" ? target : target.name);
     const groups = __ensureGroups();
     const interp = opts.ease === "linear" ? "LINEAR" : opts.ease === "step" ? "CONSTANT" : "BEZIER";
+    const keys = typeof __writeShapeKeys === "function" ? [] : null;
     const setCurve = (owner, path, idx, val) => {
+        if (keys) { keys.push([owner, path, idx, val]); return; }
         let c = state.curves.find(x => x.owner === owner && x.path === path && x.index === idx);
         if (!c) { c = { owner, kind: "OBJECT", path, index: idx, keys: [] }; state.curves.push(c); }
         c.keys = c.keys.filter(k => k.frame !== frame);
         c.keys.push({ frame, value: val, interpolation: interp });
         c.keys.sort((a, b) => a.frame - b.frame);
+    };
+    const finish = () => {
+        if (keys?.length) __writeShapeKeys(keys, frame, interp);
+        changed();
     };
     if (groups[tName]) {
         const g = groups[tName];
@@ -1566,7 +1595,7 @@ function __key(target, frame, pose = {}, opts = {}) {
         } else if (pose.at) {
             for (const cn of g.children) for (let i = 0; i < 3; i++) setCurve(cn, "location", i, pose.at[i] - g.at[i]);
         }
-        changed();
+        finish();
         return;
     }
     if (target && target.__shapeRig || (state.armatures && state.armatures.some(a => a.name === tName))) {
@@ -1581,7 +1610,7 @@ function __key(target, frame, pose = {}, opts = {}) {
             if (bp.scale) { const s = Array.isArray(bp.scale) ? bp.scale : [bp.scale, bp.scale, bp.scale]; for (let i = 0; i < 3; i++) setCurve(tName, `pose.bones[${q}].scale`, i, s[i]); }
         }
         if (state.scene.frame_end < frame) state.scene.frame_end = frame;
-        changed();
+        finish();
         return;
     }
     const obj = findObject(tName);
@@ -1589,12 +1618,13 @@ function __key(target, frame, pose = {}, opts = {}) {
     if (pose.at) { const p = __toPt(pose.at); for (let i = 0; i < 3; i++) setCurve(tName, "location", i, p[i]); }
     if (pose.rot) { const r = pose.rot.map(v => v * Math.PI / 180); for (let i = 0; i < 3; i++) setCurve(tName, "rotation_euler", i, r[i]); }
     if (pose.scale) { const s = Array.isArray(pose.scale) ? pose.scale : [pose.scale, pose.scale, pose.scale]; for (let i = 0; i < 3; i++) setCurve(tName, "scale", i, s[i]); }
-    changed();
+    finish();
 }
 
 function __turntable(frames = 24, opts = {}) {
     __shapeFinish();
     __shapeView = null;
+    __rememberShapePresentation();
     for (const item of state.objects.filter(o => o.isRuler)) remove(item);
     __flush();
     const fps = opts.fps ?? 24, azimuth = opts.azimuth ?? 32, elevation = opts.elevation ?? 18;
@@ -1623,7 +1653,7 @@ function __cloth(target, opts = {}) {
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
     const res = __call("shape", { kind: "cloth", opts: o });
     const rec = findObject(name);
-    if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; rec.smooth = true; rec.isCloth = true; changed(); }
+    if (rec) { __resetPublishedShape(rec); rec.smooth = true; rec.isCloth = true; changed(); }
     return res;
 }
 
@@ -1652,7 +1682,7 @@ function __rigid(bodies, opts = {}) {
     if (opts.apply !== false) {
         for (const b of list) {
             const rec = findObject(b.name);
-            if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; }
+            if (rec) __resetPublishedShape(rec);
         }
         changed();
     }
@@ -1666,20 +1696,21 @@ function __physics(target, opts = {}) {
     const name = typeof target === "string" ? target : target.name;
     const r = findObject(name);
     if (!r) throw __shapeUnknown("BA202", "part", name, state.objects.map(o => o.name));
-    if (!state.shapePhysics) state.shapePhysics = {};
-    state.shapePhysics[name] = { ...opts, target: name, solved: false };
+    const plan = state.shapePhysics ?? {};
+    const entry = { ...opts, target: name, solved: false };
+    plan[name] = entry;
+    if (kind === "cloth" && opts.solve !== false && opts.frames) entry.solved = true;
+    state.shapePhysics = plan;
     changed();
-    if (kind === "cloth" && opts.solve !== false && opts.frames) {
-        state.shapePhysics[name].solved = true;
-        return __cloth(name, opts);
-    }
+    if (entry.solved) return __cloth(name, opts);
 }
 
 function __solvePhysics(opts = {}) {
-    const entries = Object.values(state.shapePhysics ?? {}).filter(e => !e.solved);
+    const plan = state.shapePhysics ?? {};
+    const entries = Object.values(plan).filter(e => !e.solved);
     if (!entries.length) return [];
     const results = [];
-    const colliders = Object.values(state.shapePhysics ?? {}).filter(e => e.kind === "collider").map(e => e.target);
+    const colliders = Object.values(plan).filter(e => e.kind === "collider").map(e => e.target);
     const rigids = [];
     for (const e of entries) {
         if (e.kind === "cloth") {
@@ -1691,12 +1722,15 @@ function __solvePhysics(opts = {}) {
         }
     }
     if (rigids.length) results.push(__rigid(rigids, opts));
+    state.shapePhysics = plan;
     return results;
 }
 
 function __import(path, opts = {}) {
     __flush();
     const res = __call("shape", { kind: "import", opts: { ...opts, path: String(path) } });
+    if (typeof __publishShapeImport === "function" && res.format === "blend")
+        return __publishShapeImport(res, opts);
     const names = [];
     for (const material of res.materials ?? []) {
         const existing = find(state.materials, material.name);
@@ -1803,7 +1837,7 @@ const __doc = {
             if (patch.at) { const d = __vSub(__toPt(patch.at), sh.center); sh = sh.move(d[0], d[1], d[2]); }
             if (patch.move) sh = sh.move(...patch.move);
             __call("shape", { kind: "commit", id: sh.id, name, replace: true });
-            r.location = [0, 0, 0]; r.rotation = [0, 0, 0]; delete r.rotation_euler; r.scale = [1, 1, 1];
+            __resetPublishedShape(r);
         }
         changed();
         return __makePart(name);
@@ -1821,7 +1855,7 @@ const __doc = {
     add(name, other) { return __doc.replace(name, __doc.toShape(name).add(other)); },
     remove(name) {
         const groups = __ensureGroups();
-        if (groups[name]) { delete groups[name]; changed(); return true; }
+        if (groups[name]) { delete groups[name]; state.shapeGroups = groups; changed(); return true; }
         const r = findObject(name);
         if (!r) return false;
         remove(r);
@@ -1839,8 +1873,16 @@ const __doc = {
         nr.material = matName; nr.shape = true;
         return __makePart(newName);
     },
-    ungroup(name) { const g = __ensureGroups(); if (!g[name]) return false; delete g[name]; changed(); return true; },
+    ungroup(name) {
+        const groups = __ensureGroups();
+        if (!groups[name]) return false;
+        delete groups[name];
+        state.shapeGroups = groups;
+        changed();
+        return true;
+    },
     clearKeys(target) {
+        if (typeof __clearShapeKeys === "function") return __clearShapeKeys(target);
         if (!target) { state.curves = []; changed(); return; }
         const n = typeof target === "string" ? target : target.name;
         state.curves = state.curves.filter(c => c.owner !== n);
@@ -2133,6 +2175,7 @@ __shapeWorld.graph = function(fn, opts = {}) {
     state.scene.view_settings.view_transform = "AgX";
     if (opts.exposure !== undefined) state.scene.view_settings.exposure = opts.exposure;
     changed();
+    __rememberShapePresentation();
 };
 
 // --- Declarative Skeletal Rig, Skinning & Pose Builder (`rig(name, bones, opts)`) ---
@@ -2151,7 +2194,8 @@ function __skinPart(partName, rigObj, mode = "auto", opts = {}) {
     const rigName = typeof rigObj === "string" ? rigObj : rigObj?.name;
     const arm = (state.armatures ?? []).find(a => a.name === rigName);
     if (!arm) throw __shapeUnknown("BA202", "rig", String(rigName), (state.armatures ?? []).map(a => a.name));
-    const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts } });
+    const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts }, rig: rigName });
+    if (typeof __liveShapeDocument !== "undefined") return res;
     if (!state.skins) state.skins = {};
     state.skins[partName] = { armature: rigName, groups: res.groups, weights: res.weights };
     const rec = findObject(partName);
@@ -2187,14 +2231,17 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
         b.roll = ((b.roll ?? 0) * Math.PI) / 180;
     }
     const validated = __call("shape", { kind: "rig_validate", opts: { bones: rawList } });
-    if (!state.armatures) state.armatures = [];
-    const exIdx = state.armatures.findIndex(a => a.name === name);
     const arm = { name, bones: validated.bones, pose: {}, constraints: [] };
-    if (exIdx >= 0) state.armatures[exIdx] = arm; else state.armatures.push(arm);
-    let ob = findObject(name);
     const at = __toPt(opts.at ?? [0, 0, 0]);
-    if (!ob) ob = recordFor(name, "ARMATURE", name, { location: at, rotation: [0, 0, 0], scale: [1, 1, 1] });
-    else { ob.type = "ARMATURE"; ob.location = at; }
+    if (typeof __writeShapeRig === "function") __writeShapeRig(arm,at);
+    else {
+        if (!state.armatures) state.armatures = [];
+        const exIdx = state.armatures.findIndex(a => a.name === name);
+        if (exIdx >= 0) state.armatures[exIdx] = arm; else state.armatures.push(arm);
+        const ob = findObject(name);
+        if (!ob) recordFor(name, "ARMATURE", name, { location: at, rotation: [0, 0, 0], scale: [1, 1, 1] });
+        else { ob.type = "ARMATURE"; ob.location = at; }
+    }
     changed();
 
     const boneNames = () => arm.bones.map(b => b.name);
@@ -2212,7 +2259,7 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
             let pole_target = ikOpts.pole ?? ikOpts.poleTarget ?? "";
             if (Array.isArray(pole_target) || pole_target?.pos) pole_target = __ensureEmpty(`${name}_Pole_${bone}`, __toPt(pole_target));
             else if (pole_target?.name) pole_target = pole_target.name;
-            arm.constraints.push({
+            const entry = {
                 bone, name: ikOpts.name ?? `IK_${bone}`, type: "IK",
                 target: target ?? "", subtarget,
                 pole_target, pole_subtarget: ikOpts.poleSubtarget ?? "",
@@ -2220,7 +2267,9 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
                 chain_length: ikOpts.chainLen ?? ikOpts.chain_length ?? 2,
                 iterations: ikOpts.iterations ?? 500,
                 influence: ikOpts.influence ?? 1.0,
-            });
+            };
+            if (typeof __writeShapeConstraint === "function") __writeShapeConstraint(name,entry);
+            else arm.constraints.push(entry);
             changed();
             return handle;
         },
@@ -2241,7 +2290,8 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
             }
             if (cOpts.trackAxis !== undefined) entry.track_axis = cOpts.trackAxis;
             if (cOpts.upAxis !== undefined) entry.up_axis = cOpts.upAxis;
-            arm.constraints.push(entry);
+            if (typeof __writeShapeConstraint === "function") __writeShapeConstraint(name,entry);
+            else arm.constraints.push(entry);
             changed();
             return handle;
         },
@@ -2252,6 +2302,7 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
                 if (bp.rot) pe.eul = bp.rot.map(v => (v * Math.PI) / 180);
                 if (bp.loc || bp.at) pe.loc = __toPt(bp.loc ?? bp.at);
                 if (bp.scale) pe.scale = Array.isArray(bp.scale) ? bp.scale.slice() : [bp.scale, bp.scale, bp.scale];
+                if (typeof __writeShapePose === "function") __writeShapePose(name,bn,pe,bp);
             }
             changed();
             return handle;
@@ -2260,6 +2311,26 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
         skin(part, mode = "auto", sOpts = {}) { __skinPart(typeof part === "string" ? part : part.name, handle, mode, sOpts); return handle; },
     };
     return handle;
+}
+
+function __evalShapeCurve(count, keyAt, frame) {
+    if (!count) return null;
+    const first = keyAt(0);
+    if (frame <= first.frame) return first.value;
+    const last = keyAt(count - 1);
+    if (frame >= last.frame) return last.value;
+    let lo = 0, hi = count - 1;
+    while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (keyAt(mid).frame >= frame) hi = mid;
+        else lo = mid;
+    }
+    const a = lo === 0 ? first : keyAt(lo);
+    const b = hi === count - 1 ? last : keyAt(hi);
+    if (a.interpolation === "CONSTANT") return a.value;
+    let t = (frame - a.frame) / Math.max(1e-6, b.frame - a.frame);
+    if (a.interpolation === "BEZIER") t = t * t * (3 - 2 * t);
+    return a.value + (b.value - a.value) * t;
 }
 
 const __exactClearance = (a, b) => { __flush(); return __call("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
@@ -2276,30 +2347,20 @@ const __shapeApi = Object.freeze({
     solvePhysics: __solvePhysics, import: __import, compare: __compare,
     rig: __shapeRigCreate, doc: __doc, qa: __qa, clearance: __clearance, _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps,
     _surfaces: (names) => { __flush(); return __call("shape", { kind: "surfaces", names: names ?? null }); },
-    _setRes: (w, h) => { __shapeTargetRes = [w, h]; state.scene.render.resolution_x = w; state.scene.render.resolution_y = h; },
+    _setRes: (w, h) => {
+        __shapeTargetRes = [w, h];
+        state.scene.render.resolution_x = w;
+        state.scene.render.resolution_y = h;
+        __rememberShapePresentation();
+    },
     _evalFrame: (f) => {
+        if (typeof __evalShapeFrame === "function") return __evalShapeFrame(f);
         if (!state.curves || !state.curves.length) return false;
-        const evalCurve = (c, frame) => {
-            const ks = c.keys;
-            if (!ks || !ks.length) return null;
-            if (frame <= ks[0].frame) return ks[0].value;
-            if (frame >= ks[ks.length - 1].frame) return ks[ks.length - 1].value;
-            for (let i = 0; i < ks.length - 1; i++) {
-                const a = ks[i], b = ks[i + 1];
-                if (frame >= a.frame && frame <= b.frame) {
-                    if (a.interpolation === "CONSTANT") return a.value;
-                    let t = (frame - a.frame) / Math.max(1e-6, b.frame - a.frame);
-                    if (a.interpolation === "BEZIER") t = t * t * (3 - 2 * t);
-                    return a.value + (b.value - a.value) * t;
-                }
-            }
-            return ks[ks.length - 1].value;
-        };
         let touched = false;
         for (const c of state.curves) {
             const obj = findObject(c.owner);
             if (!obj) continue;
-            const v = evalCurve(c, f);
+            const v = __evalShapeCurve(c.keys?.length ?? 0, i => c.keys[i], f);
             if (v === null) continue;
             if (c.path === "location") { obj.location = obj.location || [0, 0, 0]; obj.location[c.index] = v; touched = true; }
             else if (c.path === "rotation_euler") { obj.rotation = obj.rotation || [0, 0, 0]; delete obj.rotation_euler; obj.rotation[c.index] = v; touched = true; }

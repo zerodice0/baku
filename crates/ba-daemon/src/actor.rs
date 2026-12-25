@@ -227,8 +227,10 @@ impl Actor {
         }
         // An active renderer can report device changes or exit independently.
         let renderer = crate::renderer::local_worker_active().then_some(Duration::from_millis(200));
+        let cage = self.engine.edit_cage_deadline().map(|at| at.saturating_duration_since(Instant::now()));
+        let background = renderer.into_iter().chain(cage);
         if !self.is_idle(shared) {
-            return renderer;
+            return background.min();
         }
         let idle_for = shared.idle_for();
         let limit = self.idle_limit();
@@ -237,7 +239,7 @@ impl Actor {
             deadline.saturating_duration_since(Instant::now()).max(lease.saturating_sub(idle_for))
         });
         let reclaim = self.reclaim_heap_when_idle.then(|| RECLAIM_IDLE.saturating_sub(idle_for));
-        renderer.into_iter().chain(idle).chain(lease).chain(reclaim).min()
+        background.chain(idle).chain(lease).chain(reclaim).min()
     }
 
     /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
@@ -726,7 +728,16 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         command: req.cmd.clone(),
         since: Instant::now(),
     });
-    let _ = actor.engine.flush_deferred_eval();
+    // Validated geometry can stay authored-only for metadata and script reads.
+    // Do not lower the old scene just to discard it on open, reset or restore.
+    let defer_preview = matches!(
+        req.cmd.as_str(),
+        "script.run" | "program.run" | "session.info" | "session.open" | "session.reset"
+            | "snapshot.restore"
+    ) && actor.engine.can_defer_mesh_row_evaluation();
+    if !defer_preview {
+        let _ = actor.engine.flush_deferred_eval();
+    }
     let before = actor.state.producer_generation();
     let mut resp = if gone.load(Ordering::SeqCst) {
         let error = CommandError::new(
@@ -737,8 +748,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     } else {
         cmd_jobs::with_request_cancel(gone, || match &work {
             Work::Command(admitted) | Work::Invoke(admitted) => {
+                let revision = |engine: &ba_core::dom::NativeEngine| {
+                    if defer_preview { engine.published_scene_revision() } else { engine.snapshot().revision() }
+                };
                 let before_gen = actor.engine.doc_generation();
-                let before_rev = actor.engine.snapshot().revision();
+                let before_rev = revision(&actor.engine);
                 let before_touch = actor.state.script_touch_epoch;
                 // Only after draining earlier jobs. In particular a script
                 // invoking render.sequence never inherits a request ID.
@@ -746,7 +760,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 let _cloud = CloudPermit::enter(CloudPermit::for_request(&req, &work));
                 let response = actor.dispatch(&req, admitted);
                 if actor.engine.doc_generation() != before_gen
-                    || actor.engine.snapshot().revision() != before_rev
+                    || revision(&actor.engine) != before_rev
                     || actor.state.script_touch_epoch != before_touch
                 {
                     actor.playback.invalidate();
@@ -935,7 +949,9 @@ pub(crate) fn run(
             });
             let _ = request.reply.send(result);
         }
-        if actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE {
+        if actor.engine.expire_edit_cage(Instant::now())
+            || (actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE)
+        {
             trim_heap();
             actor.reclaim_heap_when_idle = false;
             diagnostics.activity();
