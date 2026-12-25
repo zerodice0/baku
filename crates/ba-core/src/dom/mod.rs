@@ -2126,6 +2126,7 @@ impl NativeEngine {
                 .or_else(|| cache.topology_basis(&self.doc.file, &self.doc.path, edits.base).map(Some));
             let Some(basis) = basis else { return false };
             let mut evaluate = Vec::new();
+            let referrers = file.id_referrers();
             for (&old, &proof) in &edits.meshes {
                 let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
                 // The basis revision validated the retained rows; positions
@@ -2137,7 +2138,7 @@ impl NativeEngine {
                 if edits.plain_base && typed && mesh.ptr("key") == 0 {
                     continue;
                 }
-                if !crate::blend_bridge::topology_dependencies(file, mesh, typed, &mut evaluate) {
+                if !crate::blend_bridge::topology_dependencies(file, &referrers, mesh, typed, &mut evaluate) {
                     return false;
                 }
             }

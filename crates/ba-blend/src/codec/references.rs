@@ -1,5 +1,5 @@
 use super::{Blend, Block, BlockDelta, BlockMeta, Dna, Header, OVERLAY_START_BIT, OrdMap};
-use std::{collections::HashMap, sync::Arc};
+use std::{cell::OnceCell, collections::HashMap, sync::Arc};
 
 /// An SDNA record that contains a pointer to a particular old address.
 #[derive(Clone, Copy)]
@@ -200,6 +200,23 @@ fn collect_offsets(dna: &Dna, pointer_size: usize, sdna: usize, base: usize, dep
     }
 }
 
+/// Records pointing at ID addresses, in no particular order. Without the file's
+/// index this scans the live records once, which is far cheaper than
+/// materializing and indexing a heavily edited file for a few questions.
+pub struct IdReferrers<'f, 'b> {
+    file: &'f Blend<'b>,
+    scanned: OnceCell<HashMap<u64, Vec<PointerBlock>>>,
+}
+
+impl IdReferrers<'_, '_> {
+    pub fn of(&self, id: u64) -> Vec<PointerBlock> {
+        if self.file.references.get().is_some() {
+            return self.file.pointer_blocks(id).collect();
+        }
+        self.scanned.get_or_init(|| self.file.scan_referrers()).get(&id).cloned().unwrap_or_default()
+    }
+}
+
 impl Blend<'_> {
     /// Visit only records that have an SDNA pointer to `target`, in file order.
     pub fn pointer_blocks(&self, target: u64) -> impl Iterator<Item = PointerBlock> + '_ {
@@ -217,18 +234,18 @@ impl Blend<'_> {
             })
     }
 
-    /// `pointer_blocks` for an ID address, in no particular order. Without an
-    /// index this scans the live records once, which is far cheaper than
-    /// materializing and indexing a heavily edited file for a few questions.
-    pub fn id_referrers(&self, target: u64) -> Vec<PointerBlock> {
-        if self.references.get().is_some() {
-            return self.pointer_blocks(target).collect();
-        }
+    /// `pointer_blocks` for a caller that only asks about ID addresses.
+    pub fn id_referrers(&self) -> IdReferrers<'_, '_> {
+        IdReferrers { file: self, scanned: OnceCell::new() }
+    }
+
+    /// Every record pointing anywhere, except weight rows.
+    fn scan_referrers(&self) -> HashMap<u64, Vec<PointerBlock>> {
         let dna = self.dna();
         let size = self.header.pointer_size;
         // Indexed by SDNA: files with vertex groups have a record per vertex.
         let mut fields: Vec<Option<Vec<usize>>> = Vec::new();
-        let mut found = Vec::new();
+        let mut found: HashMap<u64, Vec<PointerBlock>> = HashMap::new();
         let mut scan = |block: &Block, owner: u64| {
             if block.sdna == 0 {
                 return;
@@ -249,16 +266,22 @@ impl Blend<'_> {
             }
             let record = dna.structure(block.sdna).expect("indexed SDNA").size;
             let payload = self.payload_by_raw_start(block.start, block.len);
-            let points = payload.chunks_exact(record).take(block.count).any(|item| offsets.iter().any(|&at| {
-                let raw = &item[at..at + size];
-                target == if size == 4 {
-                    u64::from(self.header.endian.u32(raw.try_into().unwrap()))
-                } else {
-                    self.header.endian.u64(raw.try_into().unwrap())
+            for item in payload.chunks_exact(record).take(block.count) {
+                for &at in offsets.iter() {
+                    let raw = &item[at..at + size];
+                    let target = if size == 4 {
+                        u64::from(self.header.endian.u32(raw.try_into().unwrap()))
+                    } else {
+                        self.header.endian.u64(raw.try_into().unwrap())
+                    };
+                    if target == 0 {
+                        continue;
+                    }
+                    let blocks = found.entry(target).or_default();
+                    if blocks.last().is_none_or(|last| last.start != block.start) {
+                        blocks.push(PointerBlock { owner, meta: block.into(), start: block.start });
+                    }
                 }
-            }));
-            if points {
-                found.push(PointerBlock { owner, meta: block.into(), start: block.start });
             }
         };
         let overlay = self.overlay.as_deref();

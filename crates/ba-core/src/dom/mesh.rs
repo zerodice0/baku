@@ -3848,7 +3848,7 @@ impl NativeEngine {
         // Shape keys are written as absolute positions and read back as
         // relative deltas. Re-read those instead of reusing unrounded deltas.
         if cage.mesh().attrs.shape_keys.is_empty() {
-            let source = self.document().shared_owned_data(target.old()).map(|(_, b)| b.len()).sum::<usize>();
+            let source = self.document().shared_owned_data(target.old(), |_| true).map(|(_, b)| b.len()).sum::<usize>();
             if cage.resident_bytes() <= source.saturating_mul(6).min(512 << 20) {
                 self.edit_cage_cache = Some(CachedEditCage {
                     mesh: target,

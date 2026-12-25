@@ -1637,17 +1637,20 @@ impl NativeEngine {
             let mut cloned_data = Vec::new();
             // Blocks mostly arrive in address order, so try the next omitted one first.
             let mut next_omitted = 0;
-            for (b, payload) in file.shared_owned_data(src_old) {
-                if let Some(omit) = omit {
-                    if omit.get(next_omitted) == Some(&b.old) {
-                        next_omitted += 1;
-                        continue;
+            let kept = |old| {
+                let Some(omit) = omit else { return true };
+                let at = if omit.get(next_omitted) == Some(&old) {
+                    next_omitted
+                } else {
+                    match omit.binary_search(&old) {
+                        Ok(at) => at,
+                        Err(_) => return true,
                     }
-                    if let Ok(at) = omit.binary_search(&b.old) {
-                        next_omitted = at + 1;
-                        continue;
-                    }
-                }
+                };
+                next_omitted = at + 1;
+                false
+            };
+            for (b, payload) in file.shared_owned_data(src_old, kept) {
                 let dk = if b.sdna == 0 && b.len.is_multiple_of(4) {
                     e.add_shared_data(new_id.old, 0, 1, payload)?
                 } else if b.sdna == 0 {
