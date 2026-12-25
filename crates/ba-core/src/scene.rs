@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use ba_scene_graph::{
-    AssetIndex, Attribute, ColorConfig, Entity, H, Id, MaterialGraph, Mesh, Motion, NULL,
+    AssetIndex, Attribute, ColorConfig, Entity, H, Id, MaterialGraph, Motion, NULL,
     RenderSettings, Resources, Scene, Snapshot, World, shader::Value,
 };
 use std::collections::BTreeMap;
@@ -125,56 +125,6 @@ fn decode_motion(bytes: &[u8]) -> Result<Motion> {
     })
 }
 
-fn decode_mesh(s: &Snapshot, view: &ba_scene_graph::MeshView<'_>) -> Result<Mesh> {
-    // MeshView already validated the lengths, indices and float encoding.
-    fn floats<const N: usize>(row: &[u8]) -> [f32; N] {
-        std::array::from_fn(|i| f32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap()))
-    }
-    let record = &view.record;
-    Ok(Mesh {
-        positions: view.positions.iter().map(|row| floats(row)).collect(),
-        indices: view
-            .indices
-            .iter()
-            .map(|row| {
-                std::array::from_fn(|i| {
-                    u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap())
-                })
-            })
-            .collect(),
-        normals: view
-            .normals
-            .unwrap_or_default()
-            .iter()
-            .map(|row| floats(row))
-            .collect(),
-        corner_normals: record.flags != 0,
-        uv: view
-            .uv
-            .unwrap_or_default()
-            .iter()
-            .map(|row| floats(row))
-            .collect(),
-        tri_material: view
-            .tri_material
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect(),
-        tri_flags: view.tri_flags.to_vec().into(),
-        slots: view.slots.to_vec(),
-        attrs: if record.attrs == NULL {
-            vec![]
-        } else {
-            decode_attributes(
-                s.bytes(record.attrs).context("missing mesh attributes")?,
-                "mesh attributes",
-            )?
-        },
-        author_topology: record.author_topology,
-        deform: record.deform,
-    })
-}
 fn copy_raw(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
     slab_of(s, h, 13, what)?;
     r.share(s, h)
@@ -307,9 +257,7 @@ pub fn rebuild(s: &Snapshot) -> Result<Scene> {
 
     let mut meshes = BTreeMap::new();
     for id in ids(s, root.geometry) {
-        let view = s.mesh_view(id).context("missing mesh")?;
-        let mesh = decode_mesh(s, &view)?;
-        let record = &view.record;
+        let (record, mesh) = s.mesh_owned(id).context("cannot reconstruct mesh")?;
         if record.attrs != NULL {
             copy_attributes(s, &mut resources, record.attrs, "mesh attributes")?;
         }
@@ -387,7 +335,7 @@ pub fn rebuild(s: &Snapshot) -> Result<Scene> {
 mod tests {
     use super::*;
     use ba_scene_graph::{
-        Camera, Entity, IDENTITY, Light, Motion, NULL,
+        Camera, Entity, IDENTITY, Light, Mesh, Motion, NULL,
         shader::{Link, Node, Value},
     };
     use std::collections::BTreeMap;
@@ -867,6 +815,15 @@ mod tests {
     }
 
     #[test]
+    fn rebuilds_wire_loaded_mesh_streams() {
+        let snap = rich_scene().build().unwrap();
+        let bytes: Vec<_> = snap.slabs().flat_map(|slab| slab.bytes().iter().copied()).collect();
+        let wire = Snapshot::read_payloads(&snap.descriptor(), bytes.as_slice(), bytes.len() as u64).unwrap();
+        let rebuilt = rebuild(&wire).unwrap().build().unwrap();
+        assert_eq!(rebuilt.descriptor(), snap.descriptor());
+    }
+
+    #[test]
     fn rebuilt_scene_can_replace_meshes_and_materials() {
         let scene = rich_scene();
         let snap = scene.build().expect("rich snapshot builds");
@@ -882,6 +839,7 @@ mod tests {
 
         let changed = rebuilt.build().expect("edited rebuilt scene builds");
         assert_ne!(changed.root(), snap.root());
+        assert_eq!(snap.mesh_view(id(1)).unwrap().position(0), Some([0.0, 0.0, 0.0]));
         assert_eq!(
             changed.entity(id(1)).as_ref(),
             Some(&original_entity),
