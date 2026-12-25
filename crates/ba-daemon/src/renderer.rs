@@ -1001,7 +1001,6 @@ fn probe_candidates(requested: &str) -> Vec<&'static str> {
         "OPTIX" if cfg!(not(target_os = "macos")) => vec!["OPTIX"],
         "CUDA" if cfg!(not(target_os = "macos")) => vec!["CUDA"],
         "HIP" if cfg!(not(target_os = "macos")) => vec!["HIP"],
-        "ONEAPI" if cfg!(not(target_os = "macos")) => vec!["ONEAPI"],
         _ => Vec::new(),
     }
 }

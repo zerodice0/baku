@@ -3001,7 +3001,7 @@ mod tests {
         assert_eq!(count_idname(&engine, &name, "ShaderNodeMixShader"), 1);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfPrincipled"), 1);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeNewGeometry"), 1);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeVectorMath"), 5);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeVectorMath"), 7);
 
         let cube = engine.find(Kind::Object, "Cube").unwrap();
         let mat = engine.find(Kind::Material, &name).unwrap();

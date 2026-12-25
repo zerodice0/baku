@@ -1959,7 +1959,7 @@ mod tests {
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeSeparateColor"),
-            2
+            3
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeValToRGB"),
