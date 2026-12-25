@@ -8,6 +8,9 @@ use ba_core::dom::NativeEngine;
 use ba_protocol::CommandError;
 use serde_json::{Map, Value};
 
+#[path = "ops/multires_io.rs"]
+mod multires_io;
+
 /// What a bound entry point is given: the document, the run's file roots and journal, and
 /// the operator's arguments as it was called with them.
 pub struct HostIoCall<'a> {
@@ -58,6 +61,18 @@ const fn bound(
 
 /// Every host-dispatched operator of the `bl_ops` table. To serve one, set its `bound`.
 pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
+    bound(
+        "object.multires_external_save",
+        "Multires external data",
+        "Pass a checked filepath under the script root.",
+        multires_io::save,
+    ),
+    bound(
+        "object.multires_external_pack",
+        "Multires external data",
+        "Load the Multires displacement file into the mesh.",
+        multires_io::pack,
+    ),
     bound(
         "import_anim.bvh",
         "native_assets_ops::bvh::import",

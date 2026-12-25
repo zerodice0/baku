@@ -5,6 +5,7 @@
 
 mod apply;
 mod author;
+mod multires;
 
 use super::edit::{Edit, Key};
 use super::eval::lower;

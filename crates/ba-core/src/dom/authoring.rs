@@ -42,7 +42,7 @@ fn read_f32s(endian: Endian, bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn write_uint_slice(endian: Endian, dst: &mut [u8], value: u64) -> Result<()> {
+pub(super) fn write_uint_slice(endian: Endian, dst: &mut [u8], value: u64) -> Result<()> {
     if dst.is_empty() || dst.len() > 8 || (dst.len() < 8 && value >= (1u64 << (8 * dst.len()))) {
         return Err(ShimError::range("value does not fit SDNA field"));
     }
@@ -1572,6 +1572,10 @@ impl NativeEngine {
     // ---- ID.copy() and D.orphans_purge() ----
 
     pub fn copy_id(&mut self, source: Handle) -> Result<Handle> {
+        self.copy_id_into(source, None)
+    }
+
+    pub(super) fn copy_id_into(&mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>) -> Result<Handle> {
         let src_val = self.value(source)?;
         if src_val.field("id.name").is_none() || source.key.old != source.key.owner {
             return Err(ShimError::invalid("copy() requires a top-level ID data-block"));
@@ -1583,17 +1587,25 @@ impl NativeEngine {
         let base_name = src_val.id_name().to_owned();
         let src_old = source.old();
 
+        if let Some((target, _)) = target {
+            self.writable(target)?;
+            if self.kind(target)? != kind || target == source || kind != Kind::Object {
+                return Err(ShimError::invalid("replacement needs a distinct object of the same ID type"));
+            }
+        }
         let new_key = self.edit(move |e| {
-            let unique = unique_name(e.file, kind, &base_name)?;
-            let code = kind.code();
-            let full_name = format!("{code}{unique}");
-
             let file = e.file;
             let id_block = file.id_block_meta(src_old)
                 .ok_or_else(|| ShimError::removed("source ID block missing"))?;
             let src_id_bytes = file.id_payload(src_old)
                 .ok_or_else(|| ShimError::removed("source ID payload missing"))?;
-            let new_id = e.add_id(kind, &unique)?;
+            let (new_id, name, old_header) = if let Some((dest, _)) = target {
+                (dest.key, String::new(), Some(e.field(dest.key, "id")?.to_vec()))
+            } else {
+                let unique = unique_name(file, kind, &base_name)?;
+                let name = format!("{}{unique}",kind.code());
+                (e.add_id(kind, &unique)?, name, None)
+            };
             e.bytes_mut(new_id)?.copy_from_slice(src_id_bytes);
 
             let mut remap = HashMap::from([(src_old, new_id.old)]);
@@ -1686,8 +1698,24 @@ impl NativeEngine {
                 }
             }
 
+            if let Some(old_header) = old_header {
+                let (_, keep) = target.unwrap();
+                let properties = ["id.properties", "id.system_properties"].map(|field| {
+                    let endian = e.file.header().endian;
+                    e.field(new_id, field).ok().map(|data| (field,read_uint_slice(endian,data)))
+                });
+                e.field(new_id,"id")?.copy_from_slice(&old_header);
+                for (field, address) in properties.into_iter().flatten() { e.ptr(new_id,field,address)?; }
+                for (block, _) in file.owned_data(new_id.old) {
+                    if block.old != 0 && !keep.contains(&block.old) {
+                        e.delete(Key::data(new_id.old,block.old))?;
+                    }
+                }
+                return Ok(new_id);
+            }
+
             // Reset ID header identity fields on the copy: local, unlinked, no fake user, fresh name.
-            e.string(new_id, "id.name", &full_name)?;
+            e.string(new_id, "id.name", &name)?;
             e.ptr(new_id, "id.next", 0)?;
             e.ptr(new_id, "id.prev", 0)?;
             e.ptr(new_id, "id.lib", 0)?;

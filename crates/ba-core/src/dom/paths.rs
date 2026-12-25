@@ -1632,6 +1632,20 @@ impl NativeEngine {
         }
     }
 
+    pub(super) fn operator_path_pointer(&self, handle: Handle, path: &str) -> Result<Option<Handle>> {
+        let Leaf::Pointer { handle, key } = self.operator_leaf(handle,path)? else { return Ok(None); };
+        self.ptr(handle,&key)
+    }
+
+    pub(super) fn operator_path_rebind(&mut self, handle: Handle, path: &str, target: Handle) -> Result<()> {
+        let Leaf::Pointer { handle, key } = self.operator_leaf(handle,path)? else {
+            return Err(ShimError::value(format!("'{path}' is not an ID pointer")));
+        };
+        let spec = pointer_write_spec(self.value(handle)?,&key)
+            .ok_or_else(|| ShimError::unsupported(format!("cannot rebind ID pointer '{path}'")))?;
+        self.edit(|edit| edit.ptr(handle.key,&spec.field,target.old()))
+    }
+
     pub fn operator_path_set_id(&mut self, handle: Handle, path: &str, name: &str) -> Result<()> {
         let Leaf::Pointer { handle, key } = self.operator_leaf(handle, path)? else {
             return Err(ShimError::value(format!("'{path}' is not an ID pointer")));

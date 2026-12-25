@@ -2,12 +2,16 @@ use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, linker::Mode};
 use std::collections::HashMap;
 
+#[path = "material_clipboard.rs"]
+mod material_clipboard;
+
 #[derive(Clone, Default)]
 pub(super) struct EditorClipboard {
     pub(super) keys: Option<std::sync::Arc<super::animation::author::KeyframeClipboard>>,
     pub(super) world: Option<std::sync::Arc<super::animation::bake::WorldClipboard>>,
     pub(super) nodes: Option<std::sync::Arc<super::node_edit::NodeClipboard>>,
     pub(super) objects: Option<std::sync::Arc<IdClipboard>>,
+    materials: Option<std::sync::Arc<IdClipboard>>,
     pub(super) pose: Option<std::sync::Arc<std::collections::HashMap<String, super::pose::PoseClipboardTransform>>>,
     pub(super) uv: Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>>,
 }

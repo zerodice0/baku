@@ -8,6 +8,23 @@ macro_rules! slot {
 }
 
 pub(super) const OPS: &[Op] = &[
+    Op { id: "material.copy", keys: &[], poll: |e, t, _| t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v| v.int("actcol") > 0)), run: |e, _, t, _| {
+        let Some(material) = context_material(e, t)? else { return Ok("CANCELLED") };
+        if !e.editor_copy_material(material)? { return Ok("CANCELLED") }
+        Ok("FINISHED")
+    } },
+    Op { id: "material.paste", keys: &[], poll: |e, t, m| {
+        editable(e, t, m) && t.active(e).is_some_and(|ob| {
+            let slot = active_index(e, ob).ok();
+            slot.is_some_and(|slot| e.material_slot_link(ob, slot).is_ok_and(|l| l == "OBJECT"))
+                || e.value(ob).ok().and_then(|v| v.follow("data"))
+                    .is_some_and(|data| data.ptr("id.lib") == 0 && data.ptr("id.override_library") == 0)
+        })
+    }, run: |e, _, t, _| {
+        let Some(material) = context_material(e, t)? else { return Ok("CANCELLED") };
+        e.editor_paste_material(material)?;
+        Ok("FINISHED")
+    } },
     slot!("add", editable, |e, _, t, _| {
         let ob = require_active(e, t)?;
         e.append_empty_material_slot(ob)?;
@@ -69,6 +86,12 @@ pub(super) const OPS: &[Op] = &[
         Ok("FINISHED")
     } },
 ];
+
+fn context_material(e: &NativeEngine, t: &Targets) -> Rna<Option<Handle>> {
+    if let Some(material) = t.material { return Ok(material); }
+    let Some(object) = t.active(e) else { return Ok(None); };
+    Ok(e.material_slots(object)?.get(active_index(e, object)?).copied().flatten())
+}
 
 fn supported_slots(e: &NativeEngine, ob: Handle) -> bool { e.value(ob).is_ok_and(|v| matches!(v.int("type"), 1..=5 | 27 | 29)) }
 
