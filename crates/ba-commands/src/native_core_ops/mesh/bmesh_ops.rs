@@ -939,14 +939,15 @@ mod tests {
         );
         assert_eq!(positions(&a, "Cube"), positions(&b, "Cube"));
 
-        // A face names its four edges: a grid in that face, a fan in each neighbour.
+        // A face names its four edges: Blender grids that face and inserts the adjacent
+        // midpoints in the neighbours without making extra center vertices.
         let mut h = Harness::factory();
         let out = run(
             &mut h,
             "Cube",
             json!([{"op": "subdivide", "selection": {"faces": [0]}}]),
         );
-        assert_eq!(counts(&out).0, 8 + 4 + 1 + 4);
+        assert_eq!(counts(&out), (13, 20, 9));
         assert!(closed(&h, "Cube"));
 
         // One edge: one new vertex, at its middle.

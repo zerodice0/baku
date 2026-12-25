@@ -2750,7 +2750,7 @@ fn half_done_work_is_not_left_behind() {
             const failed = [];
             for (const f of [
                 () => bl_ops.call('node.new_geometry_nodes_modifier', C, data),
-                () => bl_ops.call('mesh.primitive_torus_add', C, D, {align: 'CURSOR'}),
+                () => bl_ops.call('mesh.primitive_torus_add', C, D, {align: 'INVALID'}),
             ]) {
                 try { f(); failed.push('ran'); } catch (e) { failed.push('threw'); }
             }
