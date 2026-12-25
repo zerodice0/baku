@@ -67,6 +67,7 @@ impl MeshGeometry {
 }
 
 struct BuiltGeometry<'a> {
+    bounded_positions: bool,
     positions: &'a [[f32; 3]],
     edges: Cow<'a, [[i32; 2]]>,
     corner_verts: &'a [i32],
@@ -304,12 +305,12 @@ fn build_geometry<'a>(
     {
         return Err(ShimError::range("mesh exceeds index limits"));
     }
-    if input
-        .positions
-        .iter()
-        .any(|position| position.iter().any(|value| !value.is_finite()))
-    {
-        return Err(ShimError::value("non-finite vertex position"));
+    let mut bounded_positions = true;
+    for &value in input.positions.iter().flatten() {
+        bounded_positions &= crate::blend_bridge::safe_local_position(value);
+        if !value.is_finite() {
+            return Err(ShimError::value("non-finite vertex position"));
+        }
     }
     if !input.uvs.is_empty() && input.uvs.iter().any(|uv| uv.iter().any(|v| !v.is_finite())) {
         return Err(ShimError::value("non-finite uv"));
@@ -494,6 +495,7 @@ fn build_geometry<'a>(
     };
 
     Ok(BuiltGeometry {
+        bounded_positions,
         positions: &input.positions,
         edges,
         corner_verts,
@@ -931,9 +933,20 @@ struct RewritePlan {
     delete_addrs: Vec<u64>,
     counts: Vec<(&'static str, i64)>,
     poly_data: Option<ColumnBytes>,
-    geometry_update: bool,
+    topology_proof: Option<super::MeshTopologyProof>,
     uv: UvPlan,
     uv_fields: [bool; 4],
+}
+
+fn is_proven_render_column(attr: &OutAttr) -> bool {
+    matches!((attr.name.as_str(), attr.domain, attr.data_type),
+        ("position", DOMAIN_POINT, DT_FLOAT3)
+        | (".edge_verts", DOMAIN_EDGE, DT_INT32_2D)
+        | (".corner_vert" | ".corner_edge", DOMAIN_CORNER, DT_INT32)
+        | ("material_index", DOMAIN_FACE, DT_INT32)
+        | (".select_vert", DOMAIN_POINT, DT_BOOL)
+        | (".select_edge", DOMAIN_EDGE, DT_BOOL)
+        | (".select_poly", DOMAIN_FACE, DT_BOOL))
 }
 
 fn mesh_key(owner: u64) -> Key {
@@ -1739,7 +1752,7 @@ impl NativeEngine {
             delete_addrs,
             counts: Vec::new(),
             poly_data: None,
-            geometry_update: false,
+            topology_proof: None,
             uv: UvPlan::Unchanged,
             uv_fields,
         })
@@ -2129,6 +2142,12 @@ impl NativeEngine {
                 .field(mesh_sdna, "clone_uv_map_attribute")
                 .is_some(),
         ];
+        let typed = built.bounded_positions
+            && built.corner_verts.len() - 2 * built.face_count <= i32::MAX as usize / 3
+            && attrs.iter().all(|a| {
+                is_proven_render_column(a) ||
+                    (a.existing.is_none() && a.domain == DOMAIN_CORNER && a.data_type == DT_FLOAT2)
+            });
         Ok(RewritePlan {
             owner: mesh.old(),
             schema,
@@ -2143,7 +2162,7 @@ impl NativeEngine {
                 }).flatten();
                 Some(bytes.unwrap_or_else(|| encode_i32(built.face_offsets, endian).into()))
             },
-            geometry_update: true,
+            topology_proof: Some(if typed { super::MeshTopologyProof::Typed } else { super::MeshTopologyProof::Inspect }),
             uv,
             uv_fields,
         })
@@ -2155,7 +2174,7 @@ impl NativeEngine {
         self.edit(move |e| {
             let schema = &plan.schema;
             let header = schema.header;
-            if plan.geometry_update {
+            if plan.topology_proof.is_some() {
                 let me = e.value(key)?;
                 if me.field("mselect").is_some() { e.ptr(key,"mselect",0)?; }
                 if me.field("totselect").is_some() { e.int(key,"totselect",0)?; }
@@ -2199,7 +2218,7 @@ impl NativeEngine {
                 Some(bytes) => bytes.write(e, owner)?,
                 None => 0,
             };
-            if plan.geometry_update {
+            if plan.topology_proof.is_some() {
                 for &(field, value) in &plan.counts {
                     e.int(key, field, value)?;
                 }
@@ -2285,6 +2304,9 @@ impl NativeEngine {
             }
             for &address in &plan.delete_addrs {
                 e.delete(Key::data(owner, address))?;
+            }
+            if let Some(proof) = plan.topology_proof {
+                e.note_mesh_topology(owner, proof);
             }
             Ok(())
         })
@@ -3042,6 +3064,7 @@ impl NativeEngine {
                 e.int(key,"totselect",state.history.len() as i64)?;
                 if old != 0 { e.delete(Key::data(mesh.old(),old))?; }
             }
+            e.note_topology_neutral();
             Ok(())
         })
     }
@@ -3255,6 +3278,22 @@ impl NativeEngine {
         } else {
             false
         }
+    }
+
+    /// Write one extracted part into a linked copy while retaining the
+    /// validation basis for the original object and the rest of the scene.
+    pub fn mesh_write_separated_part(
+        &mut self, source: Handle, data: Handle, part: crate::bmesh::Mesh,
+        state: &crate::bmesh::EditSelection,
+    ) -> Result<()> {
+        let basis = self.topology_rewrite_basis();
+        let copy = self.object_copy_linked(source)?;
+        let mesh = self.copy_id(data)?;
+        self.set_i32(copy, "mode", 0)?;
+        self.set_ptr(copy, "data", Some(mesh))?;
+        self.mesh_write_edit_geometry(copy, part, state, false)?;
+        self.finish_topology_rewrite(basis, mesh);
+        Ok(())
     }
 
     pub fn mesh_write_edit_geometry(

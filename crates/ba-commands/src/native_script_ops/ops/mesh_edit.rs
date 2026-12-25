@@ -1309,14 +1309,10 @@ fn separate_object(
     let retained = parts.next().unwrap();
     let history = selection.capture_history(&mesh, true);
     for [v, ed, f] in parts {
-        let new = e.object_copy_linked(o)?;
-        let newdata = e.copy_id(data)?;
-        e.set_i32(new, "mode", 0)?;
-        e.set_ptr(new, "data", Some(newdata))?;
         let part = mesh.extract_geometry(&v, &ed, &f);
         let mut state = EditSelection::from_mesh(&part);
         state.flags.iter_mut().for_each(|flags| flags.fill(1));
-        e.mesh_write_edit_geometry(new, part, &state, false)?;
+        e.mesh_write_separated_part(o, data, part, &state)?;
     }
     let [v, ed, f] = retained;
     let retained = mesh.retain_geometry(&v, &ed, &f);

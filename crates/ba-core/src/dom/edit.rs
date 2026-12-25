@@ -73,6 +73,8 @@ pub(super) struct EditFinish {
     pub object_names_only: bool,
     pub first_modifier_only: bool,
     pub mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
+    pub mesh_topology: Option<(u64, super::MeshTopologyProof)>,
+    pub topology_neutral: bool,
     pub metadata_only: bool,
 }
 
@@ -84,6 +86,8 @@ pub(super) struct Edit<'a> {
     shared: HashMap<Key, BlockPayload>,
     mesh_copies: Vec<(u64, u64)>,
     mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
+    mesh_topology: Option<(u64, super::MeshTopologyProof)>,
+    topology_neutral: bool,
     metadata_only: bool,
     default_materials: Vec<u64>,
     appended_data: Vec<AddedBlockSpec>,
@@ -119,6 +123,8 @@ impl<'a> Edit<'a> {
             shared: HashMap::default(),
             mesh_copies: Vec::new(),
             mesh_row: None,
+            mesh_topology: None,
+            topology_neutral: false,
             metadata_only: false,
             default_materials: Vec::new(),
             appended_data: Vec::new(),
@@ -339,6 +345,14 @@ impl<'a> Edit<'a> {
         self.added.reserve(count);
         self.shared.reserve(count);
         Ok(self.next)
+    }
+
+    pub(super) fn note_mesh_topology(&mut self, old: u64, proof: super::MeshTopologyProof) {
+        self.mesh_topology = Some((old, proof));
+    }
+
+    pub(super) fn note_topology_neutral(&mut self) {
+        self.topology_neutral = true;
     }
 
     pub(super) fn note_metadata_only(&mut self) {
@@ -904,6 +918,10 @@ impl<'a> Edit<'a> {
                 }
                 old[cursor..] == bytes[cursor..]
             });
+        let topology_neutral = self.topology_neutral || (only_ids && !delta.changed_ids.is_empty()
+            && delta.changed_ids.iter().all(|(old, bytes)| self.file.get(*old).is_some_and(|v| {
+                v.ty() == "Object" && v.int("type") == 1 && single_field(v, bytes, "mode")
+            })));
         Ok(EditFinish {
             delta,
             added,
@@ -915,6 +933,8 @@ impl<'a> Edit<'a> {
             object_names_only,
             first_modifier_only,
             mesh_row: self.mesh_row,
+            mesh_topology: self.mesh_topology,
+            topology_neutral,
             metadata_only: self.metadata_only,
         })
     }

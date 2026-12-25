@@ -908,6 +908,61 @@ fn mesh_columns_read_and_write_in_place() {
 }
 
 #[test]
+fn topology_rewrite_matches_eager_render_mesh_and_glb_in_a_mixed_scene() {
+    let setup = r#"
+        const source = D.objects.get("Cube");
+        const parent = D.objects.new("Parent", null);
+        C.collection.objects.link(parent);
+        source.parent = parent;
+        source.data.materials.append(D.materials.new("Surface"));
+        const other = D.objects.new("Other", source.data.copy());
+        C.collection.objects.link(other);
+        other.location.x = 3;
+        other.modifiers.new("Unrelated", "SUBSURF");
+    "#;
+    let change = r#"
+        D.objects.get("Cube").data.from_pydata(
+            [[0,0,0],[2,0,0],[0,1,0],[0,0,1]], [], [[0,2,1],[0,1,3],[1,2,3],[2,0,3]]);
+    "#;
+    let readback = r#"
+        const graph = C.evaluated_depsgraph_get();
+        return ["Cube", "Other"].map(name => {
+            const mesh = D.objects.get(name).evaluated_get(graph).to_mesh();
+            const co = new Float32Array(mesh.vertices.length * 3);
+            const loops = new Int32Array(mesh.loops.length);
+            mesh.vertices.foreach_get("co", co);
+            mesh.loops.foreach_get("vertex_index", loops);
+            return [Array.from(new Uint8Array(co.buffer)), Array.from(new Uint8Array(loops.buffer))];
+        });
+    "#;
+    let invalid = "D.objects.get('Cube').data.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,4]]);";
+    let run = |eager| {
+        let mut bench = Bench::new();
+        bench.result(setup);
+        bench.engine.flush_deferred_eval().unwrap();
+        let before = bench.engine.snapshot().root();
+        bench.result(change);
+        assert!(bench.engine.has_deferred_eval());
+        if eager {
+            bench.engine.flush_deferred_eval().unwrap();
+        }
+        let authored = bench.engine.exact_save().to_vec();
+        let error = bench.fails(invalid);
+        assert!(error.message.contains("a face or edge names a vertex outside vertices"));
+        assert_eq!(bench.engine.exact_save(), authored);
+        let mesh = bench.result(readback);
+        let path = bench.scratch.path().join("mixed.glb");
+        let mut files = crate::native_assets_ops::files::DirectFiles;
+        let mut context = crate::native_assets_ops::NativeContext { engine: &mut bench.engine, files: &mut files };
+        crate::native_assets_ops::dispatch(&mut context, "export.glb", &json!({"path": path})).unwrap();
+        let graph = bench.engine.snapshot().root();
+        assert_ne!(before, graph);
+        (error.message, mesh, std::fs::read(path).unwrap(), graph)
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
 fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
     let mut bench = Bench::new();
     assert_eq!(bench.result(r#"

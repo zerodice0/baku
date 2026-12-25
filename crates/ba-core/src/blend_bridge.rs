@@ -1026,6 +1026,20 @@ impl EvalCache {
         Some(owners)
     }
 
+    pub(crate) fn topology_basis(
+        &self, sidecar: &BlendSidecar, path: &Path, revision: u64,
+    ) -> Option<TopologyBasis> {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let last = guard.last.as_ref()?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        (last.authored_rev == Some(revision)
+            && last.namespace == sidecar.namespace() && last.document_id == sidecar.document_id()
+            && last.dir == dir && last.source_stem.as_deref() == path.file_stem()
+            && last.evaluation == sidecar.blend().evaluation()
+            && last.external_cache_inputs.is_empty())
+            .then(|| TopologyBasis(Arc::clone(last)))
+    }
+
     pub(crate) fn cage_valid_without_lowering(mesh: &ba_blend::mesh::Mesh) -> bool {
         geometry::cage_valid_without_lowering(mesh)
     }
@@ -1606,6 +1620,77 @@ struct EvalCacheInner {
 }
 
 pub(crate) use ba_blend::mesh::safe_local_position;
+
+pub(crate) struct TopologyBasis(Arc<CachedLower>);
+
+impl TopologyBasis {
+    pub(crate) fn bounded_positions(&self, mesh: u64) -> bool {
+        self.0.meshes.get(&key(self.0.namespace, b"ME", mesh))
+            .is_some_and(|cached| cached.safe_local_positions)
+    }
+}
+
+/// Find cage evaluations affected by one mesh rewrite, not by unrelated
+/// features in the scene. Unknown consumers retain command-boundary validation
+/// through the full bridge.
+pub(crate) fn topology_dependencies(
+    blend: &Blend<'_>, mesh: ba_blend::Value<'_>, typed: bool, cages: &mut Vec<u64>,
+) -> bool {
+    let old = mesh.old();
+    let schema = |block: ba_blend::codec::PointerBlock| {
+        blend.dna().structure(block.meta.sdna).map(|s| s.name.as_str())
+    };
+    let mut users = blend.object_data_users(old);
+    if !blend.pointer_blocks(old).all(|block| {
+        block.owner == old || users.contains(&block.owner) && block.meta.code == *b"OB\0\0"
+            || block.owner == mesh.ptr("key") && schema(block) == Some("Key")
+    }) {
+        return false;
+    }
+    let direct = users.len();
+    let mut seen = HashSet::new();
+    let mut at = 0;
+    while at < users.len() {
+        let object = users[at];
+        let is_direct = at < direct;
+        at += 1;
+        if !seen.insert(object) {
+            continue;
+        }
+        let Some(raw) = blend.get(object).filter(|v| v.ty() == "Object" && v.int("type") == 1) else {
+            return false;
+        };
+        if raw.ptr("adt") != 0 || raw.ptr("particlesystem.first") != 0 {
+            return false;
+        }
+        let active = blend.object(object).is_some_and(|object| object.modifiers.iter().any(|modifier| {
+            eval::modifier_visible(blend, modifier)
+        }));
+        if !is_direct || !typed || active || mesh.ptr("key") != 0 {
+            cages.push(object);
+        }
+        for block in blend.pointer_blocks(object) {
+            if block.owner == object || matches!(schema(block), Some("Base" | "CollectionObject")) {
+                continue;
+            }
+            if let Some(ty) = schema(block) {
+                if ty == "Object" && blend.get(block.owner).is_some_and(|child| {
+                    child.ptr("parent") == object && child.int("partype") & 15 == 0
+                }) {
+                    continue;
+                }
+                if ty.ends_with("ModifierData") && ty != "NodesModifierData" {
+                    users.push(block.owner);
+                    continue;
+                }
+            }
+            // Constraints, geometry-node references, vertex parenting, and
+            // drivers may change values beyond the polygon cage.
+            return false;
+        }
+    }
+    true
+}
 
 struct CachedMesh {
     input_hash: u64,

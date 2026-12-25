@@ -503,6 +503,8 @@ impl NativeEngine {
         }
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
+            let topology_basis = (users <= 1 && key == 0 && !baked.has_groups)
+                .then(|| engine.topology_rewrite_basis()).flatten();
             let target = if users > 1 {
                 let copy = engine.copy_id(mesh)?;
                 // The generic ID copy preserves external ID references, including Key.
@@ -529,7 +531,17 @@ impl NativeEngine {
             engine.write_modifier_geometry(
                 target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
+            let topology_basis = topology_basis.map(|mut basis| {
+                let proof = engine.doc.mesh_topology.as_ref()
+                    .and_then(|edits| edits.meshes.get(&target.old()).copied())
+                    .unwrap_or(crate::dom::MeshTopologyProof::Inspect);
+                basis.meshes.insert(target.old(), proof);
+                basis
+            });
             engine.remove_object_modifier(object, modifier)?;
+            if topology_basis.is_some() {
+                engine.doc.mesh_topology = topology_basis;
+            }
             Ok(warning)
         })
     }

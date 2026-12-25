@@ -1102,6 +1102,9 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, kind, name)?;
             let key = e.add_id(kind, &unique)?;
             set_defaults(e, kind, key, &unique)?;
+            if kind == Kind::Mesh {
+                e.note_mesh_topology(key.old, super::MeshTopologyProof::Typed);
+            }
             Ok(key)
         })?;
         let handle = self.handle(key)?;
@@ -1137,6 +1140,9 @@ impl NativeEngine {
                     e.int(data_key, "id.us", next_us)?;
                 }
                 init_object_material_slots(e, object, data_old)?;
+            }
+            if object_type == 1 {
+                e.note_topology_neutral();
             }
             Ok(object)
         })?;
