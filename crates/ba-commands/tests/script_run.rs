@@ -1052,6 +1052,11 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
         assert_eq!(implicit["samples"], 2);
         assert_eq!(result["fallback_engine"], "CYCLES");
         assert_eq!(result["device"], "CPU");
+        assert!(result["warnings"].as_array().unwrap().iter().any(|warning| {
+            warning.as_str().is_some_and(|message| {
+                message.contains("BLENDER_EEVEE") && message.contains("CYCLES")
+            })
+        }), "{result}");
         s.script(r#"C.scene.timeline_markers.new("shot",{frame:1}).camera=D.objects["Zulu"]; C.scene.camera=null;"#).unwrap();
         let shot = s.ok("render.frame", frame.clone());
         assert_eq!(shot["camera"], "Zulu");
