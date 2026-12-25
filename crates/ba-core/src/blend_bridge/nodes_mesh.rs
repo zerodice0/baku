@@ -30,7 +30,7 @@ mod gn_field_ops;
 #[path = "gn_primitives.rs"]
 mod gn_primitives;
 #[path = "gn_topology.rs"]
-mod gn_topology;
+pub(in crate::blend_bridge) mod gn_topology;
 #[path = "gn_textures.rs"]
 pub(super) mod gn_textures;
 #[path = "gn_texture_nodes.rs"]

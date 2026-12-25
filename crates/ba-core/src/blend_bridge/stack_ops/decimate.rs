@@ -58,9 +58,9 @@ pub(super) fn apply(
                         })
                         .collect()
                 });
-            collapse(&mesh, ratio, flags & 2 != 0, weights, factor, budget)
+            collapse(&mesh, ratio, flags & 2 != 0, weights, factor, budget, None)
         }
-        1 => unsubdivide(&mesh, iters, budget),
+        1 => unsubdivide(&mesh, iters, budget, None),
         2 => {
             let delimit = raw.int("delimit");
             let seam = if delimit & 4 != 0 && authored {
@@ -96,6 +96,25 @@ pub(super) fn apply(
     }
 }
 
+type MappedStep<'a> = &'a mut dyn FnMut(&Mesh, Remap, &[(usize, usize, f32)]);
+
+pub(crate) fn edit_reduction(
+    mesh: &Mesh,
+    ratio: Option<f32>,
+    iterations: usize,
+    weight_factor: f32,
+    apply: MappedStep<'_>,
+) -> Result<()> {
+    let mut budget = 32_000_000;
+    if let Some(ratio) = ratio {
+        let weights = vec![1.; mesh.positions.len()];
+        collapse(mesh, ratio, false, Some(weights), weight_factor, &mut budget, Some(apply))?;
+    } else {
+        unsubdivide(mesh, iterations, &mut budget, Some(apply))?;
+    }
+    Ok(())
+}
+
 fn polygons(mesh: &Mesh) -> Vec<Polygon> {
     mesh.face_offsets
         .windows(2)
@@ -116,6 +135,18 @@ fn compact(
     faces: &[Polygon],
     loose: impl IntoIterator<Item = [i32; 2]>,
 ) -> Result<Mesh> {
+    let (mut out,map) = compact_mapped(mesh, positions, keep, faces, loose)?;
+    map.attributes(mesh, &mut out);
+    Ok(out)
+}
+
+fn compact_mapped(
+    mesh: &Mesh,
+    positions: &[[f32; 3]],
+    keep: &[bool],
+    faces: &[Polygon],
+    loose: impl IntoIterator<Item = [i32; 2]>,
+) -> Result<(Mesh,Remap)> {
     let mut map = Remap::default();
     let mut out = Mesh {
         face_offsets: vec![0],
@@ -144,8 +175,7 @@ fn compact(
         );
     }
     map.edges(mesh, &mut out)?;
-    map.attributes(mesh, &mut out);
-    Ok(out)
+    Ok((out,map))
 }
 
 fn sorted(a: i32, b: i32) -> (i32, i32) {
@@ -167,6 +197,7 @@ fn collapse(
     weights: Option<Vec<f32>>,
     factor: f32,
     budget: &mut usize,
+    edit: Option<MappedStep<'_>>,
 ) -> Result<Mesh> {
     let mut triangles = Vec::new();
     let mut provenance = Vec::new();
@@ -263,6 +294,12 @@ fn collapse(
             faces.push(face);
         }
     }
+    let wires = loose(mesh).into_iter().map(|e| e.map(|v| result.parent[v as usize] as i32));
+    if let Some(edit) = edit {
+        let (out,map)=compact_mapped(mesh,&result.positions,&keep,&faces,wires)?;
+        edit(&out,map,&result.steps);
+        return Ok(out);
+    }
     let mut source = mesh.clone();
     for (u, v, t) in result.steps {
         for layer in source
@@ -310,9 +347,7 @@ fn collapse(
         &result.positions,
         &keep,
         &faces,
-        loose(mesh)
-            .into_iter()
-            .map(|e| e.map(|v| result.parent[v as usize] as i32)),
+        wires,
     )
 }
 
@@ -358,7 +393,7 @@ mod tests {
 
     #[test]
     fn parity_modifiers_decimate_collapse_tetrahedron() {
-        let cage = collapse(&cube(), 0.45, true, None, 1., &mut 10_000).unwrap();
+        let cage = collapse(&cube(), 0.45, true, None, 1., &mut 10_000, None).unwrap();
         assert_eq!(
             (cage.positions.len(), cage.face_count(), cage.edges.len()),
             (4, 4, 6)
@@ -377,7 +412,7 @@ mod tests {
 
     #[test]
     fn parity_modifiers_decimate_unsubdivide_cube() {
-        let cage = unsubdivide(&cube(), 1, &mut 10_000).unwrap();
+        let cage = unsubdivide(&cube(), 1, &mut 10_000, None).unwrap();
         assert_eq!(
             (cage.positions.len(), cage.face_count(), cage.edges.len()),
             (4, 4, 6)
@@ -594,7 +629,7 @@ fn dissolve(
     compact(mesh, &mesh.positions, &keep, &polys, wire)
 }
 
-fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize) -> Result<Mesh> {
+fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize, mut edit: Option<MappedStep<'_>>) -> Result<Mesh> {
     let mut mesh = input.clone();
     for _ in 0..iterations {
         charge(
@@ -726,6 +761,9 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize) -> Result<Me
                 if faces.iter().flatten().any(duplicates) || spawned.iter().any(duplicates) {
                     continue;
                 }
+                // Neighboring faces keep their orientation on the shortened
+                // boundary. The new fan face traverses it in reverse.
+                corners.reverse();
                 spawned.push(Polygon { owner, corners });
             }
             for &f in fids {
@@ -742,7 +780,13 @@ fn unsubdivide(input: &Mesh, iterations: usize, budget: &mut usize) -> Result<Me
             break;
         }
         let faces: Vec<_> = faces.into_iter().flatten().chain(spawned).collect();
-        mesh = compact(&mesh, &mesh.positions, &keep, &faces, wire)?;
+        mesh = if let Some(edit) = edit.as_deref_mut() {
+            let (out,map)=compact_mapped(&mesh,&mesh.positions,&keep,&faces,wire)?;
+            edit(&out,map,&[]);
+            out
+        } else {
+            compact(&mesh, &mesh.positions, &keep, &faces, wire)?
+        };
     }
     Ok(mesh)
 }

@@ -19,6 +19,9 @@ pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
 pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
+pub(crate) use eval::nodes_mesh::gn_topology::edit_hull;
+pub(crate) use eval::stack_ops::wireframe::edit_wireframe;
+pub(crate) use eval::stack_ops::decimate::edit_reduction;
 pub(crate) fn with_scene_time(
     file: &Blend<'_>, scene: ba_blend::Value<'_>, frame: i32, subframe: f32,
 ) -> Result<Blend<'static>> {
