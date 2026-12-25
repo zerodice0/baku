@@ -1589,6 +1589,18 @@ impl NativeEngine {
     }
 
     pub(super) fn copy_id_into(&mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>) -> Result<Handle> {
+        self.copy_id_blocks(source, target, None)
+    }
+
+    /// Copy an ID without the listed DATA blocks, for a caller that replaces
+    /// the data they hold before anything reads the copy.
+    pub(super) fn copy_id_without(&mut self, source: Handle, omit: &HashSet<u64>) -> Result<Handle> {
+        self.copy_id_blocks(source, None, Some(omit))
+    }
+
+    fn copy_id_blocks(
+        &mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>, omit: Option<&HashSet<u64>>,
+    ) -> Result<Handle> {
         let src_val = self.value(source)?;
         if src_val.field("id.name").is_none() || source.key.old != source.key.owner {
             return Err(ShimError::invalid("copy() requires a top-level ID data-block"));
@@ -1624,6 +1636,9 @@ impl NativeEngine {
             let mut remap = HashMap::from([(src_old, new_id.old)]);
             let mut cloned_data = Vec::new();
             for (b, payload) in file.shared_owned_data(src_old) {
+                if omit.is_some_and(|omit| omit.contains(&b.old)) {
+                    continue;
+                }
                 let dk = if b.sdna == 0 && b.len.is_multiple_of(4) {
                     e.add_shared_data(new_id.old, 0, 1, payload)?
                 } else if b.sdna == 0 {

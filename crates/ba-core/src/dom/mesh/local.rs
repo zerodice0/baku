@@ -5,7 +5,41 @@ use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
 
 mod bevel;
 mod delete;
+mod layers;
 mod separate;
+
+use layers::Layers;
+
+/// Give a test mesh every kind of layer a local edit must carry: two UV maps,
+/// colors, edge and face data, two material slots and vertex groups.
+#[cfg(test)]
+pub(super) fn add_test_layers(engine: &mut NativeEngine, object: Handle) -> Result<()> {
+    use crate::dom::{MeshAttributeDomain as Domain, MeshAttributeType as Ty, MeshAttributeValues as Values};
+    let mesh = engine.mesh_target_write(object)?;
+    let count = |engine: &NativeEngine, name| engine.mesh_collection_len(mesh, name);
+    let [nv, ne, nf, nc] = [count(engine, "vertices")?, count(engine, "edges")?, count(engine, "polygons")?, count(engine, "loops")?];
+    let ramp = |n: usize, step: f32| (0..n).map(|i| i as f32 * step).collect::<Vec<_>>();
+    for (name, step) in [("UVMap", 0.03125), ("Second", 0.0625)] {
+        engine.mesh_attribute_set(mesh, name, Domain::Corner, Ty::Float2, Values::Floats(&ramp(nc * 2, step)))?;
+    }
+    engine.mesh_attribute_set(mesh, "Paint", Domain::Corner, Ty::FloatColor, Values::Floats(&ramp(nc * 4, 0.015625)))?;
+    engine.mesh_attribute_set(mesh, "Tint", Domain::Point, Ty::FloatColor, Values::Floats(&ramp(nv * 4, 0.0078125)))?;
+    let ints: Vec<i32> = (0..ne.max(nf)).map(|i| i as i32 + 1).collect();
+    engine.mesh_attribute_set(mesh, "edge_tag", Domain::Edge, Ty::Int, Values::Ints(&ints[..ne]))?;
+    engine.mesh_attribute_set(mesh, "face_tag", Domain::Face, Ty::Int, Values::Ints(&ints[..nf]))?;
+    for _ in 0..2 {
+        engine.append_empty_material_slot(object)?;
+    }
+    let materials: Vec<i32> = (0..nf).map(|i| (i % 2) as i32 ^ 1).collect();
+    engine.mesh_attribute_set(mesh, "material_index", Domain::Face, Ty::Int, Values::Ints(&materials))?;
+    let ids: Vec<i32> = (0..nv as i32).collect();
+    let weights: Vec<f32> = ids.iter().map(|&i| ((i + 1) as f32 * 0.0625).min(1.)).collect();
+    engine.vertex_groups_assign_batch(object, &[
+        ("All".into(), ids.clone(), weights.clone()),
+        ("Even".into(), ids.iter().copied().step_by(2).collect(), weights.iter().copied().step_by(2).collect()),
+    ])?;
+    Ok(())
+}
 
 #[cfg(test)]
 pub(super) fn column_bytes(engine: &NativeEngine, object: Handle) -> Result<Vec<(String, Vec<u8>)>> {
@@ -39,21 +73,12 @@ impl<'a> DenseColumns<'a> {
     fn open(engine: &'a NativeEngine, mesh: Handle) -> Result<Option<Self>> {
         let doc = engine.document();
         let mesh = engine.value(mesh)?;
-        if cfg!(target_endian = "big") || mesh.header().endian != Endian::Little || mesh.ptr("key") != 0 || mesh.ptr("dvert") != 0
-            || mesh.list("vertex_group_names").next().is_some()
-        {
+        if cfg!(target_endian = "big") || mesh.header().endian != Endian::Little || mesh.ptr("key") != 0 {
             return Ok(None);
         }
         let Ok(schema) = require_modern_mesh(doc, mesh) else { return Ok(None); };
         let inspect = inspect_attrs(doc, mesh, &schema)?;
-        let uv = &inspect.uv;
-        if [uv.active, uv.default, uv.stencil, uv.clone].into_iter().any(|p| p != 0)
-            || inspect.attrs.iter().any(|a| {
-                !a.known || a.is_single || !(a.is_core() || is_transient_selection(a)
-                    || matches!((a.name.as_str(), a.domain, a.data_type),
-                        ("material_index", DOMAIN_FACE, DT_INT32) | ("sharp_face", DOMAIN_FACE, DT_BOOL)))
-            })
-        {
+        if inspect.attrs.iter().any(|a| !a.known || !(DOMAIN_POINT..=DOMAIN_CORNER).contains(&a.domain)) {
             return Ok(None);
         }
         let counts = std::array::from_fn(|i| {
@@ -63,6 +88,47 @@ impl<'a> DenseColumns<'a> {
             return Ok(None);
         }
         Ok(Some(Self { doc, mesh, schema, inspect, counts }))
+    }
+
+    fn has_weights(&self) -> bool {
+        self.mesh.ptr("dvert") != 0
+            || self.mesh.ptr("vdata.layers") != 0
+            || self.mesh.ptr("vert_data.layers") != 0
+            || self.mesh.list("vertex_group_names").next().is_some()
+    }
+
+    fn plain(&self) -> bool {
+        let uv = &self.inspect.uv;
+        !self.has_weights()
+            && [uv.active, uv.default, uv.stencil, uv.clone].into_iter().all(|p| p == 0)
+            && self.inspect.attrs.iter().all(|a| !a.is_single && (a.is_core()
+                || is_transient_selection(a) || layers::face_builtin(a)))
+    }
+
+    /// `bounded_rows` is true when every appended position is in the range the
+    /// renderer accepts without rechecking; layered meshes are always rechecked.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_with_layers(
+        self, engine: &NativeEngine, mut attrs: Vec<OutAttr>, extra: Vec<OutAttr>,
+        counts: [usize; 4], poly_data: Option<ColumnBytes>, primary_uv: Option<OutAttr>, bounded_rows: bool,
+    ) -> Result<RewritePlan> {
+        if self.plain() {
+            attrs.extend(extra);
+            return self.plan(attrs, counts, poly_data, bounded_rows);
+        }
+        require_rewritable_mesh(self.mesh, counts, true)?;
+        let uv_name = rewrite_uv_name(self.mesh, &self.inspect, primary_uv.is_some());
+        if let Some(uv) = primary_uv { attrs.insert(4, uv); }
+        let extra_start = attrs.len();
+        attrs.extend(extra);
+        let history = self.mesh.ptr("mselect");
+        let mut plan = engine.finish_geometry_plan(self.mesh, self.schema, self.inspect, GeometryColumns {
+            attrs, extra_start, counts, poly_data, uv_name, sharp_edge: false, bounded_positions: false,
+        }, false)?;
+        if history != 0 && !plan.delete_addrs.contains(&history) {
+            plan.delete_addrs.push(history);
+        }
+        Ok(plan)
     }
 
     fn attr(&self, name: &str, domain: i8, width: usize) -> Option<BlockPayload> {
@@ -338,11 +404,17 @@ impl Region {
         Some(Self { local, global_vertices, original_edges, uses, loop_start: start })
     }
 
-    fn apply(mut self, source: DenseColumns<'_>, input: FaceInput, face: usize, op: &Json) -> Result<(RewritePlan, EditSelection)> {
+    fn apply(
+        mut self, engine: &NativeEngine, source: DenseColumns<'_>, input: FaceInput, layers: Layers, face: usize, op: &Json,
+    ) -> Result<(RewritePlan, EditSelection, Vec<usize>)> {
         let [vertices, edges, faces, corners] = source.counts;
         let original = self.global_vertices.len();
         if vertices + original > LIMIT || faces + original + 1 > LIMIT {
             return Err(ShimError::invalid(format!("{} exceeds mesh budget", op["op"].as_str().unwrap_or("face edit"))));
+        }
+        if source.has_weights() {
+            // Tag each row with its vertex to learn which one a new vertex copies.
+            self.local.attrs.vertex_weights = (0..original).map(|i| vec![(i as u32, 0.)]).collect();
         }
         let mut top = Vec::new();
         self.local.offset_region(op, &[0], |key| self.uses[&key], Some(&mut top), None)
@@ -393,9 +465,11 @@ impl Region {
             attrs.push(attribute("sharp_face", DT_BOOL, DOMAIN_FACE, counts[2], payload_copy(payload, None, &added)));
         }
         let f = &self.local.faces[top];
-        attrs.push(selected_column(".select_vert", DOMAIN_POINT, counts[0], f.corners.iter().map(|c| vertex(c.vertex) as usize)));
-        attrs.push(selected_column(".select_edge", DOMAIN_EDGE, counts[1], f.pairs().map(|(a,b)| self.original_edges[&pair(vertex(a.vertex),vertex(b.vertex))] as usize)));
-        attrs.push(selected_column(".select_poly", DOMAIN_FACE, counts[2], [polygon(top)]));
+        let mut selected = vec![
+            selected_column(".select_vert", DOMAIN_POINT, counts[0], f.corners.iter().map(|c| vertex(c.vertex) as usize)),
+            selected_column(".select_edge", DOMAIN_EDGE, counts[1], f.pairs().map(|(a,b)| self.original_edges[&pair(vertex(a.vertex),vertex(b.vertex))] as usize)),
+            selected_column(".select_poly", DOMAIN_FACE, counts[2], [polygon(top)]),
+        ];
         let has_active = source.mesh.int("act_face");
         let mut active_face = (0..faces as i64).contains(&has_active).then_some(has_active as usize);
         if active_face == Some(face) {
@@ -412,9 +486,16 @@ impl Region {
             if original == result { history.push([2, face]); }
         }
         let poly_data = payload_copy(input.offsets, None, bytemuck::cast_slice(&add_offsets));
+        let copies = self.local.attrs.vertex_weights.get(original..).unwrap_or_default().iter()
+            .map(|tag| self.global_vertices[tag[0].0 as usize] as usize).collect();
         let bounded_rows = self.local.positions[original..].iter().all(|p| p.to_array()
             .into_iter().all(crate::blend_bridge::safe_local_position));
-        Ok((source.plan(attrs, counts, Some(poly_data), bounded_rows)?, EditSelection { active_face, history, ..Default::default() }))
+        let (uv, mut extra) = layers.region_columns(&self, &add_edges, counts);
+        extra.append(&mut selected);
+        // The cage writes each domain's layers before its selection flags.
+        extra.sort_by_key(|a| a.domain);
+        let plan = source.plan_with_layers(engine, attrs, extra, counts, Some(poly_data), uv, bounded_rows)?;
+        Ok((plan, EditSelection { active_face, history, ..Default::default() }, copies))
     }
 }
 
@@ -428,12 +509,15 @@ impl NativeEngine {
         let Some(source) = DenseColumns::open(self, target)? else { return Ok(None); };
         let Some(face) = source.single_face() else { return Ok(None); };
         let Some(input) = FaceInput::load(&source) else { return Ok(None); };
-        let Some(region) = Region::read(&input, source.counts, face) else { return Ok(None); };
+        let Some(layers) = Layers::load(&source) else { return Ok(None); };
+        let Some(mut region) = Region::read(&input, source.counts, face) else { return Ok(None); };
+        if layers.populate_region(&mut region, face).is_none() { return Ok(None); }
         let Some(op) = kernel(self, face)? else { return Ok(Some(false)); };
         if op["blender_side_uv"] == true { return Ok(None); }
-        let (plan, state) = region.apply(source, input, face, &op)?;
+        let (plan, state, copies) = region.apply(self, source, input, layers, face, &op)?;
         self.transaction(|e| {
             e.apply_plan(plan)?;
+            if !copies.is_empty() { e.splice_mesh_weights(target, &[], &copies)?; }
             if state.active_face.is_some() || !state.history.is_empty() { e.mesh_write_history(target, &state)?; }
             Ok(Some(true))
         })

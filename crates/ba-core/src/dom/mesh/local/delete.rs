@@ -127,7 +127,8 @@ fn plan<'a>(source: DenseColumns<'a>, input: FaceInput, face: usize) -> Option<R
 
 impl NativeEngine {
     pub(in crate::dom::mesh) fn mesh_delete_selected_face_plan(&self, target: Handle) -> Result<Option<(RewritePlan, Option<usize>)>> {
-        let Some(source) = DenseColumns::open(self, target)? else { return Ok(None); };
+        // Layered meshes take the column writer that carries every layer.
+        let Some(source) = DenseColumns::open(self, target)?.filter(DenseColumns::plain) else { return Ok(None); };
         let Some(face) = source.single_face() else { return Ok(None); };
         let Some(input) = FaceInput::load(&source) else { return Ok(None); };
         plan(source, input, face).transpose()
