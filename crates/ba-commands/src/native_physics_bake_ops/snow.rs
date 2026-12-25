@@ -1955,7 +1955,7 @@ mod tests {
         assert_eq!(node_count(&session.engine, &material, "ShaderNodeBump"), 2);
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeMapRange"),
-            7
+            18
         );
         assert_eq!(
             node_count(&session.engine, &material, "ShaderNodeSeparateColor"),

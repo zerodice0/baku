@@ -3010,7 +3010,7 @@ fn shader_nodes_extra_props_color_ramp_curves_group_and_material_slot_link() {
     assert_eq!(res["grp_in"], 1);
     assert_eq!(res["grp_out"], 1);
     assert_eq!(res["grp_tree"], "MyShaderGroup");
-    assert_eq!(res["mat_srm"], "BLENDED");
+    assert_eq!(res["mat_srm"], "DITHERED"); // blend_method = HASHED switches it, as in Blender
     assert_eq!(res["mat_bm"], "HASHED");
     assert_eq!(res["mat_bfc"], true);
     assert_eq!(res["mat_pass"], 12);

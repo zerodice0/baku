@@ -2994,7 +2994,7 @@ mod tests {
         assert!(has_attr_node(&engine, &name, "snow_state"));
         assert_eq!(count_idname(&engine, &name, "ShaderNodeTexNoise"), 3);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeBump"), 2);
-        assert_eq!(count_idname(&engine, &name, "ShaderNodeMapRange"), 7);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeMapRange"), 18);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeValToRGB"), 1);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeTexVoronoi"), 1);
         assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfGlossy"), 1);
