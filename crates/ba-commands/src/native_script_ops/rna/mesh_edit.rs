@@ -137,7 +137,7 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                     _ => Err(ShimError::value("invalid BMesh element property")),
                 };
             }
-            "operate" => {
+            "operate" | "operate_geom" => {
                 let name = text(&args, 2)?;
                 let settings: Value = serde_json::from_str(&text(&args, 3)?)
                     .map_err(|error| ShimError::value(error.to_string()))?;
@@ -146,7 +146,24 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                     Some(HostValue::TypedArray(array)) => Ok(Some(array.with_bytes(int_column))),
                     _ => Err(ShimError::value("expected a BMesh index buffer")),
                 };
-                let rows = [indices(4)?, indices(5)?, indices(6)?];
+                let rows = if action == "operate_geom" {
+                    let Some(HostValue::TypedArray(array)) = args.get(4) else {
+                        return Err(ShimError::value("expected a tagged BMesh index buffer"));
+                    };
+                    array.with_bytes(|bytes| {
+                        let mut rows = [Vec::new(), Vec::new(), Vec::new()];
+                        for word in bytes.as_chunks::<4>().0 {
+                            let tag = i32::from_le_bytes(*word);
+                            let domain = (tag & 3) as usize;
+                            let row = rows.get_mut(domain)
+                                .ok_or_else(|| ShimError::value("invalid BMesh element domain"))?;
+                            row.push(tag >> 2);
+                        }
+                        Ok::<_, ShimError>(rows.map(Some))
+                    })?
+                } else {
+                    [indices(4)?, indices(5)?, indices(6)?]
+                };
                 *last_write = None;
                 let outputs = mesh.stock_operator(&name, &settings, rows.each_ref().map(Option::as_deref))
                     .map_err(|error| ShimError::invalid(error.to_string()))?;
