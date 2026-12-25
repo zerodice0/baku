@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-type Blocks<'a> = BTreeMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
+type Blocks<'a> = HashMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
 
 /// Borrowed view: no payload allocation and no self-referential pointers.
 pub struct Validated<'a> {
@@ -91,11 +91,20 @@ pub(crate) fn reachable_incremental<'a>(
     trusted_meshes: &HashSet<H>,
     trusted_topo: &TrustedMeshTopo,
 ) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
-    let blocks = slab_blocks(slabs);
+    // Both sides iterate in hash order, so one merge pass finds the new slabs.
+    let mut old = trusted_slabs.keys().peekable();
+    let mut fresh = HashSet::new();
+    let blocks = slab_blocks(slabs.inspect(|slab| {
+        let hash = &slab.entry.hash;
+        while old.next_if(|old| *old < hash).is_some() {}
+        if old.peek() != Some(&hash) {
+            fresh.insert(*hash);
+        }
+    }));
     check(
         root,
         &blocks,
-        Some(trusted_slabs),
+        Some(&fresh),
         Some(trusted_meshes),
         Some(trusted_topo),
         true,
@@ -116,7 +125,8 @@ fn max_word(bytes: &[u8]) -> u32 {
 
 struct Walk<'b, 'a> {
     blocks: &'b Blocks<'a>,
-    trusted_slabs: Option<&'b im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
+    /// Slabs absent from the validated base. `None` checks every slab.
+    fresh: Option<&'b HashSet<H>>,
     trusted_meshes: Option<&'b HashSet<H>>,
     trusted_topo: Option<&'b TrustedMeshTopo>,
     live: HashSet<H>,
@@ -138,9 +148,7 @@ impl<'a> Walk<'_, 'a> {
             // Charge each distinct slab once; shared references must not
             // exhaust a work budget on a valid scene.
             self.budget = self.budget.checked_sub(e.byte_len).ok_or(Error::Size)?;
-            let already_trusted = self
-                .trusted_slabs
-                .is_some_and(|trusted| trusted.contains_key(&h));
+            let already_trusted = self.fresh.is_some_and(|fresh| !fresh.contains(&h));
             if !already_trusted {
                 match kind {
                     13 if matches!(e.format, 5..=8 | 10) => {
@@ -369,10 +377,7 @@ impl<'a> Walk<'_, 'a> {
             for (id, hash) in page {
                 let e = Entity::decode(self.block(hash, 3)?)?;
                 require(id == e.id && usize::from(id[0]) == key, "entity key")?;
-                let trusted = self
-                    .trusted_slabs
-                    .is_some_and(|t| t.contains_key(&hash));
-                if !trusted {
+                if self.fresh.is_none_or(|fresh| fresh.contains(&hash)) {
                     entity_fields(&e)?;
                 }
                 if e.geometry != [0; 16] {
@@ -580,7 +585,7 @@ pub(crate) fn entity_fields(e: &Entity) -> Result<(), Error> {
 fn check(
     root: H,
     blocks: &Blocks<'_>,
-    trusted_slabs: Option<&im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
+    fresh: Option<&HashSet<H>>,
     trusted_meshes: Option<&HashSet<H>>,
     trusted_topo: Option<&TrustedMeshTopo>,
     index_entities: bool,
@@ -597,7 +602,7 @@ fn check(
     }
     let mut v = Walk {
         blocks,
-        trusted_slabs,
+        fresh,
         trusted_meshes,
         trusted_topo,
         live: HashSet::with_capacity(blocks.len()),
