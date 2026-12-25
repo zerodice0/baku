@@ -54,6 +54,45 @@ fn main(
 "#;
 
 impl Array {
+    /// Affine copy transforms for a CPU polygon cage. Geometry and all
+    /// attribute domains share the same copy order.
+    pub fn replication_transforms(
+        &self,
+        points: impl Iterator<Item = Vec3>,
+    ) -> Result<(bool, impl Iterator<Item = Mat4>)> {
+        ensure!(self.count >= 1, "array count must be at least 1");
+        ensure!(self.constant.is_finite(), "array constant offset must be finite");
+        ensure!(self.relative.is_finite(), "array relative offset must be finite");
+        let object = crate::affine(self.object)?;
+        let step = self.cpu_step(object, points);
+        let mut xf = Mat4::IDENTITY;
+        Ok((object.determinant() < 0., (0..self.count).map(move |_| {
+            let result = xf;
+            xf *= step;
+            result
+        })))
+    }
+
+    fn cpu_step(&self, object: Mat4, points: impl Iterator<Item = Vec3>) -> Mat4 {
+        let size = if self.relative == Vec3::ZERO {
+            Vec3::ZERO
+        } else {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for p in points {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            hi - lo
+        };
+        let base_offset = Vec3::new(
+            self.constant.x + self.relative.x * size.x,
+            self.constant.y + self.relative.y * size.y,
+            self.constant.z + self.relative.z * size.z,
+        );
+        Mat4::from_translation(base_offset) * object
+    }
+
     pub(crate) fn requires_coordinates(&self) -> bool {
         self.merge.is_some()
     }
@@ -201,26 +240,8 @@ impl Array {
             (positions, uvs, materials, smooth)
         } else {
             let positions = m.positions.cpu()?;
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            let size = if self.relative == Vec3::ZERO {
-                Vec3::ZERO
-            } else {
-                for p in positions {
-                    let v = p.truncate();
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                hi - lo
-            };
-            let base_offset = Vec3::new(
-                self.constant.x + self.relative.x * size.x,
-                self.constant.y + self.relative.y * size.y,
-                self.constant.z + self.relative.z * size.z,
-            );
-
             let mut out_positions = Vec::with_capacity(total_vertices);
-            let step = Mat4::from_translation(base_offset) * object;
+            let step = self.cpu_step(object, positions.iter().map(|p| p.truncate()));
             let mut xf = Mat4::IDENTITY;
             for _ in 0..count {
                 out_positions.extend(positions.iter().map(|p| xf * *p));

@@ -686,6 +686,15 @@ impl std::ops::Deref for CornerUvs {
 fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     // Charge every stage before allocating, including unsuccessful attempts.
     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+    if let [step] = stack
+        && let Some(result) = stack_ops::repeat::evaluate(mesh, step, remaining)?
+    {
+        return Ok(result);
+    }
+    polygon_mesh_general(mesh, stack, remaining)
+}
+
+fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     let engine = Engine::cpu();
     let topo = Topology {
         indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
@@ -715,7 +724,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         Step::Geometry(Modifier::Subsurf(_), _)
             | Step::Subdivision(Modifier::Subsurf(_), _)
             | Step::SubdivisionUv(Modifier::Subsurf(_), _, _)
-    )) {
+    )) || matches!(stack, [Step::QualityShell(..) | Step::Shell { even: true, .. }]) {
         Cage::subdivision_cage(&engine, positions, topo, materials, smooth)?
     } else {
         Cage::from_parts(&engine, positions, engine.upload(&[])?, topo, materials, smooth)?
@@ -782,16 +791,14 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             }
             Step::Shell { op, even, flip } | Step::QualityShell(op, even, flip) => {
                 charge_factor(6, &cage, remaining)?;
-                let next = if matches!(step, Step::QualityShell(..)) {
-                    even_shell::offset_shell(&engine, &cage, op, *flip, *even, true)?
-                } else if *even {
-                    if *flip {
-                        even_shell::apply_with_flip(&engine, &cage, op, true)?
-                    } else {
-                        even_shell::apply(&engine, &cage, op)?
-                    }
+                let normals = index + 1 != stack.len();
+                let next = if matches!(step, Step::QualityShell(..)) || *even {
+                    even_shell::offset_shell(
+                        &engine, &cage, op, *flip, *even,
+                        matches!(step, Step::QualityShell(..)), normals,
+                    )?
                 } else {
-                    op.apply_flipped(&engine, &cage)?
+                    op.apply_cage(&engine, &cage, true, normals)?
                 };
                 next.validate()?;
                 let solidify_mod = Modifier::Solidify(op.clone());
@@ -924,7 +931,12 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     Step::SubdivisionUv(_, quality, uv_smooth) => Some((uv_smooth & 7, *quality)),
                     _ => None,
                 };
-                let mut next = op.apply(&engine, &cage)?;
+                let mut next = match op {
+                    Modifier::Solidify(shell) if index + 1 == stack.len() => {
+                        shell.apply_cage(&engine, &cage, false, false)?
+                    }
+                    _ => op.apply(&engine, &cage)?,
+                };
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
                     && !s.simple
@@ -1571,7 +1583,8 @@ fn modifier_cage(
     include_modifier: bool,
     prepare: impl FnOnce(&mut Mesh),
 ) -> Result<Mesh> {
-    let file = Blend::parse(file.as_bytes())?.with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+    let file = file.clone_shared().with_root_bound(None)
+        .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
     let mut objects: Vec<_> = file.objects().collect();
     let frame = nodes_mesh::saved_frame(&file)?;
     super::animation::sample(&file, &mut objects, frame);
@@ -3475,6 +3488,61 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_replication_matches_full_stack_after_coordinate_edits() -> anyhow::Result<()> {
+        use super::*;
+        use ba_blend::mesh::{Float2Attribute, MeshDomain};
+        use ba_geonodes_gpu::{Array, Direction, Displace, Texture};
+        let uv: std::sync::Arc<[[f32; 2]]> = (0..7)
+            .map(|i| [i as f32 / 8., i as f32 / 16.])
+            .collect::<Vec<_>>()
+            .into();
+        let mut mesh = Mesh {
+            corner_verts: vec![0, 1, 2, 3, 1, 4, 2],
+            face_offsets: vec![0, 4, 7],
+            edges: vec![[1, 2], [2, 3], [3, 0], [0, 1], [1, 4], [4, 2], [3, 4]],
+            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [2., 0., 0.]],
+            material_indices: vec![2, 3],
+            sharp_face: vec![true, false],
+            uvs: uv.clone(),
+            uv_maps: vec![Float2Attribute { name: "UV".to_owned(), domain: MeshDomain::Corner, values: uv }],
+            ..Mesh::default()
+        };
+        let matrix = glam::Mat4::from_scale(Vec3::new(-1., 1., 1.));
+        let steps = [
+            Step::Reflection(matrix, None, true),
+            Step::Geometry(Modifier::Array(Array {
+                count: 3, constant: Vec3::Y, relative: Vec3::X,
+                object: matrix, merge: None,
+            }), None),
+            Step::Geometry(Modifier::Displace(Displace {
+                direction: Direction::Z, strength: 0.125, midlevel: 0.5,
+                texture: Texture::Height { size: [1, 1], pixels: vec![1.] },
+            }), None),
+        ];
+        let bits = |mesh: &Mesh| mesh.positions.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        let mut seed = 17u32;
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            mesh.positions[(seed as usize) % 5][2] += (seed >> 24) as f32 / 128.;
+            for step in &steps {
+                let stack = std::slice::from_ref(step);
+                let cached = polygon_mesh(&mesh, stack, &mut 4096)?;
+                let expected = polygon_mesh_general(&mesh, stack, &mut 4096)?;
+                assert_eq!(bits(&cached), bits(&expected));
+                assert_eq!(cached.corner_verts, expected.corner_verts);
+                assert_eq!(cached.face_offsets, expected.face_offsets);
+                assert_eq!(cached.edges, expected.edges);
+                assert_eq!(cached.corner_edges, expected.corner_edges);
+                assert_eq!(cached.material_indices, expected.material_indices);
+                assert_eq!(cached.sharp_face, expected.sharp_face);
+                assert_eq!(cached.uvs, expected.uvs);
+                assert_eq!(cached.uv_maps[0].values, expected.uv_maps[0].values);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn parity_modifiers_geometry_nodes_report_the_first_decoder_error() -> anyhow::Result<()> {
         use crate::dom::{Kind, NativeEngine, ResetSpec};
