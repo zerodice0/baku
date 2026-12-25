@@ -1,5 +1,5 @@
 //! Text edit operations on UTF-8 Curve bodies and their per-character SDNA formats.
-use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, count, number};
+use super::{Handle, Kind, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, count, number};
 use super::armature_edit::{CANCELLED, FINISHED, boolean, text};
 use ba_core::dom::{LegacyFontChar, LegacyFontEdit};
 
@@ -56,8 +56,48 @@ fn one_case(ch:char,upper:bool)->char{
     if upper{let mut iter=ch.to_uppercase();simple(iter.next(),iter.next())}
     else{let mut iter=ch.to_lowercase();simple(iter.next(),iter.next())}
 }
+fn explicit_path(e:&NativeEngine,k:&Map<String,Value>,op:&str)->Rna<std::path::PathBuf> {
+    let path=text(k,"filepath","")?;
+    if path.is_empty() { return Err(ShimError::unsupported("'filepath' = '' would open a file selector")); }
+    super::super::rna::resolve_operator_media_path(e,path,op)
+}
+
+fn open_font(e:&mut NativeEngine,k:&Map<String,Value>)->Rna<&'static str> {
+    let path=explicit_path(e,k,"font.open")?;
+    let path_text=path.to_str().ok_or_else(||ShimError::value("'filepath' is not UTF-8"))?;
+    let relative=boolean(k,"relative_path",true)?;
+    let current=e.file_path();
+    let base=std::path::Path::new(&current).parent().filter(|_|!current.is_empty());
+    if boolean(k,"check_existing",false)? && e.items(Kind::Font).into_iter().any(|h|e.font_filepath(h).is_ok_and(|f|{
+        if let Some(rel)=f.strip_prefix("//") {
+            base.is_some_and(|base| std::fs::canonicalize(base.join(rel)).is_ok_and(|file|file==path))
+        } else {
+            f==path_text || std::fs::canonicalize(f).is_ok_and(|file|file==path)
+        }
+    })) {
+        return Ok(FINISHED);
+    }
+    let data=std::fs::read(&path).map_err(|err|ShimError::value(format!("'filepath' = {path_text:?}: {err}")))?;
+    let name=ba_blend::font::sfnt_display_name(&data)
+        .ok_or_else(||ShimError::unsupported(format!("'filepath' = {path_text:?} is not a supported SFNT font")))?;
+    let stored=if relative {
+        base.and_then(|base|path.strip_prefix(base).ok())
+            .map_or_else(||path_text.to_owned(),|suffix|format!("//{}",suffix.display()))
+    } else { path_text.to_owned() };
+    let font=e.create(Kind::Font,&name)?;
+    e.set_font_filepath(font,&stored)?;
+    Ok(FINISHED)
+}
+
 fn edit(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'static str>{
+    if op=="open" { return open_font(e,k); }
     let (_,data)=target(e,t)?;
+    if op=="text_insert_unicode" { return Ok("PASS_THROUGH"); }
+    if op=="text_copy" { return Ok(FINISHED); }
+    if op=="text_paste" {
+        boolean(k,"selection",false)?;
+        return Ok(CANCELLED);
+    }
     if matches!(op,"textbox_add"|"textbox_remove") {
         let i=(op=="textbox_remove").then(||count(k,"index",0,0,i32::MAX as u32)).transpose()?;
         return Ok(if e.legacy_font_textbox_edit(data,i)? {FINISHED}else{CANCELLED});
@@ -87,8 +127,13 @@ fn edit(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'stat
             if range.is_empty(){return Ok(CANCELLED)}
             for c in &mut f.chars[range]{let next=one_case(c.ch,upper);change|=next!=c.ch;c.ch=next;}
         }
-        "text_insert"|"line_break"=>{
-            let insert=if op=="line_break"{"\n"}else{text(k,"text","")?};
+        "text_insert"|"line_break"|"text_paste_from_file"=>{
+            let file;
+            let insert=if op=="line_break"{"\n"}else if op=="text_paste_from_file" {
+                let path=explicit_path(e,k,"font.text_paste_from_file")?;
+                file=std::fs::read_to_string(&path).map_err(|err|ShimError::value(format!("'filepath' = {:?}: {err}",path.display())))?.replace("\r\n","\n");
+                file.strip_prefix('\u{feff}').unwrap_or(&file)
+            } else {text(k,"text","")?};
             if boolean(k,"accent",false)?{return Err(ShimError::unsupported("'accent' = true requires the character composition table"));}
             if insert.is_empty(){return Ok(CANCELLED)}
             let start=range.start;
@@ -96,8 +141,8 @@ fn edit(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'stat
             f.chars.splice(range,insert.chars().map(|ch|LegacyFontChar{ch,..style}));
             f.cursor=start+insert.chars().count(); f.anchor=f.cursor; change=true;
         }
-        "delete"=>{
-            let kind=choice(k,"type","PREVIOUS_CHARACTER",&["NEXT_CHARACTER","PREVIOUS_CHARACTER","NEXT_WORD","PREVIOUS_WORD","SELECTION","NEXT_OR_SELECTION","PREVIOUS_OR_SELECTION"])?;
+        "delete"|"text_cut"=>{
+            let kind=if op=="text_cut" {"SELECTION"} else {choice(k,"type","PREVIOUS_CHARACTER",&["NEXT_CHARACTER","PREVIOUS_CHARACTER","NEXT_WORD","PREVIOUS_WORD","SELECTION","NEXT_OR_SELECTION","PREVIOUS_OR_SELECTION"])?};
             let p=f.cursor;let n=f.chars.len();
             let range= match kind {
                 "SELECTION"=>range,
@@ -160,6 +205,12 @@ ops!{
     "style_set"=>["style","clear"] edit_poll;
     "style_toggle"=>["style"] edit_poll;
     "text_insert"=>["text","accent"] edit_poll;
+    "text_insert_unicode"=>[] edit_poll;
+    "text_copy"=>[] edit_poll;
+    "text_cut"=>[] edit_poll;
+    "text_paste"=>["selection"] edit_poll;
+    "text_paste_from_file"=>["filepath"] edit_poll;
+    "open"=>["filepath","check_existing","relative_path"] font_poll;
     "textbox_add"=>[] font_poll;
     "textbox_remove"=>["index"] font_poll;
 }
