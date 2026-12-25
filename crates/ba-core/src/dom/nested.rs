@@ -2361,6 +2361,27 @@ impl NativeEngine {
         arm_tail: [f32; 3],
         arm_roll: f32,
     ) -> Result<()> {
+        self.write_edit_bone_geometry(bone, arm_head, arm_tail, arm_roll, true)
+    }
+
+    pub fn set_edit_bone_rest_geometry(
+        &mut self,
+        bone: Handle,
+        arm_head: [f32; 3],
+        arm_tail: [f32; 3],
+        arm_roll: f32,
+    ) -> Result<()> {
+        self.write_edit_bone_geometry(bone, arm_head, arm_tail, arm_roll, false)
+    }
+
+    fn write_edit_bone_geometry(
+        &mut self,
+        bone: Handle,
+        arm_head: [f32; 3],
+        arm_tail: [f32; 3],
+        arm_roll: f32,
+        sync_radii: bool,
+    ) -> Result<()> {
         finite3(arm_head, "bone head")?;
         finite3(arm_tail, "bone tail")?;
         if !arm_roll.is_finite() {
@@ -2377,7 +2398,9 @@ impl NativeEngine {
         let owner = bone.owner();
         let bone_key = bone.key;
         self.edit(move |e| {
-            Self::sync_edit_bone_radii(e, bone_key)?;
+            if sync_radii {
+                Self::sync_edit_bone_radii(e, bone_key)?;
+            }
             if parent_old != 0 && flag & (1 << 4) != 0 {
                 let parent = Key::data(owner, parent_old);
                 let v = e.value(parent)?;

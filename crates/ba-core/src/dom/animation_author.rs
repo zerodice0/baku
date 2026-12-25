@@ -1819,6 +1819,22 @@ impl NativeEngine {
             .transpose()
     }
 
+    pub fn move_bone_collection(&mut self, collection: Handle, up: bool) -> Result<bool> {
+        let parent = self.bone_collection_parent(collection)?;
+        let arm = self.document().get(collection.owner())
+            .ok_or_else(|| ShimError::missing("missing armature"))?;
+        let (mut roots, mut children) = collection_tree(arm)?;
+        let siblings = parent.map_or(&mut roots, |h| children.get_mut(&h.old()).unwrap());
+        let index = siblings.iter().position(|&old| old == collection.old())
+            .ok_or_else(|| ShimError::invalid("bone collection has no parent or root entry"))?;
+        let adjacent = if up { index.checked_sub(1) } else { (index + 1 < siblings.len()).then_some(index + 1) };
+        let Some(adjacent) = adjacent else { return Ok(false) };
+        siblings.swap(index, adjacent);
+        self.writable(collection)?;
+        self.edit(|e| write_bone_collections(e, Key::id(collection.owner()), &roots, &children))?;
+        Ok(true)
+    }
+
     pub fn bone_collection_set_parent(
         &mut self,
         collection: Handle,
