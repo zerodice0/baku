@@ -68,7 +68,7 @@ fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher,
     true
 }
 
-type Key = [u8; 32];
+pub(super) type Key = [u8; 32];
 
 pub(in crate::blend_bridge) fn key(
     file: &Blend<'_>, mesh: Option<&Mesh>, object: &Object, slots: &[Id],
@@ -228,7 +228,7 @@ struct Entry {
     cost: usize,
     bytes: usize,
     used: u64,
-    render: Arc<RenderMesh>,
+    render: Option<Arc<RenderMesh>>,
     cage: Arc<Mesh>,
 }
 
@@ -258,7 +258,9 @@ struct Cache {
 impl Cache {
     fn remove(&mut self, key: &Key) {
         if let Some(entry) = self.entries.remove(key) {
-            self.bytes -= entry.bytes - release_streams(&mut self.stream_users, &entry.render);
+            self.bytes -= entry.bytes - entry.render.as_deref().map_or(0, |render| {
+                release_streams(&mut self.stream_users, render)
+            });
         }
     }
 
@@ -299,10 +301,11 @@ impl GeometryCache {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let Cache { entries, aliases, clock, .. } = &mut *cache;
         let entry = entries.get_mut(aliases.get(&key).map_or(&key, |alias| &alias.entry))?;
+        let render = entry.render.as_ref()?;
         *remaining = remaining.checked_sub(entry.cost)?;
         *clock += 1;
         entry.used = *clock;
-        Some((Arc::clone(&entry.render), Arc::clone(&entry.cage)))
+        Some((Arc::clone(render), Arc::clone(&entry.cage)))
     }
 
     /// Materialize the edge domain only when the polygon mesh is observed.
@@ -368,7 +371,9 @@ impl GeometryCache {
             if live.contains(key) {
                 return true;
             }
-            *bytes -= entry.bytes - release_streams(stream_users, &entry.render);
+            *bytes -= entry.bytes - entry.render.as_deref().map_or(0, |render| {
+                release_streams(stream_users, render)
+            });
             false
         });
     }
@@ -407,10 +412,32 @@ impl GeometryCache {
             cost,
             bytes,
             used,
-            render: Arc::clone(render),
+            render: Some(Arc::clone(render)),
             cage: Arc::clone(cage),
         });
         cache.make_room(bytes.min(MAX_BYTES));
+    }
+
+    pub(super) fn insert_polygon(&self, key: Key, cage: &Arc<Mesh>, cost: usize) {
+        let bytes = size_of::<(Key, Entry)>() + size_of::<Mesh>() + cage_bytes(cage);
+        if bytes > MAX_BYTES {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.entries.contains_key(&key) {
+            return;
+        }
+        cache.bytes += bytes;
+        cache.clock += 1;
+        let used = cache.clock;
+        cache.entries.insert(key, Entry {
+            cost,
+            bytes,
+            used,
+            render: None,
+            cage: Arc::clone(cage),
+        });
+        cache.make_room(bytes);
     }
 }
 
@@ -456,8 +483,10 @@ fn share_stream<T: bytemuck::NoUninit>(
     get: impl Fn(&RenderMesh) -> &MeshArray<T>,
 ) {
     let Some(hash) = hash else { return; };
-    if let Some(source) = lookup.get(&hash).and_then(|key| entries.get(key)) {
-        let existing = get(&source.render);
+    if let Some(source) = lookup.get(&hash).and_then(|key| entries.get(key))
+        .and_then(|entry| entry.render.as_deref())
+    {
+        let existing = get(source);
         if bytemuck::cast_slice::<T, u8>(existing.as_slice())
             == bytemuck::cast_slice::<T, u8>(stream.as_slice())
         {

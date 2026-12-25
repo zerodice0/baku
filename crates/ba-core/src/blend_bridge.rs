@@ -4563,6 +4563,17 @@ impl PolygonInputs {
             .with_simzone_dir(dir)
             .with_cache_meshes(cache_meshes)
             .with_geometry_cache(cache.map(|(_, cache)| cache));
+        if skin.is_none() && is_local_subdivision(owner) {
+            return match eval::subdivision_polygon(
+                blend, &mesh, owner, &slots, &mut remaining, &nodes, warnings, cache_key,
+            ) {
+                Ok(cage) => Some(cage),
+                Err(error) => {
+                    warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
+                    None
+                }
+            };
+        }
         let mut cage = None;
         if let Err(error) = eval::lower_in_with_cage_warnings(
             blend, &mut mesh, owner, &slots, skin, &mut remaining, &nodes, Some(&mut cage), warnings,
