@@ -2,7 +2,7 @@
 
 use super::data_blocks::operator_bool;
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
-use ba_core::dom::KeySegmentEdit;
+use ba_core::dom::{KeyFilter, KeySegmentEdit, Kind};
 use std::collections::HashSet;
 
 const FINISHED: &str = "FINISHED";
@@ -59,10 +59,14 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "action.select_column", keys: &["mode"], poll: action_area, run: action_select_columns },
     Op { id: "action.select_less", keys: &[], poll: action_area, run: select_neighbors::<SPACE_ACTION, true> },
     Op { id: "graph.select_less", keys: &[], poll: graph_visible, run: select_neighbors::<SPACE_GRAPH, true> },
+    Op { id: "graph.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "axis_range", "include_handles", "tweak", "use_curve_selection"], poll: graph_visible, run: graph_select_region::<false> },
+    Op { id: "graph.select_circle", keys: &["x", "y", "radius", "mode", "wait_for_input", "include_handles", "use_curve_selection"], poll: graph_visible, run: graph_select_region::<true> },
     Op { id: "graph.breakdown", keys: &["factor"], poll: graph_editable, run: graph_adjust_segment::<0> },
     Op { id: "graph.ease", keys: &["factor", "sharpness"], poll: graph_editable, run: graph_adjust_segment::<1> },
     Op { id: "graph.scale_from_neighbor", keys: &["factor", "anchor"], poll: graph_editable, run: graph_adjust_segment::<2> },
     Op { id: "graph.equalize_handles", keys: &["side", "handle_length", "flatten"], poll: graph_editable, run: graph_equalize_handles },
+    Op { id: "graph.gaussian_smooth", keys: &["factor", "sigma", "filter_width"], poll: graph_editable, run: graph_smooth::<true> },
+    Op { id: "graph.butterworth_smooth", keys: &["cutoff_frequency", "filter_order", "samples_per_frame", "blend", "blend_in_out"], poll: graph_editable, run: graph_smooth::<false> },
     Op { id: "graph.select_all", keys: &["action"], poll: graph_visible, run: graph_select_all },
     Op { id: "graph.hide", keys: &["unselected"], poll: graph_area, run: graph_hide },
     Op { id: "graph.cursor_set", keys: &["frame", "value"], poll: graph_area, run: graph_cursor_set },
@@ -70,7 +74,15 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "graph.previewrange_set", keys: &[], poll: graph_area, run: graph_preview_range },
     Op { id: "graph.keys_to_samples", keys: &[], poll: graph_selected, run: graph_to_samples },
     Op { id: "anim.change_frame", keys: &["frame", "snap", "seq_solo_preview", "pass_through_on_strip_handles"], poll: change_frame_poll, run: change_frame },
+    Op { id: "anim.previewrange_set", keys: &["xmin", "xmax", "ymin", "ymax", "wait_for_input"], poll: animation_region, run: define_preview_range },
+    Op { id: "anim.keyframe_clear_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<true> },
+    Op { id: "anim.keyframe_delete_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<false> },
     Op { id: "nla.delete", keys: &[], poll: nla_editable, run: edit_nla_strips::<0> },
+    Op { id: "nla.actionclip_add", keys: &["action"], poll: nla_editable, run: nla_add_actionclip },
+    Op { id: "nla.duplicate", keys: &["linked"], poll: nla_editable, run: nla_duplicate },
+    Op { id: "nla.make_single_user", keys: &["confirm"], poll: nla_editable, run: nla_make_single_user },
+    Op { id: "nla.meta_add", keys: &[], poll: nla_editable, run: nla_split_or_meta::<true> },
+    Op { id: "nla.split", keys: &[], poll: nla_editable, run: nla_split_or_meta::<false> },
     Op { id: "nla.move_up", keys: &[], poll: nla_editable, run: edit_nla_strips::<1> },
     Op { id: "nla.move_down", keys: &[], poll: nla_editable, run: edit_nla_strips::<-1> },
 ];
@@ -179,6 +191,21 @@ fn animation_data(e: &NativeEngine, t: &Targets, space: Handle) -> Rna<Vec<(Hand
     Ok(out)
 }
 
+fn animdata_fcurves(e: &NativeEngine, ad: Handle, action: Handle) -> Rna<Vec<Handle>> {
+    let bags = e.collection_items(action, "channelbags")?;
+    if bags.is_empty() { return e.collection_items(action, "fcurves"); }
+    let data = e.value(ad)?;
+    let slot_field = if data.field("slot_handle").is_some() { "slot_handle" } else { "action_slot_handle" };
+    let active_slot = data.int(slot_field);
+    let mut curves = Vec::new();
+    for bag in bags {
+        if e.value(bag)?.int("slot_handle") == active_slot {
+            curves.extend(e.collection_items(bag, "fcurves")?);
+        }
+    }
+    Ok(curves)
+}
+
 fn editor_curves(e: &NativeEngine, t: &Targets, space: Handle, ty: i64, edit: bool) -> Rna<Vec<Handle>> {
     editor_curve_channels(e, t, space, ty, edit, ty == SPACE_GRAPH)
 }
@@ -220,19 +247,7 @@ fn editor_curve_channels(e: &NativeEngine, t: &Targets, space: Handle, ty: i64, 
             return Err(ShimError::unsupported("a pinned action not assigned to the active object"));
         }
         if edit && e.value(action)?.ptr("id.lib") != 0 { continue; }
-        let bags = e.collection_items(action, "channelbags")?;
-        if bags.is_empty() {
-            take(e.collection_items(action, "fcurves")?)?;
-            continue;
-        }
-        let data = e.value(ad)?;
-        let slot_field = if data.field("slot_handle").is_some() { "slot_handle" } else { "action_slot_handle" };
-        let active_slot = data.int(slot_field);
-        for bag in bags {
-            if e.value(bag)?.int("slot_handle") == active_slot {
-                take(e.collection_items(bag, "fcurves")?)?;
-            }
-        }
+        take(animdata_fcurves(e, ad, action)?)?;
     }
     Ok(out)
 }
@@ -582,6 +597,125 @@ fn graph_equalize_handles(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Tar
     })
 }
 
+fn graph_select_region<const CIRCLE: bool>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let mode = choice(kw, "mode", "SET", &["SET", "ADD", "SUB"])?;
+    let include = operator_bool(kw, "include_handles", true)?;
+    let curve_selection = operator_bool(kw, "use_curve_selection", true)?;
+    operator_bool(kw, "wait_for_input", true)?;
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    require_unmapped_time(e, t, space, mode)?;
+    let flags = e.value(space)?.int("flag");
+    if flags & (1 << 14) != 0 {
+        return Err(ShimError::unsupported(format!("mode={mode}: Graph Editor normalization is enabled")));
+    }
+    let region = e.value(t.region.ok_or_else(|| ShimError::missing("expected a Graph Editor region"))?)?;
+    let x_axis = view_axis(region, true)?;
+    let y_axis = view_axis(region, false)?;
+    let (bounds, center, axis) = if CIRCLE {
+        let x = pixel(kw, "x", 0)? as f32;
+        let y = pixel(kw, "y", 0)? as f32;
+        let radius = pixel(kw, "radius", 25)?.max(1) as f32;
+        ([x-radius, x+radius, y-radius, y+radius], Some((x,y,radius)), None)
+    } else {
+        operator_bool(kw, "tweak", false)?;
+        let bounds = [
+            pixel(kw, "xmin", 0)? as f32, pixel(kw, "xmax", 0)? as f32,
+            pixel(kw, "ymin", 0)? as f32, pixel(kw, "ymax", 0)? as f32,
+        ];
+        let axis = operator_bool(kw, "axis_range", false)?
+            .then(|| usize::from(bounds[1]-bounds[0] < bounds[3]-bounds[2]));
+        (bounds, None, axis)
+    };
+    let x = [x_axis.view(bounds[0]), x_axis.view(bounds[1])];
+    let y = [y_axis.view(bounds[2]), y_axis.view(bounds[3])];
+    let curves = editor_curves(e, t, space, SPACE_GRAPH, false)?;
+    let select = mode != "SUB";
+    e.transaction(|e| {
+        if mode == "SET" {
+            for &curve in &curves {
+                e.fcurve_select_keys(curve, Some(false))?;
+                e.graph_editor_set_curve_selected(curve, false, false)?;
+            }
+        }
+        let mut any = false;
+        for &curve in &curves {
+            let data_path = e.get_json(curve, "data_path")?;
+            let angular = data_path.as_str().is_some_and(|s| s.ends_with("rotation_euler"));
+            let unit_scale = if angular { 180. / std::f32::consts::PI } else { 1. };
+            let hit = |[tx, vy]: [f32; 2]| {
+                if let Some(which) = axis {
+                    return if which == 0 { x[0] < tx && tx < x[1] } else { y[0] < vy && vy < y[1] };
+                }
+                let vy = vy * unit_scale;
+                if let Some((cx, cy, radius)) = center {
+                    let dx = x_axis.pixel(tx) - cx;
+                    let dy = y_axis.pixel(vy) - cy;
+                    dx*dx + dy*dy < radius*radius
+                } else {
+                    (x[0]..=x[1]).contains(&tx) && (y[0]..=y[1]).contains(&vy)
+                }
+            };
+            if e.fcurve_select_key_parts(curve, select, include && flags & 4 == 0, flags & (1 << 9) != 0, hit)? {
+                any = true;
+                if select { e.set_bool(curve, "select", true)?; }
+            }
+        }
+        if !any && curve_selection {
+            let mut active = None;
+            for &curve in &curves {
+                let data_path = e.get_json(curve, "data_path")?;
+                let angular = data_path.as_str().is_some_and(|s| s.ends_with("rotation_euler"));
+                let scale = if angular { std::f32::consts::PI / 180. } else { 1. };
+                if e.fcurve_passes_value_range(curve, x, [y[0]*scale, y[1]*scale])? {
+                    e.set_bool(curve, "select", select)?;
+                    e.fcurve_select_keys(curve, Some(select))?;
+                    if select { active = Some(curve); }
+                }
+            }
+            if let Some(active) = active {
+                for curve in curves {
+                    let selected = e.value(curve)?.int("flag") & 2 != 0;
+                    e.graph_editor_set_curve_selected(curve, selected, curve == active)?;
+                }
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_smooth<const GAUSSIAN: bool>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let filter = if GAUSSIAN {
+        KeyFilter::gaussian(
+            pixel(kw, "filter_width", 6)?.clamp(1, 64) as usize,
+            number(kw, "sigma", 0.33)?.max(0.001),
+            number(kw, "factor", 1.)?.max(0.),
+        )
+    } else {
+        let scene = e.value(t.scene(e)?)?;
+        let fps = scene.int("r.frs_sec") as f32 / scene.float("r.frs_sec_base");
+        KeyFilter::butterworth(
+            pixel(kw, "filter_order", 4)?.clamp(1, 32) as usize,
+            pixel(kw, "samples_per_frame", 1)?.clamp(1, 64) as usize,
+            number(kw, "cutoff_frequency", 3.)?.max(0.),
+            fps,
+            number(kw, "blend", 1.)?.max(0.),
+            pixel(kw, "blend_in_out", 1)?.max(0) as usize,
+        )?
+    };
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let curves = editor_curves(e, t, space, SPACE_GRAPH, true)?;
+    e.transaction(|e| {
+        for curve in curves {
+            if e.value(curve)?.int("flag") & 2 != 0 { e.fcurve_smooth_selection(curve, &filter)?; }
+        }
+        Ok(FINISHED)
+    })
+}
+
 fn graph_select_all(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let command = choice(kw, "action", "TOGGLE", SELECT_ACTIONS)?;
     let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
@@ -888,6 +1022,106 @@ fn action_select_all(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets,
     })
 }
 
+fn nla_track_editable(e: &NativeEngine, track: Handle, override_id: bool) -> Rna<bool> {
+    let flags = e.value(track)?.int("flag");
+    Ok(flags & TRACK_PROTECTED == 0 && (!override_id || flags & TRACK_LOCAL_OVERRIDE != 0))
+}
+
+fn nla_edit_tracks(e: &NativeEngine, t: &Targets) -> Rna<Vec<(Handle, Handle)>> {
+    let mut out = Vec::new();
+    for (owner, ad) in nla_data(e, t)? {
+        let id = e.value(owner)?;
+        if id.ptr("id.lib") != 0 { continue; }
+        let override_id = id.ptr("id.override_library") != 0;
+        for track in e.collection_items(ad, "nla_tracks")? {
+            if nla_track_editable(e, track, override_id)? { out.push((ad, track)); }
+        }
+    }
+    Ok(out)
+}
+
+fn nla_add_actionclip(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let action = if let Some(value) = kw.get("action") {
+        let name = value.as_str().ok_or_else(|| ShimError::value(format!("action={value}: expected an Action name")))?;
+        e.find(Kind::Action, name)?
+    } else {
+        e.items(Kind::Action).into_iter().next().ok_or_else(|| ShimError::value("no valid action to add"))?
+    };
+    let frame = e.value(t.scene(e)?)?.int("r.cfra") as i32;
+    let root = e.value(action)?.int("idroot");
+    let data = nla_data(e, t)?;
+    e.transaction(|e| {
+        for (owner, ad) in data {
+            let id = e.value(owner)?;
+            if id.ptr("id.lib") != 0 { continue; }
+            let code = e.kind(owner)?.code().as_bytes();
+            if root != 0 && code.len() == 2 && root != i64::from(u16::from_le_bytes([code[0], code[1]])) {
+                return Err(ShimError::value(format!("action={:?}: incompatible ID type", e.value(action)?.id_name())));
+            }
+            let override_id = id.ptr("id.override_library") != 0;
+            let adt = e.value(ad)?;
+            let active = if adt.ptr("nla_tracks.first") == 0 && adt.int("flag") & ADT_UI_SELECTED != 0 {
+                Some(e.nla_track_new(ad, None)?)
+            } else {
+                e.collection_items(ad, "nla_tracks")?.into_iter().find(|&h| e.value(h).is_ok_and(|r| r.int("flag") & 1 != 0))
+            };
+            let Some(track) = active else { continue; };
+            if !nla_track_editable(e, track, override_id)? { continue; }
+            if e.nla_strip_try_new(track, "", frame, action)?.is_none() {
+                let extra = e.nla_track_new(ad, None)?;
+                e.nla_strip_new(extra, "", frame, action)?;
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn nla_duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let linked = operator_bool(kw, "linked", false)?;
+    let tracks = nla_edit_tracks(e, t)?;
+    e.transaction(|e| {
+        let mut changed = false;
+        for (ad, track) in tracks.into_iter().rev() {
+            for strip in e.collection_items(track, "strips")? {
+                if e.value(strip)?.int("flag") & STRIP_SELECTED != 0 {
+                    e.nla_strip_duplicate(ad, track, strip, linked)?;
+                    changed = true;
+                }
+            }
+        }
+        Ok(if changed { FINISHED } else { CANCELLED })
+    })
+}
+
+fn nla_make_single_user(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    operator_bool(kw, "confirm", true)?;
+    let strips = nla_strips(e, t, true)?;
+    e.transaction(|e| {
+        for strip in strips.into_iter().rev() {
+            if e.value(strip)?.int("flag") & STRIP_SELECTED != 0 { e.nla_strip_make_single_user(strip, false)?; }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn nla_split_or_meta<const META: bool>(
+    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let frame = e.value(t.scene(e)?)?.int("r.cfra") as f32;
+    let tracks = nla_edit_tracks(e, t)?;
+    e.transaction(|e| {
+        for (ad, track) in tracks {
+            if META { e.nla_strip_group_selected(ad, track)?; }
+            else {
+                for strip in e.collection_items(track, "strips")? {
+                    if e.value(strip)?.int("flag") & STRIP_SELECTED != 0 { e.nla_strip_split(ad, track, strip, frame)?; }
+                }
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
 fn nla_select_all(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let action = choice(kw, "action", "TOGGLE", SELECT_ACTIONS)?;
     let strips = nla_strips(e, t, false)?;
@@ -1007,6 +1241,123 @@ fn edit_nla_strips<const DIRECTION: i8>(
                     }
                 }
             }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn area_active(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.area_space(e).is_some()
+}
+
+fn animation_region(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.area_space(e).is_some_and(|(ty, _)| matches!(ty, SPACE_GRAPH | SPACE_ACTION | SPACE_NLA))
+        && t.region.and_then(|r| e.value(r).ok()).is_some_and(|r| r.int("regiontype") == 0)
+}
+
+pub(super) struct ViewAxis {
+    pub start: f32,
+    pub span: f32,
+    from: f32,
+    pixels: f32,
+}
+
+impl ViewAxis {
+    pub fn view(&self, pixel: f32) -> f32 { self.start + self.span * (pixel - self.from) / self.pixels }
+    pub fn pixel(&self, view: f32) -> f32 { self.from + self.pixels * (view - self.start) / self.span }
+}
+
+pub(super) fn view_axis(region: ba_blend::Value<'_>, horizontal: bool) -> Rna<ViewAxis> {
+    let (min, max, pixel_min, pixel_max) = if horizontal {
+        ("v2d.cur.xmin", "v2d.cur.xmax", "v2d.mask.xmin", "v2d.mask.xmax")
+    } else {
+        ("v2d.cur.ymin", "v2d.cur.ymax", "v2d.mask.ymin", "v2d.mask.ymax")
+    };
+    let from = region.int(pixel_min) as f32;
+    let pixels = region.int(pixel_max) as f32 - from;
+    let start = region.float(min);
+    let span = region.float(max) - start;
+    if pixels <= 0. || !span.is_finite() || span <= 0. {
+        return Err(ShimError::unsupported("saved region has no usable View2D mapping"));
+    }
+    Ok(ViewAxis { start, span, from, pixels })
+}
+
+pub(super) fn pixel(kw: &Map<String, Value>, name: &str, default: i32) -> Rna<i32> {
+    kw.get(name).map_or(Ok(default), |v| {
+        v.as_i64().and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| ShimError::value(format!("{name}={v}: expected a signed pixel coordinate")))
+    })
+}
+
+fn define_preview_range(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let left = pixel(kw, "xmin", 0)?;
+    let right = pixel(kw, "xmax", 0)?;
+    pixel(kw, "ymin", 0)?;
+    pixel(kw, "ymax", 0)?;
+    operator_bool(kw, "wait_for_input", false)?;
+    let region = e.value(t.region.ok_or_else(|| ShimError::missing("expected an animation region"))?)?;
+    let axis = view_axis(region, true)?;
+    let frame = |pixel| axis.view(pixel as f32).max(0.).round() as i32;
+    let start = frame(left);
+    let end = frame(right).max(start);
+    preview_range(e, t.scene(e)?, start, end)
+}
+
+fn clear_or_delete_object_keys<const CLEAR: bool>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>,
+) -> Rna<&'static str> {
+    operator_bool(kw, "confirm", true)?;
+    let scene = t.scene(e)?;
+    let raw = e.value(scene)?;
+    if !CLEAR && raw.int("active_keyingset") != 0 {
+        return Err(ShimError::unsupported("keyframe_delete_v3d with an active keying set"));
+    }
+    let time = raw.int("r.cfra") as f32 + raw.float("r.subframe");
+    let mut curves = HashSet::new();
+    let mut pending = Vec::new();
+    for owner in t.selected(e)? {
+        if e.value(owner)?.ptr("id.lib") != 0 { continue; }
+        let Some(ad) = e.ptr(owner, "adt")? else { continue; };
+        let Some(action) = e.ptr(ad, "action")? else { continue; };
+        if e.value(action)?.ptr("id.lib") != 0 { continue; }
+        if !CLEAR && e.value(ad)?.int("flag") & ADT_TWEAK_MODE != 0 {
+            return Err(ShimError::unsupported("keyframe_delete_v3d with NLA tweak-mode time"));
+        }
+        let object = e.value(owner)?;
+        let pose = (object.int("mode") & (1 << 6) != 0).then(|| object.follow("pose")).flatten();
+        for curve in animdata_fcurves(e, ad, action)? {
+            let f = e.value(curve)?;
+            if pose.is_some() {
+                let path = e.get_json(curve, "data_path")?;
+                let Some(rest) = path.as_str().and_then(|s| s.strip_prefix("pose.bones[")) else { continue; };
+                let mut names = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+                let Some(Ok(name)) = names.next() else { continue; };
+                if !pose.unwrap().list("chanbase").any(|p| p.string("name") == name && p.int("flag") & (1 << 6) != 0) {
+                    continue;
+                }
+            }
+            if !curves.insert(curve) { continue; }
+            if f.int("flag") & 8 != 0 || f.follow("grp").is_some_and(|g| g.int("flag") & 4 != 0) {
+                if !CLEAR {
+                    let path = e.get_json(curve, "data_path")?;
+                    reports.push(format!("Not deleting keyframe for locked F-Curve {path}, object '{}'", object.id_name()));
+                }
+            } else if CLEAR {
+                pending.push((curve, None));
+            } else if let Some(index) = f.array("bezt").take(f.int("totvert").max(0) as usize)
+                .position(|key| (key.floats::<9>("vec")[3] - time).abs() <= 0.01)
+            {
+                let keep_curve = f.int("totvert") > 1 || f.list("modifiers").next().is_some();
+                pending.push((curve, keep_curve.then_some(index)));
+            }
+        }
+    }
+    if CLEAR && pending.is_empty() { return Ok(CANCELLED); }
+    e.transaction(|e| {
+        for (curve, index) in pending {
+            if let Some(index) = index { e.fcurve_editor_delete_key(curve, index)?; }
+            else { e.fcurve_remove_disposable(curve)?; }
         }
         Ok(FINISHED)
     })

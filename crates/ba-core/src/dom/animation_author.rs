@@ -4,6 +4,11 @@ use serde_json::{Value as Json, json};
 #[path = "animation_editor_keys.rs"]
 mod editor_keys;
 pub use editor_keys::KeySegmentEdit;
+#[path = "animation_editor_filters.rs"]
+mod editor_filters;
+pub use editor_filters::KeyFilter;
+#[path = "animation_editor_nla.rs"]
+mod editor_nla;
 
 pub(crate) const MODIFIER_TYPES: &[(&str, i64, &str, &str)] = &[
     ("GENERATOR", 1, "FMod_Generator", "Generator"),
@@ -1179,11 +1184,15 @@ fn animation_binding_fields(v: Value<'_>) -> Result<(&'static str, &'static str)
 }
 
 fn delete_strip(e: &mut Edit<'_>, key: Key) -> Result<()> {
-    let v = e.value(key)?;
-    let action = v.ptr("act");
-    for old in records(v, "strips") {
+    for old in records(e.value(key)?, "strips") {
         delete_strip(e, Key::data(key.owner, old))?;
     }
+    delete_strip_record(e, key)
+}
+
+fn delete_strip_record(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let v = e.value(key)?;
+    let action = v.ptr("act");
     for old in records(v, "fcurves") {
         delete_fcurve(e, Key::data(key.owner, old))?;
     }
@@ -1314,6 +1323,11 @@ impl NativeEngine {
         start: i32,
         action: Handle,
     ) -> Result<Handle> {
+        self.nla_strip_try_new(track, name, start, action)?
+            .ok_or_else(|| ShimError::value("NLA strip overlaps another strip in this track"))
+    }
+
+    pub fn nla_strip_try_new(&mut self, track: Handle, name: &str, start: i32, action: Handle) -> Result<Option<Handle>> {
         let v = self.value(track)?;
         require(v, "NlaTrack")?;
         let a = self.value(action)?;
@@ -1361,9 +1375,7 @@ impl NativeEngine {
         let mut at = 0;
         for other in v.list("strips") {
             if start < other.float("end") && stop > other.float("start") {
-                return Err(ShimError::value(
-                    "NLA strip overlaps another strip in this track",
-                ));
+                return Ok(None);
             }
             if other.float("start") < start {
                 at += 1;
@@ -1406,7 +1418,7 @@ impl NativeEngine {
             write_list(e, track.key, "strips", &order)?;
             Ok(s)
         })?;
-        self.handle(strip)
+        self.handle(strip).map(Some)
     }
 
     pub fn nla_strip_move_track(

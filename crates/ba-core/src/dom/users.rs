@@ -56,9 +56,19 @@ fn count_anim_data(value: Value<'_>, known: &HashSet<u64>, counts: &mut HashMap<
     };
     bump(counts, known, adt.ptr("action"));
     bump(counts, known, adt.ptr("tmpact"));
+    let mut nested = Vec::new();
     for track in adt.list("nla_tracks") {
         for strip in track.list("strips") {
             bump(counts, known, strip.ptr("act"));
+            if strip.ptr("strips.first") != 0 { nested.push(strip); }
+        }
+    }
+    let mut visited = HashSet::new();
+    while let Some(parent) = nested.pop() {
+        if !visited.insert(parent.old()) { continue; }
+        for strip in parent.list("strips") {
+            bump(counts, known, strip.ptr("act"));
+            if strip.ptr("strips.first") != 0 { nested.push(strip); }
         }
     }
 }

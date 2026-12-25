@@ -127,6 +127,11 @@ impl NativeEngine {
         self.editor_recalculate_handles(curve)
     }
 
+    pub fn fcurve_editor_delete_key(&mut self, curve: Handle, index: usize) -> Result<()> {
+        self.fcurve_remove_key(curve, index)?;
+        self.editor_recalculate_handles(curve)
+    }
+
     pub fn fcurve_mirror_selected(&mut self, curve: Handle, time: bool, center: f32) -> Result<()> {
         let raw = self.value(curve)?;
         if !raw.array("bezt").take(raw.int("totvert").max(0) as usize).any(|k| k.int("f2") & 1 != 0) {
@@ -246,6 +251,65 @@ impl NativeEngine {
             Some(if less { a && pick && b } else { a || pick || b })
         }).collect();
         self.fcurve_apply_selection(curve, &marks)
+    }
+
+    pub fn fcurve_select_key_parts(
+        &mut self, curve: Handle, select: bool, individual: bool, selected_handles: bool,
+        hit: impl Fn([f32; 2]) -> bool,
+    ) -> Result<bool> {
+        let raw = self.value(curve)?;
+        let mut affected = false;
+        let mut changed = Vec::new();
+        for (index, key) in raw.array("bezt").take(raw.int("totvert").max(0) as usize).enumerate() {
+            let coords = key.floats::<9>("vec");
+            let mask = if individual && (!selected_handles || key_selected(key)) {
+                [0, 3, 6].into_iter().enumerate().fold(0, |mask, (i, p)| {
+                    mask | (u8::from(hit([coords[p], coords[p + 1]])) << i)
+                })
+            } else if hit([coords[3], coords[4]]) { 7 } else { 0 };
+            affected |= mask != 0;
+            let flags = ["f1", "f2", "f3"].into_iter().enumerate().fold(0, |flags, (i, f)| {
+                flags | ((key.int(f) as u8 & 1) << i)
+            });
+            let delta = mask & if select { !flags } else { flags };
+            if delta != 0 { changed.push((index, delta)); }
+        }
+        if changed.is_empty() { return Ok(affected); }
+        self.writable(curve)?;
+        let key = Key::data(curve.owner(), raw.ptr("bezt"));
+        self.edit(|e| {
+            let layout = bez_layout(e.file)?;
+            let fields = [layout.f1, layout.f2, layout.f3];
+            let points = e.bytes_mut(key)?;
+            for (index, delta) in changed {
+                for (i, field) in fields.into_iter().enumerate() {
+                    if delta & (1 << i) == 0 { continue; }
+                    let field = field.ok_or_else(|| ShimError::missing("BezTriple selection field"))?;
+                    let entry = &mut points[index * layout.size + field.offset];
+                    *entry = (*entry & !1) | u8::from(select);
+                }
+            }
+            Ok(affected)
+        })
+    }
+
+    pub fn fcurve_passes_value_range(&self, curve: Handle, x: [f32; 2], y: [f32; 2]) -> Result<bool> {
+        let mut data = ba_blend::rig::driver_curve(self.value(curve)?)
+            .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        data.modifiers.clear();
+        let zone = |frame| -> Result<i8> {
+            let v = ba_anim::fcurve::evaluate(&data, frame).map_err(|error| ShimError::value(error.to_string()))?;
+            Ok(if v < y[0] { -1 } else if v > y[1] { 1 } else { 0 })
+        };
+        let mut frame = x[0];
+        let initial = zone(frame)?;
+        if initial == 0 { return Ok(true); }
+        let step = (x[1] - x[0]) / 30.;
+        for _ in 0..30 {
+            frame += step;
+            if initial != zone(frame)? { return Ok(true); }
+        }
+        Ok(false)
     }
 
     pub fn fcurve_select_columns(&mut self, curve: Handle, matched: impl Fn(f32) -> bool) -> Result<()> {
