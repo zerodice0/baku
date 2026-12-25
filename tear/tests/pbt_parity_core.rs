@@ -308,7 +308,7 @@ mod parity {
         let scene = scene::rebuild(&store.head())?;
         assert_eq!(scene.meshes.len(), 1);
         let (&key, mesh) = scene.meshes.first_key_value().unwrap();
-        assert_eq!(mesh.tri_material, [1, 0]);
+        assert_eq!(mesh.tri_material[..], [1, 0]);
         assert_eq!(mesh.slots[1], loaded.sidecar.material_id("Blue").unwrap());
         let mut seen = vec![false; CASES];
         for e in scene.entities.values().filter(|e| e.geometry == key) {
