@@ -137,7 +137,7 @@ fn add_contrib(atom: &mut Vec<(u32, f32)>, id: u32, w: f32) {
     atom.push((id, w));
 }
 
-fn normalize_atom(mut atom: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+fn normalize_atom(atom: &mut Vec<(u32, f32)>) {
     atom.sort_unstable_by_key(|&(id, _)| id);
     atom.dedup_by(|next, previous| {
         if next.0 != previous.0 {
@@ -146,19 +146,15 @@ fn normalize_atom(mut atom: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
         previous.1 += next.1;
         true
     });
-    atom
 }
 
 fn append_composed(
     atom: &[(u32, f32)],
-    cur_off: &[u32],
-    cur_ids: &[u32],
-    cur_w: &[f32],
-    new_off: &mut Vec<u32>,
-    new_ids: &mut Vec<u32>,
-    new_w: &mut Vec<f32>,
+    (cur_off, cur_ids, cur_w): (&[u32], &[u32], &[f32]),
+    (new_off, new_ids, new_w): (&mut Vec<u32>, &mut Vec<u32>, &mut Vec<f32>),
+    entries: &mut Vec<(u32, f32)>,
 ) -> Result<()> {
-    let mut entries: Vec<(u32, f32)> = Vec::new();
+    entries.clear();
     for &(old_v, aw) in atom {
         let ov = old_v as usize;
         let start = *cur_off
@@ -184,7 +180,7 @@ fn append_composed(
     }
     entries.sort_unstable_by_key(|&(id, _)| id);
     let start = new_ids.len();
-    for (id, w) in entries {
+    for &(id, w) in entries.iter() {
         if new_ids.len() != start && new_ids.last() == Some(&id) {
             *new_w.last_mut().unwrap() += w;
         } else {
@@ -291,6 +287,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     let mut off: Vec<u32> = (0..=orig_v).map(|i| i as u32).collect();
     let mut ids: Vec<u32> = (0..orig_v as u32).collect();
     let mut weights: Vec<f32> = vec![1.0; orig_v];
+    let mut atom = Vec::new();
+    let mut composed = Vec::new();
 
     for _ in 0..levels {
         let topo = Topology {
@@ -418,16 +416,17 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
 
         for vi in 0..cur_v {
             let v = vi as u32;
-            let atom = if simple || pins.get(vi) == Some(&true) {
-                vec![(v, 1.0)]
+            atom.clear();
+            if simple || pins.get(vi) == Some(&true) {
+                atom.push((v, 1.0));
             } else {
-                let mut a: Vec<(u32, f32)> = Vec::new();
                 let inc_edges =
                     &vert_edges[vert_edge_offsets[vi] as usize..vert_edge_offsets[vi + 1] as usize];
                 if inc_edges.is_empty() {
-                    add_contrib(&mut a, v, 1.0);
+                    add_contrib(&mut atom, v, 1.0);
                 } else {
-                    let mut boundary: Vec<u32> = Vec::new();
+                    let mut boundary = [0; 2];
+                    let mut boundary_count = 0;
                     let mut non_manifold = 0;
                     for &ei in inc_edges {
                         let ed = edges
@@ -437,37 +436,40 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                         // infinitely sharp crease, just like a boundary.
                         non_manifold += usize::from(ed.face_count > 2 || ed.flipped);
                         if ed.face_count != 2 || ed.flipped {
-                            boundary.push(if ed.a == v { ed.b } else { ed.a });
+                            if let Some(edge) = boundary.get_mut(boundary_count) {
+                                *edge = if ed.a == v { ed.b } else { ed.a };
+                            }
+                            boundary_count += 1;
                         }
                     }
-                    if !boundary.is_empty() {
-                        if boundary.len() == 2 && non_manifold != 1 {
-                            add_contrib(&mut a, v, 6.0 / 8.0);
-                            add_contrib(&mut a, boundary[0], 1.0 / 8.0);
-                            add_contrib(&mut a, boundary[1], 1.0 / 8.0);
-                        } else if boundary.len() == 1 && non_manifold == 0 {
-                            add_contrib(&mut a, v, 3.0 / 4.0);
-                            add_contrib(&mut a, boundary[0], 1.0 / 4.0);
+                    if boundary_count != 0 {
+                        if boundary_count == 2 && non_manifold != 1 {
+                            add_contrib(&mut atom, v, 6.0 / 8.0);
+                            add_contrib(&mut atom, boundary[0], 1.0 / 8.0);
+                            add_contrib(&mut atom, boundary[1], 1.0 / 8.0);
+                        } else if boundary_count == 1 && non_manifold == 0 {
+                            add_contrib(&mut atom, v, 3.0 / 4.0);
+                            add_contrib(&mut atom, boundary[0], 1.0 / 4.0);
                         } else {
-                            add_contrib(&mut a, v, 1.0);
+                            add_contrib(&mut atom, v, 1.0);
                         }
                     } else {
                         let inc_faces = &vert_faces
                             [vert_face_offsets[vi] as usize..vert_face_offsets[vi + 1] as usize];
                         if inc_faces.is_empty() {
-                            add_contrib(&mut a, v, 1.0);
+                            add_contrib(&mut atom, v, 1.0);
                         } else {
                             let n = inc_edges.len();
                             let n_f = n as f32;
                             let nf_f = inc_faces.len() as f32;
-                            add_contrib(&mut a, v, (n_f - 3.0) / n_f);
+                            add_contrib(&mut atom, v, (n_f - 3.0) / n_f);
                             for &fi in inc_faces {
                                 let face = faces
                                     .get(fi as usize)
                                     .ok_or_else(|| anyhow!("subsurf: invalid face"))?;
                                 let w = 1.0 / (n_f * nf_f * face.len() as f32);
                                 for &u in face.iter() {
-                                    add_contrib(&mut a, u, w);
+                                    add_contrib(&mut atom, u, w);
                                 }
                             }
                             let w_edge = 1.0 / (n_f * n_f);
@@ -475,22 +477,19 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                                 let ed = edges
                                     .get(ei as usize)
                                     .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
-                                add_contrib(&mut a, ed.a, w_edge);
-                                add_contrib(&mut a, ed.b, w_edge);
+                                add_contrib(&mut atom, ed.a, w_edge);
+                                add_contrib(&mut atom, ed.b, w_edge);
                             }
                         }
                     }
                 }
-                normalize_atom(a)
-            };
+                normalize_atom(&mut atom);
+            }
             append_composed(
                 &atom,
-                &off,
-                &ids,
-                &weights,
-                &mut new_off,
-                &mut new_ids,
-                &mut new_w,
+                (&off, &ids, &weights),
+                (&mut new_off, &mut new_ids, &mut new_w),
+                &mut composed,
             )?;
         }
 
@@ -498,10 +497,9 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             let ed = edges
                 .get(ei)
                 .ok_or_else(|| anyhow!("subsurf: invalid edge"))?;
-            let atom = if simple {
-                vec![(ed.a, 0.5), (ed.b, 0.5)]
-            } else if ed.face_count == 2 && !ed.flipped {
-                let mut a = vec![(ed.a, 0.25), (ed.b, 0.25)];
+            atom.clear();
+            if !simple && ed.face_count == 2 && !ed.flipped {
+                atom.extend([(ed.a, 0.25), (ed.b, 0.25)]);
                 let f0 = ed.f0 as usize;
                 let f1 = ed.f1 as usize;
                 for &fi in &[f0, f1] {
@@ -510,39 +508,31 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                         .ok_or_else(|| anyhow!("subsurf: invalid adjacent face"))?;
                     let w = 0.25 / face.len() as f32;
                     for &u in face.iter() {
-                        add_contrib(&mut a, u, w);
+                        add_contrib(&mut atom, u, w);
                     }
                 }
-                normalize_atom(a)
+                normalize_atom(&mut atom);
             } else {
-                vec![(ed.a, 0.5), (ed.b, 0.5)]
-            };
+                atom.extend([(ed.a, 0.5), (ed.b, 0.5)]);
+            }
             append_composed(
                 &atom,
-                &off,
-                &ids,
-                &weights,
-                &mut new_off,
-                &mut new_ids,
-                &mut new_w,
+                (&off, &ids, &weights),
+                (&mut new_off, &mut new_ids, &mut new_w),
+                &mut composed,
             )?;
         }
 
         for face in faces.iter() {
             let w = 1.0 / face.len() as f32;
-            let mut a: Vec<(u32, f32)> = Vec::with_capacity(face.len());
-            for &v in face.iter() {
-                add_contrib(&mut a, v, w);
-            }
-            let atom = normalize_atom(a);
+            atom.clear();
+            atom.extend(face.iter().map(|&v| (v, w)));
+            normalize_atom(&mut atom);
             append_composed(
                 &atom,
-                &off,
-                &ids,
-                &weights,
-                &mut new_off,
-                &mut new_ids,
-                &mut new_w,
+                (&off, &ids, &weights),
+                (&mut new_off, &mut new_ids, &mut new_w),
+                &mut composed,
             )?;
         }
         ensure!(
@@ -675,43 +665,21 @@ impl Subsurf {
             }
             let mut out_pos = Vec::with_capacity(plan.vertex_count);
             let mut out_uv = Vec::with_capacity(src_uv.map_or(0, |_| plan.vertex_count));
-            for i in 0..plan.vertex_count {
-                let start = *plan
-                    .offsets
-                    .get(i)
-                    .ok_or_else(|| anyhow!("subsurf: missing stencil offset"))?
-                    as usize;
-                let end = *plan
-                    .offsets
-                    .get(i + 1)
-                    .ok_or_else(|| anyhow!("subsurf: missing stencil offset"))?
-                    as usize;
-                let mut p = Vec4::ZERO;
-                let mut uv = Vec2::ZERO;
-                for k in start..end {
-                    let id = *plan
-                        .ids
-                        .get(k)
-                        .ok_or_else(|| anyhow!("subsurf: missing stencil id"))?
-                        as usize;
-                    let w = *plan
-                        .weights
-                        .get(k)
-                        .ok_or_else(|| anyhow!("subsurf: missing stencil weight"))?;
-                    let sp = *src_pos
-                        .get(id)
-                        .ok_or_else(|| anyhow!("subsurf: stencil vertex out of range"))?;
-                    p += sp * w;
-                    if let Some(uvs) = src_uv {
-                        let suv = *uvs
-                            .get(id)
-                            .ok_or_else(|| anyhow!("subsurf: stencil uv out of range"))?;
-                        uv += suv * w;
-                    }
+            for row in plan.offsets.windows(2) {
+                let range = row[0] as usize..row[1] as usize;
+                let ids = &plan.ids[range.clone()];
+                let weights = &plan.weights[range];
+                let mut position = Vec4::ZERO;
+                for (&id, &weight) in ids.iter().zip(weights) {
+                    position += src_pos[id as usize] * weight;
                 }
-                p.w = 1.0;
-                out_pos.push(p);
-                if src_uv.is_some() {
+                position.w = 1.0;
+                out_pos.push(position);
+                if let Some(uvs) = src_uv {
+                    let mut uv = Vec2::ZERO;
+                    for (&id, &weight) in ids.iter().zip(weights) {
+                        uv += uvs[id as usize] * weight;
+                    }
                     out_uv.push(uv);
                 }
             }
