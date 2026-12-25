@@ -104,14 +104,14 @@ fn dispatch(argv: &[String]) -> i32 {
     };
     let globals = parsed.globals;
     globals.extensions.clone().set_process();
-    // Daemons prune their runtime at startup. Do not scan every session's
-    // scratch directory on each request to an already running daemon.
+    #[cfg(unix)]
     if globals.native {
-        #[cfg(unix)]
         ba_protocol::resident::init(output::cli_build());
-        let runtime = session::runtime_root(&globals);
-        resident::after_reply(move || ba_supervisor::liveness::prune_stale_scratch_dirs(&runtime));
     }
+    // Remove scratch dirs left by dead daemons in this runtime; live owners and the current
+    // process are never touched.
+    let runtime = session::runtime_root(&globals);
+    resident::after_reply(move || ba_supervisor::liveness::prune_stale_scratch_dirs(&runtime));
     // Physics solved in this process queues for the machine's GPU like a daemon render.
     let gate = globals.clone();
     ba_core::dom::gpu_gate::install(move |workload| {

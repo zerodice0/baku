@@ -12,10 +12,12 @@ fn main() {
 fn compile_script_builtins() {
     for path in [
         "src/native_script_ops/builtin_source.rs",
+        "src/native_script_ops/operator_bindings.js",
         "src/native_script_ops/bpy.js",
         "src/native_script_ops/bpy",
         "src/native_script_ops/bmesh.js",
         "src/native_script_ops/shape.js",
+        "src/native_script_ops/native_compat.js",
         "../ba-native-script/src/shape/api.js",
         "../ba-native-script/src/node_api.js",
         "src/handlers/mathutils.js",
@@ -27,12 +29,20 @@ fn compile_script_builtins() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let boot = builtin_source::boot_modules(&builtin_source::source("bl_ops"))
-        .expect("compile Baku script boot image");
+    let boot = builtin_source::boot_modules().expect("compile Baku script boot image");
     for (name, compiled) in builtin_source::BOOTS.into_iter().zip(boot) {
         std::fs::write(out.join(format!("{name}.psbc")), compiled.to_bytes())
             .expect("write script boot module");
     }
+    let operators = builtin_source::operator_module().expect("compile Baku script operators");
+    std::fs::write(out.join(format!("{}.psbc", builtin_source::OPERATORS)), operators.to_bytes())
+        .expect("write script operator module");
+    let compat = format!("return function (bpy, api) {{\n{}\n}};",
+        include_str!("src/native_script_ops/native_compat.js"));
+    let compat = psychoscript::Runtime::make().compile_module(&compat, "native_compat")
+        .unwrap_or_else(|error| panic!("compile native compatibility module: {}", error.message));
+    std::fs::write(out.join("native_compat.psbc"), compat.to_bytes())
+        .expect("write native compatibility module");
     let shape = compile_shape();
     std::fs::write(out.join("shape.psbc"), shape.to_bytes()).expect("write shape module");
     let modules = builtin_source::compile().expect("compile Baku script builtins");

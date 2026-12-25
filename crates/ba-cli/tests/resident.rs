@@ -29,8 +29,21 @@ impl Runtime {
     }
 
     fn command_with(&self, exe: &Path, name: &str, args: &[&str]) -> Command {
+        let mut cmd = self.environment(exe);
+        cmd.args(["--native", "--session", name]).args(args);
+        cmd
+    }
+
+    /// The default route: no engine flag.
+    fn daemon_command(&self, name: &str, args: &[&str]) -> Command {
+        let mut cmd = self.environment(Path::new(BA));
+        cmd.args(["--session", name]).args(args);
+        cmd
+    }
+
+    fn environment(&self, exe: &Path) -> Command {
         let mut cmd = Command::new(exe);
-        cmd.args(["--native", "--session", name]).args(args)
+        cmd
             .current_dir(self.0.path())
             .env("BAKU_RUNTIME_DIR", self.0.path())
             .env("BAKU_CONFIG", self.0.path().join("config.json"))
@@ -170,6 +183,37 @@ fn disconnect_aborts_a_live_draft_and_the_next_command_works() {
     let next = value(rt.command("a", SIMPLE).output().unwrap());
     assert_eq!(next["result"], 1);
     assert_eq!(next["revision"], before["revision"]);
+}
+
+/// Stops the runtime's daemons however the test ends.
+struct Daemons<'a>(&'a Runtime);
+
+impl Drop for Daemons<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.daemon_command("d", &["daemon", "stop", "--all", "--kill"]).output();
+    }
+}
+
+#[test]
+fn disconnect_cancels_a_daemon_script_and_the_next_command_works() {
+    if !Path::new(BA).with_file_name("ba-daemon").exists() {
+        eprintln!("skipping: ba-daemon binary not built beside ba");
+        return;
+    }
+    let rt = Runtime::new();
+    let _daemons = Daemons(&rt);
+    let run = |code| value(rt.daemon_command("d", &["script.run", "--code", code]).output().unwrap());
+    let running = || value(rt.daemon_command("d", &["session.ping"]).output().unwrap())["running"].clone();
+    run("ba.mesh.cube({name:'Kept'}); return 1");
+    let mut blocked = rt.daemon_command("d", &[
+        "script.run", "--timeout_ms", "60000", "--code",
+        "ba.mesh.cube({name:'Discarded'}); for (;;) {}",
+    ]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_until(|| running()["command"] == "script.run");
+    blocked.kill().unwrap();
+    blocked.wait().unwrap();
+    wait_until(|| running().is_null());
+    assert_eq!(run("return Array.from(D.objects, o => o.name)")["result"], serde_json::json!(["Kept"]));
 }
 
 #[test]

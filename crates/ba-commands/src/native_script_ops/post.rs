@@ -321,8 +321,9 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
         root,
     } = admit(session, params, post)?;
     let (budget_ms, budget_from) = super::budget(params, session.config);
-    // The process's one-time work, as it is for the program: not the steps' time.
-    super::modules::compile_builtins();
+    // Decode the always-imported prelude outside the steps' budget. Other
+    // built-ins are decoded only if the program imports them.
+    super::modules::prepare_prelude();
     let start = Instant::now();
     // The program has committed and produced its result: a failed step can be retried without
     // repeating the edit.
