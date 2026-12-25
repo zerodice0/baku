@@ -1380,12 +1380,9 @@ fn scene_has_time_mods(
 }
 
 fn id_or_tree_has_adt(id: ba_blend::Value<'_>) -> bool {
-    if id.field("adt").is_some() && id.ptr("adt") != 0 {
-        return true;
-    }
-    id.follow("nodetree")
-        .filter(|t| t.ty() == "bNodeTree")
-        .is_some_and(|t| t.field("adt").is_some() && t.ptr("adt") != 0)
+    id.ptr("adt") != 0
+        || id.follow("nodetree")
+            .is_some_and(|tree| tree.ty() == "bNodeTree" && tree.ptr("adt") != 0)
 }
 
 fn scene_has_animated_shaders(blend: &Blend<'_>) -> bool {
@@ -1806,12 +1803,19 @@ fn lower_materials(
             }
         }
         let material = Material::from_value(raw);
-        let mut evaluated = material.clone();
-        animation::sample_material(blend, raw, frame, &mut evaluated);
+        let sampled;
+        let evaluated = if id_or_tree_has_adt(raw) {
+            let mut value = material.clone();
+            animation::sample_material(blend, raw, frame, &mut value);
+            sampled = value;
+            &sampled
+        } else {
+            &material
+        };
         let mut graph = surface::material_with_context(
-            blend, &evaluated, scene, dir, Some(worlds), true, &mut warnings,
+            blend, evaluated, scene, dir, Some(worlds), true, &mut warnings,
         ).with_context(|| format!("material {}", material.name))?;
-        if let Some(axis) = generated::lower(&evaluated, &mut graph, scene, objects)? {
+        if let Some(axis) = generated::lower(evaluated, &mut graph, scene, objects)? {
             axes.insert(id, axis);
         }
         if canonical {
