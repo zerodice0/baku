@@ -1049,9 +1049,12 @@ fn transform_join_and_angle_shading_defer_and_match_eager_evaluation() {
             Array.from(mesh.polygons, p => [p.use_smooth, p.material_index]),
             Array.from(mesh.edges, e => e.use_edge_sharp)];
     "#;
-    let run = |eager| {
+    // Joining refuses vertex groups, so only the other two operators see one.
+    let weighted = r#"D.objects.get("Cube").vertex_groups.new({name: "Rig"}).add([0, 1, 2], 0.5, "REPLACE");"#;
+    let run = |extra: &str, changes: &[&str], eager| {
         let mut bench = Bench::new();
         bench.result(setup);
+        bench.result(extra);
         bench.engine.flush_deferred_eval().unwrap();
         for change in changes {
             bench.result(change);
@@ -1064,7 +1067,8 @@ fn transform_join_and_angle_shading_defer_and_match_eager_evaluation() {
         let mesh = bench.result(readback);
         (authored, mesh, bench.engine.snapshot().root())
     };
-    assert_eq!(run(false), run(true));
+    assert_eq!(run(weighted, &changes[..2], false), run(weighted, &changes[..2], true));
+    assert_eq!(run("", &changes, false), run("", &changes, true));
 }
 
 #[test]

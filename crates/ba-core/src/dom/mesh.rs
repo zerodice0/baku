@@ -274,15 +274,21 @@ fn build_geometry<'a>(
     } else {
         input.edges.len()
     };
-    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(expected_edges, Default::default());
+    // A supplied corner-edge column normally makes the lookup table unnecessary.
+    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(
+        if evaluated_edges.is_some() { 0 } else { expected_edges }, Default::default());
     let packed_edge = |a: i32, b: i32| u64::from(a.min(b) as u32) << 32 | u64::from(a.max(b) as u32);
     for (index, &[a, b]) in input.edges.iter().enumerate() {
         if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
             return Err(ShimError::value("edge vertex index out of range"));
         }
-        if edge_lookup.insert(packed_edge(a, b), index as i32).is_some() {
+        if evaluated_edges.is_none() && edge_lookup.insert(packed_edge(a, b), index as i32).is_some() {
             return Err(ShimError::value("duplicate edge"));
         }
+    }
+    let supplied = evaluated_edges.is_some();
+    if supplied && has_duplicate_edge(&input.edges, n) {
+        return Err(ShimError::value("duplicate edge"));
     }
 
     let corner_count = input.corner_verts.len();
@@ -362,6 +368,10 @@ fn build_geometry<'a>(
     let corner_edges = if let Some(indices) = evaluated_edges {
         Cow::Borrowed(indices)
     } else {
+        if supplied {
+            edge_lookup.extend(input.edges.iter().enumerate()
+                .map(|(index, &[a, b])| (packed_edge(a, b), index as i32)));
+        }
         let mut indices = vec![0; corner_count];
         let mut buckets: [Vec<[i32; 2]>; 8] = Default::default();
         let mut generated = 0;
@@ -458,6 +468,39 @@ fn build_geometry<'a>(
         sharp_face: &input.sharp_face,
         sharp_edge,
     })
+}
+
+/// Whether two edges, with vertices below `vertices`, join the same pair. Vertex
+/// numbers are local, so grouping by the lower one stays in cache.
+fn has_duplicate_edge(edges: &[[i32; 2]], vertices: usize) -> bool {
+    let mut starts = vec![0usize; vertices + 1];
+    for &[a, b] in edges {
+        starts[a.min(b) as usize] += 1;
+    }
+    let mut total = 0;
+    for end in &mut starts {
+        total += *end;
+        *end = total;
+    }
+    // Filling each group from its end leaves `starts` at the group starts.
+    let mut others = vec![0; edges.len()];
+    for &[a, b] in edges {
+        let at = &mut starts[a.min(b) as usize];
+        *at -= 1;
+        others[*at] = a.max(b);
+    }
+    starts.windows(2).any(|group| {
+        let group = &mut others[group[0]..group[1]];
+        group.sort_unstable();
+        group.windows(2).any(|pair| pair[0] == pair[1])
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_edges_are_found_in_either_direction() {
+    assert!(!has_duplicate_edge(&[[0, 1], [1, 2], [2, 0], [0, 3]], 4));
+    assert!(has_duplicate_edge(&[[0, 1], [2, 3], [1, 0]], 4));
 }
 
 fn partition_pydata_edges(edges: &mut [[i32; 2]], loops: &mut [i32], prefix: usize, mask: usize) {
@@ -1238,6 +1281,8 @@ fn is_proven_render_column(attr: &OutAttr) -> bool {
         | (".edge_verts", DOMAIN_EDGE, DT_INT32_2D)
         | (".corner_vert" | ".corner_edge", DOMAIN_CORNER, DT_INT32)
         | ("material_index", DOMAIN_FACE, DT_INT32)
+        | ("sharp_face", DOMAIN_FACE, DT_BOOL)
+        | ("sharp_edge", DOMAIN_EDGE, DT_BOOL)
         | (".select_vert", DOMAIN_POINT, DT_BOOL)
         | (".select_edge", DOMAIN_EDGE, DT_BOOL)
         | (".select_poly", DOMAIN_FACE, DT_BOOL))
@@ -1806,14 +1851,17 @@ impl NativeEngine {
     }
 
     /// `mesh_replace_dropping_attrs` which records its column checks in `rewrite`.
+    /// `corner_edges` saves rebuilding that column when the caller already has it.
     pub fn mesh_replace_within(
         &mut self,
         rewrite: &mut super::MeshRewrite,
         h: Handle,
         geometry: &MeshGeometry,
+        corner_edges: &[i32],
     ) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
-        let plan = self.build_replace_plan(mesh, geometry, true, Vec::new(), false, GeometrySharing::None, EdgeOrder::FaceLoops)?;
+        let sharing = GeometrySharing::MatchingColumns(corner_edges);
+        let plan = self.build_replace_plan(mesh, geometry, true, Vec::new(), false, sharing, EdgeOrder::FaceLoops)?;
         let proof = plan.topology_proof;
         self.apply_plan(plan)?;
         if let (Some(edits), Some(proof)) = (&mut rewrite.0, proof) {

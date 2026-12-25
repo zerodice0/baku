@@ -1659,6 +1659,7 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
     let mut edges: Vec<[i32; 2]> = Vec::new();
     let mut sharp_edge: Vec<bool> = Vec::new();
     let mut corner_verts: Vec<i32> = Vec::new();
+    let mut corner_edges: Vec<i32> = Vec::new();
     let mut face_offsets: Vec<i32> = Vec::new();
     let mut material_indices: Vec<i32> = Vec::new();
     let mut sharp_face: Vec<bool> = Vec::new();
@@ -1675,6 +1676,9 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
                     .transform_point3(glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
             positions.push([world_p.x as f32, world_p.y as f32, world_p.z as f32]);
         }
+        let e_offset = i32::try_from(edges.len())
+            .map_err(|_| ShimError::range("object.join: too many edges"))?;
+        corner_edges.extend(snap.mesh.corner_edges.iter().map(|&edge| edge + e_offset));
         for &[a, b] in &snap.mesh.edges {
             edges.push([a + v_offset, b + v_offset]);
         }
@@ -1776,7 +1780,7 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         sharp_edge,
     };
     match &mut rewrite {
-        Some(rewrite) => engine.mesh_replace_within(rewrite, active_mesh_handle, &geometry)?,
+        Some(rewrite) => engine.mesh_replace_within(rewrite, active_mesh_handle, &geometry, &corner_edges)?,
         None => engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?,
     }
 
