@@ -10,7 +10,7 @@
 //! re-evaluating, cloning, or re-hashing.
 
 use super::{
-    CachedLower, PreviewPolygonMap, PreviewPolygons, animation, background, camera, constraints,
+    CachedLower, PreviewPolygonMap, PreviewTopology, animation, background, camera, constraints,
     eval, generated, geometry, key, lower_light_with_context, matrix, mesh_key_animated,
     modifier_targets, object_color_property, rigs, shapes, source_scene, surface, time_modifier,
     tri_to_quat, visibility, world_transform,
@@ -1853,6 +1853,7 @@ pub(super) fn lower_frame_incremental(
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     // Track (positions_hash, indices_hash, optional deformed positions+normals for pointiness)
     // for dynamic meshes that have staged BAATTR02 attributes.
+    let mut preview_topology = PreviewTopology::default();
     let staged_geom_ids: HashSet<Id> = plan.dyn_staged_attrs.iter().map(|e| e.geom_id).collect();
     let pointiness_geom_ids: HashSet<Id> = plan
         .dyn_staged_attrs
@@ -2112,7 +2113,7 @@ pub(super) fn lower_frame_incremental(
                             && !dyn_evaluated.contains_key(&id)
                     });
                     if !poly_unchanged {
-                        let polygon = eval_cage.map(PreviewPolygons::from_cage)
+                        let polygon = eval_cage.map(|cage| preview_topology.lower(cage))
                             .or_else(|| super::preview_polygons(&mesh, &lowered));
                         if let Some(polygon) = polygon {
                             Arc::make_mut(&mut cached.polygons).insert(id, polygon);

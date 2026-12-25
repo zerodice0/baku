@@ -674,7 +674,7 @@ impl Subsurf {
                 ensure!(uvs.len() >= orig_v, "subsurf: uv buffer is too short");
             }
             let mut out_pos = Vec::with_capacity(plan.vertex_count);
-            let mut out_uv = Vec::with_capacity(plan.vertex_count);
+            let mut out_uv = Vec::with_capacity(src_uv.map_or(0, |_| plan.vertex_count));
             for i in 0..plan.vertex_count {
                 let start = *plan
                     .offsets
@@ -711,7 +711,9 @@ impl Subsurf {
                 }
                 p.w = 1.0;
                 out_pos.push(p);
-                out_uv.push(uv);
+                if src_uv.is_some() {
+                    out_uv.push(uv);
+                }
             }
             (e.upload_owned(out_pos)?, e.upload_owned(out_uv)?)
         };
@@ -726,6 +728,7 @@ impl Subsurf {
         });
         Mesh::from_parts_with_topology(
             e, out_pos, out_uv, Arc::clone(&plan.topology), out_materials, out_smooth, topology_buffers,
+            !m.normals.is_empty(),
         )
     }
 
@@ -825,6 +828,16 @@ mod tests {
             simple: false,
         };
         let out = op.apply(&engine, &mesh)?;
+        let cage = Mesh::subdivision_cage(
+            &engine, mesh.positions.clone(), (*mesh.topology).clone(),
+            mesh.materials.clone(), mesh.smooth.clone(),
+        )?;
+        let polygon = op.apply(&engine, &cage)?;
+        assert_eq!(polygon.positions.cpu()?, out.positions.cpu()?);
+        assert!(Arc::ptr_eq(&polygon.topology, &out.topology));
+        assert_eq!(polygon.materials.cpu()?, out.materials.cpu()?);
+        assert_eq!(polygon.smooth.cpu()?, out.smooth.cpu()?);
+        assert!(polygon.uvs.is_empty() && polygon.normals.is_empty());
         let scalar = [[0.0f32], [1.0], [1.0], [0.0]];
         let values = op.interpolate_points(&mesh, &scalar)?;
         assert_eq!(values.len(), out.vertex_count());
