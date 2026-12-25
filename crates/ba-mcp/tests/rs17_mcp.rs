@@ -1442,14 +1442,15 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
             "{text} leaked into the CLI"
         );
     }
-    let model = ba_spec::guide::core()
+    let (model, rest) = ba_spec::guide::core()
         .split_once("\nModel\n")
         .unwrap()
         .1
-        .split_once("\n\n")
-        .unwrap()
-        .0;
-    assert!(model.contains("round helper") && !model.contains("ba_describe"));
+        .split_once("\n\nJavaScript scripting\n")
+        .unwrap();
+    let scripting = rest.split_once("\n\n").unwrap().0;
+    assert!(scripting.contains("round helper"));
+    assert!(!model.contains("ba_describe") && !scripting.contains("ba_describe"));
     assert!(
         modern.len() > legacy.len(),
         "the stateless route carries its own session guide: {modern}"
