@@ -430,6 +430,7 @@ struct LazyDoc {
     polygon_frame: Arc<OnceLock<crate::blend_bridge::PolygonFrame>>,
     row_dependencies: Arc<OnceLock<Option<Vec<u64>>>>,
     row_validation: Arc<OnceLock<bool>>,
+    topology_validation: OnceLock<bool>,
 }
 
 #[derive(Clone)]
@@ -491,6 +492,30 @@ impl MeshRowEdits {
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (u64, MeshEditKind, std::ops::Range<usize>)> + '_ {
         self.ranges.iter().map(|(&(old, kind), range)| (old, kind, range.clone()))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeshTopologyProof {
+    /// The writer checked all of the render input columns it replaced.
+    Typed,
+    /// The writer checked the new rows and kept the rest of a validated cage.
+    Local,
+    /// A custom column or coordinate range needs the general cage checks.
+    Inspect,
+}
+
+#[derive(Clone)]
+struct MeshTopologyEdits {
+    base: u64,
+    plain_base: bool,
+    meshes: im::HashMap<u64, MeshTopologyProof>,
+    new_objects: im::HashSet<u64>,
+}
+
+impl MeshTopologyEdits {
+    fn new(base: u64, plain_base: bool) -> Self {
+        Self { base, plain_base, meshes: im::HashMap::new(), new_objects: im::HashSet::new() }
     }
 }
 
@@ -650,6 +675,7 @@ struct Document {
     plan_rev: u64,
     local_edits: Option<LocalEdits>,
     mesh_rows: Option<MeshRowEdits>,
+    mesh_topology: Option<MeshTopologyEdits>,
     plain_mesh_validated: bool,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
@@ -779,26 +805,29 @@ impl Document {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let use_init_cache = previous.is_none()
+        let use_init_cache = !mesh_columns_validated
+            && previous.is_none()
             && namespace.is_none()
             && document_id.is_none()
             && path.as_os_str().is_empty();
         type CachedInit = (
             [u8; 32],
             Arc<crate::blend_bridge::BlendSidecar>,
-            Arc<Snapshot>,
+            crate::blend_bridge::InitialEvaluation,
         );
         static INIT_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedInit>>> =
             std::sync::OnceLock::new();
-        let init_digest = bytes.filter(|_| use_init_cache).map(|bytes| *blake3::hash(bytes).as_bytes());
+        const MAX_INIT_SOURCE: usize = 2 << 20;
+        let init_digest = bytes.filter(|bytes| use_init_cache && bytes.len() <= MAX_INIT_SOURCE)
+            .map(|bytes| *blake3::hash(bytes).as_bytes());
         let cached_init = init_digest.and_then(|digest| {
             INIT_CACHE
                 .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|(h, _, _)| *h == digest)
-                .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)))
+                .find(|(h, ..)| *h == digest)
+                .map(|(_, file, evaluation)| (Arc::clone(file), evaluation.clone()))
         });
         let (file, evaluated, graph, cache_entry) = if mesh_columns_validated {
             let authored = read_authored()?;
@@ -810,7 +839,7 @@ impl Document {
             ));
             driver_state = Arc::new(drivers::DriverState::default());
             (file, None, graph, None)
-        } else if let Some((cached_file, cached_graph)) = cached_init {
+        } else if let Some((cached_file, evaluation)) = cached_init {
             driver_state = Arc::new(drivers::DriverState::default());
             let namespace = cached_file.namespace();
             let document_id = cached_file.document_id();
@@ -835,7 +864,9 @@ impl Document {
                 ));
                 (file, Some(sampled), graph, None)
             } else {
-                (Self::decouple_sidecar(&cached_file)?, None, cached_graph, None)
+                let file = Self::decouple_sidecar(&cached_file)?;
+                eval_cache.seed_initial_evaluation(&evaluation, plan_rev);
+                (file, None, Arc::clone(cached_file.original()), None)
             }
         } else {
             let authored = read_authored()?;
@@ -874,12 +905,12 @@ impl Document {
                     )?;
                     let sidecar = Arc::new(loaded.sidecar);
                     let graph = Arc::clone(sidecar.original());
-                    let cache_entry = use_init_cache
-                        .then(|| {
-                            init_digest
-                                .map(|digest| (digest, Arc::clone(&sidecar), Arc::clone(&graph)))
-                        })
-                        .flatten();
+                    let cache_entry = init_digest
+                        .filter(|_| sidecar.blend().as_bytes().len() <= MAX_INIT_SOURCE)
+                        .and_then(|digest| {
+                            let evaluation = eval_cache.initial_evaluation()?;
+                            Some((digest, Arc::clone(&sidecar), evaluation))
+                        });
                     let file = if cache_entry.is_some() {
                         Self::decouple_sidecar(&sidecar)?
                     } else {
@@ -889,14 +920,14 @@ impl Document {
                 }
             }
         };
-        if let Some((digest, sidecar, graph)) = cache_entry {
+        if let Some(entry) = cache_entry {
             let cache = INIT_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)));
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.iter().any(|(h, _, _)| *h == digest) {
+            if !guard.iter().any(|(digest, ..)| *digest == entry.0) {
                 if guard.len() >= 8 {
                     guard.remove(0);
                 }
-                guard.push((digest, sidecar, graph));
+                guard.push(entry);
             }
         }
         let original = bytes
@@ -940,6 +971,7 @@ impl Document {
             plan_rev,
             local_edits: None,
             mesh_rows: None,
+            mesh_topology: None,
             plain_mesh_validated: mesh_columns_validated,
             denoise_use_gpu_override: None,
             next_addr,
@@ -1113,6 +1145,28 @@ impl Document {
         self.cache
             .apply_edit_classified(&finished.ops, &changed_kinds, &deleted_kinds);
 
+        if !metadata_only && (finished.mesh_topology.is_some() || finished.topology_neutral) {
+            if let Some(base) = base {
+                self.mesh_topology = Some(MeshTopologyEdits::new(base, self.plain_mesh_validated));
+            }
+            if let Some(edits) = &mut self.mesh_topology {
+                if let Some((mesh, proof)) = finished.mesh_topology {
+                    let old = edits.meshes.entry(mesh).or_insert(proof);
+                    if proof != MeshTopologyProof::Local {
+                        *old = proof;
+                    }
+                }
+                if finished.topology_neutral {
+                    edits.new_objects.extend(finished.ops.iter().filter_map(|op| match op {
+                        edit::CacheOp::ObjectCreated { old } => Some(*old),
+                        _ => None,
+                    }));
+                }
+            }
+        } else if !metadata_only {
+            self.mesh_topology = None;
+        }
+
         if let Some(kind) = kind {
             if let Some(base) = base {
                 self.local_edits = Some(LocalEdits { kind, base, owners: im::HashSet::new() });
@@ -1134,7 +1188,7 @@ impl Document {
                 range.start = range.start.min(rows.start);
                 range.end = range.end.max(rows.end);
             }
-        } else if !metadata_only && !validated_translation {
+        } else if !metadata_only && !validated_translation && !finished.topology_neutral {
             self.mesh_rows = None;
             self.plain_mesh_validated = false;
         }
@@ -1232,6 +1286,7 @@ impl Document {
             plan_rev: next_authored_rev(),
             local_edits: None,
             mesh_rows: None,
+            mesh_topology: None,
             plain_mesh_validated: false,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
@@ -1292,6 +1347,7 @@ impl Document {
         doc.evaluated = None;
         doc.local_edits = None;
         doc.mesh_rows = None;
+        doc.mesh_topology = None;
         doc.plain_mesh_validated = false;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
@@ -1795,6 +1851,7 @@ impl NativeEngine {
     fn invalidate_staged_evaluation(&mut self) {
         self.doc.local_edits = None;
         self.doc.mesh_rows = None;
+        self.doc.mesh_topology = None;
         self.doc.plain_mesh_validated = false;
         self.doc.doc_generation = generation();
         self.doc.dirty = true;
@@ -2002,14 +2059,70 @@ impl NativeEngine {
         }).as_deref()
     }
 
+    fn topology_rewrite_basis(&self) -> Option<MeshTopologyEdits> {
+        if !self.doc.dirty || self.doc.lazy.flushed.get().is_some()
+            || (self.doc.plain_mesh_validated && self.doc.mesh_rows.is_none())
+        {
+            Some(MeshTopologyEdits::new(self.doc.plan_rev, self.doc.plain_mesh_validated))
+        } else {
+            self.doc.mesh_topology.clone()
+        }
+    }
+
+    /// What the writer proved about `mesh`, before a later edit drops it.
+    fn topology_proof(&self, mesh: Handle) -> MeshTopologyProof {
+        self.doc.mesh_topology.as_ref()
+            .and_then(|edits| edits.meshes.get(&mesh.old()).copied())
+            .unwrap_or(MeshTopologyProof::Inspect)
+    }
+
+    fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle, proof: MeshTopologyProof) {
+        if let Some(mut basis) = basis {
+            basis.meshes.insert(mesh.old(), proof);
+            self.doc.mesh_topology = Some(basis);
+        }
+    }
+
+    fn can_defer_topology_evaluation(&self) -> bool {
+        let Some(edits) = &self.doc.mesh_topology else { return false };
+        if !self.doc.dirty || !self.doc.stacks.is_empty() || self.doc.pending_frame.is_some()
+            || self.doc.pending_bind.is_some() || !self.doc.pending_studio_props.is_empty()
+            || self.transaction_pending_link.is_some() || self.has_live_observers() || self.renderer.is_some()
+        {
+            return false;
+        }
+        *self.doc.lazy.topology_validation.get_or_init(|| {
+            let file = self.doc.blend();
+            let cache = &self.doc.eval_cache;
+            let basis = (edits.plain_base || edits.meshes.is_empty()).then_some(None)
+                .or_else(|| cache.topology_basis(&self.doc.file, &self.doc.path, edits.base).map(Some));
+            let Some(basis) = basis else { return false };
+            let mut evaluate = Vec::new();
+            for (&old, &proof) in &edits.meshes {
+                let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
+                let typed = matches!(proof, MeshTopologyProof::Typed)
+                    || (proof == MeshTopologyProof::Local && (edits.plain_base
+                        || basis.as_ref().is_some_and(|b| b.bounded_positions(old))));
+                if edits.plain_base && typed && mesh.ptr("key") == 0 {
+                    continue;
+                }
+                if !crate::blend_bridge::topology_dependencies(file, mesh, typed, &mut evaluate) {
+                    return false;
+                }
+            }
+            self.validate_topology_cages(&mut evaluate)
+        })
+    }
+
     /// Reading the dependency graph does not consume the render graph.
     pub fn can_defer_graph_render(&self) -> bool {
-        self.deferred_mesh_dependencies().is_some()
+        self.deferred_mesh_dependencies().is_some() || self.can_defer_topology_evaluation()
     }
 
     /// Confirm the inputs and any changed cages before dropping the rollback point.
     pub fn can_defer_mesh_row_evaluation(&self) -> bool {
-        self.deferred_mesh_dependencies().is_some_and(|owners| owners.is_empty()
+        self.can_defer_topology_evaluation() ||
+            self.deferred_mesh_dependencies().is_some_and(|owners| owners.is_empty()
             || *self.doc.lazy.row_validation.get_or_init(|| {
                 let mut warnings = Vec::new();
                 owners.iter().all(|&old| {
@@ -2420,6 +2533,7 @@ impl NativeEngine {
         if prev != value {
             self.doc.local_edits = None;
             self.doc.mesh_rows = None;
+            self.doc.mesh_topology = None;
             self.doc.plain_mesh_validated = false;
             self.doc.denoise_use_gpu_override = value;
             self.doc.dirty = true;
@@ -2784,6 +2898,7 @@ impl NativeEngine {
         self.doc.lazy = Arc::new(LazyDoc::default());
         self.doc.local_edits = None;
         self.doc.mesh_rows = None;
+        self.doc.mesh_topology = None;
         self.doc.plain_mesh_validated = false;
         self.doc.dirty = true;
         self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(

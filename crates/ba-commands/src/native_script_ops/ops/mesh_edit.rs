@@ -403,6 +403,24 @@ pub(super) fn run_edit(
     let mut done = false;
     let mut boundary_changed = false;
     for o in edit_objects(e, targets)? {
+        if name == "separate" && mode == 4
+            && super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])? == "SELECTED"
+            && e.mesh_separate_face_flat(o)?
+        {
+            done = true;
+            continue;
+        }
+        if name == "bevel" {
+            let mut local_warnings = Vec::new();
+            if e.mesh_bevel_patch_flat(o, |e, flags| {
+                edit_kernel_with_ids(e, o, name, k, || e.mesh_collection_len(o, "edges"),
+                    flags, &[], &mut local_warnings)
+            })? {
+                warnings.extend(local_warnings);
+                done = true;
+                continue;
+            }
+        }
         let mut mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
         match name {
@@ -615,7 +633,7 @@ pub(super) fn run_edit(
                     }
                     after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "bevel" {
-                    after.reconcile(&output, 1);
+                    after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "spin" {
                     let count = state.domain_ids(0).count();
                     let steps = op["steps"].as_f64().unwrap_or(12.) as usize;
@@ -658,6 +676,8 @@ pub(super) fn run_edit(
                         *v = 1;
                     }
                     after.reconcile(&output, mode | 4);
+                } else if mode == 1 && (winding_only || op["op"] == "merge_by_distance" || op["op"] == "triangulate") {
+                    after.reconcile_rebuilt_vertices(&output);
                 } else {
                     after.reconcile(&output, mode);
                 }
@@ -1309,14 +1329,10 @@ fn separate_object(
     let retained = parts.next().unwrap();
     let history = selection.capture_history(&mesh, true);
     for [v, ed, f] in parts {
-        let new = e.object_copy_linked(o)?;
-        let newdata = e.copy_id(data)?;
-        e.set_i32(new, "mode", 0)?;
-        e.set_ptr(new, "data", Some(newdata))?;
         let part = mesh.extract_geometry(&v, &ed, &f);
         let mut state = EditSelection::from_mesh(&part);
         state.flags.iter_mut().for_each(|flags| flags.fill(1));
-        e.mesh_write_edit_geometry(new, part, &state, false)?;
+        e.mesh_write_separated_part(o, data, part, &state)?;
     }
     let [v, ed, f] = retained;
     let retained = mesh.retain_geometry(&v, &ed, &f);

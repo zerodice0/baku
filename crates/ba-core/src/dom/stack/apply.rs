@@ -528,6 +528,7 @@ impl NativeEngine {
         if users <= 1 && key == 0 {
             let direct = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?);
             if self.transaction(|engine| {
+                let topology_basis = engine.topology_rewrite_basis();
                 let written = if let Some(direct) = &direct {
                     engine.try_write_direct_modifier(mesh, direct)?
                 } else {
@@ -536,8 +537,10 @@ impl NativeEngine {
                 if !written && !engine.try_apply_prepared_cage(object, modifier, mesh, kind, merge_customdata)? {
                     return Ok(false);
                 }
+                let proof = engine.topology_proof(mesh);
                 engine.remove_object_modifier(object, modifier)?;
                 engine.note_modifier_apply(base, object);
+                engine.finish_topology_rewrite(topology_basis, mesh, proof);
                 Ok(true)
             })? {
                 return Ok(warning);
@@ -546,6 +549,8 @@ impl NativeEngine {
 
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
+            let topology_basis = (users <= 1 && key == 0 && !baked.has_groups)
+                .then(|| engine.topology_rewrite_basis()).flatten();
             let target = if users > 1 {
                 let copy = engine.copy_id(mesh)?;
                 // The generic ID copy preserves external ID references, including Key.
@@ -572,8 +577,10 @@ impl NativeEngine {
             engine.write_modifier_geometry(
                 target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
+            let proof = engine.topology_proof(target);
             engine.remove_object_modifier(object, modifier)?;
             engine.note_modifier_apply(base, object);
+            engine.finish_topology_rewrite(topology_basis, target, proof);
             Ok(warning)
         })
     }
@@ -879,6 +886,9 @@ mod tests {
 
         engine.apply_modifier(cube, modifier, false, true)?;
         engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
         assert_eq!(engine.eval_cache_stats(), (hits + 1, misses));
         let (_, full) = crate::dom::eval::lower_blend_rev(
             engine.document().clone_shared(),
@@ -908,6 +918,9 @@ mod tests {
 
         engine.apply_modifier(cube, modifier, false, true)?;
         engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
         assert_eq!(engine.eval_cache_stats(), (hits, misses + 1));
         let (_, full) = crate::dom::eval::lower_blend_rev(
             engine.document().clone_shared(),

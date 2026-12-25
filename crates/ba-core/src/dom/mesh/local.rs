@@ -3,6 +3,25 @@
 use super::*;
 use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
 
+mod bevel;
+mod delete;
+mod separate;
+
+#[cfg(test)]
+pub(super) fn column_bytes(engine: &NativeEngine, object: Handle) -> Result<Vec<(String, Vec<u8>)>> {
+    let mesh = engine.mesh_target_read(object)?;
+    let value = engine.value(mesh)?;
+    let doc = engine.document();
+    let schema = require_modern_mesh(doc, value)?;
+    let payload = |old| doc.shared_local_payload(mesh.old(), old)
+        .map(|p| p.chunks().flatten().copied().collect()).unwrap_or_default();
+    let mut columns: Vec<_> = inspect_attrs(doc, value, &schema)?.attrs.into_iter()
+        .map(|a| (a.name, payload(a.values_ptr))).collect();
+    columns.push(("poly_offset_indices".into(), payload(value.ptr("poly_offset_indices"))));
+    columns.push(("mselect".into(), payload(value.ptr("mselect"))));
+    Ok(columns)
+}
+
 const COUNT_FIELDS: [[&str; 4]; 2] = [
     ["totvert", "totedge", "totpoly", "totloop"],
     ["verts_num", "edges_num", "faces_num", "corners_num"],
@@ -20,7 +39,7 @@ impl<'a> DenseColumns<'a> {
     fn open(engine: &'a NativeEngine, mesh: Handle) -> Result<Option<Self>> {
         let doc = engine.document();
         let mesh = engine.value(mesh)?;
-        if mesh.header().endian != Endian::Little || mesh.ptr("key") != 0 || mesh.ptr("dvert") != 0
+        if cfg!(target_endian = "big") || mesh.header().endian != Endian::Little || mesh.ptr("key") != 0 || mesh.ptr("dvert") != 0
             || mesh.list("vertex_group_names").next().is_some()
         {
             return Ok(None);
@@ -81,7 +100,7 @@ impl<'a> DenseColumns<'a> {
         first
     }
 
-    fn plan(self, attrs: Vec<OutAttr>, counts: [usize; 4], poly_data: Option<ColumnBytes>) -> Result<RewritePlan> {
+    fn plan(self, attrs: Vec<OutAttr>, counts: [usize; 4], poly_data: Option<ColumnBytes>, bounded_rows: bool) -> Result<RewritePlan> {
         require_rewritable_mesh(self.mesh, counts, false)?;
         let mesh_sdna = self.doc.dna().find("Mesh").ok_or_else(|| ShimError::invalid("missing Mesh schema"))?;
         let fields = COUNT_FIELDS.into_iter().flatten().zip(counts.into_iter().cycle())
@@ -91,16 +110,36 @@ impl<'a> DenseColumns<'a> {
         let delete_addrs = self.inspect.attrs.iter().flat_map(OldAttr::refs).chain([
             self.inspect.array_old, self.mesh.ptr("poly_offset_indices"), self.mesh.ptr("mselect"),
         ]).filter(|&old| old != 0 && self.mesh.block(old).is_some() && seen.insert(old)).collect();
+        let proof = if bounded_rows && counts[3] - 2 * counts[2] <= i32::MAX as usize / 3
+            && attrs.iter().all(is_proven_render_column)
+        {
+            super::super::MeshTopologyProof::Local
+        } else {
+            super::super::MeshTopologyProof::Inspect
+        };
         Ok(RewritePlan {
             owner: self.mesh.old(), schema: self.schema, attrs, delete_addrs, counts: fields,
-            poly_data, geometry_update: true, uv: UvPlan::Unchanged, uv_fields: [false; 4],
+            poly_data, topology_proof: Some(proof), uv: UvPlan::Unchanged, uv_fields: [false; 4],
         })
     }
 }
 
+fn number_rows<const N: usize>(bytes: &[u8]) -> impl Iterator<Item = [i32; N]> + '_ {
+    bytes.chunks_exact(N * 4).map(|r| std::array::from_fn(|i| {
+        i32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap())
+    }))
+}
+
+fn compact(i: i32, removed: &[i32]) -> i32 {
+    if removed.last().is_some_and(|&last| i > last) {
+        return i - removed.len() as i32;
+    }
+    i - removed.partition_point(|&r| r < i) as i32
+}
+
 fn row<const N: usize>(payload: &BlockPayload, at: usize) -> Option<[u8; N]> {
     let mut out = [0; N];
-    payload.read_at(at * N, &mut out)?;
+    payload.read_at(at.checked_mul(N)?, &mut out)?;
     Some(out)
 }
 
@@ -143,15 +182,84 @@ struct FaceInput {
 impl FaceInput {
     fn load(source: &DenseColumns<'_>) -> Option<Self> {
         let offsets = source.payload(source.mesh.ptr("poly_offset_indices"), (source.counts[2] + 1) * 4)?;
+        let material = source.optional_attr("material_index", DOMAIN_FACE, 4)?;
+        let sharp = source.optional_attr("sharp_face", DOMAIN_FACE, 1)?;
+        let last_material = source.mesh.int("totcol").saturating_sub(1).max(0);
+        if material.as_ref().is_some_and(|p| p.chunks().flat_map(number_rows::<1>)
+            .any(|[i]| !(0..=last_material).contains(&i64::from(i))))
+            || sharp.as_ref().is_some_and(|p| p.chunks().flatten().any(|&flag| flag > 1))
+        {
+            return None;
+        }
         Some(Self {
             position: source.attr("position", DOMAIN_POINT, 12)?,
             edges: source.attr(".edge_verts", DOMAIN_EDGE, 8)?,
             corners: source.attr(".corner_vert", DOMAIN_CORNER, 4)?,
             corner_edges: source.attr(".corner_edge", DOMAIN_CORNER, 4)?,
             offsets,
-            material: source.optional_attr("material_index", DOMAIN_FACE, 4)?,
-            sharp: source.optional_attr("sharp_face", DOMAIN_FACE, 1)?,
+            material,
+            sharp,
         })
+    }
+
+    fn face_at(&self, count: usize, corner: usize) -> Option<usize> {
+        let mut lo = 0;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if i32::from_le_bytes(row(&self.offsets, mid + 1)?) as usize <= corner { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        (lo < count).then_some(lo)
+    }
+
+    fn signature(&self, face: usize, result: &mut Vec<[u32; 3]>) -> Option<()> {
+        let start = usize::try_from(i32::from_le_bytes(row(&self.offsets, face)?)).ok()?;
+        let end = usize::try_from(i32::from_le_bytes(row(&self.offsets, face + 1)?)).ok()?;
+        if start > end || end > self.corners.len() / 4 { return None; }
+        result.clear();
+        for c in start..end {
+            let v = i32::from_le_bytes(row(&self.corners, c)?) as usize;
+            result.push(ints::<3, 12>(&self.position, v)?.map(|b| b as u32));
+        }
+        result.sort_unstable();
+        Some(())
+    }
+
+    // Look only at faces containing a vertex with the first point of the
+    // signature. A separate full-cage path handles fragmented position rows.
+    fn find_signature_face(
+        &self, count: usize, signature: &[[u32; 3]], ignored: impl Fn(usize) -> bool,
+    ) -> Option<Option<usize>> {
+        let mut vertices = Vec::new();
+        let mut at = 0;
+        for span in self.position.chunks() {
+            if span.len() % 12 != 0 { return None; }
+            for (i, p) in number_rows::<3>(span).enumerate() {
+                if p.map(|b| b as u32) == signature[0] { vertices.push((at + i) as i32); }
+            }
+            at += span.len() / 12;
+        }
+        let expected_len = i32::try_from(signature.len()).ok()?;
+        let mut tested = None;
+        let mut candidate = Vec::with_capacity(signature.len());
+        let mut at = 0;
+        for span in self.corners.chunks() {
+            for (i, [v]) in number_rows::<1>(span).enumerate() {
+                if vertices.binary_search(&v).is_err() { continue; }
+                let face = self.face_at(count, at + i)?;
+                if tested == Some(face) { continue; }
+                tested = Some(face);
+                if ignored(face) { continue; }
+                let start = i32::from_le_bytes(row(&self.offsets, face)?);
+                let end = i32::from_le_bytes(row(&self.offsets, face + 1)?);
+                if end.checked_sub(start) != Some(expected_len) { continue; }
+                self.signature(face, &mut candidate)?;
+                if candidate == signature { return Some(Some(face)); }
+            }
+            at += span.len() / 4;
+        }
+        Some(None)
     }
 }
 
@@ -304,7 +412,9 @@ impl Region {
             if original == result { history.push([2, face]); }
         }
         let poly_data = payload_copy(input.offsets, None, bytemuck::cast_slice(&add_offsets));
-        Ok((source.plan(attrs, counts, Some(poly_data))?, EditSelection { active_face, history, ..Default::default() }))
+        let bounded_rows = self.local.positions[original..].iter().all(|p| p.to_array()
+            .into_iter().all(crate::blend_bridge::safe_local_position));
+        Ok((source.plan(attrs, counts, Some(poly_data), bounded_rows)?, EditSelection { active_face, history, ..Default::default() }))
     }
 }
 
