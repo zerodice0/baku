@@ -4915,6 +4915,33 @@ impl NativeEngine {
         }).collect()
     }
 
+    /// Every block of a mesh's deform layer: the record array and its weights.
+    pub(super) fn mesh_weight_blocks(&self, mesh: Handle) -> Result<HashSet<u64>> {
+        let value = self.value(mesh)?;
+        let Some((layer, records)) = deform_payload(value)? else {
+            return Ok(HashSet::new());
+        };
+        let layout = DeformLayout::new(value.file())?;
+        let mut blocks = HashSet::with_capacity(records.len() / layout.vert_size + 1);
+        blocks.insert(layer.data_old);
+        for chunk in records.chunks_exact(layout.vert_size) {
+            let old = draw_ptr(layout.endian, layout.pointer, chunk, layout.dw)?;
+            if old != 0 {
+                blocks.insert(old);
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Give a copy made without its deform blocks the weights of its vertices.
+    pub(super) fn set_copied_mesh_weights(&mut self, mesh: Handle, weights: &[Vec<(u32, f32)>]) -> Result<()> {
+        let mesh_old = mesh.old();
+        let value = self.value(mesh)?;
+        let domain = if value.field("vert_data").is_some() { "vert_data" } else { "vdata" };
+        let layer = find_layer(value, domain, CD_MDEFORMVERT, None)?;
+        self.edit(|e| rebuild_weights(e, mesh_old, weights, &[], layer))
+    }
+
     /// Renumber vertex weights after a local topology edit: retained records keep
     /// their weight blocks and each appended vertex gets a copy of its source's.
     /// `removed` is sorted; `copies` are the source indices of appended vertices.
