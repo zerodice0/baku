@@ -113,6 +113,7 @@ pub(super) struct CollectionData {
     pub children: Vec<(u64, u64)>,
     pub objects: BTreeMap<usize, u64>,
     next_object: usize,
+    duplicate_links: usize,
     by_object: HashMap<u64, (usize, Vec<u64>)>,
     link_pos: HashMap<u64, usize>,
 }
@@ -132,6 +133,7 @@ impl CollectionData {
             self.objects.insert(index, object);
             (index, Vec::new())
         });
+        self.duplicate_links += usize::from(!links.is_empty());
         links.push(link);
     }
     fn remove_link(&mut self, link: u64, object: u64) {
@@ -142,7 +144,9 @@ impl CollectionData {
             }
         }
         if let Some((index, links)) = self.by_object.get_mut(&object) {
+            let before = links.len();
             links.retain(|old| *old != link);
+            self.duplicate_links -= before.saturating_sub(1) - links.len().saturating_sub(1);
             if links.is_empty() {
                 self.objects.remove(index);
                 self.by_object.remove(&object);
