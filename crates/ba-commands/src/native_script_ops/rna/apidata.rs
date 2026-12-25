@@ -887,9 +887,14 @@ fn call(args: Vec<HostValue>) -> Host {
                     .snapshots
                     .get(&h)
                     .map(|cp| cp.doc_generation());
+                let revision = run.engine.doc_generation();
+                // The graph has already observed these validated rows even
+                // though nobody has requested a render snapshot for them.
+                let already_observed_rows = op == "graph_ensure" && !tagged
+                    && previous == Some(revision) && run.engine.can_defer_mesh_row_evaluation();
                 let changed = tagged
-                    || previous.is_some_and(|rev| rev != run.engine.doc_generation())
-                    || run.engine.has_deferred_eval();
+                    || previous.is_some_and(|rev| rev != revision)
+                    || (run.engine.has_deferred_eval() && !already_observed_rows);
                 let mut deferred_rows = false;
                 if op == "graph_update" || tagged {
                     run.engine.depsgraph_update()?;

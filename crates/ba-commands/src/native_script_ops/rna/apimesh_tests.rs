@@ -522,6 +522,20 @@ return [initial, changed, next, temp.vertices.length];
 }
 
 #[test]
+fn getting_the_same_deferred_graph_keeps_evaluated_mesh_handles_live() {
+    let actual = js(r#"
+const object = D.objects.get("Cube");
+C.evaluated_depsgraph_get();
+object.data.vertices[0].co.z = 0.125;
+const mesh = object.evaluated_get(C.evaluated_depsgraph_get()).data;
+const vertex = mesh.vertices[0];
+C.evaluated_depsgraph_get();
+return [mesh.vertices.length, vertex.co.z];
+"#);
+    assert_eq!(actual, json!([8, 0.125]));
+}
+
+#[test]
 fn parity_apimesh_hair_mutation_and_normals() {
     let actual = js(r#"
 const hair=D.hair_curves.new('Hair');
