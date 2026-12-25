@@ -634,6 +634,7 @@ impl Document {
             previous.map(|doc| doc.file.namespace()),
             previous.map(|doc| doc.file.document_id()),
             None,
+            false,
             || Ok(Blend::from_reader(bytes, usize::MAX)?),
         )
     }
@@ -667,6 +668,7 @@ impl Document {
         namespace: Option<ba_scene_graph::Id>,
         document_id: Option<ba_scene_graph::Id>,
         reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
+        mesh_columns_validated: bool,
         read_authored: impl FnOnce() -> Result<Blend<'static>>,
     ) -> Result<Self> {
         let authored_rev = next_authored_rev();
@@ -700,9 +702,17 @@ impl Document {
                 .find(|(h, _, _)| *h == digest)
                 .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)))
         });
-        let (file, evaluated, graph, cache_entry) = if let Some((cached_file, cached_graph)) =
-            cached_init
-        {
+        let (file, evaluated, graph, cache_entry) = if mesh_columns_validated {
+            let authored = read_authored()?;
+            let (namespace, document_id) =
+                crate::blend_bridge::derive_identity(&authored, namespace, document_id);
+            let graph = empty_snapshot();
+            let file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
+                authored, namespace, document_id, Arc::clone(&graph),
+            ));
+            driver_state = Arc::new(drivers::DriverState::default());
+            (file, None, graph, None)
+        } else if let Some((cached_file, cached_graph)) = cached_init {
             driver_state = Arc::new(drivers::DriverState::default());
             let namespace = cached_file.namespace();
             let document_id = cached_file.document_id();
@@ -842,10 +852,12 @@ impl Document {
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
-            dirty: false,
+            dirty: mesh_columns_validated,
             lazy: Arc::new(LazyDoc::default()),
         };
-        doc.apply_stacks_only()?;
+        if !mesh_columns_validated {
+            doc.apply_stacks_only()?;
+        }
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
         doc.users_cache = Arc::new(std::sync::OnceLock::new());
         Ok(doc)
@@ -1041,13 +1053,7 @@ impl Document {
         self.dirty = true;
         Ok(())
     }
-    fn parse_arbitrary(bytes: Vec<u8>, previous: &Document) -> Result<Document> {
-        let (blend, original) = if bytes.starts_with(b"BLENDER") {
-            (Blend::from_bytes_with_dna(bytes, previous.blend().dna_arc())?, None)
-        } else {
-            let blend = Blend::from_reader(bytes.as_slice(), usize::MAX)?;
-            (blend, Some(Arc::new(bytes)))
-        };
+    fn from_replacement(blend: Blend<'static>, original: Option<Arc<Vec<u8>>>, previous: &Document) -> Document {
         let fresh = generation();
         let next_addr = next_address(&blend);
         let mut lifetimes = Lifetimes::new(next_addr);
@@ -1063,7 +1069,7 @@ impl Document {
             previous.file.document_id(),
             Arc::clone(&empty_graph),
         ));
-        Ok(Self {
+        Self {
             pending_frame: previous.pending_frame,
             pending_bind: previous.pending_bind,
             pending_studio_props: previous.pending_studio_props.clone(),
@@ -1097,7 +1103,7 @@ impl Document {
             next_addr,
             dirty: true,
             lazy: Arc::new(LazyDoc::default()),
-        })
+        }
     }
     fn flush_document(&self) -> Result<Arc<Document>> {
         if let Some(doc) = self.lazy.flushed.get() {
@@ -1399,14 +1405,14 @@ impl NativeEngine {
     pub fn open_at(path: impl AsRef<Path>, frame: Option<i32>) -> Result<Self> {
         let path = path.as_ref();
         let (blend, original) = read_blend(path)?;
-        Self::open_blend(blend, path, frame, original)
+        Self::open_blend(blend, path, frame, original, false)
     }
     pub(crate) fn from_parsed_at(blend: Blend<'static>, path: &Path, frame: Option<i32>) -> Result<Self> {
         let raw = blend.as_bytes();
         if strip_fluid_trailer(raw).len() != raw.len() {
             return Self::open_at(path, frame);
         }
-        Self::open_blend(blend, path, frame, None)
+        Self::open_blend(blend, path, frame, None, false)
     }
 
     fn open_blend(
@@ -1414,6 +1420,7 @@ impl NativeEngine {
         path: &Path,
         frame: Option<i32>,
         mut original: Option<Arc<Vec<u8>>>,
+        allow_validated_mesh_deferral: bool,
     ) -> Result<Self> {
         if let Some(frame) = frame {
             if !(-1_048_574..=1_048_574).contains(&frame) {
@@ -1436,9 +1443,58 @@ impl NativeEngine {
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
-        let mut doc = Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?;
+        let mesh_columns_validated = allow_validated_mesh_deferral
+            && Self::can_defer_plain_mesh_open(&blend, path);
+        let mut doc = Document::parse_input(
+            None, path.to_owned(), None, None, None, None, mesh_columns_validated, || Ok(blend),
+        )?;
         doc.original = original;
         Ok(Self::from_document(doc))
+    }
+
+    fn can_defer_plain_mesh_open(blend: &Blend<'static>, path: &Path) -> bool {
+        if blend.ids("ME").next().is_none()
+            || ["AC", "KE", "AR", "PA", "LI"].into_iter().any(|code| blend.ids(code).next().is_some())
+            || crate::blend_bridge::path_dependent(blend)
+            || blend.ids("OB").any(|object| {
+                let ty = object.int("type");
+                !matches!(ty, 1 | 10 | 11) || object.ptr("adt") != 0 || object.ptr("parent") != 0
+                    || object.ptr("modifiers.first") != 0 || object.ptr("constraints.first") != 0
+                    || (ty == 1 && !object.follow("data").is_some_and(|data| data.ty() == "Mesh"))
+            })
+            || !blend.plain_mesh_columns_valid()
+        {
+            return false;
+        }
+        // Keep camera, material, scene and object validation on the ordinary
+        // path. In this projection only the independently validated columns
+        // are omitted. Anything uncertain retries through the unchanged reader
+        // so its original error and diagnostics still win.
+        let validate = || -> Result<()> {
+            let mut edit = Edit::new(blend);
+            for mesh in blend.ids("ME") {
+                let key = Key::id(mesh.old());
+                for (current, legacy) in [
+                    ("verts_num", "totvert"), ("edges_num", "totedge"),
+                    ("faces_num", "totpoly"), ("corners_num", "totloop"),
+                ] {
+                    edit.int(key, if mesh.field(current).is_some() { current } else { legacy }, 0)?;
+                }
+                if mesh.field("attribute_storage.dna_attributes_num").is_some() {
+                    edit.int(key, "attribute_storage.dna_attributes_num", 0)?;
+                }
+            }
+            let metadata = blend.with_delta(edit.finish_meta()?.delta)?;
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let loaded = crate::blend_bridge::load_blend_cached_rev(
+                metadata, dir, path.file_stem(), None, None, None, None,
+            )?;
+            if !loaded.sidecar.warnings().is_empty() {
+                return Err(ShimError::invalid("scene requires evaluation"));
+            }
+            Ok(())
+        };
+        validate().is_ok()
     }
 
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
@@ -1915,8 +1971,18 @@ impl NativeEngine {
         if bytes == self.document().as_bytes() {
             return Ok(());
         }
+        let (blend, original) = if bytes.starts_with(b"BLENDER") {
+            (Blend::from_bytes_with_dna(bytes, self.document().dna_arc())?, None)
+        } else {
+            let blend = Blend::from_reader(bytes.as_slice(), usize::MAX)?;
+            (blend, Some(Arc::new(bytes)))
+        };
+        self.replace_blend(blend, original)
+    }
+
+    fn replace_blend(&mut self, blend: Blend<'static>, original: Option<Arc<Vec<u8>>>) -> Result<()> {
         let lazy = self.defer_eval || self.defer_eval_depth > 0 || self.in_transaction || !self.has_live_observers();
-        let doc = Document::parse_arbitrary(bytes, &self.doc)?;
+        let doc = Document::from_replacement(blend, original, &self.doc);
         if lazy {
             self.doc = doc;
             return Ok(());
@@ -2344,7 +2410,7 @@ impl NativeEngine {
         self.store = previous;
 
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
-            let mut next = Self::open_blend(blend, path, None, original)?;
+            let mut next = Self::open_blend(blend, path, None, original, true)?;
             next.restore_override_values_on_open()?;
             let count = next.document().ids("OB").count() as i32;
             let graph = crate::store::retag((*next.store.head()).clone(), next_revision)?;
@@ -2431,6 +2497,7 @@ impl NativeEngine {
             Some(self.doc.file.namespace()),
             Some(self.doc.file.document_id()),
             Some(Arc::clone(&self.doc.eval_cache)),
+            false,
             || Ok(blend),
         )?;
         doc.original = original;
@@ -2463,6 +2530,7 @@ impl NativeEngine {
                 Some(self.doc.file.namespace()),
                 Some(self.doc.file.document_id()),
                 None,
+                false,
                 || Ok(self.doc.blend().clone_shared()),
             )
             && doc.graph.root() != self.snapshot().root()

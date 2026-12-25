@@ -65,16 +65,22 @@ impl Block {
 
     /// Append this block's 32-byte `LargeBHead8` header bytes into `out`.
     pub fn encode_into(&self, header: Header, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&self.encoded(header)?);
+        Ok(())
+    }
+
+    pub(crate) fn encoded(&self, header: Header) -> Result<[u8; 32]> {
         header.validate()?;
         let sdna = i32_bits(self.sdna, "struct index too large for block header")?;
         let len = i64_bits(self.len, "block length too large for 64-bit field")?;
         let count = i64_bits(self.count, "struct count too large for 64-bit field")?;
-        out.extend_from_slice(&self.code);
-        out.extend_from_slice(&sdna.to_le_bytes());
-        out.extend_from_slice(&self.old.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        Ok(())
+        let mut out = [0u8; 32];
+        out[..4].copy_from_slice(&self.code);
+        out[4..8].copy_from_slice(&sdna.to_le_bytes());
+        out[8..16].copy_from_slice(&self.old.to_le_bytes());
+        out[16..24].copy_from_slice(&len.to_le_bytes());
+        out[24..].copy_from_slice(&count.to_le_bytes());
+        Ok(out)
     }
 
     /// Encode just this block's 32-byte `LargeBHead8` header bytes.

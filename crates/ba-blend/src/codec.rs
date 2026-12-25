@@ -2398,62 +2398,107 @@ impl<'a> Blend<'a> {
         }).as_slice()
     }
 
+    pub(crate) fn file_header_bytes(&self) -> &[u8] {
+        &self.bytes.as_slice()[..self.header.len_bytes()]
+    }
+
+    pub(crate) fn serialized_block_header(&self, i: usize) -> Result<SerializedChunk<'_>> {
+        let block = &self.blocks()[i];
+        let raw_start = self.materialized_layout.get().map_or(block.start, |layout| layout.raw_starts[i]);
+        if raw_start & OVERLAY_START_BIT != 0 {
+            Ok(SerializedChunk::Header(block.encoded(self.header)?))
+        } else {
+            Ok(SerializedChunk::Bytes(&self.bytes.as_slice()[raw_start - self.header.block_size()..raw_start]))
+        }
+    }
+
+    pub(crate) fn append_serialized_blocks<'s>(
+        &'s self,
+        range: std::ops::Range<usize>,
+        chunks: &mut Vec<SerializedChunk<'s>>,
+    ) -> Result<()> {
+        for i in range {
+            let block = &self.blocks()[i];
+            chunks.push(self.serialized_block_header(i)?);
+            let raw_start = self.materialized_layout.get().map_or(block.start, |layout| layout.raw_starts[i]);
+            if let Some(overlay) = self.overlay.as_ref() {
+                let payload = if raw_start & OVERLAY_START_BIT != 0 {
+                    overlay.added[raw_start & !OVERLAY_START_BIT].as_ref().map(|entry| &entry.payload)
+                } else {
+                    overlay.base_overrides.get(&raw_start)
+                };
+                if let Some(payload) = payload {
+                    chunks.extend(payload.chunks().map(SerializedChunk::Bytes));
+                    continue;
+                }
+            }
+            if block.len != 0 {
+                chunks.push(SerializedChunk::Bytes(&self.bytes.as_slice()[raw_start..raw_start + block.len]));
+            }
+        }
+        Ok(())
+    }
+
     fn write_raw(&self, mut out: impl Write) -> Result<()> {
-        if let Some(bytes) = self.materialized_bytes.get() {
-            out.write_all(bytes)?;
-            return Ok(());
+        self.raw_chunks(|chunk| Ok(out.write_all(chunk.as_ref())?))
+    }
+
+    fn raw_chunks<'s>(&'s self, mut emit: impl FnMut(SerializedChunk<'s>) -> Result<()>) -> Result<()> {
+        let bytes = |bytes: &'s [u8]| SerializedChunk::Bytes(bytes);
+        if let Some(raw) = self.materialized_bytes.get() {
+            return emit(bytes(raw));
         }
         let raw = self.bytes.as_slice();
         let Some(ov) = self.overlay.as_deref() else {
-            out.write_all(raw)?;
-            return Ok(());
+            return emit(bytes(raw));
         };
         if !ov.structural {
             let mut start = 0;
             if !ov.base_overrides.is_empty() {
                 for block in &self.layout.blocks {
                     if let Some(data) = ov.base_overrides.get(&block.start) {
-                        out.write_all(&raw[start..block.start])?;
-                        out.write_all(data)?;
+                        emit(bytes(&raw[start..block.start]))?;
+                        for chunk in data.chunks() {
+                            emit(bytes(chunk))?;
+                        }
                         start = block.start + block.len;
                     }
                 }
             }
-            out.write_all(&raw[start..])?;
-            return Ok(());
+            return emit(bytes(&raw[start..]));
         }
         let h = self.header;
         let head_size = h.block_size();
         let ml = self.materialize_layout();
         let mut run = 0..h.len_bytes();
-        let mut encoded_header = Vec::new();
         for (block, &raw_start) in ml.layout.blocks.iter().zip(&ml.raw_starts) {
             if raw_start & OVERLAY_START_BIT != 0 {
-                out.write_all(&raw[run.clone()])?;
+                emit(bytes(&raw[run.clone()]))?;
                 run = 0..0;
                 let slot = raw_start & !OVERLAY_START_BIT;
                 let entry = ov.added[slot].as_ref().expect("materialized overlay slot is live");
-                encoded_header.clear();
-                block.encode_into(h, &mut encoded_header)?;
-                out.write_all(&encoded_header)?;
-                out.write_all(&entry.payload)?;
+                emit(SerializedChunk::Header(block.encoded(h)?))?;
+                for chunk in entry.payload.chunks() {
+                    emit(bytes(chunk))?;
+                }
                 continue;
             }
             let old_head = raw_start - head_size;
             if run.end != old_head {
-                out.write_all(&raw[run])?;
+                emit(bytes(&raw[run]))?;
                 run = old_head..old_head;
             }
             if let Some(data) = ov.base_overrides.get(&raw_start) {
-                out.write_all(&raw[run.start..raw_start])?;
+                emit(bytes(&raw[run.start..raw_start]))?;
                 run = 0..0;
-                out.write_all(data)?;
+                for chunk in data.chunks() {
+                    emit(bytes(chunk))?;
+                }
             } else {
                 run.end = raw_start + block.len;
             }
         }
-        out.write_all(&raw[run])?;
-        Ok(())
+        emit(bytes(&raw[run]))
     }
     pub(crate) fn materialize_mut(&mut self) -> &mut [u8] {
         self.flatten_in_place();
@@ -2482,35 +2527,137 @@ impl<'a> Blend<'a> {
         if let Some(bytes) = self.materialized_bytes.get() {
             return compression::encode(bytes, mode);
         }
-        let size = if self.is_structural() {
-            self.blocks().last().map_or(self.header.len_bytes(), |b| b.start + b.len)
+        let capacity = if mode == Compression::Raw {
+            if self.is_structural() {
+                self.blocks().last().map_or(self.header.len_bytes(), |b| b.start + b.len)
+            } else {
+                raw.len()
+            }
         } else {
-            raw.len()
+            0
         };
-        let mut bytes = Vec::with_capacity(size);
-        self.write_raw(&mut bytes)?;
-        match mode {
-            Compression::Raw => Ok(bytes),
-            Compression::Zstd => compression::encode(&bytes, mode),
-        }
+        let mut bytes = Vec::with_capacity(capacity);
+        self.write(&mut bytes, mode)?;
+        Ok(bytes)
     }
+
     pub fn write(&self, out: impl Write, mode: Compression) -> Result<()> {
         match mode {
             Compression::Raw => self.write_raw(out),
-            Compression::Zstd => {
-                if let Some(bytes) = self.materialized_bytes.get() {
-                    compression::write_zstd(bytes, out)
-                } else if self.overlay.as_ref().is_none_or(|ov| !ov.structural && ov.base_overrides.is_empty()) {
-                    compression::write_zstd(self.bytes.as_slice(), out)
-                } else {
-                    compression::write_zstd(&self.to_bytes(Compression::Raw)?, out)
-                }
+            Compression::Zstd => self.write_zstd_spliced(out, std::iter::empty()),
+        }
+    }
+
+    /// Compress the exact stream with sorted, nonoverlapping ranges replaced
+    /// by the supplied bytes. Only headers and slice descriptors are staged.
+    pub fn write_zstd_spliced<'s>(
+        &'s self,
+        out: impl Write,
+        splices: impl Iterator<Item = (std::ops::Range<usize>, &'s [u8])>,
+    ) -> Result<()> {
+        let mut splices = splices.peekable();
+        if splices.peek().is_none() {
+            if let Some(bytes) = self.materialized_bytes.get() {
+                return compression::write_zstd(bytes.as_slice(), out);
             }
+            if self.overlay.as_ref().is_none_or(|ov| !ov.structural && ov.base_overrides.is_empty()) {
+                return compression::write_zstd(self.bytes.as_slice(), out);
+            }
+        }
+        let mut chunks = Vec::new();
+        self.raw_chunks(|chunk| {
+            if !chunk.as_ref().is_empty() {
+                chunks.push(chunk);
+            }
+            Ok(())
+        })?;
+        if splices.peek().is_none() {
+            return compression::write_zstd_chunks(chunks.iter().map(SerializedChunk::as_ref), out);
+        }
+        let mut filtered = Vec::new();
+        let mut offset = 0;
+        for chunk in &chunks {
+            let chunk = chunk.as_ref();
+            let end = offset + chunk.len();
+            let mut pos = offset;
+            while let Some((range, replacement)) = splices.peek().filter(|(range, _)| range.start < end) {
+                if pos <= range.start {
+                    filtered.push(&chunk[pos - offset..range.start - offset]);
+                    filtered.push(*replacement);
+                }
+                pos = range.end;
+                if range.end > end {
+                    break;
+                }
+                splices.next();
+            }
+            if pos < end {
+                filtered.push(&chunk[pos - offset..]);
+            }
+            offset = end;
+        }
+        if splices.next().is_some() {
+            return Err(Error::Invalid("blend splice exceeds stream"));
+        }
+        compression::write_zstd_chunks(filtered.into_iter(), out)
+    }
+}
+
+#[test]
+fn compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
+    let mut file = Blend::from_raw(crate::writer::Scene::default().encode(Compression::Raw)?)?;
+    let owner = file.ids("SC").next().unwrap().old();
+    let old = file.blocks().iter().map(|b| b.old).max().unwrap() + 8;
+    file.apply_delta_in_place(BlockDelta {
+        added: vec![AddedBlockSpec {
+            owner: Some(owner),
+            code: *b"DATA",
+            old,
+            count: 1,
+            sdna: 0,
+            payload: vec![17; 270_000].into(),
+        }],
+        ..Default::default()
+    })?;
+    let added = file.blocks().iter().find(|b| b.old == old).unwrap();
+    let at = added.start - 2;
+    let end = added.start + added.len - 9;
+    let mut expected = Vec::new();
+    file.write(&mut expected, Compression::Raw)?;
+    expected.splice(at..end, [8, 9, 10]);
+    let mut compressed = Vec::new();
+    file.write_zstd_spliced(&mut compressed, std::iter::once((at..end, &[8, 9, 10][..])))?;
+    assert_eq!(compressed, compression::encode(&expected, Compression::Zstd)?);
+    Ok(())
+}
+
+pub(crate) enum SerializedChunk<'a> {
+    Bytes(&'a [u8]),
+    Header([u8; 32]),
+    Owned(Vec<u8>),
+}
+
+impl AsRef<[u8]> for SerializedChunk<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Header(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
         }
     }
 }
 
 impl Blend<'static> {
+    /// Parse owned input, reusing its allocation for a raw file. A compressed
+    /// file shares the one decoded buffer across the indexed blocks instead.
+    pub fn from_owned(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.starts_with(b"BLENDER") {
+            return Self::from_raw(bytes);
+        }
+        let decoded = compression::decode(&bytes, usize::MAX)?.into_owned();
+        Self::from_raw(decoded)
+    }
+
     /// Parse an owned, uncompressed stream without copying its backing bytes.
     pub fn from_raw(bytes: Vec<u8>) -> Result<Self> {
         Self::index(Cow::Owned(bytes), None)

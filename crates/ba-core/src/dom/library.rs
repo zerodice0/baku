@@ -442,8 +442,7 @@ fn load_library(
         return Err(ShimError::invalid("No data-block names to load"));
     }
 
-    let bytes = read(&path)?;
-    let source = parse_library(&bytes, &path)?;
+    let source = Blend::from_owned(read(&path)?).map_err(|_| io_library_error(&path))?;
     let mut index: HashMap<(&'static str, String), (u64, bool, bool)> = HashMap::new();
     for entry in linker::inspect(&source, false) {
         let raw_code = entry.code.trim_end_matches('\0');
@@ -528,7 +527,7 @@ fn load_library(
             Mode::Append
         };
         let stored_path = storage_path(&document_path, &path, relative);
-        let merged = linker::merge_into(
+        let (blend, merged_roots) = linker::merge_document(
             engine.document(),
             &source,
             &path,
@@ -538,15 +537,15 @@ fn load_library(
             Some(&base),
             |path| read(path).map_err(|e| std::io::Error::other(e.message).into()),
         )?;
-        let merged_roots = merged.roots.clone();
         let linked_kinds: Vec<(u64, &'static str)> = merged_roots
             .iter()
             .enumerate()
             .map(|(index, &old)| (old, roots.get(index).map_or("", |root| root.code)))
             .collect();
-        let bytes = merged.bytes;
         engine.transaction(|staged| {
-            staged.replace_bytes(bytes)?;
+            if !blend.same_bytes(staged.document()) {
+                staged.replace_blend(blend, None)?;
+            }
             if placement != "none" {
                 let scene = staged.active_scene()?;
                 let master = staged.ptr(scene, "master_collection")?
