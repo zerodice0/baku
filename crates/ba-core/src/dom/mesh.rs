@@ -713,12 +713,13 @@ fn share_column(source: BlockPayload, mut bytes: &[u8]) -> Option<ColumnBytes> {
     if bytes.is_empty() || source.len() != bytes.len().next_multiple_of(4) {
         return None;
     }
-    source.chunks().all(|chunk| {
+    let same = source.chunks().all(|chunk| {
         let len = bytes.len().min(chunk.len());
         let (current, rest) = bytes.split_at(len);
         bytes = rest;
         chunk[..len] == *current && chunk[len..].iter().all(|&byte| byte == 0)
-    }).then_some(ColumnBytes::Shared(source))
+    });
+    same.then_some(ColumnBytes::Shared(source))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1639,6 +1640,13 @@ impl NativeEngine {
             }
             doc.shared_local_payload(mesh.old(), old)
         };
+        let by_name = |name: &str, domain, data_type, count: usize| {
+            let attr = inspect.attrs.iter().find(|a| {
+                a.name == name && a.domain == domain && a.data_type == data_type && !a.is_single
+                    && a.array_size == count as i64
+            })?;
+            payload(attr.values_ptr)
+        };
         // Share backing bytes without changing the writer's allocation order.
         macro_rules! column {
             ($name:expr, $domain:expr, $type:expr, $values:expr, $encode:ident) => {{
@@ -1647,11 +1655,7 @@ impl NativeEngine {
                     && matches!($name, "position" | ".edge_verts");
                 let compare = sharing == GeometrySharing::MatchingColumns && native;
                 (unchanged || compare).then(|| {
-                    let attr = inspect.attrs.iter().find(|a| {
-                        a.name == $name && a.domain == $domain && a.data_type == $type && !a.is_single
-                            && a.array_size == values.len() as i64
-                    })?;
-                    let source = payload(attr.values_ptr)?;
+                    let source = by_name($name, $domain, $type, values.len())?;
                     let bytes = bytemuck::cast_slice(values);
                     if unchanged {
                         (source.len() == bytes.len()).then_some(ColumnBytes::Shared(source))
@@ -1740,8 +1744,10 @@ impl NativeEngine {
             .map(|a| (a.name.clone(), a.domain))
             .collect();
         attrs.extend(extra_attrs.into_iter().map(|mut attr| {
-            if let ColumnBytes::Owned(bytes) = &attr.bytes
-                && let Some(payload) = share_column(by_name(attr.name.as_str(), attr.domain, attr.data_type), bytes)
+            if sharing == GeometrySharing::MatchingColumns
+                && let ColumnBytes::Owned(bytes) = &attr.bytes
+                && let Some(source) = by_name(&attr.name, attr.domain, attr.data_type, attr.count)
+                && let Some(payload) = share_column(source, bytes)
             {
                 attr.bytes = payload;
             }
