@@ -47,6 +47,28 @@ return Array.from(data.edit_bones, b=>[b.name,Array.from(b.head),Array.from(b.ta
 }
 
 #[test]
+fn armature_symmetrize_updates_partial_parent_without_changing_active_bone() {
+    shared_engine(|engine| {
+        let result=run(engine,&format!("{RIG}{}",r#"
+const root=data.edit_bones.new('Arm.L');
+root.head=[1,0,0];root.tail=[1,0,2];root.roll=.2;
+const child=data.edit_bones.new('Tip.L');
+child.head=[1,0,2];child.tail=[1,0,3];child.parent=root;child.use_connect=true;
+const target=data.edit_bones.new('Arm.R');
+target.head=[-1,0,0];target.tail=[-1,0,2];
+root.select=false;root.select_head=false;root.select_tail=true;
+child.select=child.select_head=child.select_tail=true;
+target.select=target.select_head=target.select_tail=false;
+data.edit_bones.active=root;
+O.armature.symmetrize({direction:'POSITIVE_X',copy_bone_colors:false});
+const tip=data.edit_bones.get('Tip.R');
+return [data.edit_bones.active.name,target.select_tail,Math.round(target.roll*1000),tip.parent.name,Array.from(tip.tail)];
+"#));
+        assert_eq!(result,json!(["Arm.L",true,-200,"Arm.R",[-1,0,3]]));
+    });
+}
+
+#[test]
 fn pose_clear_keeps_locked_location_and_scale_axes() {
     shared_engine(|engine| {
         let result = run(engine, &format!("{RIG}{}", r#"
@@ -110,6 +132,24 @@ return Array.from(s.points,p=>[p.co[0],p.radius]);
 }
 
 #[test]
+fn legacy_curve_seeded_deselect_keeps_stock_point_mask() {
+    shared_engine(|engine| {
+        let result=run(engine,r#"
+const d=D.curves.new('Profile','CURVE'), ob=D.objects.new('Profile',d), O=bpy.ops;
+C.scene.collection.objects.link(ob); C.view_layer.objects.active=ob; ob.select_set(true);
+const bez=d.splines.new('BEZIER'); bez.bezier_points.add(6);
+const poly=d.splines.new('POLY'); poly.points.add(2);
+O.object.mode_set({mode:'EDIT'});
+for(const p of bez.bezier_points)p.select_left_handle=p.select_control_point=p.select_right_handle=true;
+for(const p of poly.points)p.select=false;
+O.curve.select_random({seed:11,ratio:.55,action:'DESELECT'});
+return Array.from(bez.bezier_points,p=>p.select_control_point);
+"#);
+        assert_eq!(result,json!([false,false,false,true,false,true,false]));
+    });
+}
+
+#[test]
 fn font_case_and_styles_preserve_text_box_placement() {
     shared_engine(|engine| {
         let result = run(engine, r#"
@@ -122,6 +162,50 @@ O.font.textbox_add(); O.object.mode_set({mode:'OBJECT'});
 return [d.body,Array.from(d.body_format,x=>x.use_italic),Array.from(d.text_boxes,x=>x.width),d.active_textbox];
 "#);
         assert_eq!(result, json!(["ABC ÉΩ XY",[true,true,true,true,true,true,true,true,true],[2,2],2]));
+    });
+}
+
+#[test]
+fn font_background_cut_preserves_cancelled_paste() {
+    shared_engine(|engine| {
+        let result=run(engine,r#"
+const O=bpy.ops;
+O.object.text_add();
+const d=C.object.data; d.body='Abc éΩ xy';
+O.object.mode_set({mode:'EDIT'});
+O.font.move({type:'TEXT_END'});
+const withoutSelection=Array.from(O.font.text_cut());
+O.font.select_all();
+const cut=Array.from(O.font.text_cut());
+const paste=Array.from(O.font.text_paste({selection:true}));
+O.object.mode_set({mode:'OBJECT'});
+return [withoutSelection,cut,paste,d.body];
+"#);
+        assert_eq!(result,json!([["CANCELLED"],["FINISHED"],["CANCELLED"],""]));
+    });
+}
+
+#[test]
+fn curves_attribute_fill_and_delete_keep_one_point_strand() {
+    shared_engine(|engine| {
+        let data=engine.create(Kind::Curves,"Hair").unwrap();
+        engine.curves_add(data,&[4,3]).unwrap();
+        engine.curves_attribute_set_floats(data,"position","POINT",3,&[
+            0.,0.,0., 1.,1.,0., 2.,0.,0., 3.,1.,0., 4.,0.,0., 5.,1.,0., 6.,0.,0.,
+        ]).unwrap();
+        engine.curves_attribute_set_floats(data,"Weight","POINT",1,&[0.7;7]).unwrap();
+        engine.curves_bool_attribute_set(data,".selection",false,vec![1,0,1,0,1,0,1]).unwrap();
+        engine.api_curves_color_active(data,Some(1)).unwrap();
+        engine.create_object("Hair",Some(data)).unwrap();
+        assert_eq!(run(engine,r#"
+const ob=D.objects.get('Hair'); C.view_layer.objects.active=ob; ob.select_set(true);
+bpy.ops.object.mode_set({mode:'EDIT'});
+return Array.from(bpy.ops.curves.attribute_set({value_float:.25}));
+"#),json!(["FINISHED"]));
+        assert_eq!(engine.curves_attribute_get_floats(data,"Weight",1).unwrap(),[0.25,0.7,0.25,0.7,0.25,0.7,0.25]);
+        assert_eq!(run(engine,"return Array.from(bpy.ops.curves.delete());"),json!(["FINISHED"]));
+        assert_eq!(engine.api_curves_offsets(data).unwrap(),[0,2,3]);
+        assert_eq!(engine.curves_attribute_get_floats(data,"position",3).unwrap(),[1.,1.,0.,3.,1.,0.,5.,1.,0.]);
     });
 }
 

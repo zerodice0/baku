@@ -308,6 +308,99 @@ impl NativeEngine {
         self.curves_attribute_write(h, &name, ty, domain, count, raw)?;
         Ok(name.into_owned())
     }
+    pub fn curves_has_active_attribute(&self,h:Handle)->Result<bool> {
+        let cv=self.value(h)?;
+        let index=cv.int("geometry.attributes_active_index");
+        Ok(index>=0 && index<cv.int(STORAGE_LEN))
+    }
+
+    pub fn curves_fill_active_attribute(
+        &mut self,h:Handle,point_selection:&[u8],curve_selection:&[u8],args:&serde_json::Map<String,serde_json::Value>,
+    )->Result<bool> {
+        let cv=self.value(h)?;
+        let index=usize::try_from(cv.int("geometry.attributes_active_index")).ok();
+        let Some(attr)=index.filter(|&i|i<cv.int(STORAGE_LEN).max(0) as usize).and_then(|i|cv.array(STORAGE).nth(i))
+            else {return Ok(false)};
+        let name=attr.string("name");
+        if name.starts_with('.') || matches!(name,"curve_type"|"resolution"|"handle_type_left"|"handle_type_right"|"nurbs_order"|"knots_mode") {
+            return Err(ShimError::unsupported(format!("active attribute {name:?} has geometry-specific value constraints")));
+        }
+        let points=self.curves_point_count(h)?;
+        let curves=self.curves_curve_count(h)?;
+        let layer=Layer::load(attr,points,curves)?;
+        let (n,selected)=if layer.domain==4 {(curves,curve_selection)}else{(points,point_selection)};
+        if selected.len()!=n {return Err(ShimError::invalid("active attribute selection has wrong domain"));}
+        let endian=cv.header().endian;
+        let (field,width,integers)=match layer.ty {
+            0=>("value_bool",1,false),
+            1|3=>("value_int",1,true),
+            2|4=>("value_int_vector_2d",2,true),
+            5=>("value_float",1,false),
+            6=>("value_float_vector_2d",2,false),
+            7=>("value_float_vector_3d",3,false),
+            9|10=>("value_color",4,false),
+            13=>("value_float_vector_4d",4,false),
+            ty=>return Err(ShimError::unsupported(format!("active attribute {name:?} has unsupported type {ty}"))),
+        };
+        let value=if let Some(value)=args.get(field) {
+            if width==1 {vec![value.clone()]} else {
+                value.as_array().filter(|a|a.len()==width).ok_or_else(||ShimError::value(format!("{field} needs {width} values")))?.clone()
+            }
+        } else {vec![if layer.ty==0 {serde_json::json!(false)}else{serde_json::json!(0)};width]};
+        let mut bytes=Vec::with_capacity(layer.width);
+        for (i,x) in value.iter().enumerate() {
+            if layer.ty==0 {
+                bytes.push(u8::from(x.as_bool().ok_or_else(||ShimError::value("value_bool needs a boolean"))?));
+            } else if integers {
+                let x=x.as_i64().and_then(|n|i32::try_from(n).ok()).ok_or_else(||ShimError::value(format!("{field} needs a signed 32-bit integer")))?;
+                if layer.ty==1 {bytes.push(x.clamp(-128,127) as i8 as u8);}
+                else if layer.ty==2 {
+                    let x=x.clamp(i16::MIN.into(),i16::MAX.into()) as i16;
+                    bytes.extend_from_slice(&match endian{Endian::Little=>x.to_le_bytes(),Endian::Big=>x.to_be_bytes()});
+                } else {bytes.extend_from_slice(&match endian{Endian::Little=>x.to_le_bytes(),Endian::Big=>x.to_be_bytes()});}
+            } else {
+                let x=x.as_f64().map(|n|n as f32).filter(|n|n.is_finite()).ok_or_else(||ShimError::value(format!("{field} needs a finite float")))?;
+                if layer.ty==9 {
+                    let x=x.clamp(0.,1.);
+                    let srgb=if i==3 {x} else if x<0.0031308 {12.92*x} else {1.055*x.powf(1./2.4)-0.055};
+                    bytes.push((srgb*255.).round() as u8);
+                } else {bytes.extend_from_slice(&match endian{Endian::Little=>x.to_le_bytes(),Endian::Big=>x.to_be_bytes()});}
+            }
+        }
+        let mut raw=Vec::with_capacity(n*layer.width);
+        for (i,&on) in selected.iter().enumerate() {
+            raw.extend_from_slice(if on!=0 {&bytes} else {layer.raw(i).ok_or_else(||ShimError::invalid("missing active attribute element"))?});
+        }
+        let (name,ty,domain)=(name.to_owned(),layer.ty as u64,layer.domain as u64);
+        if selected.iter().any(|&on|on!=0) {self.curves_attribute_write(h,&name,ty,domain,n,raw)?;}
+        Ok(true)
+    }
+
+    pub fn curves_set_surface(&mut self,h:Handle,surface:Handle,uv_map:&str)->Result<()> {
+        self.writable(h)?;
+        let object=self.value(surface)?;
+        if object.ty()!="Object" || object.int("type")!=1 {
+            return Err(ShimError::value("a Curves surface must be a mesh object"));
+        }
+        let cv=self.value(h)?;
+        if cv.ty()!="Curves" {return Err(ShimError::value("expected Curves data"));}
+        let old_uv=cv.ptr("surface_uv_map");
+        let uv_changed=cv.string("surface_uv_map")!=uv_map;
+        self.edit(|e|{
+            e.ptr(h.key,"surface",surface.old())?;
+            if uv_changed {
+                let new=if uv_map.is_empty() {0}else{
+                    let mut bytes=uv_map.as_bytes().to_vec();
+                    bytes.push(0);
+                    e.raw(h.old(),&bytes)?.old
+                };
+                e.ptr(h.key,"surface_uv_map",new)?;
+                if old_uv!=0 {e.delete(Key::data(h.owner(),old_uv))?;}
+            }
+            Ok(())
+        })
+    }
+
     pub fn api_curves_color_active(&mut self, h: Handle, set: Option<i64>) -> Result<i64> {
         const FIELD: &str = "geometry.attributes_active_index";
         let cv = self.value(h)?;
@@ -321,6 +414,10 @@ impl NativeEngine {
         }
     }
     pub fn api_curves_color_remove(&mut self, h: Handle, name: &str) -> Result<()> {
+        self.curves_remove_attribute(h,name,true)
+    }
+
+    pub fn curves_remove_attribute(&mut self,h:Handle,name:&str,color_only:bool)->Result<()> {
         self.writable(h)?;
         let cv = self.value(h)?;
         let count = cv.int(STORAGE_LEN).max(0) as usize;
@@ -329,8 +426,8 @@ impl NativeEngine {
             .array(STORAGE)
             .take(count)
             .enumerate()
-            .find(|(_, row)| row.string("name") == name && matches!(row.int("data_type"), 9 | 10))
-            .ok_or_else(|| ShimError::value("color attribute does not belong to these curves"))?;
+            .find(|(_,row)|row.string("name")==name && (!color_only || matches!(row.int("data_type"),9|10)))
+            .ok_or_else(||ShimError::value("attribute does not belong to these curves"))?;
         let array = row.ptr("data");
         let data = row.follow("data").map_or(0, |a| a.ptr("data"));
         let name = row.ptr("name");

@@ -442,6 +442,7 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
                 if kind=="COLLECTION" { memberships.extend(e.bone_collection_items(b.bone,"collections")?); }
                 else if kind=="COLOR" { colors.insert(e.value(b.channel)?.int("color.palette_index")); }
             }
+            let mut changed = false;
             for b in pose.iter().filter(|b|b.visible) {
                 let matched=match kind {
                     "COLLECTION"=>e.bone_collection_items(b.bone,"collections")?.iter().any(|c|memberships.contains(c)),
@@ -461,8 +462,13 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
                     "SIBLINGS"=>pose.iter().filter(selected).any(|x|x.parent==b.parent&&x.channel!=b.channel),
                     _=>unreachable!(),
                 };
-                e.set_bool(b.channel,"select",matched || (extend && b.selected))?;
+                let on = matched || (extend && b.selected);
+                if b.selected != on {
+                    e.set_bool(b.channel,"select",on)?;
+                    changed = true;
+                }
             }
+            if !changed { return Ok(CANCELLED); }
         }
         _=>unreachable!(),
     }

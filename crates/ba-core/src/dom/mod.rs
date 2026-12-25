@@ -1219,6 +1219,7 @@ pub struct NativeEngine {
     defer_eval_depth: usize,
     freestyle_clipboard: Option<std::sync::Arc<nested::freestyle::LineSetClipboard>>,
     pose_clipboard: Option<std::sync::Arc<std::collections::HashMap<String, pose::PoseClipboardTransform>>>,
+    legacy_curve_row: Option<((Handle,usize,usize),bool)>,
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
@@ -1383,6 +1384,7 @@ impl NativeEngine {
             defer_eval_depth: 0,
             freestyle_clipboard: None,
             pose_clipboard: None,
+            legacy_curve_row: None,
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
@@ -1706,6 +1708,7 @@ impl NativeEngine {
             let outer_pending = self.transaction_pending_link.take();
             let freestyle_clipboard = self.freestyle_clipboard.clone();
             let pose_clipboard = self.pose_clipboard.clone();
+            let legacy_curve_row = self.legacy_curve_row;
             self.in_transaction = true;
             self.transaction_base = Some(backup.clone());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
@@ -1718,6 +1721,7 @@ impl NativeEngine {
                     if let Err(error) = self.materialize_pending_link() {
                         self.freestyle_clipboard = freestyle_clipboard;
                         self.pose_clipboard = pose_clipboard;
+                        self.legacy_curve_row = legacy_curve_row;
                         self.transaction_pending_link = None;
                         self.transaction_pending_link = outer_pending;
                         self.doc = backup;
@@ -1736,6 +1740,7 @@ impl NativeEngine {
                             if let Err(error) = self.publish(doc, (*graph).clone()) {
                                 self.freestyle_clipboard = freestyle_clipboard;
                                 self.pose_clipboard = pose_clipboard;
+                                self.legacy_curve_row = legacy_curve_row;
                                 self.doc = backup;
                                 guard.active = false;
                                 guard.doc.clear_caches();
@@ -1749,6 +1754,7 @@ impl NativeEngine {
                 Ok(Err(error)) => {
                     self.freestyle_clipboard = freestyle_clipboard;
                     self.pose_clipboard = pose_clipboard;
+                    self.legacy_curve_row = legacy_curve_row;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
                     guard.active = false;
@@ -1758,6 +1764,7 @@ impl NativeEngine {
                 Err(payload) => {
                     self.freestyle_clipboard = freestyle_clipboard;
                     self.pose_clipboard = pose_clipboard;
+                    self.legacy_curve_row = legacy_curve_row;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
                     guard.active = false;
@@ -1788,6 +1795,7 @@ impl NativeEngine {
             defer_eval_depth: 0,
             freestyle_clipboard: self.freestyle_clipboard.clone(),
             pose_clipboard: self.pose_clipboard.clone(),
+            legacy_curve_row: self.legacy_curve_row,
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
@@ -1805,6 +1813,7 @@ impl NativeEngine {
         }
         self.freestyle_clipboard = staged.freestyle_clipboard;
         self.pose_clipboard = staged.pose_clipboard;
+        self.legacy_curve_row = staged.legacy_curve_row;
         guard.active = false;
         Ok(result)
     }

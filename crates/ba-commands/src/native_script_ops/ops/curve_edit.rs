@@ -1,6 +1,7 @@
 //! Editorial operations on the legacy Curve and Surface spline datablocks.
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, count, number};
 use super::armature_edit::{CANCELLED, FINISHED, boolean, nested, reject_extra, translation};
+use super::blender_random::{BlenderRandom, seed};
 use ba_core::dom::{LegacyEditPoint as Point, LegacyEditSpline as Spline};
 use glam::Vec3;
 use serde_json::json;
@@ -17,7 +18,96 @@ fn poll(e:&NativeEngine,t:&Targets,mode:&str)->bool {
 fn curve_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool {
     poll(e,t,mode) && target(e,t).is_ok_and(|(ob,_)|e.value(ob).is_ok_and(|v|v.int("type")==2))
 }
+fn surface_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool {
+    poll(e,t,mode) && target(e,t).is_ok_and(|(ob,_)|e.value(ob).is_ok_and(|v|v.int("type")==3))
+}
+fn texture_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
+    target(e,t).is_ok_and(|(ob,cu)|e.value(ob).is_ok_and(|v|v.ptr("id.lib")==0&&matches!(v.int("type"),2..=4))
+        &&e.value(cu).is_ok_and(|v|v.ptr("id.lib")==0))
+}
 fn selected(s:&Spline)->bool {s.points.iter().any(|p|p.selected())}
+
+fn advanced_selection(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'static str> {
+    let (ob,cu)=target(e,t)?;
+    let mut splines=e.collection_items(cu,"splines")?.into_iter().map(|h| Ok((h,e.legacy_edit_spline(h)?))).collect::<Rna<Vec<_>>>()?;
+    if op=="select_random" {
+        let ratio=number(k,"ratio",0.5,0.,1.)?;
+        let on=choice(k,"action","SELECT",&["SELECT","DESELECT"])?=="SELECT";
+        let total=splines.iter().map(|(_,s)|s.points.iter().filter(|p|!p.hidden).count()).sum::<usize>();
+        let mut picks=vec![false;total];
+        picks[..(total as f32*ratio) as usize].fill(true);
+        BlenderRandom::new(seed(k)?).shuffle(&mut picks);
+        let mut pick=picks.into_iter();
+        for (h,s) in &mut splines {
+            let mut changed=false;
+            for p in s.points.iter_mut().filter(|p|!p.hidden) {
+                if pick.next()==Some(true) && p.selection!=[on;3] {p.select(on);changed=true;}
+            }
+            if changed {e.legacy_write_edit_spline(cu,Some(*h),s,false)?;}
+        }
+    } else if op=="select_similar" {
+        let prop=choice(k,"type","WEIGHT",&["TYPE","RADIUS","WEIGHT","DIRECTION"])?;
+        let compare=choice(k,"compare","EQUAL",&["EQUAL","GREATER","LESS"])?;
+        let threshold=number(k,"threshold",0.1,0.,f32::MAX.into())?;
+        if prop=="DIRECTION" {return Err(ShimError::unsupported("'type' = 'DIRECTION' requires legacy NURBS and Bézier normal matching"));}
+        if !splines.iter().any(|(_,s)|selected(s)) {return Err(ShimError::value("no control point selected"));}
+        let get=|p:&Point|if prop=="RADIUS" {p.radius}else{p.softbody_weight};
+        let mut kinds=0;
+        let mut references=Vec::new();
+        for (_,s) in &splines {
+            if selected(s) {kinds|=s.kind;}
+            if prop!="TYPE" {references.extend(s.points.iter().filter(|p|!p.hidden&&p.selection[0]).map(get));}
+        }
+        references.sort_unstable_by(f32::total_cmp);
+        for (h,s) in &mut splines {
+            let mut changed=false;
+            for p in s.points.iter_mut().filter(|p|!p.hidden&&p.selection!=[true;3]) {
+                let found=if prop=="TYPE" {s.kind&kinds!=0} else {
+                    let value=get(p);
+                    match compare {
+                        "GREATER"=>references.first().is_some_and(|&r|value>r-threshold),
+                        "LESS"=>references.last().is_some_and(|&r|value<r+threshold),
+                        _=>references.get(references.partition_point(|&r|r<value-threshold)).is_some_and(|&r|r<=value+threshold),
+                    }
+                };
+                if found {p.select(true);changed=true;}
+            }
+            if changed {e.legacy_write_edit_spline(cu,Some(*h),s,false)?;}
+        }
+    } else {
+        let cu_value=e.value(cu)?;
+        let index=|path|cu_value.field(path).and_then(|_|usize::try_from(cu_value.int(path)).ok());
+        let active=index("actnu").zip(index("actvert"));
+        let Some((i,p))=active.filter(|&(i,p)|splines.get(i).is_some_and(|(_,s)|s.points.get(p).is_some_and(|p|p.selected()))) else {
+            return if op=="select_row" {Ok(CANCELLED)} else {
+                Err(ShimError::value(if e.value(ob)?.int("type")==3 {"Surface(s) have no active point"}else{"Curve(s) have no active point"}))
+            };
+        };
+        if op=="select_row" {
+            let (by_row,repeated)=e.legacy_next_select_row(cu,i,p);
+            for (index,(h,s)) in splines.iter_mut().enumerate() {
+                for (j,point) in s.points.iter_mut().enumerate() {
+                    if repeated {point.select(false);}
+                    if index==i && !point.hidden && if by_row {j/s.size[0]==p/s.size[0]}else{j%s.size[0]==p%s.size[0]} {point.select(true);}
+                }
+                if repeated||index==i {e.legacy_write_edit_spline(cu,Some(*h),s,false)?;}
+            }
+        } else {
+            let nth=count(k,"nth",1,1,i32::MAX as u32)? as i64;
+            let skip=count(k,"skip",1,1,i32::MAX as u32)? as i64;
+            let offset=k.get("offset").map_or(Ok(0),|x|x.as_i64().and_then(|i|i32::try_from(i).ok()).map(i64::from).ok_or_else(||ShimError::value(format!("'offset' = {x} must be a signed 32-bit integer"))))?;
+            let (h,s)=&mut splines[i];
+            let width=s.size[0];
+            for (j,point) in s.points.iter_mut().enumerate() {
+                let depth=p.abs_diff(j) as i64;
+                let depth=if s.kind==1 {depth}else{((p%width).abs_diff(j%width)+(p/width).abs_diff(j/width)) as i64};
+                if (depth+offset).rem_euclid(nth+skip)>=nth {point.select(false);}
+            }
+            e.legacy_write_edit_spline(cu,Some(*h),s,false)?;
+        }
+    }
+    Ok(FINISHED)
+}
 fn protect_keys(e:&NativeEngine,h:Handle)->Rna<()> {
     if e.value(h)?.ptr("key")!=0 {Err(ShimError::unsupported("editing spline topology with shape keys is not supported"))} else {Ok(())}
 }
@@ -55,6 +145,9 @@ fn edit_points(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna
         }
         let cyclic=s.flags[0]&1!=0;
         let grid=s.size[1]>1;
+        if matches!(op, "smooth_radius" | "smooth_tilt" | "smooth_weight") {
+            smooth_scalar_row(&mut s.points[..s.size[0]],&initial[..s.size[0]],op,s.kind==1);
+        }
         for (i,p) in s.points.iter_mut().enumerate() {
             let chosen=p.selected();
             let previous=if i>0 && (!grid || i%s.size[0]!=0) {Some(i-1)} else if !grid&&cyclic {Some(n-1)} else {None};
@@ -101,15 +194,12 @@ fn edit_points(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna
                         p.handles=[p.co-tangent*left,p.co+tangent*right];
                     }
                 }
-                "smooth" | "smooth_radius" | "smooth_tilt" | "smooth_weight" if chosen=>{
-                    if let (Some(a),Some(b))=(previous,next) {
-                        let (a,b)=(initial[a],initial[b]);
-                        match op {
-                            "smooth"=>p.translate((a.co+b.co-2.*p.co)/6.),
-                            "smooth_radius"=>p.radius=(a.radius+b.radius)*0.5,
-                            "smooth_tilt"=>p.tilt=(a.tilt+b.tilt)*0.5,
-                            _=>p.softbody_weight=(a.softbody_weight+b.softbody_weight)*0.5,
-                        }
+                "smooth" if i<s.size[0] && p.selection[1]=>{
+                    let prev=if i>0 {Some(i-1)}else{cyclic.then_some(s.size[0]-1)};
+                    let next=if i+1<s.size[0] {Some(i+1)}else{cyclic.then_some(0)};
+                    if let (Some(a),Some(b))=(prev,next) {
+                        p.translate((initial[a].co+initial[b].co-2.*p.co)/12.);
+                        recalc|=s.kind==1;
                     }
                 }
                 _=>(),
@@ -129,6 +219,58 @@ fn edit_points(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna
         }
     }
     Ok(if op=="switch_direction"&&!changed {CANCELLED}else{FINISHED})
+}
+
+fn smooth_scalar_row(row: &mut [Point], initial: &[Point], op: &str, bezier: bool) {
+    let read=|p:&Point|match op {"smooth_radius"=>p.radius,"smooth_tilt"=>p.tilt,_=>p.softbody_weight};
+    let mut i=0;
+    while i<row.len() {
+        if !initial[i].selection[1] {i+=1;continue;}
+        let start=i;
+        while i<row.len() && initial[i].selection[1] {i+=1;}
+        let end=i;
+        let left=start.saturating_sub(1);
+        let right=end.min(row.len()-1);
+        let x=read(&initial[left]);
+        let y=read(&initial[right]);
+        for (position,p) in row.iter_mut().enumerate().take(end).skip(start) {
+            let value=if left==right {x}
+                else if end-start==1 && position==0 { y }
+                else if end-start==1 && position+1==initial.len() { if bezier {(x+f32::MAX)*0.5}else{x} }
+                else if end-start==1 && bezier {x}
+                else { x+(y-x)*((position-left) as f32/(right-left) as f32) };
+            match op {"smooth_radius"=>p.radius=value,"smooth_tilt"=>p.tilt=value,_=>p.softbody_weight=value}
+        }
+    }
+}
+
+fn surface_selection(s: &Spline) -> Rna<Vec<Spline>> {
+    let [u,v]=s.size;
+    let rows:Vec<_>=(0..v).map(|r|s.points[r*u..(r+1)*u].iter().all(|p|p.selected())).collect();
+    let cols:Vec<_>=(0..u).map(|c|(0..v).all(|r|s.points[r*u+c].selected())).collect();
+    let rectangular=s.points.iter().enumerate().all(|(i,p)|p.selected()==(rows[i/u]||cols[i%u]));
+    if !rectangular || (rows.contains(&true)&&cols.contains(&true)) {
+        return Err(ShimError::unsupported("surface splitting needs complete rows or complete columns"));
+    }
+    let by_row=rows.contains(&true);
+    let selected=if by_row {&rows}else{&cols};
+    let mut result=Vec::new();
+    let mut start=0;
+    for group in selected.chunk_by(|a,b|a==b) {
+        if group[0] {
+            let end=start+group.len();
+            let (points,size)=if by_row {
+                (s.points[start*u..end*u].to_vec(),[u,group.len()])
+            } else if group.len()==1 {
+                ((0..v).map(|r|s.points[r*u+start]).collect(),[v,1])
+            } else {
+                ((0..v).flat_map(|r|s.points[r*u+start..r*u+end].iter().copied()).collect(),[group.len(),v])
+            };
+            result.push(subset(s,points,Some(size)));
+        }
+        start+=group.len();
+    }
+    Ok(result)
 }
 
 fn subset(s:&Spline,points:Vec<Point>,size:Option<[usize;2]>)->Spline {
@@ -168,20 +310,29 @@ fn split_delete(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rn
         let n=s.points.iter().filter(|p|p.selected()).count();
         if n==0 {continue}
         let all=n==s.points.len();
-        if s.size[1]>1 && !all && (split||duplicate||del=="SEGMENT") {
+        if s.size[1]>1 && !all && (op=="separate"||del=="SEGMENT") {
             return Err(ShimError::unsupported("this operation requires a full selection on a surface patch"));
         }
         if duplicate || split {
-            if !(op=="split"&&all) {
-                for mut run in runs(&s,true) {
-                    if delta!=Vec3::ZERO {for p in &mut run {p.translate(delta);}}
-                    let size=if all&&s.size[1]>1 {s.size}else{[run.len(),1]};
-                    append.push(subset(&s,run,Some(size)));
+            if op=="split"&&all {
+                if s.size[1]==0 {s.size[1]=1;e.legacy_write_edit_spline(data,Some(h),&s,false)?;}
+            } else {
+                if s.size[1]>1 && !all {
+                    for mut patch in surface_selection(&s)? {
+                        if delta!=Vec3::ZERO {for p in &mut patch.points {p.translate(delta);}}
+                        append.push(patch);
+                    }
+                } else {
+                    for mut run in runs(&s,true) {
+                        if delta!=Vec3::ZERO {for p in &mut run {p.translate(delta);}}
+                        let size=if all&&s.size[1]>1 {s.size}else{[run.len(),1]};
+                        append.push(subset(&s,run,Some(size)));
+                    }
                 }
                 if op=="separate"&&all {e.legacy_spline_remove(data,h)?;}
                 else {
                     for p in &mut s.points {if !p.hidden {p.select(false);}}
-                    if op=="separate" {s.size[1]=s.size[1].max(1);}
+                    if split {s.size[1]=s.size[1].max(1);}
                     e.legacy_write_edit_spline(data,Some(h),&s,false)?;
                 }
                 changed=true;
@@ -229,6 +380,109 @@ fn split_delete(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rn
     }else{data};
     for s in append {e.legacy_write_edit_spline(dest,None,&s,false)?;}
     Ok(if !changed && op=="delete" {CANCELLED}else{FINISHED})
+}
+
+fn surface_extrude_layer(s:&mut Spline)->Rna<bool> {
+    let [u,v]=s.size;
+    if s.kind!=4 || u==0 || v==0 {return Ok(false);}
+    let mut u_counts=vec![0;u];
+    let mut v_counts=vec![0;v];
+    for (i,p) in s.points.iter().enumerate().filter(|(_,p)|p.selection[0]) {
+        let _=p;
+        u_counts[i%u]+=1;
+        v_counts[i/u]+=1;
+    }
+    let layout=|counts:&[usize],full:usize|->Rna<_>{
+        let mut runs=Vec::new();
+        let mut start=0;
+        let mut partial=None;
+        let all=counts.iter().all(|&n|n==full);
+        for run in counts.chunk_by(|a,b|a==b) {
+            let end=start+run.len();
+            let is_full=run[0]==full;
+            if !is_full && partial.replace(run[0]).is_some_and(|n|n!=run[0]) {
+                return Err(ShimError::unsupported("surface extrusion requires regular selections along U and V"));
+            }
+            runs.push((start,end-1,is_full));
+            start=end;
+        }
+        if let Some(first)=runs.first().copied() {
+            if first.2 && (counts.len()==1 || !all && first.1>0) {runs.insert(0,(0,0,false));}
+        }
+        if let Some(last)=runs.last().copied() {
+            if last.2 && !all && last.0<last.1 && last.1+1==counts.len() {runs.push((last.1,last.1,false));}
+        }
+        // Intervals overlap at the extruded boundary. Unselected runs keep the
+        // outer copy; selected runs keep the copy that the transform will move.
+        for j in 1..runs.len() {
+            if runs[j].2 {runs[j-1].1=runs[j].0;}
+            else {runs[j].0=runs[j-1].1;}
+        }
+        if runs.len()==1 {runs[0].2=false;}
+        Ok(runs)
+    };
+    let u_ranges=layout(&u_counts,v)?;
+    let v_ranges=if u==1 || v==1 && u_counts.iter().any(|&n|n!=v) {vec![(0,0,false)]}else{layout(&v_counts,u)?};
+    if u_ranges.len()==1&&v_ranges.len()==1{return Ok(false);}
+    let size=[u+u_ranges.len()-1,v+v_ranges.len()-1];
+    if size.iter().any(|&n|n>i16::MAX as usize) || size[0]*size[1]>100_000 {
+        return Err(ShimError::range("surface extrusion exceeds the control point budget"));
+    }
+    let mut points=Vec::with_capacity(size[0]*size[1]);
+    for (first,last,row_select) in v_ranges {
+        for row in first..=last {
+            for &(first,last,column_select) in &u_ranges {
+                for col in first..=last {
+                    let mut p=s.points[row*u+col];
+                    p.select(row_select||column_select);
+                    points.push(p);
+                }
+            }
+        }
+    }
+    s.points=points;
+    if v==1&&size[1]>1 {s.order[1]=2;}
+    s.size=size;
+    Ok(true)
+}
+
+fn spin(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str>{
+    let (ob,cu)=target(e,t)?;
+    protect_keys(e,cu)?;
+    let vec=|name|->Rna<Vec3>{
+        Ok(super::vector3(k,name)?.map(|v|serde_json::from_value::<[f32;3]>(v)
+            .map(Vec3::from).map_err(|err|ShimError::value(err.to_string()))).transpose()?.unwrap_or(Vec3::ZERO))
+    };
+    let world=super::mesh_edit::object_world_dmat4(e,ob)?;
+    if world.determinant()==0. {return Err(ShimError::value("surface object transform is singular"));}
+    let inverse=world.inverse();
+    let center=inverse.transform_point3(vec("center")?.as_dvec3());
+    let axis=vec("axis")?.normalize_or_zero();
+    let rotate=if axis==Vec3::ZERO {glam::DMat4::IDENTITY}
+        else{glam::DMat4::from_axis_angle(axis.as_dvec3(),std::f64::consts::FRAC_PI_4)};
+    let rotate=inverse*rotate*world;
+    let q=std::f64::consts::SQRT_2;
+    let scale=[q,q.recip()].map(|s|inverse*glam::DMat4::from_scale(glam::DVec3::new(s,s,1.))*world);
+    let mut changed=false;
+    for h in e.collection_items(cu,"splines")? {
+        let mut s=e.legacy_edit_spline(h)?;
+        if !selected(&s){continue;}
+        let mut complete=true;
+        for i in 0..7 {
+            if !surface_extrude_layer(&mut s)? {complete=false;break;}
+            for p in s.points.iter_mut().filter(|p|p.selection[0]) {
+                p.co=(center+scale[i%2].transform_vector3(rotate.transform_vector3(p.co.as_dvec3()-center))).as_vec3();
+                p.nurbs_weight*=if i%2==0{std::f32::consts::FRAC_1_SQRT_2}else{std::f32::consts::SQRT_2};
+            }
+        }
+        if complete {
+            s.order[1]=3;
+            s.flags[1]|=7;
+            e.legacy_write_edit_spline(cu,Some(h),&s,true)?;
+            changed=true;
+        }
+    }
+    Ok(if changed {FINISHED}else{CANCELLED})
 }
 
 fn extrude(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'static str> {
@@ -430,13 +684,18 @@ ops! {
     "select_linked"=>[] poll |e,k,t,_| edit_points(e,k,t,"select_linked");
     "select_more"=>[] poll |e,k,t,_| edit_points(e,k,t,"select_more");
     "select_less"=>[] poll |e,k,t,_| edit_points(e,k,t,"select_less");
-    "select_next"=>[] poll |e,k,t,_| edit_points(e,k,t,"select_next");
-    "select_previous"=>[] poll |e,k,t,_| edit_points(e,k,t,"select_previous");
+    "select_nth"=>["nth","skip","offset"] poll |e,k,t,_| advanced_selection(e,k,t,"select_nth");
+    "select_random"=>["ratio","seed","action"] poll |e,k,t,_| advanced_selection(e,k,t,"select_random");
+    "select_row"=>[] surface_poll |e,k,t,_| advanced_selection(e,k,t,"select_row");
+    "select_similar"=>["type","compare","threshold"] poll |e,k,t,_| advanced_selection(e,k,t,"select_similar");
+    "match_texture_space"=>[] texture_poll |e,_,t,_| { e.legacy_match_texture_space(target(e,t)?.1)?; Ok(FINISHED) };
+    "select_next"=>[] curve_poll |e,k,t,_| edit_points(e,k,t,"select_next");
+    "select_previous"=>[] curve_poll |e,k,t,_| edit_points(e,k,t,"select_previous");
     "shade_flat"=>[] poll |e,k,t,_| edit_points(e,k,t,"shade_flat");
     "shade_smooth"=>[] poll |e,k,t,_| edit_points(e,k,t,"shade_smooth");
     "radius_set"=>["radius"] poll |e,k,t,_| edit_points(e,k,t,"radius_set");
     "spline_weight_set"=>["weight"] poll |e,k,t,_| edit_points(e,k,t,"spline_weight_set");
-    "tilt_clear"=>[] poll |e,k,t,_| edit_points(e,k,t,"tilt_clear");
+    "tilt_clear"=>[] curve_poll |e,k,t,_| edit_points(e,k,t,"tilt_clear");
     "switch_direction"=>[] poll |e,k,t,_| edit_points(e,k,t,"switch_direction");
     "normals_make_consistent"=>["calc_length"] curve_poll |e,k,t,_| edit_points(e,k,t,"normals_make_consistent");
     "smooth"=>[] poll |e,k,t,_| edit_points(e,k,t,"smooth");
@@ -448,6 +707,16 @@ ops! {
     "duplicate"=>[] poll |e,k,t,_| split_delete(e,k,t,"duplicate");
     "duplicate_move"=>["CURVE_OT_duplicate","TRANSFORM_OT_translate"] poll |e,k,t,_| split_delete(e,k,t,"duplicate_move");
     "split"=>[] poll |e,k,t,_| split_delete(e,k,t,"split");
+    "spin"=>["center","axis"] surface_poll |e,k,t,_| spin(e,k,t);
+    "decimate"=>["ratio"] curve_poll |e,k,t,_| {
+        let (_,cu)=target(e,t)?;
+        let ratio=number(k,"ratio",1.,0.,1.)?;
+        if ratio<1. {
+            protect_keys(e,cu)?;
+            for h in e.collection_items(cu,"splines")? {e.legacy_decimate_spline(cu,h,ratio)?;}
+        }
+        Ok(FINISHED)
+    };
     "separate"=>[] poll |e,k,t,_| split_delete(e,k,t,"separate");
     "extrude"=>["mode"] poll |e,k,t,_| extrude(e,k,t,"extrude");
     "extrude_move"=>["CURVE_OT_extrude","TRANSFORM_OT_translate"] poll |e,k,t,_| extrude(e,k,t,"extrude_move");

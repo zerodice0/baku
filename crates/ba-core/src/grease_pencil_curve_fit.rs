@@ -5,6 +5,19 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn curve_fit_cubic_to_points_single_fl(
+        points: *const f32,
+        points_len: c_uint,
+        lengths: *const f32,
+        dims: c_uint,
+        threshold: f32,
+        tangent_l: *const f32,
+        tangent_r: *const f32,
+        handle_l: *mut f32,
+        handle_r: *mut f32,
+        error: *mut f32,
+        error_index: *mut c_uint,
+    ) -> c_int;
     fn curve_fit_cubic_to_points_refit_fl(
         points: *const f32,
         points_len: c_uint,
@@ -21,6 +34,19 @@ unsafe extern "C" {
         output_corners_len: *mut c_uint,
     ) -> c_int;
     fn free(address: *mut c_void);
+}
+
+pub(crate) fn fit_between(points: &[[f32;3]], tangents: [[f32;3];2]) -> Option<([[f32;3];2],f32)> {
+    let mut l=[0.;3];
+    let mut r=[0.;3];
+    let mut error=f32::MAX;
+    let mut index=0;
+    // The input and output coordinates each have three contiguous floats.
+    let status=unsafe { curve_fit_cubic_to_points_single_fl(
+        points.as_ptr().cast(),points.len().try_into().ok()?,ptr::null(),3,0.,
+        tangents[0].as_ptr(),tangents[1].as_ptr(),l.as_mut_ptr(),r.as_mut_ptr(),&mut error,&mut index,
+    ) };
+    (status==0 && error.is_finite() && l.iter().chain(&r).all(|x|x.is_finite())).then_some(([l,r],error))
 }
 
 struct NativeBuffer<T>(*mut T);
