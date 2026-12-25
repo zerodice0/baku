@@ -501,6 +501,19 @@ impl NativeEngine {
                 "Modifier cannot be applied to a mesh with shape keys",
             ));
         }
+        if users <= 1
+            && let Some(direct) = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?)
+            && self.transaction(|engine| {
+                if !engine.try_write_direct_modifier(mesh, &direct)? {
+                    return Ok(false);
+                }
+                engine.remove_object_modifier(object, modifier)?;
+                Ok(true)
+            })?
+        {
+            return Ok(warning);
+        }
+
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
             let target = if users > 1 {
@@ -685,6 +698,49 @@ mod tests {
             let actual = new.exact_save();
             let diff = actual.iter().zip(expected).position(|(a, b)| a != b);
             assert!(actual == expected, "{kind}: flat bake changed the saved file ({} vs {} bytes; first difference {diff:?})", actual.len(), expected.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_modifier_columns_match_general_apply() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for kind in ["DISPLACE", "ARRAY", "MIRROR"] {
+            let mut authored = NativeEngine::from_bytes(&reset)?;
+            let object = authored.find(Kind::Object, "Cube")?;
+            let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            authored.mesh_replace(mesh, &MeshGeometry {
+                positions: vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]],
+                face_offsets: vec![0, 4, 7],
+                corner_verts: vec![0, 1, 2, 3, 0, 3, 4],
+                ..Default::default()
+            })?;
+            let modifier = authored.add_object_modifier(object, kind, Some("Direct"))?;
+            match kind {
+                "DISPLACE" => authored.set_json(modifier, "direction", json!("Z"))?,
+                "ARRAY" => authored.set_json(modifier, "count", json!(3))?,
+                "MIRROR" => authored.set_json(modifier, "use_mirror_merge", json!(false))?,
+                _ => unreachable!(),
+            };
+            let input = authored.exact_save();
+            let mut expected = NativeEngine::from_bytes(input)?;
+            let mut actual = NativeEngine::from_bytes(input)?;
+            let object = expected.find(Kind::Object, "Cube")?;
+            let modifier = expected.modifiers(object)?[0];
+            let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
+            let baked = bake_flat(&expected, object, modifier, kind, true)?;
+            expected.write_modifier_geometry(
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+            )?;
+            expected.remove_object_modifier(object, modifier)?;
+
+            let object = actual.find(Kind::Object, "Cube")?;
+            let modifier = actual.modifiers(object)?[0];
+            let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
+            let plan = crate::blend_bridge::modifiers::direct_modifier(actual.value(modifier)?).unwrap();
+            assert!(actual.try_write_direct_modifier(mesh, &plan)?, "{kind} did not accept canonical source");
+            actual.remove_object_modifier(object, modifier)?;
+            assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
         }
         Ok(())
     }

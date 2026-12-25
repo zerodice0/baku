@@ -54,7 +54,7 @@ pub(crate) use surface::light_settings::check_links as check_light_links;
 pub(crate) use surface::stage_vector_motion;
 pub(crate) use surface::spectral::blackbody_rgb as light_temperature_rgb;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
-mod modifiers;
+pub(crate) mod modifiers;
 mod operations;
 pub mod osl;
 pub(crate) mod ramp;
