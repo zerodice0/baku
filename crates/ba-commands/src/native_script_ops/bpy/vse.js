@@ -13,6 +13,14 @@ function __vseMembers(p, type) {
   } else if (type === "Strip") {
     __member(p, "colorspace_settings", function () { return __sub(this.__h, "colorspace_settings", type); });
     __method(p, "move_to_meta", function (meta) { __host.vse("move_to_meta", __unwrap(this), __unwrap(meta)); });
+    __method(p, "split", function (frame, method) {
+      if (frame && typeof frame === "object") {
+        if (frame.ignore_connections) throw __err(Error, "disconnecting strips during split is not supported", "RNA_UNSUPPORTED");
+        method = frame.split_method;
+        frame = frame.frame;
+      }
+      return __wrap(__host.vse("split", __unwrap(this), frame, method));
+    });
     __method(p, "parent_meta", function () { const p = __wrap(__host.vse("parent", __unwrap(this))); return p.__type === "Strip" ? p : null; });
     __method(p, "path_from_id", function (path) { return "sequence_editor.strips_all[" + JSON.stringify(this.name) + "]" + (path ? "." + path : ""); });
     __member(p, "elements", function () {

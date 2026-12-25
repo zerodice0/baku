@@ -446,6 +446,8 @@ __bl_register("sequencer.crossfade_sounds", {
       strip2.keyframe_insert("volume", { frame: strip1.right_handle });
       strip2.volume = 0;
       strip2.keyframe_insert("volume", { frame: strip2.left_handle });
+      const scene = C.sequencer_scene;
+      scene.frame_set(scene.frame_current, { subframe: scene.frame_subframe });
       return ["FINISHED"];
     }
     __bl5_report_error("The selected strips don't overlap");

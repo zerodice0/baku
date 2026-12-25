@@ -465,31 +465,9 @@ fn split(
     };
     let mut changed = false;
     for h in strips {
-        let [l, r] = bounds(e.value(h)?, fps(e.value(e.active_scene()?)?));
-        if at <= l || at >= r {
+        let Some(new) = split_strip(e, h, at, mode(p, "type", "SOFT") == "HARD")? else {
             continue;
-        }
-        let s = e.value(h)?;
-        if s.ptr("input1") != 0 || s.ptr("input2") != 0 {
-            continue;
-        }
-        let new = e.vse_duplicate(h)?;
-        if mode(p, "type", "SOFT") == "HARD" {
-            let original = field(e, h, "content_start")?;
-            let a = field(e, h, "content_trim_start").unwrap_or_default();
-            let b = field(e, h, "content_trim_end").unwrap_or_default();
-            put(
-                e,
-                new,
-                "content_trim_start",
-                a.saturating_add(at.saturating_sub(original)).max(0),
-            )?;
-            put(e, h, "content_trim_end", b.saturating_add(r - at))?;
-            put(e, new, "content_start", at)?;
-        }
-        put(e, h, "right_handle", at)?;
-        put(e, new, "left_handle", at)?;
-        put(e, new, "right_handle", r)?;
+        };
         let side = mode(p, "side", "BOTH");
         e.set_json(h, "select", json!(side != "RIGHT"))?;
         e.set_json(new, "select", json!(side != "LEFT"))?;
@@ -500,6 +478,31 @@ fn split(
     }
     Ok(if changed { "FINISHED" } else { "CANCELLED" })
 }
+
+pub(in crate::native_script_ops) fn split_strip(
+    e: &mut NativeEngine, h: Handle, at: i32, hard: bool,
+) -> Rna<Option<Handle>> {
+    let s = e.value(h)?;
+    let scene = e.document().get(h.owner()).ok_or_else(|| ShimError::missing("strip scene"))?;
+    let [left, right] = bounds(s, fps(scene));
+    if at <= left || at >= right || s.ptr("input1") != 0 || s.ptr("input2") != 0 {
+        return Ok(None);
+    }
+    let new = e.vse_duplicate_for_split(h)?;
+    if hard {
+        let original = field(e, h, "content_start")?;
+        let a = field(e, h, "content_trim_start").unwrap_or_default();
+        let b = field(e, h, "content_trim_end").unwrap_or_default();
+        put(e, new, "content_trim_start", a.saturating_add(at.saturating_sub(original)).max(0))?;
+        put(e, h, "content_trim_end", b.saturating_add(right - at))?;
+        put(e, new, "content_start", at)?;
+    }
+    put(e, h, "right_handle", at)?;
+    put(e, new, "left_handle", at)?;
+    put(e, new, "right_handle", right)?;
+    Ok(Some(new))
+}
+
 fn delete(
     e: &mut NativeEngine,
     _: &Map<String, Value>,
