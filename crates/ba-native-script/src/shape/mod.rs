@@ -28,13 +28,7 @@ pub struct ShapeInput {
 #[derive(Default)]
 pub struct ShapeArena(Arena);
 
-impl ShapeArena {
-    pub fn evaluate(
-        &mut self,
-        params: &Value,
-        inputs: impl IntoIterator<Item = ShapeInput>,
-        metadata: Value,
-    ) -> Result<Value> {
+fn shape_draft(inputs: impl IntoIterator<Item = ShapeInput>, metadata: Value) -> Draft {
         let mut draft = Draft::default();
         let mut metadata = match metadata { Value::Object(map) => map, _ => Default::default() };
         let mut records = metadata.remove("objects")
@@ -56,7 +50,56 @@ impl ShapeArena {
         if !metadata.is_empty() {
             draft.doc.studio = Value::Object(metadata).into();
         }
-        self.0.call(&mut draft, params)
+        draft
+}
+
+impl ShapeArena {
+    pub fn evaluate(
+        &mut self,
+        params: &Value,
+        inputs: impl IntoIterator<Item = ShapeInput>,
+        metadata: Value,
+    ) -> Result<Value> {
+        self.0.call(&mut shape_draft(inputs,metadata), params)
+    }
+
+    /// Run the existing shape solver and return only its authored mesh writes.
+    pub fn simulate(
+        params: &Value,
+        inputs: impl IntoIterator<Item = ShapeInput>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Value, Vec<(String, Geometry)>)> {
+        let mut draft = shape_draft(inputs,Value::Null);
+        let opts = &params["opts"];
+        let (result, changed) = match params["kind"].as_str() {
+            Some("cloth") => {
+                let result = physics::cloth(&mut draft,opts,cancelled)?;
+                let name = result["target"].as_str().context("missing cloth result target")?;
+                let changed = vec![name.to_owned()];
+                (result, changed)
+            }
+            Some("fluid") => {
+                let result = physics::fluid(&mut draft,opts,cancelled)?;
+                let name = result["object"].as_str().context("missing fluid result object")?;
+                let changed = vec![name.to_owned()];
+                (result, changed)
+            }
+            Some("rigid") => {
+                let result = physics::rigid(&mut draft,opts,cancelled)?;
+                let changed = if opts["apply"] != false {
+                    result["final"].as_array().into_iter().flatten()
+                        .filter_map(|row| row["name"].as_str()).map(str::to_owned).collect()
+                } else {
+                    Vec::new()
+                };
+                (result, changed)
+            }
+            _ => anyhow::bail!("not a shape simulation"),
+        };
+        let changed: std::collections::HashSet<_> = changed.into_iter().collect();
+        let meshes = draft.doc.meshes.into_iter().filter(|object| changed.contains(&object.name))
+            .map(|object| (object.name,object.geometry.into_geometry())).collect();
+        Ok((result,meshes))
     }
 
     /// The same triangle order and corner UVs as the native-stage authoring path.
@@ -431,9 +474,9 @@ impl Arena {
                 let a = p["args"].as_array().context("expected args")?;
                 return sweep::spline(a);
             }
-            "cloth" => return physics::cloth(draft, &p["opts"]),
-            "fluid" => return physics::fluid(draft, &p["opts"]),
-            "rigid" => return physics::rigid(draft, &p["opts"]),
+            "cloth" => return physics::cloth(draft, &p["opts"], &|| false),
+            "fluid" => return physics::fluid(draft, &p["opts"], &|| false),
+            "rigid" => return physics::rigid(draft, &p["opts"], &|| false),
             "cloth_presets" => return Ok(physics::cloth_presets()),
             "fluid_presets" => return Ok(physics::fluid_presets()),
             "import" => return import::import_file(draft, &p["opts"]),

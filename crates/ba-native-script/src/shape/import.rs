@@ -640,7 +640,8 @@ pub fn import_into(
             let imported = meshes.remove(name).expect("shape importer geometry");
             let uvs = serde_json::from_value(part["uv"].clone())
                 .map_err(|error| ShimError::invalid(error.to_string()))?;
-            let geometry = blender_mesh(&imported.geometry, uvs);
+            let Geometry { positions, indices } = imported.geometry.into_geometry();
+            let geometry = blender_mesh(positions,&indices,uvs);
             publish_mesh(engine, name, &geometry, params["replace"] == true)?;
         }
         Ok(())
@@ -658,15 +659,15 @@ pub fn import_into(
     Ok(result)
 }
 
-pub fn blender_mesh(mesh: &Geometry, uvs: Vec<[f32; 2]>) -> MeshGeometry {
+pub fn blender_mesh(positions: Vec<[f32; 3]>, indices: &[[u32; 3]], uvs: Vec<[f32; 2]>) -> MeshGeometry {
     let mut geometry = MeshGeometry {
-        positions:mesh.positions.clone(), uvs,
-        face_offsets:Vec::with_capacity(mesh.indices.len()+1),
-        corner_verts:Vec::with_capacity(mesh.indices.len()*3),
+        positions, uvs,
+        face_offsets:Vec::with_capacity(indices.len()+1),
+        corner_verts:Vec::with_capacity(indices.len()*3),
         ..Default::default()
     };
     geometry.face_offsets.push(0);
-    for face in &mesh.indices {
+    for face in indices {
         geometry.corner_verts.extend(face.map(|i| i as i32));
         geometry.face_offsets.push(geometry.corner_verts.len() as i32);
     }

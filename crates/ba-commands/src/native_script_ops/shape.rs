@@ -12,7 +12,7 @@ pub(super) const BIND: &str = concat!(
     "if (__baku_shape_host !== undefined) { ",
     "const host = __baku_shape_host, api = ba, bpy = __ba_bpy.default, load = __baku_shape_factory; ",
     "const requireNative = name => { throw new TypeError(name + ' is not implemented by the daemon'); }; ",
-    "let sdk; const shape = () => (sdk ??= load()(bpy, api, host, requireNative)).api; ",
+    "let sdk; const shape = () => (sdk ??= load()(bpy, api, host)).api; ",
     "Object.defineProperty(globalThis,'__baku_finish_shape',{value:saved=>{ if(saved) shape(); sdk?.finish(saved); }}); ",
     "for (const [group,key] of [['session','save'],['export','glb']]) { ",
     "const fn = api[group]?.[key]; if (typeof fn === 'function') api[group][key] = (...args) => { sdk?.finish(); return fn(...args); }; ",
@@ -139,7 +139,7 @@ fn input(run: &Run<'_>, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
 fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let name = params["name"].as_str().ok_or_else(|| invalid("error[BA201]: supply a part name"))?;
     let (mesh, uv) = run.shapes.mesh(&params["id"], true).map_err(|e| invalid(e.to_string()))?;
-    let geom = ba_native_script::blender_mesh(mesh, uv.to_vec());
+    let geom = ba_native_script::blender_mesh(mesh.positions.clone(),&mesh.indices,uv.to_vec());
     let (name, object, replaced) = run.engine.transaction(|engine| {
         let (object, replaced) = ba_native_script::publish_mesh(engine,name,&geom,params["replace"] == true)?;
         Ok((engine.value(object)?.id_name().to_owned(), object, replaced))
@@ -150,10 +150,123 @@ fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     Ok(json!({"object":name,"replaced":replaced}))
 }
 
+fn bind_skin(run: &mut Run<'_>, params: &Value, weights: &Value) -> Result<(), CommandError> {
+    let rig = params["rig"].as_str().ok_or_else(|| invalid("missing skin armature"))?;
+    let part = params["opts"]["part"].as_str().ok_or_else(|| invalid("missing skinned part"))?;
+    let mut groups: Vec<_> = weights["groups"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .map(|name| (name.to_owned(), Vec::new(), Vec::new())).collect();
+    for (index, row) in weights["weights"].as_array().into_iter().flatten().enumerate() {
+        for weight in row.as_array().into_iter().flatten() {
+            let group = weight[0].as_u64().ok_or_else(|| invalid("invalid skin group"))? as usize;
+            let entry = groups.get_mut(group).ok_or_else(|| invalid("invalid skin group index"))?;
+            entry.1.push(i32::try_from(index).map_err(|_| invalid("too many skin vertices"))?);
+            entry.2.push(weight[1].as_f64().ok_or_else(|| invalid("invalid skin weight"))? as f32);
+        }
+    }
+    run.engine.transaction(|engine| {
+        let object = engine.find(Kind::Object, part)?;
+        let armature = engine.find(Kind::Object, rig)?;
+        let data = engine.ptr(object, "data")?.ok_or_else(|| ba_core::dom::ShimError::invalid("skinned object has no mesh"))?;
+        if engine.value(data)?.int("id.us") > 1 {
+            let copy = engine.copy_id(data)?;
+            engine.set_ptr(object,"data",Some(copy))?;
+        }
+        engine.mesh_clear_vertex_groups(object)?;
+        engine.vertex_groups_assign_batch(object,&groups)?;
+        let modifier = engine.collection_items(object,"modifiers")?.into_iter()
+            .find(|&modifier| engine.value(modifier).is_ok_and(|m| m.ty() == "ArmatureModifierData" && m.string("modifier.name") == "Armature"));
+        let modifier = match modifier {
+            Some(modifier) => modifier,
+            None => engine.create_modifier(object,"ARMATURE","Armature")?,
+        };
+        engine.set_ptr(modifier,"object",Some(armature))
+    }).map_err(rna::shim_command_error)?;
+    run.wrote = true;
+    run.touched = true;
+    Ok(())
+}
+
+fn simulate(run: &mut Run<'_>, kind: &str, params: &Value) -> Result<Value, CommandError> {
+    let opts = &params["opts"];
+    let mut inputs = Vec::new();
+    let mut wanted = std::collections::HashSet::new();
+    if kind == "rigid" {
+        wanted.extend(opts["bodies"].as_array().into_iter().flatten()
+            .filter_map(|body| body["name"].as_str().or_else(|| body["target"].as_str())));
+    } else {
+        wanted.extend(opts["colliders"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        let primary = if kind == "cloth" {
+            opts["target"].as_str().or_else(|| opts["object"].as_str()).or_else(|| opts["cloth"].as_str())
+        } else {
+            Some(opts["name"].as_str().unwrap_or("Fluid"))
+        };
+        wanted.extend(primary);
+    }
+    if kind == "cloth" && !opts["colliders"].is_array() {
+        for object in run.engine.items(Kind::Object) {
+            if let Some(mesh) = input(run,object).map_err(|error| invalid(error.to_string()))? {
+                inputs.push(mesh);
+            }
+        }
+    } else {
+        for name in wanted {
+            if let Ok(object) = run.engine.find(Kind::Object,name)
+                && let Some(mesh) = input(run,object).map_err(|error| invalid(error.to_string()))?
+            {
+                inputs.push(mesh);
+            }
+        }
+    }
+    let simulated = {
+        let _slot = crate::handlers::gpu::solver_slot(run.config)?;
+        ba_native_script::ShapeArena::simulate(params,inputs,&||run.cancelled())
+    };
+    if run.cancelled() {
+        return Err(CommandError::new(ErrorCode::JobCancelled,"shape simulation cancelled"));
+    }
+    let (mut result, meshes) = simulated.map_err(|error| invalid(error.to_string()))?;
+    if meshes.is_empty() {
+        return Ok(result);
+    }
+    run.engine.transaction(|engine| {
+        for (name, Geometry { positions, indices }) in meshes {
+            if kind == "fluid" {
+                let geom = ba_native_script::blender_mesh(positions,&indices,Vec::new());
+                let replace = engine.find(Kind::Object,&name).ok()
+                    .and_then(|object| engine.ptr(object,"data").ok().flatten())
+                    .is_some_and(|mesh| engine.kind(mesh) == Ok(Kind::Mesh));
+                let (object, _) = ba_native_script::publish_mesh(engine,&name,&geom,replace)?;
+                result["object"] = json!(engine.value(object)?.id_name());
+            } else {
+                let object = engine.find(Kind::Object,&name)?;
+                let mut mesh = engine.ptr(object,"data")?.ok_or_else(|| ba_core::dom::ShimError::invalid("simulation target has no mesh"))?;
+                if engine.value(mesh)?.int("id.us") > 1 {
+                    mesh = engine.copy_id(mesh)?;
+                    engine.set_ptr(object,"data",Some(mesh))?;
+                }
+                if kind == "cloth" {
+                    let matrix: [f32;16] = serde_json::from_value(engine.get_json(object,"matrix_world")?)
+                        .map_err(|error| ba_core::dom::ShimError::invalid(error.to_string()))?;
+                    if glam::Mat4::from_cols_array(&matrix).determinant() < 0. {
+                        engine.api_mesh_flip(mesh,None)?;
+                    }
+                }
+                engine.foreach_set_floats(mesh,"vertices","co",positions.as_flattened())?;
+                engine.set_json(object,"matrix_world",json!(glam::Mat4::IDENTITY.to_cols_array()))?;
+            }
+        }
+        Ok(())
+    }).map_err(rna::shim_command_error)?;
+    run.touched = true;
+    run.wrote = true;
+    Ok(result)
+}
+
 fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let kind = params["kind"].as_str().unwrap_or("");
     match kind {
         "commit" => return commit(run, params),
+        "cloth" | "fluid" | "rigid" => return simulate(run,kind,params),
         "remember_pose" => {
             let object = run.engine.find(Kind::Object, params["name"].as_str().unwrap_or(""))
                 .map_err(rna::shim_command_error)?;
@@ -226,11 +339,6 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
             borrow(params["opts"]["b"].as_str().unwrap_or(""))?;
         }
         "skin" => borrow(params["opts"]["part"].as_str().unwrap_or(""))?,
-        // These calls carry file or solver authority in the native host. Do
-        // not let a geometry helper bypass the daemon's command admission.
-        "cloth" | "fluid" | "rigid" => {
-            return Err(invalid(format!("shape.{kind} must use the document engine's asset or solver command")));
-        }
         _ => {}
     }
     if kind == "png_size" {
@@ -258,7 +366,11 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     } else {
         Value::Null
     };
-    run.shapes.evaluate(params, inputs, metadata).map_err(|e| invalid(e.to_string()))
+    let result = run.shapes.evaluate(params, inputs, metadata).map_err(|e| invalid(e.to_string()))?;
+    if kind == "skin" {
+        bind_skin(run,params,&result)?;
+    }
+    Ok(result)
 }
 
 pub(super) fn function() -> HostValue {

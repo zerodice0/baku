@@ -2581,8 +2581,12 @@ fn native_stage_namespace_names_are_present_or_guarded_on_the_daemon() {
             else if (keys) for (const key of keys)
                 if (!own(ba[group], key)) missing.push(`ba.${group}.${key}`);
         }
-        for (const key of params.shape) if (!own(ba.shape,key)) missing.push(`ba.shape.${key}`);
-        for (const key of params.doc) if (!own(ba.shape.doc,key)) missing.push(`ba.shape.doc.${key}`);
+        for (const key of params.shape)
+            if (key === "doc" || key === "sketch"
+                ? !own(ba.shape,key) || typeof ba.shape[key] !== "object"
+                : typeof ba.shape[key] !== "function") missing.push(`ba.shape.${key}`);
+        for (const key of params.doc)
+            if (typeof ba.shape.doc[key] !== "function") missing.push(`ba.shape.doc.${key}`);
         for (const key of params.bpy) if (!own(bpy,key)) missing.push(`bpy.${key}`);
         for (const key of params.data) if (D[key] === undefined) missing.push(`bpy.data.${key}`);
         for (const [group, keys] of Object.entries(params.ops))
@@ -2689,6 +2693,72 @@ fn native_stage_studio_finishes_a_deferred_frame_after_await_and_return() {
     "#;
     let expected = native.run("script.run", &json!({"code":review})).unwrap();
     assert_eq!(daemon.result(review), expected["result"]);
+}
+
+#[test]
+fn native_stage_shape_rig_and_skin_agree_with_the_daemon() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const shape = ba.shape;
+        const rig = shape.rig("Rig",{
+            Root:{head:[0,0,0],tail:[0,0,1]},
+            Tip:{parent:"Root",tail:[1,0,1],roll:20},
+        });
+        const body = shape.box(1).put("Body");
+        const skin = shape.doc.skin(body,rig,"Root");
+        rig.constrain("Root","limit_rotation",{x:[-20,20]});
+        rig.ik("Tip",{target:[0,1,1],pole:[1,0,2],chainLen:2});
+        rig.pose({Root:{rot:[15,0,0]}});
+        rig.key(1,{Tip:{loc:[0,0,0]}},{ease:"linear"});
+        rig.key(3,{Tip:{loc:[1,0,0]}},{ease:"linear"});
+        return {bones:rig.bones.map(b=>b.name), skin};
+    "#;
+    let expected = native.run("script.run",&json!({"code":setup})).unwrap();
+    assert_eq!(daemon.result(setup),expected["result"]);
+    let review = r#"
+        const ob = D.objects.get("Rig");
+        const body = D.objects.get("Body");
+        return {
+            parents:Array.from(ob.data.bones,b=>[b.name,b.parent?.name ?? null]),
+            constraints:Array.from(ob.pose.bones,b=>Array.from(b.constraints,c=>c.type)),
+            skin:body.modifiers.get("Armature").object.name,
+            evaluated:ba.shape._evalFrame(2),
+            shift:Array.from(ob.pose.bones.get("Tip").location),
+        };
+    "#;
+    assert_eq!(daemon.result(review),json!({
+        "parents":[["Root",null],["Tip","Root"]],
+        "constraints":[["LIMIT_ROTATION"],["IK"]],
+        "skin":"Rig","evaluated":true,"shift":[0.5,0,0]
+    }));
+}
+
+#[test]
+fn native_stage_shape_solvers_publish_to_the_same_scene() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const s = ba.shape;
+        s.box(0.5).move(0,0,1).put("Shard");
+        s.plane(0.5,0.5,{segs:3}).move(1,0,1).put("Fabric");
+        s.physics("Shard",{kind:"rigid"});
+        const cloth = s.cloth("Fabric",{frames:1,colliders:[]});
+        const [rigid] = s.solvePhysics({frames:3,floor:false});
+        const fluid = s.fluid({name:"Drop",frames:1,res:16,center:[2,0,0.5],size:0.5});
+        return [cloth.vertices,cloth.triangles,rigid.final,fluid.vertices,fluid.triangles];
+    "#;
+    let expected = native.run("script.run",&json!({"code":setup})).unwrap();
+    assert_eq!(daemon.result(setup),expected["result"]);
+    let review = r#"
+        const s = ba.shape;
+        return ['Shard','Fabric','Drop'].map(name=>{
+            const b = s.doc.get(name).bbox;
+            return [b.min,b.max].map(c=>c.map(x=>Math.round(x*100000)/100000));
+        });
+    "#;
+    let expected = native.run("script.run",&json!({"code":review})).unwrap();
+    assert_eq!(daemon.result(review),expected["result"]);
 }
 
 #[test]

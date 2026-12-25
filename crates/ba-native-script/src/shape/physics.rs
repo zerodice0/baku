@@ -110,7 +110,7 @@ fn gpu_slot(solver: &str) -> Result<Option<ba_core::dom::gpu_gate::Guard>> {
 
 /// Run native GPU XPBD cloth (`ba-cloth-gpu`) on a committed mesh in `Draft::doc`.
 /// Updates `target`'s geometry in-place to the final frame (baked in world space, identity transform).
-pub(super) fn cloth(draft: &mut Draft, p: &Value) -> Result<Value> {
+pub(super) fn cloth(draft: &mut Draft, p: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value> {
     let t0 = Instant::now();
     let target = p["target"]
         .as_str()
@@ -242,11 +242,13 @@ pub(super) fn cloth(draft: &mut Draft, p: &Value) -> Result<Value> {
     let topo = ClothTopology::new(&rest, &tris, &[], &pins, fabric)
         .map_err(|e| diag::err("BA303", format!("cloth topology failed: {e}"), None, "ensure the cloth is a subdivided mesh (e.g. plane(w, d, { segs: 48 }))", None))?;
     let _slot = gpu_slot("cloth.solve")?;
+    ensure!(!cancelled(), "cloth solve cancelled");
     let mut solver = ClothSolver::new(topo, settings, &body_pts, &body_tris)
         .map_err(|e| diag::err("BA403", format!("GPU cloth solver init failed: {e}"), None, "ensure a compatible GPU/Vulkan/Metal adapter is available", None))?;
     let adapter = solver.adapter();
     let mut final_pts = rest.clone();
     for _ in 0..frames {
+        ensure!(!cancelled(), "cloth solve cancelled");
         final_pts = solver
             .advance(&rest, &body_pts)
             .map_err(|e| diag::err("BA403", format!("GPU cloth step failed: {e}"), None, "try fewer substeps or a coarser mesh", None))?;
@@ -289,7 +291,7 @@ fn find_liquid_preset(name: &str) -> LiquidPreset {
 }
 
 /// Run native GPU liquid simulation (`ba-fluid-gpu`) and commit the extracted Marching Cubes mesh.
-pub(super) fn fluid(draft: &mut Draft, p: &Value) -> Result<Value> {
+pub(super) fn fluid(draft: &mut Draft, p: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value> {
     let t0 = Instant::now();
     let out_name = p["name"].as_str().unwrap_or("Fluid").to_owned();
     let res_val = p["resolution"].as_u64().or_else(|| p["res"].as_u64()).unwrap_or(48).clamp(16, 512) as u32;
@@ -406,6 +408,7 @@ pub(super) fn fluid(draft: &mut Draft, p: &Value) -> Result<Value> {
     }
 
     for _ in 0..frames {
+        ensure!(!cancelled(), "fluid solve cancelled");
         session
             .step_frame()
             .map_err(|e| diag::err("BA403", format!("fluid step failed: {e}"), None, "try lower resolution or fewer frames", None))?;
@@ -447,7 +450,7 @@ pub(super) fn fluid(draft: &mut Draft, p: &Value) -> Result<Value> {
 }
 
 /// Run native GPU rigid-body simulation (`ba-rigid-gpu`) on committed meshes, returning per-frame poses.
-pub(super) fn rigid(draft: &mut Draft, p: &Value) -> Result<Value> {
+pub(super) fn rigid(draft: &mut Draft, p: &Value, cancelled: &dyn Fn() -> bool) -> Result<Value> {
     let t0 = Instant::now();
     let specs = p["bodies"]
         .as_array()
@@ -507,10 +510,13 @@ pub(super) fn rigid(draft: &mut Draft, p: &Value) -> Result<Value> {
     }
 
     let _slot = gpu_slot("rigid.solve")?;
+    ensure!(!cancelled(), "rigid solve cancelled");
     let ctx = GpuContext::acquire()
         .map_err(|e| diag::err("BA403", format!("GPU context unavailable for rigid(): {e}"), None, "", None))?;
     let timeline = ba_rigid_gpu::solve(&ctx.device, &ctx.queue, &bodies, settings)
         .map_err(|e| diag::err("BA403", format!("GPU rigid solve failed: {e}"), None, "", None))?;
+
+    ensure!(!cancelled(), "rigid solve cancelled");
 
     // Return compact pose deltas (and apply final frame to Draft meshes when apply != false)
     let apply = p.get("apply").and_then(Value::as_bool).unwrap_or(true);

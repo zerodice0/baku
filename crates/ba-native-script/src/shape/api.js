@@ -1653,7 +1653,7 @@ function __cloth(target, opts = {}) {
     if (Array.isArray(o.colliders)) o.colliders = o.colliders.map(c => typeof c === "string" ? c : c.name);
     const res = __call("shape", { kind: "cloth", opts: o });
     const rec = findObject(name);
-    if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; rec.smooth = true; rec.isCloth = true; changed(); }
+    if (rec) { __resetPublishedShape(rec); rec.smooth = true; rec.isCloth = true; changed(); }
     return res;
 }
 
@@ -1682,7 +1682,7 @@ function __rigid(bodies, opts = {}) {
     if (opts.apply !== false) {
         for (const b of list) {
             const rec = findObject(b.name);
-            if (rec) { rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1]; }
+            if (rec) __resetPublishedShape(rec);
         }
         changed();
     }
@@ -1696,20 +1696,21 @@ function __physics(target, opts = {}) {
     const name = typeof target === "string" ? target : target.name;
     const r = findObject(name);
     if (!r) throw __shapeUnknown("BA202", "part", name, state.objects.map(o => o.name));
-    if (!state.shapePhysics) state.shapePhysics = {};
-    state.shapePhysics[name] = { ...opts, target: name, solved: false };
+    const plan = state.shapePhysics ?? {};
+    const entry = { ...opts, target: name, solved: false };
+    plan[name] = entry;
+    if (kind === "cloth" && opts.solve !== false && opts.frames) entry.solved = true;
+    state.shapePhysics = plan;
     changed();
-    if (kind === "cloth" && opts.solve !== false && opts.frames) {
-        state.shapePhysics[name].solved = true;
-        return __cloth(name, opts);
-    }
+    if (entry.solved) return __cloth(name, opts);
 }
 
 function __solvePhysics(opts = {}) {
-    const entries = Object.values(state.shapePhysics ?? {}).filter(e => !e.solved);
+    const plan = state.shapePhysics ?? {};
+    const entries = Object.values(plan).filter(e => !e.solved);
     if (!entries.length) return [];
     const results = [];
-    const colliders = Object.values(state.shapePhysics ?? {}).filter(e => e.kind === "collider").map(e => e.target);
+    const colliders = Object.values(plan).filter(e => e.kind === "collider").map(e => e.target);
     const rigids = [];
     for (const e of entries) {
         if (e.kind === "cloth") {
@@ -1721,6 +1722,7 @@ function __solvePhysics(opts = {}) {
         }
     }
     if (rigids.length) results.push(__rigid(rigids, opts));
+    state.shapePhysics = plan;
     return results;
 }
 
@@ -2192,7 +2194,8 @@ function __skinPart(partName, rigObj, mode = "auto", opts = {}) {
     const rigName = typeof rigObj === "string" ? rigObj : rigObj?.name;
     const arm = (state.armatures ?? []).find(a => a.name === rigName);
     if (!arm) throw __shapeUnknown("BA202", "rig", String(rigName), (state.armatures ?? []).map(a => a.name));
-    const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts } });
+    const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts }, rig: rigName });
+    if (typeof __liveShapeDocument !== "undefined") return res;
     if (!state.skins) state.skins = {};
     state.skins[partName] = { armature: rigName, groups: res.groups, weights: res.weights };
     const rec = findObject(partName);
@@ -2228,14 +2231,17 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
         b.roll = ((b.roll ?? 0) * Math.PI) / 180;
     }
     const validated = __call("shape", { kind: "rig_validate", opts: { bones: rawList } });
-    if (!state.armatures) state.armatures = [];
-    const exIdx = state.armatures.findIndex(a => a.name === name);
     const arm = { name, bones: validated.bones, pose: {}, constraints: [] };
-    if (exIdx >= 0) state.armatures[exIdx] = arm; else state.armatures.push(arm);
-    let ob = findObject(name);
     const at = __toPt(opts.at ?? [0, 0, 0]);
-    if (!ob) ob = recordFor(name, "ARMATURE", name, { location: at, rotation: [0, 0, 0], scale: [1, 1, 1] });
-    else { ob.type = "ARMATURE"; ob.location = at; }
+    if (typeof __writeShapeRig === "function") __writeShapeRig(arm,at);
+    else {
+        if (!state.armatures) state.armatures = [];
+        const exIdx = state.armatures.findIndex(a => a.name === name);
+        if (exIdx >= 0) state.armatures[exIdx] = arm; else state.armatures.push(arm);
+        const ob = findObject(name);
+        if (!ob) recordFor(name, "ARMATURE", name, { location: at, rotation: [0, 0, 0], scale: [1, 1, 1] });
+        else { ob.type = "ARMATURE"; ob.location = at; }
+    }
     changed();
 
     const boneNames = () => arm.bones.map(b => b.name);
@@ -2253,7 +2259,7 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
             let pole_target = ikOpts.pole ?? ikOpts.poleTarget ?? "";
             if (Array.isArray(pole_target) || pole_target?.pos) pole_target = __ensureEmpty(`${name}_Pole_${bone}`, __toPt(pole_target));
             else if (pole_target?.name) pole_target = pole_target.name;
-            arm.constraints.push({
+            const entry = {
                 bone, name: ikOpts.name ?? `IK_${bone}`, type: "IK",
                 target: target ?? "", subtarget,
                 pole_target, pole_subtarget: ikOpts.poleSubtarget ?? "",
@@ -2261,7 +2267,9 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
                 chain_length: ikOpts.chainLen ?? ikOpts.chain_length ?? 2,
                 iterations: ikOpts.iterations ?? 500,
                 influence: ikOpts.influence ?? 1.0,
-            });
+            };
+            if (typeof __writeShapeConstraint === "function") __writeShapeConstraint(name,entry);
+            else arm.constraints.push(entry);
             changed();
             return handle;
         },
@@ -2282,7 +2290,8 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
             }
             if (cOpts.trackAxis !== undefined) entry.track_axis = cOpts.trackAxis;
             if (cOpts.upAxis !== undefined) entry.up_axis = cOpts.upAxis;
-            arm.constraints.push(entry);
+            if (typeof __writeShapeConstraint === "function") __writeShapeConstraint(name,entry);
+            else arm.constraints.push(entry);
             changed();
             return handle;
         },
@@ -2293,6 +2302,7 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
                 if (bp.rot) pe.eul = bp.rot.map(v => (v * Math.PI) / 180);
                 if (bp.loc || bp.at) pe.loc = __toPt(bp.loc ?? bp.at);
                 if (bp.scale) pe.scale = Array.isArray(bp.scale) ? bp.scale.slice() : [bp.scale, bp.scale, bp.scale];
+                if (typeof __writeShapePose === "function") __writeShapePose(name,bn,pe,bp);
             }
             changed();
             return handle;

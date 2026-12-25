@@ -1671,6 +1671,7 @@ pub(super) fn run(
     let checkpoint = session.engine.checkpoint();
     session.commands.files().begin(atomic);
     let mut run = Run {
+        config,
         engine: &mut *session.engine,
         commands: &mut *session.commands,
         cancel: session.cancel.clone(),

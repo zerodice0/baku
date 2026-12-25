@@ -110,6 +110,7 @@ impl Stats {
 
 /// Everything a host function of the running program may reach.
 pub(super) struct Run<'a> {
+    pub(super) config: &'a ba_protocol::BaConfig,
     pub(super) engine: &'a mut NativeEngine,
     pub(super) commands: &'a mut dyn CommandHost,
     pub(super) cancel: Option<CancelCheck>,

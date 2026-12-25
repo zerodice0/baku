@@ -106,6 +106,7 @@ function wrapObject(ob) {
         get studioRig() { return ob.get("_baku_studio_rig", false); }, set studioRig(v) { ob["_baku_studio_rig"]=v; },
         get studioView() { return ob.get("_baku_studio_view", false); }, set studioView(v) { ob["_baku_studio_view"]=v; },
         get isDecal() { return ob.get("_baku_decal", false); }, set isDecal(v) { ob["_baku_decal"]=v; },
+        get isCloth() { return ob.get("_baku_cloth", false); }, set isCloth(v) { ob["_baku_cloth"]=v; },
         get isRuler() { return ob.get("_baku_ruler", false); }, set isRuler(v) { ob["_baku_ruler"]=v; },
         get hide_render() { return ob.hide_render; }, set hide_render(v) { ob.hide_render = v; },
         get hide_camera() { return !ob.visible_camera; }, set hide_camera(v) { ob.visible_camera = !v; },
@@ -237,6 +238,71 @@ function __evalShapeFrame(frame) {
     return touched;
 }
 
+function __writeShapeRig(spec, at) {
+    const active = C.view_layer.objects.active;
+    const mode = active?.mode ?? "OBJECT";
+    let object = D.objects.get(spec.name);
+    if (object && object.type !== "ARMATURE")
+        throw __shapeErr("BA201", `object '${spec.name}' is not an armature`);
+    if (mode !== "OBJECT") ops.object.mode_set({mode:"OBJECT"});
+    try {
+        if (!object) {
+            object = D.objects.new(spec.name,D.armatures.new(spec.name));
+            C.collection.objects.link(object);
+        }
+        object.location = at;
+        C.view_layer.objects.active = object;
+        ops.object.mode_set({mode:"EDIT"});
+        try {
+            const bones = object.data.edit_bones;
+            for (const name of bones.keys()) bones.remove(bones.get(name));
+            for (const row of spec.bones) {
+                const bone = bones.new(row.name);
+                bone.head = row.head;
+                bone.tail = row.tail;
+                bone.roll = row.roll;
+                if (row.parent) bone.parent = bones.get(row.parent);
+                if (row.connect !== undefined) bone.use_connect = row.connect;
+                if (row.deform !== undefined) bone.use_deform = row.deform;
+            }
+        } finally {
+            ops.object.mode_set({mode:"OBJECT"});
+        }
+        for (const bone of object.pose.bones) bone.rotation_mode = "XYZ";
+    } finally {
+        C.view_layer.objects.active = active;
+        if (mode !== "OBJECT") ops.object.mode_set({mode});
+    }
+}
+
+function __writeShapeConstraint(name, entry) {
+    const bone = D.objects.get(name).pose.bones.get(entry.bone);
+    const constraint = bone.constraints.new(entry.type);
+    constraint.name = entry.name;
+    constraint.influence = entry.influence;
+    for (const [key,value] of Object.entries(entry)) {
+        if (key === "target" || key === "pole_target") {
+            if (value) constraint[key] = D.objects.get(value);
+        } else if (key === "flag") {
+            for (let i = 0; i < 3; i++) constraint[`use_limit_${"xyz"[i]}`] = !!(value & (1 << i));
+        } else if (key === "chain_length") {
+            constraint.chain_count = value;
+        } else if (key === "subtarget" || key === "pole_subtarget") {
+            if (value) constraint[key] = value;
+        } else if (key !== "bone" && key !== "name" && key !== "influence" && key !== "type") {
+            const limits = /^(x|y|z)(min|max)$/.exec(key);
+            constraint[limits ? `${limits[2]}_${limits[1]}` : key] = value;
+        }
+    }
+}
+
+function __writeShapePose(name, bn, pose, patch) {
+    const bone = D.objects.get(name).pose.bones.get(bn);
+    if (patch.rot) bone.rotation_euler = pose.eul;
+    if (patch.loc || patch.at) bone.location = pose.loc;
+    if (patch.scale) bone.scale = pose.scale;
+}
+
 function wrapCamera(data) {
     return {
         name: data.name,
@@ -289,6 +355,14 @@ function append(items, rec) {
     }
 }
 const state = {
+    get armatures() {
+        return Array.from(D.objects).filter(o=>o.type === "ARMATURE").map(o=>({
+            name:o.name, bones:Array.from(o.data.bones,b=>({
+                name:b.name, head:Array.from(b.head_local), tail:Array.from(b.tail_local),
+                parent:b.parent?.name ?? null,
+            }))
+        }));
+    },
     get objects() { return rows(D.objects,"objects",wrapObject); },
     get materials() { return rows(D.materials,"materials",m=>({name:m.name,shape_sig:m.get("_baku_shape_sig",null)})); },
     get meshes() { return rows(D.meshes,"meshes"); },
@@ -298,6 +372,14 @@ const state = {
     get worlds() { return rows(D.worlds,"worlds",wrapWorld); },
     get shapeRulers() { return C.scene.get("_baku_shape_rulers",false); },
     set shapeRulers(value) { C.scene["_baku_shape_rulers"] = value; },
+    get shapePhysics() { return JSON.parse(C.scene.get("_baku_shape_physics","null")); },
+    set shapePhysics(value) {
+        const scene = C.scene;
+        if (value) scene["_baku_shape_physics"] = JSON.stringify(value);
+        else if (scene.get("_baku_shape_physics",null) !== null) delete scene["_baku_shape_physics"];
+        physicsDeferred = Object.values(value ?? {}).some(e=>!e.solved && (e.kind==="cloth" || e.kind==="rigid"));
+        __saveShapePresentation();
+    },
     get shapeGroups() { return JSON.parse(C.scene.get("_baku_shape_groups","{}")); },
     set shapeGroups(value) {
         const scene = C.scene;
@@ -350,9 +432,9 @@ const meshFields = {
     }
 };
 
-let presentationDeferred = false;
+let presentationDeferred = false, physicsDeferred = false;
 function __saveShapePresentation() {
-    if (!__shapeRig && !__shapeView) {
+    if (!__shapeRig && !__shapeView && !physicsDeferred) {
         if (presentationDeferred) kernel({kind:"presentation_remember",pending:null});
         presentationDeferred = false;
         return;
@@ -383,35 +465,3 @@ function __finishDeferredPresentation(saved) {
     __flush();
 }
 
-function supportedBindings(prefix, bindings, supported) {
-    const api = {};
-    for (const name of Object.keys(bindings)) {
-        if (Object.hasOwn(supported, name)) {
-            Object.defineProperty(api, name, {enumerable:true,value:supported[name]});
-        } else {
-            Object.defineProperty(api, name, {enumerable:true,get:()=>requireNative(prefix + "." + name)});
-        }
-    }
-    return Object.freeze(api);
-}
-function shapeBindings() {
-    return supportedBindings("ba.shape", __shapeApi, {
-        ...__builders,
-        sketch: __sketch, spline: __spline, bezier: __bezier, path: __path, stack: __stack,
-        V: __V, seq: __seq, lerp: __lerp, clamp: __clamp, smoothstep: __smoothstep,
-        cm: __cm, mm: __mm, deg: __deg, rad: __rad, rgb: __rgb, linear: __linear,
-        mat: __shapeMat, inst: __shapeInst, import: __import, compare: __compare, qa: __qa, clearance: __clearance,
-        _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps, _surfaces: __shapeApi._surfaces,
-        _setRes: __shapeApi._setRes, _evalFrame: __shapeApi._evalFrame,
-        key: __key, timeline: __timeline, turntable: __turntable,
-        studio: __shapeStudio, rulers: __shapeRulers, world: __shapeWorld, sky: __shapeSky,
-        light: __shapeLight, frame: __shapeFrame, camera: __shapeCamera, group: __shapeGroup,
-        doc: supportedBindings("ba.shape.doc", __doc, {
-            list: __doc.list, has: __doc.has, get: __doc.get, toShape: __doc.toShape,
-            bounds: __doc.bounds, import: __doc.import, info: __doc.info,
-            update: __doc.update, replace: __doc.replace, cut: __doc.cut, add: __doc.add,
-            remove: __doc.remove, rename: __doc.rename, ungroup: __doc.ungroup,
-            clearKeys: __doc.clearKeys, clear: __doc.clear,
-        }),
-    });
-}
