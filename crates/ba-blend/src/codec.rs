@@ -692,7 +692,8 @@ impl EditHistory {
         const MAX_BLOCKS: usize = 256;
         const MAX_EDITS: usize = 64;
         let count = delta.added.len() + delta.deleted_ids.len() + delta.deleted_data.len()
-            + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len();
+            + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len()
+            + delta.shared_data_runs.iter().map(|run| run.rows).sum::<usize>();
         let parent = std::mem::replace(&mut self.revision, revision);
         if count > MAX_BLOCKS || delta.added.iter().any(|block| {
             block.old == 0 || (block.owner.is_none() && !is_tracked_id(block.code, block.old))
@@ -706,6 +707,9 @@ impl EditHistory {
         blocks.extend(delta.deleted_data.iter().map(|&(id, old)| (id, Some(old), true)));
         blocks.extend(delta.changed_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
         blocks.extend(delta.shared_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
+        blocks.extend(delta.shared_data_runs.iter().flat_map(|run| {
+            (0..run.rows).map(|i| (run.owner, Some(run.first + i as u64 * 8), false))
+        }));
         blocks.extend(delta.added.iter().map(|block| match block.owner {
             Some(owner) => (owner, Some(block.old), true),
             None => (block.old, None, true),
@@ -2205,6 +2209,15 @@ impl<'a> Blend<'a> {
     /// file-wide layout. Raw blocks (including address zero) are preserved.
     pub fn owned_data(&self, owner: u64) -> impl Iterator<Item = (BlockMeta, &[u8])> {
         self.owned_data_blocks(owner).map(|block| (BlockMeta::from(block), self.payload_raw(block)))
+    }
+
+    /// Visit an owner's DATA bytes without flattening shared or patched blocks.
+    pub fn owned_data_chunks(&self, owner: u64) -> impl Iterator<Item = &[u8]> {
+        self.owned_data_blocks(owner).flat_map(|block| {
+            let shared = self.overlay_payload(block.start);
+            shared.into_iter().flat_map(BlockPayload::chunks)
+                .chain(shared.is_none().then(|| self.payload_raw(block)))
+        })
     }
 
     fn owned_data_blocks(&self, owner: u64) -> impl Iterator<Item = &Block> {

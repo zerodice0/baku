@@ -103,8 +103,8 @@ fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bo
     // original streams without hashing more bytes after the first mismatch.
     let (a, b) = if a.len() == b.len() { (&[][..], &[][..]) } else { (a, b) };
     equal_bytes(
-        std::iter::once(a).chain(before.owned_data(old).map(|(_, payload)| payload)),
-        std::iter::once(b).chain(after.owned_data(new).map(|(_, payload)| payload)),
+        std::iter::once(a).chain(before.owned_data_chunks(old)),
+        std::iter::once(b).chain(after.owned_data_chunks(new)),
     )
 }
 
@@ -124,7 +124,7 @@ fn equal_bytes<'a>(
             return left.is_empty() && right.is_empty();
         }
         let n = left.len().min(right.len());
-        if left[..n] != right[..n] {
+        if left.as_ptr() != right.as_ptr() && left[..n] != right[..n] {
             return false;
         }
         left = &left[n..];

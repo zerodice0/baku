@@ -1667,6 +1667,7 @@ fn mesh_row_kind(name: &str, domain: i64, data_type: i64) -> Option<MeshEditKind
     Some(match (name, domain, data_type) {
         (".edge_verts" | ".corner_vert" | ".corner_edge", _, _) => return None,
         ("position", DOMAIN_POINT, DT_FLOAT3) => MeshEditKind::Positions,
+        ("sharp_face", DOMAIN_FACE, DT_BOOL) => MeshEditKind::Shading,
         (_, DOMAIN_CORNER, DT_FLOAT2) => MeshEditKind::Uv,
         (_, _, DT_FLOAT_COLOR | DT_BYTE_COLOR) => MeshEditKind::Color,
         (_, DOMAIN_POINT, _) => MeshEditKind::Points,
@@ -2660,7 +2661,11 @@ fn apply_plan(
         Location::Existing { old, offset, stride, attr } => {
             if plan.single && payload.promote {
                 let attr = attr.ok_or_else(|| ShimError::invalid("missing attribute record"))?;
-                return promote_single_attribute(e, mesh_old, &plan, payload, old, attr);
+                promote_single_attribute(e, mesh_old, &plan, payload, old, attr)?;
+                if attr.kind == Some(MeshEditKind::Shading) {
+                    e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+                }
+                return Ok(());
             }
             let key = Key::data(mesh_old, old);
             let items = if plan.single { 1 } else { plan.count };
@@ -2679,7 +2684,9 @@ fn apply_plan(
                     payload.bytes.extend_from_slice(&tail[..pad]);
                 }
                 e.replace_raw_data(key, payload.bytes)?;
-                if !plan.single && let Some(kind) = attr.and_then(|target| target.kind) {
+                if let Some(kind) = attr.and_then(|target| target.kind)
+                    && (!plan.single || kind == MeshEditKind::Shading)
+                {
                     e.note_mesh_row(mesh_old, kind, 0..plan.count);
                 }
             } else {
@@ -2694,7 +2701,13 @@ fn apply_plan(
             }
             Ok(())
         }
-        Location::Create { .. } => create_attribute(e, mesh_old, &plan, payload),
+        Location::Create { ref name, domain, data_type, .. } => {
+            create_attribute(e, mesh_old, &plan, payload)?;
+            if mesh_row_kind(name, domain, data_type) == Some(MeshEditKind::Shading) {
+                e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+            }
+            Ok(())
+        }
     })
 }
 
@@ -2971,6 +2984,22 @@ fn rebuild_weight_rows<'a>(
         e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices)?.old
     };
     set_deform_layer(e, mesh_old, dvert_old, cleanup, layer)
+}
+
+fn create_full_weight_run(
+    e: &mut Edit, mesh_old: u64, nverts: usize, group: u32, weight: f32, cleanup: &[u64], layer: Option<LayerInfo>,
+) -> Result<()> {
+    let layout = DeformLayout::new(e.file)?;
+    let bytes = nverts.checked_mul(layout.vert_size)
+        .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+    let encoded = layout.encode(&[(group, weight)])?;
+    let first = e.append_data_batch(mesh_old, layout.weight_sdna, std::iter::repeat_n((1, encoded), nverts))?;
+    let mut vertices = vec![0; bytes];
+    for (i, row) in vertices.chunks_exact_mut(layout.vert_size).enumerate() {
+        layout.write_vertex(row, first + i as u64 * 8, 1)?;
+    }
+    let dvert = e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices.into())?;
+    set_deform_layer(e, mesh_old, dvert.old, cleanup, layer)
 }
 
 // An owned consecutive run avoids a per-vertex address lookup or allocation.
@@ -4798,14 +4827,18 @@ impl NativeEngine {
         let (mesh, object) = self.mesh_and_object(h)?;
         let mesh_old = mesh.old();
         let nverts = mesh_counts(mesh)?.verts;
-        let updates: Vec<(usize, f32)> = if indices.is_empty() {
-            if weights.len() != nverts {
-                return Err(ShimError::value(format!(
-                    "expected {nverts} weights (one per vertex), got {}", weights.len()
-                )));
+        let uniform = mode == 0 && nverts != 0 && indices.len() == nverts
+            && weights.len() == 1 && weights[0] > 0.0
+            && indices.iter().enumerate().all(|(i, &vertex)| i32::try_from(i) == Ok(vertex));
+        let build_updates = || -> Result<Vec<(usize, f32)>> {
+            if indices.is_empty() {
+                if weights.len() != nverts {
+                    return Err(ShimError::value(format!(
+                        "expected {nverts} weights (one per vertex), got {}", weights.len()
+                    )));
+                }
+                return Ok(weights.iter().copied().enumerate().collect());
             }
-            weights.iter().copied().enumerate().collect()
-        } else {
             if weights.is_empty() || (weights.len() != 1 && weights.len() != indices.len()) {
                 return Err(ShimError::value("weights must match indices, or be one scalar weight"));
             }
@@ -4819,8 +4852,9 @@ impl NativeEngine {
             if !updates.is_sorted_by_key(|&(index, _)| index) {
                 updates.sort_by_key(|&(index, _)| index);
             }
-            updates
+            Ok(updates)
         };
+        let updates = (!uniform).then(&build_updates).transpose()?;
         let (names, placement, object_old) = group_names(mesh, object);
         let group_index = names.iter().position(|name| name == group).unwrap_or(names.len());
         let gidx = u32::try_from(group_index).map_err(|_| ShimError::range("too many vertex groups"))?;
@@ -4844,16 +4878,21 @@ impl NativeEngine {
                     }
                 }
             }
+            e.note_mesh_row(mesh_old, MeshEditKind::Weights, 0..nverts);
             if let Some((existing, vertices)) = source {
-                if mode == 0 && nverts != 0 && updates.len() == nverts
-                    && weights.len() == 1 && weights[0] > 0.0
-                    && updates.iter().enumerate().all(|(i, &(vertex, _))| i == vertex)
-                    && replace_full_weight_run(e, mesh_old, &vertices, nverts, gidx, weights[0])?
-                {
+                if uniform && replace_full_weight_run(e, mesh_old, &vertices, nverts, gidx, weights[0])? {
                     return Ok(nverts as i32);
                 }
+                let updates = match updates {
+                    Some(updates) => updates,
+                    None => build_updates()?,
+                };
                 return patch_weight_rows(e, mesh_old, existing, vertices, gidx, &updates, mode);
             }
+            let Some(updates) = updates else {
+                create_full_weight_run(e, mesh_old, nverts, gidx, weights[0], &cleanup, layer)?;
+                return Ok(nverts as i32);
+            };
             let rows: Vec<_> = updates.chunk_by(|a, b| a.0 == b.0).filter_map(|rows| {
                 let value = weight_after(0.0, rows, mode);
                 (value > 0.0).then_some((rows[0].0, (gidx, value)))
@@ -5223,6 +5262,7 @@ mod tests {
         engine.vertex_group_assign(mesh, "Weights", &indices, &[0.25], 0)?;
         let checkpoint = engine.checkpoint();
         engine.vertex_group_assign(mesh, "Weights", &indices, &[0.5], 0)?;
+        assert!(engine.authored_changed_since(&checkpoint));
         engine.vertex_group_assign(mesh, "Weights", &[1], &[0.75], 0)?;
         let updated = engine.exact_save();
         for (snapshot, expected) in [(checkpoint.exact_save(), [0.25, 0.25]), (updated, [0.5, 0.75])] {
