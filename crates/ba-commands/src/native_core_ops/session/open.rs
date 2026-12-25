@@ -193,6 +193,28 @@ pub(super) fn handle_open(
     open_with(ctx, params, TEXT_SCRIPT_RUNNER.get().copied())
 }
 
+#[test]
+fn lazy_open_matches_the_eager_mesh_after_an_authored_transform() {
+    use ba_core::dom::Kind;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scene.blend");
+    let mut source = NativeEngine::new().unwrap();
+    source.file_save_exact(&path).unwrap();
+    let mut eager = NativeEngine::open(&path).unwrap();
+    source.file_open_reclaiming_evaluation(&path).unwrap();
+    for engine in [&mut source, &mut eager] {
+        let object = engine.find(Kind::Object, "Cube").unwrap();
+        engine.set_json(object, "location", json!([1.0, 2.0, 3.0])).unwrap();
+    }
+    let lazy = source.evaluated_mesh_named("Cube").unwrap();
+    let reference = eager.evaluated_mesh_named("Cube").unwrap();
+    assert_eq!(lazy.transform, reference.transform);
+    assert_eq!(lazy.positions, reference.positions);
+    assert_eq!(lazy.triangles, reference.triangles);
+    assert_eq!(source.exact_save(), eager.exact_save());
+}
+
 /// session.open with `runner` for the file's registered blocks.
 fn open_with(
     ctx: &mut NativeCommandContext<'_>,

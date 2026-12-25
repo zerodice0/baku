@@ -2385,7 +2385,9 @@ impl<'a> Blend<'a> {
                 for block in &self.layout.blocks {
                     if let Some(data) = ov.base_overrides.get(&block.start) {
                         emit(bytes(&raw[start..block.start]))?;
-                        emit(bytes(data))?;
+                        for chunk in data.chunks() {
+                            emit(bytes(chunk))?;
+                        }
                         start = block.start + block.len;
                     }
                 }
@@ -2403,7 +2405,9 @@ impl<'a> Blend<'a> {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 let entry = ov.added[slot].as_ref().expect("materialized overlay slot is live");
                 emit(SerializedChunk::Header(block.encoded(h)?))?;
-                emit(bytes(&entry.payload))?;
+                for chunk in entry.payload.chunks() {
+                    emit(bytes(chunk))?;
+                }
                 continue;
             }
             let old_head = raw_start - head_size;
@@ -2414,7 +2418,9 @@ impl<'a> Blend<'a> {
             if let Some(data) = ov.base_overrides.get(&raw_start) {
                 emit(bytes(&raw[run.start..raw_start]))?;
                 run = 0..0;
-                emit(bytes(data))?;
+                for chunk in data.chunks() {
+                    emit(bytes(chunk))?;
+                }
             } else {
                 run.end = raw_start + block.len;
             }
@@ -2522,6 +2528,34 @@ impl<'a> Blend<'a> {
         }
         compression::write_zstd_chunks(filtered.into_iter(), out)
     }
+}
+
+#[test]
+fn compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
+    let mut file = Blend::from_raw(crate::writer::Scene::default().encode(Compression::Raw)?)?;
+    let owner = file.ids("SC").next().unwrap().old();
+    let old = file.blocks().iter().map(|b| b.old).max().unwrap() + 8;
+    file.apply_delta_in_place(BlockDelta {
+        added: vec![AddedBlockSpec {
+            owner: Some(owner),
+            code: *b"DATA",
+            old,
+            count: 1,
+            sdna: 0,
+            payload: vec![17; 270_000].into(),
+        }],
+        ..Default::default()
+    })?;
+    let added = file.blocks().iter().find(|b| b.old == old).unwrap();
+    let at = added.start - 2;
+    let end = added.start + added.len - 9;
+    let mut expected = Vec::new();
+    file.write(&mut expected, Compression::Raw)?;
+    expected.splice(at..end, [8, 9, 10]);
+    let mut compressed = Vec::new();
+    file.write_zstd_spliced(&mut compressed, std::iter::once((at..end, &[8, 9, 10][..])))?;
+    assert_eq!(compressed, compression::encode(&expected, Compression::Zstd)?);
+    Ok(())
 }
 
 enum SerializedChunk<'a> {

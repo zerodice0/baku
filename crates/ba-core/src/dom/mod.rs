@@ -1396,6 +1396,7 @@ impl NativeEngine {
         // Keep the eager path when cache warnings or linked overrides must
         // be resolved at open, rather than at the first evaluated read.
         let defer_lowering = defer_lowering && blend.ids("LI").next().is_none()
+            && !blend.ids("CA").any(|camera| camera.int("dof.flag") & 1 != 0)
             && !blend.ids("OB").any(|object| object.ptr("modifiers.first") != 0);
         let mut doc = Document::parse_input(
             None, path.to_owned(), None, None, None, None, defer_lowering, || Ok(blend),
