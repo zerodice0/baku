@@ -9,6 +9,9 @@ use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+mod reshape;
+use reshape::{ShapeChange, reshape};
+
 type Kw = Map<String, Value>;
 const FINISHED: Rna<&str> = Ok("FINISHED");
 const CANCELLED: Rna<&str> = Ok("CANCELLED");
@@ -41,10 +44,37 @@ macro_rules! weight {
     };
 }
 
+macro_rules! shape_change {
+    ($name:literal,$kind:ident $(,$key:literal)*) => {
+        Op {
+            id: concat!("transform.",$name),
+            keys: &[$($key,)* "value", "mirror", "use_proportional_edit", "proportional_edit_falloff",
+                "proportional_size", "use_proportional_connected", "use_proportional_projected",
+                "snap", "release_confirm", "use_accurate"],
+            poll: edit_poll,
+            run: |e,k,t,_| reshape(e,k,t,ShapeChange::$kind),
+        }
+    };
+}
+
 pub(super) const OPS: &[Op] = &[
     affine!("translate", Translate; "snap_align", "snap_normal", "cursor_transform", "texture_space"),
     affine!("rotate", Rotate; "orient_axis", "center_override"),
     affine!("resize", Resize; "mouse_dir_constraint", "center_override", "texture_space"),
+    shape_change!("push_pull", PushPull,"center_override"),
+    shape_change!("tosphere", Sphere,"center_override"),
+    shape_change!("shrink_fatten", Shrink,"use_even_offset"),
+    Op {
+        id: "transform.transform",
+        keys: &["mode", "value", "orient_axis", "orient_type", "orient_matrix", "orient_matrix_type",
+            "constraint_axis", "mirror", "use_proportional_edit", "proportional_edit_falloff",
+            "proportional_size", "use_proportional_connected", "use_proportional_projected",
+            "snap", "snap_elements", "use_snap_project", "snap_target", "snap_point",
+            "use_snap_self", "use_snap_edit", "use_snap_nonedit", "use_snap_selectable",
+            "gpencil_strokes", "center_override", "release_confirm", "use_accurate"],
+        poll,
+        run: |e,k,t,_| transform_mode(e,k,t),
+    },
     transform!("mirror", Mirror, poll; "gpencil_strokes", "center_override"),
     transform!("bbone_resize", BoneSize, poll; "value", "mirror"),
     Op {
@@ -326,6 +356,19 @@ impl<'a> Options<'a> {
     }
 }
 
+pub(super) fn translate_edit_delta(
+    e: &NativeEngine, t: &Targets, o: Handle, k: &Kw,
+) -> Rna<DVec3> {
+    let keys = OPS.iter().find(|op| op.id == "transform.translate").unwrap().keys;
+    if let Some((key, value)) = k.iter().find(|(key, _)| !keys.contains(&key.as_str())) {
+        return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.{key}={value}' is not supported")));
+    }
+    unsupported(k, "use_proportional_edit", json!(false))?;
+    let options = Options::parse(Kind::Translate, k)?;
+    let basis = orientation(e, t, o, &options, true)?;
+    Ok(inverse(object_world_dmat4(e, o)?)?.transform_vector3(options.change.offset(basis, 1.)))
+}
+
 fn transform(e: &mut NativeEngine, k: &Kw, t: &Targets, kind: Kind) -> Rna<&'static str> {
     let options = Options::parse(kind, k)?;
     let mode = t
@@ -343,6 +386,30 @@ fn transform(e: &mut NativeEngine, k: &Kw, t: &Targets, kind: Kind) -> Rna<&'sta
             "transform object mode={mode} is not supported; use Object or Edit Mesh mode"
         ))),
     }
+}
+
+fn transform_mode(e: &mut NativeEngine, k: &Kw, t: &Targets) -> Rna<&'static str> {
+    let mode=k.get("mode").map_or(Ok("TRANSLATION"),|v|v.as_str().ok_or_else(||ShimError::value(format!("'mode={v}' expects a transform name"))))?;
+    let (kind, len)=match mode {
+        "TRANSLATION"=>(Kind::Translate,3),
+        "ROTATION"=>(Kind::Rotate,1),
+        "RESIZE"=>(Kind::Resize,3),
+        "MIRROR"=>(Kind::Mirror,0),
+        "TRACKBALL"=>(Kind::Trackball,2),
+        "BONE_SIZE"=>(Kind::BoneSize,3),
+        _=>return Err(ShimError::unsupported(format!("'mode={mode}' is not supported by the background transform dispatcher"))),
+    };
+    let mut options=k.clone();
+    options.remove("mode");
+    if let Some(v)=k.get("value") {
+        let row=numbers::<4>(v,"value")?;
+        if len==0 {
+            options.remove("value");
+        } else {
+            options.insert("value".into(),if len==1{json!(row[0])}else{json!(row[..len])});
+        }
+    }
+    transform(e,&options,t,kind)
 }
 
 fn linear(m: DMat4) -> DMat3 {
@@ -827,7 +894,7 @@ fn edit(e: &mut NativeEngine, t: &Targets, options: &Options<'_>) -> Rna<&'stati
         let inverse = inverse(mesh.world)?;
         let unweighted = options.change.linear(frame, 1.);
         let translation = options.change.offset(frame, 1.);
-        apply_vertices(e, mesh, |p, selected| {
+        apply_vertices(e, mesh, |_, p, selected| {
             let w = influence(p, selected, &sources, options.proportional);
             if w == 0. {
                 return Ok(None);
@@ -848,7 +915,7 @@ fn edit(e: &mut NativeEngine, t: &Targets, options: &Options<'_>) -> Rna<&'stati
 fn apply_vertices(
     e: &mut NativeEngine,
     mut m: EditWork,
-    mut effect: impl FnMut(DVec3, bool) -> Rna<Option<DVec3>>,
+    mut effect: impl FnMut(usize, DVec3, bool) -> Rna<Option<DVec3>>,
 ) -> Rna<()> {
     if e.ptr(m.handle, "key")?.is_some() {
         let mut mesh = e.bmesh_read(m.object)?;
@@ -856,7 +923,7 @@ fn apply_vertices(
             if m.hidden[i] != 0 {
                 continue;
             }
-            if let Some(out) = effect(m.world.transform_point3(p.as_dvec3()), m.selected[i] != 0)? {
+            if let Some(out) = effect(i, m.world.transform_point3(p.as_dvec3()), m.selected[i] != 0)? {
                 let out = glam::Vec3::from_array(float3(out)?);
                 *p = out;
             }
@@ -867,7 +934,7 @@ fn apply_vertices(
             if m.hidden[i] != 0 {
                 continue;
             }
-            if let Some(out) = effect(m.world.transform_point3(coords(xyz)), m.selected[i] != 0)? {
+            if let Some(out) = effect(i, m.world.transform_point3(coords(xyz)), m.selected[i] != 0)? {
                 xyz.copy_from_slice(&float3(out)?);
             }
         }
@@ -927,23 +994,8 @@ fn rotate_normals(e: &mut NativeEngine, t: &Targets, options: &Options<'_>) -> R
         let mut normals = ba_core::dom::api_mesh_normals(&mesh, "CORNER")?;
         for (face, offsets) in mesh.face_offsets.windows(2).enumerate() {
             let range = offsets[0] as usize..offsets[1] as usize;
-            if state.hidden[2][face] != 0 {
-                continue;
-            }
-            for l in range.clone() {
-                let prev = if l == range.start {
-                    range.end - 1
-                } else {
-                    l - 1
-                };
-                let selected = (mode & 4 != 0 && state.flags[2][face] != 0)
-                    || (mode & 2 != 0
-                        && [l, prev].iter().any(|&j| {
-                            let edge = mesh.corner_edges[j] as usize;
-                            state.flags[1][edge] != 0 && state.hidden[1][edge] == 0
-                        }))
-                    || (mode & 1 != 0 && m.selected[mesh.corner_verts[l] as usize] != 0);
-                if selected {
+            for l in range {
+                if selected_normal_corner(&mesh, &state, mode, face, l) {
                     let n = &mut normals[l];
                     *n = float3(
                         (rotation * DVec3::from_array(n.map(f64::from))).normalize_or_zero(),
@@ -954,6 +1006,30 @@ fn rotate_normals(e: &mut NativeEngine, t: &Targets, options: &Options<'_>) -> R
         write_normals(e, m.object, &mesh, &normals)?;
     }
     if work.is_empty() { CANCELLED } else { FINISHED }
+}
+
+pub(super) fn selected_normal_corner(
+    mesh: &ba_blend::mesh::Mesh,
+    state: &ba_core::bmesh::EditSelection,
+    mode: u8,
+    face: usize,
+    corner: usize,
+) -> bool {
+    if state.hidden[2][face] != 0 {
+        return false;
+    }
+    let prev = if corner == mesh.face_offsets[face] as usize {
+        mesh.face_offsets[face + 1] as usize - 1
+    } else {
+        corner - 1
+    };
+    let vertex = mesh.corner_verts[corner] as usize;
+    (mode & 4 != 0 && state.flags[2][face] != 0)
+        || (mode & 2 != 0 && [corner, prev].into_iter().any(|c| {
+            let edge = mesh.corner_edges[c] as usize;
+            state.flags[1][edge] != 0 && state.hidden[1][edge] == 0
+        }))
+        || (mode & 1 != 0 && state.flags[0][vertex] != 0 && state.hidden[0][vertex] == 0)
 }
 
 pub(super) fn write_normals(
@@ -1031,7 +1107,7 @@ fn warp(e: &mut NativeEngine, k: &Kw, t: &Targets) -> Rna<&'static str> {
     let unproject = inverse(view)?;
     for m in work {
         let to_local = inverse(m.world)? * unproject;
-        apply_vertices(e, m, |p, selected| {
+        apply_vertices(e, m, |_, p, selected| {
             if !selected {
                 return Ok(None);
             }
@@ -1058,7 +1134,7 @@ mod tests {
     #[test]
     fn parity_transform_object_scale_and_mirror_preserve_channels() -> Rna<()> {
         let mut e = NativeEngine::new()?;
-        let h = e.create(Id::Object, "Actor")?;
+        let h = e.create_object("Actor", None)?;
         e.select(&[h], Some(h))?;
         e.set_vec(h, "location", &[1., 2., 3.])?;
         let target = Targets::default();
@@ -1075,7 +1151,7 @@ mod tests {
             Kind::Resize,
             json!({"value":[2.,3.,4.],"constraint_axis":[false,true,false]}),
         )?;
-        let scale = e.value(h)?.floats::<3>("scale");
+        let scale = e.value(h)?.floats::<3>("size");
         for (actual, expected) in scale.into_iter().zip([2.54951, 2.54951, 4.]) {
             assert!((actual - expected).abs() <= 1e-5);
         }
@@ -1084,7 +1160,7 @@ mod tests {
             Kind::Mirror,
             json!({"orient_type":"LOCAL","constraint_axis":[true,false,false]}),
         )?;
-        assert!(e.value(h)?.floats::<3>("scale")[0] < 0.);
+        assert!(e.value(h)?.floats::<3>("size")[0] < 0.);
         assert_eq!(e.value(h)?.floats::<3>("loc"), [1., 2., 3.]);
         Ok(())
     }
