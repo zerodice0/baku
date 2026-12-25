@@ -528,6 +528,7 @@ impl NativeEngine {
         if users <= 1 && key == 0 {
             let direct = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?);
             if self.transaction(|engine| {
+                let topology_basis = engine.topology_rewrite_basis();
                 let written = if let Some(direct) = &direct {
                     engine.try_write_direct_modifier(mesh, direct)?
                 } else {
@@ -536,8 +537,10 @@ impl NativeEngine {
                 if !written && !engine.try_apply_prepared_cage(object, modifier, mesh, kind, merge_customdata)? {
                     return Ok(false);
                 }
+                let proof = engine.topology_proof(mesh);
                 engine.remove_object_modifier(object, modifier)?;
                 engine.note_modifier_apply(base, object);
+                engine.finish_topology_rewrite(topology_basis, mesh, proof);
                 Ok(true)
             })? {
                 return Ok(warning);
@@ -574,18 +577,10 @@ impl NativeEngine {
             engine.write_modifier_geometry(
                 target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
-            let topology_basis = topology_basis.map(|mut basis| {
-                let proof = engine.doc.mesh_topology.as_ref()
-                    .and_then(|edits| edits.meshes.get(&target.old()).copied())
-                    .unwrap_or(crate::dom::MeshTopologyProof::Inspect);
-                basis.meshes.insert(target.old(), proof);
-                basis
-            });
+            let proof = engine.topology_proof(target);
             engine.remove_object_modifier(object, modifier)?;
-            if topology_basis.is_some() {
-                engine.doc.mesh_topology = topology_basis;
-            }
             engine.note_modifier_apply(base, object);
+            engine.finish_topology_rewrite(topology_basis, target, proof);
             Ok(warning)
         })
     }

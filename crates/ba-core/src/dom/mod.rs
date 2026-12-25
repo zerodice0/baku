@@ -2069,6 +2069,13 @@ impl NativeEngine {
         }
     }
 
+    /// What the writer proved about `mesh`, before a later edit drops it.
+    fn topology_proof(&self, mesh: Handle) -> MeshTopologyProof {
+        self.doc.mesh_topology.as_ref()
+            .and_then(|edits| edits.meshes.get(&mesh.old()).copied())
+            .unwrap_or(MeshTopologyProof::Inspect)
+    }
+
     fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle, proof: MeshTopologyProof) {
         if let Some(mut basis) = basis {
             basis.meshes.insert(mesh.old(), proof);

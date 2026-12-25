@@ -219,6 +219,15 @@ impl Mesh {
         Ok(tags)
     }
 
+    /// Bevel a complete neighborhood without renumbering its original vertices
+    /// or rebuilding edges; the flat caller reconciles those against the mesh.
+    pub(crate) fn bevel_patch(&mut self, op: &Value) -> Result<()> {
+        let domain = if op["affect"] == "VERTICES" { Domain::Vert } else { Domain::Edge };
+        let sel = self.select(op, domain)?;
+        self.check_growth("bevel", op, &sel)?;
+        self.bevel(op, &sel)
+    }
+
     pub(super) fn bevel(&mut self, op: &Value, sel: &Selection) -> Result<()> {
         let mut profile = Profile {
             arcs: BTreeMap::new(),

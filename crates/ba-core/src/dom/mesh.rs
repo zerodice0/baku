@@ -3414,6 +3414,7 @@ impl NativeEngine {
             pad(&cage.sharp_edge, edges.len(), false)
         };
         let built = BuiltGeometry {
+            bounded_positions: cage.positions.iter().flatten().copied().all(crate::blend_bridge::safe_local_position),
             positions: &cage.positions,
             edges: Cow::Borrowed(edges),
             corner_verts: &cage.corner_verts,
@@ -3451,7 +3452,7 @@ impl NativeEngine {
     pub fn bmesh_read(&self, h: Handle) -> Result<crate::bmesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
         let doc = self.document();
-        let mut authored = doc.mesh(mesh.old())?;
+        let mut authored = doc.mesh_for_edit(mesh.old())?;
         let value = self.value(mesh)?;
         let active = value.string("active_uv_map_attribute");
         if let Some(uv) = authored.uv_map(active) {
@@ -4093,20 +4094,14 @@ mod tests {
                     assert_eq!(face, 0);
                     Ok(Some(op.clone()))
                 })?, Some(true));
-                let fast = engine.mesh_read(object)?;
+                let fast = local::column_bytes(&engine, object)?;
                 let fast_state = engine.mesh_edit_selection(object)?;
                 engine.restore(&checkpoint)?;
 
                 let mut cage = engine.mesh_edit_cage(object)?.unwrap();
                 assert!(cage.apply(&op).unwrap());
                 engine.mesh_commit_edit_cage(object, cage)?;
-                let regular = engine.mesh_read(object)?;
-                assert_eq!(fast.positions, regular.positions, "{op}");
-                assert_eq!(fast.edges, regular.edges, "{op}");
-                assert_eq!(fast.corner_verts, regular.corner_verts, "{op}");
-                assert_eq!(fast.corner_edges, regular.corner_edges, "{op}");
-                assert_eq!(fast.face_offsets, regular.face_offsets, "{op}");
-                assert_eq!(fast.sharp_face, regular.sharp_face, "{op}");
+                assert_eq!(fast, local::column_bytes(&engine, object)?, "{op}");
                 assert_eq!(fast_state, engine.mesh_edit_selection(object)?, "{op}");
                 engine.restore(&checkpoint)?;
             }
