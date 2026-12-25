@@ -1339,15 +1339,15 @@ fn route(
         output::print_error(&error, g.pretty);
         return Ok(error.exit);
     }
-    if !g.native && !g.daemon && !g.no_start && !native {
+    if !g.native && !g.daemon && !g.no_start && !native && g.request_key.is_none() {
         resident::require_local()?;
-        if g.request_key.is_none() {
-            // Publish daemon ownership before releasing the routing lock. A simultaneous
-            // explicit --native start must not create another document with this name.
-            if let Err(error) = session::resolve_for_call(g, session::Start::for_command(cmd, false)) {
-                output::print_error(&error, g.pretty);
-                return Ok(error.exit);
-            }
+        // Publish daemon ownership before releasing the routing lock. A simultaneous
+        // explicit --native start must not create another document with this name.
+        let mut paths = session::Paths::from_globals(g);
+        paths.park_on_idle = true;
+        if let Err(error) = session::ensure_session(&paths, &name, session::Start::for_command(cmd, false)) {
+            output::print_error(&error, g.pretty);
+            return Ok(error.exit);
         }
         drop(guard);
         return serve("ba-daemon is the default session host");
