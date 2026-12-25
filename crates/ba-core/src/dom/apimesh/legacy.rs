@@ -3,6 +3,43 @@ use ba_blend::{Endian, Value as Record};
 use glam::{Mat3, Quat};
 use serde_json::{Value, json};
 
+impl NativeEngine {
+    /// Blender writes Skin modifier properties as MVertSkin even in current .blend files.
+    pub fn edit_legacy_skin_vertices(
+        &mut self, object: Handle, mut update: impl FnMut(usize, &mut [f32; 2], &mut u32),
+    ) -> Result<bool> {
+        let mesh = self.value(object)?.follow("data").filter(|v| v.ty() == "Mesh")
+            .ok_or_else(|| ShimError::value("expected a mesh object"))?;
+        let Some(layer) = mesh.array("vert_data.layers").chain(mesh.array("vdata.layers"))
+            .find(|layer| layer.int("type") == 36)
+        else { return Ok(false); };
+        let addr = layer.ptr("data");
+        if addr == 0 { return Ok(false); }
+        let mesh = self.handle(Key::id(mesh.old()))?;
+        let count = self.mesh_attribute_domain_count(mesh, crate::dom::MeshAttributeDomain::Point)?;
+        self.writable(mesh)?;
+        self.edit(|edit| {
+            let (stride, radius, _) = field_layout(edit.file, "MVertSkin", "radius")?;
+            let (_, flag, _) = field_layout(edit.file, "MVertSkin", "flag")?;
+            let endian = edit.file.header().endian;
+            let data = edit.bytes_mut(Key::data(mesh.old(), addr))?;
+            if count > data.len() / stride { return Err(ShimError::invalid("truncated skin vertex data")); }
+            for (i, row) in data.chunks_exact_mut(stride).take(count).enumerate() {
+                let mut radii = [f32_at(row, radius, endian), f32_at(row, radius + 4, endian)];
+                let mut flags = endian.u32(row[flag..flag + 4].try_into().unwrap());
+                update(i, &mut radii, &mut flags);
+                put_f32(row, radius, radii[0], endian);
+                put_f32(row, radius + 4, radii[1], endian);
+                row[flag..flag + 4].copy_from_slice(&match endian {
+                    Endian::Little => flags.to_le_bytes(),
+                    Endian::Big => flags.to_be_bytes(),
+                });
+            }
+            Ok(true)
+        })
+    }
+}
+
 fn f32_at(bytes: &[u8], offset: usize, endian: Endian) -> f32 {
     f32::from_bits(endian.u32(bytes[offset..offset + 4].try_into().unwrap()))
 }
@@ -388,6 +425,61 @@ impl NativeEngine {
                 bytes[i] = 1;
             }
             e.ptr(h.key, "bevel_profile", profile.old)
+        })
+    }
+
+    /// Store an object's sampled world-space translations as a Blender motion path.
+    pub fn store_object_motion_path(&mut self, object: Handle, start: i32, samples: &[[f32; 3]], settings: Option<(i32, i32)>) -> Result<()> {
+        self.writable(object)?;
+        let ob = self.value(object)?;
+        let flags = ob.int("avs.path_bakeflag");
+        let current = self.ptr(object, "motion_path")?;
+        let existing = current.and_then(|h| self.value(h).ok());
+        let previous_points = existing.map_or(0, |p| p.ptr("points"));
+        let reuse_points = previous_points != 0 && existing.is_some_and(|p| p.int("length") == samples.len() as i64);
+        let (stride, co, _) = field_layout(self.document(), "bMotionPathVert", "co")?;
+        let endian = self.document().header().endian;
+        let end = i64::from(start) + samples.len() as i64;
+        self.edit(|e| {
+            let path = match current { Some(p) => p.key, None => e.add(object.old(), "bMotionPath", 1)? };
+            let points = if reuse_points { Key::data(object.old(), previous_points) } else {
+                let points = e.add(object.old(), "bMotionPathVert", samples.len())?;
+                e.ptr(path, "points", points.old)?;
+                if previous_points != 0 { e.delete(Key::data(object.old(), previous_points))?; }
+                e.int(path, "line_thickness", 2)?;
+                e.int(path, "flag", 8 | i64::from(flags & 2 != 0))?;
+                e.floats(path, "color", &[1.0, 0.0, 0.0])?;
+                e.floats(path, "color_post", &[0.1, 1.0, 0.1])?;
+                points
+            };
+            for (bytes, sample) in e.bytes_mut(points)?.chunks_exact_mut(stride).zip(samples) {
+                for (i, &coordinate) in sample.iter().enumerate() { put_f32(bytes, co + 4 * i, coordinate, endian); }
+            }
+            e.int(path, "start_frame", start.into())?;
+            e.int(path, "end_frame", end)?;
+            e.int(path, "length", samples.len() as i64)?;
+            e.ptr(object.key, "mpath", path.old)?;
+            e.int(object.key, "avs.path_bakeflag", flags | 4)?;
+            if let Some((display, range)) = settings {
+                e.int(object.key, "avs.path_type", display.into())?;
+                e.int(object.key, "avs.path_range", range.into())?;
+                e.int(object.key, "avs.path_sf", start.into())?;
+                e.int(object.key, "avs.path_ef", end - 1)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clear_object_motion_path(&mut self, object: Handle) -> Result<()> {
+        let Some(path) = self.ptr(object, "motion_path")? else { return Ok(()); };
+        self.writable(object)?;
+        let points = self.value(path)?.ptr("points");
+        let flags = self.value(object)?.int("avs.path_bakeflag");
+        self.edit(|e| {
+            e.ptr(object.key, "mpath", 0)?;
+            e.int(object.key, "avs.path_bakeflag", flags & !4)?;
+            if points != 0 { e.delete(Key::data(object.old(), points))?; }
+            e.delete(path.key)
         })
     }
 

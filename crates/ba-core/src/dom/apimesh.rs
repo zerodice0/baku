@@ -9,6 +9,7 @@ use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod animation;
+pub use animation::flip_side;
 mod camera;
 mod curves;
 mod legacy;

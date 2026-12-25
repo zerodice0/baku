@@ -866,6 +866,27 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Whether the typed data has the standard object target pointer.
+    pub fn constraint_accepts_target(&self, constraint: Handle) -> Result<bool> {
+        let value = self.value(constraint)?;
+        Ok(value.follow("data").is_some_and(|data| {
+            data.field(if data.ty() == "bShrinkwrapConstraint" { "target" } else { "tar" }).is_some()
+        }))
+    }
+
+    pub fn set_active_object_constraint(&mut self, object: Handle, constraint: Handle) -> Result<()> {
+        self.writable(object)?;
+        let constraints = self.constraints(object)?;
+        if !constraints.contains(&constraint) { return Err(ShimError::missing("constraint is not on this object")); }
+        self.edit(|e| {
+            for item in constraints {
+                let flag = e.value(item.key)?.int("flag");
+                e.int(item.key, "flag", (flag & !16) | if item == constraint { 16 } else { 0 })?;
+            }
+            Ok(())
+        })
+    }
+
     /// Unlink and delete a constraint and its typed data block.
     pub fn remove_constraint(&mut self, owner_handle: Handle, constraint: Handle) -> Result<()> {
         let owner_ty = self.value(owner_handle)?.ty();
@@ -2676,7 +2697,9 @@ impl NativeEngine {
                     Ok(e.raw(owner, &bytes)?.old)
                 };
                 let sock = e.add(owner, "bNodeTreeInterfaceSocket", 1)?;
-                e.int(sock, "item.item_type", 0)?;
+                e.int(sock, "item.item_type", 1)?;
+                let value = geometry::interface::new_value(e, owner, sock_code)?;
+                e.ptr(sock, "socket_data", value)?;
                 let name_ptr = cstr_raw(e, &name_s)?;
                 let desc_ptr = cstr_raw(e, &desc_s)?;
                 let stype_ptr = cstr_raw(e, &stype_s)?;
@@ -2687,7 +2710,12 @@ impl NativeEngine {
                 e.ptr(sock, "identifier", id_ptr)?;
                 e.int(sock, "flag", if is_output { 2 } else { 1 })?;
                 let mut addrs = old_addrs;
-                addrs.push(sock.old);
+                let tree_view = e.value(tree_key)?;
+                let position = addrs.iter().position(|&address| tree_view.get(address).is_some_and(|item|
+                    item.ty() == "bNodeTreeInterfacePanel"
+                        || is_output && item.ty() == "bNodeTreeInterfaceSocket" && item.int("flag") & 2 == 0))
+                    .unwrap_or(addrs.len());
+                addrs.insert(position, sock.old);
                 let mut raw_ptrs = Vec::with_capacity(addrs.len() * header.pointer_size);
                 for addr in &addrs {
                     match (header.endian, header.pointer_size) {

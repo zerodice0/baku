@@ -12,13 +12,14 @@ mod coordinates;
 mod corner_uv;
 pub use corner_uv::remap_corners_uv;
 mod eval;
+pub use eval::data_transfer::MeshDataTransfer;
 pub(crate) use eval::bevel_edit_mesh;
 pub(crate) use eval::particles;
 use eval::{cache_geometry::{CacheInputCapture, ExternalCacheInputs}, evaluated_geometry_cache::GeometryCache};
 pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
-pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
+pub(crate) use eval::{apply_modifier_cage, decimate_face_count, mesh_before_modifier, nonmesh::conversion_mesh};
 pub(crate) use eval::nodes_mesh::gn_topology::edit_hull;
 pub(crate) use eval::stack_ops::wireframe::edit_wireframe;
 pub(crate) use eval::stack_ops::decimate::edit_reduction;
@@ -3279,10 +3280,7 @@ fn lower_impl(
             ) else {
                 continue;
             };
-            let q = tri_to_quat(v1, v2, v3);
-            let mut local_tri = Mat4::from_quat(q);
-            local_tri.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
-            par_world * local_tri
+            triangle_parent_matrix(par_world, [v1, v2, v3])
         };
         let solved = parmat * parent_local;
         if solved.is_finite()
@@ -3859,6 +3857,12 @@ pub fn save_store_to_blend<'a>(
     tmp.write_all(&bytes)?;
     tmp.persist(path)?;
     Ok(())
+}
+
+pub(crate) fn triangle_parent_matrix(world: Mat4, [v1, v2, v3]: [Vec3; 3]) -> Mat4 {
+    let mut local = Mat4::from_quat(tri_to_quat(v1, v2, v3));
+    local.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
+    world * local
 }
 
 fn tri_to_quat(v1: Vec3, v2: Vec3, v3: Vec3) -> glam::Quat {

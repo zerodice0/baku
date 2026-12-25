@@ -13,7 +13,7 @@ use super::{
     CachedLower, PreviewPolygonMap, PreviewTopology, animation, background, camera, constraints,
     eval, generated, geometry, key, lower_light_with_context, matrix, mesh_key_animated,
     modifier_targets, object_color_property, rigs, shapes, source_scene, surface, time_modifier,
-    tri_to_quat, visibility, world_transform,
+    triangle_parent_matrix, visibility, world_transform,
 };
 use anyhow::{Context, Result};
 use ba_blend::{
@@ -2389,10 +2389,7 @@ pub(super) fn lower_frame_incremental(
                 ) else {
                     continue;
                 };
-                let q = tri_to_quat(v1, v2, v3);
-                let mut local_tri = Mat4::from_quat(q);
-                local_tri.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
-                par_world * local_tri
+                triangle_parent_matrix(par_world, [v1, v2, v3])
             };
             let solved = parmat * parent_local;
             if solved.is_finite()

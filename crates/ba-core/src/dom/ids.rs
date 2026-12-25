@@ -711,7 +711,7 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key, empty: bool) -> Result<()> {
     Ok(())
 }
 
-fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
+pub(super) fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
     let owner = scene.owner;
     let master = e.add(owner, "Collection", 1)?;
     e.string(master, "id.name", "GRScene Collection")?;
@@ -1367,6 +1367,19 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    pub fn apidata_collection_link_state_set(&mut self, entry: Handle, state: &str) -> Result<()> {
+        if !matches!(self.value(entry)?.ty(), "CollectionObject" | "CollectionChild") {
+            return Err(ShimError::value("expected a collection membership"));
+        }
+        let flag = match state {
+            "INCLUDE" => 0,
+            "EXCLUDE" => 1,
+            _ => return Err(ShimError::value(format!("link_state={state}: invalid light linking state"))),
+        };
+        self.writable(entry)?;
+        self.edit(|edit| edit.int(entry.key, "light_linking.link_state", flag))
     }
 
     pub fn unlink_object(&mut self, collection: Handle, object: Handle) -> Result<()> {

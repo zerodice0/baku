@@ -1475,7 +1475,7 @@ fn session_uid(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
         run.engine.value(handle)?;
-        Ok(HostValue::Number(handle.old() as f64))
+        Ok(HostValue::Number(handle.session_uid() as f64))
     })
 }
 

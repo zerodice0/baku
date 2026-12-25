@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod freestyle;
 mod apidata;
 mod object_edit;
+mod operator_authoring;
 mod scene_edit;
 mod background_data;
 mod timeline_context;

@@ -14,6 +14,12 @@ impl Handle {
     pub fn old(self) -> u64 {
         self.key.old
     }
+
+    /// An address-derived token that fits exactly in a JavaScript number.
+    pub fn session_uid(self) -> u64 {
+        const MASK: u64 = (1 << 52) - 1;
+        ((self.key.old ^ (self.key.old >> 52)) & MASK) + 1
+    }
     pub fn owner(self) -> u64 {
         self.key.owner
     }

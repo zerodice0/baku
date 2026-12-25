@@ -1206,6 +1206,86 @@ impl NativeEngine {
         })
     }
 
+    pub fn set_active_material_slot(&mut self, object: Handle, index: usize) -> Result<()> {
+        self.writable(object)?;
+        let count = self.material_slots(object)?.len();
+        if index >= count { return Err(index_error("material slot index out of range")); }
+        self.edit(|e| e.int(object.key, "actcol", index as i64 + 1))
+    }
+
+    pub fn swap_material_slots(&mut self, object: Handle, from: usize, to: usize) -> Result<()> {
+        self.writable(object)?;
+        let data = self.object_mesh_handle(object)?;
+        if let Some(data) = data { self.writable(data)?; }
+        self.edit(|e| {
+            let state = object_slots_edit(e, object.old())?;
+            if from >= state.object.len() || to >= state.object.len() {
+                return Err(index_error("material slot index out of range"));
+            }
+            if let Some(data) = data {
+                let mut materials = mesh_slots_edit(e, data.old())?;
+                if from >= materials.len() || to >= materials.len() {
+                    return Err(ShimError::invalid("material table and object slots differ"));
+                }
+                materials.swap(from, to);
+                let value = e.value(data.key)?;
+                if value.ty() == "Mesh" {
+                    let mut indices = e.file.mesh(data.old())?.material_indices;
+                    for index in &mut indices {
+                        if *index == from as i32 { *index = to as i32; }
+                        else if *index == to as i32 { *index = from as i32; }
+                    }
+                    if !indices.is_empty() && (has_material_index_attribute(e, data.old())? || indices.iter().any(|&i| i != 0)) {
+                        write_face_indices(e, data.old(), &indices)?;
+                    }
+                } else {
+                    return Err(ShimError::unsupported("moving material slots on non-mesh data"));
+                }
+                write_mesh_table(e, data.old(), &materials)?;
+            }
+            let users: Vec<_> = if let Some(data) = data { e.file.object_data_users(data.old()).into_iter().collect() } else { vec![object.old()] };
+            for user in users {
+                let mut state = object_slots_edit(e, user)?;
+                if e.value(Key::id(user))?.ptr("id.lib") != 0 {
+                    return Err(ShimError::linked("linked object uses these material slots"));
+                }
+                state.object.swap(from, to);
+                state.bits.swap(from, to);
+                let index = if user == object.old() { to as i64 + 1 } else { clamp_actcol(e, user, state.object.len())? };
+                write_object_table(e, user, &state.object, &state.bits, index)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn copy_material_slots(&mut self, source: Handle, target: Handle) -> Result<()> {
+        self.writable(target)?;
+        let source_data = self.object_mesh_handle(source)?;
+        let target_data = self.object_mesh_handle(target)?;
+        if let Some(data) = target_data { self.writable(data)?; }
+        self.edit(|e| {
+            let from = object_slots_edit(e, source.old())?;
+            let to = object_slots_edit(e, target.old())?;
+            if let Some(data) = target_data && Some(data) != source_data {
+                let data_slots = match source_data {
+                    Some(source_data) => mesh_slots_edit(e, source_data.old())?,
+                    None => vec![0; from.object.len()],
+                };
+                if data_slots.len() < to.object.len() {
+                    for n in (data_slots.len()..to.object.len()).rev() {
+                        remove_mesh_slot_edit(e, data.old(), n)?;
+                    }
+                }
+                write_mesh_table(e, data.old(), &data_slots)?;
+                if data_slots.len() != to.object.len() {
+                    sync_mesh_users(e, data.old(), data_slots.len(), None)?;
+                }
+            }
+            let index = clamp_actcol(e, target.old(), from.object.len())?;
+            write_object_table(e, target.old(), &from.object, &from.bits, index)
+        })
+    }
+
     /// Append an empty (unassigned) material slot, matching Blender's
     /// `materials.append(None)`.
     pub fn append_empty_material_slot(&mut self, handle: Handle) -> Result<()> {

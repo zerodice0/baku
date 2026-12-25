@@ -100,6 +100,7 @@ struct Settings {
     defgrp_name: String,
     use_object_transform: bool,
     invert_vgroup: bool,
+    create_layers: bool,
 }
 
 fn decode(raw: Value<'_>) -> Option<Settings> {
@@ -209,6 +210,7 @@ fn decode(raw: Value<'_>) -> Option<Settings> {
         defgrp_name: raw.string("defgrp_name").to_owned(),
         use_object_transform: i64::from(flags_u32) & MOD_DATATRANSFER_OBSRC_TRANSFORM != 0,
         invert_vgroup: i64::from(flags_u32) & MOD_DATATRANSFER_INVERT_VGROUP != 0,
+        create_layers: true,
     })
 }
 
@@ -1674,6 +1676,7 @@ fn transfer_vgroups(
     }
 
     let single_src = fromlayers == DT_LAYERS_ACTIVE_SRC || fromlayers >= 0;
+    let original_groups = out.vertex_groups.len();
     let mut layer_pairs = Vec::<(u32, u32)>::with_capacity(selected_src.len());
 
     if single_src {
@@ -1761,6 +1764,11 @@ fn transfer_vgroups(
             }
             _ => return,
         }
+    }
+
+    if !settings.create_layers {
+        out.vertex_groups.truncate(original_groups);
+        layer_pairs.retain(|&(_, dest)| (dest as usize) < original_groups);
     }
 
     // Transfer weights per mapped layer pair (`vgroups_datatransfer_interp`).
@@ -1892,6 +1900,7 @@ fn transfer_uvs(
     }
 
     let single_src = fromlayers == DT_LAYERS_ACTIVE_SRC || fromlayers >= 0;
+    let original_layers = dst_layers.len();
     let mut pairs = Vec::<(usize, usize)>::new();
 
     if single_src {
@@ -1987,6 +1996,11 @@ fn transfer_uvs(
         }
     }
 
+    if !settings.create_layers {
+        dst_layers.truncate(original_layers);
+        pairs.retain(|&(_, dest)| dest < original_layers);
+        dst_active = dst_active.filter(|&i| i < original_layers);
+    }
     for (idx_src, idx_dst) in pairs {
         let src_vals = &src_layers[idx_src].values;
         let dst_vals = &mut dst_layers[idx_dst].values;
@@ -2306,7 +2320,14 @@ pub(super) fn apply(
         file.mesh(target.data).ok()?
     };
 
-    if !validate_mesh(&src_mesh) {
+    transfer(file, owner, &target, mesh, &src_mesh, &settings, xform)
+}
+
+fn transfer(
+    file: &Blend<'_>, owner: &Object, target: &Object, mesh: &Mesh, src_mesh: &Mesh,
+    settings: &Settings, xform: SpaceXform,
+) -> Option<Mesh> {
+    if !validate_mesh(src_mesh) {
         return None;
     }
 
@@ -2506,6 +2527,138 @@ pub(super) fn apply(
     }
 
     Some(out)
+}
+
+/// Native editor data-transfer settings; the modifier and operator share remapping and mixing.
+pub struct MeshDataTransfer<'a> {
+    pub data_type: &'a str,
+    pub vert_map: &'a str,
+    pub loop_map: &'a str,
+    pub poly_map: &'a str,
+    pub create_layers: bool,
+    pub world: bool,
+    pub max_distance: Option<f32>,
+    pub src_layer: &'a str,
+    pub dst_layer: &'a str,
+    pub mix_mode: &'a str,
+    pub mix_factor: f32,
+}
+
+impl crate::dom::NativeEngine {
+    pub fn transfer_mesh_data(
+        &mut self, source: crate::dom::Handle, dest: crate::dom::Handle,
+        options: &MeshDataTransfer<'_>, warnings: &mut Vec<String>,
+    ) -> crate::dom::Result<()> {
+        use crate::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, ShimError};
+        let data_types = match options.data_type {
+            "VGROUP_WEIGHTS" => DT_TYPE_MDEFORMVERT,
+            "UV" => DT_TYPE_UV,
+            "CUSTOM_NORMAL" => DT_TYPE_LNOR,
+            "SMOOTH" => DT_TYPE_SHARP_FACE,
+            other => return Err(ShimError::unsupported(format!("data_type={other}: unsupported transfer data"))),
+        };
+        let vmap_mode = match options.vert_map {
+            "TOPOLOGY" => MREMAP_MODE_TOPOLOGY,
+            "NEAREST" => MREMAP_MODE_VERT_NEAREST,
+            "EDGE_NEAREST" => MREMAP_MODE_VERT_EDGE_NEAREST,
+            "EDGEINTERP_NEAREST" => MREMAP_MODE_VERT_EDGEINTERP_NEAREST,
+            "POLY_NEAREST" => MREMAP_MODE_VERT_FACE_NEAREST,
+            "POLYINTERP_NEAREST" => MREMAP_MODE_VERT_POLYINTERP_NEAREST,
+            "POLYINTERP_VNORPROJ" => MREMAP_MODE_VERT_POLYINTERP_VNORPROJ,
+            other => return Err(ShimError::unsupported(format!("vert_mapping={other}"))),
+        };
+        let lmap_mode = match options.loop_map {
+            "TOPOLOGY" => MREMAP_MODE_TOPOLOGY,
+            "NEAREST_NORMAL" => MREMAP_MODE_LOOP_NEAREST_LOOPNOR,
+            "NEAREST_POLYNOR" => MREMAP_MODE_LOOP_NEAREST_POLYNOR,
+            "NEAREST_POLY" => MREMAP_MODE_LOOP_POLY_NEAREST,
+            "POLYINTERP_NEAREST" => MREMAP_MODE_LOOP_POLYINTERP_NEAREST,
+            "POLYINTERP_LNORPROJ" => MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ,
+            other => return Err(ShimError::unsupported(format!("loop_mapping={other}"))),
+        };
+        let pmap_mode = match options.poly_map {
+            "TOPOLOGY" => MREMAP_MODE_TOPOLOGY,
+            "NEAREST" => MREMAP_MODE_POLY_NEAREST,
+            "NORMAL" => MREMAP_MODE_POLY_NOR,
+            "POLYINTERP_PNORPROJ" => MREMAP_MODE_POLY_POLYINTERP_PNORPROJ,
+            other => return Err(ShimError::unsupported(format!("poly_mapping={other}"))),
+        };
+        let src_layer = match options.src_layer {
+            "ACTIVE" => DT_LAYERS_ACTIVE_SRC,
+            "ALL" => DT_LAYERS_ALL_SRC,
+            "BONE_SELECT" if data_types == DT_TYPE_MDEFORMVERT => DT_LAYERS_VGROUP_SRC_BONE_SELECT,
+            "BONE_DEFORM" if data_types == DT_TYPE_MDEFORMVERT => DT_LAYERS_VGROUP_SRC_BONE_DEFORM,
+            other => return Err(ShimError::unsupported(format!("layers_select_src={other}"))),
+        };
+        let dst_layer = match options.dst_layer {
+            "ACTIVE" if src_layer == DT_LAYERS_ACTIVE_SRC => DT_LAYERS_ACTIVE_DST,
+            "NAME" => DT_LAYERS_NAME_DST,
+            "INDEX" => DT_LAYERS_INDEX_DST,
+            other => return Err(ShimError::unsupported(format!("layers_select_dst={other}"))),
+        };
+        let mix_mode = match options.mix_mode {
+            "REPLACE" => CDT_MIX_TRANSFER,
+            "ABOVE_THRESHOLD" => CDT_MIX_REPLACE_ABOVE_THRESHOLD,
+            "BELOW_THRESHOLD" => CDT_MIX_REPLACE_BELOW_THRESHOLD,
+            "MIX" => CDT_MIX_MIX,
+            "ADD" => CDT_MIX_ADD,
+            "SUB" => CDT_MIX_SUB,
+            "MUL" => CDT_MIX_MUL,
+            other => return Err(ShimError::unsupported(format!("mix_mode={other}"))),
+        };
+        let settings = Settings {
+            source_old: source.old(), data_types, vmap_mode, lmap_mode, pmap_mode,
+            max_distance: options.max_distance.map(f64::from), layers_select_src: [src_layer; 5],
+            layers_select_dst: [dst_layer; 5], mix_mode, mix_factor: options.mix_factor,
+            defgrp_name: String::new(), use_object_transform: options.world, invert_vgroup: false,
+            create_layers: options.create_layers,
+        };
+        let src_mesh = self.object_polygon_mesh_in(source, true, warnings, None)?
+            .ok_or_else(|| ShimError::missing("transfer source mesh"))?;
+        let mesh = self.mesh_read(dest)?;
+        let file = self.document();
+        let owner = file.object(dest.old()).ok_or_else(|| ShimError::missing("transfer destination object"))?;
+        let target = file.object(source.old()).ok_or_else(|| ShimError::missing("transfer source object"))?;
+        if owner.data == target.data {
+            return Err(ShimError::value("transfer source and destination share mesh data"));
+        }
+        let xform = if options.world {
+            let world = |old| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m));
+            world(dest.old()).zip(world(source.old())).and_then(|(d, s)| SpaceXform::from_worlds(d, s))
+                .ok_or_else(|| ShimError::value("transfer requires invertible object transforms"))?
+        } else { SpaceXform::identity() };
+        let mapped = if data_types == DT_TYPE_MDEFORMVERT { vmap_mode } else if data_types == DT_TYPE_SHARP_FACE { pmap_mode } else { lmap_mode };
+        if mapped == MREMAP_MODE_TOPOLOGY {
+            let expected = if data_types == DT_TYPE_MDEFORMVERT { mesh.positions.len() } else if data_types == DT_TYPE_SHARP_FACE { mesh.face_count() } else { mesh.corner_verts.len() };
+            let got = if data_types == DT_TYPE_MDEFORMVERT { src_mesh.mesh.positions.len() } else if data_types == DT_TYPE_SHARP_FACE { src_mesh.mesh.face_count() } else { src_mesh.mesh.corner_verts.len() };
+            if expected != got { return Err(ShimError::value("topology transfer requires matching element counts")); }
+        }
+        let out = transfer(file, &owner, &target, &mesh, &src_mesh.mesh, &settings, xform)
+            .ok_or_else(|| ShimError::unsupported("mesh data transfer could not remap this geometry"))?;
+        match data_types {
+            DT_TYPE_MDEFORMVERT => {
+                for name in &out.vertex_groups[mesh.vertex_groups.len()..] { self.vertex_group_new(dest, name)?; }
+                self.replace_object_weights(dest, &out.weights)?;
+            }
+            DT_TYPE_UV => {
+                for layer in &out.uv_maps {
+                    if !mesh.uv_maps.iter().any(|old| old.name == layer.name && old.values == layer.values) {
+                        self.mesh_attribute_set(dest, &layer.name, MeshAttributeDomain::Corner, MeshAttributeType::Float2, MeshAttributeValues::Floats(layer.values.as_flattened()))?;
+                    }
+                }
+            }
+            DT_TYPE_SHARP_FACE => {
+                let smooth: Vec<_> = out.sharp_face.iter().map(|&v| i32::from(!v)).collect();
+                if smooth.len() == out.face_count() { self.foreach_set_ints(dest, "polygons", "use_smooth", &smooth)?; }
+            }
+            DT_TYPE_LNOR => {
+                let Some(CustomNormals::Float(MeshDomain::Corner, data)) = out.custom_normals else { return Ok(()); };
+                self.api_mesh_set_custom_normals(dest, &data, false)?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

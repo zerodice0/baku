@@ -28,6 +28,21 @@ mod mesh_edit;
 mod mesh_tools;
 mod object_edit;
 mod transform;
+mod object_author;
+mod object_material;
+mod object_shapes;
+mod object_transform;
+mod object_selection;
+mod object_geometry;
+mod object_paths;
+mod object_hooks;
+mod object_grease;
+mod object_nodes;
+mod object_transfer;
+mod object_weights;
+mod collection_author;
+mod geometry_author;
+mod scene_author;
 mod uv;
 mod uv_edit;
 mod modifiers;
@@ -65,6 +80,7 @@ struct Op {
 fn extension(id: &str) -> Option<&'static Op> {
     [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS, mesh_tools::OPS, transform::OPS, uv_edit::OPS, vse_timeline::OPS, wm_context::OPS, grease_pencil_selection::OPS, editor_data::OPS, editor_navigation::OPS, pose_animation::OPS, editor_extra::OPS]
         .into_iter()
+        .chain([object_author::OPS, object_material::OPS, object_shapes::OPS, object_transform::OPS, object_weights::OPS, object_selection::OPS, object_geometry::OPS, object_paths::OPS, object_hooks::OPS, object_grease::OPS, object_nodes::OPS, object_transfer::OPS, collection_author::OPS, geometry_author::OPS, scene_author::OPS])
         .flatten()
         .find(|op| op.id == id)
 }
@@ -116,6 +132,8 @@ const NATIVE: &[(&str, &[&str])] = &[
     ("object.text_add", &["size"]),
     ("object.volume_import", &["filepath", "relative_path", "use_sequence_detection"]),
     ("object.mode_set", &["mode", "toggle"]),
+    ("object.mode_set_with_submode", &["mode", "toggle", "mesh_select_mode"]),
+    ("object.posemode_toggle", &[]),
     ("object.select_all", &["action"]),
     ("object.delete", &["use_global", "confirm"]),
     ("object.duplicate", &["linked"]),
@@ -969,6 +987,7 @@ struct Targets {
     constraint: Option<Handle>,
     active_pose_bone: Option<Handle>,
     light: Option<Handle>,
+    collection: Option<Handle>,
     node_tree: Option<Handle>,
     active_node: Option<Handle>,
     freestyle_module: Option<Handle>,
@@ -1034,6 +1053,7 @@ impl Targets {
         let mut constraint = None;
         let mut active_pose_bone = None;
         let mut light = None;
+        let mut collection = None;
         let mut node_tree = None;
         let mut active_node = None;
         let mut freestyle_module = None;
@@ -1062,6 +1082,7 @@ impl Targets {
                 "active_pose_bone" => active_pose_bone = Some(record(key, value, "bPoseChannel")?),
                 "light" if !value.is_null() => light = Some(record(key, value, "Lamp")?),
                 "light" => light = None,
+                "collection" => collection = Some(record(key, value, "Collection")?),
                 "node_tree" => node_tree = Some(record(key, value, "bNodeTree")?),
                 "active_node" => active_node = Some(record(key, value, "bNode")?),
                 "freestyle_module" => freestyle_module = Some(record(key,value,"FreestyleModuleConfig")?),
@@ -1104,7 +1125,7 @@ impl Targets {
                 }
                 other => {
                     return Err(ShimError::unsupported(format!(
-                        "context override '{other}': unsupported by native data operators"
+                        "context override '{other}': expected scene, sequencer_scene, view_layer, area, region, world, selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, collection, image, mask, edit_text, id, selected_ids, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"
                     )));
                 }
             }
@@ -1130,6 +1151,7 @@ impl Targets {
             constraint,
             active_pose_bone,
             light,
+            collection,
             node_tree,
             active_node,
             freestyle_module,
@@ -1184,14 +1206,10 @@ fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
 
 fn duplicate(
     engine: &mut NativeEngine,
-    kwargs: &Map<String, Value>,
+    linked: bool,
     targets: &Targets,
+    result: Option<&mut Vec<Handle>>,
 ) -> Rna<&'static str> {
-    let linked = match kwargs.get("linked") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        _ => return Err(ShimError::value("'linked' expects a boolean")),
-    };
     let objects = targets.selected(engine)?;
     if objects.is_empty() {
         return Ok("CANCELLED");
@@ -1239,6 +1257,9 @@ fn duplicate(
         let active = targets.active(engine).and_then(|object| copies.get(&object.old())).copied();
         let selected: Vec<_> = objects.iter().map(|object| copies[&object.old()]).collect();
         engine.select(&selected, active)?;
+    }
+    if let Some(result) = result {
+        result.extend(objects.iter().map(|ob| copies[&ob.old()]));
     }
     Ok("FINISHED")
 }
@@ -1639,7 +1660,7 @@ fn execute(
             }
             if !changed { return Ok("CANCELLED"); }
         }
-        "object.duplicate" => return duplicate(engine, kwargs, targets),
+        "object.duplicate" => return duplicate(engine, object_author::flag(kwargs, "linked", false)?, targets, None),
         "object.delete" => {
             let doomed = targets.selected(engine)?;
             if doomed.is_empty() {
@@ -1702,6 +1723,8 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         let export_active = export_targets.as_ref().and_then(|t| t.active(run.engine));
         let host_context_available = match op.as_str() {
             "object.make_override_library" => library_targets.is_some(),
+            "object.posemode_toggle" => Targets::of(run, &overrides).ok().and_then(|t| t.active(run.engine))
+                .is_some_and(|h| run.engine.value(h).is_ok_and(|v| v.int("type") == 25 && v.ptr("id.lib") == 0)),
             "uv.export_layout" => crate::native_assets_ops::uv_layout::poll(run.engine, export_active),
             "export_anim.bvh" => crate::native_assets_ops::bvh::poll(run.engine, export_active),
             _ => true,
@@ -1809,18 +1832,20 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 return Err(refused(run, CommandError::new(ErrorCode::ValidationError, format!("{name}: {message}"))));
             }
         };
-        if extension.is_some_and(|entry| !extension_poll(entry, run, &targets)) {
+        if op == "object.posemode_toggle" && !host_context_available
+            || extension.is_some_and(|entry| !extension_poll(entry, run, &targets))
+        {
             return Err(thrown(&ShimError::invalid(format!(
                 "{name}: poll() failed, context is incorrect"
             ))));
         }
-        if op == "object.mode_set" {
+        if matches!(op.as_str(), "object.mode_set" | "object.mode_set_with_submode" | "object.editmode_toggle" | "object.posemode_toggle") {
             let started = Instant::now();
             let step = (|| -> Rna<&'static str> {
                 let target = targets
                     .active(run.engine)
                     .ok_or_else(|| ShimError::invalid("context has no active object"))?;
-                let requested = choice(
+                let requested = if op == "object.editmode_toggle" { "EDIT" } else if op == "object.posemode_toggle" { "POSE" } else { choice(
                     &kwargs,
                     "mode",
                     "OBJECT",
@@ -1838,18 +1863,15 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         "WEIGHT_GREASE_PENCIL",
                         "VERTEX_GREASE_PENCIL",
                     ],
-                )?;
-                let toggle = match kwargs.get("toggle") {
-                    None => false,
-                    Some(Value::Bool(b)) => *b,
-                    Some(_) => return Err(ShimError::value("'toggle' expects a boolean")),
-                };
+                )? };
+                let toggle = matches!(op.as_str(), "object.editmode_toggle" | "object.posemode_toggle") || object_author::flag(&kwargs, "toggle", false)?;
                 let next = if toggle && run.object_mode(target) == requested {
                     "OBJECT"
                 } else {
                     requested
                 };
                 let ob_type = run.engine.value(target)?.int("type");
+                let mesh_select_mode = kwargs.get("mesh_select_mode").map(object_author::mesh_submode).transpose()?.unwrap_or(0);
                 let ok = match next {
                     "OBJECT" => true,
                     "POSE" => ob_type == 25,
@@ -1912,6 +1934,9 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                     } else {
                         run.modes.insert(ob.old(), next.to_owned());
                     }
+                }
+                if next == "EDIT" && ob_type == 1 && mesh_select_mode != 0 {
+                    run.engine.mesh_set_select_mode(mesh_select_mode)?;
                 }
                 Ok("FINISHED")
             })()
