@@ -1347,6 +1347,9 @@ impl NativeEngine {
             original = None;
         }
         ba_blend::linker::materialize_file_links(&mut blend, path)?;
+        if ids::repair_image_stereo_formats(&mut blend)? {
+            original = None;
+        }
         let mut doc = Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?;
         doc.original = original;
         Ok(Self::from_document(doc))
@@ -2298,6 +2301,9 @@ impl NativeEngine {
             original = None;
         }
         ba_blend::linker::materialize_file_links(&mut blend, &home)?;
+        if ids::repair_image_stereo_formats(&mut blend)? {
+            original = None;
+        }
         let mut doc = Document::parse_input(
             None,
             home,

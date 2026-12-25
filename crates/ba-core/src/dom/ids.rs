@@ -1,4 +1,5 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, edit::CacheOp};
+use ba_blend::Blend;
 use std::collections::HashSet;
 
 mod grease_pencil;
@@ -32,6 +33,30 @@ fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
         sdna = next;
     }
     false
+}
+
+fn init_image_stereo_format(edit: &mut Edit<'_>, image: Key) -> Result<()> {
+    let format = edit.add(image.old, "Stereo3dFormat", 1)?;
+    // Blender's image-save path dereferences this per-image default.
+    edit.ptr(image, "stereo3d_format", format.old)
+}
+
+pub(super) fn repair_image_stereo_formats(file: &mut Blend<'static>) -> Result<bool> {
+    if file.dna().find("Stereo3dFormat").is_none() {
+        return Ok(false);
+    }
+    let mut missing = file.ids("IM").filter(|image| {
+        image.ty() == "Image" && image.ptr("stereo3d_format") == 0
+    }).peekable();
+    if missing.peek().is_none() {
+        return Ok(false);
+    }
+    let mut edit = Edit::new(file);
+    for image in missing {
+        init_image_stereo_format(&mut edit, Key::id(image.old()))?;
+    }
+    file.apply_delta_in_place(edit.finish_meta()?.delta)?;
+    Ok(true)
 }
 
 fn int_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: i64) -> Result<()> {
@@ -823,6 +848,9 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         Kind::Action => {}
         Kind::LineStyle => super::nested::freestyle::style_defaults(e, key)?,
         Kind::Image => {
+            if has_field(e, "Image", "stereo3d_format") {
+                init_image_stereo_format(e, key)?;
+            }
             if has_field(e, "Image", "tiles") {
                 let tile = e.add(key.old, "ImageTile", 1)?;
                 e.int(tile, "tile_number", 1001)?;
@@ -2094,6 +2122,35 @@ mod tests {
         assert_eq!(value.int("source"), 4);
         let tiles: Vec<_> = value.list("tiles").map(|t| t.int("tile_number")).collect();
         assert_eq!(tiles, [1001]);
+    }
+
+    #[test]
+    fn repairs_missing_image_stereo_format_on_open_and_resave() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("legacy.blend");
+        let saved = dir.path().join("saved.blend");
+
+        let mut engine = NativeEngine::new()?;
+        let image = engine.create(Kind::Image, "Texture")?;
+        let frame = engine.value(image)?.follow("stereo3d_format").unwrap();
+        assert_eq!(frame.ty(), "Stereo3dFormat");
+        let frame = Key::data(image.key.old, frame.old());
+        let existing = engine.create(Kind::Image, "Existing")?;
+        let existing_format = engine.value(existing)?.ptr("stereo3d_format");
+        engine.edit(|e| {
+            e.ptr(image.key, "stereo3d_format", 0)?;
+            e.delete(frame)
+        })?;
+
+        // Preserve a compressed legacy file's bytes until the open migration.
+        engine.file_save(&legacy, true, true)?;
+        let mut opened = NativeEngine::open(&legacy)?;
+        opened.save(&saved)?;
+        let file = Blend::from_reader(std::fs::File::open(saved)?, usize::MAX)?;
+        let lookup = |name| file.ids("IM").find(|value| value.id_name() == name).unwrap();
+        assert_eq!(lookup("Texture").follow("stereo3d_format").unwrap().ty(), "Stereo3dFormat");
+        assert_eq!(lookup("Existing").ptr("stereo3d_format"), existing_format);
+        Ok(())
     }
 
     #[test]
