@@ -33,6 +33,10 @@ enum Storage<T> {
 pub struct Buf<T>(Storage<T>);
 
 impl<T> Buf<T> {
+    pub(crate) fn from_cpu(data: Vec<T>) -> Self {
+        Self(Storage::Cpu(Arc::new(data)))
+    }
+
     pub fn len(&self) -> usize {
         match &self.0 {
             Storage::Cpu(s) => s.len(),
@@ -118,7 +122,7 @@ impl Engine {
         if self.is_gpu() {
             self.create(data.len(), Some(&data))
         } else {
-            Ok(Buf(Storage::Cpu(Arc::new(data))))
+            Ok(Buf::from_cpu(data))
         }
     }
 
