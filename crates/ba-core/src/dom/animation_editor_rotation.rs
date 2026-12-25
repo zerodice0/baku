@@ -252,7 +252,10 @@ impl NativeEngine {
                     container.curves.push(minimal_spec(curve.old));
                     new.push(curve);
                 }
-                group_new_pose_curves(e, &mut container, existing.len(), group)?;
+                let at = extend_channel_group(
+                    e, bag.key, existing.len(), new.iter().map(|curve| curve.old), group,
+                )?;
+                container.curves[at..].rotate_right(new.len());
                 finalize_container(e, &container)?;
                 Ok(new)
             })?;
