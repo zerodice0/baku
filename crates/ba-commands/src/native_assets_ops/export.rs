@@ -2891,12 +2891,13 @@ pub(super) fn authored_corner_map(
     let faces = offsets.len() - 1;
     let mut map = Vec::with_capacity(triangles.len() * 3);
     let mut triangle = 0usize;
+    let mut corners = HashMap::new();
     for face in 0..faces {
         let start = offsets[face] as usize;
         let end = offsets[face + 1] as usize;
         let count = end.saturating_sub(start).saturating_sub(2);
-        let mut corners = HashMap::new();
         if count > 2 {
+            corners.clear();
             for corner in start..end {
                 corners.entry(*authored.corner_verts.get(corner)?).or_insert(corner);
             }
