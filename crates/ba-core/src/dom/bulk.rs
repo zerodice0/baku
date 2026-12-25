@@ -2930,19 +2930,21 @@ fn rebuild_weights(
     rebuild_weight_rows(
         e, mesh_old, weights.len(),
         weights.iter().enumerate().filter(|(_, row)| !row.is_empty()).map(|(i, row)| (i, row.as_slice())),
-        cleanup, layer,
+        cleanup, layer, false,
     )
 }
 
 fn rebuild_weight_rows<'a>(
     e: &mut Edit, mesh_old: u64, nverts: usize,
     rows: impl IntoIterator<Item = (usize, &'a [(u32, f32)])>,
-    cleanup: &[u64], layer: Option<LayerInfo>,
+    cleanup: &[u64], layer: Option<LayerInfo>, sparse: bool,
 ) -> Result<()> {
     let layout = DeformLayout::new(e.file)?;
     let bytes = nverts.checked_mul(layout.vert_size)
         .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
-    let mut vertices = vec![0; bytes];
+    let mut sparse_vertices = sparse.then(|| BlockPayload::zeroed(bytes));
+    let mut dense_vertices = if sparse { Vec::new() } else { vec![0; bytes] };
+    let mut row = if sparse { vec![0; layout.vert_size] } else { Vec::new() };
     let mut recent = None;
     for (i, entries) in rows {
         let encoded = if let [(group, weight)] = entries {
@@ -2951,10 +2953,17 @@ fn rebuild_weight_rows<'a>(
             layout.encode(entries)?
         };
         let data = e.add_shared_data(mesh_old, layout.weight_sdna, entries.len(), encoded)?;
-        layout.write_vertex(&mut vertices[i * layout.vert_size..], data.old, entries.len())?;
+        let at = i * layout.vert_size;
+        if let Some(vertices) = &mut sparse_vertices {
+            layout.write_vertex(&mut row, data.old, entries.len())?;
+            vertices.write_at(at, &row).unwrap();
+        } else {
+            layout.write_vertex(&mut dense_vertices[at..], data.old, entries.len())?;
+        }
     }
     let dvert_old = if nverts == 0 { 0 } else {
-        e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices.into())?.old
+        let vertices = sparse_vertices.unwrap_or_else(|| dense_vertices.into());
+        e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices)?.old
     };
     set_deform_layer(e, mesh_old, dvert_old, cleanup, layer)
 }
@@ -4804,7 +4813,8 @@ impl NativeEngine {
                 (value > 0.0).then_some((rows[0].0, (gidx, value)))
             }).collect();
             rebuild_weight_rows(e, mesh_old, nverts,
-                rows.iter().map(|(i, entry)| (*i, std::slice::from_ref(entry))), &cleanup, layer)?;
+                rows.iter().map(|(i, entry)| (*i, std::slice::from_ref(entry))),
+                &cleanup, layer, rows.len() < nverts.div_ceil(64))?;
             Ok(rows.len() as i32)
         })
     }
@@ -5158,6 +5168,26 @@ mod tests {
             .take(count)
             .map(|attr| attr.string("name").to_string())
             .collect())
+    }
+
+    #[test]
+    fn sparse_vertex_group_pages_survive_save_and_reopen() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let mut positions = vec![0.; 4098 * 3];
+        positions[3] = 1.;
+        positions[7] = 1.;
+        engine.mesh_upload("Sparse", &positions, &[0, 1, 2], &[3], true)?;
+        let mesh = engine.find(Kind::Mesh, "Sparse")?;
+        engine.vertex_group_assign(mesh, "Weight", &[4096, 8, 4096], &[0.25], 1)?;
+        assert_eq!(engine.mesh_vertex_group_weight(mesh, 0, 4096)?, 0.5);
+        assert_eq!(engine.mesh_vertex_group_weight(mesh, 0, 4097)?, 0.0);
+        engine.vertex_group_assign(mesh, "Weight", &[8], &[0.0], 0)?;
+        let bytes = engine.exact_save().to_vec();
+        let reopened = NativeEngine::from_bytes(&bytes)?;
+        let mesh = reopened.find(Kind::Mesh, "Sparse")?;
+        assert_eq!(reopened.mesh_vertex_group_weight(mesh, 0, 4096)?, 0.5);
+        assert_eq!(reopened.mesh_vertex_group_weight(mesh, 0, 8)?, 0.0);
+        Ok(())
     }
 
     #[test]

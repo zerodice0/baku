@@ -426,12 +426,14 @@ impl From<&Block> for BlockMeta {
 /// its source file without retaining the source ID or its relocation address.
 #[derive(Clone)]
 pub struct BlockPayload {
-    bytes: Arc<Vec<u8>>,
+    // A zero-backed payload has a length but needs no allocation for untouched pages.
+    bytes: Option<Arc<Vec<u8>>>,
     range: std::ops::Range<usize>,
     pages: Option<Arc<PayloadPages>>,
 }
 
 const PAYLOAD_PAGE: usize = 4096;
+static ZERO_PAYLOAD_PAGE: [u8; PAYLOAD_PAGE] = [0; PAYLOAD_PAGE];
 
 struct PayloadPages {
     root: std::ops::Range<usize>,
@@ -448,11 +450,22 @@ impl Clone for PayloadPages {
 impl From<Vec<u8>> for BlockPayload {
     fn from(bytes: Vec<u8>) -> Self {
         let range = 0..bytes.len();
-        Self { bytes: Arc::new(bytes), range, pages: None }
+        Self { bytes: Some(Arc::new(bytes)), range, pages: None }
     }
 }
 
 impl BlockPayload {
+    /// A zero-filled block without allocating unmodified pages.
+    pub fn zeroed(len: usize) -> Self {
+        let range = 0..len;
+        Self {
+            bytes: None, range: range.clone(),
+            pages: Some(Arc::new(PayloadPages {
+                root: range, overrides: OrdMap::new(), flat: OnceLock::new(),
+            })),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.range.len()
     }
@@ -467,7 +480,7 @@ impl BlockPayload {
             return None;
         }
         Some(Self {
-            bytes: Arc::clone(&self.bytes),
+            bytes: self.bytes.clone(),
             range: self.range.start + range.start..self.range.start + range.end,
             pages: self.pages.clone(),
         })
@@ -493,8 +506,8 @@ impl BlockPayload {
                 && let Some(&(&at, _)) = pages.peek()
             {
                 if start < at {
-                    let span = &self.bytes[start..at];
-                    start = at;
+                    let span = self.base_span(start, at);
+                    start += span.len();
                     return Some(span);
                 }
                 let (_, page) = pages.next().unwrap();
@@ -503,10 +516,17 @@ impl BlockPayload {
                 start = limit;
                 return Some(span);
             }
-            let span = &self.bytes[start..end];
-            start = end;
+            let span = self.base_span(start, end);
+            start += span.len();
             Some(span)
         })
+    }
+
+    fn base_span(&self, start: usize, end: usize) -> &[u8] {
+        match &self.bytes {
+            Some(bytes) => &bytes[start..end],
+            None => &ZERO_PAYLOAD_PAGE[..(end - start).min(PAYLOAD_PAGE)],
+        }
     }
 
     /// Read a bounded range without materializing any other bytes.
@@ -536,8 +556,12 @@ impl BlockPayload {
         while !input.is_empty() {
             let start = pages.root.start + (at - pages.root.start) / PAYLOAD_PAGE * PAYLOAD_PAGE;
             let end = start.saturating_add(PAYLOAD_PAGE).min(pages.root.end);
-            let page = pages.overrides.entry(start)
-                .or_insert_with(|| Arc::new(self.bytes[start..end].to_vec()));
+            let page = pages.overrides.entry(start).or_insert_with(|| {
+                Arc::new(match &self.bytes {
+                    Some(bytes) => bytes[start..end].to_vec(),
+                    None => vec![0; end - start],
+                })
+            });
             let len = input.len().min(end - at);
             Arc::make_mut(page)[at - start..at - start + len].copy_from_slice(&input[..len]);
             at += len;
@@ -551,10 +575,13 @@ impl std::ops::Deref for BlockPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         let Some(pages) = &self.pages else {
-            return &self.bytes[self.range.clone()];
+            return &self.bytes.as_ref().unwrap()[self.range.clone()];
         };
         let flat = pages.flat.get_or_init(|| {
-            let mut bytes = self.bytes[pages.root.clone()].to_vec();
+            let mut bytes = match &self.bytes {
+                Some(bytes) => bytes[pages.root.clone()].to_vec(),
+                None => vec![0; pages.root.len()],
+            };
             for (&at, page) in &pages.overrides {
                 let start = at - pages.root.start;
                 bytes[start..start + page.len()].copy_from_slice(page);
@@ -1048,6 +1075,7 @@ impl<'a> Blend<'a> {
         self.update_authoring_identity(&delta);
         if let Some(mut references) = self.references.take()
             && !shared_pointers
+            && !delta.added.iter().any(|spec| spec.payload.bytes.is_none() && references.records_pointers(spec.sdna))
         {
             references.edited(self, &delta);
             self.references = OnceLock::from(references);
@@ -2080,7 +2108,7 @@ impl<'a> Blend<'a> {
     fn shared_raw_payload(&self, start: usize, len: usize) -> BlockPayload {
         self.overlay_payload(start).cloned().unwrap_or_else(|| match &self.bytes {
             BlendBytes::Shared(bytes) => BlockPayload {
-                bytes: Arc::clone(bytes),
+                bytes: Some(Arc::clone(bytes)),
                 range: start..start + len,
                 pages: None,
             },
@@ -2502,6 +2530,12 @@ impl Blend<'static> {
 #[cfg(test)]
 #[test]
 fn payload_range_writes_cross_pages_without_changing_existing_copies() {
+    let mut sparse = BlockPayload::zeroed(PAYLOAD_PAGE * 9);
+    sparse.write_at(PAYLOAD_PAGE * 7 + 1, &[2, 3]).unwrap();
+    let spans = sparse.chunks().collect::<Vec<_>>();
+    assert_eq!(spans.iter().map(|span| span.len()).sum::<usize>(), PAYLOAD_PAGE * 9);
+    assert_eq!(sparse.iter().filter(|&&byte| byte != 0).copied().collect::<Vec<_>>(), [2, 3]);
+
     let original = BlockPayload::from(vec![19; PAYLOAD_PAGE * 3]);
     let mut edited = original.clone();
     edited.write_at(PAYLOAD_PAGE - 2, &[1, 2, 3, 4]).unwrap();
