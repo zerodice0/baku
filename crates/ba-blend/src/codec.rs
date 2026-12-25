@@ -1592,15 +1592,19 @@ impl<'a> Blend<'a> {
         if from_raw & OVERLAY_START_BIT != 0 {
             let slot = from_raw & !OVERLAY_START_BIT;
             let owner = ov.added.get(slot)?.as_ref()?.owner_old;
+            if ov.added_ids.contains_key(&owner) {
+                return ov.data_entry(owner, old).map(|entry| &entry.block);
+            }
+            if ov.deleted_ids.contains(&owner) {
+                return None;
+            }
             if let Some(entry) = ov.data_entry(owner, old) {
                 return Some(&entry.block);
             }
-            let base = self.layout.blocks.get(*self.layout.index.get(&owner)?)?;
-            if ov.added_ids.contains_key(&owner) || ov.deleted_ids.contains(&owner)
-                || ov.deleted_data.contains(&(owner, old))
-            {
+            if ov.deleted_data.contains(&(owner, old)) {
                 return None;
             }
+            let base = self.layout.blocks.get(*self.layout.index.get(&owner)?)?;
             return self.layout.local_data(base.start, old);
         }
         let pos = self.layout.owner_pos(from_raw)?;
@@ -2040,7 +2044,10 @@ impl<'a> Blend<'a> {
         }
         let a = self.blocks();
         let b = other.blocks();
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        let tail = |last: Option<&Block>| last.map_or(self.header.len_bytes(), |block| block.start + block.len);
+        let a_tail = if self.is_structural() { &[] } else { &self.bytes.as_slice()[tail(a.last())..] };
+        let b_tail = if other.is_structural() { &[] } else { &other.bytes.as_slice()[tail(b.last())..] };
+        a.len() == b.len() && a_tail == b_tail && a.iter().zip(b).all(|(a, b)| {
             if a != b {
                 return false;
             }
@@ -2246,7 +2253,8 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     }).collect();
     let mut edited = blend.with_delta(BlockDelta { added, ..Default::default() }).unwrap();
     let checkpoint = edited.clone_shared();
-    let stream = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
+    let mut bytes = edited.to_bytes(Compression::Raw).unwrap();
+    let stream = Blend::parse(&bytes).unwrap();
     assert!(edited.same_bytes(&stream));
     assert!(!edited.same_bytes(&blend));
     assert_eq!(edited.local_payload(object, address), Some([1].as_slice()));
@@ -2261,6 +2269,10 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert_eq!(checkpoint.local_payload(object, address), Some([1].as_slice()));
     assert!(checkpoint.same_bytes(&stream));
     assert!(!checkpoint.same_bytes(&edited));
+    bytes.push(0);
+    let trailing = Blend::from_raw(bytes).unwrap();
+    assert!(!checkpoint.same_bytes(&trailing));
+    assert!(!trailing.same_bytes(&checkpoint));
 }
 
 #[cfg(test)]
