@@ -89,7 +89,7 @@ ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"
 base64 = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
 libc = { workspace = true }
 image = { workspace = true, features = ["webp", "tiff"] }
@@ -108,6 +108,12 @@ draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco
 # and the ICU locale data stays out.
 psychoscript = { version = "=0.10.1", default-features = false, optional = true }
 # script.run's ES modules (static and dynamic import, live bindings).
+psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"], optional = true }
+
+[build-dependencies]
+ba-bl-ops = { path = "../ba-bl-ops" }
+blake3 = "1"
+psychoscript = { version = "=0.10.1", default-features = false, optional = true }
 psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"], optional = true }
 
 [features]

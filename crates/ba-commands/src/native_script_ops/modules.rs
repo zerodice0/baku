@@ -1,58 +1,17 @@
 //! The run's modules. The builtins ("bpy", "mathutils", "bpy_extras.object_utils", "bl_ops")
-//! are this host's own sources, compiled once per process; every other specifier goes to the
+//! are this host's own sources, precompiled during the build; every other specifier goes to the
 //! session's module loader (files under the module paths, confined and bounded).
 
 use super::origin::{ScriptOrigin, denied};
 use crate::handlers::script_modules::{self, Loader, Roots, SourceLimits, Stats};
 use psychoscript::{CompiledModule, Limits};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
-/// bpy's JavaScript side over the `__rna` host functions.
-const BPY: &str = concat!(
-    include_str!("bpy.js"),
-    "\n",
-    include_str!("bpy/render.js"),
-    "\n",
-    include_str!("bpy/freestyle.js"),
-    "\n",
-    include_str!("bpy/modifiers.js"),
-    "\n",
-    include_str!("bpy/geometry.js"),
-    "\n",
-    include_str!("bpy/mesh_edit.js"),
-    "\n",
-    include_str!("bpy/apimesh.js"),
-    "\n",
-    include_str!("bpy/animation.js"),
-    "\n",
-    include_str!("bpy/library.js"),
-    "\n",
-    include_str!("bpy/vse.js"),
-    include_str!("bpy/particles.js"),
-    include_str!("bpy/grease_pencil.js"),
-    include_str!("bpy/apidata.js"),
-);
-
-/// The builtin module "mathutils": Vector, Matrix, Euler, Quaternion and Color.
-const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
-const BMESH: &str = include_str!("bmesh.js");
-
-/// The builtin module "bpy_extras.object_utils": world_to_camera_view.
-const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_object_utils.js");
-
-/// "bl_ops" as a program imports it: the same native and scripted operators as bpy.ops.
-/// The underlying JS table is bpy's, bound once per run.
-const BL_OPS_PROGRAM: &str = r#"import { __table_has as has, __table_call as call, __table_poll as poll } from "bpy";
-import { register, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings } from "bl_ops";
-function bind() { throw new Error("bl_ops.bind: the operator table is bound to this run's bpy"); }
-export { bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings };
-"#;
-
-/// The id of [`BL_OPS_PROGRAM`] among the builtins.
-const BL_OPS_PROGRAM_ID: &str = "bl_ops.program";
+#[path = "builtin_source.rs"]
+mod builtin_source;
+use builtin_source::{BL_OPS_PROGRAM_ID, BUILTINS, Compiled, source};
 
 /// The program's first line: it imports the builtins, so their one instance in the run is the
 /// program's, and makes the program's conveniences globals (D, C, bpy, mathutils and its types,
@@ -61,28 +20,6 @@ pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __
 
 /// The lines of the stub, which errors subtract from a program's own line numbers.
 pub(super) const STUB_LINES: u32 = 1;
-
-/// The builtin modules in dependency order, by the specifier an import names each by.
-const BUILTINS: [&str; 6] = [
-    "bpy",
-    "mathutils",
-    "bmesh",
-    "bpy_extras.object_utils",
-    "bl_ops",
-    BL_OPS_PROGRAM_ID,
-];
-
-fn source(id: &str) -> String {
-    match id {
-        "bpy" => BPY.to_owned(),
-        "mathutils" => MATHUTILS.to_owned(),
-        "bmesh" => BMESH.to_owned(),
-        "bpy_extras.object_utils" => BPY_EXTRAS_OBJECT_UTILS.to_owned(),
-        "bl_ops" => ba_bl_ops::js_module_source(),
-        BL_OPS_PROGRAM_ID => BL_OPS_PROGRAM.to_owned(),
-        _ => unreachable!("unknown builtin module"),
-    }
-}
 
 /// Source introspection is independent of module compilation in the daemon.
 pub(super) fn sources() -> &'static [(&'static str, String)] {
@@ -96,67 +33,35 @@ pub(super) fn builtin_frame(file: &str) -> bool {
     BUILTINS.contains(&file) || file == "fs" || file.starts_with("std:")
 }
 
-/// The builtins' sources are this host's own code, and the operator table alone is past the
-/// default bound a module is compiled under.
-const BUILTIN_SOURCE_BYTES: usize = 4 << 20;
-
-type Compiled = HashMap<&'static str, (CompiledModule, bool)>;
+fn load_builtins(operators: &str) -> Option<Compiled> {
+    // An install may choose different datafile roots from the build host.
+    // In that case compile its original sources instead of using stale paths.
+    if blake3::hash(operators.as_bytes()).as_bytes()
+        != include_bytes!(concat!(env!("OUT_DIR"), "/bl_ops-source.hash"))
+    {
+        return None;
+    }
+    macro_rules! module {
+        ($id:literal) => {{
+            let (flag, code) = include_bytes!(concat!(env!("OUT_DIR"), "/", $id, ".psbc")).split_first()?;
+            ($id, (CompiledModule::from_bytes(code).ok()?, *flag != 0))
+        }};
+    }
+    Some([
+        module!("bpy"), module!("mathutils"), module!("bmesh"), module!("bpy_extras.object_utils"),
+        module!("bl_ops"), module!("bl_ops.program"),
+    ].into_iter().collect())
+}
 
 fn compiled() -> &'static Result<Compiled, String> {
     static COMPILED: LazyLock<Result<Compiled, String>> = LazyLock::new(|| {
-        struct Builtins {
-            out: Mutex<Compiled>,
-        }
-        impl ModuleLoader for Builtins {
-            fn load(
-                &self,
-                _referrer: Option<&str>,
-                specifier: &str,
-            ) -> Result<Option<LoadedModule>, String> {
-                Ok(BUILTINS
-                    .contains(&specifier)
-                    .then(|| LoadedModule::Source {
-                        id: specifier.to_owned(),
-                        code: source(specifier),
-                        typescript: false,
-                    }))
-            }
-
-            fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
-                if let Some(&name) = BUILTINS.iter().find(|&&name| name == id) {
-                    self.out
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(name, (module.clone(), has_tla));
-                }
-            }
-        }
-        let loader = Arc::new(Builtins {
-            out: Mutex::new(HashMap::new()),
-        });
-        let system = Modules::from_arc(loader.clone()).with_limits(Limits {
-            max_source_bytes: Some(BUILTIN_SOURCE_BYTES),
-            ..Limits::default()
-        });
-        let entry: String = BUILTINS
-            .iter()
-            .map(|id| format!("import {id:?};\n"))
-            .collect();
-        system
-            .prepare_entry(&entry, "<baku-builtins>", false)
-            .map_err(|error| format!("builtin modules: {error}"))?;
-        let compiled = std::mem::take(&mut *loader.out.lock().unwrap_or_else(|e| e.into_inner()));
-        for id in BUILTINS {
-            if !compiled.contains_key(id) {
-                return Err(format!("builtin module '{id}' was not compiled"));
-            }
-        }
-        Ok(compiled)
+        let operators = source("bl_ops");
+        load_builtins(&operators).map_or_else(|| builtin_source::compile(operators), Ok)
     });
     &COMPILED
 }
 
-/// Compile the builtin modules now if no run has yet: the process's one-time work, not a run's.
+/// Load the builtin modules now if no run has yet: one-time process work.
 pub(super) fn compile_builtins() {
     let _ = compiled();
 }
