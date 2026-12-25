@@ -115,6 +115,7 @@ use ba_blend::{Blend, mesh::Mesh, scene::Object};
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Solidify, Topology};
 use ba_scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
+use std::sync::Arc;
 pub(super) use nodes_mesh::NodesContext;
 pub use nodes_mesh::simzone::without_external_reads;
 pub(super) use nodes_mesh::simzone::external_reads_allowed;
@@ -647,6 +648,41 @@ fn reflect(
     )
 }
 
+enum CornerUvs {
+    Shared(Arc<[[f32; 2]]>),
+    Owned(Vec<[f32; 2]>),
+}
+
+impl CornerUvs {
+    fn edit(&mut self) -> &mut Vec<[f32; 2]> {
+        if let Self::Shared(values) = self {
+            *self = Self::Owned(values.to_vec());
+        }
+        match self {
+            Self::Owned(values) => values,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+
+    fn into_shared(self) -> Arc<[[f32; 2]]> {
+        match self {
+            Self::Shared(values) => values,
+            Self::Owned(values) => values.into(),
+        }
+    }
+}
+
+impl std::ops::Deref for CornerUvs {
+    type Target = [[f32; 2]];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(values) => values,
+            Self::Owned(values) => values,
+        }
+    }
+}
+
 fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     // Charge every stage before allocating, including unsuccessful attempts.
     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
@@ -655,7 +691,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
         face_offsets: mesh.face_offsets.iter().map(|&i| i as u32).collect(),
     };
-    let mut uv = mesh.uvs.to_vec();
+    let mut uv = CornerUvs::Shared(Arc::clone(&mesh.uvs));
     let mut extra = ExtraLayers::from_mesh(mesh);
     ensure!(
         uv.is_empty() || uv.len() == topo.indices.len(),
@@ -725,7 +761,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 cage = reflect(
                     &engine,
                     &cage,
-                    &mut uv,
+                    uv.edit(),
                     &mut extra,
                     *matrix,
                     *tolerance,
@@ -736,7 +772,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
             }
             Step::Boolean(operand) => {
                 extra.clear_all();
-                cage = boolean::apply(&engine, &cage, &mut uv, operand, remaining)?;
+                cage = boolean::apply(&engine, &cage, uv.edit(), operand, remaining)?;
                 cage.validate()?;
                 ensure!(
                     uv.is_empty() || uv.len() == cage.topology.indices.len(),
@@ -760,7 +796,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 next.validate()?;
                 let solidify_mod = Modifier::Solidify(op.clone());
                 if !uv.is_empty() {
-                    uv = corner_uv::remap(&solidify_mod, &cage, &next, &uv)?;
+                    uv = CornerUvs::Owned(corner_uv::remap(&solidify_mod, &cage, &next, &uv)?);
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
@@ -805,7 +841,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 ensure!(!outer_arc && material.is_none(), "unsupported bevel fan");
                 extra.clear_all();
                 cage = selective_bevel::apply_with_options(
-                    &engine, &cage, &mut uv, op, options, limit, remaining,
+                    &engine, &cage, uv.edit(), op, options, limit, remaining,
                 )?;
                 cage.validate()?;
             }
@@ -823,7 +859,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     };
                     extra.clear_all();
                     cage =
-                        selective_bevel::apply(&engine, &cage, &mut uv, bevel, *angle, remaining)?;
+                        selective_bevel::apply(&engine, &cage, uv.edit(), bevel, *angle, remaining)?;
                     cage.validate()?;
                     ensure!(
                         uv.is_empty() || uv.len() == cage.topology.indices.len(),
@@ -908,7 +944,11 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 }
                 next.validate()?;
                 if !uv.is_empty() {
-                    uv = corner_uv::remap_uv(op, &cage, &next, &uv, subsurf_uv)?;
+                    uv = if matches!(op, Modifier::Subsurf(_)) {
+                        CornerUvs::Shared(corner_uv::remap_uv(op, &cage, &next, &uv, subsurf_uv)?)
+                    } else {
+                        CornerUvs::Owned(corner_uv::remap(op, &cage, &next, &uv)?)
+                    };
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
@@ -920,13 +960,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     && bevel.segments == 3
                 {
                     if index == 0 {
-                        trihedral::refine(&engine, mesh, &mut next, &mut uv, bevel.width)?;
+                        trihedral::refine(&engine, mesh, &mut next, uv.edit(), bevel.width)?;
                     } else if let [Step::Geometry(Modifier::Array(array), _)] = &stack[..index]
                         && array.merge.is_none()
                         && let Some(source) =
                             stack_geometry::array_source(mesh, &cage, array.count as usize)
                     {
-                        trihedral::refine(&engine, &source, &mut next, &mut uv, bevel.width)?;
+                        trihedral::refine(&engine, &source, &mut next, uv.edit(), bevel.width)?;
                     }
                 }
                 cage = next;
@@ -949,7 +989,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         corner_verts: cage.topology.indices.iter().map(|&i| i as i32).collect(),
         material_indices: cage.materials.cpu()?.iter().map(|&i| i as i32).collect(),
         sharp_face: cage.smooth.cpu()?.iter().map(|&s| s == 0).collect(),
-        uvs: uv.into(),
+        uvs: uv.into_shared(),
         old: mesh.old,
         ..Mesh::default()
     };

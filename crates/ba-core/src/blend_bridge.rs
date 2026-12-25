@@ -2870,7 +2870,10 @@ fn lower_impl(
             return Some(item);
         }
         let mut window: Vec<_> = std::iter::from_fn(next).take(batch_size).collect();
-        window.par_iter_mut().for_each(|(old, linked, users, prepared)| {
+        // Most source records need only a few lookups. Split larger batches
+        // rather than waking a worker for each candidate, especially when
+        // equal cages converge on one evaluation flight.
+        window.par_iter_mut().with_min_len(4).for_each(|(old, linked, users, prepared)| {
             let Some(users) = users.as_ref().filter(|users| users.len() == 1) else { return };
             let Some((id, slots)) = users.first_key_value() else { return };
             let Some(&owner) = evaluated.get(id) else { return };

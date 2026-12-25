@@ -731,16 +731,27 @@ fn inner_starts(base: &BaseCage, max: u32, vcount: usize) -> Option<Vec<usize>> 
     (cursor == vcount).then_some(starts)
 }
 
-pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh) {
-    if !(1..=11).contains(&levels) {
-        return;
-    }
-    let Some(base) = BaseCage::new(authored, cage) else {
-        return;
-    };
-    let Some(max) = 1u32.checked_shl(levels) else {
-        return;
-    };
+struct LevelOrderKey {
+    dimensions: (usize, usize, usize, u32),
+    authored_edges: Vec<[i32; 2]>,
+    authored_corners: Vec<i32>,
+    authored_offsets: Vec<i32>,
+    coarse: Arc<Topology>,
+    refined_corners: Vec<i32>,
+    refined_offsets: Vec<i32>,
+}
+
+struct LevelOrder {
+    base: BaseCage,
+    target: Vec<u32>,
+}
+
+static LEVEL_ORDER: SharedPlans<LevelOrderKey, Option<Arc<LevelOrder>>> =
+    SharedPlans::new(8 << 20, 16);
+
+fn compile_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &Mesh) -> Option<LevelOrder> {
+    let base = BaseCage::new(authored, cage)?;
+    let max = 1u32.checked_shl(levels)?;
     let nverts = cage.vertex_count();
     let vcount = output.positions.len();
     let per_corner = 4usize.pow(levels - 1);
@@ -754,19 +765,17 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
             .enumerate()
             .any(|(i, &v)| v as usize != 4 * i)
     {
-        return;
+        return None;
     }
     let nv = max as usize - 1;
     let edge_start = nverts;
-    let Some(inner_starts) = inner_starts(&base, max, vcount) else {
-        return;
-    };
+    let inner_starts = inner_starts(&base, max, vcount)?;
     // A patch coordinate determines its Blender index directly. Check
     // consistency through the vertex permutation instead of materializing
     // four hash entries per quad and then walking that table again.
-    let mut target = vec![usize::MAX; vcount];
+    let mut target = vec![u32::MAX; vcount];
     for (i, t) in target.iter_mut().take(edge_start).enumerate() {
-        *t = i;
+        *t = u32::try_from(i).ok()?;
     }
     // The planner emits children in parent-loop order. A quad's
     // ordinal within a coarse corner is therefore a base-four address:
@@ -775,9 +784,7 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
     let mut blocks = quads.chunks_exact(per_corner);
     for (fi, face) in base.faces.iter().enumerate() {
         for loop_index in 0..face.len() {
-            let Some(block) = blocks.next() else {
-                return;
-            };
+            let block = blocks.next()?;
             for (ordinal, quad) in block.iter().enumerate() {
                 let (patch, mut start, mut x, mut y) = if face.len() == 4 {
                     let corner = loop_index as u32;
@@ -796,46 +803,86 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
                 for (pos, &vid) in quad.iter().enumerate() {
                     let (dx, dy) = corner_offset((start + pos as u32) & 3);
                     let key = (fi as u32, patch, x + dx, y + dy);
-                    let Some(dest) = ptex_target(&base, key, max, nv, edge_start, &inner_starts)
-                    else {
-                        return;
-                    };
-                    let Some(slot) = target.get_mut(vid as usize) else {
-                        return;
-                    };
-                    if *slot != usize::MAX && *slot != dest {
-                        return;
+                    let dest = ptex_target(&base, key, max, nv, edge_start, &inner_starts)?;
+                    let dest = u32::try_from(dest).ok()?;
+                    let slot = target.get_mut(vid as usize)?;
+                    if *slot != u32::MAX && *slot != dest {
+                        return None;
                     }
                     *slot = dest;
                 }
             }
         }
     }
-    if target.contains(&usize::MAX) {
-        return;
-    }
     let mut seen = vec![false; vcount];
     for &t in &target {
-        if t >= vcount || seen[t] {
-            return;
+        if std::mem::replace(seen.get_mut(t as usize)?, true) {
+            return None;
         }
-        seen[t] = true;
     }
-    let map: Vec<u32> = target.iter().map(|&t| t as u32).collect();
-    remap_limit_tangents(&map);
+    Some(LevelOrder { base, target })
+}
+
+pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh) {
+    if !(1..=11).contains(&levels) {
+        return;
+    }
+    let vcount = output.positions.len();
+    let dimensions = (authored.positions.len(), cage.vertex_count(), vcount, levels);
+    let Some(plan) = LEVEL_ORDER.get(
+        |key| key.dimensions == dimensions
+            && key.authored_edges == authored.edges
+            && key.authored_corners == authored.corner_verts
+            && key.authored_offsets == authored.face_offsets
+            && key.coarse == cage.topology
+            && key.refined_corners == output.corner_verts
+            && key.refined_offsets == output.face_offsets,
+        || LevelOrderKey {
+            dimensions,
+            authored_edges: authored.edges.clone(),
+            authored_corners: authored.corner_verts.clone(),
+            authored_offsets: authored.face_offsets.clone(),
+            coarse: Arc::clone(&cage.topology),
+            refined_corners: output.corner_verts.clone(),
+            refined_offsets: output.face_offsets.clone(),
+        },
+        || {
+            let plan = compile_level_order(authored, cage, levels, output);
+            let bytes = size_of::<LevelOrderKey>()
+                + size_of_val(authored.edges.as_slice())
+                + size_of_val(authored.corner_verts.as_slice())
+                + size_of_val(authored.face_offsets.as_slice())
+                + size_of_val(cage.topology.indices.as_slice())
+                + size_of_val(cage.topology.face_offsets.as_slice())
+                + size_of_val(output.corner_verts.as_slice())
+                + size_of_val(output.face_offsets.as_slice())
+                + plan.as_ref().map_or(0, |plan| {
+                    size_of::<LevelOrder>() + size_of_val(plan.target.as_slice())
+                        + size_of_val(plan.base.edges.as_slice())
+                        + size_of_val(plan.base.faces.as_slice())
+                        + plan.base.faces.iter().map(|face| size_of_val(face.as_slice())).sum::<usize>()
+                        + plan.base.edge_map.capacity() * size_of::<((u32, u32), usize)>()
+                });
+            (plan.map(Arc::new), bytes)
+        },
+    ) else {
+        return;
+    };
+    let target = &plan.target;
+    remap_limit_tangents(target);
     // Every corner index and permutation slot was validated above.
     for index in &mut output.corner_verts {
         *index = target[*index as usize] as i32;
     }
     let mut positions = vec![[0.0f32; 3]; vcount];
     for (&dest, &point) in target.iter().zip(&output.positions) {
-        positions[dest] = point;
+        positions[dest as usize] = point;
     }
     output.positions = positions;
     if output.weights.len() == vcount {
         let mut weights = vec![Vec::new(); vcount];
         for (&dest, w) in target.iter().zip(std::mem::take(&mut output.weights)) {
-            weights[dest] = w;
+            weights[dest as usize] = w;
         }
         output.weights = weights;
     }
@@ -843,7 +890,7 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         if color.domain == ba_blend::mesh::MeshDomain::Point && color.values.len() == vcount {
             let mut vals = vec![[0.0f32; 4]; vcount];
             for (&dest, &c) in target.iter().zip(&color.values) {
-                vals[dest] = c;
+                vals[dest as usize] = c;
             }
             color.values = vals;
         }
@@ -852,14 +899,14 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
         if attr.domain == ba_blend::mesh::MeshDomain::Point && attr.values.len() == vcount {
             let mut vals = vec![[0.0f32; 2]; vcount];
             for (&dest, &a) in target.iter().zip(attr.values.iter()) {
-                vals[dest] = a;
+                vals[dest as usize] = a;
             }
             attr.values = vals.into();
         }
     }
     // Multires reads its displacement grids in planner order first.
     if !CAPTURE_TANGENTS.with(Cell::get) {
-        reorder_loops(&base, levels, output);
+        reorder_loops(&plan.base, levels, output);
     }
 }
 

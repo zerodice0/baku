@@ -38,13 +38,13 @@ struct UvKey {
     settings: Option<(u8, u32)>,
 }
 
-static UV_VALUES: SharedPlans<UvKey, Option<Arc<Vec<Uv>>>> = SharedPlans::new(8 << 20, 16);
+static UV_VALUES: SharedPlans<UvKey, Option<Arc<[Uv]>>> = SharedPlans::new(8 << 20, 16);
 
 pub(super) fn remap_uv(
     op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv], settings: Option<(u8, u32)>,
-) -> Result<Vec<Uv>> {
+) -> Result<Arc<[Uv]>> {
     let Modifier::Subsurf(s) = op else {
-        return remap_corners_uv(op, before, after, uv, settings);
+        return remap_corners_uv(op, before, after, uv, settings).map(Arc::from);
     };
     let settings = if s.simple { None } else { settings };
     let input = *blake3::hash(bytemuck::cast_slice(uv)).as_bytes();
@@ -58,12 +58,12 @@ pub(super) fn remap_uv(
             let bytes = size_of::<UvKey>() + size_of_val(before.topology.indices.as_slice())
                 + size_of_val(before.topology.face_offsets.as_slice())
                 + values.as_ref().map_or(0, |values| size_of_val(values.as_slice()));
-            (values.map(Arc::new), bytes)
+            (values.map(Arc::from), bytes)
         },
     ) {
-        return Ok(Arc::unwrap_or_clone(values));
+        return Ok(values);
     }
-    remap_corners_uv(op, before, after, uv, settings)
+    remap_corners_uv(op, before, after, uv, settings).map(Arc::from)
 }
 
 pub fn remap_corners_uv<const N: usize>(

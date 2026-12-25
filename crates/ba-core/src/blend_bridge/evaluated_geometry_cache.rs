@@ -150,8 +150,11 @@ pub(super) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots:
         hash.update(&layers.len().to_le_bytes());
         for layer in layers {
             slice(&mut hash, layer.name.as_bytes());
-            hash.update(&[layer.domain as u8, u8::from(Arc::ptr_eq(&mesh.uvs, &layer.values))]);
-            slice(&mut hash, &layer.values);
+            let active = Arc::ptr_eq(&mesh.uvs, &layer.values);
+            hash.update(&[layer.domain as u8, u8::from(active)]);
+            if !active {
+                slice(&mut hash, &layer.values);
+            }
         }
     }
     hash.update(&mesh.vertex_groups.len().to_le_bytes());
@@ -247,25 +250,32 @@ struct Cache {
     entries: HashMap<Key, Entry>,
     aliases: HashMap<Key, Alias>,
     streams: RenderStreams,
+    stream_users: HashMap<usize, usize>,
     bytes: usize,
     clock: u64,
 }
 
 impl Cache {
-    fn make_room(&mut self, bytes: usize, max_bytes: usize) {
-        if self.bytes <= max_bytes - bytes {
+    fn remove(&mut self, key: &Key) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.bytes -= entry.bytes - release_streams(&mut self.stream_users, &entry.render);
+        }
+    }
+
+    fn make_room(&mut self, protected_bytes: usize) {
+        if self.bytes <= MAX_BYTES {
             return;
         }
         // Evict a batch only on pressure. Gets stay O(1) even when every
         // object has its own mesh and modifier stack.
         let mut ages: Vec<_> = self.entries.iter().map(|(&key, value)| (value.used, key)).collect();
         ages.sort_unstable();
-        let limit = (max_bytes - bytes).min(max_bytes * 7 / 8);
+        let limit = protected_bytes.max(MAX_BYTES * 7 / 8);
         for (_, key) in ages {
             if self.bytes <= limit {
                 break;
             }
-            self.bytes -= self.entries.remove(&key).unwrap().bytes;
+            self.remove(&key);
         }
     }
 }
@@ -317,7 +327,7 @@ impl GeometryCache {
             entry.bytes += added;
             let cage = Arc::clone(&entry.cage);
             cache.bytes += added;
-            cache.make_room(0, MAX_BYTES);
+            cache.make_room(0);
             return Some(cage);
         }
         Some(Arc::clone(&entry.cage))
@@ -335,6 +345,7 @@ impl GeometryCache {
             if aliases.len() >= 8192 {
                 aliases.clear();
                 entries.clear();
+                cache.stream_users.clear();
                 cache.bytes = 0;
             }
         }
@@ -352,20 +363,20 @@ impl GeometryCache {
         }
         let live: std::collections::HashSet<_> =
             cache.aliases.values().map(|alias| alias.entry).collect();
-        let Cache { entries, bytes, .. } = &mut *cache;
+        let Cache { entries, stream_users, bytes, .. } = &mut *cache;
         entries.retain(|key, entry| {
             if live.contains(key) {
                 return true;
             }
-            *bytes -= entry.bytes;
+            *bytes -= entry.bytes - release_streams(stream_users, &entry.render);
             false
         });
     }
 
     pub(super) fn insert(&self, key: Key, render: &mut Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
-        let bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
-            + render_bytes(render) + cage_bytes(cage);
-        if bytes > MAX_BYTES {
+        let private_bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
+            + cage_bytes(cage);
+        if private_bytes + render_bytes(render) > MAX_BYTES {
             return;
         }
         let [indices, uv, materials, flags] = [
@@ -373,17 +384,23 @@ impl GeometryCache {
             stream_key(&render.tri_material), stream_key(&render.tri_flags),
         ];
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = cache.entries.remove(&key) {
-            cache.bytes -= old.bytes;
-        }
-        cache.make_room(bytes, MAX_BYTES);
+        cache.remove(&key);
         let Cache { streams, entries, .. } = &mut *cache;
         let mesh = Arc::make_mut(render);
         share_stream(&mut streams.indices, entries, &mut mesh.indices, indices, key, |source| &source.indices);
         share_stream(&mut streams.uv, entries, &mut mesh.uv, uv, key, |source| &source.uv);
         share_stream(&mut streams.materials, entries, &mut mesh.tri_material, materials, key, |source| &source.tri_material);
         share_stream(&mut streams.flags, entries, &mut mesh.tri_flags, flags, key, |source| &source.tri_flags);
-        cache.bytes += bytes;
+        let mut already_accounted = 0;
+        for (address, size) in render_streams(render) {
+            let users = cache.stream_users.entry(address).or_default();
+            if *users != 0 {
+                already_accounted += size;
+            }
+            *users += 1;
+        }
+        let bytes = private_bytes + render_bytes(render);
+        cache.bytes += bytes - already_accounted;
         cache.clock += 1;
         let used = cache.clock;
         cache.entries.insert(key, Entry {
@@ -393,7 +410,36 @@ impl GeometryCache {
             render: Arc::clone(render),
             cage: Arc::clone(cage),
         });
+        cache.make_room(bytes.min(MAX_BYTES));
     }
+}
+
+fn render_streams(mesh: &RenderMesh) -> impl Iterator<Item = (usize, usize)> {
+    fn allocation<T>(stream: &MeshArray<T>) -> (usize, usize) {
+        (stream.as_slice().as_ptr() as usize, stream.capacity() * size_of::<T>())
+    }
+    [
+        allocation(&mesh.indices), allocation(&mesh.uv),
+        allocation(&mesh.tri_material), allocation(&mesh.tri_flags),
+    ].into_iter().filter(|&(_, size)| size != 0)
+}
+
+// Account for a shared allocation until its last cache entry is removed,
+// regardless of which entry first stored it.
+fn release_streams(users: &mut HashMap<usize, usize>, mesh: &RenderMesh) -> usize {
+    let mut still_accounted = 0;
+    for (address, size) in render_streams(mesh) {
+        let std::collections::hash_map::Entry::Occupied(mut users) = users.entry(address) else {
+            unreachable!("a cached render stream must be accounted for");
+        };
+        if *users.get() == 1 {
+            users.remove();
+        } else {
+            *users.get_mut() -= 1;
+            still_accounted += size;
+        }
+    }
+    still_accounted
 }
 
 fn stream_key<T: bytemuck::NoUninit>(stream: &MeshArray<T>) -> Option<Key> {
