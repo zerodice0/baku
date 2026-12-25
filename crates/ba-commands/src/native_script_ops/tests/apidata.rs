@@ -99,8 +99,17 @@ for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
    out.push([kind,d.vertices.length,d.edges.length,d.polygons.length,d.loops.length]);
    e.to_mesh_clear();
    if(mod) o.modifiers.remove(mod);
-}
-return out;
+ }
+ for(const points of [[],[[1,2,3]]]) {
+   const m=D.meshes.new('No faces'), o=D.objects.new('No faces',m);
+   C.scene.collection.objects.link(o);
+   m.from_pydata(points,[],[],false);
+   const a=o.evaluated_get(C.evaluated_depsgraph_get()).data.attributes;
+   for(const name of ['.edge_verts','.corner_vert','.corner_edge']) eq(a.get(name),null,name);
+   if(points.length) eq(Array.from(a.get('position').data[0].vector),points[0],'point only');
+   else eq(a.get('position'),null,'no points');
+ }
+ return out;
 "#);
     assert_eq!(result, json!([
         ["NONE",8,12,6,24], ["SUBSURF",26,48,24,96], ["BEVEL",24,48,26,96],

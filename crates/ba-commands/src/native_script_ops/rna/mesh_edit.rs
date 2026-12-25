@@ -910,13 +910,23 @@ fn snapshot_attribute_layout(
     let geometry = SNAPSHOT_BUILTINS.iter().copied();
     let active = source.map_or(-1, |m| m.int("attributes_active_index"));
     let builtin = |name: &str| geometry.clone().find(|b| b.0 == name);
+    let required = [
+        !mesh.positions.is_empty(), !mesh.edges.is_empty(),
+        !mesh.corner_verts.is_empty(), !mesh.corner_edges.is_empty(),
+    ].into_iter().zip(geometry.clone()).filter_map(|(present, row)| present.then_some(row));
     if !same_topology {
-        layers.extend(geometry.clone().take(4));
+        layers.extend(required.clone());
     }
     for a in &source_attrs {
         let name = a.name.as_str();
         if let Some(row) = builtin(name) {
-            if same_topology || !geometry.clone().take(4).any(|b| b.0 == name) {
+            let has_elements = match row.2 {
+                "POINT" => !mesh.positions.is_empty(),
+                "EDGE" => !mesh.edges.is_empty(),
+                "FACE" => mesh.face_count() != 0,
+                _ => !mesh.corner_verts.is_empty(),
+            };
+            if has_elements && (same_topology || !geometry.clone().take(4).any(|b| b.0 == name)) {
                 layers.push((name, row.1, row.2, row.3));
             }
         } else if same_topology || mesh.uv_map(name).is_some()
@@ -932,7 +942,7 @@ fn snapshot_attribute_layout(
         (mesh.sharp_face.contains(&true), SNAPSHOT_BUILTINS[5]),
         (mesh.sharp_edge.contains(&true), SNAPSHOT_BUILTINS[6]),
     ];
-    for row in geometry.take(4)
+    for row in required
         .chain(optional.into_iter().filter_map(|(present, row)| present.then_some(row)))
         .chain(mesh.uv_maps.iter().chain(&mesh.float2_attributes)
             .map(|a| (a.name.as_str(), "FLOAT2", a.domain.as_str(), "")))
@@ -959,6 +969,7 @@ fn snapshot_attribute_layout(
     if rest_position && names.insert("rest_position") {
         layers.push(("rest_position", "FLOAT_VECTOR", "POINT", "restPosition"));
     }
+    let active = if layers.is_empty() { -1 } else { active };
     let rows = HostValue::array(layers.into_iter().map(|(name, ty, domain, key)| {
         HostValue::array([name.into(), ty.into(), domain.into(), key.into()])
     }));
