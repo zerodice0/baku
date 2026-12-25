@@ -969,7 +969,7 @@ __bl_register("object.geometry_nodes_move_to_nodes", {
 
 /* ensure_active_color_attribute: the active colour attribute, or a new corner colour layer. */
 function __bl2_ensure_active_color_attribute(me) {
-  const active = me.attributes.active_color;
+  const active = me.color_attributes.active_color;
   if (active !== null && active !== undefined) {
     return active;
   }
