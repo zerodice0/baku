@@ -681,7 +681,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             ],
         ),
         ("bNode", "label") => Text("label"),
-        ("bNode", "location") => NodeLocation,
+        ("bNode", "location" | "location_absolute") => NodeLocation,
         ("bNode", "width") => Number("width", 0., MAX),
         ("bNode", "mute") => Bit("flag", 1 << 9),
         ("bNode", "show_texture") => Bit("flag", 1 << 14),
@@ -2309,7 +2309,17 @@ impl NativeEngine {
                         .ok_or_else(|| ShimError::missing(k)))
                     .collect::<Result<Vec<_>>>()?
             ),
-            NodeLocation => json!(node_location(v)?),
+            NodeLocation => {
+                let mut at = node_location(v)?;
+                if path == "location" && let Some(parent) = v.follow("parent")
+                    && parent.field("location").is_some()
+                {
+                    let offset = parent.floats::<2>("location");
+                    at[0] -= offset[0];
+                    at[1] -= offset[1];
+                }
+                json!(at)
+            }
             Color(keys) => json!(keys.iter().map(|k| v.float(k)).collect::<Vec<_>>()),
             ByteRgb(k) => {
                 let field = v.field(k).ok_or_else(|| ShimError::missing(k))?;
@@ -2975,9 +2985,16 @@ impl NativeEngine {
             }
             Vector(k, n) => e.floats(key, k, &vector(&value, n)?),
             NodeLocation => {
-                let values = vector(&value, 2)?;
+                let mut values = vector(&value, 2)?;
                 let (has_location, has_locx, has_locy) = {
                     let record = e.value(key)?;
+                    if path == "location" && let Some(parent) = record.follow("parent")
+                        && parent.field("location").is_some()
+                    {
+                        let offset = parent.floats::<2>("location");
+                        values[0] += offset[0];
+                        values[1] += offset[1];
+                    }
                     (
                         record.field("location").is_some(),
                         record.field("locx").is_some(),
@@ -2988,6 +3005,32 @@ impl NativeEngine {
                     return Err(ShimError::missing("bNode.location"));
                 }
                 if has_location {
+                    let raw = e.value(key)?;
+                    if path == "location" && raw.string("idname") == "NodeFrame" {
+                        let old = raw.floats::<2>("location");
+                        let delta = [values[0] - old[0], values[1] - old[1]];
+                        if delta != [0.; 2] {
+                            let owner = e.value(Key::id(key.owner))?;
+                            let tree = if owner.ty() == "bNodeTree" { owner } else {
+                                owner.follow("nodetree").ok_or_else(|| ShimError::missing("node tree"))?
+                            };
+                            let nodes = tree.list("nodes").filter(|node| node.ptr("parent") != 0)
+                                .filter_map(|node| {
+                                    let mut parent = node.follow("parent");
+                                    let mut seen = std::collections::HashSet::new();
+                                    while let Some(frame) = parent {
+                                        if frame.old() == key.old {
+                                            let at = node.floats::<2>("location");
+                                            return Some((Key::data(key.owner,node.old()),[at[0]+delta[0],at[1]+delta[1]]));
+                                        }
+                                        if !seen.insert(frame.old()) { break; }
+                                        parent = frame.follow("parent");
+                                    }
+                                    None
+                                }).collect::<Vec<_>>();
+                            for (child,at) in nodes { e.floats(child,"location",&at)?; }
+                        }
+                    }
                     e.floats(key, "location", &values)?;
                 }
                 if has_locx && has_locy {
