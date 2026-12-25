@@ -2384,6 +2384,9 @@ impl NativeEngine {
         let users = self.doc.id_users(mesh.old()) - i64::from(data.int("id.flag") & (1 << 9) != 0);
         let mut keys = self.ptr(mesh, "shape_keys")?;
         let mesh_scale = if original.field("scale").is_some() { "scale" } else { "size" };
+        // A sole mesh without shape keys only replaces its position column.
+        let rewrite = (users <= 1 && keys.is_none()).then(|| self.begin_mesh_rewrite());
+        let mut mirrored = false;
         let children: Vec<_> = self.collection_items(object, "children")?.into_iter()
             .filter_map(|h| self.value(h).ok().filter(|v| v.int("partype") & 7 == 0)
                 .map(|v| (h, parent_inverse(v))))
@@ -2438,7 +2441,8 @@ impl NativeEngine {
                     e.key_block_set_points_flat(block, points.as_flattened())?;
                 }
             }
-            if flip_normals && transform.determinant() < 0. {
+            mirrored = transform.determinant() < 0.;
+            if flip_normals && mirrored {
                 let faces = e.value(mesh)?.int("faces_num").max(0);
                 if faces > 0 {
                     e.bmesh_apply(mesh, &[json!({"op":"flip_normals","selection":{"faces":(0..faces).collect::<Vec<_>>()}})])?;
@@ -2454,7 +2458,15 @@ impl NativeEngine {
                 })?;
             }
             Ok(())
-        })
+        })?;
+        if let Some(mut rewrite) = rewrite.filter(|_| !(flip_normals && mirrored)) {
+            let count = self.mesh_collection_len(mesh, "vertices")?;
+            if super::bulk::validated_position_rows(self.value(mesh)?, 0..count) {
+                self.note_rewritten_flags(&mut rewrite, mesh);
+                self.finish_mesh_rewrite(rewrite);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_json(&mut self, h: Handle, path: &str, value: Value) -> Result<()> {
