@@ -3,7 +3,7 @@
 
 use ba_blend::Blend;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// By ID code, name and library: two kinds, or two libraries, may share a name.
 type Records<'a> = BTreeMap<(&'a str, &'a str, u64), u64>;
@@ -30,23 +30,61 @@ fn category(code: &str) -> Option<&'static str> {
 fn records<'a>(file: &'a Blend<'_>) -> Records<'a> {
     let mut records = Records::new();
     file.visit_file_owners(|block, _| {
-        let Some(value) = file.get(block.old) else { return; };
-        let Some(field) = value.field("id.name") else { return; };
-        let name = field.string("");
-        // The name supplies the kind of linked placeholders as well.
-        let end = name.char_indices().nth(2).map_or(name.len(), |(i, _)| i);
-        let code = &name[..end];
-        if category(code).is_none() {
-            return;
+        if let Some(key) = file.get(block.old).and_then(record_key) {
+            records.insert(key, block.old);
         }
-        let id_name = if value.ty() == "ID" {
-            value.id_name()
-        } else {
-            name.get(2..).unwrap_or_default()
-        };
-        records.insert((code, id_name, value.ptr("id.lib")), block.old);
     });
     records
+}
+
+fn record_key(value: ba_blend::Value<'_>) -> Option<(&str, &str, u64)> {
+    let name = value.field("id.name")?.string("");
+    let end = name.char_indices().nth(2).map_or(name.len(), |(i, _)| i);
+    let code = &name[..end];
+    category(code)?;
+    let id_name = if value.ty() == "ID" {
+        value.id_name()
+    } else {
+        name.get(2..).unwrap_or_default()
+    };
+    Some((code, id_name, value.ptr("id.lib")))
+}
+
+/// A renamed ID appears under its old and new key. Resolve both keys on
+/// both revisions, preserving the last entry when identical keys coexist.
+fn touched_records<'a>(
+    before: &'a Blend<'_>,
+    after: &'a Blend<'_>,
+    touched: &BTreeMap<u64, Option<bool>>,
+) -> Option<(Records<'a>, Records<'a>)> {
+    let mut keys = BTreeSet::new();
+    for &owner in touched.keys() {
+        for file in [before, after] {
+            let Some(key) = file.get(owner).and_then(record_key) else { continue; };
+            if !file.id_block_meta(owner).is_some_and(|block| {
+                block.code.starts_with(key.0.as_bytes()) && key.0.len() == 2
+            }) {
+                return None;
+            }
+            keys.insert(key);
+        }
+    }
+    let records_for = |file: &'a Blend<'_>| {
+        let mut records = BTreeMap::new();
+        for &key in &keys {
+            let mut last = None;
+            file.visit_named_ids(key.0, key.1, |value, position| {
+                if record_key(value) == Some(key) && last.is_none_or(|(previous, _)| previous < position) {
+                    last = Some((position, value.old()));
+                }
+            });
+            if let Some((_, owner)) = last {
+                records.insert(key, owner);
+            }
+        }
+        records
+    };
+    Some((records_for(before), records_for(after)))
 }
 
 fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bool {
@@ -136,7 +174,9 @@ fn section(added: &Changes, removed: &Changes, changed: &Changes) -> Value {
 
 /// The compact `changed` block of a run's result, or None when no data-block differs.
 pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Value> {
-    let (old, new) = (records(before), records(after));
+    let touched = after.changed_owners_since(before);
+    let (old, new) = touched.as_ref().and_then(|keys| touched_records(before, after, keys))
+        .unwrap_or_else(|| (records(before), records(after)));
     let mut kinds: BTreeMap<&'static str, [Changes; 3]> = BTreeMap::new();
     let kind = |key: &(&str, &str, u64)| category(key.0).unwrap_or("other");
     let mut prior = old.iter().peekable();
@@ -149,7 +189,12 @@ pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Val
             prior.next();
         }
         if let Some(&(_, &previous)) = prior.peek().filter(|(old_key, _)| *old_key == key) {
-            if !same_content(before, previous, after, owner) {
+            let changed = if previous == owner {
+                touched.as_ref().and_then(|keys| keys.get(&owner).copied().flatten())
+            } else {
+                None
+            };
+            if changed.unwrap_or_else(|| !same_content(before, previous, after, owner)) {
                 kinds.entry(kind(key)).or_default()[2].record(key, cap);
             }
             prior.next();
@@ -195,6 +240,37 @@ mod tests {
             [&b"ab"[..], b"c", b"d"].into_iter(),
             [&b"abcd0"[..]].into_iter(),
         ));
+    }
+
+    #[test]
+    fn incremental_receipt_matches_the_reloaded_scene() {
+        let mut engine = NativeEngine::from_bytes(&ResetSpec {
+            factory: true,
+            ..Default::default()
+        }.encode().unwrap()).unwrap();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let light = engine.find(Kind::Object, "Light").unwrap();
+        let scene = engine.active_scene().unwrap();
+        let checkpoint = engine.checkpoint();
+
+        engine.set_object_selected(light, true).unwrap();
+        engine.set_json(cube, "name", json!("Renamed")).unwrap();
+        let other = engine.create(Kind::Object, "Other").unwrap();
+        engine.link_object(scene, other).unwrap();
+
+        let before = checkpoint.document();
+        let after = engine.document();
+        let reloaded = Blend::parse(engine.exact_save()).unwrap();
+        assert_eq!(describe(before, after, 10), describe(before, &reloaded, 10));
+        assert!(after.same_bytes(&reloaded));
+        assert!(engine.authored_changed_since(&checkpoint));
+
+        engine.restore(&checkpoint).unwrap();
+        let selected = engine.object_selected(light).unwrap();
+        engine.set_object_selected(light, !selected).unwrap();
+        engine.set_object_selected(light, selected).unwrap();
+        assert!(before.same_bytes(engine.document()));
+        assert_eq!(describe(before, engine.document(), 10), None);
     }
 
     #[test]

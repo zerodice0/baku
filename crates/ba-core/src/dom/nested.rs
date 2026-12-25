@@ -1559,26 +1559,23 @@ impl NativeEngine {
         {
             return Err(ShimError::invalid("link endpoints belong to another ID"));
         }
-        let tree_nodes = self.collection_items(tree, "nodes")?;
-        if !tree_nodes.iter().any(|node| node.key == from_node.key)
-            || !tree_nodes.iter().any(|node| node.key == to_node.key)
-        {
+        let mut found = (false, false);
+        for node in self.value(tree)?.list("nodes") {
+            found.0 |= node.old() == from_node.old();
+            found.1 |= node.old() == to_node.old();
+            if found == (true, true) {
+                break;
+            }
+        }
+        if found != (true, true) {
             return Err(ShimError::missing("node is not in this tree"));
         }
-        if !self
-            .collection_items(from_node, "outputs")?
-            .iter()
-            .any(|socket| socket.key == from_socket.key)
-        {
+        if !self.value(from_node)?.list("outputs").any(|socket| socket.old() == from_socket.old()) {
             return Err(ShimError::invalid(
                 "from socket is not an output of from node",
             ));
         }
-        if !self
-            .collection_items(to_node, "inputs")?
-            .iter()
-            .any(|socket| socket.key == to_socket.key)
-        {
+        if !self.value(to_node)?.list("inputs").any(|socket| socket.old() == to_socket.old()) {
             return Err(ShimError::invalid("to socket is not an input of to node"));
         }
         let from_value = self.value(from_socket)?;

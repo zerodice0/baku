@@ -17,6 +17,7 @@ use std::time::Instant;
 
 mod animation;
 mod animation_editor;
+mod undo;
 mod armature_edit;
 mod blender_random;
 mod curve_edit;
@@ -87,7 +88,7 @@ struct Op {
 fn extension(id: &str) -> Option<&'static Op> {
     [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS, mesh_tools::OPS, transform::OPS, uv_edit::OPS, vse_timeline::OPS, wm_context::OPS, grease_pencil_selection::OPS, editor_data::OPS, editor_navigation::OPS, pose_animation::OPS, editor_extra::OPS, clipboard::OPS, mask_edit::OPS, paint_edit::OPS, image_edit::OPS]
         .into_iter()
-        .chain([object_author::OPS, object_material::OPS, object_shapes::OPS, object_transform::OPS, object_weights::OPS, object_selection::OPS, object_geometry::OPS, object_paths::OPS, object_hooks::OPS, object_grease::OPS, object_nodes::OPS, object_transfer::OPS, collection_author::OPS, geometry_author::OPS, scene_author::OPS])
+        .chain([object_author::OPS, object_material::OPS, object_shapes::OPS, object_transform::OPS, object_weights::OPS, object_selection::OPS, object_geometry::OPS, object_paths::OPS, object_hooks::OPS, object_grease::OPS, object_nodes::OPS, object_transfer::OPS, collection_author::OPS, geometry_author::OPS, scene_author::OPS, undo::OPS])
         .flatten()
         .find(|op| op.id == id)
 }
@@ -1765,6 +1766,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         if run.cancelled() {
             return Err(HostValue::Interrupt);
         }
+        let local_edit = !poll && mesh_edit::local_edit_candidate(&op, &kwargs);
+        if !local_edit && !poll {
+            run.flush_edit_cage().map_err(|error| thrown(&error))?;
+        }
+        run.flush_keyframes().map_err(|error| thrown(&error))?;
         let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
         let registered = spec(&op);
         let host_io = super::host_io::binding(&op);
@@ -2019,11 +2025,15 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         }
         let started = Instant::now();
         let mut warnings = Vec::new();
-        let result = run
-            .engine
-            .transaction(|engine| {
+        let result = (|| {
+            if local_edit && let Some(status) = mesh_edit::run_local_edit(run, &op, &kwargs, &targets)? {
+                return Ok(status);
+            }
+            run.flush_edit_cage()?;
+            run.engine.transaction(|engine| {
                 execute(engine, &op, extension, &kwargs, &targets, &mut warnings)
             })
+        })()
             .map_err(|mut error| {
                 error.message = format!("{name}: {}", error.message);
                 error
@@ -2036,6 +2046,12 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         match result {
             Ok(status) => {
                 run.touched = true;
+                if matches!(op.as_str(), "ed.undo" | "ed.redo") && status == "FINISHED" {
+                    run.modes.clear();
+                    run.held.clear();
+                    run.held_values.clear();
+                    run.pending_actions.clear();
+                }
                 for warning in warnings {
                     let line = format!("{name}: {warning}");
                     if run.warnings.len() < 20 && !run.warnings.contains(&line) {

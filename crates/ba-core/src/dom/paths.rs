@@ -2296,7 +2296,7 @@ impl NativeEngine {
                 .collect::<Result<Vec<_>>>()?),
             ("Collection" | "Group", "objects") => Some(self.paths_collection_objects(h)?),
             ("Collection" | "Group", "all_objects") => {
-                Some(self.paths_collection_tree_objects(self.value(h)?)?)
+                Some(self.paths_collection_tree_objects(h.key, self.value(h)?)?)
             }
             ("Collection" | "Group", "children") => Some(self.paths_collection_children(h)?),
             ("LayerCollection", "children") => {
@@ -2443,39 +2443,46 @@ impl NativeEngine {
         if master == 0 {
             return Ok(self.items(Kind::Object));
         }
+        let key = if value.has_local_block(master) {
+            Key::data(h.owner(), master)
+        } else {
+            Key::id(master)
+        };
         let Some(master_value) = value.get(master) else {
             return Ok(Vec::new());
         };
-        self.paths_collection_tree_objects(master_value)
+        self.paths_collection_tree_objects(key, master_value)
     }
 
-    fn paths_collection_tree_objects(&self, root: Value<'_>) -> Result<Vec<Handle>> {
+    fn paths_collection_tree_objects(&self, key: Key, root: Value<'_>) -> Result<Vec<Handle>> {
+        let data = self.doc.collection_data(key, root);
+        if data.children.is_empty() && data.duplicate_links == 0 {
+            return data.objects.values().map(|&old| self.handle(Key::id(old))).collect();
+        }
         let mut seen_collections = HashSet::new();
         let mut seen_objects = HashSet::new();
-        let mut out = Vec::new();
-        let mut stack = vec![root];
-        while let Some(collection) = stack.pop() {
-            let collection_old = collection.old();
-            if !seen_collections.insert(collection_old) {
+        let mut out = Vec::with_capacity(data.objects.len());
+        let mut stack = vec![(key, root, data)];
+        while let Some((key, collection, data)) = stack.pop() {
+            if !seen_collections.insert(collection.old()) {
                 continue;
             }
-            for link in collection.list("gobject") {
-                let object = link.ptr("ob");
+            let objects = data.objects.values().copied().filter(|_| data.duplicate_links == 0);
+            let raw = (data.duplicate_links != 0).then(|| collection.list("gobject"));
+            for object in objects.chain(raw.into_iter().flatten().map(|link| link.ptr("ob"))) {
                 if object != 0 && seen_objects.insert(object) {
                     out.push(self.handle(Key::id(object))?);
                 }
             }
-            let mut children = Vec::new();
-            for link in collection.list("children") {
-                let child = link.ptr("collection");
-                if child != 0
-                    && let Some(child_value) = collection.get(child)
-                {
-                    children.push(child_value);
+            for &(_, child) in data.children.iter().rev() {
+                if child != 0 && let Some(value) = collection.get(child) {
+                    let key = if collection.has_local_block(child) {
+                        Key::data(key.owner, child)
+                    } else {
+                        Key::id(child)
+                    };
+                    stack.push((key, value, self.doc.collection_data(key, value)));
                 }
-            }
-            for child in children.into_iter().rev() {
-                stack.push(child);
             }
         }
         Ok(out)

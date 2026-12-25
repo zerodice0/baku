@@ -174,8 +174,8 @@ function __mesh_members(p) {
   });
   __method(p, "update", function () {});
   __method(p, "validate", function () { return false; });
-  __method(p, "shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
-  __method(p, "shade_smooth", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n).fill(1)); } });
+  __method(p, "shade_flat", function () { __host.mshade(this.__h,false); });
+  __method(p, "shade_smooth", function () { __host.mshade(this.__h,true); });
 }
 
 function __mesh_data_install(meshes) {
@@ -262,12 +262,13 @@ function __evaluatedObject(h, graph) {
     if (base.type !== "MESH") return base.data;
     const frame = __meshEvaluationState().frame, lease = __meshGraphLease(graph);
     if (evaluatedFrame !== frame || evaluatedGraph !== lease) {
+      evaluated?.release();
       const raw = __host.objectmeshsnapshot(h, true);
-      evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease).mesh;
+      evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease);
       evaluatedFrame = frame;
       evaluatedGraph = lease;
     }
-    return evaluated;
+    return evaluated?.mesh ?? null;
   });
   __member(eo, "dimensions", function () { return __custom_vec(3, "v", () => __host.obdim(h, true)); });
   __member(eo, "bound_box", function () { return __host.obbb(h, true); });
@@ -308,6 +309,11 @@ function __meshSnapshot(raw, frame, graph) {
   };
   const expanded = {};
   const flat = key => expanded[key] ? undefined : column(key);
+  const span = (key, start, width) => {
+    const cached=columns[key];
+    return cached===undefined ? columns.column(key,start,width) : cached?.subarray(start,start+width)??null;
+  };
+  const scalarAt = (d,key,i) => expanded[key] ? d[key][i] : span(key,i,1)[0];
   const store = (key,value) => {
     expanded[key] = true;
     delete lengths[key];
@@ -315,7 +321,11 @@ function __meshSnapshot(raw, frame, graph) {
     Object.defineProperty(data,key,{value,writable:true,enumerable:true,configurable:true});
   };
   const count = (d,key) => lengths[key] ?? d[key].length;
-  const scalar = (d,key) => flat(key) ?? d[key];
+  const release = () => {
+    columns?.column();
+    data = columns = null;
+    attrs?.clear();
+  };
   const dense = () => {
     const d=live();
     for (const key of __meshSnapshotKeys) void d[key];
@@ -327,8 +337,7 @@ function __meshSnapshot(raw, frame, graph) {
     const a = frame?.removed, b = graph?.removed;
     const invalidated = a && (!b || a.order < b.order) ? a : b;
     if (invalidated) {
-      data = columns = null;
-      attrs?.clear();
+      release();
       const message = type
         ? `${invalidated.call} invalidated the evaluated mesh this ${type} belongs to; reacquire it via ob.evaluated_get(depsgraph).data or read D.meshes[...]`
         : `${invalidated.call} invalidated this evaluated mesh; reacquire it via ob.evaluated_get(depsgraph) or read D.meshes[...]`;
@@ -444,14 +453,15 @@ function __meshSnapshot(raw, frame, graph) {
       return values;
     };
     const get=(i)=>{
-      const raw=buffer();
-      if (raw===undefined) {
+      const columnKey=backing||key;
+      if (backing ? expanded[backing] : values!==undefined) {
         const row=(backing?live()[backing]:values)[i];
         return bool?!!row:row;
       }
-      const at=i*width;
-      if (width>1) return Array.from(raw.subarray(at,at+width));
-      return bool?!!raw[at]:raw[at];
+      const row=span(columnKey,i*width,width);
+      if (row===null) throw __err(TypeError, "unsupported mesh attribute '"+name+"'","RNA_TYPE");
+      if (width>1) return Array.from(row);
+      return bool?!!row[0]:row[0];
     };
     const set=(i,v)=>{
       check();
@@ -622,10 +632,8 @@ function __meshSnapshot(raw, frame, graph) {
   const views = {
     vertices: () => list(d => count(d,"positions"), i => {
       const at=i*3;
-      const [get, set] = vector(d => {
-        const values=flat("positions");
-        return values===undefined?d.positions[i]:[values[at],values[at+1],values[at+2]];
-      }, 3, invalidateNormals, "MeshVertex", (d,values)=>{
+      const [get, set] = vector(d => expanded.positions ? d.positions[i]
+        : Array.from(span("positions",at,3)), 3, invalidateNormals, "MeshVertex", (d,values)=>{
         const target=flat("positions");
         if (target===undefined) {
           for (let j=0;j<3;j++) d.positions[i][j]=values[j];
@@ -637,23 +645,24 @@ function __meshSnapshot(raw, frame, graph) {
     }, attr=>attr==="co"?flat("positions"):undefined),
     edges: () => list(d => count(d,"edges"), i => {
       const edge=elem({ index:()=>i, vertices:()=>{
-        const d=live(), values=flat("edges");
-        return __meshIndexArray(values===undefined?d.edges[i].slice():[values[2*i],values[2*i+1]]);
-      },use_edge_sharp:()=>!!scalar(live(),"sharpEdges")[i],select:()=>false }, {}, "MeshEdge");
+        const d=live();
+        return __meshIndexArray(expanded.edges?d.edges[i].slice():Array.from(span("edges",2*i,2)));
+      },use_edge_sharp:()=>!!scalarAt(live(),"sharpEdges",i),select:()=>false }, {}, "MeshEdge");
       __apiMeshElement(edge,(...args)=>{live("MeshEdge");return geometry(...args);},"edges",i);return edge;
     }, attr=>attr==="vertices"?flat("edges"):undefined),
     polygons: () => list(d => Math.max(count(d,"offsets") - 1,0), i => {
-      const offsets=()=>scalar(live(),"offsets");
+      const offsets=d=>expanded.offsets ? d.offsets.slice(i,i+2) : span("offsets",i,2);
       const face=elem({index:()=>i,vertices:()=>{
-        const d=live(), offsets=scalar(d,"offsets");
-        return __meshIndexArray(Array.from(scalar(d,"corners").slice(offsets[i],offsets[i+1])));
+        const d=live(), [start,end]=offsets(d);
+        const values=expanded.corners?d.corners.slice(start,end):span("corners",start,end-start);
+        return __meshIndexArray(Array.from(values));
       },
-        loop_start:()=>offsets()[i],loop_total:()=>{const a=offsets();return a[i+1]-a[i];},
-        material_index:()=>scalar(live(),"materialIndices")[i] || 0,use_smooth:()=>!scalar(live(),"sharpFaces")[i],select:()=>false}, {}, "MeshPolygon");
+        loop_start:()=>offsets(live())[0],loop_total:()=>{const [s,e]=offsets(live());return e-s;},
+        material_index:()=>scalarAt(live(),"materialIndices",i) || 0,use_smooth:()=>!scalarAt(live(),"sharpFaces",i),select:()=>false}, {}, "MeshPolygon");
       __apiMeshElement(face,(...args)=>{live("MeshPolygon");return geometry(...args);},"polygons",i);return face;
     }, attr=>attr==="vertices"?flat("corners"):undefined),
     loops: () => list(d => count(d,"corners"), i => {
-      const loop=elem({index:()=>i,vertex_index:()=>scalar(live(),"corners")[i],edge_index:()=>scalar(live(),"cornerEdges")[i]}, {}, "MeshLoop");
+      const loop=elem({index:()=>i,vertex_index:()=>scalarAt(live(),"corners",i),edge_index:()=>scalarAt(live(),"cornerEdges",i)}, {}, "MeshLoop");
       __apiMeshElement(loop,(...args)=>{live("MeshLoop");return geometry(...args);},"loops",i);return loop;
     }, attr=>attr==="vertex_index"?flat("corners"):attr==="edge_index"?flat("cornerEdges"):undefined),
   };
@@ -678,7 +687,7 @@ function __meshSnapshot(raw, frame, graph) {
     __member(layers,"active",()=>layers.get(live().activeUV)??layers[0]??null);
     return layers;
   });
-  return {mesh,clear(call){freedBy=call;data=columns=null;attrs?.clear();__apiTangents.delete(geometry);}};
+  return {mesh,release,clear(call){freedBy=call;release();__apiTangents.delete(geometry);}};
 }
 
 function __meshIndexArray(values) {

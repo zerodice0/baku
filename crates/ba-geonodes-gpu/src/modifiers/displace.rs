@@ -75,6 +75,36 @@ impl Texture {
 }
 
 impl Displace {
+    /// Apply an axis displacement to a CPU cage without computing normals
+    /// or expanding positions into a temporary homogeneous buffer.
+    pub fn apply_axis_cpu(&self, positions: &mut [[f32; 3]]) -> Result<()> {
+        self.validate()?;
+        let dir = match self.direction {
+            Direction::X => Vec3::X,
+            Direction::Y => Vec3::Y,
+            Direction::Z => Vec3::Z,
+            Direction::Normal => anyhow::bail!("normal displacement requires vertex normals"),
+        };
+        if self.strength != 0. {
+            match &self.texture {
+                Texture::Height { size: [1, 1], .. } => {
+                    let shift = dir * (self.strength * (self.texture.sample(Vec3::ZERO, Vec2::ZERO) - self.midlevel));
+                    for p in positions {
+                        *p = (Vec3::from(*p) + shift).to_array();
+                    }
+                }
+                _ => {
+                    for p in positions {
+                        let v = Vec3::from(*p);
+                        let offset = self.strength * (self.texture.sample(v, Vec2::ZERO) - self.midlevel);
+                        *p = (v + dir * offset).to_array();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(&self, e: &Engine, m: &Mesh) -> Result<Mesh> {
         self.validate()?;
         m.validate()?;

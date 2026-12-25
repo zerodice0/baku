@@ -218,7 +218,7 @@ fn pcg(rhs: &[f64], diag: &[f64], x: &mut [f64], apply: impl FnMut(&[f64], &mut 
     let mut q = vec![0.; rhs.len()];
     apply(x, &mut q);
     let mut r: Vec<_> = rhs.iter().zip(&q).map(|(b, ax)| b - ax).collect();
-    let mut z: Vec<_> = r.iter().zip(diag).map(|(r, d)| r / d.max(1e-24)).collect();
+    let mut z: Vec<_> = r.iter().zip(diag).map(|(r, d)| r / d).collect();
     let mut p = z.clone();
     let mut rho = dot(&r, &z);
     let limit = rho.max(0.) * 1e-18;
@@ -232,12 +232,13 @@ fn pcg(rhs: &[f64], diag: &[f64], x: &mut [f64], apply: impl FnMut(&[f64], &mut 
             break;
         }
         let a = rho / divisor;
-        for i in 0..x.len() {
-            x[i] += a * p[i];
-            r[i] -= a * q[i];
-            z[i] = r[i] / diag[i].max(1e-24);
+        let mut next = -0.0;
+        for ((((x, r), z), p), (q, d)) in x.iter_mut().zip(&mut r).zip(&mut z).zip(&p).zip(q.iter().zip(diag)) {
+            *x += a * p;
+            *r -= a * q;
+            *z = *r / d;
+            next += *r * *z;
         }
-        let next = dot(&r, &z);
         let b = next / rho;
         for (p, z) in p.iter_mut().zip(&z) {
             *p = z + b * *p;
@@ -348,6 +349,87 @@ fn flatten_angles(mesh: &ChartMesh) -> Option<Vec<f64>> {
     None
 }
 
+/// Compact factor of the normal matrix. Each vertex contributes two columns
+/// related by a right-angle rotation; keep the two equations together.
+struct ConformalTriangle {
+    points: [usize; 3],
+    gradients: [DVec2; 3],
+}
+
+impl ConformalTriangle {
+    const FIXED: usize = usize::MAX;
+
+    #[inline]
+    fn columns(&self, j: usize) -> (DVec2, DVec2) {
+        if self.points[j] == Self::FIXED {
+            return (DVec2::ZERO, DVec2::ZERO);
+        }
+        let a = self.gradients[j];
+        (a, DVec2::new(-a.y, a.x))
+    }
+
+    #[inline]
+    fn multiply(&self, x: &[f64], q: &mut [f64]) {
+        let row = |j: usize| {
+            let index = self.points[j];
+            let (a, b) = self.columns(j);
+            if index == Self::FIXED {
+                (a * x[0], b * x[0])
+            } else {
+                let (u, v) = (x[index], x[index + 1]);
+                (a * u, b * v)
+            }
+        };
+        let [(a0, b0), (a1, b1), (a2, b2)] = [row(0), row(1), row(2)];
+        let d = (((((DVec2::splat(-0.0) + a0) + b0) + a1) + b1) + a2) + b2;
+        // Each triangle has distinct free points. Contributions to each
+        // point still arrive in triangle and equation order.
+        for (j, &index) in self.points.iter().enumerate() {
+            let (a, b) = self.columns(j);
+            let u = if index == Self::FIXED { 0 } else { index };
+            let v = if index == Self::FIXED { 0 } else { index + 1 };
+            q[u] += a.x * d.x;
+            q[v] += b.x * d.x;
+            q[u] += a.y * d.y;
+            q[v] += b.y * d.y;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn conformal_factor_retains_sum_order_at_shared_vertices_and_pins() {
+    let gradients = [DVec2::new(-0.75, -0.6), DVec2::new(0.75, -0.1), DVec2::new(0., 0.7)];
+    let fixed = ConformalTriangle::FIXED;
+    let equations = [[2, 4, 0], [0, fixed, 6], [4, 2, 6]].map(|points| ConformalTriangle { points, gradients });
+    let x = [0.8, -0.3, 9., -2.7, 0., 0.2, -1.3, 1e-9];
+    let mut actual = [0.; 8];
+    let mut expected = actual;
+    for t in equations {
+        t.multiply(&x, &mut actual);
+        let mut ids = [0; 6];
+        let mut rows = [[0.; 6]; 2];
+        for (j, point) in t.points.into_iter().enumerate() {
+            if point != fixed {
+                let g = t.gradients[j];
+                ids[2 * j] = point;
+                ids[2 * j + 1] = point + 1;
+                rows[0][2 * j] = g.x;
+                rows[0][2 * j + 1] = -g.y;
+                rows[1][2 * j] = g.y;
+                rows[1][2 * j + 1] = g.x;
+            }
+        }
+        for row in rows {
+            let d: f64 = (0..6).map(|j| row[j] * x[ids[j]]).sum();
+            for j in 0..6 {
+                expected[ids[j]] += row[j] * d;
+            }
+        }
+    }
+    assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+}
+
 fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
     // Keep all user pins. Only add gauge constraints if the user did not fix rotation/scale.
     let mut fixed = mesh.pinned.clone();
@@ -419,37 +501,36 @@ fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
         let w = (len * y).sqrt().recip();
         let gx = [-y * w, y * w, 0.];
         let gy = [(xx - len) * w, -xx * w, len * w];
-        let mut idx = [0; 6];
-        let mut row = [[0.; 6]; 2];
+        let eq = ConformalTriangle {
+            points: ids.map(|i| if fixed[i] { ConformalTriangle::FIXED } else { 2 * i }),
+            gradients: std::array::from_fn(|j| DVec2::new(gx[j], gy[j])),
+        };
         let mut b = [0.; 2];
         for (j, i) in ids.into_iter().enumerate() {
             for (k, (ax, ay)) in [(gx[j], gy[j]), (-gy[j], gx[j])].into_iter().enumerate() {
-                let id = 2 * i + k;
                 if fixed[i] {
                     b[0] -= ax * mesh.coords[i][k];
                     b[1] -= ay * mesh.coords[i][k];
                 } else {
-                    idx[2 * j + k] = id;
-                    row[0][2 * j + k] = ax;
-                    row[1][2 * j + k] = ay;
-                    diag[id] += ax * ax + ay * ay;
+                    diag[2 * i + k] += ax * ax + ay * ay;
                 }
             }
         }
-        for j in 0..6 {
-            rhs[idx[j]] += b[0] * row[0][j] + b[1] * row[1][j];
+        for (j, &index) in eq.points.iter().enumerate() {
+            let (u, v) = if index == ConformalTriangle::FIXED { (0, 0) } else { (index, index + 1) };
+            let (a0, a1) = eq.columns(j);
+            rhs[u] += b[0] * a0.x + b[1] * a0.y;
+            rhs[v] += b[0] * a1.x + b[1] * a1.y;
         }
-        eqs.push((idx, row));
+        eqs.push(eq);
+    }
+    for d in &mut diag {
+        *d = d.max(1e-24);
     }
     if !pcg(&rhs, &diag, &mut x, |x, q| {
         q.fill(0.);
-        for (idx, rows) in &eqs {
-            for row in rows {
-                let d: f64 = (0..6).map(|j| row[j] * x[idx[j]]).sum();
-                for j in 0..6 {
-                    q[idx[j]] += row[j] * d;
-                }
-            }
+        for eq in &eqs {
+            eq.multiply(x, q);
         }
     }) || !x.iter().all(|x| x.is_finite())
     {

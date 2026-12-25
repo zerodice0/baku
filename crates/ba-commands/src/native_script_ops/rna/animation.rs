@@ -501,6 +501,11 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
         let index = number(&args, 2)? as i32;
         let frame = frame_of(args.get(3))?;
         run.touched = true;
+        if run.engine.pending_keyframe_target().is_some_and(|(h, p, i)| {
+            h != handle || p != path || i != index || !run.keyframe_value_is_held(h, p, i)
+        }) {
+            run.flush_keyframes()?;
+        }
         settle(run, handle, &path)?;
         let mut overwritten = None;
         run.clobbered.retain(|(h, p, component), written| {
@@ -521,7 +526,7 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
             };
             Some((written, keyed))
         });
-        run.engine.keyframe_insert(handle, &path, index, frame)?;
+        run.engine.append_keyframe_buffered(handle, &path, index, frame)?;
         if let Some((set_v, k_v)) = values
             && (set_v - k_v).abs() > 1e-6
         {

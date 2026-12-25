@@ -114,6 +114,7 @@ pub struct SessionState {
     pub snapshot_order: Vec<String>,
     pub current_snapshot: Option<String>,
     pub snapshot_seq: u64,
+    pub(crate) snapshot_restore_cache: Option<crate::native_core_ops::snapshot::CachedSnapshot>,
     pub oracle_cache: Option<serde_json::Value>,
     /// Per-shot contact-sheet tiles (render.contact_sheet shots=true).
     pub shot_tiles: crate::shots::TileCache,
@@ -216,6 +217,7 @@ impl SessionState {
             snapshot_order: Vec::new(),
             current_snapshot: None,
             snapshot_seq: 0,
+            snapshot_restore_cache: None,
             oracle_cache: None,
             shot_tiles: Default::default(),
             gpu_hooks: Default::default(),
@@ -630,6 +632,7 @@ impl SessionState {
         self.snapshot_seq = seq;
         self.snapshot_order = snapshot_order;
         self.snapshots = snapshots;
+        self.snapshot_restore_cache = None;
         Ok(())
     }
 
@@ -654,6 +657,7 @@ impl SessionState {
             let _ = std::fs::remove_file(&meta.path);
         }
         self.snapshots.clear();
+        self.snapshot_restore_cache = None;
         self.snapshot_order.clear();
         self.current_snapshot = None;
         self.snapshot_seq = 0;

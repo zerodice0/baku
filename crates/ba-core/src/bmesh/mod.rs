@@ -4,11 +4,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Vec2, Vec3};
 use serde_json::Value;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod attrs;
 mod bevel;
 mod deform;
 mod edit_topology;
+mod local_edit;
 mod planar_dissolve;
 mod region;
 mod script_faces;
@@ -20,12 +22,14 @@ mod script_topology;
 mod script_wireframe;
 mod selection;
 mod selection_region;
+mod stock;
 mod subdivide;
 mod topology;
 pub mod uv;
 pub use attrs::MeshAttrs;
 pub use script_faces::JoinTriangleLimits;
 pub use script_wireframe::WireframeOptions;
+pub use local_edit::EditCage;
 pub use selection::EditSelection;
 
 pub type Edge = [usize; 2];
@@ -149,19 +153,23 @@ impl Mesh {
     /// Transactional: a bad step (including a selection invalidated by an
     /// earlier edit) never writes a partial mesh back to the caller.
     pub fn apply(&self, ops: &[Value]) -> Result<Self> {
+        self.validate()?;
+        self.clone().apply_owned(ops)
+    }
+
+    /// Apply to an owned, validated input cage without copying it for rollback.
+    pub fn apply_owned(mut self, ops: &[Value]) -> Result<Self> {
         ensure!(
             (1..=128).contains(&ops.len()),
             "expected 1..128 mesh operations"
         );
-        let mut mesh = self.clone();
-        mesh.validate()?;
-        mesh.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         for (i, op) in ops.iter().enumerate() {
-            mesh.step(op)
-                .and_then(|_| mesh.validate())
+            self.step(op)
+                .and_then(|_| self.validate())
                 .with_context(|| format!("ops[{i}] {}", op["op"]))?;
         }
-        Ok(mesh)
+        Ok(self)
     }
     pub fn validate(&self) -> Result<()> {
         let n = self.positions.len();
@@ -173,37 +181,44 @@ impl Mesh {
             self.positions.iter().all(|p| p.is_finite()),
             "nonfinite position"
         );
-        let mut edges = BTreeSet::new();
+        let mut edges = FxHashSet::with_capacity_and_hasher(self.edges.len(), Default::default());
         for &[a, b] in &self.edges {
             ensure!(
                 a < n && b < n && a != b && edges.insert(key(a, b)),
                 "invalid or duplicate edge"
             );
         }
+        let mut used = FxHashSet::default();
         for f in &self.faces {
-            let mut used = BTreeSet::new();
+            let corners = &f.corners;
             ensure!(
-                f.corners.len() >= 3
-                    && f.corners
-                        .iter()
-                        .all(|c| c.vertex < n && used.insert(c.vertex) && c.uv.is_finite()),
+                corners.len() >= 3 && corners.iter().all(|c| c.vertex < n && c.uv.is_finite()),
                 "invalid face"
             );
+            let unique = if corners.len() <= 8 {
+                corners.iter().enumerate().all(|(i, c)| {
+                    !corners[..i].iter().any(|prev| prev.vertex == c.vertex)
+                })
+            } else {
+                used.clear();
+                corners.iter().all(|c| used.insert(c.vertex))
+            };
+            ensure!(unique, "invalid face");
         }
         Ok(())
     }
-    fn face_edges(&self) -> BTreeSet<Edge> {
+    fn face_edges(&self) -> FxHashSet<Edge> {
         self.faces
             .iter()
             .flat_map(|f| f.pairs().map(|(a, b)| key(a.vertex, b.vertex)))
             .collect()
     }
-    fn rebuild(&mut self, old: &BTreeSet<Edge>) {
-        let now = self.face_edges();
-        let mut seen = BTreeSet::new();
+    fn rebuild(&mut self, old: &FxHashSet<Edge>) {
+        let now = (!old.is_empty()).then(|| self.face_edges());
+        let mut seen = FxHashSet::with_capacity_and_hasher(self.edges.len(), Default::default());
         self.edges.retain(|&[a, b]| {
             let k = key(a, b);
-            (!old.contains(&k) || now.contains(&k)) && seen.insert(k)
+            (now.as_ref().is_none_or(|now| !old.contains(&k) || now.contains(&k))) && seen.insert(k)
         });
         for f in &self.faces {
             for (a, b) in f.pairs() {
@@ -286,7 +301,7 @@ impl Mesh {
         }
         Ok(Selection { domain: want, ids })
     }
-    fn face_edges_for(&self, ids: &BTreeSet<usize>) -> BTreeSet<Edge> {
+    fn face_edges_for(&self, ids: &BTreeSet<usize>) -> FxHashSet<Edge> {
         ids.iter()
             .flat_map(|&i| self.faces[i].pairs().map(|(a, b)| key(a.vertex, b.vertex)))
             .collect()
@@ -467,7 +482,7 @@ impl Mesh {
             self.attrs.push_face(&face_defaults, &vec![corner_default.clone(); f.corners.len()]);
             self.faces.push(f);
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         Ok(())
     }
 

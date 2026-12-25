@@ -9,7 +9,7 @@ pub use references::PointerBlock;
 use references::References;
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::PathBuf,
     sync::{
@@ -20,6 +20,31 @@ use std::{
 
 type CowMap<K, V> = im::HashMap<K, V, FxBuildHasher>;
 type CowSet<K> = im::HashSet<K, FxBuildHasher>;
+
+fn equal_payloads<'a>(
+    mut left: impl Iterator<Item = &'a [u8]>,
+    mut right: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    let (mut a, mut b): (&[u8], &[u8]) = (&[], &[]);
+    loop {
+        if a.is_empty() {
+            a = left.find(|part| !part.is_empty()).unwrap_or_default();
+        }
+        if b.is_empty() {
+            b = right.find(|part| !part.is_empty()).unwrap_or_default();
+        }
+        let count = a.len().min(b.len());
+        if count == 0 {
+            return a.is_empty() && b.is_empty();
+        }
+        let (x, tail) = a.split_at(count);
+        let (y, rest) = b.split_at(count);
+        if !std::ptr::eq(x, y) && x != y {
+            return false;
+        }
+        (a, b) = (tail, rest);
+    }
+}
 
 fn next_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -243,6 +268,7 @@ struct IdList {
 struct IdInner {
     by_code: HashMap<[u8; 4], IdList>,
     object_users: Option<OrdMap<(u64, usize), u64>>,
+    scale_candidates: Option<(f32, OrdMap<usize, u64>)>,
 }
 
 /// Indexed ID block addresses by four-byte block code. Built lazily once per
@@ -426,12 +452,14 @@ impl From<&Block> for BlockMeta {
 /// its source file without retaining the source ID or its relocation address.
 #[derive(Clone)]
 pub struct BlockPayload {
-    bytes: Arc<Vec<u8>>,
+    // A zero-backed payload has a length but needs no allocation for untouched pages.
+    bytes: Option<Arc<Vec<u8>>>,
     range: std::ops::Range<usize>,
     pages: Option<Arc<PayloadPages>>,
 }
 
 const PAYLOAD_PAGE: usize = 4096;
+static ZERO_PAYLOAD_PAGE: [u8; PAYLOAD_PAGE] = [0; PAYLOAD_PAGE];
 
 struct PayloadPages {
     root: std::ops::Range<usize>,
@@ -448,11 +476,22 @@ impl Clone for PayloadPages {
 impl From<Vec<u8>> for BlockPayload {
     fn from(bytes: Vec<u8>) -> Self {
         let range = 0..bytes.len();
-        Self { bytes: Arc::new(bytes), range, pages: None }
+        Self { bytes: Some(Arc::new(bytes)), range, pages: None }
     }
 }
 
 impl BlockPayload {
+    /// A zero-filled block without allocating unmodified pages.
+    pub fn zeroed(len: usize) -> Self {
+        let range = 0..len;
+        Self {
+            bytes: None, range: range.clone(),
+            pages: Some(Arc::new(PayloadPages {
+                root: range, overrides: OrdMap::new(), flat: OnceLock::new(),
+            })),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.range.len()
     }
@@ -467,7 +506,7 @@ impl BlockPayload {
             return None;
         }
         Some(Self {
-            bytes: Arc::clone(&self.bytes),
+            bytes: self.bytes.clone(),
             range: self.range.start + range.start..self.range.start + range.end,
             pages: self.pages.clone(),
         })
@@ -493,8 +532,8 @@ impl BlockPayload {
                 && let Some(&(&at, _)) = pages.peek()
             {
                 if start < at {
-                    let span = &self.bytes[start..at];
-                    start = at;
+                    let span = self.base_span(start, at);
+                    start += span.len();
                     return Some(span);
                 }
                 let (_, page) = pages.next().unwrap();
@@ -503,10 +542,17 @@ impl BlockPayload {
                 start = limit;
                 return Some(span);
             }
-            let span = &self.bytes[start..end];
-            start = end;
+            let span = self.base_span(start, end);
+            start += span.len();
             Some(span)
         })
+    }
+
+    fn base_span(&self, start: usize, end: usize) -> &[u8] {
+        match &self.bytes {
+            Some(bytes) => &bytes[start..end],
+            None => &ZERO_PAYLOAD_PAGE[..(end - start).min(PAYLOAD_PAGE)],
+        }
     }
 
     /// Read a bounded range without materializing any other bytes.
@@ -536,8 +582,12 @@ impl BlockPayload {
         while !input.is_empty() {
             let start = pages.root.start + (at - pages.root.start) / PAYLOAD_PAGE * PAYLOAD_PAGE;
             let end = start.saturating_add(PAYLOAD_PAGE).min(pages.root.end);
-            let page = pages.overrides.entry(start)
-                .or_insert_with(|| Arc::new(self.bytes[start..end].to_vec()));
+            let page = pages.overrides.entry(start).or_insert_with(|| {
+                Arc::new(match &self.bytes {
+                    Some(bytes) => bytes[start..end].to_vec(),
+                    None => vec![0; end - start],
+                })
+            });
             let len = input.len().min(end - at);
             Arc::make_mut(page)[at - start..at - start + len].copy_from_slice(&input[..len]);
             at += len;
@@ -551,10 +601,13 @@ impl std::ops::Deref for BlockPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         let Some(pages) = &self.pages else {
-            return &self.bytes[self.range.clone()];
+            return &self.bytes.as_ref().unwrap()[self.range.clone()];
         };
         let flat = pages.flat.get_or_init(|| {
-            let mut bytes = self.bytes[pages.root.clone()].to_vec();
+            let mut bytes = match &self.bytes {
+                Some(bytes) => bytes[pages.root.clone()].to_vec(),
+                None => vec![0; pages.root.len()],
+            };
             for (&at, page) in &pages.overrides {
                 let start = at - pages.root.start;
                 bytes[start..start + page.len()].copy_from_slice(page);
@@ -590,7 +643,7 @@ pub struct BlockDelta {
     pub changed_ids: Vec<(u64, Vec<u8>)>,
     /// Same-length payload replacements for surviving DATA blocks: `(owner_old, data_old, payload)`.
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
-    /// Same-length shared replacements for raw DATA blocks (no SDNA references).
+    /// Same-length DATA replacements, retaining shared backing or sparse pages.
     pub shared_data: Vec<(u64, u64, BlockPayload)>,
     /// Mesh IDs created by copying an existing local, shape-key-free mesh.
     pub mesh_copies: Vec<(u64, u64)>,
@@ -606,6 +659,54 @@ impl BlockDelta {
             && self.changed_ids.is_empty()
             && self.changed_data.is_empty()
             && self.shared_data.is_empty()
+    }
+}
+
+/// A bounded journal over one immutable block layout. Recent checkpoints can
+/// compare only touched blocks; old or unrelated streams use the exact scan.
+#[derive(Clone, Default)]
+struct EditHistory {
+    revision: u64,
+    entries: Vector<Arc<EditStep>>,
+}
+
+struct EditStep {
+    parent: u64,
+    blocks: Vec<(u64, Option<u64>, bool)>,
+}
+
+impl EditHistory {
+    fn record(&mut self, revision: u64, delta: &BlockDelta) {
+        const MAX_BLOCKS: usize = 256;
+        const MAX_EDITS: usize = 64;
+        let count = delta.added.len() + delta.deleted_ids.len() + delta.deleted_data.len()
+            + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len();
+        let parent = std::mem::replace(&mut self.revision, revision);
+        if count > MAX_BLOCKS || delta.added.iter().any(|block| {
+            block.old == 0 || (block.owner.is_none() && !is_tracked_id(block.code, block.old))
+        }) {
+            self.entries.clear();
+            return;
+        }
+        let mut blocks = Vec::with_capacity(count);
+        blocks.extend(delta.deleted_ids.iter().map(|&id| (id, None, true)));
+        blocks.extend(delta.changed_ids.iter().map(|&(id, _)| (id, None, false)));
+        blocks.extend(delta.deleted_data.iter().map(|&(id, old)| (id, Some(old), true)));
+        blocks.extend(delta.changed_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
+        blocks.extend(delta.shared_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
+        blocks.extend(delta.added.iter().map(|block| match block.owner {
+            Some(owner) => (owner, Some(block.old), true),
+            None => (block.old, None, true),
+        }));
+        if self.entries.len() == MAX_EDITS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(Arc::new(EditStep { parent, blocks }));
+    }
+
+    fn reset(&mut self, revision: u64) {
+        self.revision = revision;
+        self.entries.clear();
     }
 }
 
@@ -675,7 +776,7 @@ struct BlockOverlay {
     /// Added ID lookup: `id_old -> slot_idx`.
     added_ids: CowMap<u64, usize>,
     /// Added DATA slot indices per owning ID in insertion order.
-    added_data_order: CowMap<u64, Arc<Vec<usize>>>,
+    added_data_order: CowMap<u64, Vector<usize>>,
     /// DATA address to arena slot; `SCOPED_DATA` marks a collided address.
     added_data: CowMap<u64, usize>,
     scoped_added_data: CowMap<(u64, u64), usize>,
@@ -688,6 +789,10 @@ struct BlockOverlay {
 const SCOPED_DATA: usize = usize::MAX;
 
 impl BlockOverlay {
+    fn id_entry(&self, old: u64) -> Option<&AddedBlock> {
+        self.added.get(*self.added_ids.get(&old)?)?.as_ref()
+    }
+
     fn data_entry(&self, owner: u64, old: u64) -> Option<&AddedBlock> {
         let mut slot = *self.added_data.get(&old)?;
         if slot == SCOPED_DATA {
@@ -743,6 +848,7 @@ pub struct Blend<'a> {
     overlay: Option<Arc<BlockOverlay>>,
     base_revision: u64,
     id_revisions: CowMap<u64, u64>,
+    edit_history: EditHistory,
     mesh_origins: CowMap<u64, (u64, u64)>,
     default_materials: CowSet<u64>,
     materialized_layout: OnceLock<Arc<MaterializedLayout>>,
@@ -781,6 +887,7 @@ impl<'a> Blend<'a> {
             overlay: self.overlay.clone(),
             base_revision: self.base_revision,
             id_revisions: self.id_revisions.clone(),
+            edit_history: self.edit_history.clone(),
             mesh_origins: self.mesh_origins.clone(),
             default_materials: self.default_materials.clone(),
             materialized_layout: self.materialized_layout.clone(),
@@ -822,6 +929,7 @@ impl<'a> Blend<'a> {
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::default(),
+            edit_history: EditHistory::default(),
             mesh_origins: CowMap::default(),
             default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
@@ -891,13 +999,16 @@ impl<'a> Blend<'a> {
                 self.global_raw(owner).is_some_and(|b| b.start == *start)
                     && (id_identity_changed(self, owner, payload)
                         || self.get(owner).is_some_and(|value| value.ty() == "Object"
-                            && field_changed(value, "data", payload)))
+                            && (field_changed(value, "data", payload)
+                                || field_changed(value, "scale", payload)
+                                || field_changed(value, "size", payload))))
             })
         }) {
             next.names = Arc::default();
             next.ids = Arc::default();
         }
         let revision = next_revision();
+        next.edit_history.reset(revision);
         let revisions = &mut next.id_revisions;
         let ov_arc = next
             .overlay
@@ -1002,12 +1113,14 @@ impl<'a> Blend<'a> {
         }
 
         let mut resolved_shared_data = Vec::with_capacity(delta.shared_data.len());
+        let mut shared_pointers = false;
         for (owner, old, payload) in &delta.shared_data {
             let block = self.local_data_by_owner_raw(*owner, *old)
                 .ok_or(Error::Invalid("missing edited DATA block"))?;
-            if block.len != payload.len() || block.sdna != 0 {
-                return Err(Error::Invalid("shared replacement needs same-length raw DATA"));
+            if block.len != payload.len() {
+                return Err(Error::Invalid("shared replacement needs same-length DATA"));
             }
+            shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(block.sdna));
             resolved_shared_data.push(block.start);
         }
 
@@ -1032,23 +1145,33 @@ impl<'a> Blend<'a> {
             object_data_user(self.get(*old)?).map(|(key, _)| key)
         }).collect();
         let mut changed_users = Vec::new();
+        let mut changed_scale = Vec::new();
         for (old, payload) in &delta.changed_ids {
-            if let Some(value) = self.get(*old)
-                && value.ty() == "Object"
-                && field_changed(value, "data", payload)
-            {
-                removed_users.extend(object_data_user(value).map(|(key, _)| key));
-                changed_users.push(*old);
+            if let Some(value) = self.get(*old).filter(|value| value.ty() == "Object") {
+                if field_changed(value, "data", payload) {
+                    removed_users.extend(object_data_user(value).map(|(key, _)| key));
+                    changed_users.push(*old);
+                }
+                if field_changed(value, "scale", payload) || field_changed(value, "size", payload) {
+                    changed_scale.push(*old);
+                }
             }
         }
+        let removed_scale: Vec<_> = removed.iter().filter_map(|(old, (code, _))| {
+            (*code == *b"OB\0\0").then(|| self.global_raw(*old).map(|block| block.start)).flatten()
+        }).collect();
 
         // Infallible mutation phase.
         self.update_authoring_identity(&delta);
-        if let Some(mut references) = self.references.take() {
+        if let Some(mut references) = self.references.take()
+            && !shared_pointers
+            && !delta.added.iter().any(|spec| spec.payload.bytes.is_none() && references.records_pointers(spec.sdna))
+        {
             references.edited(self, &delta);
             self.references = OnceLock::from(references);
         }
         let revision = next_revision();
+        self.edit_history.record(revision, &delta);
         let revisions = &mut self.id_revisions;
         for old in &delta.deleted_ids {
             revisions.remove(old);
@@ -1159,9 +1282,9 @@ impl<'a> Blend<'a> {
             let end = start + run.len();
             if let Some(owner) = run[0].owner {
                 if let Some(order) = ov.added_data_order.get_mut(&owner) {
-                    Arc::make_mut(order).extend(start..end);
+                    order.extend(start..end);
                 } else {
-                    ov.added_data_order.insert(owner, Arc::new((start..end).collect()));
+                    ov.added_data_order.insert(owner, (start..end).collect());
                 }
             }
             start = end;
@@ -1220,6 +1343,32 @@ impl<'a> Blend<'a> {
                     users.remove(&key);
                 }
                 users.extend(new_users);
+            }
+        }
+        if !removed_scale.is_empty() || !changed_scale.is_empty()
+            || inserted.iter().any(|(_, (code, _))| *code == *b"OB\0\0")
+        {
+            let ids = Arc::make_mut(&mut self.ids);
+            let candidates = ids.inner.get_mut().unwrap_or_else(|e| e.into_inner())
+                .scale_candidates.take();
+            if let Some((threshold, mut candidates)) = candidates {
+                for position in removed_scale {
+                    candidates.remove(&position);
+                }
+                for owner in changed_scale.into_iter().chain(inserted.iter().filter_map(
+                    |(old, (code, _))| (*code == *b"OB\0\0").then_some(*old),
+                )) {
+                    if let Some(value) = self.get(owner) {
+                        let scale = crate::scene::object_scale(value);
+                        if scale.iter().any(|axis| axis.abs() <= threshold) {
+                            candidates.insert(value.raw_start(), owner);
+                        } else {
+                            candidates.remove(&value.raw_start());
+                        }
+                    }
+                }
+                self.ids.inner.lock().unwrap_or_else(|e| e.into_inner())
+                    .scale_candidates = Some((threshold, candidates));
             }
         }
         if !inserted.is_empty() || !removed.is_empty() || !renamed.is_empty() {
@@ -1321,6 +1470,7 @@ impl<'a> Blend<'a> {
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::default(),
+            edit_history: EditHistory::default(),
             mesh_origins: CowMap::default(),
             default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
@@ -1455,6 +1605,7 @@ impl<'a> Blend<'a> {
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::default(),
+            edit_history: EditHistory::default(),
             mesh_origins: CowMap::default(),
             default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
@@ -1513,7 +1664,7 @@ impl<'a> Blend<'a> {
             let deleted = |b: &&Block| {
                 b.old != 0 && overlay.is_some_and(|ov| ov.deleted_data.contains(&(owner.old, b.old)))
             };
-            let added_blocks = || added.iter().filter_map(|&slot| {
+            let added_blocks = || added.into_iter().flat_map(Vector::iter).filter_map(|&slot| {
                 Some(&overlay?.added.get(slot)?.as_ref()?.block)
             });
             count += 1 + if overlay.is_none_or(|ov| ov.deleted_data.is_empty()) {
@@ -1532,7 +1683,7 @@ impl<'a> Blend<'a> {
 
     fn visit_owner_groups<'b>(
         &'b self,
-        mut visit: impl FnMut(&'b Block, &'b [Block], Option<&'b BlockOverlay>, &'b [usize]),
+        mut visit: impl FnMut(&'b Block, &'b [Block], Option<&'b BlockOverlay>, Option<&'b Vector<usize>>),
     ) {
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
         let owners = &self.layout.owner_indices;
@@ -1547,7 +1698,7 @@ impl<'a> Blend<'a> {
                     for &slot in &ov.added_id_order {
                         if let Some(entry) = &ov.added[slot] {
                             let block = &entry.block;
-                            let added = ov.added_data_order.get(&block.old).map_or(&[][..], |s| s.as_slice());
+                            let added = ov.added_data_order.get(&block.old);
                             visit(block, &[], Some(ov), added);
                         }
                     }
@@ -1556,12 +1707,12 @@ impl<'a> Blend<'a> {
                     if ov.deleted_ids.contains(&owner.old) {
                         continue;
                     }
-                    let added = ov.added_data_order.get(&owner.old).map_or(&[][..], |s| s.as_slice());
+                    let added = ov.added_data_order.get(&owner.old);
                     visit(owner, &blocks[index + 1..end], Some(ov), added);
                     continue;
                 }
             }
-            visit(owner, &blocks[index + 1..end], None, &[]);
+            visit(owner, &blocks[index + 1..end], None, None);
         }
     }
 
@@ -1803,8 +1954,8 @@ impl<'a> Blend<'a> {
 
     pub(crate) fn global_raw(&self, old: u64) -> Option<&Block> {
         if let Some(ov) = &self.overlay {
-            if let Some(&slot) = ov.added_ids.get(&old) {
-                return ov.added.get(slot)?.as_ref().map(|a| &a.block);
+            if let Some(entry) = ov.id_entry(old) {
+                return Some(&entry.block);
             }
             if ov.deleted_ids.contains(&old) {
                 return None;
@@ -2076,7 +2227,7 @@ impl<'a> Blend<'a> {
     fn shared_raw_payload(&self, start: usize, len: usize) -> BlockPayload {
         self.overlay_payload(start).cloned().unwrap_or_else(|| match &self.bytes {
             BlendBytes::Shared(bytes) => BlockPayload {
-                bytes: Arc::clone(bytes),
+                bytes: Some(Arc::clone(bytes)),
                 range: start..start + len,
                 pages: None,
             },
@@ -2196,8 +2347,10 @@ impl<'a> Blend<'a> {
             .ok_or(Error::Invalid("missing block"))?;
             (b.start..b.start + b.len, self.layout.owner_old(b.start), b.code != *b"DATA")
         };
+        let revision = next_revision();
+        self.edit_history.reset(revision);
         if let Some(owner) = affected_owner {
-            self.id_revisions.insert(owner, next_revision());
+            self.id_revisions.insert(owner, revision);
         }
         if is_id {
             self.names = Arc::default();
@@ -2264,6 +2417,28 @@ impl<'a> Blend<'a> {
         olds.into_iter().filter_map(move |(_, old)| self.get(old))
     }
 
+    /// Candidates for the zero-scale check in file order. Animation still
+    /// needs checking by the caller, even when the object's scale has not changed.
+    pub fn near_zero_scale_objects(&self, threshold: f32) -> impl Iterator<Item = (Value<'_>, [f32; 3])> {
+        let cached = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner())
+            .scale_candidates.as_ref()
+            .filter(|(epsilon, _)| *epsilon == threshold)
+            .map(|(_, candidates)| candidates.clone());
+        let candidates = cached.unwrap_or_else(|| {
+            let candidates: OrdMap<_, _> = self.ids("OB").filter_map(|value| {
+                crate::scene::object_scale(value).iter().any(|axis| axis.abs() <= threshold)
+                    .then_some((value.raw_start(), value.old()))
+            }).collect();
+            self.ids.inner.lock().unwrap_or_else(|e| e.into_inner())
+                .scale_candidates = Some((threshold, candidates.clone()));
+            candidates
+        });
+        candidates.into_iter().filter_map(move |(_, old)| {
+            let value = self.get(old)?;
+            Some((value, crate::scene::object_scale(value)))
+        })
+    }
+
     /// Objects using one data ID, in file order (the order of slot updates).
     pub fn object_data_users(&self, data: u64) -> Vec<u64> {
         {
@@ -2303,7 +2478,20 @@ impl<'a> Blend<'a> {
         }).min_by_key(|(order, _)| *order).map(|(_, value)| value)
     }
     pub fn get(&self, old: u64) -> Option<Value<'_>> {
-        Value::from_raw(self, self.block_raw(old)?, 0)
+        // The overlay lookup already found both header and payload. Looking
+        // up the payload by token again repeats the persistent-vector walk.
+        if let Some(overlay) = &self.overlay {
+            if let Some(entry) = overlay.id_entry(old) {
+                return Value::from_payload(self, &entry.block, entry.block.start, 0, &entry.payload);
+            }
+            if overlay.deleted_ids.contains(&old) {
+                return Value::from_raw(self, self.unique_data_raw(old)?, 0);
+            }
+        }
+        let block = self.layout.index.get(&old)
+            .and_then(|&index| self.layout.blocks.get(index))
+            .or_else(|| self.unique_data_raw(old))?;
+        Value::from_raw(self, block, 0)
     }
     pub fn array(&self, old: u64) -> impl Iterator<Item = Value<'_>> {
         self.block_raw(old)
@@ -2311,6 +2499,101 @@ impl<'a> Blend<'a> {
             .filter(|b| b.sdna != 0)
             .flat_map(move |b| (0..b.count).filter_map(move |i| Value::from_raw(self, b, i)))
     }
+    fn edited_blocks_since(&self, before: &Blend<'_>) -> Option<Vec<(u64, Option<u64>, bool)>> {
+        if !Arc::ptr_eq(&self.layout, &before.layout)
+            || !std::ptr::eq(self.bytes.as_slice(), before.bytes.as_slice())
+        {
+            return None;
+        }
+        let after = &self.edit_history;
+        let revision = before.edit_history.revision;
+        if after.revision == revision {
+            return Some(Vec::new());
+        }
+        let count = after.entries.iter().rev().position(|edit| edit.parent == revision)? + 1;
+        let mut keys: Vec<_> = after.entries.iter().rev().take(count)
+            .flat_map(|edit| edit.blocks.iter().copied()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Some(keys)
+    }
+
+    fn block_for_edit(&self, owner: u64, data: Option<u64>) -> Option<&Block> {
+        match data {
+            Some(old) => self.local_data_by_owner_raw(owner, old),
+            None => self.global_raw(owner),
+        }
+    }
+
+    fn compare_edited_block(
+        &self, before: &Blend<'_>, owner: u64, data: Option<u64>,
+    ) -> Option<bool> {
+        let a = before.block_for_edit(owner, data);
+        let b = self.block_for_edit(owner, data);
+        let (a, b) = match (a, b) {
+            (Some(a), Some(b)) if a == b => (a, b),
+            (None, None) => return Some(true),
+            _ => return None,
+        };
+        let old = before.overlay_payload(a.start);
+        let new = self.overlay_payload(b.start);
+        if old.is_none() && new.is_none() {
+            // Both blocks point into the same immutable layout and byte buffer.
+            return Some(true);
+        }
+        let old = old.into_iter().flat_map(BlockPayload::chunks)
+            .chain(old.is_none().then(|| before.payload_raw(a)));
+        let new = new.into_iter().flat_map(BlockPayload::chunks)
+            .chain(new.is_none().then(|| self.payload_raw(b)));
+        Some(equal_payloads(old, new))
+    }
+
+    /// Owners touched since a recent checkpoint and whether their contents
+    /// changed. `None` per owner means its block layout may have changed;
+    /// compare its full stream if block boundaries are not significant.
+    pub fn changed_owners_since(&self, before: &Blend<'_>) -> Option<BTreeMap<u64, Option<bool>>> {
+        let keys = self.edited_blocks_since(before)?;
+        let mut owners = BTreeMap::new();
+        for (owner, group) in keys.chunk_by(|a, b| a.0 == b.0)
+            .map(|keys| (keys[0].0, keys))
+        {
+            let mut changed = Some(false);
+            for &(_, data, structural) in group {
+                if structural {
+                    changed = None;
+                    break;
+                }
+                match self.compare_edited_block(before, owner, data) {
+                    Some(true) => {}
+                    Some(false) => changed = Some(true),
+                    None => {
+                        changed = None;
+                        break;
+                    }
+                }
+            }
+            owners.insert(owner, changed);
+        }
+        Some(owners)
+    }
+
+    /// Visit matching ID names, passing the file-order key alongside each value.
+    /// Callers may additionally distinguish IDs from different libraries.
+    pub fn visit_named_ids(&self, code: &str, name: &str, mut visit: impl FnMut(Value<'_>, usize)) {
+        let Some(key) = code_pair(code) else { return; };
+        let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
+        NameIndex::ensure(&mut names, self, key);
+        if let Some(list) = names.names.get(&key).and_then(|map| map.get(name)) {
+            for entry in list {
+                if let Some(block) = self.global_raw(entry.old)
+                    && let Some(value) = Value::from_raw(self, block, 0)
+                {
+                    visit(value, block.start);
+                }
+            }
+        }
+    }
+
     /// Compare exact raw streams without serializing either document.
     pub fn same_bytes(&self, other: &Blend<'_>) -> bool {
         let a = self.bytes.as_slice();
@@ -2323,6 +2606,25 @@ impl<'a> Blend<'a> {
         }
         if self.header != other.header {
             return false;
+        }
+        if let Some(keys) = self.edited_blocks_since(other).or_else(|| other.edited_blocks_since(self)) {
+            let mut same_order = true;
+            for (owner, data, structural) in keys {
+                same_order &= !structural;
+                match self.compare_edited_block(other, owner, data) {
+                    Some(false) => return false,
+                    Some(true) => {}
+                    None => {
+                        if self.block_for_edit(owner, data).is_some() != other.block_for_edit(owner, data).is_some() {
+                            return false;
+                        }
+                        same_order = false;
+                    }
+                }
+            }
+            if same_order {
+                return true;
+            }
         }
         let known_count = |file: &Blend<'_>| match &file.overlay {
             None => Some(file.layout.blocks.len()),
@@ -2472,6 +2774,7 @@ impl<'a> Blend<'a> {
         self.flatten_in_place();
         self.base_revision = next_revision();
         self.id_revisions.clear();
+        self.edit_history.reset(self.base_revision);
         self.materialized_bytes = OnceLock::new();
         self.bytes.make_mut()
     }
@@ -2645,6 +2948,12 @@ impl Blend<'static> {
 #[cfg(test)]
 #[test]
 fn payload_range_writes_cross_pages_without_changing_existing_copies() {
+    let mut sparse = BlockPayload::zeroed(PAYLOAD_PAGE * 9);
+    sparse.write_at(PAYLOAD_PAGE * 7 + 1, &[2, 3]).unwrap();
+    let spans = sparse.chunks().collect::<Vec<_>>();
+    assert_eq!(spans.iter().map(|span| span.len()).sum::<usize>(), PAYLOAD_PAGE * 9);
+    assert_eq!(sparse.iter().filter(|&&byte| byte != 0).copied().collect::<Vec<_>>(), [2, 3]);
+
     let original = BlockPayload::from(vec![19; PAYLOAD_PAGE * 3]);
     let mut edited = original.clone();
     edited.write_at(PAYLOAD_PAGE - 2, &[1, 2, 3, 4]).unwrap();

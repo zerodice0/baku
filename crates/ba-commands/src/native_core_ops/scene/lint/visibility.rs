@@ -5,6 +5,7 @@ use super::Hit;
 use crate::native_core_ops::camera::project::surfaces::Shown;
 use crate::native_core_ops::geom::{CameraView, TriBvh, math::V3};
 use crate::native_core_ops::support::round;
+use ba_core::dom::geom::bvh::BoxBvh;
 use glam::DVec3;
 use serde_json::{Value, json};
 use std::{cell::OnceCell, collections::HashSet};
@@ -24,6 +25,7 @@ const NEAR: f64 = 1e-6;
 pub(super) struct Occluders<'a> {
     surfaces: Vec<&'a Shown>,
     hierarchies: Vec<OnceCell<TriBvh>>,
+    boxes: OnceCell<BoxBvh>,
 }
 
 // The depth in front of which the camera sees nothing.
@@ -46,16 +48,23 @@ impl<'a> Occluders<'a> {
     pub fn new(surfaces: Vec<&'a Shown>) -> Self {
         Self {
             hierarchies: surfaces.iter().map(|_| OnceCell::new()).collect(),
+            boxes: OnceCell::new(),
             surfaces,
         }
     }
 
     /// The first surface a ray meets and the ray parameter there.
-    fn nearest(&self, origin: V3, dir: V3) -> Option<(&'a str, f64)> {
+    fn nearest(&self, origin: V3, dir: V3, mut limit: f64, scratch: &mut Vec<usize>) -> Option<(&'a str, f64)> {
         let mut best = None;
-        let mut limit = f64::INFINITY;
-        for (shown, hierarchy) in self.surfaces.iter().zip(&self.hierarchies) {
-            let hierarchy = hierarchy.get_or_init(|| shown.bvh());
+        let boxes = self.boxes.get_or_init(|| BoxBvh::build(self.surfaces.iter().map(|shown| {
+            shown.surface.aabb().filter(|(lo, hi)| lo.iter().chain(hi).all(|x| x.is_finite()))
+                .unwrap_or(([-f64::MAX; 3], [f64::MAX; 3]))
+        })));
+        scratch.clear();
+        boxes.ray_candidates(origin, dir, limit, scratch);
+        for &i in scratch.iter() {
+            let shown = self.surfaces[i];
+            let hierarchy = self.hierarchies[i].get_or_init(|| shown.bvh());
             if let Some(hit) = hierarchy.raycast(origin, dir, limit)
                 && hit.t < limit
             {
@@ -206,6 +215,7 @@ pub(super) fn pixels(b: [f64; 4], [width, height]: [i64; 2]) -> Value {
 pub(super) fn check(occluders: &Occluders<'_>, camera: &CameraView, hits: &mut [Hit]) {
     let forward = DVec3::from(camera.forward());
     let eye = DVec3::from(camera.location());
+    let mut candidates = Vec::new();
     for hit in hits {
         // No local defect.
         if hit.key.kind == "uv_missing" {
@@ -230,7 +240,10 @@ pub(super) fn check(occluders: &Occluders<'_>, camera: &CameraView, hits: &mut [
             let origin = p - dir * distance;
             let tolerance = 16. * f64::from(f32::EPSILON) * distance.max(1.);
             occluders
-                .nearest(origin.to_array(), dir.to_array())
+                .nearest(
+                    origin.to_array(), dir.to_array(),
+                    (distance + tolerance).next_up(), &mut candidates,
+                )
                 .is_some_and(|(name, t)| {
                     (t - distance).abs() <= tolerance && hit.key.objects.iter().any(|o| o == name)
                 })

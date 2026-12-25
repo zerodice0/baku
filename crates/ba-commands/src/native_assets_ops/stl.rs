@@ -138,7 +138,6 @@ fn facets(model: &Model, mut emit: impl FnMut([Vec3; 4]) -> io::Result<()>) -> i
     Ok(())
 }
 
-#[cfg(test)]
 pub fn write(model: &Model) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     write_binary_to(model, &mut out).map_err(|e| e.to_string())?;

@@ -4,10 +4,10 @@
 
 use super::origin::{ScriptOrigin, denied};
 use crate::handlers::script_modules::{self, Loader, Roots, SourceLimits, Stats};
-use psychoscript::{CompiledModule, Limits};
+use psychoscript::{CompiledModule, Extension, Limits, Runtime};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 #[path = "builtin_source.rs"]
 mod builtin_source;
@@ -30,17 +30,10 @@ pub(super) fn sources() -> &'static [(&'static str, String)] {
 
 /// Whether a stack frame's file is one of this host's modules rather than the program's.
 pub(super) fn builtin_frame(file: &str) -> bool {
-    BUILTINS.contains(&file) || file == "fs" || file.starts_with("std:")
+    BUILTINS.contains(&file) || builtin_source::BOOTS.contains(&file) || file == "fs" || file.starts_with("std:")
 }
 
-fn load_builtins(operators: &str) -> Option<Compiled> {
-    // An install may choose different datafile roots from the build host.
-    // In that case compile its original sources instead of using stale paths.
-    if blake3::hash(operators.as_bytes()).as_bytes()
-        != include_bytes!(concat!(env!("OUT_DIR"), "/bl_ops-source.hash"))
-    {
-        return None;
-    }
+fn load_builtins() -> Option<Compiled> {
     macro_rules! module {
         ($id:literal) => {{
             let (flag, code) = include_bytes!(concat!(env!("OUT_DIR"), "/", $id, ".psbc")).split_first()?;
@@ -55,13 +48,37 @@ fn load_builtins(operators: &str) -> Option<Compiled> {
 
 fn compiled() -> &'static Result<Compiled, String> {
     static COMPILED: LazyLock<Result<Compiled, String>> = LazyLock::new(|| {
-        let operators = source("bl_ops");
-        load_builtins(&operators).map_or_else(|| builtin_source::compile(operators), Ok)
+        load_builtins().map_or_else(builtin_source::compile, Ok)
     });
     &COMPILED
 }
 
-/// Load the builtin modules now if no run has yet: one-time process work.
+/// A fresh VM for every run, with the immutable tables and bytecode of the
+/// built-ins shared for the life of the process.
+pub(super) fn runtime(modules: &Modules) -> Result<Runtime, String> {
+    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let mut boot = if [
+            ("BLENDER_SYSTEM_DATAFILES", option_env!("BLENDER_SYSTEM_DATAFILES")),
+            ("BLENDER_SYSTEM_RESOURCES", option_env!("BLENDER_SYSTEM_RESOURCES")),
+        ].into_iter().all(|(key, built)| {
+            std::env::var_os(key).as_deref() == built.map(std::ffi::OsStr::new)
+        }) {
+            [
+                include_bytes!(concat!(env!("OUT_DIR"), "/mathutils.boot.psbc")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/bl_ops.boot.psbc")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/bpy.boot.psbc")).as_slice(),
+            ].into_iter().map(CompiledModule::from_bytes)
+                .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
+        } else {
+            // An install can choose different Blender datafiles from the build host.
+            builtin_source::boot_modules(&source("bl_ops"))?
+        };
+        boot.extend(modules.boot_modules());
+        Ok(Runtime::make().boot_modules(boot).offload(false))
+    }).clone()
+}
+
 pub(super) fn compile_builtins() {
     let _ = compiled();
 }

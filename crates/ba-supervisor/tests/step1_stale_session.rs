@@ -251,6 +251,7 @@ fn record(manager: &SessionManager, session_id: &str) -> SessionRecord {
         log_file: manager.log_path(session_id).unwrap(),
         last_snapshot_path: None,
         protocol: ba_supervisor::ba_protocol::PROTOCOL_VERSION,
+        build: None,
     }
 }
 

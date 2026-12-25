@@ -20,6 +20,11 @@ impl Solidify {
     }
 
     pub fn apply_with_flip(&self, e: &Engine, m: &Mesh, flip: bool) -> Result<Mesh> {
+        self.apply_cage(e, m, flip, true)
+    }
+
+    /// A terminal CPU cage does not need intermediate shading normals.
+    pub fn apply_cage(&self, e: &Engine, m: &Mesh, flip: bool, normals: bool) -> Result<Mesh> {
         ensure!(
             self.thickness.is_finite(),
             "solidify thickness must be finite"
@@ -57,14 +62,28 @@ impl Solidify {
         let out_len = v * 2;
         check_size(out_len)?;
 
-        let (topology, face_ids) = build_shell_topology(m, v, 0, v as u32, self.rim)?;
         let positions = compute_solidify_positions(e, m, v, out_len, first_shift, second_shift)?;
+        self.shell_from_positions(e, m, positions, normals)
+    }
+
+    /// Attach shell domains to positions calculated by an alternate offset rule.
+    pub fn shell_from_positions(
+        &self,
+        e: &Engine,
+        m: &Mesh,
+        positions: Buf<Vec4>,
+        normals: bool,
+    ) -> Result<Mesh> {
+        let v = m.vertex_count();
+        let out_len = v.checked_mul(2).ok_or_else(|| anyhow::anyhow!("too many shell vertices"))?;
+        check_size(out_len)?;
+        ensure!(positions.len() == out_len, "solidify vertex count mismatch");
+        let (topology, face_ids) = build_shell_topology(m, v, 0, v as u32, self.rim)?;
         let uvs = duplicate_uvs(e, m, v, out_len)?;
         let original_faces = m.topology.face_count();
         let materials = copy_face_attr(e, &m.materials, original_faces, &face_ids)?;
         let smooth = copy_face_attr(e, &m.smooth, original_faces, &face_ids)?;
-
-        Mesh::from_parts(e, positions, uvs, topology, materials, smooth)
+        Mesh::from_parts_with_topology(e, positions, uvs, topology.into(), materials, smooth, None, normals)
     }
 
     pub fn extrude(e: &Engine, m: &Mesh, offset: Vec3) -> Result<Mesh> {
@@ -191,23 +210,24 @@ fn build_shell_topology(
         check_size(new_face_count)?;
     }
 
-    let mut topo = Topology::default();
+    let corner_count = m.topology.indices.len();
+    let new_corners = corner_count.checked_mul(2)
+        .and_then(|n| boundary.len().checked_mul(4).and_then(|b| n.checked_add(b)))
+        .ok_or_else(|| anyhow::anyhow!("solidify topology index count overflow"))?;
+    check_size(new_corners)?;
+    let mut topo = Topology {
+        indices: Vec::with_capacity(new_corners),
+        face_offsets: Vec::with_capacity(new_face_count + 1),
+    };
+    topo.face_offsets.extend_from_slice(&m.topology.face_offsets);
+    topo.indices.extend(m.topology.indices.iter().map(|&i| layer_same + i));
+    for face in m.topology.faces() {
+        topo.indices.extend(face.iter().rev().map(|&i| layer_reversed + i));
+        topo.face_offsets.push(topo.indices.len() as u32);
+    }
     let mut face_ids = Vec::with_capacity(new_face_count);
-    let mut tmp = Vec::new();
-
-    for (f, face) in m.topology.faces().enumerate() {
-        tmp.clear();
-        tmp.extend(face.iter().map(|&i| layer_same + i));
-        push_checked(&mut topo, &tmp)?;
-        face_ids.push(f as u32);
-    }
-
-    for (f, face) in m.topology.faces().enumerate() {
-        tmp.clear();
-        tmp.extend(face.iter().rev().map(|&i| layer_reversed + i));
-        push_checked(&mut topo, &tmp)?;
-        face_ids.push(f as u32);
-    }
+    face_ids.extend(0..face_count as u32);
+    face_ids.extend(0..face_count as u32);
 
     for &(a, b, f) in &boundary {
         let quad = [
@@ -242,8 +262,14 @@ fn copy_face_attr(
 fn duplicate_uvs(e: &Engine, m: &Mesh, v: usize, out_len: usize) -> Result<Buf<Vec2>> {
     ensure!(m.uvs.is_empty() || m.uvs.len() == v, "uvs length mismatch");
     if m.uvs.is_empty() {
-        let zeros = vec![Vec2::ZERO; out_len];
-        return e.upload(&zeros);
+        return e.upload_owned(vec![Vec2::ZERO; out_len]);
+    }
+    if !e.is_gpu() {
+        let uv = m.uvs.cpu()?;
+        let mut out = Vec::with_capacity(out_len);
+        out.extend_from_slice(uv);
+        out.extend_from_slice(uv);
+        return e.upload_owned(out);
     }
 
     ensure!(v <= u32::MAX as usize, "too many vertices");
