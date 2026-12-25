@@ -128,6 +128,9 @@ fn boundary_edges(m: &Mesh, v: usize) -> Result<Vec<(u32, u32, u32)>> {
         m.topology.face_count() <= u32::MAX as usize,
         "too many faces"
     );
+    if let Some(edges) = boundary_edges_flat(m, v)? {
+        return Ok(edges);
+    }
     let mut counts: DetHashMap<(u32, u32), u32> = DetHashMap::default();
 
     for face in m.topology.faces() {
@@ -168,6 +171,59 @@ fn boundary_edges(m: &Mesh, v: usize) -> Result<Vec<(u32, u32, u32)>> {
         }
     }
     Ok(result)
+}
+
+fn boundary_edges_flat(m: &Mesh, vertices: usize) -> Result<Option<Vec<(u32, u32, u32)>>> {
+    const NONE: u32 = u32::MAX;
+    struct Edge {
+        ends: [u32; 2],
+        face: u32,
+        next: u32,
+    }
+    let mut heads = vec![NONE; vertices];
+    let mut edges: Vec<Edge> = Vec::with_capacity(m.topology.indices.len() / 2);
+    for (face_index, face) in m.topology.faces().enumerate() {
+        if face.len() < 2 {
+            ensure!(face.first().is_none_or(|&i| (i as usize) < vertices), "topology index out of range");
+            continue;
+        }
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+            let (lo, hi) = (a.min(b) as usize, a.max(b));
+            ensure!((hi as usize) < vertices, "topology index out of range");
+            if a == b {
+                continue;
+            }
+            let mut current = heads[lo];
+            // Regular meshes have short lists. The hash path bounds the
+            // work for a large fan and handles it in the same loop order.
+            let mut remaining = 8;
+            while current != NONE {
+                let edge = &mut edges[current as usize];
+                if edge.ends[0].max(edge.ends[1]) == hi {
+                    edge.face = NONE;
+                    break;
+                }
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                remaining -= 1;
+                current = edge.next;
+            }
+            if current == NONE {
+                let index = u32::try_from(edges.len()).unwrap_or(NONE);
+                if index == NONE {
+                    return Ok(None);
+                }
+                edges.push(Edge { ends: [a, b], face: face_index as u32, next: heads[lo] });
+                heads[lo] = index;
+            }
+        }
+    }
+    // The first encounter of every rim edge also is its only encounter.
+    Ok(Some(edges.into_iter().filter_map(|edge| {
+        let [a, b] = edge.ends;
+        (edge.face != NONE).then_some((a, b, edge.face))
+    }).collect()))
 }
 
 fn push_checked(topo: &mut Topology, face: &[u32]) -> Result<()> {
