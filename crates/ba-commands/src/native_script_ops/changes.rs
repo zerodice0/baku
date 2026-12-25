@@ -51,24 +51,42 @@ fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bo
     {
         return true;
     }
-    // A differing prefix already decides the result. The payload stream
-    // below still ignores block boundaries and serialized offsets.
-    if let (Some(a), Some(b)) = (before.id_payload(old), after.id_payload(new))
-        && a.len() == b.len() && a != b
-    {
+    let a = before.id_payload(old).unwrap_or_default();
+    let b = after.id_payload(new).unwrap_or_default();
+    if a.len() == b.len() && a != b {
         return false;
     }
-    let bytes = |file: &Blend<'_>, owner| -> blake3::Hash {
-        let mut hasher = blake3::Hasher::new();
-        if let Some(payload) = file.id_payload(owner) {
-            hasher.update(payload);
+    // A block split or merge does not change the bytes. Compare the
+    // original streams without hashing more bytes after the first mismatch.
+    let (a, b) = if a.len() == b.len() { (&[][..], &[][..]) } else { (a, b) };
+    equal_bytes(
+        std::iter::once(a).chain(before.owned_data(old).map(|(_, payload)| payload)),
+        std::iter::once(b).chain(after.owned_data(new).map(|(_, payload)| payload)),
+    )
+}
+
+fn equal_bytes<'a>(
+    mut a: impl Iterator<Item = &'a [u8]>,
+    mut b: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    let (mut left, mut right): (&[u8], &[u8]) = (&[], &[]);
+    loop {
+        if left.is_empty() {
+            left = a.find(|part| !part.is_empty()).unwrap_or_default();
         }
-        for (_, payload) in file.owned_data(owner) {
-            hasher.update(payload);
+        if right.is_empty() {
+            right = b.find(|part| !part.is_empty()).unwrap_or_default();
         }
-        hasher.finalize()
-    };
-    bytes(before, old) == bytes(after, new)
+        if left.is_empty() || right.is_empty() {
+            return left.is_empty() && right.is_empty();
+        }
+        let n = left.len().min(right.len());
+        if left[..n] != right[..n] {
+            return false;
+        }
+        left = &left[n..];
+        right = &right[n..];
+    }
 }
 
 fn shown(key: &(&str, &str, u64)) -> String {
@@ -161,6 +179,18 @@ pub fn describe(before: &Blend<'_>, after: &Blend<'_>, cap: usize) -> Option<Val
 mod tests {
     use super::*;
     use ba_core::dom::{Kind, NativeEngine, ResetSpec};
+
+    #[test]
+    fn block_boundaries_do_not_create_script_changes() {
+        assert!(equal_bytes(
+            [&b"ab"[..], b"", b"cde"].into_iter(),
+            [&b"abc"[..], b"de"].into_iter(),
+        ));
+        assert!(!equal_bytes(
+            [&b"ab"[..], b"c", b"d"].into_iter(),
+            [&b"abcd0"[..]].into_iter(),
+        ));
+    }
 
     #[test]
     fn a_change_is_reported_by_kind_and_name() {
