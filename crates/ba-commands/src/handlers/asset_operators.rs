@@ -329,6 +329,7 @@ pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, Comma
     const WHAT: &str = "the .fbx to write";
     let mut params = Map::new();
     params.insert("format".into(), json!("FBX"));
+    params.insert("add_leaf_bones".into(), json!(true));
     for (key, value) in call.kwargs {
         match key.as_str() {
             "filepath" => {

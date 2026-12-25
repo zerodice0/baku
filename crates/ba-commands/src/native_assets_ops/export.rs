@@ -4771,7 +4771,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 }
             }
             _ => {
-                model.fbx_add_leaf_bones = flag(params, "add_leaf_bones", true)?;
+                model.fbx_add_leaf_bones = flag(params, "add_leaf_bones", false)?;
                 if let Some((first, _)) = model.rig_frames {
                     scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
                 }

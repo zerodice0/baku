@@ -1210,7 +1210,7 @@ fn affine(m: &ufbx::Matrix) -> [f32; 12] {
 }
 
 /// The node's camera or light, with the transform Blender's axes give it.
-fn read_optics(node: &ufbx::Node, index: usize, model: &mut Model) -> Option<Target> {
+fn read_optics(node: &ufbx::Node, index: usize, file_to_scene: f64, model: &mut Model) -> Option<Target> {
     let name: &str = node.element.name.as_ref();
     let transform = affine(&node.node_to_world);
     if let Some(camera) = node.camera.as_ref() {
@@ -1219,12 +1219,12 @@ fn read_optics(node: &ufbx::Node, index: usize, model: &mut Model) -> Option<Tar
             sensor: [camera.film_size_inch.x / MM_TO_INCH, camera.film_size_inch.y / MM_TO_INCH],
             resolution: [camera.resolution.x, camera.resolution.y],
             pixel_aspect: 1.,
-            ortho_scale: camera.orthographic_size.x,
+            ortho_scale: camera.orthographic_size.x * file_to_scene,
         });
         let projection = if camera.projection_mode == ufbx::ProjectionMode::Orthographic {
             Projection::Orthographic {
-                xmag: (camera.orthographic_size.x * 0.5) as f32,
-                ymag: (camera.orthographic_size.y * 0.5) as f32,
+                xmag: (camera.orthographic_size.x * file_to_scene * 0.5) as f32,
+                ymag: (camera.orthographic_size.y * file_to_scene * 0.5) as f32,
             }
         } else {
             Projection::Perspective {
@@ -1239,8 +1239,8 @@ fn read_optics(node: &ufbx::Node, index: usize, model: &mut Model) -> Option<Tar
             },
             transform,
             projection,
-            near: camera.near_plane as f32,
-            far: Some(camera.far_plane as f32),
+            near: (camera.near_plane * file_to_scene) as f32,
+            far: Some((camera.far_plane * file_to_scene) as f32),
         });
         return Some(Target::Camera(model.cameras.len() - 1));
     }
@@ -1330,12 +1330,29 @@ fn bind(mesh: &mut Mesh, bound: &[DMat4], unheld: DMat4) -> Result<(), String> {
 struct RigSource {
     armature: Option<usize>,
     bones: Vec<usize>,
+    orphan_unit: f64,
     /// Convert source parent-relative matrices with Blender's rigid edit-bone rest.
     pose_corrections: Vec<DMat4>,
 }
 
 fn node_index(node: &ufbx::Node) -> usize {
     node.element.typed_id as usize
+}
+
+/// A skeleton without an FBX armature node gets an identity armature. Convert
+/// its bone coordinates to scene units, rather than inheriting a root scale
+/// from a container that does not exist. Root translation is already converted.
+fn bone_local_units(mut matrix: DMat4, orphan_unit: f64, has_parent: bool) -> DMat4 {
+    if orphan_unit != 1. {
+        if has_parent {
+            matrix.w_axis = (matrix.w_axis.truncate() * orphan_unit).extend(1.);
+        } else {
+            matrix.x_axis /= orphan_unit;
+            matrix.y_axis /= orphan_unit;
+            matrix.z_axis /= orphan_unit;
+        }
+    }
+    matrix
 }
 
 fn parent_pose(
@@ -1347,8 +1364,11 @@ fn parent_pose(
     let get = |index: usize| scene.nodes.get(index).map(|node| dmat(&node.node_to_world))
         .ok_or("an animated FBX scene lost a bone");
     let parent = skin.joints[joint].parent.map(|p| source.bones[p]).or(source.armature);
-    let parent = parent.map(get).transpose()?.unwrap_or(DMat4::IDENTITY);
-    let pose = source.pose_corrections[joint] * parent.inverse() * get(source.bones[joint])?;
+    let parent_world = parent.map(get).transpose()?.unwrap_or(DMat4::IDENTITY);
+    let local = bone_local_units(
+        parent_world.inverse() * get(source.bones[joint])?, source.orphan_unit, parent.is_some(),
+    );
+    let pose = source.pose_corrections[joint] * local;
     if !pose.is_finite() {
         return Err(format!("bone '{}' has a non-finite pose", skin.joints[joint].name));
     }
@@ -1391,6 +1411,7 @@ fn read_skin(
     let candidate = roots.next().flatten();
     let armature = candidate.filter(|&root| roots.all(|other| other == Some(root)));
     let armature_node = armature.map(|i| &scene.nodes[i]);
+    let orphan_unit = if armature.is_none() { scene.metadata.root_scale } else { 1. };
     let armature_world = armature_node
         .map_or(DMat4::IDENTITY, |node| dmat(&node.node_to_world));
     let mut bind_pose = HashMap::new();
@@ -1456,7 +1477,7 @@ fn read_skin(
         let parent_bind = parent.map_or(armature_bind, |p| bind[p]);
         bind[joint] = bind_pose.get(&idx).copied()
             .unwrap_or_else(|| parent_bind * dmat(&scene.nodes[idx].node_to_parent));
-        let local = parent_bind.inverse() * bind[joint];
+        let local = bone_local_units(parent_bind.inverse() * bind[joint], orphan_unit, parent.is_some());
         let (_, rotation, translation) = local.to_scale_rotation_translation();
         if !rotation.is_finite() || !translation.is_finite() || !local.inverse().is_finite() {
             return Err(format!("skin '{name}' has a singular bone bind"));
@@ -1489,7 +1510,7 @@ fn read_skin(
         parent: None,
         motions: Vec::new(),
     };
-    let source = RigSource { armature, bones, pose_corrections };
+    let source = RigSource { armature, bones, orphan_unit, pose_corrections };
     for joint in 0..skin.joints.len() {
         let local = parent_pose(scene, &source, &skin, joint)?;
         skin.joints[joint].pose_local = local.as_mat4();
@@ -1704,8 +1725,9 @@ fn decode(
     let options = ufbx::LoadOpts {
         target_axes: ufbx::CoordinateAxes::right_handed_z_up(),
         target_unit_meters: 1.0,
-        // Geometry is converted, so nodes carry only their own transforms.
-        space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+        // Blender's default importer applies the unit conversion to the hierarchy
+        // roots, leaving vertex coordinates and child-local transforms untouched.
+        space_conversion: ufbx::SpaceConversion::AdjustTransforms,
         index_error_handling: ufbx::IndexErrorHandling::AbortLoading,
         use_blender_pbr_material: true,
         target_camera_axes: optic_axes,
@@ -1832,7 +1854,7 @@ fn decode(
         .filter(|node| !node.is_root).map(|node| node_index(node));
     let mut morph_refs: Vec<(usize, usize, usize)> = Vec::new();
     for (index, node) in scene.nodes.iter().enumerate() {
-        if let Some(target) = read_optics(node, index, &mut model) {
+        if let Some(target) = read_optics(node, index, scene.metadata.root_scale, &mut model) {
             placed.push((index, target));
         }
         let Some(source) = node.mesh.as_ref() else {
