@@ -6180,7 +6180,7 @@ fn encode_mp4(
     };
     let mut segments = Vec::new();
     for chunk in frames.chunks(48) {
-        let packets = ba_edit::codec::picture(spec, chunk.len(), |i| {
+        let packets = ba_edit::codec::render_picture(spec, chunk.len(), |i| {
             let path = frame_png_path(out_dir, chunk[i]);
             let mut rgb = image::open(&path)
                 .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?

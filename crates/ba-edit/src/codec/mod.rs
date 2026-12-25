@@ -302,6 +302,20 @@ pub fn picture(
     picture_holds(v, count, |i| read(i).map(Some))
 }
 
+/// Encode scene render plates with Blender's default sRGB video role.
+pub fn render_picture(
+    v: Video,
+    count: usize,
+    mut read: impl FnMut(usize) -> Result<RgbImage>,
+) -> Result<Packets> {
+    ensure!(!v.hdr, "scene render plates must be SDR");
+    picture_planes(v, count, |i| {
+        let image = read(i)?;
+        ensure!([image.width(), image.height()] == v.size, "unexpected source raster");
+        color::render_to_yuv(&image).map(Some)
+    })
+}
+
 pub(crate) fn picture_holds(
     v: Video,
     count: usize,
