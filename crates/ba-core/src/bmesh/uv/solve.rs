@@ -2,6 +2,7 @@ use super::{Chart, Topology, Union};
 use glam::{DVec2, DVec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
+use wide::{f64x2, f64x4};
 
 #[derive(Clone, Copy)]
 pub enum UnwrapMethod {
@@ -209,7 +210,60 @@ fn angles([a, b, c]: [DVec3; 3]) -> [f64; 3] {
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
+    let (a, ta) = a.as_chunks::<4>();
+    let (b, tb) = b.as_chunks::<4>();
+    let mut sum = -0.0;
+    for (&a, &b) in a.iter().zip(b) {
+        for v in (f64x4::from_array(a) * f64x4::from_array(b)).to_array() {
+            sum += v;
+        }
+    }
+    for (&a, &b) in ta.iter().zip(tb) {
+        sum += a * b;
+    }
+    sum
+}
+
+fn advance(x: &mut [f64], r: &mut [f64], z: &mut [f64], p: &[f64], q: &[f64], diag: &[f64], a: f64) -> f64 {
+    let (x, tx) = x.as_chunks_mut::<4>();
+    let (r, tr) = r.as_chunks_mut::<4>();
+    let (z, tz) = z.as_chunks_mut::<4>();
+    let (p, tp) = p.as_chunks::<4>();
+    let (q, tq) = q.as_chunks::<4>();
+    let (d, td) = diag.as_chunks::<4>();
+    let mut next = -0.0;
+    let step = f64x4::splat(a);
+    for ((((x, r), z), &p), (&q, &d)) in x.iter_mut().zip(r).zip(z).zip(p).zip(q.iter().zip(d)) {
+        let new_x = f64x4::from_array(*x) + step * f64x4::from_array(p);
+        let new_r = f64x4::from_array(*r) - step * f64x4::from_array(q);
+        let new_z = new_r / f64x4::from_array(d);
+        *x = new_x.to_array();
+        *r = new_r.to_array();
+        *z = new_z.to_array();
+        // Accumulate lanes in the original scalar order, without an FMA.
+        for term in (new_r * new_z).to_array() {
+            next += term;
+        }
+    }
+    for ((((x, r), z), p), (q, d)) in tx.iter_mut().zip(tr).zip(tz).zip(tp).zip(tq.iter().zip(td)) {
+        *x += a * p;
+        *r -= a * q;
+        *z = *r / d;
+        next += *r * *z;
+    }
+    next
+}
+
+fn advance_direction(p: &mut [f64], z: &[f64], b: f64) {
+    let (p, tp) = p.as_chunks_mut::<4>();
+    let (z, tz) = z.as_chunks::<4>();
+    let step = f64x4::splat(b);
+    for (p, &z) in p.iter_mut().zip(z) {
+        *p = (f64x4::from_array(z) + step * f64x4::from_array(*p)).to_array();
+    }
+    for (p, z) in tp.iter_mut().zip(tz) {
+        *p = z + b * *p;
+    }
 }
 
 /// Matrix-free, diagonally preconditioned conjugate gradients on normal equations.
@@ -232,17 +286,8 @@ fn pcg(rhs: &[f64], diag: &[f64], x: &mut [f64], apply: impl FnMut(&[f64], &mut 
             break;
         }
         let a = rho / divisor;
-        let mut next = -0.0;
-        for ((((x, r), z), p), (q, d)) in x.iter_mut().zip(&mut r).zip(&mut z).zip(&p).zip(q.iter().zip(diag)) {
-            *x += a * p;
-            *r -= a * q;
-            *z = *r / d;
-            next += *r * *z;
-        }
-        let b = next / rho;
-        for (p, z) in p.iter_mut().zip(&z) {
-            *p = z + b * *p;
-        }
+        let next = advance(x, &mut r, &mut z, &p, &q, diag, a);
+        advance_direction(&mut p, &z, next / rho);
         rho = next;
     }
     rho <= limit.max(1e-24)
@@ -349,15 +394,16 @@ fn flatten_angles(mesh: &ChartMesh) -> Option<Vec<f64>> {
     None
 }
 
-/// Compact factor of the normal matrix. Each vertex contributes two columns
-/// related by a right-angle rotation; keep the two equations together.
+/// A pair of rows of the rectangular factor, in block CSR with an implicit
+/// three-block stride. Never form the normal matrix: expanding it and summing
+/// duplicate coefficients would change the order of the products and sums.
 struct ConformalTriangle {
-    points: [usize; 3],
+    points: [u32; 3],
     gradients: [DVec2; 3],
 }
 
 impl ConformalTriangle {
-    const FIXED: usize = usize::MAX;
+    const FIXED: u32 = u32::MAX;
 
     #[inline]
     fn columns(&self, j: usize) -> (DVec2, DVec2) {
@@ -369,13 +415,14 @@ impl ConformalTriangle {
     }
 
     #[inline]
-    fn multiply(&self, x: &[f64], q: &mut [f64]) {
+    fn multiply_pinned(&self, x: &[f64], q: &mut [f64]) {
         let row = |j: usize| {
             let index = self.points[j];
             let (a, b) = self.columns(j);
             if index == Self::FIXED {
                 (a * x[0], b * x[0])
             } else {
+                let index = index as usize * 2;
                 let (u, v) = (x[index], x[index + 1]);
                 (a * u, b * v)
             }
@@ -386,13 +433,58 @@ impl ConformalTriangle {
         // point still arrive in triangle and equation order.
         for (j, &index) in self.points.iter().enumerate() {
             let (a, b) = self.columns(j);
-            let u = if index == Self::FIXED { 0 } else { index };
-            let v = if index == Self::FIXED { 0 } else { index + 1 };
+            let u = if index == Self::FIXED { 0 } else { 2 * index as usize };
+            let v = if index == Self::FIXED { 0 } else { u + 1 };
             q[u] += a.x * d.x;
             q[v] += b.x * d.x;
             q[u] += a.y * d.y;
             q[v] += b.y * d.y;
         }
+    }
+
+    #[inline]
+    fn multiply_free(&self, x: &[[f64; 2]], q: &mut [[f64; 2]]) {
+        let [i, j, k] = self.points.map(|i| i as usize);
+        let [ga, gb, gc] = self.gradients;
+        let row = |[u, v]: [f64; 2], g: DVec2| {
+            let a = f64x2::from_array(g.to_array());
+            let b = f64x2::from_array([-g.y, g.x]);
+            (a * f64x2::splat(u), b * f64x2::splat(v))
+        };
+        let (a0, b0) = row(x[i], ga);
+        let (a1, b1) = row(x[j], gb);
+        let (a2, b2) = row(x[k], gc);
+        let d = (((((f64x2::splat(-0.0) + a0) + b0) + a1) + b1) + a2) + b2;
+        let [dx, dy] = d.to_array().map(f64x2::splat);
+        let accumulate = |dst: &mut [f64; 2], g: DVec2| {
+            let gx = f64x2::from_array([g.x, -g.y]);
+            let gy = f64x2::from_array([g.y, g.x]);
+            *dst = ((f64x2::from_array(*dst) + gx * dx) + gy * dy).to_array();
+        };
+        accumulate(&mut q[i], ga);
+        accumulate(&mut q[j], gb);
+        accumulate(&mut q[k], gc);
+    }
+}
+
+/// Apply the factor and its transpose in a single ordered pass. The few rows
+/// incident to a pin retain the scalar zero-products of the original factor.
+fn conformal_product(rows: &[ConformalTriangle], pins: &[usize], x: &[f64], q: &mut [f64]) {
+    q.fill(0.);
+    let mut from = 0;
+    for &pin in pins {
+        let (x2, _) = x.as_chunks::<2>();
+        let (q2, _) = q.as_chunks_mut::<2>();
+        for row in &rows[from..pin] {
+            row.multiply_free(x2, q2);
+        }
+        rows[pin].multiply_pinned(x, q);
+        from = pin + 1;
+    }
+    let (x2, _) = x.as_chunks::<2>();
+    let (q2, _) = q.as_chunks_mut::<2>();
+    for row in &rows[from..] {
+        row.multiply_free(x2, q2);
     }
 }
 
@@ -401,19 +493,19 @@ impl ConformalTriangle {
 fn conformal_factor_retains_sum_order_at_shared_vertices_and_pins() {
     let gradients = [DVec2::new(-0.75, -0.6), DVec2::new(0.75, -0.1), DVec2::new(0., 0.7)];
     let fixed = ConformalTriangle::FIXED;
-    let equations = [[2, 4, 0], [0, fixed, 6], [4, 2, 6]].map(|points| ConformalTriangle { points, gradients });
+    let equations = [[1, 2, 0], [0, fixed, 3], [2, 1, 3]].map(|points| ConformalTriangle { points, gradients });
     let x = [0.8, -0.3, 9., -2.7, 0., 0.2, -1.3, 1e-9];
     let mut actual = [0.; 8];
     let mut expected = actual;
+    conformal_product(&equations, &[1], &x, &mut actual);
     for t in equations {
-        t.multiply(&x, &mut actual);
         let mut ids = [0; 6];
         let mut rows = [[0.; 6]; 2];
         for (j, point) in t.points.into_iter().enumerate() {
             if point != fixed {
                 let g = t.gradients[j];
-                ids[2 * j] = point;
-                ids[2 * j + 1] = point + 1;
+                ids[2 * j] = point as usize * 2;
+                ids[2 * j + 1] = point as usize * 2 + 1;
                 rows[0][2 * j] = g.x;
                 rows[0][2 * j + 1] = -g.y;
                 rows[1][2 * j] = g.y;
@@ -428,6 +520,38 @@ fn conformal_factor_retains_sum_order_at_shared_vertices_and_pins() {
         }
     }
     assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+}
+
+#[cfg(test)]
+#[test]
+fn pcg_simd_keeps_residual_reduction_order_and_scalar_tail() {
+    let old_r = [0.15, -12.8, 2e-21, 17.3, -1.19, 80.01, -0.01];
+    let old_x = [0., -0., -8.25, 4.1, 18.2, 4., -10.1];
+    let p = [17.9, 3.71, -0.31, -20., 2.18, 7e-23, 0.2];
+    let q = [2.1, 0.46, 3.31, -0.48, 14.28, -1.7, -0.02];
+    let d = [3.71, 5.3, 1.9, 3.18, 8.32, 10.81, 1.17];
+    let (mut x, mut r, mut z) = (old_x, old_r, [0.; 7]);
+    let (mut ex, mut er, mut ez) = (old_x, old_r, [0.; 7]);
+    let a = 1.19;
+    let actual_rho = advance(&mut x, &mut r, &mut z, &p, &q, &d, a);
+    let mut expected_rho = -0.0f64;
+    for i in 0..d.len() {
+        ex[i] += a * p[i];
+        er[i] -= a * q[i];
+        ez[i] = er[i] / d[i];
+        expected_rho += er[i] * ez[i];
+    }
+    assert_eq!(actual_rho.to_bits(), expected_rho.to_bits());
+    assert_eq!(x.map(f64::to_bits), ex.map(f64::to_bits));
+    assert_eq!(r.map(f64::to_bits), er.map(f64::to_bits));
+    assert_eq!(z.map(f64::to_bits), ez.map(f64::to_bits));
+
+    let scalar_dot: f64 = p.iter().zip(&q).map(|(p, q)| p * q).sum();
+    assert_eq!(dot(&p, &q).to_bits(), scalar_dot.to_bits());
+    let mut next = p;
+    let b = 0.78;
+    advance_direction(&mut next, &z, b);
+    assert_eq!(next.map(f64::to_bits), std::array::from_fn(|i| (ez[i] + b * p[i]).to_bits()));
 }
 
 fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
@@ -485,6 +609,7 @@ fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
         fixed[b] = true;
     }
     let mut eqs = Vec::with_capacity(mesh.tris.len());
+    let mut pins = Vec::new();
     let mut x = vec![0.; mesh.points.len() * 2];
     let mut diag = x.clone();
     let mut rhs = x.clone();
@@ -502,7 +627,7 @@ fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
         let gx = [-y * w, y * w, 0.];
         let gy = [(xx - len) * w, -xx * w, len * w];
         let eq = ConformalTriangle {
-            points: ids.map(|i| if fixed[i] { ConformalTriangle::FIXED } else { 2 * i }),
+            points: ids.map(|i| if fixed[i] { ConformalTriangle::FIXED } else { i as u32 }),
             gradients: std::array::from_fn(|j| DVec2::new(gx[j], gy[j])),
         };
         let mut b = [0.; 2];
@@ -517,22 +642,26 @@ fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
             }
         }
         for (j, &index) in eq.points.iter().enumerate() {
-            let (u, v) = if index == ConformalTriangle::FIXED { (0, 0) } else { (index, index + 1) };
+            let (u, v) = if index == ConformalTriangle::FIXED {
+                (0, 0)
+            } else {
+                let i = index as usize * 2;
+                (i, i + 1)
+            };
             let (a0, a1) = eq.columns(j);
             rhs[u] += b[0] * a0.x + b[1] * a0.y;
             rhs[v] += b[0] * a1.x + b[1] * a1.y;
+        }
+        if eq.points.contains(&ConformalTriangle::FIXED) {
+            pins.push(eqs.len());
         }
         eqs.push(eq);
     }
     for d in &mut diag {
         *d = d.max(1e-24);
     }
-    if !pcg(&rhs, &diag, &mut x, |x, q| {
-        q.fill(0.);
-        for eq in &eqs {
-            eq.multiply(x, q);
-        }
-    }) || !x.iter().all(|x| x.is_finite())
+    if !pcg(&rhs, &diag, &mut x, |x, q| conformal_product(&eqs, &pins, x, q))
+        || !x.iter().all(|x| x.is_finite())
     {
         return false;
     }
