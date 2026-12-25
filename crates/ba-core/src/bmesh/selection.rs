@@ -317,6 +317,9 @@ impl EditSelection {
 
     pub fn attach(&self, mesh: &mut Mesh) {
         use attrs::{AttrElem, DomainAttr, EdgeDomainAttr};
+        mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
+        mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
+        mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
         if self.flags[0].iter().any(|&v| v != 0) {
             mesh.attrs.point_attrs.push(DomainAttr {
                 name: ".select_vert".into(),

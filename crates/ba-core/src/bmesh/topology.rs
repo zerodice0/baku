@@ -142,12 +142,19 @@ impl Mesh {
     }
 
     pub(super) fn weld_map(&mut self, map: &[usize], keep: Vec<bool>) {
-        // Polygon edges of collapsed faces must not become loose wires.
-        let old = self
-            .face_edges()
-            .into_iter()
-            .map(|[a, b]| key(map[a], map[b]))
-            .collect();
+        self.weld_map_with_wires(map, keep, false);
+    }
+
+    pub(super) fn weld_map_with_wires(&mut self, map: &[usize], keep: Vec<bool>, preserve_wires: bool) {
+        // Merge operators strip collapsed polygon edges; the edge-collapse operator keeps them.
+        let old = if preserve_wires {
+            BTreeSet::new()
+        } else {
+            self.face_edges()
+                .into_iter()
+                .map(|[a, b]| key(map[a], map[b]))
+                .collect()
+        };
         self.remap(map);
         self.edges.retain(|[a, b]| a != b);
         let old_faces = std::mem::take(&mut self.faces);

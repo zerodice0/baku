@@ -11,6 +11,8 @@ mod deform;
 mod edit_topology;
 mod planar_dissolve;
 mod region;
+mod script_offset;
+mod script_topology;
 mod selection;
 mod selection_region;
 mod subdivide;
