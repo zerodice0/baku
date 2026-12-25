@@ -275,10 +275,14 @@ impl Actor {
             )
         };
         self.state.extensions_project = prev_ext;
-        if matches!(
-            admitted.cmd(),
-            "session.reset" | "session.open" | "snapshot.restore"
-        ) {
+        // Large requests can free whole pages inside a glibc arena. Return
+        // them at the work boundary, without walking arenas for small edits.
+        if started.elapsed() >= Duration::from_millis(100)
+            || matches!(
+                admitted.cmd(),
+                "session.reset" | "session.open" | "snapshot.restore"
+            )
+        {
             trim_heap();
         }
         if admitted.cmd() == "session.info"
