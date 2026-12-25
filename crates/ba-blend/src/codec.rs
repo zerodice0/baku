@@ -506,7 +506,7 @@ struct BlockLayout {
     // Duplicate DATA addresses are meaningful only within the owning ID.
     scoped: HashMap<(usize, u64), usize>,
     owners: Vec<usize>,
-    owner_olds: Vec<u64>,
+    owner_indices: Vec<usize>,
 }
 
 impl BlockLayout {
@@ -517,7 +517,7 @@ impl BlockLayout {
     }
 
     fn owner_old(&self, from: usize) -> Option<u64> {
-        self.owner_olds.get(self.owner_pos(from)?).copied()
+        Some(self.blocks[self.owner_indices[self.owner_pos(from)?]].old)
     }
 
     fn local_data(&self, from: usize, old: u64) -> Option<&Block> {
@@ -1175,10 +1175,8 @@ impl<'a> Blend<'a> {
                 index.insert(block.old, new_index);
             }
         }
-        let owner_olds: Vec<u64> = blocks
-            .iter()
-            .filter(|b| b.code != *b"DATA")
-            .map(|b| b.old)
+        let owner_indices = blocks.iter().enumerate()
+            .filter_map(|(i, b)| (b.code != *b"DATA").then_some(i))
             .collect();
         Ok(Self {
             header: previous.header,
@@ -1196,7 +1194,7 @@ impl<'a> Blend<'a> {
                 unique_data,
                 scoped: HashMap::new(),
                 owners,
-                owner_olds,
+                owner_indices,
             }),
             dna: Arc::clone(&previous.dna),
             names: Arc::clone(&previous.names),
@@ -1226,7 +1224,7 @@ impl<'a> Blend<'a> {
         let mut dna: Option<Arc<Dna>> = None;
         let mut index = HashMap::with_capacity(reserve_hint);
         let mut owners = Vec::with_capacity(reserve_hint);
-        let mut owner_olds = Vec::with_capacity(reserve_hint);
+        let mut owner_indices = Vec::with_capacity(reserve_hint);
         let mut unique_data = HashMap::new();
         loop {
             let block = Block::parse(&bytes, offset, header)?;
@@ -1274,7 +1272,7 @@ impl<'a> Blend<'a> {
                 }
             } else {
                 owners.push(block.start);
-                owner_olds.push(block.old);
+                owner_indices.push(blocks.len());
                 if is_tracked_id(block.code, block.old)
                     && index.insert(block.old, blocks.len()).is_some()
                 {
@@ -1330,7 +1328,7 @@ impl<'a> Blend<'a> {
                 unique_data,
                 scoped,
                 owners,
-                owner_olds,
+                owner_indices,
             }),
             dna,
             names: names.unwrap_or_default(),
@@ -1344,6 +1342,90 @@ impl<'a> Blend<'a> {
     #[inline]
     fn is_structural(&self) -> bool {
         self.overlay.as_ref().is_some_and(|ov| ov.structural)
+    }
+
+    /// Traverse file-order owners and their DATA without computing serialized
+    /// offsets. Each iterator yields the owner first, then its DATA. It is
+    /// lazy, so a cached owner need not read any of those payloads.
+    /// Returns the number of live blocks, including the owners themselves.
+    pub fn visit_file_owners<'b>(
+        &'b self,
+        mut visit: impl FnMut(BlockMeta, &mut dyn Iterator<Item = (BlockMeta, &'b [u8])>),
+    ) -> usize {
+        // A zero-address DATA block survives deletion of its base owner and
+        // then belongs to the preceding group in the serialized stream.
+        if let Some(ov) = self.overlay.as_ref().filter(|ov| ov.structural)
+            && (ov.deleted_ids.iter().any(|old| {
+                let Some(&index) = self.layout.index.get(old) else { return false; };
+                self.layout.blocks[index + 1..].iter().take_while(|b| b.code == *b"DATA")
+                    .any(|b| b.old == 0)
+            }) || ov.added_id_order.iter().any(|&slot| {
+                ov.added[slot].as_ref().is_some_and(|entry| entry.block.code == *b"DATA")
+            }))
+        {
+            let layout = self.materialize_layout();
+            let blocks = &layout.layout.blocks;
+            for group in blocks.chunk_by(|_, next| next.code == *b"DATA") {
+                let mut iter = group.iter().map(|b| (BlockMeta::from(b), self.payload(b)));
+                visit(BlockMeta::from(&group[0]), &mut iter);
+            }
+            return blocks.len();
+        }
+        let mut count = 0;
+        self.visit_owner_groups(|owner, base, overlay, added| {
+            let deleted = |b: &&Block| {
+                b.old != 0 && overlay.is_some_and(|ov| ov.deleted_data.contains(&(owner.old, b.old)))
+            };
+            let added_blocks = || added.iter().filter_map(|&slot| {
+                Some(&overlay?.added.get(slot)?.as_ref()?.block)
+            });
+            count += 1 + if overlay.is_none_or(|ov| ov.deleted_data.is_empty()) {
+                base.len()
+            } else {
+                base.iter().filter(|b| !deleted(b)).count()
+            } + added_blocks().count();
+            let mut blocks = std::iter::once(owner)
+                .chain(base.iter().filter(|b| !deleted(b)))
+                .chain(added_blocks())
+                .map(|b| (BlockMeta::from(b), self.payload_raw(b)));
+            visit(BlockMeta::from(owner), &mut blocks);
+        });
+        count
+    }
+
+    fn visit_owner_groups<'b>(
+        &'b self,
+        mut visit: impl FnMut(&'b Block, &'b [Block], Option<&'b BlockOverlay>, &'b [usize]),
+    ) {
+        let ov = self.overlay.as_deref().filter(|ov| ov.structural);
+        let owners = &self.layout.owner_indices;
+        let blocks = &self.layout.blocks;
+        let mut ids_emitted = false;
+        for (i, &index) in owners.iter().enumerate() {
+            let owner = &blocks[index];
+            let end = owners.get(i + 1).copied().unwrap_or(blocks.len());
+            if let Some(ov) = ov {
+                if !ids_emitted && matches!(&owner.code, b"DNA1" | b"ENDB") {
+                    ids_emitted = true;
+                    for &slot in &ov.added_id_order {
+                        if let Some(entry) = &ov.added[slot] {
+                            let block = &entry.block;
+                            let added = ov.added_data_order.get(&block.old).map_or(&[][..], |s| s.as_slice());
+                            visit(block, &[], Some(ov), added);
+                        }
+                    }
+                }
+                if is_tracked_id(owner.code, owner.old) {
+                    if ov.deleted_ids.contains(&owner.old) {
+                        continue;
+                    }
+                    let added = ov.added_data_order.get(&owner.old).map_or(&[][..], |s| s.as_slice());
+                    visit(owner, &blocks[index + 1..end], Some(ov), added);
+                    continue;
+                }
+            }
+            visit(owner, &blocks[index + 1..end], None, &[]);
+        }
     }
 
     fn materialize_layout(&self) -> &MaterializedLayout {
@@ -1363,7 +1445,7 @@ impl<'a> Blend<'a> {
                 self.layout.unique_data.len() + ov.added_data.len(),
             );
             let mut owners = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
-            let mut owner_olds = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
+            let mut owner_indices = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut has_duplicate_data = false;
             let mut cursor = h.len_bytes();
 
@@ -1383,7 +1465,7 @@ impl<'a> Blend<'a> {
                     }
                 } else {
                     owners.push(start);
-                    owner_olds.push(src.old);
+                    owner_indices.push(idx);
                     if is_tracked_id(src.code, src.old) {
                         index.insert(src.old, idx);
                     }
@@ -1462,7 +1544,7 @@ impl<'a> Blend<'a> {
                     unique_data,
                     scoped,
                     owners,
-                    owner_olds,
+                    owner_indices,
                 }),
                 raw_starts,
                 raw_to_real,
@@ -1622,7 +1704,7 @@ impl<'a> Blend<'a> {
             return self.layout.local_data(base.start, old);
         }
         let pos = self.layout.owner_pos(from_raw)?;
-        let owner = self.layout.owner_olds[pos];
+        let owner = self.layout.blocks[self.layout.owner_indices[pos]].old;
         if ov.deleted_ids.contains(&owner) {
             return None;
         }
@@ -2278,6 +2360,14 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     let mut edited = blend.with_delta(BlockDelta { added, ..Default::default() }).unwrap();
     let checkpoint = edited.clone_shared();
     let stream = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
+    let groups = |file: &Blend<'_>| {
+        let mut groups = Vec::new();
+        let count = file.visit_file_owners(|owner, group| {
+            groups.push((owner, group.map(|(b, p)| (b, p.to_vec())).collect::<Vec<_>>()));
+        });
+        (count, groups)
+    };
+    assert_eq!(groups(&checkpoint), groups(&stream));
     assert!(edited.same_bytes(&stream));
     assert!(!edited.same_bytes(&blend));
     assert_eq!(edited.local_payload(object, address), Some([1].as_slice()));
@@ -2292,6 +2382,8 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert_eq!(checkpoint.local_payload(object, address), Some([1].as_slice()));
     assert!(checkpoint.same_bytes(&stream));
     assert!(!checkpoint.same_bytes(&edited));
+    let reopened = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
+    assert_eq!(groups(&edited), groups(&reopened));
 }
 
 #[cfg(test)]

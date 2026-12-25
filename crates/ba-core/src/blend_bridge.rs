@@ -1234,7 +1234,7 @@ fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
         .or_else(|| blend.ids("SC").next())
 }
 
-fn hash_block(hasher: &mut blake3::Hasher, block: &ba_blend::Block, payload: &[u8]) {
+fn hash_block(hasher: &mut blake3::Hasher, block: ba_blend::BlockMeta, payload: &[u8]) {
     hasher.update(&block.code);
     hasher.update(&block.old.to_le_bytes());
     hasher.update(&(block.sdna as u64).to_le_bytes());
@@ -2570,7 +2570,9 @@ fn lower_impl(
     let frame = scene.frame as f32 + scene.subframe;
     let world_animated = world_is_animated(blend);
     let mut objects: Vec<_> = blend.objects().collect();
-    let influences = animation::sample_with_warnings(blend, &mut objects, frame, &mut warnings);
+    let action_inputs = collect_cache.then(|| eval_plan::ActionInputs::read(blend));
+    let actions = action_inputs.as_ref().map(|inputs| (inputs.actions.as_slice(), &inputs.stacks));
+    let influences = animation::sample_with_actions(blend, &mut objects, frame, &mut warnings, actions);
     let rigs::Sample {
         skins,
         poses,
@@ -3372,19 +3374,9 @@ fn lower_impl(
         }
     }
     polygons.retain(|id, _| used_meshes.contains(id));
-    let plan = if collect_cache {
-        Some(eval_plan::DependencyPlan::analyze(
-            blend,
-            &objects,
-            &worlds,
-            &scene,
-            &authored_materials,
-            membership,
-            namespace,
-        ))
-    } else {
-        None
-    };
+    let plan = action_inputs.map(|inputs| eval_plan::DependencyPlan::analyze(
+        blend, &objects, &worlds, &scene, &authored_materials, membership, namespace, inputs,
+    ));
     Ok(LoweredScene {
         scene,
         skins_hash,

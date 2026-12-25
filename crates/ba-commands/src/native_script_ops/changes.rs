@@ -28,20 +28,25 @@ fn category(code: &str) -> Option<&'static str> {
 }
 
 fn records<'a>(file: &'a Blend<'_>) -> Records<'a> {
-    file.blocks().iter().filter(|b| b.code != *b"DATA").filter_map(|b| {
-        let value = file.get(b.old)?;
-        let name = value.field("id.name")?.string("");
+    let mut records = Records::new();
+    file.visit_file_owners(|block, _| {
+        let Some(value) = file.get(block.old) else { return; };
+        let Some(field) = value.field("id.name") else { return; };
+        let name = field.string("");
         // The name supplies the kind of linked placeholders as well.
         let end = name.char_indices().nth(2).map_or(name.len(), |(i, _)| i);
         let code = &name[..end];
-        category(code)?;
+        if category(code).is_none() {
+            return;
+        }
         let id_name = if value.ty() == "ID" {
             value.id_name()
         } else {
             name.get(2..).unwrap_or_default()
         };
-        Some(((code, id_name, value.ptr("id.lib")), b.old))
-    }).collect()
+        records.insert((code, id_name, value.ptr("id.lib")), block.old);
+    });
+    records
 }
 
 fn same_content(before: &Blend<'_>, old: u64, after: &Blend<'_>, new: u64) -> bool {
