@@ -550,24 +550,16 @@ __bl_register("object.join_uvs", {
       const nbr_loops = mesh.loops.length;
       const uv_array = new Float32Array(nbr_loops * 2);
       mesh.uv_layers.active.data.foreach_get("uv", uv_array);
-      const objects = __bl_selected_editable(C);
-      for (const obj_other of objects) {
-        if (obj_other.type === "MESH") {
-          obj_other.data.tag = 0;
-        }
-      }
-      for (const obj_other of objects) {
-        if (!(!__bl_same(obj_other, obj) && obj_other.type === "MESH")) {
+      const visited = new Set([mesh.__h]);
+      for (const obj_other of __bl_selected_editable(C)) {
+        if (obj_other.type !== "MESH") {
           continue;
         }
         const mesh_other = obj_other.data;
-        if (__bl_same(mesh_other, mesh)) {
+        if (visited.has(mesh_other.__h)) {
           continue;
         }
-        if (mesh_other.tag) {
-          continue;
-        }
-        mesh_other.tag = 1;
+        visited.add(mesh_other.__h);
         if (mesh_other.loops.length !== nbr_loops) {
           /* Stock warns about the loop count. */
         } else {

@@ -5,7 +5,10 @@
 use super::origin::canonical_operator;
 use super::rna::{not_serving, refused, thrown};
 use super::scope::{Run, with_run};
-use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, mesh::MeshGeometry};
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    ShimError, mesh::MeshGeometry,
+};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{HostError, HostValue};
 use serde_json::{Map, Value, json};
@@ -33,7 +36,7 @@ mod uv_edit;
 mod modifiers;
 mod render;
 mod simzone;
-mod vse;
+pub(super) mod vse;
 mod vse_timeline;
 mod wm_context;
 mod freestyle;
@@ -695,9 +698,17 @@ fn torus(
     let mut uvs = Vec::with_capacity(total * 4);
     let major_f = major_segments as f32;
     let minor_f = minor_segments as f32;
+    // Blender starts each axis close to the middle of the map, keeping the
+    // upper edge of the face at the seam so adjacent faces do not straddle it.
+    let u_step = 1.0 / major_segments as f64;
+    let v_step = 1.0 / minor_segments as f64;
+    let mut u0 = 0.5 + (0.5 % u_step);
+    let v_start = 0.5 + (0.5 % v_step);
     for i in 0..major_segments {
         let phi = TAU * i as f32 / major_f;
         let (sp, cp) = phi.sin_cos();
+        let u1 = u0 + u_step;
+        let mut v_min = v_start;
         for j in 0..minor_segments {
             let theta = TAU * j as f32 / minor_f;
             let (st, ct) = theta.sin_cos();
@@ -710,12 +721,12 @@ fn torus(
             let v2 = (i_next * minor_segments + j_next) as i32;
             let v3 = (i * minor_segments + j_next) as i32;
             faces.push(vec![v0, v1, v2, v3]);
-            let u0 = i as f32 / major_f;
-            let u1 = (i + 1) as f32 / major_f;
-            let w0 = j as f32 / minor_f;
-            let w1 = (j + 1) as f32 / minor_f;
-            uvs.extend([[u0, w0], [u1, w0], [u1, w1], [u0, w1]]);
+            let v_max = v_min + v_step;
+            let [u0, u1, v0, v1] = [u0, u1, v_min, v_max].map(|v| v as f32);
+            uvs.extend([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+            v_min = if v_max > 1.0 - v_step / 2.0 { v_max - 1.0 } else { v_max };
         }
+        u0 = if u1 > 1.0 - u_step / 2.0 { u1 - 1.0 } else { u1 };
     }
     Shape {
         positions,
@@ -872,22 +883,45 @@ struct Placement {
     location: Option<Value>,
     rotation: Option<Value>,
     scale: Option<Value>,
+    matrix: Option<[f64; 16]>,
     enter_editmode: bool,
 }
 
 impl Placement {
     fn of(kwargs: &Map<String, Value>) -> Rna<Self> {
-        if let Some(align) = kwargs.get("align")
-            && align != "WORLD"
-        {
+        Self::with_cursor(kwargs, None)
+    }
+
+    fn with_cursor(kwargs: &Map<String, Value>, cursor: Option<(&NativeEngine, Handle)>) -> Rna<Self> {
+        let align = kwargs.get("align");
+        if align.is_some_and(|v| v != "WORLD" && !(v == "CURSOR" && cursor.is_some())) {
             return Err(ShimError::unsupported(
                 "align: this engine places a new object in world space only",
             ));
         }
+        let mut location = vector3(kwargs, "location")?;
+        let mut rotation = vector3(kwargs, "rotation")?;
+        let mut matrix = None;
+        if let Some((engine, scene)) = cursor {
+            if align.is_some_and(|v| v == "CURSOR") {
+                let mut transform: [f64; 16] = serde_json::from_value(engine.get_json(scene, "cursor.matrix")?)
+                    .map_err(|e| ShimError::invalid(e.to_string()))?;
+                if let Some(xyz) = location.take() {
+                    let xyz: [f64; 3] = serde_json::from_value(xyz)
+                        .map_err(|e| ShimError::invalid(e.to_string()))?;
+                    transform[12..15].copy_from_slice(&xyz);
+                }
+                matrix = Some(transform);
+                rotation = None;
+            } else if location.is_none() {
+                location = Some(engine.get_json(scene, "cursor.location")?);
+            }
+        }
         Ok(Self {
-            location: vector3(kwargs, "location")?,
-            rotation: vector3(kwargs, "rotation")?,
+            location,
+            rotation,
             scale: vector3(kwargs, "scale")?,
+            matrix,
             enter_editmode: match kwargs.get("enter_editmode") {
                 None => false,
                 Some(Value::Bool(enter)) => *enter,
@@ -905,6 +939,9 @@ fn add_object(
     placement: &Placement,
 ) -> Rna<Handle> {
     let object = engine.create_object(name, data)?;
+    if let Some(matrix) = &placement.matrix {
+        engine.set_json(object, "matrix_world", json!(matrix))?;
+    }
     for (value, property) in [
         (&placement.location, "location"),
         (&placement.rotation, "rotation_euler"),
@@ -928,6 +965,7 @@ fn add_mesh(
     shape: Shape,
     placement: &Placement,
     calc_uvs: bool,
+    bmesh_primitive: bool,
     active_face: Option<usize>,
 ) -> Rna<()> {
     let mesh = engine.create(Kind::Mesh, name)?;
@@ -954,6 +992,19 @@ fn add_mesh(
         ..MeshGeometry::default()
     };
     engine.mesh_replace(mesh, &geometry)?;
+    if bmesh_primitive && !geometry.uvs.is_empty() {
+        use MeshAttributeDomain::{Corner, Face};
+        let zeros = vec![0; geometry.corner_verts.len()];
+        for (name, domain, count) in [
+            (".uv_select_vert", Corner, zeros.len()),
+            (".uv_select_edge", Corner, zeros.len()),
+            (".uv_select_face", Face, geometry.face_offsets.len() - 1),
+        ] {
+            engine.mesh_attribute_set(
+                mesh, name, domain, MeshAttributeType::Bool, MeshAttributeValues::Ints(&zeros[..count]),
+            )?;
+        }
+    }
     mesh_edit::select_primitive(engine, mesh, active_face)?;
     add_object(engine, name, Some(mesh), placement)?;
     Ok(())
@@ -1265,7 +1316,11 @@ fn execute(
     }
     const FILL: &[&str] = &["NOTHING", "NGON", "TRIFAN"];
     if op.starts_with("mesh.primitive_") {
-        let placement = Placement::of(kwargs)?;
+        let placement = if op == "mesh.primitive_torus_add" {
+            Placement::with_cursor(kwargs, Some((engine, engine.active_scene()?)))?
+        } else {
+            Placement::of(kwargs)?
+        };
         let (name, shape) = match op {
             "mesh.primitive_plane_add" => {
                 ("Plane", plane(number(kwargs, "size", 2., 0., SIZE_MAX)?))
@@ -1374,8 +1429,9 @@ fn execute(
         if editing {
             return mesh_edit::add_edit_primitive(engine, targets, shape, &placement, calc_uvs);
         }
-        let active_face = (op == "mesh.primitive_torus_add").then_some(0);
-        add_mesh(engine, name, shape, &placement, calc_uvs, active_face)?;
+        let bmesh_primitive = op != "mesh.primitive_torus_add";
+        let active_face = (!bmesh_primitive).then_some(0);
+        add_mesh(engine, name, shape, &placement, calc_uvs, bmesh_primitive, active_face)?;
         return Ok("FINISHED");
     }
     match op {
