@@ -122,6 +122,7 @@ pub(super) struct Run<'a> {
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
     pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
     pub(super) edit_cage: Option<(Handle, ba_core::bmesh::EditCage)>,
+    pub(super) flat_face_edited: bool,
     pub(super) stats: Stats,
     pub(super) warnings: Vec<String>,
     pub(super) save_problems: Option<Value>,

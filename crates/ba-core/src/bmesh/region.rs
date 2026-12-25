@@ -157,7 +157,7 @@ impl Mesh {
         }
         Ok(())
     }
-    pub(super) fn offset_region(
+    pub(crate) fn offset_region(
         &mut self,
         op: &Value,
         ids: &[usize],

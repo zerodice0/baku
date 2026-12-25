@@ -1640,6 +1640,7 @@ pub(super) fn run(
         apidata_graphs: Default::default(),
         bmeshes: Vec::new(),
         edit_cage: None,
+        flat_face_edited: false,
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,
