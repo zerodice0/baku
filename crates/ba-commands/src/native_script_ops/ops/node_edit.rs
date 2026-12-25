@@ -79,13 +79,13 @@ fn resolve_tree(e: &NativeEngine, t: &Targets) -> Rna<Option<Handle>> {
     })
 }
 
-fn tree(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
+pub(super) fn tree(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     resolve_tree(e, t)?.ok_or_else(|| ShimError::missing("the node editor has no editing tree"))
 }
 
 fn has_tree(e: &NativeEngine, t: &Targets, _: &str) -> bool { tree(e, t).is_ok() }
 
-fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+pub(super) fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     tree(e, t).and_then(|h| e.value(h)).is_ok_and(|v| v.ptr("id.lib") == 0)
 }
 

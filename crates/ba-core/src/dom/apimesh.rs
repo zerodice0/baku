@@ -8,7 +8,7 @@ use bevy_mikktspace::{Geometry, TangentSpace};
 use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-mod animation;
+pub(super) mod animation;
 mod camera;
 mod curves;
 mod legacy;

@@ -16,7 +16,7 @@ fn fcurve_range(v: Value<'_>) -> Option<[f32; 2]> {
     Some([first, frames.last().unwrap_or(first)])
 }
 
-fn flip_side(name: &str) -> String {
+pub(in crate::dom) fn flip_side(name: &str) -> String {
     let (base, suffix) = name
         .rsplit_once('.')
         .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|x| x.is_ascii_digit()))
@@ -55,7 +55,7 @@ fn flip_side(name: &str) -> String {
     name.into()
 }
 
-fn pose_path(path: &str) -> Option<(String, &str)> {
+pub(in crate::dom) fn pose_path(path: &str) -> Option<(String, &str)> {
     let rest = path.strip_prefix("pose.bones[")?;
     let mut json = serde_json::Deserializer::from_str(rest).into_iter::<String>();
     let name = json.next()?.ok()?;

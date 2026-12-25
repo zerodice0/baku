@@ -3,6 +3,9 @@ use super::authoring::{read_uint_slice, walk_pointer_offsets};
 use super::nested::unique_child_name;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+#[path = "node_edit_clipboard.rs"]
+mod clipboard;
+pub(super) use clipboard::NodeClipboard;
 
 const SELECTED: i64 = 1;
 const ACTIVE: i64 = 1 << 4;
