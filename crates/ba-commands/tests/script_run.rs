@@ -1062,15 +1062,23 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
         assert_eq!(shot["camera"], "Zulu");
         assert_eq!(shot["camera_source"], "marker");
         assert!(shot.get("auto_camera").is_none());
-        let dir = tempfile::tempdir().unwrap();
         for explicit in ["BLENDER_EEVEE", "EEVEE", "BLENDER_EEVEE_NEXT"] {
             let mut params = frame.clone();
             params["engine"] = json!(explicit);
-            params["path"] = json!(dir.path().join("new/failed/frame.png"));
-            let error = s.call("render.frame", params).unwrap_err();
-            assert!(error.message.contains("GPU"), "{error:?}");
-            assert!(!dir.path().join("new").exists());
+            params["device"] = json!("CPU");
+            let result = s.ok("render.frame", params);
+            assert_eq!(result["fallback_engine"], "CYCLES");
+            assert!(result["warnings"].as_array().unwrap().iter().any(|warning| {
+                warning.as_str().is_some_and(|message| {
+                    message.contains("BLENDER_EEVEE") && message.contains("CYCLES")
+                })
+            }), "{result}");
         }
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let mut params = frame;
+        params["path"] = json!(blocked.path().join("frame.png"));
+        let error = s.call("render.frame", params).unwrap_err();
+        assert!(error.message.contains("Could not create output directory"), "{error:?}");
         assert_eq!(
             s.script("return [C.scene.camera,C.scene.render.engine]")
                 .unwrap()["result"],
