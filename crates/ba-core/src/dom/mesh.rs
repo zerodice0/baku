@@ -2767,6 +2767,18 @@ fn bmesh_to_geometry(mesh: &crate::bmesh::Mesh, summary: &MeshSummary) -> Result
     })
 }
 
+fn attr_elem_size(data_type: i16) -> Option<usize> {
+    Some(match data_type {
+        DT_BOOL | 1 => 1,
+        2 | DT_INT32 | DT_FLOAT | DT_COLOR_BYTE => 4,
+        DT_INT32_2D | DT_FLOAT2 => 8,
+        DT_FLOAT3 => 12,
+        DT_COLOR_FLOAT | 11 | 13 => 16,
+        8 => 64,
+        _ => return None,
+    })
+}
+
 fn decode_attr_elems(
     data_type: i16,
     raw: &[u8],
@@ -2775,15 +2787,7 @@ fn decode_attr_elems(
     endian: Endian,
 ) -> Option<Vec<crate::bmesh::attrs::AttrElem>> {
     use crate::bmesh::attrs::AttrElem;
-    let elem_size: usize = match data_type {
-        DT_BOOL | 1 => 1,
-        2 | DT_INT32 | DT_FLOAT | DT_COLOR_BYTE => 4,
-        DT_INT32_2D | DT_FLOAT2 => 8,
-        DT_FLOAT3 => 12,
-        DT_COLOR_FLOAT | 11 | 13 => 16,
-        8 => 64,
-        _ => return None,
-    };
+    let elem_size = attr_elem_size(data_type)?;
     let read_i16 = |s: &[u8]| endian.u16(s.try_into().unwrap()) as i16;
     let read_i32 = |s: &[u8]| endian.u32(s.try_into().unwrap()) as i32;
     let read_f32 = |s: &[u8]| f32::from_bits(endian.u32(s.try_into().unwrap()));
@@ -3320,6 +3324,9 @@ impl NativeEngine {
         let mut uv_name = None;
         let mut has_material = false;
         let mut has_sharp_face = false;
+        // Float colours are evaluated in their stored space. Byte colours are
+        // decoded to linear, so the general path keeps their interpolation.
+        let mut colors = Vec::new();
         for attr in &inspect.attrs {
             if attr.is_core() || attr.known && is_transient_selection(attr) {
                 continue;
@@ -3329,6 +3336,9 @@ impl NativeEngine {
                 ("material_index", DOMAIN_FACE, DT_INT32) if !has_material => has_material = true,
                 ("sharp_edge", DOMAIN_EDGE, DT_BOOL) if attr.known && !cage.sharp_edge.is_empty() => (),
                 (name, DOMAIN_CORNER, DT_FLOAT2) if uv_name.is_none() => uv_name = Some(name),
+                (name, domain @ (DOMAIN_POINT | DOMAIN_CORNER), DT_COLOR_FLOAT) if attr.known => {
+                    colors.push((name, domain));
+                }
                 _ => return Ok(false),
             }
         }
@@ -3338,6 +3348,8 @@ impl NativeEngine {
         let unexpected_color = cage.colors.iter().any(|carrier| {
             use ba_blend::mesh::MeshDomain;
             match (carrier.name.as_str(), carrier.domain) {
+                (name, domain) if domain != MeshDomain::Other
+                    && colors.contains(&(name, modifier_domain(domain))) => false,
                 (".ba_pi.material_index" | ".ba_pb.sharp_face", MeshDomain::Face) => false,
                 (".ba_pb.sharp_edge", MeshDomain::Edge) if !cage.sharp_edge.is_empty() => false,
                 (name, domain) if domain != MeshDomain::Other => !name.strip_prefix(".ba_pb.").is_some_and(|name| {
@@ -3408,11 +3420,6 @@ impl NativeEngine {
         } else {
             Cow::Borrowed(&[][..])
         };
-        let sharp_edge = if cage.sharp_edge.is_empty() {
-            Cow::Borrowed(&[][..])
-        } else {
-            pad(&cage.sharp_edge, edges.len(), false)
-        };
         let built = BuiltGeometry {
             bounded_positions: cage.positions.iter().flatten().copied().all(crate::blend_bridge::safe_local_position),
             positions: &cage.positions,
@@ -3424,13 +3431,36 @@ impl NativeEngine {
             uvs: if uv_name.is_some() { uvs } else { &[] },
             material_indices: &materials,
             sharp_face: &sharp_face,
-            sharp_edge,
+            sharp_edge: Cow::Borrowed(&[]),
         };
         if require_rewritable_mesh(me, built.counts(), false).is_err() {
             return Ok(false);
         }
+        let mut extra_layers = Vec::with_capacity(colors.len() + 1);
+        for &(name, domain) in &colors {
+            let count = built.counts()[domain as usize];
+            let Some(color) = cage.colors.iter().find(|color| {
+                color.name == name && color.values.len() == count
+                    && color.domain != ba_blend::mesh::MeshDomain::Other
+                    && modifier_domain(color.domain) == domain
+            }) else {
+                return Ok(false);
+            };
+            extra_layers.push(OutAttr {
+                name: name.into(), data_type: DT_COLOR_FLOAT, domain, count,
+                bytes: encode_words(&color.values, schema.header.endian).into(), existing: None,
+            });
+        }
+        if !cage.sharp_edge.is_empty() {
+            extra_layers.push(OutAttr {
+                name: "sharp_edge".into(), data_type: DT_BOOL, domain: DOMAIN_EDGE, count: edges.len(),
+                bytes: encode_bools(&pad(&cage.sharp_edge, edges.len(), false)).into(), existing: None,
+            });
+        }
+        // The general path writes these layers grouped by domain.
+        extra_layers.sort_by_key(|attr| attr.domain);
         let plan = self.build_column_plan(
-            me, schema, inspect, built, Vec::new(), GeometrySharing::MatchingColumns(links), false,
+            me, schema, inspect, built, extra_layers, GeometrySharing::MatchingColumns(links), false,
         )?;
         self.apply_plan(plan)?;
         if empty_weights {
@@ -3689,7 +3719,6 @@ impl NativeEngine {
     }
 
     /// Remove a single selected face directly from the authored polygon columns.
-    /// Meshes with additional layers stay on the BMesh path.
     pub fn mesh_delete_selected_face_flat(&mut self, h: Handle) -> Result<bool> {
         let target = self.mesh_target_write(h)?;
         if let Some((plan, active_face)) = self.mesh_delete_selected_face_plan(target)? {
@@ -3706,7 +3735,7 @@ impl NativeEngine {
         if me.ptr("key") != 0 || me.ptr("dvert") != 0
             || me.list("vertex_group_names").next().is_some()
         {
-            return Ok(false);
+            return self.mesh_delete_layered_face(target);
         }
         let schema = require_modern_mesh(doc, me)?;
         let inspect = inspect_attrs(doc, me, &schema)?;
@@ -3720,7 +3749,7 @@ impl NativeEngine {
                     | ("material_index", DOMAIN_FACE, DT_INT32)
             )
         }) {
-            return Ok(false);
+            return self.mesh_delete_layered_face(target);
         }
         let flags = self.foreach_get_ints(target, "polygons", "select", 1)?;
         let mut selected = flags.iter().enumerate().filter(|&(_, &flag)| flag != 0);
@@ -4083,27 +4112,32 @@ mod tests {
             for flags in &mut state.flags { flags.fill(0); }
             state.select_element(&original, 2, 0, true)?;
             engine.mesh_write_edit_selection(object, &state)?;
-            let checkpoint = engine.checkpoint();
-            for op in [
+            let plain = engine.checkpoint();
+            local::add_test_layers(&mut engine, object)?;
+            let layered = engine.checkpoint();
+            for (op, checkpoint) in [
                 json!({"op":"extrude", "offset":[0,0,0.25]}),
                 json!({"op":"extrude", "offset":[0,0,0], "individual":true}),
                 json!({"op":"inset", "thickness":0.125}),
+                json!({"op":"inset", "thickness":0.125, "use_interpolate":true}),
                 json!({"op":"inset", "thickness":0}),
-            ] {
+            ].into_iter().flat_map(|op| [(op.clone(), &plain), (op, &layered)]) {
+                engine.restore(checkpoint)?;
                 assert_eq!(engine.mesh_edit_face_region_flat(object, |_, face| {
                     assert_eq!(face, 0);
                     Ok(Some(op.clone()))
                 })?, Some(true));
                 let fast = local::column_bytes(&engine, object)?;
                 let fast_state = engine.mesh_edit_selection(object)?;
-                engine.restore(&checkpoint)?;
+                let fast_mesh = engine.bmesh_read(object)?;
+                engine.restore(checkpoint)?;
 
                 let mut cage = engine.mesh_edit_cage(object)?.unwrap();
                 assert!(cage.apply(&op).unwrap());
                 engine.mesh_commit_edit_cage(object, cage)?;
                 assert_eq!(fast, local::column_bytes(&engine, object)?, "{op}");
                 assert_eq!(fast_state, engine.mesh_edit_selection(object)?, "{op}");
-                engine.restore(&checkpoint)?;
+                assert_eq!(fast_mesh, engine.bmesh_read(object)?, "{op}");
             }
         }
         Ok(())
@@ -4126,21 +4160,28 @@ mod tests {
         let mut selection = engine.mesh_edit_selection(object)?;
         selection.select_element(&original, 2, 0, true)?;
         engine.mesh_write_edit_selection(object, &selection)?;
-        let checkpoint = engine.checkpoint();
+        let plain = engine.checkpoint();
+        local::add_test_layers(&mut engine, object)?;
+        let layered = engine.checkpoint();
 
-        assert!(engine.mesh_delete_selected_face_flat(object)?);
-        let geometry = engine.bmesh_read(object)?;
-        let state = engine.mesh_edit_selection(object)?;
-        assert_eq!(state.active_face, Some(0));
-        assert_eq!(geometry.faces.len(), 1);
-        assert!(!geometry.faces[0].smooth);
-        engine.restore(&checkpoint)?;
+        for checkpoint in [&plain, &layered] {
+            engine.restore(checkpoint)?;
+            assert!(engine.mesh_delete_selected_face_flat(object)?);
+            let geometry = engine.bmesh_read(object)?;
+            let columns = local::column_bytes(&engine, object)?;
+            let state = engine.mesh_edit_selection(object)?;
+            assert_eq!(state.active_face, Some(0));
+            assert_eq!(geometry.faces.len(), 1);
+            assert!(!geometry.faces[0].smooth);
+            engine.restore(checkpoint)?;
 
-        let mut cage = engine.mesh_edit_cage(object)?.unwrap();
-        assert!(cage.apply(&json!({"op":"delete", "type":"ONLY_FACE"})).unwrap());
-        engine.mesh_commit_edit_cage(object, cage)?;
-        assert_eq!(engine.bmesh_read(object)?, geometry);
-        assert_eq!(engine.mesh_edit_selection(object)?, state);
+            let mut cage = engine.mesh_edit_cage(object)?.unwrap();
+            assert!(cage.apply(&json!({"op":"delete", "type":"ONLY_FACE"})).unwrap());
+            engine.mesh_commit_edit_cage(object, cage)?;
+            assert_eq!(engine.bmesh_read(object)?, geometry);
+            assert_eq!(local::column_bytes(&engine, object)?, columns);
+            assert_eq!(engine.mesh_edit_selection(object)?, state);
+        }
         Ok(())
     }
 
