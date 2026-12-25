@@ -88,13 +88,20 @@ pub(super) fn lower_local_edits(
     edits: &super::LocalEdits,
 ) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let structural = || cache.lower_object_structure(
+        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.links,
+    );
     let lowered = match edits.kind {
-        super::LocalEditKind::Transform => cache.lower_transform_edits(
+        super::LocalEditKind::Transform => match cache.lower_transform_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
-        ),
+        )? {
+            Some(lowered) => Ok(Some(lowered)),
+            None => structural(),
+        },
         super::LocalEditKind::ObjectName => cache.lower_object_names(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
         ),
+        super::LocalEditKind::ObjectStructure => structural(),
         super::LocalEditKind::FirstModifier | super::LocalEditKind::ApplyModifier => cache.lower_modifier_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
             edits.kind == super::LocalEditKind::ApplyModifier,
@@ -1868,14 +1875,27 @@ mod tests {
         let geometry = before.entity(twin_id).unwrap().geometry;
         let (_, counts) = count_eval(|| {
             let checkpoint = engine.checkpoint();
-            engine.defer_edit_no_flush(|engine| engine.create_modifier(cube, "SUBSURF", "Sub"))?;
+            engine.defer_edit_no_flush(|engine| engine.add_object_modifier(cube, "SUBSURF", Some("Sub")))?;
             engine.validate_command_edits(&checkpoint)
         })?;
         let after = engine.snapshot();
         assert_eq!(after.entity(twin_id).unwrap().geometry, geometry);
         assert_ne!(after.entity(cube_id).unwrap().geometry, geometry);
         assert_eq!(counts.full_lowers, 0);
-        assert_eq!(engine.doc.lower_document(true)?.graph.root(), after.root());
+        let modifier = engine.value(cube)?.list("modifiers").next().unwrap().old();
+        let modifier = engine.handle(Key::data(cube.old(), modifier))?;
+        for level in [2, 3] {
+            let (_, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|engine| engine.set_json(modifier, "levels", level.into()))?;
+                engine.validate_command_edits(&checkpoint)
+            })?;
+            assert_eq!(counts.full_lowers, 0, "subdivision level {level}");
+            let mut full = engine.doc.clone();
+            full.local_edits = None;
+            full.eval_cache = Default::default();
+            assert_eq!(engine.snapshot().root(), full.lower_document(true)?.graph.root());
+        }
         Ok(())
     }
 
@@ -1897,6 +1917,57 @@ mod tests {
         engine.validate_command_edits(&checkpoint)?;
         assert_eq!(observed.map(f32::to_bits), engine.object_world_matrix(cube)?.map(f32::to_bits));
         assert_eq!(observed[12], 7.);
+        Ok(())
+    }
+
+    #[test]
+    fn local_scene_object_structure_matches_full_evaluation() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let mesh = engine.ptr(cube, "data")?.unwrap();
+        let root = engine.ptr(engine.active_scene()?, "collection")?.unwrap();
+        let other = engine.create(Kind::Collection, "Other")?;
+        engine.link_child(root, other)?;
+        engine.flush_deferred_eval()?;
+        let mut child = None;
+        for edit in 0..6 {
+            let (after, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|engine| -> Result<()> {
+                    match edit {
+                        0 => {
+                            let new = engine.create_unlinked_object("Child", Some(mesh))?;
+                            engine.link_object(root, new)?;
+                            engine.set_vec(new, "location", &[3., 0., 0.])?;
+                            child = Some(new);
+                        }
+                        1 => engine.set_ptr(child.unwrap(), "parent", Some(cube))?,
+                        2 => engine.set_vec(cube, "location", &[4., 1., -2.])?,
+                        3 => {
+                            engine.link_object(other, child.unwrap())?;
+                            engine.unlink_object(root, child.unwrap())?;
+                        }
+                        4 => engine.remove(child.unwrap())?,
+                        _ => {
+                            let copy = engine.copy_id(cube)?;
+                            engine.set_json(copy, "name", "Twin".into())?;
+                            engine.link_object(root, copy)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                engine.validate_command_edits(&checkpoint)?;
+                Ok(engine.snapshot())
+            })?;
+            assert_eq!(counts.full_lowers, 0, "structure edit {edit}");
+            let mut full = engine.doc.clone();
+            full.local_edits = None;
+            full.eval_cache = Default::default();
+            assert_eq!(after.root(), full.lower_document(true)?.graph.root(), "structure edit {edit}");
+        }
         Ok(())
     }
 

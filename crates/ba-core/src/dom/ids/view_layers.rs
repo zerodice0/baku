@@ -74,7 +74,7 @@ fn add_base(
     e.int(base, "flag", flags)?;
     e.int(base, "flag_from_collection", BASE_FLAG_FROM_COLLECTION)?;
     e.push(view_layer, "object_bases", base)?;
-    e.note_view_base_added(view_layer, base.old(), object);
+    e.note_view_base_added(view_layer, base.old(), object, flags & BASE_SELECTED != 0);
     Ok(())
 }
 

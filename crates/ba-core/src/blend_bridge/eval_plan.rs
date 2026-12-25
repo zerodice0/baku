@@ -73,6 +73,16 @@ pub(super) struct DynStagedAttrEntry {
     pub attrs: Vec<CachedStagedAttr>,
 }
 
+#[derive(Clone)]
+pub(super) struct PlainObjects {
+    pub collections: HashSet<u64>,
+    pub links: HashMap<u64, usize>,
+    pub parents: HashMap<u64, u64>,
+    pub children: HashMap<u64, HashSet<u64>>,
+    pub camera_targets: HashSet<u64>,
+    pub render_order: Option<Id>,
+}
+
 /// Classified dependency graph for one authored revision of a `.blend` document.
 #[derive(Clone)]
 pub(super) struct DependencyPlan {
@@ -85,6 +95,8 @@ pub(super) struct DependencyPlan {
     /// Authored transforms that affect only their own entity in a scene with
     /// no disk-backed evaluation inputs. Empty when that proof is unavailable.
     pub isolated_transforms: HashSet<u64>,
+    pub plain_objects: Option<PlainObjects>,
+    pub geometry_users: HashMap<Id, usize>,
     /// Object geometry consumed by another object, including collection operands.
     pub geometry_targets: HashSet<u64>,
     pub has_object_slot_overrides: bool,
@@ -1127,7 +1139,7 @@ impl DependencyPlan {
             && !active_cam_has_constraints;
 
         let path_dependent = super::path_dependent(blend);
-        let isolated_transforms = if can_incremental
+        let static_object_transforms = can_incremental
             && adt_owners.is_empty()
             && !path_dependent
             && objects.iter().all(|o| {
@@ -1150,12 +1162,13 @@ impl DependencyPlan {
                         _ => false,
                     })
                 }))
-            })
-        {
-            let mut blocked: HashSet<_> = objects.iter().filter_map(|o| o.parent).collect();
-            blocked.extend(blend.cameras().filter_map(|cam| {
-                blend.get(cam.old).map(|raw| raw.ptr("dof.focus_object"))
-            }));
+            });
+        let camera_targets = || blend.cameras().filter_map(|cam| {
+            blend.get(cam.old).map(|raw| raw.ptr("dof.focus_object")).filter(|&old| old != 0)
+        }).collect::<HashSet<_>>();
+        let isolated_transforms = if static_object_transforms {
+            let mut blocked = camera_targets();
+            blocked.extend(objects.iter().filter_map(|o| o.parent));
             objects.iter().filter_map(|o| {
                 (matches!(o.ty, ObjectType::Mesh | ObjectType::Empty) && !blocked.contains(&o.old))
                     .then_some(o.old)
@@ -1176,10 +1189,42 @@ impl DependencyPlan {
         geometry_targets.extend(parent_info.values().filter_map(|&(parent, ty)| {
             matches!(ty, 5 | 6).then_some(parent)
         }));
+        let plain_objects = if static_object_transforms
+            && isolated_materials
+            && !objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object))
+            && scene.materials.values().all(super::isolated_surface)
+        {
+            source.and_then(|source| {
+                let mut links = HashMap::new();
+                let collections = super::visit_scene_collections(source, |old| {
+                    *links.entry(old).or_default() += 1;
+                })?;
+                let mut children = HashMap::<u64, HashSet<u64>>::new();
+                let mut parents = HashMap::new();
+                for o in objects {
+                    if let Some(parent) = o.parent {
+                        children.entry(parent).or_default().insert(o.old);
+                        parents.insert(o.old, parent);
+                    }
+                }
+                let render_order = scene.assets.0.iter().find_map(|(&id, bytes)| {
+                    bytes.starts_with(b"BAORD001").then_some(id)
+                });
+                Some(PlainObjects { collections, links, parents, children, camera_targets: camera_targets(), render_order })
+            })
+        } else {
+            None
+        };
+        let mut geometry_users = HashMap::new();
+        for entity in scene.entities.values().filter(|e| e.geometry != [0; 16]) {
+            *geometry_users.entry(entity.geometry).or_default() += 1;
+        }
         Self {
             can_incremental,
             path_dependent,
             isolated_transforms,
+            plain_objects,
+            geometry_users,
             geometry_targets,
             has_object_slot_overrides: objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object)),
             isolated_materials,

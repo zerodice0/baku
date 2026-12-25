@@ -43,7 +43,7 @@ impl<'a> Validated<'a> {
         if large.iter().any(|job| !job.2) {
             return Err(Error::Digest);
         }
-        let live = check(root, &blocks, None, None, None)?;
+        let (live, _) = check(root, &blocks, None, None, None, false)?;
         require(live.len() == blocks.len(), "orphan slab")?;
         Ok(Self {
             revision,
@@ -65,9 +65,16 @@ impl<'a> Validated<'a> {
 pub(crate) fn reachable<'a>(
     root: H,
     slabs: impl Iterator<Item = &'a Slab>,
-) -> Result<HashSet<H>, Error> {
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     let blocks = slab_blocks(slabs);
-    check(root, &blocks, None, None, None)
+    check(root, &blocks, None, None, None, true)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EntityEdges {
+    pub names: im::HashMap<H, u32>,
+    pub fixed_names: im::HashSet<H>,
+    pub fixed_entities: im::HashSet<Id>,
 }
 
 #[derive(Default)]
@@ -83,7 +90,7 @@ pub(crate) fn reachable_incremental<'a>(
     trusted_slabs: &im::OrdMap<H, std::sync::Arc<crate::Slab>>,
     trusted_meshes: &HashSet<H>,
     trusted_topo: &TrustedMeshTopo,
-) -> Result<HashSet<H>, Error> {
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     let blocks = slab_blocks(slabs);
     check(
         root,
@@ -91,6 +98,7 @@ pub(crate) fn reachable_incremental<'a>(
         Some(trusted_slabs),
         Some(trusted_meshes),
         Some(trusted_topo),
+        true,
     )
 }
 
@@ -117,6 +125,7 @@ struct Walk<'b, 'a> {
     materials: Directory,
     assets: HashSet<H>,
     meshes: HashMap<Id, usize>,
+    entity_edges: Option<EntityEdges>,
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -173,6 +182,13 @@ impl<'a> Walk<'_, 'a> {
         directory(b)
     }
     fn name(&mut self, h: H) -> Result<(), Error> {
+        if let Some(edges) = &mut self.entity_edges {
+            edges.fixed_names.insert(h);
+        }
+        self.single_string(h)
+    }
+
+    fn single_string(&mut self, h: H) -> Result<(), Error> {
         let mut b = self.block(h, 14)?;
         require(u32::read(&mut b)? == 1, "single string")
     }
@@ -180,7 +196,11 @@ impl<'a> Walk<'_, 'a> {
         let b = self.block(h, 6)?;
         let mut c = b;
         H::read(&mut c)?;
-        let strings = self.block(H::read(&mut c)?, 14)?;
+        let table = H::read(&mut c)?;
+        if let Some(edges) = &mut self.entity_edges {
+            edges.fixed_names.insert(table);
+        }
+        let strings = self.block(table, 14)?;
         for resource in shader::validate(b, strings)? {
             match resource {
                 shader::Resource::Image(h) => {
@@ -364,7 +384,13 @@ impl<'a> Walk<'_, 'a> {
                     require(e.override_slots == NULL, "override without geometry")?;
                 }
                 if e.name != NULL {
-                    self.name(e.name)?;
+                    self.single_string(e.name)?;
+                    if let Some(edges) = &mut self.entity_edges {
+                        *edges.names.entry(e.name).or_insert(0) += 1;
+                    }
+                }
+                if e.parent != [0; 16] && let Some(edges) = &mut self.entity_edges {
+                    edges.fixed_entities.insert(e.parent);
                 }
                 self.motion(e.motion, None)?;
                 self.attrs(e.attrs, None)?;
@@ -402,6 +428,9 @@ impl<'a> Walk<'_, 'a> {
         let cameras = self.directory(root.cameras)?;
         for &h in cameras.values() {
             let c = Camera::decode(self.block(h, 7)?)?;
+            if let Some(edges) = &mut self.entity_edges {
+                edges.fixed_entities.insert(c.entity);
+            }
             require(
                 parents.contains_key(&c.entity)
                     && (1..=2).contains(&c.projection)
@@ -422,6 +451,9 @@ impl<'a> Walk<'_, 'a> {
         }
         for &h in self.directory(root.lights)?.values() {
             let l = Light::decode(self.block(h, 8)?)?;
+            if let Some(edges) = &mut self.entity_edges {
+                edges.fixed_entities.insert(l.entity);
+            }
             require(
                 parents.contains_key(&l.entity)
                     && (1..=4).contains(&l.kind)
@@ -454,6 +486,9 @@ impl<'a> Walk<'_, 'a> {
             require(self.assets.contains(&w.environment), "environment")?;
         }
         let s = RenderSettings::decode(self.block(root.render, 10)?)?;
+        if s.camera != [0; 16] && let Some(edges) = &mut self.entity_edges {
+            edges.fixed_entities.insert(s.camera);
+        }
         let [x, y, right, top] = s.border;
         require(
             s.width
@@ -548,7 +583,8 @@ fn check(
     trusted_slabs: Option<&im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
     trusted_meshes: Option<&HashSet<H>>,
     trusted_topo: Option<&TrustedMeshTopo>,
-) -> Result<HashSet<H>, Error> {
+    index_entities: bool,
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     if blocks.len() > wire::MAX_ENTRIES {
         return Err(Error::Size);
     }
@@ -569,6 +605,7 @@ fn check(
         materials: Directory::new(),
         assets: HashSet::new(),
         meshes: HashMap::new(),
+        entity_edges: index_entities.then(EntityEdges::default),
     };
     let root = Root::decode(v.block(root, 1)?)?;
     require(
@@ -594,5 +631,5 @@ fn check(
     }
     let parents = v.entities(root.pages)?;
     v.settings(&root, &parents)?;
-    Ok(v.live)
+    Ok((v.live, v.entity_edges))
 }
