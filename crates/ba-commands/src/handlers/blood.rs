@@ -9,6 +9,10 @@
 //! 4. Any non-`BA_OK` status, Blood runtime trap (`blood_cdylib_last_trap() != 0`), or panic
 //!    atomically restores both the engine overlay and `ctx.engine` and surfaces `ba_last_error()`.
 
+use crate::native_assets_ops::{NativeContext as AssetContext, files::DirectFiles};
+use crate::native_physics_bake_ops::{
+    DirectHost, GpuHooks, Host as BakeHost, NativeContext as BakeContext, cycles_bake,
+};
 use crate::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::{
     SceneStore,
@@ -16,7 +20,7 @@ use ba_core::{
     dom::NativeEngine,
 };
 use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::SpecRegistry;
 use serde_json::{Map, Value, json};
 use std::{
@@ -37,6 +41,20 @@ pub struct BloodSceneState {
 pub struct BloodRenderer {
     store: SceneStore,
     live: Option<LiveRenderer>,
+}
+
+struct BloodBakeHost {
+    gpu: bool,
+}
+
+impl BakeHost for BloodBakeHost {
+    fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
+        DirectHost::default().resolve(path, write)
+    }
+
+    fn gpu_enabled(&self) -> bool {
+        self.gpu
+    }
 }
 
 impl Default for BloodRenderer {
@@ -253,6 +271,7 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
             "plugin"
                 | "cwd"
                 | "inputs"
+                | "args"
                 | "denoise"
                 | "post_render"
                 | "background"
@@ -277,6 +296,8 @@ fn status_name(code: i32) -> &'static str {
         4 => "BA_IO",
         5 => "BA_ENGINE",
         6 => "BA_PANIC",
+        // From hotload_shim.c: the program was compiled by a `ba` of another build.
+        100 => "BA_HOTLOAD_OTHER_BUILD",
         _ => "BA_ERROR",
     }
 }
@@ -551,6 +572,8 @@ pub fn handle_with_runtime(
         .overlay
         .checkpoint();
 
+    let gpu_enabled = !matches!(ctx.config.gpu, GpuMode::Off)
+        && super::gpu::state(ctx.engine.gpu_enabled(), true)["enabled"] == true;
     let state = &mut *ctx.state;
     let overlay = &mut state
         .blood_scene
@@ -564,6 +587,8 @@ pub fn handle_with_runtime(
         .and_then(|v| v.get("frame"))
         .and_then(Value::as_u64)
         .map(|f| f as u32);
+    let mut in_script_worker_render_ms = 0.0f64;
+    let mut in_script_render_wall_ms = 0.0f64;
     let t_exec = Instant::now();
     let mut sync_started = None;
     let mut script_failed = false;
@@ -573,6 +598,12 @@ pub fn handle_with_runtime(
         let start_frame = engine.frame();
         if !had_state && !user_populated {
             strip_factory_cube(engine);
+            engine.rna_set_str("scene.render.engine", "CYCLES").map_err(|err| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("failed to set Blood's default render engine: {err}"),
+                )
+            })?;
         }
         let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
                         w: u32,
@@ -581,7 +612,10 @@ pub fn handle_with_runtime(
                         dev: &str,
                         frame_denoise: bool|
          -> anyhow::Result<ba_ffi::RenderedFrame> {
+            let t_hook = Instant::now();
             let frame = renderer.render_live_frame(snap, w, h, spp, dev, frame_denoise)?;
+            in_script_worker_render_ms += frame.elapsed_ms;
+            in_script_render_wall_ms += t_hook.elapsed().as_secs_f64() * 1000.0;
             Ok(ba_ffi::RenderedFrame {
                 width: frame.width,
                 height: frame.height,
@@ -591,56 +625,116 @@ pub fn handle_with_runtime(
             })
         };
         let (attempt, ffi_edited) = engine.defer_edit_no_flush(|eng| {
+            let mut bake_hook =
+                move |engine: &mut NativeEngine, params: &Value| -> anyhow::Result<Value> {
+                    let mut host = BloodBakeHost { gpu: gpu_enabled };
+                    let mut hooks = GpuHooks::default();
+                    let mut context = BakeContext {
+                        engine: &mut *engine,
+                        host: &mut host,
+                        hooks: &mut hooks,
+                    };
+                    cycles_bake::handle(&mut context, params)
+                        .map_err(|error| anyhow::Error::msg(error.message))
+                };
+            let mut export_hook =
+                |engine: &mut NativeEngine, params: &Value| -> anyhow::Result<Value> {
+                    let mut files = DirectFiles;
+                    let mut context = AssetContext {
+                        engine: &mut *engine,
+                        files: &mut files,
+                    };
+                    crate::native_assets_ops::export::asset_export(&mut context, params)
+                        .map_err(|error| anyhow::Error::msg(error.message))
+                };
             Ok(ba_ffi::with_host_context_full(
                 cwd.clone(),
                 Some(&mut hook),
                 || {
-                    ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
-                        // Optional `--in` asset imports execute inside the checkpointed transaction.
-                        if let Some(inputs) = params.get("inputs").and_then(Value::as_array) {
-                            for item in inputs {
-                                let Some(inp) = item.as_str() else {
-                                    continue;
-                                };
-                                let lower = inp.to_ascii_lowercase();
-                                let kind = if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-                                    1u32
-                                } else {
-                                    0u32
-                                };
-                                let Ok(c_inp) = CString::new(inp) else {
-                                    return Err(CommandError::new(
-                                        ErrorCode::ValidationError,
-                                        "input path contains NUL",
-                                    ));
-                                };
-                                let mut asset_id = 0u32;
-                                let st = unsafe {
-                                    ba_ffi::ba_scene_import(
-                                        scene_handle,
-                                        c_inp.as_ptr(),
-                                        kind,
-                                        &mut asset_id,
-                                    )
-                                };
-                                if st != BaStatus::Ok {
-                                    let msg = ba_ffi::last_error_string();
-                                    return Err(CommandError::new(
-                                        ErrorCode::ValidationError,
-                                        format!("failed to import '{inp}': {msg}"),
-                                    ));
+                    ba_ffi::with_host_pipeline_ops(
+                        Some(&mut bake_hook as &mut ba_ffi::HostBakeFn),
+                        Some(&mut export_hook as &mut ba_ffi::HostExportFn),
+                        || {
+                            ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
+                                // Optional `--in` asset imports execute inside the checkpointed transaction.
+                                if let Some(inputs) = params.get("inputs").and_then(Value::as_array)
+                                {
+                                    for item in inputs {
+                                        let Some(inp) = item.as_str() else {
+                                            continue;
+                                        };
+                                        let lower = inp.to_ascii_lowercase();
+                                        let kind = if lower.ends_with(".glb")
+                                            || lower.ends_with(".gltf")
+                                        {
+                                            1u32
+                                        } else {
+                                            0u32
+                                        };
+                                        let Ok(c_inp) = CString::new(inp) else {
+                                            return Err(CommandError::new(
+                                                ErrorCode::ValidationError,
+                                                "input path contains NUL",
+                                            ));
+                                        };
+                                        let mut asset_id = 0u32;
+                                        let st = unsafe {
+                                            ba_ffi::ba_scene_import(
+                                                scene_handle,
+                                                c_inp.as_ptr(),
+                                                kind,
+                                                &mut asset_id,
+                                            )
+                                        };
+                                        if st != BaStatus::Ok {
+                                            let msg = ba_ffi::last_error_string();
+                                            return Err(CommandError::new(
+                                                ErrorCode::ValidationError,
+                                                format!("failed to import '{inp}': {msg}"),
+                                            ));
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        dlopen_and_invoke(&plugin_path, scene_handle)
-                    })
+                                let mut script_args: Vec<(String, String)> = Vec::new();
+                                if let Some(raw_args) = params.get("args") {
+                                    if let Some(arr) = raw_args.as_array() {
+                                        for item in arr {
+                                            if let Some(pair) = item.as_array()
+                                                && pair.len() == 2
+                                                && let (Some(k), Some(v)) =
+                                                    (pair[0].as_str(), pair[1].as_str())
+                                            {
+                                                script_args.push((k.to_owned(), v.to_owned()));
+                                            } else if let Some(s) = item.as_str()
+                                                && let Some((k, v)) = s.split_once('=')
+                                            {
+                                                script_args.push((k.to_owned(), v.to_owned()));
+                                            }
+                                        }
+                                    } else if let Some(map) = raw_args.as_object() {
+                                        for (k, v) in map {
+                                            let val = match v {
+                                                Value::String(s) => s.clone(),
+                                                other => other.to_string(),
+                                            };
+                                            script_args.push((k.clone(), val));
+                                        }
+                                    }
+                                }
+                                ba_ffi::with_host_args(script_args, || {
+                                    dlopen_and_invoke(&plugin_path, scene_handle)
+                                })
+                            })
+                        },
+                    )
                 },
             ))
         }).map_err(|err| CommandError::new(
             ErrorCode::InternalError,
             format!("failed to stage Blood edits on NativeEngine: {err}"),
         ))?;
-        let dlopen_exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        let dlopen_exec_ms =
+            (t_exec.elapsed().as_secs_f64() * 1000.0 - in_script_render_wall_ms).max(0.0);
         let outcome = attempt?;
         if outcome.panicked || outcome.trapped != 0 || outcome.status != BaStatus::Ok as i32 {
             script_failed = true;
@@ -669,9 +763,9 @@ pub fn handle_with_runtime(
             })));
         }
 
-        // Materialize before evaluation commits so a failed overlay cannot publish staged edits.
+        // Materialize and persist simulation data before the transaction commits.
         let materialize_frame = post_frame.unwrap_or_else(|| engine.frame().max(0) as u32);
-        let materialized = if overlay.has_liquids() || overlay.has_materialized_objects() {
+        let mut materialized = if overlay.has_liquids() || overlay.has_materialized_objects() {
             engine.defer_edit_no_flush(|engine| {
                 ba_ffi::engine_materialize_overlay(engine, overlay, materialize_frame)
                     .map_err(ba_core::dom::ShimError::invalid)
@@ -682,6 +776,15 @@ pub fn handle_with_runtime(
         } else {
             false
         };
+        if overlay.has_snow() || overlay.has_liquids() {
+            materialized |= engine.defer_edit_no_flush(|engine| {
+                ba_ffi::engine_persist_sim_sources(engine, overlay)
+                    .map_err(ba_core::dom::ShimError::invalid)
+            }).map_err(|err| CommandError::new(
+                ErrorCode::InternalError,
+                format!("failed to persist Blood simulation sources: {err}"),
+            ))?;
+        }
         let edited = materialized
             || ffi_edited
             || engine.doc_generation() != start_doc_gen
@@ -734,13 +837,11 @@ pub fn handle_with_runtime(
 
     // Optional post-render steps (`--views`, `--render`, `--frames`) on the warm LiveRenderer!
     let mut artifacts = Map::new();
-    let mut worker_render_ms = 0.0f64;
-    let t_render = Instant::now();
+    let mut worker_render_ms = in_script_worker_render_ms;
+    let mut post_render_ms = 0.0f64;
     if let Some(post) = params.get("post_render").and_then(Value::as_object) {
-        let req_device = post
-            .get("device")
-            .and_then(Value::as_str)
-            .unwrap_or("CPU");
+        let t_render = Instant::now();
+        let req_device = post.get("device").and_then(Value::as_str).unwrap_or("CPU");
         let resolved_device = ba_ffi::normalize_render_device(req_device)
             .map_err(|m| CommandError::new(ErrorCode::ValidationError, m))?;
         let default_frame = ctx.engine.frame().max(0) as u32;
@@ -918,8 +1019,9 @@ pub fn handle_with_runtime(
                     let height = seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
                     let samples = seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
                     let mut files = Vec::with_capacity(count as usize);
-                    for f in 0..count {
-                        let fp = out_dir.join(format!("frame_{:04}.png", f + 1));
+                    // A file is named after the scene frame it shows.
+                    for f in 1..=count {
+                        let fp = out_dir.join(format!("frame_{f:04}.png"));
                         ba_ffi::engine_render_still(
                             engine,
                             overlay,
@@ -945,9 +1047,22 @@ pub fn handle_with_runtime(
                 Ok(())
             },
         )?;
-        worker_render_ms = worker_ms_acc;
+        worker_render_ms += worker_ms_acc;
+        post_render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+        if let Some(bs) = ctx.state.blood_scene.as_mut()
+            && (bs.overlay.has_snow() || bs.overlay.has_liquids())
+        {
+            let _ = ba_ffi::engine_persist_sim_sources(ctx.engine, &mut bs.overlay).map_err(
+                |err| {
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("failed to flush Blood simulation caches after render: {err}"),
+                    )
+                },
+            )?;
+        }
     }
-    let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+    let render_ms = in_script_render_wall_ms + post_render_ms;
     let qa = if include_qa {
         ba_ffi::engine_qa_summary_with_overlay(
             ctx.engine,

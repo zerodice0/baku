@@ -3818,6 +3818,8 @@ impl NativeEngine {
                 ("default_color_attribute", next_color.as_deref()),
                 ("active_uv_map_attribute", next_uv.as_deref()),
                 ("default_uv_map_attribute", next_uv.as_deref()),
+                ("stencil_uv_map_attribute", next_uv.as_deref()),
+                ("clone_uv_map_attribute", next_uv.as_deref()),
             ] {
                 let current = {
                     let mesh = e.value(mesh_key)?;

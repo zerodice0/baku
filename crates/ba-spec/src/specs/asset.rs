@@ -421,7 +421,29 @@ Like asset.export this may be submitted as a background job: background: true re
                     },
                     "export_animations": {
                         "type": "boolean",
-                        "description": "Include animation. Native GLB, GLTF and FBX default to the current pose; a frame range turns animation on. Rejected for STL."
+                        "description": "Include animation. Defaults to on for GLB, glTF and FBX when the document contains actions. Frame bounds also enable animation; STL does not support it."
+                    },
+                    "export_animation_mode": {
+                        "type": "string",
+                        "enum": ["ACTIONS", "NLA_TRACKS", "ACTIVE_ACTIONS", "SCENE"],
+                        "default": "ACTIONS",
+                        "description": "glTF animation export mode. Defaults to Blender 5.3's ACTIONS unless frame_start or frame_end is supplied without a mode, which selects SCENE. ACTIONS exports compatible actions; ACTIVE_ACTIONS exports only bound actions; NLA_TRACKS exports unmuted NLA tracks; SCENE samples the evaluated scene over the frame range into one animation."
+                    },
+                    "export_vertex_color": {
+                        "type": "string",
+                        "enum": ["MATERIAL", "ACTIVE", "NAME", "NONE", "ALL"],
+                        "default": "MATERIAL",
+                        "description": "glTF vertex color export: MATERIAL selects the attribute materials use, ACTIVE the active/default attribute, NAME the attribute named by export_vertex_color_name, and NONE disables colors. ALL is a Baku extension that exports all color attributes with the active/default attribute first."
+                    },
+                    "export_all_vertex_colors": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "glTF only: export all color attributes ordered COLOR_0, COLOR_1, ... instead of only the selected one."
+                    },
+                    "export_vertex_color_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "glTF only: color attribute to export as COLOR_0 when export_vertex_color is NAME."
                     },
                     "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
                     "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},

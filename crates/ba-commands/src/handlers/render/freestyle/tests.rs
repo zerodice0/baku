@@ -16,6 +16,7 @@ fn parity_freestyle_separate_pass_feeds_workbench_compositor() {
             [320, 240],
             Duration::from_secs(5),
             export,
+            None,
             |engine| {
                 engine
                     .render_preview_output(Settings {

@@ -89,6 +89,12 @@ pub fn Scene.open_native(path: str) -> Scene needs { Baku } fails { BaError } {
 pub fn Scene.close(s: Scene) needs { Baku } fails { BaError } {
     scene_free(s.handle)?
 }
+/// Set the scene's render engine ("CYCLES", "BLENDER_EEVEE", or "BLENDER_WORKBENCH").
+pub fn Scene.render_engine(s: Scene, engine: str) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_set_render_engine(s.handle, cstr(engine)?))?
+    }
+}
 
 priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { BaError } {
     try { std.ffi.CStr.from_str(s)? } catch {
@@ -193,6 +199,26 @@ pub fn Scene.fps_ex(s: Scene, fps: u32, fps_base: f32) needs { Baku } fails { Ba
 pub fn Scene.save_blend_current(s: Scene, path: str) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { scene_save_blend(s.handle, cstr(path)?)? }
 }
+/// Options for `Scene.save_blend_ex`.
+@derive(Copy) pub struct SaveBlendOptions {
+    pub relative_remap: bool = true
+    pub autopack: bool = false
+    pub compress: bool = false
+    pub copy: bool = false
+}
+/// Save the scene as a `.blend` with explicit remap, pack, compression and copy options.
+pub fn Scene.save_blend_ex(s: Scene, path: str, opts: SaveBlendOptions) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_save_blend_ex(
+            s.handle,
+            cstr(path)?,
+            if opts.relative_remap { 1u32 } else { 0u32 },
+            if opts.autopack { 1u32 } else { 0u32 },
+            if opts.compress { 1u32 } else { 0u32 },
+            if opts.copy { 1u32 } else { 0u32 }
+        ))?
+    }
+}
 pub fn Scene.object(s: Scene, name: str) -> Obj needs { Baku } fails { BaError } {
     let id = 0u32
     provide { std.mem.Arena } { expect_ok(Baku.scene_find_object(s.handle, cstr(name)?, mut id))? }
@@ -204,6 +230,10 @@ pub fn Scene.find_object(s: Scene, name: str) -> Option<Obj> needs { Baku } fail
     if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
     expect_ok(st)?
     Option.Some { value: Obj { scene: s, id } }
+}
+/// Every object in the scene.
+pub fn Scene.scene_objects(s: Scene) -> Vec<Obj> needs { Baku } fails { BaError } {
+    s.objects("*")?
 }
 pub fn Scene.objects(s: Scene, pattern: str) -> Vec<Obj> needs { Baku } fails { BaError } {
     let ids = provide { std.mem.Arena } {
@@ -721,9 +751,26 @@ pub fn LightHandle.spread(l: LightHandle, radians: f32) -> LightHandle needs { B
     expect_ok(Baku.light_set_spread(l.scene.handle, l.id, radians))?
     l
 }
+/// Ray-visibility bit flags for lights and objects (mirrors `BA_RAY_*` in `baku.h`).
+pub const RAY_CAMERA: u32 = 1u32
+pub const RAY_DIFFUSE: u32 = 2u32
+pub const RAY_GLOSSY: u32 = 4u32
+pub const RAY_TRANSMISSION: u32 = 8u32
+pub const RAY_VOLUME: u32 = 16u32
+pub const RAY_SHADOW: u32 = 32u32
+pub const RAY_ALL: u32 = 63u32
+
 pub fn LightHandle.ray_visibility(l: LightHandle, mask: u32) -> LightHandle needs { Baku } fails { BaError } {
     expect_ok(Baku.light_set_visibility(l.scene.handle, l.id, mask))?
     l
+}
+/// Hide a light from primary camera rays while keeping its illumination, reflections and shadows.
+pub fn LightHandle.hide_from_camera(l: LightHandle) -> LightHandle needs { Baku } fails { BaError } {
+    l.ray_visibility(RAY_ALL - RAY_CAMERA)?
+}
+/// Make a light visible to all Cycles ray types (including primary camera rays).
+pub fn LightHandle.show_in_camera(l: LightHandle) -> LightHandle needs { Baku } fails { BaError } {
+    l.ray_visibility(RAY_ALL)?
 }
 pub fn LightHandle.interp(l: LightHandle, mode: Interp) -> LightHandle needs { Baku } fails { BaError } {
     expect_ok(Baku.anim_set_interpolation(l.scene.handle, l.id, 5u32, interp_code(mode)))?
@@ -820,13 +867,15 @@ pub struct Film {
     pub samples: u32 = 32
     pub device: str = "CPU"
     pub shutter: f32 = 0.0
+    pub denoise: bool = false
 }
 pub struct ContactSheet { pub frames: Vec<u32>, pub columns: u32 = 3 }
 
 priv fn capture(s: Scene, f: Film, path: str, frames: [u32], columns: u32) needs { Baku } fails { BaError } {
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns, shutter: f.shutter }]
+    let denoise = if f.denoise { 1u32 } else { 0u32 }
     provide { std.mem.Arena } {
-        expect_ok(Baku.render(s.handle, cfg, cstr(f.device)?, frames, cstr(path)?))?
+        expect_ok(Baku.render_ex(s.handle, cfg, cstr(f.device)?, frames, denoise, cstr(path)?))?
     }
 }
 pub fn Scene.render(s: Scene, f: Film, path: str, frame: u32) needs { Baku } fails { BaError } {
@@ -999,7 +1048,7 @@ pub fn Scene.render_sequence(s: Scene, f: Film, out_dir: str, opts: SequenceOpti
         step: opts.step,
         format: opts.format,
         overwrite: if opts.overwrite { 1u32 } else { 0u32 },
-        denoise: if opts.denoise { 1u32 } else { 0u32 },
+        denoise: if opts.denoise || f.denoise { 1u32 } else { 0u32 },
         log_progress: if opts.log_progress { 1u32 } else { 0u32 },
     }]
     provide { std.mem.Arena } {
@@ -1073,7 +1122,7 @@ pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOpt
         step: opts.step,
         format: opts.format,
         overwrite: if opts.overwrite { 1u32 } else { 0u32 },
-        denoise: if opts.denoise { 1u32 } else { 0u32 },
+        denoise: if opts.denoise || f.denoise { 1u32 } else { 0u32 },
         log_progress: if opts.log_progress { 1u32 } else { 0u32 },
     }]
     let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
@@ -1113,7 +1162,7 @@ pub fn Scene.beats(s: Scene, f: Film, out_dir: str, marks: [BeatMark], opts: Bea
         let bopts: [BaBeatsOptions; 1] = [BaBeatsOptions {
             layout: opts.layout,
             columns: opts.columns,
-            denoise: if opts.denoise { 1u32 } else { 0u32 },
+            denoise: if opts.denoise || f.denoise { 1u32 } else { 0u32 },
             log_progress: if opts.log_progress { 1u32 } else { 0u32 },
             title: raw_title,
         }]

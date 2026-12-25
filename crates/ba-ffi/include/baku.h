@@ -161,7 +161,8 @@ enum { BA_RAY_CAMERA=1, BA_RAY_DIFFUSE=2, BA_RAY_GLOSSY=4, BA_RAY_TRANSMISSION=8
        BA_RAY_VOLUME=16, BA_RAY_SHADOW=32, BA_RAY_ALL=63 };
 BaStatus ba_object_set_visibility(BaScene, uint32_t mesh, uint32_t rays, uint32_t holdout,
                                   uint32_t shadow_catcher);
-/* offsets[strands+1] starts at 0 and ends at count, at least two keys per strand. */
+/* Hair curves. offsets[strands+1] starts at 0 and ends at count, at least two keys
+ * per strand; radius tapers along the strand. */
 BaStatus ba_scene_curves(BaScene, const char *name, uint32_t mat, const float *xyz,
                           const float *radius, size_t count, const uint32_t *offsets,
                           size_t strands, uint32_t *mesh);
@@ -345,6 +346,10 @@ typedef struct {
  * Device and worker discovery as for ba_render_bsg1 with NULL worker. */
 BaStatus ba_scene_render(BaScene scene, const BaFilm *film, const char *device,
                          const uint32_t *frames, size_t count, const char *png);
+/* Same as ba_scene_render, with optional OpenImageDenoise (denoise: 0 or 1). */
+BaStatus ba_scene_render_ex(BaScene scene, const BaFilm *film, const char *device,
+                            const uint32_t *frames, size_t count, uint32_t denoise,
+                            const char *png);
 
 /* Single frame, columns=0. Bake ignores shutter. filter is optional CSV of
  * DIRECT,INDIRECT,COLOR. Output .png or .exr. Named AOV CSV needs EXR;
@@ -1399,9 +1404,193 @@ BaStatus ba_scene_snow_stats(BaScene scene, uint32_t index, BaSnowStats *stats);
 /* Impulse and angular impulse on a solid over the last solved frame. Needs measure_contact. */
 BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
 BaStatus ba_snow_material(const char *name, BaSnowMaterial *out);
+/* Two-way GPU snow <-> liquid coupling. Auto-enabled when overlapping snow and liquid coexist;
+ * pass null to restore smart defaults or set enabled = 0 to disable with zero overhead. */
+typedef struct {
+  uint32_t enabled;
+  float momentum_transfer, wet_rate, melt_rate, porosity_drag;
+  float stain_absorption, stain_wicking, stain_color[3], solid_threshold;
+  float liquid_temp_c, snow_temp_c, thermal_conductance;
+} BaSnowLiquidCoupling;
+BaStatus ba_scene_couple_snow_liquid(BaScene scene, const BaSnowLiquidCoupling *cfg);
+
+/* Bake a map for target_id using Cycles, optionally from source_ids in selected-to-active mode.
+ * opts_json is a UTF-8 JSON object (nullable or empty for defaults); it selects pass type,
+ * resolution, samples, margin, normal swizzle, cage, device, format, output path or image_name,
+ * frame and UV layer. A relative path resolves against the host base directory. */
+BaStatus ba_scene_bake_ex(BaScene scene, uint32_t target_id, const uint32_t *source_ids,
+                          size_t source_count, const char *opts_json);
+/* Write the mesh's UV layer names as a NUL-separated list into out. out_len receives bytes. */
+BaStatus ba_mesh_uv_layers(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+/* Add a named UV layer to the mesh. Duplicate names are rejected. */
+BaStatus ba_mesh_uv_add(BaScene scene, uint32_t id, const char *name);
+/* Remove the named UV layer; the active/base layer is kept. */
+BaStatus ba_mesh_uv_remove(BaScene scene, uint32_t id, const char *name);
+/* Make the named UV layer active; set_render also makes it the render layer. */
+BaStatus ba_mesh_uv_set_active(BaScene scene, uint32_t id, const char *name, uint32_t set_render);
+/* Smart-project the named UV layer using angle_deg and island_margin. */
+BaStatus ba_mesh_uv_smart_project(BaScene scene, uint32_t id, const char *name, float angle_deg,
+                                  float island_margin);
+/* Pack the named UV layer into the unit square for lightmapping with margin in UV space. */
+BaStatus ba_mesh_uv_lightmap_pack(BaScene scene, uint32_t id, const char *name, float margin);
+/* Write mesh attribute names as a NUL-separated list into out. out_len receives bytes. */
+BaStatus ba_mesh_attr_names(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+/* Add a mesh attribute: domain 0 point, 1 corner, 2 face, 3 edge; kind 0 float, 1 int,
+ * 2 bool, 3 float2, 4 float vector, 5 float color, 6 byte color. */
+BaStatus ba_mesh_attr_add(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+                          uint32_t kind);
+/* Remove the named mesh attribute. */
+BaStatus ba_mesh_attr_remove(BaScene scene, uint32_t id, const char *name);
+/* Write count RGBA colors to the named color attribute on the given domain. */
+BaStatus ba_mesh_attr_set_colors(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+                                 const float *rgba, size_t count);
+/* Read color attribute values into out_rgba (cap_floats floats); out_floats receives the
+ * required float count, returning BA_BUFFER_TOO_SMALL when cap_floats is too small. */
+BaStatus ba_mesh_attr_read_colors(BaScene scene, uint32_t id, const char *name, float *out_rgba,
+                                  size_t cap_floats, size_t *out_floats);
+/* Set material slot to mat_id on the object; UINT32_MAX clears the slot. */
+BaStatus ba_object_set_material_slot(BaScene scene, uint32_t id, uint32_t slot, uint32_t mat_id);
+/* Clear every material slot on the object. */
+BaStatus ba_object_clear_materials(BaScene scene, uint32_t id);
+/* Save the image to path; the format is chosen from the extension (.png or .exr). */
+BaStatus ba_image_save_ex(BaScene scene, uint32_t id, const char *path);
+/* Pack the image's pixels into the scene document. */
+BaStatus ba_image_pack(BaScene scene, uint32_t id);
+/* Save the scene to path with relative path remapping, autopack, compression and copy flags. */
+BaStatus ba_scene_save_blend_ex(BaScene scene, const char *path, uint32_t relative_remap,
+                                uint32_t autopack, uint32_t compress, uint32_t copy);
+/* Export the scene as an asset (GLB and other formats) with a UTF-8 JSON options object. */
+BaStatus ba_scene_export_asset_ex(BaScene scene, const char *path, const char *opts_json);
+/* Remove unused orphan data-blocks and write the removed count to out_removed. */
+BaStatus ba_scene_purge_orphans(BaScene scene, uint32_t *out_removed);
+/* Count the object's evaluated mesh vertices, faces and triangles. */
+BaStatus ba_object_poly_count(BaScene scene, uint32_t id, uint64_t *out_verts,
+                              uint64_t *out_faces, uint64_t *out_tris);
+/* Materialize the snow system at frame into a mesh object named name and write its ID. */
+BaStatus ba_scene_snow_materialize(BaScene scene, uint32_t snow_index, uint32_t frame,
+                                   const char *name, uint32_t *out_id);
+/* Bake snow maps for the snow system at frame according to the JSON options object. */
+BaStatus ba_scene_snow_bake_maps(BaScene scene, uint32_t snow_index, uint32_t frame,
+                                 const char *opts_json);
+/* Find an image data-block by name and write its ID. */
+BaStatus ba_scene_find_image(BaScene scene, const char *name, uint32_t *out_id);
+/* Return the number of CLI arguments bound to the active ba run invocation. */
+BaStatus ba_host_arg_count(uint32_t *out_count);
+/* Look up the last CLI argument matching key; sets *out_found to 1 if present. */
+BaStatus ba_host_arg_get(const char *key, uint8_t *out_buf, size_t cap,
+                         size_t *out_len, uint32_t *out_found);
+/* Read the (key, value) CLI argument at zero-based index. */
+BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_cap,
+                        size_t *out_key_len, uint8_t *out_val, size_t val_cap,
+                        size_t *out_val_len);
+/* Set the active scene's render engine (CYCLES, BLENDER_EEVEE, BLENDER_WORKBENCH). */
+BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name);
 
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
+
+/* Hair curves with an optional UV pair per strand, the point of the surface
+ * each strand grows from. offsets is as in ba_scene_curves, which is this call
+ * without UVs. In an engine-backed scene the object is a Curves data-block. */
+BaStatus ba_scene_curves_uv(BaScene scene, const char *name, uint32_t mat, const float *xyz,
+                            const float *radius, size_t count, const uint32_t *offsets,
+                            size_t strands, const float *surface_uv, uint32_t *id);
+/* Move the points of a curves object in place. radius may be NULL to keep it.
+ * The strand layout, attributes and resident renderer geometry are reused. */
+BaStatus ba_curves_update(BaScene scene, uint32_t id, const float *xyz, const float *radius,
+                          size_t count);
+enum { BA_CURVE_POINT_DOMAIN, BA_CURVE_STRAND_DOMAIN };
+/* components: 1 float, 2 vec2, 3 vector, 4 linear RGBA. Read it in a shader with
+ * an attribute node of the same name. */
+BaStatus ba_curves_set_attribute(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+                                 uint32_t components, const float *data, size_t count);
+/* Every strand in the scene: 0 rounded ribbon (default), 1 round tube, 2 linear tube.
+ * subdivisions 0..24 refine ribbons (default 2). */
+BaStatus ba_scene_curves_shape(BaScene scene, uint32_t shape, uint32_t subdivisions);
+
+/* Extension actors. An actor is an object (created as an empty when missing)
+ * bound to an evaluator. Its meshes and curves become child objects named
+ * "<entity>.<part>", refreshed whenever the frame, state or a channel changes,
+ * in renders and inside an open shutter. Everything saves with the scene.
+ * These calls need an engine-backed scene (`ba run`, ba_scene_open_native).
+ * An empty state keeps the entity's slot or uses the extension's default. */
+BaStatus ba_actor_bind(BaScene scene, const char *entity, const char *eval_id,
+                       const uint8_t *state, size_t state_len, uint32_t *object);
+/* keep_parts leaves the current meshes and curves behind as plain objects. */
+BaStatus ba_actor_unbind(BaScene scene, const char *entity, uint32_t keep_parts);
+/* Evaluate now instead of at the next frame change or render. NULL: all actors. */
+BaStatus ba_actor_update(BaScene scene, const char *entity);
+BaStatus ba_actor_parts(BaScene scene, const char *entity, uint32_t *ids, size_t cap,
+                        size_t *out_len);
+BaStatus ba_actor_part(BaScene scene, const char *entity, const char *part, uint32_t *id);
+/* Complete BEV2 bytes at any time, without changing the scene or adding a bake. */
+BaStatus ba_actor_eval(BaScene scene, const char *entity, float frame, uint8_t *out, size_t cap,
+                       size_t *out_len);
+
+/* Channels are custom properties with ordinary F-curves on the entity.
+ * v always has four floats. Meaning per kind:
+ *   FLOAT v[0]; VEC3 v[0..2]; QUAT xyzw; INT uses id;
+ *   CLIP uses id with v = start offset s, speed, blend-in s, unused. */
+enum { BA_CHANNEL_KIND_FLOAT, BA_CHANNEL_KIND_VEC3, BA_CHANNEL_KIND_QUAT,
+       BA_CHANNEL_KIND_INT, BA_CHANNEL_KIND_CLIP };
+typedef struct {
+  uint64_t name_hash;
+  uint32_t kind, reserved;
+  float v[4];
+  uint32_t id, previous_id;
+} BaChannelValue;
+/* Hold a value and drop the channel's keys. */
+BaStatus ba_actor_channel_set(BaScene scene, const char *entity, const char *name, uint32_t kind,
+                              const float *v, uint32_t id);
+/* frames rise strictly; values has 4 floats per key; ids is NULL or one per key.
+ * interpolation: 0 linear, 1 bezier, 2 constant. INT and CLIP always step. */
+BaStatus ba_actor_channel_keys(BaScene scene, const char *entity, const char *name, uint32_t kind,
+                               const float *frames, const float *values, const uint32_t *ids,
+                               size_t count, uint32_t interpolation);
+/* The value the evaluator would receive at that frame. */
+BaStatus ba_actor_channel_get(BaScene scene, const char *entity, const char *name, float frame,
+                              BaChannelValue *out);
+BaStatus ba_actor_channel_clear(BaScene scene, const char *entity, const char *name);
+
+/* Absolute UTF-8 package root of a loaded extension. */
+BaStatus ba_ext_root(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len);
+/* Packed BLB1 listing of an extension's presets (see ba_ext_v2.h). */
+BaStatus ba_ext_library(const char *library_id, uint8_t *out, size_t cap, size_t *out_len);
+enum { BA_APPLY_KEY = 1 };
+/* Apply one preset. With BA_APPLY_KEY its channels are keyed at frame,
+ * otherwise they are held. */
+BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_id,
+                        const char *item_id, float frame, uint32_t flags);
+
+/* Simulate the parts that carry a SIM1 record (ba_ext_v2.h) from first to last
+ * and play the result back from then on, at any frame and inside a shutter. The
+ * parts collide with the actor's COLLIDER meshes. Frames outside the range hold
+ * its ends. Needs a GPU and runs to completion; the scene keeps its frame.
+ * Playback adds displacements to the evaluator's pose, so small later edits
+ * keep the motion. An edit that changes a baked part's layout drops the bake,
+ * as does binding again. Zeroed options take their defaults. */
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaActorBake) */
+  int32_t first, last;
+  uint32_t settle; /* frames simulated in the first pose before recording; the
+                    * parts then start at the body's speed, with 0 from rest */
+  uint32_t guides; /* strands simulated per set, the rest follow; 0 = what each set asks for, else 1024 */
+  float wind[3];   /* m/s, world space */
+} BaActorBake;
+typedef struct {
+  uint32_t baked;
+  uint32_t current; /* 1 while state and channels over the range are the baked ones */
+  int32_t first, last;
+  uint32_t parts, reserved;
+  uint64_t bytes;
+} BaActorBakeInfo;
+/* path_opt: where to keep the bake; NULL uses the runtime folder. A renderer on
+ * another machine needs the file at the same path. */
+BaStatus ba_actor_bake(BaScene scene, const char *entity, const BaActorBake *options,
+                       const char *path_opt);
+/* Back to the evaluator's own motion. The file stays, so undo works. */
+BaStatus ba_actor_bake_clear(BaScene scene, const char *entity);
+BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out);
 
 typedef struct BaHostApi {
   uint32_t abi_version;
@@ -1777,6 +1966,75 @@ typedef struct BaHostApi {
   BaStatus (*scene_snow_stats)(BaScene scene, uint32_t index, BaSnowStats *stats);
   BaStatus (*scene_snow_contact)(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
   BaStatus (*snow_material)(const char *name, BaSnowMaterial *out);
+  BaStatus (*scene_curves_uv)(BaScene scene, const char *name, uint32_t mat, const float *xyz, const float *radius,
+      size_t count, const uint32_t *offsets, size_t strands, const float *surface_uv, uint32_t *id);
+  BaStatus (*curves_update)(BaScene scene, uint32_t id, const float *xyz, const float *radius, size_t count);
+  BaStatus (*curves_set_attribute)(BaScene scene, uint32_t id, const char *name, uint32_t domain, uint32_t components,
+      const float *data, size_t count);
+  BaStatus (*scene_curves_shape)(BaScene scene, uint32_t shape, uint32_t subdivisions);
+  BaStatus (*ext_root)(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len);
+  BaStatus (*ext_library)(const char *library_id, uint8_t *out, size_t cap, size_t *out_len);
+  BaStatus (*actor_bind)(BaScene scene, const char *entity, const char *eval_id, const uint8_t *state,
+      size_t state_len, uint32_t *object);
+  BaStatus (*actor_unbind)(BaScene scene, const char *entity, uint32_t keep_parts);
+  BaStatus (*actor_update)(BaScene scene, const char *entity);
+  BaStatus (*actor_parts)(BaScene scene, const char *entity, uint32_t *ids, size_t cap, size_t *out_len);
+  BaStatus (*actor_part)(BaScene scene, const char *entity, const char *part, uint32_t *id);
+  BaStatus (*actor_eval)(BaScene scene, const char *entity, float frame, uint8_t *out, size_t cap, size_t *out_len);
+  BaStatus (*actor_channel_set)(BaScene scene, const char *entity, const char *name, uint32_t kind, const float *v,
+      uint32_t id);
+  BaStatus (*actor_channel_keys)(BaScene scene, const char *entity, const char *name, uint32_t kind, const float *frames,
+      const float *values, const uint32_t *ids, size_t count, uint32_t interpolation);
+  BaStatus (*actor_channel_get)(BaScene scene, const char *entity, const char *name, float frame, BaChannelValue *out);
+  BaStatus (*actor_channel_clear)(BaScene scene, const char *entity, const char *name);
+  BaStatus (*actor_apply)(BaScene scene, const char *entity, const char *library_id, const char *item_id,
+      float frame, uint32_t flags);
+  BaStatus (*actor_bake)(BaScene scene, const char *entity, const BaActorBake *options, const char *path_opt);
+  BaStatus (*actor_bake_clear)(BaScene scene, const char *entity);
+  BaStatus (*actor_bake_info)(BaScene scene, const char *entity, BaActorBakeInfo *out);
+  BaStatus (*scene_render_ex)(BaScene scene, const BaFilm *film, const char *device,
+                              const uint32_t *frames, size_t count, uint32_t denoise,
+                              const char *png);
+  BaStatus (*scene_couple_snow_liquid)(BaScene scene, const BaSnowLiquidCoupling *cfg);
+  BaStatus (*scene_bake_ex)(BaScene scene, uint32_t target_id, const uint32_t *source_ids,
+      size_t source_count, const char *opts_json);
+  BaStatus (*mesh_uv_layers)(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+  BaStatus (*mesh_uv_add)(BaScene scene, uint32_t id, const char *name);
+  BaStatus (*mesh_uv_remove)(BaScene scene, uint32_t id, const char *name);
+  BaStatus (*mesh_uv_set_active)(BaScene scene, uint32_t id, const char *name, uint32_t set_render);
+  BaStatus (*mesh_uv_smart_project)(BaScene scene, uint32_t id, const char *name, float angle_deg,
+      float island_margin);
+  BaStatus (*mesh_uv_lightmap_pack)(BaScene scene, uint32_t id, const char *name, float margin);
+  BaStatus (*mesh_attr_names)(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+  BaStatus (*mesh_attr_add)(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+      uint32_t kind);
+  BaStatus (*mesh_attr_remove)(BaScene scene, uint32_t id, const char *name);
+  BaStatus (*mesh_attr_set_colors)(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+      const float *rgba, size_t count);
+  BaStatus (*mesh_attr_read_colors)(BaScene scene, uint32_t id, const char *name, float *out_rgba,
+      size_t cap_floats, size_t *out_floats);
+  BaStatus (*object_set_material_slot)(BaScene scene, uint32_t id, uint32_t slot, uint32_t mat_id);
+  BaStatus (*object_clear_materials)(BaScene scene, uint32_t id);
+  BaStatus (*image_save_ex)(BaScene scene, uint32_t id, const char *path);
+  BaStatus (*image_pack)(BaScene scene, uint32_t id);
+  BaStatus (*scene_save_blend_ex)(BaScene scene, const char *path, uint32_t relative_remap,
+      uint32_t autopack, uint32_t compress, uint32_t copy);
+  BaStatus (*scene_export_asset_ex)(BaScene scene, const char *path, const char *opts_json);
+  BaStatus (*scene_purge_orphans)(BaScene scene, uint32_t *out_removed);
+  BaStatus (*object_poly_count)(BaScene scene, uint32_t id, uint64_t *out_verts,
+      uint64_t *out_faces, uint64_t *out_tris);
+  BaStatus (*scene_snow_materialize)(BaScene scene, uint32_t snow_index, uint32_t frame,
+      const char *name, uint32_t *out_id);
+  BaStatus (*scene_snow_bake_maps)(BaScene scene, uint32_t snow_index, uint32_t frame,
+      const char *opts_json);
+  BaStatus (*scene_find_image)(BaScene scene, const char *name, uint32_t *out_id);
+  BaStatus (*host_arg_count)(uint32_t *out_count);
+  BaStatus (*host_arg_get)(const char *key, uint8_t *out_buf, size_t cap,
+      size_t *out_len, uint32_t *out_found);
+  BaStatus (*host_arg_at)(uint32_t index, uint8_t *out_key, size_t key_cap,
+      size_t *out_key_len, uint8_t *out_val, size_t val_cap,
+      size_t *out_val_len);
+  BaStatus (*scene_set_render_engine)(BaScene scene, const char *engine_name);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

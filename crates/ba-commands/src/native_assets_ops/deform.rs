@@ -22,6 +22,12 @@ pub(super) struct DeformedMesh {
     world: Mat4,
 }
 
+impl DeformedMesh {
+    pub(super) fn shape_animation(&self) -> Option<(&ShapeKeys, &[usize])> {
+        Some((self.keys.as_ref()?, &self.key_indices))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Deformations {
     pub meshes: BTreeMap<Id, DeformedMesh>,

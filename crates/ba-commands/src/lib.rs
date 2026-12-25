@@ -347,9 +347,14 @@ impl HandlerRegistry {
                 registry: specs,
                 registered_commands: &self.names,
             };
-            let val = handlers::gpu::run_command(gpu, || {
+            let mut val = handlers::gpu::run_command(gpu, || {
                 crate::handlers::blood::handle(&mut ctx, &clean_params)
             })?;
+            if render_executor::enabled()
+                && let Err(err) = ctx.state.inputs.refresh(ctx.engine)
+            {
+                val["render_input_error"] = Value::String(err.message);
+            }
             let _ = take_dirty_override();
             ctx.state.command_count += 1;
             return Ok(val);
@@ -442,7 +447,8 @@ impl HandlerRegistry {
                         ctx.state.inputs.rebase(ctx.engine)
                     }
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
-                    "session.save" | "script.run" | "bake.physics" | "bake.maps"
+                    "session.save" | "script.run" | "bake.physics" | "bake.maps" | "bake.cycles"
+                    | "bake.snow"
                         if render_executor::enabled() =>
                     {
                         ctx.state.inputs.refresh(ctx.engine)
@@ -509,7 +515,10 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
+    ("bake.cycles", "path"),
     ("bake.maps", "directory"),
+    ("bake.snow", "cache_dir"),
+    ("bake.snow", "output_dir"),
     ("camera.fit", "reference"),
     ("camera.fit", "render"),
     ("config.set", "cache_dir"),

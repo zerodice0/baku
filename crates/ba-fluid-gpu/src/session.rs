@@ -229,8 +229,11 @@ impl FluidSession {
         if let Some(charts) = self.charts.get() {
             return Ok(charts);
         }
-        let charts =
-            wetting::automatic(self.require_domain()?, &self.colliders, self.film_config())?;
+        let mut resolved = self.require_domain()?.clone();
+        if let Some(ctx) = &self.ctx {
+            resolved.memory_budget.max_vram_bytes = resolved.memory_budget.resolve(&ctx.summary);
+        }
+        let charts = wetting::automatic(&resolved, &self.colliders, self.film_config())?;
         Ok(self.charts.get_or_init(|| charts))
     }
 
@@ -595,6 +598,24 @@ impl FluidSession {
 
     pub fn adapter_summary(&self) -> Option<GpuAdapterSummary> {
         self.ctx.as_ref().map(|c| c.summary.clone())
+    }
+
+    /// Initializes the GPU liquid solver and uploads colliders without stepping.
+    /// Used by two-way GPU coupling (e.g. `ba-snow-gpu`) to bind GPU buffers
+    /// directly before the first coupled frame.
+    pub fn prepare_liquid_solver(&mut self) -> FluidResult<()> {
+        self.ensure_solvers()?;
+        self.sync_colliders_if_needed()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn liquid_solver(&self) -> Option<&GpuLiquidSolver> {
+        self.liquid.as_ref()
+    }
+
+    pub fn liquid_solver_mut(&mut self) -> Option<&mut GpuLiquidSolver> {
+        self.liquid.as_mut()
     }
 
     fn require_domain(&self) -> FluidResult<&DomainConfig> {

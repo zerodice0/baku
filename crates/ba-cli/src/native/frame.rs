@@ -83,7 +83,7 @@ pub(super) fn check_options(cmd: &str, p: &Value, camera: Option<&CameraMeta>) -
                         .is_some_and(|c| c == camera.map_or("Camera", |m| m.name.as_str()))
             }
             "file_format" => !sequence && (v == "OPEN_EXR" || v == "PNG"),
-            "engine" => !sequence && v == "CYCLES",
+            "engine" => v == "CYCLES",
             "preset" => !sequence && v == "scene",
             "background" | "bloom" | "strict_warnings" => v == false,
             "film_transparent" => !sequence && v == false,
@@ -723,6 +723,7 @@ fn main() {
                 "render.sequence",
                 &json!({
                     "out_dir": &compact_dir,
+                    "engine": "CYCLES",
                     "frame_start": 1,
                     "frame_end": 3,
                     "chunk_size": 2,

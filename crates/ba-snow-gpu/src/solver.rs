@@ -97,6 +97,7 @@ pub(crate) enum Slot {
     StrainA(u8),
     StrainB(u8),
     Motion(u8),
+    WetStain(u8),
     Pages(u8),
     Keys(u8),
     Grid(u8),
@@ -153,12 +154,13 @@ pub struct SnowSolver {
     pub(crate) buffers: HashMap<Slot, Buffer>,
     substeps_uniform: Buffer,
     substeps_group: Option<wgpu::BindGroup>,
-    substeps_layout: wgpu::BindGroupLayout,
+    pub(crate) substeps_layout: wgpu::BindGroupLayout,
+    pub(crate) coupling: Option<crate::coupling::CouplingGpu>,
     pub(crate) clock: Option<Clock>,
     pub(crate) particle_side: u8,
     layout_side: u8,
     pub(crate) particles: u32,
-    particle_capacity: u32,
+    pub(crate) particle_capacity: u32,
     grid_capacity: u32,
     full_capacity: u32,
     frame: u32,
@@ -180,6 +182,7 @@ fn other(slot: Slot, p: u8, l: u8) -> Slot {
         StrainA(s) => StrainA(s ^ p),
         StrainB(s) => StrainB(s ^ p),
         Motion(s) => Motion(s ^ p),
+        WetStain(s) => WetStain(s ^ p),
         Pages(s) => Pages(s ^ l),
         Keys(s) => Keys(s ^ l),
         Grid(s) => Grid(s ^ l),
@@ -250,6 +253,7 @@ impl SnowSolver {
             substeps_uniform,
             substeps_group: None,
             substeps_layout,
+            coupling: None,
             particle_side: 0,
             layout_side: 0,
             particles: 0,
@@ -487,11 +491,18 @@ impl SnowSolver {
             Motion(self.particle_side),
         ]
         .map(|s| (s, self.buffers.get(&s).cloned()));
+        let old_wet = self
+            .coupling
+            .as_ref()
+            .and_then(|_| self.buffers.get(&WetStain(self.particle_side)).cloned());
         for side in 0..2 {
             self.put(Place(side), "snow place", n * 16, Usage::empty())?;
             self.put(StrainA(side), "snow strain", n * 16, Usage::empty())?;
             self.put(StrainB(side), "snow strain", n * 16, Usage::empty())?;
             self.put(Motion(side), "snow motion", n * 16, Usage::empty())?;
+            if self.coupling.is_some() {
+                self.put(WetStain(side), "snow wet stain", n * 16, Usage::empty())?;
+            }
         }
         self.put(Spot, "snow spot", n * 8, Usage::empty())?;
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
@@ -505,6 +516,15 @@ impl SnowSolver {
                     u64::from(self.particles) * 16,
                 );
             }
+        }
+        if let Some(buffer) = old_wet.filter(|_| self.particles > 0) {
+            encoder.copy_buffer_to_buffer(
+                &buffer,
+                0,
+                &self.buffers[&WetStain(self.particle_side)],
+                0,
+                u64::from(self.particles) * 16,
+            );
         }
         self.ctx.queue.submit([encoder.finish()]);
         self.particle_capacity = count;
@@ -658,6 +678,24 @@ impl SnowSolver {
             at,
             bytemuck::cast_slice(&b),
         );
+        if self.coupling.is_some() {
+            let wet: Vec<[f32; 4]> = points
+                .iter()
+                .map(|p| {
+                    let w = self
+                        .config
+                        .materials
+                        .get(p.material as usize)
+                        .map_or(0.0, |m| m.wetness);
+                    crate::coupling::pack_wet_stain_init(w)
+                })
+                .collect();
+            q.write_buffer(
+                &self.buffers[&WetStain(self.particle_side)],
+                at,
+                bytemuck::cast_slice(&wet),
+            );
+        }
         self.particles = total;
         self.densest = points
             .iter()
@@ -690,11 +728,11 @@ impl SnowSolver {
         (elastic.max(tool) / (c.fps * c.cell)).ceil().max(1.0) as u32
     }
 
-    fn dt(&self) -> f32 {
+    pub(crate) fn dt(&self) -> f32 {
         1.0 / (self.config.fps * self.substeps() as f32)
     }
 
-    fn uniform(&self, frame: u32, drift: f32) -> FrameUniform {
+    pub(crate) fn uniform(&self, frame: u32, drift: f32) -> FrameUniform {
         let c = &self.config;
         let dt = self.dt();
         let reference = c.materials[0].density * c.spacing().powi(3);
@@ -860,33 +898,83 @@ impl SnowSolver {
     }
 
     fn encode_full_sort(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.encode_full_sort_inner(encoder, None);
+    }
+
+    fn encode_full_sort_inner(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        liq: Option<&ba_fluid_gpu::LiquidCouplingView<'_>>,
+    ) {
         // A second sort in one frame must not take its own marks for motion.
         encoder.clear_buffer(&self.buffers[&Stir], 0, None);
         use At::*;
-        self.record(
-            encoder,
-            "rest",
-            &[
-                ("full.begin", Once),
-                ("full.forget", Row(10)),
-                ("full.claim", Row(0)),
-                ("full.plan", Once),
-                ("full.measure", Row(0)),
-                ("full.classify", Row(7)),
-                ("full.wake_near", Row(7)),
-                ("full.hold_ring", Row(7)),
-                ("full.order", Row(7)),
-                ("full.zero_cells", Row(8)),
-                ("full.count", Row(0)),
-                ("full.scan_cells", Row(8)),
-                ("full.scan_chunks", Row(9)),
-                ("full.scan_top", Once),
-                ("full.scan_finish", Row(8)),
-                ("full.move_particles", Row(0)),
-                ("full.finish", Once),
-            ],
-            0,
-        );
+        if self.coupling.is_none() {
+            self.record(
+                encoder,
+                "rest",
+                &[
+                    ("full.begin", Once),
+                    ("full.forget", Row(10)),
+                    ("full.claim", Row(0)),
+                    ("full.plan", Once),
+                    ("full.measure", Row(0)),
+                    ("full.classify", Row(7)),
+                    ("full.wake_near", Row(7)),
+                    ("full.hold_ring", Row(7)),
+                    ("full.order", Row(7)),
+                    ("full.zero_cells", Row(8)),
+                    ("full.count", Row(0)),
+                    ("full.scan_cells", Row(8)),
+                    ("full.scan_chunks", Row(9)),
+                    ("full.scan_top", Once),
+                    ("full.scan_finish", Row(8)),
+                    ("full.move_particles", Row(0)),
+                    ("full.finish", Once),
+                ],
+                0,
+            );
+        } else {
+            self.record(
+                encoder,
+                "rest",
+                &[
+                    ("full.begin", Once),
+                    ("full.forget", Row(10)),
+                    ("full.claim", Row(0)),
+                    ("full.plan", Once),
+                    ("full.measure", Row(0)),
+                ],
+                0,
+            );
+            if let Some(liq) = liq {
+                self.encode_wake_from_liquid(encoder, liq);
+            }
+            self.record(
+                encoder,
+                "rest",
+                &[
+                    ("full.classify", Row(7)),
+                    ("full.wake_near", Row(7)),
+                    ("full.hold_ring", Row(7)),
+                    ("full.order", Row(7)),
+                    ("full.zero_cells", Row(8)),
+                    ("full.count", Row(0)),
+                    ("full.scan_cells", Row(8)),
+                    ("full.scan_chunks", Row(9)),
+                    ("full.scan_top", Once),
+                    ("full.scan_finish", Row(8)),
+                ],
+                0,
+            );
+            self.encode_move_wet_full(encoder);
+            self.record(
+                encoder,
+                "rest",
+                &[("full.move_particles", Row(0)), ("full.finish", Once)],
+                0,
+            );
+        }
         self.particle_side ^= 1;
     }
 
@@ -894,29 +982,63 @@ impl SnowSolver {
     fn encode_layout(&mut self, encoder: &mut wgpu::CommandEncoder, substep: u32) {
         use At::*;
         encoder.clear_buffer(&self.buffers[&Blocks], 0, None);
-        self.record(
-            encoder,
-            "sort",
-            &[
-                ("layout.begin", Once),
-                ("layout.forget", Row(11)),
-                ("layout.claim", Row(1)),
-                ("layout.plan", Once),
-                ("layout.number", Row(4)),
-                ("layout.count", Row(1)),
-                ("layout.scan_bins", Row(2)),
-                ("layout.scan_chunk", Row(6)),
-                ("layout.scan_top", Once),
-                ("layout.scan_block", Row(4)),
-                ("layout.move_particles", Row(1)),
-                ("layout.halo", Row(4)),
-                ("layout.plan", Once),
-                ("layout.number_halo", Row(5)),
-                ("layout.link", Row(4)),
-                ("layout.reach", Row(5)),
-            ],
-            substep,
-        );
+        if self.coupling.is_none() {
+            self.record(
+                encoder,
+                "sort",
+                &[
+                    ("layout.begin", Once),
+                    ("layout.forget", Row(11)),
+                    ("layout.claim", Row(1)),
+                    ("layout.plan", Once),
+                    ("layout.number", Row(4)),
+                    ("layout.count", Row(1)),
+                    ("layout.scan_bins", Row(2)),
+                    ("layout.scan_chunk", Row(6)),
+                    ("layout.scan_top", Once),
+                    ("layout.scan_block", Row(4)),
+                    ("layout.move_particles", Row(1)),
+                    ("layout.halo", Row(4)),
+                    ("layout.plan", Once),
+                    ("layout.number_halo", Row(5)),
+                    ("layout.link", Row(4)),
+                    ("layout.reach", Row(5)),
+                ],
+                substep,
+            );
+        } else {
+            self.record(
+                encoder,
+                "sort",
+                &[
+                    ("layout.begin", Once),
+                    ("layout.forget", Row(11)),
+                    ("layout.claim", Row(1)),
+                    ("layout.plan", Once),
+                    ("layout.number", Row(4)),
+                    ("layout.count", Row(1)),
+                    ("layout.scan_bins", Row(2)),
+                    ("layout.scan_chunk", Row(6)),
+                    ("layout.scan_top", Once),
+                    ("layout.scan_block", Row(4)),
+                ],
+                substep,
+            );
+            self.encode_move_wet_layout(encoder);
+            self.record(
+                encoder,
+                "sort",
+                &[
+                    ("layout.move_particles", Row(1)),
+                    ("layout.halo", Row(4)),
+                    ("layout.plan", Once),
+                    ("layout.number_halo", Row(5)),
+                    ("layout.link", Row(4)),
+                    ("layout.reach", Row(5)),
+                ],
+                substep,
+            );
+        }
         self.particle_side ^= 1;
         self.layout_side ^= 1;
     }
@@ -1006,6 +1128,13 @@ impl SnowSolver {
     }
 
     pub fn step_frame(&mut self) -> SnowResult<SnowStats> {
+        self.step_frame_internal(None)
+    }
+
+    pub(crate) fn step_frame_internal(
+        &mut self,
+        coupled: Option<(&ba_fluid_gpu::LiquidCouplingView<'_>, &crate::SnowLiquidCoupling)>,
+    ) -> SnowResult<SnowStats> {
         if !self.sorted {
             self.sort_all()?;
         }
@@ -1061,16 +1190,32 @@ impl SnowSolver {
         }
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.buffers[&Load], 0, None);
+        if let Some((liq, cfg)) = coupled {
+            self.encode_liquid_to_snow_particles(&mut encoder, liq, cfg);
+        }
         let mut done = 0;
         let mut step = 0;
         while step < steps {
             self.encode_layout(&mut encoder, step);
             done += 1;
-            let end = (step + every).min(steps);
-            self.encode_steps(&mut encoder, step, end);
+            // Spread substeps evenly across the even `sorts` count so we do not
+            // finish one batch early on an odd parity (every batch stays <= `every`).
+            let end = if sorts <= steps {
+                ((u64::from(done) * u64::from(steps)) / u64::from(sorts)) as u32
+            } else {
+                (step + every).min(steps)
+            };
+            if let Some((liq, _)) = coupled {
+                self.encode_steps_coupled(&mut encoder, step, end, liq);
+            } else {
+                self.encode_steps(&mut encoder, step, end);
+            }
             step = end;
         }
         if done % 2 == 1 {
+            // Only reachable when `sorts > steps` (odd `steps` with `every == 1`).
+            // Return active particles to the starting `particle_side` so sleeping
+            // particles in `counters[1]..counters[0]` stay aligned for `full_sort`.
             self.encode_layout(&mut encoder, steps - 1);
             done += 1;
             self.record(
@@ -1079,6 +1224,9 @@ impl SnowSolver {
                 &[("step.observe_first", At::Row(2))],
                 steps - 1,
             );
+            // That trailing layout never ran `grid.settle`, so the live grid and
+            // its matching page table remain on the opposite layout side.
+            self.layout_side ^= 1;
         } else {
             self.record(
                 &mut encoder,
@@ -1088,6 +1236,11 @@ impl SnowSolver {
             );
         }
         self.encode_full_sort(&mut encoder);
+        if let Some((_, cfg)) = coupled
+            && cfg.stain_wicking > 0.0
+        {
+            self.encode_wick_stain(&mut encoder);
+        }
         if let Some(clock) = &self.clock {
             clock.resolve(&mut encoder);
         }
@@ -1197,6 +1350,379 @@ impl SnowSolver {
             load.angular_impulse = [wide(3), wide(4), wide(5)];
         }
         Ok(())
+    }
+
+    pub(crate) fn encode_emit_vertices_coupled(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let p = self.particle_side;
+        let bind = gpu.emit_vertices_coupled.bind(
+            &self.ctx,
+            &[
+                (0, &self.buffers[&Now]),
+                (1, &self.buffers[&Place(p)]),
+                (2, &self.buffers[&StrainA(p)]),
+                (3, &self.buffers[&StrainB(p)]),
+                (4, &self.buffers[&Motion(p)]),
+                (5, &self.buffers[&FullPages]),
+                (6, &self.buffers[&Cells]),
+                (7, &self.buffers[&Bricks]),
+                (8, &self.buffers[&BrickKeys]),
+                (10, &self.buffers[&Field]),
+                (11, &self.buffers[&BrickInfo]),
+                (12, &self.buffers[&Totals]),
+                (13, &self.buffers[&Vertices]),
+                (17, &self.buffers[&Materials]),
+                (19, &self.buffers[&WetStain(p)]),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow mesh coupled"),
+            timestamp_writes: self.clock.as_ref().and_then(|c| c.writes("surface")),
+        });
+        pass.set_pipeline(&gpu.emit_vertices_coupled.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups_indirect(&self.buffers[&MeshArgs], 0);
+    }
+
+    fn encode_move_wet_layout(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let p = self.particle_side;
+        let bind = gpu.move_wet_layout.bind(
+            &self.ctx,
+            &[
+                (0, &self.buffers[&WetStain(p)]),
+                (1, &self.buffers[&WetStain(p ^ 1)]),
+                (2, &self.buffers[&Spot]),
+                (3, &self.buffers[&Counters]),
+                (4, &self.buffers[&Blocks]),
+                (5, &self.buffers[&Bins]),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow move wet layout"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&gpu.move_wet_layout.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups_indirect(&self.buffers[&Args], 16);
+    }
+
+    fn encode_move_wet_full(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let p = self.particle_side;
+        let bind = gpu.move_wet_full.bind(
+            &self.ctx,
+            &[
+                (0, &self.buffers[&WetStain(p)]),
+                (1, &self.buffers[&WetStain(p ^ 1)]),
+                (2, &self.buffers[&Spot]),
+                (3, &self.buffers[&Counters]),
+                (5, &self.buffers[&Cells]),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow move wet full"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&gpu.move_wet_full.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups_indirect(&self.buffers[&Args], 0);
+    }
+
+    pub(crate) fn ensure_materials_uploaded(&mut self) -> SnowResult<()> {
+        let table = self.material_table();
+        self.upload(Materials, "snow materials", &table)
+    }
+
+    fn encode_wake_from_liquid(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
+    ) {
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let (Some([pore_a, _]), Some(mb)) = (&gpu.pore_state, &gpu.melt_budget) else {
+            return;
+        };
+        let bind = gpu.wake_from_liquid.bind(
+            &self.ctx,
+            &[
+                (3, &self.buffers[&Counters]),
+                (6, &self.buffers[&Sort]),
+                (7, &gpu.params),
+                (17, liq.grid_vel),
+                (19, &self.buffers[&Found]),
+                (20, &self.buffers[&Stir]),
+                (26, pore_a),
+                (33, mb),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow wake from liquid"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&gpu.wake_from_liquid.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups_indirect(&self.buffers[&Args], 7 * 16);
+    }
+
+    fn encode_liquid_to_snow_particles(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
+        cfg: &crate::SnowLiquidCoupling,
+    ) {
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let (Some(sc), Some([pore_a, _]), Some([dye_a, _]), Some(mb), Some(ma)) = (
+            &gpu.snow_cell,
+            &gpu.pore_state,
+            &gpu.pore_dye,
+            &gpu.melt_budget,
+            &gpu.melt_actual,
+        ) else {
+            return;
+        };
+        let p = self.particle_side;
+        let bind = gpu.liquid_to_snow_particles.bind(
+            &self.ctx,
+            &[
+                (1, &self.buffers[&WetStain(p)]),
+                (3, &self.buffers[&Counters]),
+                (6, &self.buffers[&Now]),
+                (7, &gpu.params),
+                (8, &self.buffers[&Place(p)]),
+                (10, &self.buffers[&Motion(p)]),
+                (13, sc),
+                (17, liq.grid_vel),
+                (18, liq.impact_accum.unwrap_or(liq.grid_vel_prev)),
+                (21, &self.buffers[&StrainA(p)]),
+                (22, &self.buffers[&StrainB(p)]),
+                (23, &self.buffers[&Materials]),
+                (26, pore_a),
+                (28, dye_a),
+                (33, mb),
+                (34, ma),
+            ],
+        );
+        let ov_total = gpu.last_overlap_size[0]
+            .saturating_mul(gpu.last_overlap_size[1])
+            .saturating_mul(gpu.last_overlap_size[2]);
+        let do_exfil =
+            ov_total > 0 && liq.particle_count > 0 && cfg.wet_rate > 0.0 && gpu.dead_slots.is_some();
+        if do_exfil {
+            encoder.clear_buffer(&gpu.dead_meta, 0, None);
+        }
+        let commit_bind = (ov_total > 0).then(|| {
+            gpu.commit_meltwater
+                .bind(&self.ctx, &[(7, &gpu.params), (27, pore_a), (33, mb), (34, ma)])
+        });
+        let exfil_binds = if do_exfil {
+            let ds = gpu.dead_slots.as_ref().expect("dead_slots");
+            let collect = gpu.collect_dead_slots.bind(
+                &self.ctx,
+                &[
+                    (7, &gpu.params),
+                    (35, liq.particles),
+                    (37, ds),
+                    (38, &gpu.dead_meta),
+                ],
+            );
+            let exfil = gpu.exfiltrate_pore_liquid.bind(
+                &self.ctx,
+                &[
+                    (6, &self.buffers[&Now]),
+                    (7, &gpu.params),
+                    (13, sc),
+                    (27, pore_a),
+                    (29, dye_a),
+                    (35, liq.particles),
+                    (36, liq.obs_sdf),
+                    (37, ds),
+                    (38, &gpu.dead_meta),
+                ],
+            );
+            Some((collect, exfil))
+        } else {
+            None
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow liquid particles"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&gpu.liquid_to_snow_particles.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups_indirect(&self.buffers[&Args], 16);
+        if let Some(cb) = &commit_bind {
+            let (gx, gy, gz) = crate::coupling::flat_groups(ov_total, 64);
+            pass.set_pipeline(&gpu.commit_meltwater.pipeline);
+            pass.set_bind_group(0, cb, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        if let Some((collect, exfil)) = &exfil_binds {
+            let (px, py, pz) = crate::coupling::flat_groups(liq.particle_count, 128);
+            pass.set_pipeline(&gpu.collect_dead_slots.pipeline);
+            pass.set_bind_group(0, collect, &[]);
+            pass.dispatch_workgroups(px, py, pz);
+            let (gx, gy, gz) = crate::coupling::flat_groups(ov_total, 64);
+            pass.set_pipeline(&gpu.exfiltrate_pore_liquid.pipeline);
+            pass.set_bind_group(0, exfil, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+    }
+
+    fn encode_wick_stain(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        if self.particles == 0 {
+            return;
+        }
+        let p = self.particle_side;
+        let bind = gpu.wick_stain.bind(
+            &self.ctx,
+            &[
+                (0, &self.buffers[&WetStain(p)]),
+                (1, &self.buffers[&WetStain(p ^ 1)]),
+                (3, &self.buffers[&Counters]),
+                (6, &self.buffers[&Now]),
+                (7, &gpu.params),
+                (8, &self.buffers[&Place(p)]),
+                (11, &self.buffers[&FullPages]),
+                (12, &self.buffers[&Cells]),
+            ],
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("snow wick stain"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&gpu.wick_stain.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups_indirect(&self.buffers[&Args], 0);
+        }
+        encoder.copy_buffer_to_buffer(
+            &self.buffers[&WetStain(p ^ 1)],
+            0,
+            &self.buffers[&WetStain(p)],
+            0,
+            u64::from(self.particles) * 16,
+        );
+    }
+
+    pub(crate) fn sort_all_with_liquid(
+        &mut self,
+        liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
+    ) -> SnowResult<()> {
+        let u = self.uniform(self.frame + 1, 1.0);
+        self.ctx
+            .queue
+            .write_buffer(&self.buffers[&Sort], 0, bytemuck::bytes_of(&u));
+        let poses = self.pose_table(self.frame + 1);
+        self.upload(PosesNext, "snow poses", &poses)?;
+        let table = self.material_table();
+        self.upload(Materials, "snow materials", &table)?;
+        loop {
+            self.write_forget_rows();
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            self.encode_full_sort_inner(&mut encoder, Some(liq));
+            let c = self.submit(encoder)?;
+            if self.outgrown(&c)? {
+                continue;
+            }
+            self.absorb(&c)?;
+            break;
+        }
+        self.sorted = true;
+        Ok(())
+    }
+
+    fn encode_steps_coupled(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        from: u32,
+        to: u32,
+        liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
+    ) {
+        self.bind("grid.settle");
+        let p = self.particle_side;
+        let l = self.layout_side;
+        let Some(gpu) = &self.coupling else {
+            return;
+        };
+        let make_step_bind = |near: Slot, grid: Slot| {
+            gpu.advance_coupled.bind(
+                &self.ctx,
+                &[
+                    (0, &self.buffers[&Now]),
+                    (1, &self.buffers[&Materials]),
+                    (2, &self.buffers[&Place(p)]),
+                    (3, &self.buffers[&StrainA(p)]),
+                    (4, &self.buffers[&StrainB(p)]),
+                    (5, &self.buffers[&Blocks]),
+                    (6, &self.buffers[&near]),
+                    (7, &self.buffers[&NearOut]),
+                    (8, &self.buffers[&grid]),
+                    (9, &self.buffers[&Sums]),
+                    (10, &self.buffers[&Touch]),
+                    (11, &self.buffers[&Shapes]),
+                    (12, &self.buffers[&Poses]),
+                    (13, &self.buffers[&Lattice]),
+                    (14, &self.buffers[&Counters]),
+                    (16, &self.buffers[&WetStain(p)]),
+                ],
+            )
+        };
+        let step_first_bind = make_step_bind(NearIn, Grid(l ^ 1));
+        let step_next_bind = make_step_bind(NearOut, Grid(l));
+        let grid_couple_bind = gpu.liquid_to_snow_grid.bind(
+            &self.ctx,
+            &[
+                (6, &self.buffers[&Now]),
+                (7, &gpu.params),
+                (17, liq.grid_vel),
+                (18, liq.impact_accum.unwrap_or(liq.grid_vel_prev)),
+                (24, &self.buffers[&Keys(l)]),
+                (25, &self.buffers[&Grid(l)]),
+            ],
+        );
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow coupled steps"),
+            timestamp_writes: None,
+        });
+        for step in from..to {
+            pass.set_pipeline(&gpu.advance_coupled.pipeline);
+            pass.set_bind_group(
+                0,
+                if step == from {
+                    &step_first_bind
+                } else {
+                    &step_next_bind
+                },
+                &[],
+            );
+            pass.set_bind_group(
+                1,
+                self.substeps_group.as_ref(),
+                &[step * UNIFORM_STRIDE as u32],
+            );
+            pass.dispatch_workgroups_indirect(&self.buffers[&Args], 2 * 16);
+
+            self.dispatch(&mut pass, "grid.settle", At::Row(3), step);
+
+            pass.set_pipeline(&gpu.liquid_to_snow_grid.pipeline);
+            pass.set_bind_group(0, &grid_couple_bind, &[]);
+            pass.dispatch_workgroups_indirect(&self.buffers[&Args], 3 * 16);
+        }
     }
 
     /// Reads every particle back, in solver order.

@@ -382,9 +382,9 @@ fn read_raw_image(
     if let Some(bytes) = packed {
         if !ephemeral {
             if bytes.starts_with(b"v/1\x01") {
-                let pixels = engine
-                    .image_pixels(handle)
-                    .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
+                let pixels = engine.image_pixels(handle).map_err(|error| {
+                    failed(format!("glTF export image '{name}': {}", error.message))
+                })?;
                 return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels, srgb))));
             }
             return Ok(classify_image_bytes(bytes));
@@ -531,12 +531,7 @@ fn encode_jpeg_rgba8(width: u32, height: u32, data: &[u8], quality: u8) -> Resul
         .collect();
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-        .encode(
-            &rgb,
-            width,
-            height,
-            image::ExtendedColorType::Rgb8,
-        )
+        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
         .map_err(|e| e.to_string())?;
     Ok(out)
 }
@@ -551,7 +546,9 @@ fn encode_webp_rgba8(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>, St
 
 fn encode_rgba8(image: &Rgba8, format: &str) -> Result<Arc<[u8]>, String> {
     match format {
-        "JPEG" => return encode_jpeg_rgba8(image.width, image.height, &image.data, 75).map(Into::into),
+        "JPEG" => {
+            return encode_jpeg_rgba8(image.width, image.height, &image.data, 75).map(Into::into);
+        }
         "WEBP" => return encode_webp_rgba8(image.width, image.height, &image.data).map(Into::into),
         "KTX2" => return Ok(ktx2::from_rgba8(image.width, image.height, &image.data, true).into()),
         _ => {}
@@ -619,15 +616,13 @@ fn pack_rgba8(key: &PackKey, decoded: &HashMap<u64, Arc<Rgba8>>) -> Result<Arc<[
             let sy = if source.height == height {
                 y
             } else {
-                (y * source.height as usize / height as usize)
-                    .min(source.height as usize - 1)
+                (y * source.height as usize / height as usize).min(source.height as usize - 1)
             };
             for x in 0..width as usize {
                 let sx = if source.width == width {
                     x
                 } else {
-                    (x * source.width as usize / width as usize)
-                        .min(source.width as usize - 1)
+                    (x * source.width as usize / width as usize).min(source.width as usize - 1)
                 };
                 let src = (sy * source.width as usize + sx) * 4 + *channel as usize;
                 let dst = (y * width as usize + x) * 4 + out_channel;
@@ -653,7 +648,12 @@ fn socket_float(engine: &NativeEngine, socket: Handle) -> Option<f32> {
     let value = socket_value(engine, socket)?;
     value
         .as_f64()
-        .or_else(|| value.as_array().and_then(|list| list.first()).and_then(Value::as_f64))
+        .or_else(|| {
+            value
+                .as_array()
+                .and_then(|list| list.first())
+                .and_then(Value::as_f64)
+        })
         .map(|value| value as f32)
 }
 
@@ -677,7 +677,10 @@ fn linked_socket(
         }
         let from_node_old = value.ptr("fromnode");
         let from_sock_old = value.ptr("fromsock");
-        let source = nodes.iter().copied().find(|node| node.old() == from_node_old)?;
+        let source = nodes
+            .iter()
+            .copied()
+            .find(|node| node.old() == from_node_old)?;
         let output = engine
             .outputs(source)
             .ok()?
@@ -738,8 +741,9 @@ fn scalar_input(engine: &NativeEngine, tree: Handle, node: Handle, names: &[&str
         return socket_default_f32(engine, socket);
     };
     match node_kind(engine, source).as_str() {
-        "ShaderNodeValue" => socket_default_f32(engine, output)
-            .or_else(|| input_socket(engine, source, &["Value"]).and_then(|s| socket_default_f32(engine, s))),
+        "ShaderNodeValue" => socket_default_f32(engine, output).or_else(|| {
+            input_socket(engine, source, &["Value"]).and_then(|s| socket_default_f32(engine, s))
+        }),
         "ShaderNodeMath" => {
             if engine.value(source).ok()?.string("operation") != "MULTIPLY" {
                 return None;
@@ -912,8 +916,7 @@ fn texture_binding(
         match node_kind(engine, source).as_str() {
             "ShaderNodeMapping" => {
                 if binding.transform.is_none() {
-                    binding.transform =
-                        mapping_transform(engine, source, warnings, material_name);
+                    binding.transform = mapping_transform(engine, source, warnings, material_name);
                 }
                 node = source;
             }
@@ -963,8 +966,15 @@ fn image_from_source(
     match node_kind(engine, source).as_str() {
         "ShaderNodeTexImage" => {
             let handle = engine.ptr(source, "image").ok().flatten()?;
-            let binding =
-                texture_binding(engine, tree, source, uv_names, active_uv, warnings, material_name);
+            let binding = texture_binding(
+                engine,
+                tree,
+                source,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+            );
             Some(ImageRef { handle, binding })
         }
         "NodeReroute" => {
@@ -987,8 +997,12 @@ fn image_from_source(
                 && let Some(group_out) = inner_nodes
                     .into_iter()
                     .find(|&n| node_kind(engine, n) == "NodeGroupOutput")
-                && let Some(out_sock) = input_socket(engine, group_out, &[output])
-                    .or_else(|| engine.inputs(group_out).ok().and_then(|v| v.into_iter().next()))
+                && let Some(out_sock) = input_socket(engine, group_out, &[output]).or_else(|| {
+                    engine
+                        .inputs(group_out)
+                        .ok()
+                        .and_then(|v| v.into_iter().next())
+                })
                 && let Some(found) = image_from_group_socket(
                     engine,
                     tree,
@@ -1115,8 +1129,15 @@ fn channel_from_source(
         }
         "ShaderNodeTexImage" => {
             let handle = engine.ptr(source, "image").ok().flatten()?;
-            let binding =
-                texture_binding(engine, tree, source, uv_names, active_uv, warnings, material_name);
+            let binding = texture_binding(
+                engine,
+                tree,
+                source,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+            );
             Some(ChannelRef {
                 handle,
                 channel: 0,
@@ -1660,15 +1681,7 @@ fn analyze_material(
         .and_then(|socket| socket_floats::<4>(engine, socket))
         .unwrap_or([0.8, 0.8, 0.8, 1.0]);
     let (base_image, mix_occlusion) = if let Some(socket) = base_socket {
-        base_color_from_socket(
-            engine,
-            tree,
-            socket,
-            uv_names,
-            active_uv,
-            warnings,
-            &name,
-        )
+        base_color_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name)
     } else {
         (None, None)
     };
@@ -1681,19 +1694,30 @@ fn analyze_material(
         .and_then(|socket| socket_default_f32(engine, socket))
         .unwrap_or(1.0)
         .clamp(0., 1.);
-    let alpha_linked = alpha_socket.is_some_and(|socket| linked_socket(engine, tree, socket).is_some());
+    let alpha_linked =
+        alpha_socket.is_some_and(|socket| linked_socket(engine, tree, socket).is_some());
     let base_mult = base_socket.and_then(|s| multiply_color_factor(engine, tree, s));
     let base_color_factor = if is_unlit {
         let col_sock = input_socket(engine, surface, &["Color"]);
         let col = col_sock
             .and_then(|s| socket_floats::<4>(engine, s))
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        [col[0].clamp(0., 1.), col[1].clamp(0., 1.), col[2].clamp(0., 1.), alpha_value]
+        [
+            col[0].clamp(0., 1.),
+            col[1].clamp(0., 1.),
+            col[2].clamp(0., 1.),
+            alpha_value,
+        ]
     } else if !is_principled {
         [0., 0., 0., 1.]
     } else if base_image.is_some() {
         let m = base_mult.unwrap_or([1.0, 1.0, 1.0]);
-        [m[0].clamp(0., 1.), m[1].clamp(0., 1.), m[2].clamp(0., 1.), alpha_value]
+        [
+            m[0].clamp(0., 1.),
+            m[1].clamp(0., 1.),
+            m[2].clamp(0., 1.),
+            alpha_value,
+        ]
     } else {
         [
             base_default[0].clamp(0., 1.),
@@ -1711,24 +1735,26 @@ fn analyze_material(
     // When a ShaderNodeTexImage is connected directly without SeparateColor, preserve
     // ORM layout: G=1 for Roughness and B=2 for Metallic (for grayscale R==G==B, identical).
     let rough = rough_socket.and_then(|socket| {
-        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0).map(
-            |mut ch| {
-                if !ch.explicit {
-                    ch.channel = 1;
-                }
-                ch
-            },
+        channel_from_socket(
+            engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
         )
+        .map(|mut ch| {
+            if !ch.explicit {
+                ch.channel = 1;
+            }
+            ch
+        })
     });
     let metal = metal_socket.and_then(|socket| {
-        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0).map(
-            |mut ch| {
-                if !ch.explicit {
-                    ch.channel = 2;
-                }
-                ch
-            },
+        channel_from_socket(
+            engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
         )
+        .map(|mut ch| {
+            if !ch.explicit {
+                ch.channel = 2;
+            }
+            ch
+        })
     });
     let roughness_factor = if rough.is_some() {
         rough_socket
@@ -1750,15 +1776,8 @@ fn analyze_material(
             .and_then(|socket| socket_default_f32(engine, socket))
             .unwrap_or(0.0)
     };
-    let mut occlusion = occlusion_from_groups(
-        engine,
-        tree,
-        uv_names,
-        active_uv,
-        warnings,
-        &name,
-    )
-    .or(mix_occlusion);
+    let mut occlusion =
+        occlusion_from_groups(engine, tree, uv_names, active_uv, warnings, &name).or(mix_occlusion);
     // An ORM image packed as R=AO, G=roughness, B=metallic already carries
     // occlusion in its red channel; expose that channel when no other
     // occlusion link names one.
@@ -1791,20 +1810,12 @@ fn analyze_material(
                 continue;
             }
             if group_tree_name(engine, node).is_some_and(|group_name| {
-                group_name == "glTF Settings"
-                    || group_name.starts_with("glTF Material Output")
+                group_name == "glTF Settings" || group_name.starts_with("glTF Material Output")
             }) && let Some(socket) = input_socket(engine, node, &["Occlusion"])
                 && linked_socket(engine, tree, socket).is_some()
             {
                 occlusion = channel_from_socket(
-                    engine,
-                    tree,
-                    socket,
-                    uv_names,
-                    active_uv,
-                    warnings,
-                    &name,
-                    0,
+                    engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
                 );
                 if occlusion.is_some() {
                     break;
@@ -1883,19 +1894,28 @@ fn analyze_material(
         )
     };
     let emission_raw_strength = emission_strength_socket
-        .and_then(|socket| scalar_input(engine, tree, surface, &[engine.value(socket).ok()?.string("name").to_owned()].iter().map(String::as_str).collect::<Vec<_>>()))
+        .and_then(|socket| {
+            scalar_input(
+                engine,
+                tree,
+                surface,
+                &[engine.value(socket).ok()?.string("name").to_owned()]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            )
+        })
         .or_else(|| {
-            emission_strength_socket
-                .and_then(|socket| {
-                    let name = engine.value(socket).ok()?.string("name").to_owned();
-                    if linked_socket(engine, tree, socket).is_none() {
-                        socket_default_f32(engine, socket)
-                    } else if name == "Emission Strength" || name == "Strength" {
-                        scalar_input(engine, tree, surface, &[name.as_str()])
-                    } else {
-                        None
-                    }
-                })
+            emission_strength_socket.and_then(|socket| {
+                let name = engine.value(socket).ok()?.string("name").to_owned();
+                if linked_socket(engine, tree, socket).is_none() {
+                    socket_default_f32(engine, socket)
+                } else if name == "Emission Strength" || name == "Strength" {
+                    scalar_input(engine, tree, surface, &[name.as_str()])
+                } else {
+                    None
+                }
+            })
         })
         .unwrap_or(default_strength);
     let emission_raw_strength = if emission_raw_strength.is_finite() {
@@ -1906,14 +1926,7 @@ fn analyze_material(
     let emissive_image = if emission_raw_strength > 0.0 {
         emission_color_socket.and_then(|socket| {
             image_from_socket(
-                engine,
-                tree,
-                socket,
-                uv_names,
-                active_uv,
-                warnings,
-                &name,
-                0,
+                engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
             )
         })
     } else {
@@ -1921,22 +1934,16 @@ fn analyze_material(
     };
     let emission_color_default = emission_color_socket
         .and_then(|socket| {
-            socket_floats::<3>(engine, socket).or_else(|| {
-                socket_floats::<4>(engine, socket).map(|c| [c[0], c[1], c[2]])
-            })
+            socket_floats::<3>(engine, socket)
+                .or_else(|| socket_floats::<4>(engine, socket).map(|c| [c[0], c[1], c[2]]))
         })
         .unwrap_or([0.; 3]);
     let mut emission_color = emission_color_default.map(|v| v.max(0.0));
-    if emissive_image.is_some()
-        && emission_color.iter().all(|&value| value <= 0.0)
-    {
+    if emissive_image.is_some() && emission_color.iter().all(|&value| value <= 0.0) {
         emission_color = [1.; 3];
     }
     let mut emission_radiance = emission_color.map(|value| value * emission_raw_strength);
-    let peak = emission_radiance
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max);
+    let peak = emission_radiance.iter().copied().fold(0.0_f32, f32::max);
     let mut emissive_strength = None;
     if peak > 1.0 {
         emissive_strength = Some(peak);
@@ -1944,7 +1951,7 @@ fn analyze_material(
     }
     let emissive_factor = (emissive_image.is_some()
         || emission_radiance.iter().any(|&value| value > 0.0))
-        .then_some(emission_radiance);
+    .then_some(emission_radiance);
     let emissive_image = if emission_raw_strength > 0.0 {
         emissive_image
     } else {
@@ -1970,14 +1977,7 @@ fn analyze_material(
     let clearcoat_texture = if is_principled {
         input_socket(engine, surface, &["Coat Weight", "Clearcoat"]).and_then(|socket| {
             image_from_socket(
-                engine,
-                tree,
-                socket,
-                uv_names,
-                active_uv,
-                warnings,
-                &name,
-                0,
+                engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
             )
         })
     } else {
@@ -1987,14 +1987,7 @@ fn analyze_material(
         input_socket(engine, surface, &["Coat Roughness", "Clearcoat Roughness"]).and_then(
             |socket| {
                 image_from_socket(
-                    engine,
-                    tree,
-                    socket,
-                    uv_names,
-                    active_uv,
-                    warnings,
-                    &name,
-                    0,
+                    engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
                 )
             },
         )
@@ -2009,26 +2002,12 @@ fn analyze_material(
                 let strength = scalar_input(engine, tree, source, &["Strength"]).unwrap_or(1.0);
                 let color = input_socket(engine, source, &["Color"])?;
                 let image = image_from_socket(
-                    engine,
-                    tree,
-                    color,
-                    uv_names,
-                    active_uv,
-                    warnings,
-                    &name,
-                    0,
+                    engine, tree, color, uv_names, active_uv, warnings, &name, 0,
                 )?;
                 Some((image, strength))
             } else {
                 image_from_socket(
-                    engine,
-                    tree,
-                    socket,
-                    uv_names,
-                    active_uv,
-                    warnings,
-                    &name,
-                    0,
+                    engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
                 )
                 .map(|image| (image, 1.0))
             }
@@ -2037,22 +2016,20 @@ fn analyze_material(
         None
     };
     let transmission_factor = if is_principled {
-        scalar_input(engine, tree, surface, &["Transmission Weight", "Transmission"])
-            .filter(|v| v.is_finite() && *v > 0.0)
+        scalar_input(
+            engine,
+            tree,
+            surface,
+            &["Transmission Weight", "Transmission"],
+        )
+        .filter(|v| v.is_finite() && *v > 0.0)
     } else {
         None
     };
     let transmission_texture = if is_principled {
         input_socket(engine, surface, &["Transmission Weight", "Transmission"]).and_then(|socket| {
             image_from_socket(
-                engine,
-                tree,
-                socket,
-                uv_names,
-                active_uv,
-                warnings,
-                &name,
-                0,
+                engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
             )
         })
     } else {
@@ -2072,14 +2049,7 @@ fn analyze_material(
     let sheen_color_texture = if is_principled {
         input_socket(engine, surface, &["Sheen Tint"]).and_then(|socket| {
             image_from_socket(
-                engine,
-                tree,
-                socket,
-                uv_names,
-                active_uv,
-                warnings,
-                &name,
-                0,
+                engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
             )
         })
     } else {
@@ -2088,14 +2058,7 @@ fn analyze_material(
     let sheen_roughness_texture = if is_principled {
         input_socket(engine, surface, &["Sheen Roughness"]).and_then(|socket| {
             image_from_socket(
-                engine,
-                tree,
-                socket,
-                uv_names,
-                active_uv,
-                warnings,
-                &name,
-                0,
+                engine, tree, socket, uv_names, active_uv, warnings, &name, 0,
             )
         })
     } else {
@@ -2121,10 +2084,12 @@ fn analyze_material(
     let blend_method = engine
         .idprop_get(handle, "gltf_alpha_mode")
         .ok()
-        .and_then(|v| v.as_str().map(|s| match s {
-            "MASK" => "CLIP".to_owned(),
-            other => other.to_owned(),
-        }))
+        .and_then(|v| {
+            v.as_str().map(|s| match s {
+                "MASK" => "CLIP".to_owned(),
+                other => other.to_owned(),
+            })
+        })
         .or_else(|| {
             engine
                 .get_json(handle, "blend_method")
@@ -2185,7 +2150,8 @@ fn analyze_material(
 
     // Remaining KHR_materials_* extensions
     let ior = if is_principled {
-        scalar_input(engine, tree, surface, &["IOR"]).filter(|v| v.is_finite() && (*v - 1.5).abs() > 1e-4)
+        scalar_input(engine, tree, surface, &["IOR"])
+            .filter(|v| v.is_finite() && (*v - 1.5).abs() > 1e-4)
     } else {
         None
     };
@@ -2255,9 +2221,9 @@ fn analyze_material(
         if node_kind(engine, node) != "ShaderNodeGroup" {
             continue;
         }
-        if group_tree_name(engine, node).is_some_and(|gn| {
-            gn == "glTF Settings" || gn.starts_with("glTF Material Output")
-        }) {
+        if group_tree_name(engine, node)
+            .is_some_and(|gn| gn == "glTF Settings" || gn.starts_with("glTF Material Output"))
+        {
             if let Some(s) = input_socket(engine, node, &["Thickness"]) {
                 volume_thickness_factor = socket_default_f32(engine, s).filter(|v| *v > 0.0);
                 volume_thickness_texture =
@@ -2444,10 +2410,7 @@ fn prepare_images(
     }
     let mut raw: HashMap<u64, RawImage> = HashMap::new();
     for (&old, &handle) in &handles {
-        raw.insert(
-            old,
-            read_raw_image(engine, files, handle, doc_path)?,
-        );
+        raw.insert(old, read_raw_image(engine, files, handle, doc_path)?);
     }
     let mut source_needed: HashSet<u64> = HashSet::new();
     let mut decode_needed: HashSet<u64> = HashSet::new();
@@ -2455,13 +2418,10 @@ fn prepare_images(
     let mut pack_indices: HashMap<PackKey, usize> = HashMap::new();
     let mut roles: Vec<PreparedRoles> = Vec::with_capacity(plans.len());
     for plan in plans.iter() {
-        let base = plan
-            .base_color
-            .as_ref()
-            .map(|(image, binding)| {
-                source_needed.insert(image.handle.old());
-                (image.clone(), binding.clone())
-            });
+        let base = plan.base_color.as_ref().map(|(image, binding)| {
+            source_needed.insert(image.handle.old());
+            (image.clone(), binding.clone())
+        });
         let normal = plan.normal.as_ref().map(|(image, scale)| {
             source_needed.insert(image.handle.old());
             (
@@ -2482,10 +2442,17 @@ fn prepare_images(
             source_needed.insert(image.handle.old());
             (OutRef::Source(image.handle.old()), image.binding.clone())
         });
-        let clearcoat_normal = plan.clearcoat_normal_texture.as_ref().map(|(image, scale)| {
-            source_needed.insert(image.handle.old());
-            (OutRef::Source(image.handle.old()), image.binding.clone(), *scale)
-        });
+        let clearcoat_normal = plan
+            .clearcoat_normal_texture
+            .as_ref()
+            .map(|(image, scale)| {
+                source_needed.insert(image.handle.old());
+                (
+                    OutRef::Source(image.handle.old()),
+                    image.binding.clone(),
+                    *scale,
+                )
+            });
         let transmission = plan.transmission_texture.as_ref().map(|image| {
             source_needed.insert(image.handle.old());
             (OutRef::Source(image.handle.old()), image.binding.clone())
@@ -2527,9 +2494,7 @@ fn prepare_images(
         let mut occlusion_binding = plan.occlusion.as_ref().map(|c| c.binding.clone());
         let is_passthrough_mr = match (&plan.rough, &plan.metal) {
             (Some(rough), Some(metal)) => {
-                rough.handle.old() == metal.handle.old()
-                    && rough.channel == 1
-                    && metal.channel == 2
+                rough.handle.old() == metal.handle.old() && rough.channel == 1 && metal.channel == 2
             }
             _ => false,
         };
@@ -2727,7 +2692,10 @@ fn to_material_notes(
     let resolve = |reference: OutRef| -> Option<Arc<[u8]>> {
         match reference {
             OutRef::Source(handle) => source_outputs.get(&handle).cloned(),
-            OutRef::Pack(index) => pack_outputs.get(index).cloned().filter(|bytes| !bytes.is_empty()),
+            OutRef::Pack(index) => pack_outputs
+                .get(index)
+                .cloned()
+                .filter(|bytes| !bytes.is_empty()),
         }
     };
     let names = engine.items(Kind::Image).into_iter().filter_map(|handle| {
@@ -3070,7 +3038,11 @@ fn expand_floats(
         };
         let start = element.checked_mul(width)?;
         let slice = data.get(start..start + width)?;
-        out.extend(slice.iter().map(|value| if value.is_finite() { *value } else { 0.0 }));
+        out.extend(
+            slice
+                .iter()
+                .map(|value| if value.is_finite() { *value } else { 0.0 }),
+        );
     }
     Some(out)
 }
@@ -3122,7 +3094,10 @@ fn build_entity_notes(
         let mut note = EntityNote::default();
         let data_handle = object.and_then(|object| engine.ptr(object, "data").ok().flatten());
         if let Some(data) = data_handle {
-            let ty = engine.value(data).map(|value| value.ty().to_owned()).unwrap_or_default();
+            let ty = engine
+                .value(data)
+                .map(|value| value.ty().to_owned())
+                .unwrap_or_default();
             if matches!(ty.as_str(), "Lamp" | "Light") {
                 let range = engine
                     .get_json(data, "use_custom_distance")
@@ -3195,11 +3170,15 @@ fn build_entity_notes(
                     }
                 } else if !authored.uvs.is_empty()
                     && authored.uvs.len() == authored.corner_verts.len()
-                    && let Some(values) = expand_pairs(authored.uvs.as_ref(), ba_blend::mesh::MeshDomain::Corner, map)
+                    && let Some(values) = expand_pairs(
+                        authored.uvs.as_ref(),
+                        ba_blend::mesh::MeshDomain::Corner,
+                        map,
+                    )
                 {
                     mesh_note.uv_layers.push(values);
                 }
-                let active_color_index = || -> Option<usize> {
+                let explicit_active_index = || -> Option<usize> {
                     if let Some(data) = data_handle
                         && let Ok(value) = engine.value(data)
                     {
@@ -3216,7 +3195,10 @@ fn build_entity_notes(
                             }
                         }
                     }
-                    (!authored.colors.is_empty()).then_some(0)
+                    None
+                };
+                let active_color_index = || {
+                    explicit_active_index().or_else(|| (!authored.colors.is_empty()).then_some(0))
                 };
                 // Check if any assigned material references a vertex color attribute in its node tree
                 // (matching Blender 5.3 io_scene_gltf2 manage_VC).
@@ -3261,6 +3243,13 @@ fn build_entity_notes(
                     }
                 }
                 let mut emit_fake_color0 = false;
+                // Only the selected COLOR_0 can change position; other layers
+                // keep the mesh's attribute order, regardless of their names.
+                let remaining = |skip: &[usize]| -> Vec<usize> {
+                    (0..authored.colors.len())
+                        .filter(|index| !skip.contains(index))
+                        .collect()
+                };
                 let choose: Vec<usize> = match params.vertex_color.as_str() {
                     "NONE" => Vec::new(),
                     "NAME" => {
@@ -3277,30 +3266,24 @@ fn build_entity_notes(
                             if order.is_empty() && has_material && !authored.colors.is_empty() {
                                 emit_fake_color0 = true;
                             }
-                            for index in 0..authored.colors.len() {
-                                if !order.contains(&index) {
-                                    order.push(index);
-                                }
-                            }
+                            let rest = remaining(&order);
+                            order.extend(rest);
                         }
                         order
                     }
                     "MATERIAL" => {
                         let mut order = Vec::new();
-                        if let Some(ref used_name) = material_vc {
+                        if let Some(used_name) = &material_vc {
                             let idx = match used_name {
-                                Some(name) => authored
-                                    .colors
-                                    .iter()
-                                    .position(|layer| layer.name == *name),
+                                Some(name) => {
+                                    authored.colors.iter().position(|layer| layer.name == *name)
+                                }
                                 None => active_color_index(),
                             };
                             if let Some(i) = idx {
                                 order.push(i);
                             }
-                        } else if !has_material
-                            && let Some(i) = active_color_index()
-                        {
+                        } else if !has_material && let Some(i) = active_color_index() {
                             order.push(i);
                         }
                         if params.all_vertex_colors && !authored.colors.is_empty() {
@@ -3316,11 +3299,8 @@ fn build_entity_notes(
                             {
                                 order.push(active_idx);
                             }
-                            for index in 0..authored.colors.len() {
-                                if !order.contains(&index) {
-                                    order.push(index);
-                                }
-                            }
+                            let rest = remaining(&order);
+                            order.extend(rest);
                         }
                         order
                     }
@@ -3334,11 +3314,8 @@ fn build_entity_notes(
                         if let Some(active_idx) = active_color_index() {
                             order.push(active_idx);
                         }
-                        for index in 0..authored.colors.len() {
-                            if !order.contains(&index) {
-                                order.push(index);
-                            }
-                        }
+                        let rest = remaining(&order);
+                        order.extend(rest);
                         order
                     }
                 };
@@ -3359,8 +3336,16 @@ fn build_entity_notes(
                     }
                 }
                 if params.attributes {
-                    let uv_set: HashSet<&str> = authored.uv_maps.iter().map(|layer| layer.name.as_str()).collect();
-                    let color_set: HashSet<&str> = authored.colors.iter().map(|layer| layer.name.as_str()).collect();
+                    let uv_set: HashSet<&str> = authored
+                        .uv_maps
+                        .iter()
+                        .map(|layer| layer.name.as_str())
+                        .collect();
+                    let color_set: HashSet<&str> = authored
+                        .colors
+                        .iter()
+                        .map(|layer| layer.name.as_str())
+                        .collect();
                     let skip = |name: &str| {
                         name.starts_with('.')
                             || matches!(
@@ -3377,31 +3362,37 @@ fn build_entity_notes(
                             }
                             let (values, width) = match &attr.values {
                                 ba_blend::mesh::AttributeValues::Bool(values) => (
-                                    values.iter().map(|v| if *v { 1.0 } else { 0.0 }).collect::<Vec<f32>>(),
+                                    values
+                                        .iter()
+                                        .map(|v| if *v { 1.0 } else { 0.0 })
+                                        .collect::<Vec<f32>>(),
                                     1,
                                 ),
-                                ba_blend::mesh::AttributeValues::Int(values) => (
-                                    values.iter().map(|v| *v as f32).collect::<Vec<f32>>(),
-                                    1,
-                                ),
-                                ba_blend::mesh::AttributeValues::Float(values) => (values.clone(), 1),
-                                ba_blend::mesh::AttributeValues::Vector(values) => (
-                                    values.iter().flat_map(|v| *v).collect::<Vec<f32>>(),
-                                    3,
-                                ),
+                                ba_blend::mesh::AttributeValues::Int(values) => {
+                                    (values.iter().map(|v| *v as f32).collect::<Vec<f32>>(), 1)
+                                }
+                                ba_blend::mesh::AttributeValues::Float(values) => {
+                                    (values.clone(), 1)
+                                }
+                                ba_blend::mesh::AttributeValues::Vector(values) => {
+                                    (values.iter().flat_map(|v| *v).collect::<Vec<f32>>(), 3)
+                                }
                             };
                             let values = if attr.single && values.len() == width {
                                 let count = match attr.domain {
                                     ba_blend::mesh::MeshDomain::Point => authored.positions.len(),
                                     ba_blend::mesh::MeshDomain::Face => authored.face_count(),
-                                    ba_blend::mesh::MeshDomain::Corner => authored.corner_verts.len(),
+                                    ba_blend::mesh::MeshDomain::Corner => {
+                                        authored.corner_verts.len()
+                                    }
                                     _ => 0,
                                 };
                                 values.iter().copied().cycle().take(count * width).collect()
                             } else {
                                 values
                             };
-                            if let Some(expanded) = expand_floats(&values, width, attr.domain, map) {
+                            if let Some(expanded) = expand_floats(&values, width, attr.domain, map)
+                            {
                                 mesh_note.custom.push(CustomAttributeNote {
                                     name: custom_attribute_name(&attr.name),
                                     width,
@@ -3412,7 +3403,11 @@ fn build_entity_notes(
                     }
                     for layer in &authored.float2_attributes {
                         if skip(&layer.name)
-                            || matches!(layer.domain, ba_blend::mesh::MeshDomain::Edge | ba_blend::mesh::MeshDomain::Other)
+                            || matches!(
+                                layer.domain,
+                                ba_blend::mesh::MeshDomain::Edge
+                                    | ba_blend::mesh::MeshDomain::Other
+                            )
                         {
                             continue;
                         }
@@ -3461,6 +3456,8 @@ struct GltfParams {
     vertex_color: String,
     vertex_color_name: Option<String>,
     all_vertex_colors: bool,
+    animation_mode: animation::AnimationMode,
+    animation_mode_explicit: bool,
     image_format: String,
     tangents: bool,
     texcoords: bool,
@@ -3481,9 +3478,27 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
     ) {
         return Err(invalid(
             format!("Invalid export_vertex_color '{vertex_color}'"),
-            "Use NONE, ACTIVE, ALL or MATERIAL.",
+            "Use MATERIAL, ACTIVE, ALL, NAME or NONE.",
         ));
     }
+    let animation_mode_text = text(params, "export_animation_mode")?
+        .unwrap_or("ACTIONS")
+        .to_ascii_uppercase();
+    let animation_mode = match animation_mode_text.as_str() {
+        "ACTIONS" => animation::AnimationMode::Actions,
+        "NLA_TRACKS" => animation::AnimationMode::NlaTracks,
+        "ACTIVE_ACTIONS" => animation::AnimationMode::ActiveActions,
+        "SCENE" => animation::AnimationMode::Scene,
+        other => {
+            return Err(invalid(
+                format!("Invalid export_animation_mode '{other}'"),
+                "Use ACTIONS, NLA_TRACKS, ACTIVE_ACTIONS or SCENE.",
+            ));
+        }
+    };
+    let animation_mode_explicit = params
+        .get("export_animation_mode")
+        .is_some_and(|value| !value.is_null());
     let image_format = text(params, "export_image_format")?
         .unwrap_or("AUTO")
         .to_ascii_uppercase();
@@ -3531,6 +3546,8 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
             .map(str::to_owned)
             .filter(|value| !value.is_empty()),
         all_vertex_colors: flag(params, "export_all_vertex_colors", true)?,
+        animation_mode,
+        animation_mode_explicit,
         image_format,
         tangents: flag(params, "export_tangents", true)?,
         texcoords: flag(params, "export_texcoords", true)?,
@@ -3560,9 +3577,9 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
                     break;
                 }
                 if let Ok(nm) = std::str::from_utf8(&blob[pos..pos + nlen]) {
-                    let sidx = u32::from_le_bytes(
-                        blob[pos + nlen..pos + nlen + 4].try_into().unwrap(),
-                    ) as usize;
+                    let sidx =
+                        u32::from_le_bytes(blob[pos + nlen..pos + nlen + 4].try_into().unwrap())
+                            as usize;
                     let mid: ba_scene_graph::Id =
                         blob[pos + nlen + 4..pos + nlen + 20].try_into().unwrap();
                     link_bindings
@@ -3624,13 +3641,8 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
                 .copied()
                 .flat_map(u32::to_le_bytes)
                 .collect();
-            let actual = ba_scene_graph::wire::slab_hash(
-                13,
-                9,
-                12,
-                mesh.indices.len() as u64,
-                &idx_bytes,
-            );
+            let actual =
+                ba_scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &idx_bytes);
             if &actual == topo {
                 let mut cloned = mesh.clone();
                 cloned.uv = uvs.clone();
@@ -4072,7 +4084,12 @@ fn stage_glb(
     };
     let scene_extras = params
         .extras
-        .then(|| engine.active_scene().ok().and_then(|scene| collect_extras(engine, scene)))
+        .then(|| {
+            engine
+                .active_scene()
+                .ok()
+                .and_then(|scene| collect_extras(engine, scene))
+        })
         .flatten();
     let options = ExportOptions {
         local_meshes: !qa,
@@ -4317,8 +4334,14 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             ));
         }
         let camera_fovs = gltf_params.cameras && gltf_params.pointer_animation;
-        let nla = animate && text(params, "export_animation_mode")? == Some("NLA_TRACKS");
-        let samples = if animate && !nla {
+        // Bare frame bounds still request a baked slice; glTF's default mode
+        // without a range is ACTIONS, as in Blender.
+        let mode = animate.then_some(if !gltf_params.animation_mode_explicit && ranged {
+            animation::AnimationMode::Scene
+        } else {
+            gltf_params.animation_mode
+        });
+        let samples = if mode == Some(animation::AnimationMode::Scene) {
             deformation.sample(ctx.engine, span, camera_fovs, &mut warnings)?
         } else {
             Vec::new()
@@ -4380,17 +4403,19 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         // compressed file's views cannot be moved.
         let mut rewritten = !mesh_nodes.is_empty();
         if animate || rewritten {
-            let animated = if nla {
+            let animated = if mode == Some(animation::AnimationMode::NlaTracks) {
                 animation::write_nla(ctx.engine, &object_index, &mut container.json, &mut bin, &mut deformation,
                     &mesh_nodes, &node_ids, gltf_params.y_up, camera_fovs, &mut warnings)?
             } else {
                 animation::write(
                     ctx.engine, &mut container.json, &mut bin, &deformation, &mesh_nodes,
-                    &node_ids, &samples, gltf_params.y_up, &mut warnings,
+                    &node_ids, &samples, mode, ranged.then_some(span), &object_index, gltf_params.y_up, &mut warnings,
                 )?
             };
             rewritten |= animated;
-            if animate && !animated && (animations == Some(true) || ranged) {
+            if !animated && (animations == Some(true) || ranged)
+                && matches!(mode, Some(animation::AnimationMode::Actions | animation::AnimationMode::Scene))
+            {
                 warnings.push(format!(
                     "no object moves or deforms between frames {} and {}: no animation was written",
                     span.0, span.1

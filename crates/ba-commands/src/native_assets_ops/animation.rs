@@ -1,4 +1,4 @@
-//! glTF skin nodes and sampled channels. Mesh positions are already in world
+//! glTF skin nodes and animation channels. Mesh positions are already in world
 //! space, so their nodes are either identity skins or relative object motion.
 use super::{deform::Deformations, gltf};
 use ba_core::dom::{Handle, NativeEngine};
@@ -7,6 +7,10 @@ use ba_scene_graph::Id;
 use glam::{DMat4, DQuat, DVec3, Mat4};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod clips;
+
+pub(super) use clips::AnimationMode;
 
 pub(super) type Affine = [f32; 12];
 type Trs = (DVec3, DQuat, DVec3);
@@ -188,7 +192,7 @@ impl Writer<'_> {
         push(self.json, "accessors", accessor)
     }
 
-    fn finish(self) {
+    fn finish(&mut self) {
         self.bin.resize(self.bin.len().next_multiple_of(4), 0);
         if !self.json["buffers"].is_array() {
             self.json["buffers"] = json!([{}]);
@@ -260,13 +264,33 @@ impl Writer<'_> {
     }
 }
 
+#[derive(Default)]
+struct Channels {
+    channels: Vec<Value>,
+    samplers: Vec<Value>,
+}
+
+impl Channels {
+    fn push(&mut self, input: usize, output: usize, target: Value, interpolation: &str) {
+        self.channels.push(json!({"sampler": self.samplers.len(), "target": target}));
+        self.samplers.push(json!({"input": input, "output": output, "interpolation": interpolation}));
+    }
+
+    fn finish(self, name: &str, writer: &mut Writer<'_>) -> bool {
+        if self.channels.is_empty() {
+            return false;
+        }
+        push(writer.json, "animations", json!({"name": name, "channels": self.channels, "samplers": self.samplers}));
+        true
+    }
+}
+
 struct Tracks<'a, 'b> {
     writer: &'a mut Writer<'b>,
     span: (i32, i32),
     fps: f64,
     input: Option<usize>,
-    channels: Vec<Value>,
-    samplers: Vec<Value>,
+    channels: Channels,
 }
 
 impl Tracks<'_, '_> {
@@ -292,10 +316,7 @@ impl Tracks<'_, '_> {
             self.writer.accessor(&times, "SCALAR", true)
         });
         let output = self.writer.accessor(values, kind, false);
-        self.channels
-            .push(json!({"sampler": self.samplers.len(), "target": target}));
-        self.samplers
-            .push(json!({"input":input,"output":output,"interpolation":"LINEAR"}));
+        self.channels.push(input, output, target, "LINEAR");
     }
 
     fn transform(
@@ -363,14 +384,22 @@ pub(super) fn write(
     mesh_nodes: &[(usize, Id)],
     node_ids: &[Id],
     samples: &[Frame],
+    mode: Option<AnimationMode>,
+    range: Option<(i64, i64)>,
+    objects: &super::scene::ObjectIndex,
     y_up: bool,
     warnings: &mut Vec<String>,
 ) -> Result<bool, CommandError> {
     let mut writer = Writer { json, bin };
     let axes = axes(y_up);
     let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
-    let animated = append_take(engine, &mut writer, deform, mesh_nodes, node_ids, &rig_nodes,
-        samples, axes, "Animation", warnings)?;
+    let animated = if let Some(mode @ (AnimationMode::Actions | AnimationMode::ActiveActions)) = mode {
+        clips::write_actions(engine, objects, &mut writer, deform, mesh_nodes, node_ids,
+            &rig_nodes, axes, mode, range, warnings)?
+    } else {
+        append_take(engine, &mut writer, deform, mesh_nodes, node_ids, &rig_nodes,
+            samples, axes, "Animation", warnings)?
+    };
     if animated || !deform.rigs.is_empty() {
         writer.finish();
     }
@@ -397,8 +426,7 @@ fn append_take(
             span,
             fps: fps(engine)?,
             input: None,
-            channels: Vec::new(),
-            samplers: Vec::new(),
+            channels: Channels::default(),
         };
         for (index, &id) in node_ids.iter().enumerate() {
             let node = &tracks.writer.json["nodes"][index];
@@ -466,11 +494,7 @@ fn append_take(
                 tracks.push(index, "weights", "SCALAR", &weights);
             }
         }
-        if !tracks.channels.is_empty() {
-            let animation = json!({"name":name,"channels":tracks.channels,"samplers":tracks.samplers});
-            push(writer.json, "animations", animation);
-            return Ok(true);
-        }
+        return Ok(tracks.channels.finish(name, tracks.writer));
     }
     Ok(false)
 }
@@ -479,6 +503,18 @@ struct NlaTake {
     name: String,
     tracks: Vec<Handle>,
     span: (i64, i64),
+    direct: Option<Vec<(Handle, ba_blend::rig::NlaStrip)>>,
+}
+
+fn simple_strip(strip: &ba_blend::rig::NlaStrip) -> bool {
+    const EVALUATE: i32 = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 29);
+    let length = (strip.actend - strip.actstart) * strip.scale.abs();
+    strip.action != 0 && strip.strip_type == 0 && strip.flags & EVALUATE == 0
+        && strip.blend_mode == 0 && strip.blend_in == 0. && strip.blend_out == 0.
+        && strip.fcurves.is_empty() && strip.modifiers.is_empty()
+        && (strip.repeat == 1. || strip.repeat == 0.)
+        && length.is_finite() && length > 0.
+        && (strip.end - strip.start - length).abs() <= 1e-4 * length.max(1.)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,28 +550,43 @@ pub(super) fn write_nla(
             }
             let Some(adt) = engine.ptr(owner, "adt")? else { continue };
             let tracks = engine.collection_items(adt, "nla_tracks")?;
+            let Some(anim) = ba_blend::rig::anim_data(engine.value(adt)?) else { continue };
             let mut stack = None::<NlaTake>;
-            for &track in &tracks {
-                let value = engine.value(track)?;
-                let mut strips = value.list("strips").peekable();
+            for (&track, parsed) in tracks.iter().zip(anim.tracks) {
+                if parsed.flags & ((1 << 2) | (1 << 10)) != 0 {
+                    continue;
+                }
+                let mut strips = parsed.strips.into_iter().filter(|strip| strip.flags & (1 << 12) == 0).peekable();
                 if strips.peek().is_none() {
                     continue;
                 }
                 let mut span = (i64::MAX, i64::MIN);
                 let mut blends = false;
-                for strip in strips {
-                    span.0 = span.0.min(strip.float("start") as i64);
-                    span.1 = span.1.max(strip.float("end") as i64);
-                    blends |= strip.int("blendmode") != 0;
+                let mut direct = None;
+                let single = strips.peek().is_some_and(simple_strip);
+                for (i, strip) in strips.enumerate() {
+                    span.0 = span.0.min(strip.start as i64);
+                    span.1 = span.1.max(strip.end as i64);
+                    blends |= strip.blend_mode != 0;
+                    direct = (i == 0 && single).then_some(strip);
                 }
                 if !blends && let Some(former) = stack.take() {
                     add_take(&mut takes, &mut merge, former);
                 }
-                let take = stack.get_or_insert_with(|| NlaTake {
-                    name: value.string("name").to_owned(), tracks: Vec::new(), span,
-                });
+                if stack.is_none() {
+                    stack = Some(NlaTake {
+                        name: engine.value(track)?.string("name").to_owned(), tracks: Vec::new(),
+                        span, direct: (!camera_fovs).then(Vec::new),
+                    });
+                }
+                let take = stack.as_mut().unwrap();
                 take.tracks.push(track);
                 take.span = (take.span.0.min(span.0), take.span.1.max(span.1));
+                if let Some(direct) = direct && let Some(strips) = &mut take.direct {
+                    strips.push((owner, direct));
+                } else {
+                    take.direct = None;
+                }
             }
             if let Some(take) = stack {
                 add_take(&mut takes, &mut merge, take);
@@ -543,10 +594,27 @@ pub(super) fn write_nla(
             owners.push((owner, adt, tracks));
         }
     }
-    let checkpoint = engine.checkpoint();
+    let mut clips = if takes.iter().any(|take| take.direct.is_some()) {
+        Some(clips::Clips::new(engine, objects, writer.json, deform, mesh_nodes, node_ids, &rig_nodes, axes)?)
+    } else {
+        None
+    };
+    let mut checkpoint = None;
     let result = (|| {
         let mut animated = false;
         for take in takes {
+            if let Some(strips) = &take.direct && let Some(clips) = &mut clips
+                && strips.iter().all(|(owner, strip)| clips.supports_strip(*owner, strip))
+            {
+                let origin = strips.iter().map(|(_, strip)| strip.start).fold(0., f32::min);
+                let mut clip = clips::Clip::default();
+                for (owner, strip) in strips {
+                    clips.strip(*owner, strip, origin, &mut writer, &mut clip, warnings)?;
+                }
+                animated |= clip.finish(&take.name, &mut writer);
+                continue;
+            }
+            let original = checkpoint.get_or_insert_with(|| engine.checkpoint());
             let active: HashSet<_> = take.tracks.into_iter().collect();
             for (owner, adt, tracks) in &owners {
                 engine.bind_action(*owner, None)?;
@@ -561,12 +629,12 @@ pub(super) fn write_nla(
             let samples = deform.sample(engine, take.span, camera_fovs, warnings)?;
             animated |= append_take(engine, &mut writer, deform, mesh_nodes, node_ids, &rig_nodes,
                 &samples, axes, &take.name, warnings)?;
-            engine.restore(&checkpoint)?;
+            engine.restore(original)?;
         }
         Ok::<_, CommandError>(animated)
     })();
-    if result.is_err() {
-        engine.restore(&checkpoint)?;
+    if result.is_err() && let Some(original) = &checkpoint {
+        engine.restore(original)?;
     }
     let animated = result?;
     if animated || !deform.rigs.is_empty() {
@@ -582,6 +650,11 @@ fn add_take(takes: &mut Vec<NlaTake>, merge: &mut BTreeMap<String, usize>, take:
             let existing = &mut takes[index];
             existing.span = (existing.span.0.min(take.span.0), existing.span.1.max(take.span.1));
             existing.tracks.extend(take.tracks);
+            if let (Some(strips), Some(more)) = (&mut existing.direct, take.direct) {
+                strips.extend(more);
+            } else {
+                existing.direct = None;
+            }
             return;
         }
         merge.insert(take.name.clone(), takes.len());

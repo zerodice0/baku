@@ -2,11 +2,13 @@
 //! must bake into the requested LightmapUV layer while a different render UV map stays
 //! available to materials.
 
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{
+    HandlerRegistry, SessionState,
+    native_physics_bake_ops::{DirectHost, GpuHooks, NativeContext, cycles_bake},
+};
 use ba_core::dom::NativeEngine;
 use ba_protocol::BaConfig;
 use serde_json::{Value, json};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -155,13 +157,16 @@ fn ba_bake_and_bpy_bake_use_the_named_lightmap_uv() {
     let mut config = BaConfig::default();
     run_script(&mut engine, &mut state, &mut config, SETUP);
 
-    // 1. The CLI bake command's native implementation bakes into a named UV map.
-    let blend = dir.join("dev89.blend");
-    fs::write(&blend, engine.exact_save()).unwrap();
+    // 1. The shared CLI bake handler bakes into a named UV map.
     let out = dir.join("lightmap.png");
-    let result = ba_core::lightmap::bake(
-        &worker,
-        &blend,
+    let mut host = DirectHost { root: None, cycles_worker: Some(worker) };
+    let mut ctx = NativeContext {
+        engine: &mut engine,
+        host: &mut host,
+        hooks: &mut GpuHooks::default(),
+    };
+    let result = cycles_bake::handle(
+        &mut ctx,
         &json!({
             "object": "Plane",
             "path": out,
@@ -170,6 +175,8 @@ fn ba_bake_and_bpy_bake_use_the_named_lightmap_uv() {
             "width": 32,
             "height": 32,
             "samples": 1,
+            "device": "CPU",
+            "margin": 0,
         }),
     )
     .expect("lightmap bake");

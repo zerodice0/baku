@@ -211,9 +211,9 @@ fn device_schema() -> Value {
     json!({
         "title": "Render device",
         "type": "string",
-        "enum": ["AUTO", "GPU", "CPU"],
+        "enum": ["AUTO", "GPU", "CPU", "OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"],
         "default": "AUTO",
-        "description": "Processor this render runs on. AUTO follows the scene and falls back to Cycles on the CPU when no GPU is usable, reporting why; fresh GPU sessions on macOS default to GPU with AUTO or METAL. CPU: render the scene with Cycles without a GPU slot or GPU admission. GPU: require a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), returning INVALID_STATE when none is usable. An explicitly requested EEVEE engine accepts GPU or AUTO; Workbench accepts AUTO. The override leaves the scene unchanged."
+        "description": "AUTO follows the scene and falls back to CPU when no GPU is usable. CPU skips GPU admission. GPU requires a usable Cycles GPU backend. OPTIX, CUDA, HIP, ONEAPI and METAL require that exact backend. Workbench accepts AUTO. The override leaves the scene unchanged."
     })
 }
 
@@ -394,10 +394,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Engine override; preset scene only."},
                     "view": view_schema(false),
                     "isolate":isolate_schema(),
+                    "scene": {"type": "string", "minLength": 1, "description": "Optional active-scene guard: fail fast with INVALID_STATE if the active scene name does not match."},
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
-                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"], "description": "Output format override. Multilayer EXR includes the selected view layer's passes, or all enabled layers with all_view_layers."},
+                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"], "description": "Output format override for preset scene; preview presets write PNG. Multilayer EXR includes the selected view layer's passes, or all enabled layers with all_view_layers."},
                     "view_layer": {"type": "string", "minLength": 1, "description": "View layer to render. Defaults to the active view layer."},
                     "all_view_layers": {"type": "boolean", "default": false, "description": "Render all enabled view layers; requires multilayer EXR and excludes view_layer."},
+                    "passes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "description": "Optional AOV pass names for OPEN_EXR / OPEN_EXR_MULTILAYER (beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout)."},
                     "bloom": bloom_schema(),
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
@@ -676,6 +678,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "view_layer": {"type": "string", "minLength": 1, "description": "View layer to render in each frame. Defaults to the active view layer."},
                     "frame_end": {"type": "integer", "description": "Last frame. Defaults to scene.frame_end."},
                     "frame_step": {"type": "integer", "minimum": 1, "maximum": 1048574, "default": 1, "description": "Stride between rendered frames."},
+                    "frames": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "description": "Optional sparse list of frame numbers to render (sorted and deduplicated; mutually exclusive with frame_start/frame_end/frame_step)."},
+                    "scene": {"type": "string", "minLength": 1, "description": "Optional active-scene guard: fail fast with INVALID_STATE if the active scene name does not match."},
+                    "camera": {"type": "string", "minLength": 1, "description": "Optional camera object override; isolated per-camera frame-store keys keep sibling cameras cached."},
+                    "file_format": {"type": "string", "enum": ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"], "default": "PNG", "description": "Output frame format (PNG writes frame_####.png; OPEN_EXR and OPEN_EXR_MULTILAYER write frame_####.exr)."},
+                    "use_cache": {"type": "boolean", "default": true, "description": "Reuse verified frames from the configured frame store. Pass false to render every frame again."},
+                    "passes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "description": "Optional AOV pass names for OPEN_EXR / OPEN_EXR_MULTILAYER (beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout)."},
+                    "film_transparent": {"type": "boolean", "description": "Transparent-film override, restored after the call."},
                     "out_dir": {
                         "type": "string",
                         "minLength": 1,
@@ -688,6 +697,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame: exactly as long as the video, to the sample, both from time 0; no limiter or loudness normalisation. Needs encode_mp4."},
+                    "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Render engine override (for example CYCLES for farm renders), restored after the call."},
                     "device": device_schema(),
                     "bloom": bloom_schema(),
                     "worker": {"type":"string","description":"Render every frame on this worker only: hostname, label, unique ID prefix (8+ hex), home or local. No frame reuse or fallback."},
@@ -710,6 +720,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "out_dir": {"type": "string"},
                     "frames_rendered": {"type": "integer"},
                     "frame_count": {"type": "integer", "minimum": 1, "description": "Frames the range selects."},
+                    "sequence_digest": {"type": "string", "description": "Frame-store proof for this sequence, present when eligible for reuse."},
                     "chunk_size": {"type": "integer", "minimum": 1, "description": "Frames per ba_render_anim call."},
                     "frames": {
                         "type": "array",
@@ -719,6 +730,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "frame": {"type": "integer"},
                                 "path": {"type": "string"},
+                                "cached": {"type": "boolean", "description": "The verified frame was reused from the frame store."},
                                 "mean_luma": {"type": "number"},
                                 "clipped_pct": {"type": "number"},
                                 "is_blank": {"type": "boolean"}
@@ -749,6 +761,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "elapsed_ms": {"type": "number", "description": "Server render time including worker startup and scene sync, excluding client transport."},
                     "video_path": {"type": ["string", "null"]},
                     "engine": {"type": "string"},
+                    "file_format": {"type": "string", "enum": ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"], "description": "Output frame format written."},
                     "samples": {"type": ["integer", "null"], "description": "Samples per frame (override, else the scene's); null for Workbench."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage] the frames rendered at (overrides, else the scene's)."},
                     "device": {"type": "string", "description": "Cycles compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench."},

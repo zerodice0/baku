@@ -119,6 +119,9 @@ impl NativeEngine {
         }
         let record = self.document().dna().find(ty)
             .ok_or_else(|| ShimError::unsupported(format!("this document has no {ty}")))?;
+        let textured = old == 0
+            && ty.starts_with("NodeTex")
+            && self.document().dna().field(record, "base").is_some();
         self.writable(node)?;
         if old != 0 && fields.is_empty() {
             return Ok(());
@@ -129,6 +132,18 @@ impl NativeEngine {
             } else {
                 Key::data(node.owner(), old)
             };
+            if textured {
+                // Newly allocated texture storage needs Blender's identity mappings.
+                e.floats(storage, "base.tex_mapping.size", &[1.0; 3])?;
+                e.floats(storage, "base.tex_mapping.max", &[1.0; 3])?;
+                for (axis, value) in ["projx", "projy", "projz"].into_iter().zip(1..) {
+                    e.int(storage, &format!("base.tex_mapping.{axis}"), value)?;
+                }
+                for level in ["bright", "contrast", "saturation"] {
+                    e.floats(storage, &format!("base.color_mapping.{level}"), &[1.0])?;
+                }
+                e.floats(storage, "base.color_mapping.blend_color", &[0.8; 3])?;
+            }
             for field in fields {
                 let (StorageField::Int(path, _) | StorageField::Floats(path, _)) = field;
                 // Older SDNA may omit optional fields.

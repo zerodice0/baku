@@ -216,7 +216,9 @@ pub(super) fn rain_attribute(
     let mesh_id = scene::id(4, i);
     let mesh = &graph.meshes[&mesh_id];
     anyhow::ensure!(values.len() == mesh.positions.len(), "invalid rain weights");
-    graph.entities.get_mut(&scene::id(3, i)).unwrap().visibility &= !32;
+    if matches!(label, ".cycles.attr.rain_weight" | ".cycles.attr.wet_mask") {
+        graph.entities.get_mut(&scene::id(3, i)).unwrap().visibility &= !32;
+    }
     scene::mesh_attribute_hashed(
         &mut graph.assets,
         mesh,
@@ -501,50 +503,706 @@ fn mesh_volume_boxes(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> Result<Vec<([f32;
     }
 }
 
+pub(crate) struct LiquidCouplingInfo {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub config_hash: [u8; 32],
+    pub auto_stain_color: [f32; 3],
+    pub auto_temp_c: f32,
+}
+
 pub(super) struct Source {
     layers: Layers,
     input: Input,
 }
 
-struct CachedJetSurface {
-    liquid: FluidMesh,
-    spray: Option<FluidMesh>,
-    wetting: Option<(FluidMesh, Vec<f32>)>,
+pub(crate) struct CachedJetSurface {
+    pub(crate) liquid: FluidMesh,
+    pub(crate) spray: Option<FluidMesh>,
+    pub(crate) wetting: Option<(FluidMesh, Vec<f32>)>,
 }
 
-const MAX_CACHED_SIM_CONFIGS: usize = 16;
+pub const BFLUID01_MAGIC: [u8; 8] = *b"BFLUID01";
+const BFLUID01_VERSION: u32 = 1;
+const BFLUID01_FLAG_QUANTIZED: u32 = 1;
+const BFLUID01_FLAG_ZSTD: u32 = 2;
+const BFLUID01_HEADER_LEN: usize = 48;
+const BFLUID01_VERT_CHUNK: usize = 16384;
+const DISK_BACKED_LIQUID_RAM_WINDOW: usize = 2;
 
-#[derive(Default)]
+static BFLUID_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fluid_mesh_heap_bytes(mesh: &FluidMesh) -> usize {
+    mesh.positions
+        .len()
+        .saturating_mul(size_of::<[f32; 3]>())
+        .saturating_add(mesh.normals.len().saturating_mul(size_of::<[f32; 3]>()))
+        .saturating_add(mesh.velocities.len().saturating_mul(size_of::<[f32; 3]>()))
+        .saturating_add(mesh.indices.len().saturating_mul(size_of::<u32>()))
+}
+
+impl CachedJetSurface {
+    fn heap_bytes(&self) -> usize {
+        let mut total = fluid_mesh_heap_bytes(&self.liquid);
+        if let Some(spray) = &self.spray {
+            total = total.saturating_add(fluid_mesh_heap_bytes(spray));
+        }
+        if let Some((wet, mask)) = &self.wetting {
+            total = total
+                .saturating_add(fluid_mesh_heap_bytes(wet))
+                .saturating_add(mask.len().saturating_mul(size_of::<f32>()));
+        }
+        total
+    }
+}
+
+fn oct_encode_i16(n: [f32; 3]) -> [i16; 2] {
+    let l1 = n[0].abs() + n[1].abs() + n[2].abs();
+    if !l1.is_finite() || l1 <= 1e-20 {
+        return [0, 0];
+    }
+    let mut x = n[0] / l1;
+    let mut y = n[1] / l1;
+    if n[2] < 0.0 {
+        let ox = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let oy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = ox;
+        y = oy;
+    }
+    let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    [q(x), q(y)]
+}
+
+fn oct_decode_i16(q: [i16; 2]) -> [f32; 3] {
+    let x = f32::from(q[0]) / 32767.0;
+    let y = f32::from(q[1]) / 32767.0;
+    let z = 1.0 - x.abs() - y.abs();
+    let t = (-z).max(0.0);
+    let nx = x + if x >= 0.0 { -t } else { t };
+    let ny = y + if y >= 0.0 { -t } else { t };
+    let len = (nx * nx + ny * ny + z * z).sqrt();
+    if len > 1e-20 {
+        [nx / len, ny / len, z / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn encode_vec3_quantized(out: &mut Vec<u8>, vals: &[[f32; 3]]) -> anyhow::Result<()> {
+    let count = u32::try_from(vals.len()).map_err(|_| anyhow::anyhow!("BFLUID01 count overflow"))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for chunk in vals.chunks(BFLUID01_VERT_CHUNK) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in chunk {
+            for a in 0..3 {
+                anyhow::ensure!(v[a].is_finite(), "non-finite BFLUID01 vector");
+                lo[a] = lo[a].min(v[a]);
+                hi[a] = hi[a].max(v[a]);
+            }
+        }
+        for v in lo {
+            out.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        for v in hi {
+            out.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let inv = [
+            if hi[0] > lo[0] { 65535.0 / (hi[0] - lo[0]) } else { 0.0 },
+            if hi[1] > lo[1] { 65535.0 / (hi[1] - lo[1]) } else { 0.0 },
+            if hi[2] > lo[2] { 65535.0 / (hi[2] - lo[2]) } else { 0.0 },
+        ];
+        // Store per-axis planar u16 streams so zstd achieves higher compression.
+        for a in 0..3 {
+            for v in chunk {
+                let q = ((v[a] - lo[a]) * inv[a]).clamp(0.0, 65535.0).round() as u16;
+                out.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| anyhow::anyhow!("BFLUID01 offset overflow"))?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| anyhow::anyhow!("truncated BFLUID01 payload"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> anyhow::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> anyhow::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> anyhow::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn f32(&mut self) -> anyhow::Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    fn f64(&mut self) -> anyhow::Result<f64> {
+        Ok(f64::from_bits(u64::from_le_bytes(
+            self.take(8)?.try_into().unwrap(),
+        )))
+    }
+}
+
+fn decode_vec3_quantized(r: &mut ByteReader<'_>) -> anyhow::Result<Vec<[f32; 3]>> {
+    let count = usize::try_from(r.u32()?)?;
+    let mut out = Vec::with_capacity(count);
+    let mut remaining = count;
+    while remaining > 0 {
+        let n = remaining.min(BFLUID01_VERT_CHUNK);
+        let lo = [r.f32()?, r.f32()?, r.f32()?];
+        let hi = [r.f32()?, r.f32()?, r.f32()?];
+        for a in 0..3 {
+            anyhow::ensure!(
+                lo[a].is_finite() && hi[a].is_finite() && lo[a] <= hi[a],
+                "invalid BFLUID01 chunk bounds"
+            );
+        }
+        let span = [
+            (hi[0] - lo[0]) / 65535.0,
+            (hi[1] - lo[1]) / 65535.0,
+            (hi[2] - lo[2]) / 65535.0,
+        ];
+        let base = out.len();
+        out.resize(base + n, [0.0; 3]);
+        for a in 0..3 {
+            let bytes = r.take(n * 2)?;
+            for i in 0..n {
+                let q = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+                out[base + i][a] = lo[a] + f32::from(q) * span[a];
+            }
+        }
+        remaining -= n;
+    }
+    Ok(out)
+}
+
+fn encode_fluid_mesh(out: &mut Vec<u8>, mesh: &FluidMesh) -> anyhow::Result<()> {
+    let flags = u8::from(mesh.vertex_overflow) | (u8::from(mesh.triangle_overflow) << 1);
+    out.push(flags);
+    out.extend_from_slice(&mesh.active_cells.to_le_bytes());
+    out.extend_from_slice(&mesh.extract_ms.to_bits().to_le_bytes());
+    encode_vec3_quantized(out, &mesh.positions)?;
+    let n_count =
+        u32::try_from(mesh.normals.len()).map_err(|_| anyhow::anyhow!("normal count overflow"))?;
+    out.extend_from_slice(&n_count.to_le_bytes());
+    for n in &mesh.normals {
+        let [qx, qy] = oct_encode_i16(*n);
+        out.extend_from_slice(&qx.to_le_bytes());
+        out.extend_from_slice(&qy.to_le_bytes());
+    }
+    encode_vec3_quantized(out, &mesh.velocities)?;
+    // Exact delta + zigzag + byte-shuffled u32 triangle indices.
+    let i_count =
+        u32::try_from(mesh.indices.len()).map_err(|_| anyhow::anyhow!("index count overflow"))?;
+    out.extend_from_slice(&i_count.to_le_bytes());
+    let mut prev = 0i64;
+    let mut zz = Vec::with_capacity(mesh.indices.len());
+    for &idx in &mesh.indices {
+        let delta = i64::from(idx) - prev;
+        prev = i64::from(idx);
+        let d32 = delta as i32;
+        let encoded = ((d32 << 1) ^ (d32 >> 31)) as u32;
+        zz.push(encoded);
+    }
+    for byte_lane in 0..4 {
+        for &v in &zz {
+            out.push((v >> (byte_lane * 8)) as u8);
+        }
+    }
+    Ok(())
+}
+
+fn decode_fluid_mesh(r: &mut ByteReader<'_>) -> anyhow::Result<FluidMesh> {
+    let flags = r.u8()?;
+    let active_cells = r.u32()?;
+    let extract_ms = r.f64()?;
+    let positions = decode_vec3_quantized(r)?;
+    let n_count = usize::try_from(r.u32()?)?;
+    let n_bytes = r.take(
+        n_count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("BFLUID01 normal overflow"))?,
+    )?;
+    let mut normals = Vec::with_capacity(n_count);
+    for i in 0..n_count {
+        let qx = i16::from_le_bytes([n_bytes[i * 4], n_bytes[i * 4 + 1]]);
+        let qy = i16::from_le_bytes([n_bytes[i * 4 + 2], n_bytes[i * 4 + 3]]);
+        normals.push(oct_decode_i16([qx, qy]));
+    }
+    let velocities = decode_vec3_quantized(r)?;
+    let i_count = usize::try_from(r.u32()?)?;
+    let i_bytes = r.take(
+        i_count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("BFLUID01 index overflow"))?,
+    )?;
+    let mut indices = Vec::with_capacity(i_count);
+    let mut prev = 0i64;
+    for i in 0..i_count {
+        let encoded = u32::from_le_bytes([
+            i_bytes[i],
+            i_bytes[i_count + i],
+            i_bytes[2 * i_count + i],
+            i_bytes[3 * i_count + i],
+        ]);
+        let d32 = ((encoded >> 1) as i32) ^ (-((encoded & 1) as i32));
+        prev += i64::from(d32);
+        let idx = u32::try_from(prev).map_err(|_| anyhow::anyhow!("corrupt BFLUID01 index"))?;
+        anyhow::ensure!(
+            (idx as usize) < positions.len(),
+            "BFLUID01 index out of range"
+        );
+        indices.push(idx);
+    }
+    Ok(FluidMesh {
+        positions,
+        normals,
+        velocities,
+        indices,
+        active_cells,
+        vertex_overflow: flags & 1 != 0,
+        triangle_overflow: flags & 2 != 0,
+        extract_ms,
+    })
+}
+
+pub(crate) fn encode_bfluid01(frame: u32, surface: &CachedJetSurface) -> anyhow::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let presence = u8::from(surface.spray.is_some()) | (u8::from(surface.wetting.is_some()) << 1);
+    raw.push(presence);
+    encode_fluid_mesh(&mut raw, &surface.liquid)?;
+    if let Some(spray) = &surface.spray {
+        encode_fluid_mesh(&mut raw, spray)?;
+    }
+    if let Some((wet, mask)) = &surface.wetting {
+        encode_fluid_mesh(&mut raw, wet)?;
+        let m_count =
+            u32::try_from(mask.len()).map_err(|_| anyhow::anyhow!("wet_mask count overflow"))?;
+        raw.extend_from_slice(&m_count.to_le_bytes());
+        for &w in mask {
+            let q = (w.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            raw.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    let compressed =
+        ruzstd::encoding::compress_to_vec(raw.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    let (use_zstd, payload): (bool, &[u8]) = if compressed.len() < raw.len() {
+        (true, &compressed)
+    } else {
+        (false, &raw)
+    };
+    let flags = BFLUID01_FLAG_QUANTIZED | if use_zstd { BFLUID01_FLAG_ZSTD } else { 0 };
+    let digest = blake3::hash(payload);
+    let mut out = Vec::with_capacity(BFLUID01_HEADER_LEN + payload.len());
+    out.extend_from_slice(&BFLUID01_MAGIC);
+    out.extend_from_slice(&BFLUID01_VERSION.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&frame.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    out.extend_from_slice(&digest.as_bytes()[..16]);
+    debug_assert_eq!(out.len(), BFLUID01_HEADER_LEN);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub(crate) fn decode_bfluid01(bytes: &[u8], expected_frame: u32) -> anyhow::Result<CachedJetSurface> {
+    anyhow::ensure!(bytes.len() >= BFLUID01_HEADER_LEN, "truncated BFLUID01 header");
+    anyhow::ensure!(&bytes[..8] == BFLUID01_MAGIC.as_slice(), "bad BFLUID01 magic");
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    anyhow::ensure!(
+        version == BFLUID01_VERSION,
+        "unsupported BFLUID01 version {version}"
+    );
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    anyhow::ensure!(
+        flags & !(BFLUID01_FLAG_QUANTIZED | BFLUID01_FLAG_ZSTD) == 0
+            && flags & BFLUID01_FLAG_QUANTIZED != 0,
+        "unsupported BFLUID01 flags {flags}"
+    );
+    let frame = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    anyhow::ensure!(
+        frame == expected_frame,
+        "cached BFLUID01 frame {frame} != expected {expected_frame}"
+    );
+    let raw_len = usize::try_from(u64::from_le_bytes(bytes[24..32].try_into().unwrap()))?;
+    let expected_digest = &bytes[32..48];
+    let payload = &bytes[BFLUID01_HEADER_LEN..];
+    let actual_digest = blake3::hash(payload);
+    anyhow::ensure!(
+        &actual_digest.as_bytes()[..16] == expected_digest,
+        "BFLUID01 checksum mismatch"
+    );
+    let raw = if flags & BFLUID01_FLAG_ZSTD != 0 {
+        use std::io::Read;
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(payload)
+            .map_err(|e| anyhow::anyhow!("invalid BFLUID01 zstd stream: {e}"))?;
+        let mut buf = vec![0u8; raw_len];
+        let mut filled = 0usize;
+        while filled < raw_len {
+            let n = dec
+                .read(&mut buf[filled..])
+                .map_err(|e| anyhow::anyhow!("corrupt BFLUID01 zstd stream: {e}"))?;
+            anyhow::ensure!(n > 0, "truncated BFLUID01 zstd stream");
+            filled += n;
+        }
+        buf
+    } else {
+        anyhow::ensure!(payload.len() == raw_len, "BFLUID01 raw length mismatch");
+        payload.to_vec()
+    };
+    let mut r = ByteReader { data: &raw, pos: 0 };
+    let presence = r.u8()?;
+    let liquid = decode_fluid_mesh(&mut r)?;
+    let spray = if presence & 1 != 0 {
+        Some(decode_fluid_mesh(&mut r)?)
+    } else {
+        None
+    };
+    let wetting = if presence & 2 != 0 {
+        let mesh = decode_fluid_mesh(&mut r)?;
+        let m_count = usize::try_from(r.u32()?)?;
+        let mut mask = Vec::with_capacity(m_count);
+        for _ in 0..m_count {
+            mask.push(f32::from(r.u16()?) / 65535.0);
+        }
+        Some((mesh, mask))
+    } else {
+        None
+    };
+    anyhow::ensure!(r.pos == raw.len(), "trailing bytes in BFLUID01 payload");
+    Ok(CachedJetSurface {
+        liquid,
+        spray,
+        wetting,
+    })
+}
+
+fn bfluid_frame_path(cache_dir: &std::path::Path, hash: [u8; 32], frame: u32) -> PathBuf {
+    cache_dir
+        .join(hex::encode(&hash[..8]))
+        .join(format!("fluid_{frame:06}.bfluid"))
+}
+
+fn has_bfluid_frame(cache_dir: &std::path::Path, hash: [u8; 32], frame: u32) -> bool {
+    use std::io::Read;
+    let path = bfluid_frame_path(cache_dir, hash, frame);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < BFLUID01_HEADER_LEN as u64 {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(&path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && magic == BFLUID01_MAGIC
+}
+
+fn write_bfluid_frame(
+    cache_dir: &std::path::Path,
+    hash: [u8; 32],
+    frame: u32,
+    surface: &CachedJetSurface,
+) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    let path = bfluid_frame_path(cache_dir, hash, frame);
+    if has_bfluid_frame(cache_dir, hash, frame) {
+        return Ok(path);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid BFLUID01 cache path"))?;
+    fs::create_dir_all(dir)?;
+    let bytes = encode_bfluid01(frame, surface)?;
+    let (mut file, tmp) = loop {
+        let serial = BFLUID_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".fluid_{frame:06}_{}_{serial}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (f, tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Err(e) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(path)
+}
+
+fn read_bfluid_frame(
+    cache_dir: &std::path::Path,
+    hash: [u8; 32],
+    frame: u32,
+) -> anyhow::Result<Option<Arc<CachedJetSurface>>> {
+    let path = bfluid_frame_path(cache_dir, hash, frame);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(anyhow::anyhow!("not a regular .bfluid file: {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let bytes = fs::read(&path)?;
+    Ok(Some(Arc::new(decode_bfluid01(&bytes, frame)?)))
+}
+
+struct LocalLiquidCache {
+    entries: BTreeMap<u32, (Arc<CachedJetSurface>, usize, u64)>,
+    lru: BTreeMap<u64, u32>,
+    next_tick: u64,
+    total_bytes: usize,
+    budget_bytes: usize,
+    max_frames: Option<usize>,
+}
+
+impl LocalLiquidCache {
+    fn new(disk_backed: bool) -> Self {
+        Self::with_limits(
+            crate::snow::sim_ram_budget_bytes(),
+            disk_backed.then_some(DISK_BACKED_LIQUID_RAM_WINDOW),
+        )
+    }
+
+    fn with_limits(budget_bytes: usize, max_frames: Option<usize>) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            lru: BTreeMap::new(),
+            next_tick: 1,
+            total_bytes: 0,
+            budget_bytes,
+            max_frames,
+        }
+    }
+
+    fn set_disk_backed(&mut self, disk_backed: bool) {
+        self.max_frames = disk_backed.then_some(DISK_BACKED_LIQUID_RAM_WINDOW);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+
+    fn contains_key(&self, frame: &u32) -> bool {
+        self.entries.contains_key(frame)
+    }
+
+    fn get(&mut self, frame: &u32) -> Option<Arc<CachedJetSurface>> {
+        let tick = self.next_tick;
+        let entry = self.entries.get_mut(frame)?;
+        self.lru.remove(&entry.2);
+        entry.2 = tick;
+        self.lru.insert(tick, *frame);
+        self.next_tick = self.next_tick.wrapping_add(1);
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, frame: u32, surface: Arc<CachedJetSurface>) {
+        let bytes = surface.heap_bytes();
+        if let Some((_, old_bytes, old_tick)) = self.entries.remove(&frame) {
+            self.lru.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        self.entries.insert(frame, (surface, bytes, tick));
+        self.lru.insert(tick, frame);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.entries.len() > 1 {
+            let over_frames = self.max_frames.is_some_and(|m| self.entries.len() > m.max(1));
+            let over_bytes = self.total_bytes > self.budget_bytes;
+            if !over_frames && !over_bytes {
+                break;
+            }
+            let Some((&oldest_tick, &oldest_frame)) = self.lru.iter().next() else {
+                break;
+            };
+            if oldest_frame == frame {
+                break;
+            }
+            self.lru.remove(&oldest_tick);
+            if let Some((_, removed_bytes, _)) = self.entries.remove(&oldest_frame) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+type LiquidCacheEntry = (Arc<CachedJetSurface>, usize, u64);
+
 struct SharedLiquidCache {
-    order: Vec<[u8; 32]>,
-    by_config: HashMap<[u8; 32], BTreeMap<u32, Arc<CachedJetSurface>>>,
+    by_config: HashMap<[u8; 32], BTreeMap<u32, LiquidCacheEntry>>,
+    lru: BTreeMap<u64, ([u8; 32], u32)>,
+    next_tick: u64,
+    total_bytes: usize,
+    budget_bytes: usize,
+}
+
+impl Default for SharedLiquidCache {
+    fn default() -> Self {
+        Self::with_budget(crate::snow::sim_ram_budget_bytes())
+    }
 }
 
 impl SharedLiquidCache {
-    fn get(&mut self, config_hash: [u8; 32], frame: u32) -> Option<Arc<CachedJetSurface>> {
-        let surface = self.by_config.get(&config_hash)?.get(&frame).cloned()?;
-        if let Some(pos) = self.order.iter().position(|h| *h == config_hash) {
-            self.order.remove(pos);
-            self.order.push(config_hash);
+    fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            by_config: HashMap::new(),
+            lru: BTreeMap::new(),
+            next_tick: 1,
+            total_bytes: 0,
+            budget_bytes,
         }
-        Some(surface)
+    }
+
+    fn get(&mut self, config_hash: [u8; 32], frame: u32) -> Option<Arc<CachedJetSurface>> {
+        let tick = self.next_tick;
+        let entry = self.by_config.get_mut(&config_hash)?.get_mut(&frame)?;
+        self.lru.remove(&entry.2);
+        entry.2 = tick;
+        self.lru.insert(tick, (config_hash, frame));
+        self.next_tick = self.next_tick.wrapping_add(1);
+        Some(Arc::clone(&entry.0))
     }
 
     fn insert(&mut self, config_hash: [u8; 32], frame: u32, surface: Arc<CachedJetSurface>) {
-        if let Some(pos) = self.order.iter().position(|h| *h == config_hash) {
-            self.order.remove(pos);
-        } else if self.order.len() >= MAX_CACHED_SIM_CONFIGS {
-            let evicted = self.order.remove(0);
-            self.by_config.remove(&evicted);
+        let bytes = surface.heap_bytes();
+        if let Some(frames) = self.by_config.get_mut(&config_hash)
+            && let Some((_, old_bytes, old_tick)) = frames.remove(&frame)
+        {
+            self.lru.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
-        self.order.push(config_hash);
-        // Zero arbitrary frame cap within a simulation configuration: every
-        // solved frame stays cached for instant backward seeks.
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
         self.by_config
             .entry(config_hash)
             .or_default()
-            .insert(frame, surface);
+            .insert(frame, (surface, bytes, tick));
+        self.lru.insert(tick, (config_hash, frame));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.lru.len() > 1 && self.total_bytes > self.budget_bytes {
+            let Some((&oldest_tick, &(old_hash, old_frame))) = self.lru.iter().next() else {
+                break;
+            };
+            if old_hash == config_hash && old_frame == frame {
+                break;
+            }
+            self.lru.remove(&oldest_tick);
+            let mut empty = false;
+            if let Some(frames) = self.by_config.get_mut(&old_hash) {
+                if let Some((_, removed_bytes, _)) = frames.remove(&old_frame) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+                }
+                empty = frames.is_empty();
+            }
+            if empty {
+                self.by_config.remove(&old_hash);
+            }
+        }
     }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lru.len()
+    }
+}
+
+fn cache_jet_surface(
+    local_cache: &mut LocalLiquidCache,
+    cache_dir: Option<&std::path::Path>,
+    hash: [u8; 32],
+    frame: u32,
+    surface: Arc<CachedJetSurface>,
+) -> anyhow::Result<()> {
+    if let Some(dir) = cache_dir {
+        write_bfluid_frame(dir, hash, frame, &surface)?;
+    }
+    shared_liquid_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hash, frame, Arc::clone(&surface));
+    local_cache.insert(frame, surface);
+    Ok(())
+}
+
+fn lookup_jet_surface(
+    local_cache: &mut LocalLiquidCache,
+    cache_dir: Option<&std::path::Path>,
+    hash: [u8; 32],
+    frame: u32,
+) -> anyhow::Result<Option<Arc<CachedJetSurface>>> {
+    if let Some(hit) = local_cache.get(&frame) {
+        return Ok(Some(hit));
+    }
+    if let Some(hit) = shared_liquid_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(hash, frame)
+    {
+        local_cache.insert(frame, Arc::clone(&hit));
+        return Ok(Some(hit));
+    }
+    if let Some(dir) = cache_dir
+        && let Some(hit) = read_bfluid_frame(dir, hash, frame)?
+    {
+        shared_liquid_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash, frame, Arc::clone(&hit));
+        local_cache.insert(frame, Arc::clone(&hit));
+        return Ok(Some(hit));
+    }
+    Ok(None)
 }
 
 fn shared_liquid_cache() -> &'static Mutex<SharedLiquidCache> {
@@ -585,10 +1243,15 @@ enum Input {
     Jet {
         sim: Box<FluidSession>,
         sim_config_hash: [u8; 32],
+        auto_stain_color: [f32; 3],
+        auto_temp_c: f32,
+        coupled_hash: Option<[u8; 32]>,
+        active_coupled_hash: Option<[u8; 32]>,
         has_prefill: bool,
         ballistic_only: bool,
         sim_steps: u64,
-        local_cache: BTreeMap<u32, Arc<CachedJetSurface>>,
+        cache_dir: Option<PathBuf>,
+        local_cache: Box<LocalLiquidCache>,
     },
     Rain(Box<(RainConfig, PrecipitationField, Option<DropletMesher>)>),
     Cache(PathBuf, Box<Sequence>),
@@ -620,6 +1283,198 @@ impl Source {
 
     pub(crate) fn layers(&self) -> Layers {
         self.layers
+    }
+
+    pub(crate) fn bfluid01_cache_info(&self) -> Option<(PathBuf, f32)> {
+        match &self.input {
+            Input::Jet {
+                sim,
+                sim_config_hash,
+                coupled_hash,
+                cache_dir: Some(dir),
+                ..
+            } => {
+                let hash = coupled_hash.unwrap_or(*sim_config_hash);
+                let fps = sim.domain().map_or(24.0, |d| d.fps);
+                Some((dir.join(hex::encode(&hash[..8])), fps))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn coupling_info(&self) -> Option<LiquidCouplingInfo> {
+        match &self.input {
+            Input::Jet {
+                sim,
+                sim_config_hash,
+                auto_stain_color,
+                auto_temp_c,
+                ..
+            } => {
+                let d = sim.domain()?;
+                Some(LiquidCouplingInfo {
+                    min: d.domain_min,
+                    max: d.domain_max,
+                    config_hash: *sim_config_hash,
+                    auto_stain_color: *auto_stain_color,
+                    auto_temp_c: *auto_temp_c,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_cache_dir_if_unset(&mut self, dir: PathBuf) {
+        if let Input::Jet {
+            cache_dir,
+            local_cache,
+            ..
+        } = &mut self.input
+            && cache_dir.is_none()
+        {
+            *cache_dir = Some(dir);
+            local_cache.set_disk_backed(true);
+        }
+    }
+
+    pub(crate) fn set_coupled_hash(&mut self, hash: [u8; 32]) {
+        if let Input::Jet {
+            coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+            && *coupled_hash != Some(hash)
+        {
+            *coupled_hash = Some(hash);
+            local_cache.clear();
+        }
+    }
+
+    pub(crate) fn clear_coupled_hash(&mut self) {
+        if let Input::Jet {
+            sim,
+            coupled_hash,
+            active_coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+            && (coupled_hash.take().is_some() || active_coupled_hash.take().is_some())
+        {
+            local_cache.clear();
+            if let Some(ls) = sim.liquid_solver_mut() {
+                ls.disable_dynamic_solid();
+            }
+            let _ = sim.reset();
+        }
+    }
+
+    pub(crate) fn active_coupled_hash(&self) -> Option<[u8; 32]> {
+        match &self.input {
+            Input::Jet {
+                active_coupled_hash,
+                ..
+            } => *active_coupled_hash,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn live_frame(&self) -> Option<u32> {
+        match &self.input {
+            Input::Jet {
+                sim, has_prefill, ..
+            } => {
+                let cur = sim.current_frame();
+                if *has_prefill {
+                    cur.checked_sub(1)
+                } else {
+                    Some(cur)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_cached_frame(&mut self, hash: [u8; 32], frame: u32) -> bool {
+        let Input::Jet {
+            coupled_hash,
+            cache_dir,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return false;
+        };
+        if *coupled_hash == Some(hash) && local_cache.contains_key(&frame) {
+            return true;
+        }
+        if let Some(hit) = shared_liquid_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash, frame)
+        {
+            *coupled_hash = Some(hash);
+            local_cache.insert(frame, hit);
+            return true;
+        }
+        if let Some(dir) = cache_dir.as_deref()
+            && has_bfluid_frame(dir, hash, frame)
+        {
+            *coupled_hash = Some(hash);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn reset_for_coupling(&mut self, hash: [u8; 32]) -> anyhow::Result<()> {
+        let Input::Jet {
+            sim,
+            coupled_hash,
+            active_coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return Err(anyhow::anyhow!("not a live GPU liquid source"));
+        };
+        sim.reset()?;
+        *coupled_hash = Some(hash);
+        *active_coupled_hash = Some(hash);
+        local_cache.clear();
+        Ok(())
+    }
+
+    pub(crate) fn coupled_sim_mut(&mut self) -> anyhow::Result<(&mut FluidSession, bool)> {
+        match &mut self.input {
+            Input::Jet {
+                sim, has_prefill, ..
+            } => Ok((sim.as_mut(), *has_prefill)),
+            _ => Err(anyhow::anyhow!("not a live GPU liquid source")),
+        }
+    }
+
+    pub(crate) fn record_coupled_step(&mut self) {
+        if let Input::Jet { sim_steps, .. } = &mut self.input {
+            *sim_steps += 1;
+        }
+    }
+
+    pub(crate) fn capture_and_cache_frame(
+        &mut self,
+        hash: [u8; 32],
+        frame: u32,
+    ) -> anyhow::Result<()> {
+        let Input::Jet {
+            sim,
+            ballistic_only,
+            cache_dir,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return Err(anyhow::anyhow!("not a live GPU liquid source"));
+        };
+        let built = extract_jet_surface(sim, *ballistic_only)?;
+        cache_jet_surface(local_cache, cache_dir.as_deref(), hash, frame, built)
     }
 
     pub fn append(
@@ -697,19 +1552,19 @@ impl Source {
             Input::Jet {
                 sim,
                 sim_config_hash,
+                coupled_hash,
                 has_prefill,
                 ballistic_only,
                 sim_steps,
+                cache_dir,
                 local_cache,
+                ..
             } => {
-                let surface = if let Some(hit) = local_cache.get(&frame).cloned() {
-                    hit
-                } else if let Some(hit) = shared_liquid_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(*sim_config_hash, frame)
+                let cache_hash = coupled_hash.unwrap_or(*sim_config_hash);
+                let disk_dir = cache_dir.as_deref();
+                let surface = if let Some(hit) =
+                    lookup_jet_surface(local_cache, disk_dir, cache_hash, frame)?
                 {
-                    local_cache.insert(frame, Arc::clone(&hit));
                     hit
                 } else {
                     let target = if *has_prefill {
@@ -724,11 +1579,13 @@ impl Source {
                             sim.reset()?;
                         }
                         let built = extract_jet_surface(sim, *ballistic_only)?;
-                        shared_liquid_cache()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(*sim_config_hash, 0, Arc::clone(&built));
-                        local_cache.insert(0, Arc::clone(&built));
+                        cache_jet_surface(
+                            local_cache,
+                            disk_dir,
+                            cache_hash,
+                            0,
+                            Arc::clone(&built),
+                        )?;
                         built
                     } else {
                         if target < sim.current_frame() {
@@ -739,43 +1596,37 @@ impl Source {
                             && !local_cache.contains_key(&0)
                         {
                             let built = extract_jet_surface(sim, *ballistic_only)?;
-                            shared_liquid_cache()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(*sim_config_hash, 0, Arc::clone(&built));
-                            local_cache.insert(0, built);
+                            cache_jet_surface(local_cache, disk_dir, cache_hash, 0, built)?;
                         }
                         while sim.current_frame() < target {
                             sim.step_frame()?;
                             *sim_steps += 1;
                             let cur = sim.current_frame();
                             let solved_frame = if *has_prefill { cur - 1 } else { cur };
-                            if let std::collections::btree_map::Entry::Vacant(slot) =
-                                local_cache.entry(solved_frame)
-                            {
-                                let shared_hit = shared_liquid_cache()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get(*sim_config_hash, solved_frame);
-                                let entry = if let Some(hit) = shared_hit {
+                            if !local_cache.contains_key(&solved_frame) {
+                                if let Some(_hit) = lookup_jet_surface(
+                                    local_cache,
+                                    disk_dir,
+                                    cache_hash,
+                                    solved_frame,
+                                )? {
                                     // Keep host-side mesh-skin wetting film advancing frame-by-frame
                                     // even when reusing a previously cached frame mesh.
                                     let _ = sim.wetting_state();
-                                    hit
                                 } else {
                                     let built = extract_jet_surface(sim, *ballistic_only)?;
-                                    shared_liquid_cache()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(*sim_config_hash, solved_frame, Arc::clone(&built));
-                                    built
-                                };
-                                slot.insert(entry);
+                                    cache_jet_surface(
+                                        local_cache,
+                                        disk_dir,
+                                        cache_hash,
+                                        solved_frame,
+                                        built,
+                                    )?;
+                                }
                             }
                         }
                         local_cache
                             .get(&frame)
-                            .cloned()
                             .ok_or_else(|| anyhow::anyhow!("missing cached fluid frame {frame}"))?
                     }
                 };
@@ -1001,7 +1852,13 @@ pub unsafe extern "C" fn ba_scene_liquid(
         let cfg = unsafe { pointer(domain_cfg.cast_mut())?.read() };
         let preset = LiquidPreset::parse(&unsafe { text(preset)? })
             .ok_or_else(|| invalid("liquid preset"))?;
-        let look = unsafe { pointer(look.cast_mut())?.read() }.resolve(preset)?;
+        let look_raw = unsafe { pointer(look.cast_mut())?.read() };
+        let look = look_raw.resolve(preset)?;
+        let auto_stain_color = ba_snow_gpu::derive_stain_color(
+            preset,
+            if look_raw.custom != 0 { Some(&look) } else { None },
+        );
+        let auto_temp_c = ba_snow_gpu::derive_liquid_temp_c(preset);
         if emitter_count == 0 || emitter_count > isize::MAX as usize / size_of::<BaEmitter>() {
             return Err(invalid("fluid requires at least one emitter"));
         }
@@ -1364,10 +2221,19 @@ pub unsafe extern "C" fn ba_scene_liquid(
             Input::Jet {
                 sim: Box::new(sim),
                 sim_config_hash,
+                auto_stain_color,
+                auto_temp_c,
+                coupled_hash: None,
+                active_coupled_hash: None,
                 has_prefill,
                 ballistic_only,
                 sim_steps: 0,
-                local_cache: BTreeMap::new(),
+                cache_dir: std::env::var_os("BAKU_LIQUID_CACHE_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+                local_cache: Box::new(LocalLiquidCache::new(
+                    std::env::var_os("BAKU_LIQUID_CACHE_DIR").is_some_and(|v| !v.is_empty()),
+                )),
             },
         )
         })
@@ -2094,5 +2960,135 @@ mod tests {
 
         assert_eq!(unsafe { ba_scene_free(scene2) }, BaStatus::Ok);
         assert_eq!(unsafe { ba_scene_free(scene) }, BaStatus::Ok);
+    }
+
+    fn synthetic_jet_surface(frame: u32, verts: usize) -> Arc<CachedJetSurface> {
+        let mut positions = Vec::with_capacity(verts);
+        let mut normals = Vec::with_capacity(verts);
+        let mut velocities = Vec::with_capacity(verts);
+        for i in 0..verts {
+            let x = (i % 128) as f32 * 0.02;
+            let y = (i / 128) as f32 * 0.02;
+            let z = 0.5 + 0.05 * (x * 2.0 + frame as f32 * 0.1).sin();
+            positions.push([x, y, z]);
+            normals.push([0.0, 0.0, 1.0]);
+            velocities.push([1.0, 0.0, -0.2 * frame as f32]);
+        }
+        let mut indices = Vec::with_capacity((verts / 3) * 3);
+        for t in 0..(verts / 3) as u32 {
+            indices.extend_from_slice(&[t * 3, t * 3 + 1, t * 3 + 2]);
+        }
+        let liquid = FluidMesh {
+            positions,
+            normals,
+            velocities,
+            indices,
+            active_cells: (verts / 4) as u32,
+            vertex_overflow: false,
+            triangle_overflow: false,
+            extract_ms: 1.25,
+        };
+        let spray = FluidMesh {
+            positions: vec![[0.0, 0.0, 1.0], [0.01, 0.0, 1.0], [0.0, 0.01, 1.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            velocities: vec![[0.5, 0.0, -2.0]; 3],
+            indices: vec![0, 1, 2],
+            active_cells: 1,
+            vertex_overflow: false,
+            triangle_overflow: false,
+            extract_ms: 0.1,
+        };
+        let wet_mesh = FluidMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            velocities: Vec::new(),
+            indices: vec![0, 1, 2],
+            active_cells: 1,
+            vertex_overflow: false,
+            triangle_overflow: false,
+            extract_ms: 0.05,
+        };
+        Arc::new(CachedJetSurface {
+            liquid,
+            spray: Some(spray),
+            wetting: Some((wet_mesh, vec![0.0, 0.5, 1.0])),
+        })
+    }
+
+    #[test]
+    fn liquid_lru_stays_bounded_and_bfluid01_roundtrips_with_compression() {
+        let s0 = synthetic_jet_surface(0, 6_000);
+        let one_bytes = s0.heap_bytes();
+        assert!(one_bytes > 200_000);
+
+        // 1. Both LocalLiquidCache and SharedLiquidCache stay strictly O(1) across 60 frames.
+        let budget = one_bytes * 2;
+        let mut local = LocalLiquidCache::with_limits(budget, None);
+        let mut shared = SharedLiquidCache::with_budget(budget);
+        let hash = [0x42u8; 32];
+        for f in 0..60u32 {
+            let surf = synthetic_jet_surface(f, 6_000);
+            shared.insert(hash, f, Arc::clone(&surf));
+            local.insert(f, surf);
+            assert!(local.total_bytes() <= budget);
+            assert!(shared.total_bytes() <= budget);
+            assert!(local.len() <= 2);
+            assert!(shared.len() <= 2);
+        }
+        assert!(!local.contains_key(&0));
+        assert!(shared.get(hash, 0).is_none());
+        assert!(local.contains_key(&59));
+        assert!(shared.get(hash, 59).is_some());
+
+        // Single oversized frame is still retained as the active frame.
+        let mut tiny = SharedLiquidCache::with_budget(1);
+        tiny.insert(hash, 0, Arc::clone(&s0));
+        tiny.insert(hash, 1, synthetic_jet_surface(1, 6_000));
+        assert_eq!(tiny.len(), 1);
+        assert!(tiny.get(hash, 1).is_some());
+
+        // 2. BFLUID01 disk spill round-trip, compression ratio, and backward seek.
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk_local = LocalLiquidCache::with_limits(budget, Some(DISK_BACKED_LIQUID_RAM_WINDOW));
+        let mut total_disk = 0u64;
+        for f in 0..10u32 {
+            let surf = synthetic_jet_surface(f, 6_000);
+            let path = write_bfluid_frame(dir.path(), hash, f, &surf).unwrap();
+            let raw_file = fs::read(&path).unwrap();
+            assert_eq!(&raw_file[..8], &BFLUID01_MAGIC);
+            total_disk += raw_file.len() as u64;
+            disk_local.insert(f, surf);
+            assert!(disk_local.len() <= DISK_BACKED_LIQUID_RAM_WINDOW);
+        }
+        let total_raw = (one_bytes as u64) * 10;
+        let ratio = total_raw as f64 / total_disk as f64;
+        println!("BFLUID01 10 frames: disk={total_disk} B, raw={total_raw} B ({ratio:.1}x)");
+        assert!(
+            ratio >= 3.0,
+            "expected >=3x BFLUID01 compression vs raw arrays, got {ratio:.2}x"
+        );
+
+        assert!(!disk_local.contains_key(&0));
+        assert!(has_bfluid_frame(dir.path(), hash, 0));
+        let reloaded = read_bfluid_frame(dir.path(), hash, 0).unwrap().expect("frame 0 on disk");
+        assert_eq!(reloaded.liquid.positions.len(), s0.liquid.positions.len());
+        assert_eq!(reloaded.liquid.indices, s0.liquid.indices);
+        assert_eq!(reloaded.liquid.active_cells, s0.liquid.active_cells);
+        for (a, b) in reloaded.liquid.positions.iter().zip(&s0.liquid.positions) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-3, "pos mismatch {a:?} vs {b:?}");
+            }
+        }
+        for (a, b) in reloaded.liquid.normals.iter().zip(&s0.liquid.normals) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-3, "normal mismatch {a:?} vs {b:?}");
+            }
+        }
+        let (rw, rm) = reloaded.wetting.as_ref().expect("wetting");
+        assert_eq!(rw.indices, vec![0, 1, 2]);
+        assert!((rm[0] - 0.0).abs() < 1e-4);
+        assert!((rm[1] - 0.5).abs() < 1e-4);
+        assert!((rm[2] - 1.0).abs() < 1e-4);
+        assert!(reloaded.spray.is_some());
     }
 }

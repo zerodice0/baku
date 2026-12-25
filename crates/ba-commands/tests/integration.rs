@@ -139,6 +139,8 @@ mod export_format;
 #[cfg(feature = "script")]
 #[path = "extensions_e2e.rs"]
 mod extensions_e2e;
+#[path = "farm_snow_and_engine.rs"]
+mod farm_snow_and_engine;
 #[cfg(feature = "script")]
 #[path = "fbx.rs"]
 mod fbx;

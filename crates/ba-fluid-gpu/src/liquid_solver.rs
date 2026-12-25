@@ -49,12 +49,14 @@ use std::time::Instant;
 
 mod band;
 mod cellular;
+mod coupling;
 mod mgpcg;
 mod optics;
 mod separation;
 mod timing;
 mod viscous;
 pub use band::BandStats;
+pub use coupling::{DynamicSolidBuffers, LiquidCouplingView};
 use bytemuck::{bytes_of, cast_slice};
 
 use crate::collider::{Collider, ColliderShape, SDF_FAR, voxelize_triangle_meshes_cpu};
@@ -329,6 +331,7 @@ pub struct GpuLiquidSolver {
     charts: Vec<Chart>,
     // Restore the frozen mesh band before each moving primitive union.
     mesh_band: Option<[wgpu::Buffer; 2]>,
+    dynamic_solid: Option<coupling::DynamicSolid>,
     resident_bytes: u64,
     particle_count: u32,
     default_particle_volume: f32,
@@ -392,11 +395,12 @@ impl GpuLiquidSolver {
 
     pub(crate) fn with_receivers(
         ctx: Arc<GpuContext>,
-        domain: DomainConfig,
+        mut domain: DomainConfig,
         charts: &[Chart],
         palette: crate::phase::Palette,
     ) -> FluidResult<Self> {
         domain.validate()?;
+        domain.memory_budget.max_vram_bytes = domain.memory_budget.resolve(&ctx.summary);
         let texels = wetting::validate(charts)?.max(1) as u64;
         let skin_triangles = wetting::triangles(charts, &domain);
         let chart_bytes =
@@ -557,11 +561,40 @@ impl GpuLiquidSolver {
             .max(particle_bytes)
             .max(whitewater_bytes)
             .max(key_bytes);
-        if largest_binding > limits.max_storage_buffer_binding_size {
+        let binding_limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if largest_binding > binding_limit {
+            let face_bpc = if palette.mixed() { 48 } else { 32 };
+            let limit_name = if limits.max_storage_buffer_binding_size <= limits.max_buffer_size {
+                "max_storage_buffer_binding_size"
+            } else {
+                "max_buffer_size"
+            };
+            let detail = if face_fixed_bytes == largest_binding {
+                let hint = crate::config::format_min_cell_hint(
+                    domain.domain_min,
+                    domain.domain_max,
+                    face_bpc,
+                    binding_limit,
+                    true,
+                );
+                format!("grid_fixed ({face_bpc} B/face); {hint}")
+            } else if particle_bytes == largest_binding {
+                let max_fit = binding_limit / PARTICLE_STRIDE;
+                format!("particles ({PARTICLE_STRIDE} B/particle); lower max_particles to <= {max_fit}")
+            } else {
+                crate::config::format_min_cell_hint(
+                    domain.domain_min,
+                    domain.domain_max,
+                    face_bpc,
+                    binding_limit,
+                    true,
+                )
+            };
             return Err(FluidError::InvalidConfig(format!(
                 "a {largest_binding}-byte liquid field exceeds the adapter's \
-                 {}-byte storage-buffer binding limit",
-                limits.max_storage_buffer_binding_size
+                 {binding_limit}-byte {limit_name} ({detail})"
             )));
         }
 
@@ -592,11 +625,18 @@ impl GpuLiquidSolver {
             .saturating_add(size_of::<GpuCounters>() as u64 + band::STATS_BYTES);
         let budget = domain.memory_budget.max_vram_bytes;
         if resident_bytes > budget {
+            let hint = crate::config::format_min_cell_hint(
+                domain.domain_min,
+                domain.domain_max,
+                crate::config::LIQUID_GRID_BYTES_PER_CELL,
+                budget,
+                false,
+            );
             return Err(FluidError::MemoryBudgetExceeded {
                 requested_bytes: resident_bytes,
                 budget_bytes: budget,
                 context: format!(
-                    "liquid solver grid {dims:?} ({cells} cells) and {max_particles} particles"
+                    "liquid solver grid {dims:?} ({cells} cells) and {max_particles} particles; {hint}"
                 ),
             });
         }
@@ -814,6 +854,7 @@ impl GpuLiquidSolver {
             animated: false,
             charts: charts.to_vec(),
             mesh_band: None,
+            dynamic_solid: None,
             resident_bytes,
             particle_count: 0,
             default_particle_volume: dx * dx * dx,
@@ -869,6 +910,185 @@ impl GpuLiquidSolver {
     #[must_use]
     pub fn last_stats(&self) -> StepStats {
         self.last_stats
+    }
+
+    /// Lazily enables an external dynamic solid SDF/velocity/porosity overlay
+    /// (for two-way GPU coupling with e.g. `ba-snow-gpu`). When never called,
+    /// zero coupling buffers are allocated and zero extra dispatches run.
+    pub fn enable_dynamic_solid(
+        &mut self,
+        overlap_min_world: [f32; 3],
+        overlap_max_world: [f32; 3],
+        porosity_drag: f32,
+    ) -> FluidResult<()> {
+        let mut lo = [0u32; 3];
+        let mut sz = [0u32; 3];
+        for a in 0..3 {
+            let min_c = ((overlap_min_world[a] - self.domain.domain_min[a]) * self.inv_dx)
+                .floor() as i64;
+            let max_c = ((overlap_max_world[a] - self.domain.domain_min[a]) * self.inv_dx)
+                .ceil() as i64;
+            // Expand by 2 cells for clean SDF surface collar & finite differences.
+            let c0 = (min_c - 2).clamp(0, i64::from(self.dims[a])) as u32;
+            let c1 = (max_c + 2).clamp(0, i64::from(self.dims[a])) as u32;
+            lo[a] = c0;
+            sz[a] = c1.saturating_sub(c0);
+        }
+        let need_cells = (u64::from(sz[0])
+            .saturating_mul(u64::from(sz[1]))
+            .saturating_mul(u64::from(sz[2])))
+        .max(1);
+        if let Some(ds) = self.dynamic_solid.as_mut()
+            && ds.overlap_cap >= need_cells
+        {
+            ds.overlap_min = lo;
+            ds.overlap_size = sz;
+            ds.porosity_drag = porosity_drag.max(0.0);
+            if self.cpu_band && self.mesh_band.is_none() {
+                self.snapshot_mesh_band()?;
+            }
+            return Ok(());
+        }
+        let prev_temp = self.dynamic_solid.as_ref().map_or(10.0, |d| d.src_temp_c);
+        let mut ds = coupling::DynamicSolid::new(
+            &self.ctx,
+            &self.grid,
+            &self.particles,
+            self.domain.domain_min,
+            self.domain.domain_max,
+            lo,
+            sz,
+            porosity_drag.max(0.0),
+        )?;
+        ds.src_temp_c = prev_temp;
+        self.dynamic_solid = Some(ds);
+        // Preserve static triangle-mesh SDF before the first dynamic merge so
+        // melted or drained snow never stays permanently frozen in grid.obs_sdf.
+        if self.cpu_band && self.mesh_band.is_none() {
+            self.snapshot_mesh_band()?;
+        }
+        Ok(())
+    }
+
+    /// Snapshots `grid.obs_sdf` and `grid.obs_vel` into `self.mesh_band` so
+    /// animated or dynamic-solid merges can restore the clean static mesh SDF.
+    fn snapshot_mesh_band(&mut self) -> FluidResult<()> {
+        let bytes = self.grid.obs_sdf.size();
+        let requested_bytes = self.resident_bytes + 2 * bytes;
+        let budget_bytes = self.domain.memory_budget.max_vram_bytes;
+        if requested_bytes > budget_bytes {
+            return Err(FluidError::MemoryBudgetExceeded {
+                requested_bytes,
+                budget_bytes,
+                context: "dynamic/animated colliders with triangle SDF".into(),
+            });
+        }
+        let band = self.mesh_band.get_or_insert_with(|| {
+            std::array::from_fn(|_| {
+                self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ba-fluid frozen mesh collision band"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+        });
+        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.grid.obs_sdf, 0, &band[0], 0, bytes);
+        encoder.copy_buffer_to_buffer(&self.grid.obs_vel, 0, &band[1], 0, bytes);
+        self.ctx.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Updates porous drag strength on an active dynamic solid overlay.
+    pub fn set_dynamic_solid_drag(&mut self, porosity_drag: f32) {
+        if let Some(ds) = self.dynamic_solid.as_mut() {
+            ds.porosity_drag = porosity_drag.max(0.0);
+        }
+    }
+
+    /// Sets the source temperature (Celsius) for freshly emitted liquid
+    /// particles absorbed into an active porous dynamic-solid overlay.
+    pub fn set_dynamic_solid_temp_c(&mut self, temp_c: f32) {
+        if let Some(ds) = self.dynamic_solid.as_mut() {
+            ds.src_temp_c = temp_c;
+        }
+    }
+
+    /// Disables and releases the dynamic solid overlay buffers.
+    pub fn disable_dynamic_solid(&mut self) {
+        if self.dynamic_solid.take().is_some() {
+            self.colliders_dirty = true;
+            if !self.animated
+                && let Some(band) = self.mesh_band.take()
+            {
+                    let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+                    enc.copy_buffer_to_buffer(&band[0], 0, &self.grid.obs_sdf, 0, band[0].size());
+                    enc.copy_buffer_to_buffer(&band[1], 0, &self.grid.obs_vel, 0, band[1].size());
+                self.ctx.queue.submit(Some(enc.finish()));
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn has_dynamic_solid(&self) -> bool {
+        self.dynamic_solid.is_some()
+    }
+
+    /// GPU buffers for writing an external dynamic solid field directly on GPU.
+    #[must_use]
+    pub fn dynamic_solid_buffers(&self) -> Option<DynamicSolidBuffers<'_>> {
+        let ds = self.dynamic_solid.as_ref()?;
+        Some(DynamicSolidBuffers {
+            ctx: &self.ctx,
+            obs_sdf: &ds.obs_sdf,
+            obs_vel: &ds.obs_vel,
+            porosity: &ds.porosity,
+            infil_cap: &ds.infil_cap,
+            infil_mass: &ds.infil_mass,
+            infil_heat: &ds.infil_heat,
+            dims: self.dims,
+            domain_min: self.domain.domain_min,
+            domain_max: self.domain.domain_max,
+            dx: self.dx,
+            rest_density: self.liquid.rest_density,
+            viscosity: self.liquid.viscosity,
+            preset: self.liquid.preset,
+            overlap_min: ds.overlap_min,
+            overlap_size: ds.overlap_size,
+        })
+    }
+
+    /// GPU view into the live liquid velocity, occupancy, particle, and
+    /// porous-infiltration buffers.
+    #[must_use]
+    pub fn coupling_view(&self) -> LiquidCouplingView<'_> {
+        let (ov_min, ov_size) = self
+            .dynamic_solid
+            .as_ref()
+            .map_or(([0; 3], [0; 3]), |d| (d.overlap_min, d.overlap_size));
+        LiquidCouplingView {
+            ctx: &self.ctx,
+            grid_vel: &self.grid.vel,
+            grid_vel_prev: &self.grid.vel_prev,
+            obs_sdf: &self.grid.obs_sdf,
+            particles: &self.particles,
+            impact_accum: self.dynamic_solid.as_ref().map(|d| &d.impact_accum),
+            infil_mass: self.dynamic_solid.as_ref().map(|d| &d.infil_mass),
+            infil_heat: self.dynamic_solid.as_ref().map(|d| &d.infil_heat),
+            dims: self.dims,
+            face_dims: self.face_dims,
+            overlap_min: ov_min,
+            overlap_size: ov_size,
+            domain_min: self.domain.domain_min,
+            domain_max: self.domain.domain_max,
+            dx: self.dx,
+            rest_density: self.liquid.rest_density,
+            viscosity: self.liquid.viscosity,
+            preset: self.liquid.preset,
+            frame_dt: self.domain.frame_dt(),
+            particle_count: self.particle_count,
+        }
     }
 
     /// Grow the primitive binding once for the bind-space BVHs. Compile
@@ -1003,31 +1223,8 @@ impl GpuLiquidSolver {
         }
         self.cpu_band = band_valid;
         self.animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
-        if self.cpu_band && self.animated {
-            let bytes = self.grid.obs_sdf.size();
-            let requested_bytes = self.resident_bytes + 2 * bytes;
-            let budget_bytes = self.domain.memory_budget.max_vram_bytes;
-            if requested_bytes > budget_bytes {
-                return Err(FluidError::MemoryBudgetExceeded {
-                    requested_bytes,
-                    budget_bytes,
-                    context: "animated colliders with triangle SDF".into(),
-                });
-            }
-            let band = self.mesh_band.get_or_insert_with(|| {
-                std::array::from_fn(|_| {
-                    self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("ba-fluid frozen mesh collision band"),
-                        size: bytes,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    })
-                })
-            });
-            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(&self.grid.obs_sdf, 0, &band[0], 0, bytes);
-            encoder.copy_buffer_to_buffer(&self.grid.obs_vel, 0, &band[1], 0, bytes);
-            self.ctx.queue.submit(Some(encoder.finish()));
+        if self.cpu_band && (self.animated || self.dynamic_solid.is_some()) {
+            self.snapshot_mesh_band()?;
         } else {
             self.mesh_band = None;
         }
@@ -1172,6 +1369,20 @@ impl GpuLiquidSolver {
             self.write_sort_uniforms(self.particle_count, padded);
         }
         self.write_collider_uniforms(colliders, frame_index, substeps, sweep)?;
+        if let Some(ds) = &self.dynamic_solid {
+            ds.prepare(
+                self.queue(),
+                self.dims,
+                self.domain.domain_min,
+                self.dx,
+                self.liquid.rest_density,
+                self.particle_count,
+                self.collider_count > 0 || self.cpu_band,
+                substeps,
+                dt,
+                self.domain.max_speed,
+            );
+        }
         if !self.charts.is_empty() {
             let charts = wetting::descriptors(&self.charts, &self.domain, frame_index + 1)?;
             self.queue()
@@ -1215,7 +1426,11 @@ impl GpuLiquidSolver {
                 + self
                     .mesh_band
                     .as_ref()
-                    .map_or(0, |b| b[0].size() + b[1].size()),
+                    .map_or(0, |b| b[0].size() + b[1].size())
+                + self
+                    .dynamic_solid
+                    .as_ref()
+                    .map_or(0, |d| d.allocated_bytes),
             substeps,
             requested_substeps,
             // Lane 4 is reserved for the active brick count in gas mode.
@@ -1275,6 +1490,9 @@ impl GpuLiquidSolver {
         self.queue().submit(Some(encoder.finish()));
 
         self.write_obs_far()?;
+        if let Some(ds) = &self.dynamic_solid {
+            ds.reset(&self.ctx);
+        }
         self.particle_count = 0;
         self.collider_count = 0;
         self.collider_signature = FNV_OFFSET;
@@ -1648,7 +1866,7 @@ impl GpuLiquidSolver {
                 self.closed_mask
                     | (u32::from(self.liquid.v6) << 10)
                     | (u32::from(self.last_stats.whitewater_rejected > 0) << 9)
-                    | if self.collider_count == 0 && !self.cpu_band {
+                    | if self.collider_count == 0 && !self.cpu_band && self.dynamic_solid.is_none() {
                         1 << 8
                     } else {
                         0
@@ -1800,7 +2018,9 @@ impl GpuLiquidSolver {
                     self.dx,
                 ],
                 flags: [
-                    u32::from(self.cpu_band) | (u32::from(!self.mesh_roots.is_empty()) << 1),
+                    u32::from(self.cpu_band)
+                        | (u32::from(!self.mesh_roots.is_empty()) << 1)
+                        | (u32::from(self.dynamic_solid.is_some()) << 2),
                     base,
                     (sweep / steps as f32).to_bits(),
                     wetting::split(&self.charts),
@@ -1842,7 +2062,7 @@ impl GpuLiquidSolver {
                     pass,
                     iters,
                     stage == 1,
-                    self.collider_count > 0 || self.cpu_band,
+                    self.collider_count > 0 || self.cpu_band || self.dynamic_solid.is_some(),
                     self.timing.as_ref(),
                 );
             } else {
@@ -1919,6 +2139,11 @@ impl GpuLiquidSolver {
         if let Some(band) = &self.band {
             encoder.clear_buffer(&band.stats, 0, None);
         }
+        if let Some(ds) = &self.dynamic_solid {
+            encoder.clear_buffer(&ds.impact_accum, 0, None);
+            encoder.clear_buffer(&ds.infil_mass, 0, None);
+            encoder.clear_buffer(&ds.infil_heat, 0, None);
+        }
         let sort_now = self.padded_capacity > 1
             && self.particle_count > 1
             && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES);
@@ -1943,7 +2168,9 @@ impl GpuLiquidSolver {
             t.stamp(&mut pass, "start");
         }
         for substep in 0..substeps {
-            if let Some(band) = &self.mesh_band {
+            if let Some(band) = &self.mesh_band
+                && (substep == 0 || self.animated)
+            {
                 drop(pass);
                 encoder.copy_buffer_to_buffer(&band[0], 0, &self.grid.obs_sdf, 0, band[0].size());
                 encoder.copy_buffer_to_buffer(&band[1], 0, &self.grid.obs_vel, 0, band[1].size());
@@ -1952,7 +2179,11 @@ impl GpuLiquidSolver {
                     timestamp_writes: None,
                 });
             }
-            if self.animated || (substep == 0 && self.colliders_dirty) {
+            let refresh_static = self.animated
+                || (substep == 0
+                    && (self.colliders_dirty
+                        || (self.dynamic_solid.is_some() && self.collider_count > 0)));
+            if refresh_static {
                 dispatch(
                     &mut pass,
                     "liquid-collider-sdf",
@@ -1960,6 +2191,11 @@ impl GpuLiquidSolver {
                     &self.binds.collider[substep as usize],
                     collider_lattice,
                 );
+            }
+            if let Some(ds) = &self.dynamic_solid
+                && (substep == 0 || self.animated)
+            {
+                ds.encode_merge(&mut pass);
             }
 
             let sim_index = usize::try_from(substep)
@@ -2007,6 +2243,9 @@ impl GpuLiquidSolver {
                 &self.binds.grid[grid_index],
                 face_lattice,
             );
+            if let Some(ds) = &self.dynamic_solid {
+                ds.encode_drag(&mut pass);
+            }
 
             if self.palette.mixed() {
                 if self.viscous.is_none() && self.liquid.viscosity_iters > 0 {
@@ -2151,6 +2390,7 @@ impl GpuLiquidSolver {
                 || self.palette.mixed()
                 || self.collider_count != 0
                 || self.cpu_band
+                || self.dynamic_solid.is_some()
             {
                 dispatch(
                     &mut pass,
@@ -2177,6 +2417,9 @@ impl GpuLiquidSolver {
                     &self.binds.collider[sim_index],
                     (x, y, 1 + u32::from(self.whitewater_capacity > 0)),
                 );
+            }
+            if let Some(ds) = &self.dynamic_solid {
+                ds.encode_absorb(&mut pass, active);
             }
             // The final drift has finished. Grid scratch is dead until
             // rebalance. Advect history even on frames skipped by export.

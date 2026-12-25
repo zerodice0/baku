@@ -736,6 +736,8 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.int(key, "pr_type", 1)?;
             e.int(key, "blend_method", 0)?;
             e.int(key, "blend_shadow", 1)?;
+            // Transparent shadows, as in Blender's own new materials: clear surfaces let light through.
+            int_if(e, key, "Material", "blend_flag", 1 << 6)?;
             e.int(key, "flag", 0)?;
             if e.file.dna().find("bNodeTree").is_some() {
                 let tree = super::shader_slots::write_default_shader_tree(e, key.old())?;
@@ -837,6 +839,12 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "aspx", &[1.0])?;
             e.floats(key, "aspy", &[1.0])?;
             e.string(key, "colorspace_settings.name", "sRGB")?;
+            // Blender reads the first tile of every image without checking for one.
+            if e.file.dna().find("ImageTile").is_some() {
+                let tile = e.add(key.old, "ImageTile", 1)?;
+                e.int(tile, "tile_number", 1001)?;
+                e.push(key, "tiles", tile)?;
+            }
         }
         Kind::World => {
             e.floats(key, "horr", &[0.05])?;
@@ -2090,6 +2098,8 @@ mod tests {
         let value = engine.value(image).unwrap();
         assert_eq!(value.ty(), "Image");
         assert_eq!(value.int("source"), 4);
+        let tiles: Vec<_> = value.list("tiles").map(|t| t.int("tile_number")).collect();
+        assert_eq!(tiles, [1001]);
     }
 
     #[test]

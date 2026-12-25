@@ -69,7 +69,7 @@ fn write_private_export(raw: RawBlendDocument, dir: &Path, settings: &Value) -> 
 
 /// Read the same checkpoint a hand-over would use, without publishing a head
 /// or starting an actor. The template devices are not part of the draft.
-fn draft_engine(dir: &Path, gpu: bool) -> Result<(NativeEngine, Value, Value)> {
+pub(super) fn draft_engine(dir: &Path, gpu: bool) -> Result<(NativeEngine, Value, Value)> {
     let mut draft = ba_native_script::open(dir)?;
     let (raw, report) = draft.blend_document_with_stacks_raw()?;
     let state = select_staged(&mut draft, dir)?;

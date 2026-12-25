@@ -44,26 +44,50 @@ struct Flow {
   damage: f32,
 };
 
-fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32) -> Flow {
+fn snow_flow_wet(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32, extra_wet: f32, melt: f32, glaze: f32) -> Flow {
   var a = compaction;
   var broken = damage;
-  let dense = clamp(a, -0.7, m.elastic.w);
-  let stiff = exp(m.elastic.z * min(dense, m.limits.x));
-  let bulk = m.elastic.x * stiff;
-  let shear2 = m.elastic.y * stiff;
-  let strength = (1.0 + m.extra.z * (2.0 * spread - 1.0)) * exp(m.bond.x * dense);
+  // Funicular-regime wet-snow bond collapse (Colbeck 1982; Marshall et al. 1999):
+  // once S_w exceeds the pendular threshold (~0.06), liquid films dissolve grain
+  // necks, sharply lowering crush cap & cohesion so wetted snow settles into
+  // dense granular slush. Refrozen ice glaze locks the crust without raising
+  // elastic moduli above 1.0x (preserving the explicit MPM CFL bound).
+  let g_lock = smoothstep(0.04, 0.55, glaze);
+  let funic = smoothstep(0.06, 0.55, extra_wet) * (1.0 - g_lock);
+  let melt_keep = (1.0 - melt) * (1.0 - 0.78 * melt);
+  let wet_soft = mix(mix(1.0, 0.08, funic) * melt_keep, 3.0, g_lock);
+  let fric_scale = mix(mix(1.0, 0.40, max(funic, melt)), 1.15, g_lock);
+  let crush_scale = mix(mix(1.0, 0.08, max(funic, melt)), 3.2, g_lock);
+  let swell_scale = (1.0 - max(funic, melt)) * (1.0 - 0.8 * g_lock);
+  let stiff_soft = mix(mix(1.0, 0.30, max(funic * 0.72, melt)), 1.0, g_lock);
   var volume = strain.d.x + strain.d.y + strain.d.z;
   var dev = strain.d - volume / 3.0;
   var off = strain.o;
+  // Irreversible first-wetting capillary densification: relax compressive
+  // elastic strain into plastic compaction until the skeleton reaches dense
+  // wet-snow packing (~400-450 kg/m^3 equivalent). Strictly stable (no spike).
+  if (funic > 0.0 && volume < 0.0) {
+    let target_a = min(m.elastic.w * 0.46, 0.58);
+    if (a < target_a) {
+      let settle = min(min(-volume * (0.22 * funic), target_a - a), 0.04);
+      volume += settle;
+      a += settle;
+    }
+  }
+  let dense = clamp(a, -0.7, m.elastic.w);
+  let stiff = exp(m.elastic.z * min(dense, m.limits.x));
+  let bulk = m.elastic.x * stiff * stiff_soft;
+  let shear2 = m.elastic.y * stiff * stiff_soft;
+  let strength = (1.0 + m.extra.z * (2.0 * spread - 1.0)) * exp(m.bond.x * dense);
 
   // Crushing: pores collapse and the snow hardens towards ice. Separated
   // grains carry no pressure until they have closed up again.
   let closed = clamp(1.0 + a * 12.0, 0.0, 1.0);
   let pores = 1.0 + 0.5 * m.extra.z * (2.0 * spread - 1.0);
-  let friction = m.flow.x;
+  let friction = m.flow.x * fric_scale;
   let bond = 1.0 - broken * (1.0 - m.extra.w);
-  let tensile = m.strength.z * strength * bond;
-  let glue = m.strength.w * strength * bond;
+  let tensile = m.strength.z * strength * bond * wet_soft;
+  let glue = m.strength.w * strength * bond * wet_soft;
   var p = -bulk * volume;
   let size = sqrt(dot(dev, dev) + 2.0 * dot(off, off));
   var q = shear2 * size;
@@ -73,7 +97,7 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
   for (var i = 0; i < 4; i++) {
     let now = clamp(a, -0.7, m.elastic.w);
     let open = 1.0 - exp(now - m.elastic.w);
-    let half_crush = 0.5 * max(m.strength.x * pores * exp(m.strength.y * now) * closed / max(open, 0.02), 1.0);
+    let half_crush = 0.5 * max(m.strength.x * crush_scale * pores * exp(m.strength.y * now) * closed / max(open, 0.02), 1.0);
     // Growth of the cap with log compaction, including the closing pores.
     let growth = m.strength.y + select(0.0, 12.0 / max(closed, 0.05), closed > 0.0 && closed < 1.0)
       + select(0.0, (1.0 - open) / max(open, 0.02), open > 0.02);
@@ -112,7 +136,7 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
     if (p > 0.0) {
       // Grains climb over each other as loaded snow shears: it swells and
       // lifts the rim of a print.
-      let swell = min(m.limits.z * slip, max(a + 0.35, 0.0));
+      let swell = min(m.limits.z * swell_scale * slip, max(a + 0.35, 0.0));
       a -= swell;
       volume -= swell;
       p = -bulk * volume;
@@ -128,4 +152,8 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
   f.compaction = a;
   f.damage = broken;
   return f;
+}
+
+fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32) -> Flow {
+  return snow_flow_wet(m, spread, strain, compaction, damage, 0.0, 0.0, 0.0);
 }

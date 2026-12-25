@@ -131,7 +131,7 @@ fn run_extra(
 /// `export_scene.gltf`: `asset.export` as GLB or glTF.
 pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     const OP: &str = "export_scene.gltf";
-    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright, export_pointer_animation";
+    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_animation_mode (ACTIONS, ACTIVE_ACTIONS, NLA_TRACKS, SCENE), export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_vertex_color_name, export_all_vertex_colors, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright, export_pointer_animation";
     const EXTRA: &[&str] = &[
         "export_current_frame",
         "export_animation_mode",
@@ -207,7 +207,7 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                 params.insert(key.clone(), value.clone());
             }
             "export_animation_mode" => {
-                if !matches!(value.as_str(), Some("NLA_TRACKS" | "SCENE")) {
+                if !matches!(value.as_str(), Some("ACTIONS" | "ACTIVE_ACTIONS" | "NLA_TRACKS" | "SCENE")) {
                     return Err(unsupported_value(key, value));
                 }
                 params.insert(key.clone(), value.clone());

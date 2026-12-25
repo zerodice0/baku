@@ -38,8 +38,11 @@ fn worker() -> Result<Option<PathBuf>> {
     // An installed package keeps the worker in lib/cycles, next to its bin directory.
     let beside = std::env::current_exe().and_then(fs::canonicalize).ok();
     let installed = std::env::home_dir().map(|p| p.join(".local/share/baku/current"));
-    let candidate = [
-        std::env::var_os("BA_CYCLES_WORKER").map(PathBuf::from),
+    let overrides = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()))
+        .map(PathBuf::from);
+    let candidate = overrides.chain([
         beside.as_ref().map(|p| p.with_file_name(&exe)),
         beside
             .as_ref()
@@ -48,7 +51,7 @@ fn worker() -> Result<Option<PathBuf>> {
         installed.as_ref().map(|p| p.join("lib/cycles").join(&exe)),
     ]
     .into_iter()
-    .flatten()
+    .flatten())
     .chain(
         std::env::split_paths(&path)
             .filter(|dir| dir.is_absolute())
@@ -347,8 +350,6 @@ fn worker_status() -> Value {
 const NO_WORKER: &str =
     "no ba-cycles-worker is installed for the CLI; the render requires ba-daemon";
 
-// This is a CLI-only lightmap job. bake.maps is a different (high-to-low
-// projection) operation; never reinterpret one as the other on fallback.
 pub fn run_script(dir: &Path, p: &Value) -> Result<Value> {
     let _guard = lock(dir)?;
     script::run(dir, p)
@@ -394,31 +395,34 @@ pub fn run_stop(dir: &Path) {
 }
 
 pub fn bake_spec() -> ba_spec::CommandSpec {
-    let mut spec = ba_spec::SpecRegistry::find_command("bake.maps").unwrap();
+    let mut spec = ba_spec::SpecRegistry::find_command("bake.cycles")
+        .expect("bake.cycles spec");
     spec.name = "bake".into();
-    spec.params_schema = json!({
-        "type":"object","additionalProperties":false,"required":["object","path"],
-        "properties":{
-            "object":{"type":"string","minLength":1},
-            "path":{"type":"string","minLength":1},
-            "type":{"type":"string","enum":["COMBINED","DIFFUSE","GLOSSY","TRANSMISSION","EMIT","NORMAL","AO","ROUGHNESS","SHADOW","UV","ENVIRONMENT"]},
-            "resolution":{"type":"integer","minimum":1,"maximum":4096},
-            "width":{"type":"integer","minimum":1,"maximum":16384},
-            "height":{"type":"integer","minimum":1,"maximum":16384},
-            "samples":{"type":"integer","minimum":1,"maximum":65536},
-            "margin":{"type":"integer","minimum":0,"maximum":16384},
-            "device":{"type":"string","enum":["AUTO","GPU","CPU","METAL","OPTIX","CUDA","HIP","ONEAPI"]},
-            "pass_filter":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string","enum":["DIRECT","INDIRECT","COLOR"]}}]},
-            "pass_direct":{"type":"boolean"},
-            "pass_indirect":{"type":"boolean"},
-            "pass_color":{"type":"boolean"},
-            "uv_map":{"type":"string","minLength":1},
-            "uv_layer":{"type":"string","minLength":1},
-            "uv":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},
-            "unwrap":{"type":"boolean"}
-        }
-    });
     spec
+}
+
+fn bake_cycles(dir: &Path, params: &Value) -> Result<Value> {
+    use ba_commands::native_physics_bake_ops::{DirectHost, GpuHooks, NativeContext, cycles_bake};
+
+    let binary = worker()?.ok_or_else(|| {
+        fallback("no ba-cycles-worker is installed for the CLI; bake.cycles requires ba-daemon")
+    })?;
+    let (mut engine, _, _) = document::draft_engine(dir, false)?;
+    let mut params = params.clone();
+    ba_commands::expand_path_params("bake.cycles", &mut params, &engine.file_path())?;
+    let requested = params["device"].as_str();
+    if requested.is_none_or(|device| matches!(device, "AUTO" | "GPU")) {
+        params["device"] = json!(resolve_cycles_device(&binary, requested));
+    }
+    let mut host = DirectHost { root: None, cycles_worker: Some(binary) };
+    let mut ctx = NativeContext {
+        engine: &mut engine,
+        host: &mut host,
+        hooks: &mut GpuHooks::default(),
+    };
+    // This is a private, file-only draft. In-scene image writes are routed to
+    // the daemon, so the handler needs no second engine transaction here.
+    Ok(cycles_bake::handle(&mut ctx, &params)?)
 }
 
 fn draft_query(cmd: &str) -> bool {
@@ -450,6 +454,9 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
     }
     if usd_asset_io(cmd, p) {
         return Err(fallback("USD asset exchange requires ba-daemon"));
+    }
+    if cmd == "bake.cycles" && p["image_name"].is_string() {
+        return Err(fallback("bake.cycles with image_name requires ba-daemon to update the scene"));
     }
     if matches!(cmd, "session.save" | "session.open")
         && let Some(path) = p["path"].as_str()
@@ -483,12 +490,12 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         "asset.export" | "export.glb" => Requirement::AssetWriter,
         "render.frame" | "render.sequence" | "render.contact_sheet" => Requirement::CyclesJob,
         "cloth.solve" | "fluid.solve" | "rigid.solve" => Requirement::NativeSolver,
-        "bake" => Requirement::NativeBake,
+        "bake.cycles" => Requirement::NativeBake,
         _ => return Err(fallback(format!("{cmd} requires ba-daemon"))),
     };
     let skip_classify = matches!(
         cmd,
-        "bake" | "snapshot.list" | "fluid.solve" | "fluid.presets" | "cloth.presets"
+        "bake.cycles" | "snapshot.list" | "fluid.solve" | "fluid.presets" | "cloth.presets"
     );
     if !skip_classify {
         let mut request = Request::new(cmd, p.clone());
@@ -533,21 +540,7 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
         }
         "asset.export" => document::asset_export(dir, p),
         cmd if draft_query(cmd) => document::query(dir, cmd, p),
-        "bake" => {
-            let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
-            let blend = document::checkpoint(dir)?;
-            let mut params = p.clone();
-            let requested = params["device"].as_str().map(str::to_owned);
-            if requested.as_deref().is_none_or(|device| {
-                matches!(
-                    device.trim().to_ascii_uppercase().as_str(),
-                    "AUTO" | "GPU" | ""
-                )
-            }) {
-                params["device"] = json!(resolve_cycles_device(&binary, requested.as_deref()));
-            }
-            ba_core::lightmap::bake(&binary, &blend, &params)
-        }
+        "bake.cycles" => bake_cycles(dir, p),
         "render.frame" => document::render_frame(dir, p),
         "render.sequence" => {
             let binary = worker()?.ok_or_else(|| fallback(NO_WORKER))?;
@@ -1351,7 +1344,7 @@ fn route(
         && g.request_key.is_none()
         && matches!(
             cmd,
-            "render.sequence" | "render.frame" | "render.contact_sheet" | "bake"
+            "render.sequence" | "render.frame" | "render.contact_sheet" | "bake.cycles"
         ) {
         write_active_core_status(&dir, &name, cmd)
     } else {
@@ -1659,4 +1652,137 @@ fn metadata(dir: &Path, mut counts: Value, cmd: &str, value: &mut Value) -> Resu
         counts["count"] = json!(n + 1);
     }
     store::account(dir, counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn bake_spec_accepts_all_bake_types_and_541_flags() {
+        let spec = bake_spec();
+        assert_eq!(spec.name, "bake");
+        for ty in [
+            "COMBINED",
+            "DIFFUSE",
+            "GLOSSY",
+            "TRANSMISSION",
+            "AO",
+            "SHADOW",
+            "EMIT",
+            "ENVIRONMENT",
+            "NORMAL",
+            "ROUGHNESS",
+            "UV",
+            "POSITION",
+        ] {
+            let params = ba_cli::params::coerce_params(
+                &spec,
+                &tokens(&["--object", "Hero", "--path", "hero.exr", "--type", ty]),
+            )
+            .unwrap_or_else(|error| panic!("{ty}: {}", error.message));
+            assert_eq!(params["type"], ty);
+        }
+        let raw = tokens(&[
+            "--object",
+            "Hero",
+            "--path",
+            "hero_lightmap.png",
+            "--type",
+            "POSITION",
+            "--resolution",
+            "2048",
+            "--width",
+            "4096",
+            "--height",
+            "2048",
+            "--samples",
+            "64",
+            "--margin",
+            "16",
+            "--margin-type",
+            "ADJACENT_FACES",
+            "--normal-space",
+            "TANGENT",
+            "--normal-r",
+            "POS_X",
+            "--normal-g",
+            "NEG_Y",
+            "--normal-b",
+            "POS_Z",
+            "--normal-swizzle",
+            "POS_X,NEG_Y,POS_Z",
+            "--material-slots",
+            "0,1",
+            "--pass-filter",
+            "DIRECT,INDIRECT,COLOR,DIFFUSE,GLOSSY,TRANSMISSION,EMIT",
+            "--selected-to-active",
+            "--sources",
+            "High,HighDetail",
+            "--use-cage",
+            "--cage-object",
+            "Cage",
+            "--cage-extrusion",
+            "0.05",
+            "--max-ray-distance",
+            "0.2",
+            "--uv-map",
+            "UVMap",
+            "--format",
+            "png8",
+            "--image-name",
+            "hero_lightmap",
+            "--frame",
+            "1",
+            "--device",
+            "CPU",
+        ]);
+        let normalized = ba_cli::args::normalize_bake_tokens(&raw, true);
+        let params = ba_cli::params::coerce_params(&spec, &normalized)
+            .unwrap_or_else(|error| panic!("541 bake flags: {}", error.message));
+        assert_eq!(params["type"], "POSITION");
+        assert_eq!(params["width"], 4096);
+        assert_eq!(params["height"], 2048);
+        assert_eq!(params["margin"], 16);
+        assert_eq!(params["margin_type"], "ADJACENT_FACES");
+        assert_eq!(params["normal_space"], "TANGENT");
+        assert_eq!(params["normal_r"], "POS_X");
+        assert_eq!(params["normal_g"], "NEG_Y");
+        assert_eq!(params["normal_b"], "POS_Z");
+        assert_eq!(params["normal_swizzle"], "POS_X,NEG_Y,POS_Z");
+        assert_eq!(params["material_slots"], serde_json::json!([0, 1]));
+        assert_eq!(
+            params["pass_filter"],
+            serde_json::json!([
+                "DIRECT",
+                "INDIRECT",
+                "COLOR",
+                "DIFFUSE",
+                "GLOSSY",
+                "TRANSMISSION",
+                "EMIT"
+            ])
+        );
+        assert_eq!(
+            params["use_selected_to_active"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            params["source_objects"],
+            serde_json::json!(["High", "HighDetail"])
+        );
+        assert_eq!(params["use_cage"], serde_json::json!(true));
+        assert_eq!(params["cage_object"], "Cage");
+        assert_eq!(params["cage_extrusion"], 0.05);
+        assert_eq!(params["max_ray_distance"], 0.2);
+        assert_eq!(params["uv_map"], "UVMap");
+        assert_eq!(params["format"], "png8");
+        assert_eq!(params["image_name"], "hero_lightmap");
+        assert_eq!(params["frame"], 1);
+        assert_eq!(params["device"], "CPU");
+    }
 }

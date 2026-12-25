@@ -715,6 +715,10 @@ impl Replica {
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), CommandError> {
+        if device != "AUTO" && render::last_cycles_device().as_deref() == Some(device) {
+            self.config.cycles_device = device.to_owned();
+            return Ok(());
+        }
         let probe = probe_configured_device(&self.worker, device)?;
         let target = probe.as_ref().map_or("CPU", |probe| probe.device.as_str());
         render::activate_cycles_device(&mut self.engine, target).map_err(|e| {
@@ -737,6 +741,7 @@ impl Replica {
         {
             crate::farm::install(&ba_protocol::platform::runtime_dir(), session);
         }
+        ba_ffi::load_extension_paths(&task.extensions).map_err(failure)?;
         self.state.scratch_dir = task.scratch;
         let dir = self.state.scratch_dir.clone();
         let (rev, changes) = match task.scene {
@@ -978,6 +983,7 @@ fn probe_candidates(requested: &str) -> Vec<&'static str> {
         "OPTIX" if cfg!(not(target_os = "macos")) => vec!["OPTIX"],
         "CUDA" if cfg!(not(target_os = "macos")) => vec!["CUDA"],
         "HIP" if cfg!(not(target_os = "macos")) => vec!["HIP"],
+        "ONEAPI" if cfg!(not(target_os = "macos")) => vec!["ONEAPI"],
         _ => Vec::new(),
     }
 }
@@ -1373,6 +1379,7 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
                 ..Default::default()
             },
             frames: None,
+            extensions: Vec::new(),
             metal_tile_cap: None,
         });
         let mut wire = Vec::new();

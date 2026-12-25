@@ -13,6 +13,7 @@ pub(crate) mod scene;
 #[cfg(test)]
 mod sdna;
 pub mod snow;
+pub mod snow_bake;
 pub mod softbody;
 pub(crate) mod simzone;
 pub(crate) mod xform;
@@ -196,8 +197,10 @@ pub type NativeHandler = fn(&mut NativeContext<'_>, &Value) -> Result<Value, Com
 pub const COMMANDS: &[(&str, NativeHandler)] = &[
     ("bake", cycles_bake::handle),
     ("bake.clear", bake::handle_clear),
+    ("bake.cycles", cycles_bake::handle),
     ("bake.maps", bake_maps::handle),
     ("bake.physics", bake::handle_physics),
+    ("bake.snow", snow_bake::handle),
     ("cloth.presets", cloth::handle_presets),
     ("cloth.solve", cloth::handle_solve),
     ("fluid.import_sequence", fluid::handle_import_sequence),

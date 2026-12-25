@@ -1,5 +1,8 @@
 # JavaScript for bpy users
 
+Use `ba --daemon script edit.js` for the bpy-compatible runtime. See `ba guide js`,
+`ba describe script.run --full`, and `ba macro --help`.
+
 Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob['prop']`, `bpy.ops.x.y(...)`.
 
 | bpy | Baku |

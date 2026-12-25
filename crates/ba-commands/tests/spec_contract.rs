@@ -47,6 +47,8 @@ const COMMANDS: &[&str] = &[
     "texture.delight",
     "bake.physics",
     "bake.maps",
+    "bake.cycles",
+    "bake.snow",
     "bake.clear",
     "rigid.solve",
     "rigid.presets",

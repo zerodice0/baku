@@ -80,23 +80,25 @@ impl Bku2Client {
     }
 }
 
-fn compile_test_ext(out_dir: &Path) -> PathBuf {
+fn compile_ext(out_dir: &Path, source: &str, library: &str) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
     let include_dir = ext_crate.join("include");
-    let src_dir = ext_crate.join("testdata/test_ext");
-    let ext_dir = out_dir.join("test_ext");
+    let src_dir = ext_crate.join("testdata").join(source);
+    let ext_dir = out_dir.join("extensions").join(source);
     std::fs::create_dir_all(&ext_dir).unwrap();
     std::fs::copy(src_dir.join("extension.toml"), ext_dir.join("extension.toml")).unwrap();
     let out_lib = ext_dir.join(format!(
-        "{}baku_test_ext.{}",
+        "{}{library}.{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_EXTENSION
     ));
     let st = Command::new("cc")
         .args(["-shared", "-fPIC", "-O2", "-I"])
         .arg(&include_dir)
-        .arg(src_dir.join("test_ext.c"))
+        .arg("-I")
+        .arg(manifest_dir.parent().unwrap().join("ba-ffi/include"))
+        .arg(src_dir.join(format!("{source}.c")))
         .arg("-o")
         .arg(&out_lib)
         .arg("-lm")
@@ -120,7 +122,7 @@ fn wait_for_socket(sock: &Path) {
 fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
     let mut stream = ba_protocol::transport::connect(sock).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(Duration::from_secs(180)))
         .unwrap();
     let req = Request {
         id: Some(cmd.to_owned()),
@@ -139,7 +141,7 @@ fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
 #[test]
 fn daemon_bku2_ext_v2_coediting() {
     let root = common::root("native-ext-v2");
-    let ext_dir = compile_test_ext(&root);
+    let ext_dir = compile_ext(&root, "test_ext", "baku_test_ext");
     let sock = root.join("daemon.sock");
     let blend_path = root.join("persisted.blend");
 
@@ -348,4 +350,140 @@ fn daemon_bku2_ext_v2_coediting() {
         bku2::decode_ext_state_get_reply(rep.value.as_deref().unwrap()).unwrap();
     assert!(found);
     assert!((f32::from_le_bytes(bytes[4..8].try_into().unwrap()) - expected_width).abs() < 1e-5);
+}
+
+/// A saved actor opens in a daemon that hosts its extension, and a state write
+/// over RPC reaches its parts before the reply.
+#[test]
+fn a_state_write_reaches_a_bound_actor_in_a_session() {
+    use ba_core::dom::{Kind, NativeEngine};
+    use ba_ffi::{BaStatus, ba_actor_bind, last_error_string};
+    let root = common::root("native-ext-actor");
+    let ext_dir = compile_ext(&root, "actor_ext", "baku_test_actor");
+    let blend_path = root.join("actor.blend");
+    ba_ffi::load_extension_paths(std::slice::from_ref(&ext_dir)).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let (status, _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        ba_actor_bind(
+            scene,
+            c"Leaner".as_ptr(),
+            c"baku.test_actor.eval".as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        )
+    });
+    assert_eq!(status, BaStatus::Ok, "{}", last_error_string());
+    engine.save(&blend_path).unwrap();
+
+    let sock = root.join("daemon.sock");
+    let child = Command::new(BIN)
+        .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
+        .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
+        .env("BAKU_RUNTIME_DIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ba-daemon");
+    let _guard = ChildGuard(child);
+    wait_for_socket(&sock);
+    let opened = call_cmd(&sock, "session.open", json!({ "path": blend_path }));
+    assert!(opened.ok, "session.open failed: {:?}", opened.error);
+
+    // Magic, 12 strands, 6 keys, length.
+    let state: Vec<u8> = [0x314C_4146u32, 12, 6, 0.35f32.to_bits()]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut client = Bku2Client::connect(&sock);
+    client.send(&Frame::Action(Action {
+        seq: 1,
+        trace_id: 1,
+        topic: Topic::ExtState,
+        coalesce_key: 0,
+        idempotency_key: None,
+        op: ActionOp::ExtStateSet.as_u16(),
+        args: bku2::encode_ext_state_set_args("Leaner", "baku.test_actor.v1", &state),
+    }));
+    let Frame::Reply(reply) = client.recv() else {
+        panic!("expected Reply for ExtStateSet");
+    };
+    assert_eq!(reply.status, ReplyStatus::Ok);
+
+    let saved = call_cmd(&sock, "session.save", json!({ "path": blend_path }));
+    assert!(saved.ok, "session.save failed: {:?}", saved.error);
+    let engine = NativeEngine::open(&blend_path).unwrap();
+    let strands = engine
+        .find(Kind::Object, "Leaner.Strands")
+        .and_then(|object| engine.ptr(object, "data"))
+        .unwrap()
+        .unwrap();
+    let radii = engine.curves_attribute_get_floats(strands, "radius", 1).unwrap();
+    assert_eq!(radii.len(), 12 * 6);
+}
+
+/// The path of `ba run`: a program keys an actor in a live session, a later
+/// program finds every frame as keyed, and file N of a sequence shows frame N.
+#[test]
+fn a_program_keys_an_actor_and_each_frame_shows_its_own_keys() {
+    let root = common::root("native-ext-program");
+    let ext_dir = compile_ext(&root, "actor_ext", "baku_test_actor");
+    let cache = root.join("blood-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let plugin = cache.join(format!("{}.{}", "a".repeat(64), std::env::consts::DLL_EXTENSION));
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let built = Command::new("cc")
+        .args(["-std=c11", "-shared", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(crates.join("ba-ffi/include"))
+        .arg(crates.join("ba-daemon/tests/fixtures/actor_program.c"))
+        .arg("-o")
+        .arg(&plugin)
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let sock = root.join("daemon.sock");
+    let child = Command::new(BIN)
+        .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
+        .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
+        .env("BAKU_RUNTIME_DIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ba-daemon");
+    let _guard = ChildGuard(child);
+    wait_for_socket(&sock);
+    for run in ["keying", "a later program"] {
+        let done = call_cmd(&sock, "program.run", json!({ "plugin": plugin }));
+        assert!(done.ok, "{run}: {:?}", done.error);
+    }
+
+    if ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping the rendered half: ba-cycles-worker not configured");
+        return;
+    }
+    let frames = root.join("frames");
+    let done = call_cmd(
+        &sock,
+        "program.run",
+        json!({ "plugin": plugin, "denoise": false, "post_render": { "device": "CPU", "sequence":
+            { "out_dir": frames, "frames": 6, "width": 96, "height": 72, "samples": 8 } } }),
+    );
+    assert!(done.ok, "sequence: {:?}", done.error);
+    let shots: Vec<_> = (1..=6)
+        .map(|n| image::open(frames.join(format!("frame_{n:04}.png"))).unwrap().to_rgb8())
+        .collect();
+    let steps: Vec<f64> = shots
+        .windows(2)
+        .map(|w| {
+            let apart = |(a, b): (&u8, &u8)| f64::from(a.abs_diff(*b));
+            w[0].iter().zip(w[1].iter()).map(apart).sum::<f64>() / w[0].len() as f64
+        })
+        .collect();
+    // From file 3 to file 4, and nowhere else.
+    for (i, &step) in steps.iter().enumerate() {
+        assert_eq!(i == 2, step > steps[2] * 0.5, "{steps:?}");
+    }
 }

@@ -19,7 +19,7 @@ struct Opts {
     blood: bool,
     inputs: Vec<PathBuf>,
     root: Option<PathBuf>,
-    params: Map<String, Value>,
+    script_args: Vec<(String, String)>,
     render: Option<PathBuf>,
     preview: bool,
     views: Option<String>,
@@ -41,6 +41,19 @@ struct Opts {
     qa: bool,
 }
 
+impl Opts {
+    /// Script arguments for JavaScript. A value that is JSON keeps its type; any other value is a string.
+    fn params(&self) -> Map<String, Value> {
+        self.script_args
+            .iter()
+            .map(|(key, value)| {
+                let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.clone()));
+                (key.clone(), value)
+            })
+            .collect()
+    }
+}
+
 fn parse_size(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s
         .split_once('x')
@@ -59,13 +72,48 @@ fn parse_frame_arg(s: &str) -> Result<u32> {
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
-fn parse_opts(args: &[String]) -> Result<Opts> {
+fn parse_script_kv(raw: &str) -> Result<(String, String)> {
+    let (k, v) = raw
+        .split_once('=')
+        .with_context(|| format!("error[BA404]: expected key=value argument, got '{raw}'"))?;
+    let key = k.trim();
+    ensure!(!key.is_empty(), "error[BA404]: argument key cannot be empty");
+    Ok((key.to_owned(), v.to_owned()))
+}
+
+fn parse_trailing_script_args(tokens: &[String], out: &mut Vec<(String, String)>) -> Result<()> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(rest) = tok.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                ensure!(!k.is_empty(), "error[BA404]: argument key cannot be empty");
+                out.push((k.to_owned(), v.to_owned()));
+            } else {
+                ensure!(!rest.is_empty(), "error[BA404]: empty '--' script argument");
+                let next_is_val = tokens.get(i + 1).is_some_and(|n| !n.starts_with("--"));
+                if next_is_val {
+                    i += 1;
+                    out.push((rest.to_owned(), tokens[i].clone()));
+                } else {
+                    out.push((rest.to_owned(), "true".to_owned()));
+                }
+            }
+        } else {
+            out.push(parse_script_kv(tok)?);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_opts(args: &[String]) -> Result<Option<Opts>> {
     let mut opts = Opts {
         script: String::new(),
         blood: false,
         inputs: Vec::new(),
         root: None,
-        params: Map::new(),
+        script_args: Vec::new(),
         render: None,
         preview: false,
         views: None,
@@ -96,7 +144,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 .with_context(|| format!("error[BA404]: {flag} expects a value"))
         };
         match a {
-            "-h" | "--help" => bail!("{}", crate::shape_guide::lookup("run").unwrap_or_default()),
+            "-h" | "--help" => return Ok(None),
             "--blood" => opts.blood = true,
             "--rulers" => opts.rulers = true,
             "--at" | "--frame" => opts.at_frame = Some(parse_frame_arg(&next(&mut i, a)?)?),
@@ -115,14 +163,13 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             }
             "--in" | "--open" => opts.inputs.push(PathBuf::from(next(&mut i, a)?)),
             "--root" => opts.root = Some(PathBuf::from(next(&mut i, "--root")?)),
-            "--set" => {
-                let kv = next(&mut i, "--set")?;
-                let (k, v) = kv
-                    .split_once('=')
-                    .context("error[BA404]: --set expects key=value")?;
-                let parsed =
-                    serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_owned()));
-                opts.params.insert(k.to_owned(), parsed);
+            "--arg" | "--set" => {
+                let kv = next(&mut i, a)?;
+                opts.script_args.push(parse_script_kv(&kv)?);
+            }
+            "--" => {
+                parse_trailing_script_args(&args[i + 1..], &mut opts.script_args)?;
+                break;
             }
             "--render" | "--sheet" | "--still" => {
                 opts.render = Some(PathBuf::from(next(&mut i, a)?))
@@ -178,7 +225,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         !opts.script.is_empty() || !opts.inputs.is_empty(),
         "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.blood --render hero.png"
     );
-    Ok(opts)
+    Ok(Some(opts))
 }
 
 type ViewSpec = (&'static str, f64, f64);
@@ -387,33 +434,62 @@ fn abs_path(cwd: &Path, p: &Path) -> PathBuf {
     }
 }
 
-fn exec_blood(globals: &Globals, opts: Opts, use_daemon: bool) -> std::result::Result<Value, CliError> {
+fn exec_blood(
+    globals: &Globals,
+    opts: Opts,
+    directory_entry: bool,
+    use_daemon: bool,
+) -> std::result::Result<Value, CliError> {
     let t_all = Instant::now();
     let cwd = std::env::current_dir().map_err(|e| CliError::internal(e.to_string()))?;
 
-    let (source, display_name) = if opts.script.is_empty() {
+    let (source, display_name, modules) = if opts.script.is_empty() {
         (
             "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".to_owned(),
             "<empty>".to_owned(),
+            Vec::new(),
         )
     } else if opts.script == "-" {
         let mut buf = String::new();
         crate::resident::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CliError::validation(format!("cannot read stdin: {e}")))?;
-        (buf, "<stdin>".to_owned())
+        (buf, "<stdin>".to_owned(), Vec::new())
     } else {
-        let p = PathBuf::from(&opts.script);
-        let text = fs::read_to_string(&p).map_err(|e| {
-            CliError::not_found(format!("cannot read Blood script '{}': {e}", p.display()))
+        let raw_path = PathBuf::from(&opts.script);
+        let entry = if directory_entry {
+            raw_path.join("main.blood")
+        } else {
+            raw_path
+        };
+        let text = fs::read_to_string(&entry).map_err(|e| {
+            CliError::not_found(format!("cannot read Blood script '{}': {e}", entry.display()))
         })?;
-        (text, opts.script.clone())
+        let mods = blood_compile::collect_local_modules(&entry, directory_entry)
+            .map_err(|e| CliError::validation(format!("{e:#}")))?;
+        let disp = if directory_entry {
+            entry.display().to_string()
+        } else {
+            opts.script.clone()
+        };
+        (text, disp, mods)
     };
 
     let runtime_root = session::runtime_root(globals);
-    let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
+    let compiled = match blood_compile::compile_or_cached_with_modules(
+        &runtime_root,
+        &source,
+        &display_name,
+        &modules,
+    ) {
         Ok(c) => c,
         Err(err) => {
+            if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
+                return Err(
+                    CliError::new("BLOOD_COMPILE_ERROR", te.message.clone())
+                        .with_hint(te.fix_hint.clone()),
+                );
+            }
             if let Some(ce) = err.downcast_ref::<blood_compile::BloodCompileError>() {
                 return Err(CliError::new("BLOOD_COMPILE_ERROR", ce.diagnostics.clone()));
             }
@@ -500,6 +576,14 @@ fn exec_blood(globals: &Globals, opts: Opts, use_daemon: bool) -> std::result::R
     req_params.insert("include_qa".into(), json!(opts.qa));
     if !abs_inputs.is_empty() {
         req_params.insert("inputs".into(), json!(abs_inputs));
+    }
+    if !opts.script_args.is_empty() {
+        let encoded: Vec<String> = opts
+            .script_args
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        req_params.insert("args".into(), json!(encoded));
     }
     if !post_render.is_empty() {
         req_params.insert("post_render".into(), Value::Object(post_render));
@@ -785,7 +869,7 @@ fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
         &json!({
             "code": wrapped,
             "root": root,
-            "params": opts.params,
+            "params": opts.params(),
         }),
     ) {
         Ok(result) => result,
@@ -800,7 +884,7 @@ fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
     };
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.0;
     if let Some((root, name)) = &named && !code.trim().is_empty() {
-        crate::macro_cmd::record_native_journal(root, name, "script.run", &json!({ "code": &code, "params": &opts.params }));
+        crate::macro_cmd::record_native_journal(root, name, "script.run", &json!({ "code": &code, "params": opts.params() }));
     }
     if !needs_gpu_render {
         gpu_admission = None;
@@ -1007,7 +1091,7 @@ fn exec_js_daemon(
     let mut result = call("script.run", json!({
         "code": code,
         "root": root.canonicalize()?,
-        "params": opts.params,
+        "params": opts.params(),
     }))?;
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.;
     let t_export = Instant::now();
@@ -1102,7 +1186,10 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
             Ok(c) => c,
             Err(err) => {
-                let ce = if let Some(b) = err.downcast_ref::<blood_compile::BloodCompileError>() {
+                let ce = if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
+                    CliError::new("BLOOD_COMPILE_ERROR", te.message.clone())
+                        .with_hint(te.fix_hint.clone())
+                } else if let Some(b) = err.downcast_ref::<blood_compile::BloodCompileError>() {
                     CliError::new("BLOOD_COMPILE_ERROR", b.diagnostics.clone())
                 } else {
                     CliError::new("BLOOD_COMPILE_ERROR", format!("{err:#}"))
@@ -1206,20 +1293,21 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let opts = match parse_opts(args) {
-        Ok(o) => o,
+        Ok(Some(opts)) => opts,
+        Ok(None) => {
+            output::print_text(crate::shape_guide::run_help());
+            return 0;
+        }
         Err(err) => {
-            let msg = format!("{err:#}");
-            if msg.starts_with("ba run") {
-                output::print_text(&msg);
-                return 0;
-            }
-            let e = CliError::new("SHAPE_ERROR", msg);
+            let e = CliError::new("SHAPE_ERROR", format!("{err:#}"));
             output::print_error(&e, globals.pretty);
             return e.exit;
         }
     };
 
-    if opts.blood || opts.script.ends_with(".blood") {
+    let directory_entry = !matches!(opts.script.as_str(), "" | "-")
+        && Path::new(&opts.script).is_dir();
+    if opts.blood || opts.script.ends_with(".blood") || directory_entry {
         let use_daemon = globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
         if use_daemon {
             if globals.native_strict {
@@ -1236,7 +1324,7 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
                 return crate::resident::REROUTE_EXIT;
             }
         }
-        return match exec_blood(globals, opts, use_daemon) {
+        return match exec_blood(globals, opts, directory_entry, use_daemon) {
             Ok(val) => {
                 output::print_json(&val, globals.pretty);
                 0

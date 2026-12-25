@@ -94,6 +94,9 @@ pub struct Task {
     /// The first frame and stride when the operation renders a regular range, so a stalled
     /// render can name the frame it stopped on.
     pub frames: Option<(i32, i32)>,
+    /// Extensions the author has loaded, for scenes whose actors they evaluate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<PathBuf>,
     /// Reactive macOS Metal Cycles tile-size cap applied only after an actual
     /// `ImpactingInteractivity` / `InnocentVictim` reset. `None` on normal renders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,21 +188,44 @@ pub fn identity() -> Option<Option<Value>> {
     EXECUTOR.with_borrow(|e| e.as_ref().map(|e| e.identity()))
 }
 
+pub(crate) fn named_gpu_backend(device: &str) -> bool {
+    matches!(device, "OPTIX" | "CUDA" | "HIP" | "ONEAPI" | "METAL")
+}
+
+fn render_device_preference<'a>(configured: &'a str, requested: &'a str) -> &'a str {
+    if named_gpu_backend(requested) {
+        requested
+    } else if requested == "GPU" && configured == "CPU" {
+        "AUTO"
+    } else {
+        configured
+    }
+}
+
+fn configure_backend(executor: &mut dyn RenderExecutor, backend: &str) -> Result<(), CommandError> {
+    let state = crate::handlers::gpu::state(false, true);
+    if !named_gpu_backend(backend) || state["cycles_device"] != backend {
+        executor.configure(backend)?;
+    }
+    Ok(())
+}
+
 /// Resolve the same preference that the next render task will apply.
 #[cfg(feature = "farm")]
-pub(crate) fn farm_device(config: &BaConfig, force_gpu: bool) -> Result<Value, CommandError> {
-    using(|e| {
-        e.reserve(config)?;
-        e.configure(&config.cycles_device)?;
-        let override_device = force_gpu && config.cycles_device != "AUTO";
-        if override_device {
-            e.configure("AUTO")?;
+pub(crate) fn farm_device(config: &BaConfig, requested: &str) -> Result<Value, CommandError> {
+    let preference = render_device_preference(&config.cycles_device, requested);
+    let override_config = (preference != config.cycles_device).then(|| {
+        let mut config = config.clone();
+        config.cycles_device = preference.to_owned();
+        config
+    });
+    let config = override_config.as_ref().unwrap_or(config);
+    using(|executor| {
+        let warm = executor.reserve(config)?;
+        if warm {
+            configure_backend(executor, preference)?;
         }
-        let state = crate::handlers::gpu::state(false, true);
-        if override_device {
-            e.configure(&config.cycles_device)?;
-        }
-        Ok(state)
+        Ok(crate::handlers::gpu::state(false, true))
     })
 }
 
@@ -283,17 +309,20 @@ fn dispatch_timed(
 
     let mut synced_next: Option<ReplicaSync> = None;
     let prev_sync = ctx.state.replica_sync.clone();
-    // A one-call GPU override must resolve a real backend even when the
-    // session is configured to use CPU for Cycles.
-    let override_config = (params["device"] == "GPU" && ctx.config.cycles_device == "CPU").then(|| {
+    let requested = params["device"].as_str().unwrap_or("AUTO").to_ascii_uppercase();
+    let preference = render_device_preference(&ctx.config.cycles_device, &requested);
+    let override_config = (preference != ctx.config.cycles_device).then(|| {
         let mut config = ctx.config.clone();
-        config.cycles_device = "AUTO".into();
+        config.cycles_device = preference.to_owned();
         config
     });
     let config = override_config.as_ref().unwrap_or(ctx.config);
     let result = using(|executor| {
         let started = Instant::now();
         let same = executor.reserve(config)?;
+        if same && named_gpu_backend(&requested) {
+            configure_backend(executor, &requested)?;
+        }
         phases.reserve = since(started);
         let scratch = ctx.state.scratch_dir.clone();
         let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
@@ -310,6 +339,7 @@ fn dispatch_timed(
             scratch: scratch.clone(),
             config: config.clone(),
             frames,
+            extensions: ba_ffi::loaded_extension_paths(),
             metal_tile_cap,
         };
         let next_retry_cap = |err: &CommandError, retry_index: usize| -> Option<i32> {

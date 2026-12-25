@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 /// Opaque snapshot of the materialized overlay objects and material cache.
 #[derive(Clone, Default)]
 pub struct EngineOverlayState {
-    pub(crate) materialized_key: Option<(u64, u32)>,
+    pub(crate) materialized_key: Option<(u64, u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
     pub(crate) materialized_mat_indices: HashMap<String, usize>,
@@ -26,7 +26,7 @@ pub struct EngineOverlayState {
 /// Legacy writer side-channel state attached to an engine-backed scene.
 #[derive(Clone, Default)]
 pub struct EngineOverlay {
-    pub(crate) doc: Option<Document>,
+    pub(crate) doc: Option<Arc<Document>>,
     pub(crate) obj_map: HashMap<Handle, u32>,
     pub(crate) mat_map: HashMap<Handle, u32>,
     pub(crate) overlay_to_engine_mat: HashMap<u32, String>,
@@ -36,7 +36,7 @@ pub struct EngineOverlay {
     pub(crate) snow_sources_gen: u64,
     pub(crate) snow_turn_prepared: bool,
     pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
-    pub(crate) materialized_key: Option<(u64, u32)>,
+    pub(crate) materialized_key: Option<(u64, u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
     pub(crate) materialized_mat_indices: HashMap<String, usize>,
@@ -45,7 +45,7 @@ pub struct EngineOverlay {
 
 #[derive(Clone)]
 pub struct EngineOverlayCheckpoint {
-    pub(crate) doc: Option<Document>,
+    pub(crate) doc: Option<Arc<Document>>,
     pub(crate) obj_map: HashMap<Handle, u32>,
     pub(crate) mat_map: HashMap<Handle, u32>,
     pub(crate) overlay_to_engine_mat: HashMap<u32, String>,
@@ -55,7 +55,7 @@ pub struct EngineOverlayCheckpoint {
     pub(crate) snow_sources_gen: u64,
     pub(crate) snow_turn_prepared: bool,
     pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
-    pub(crate) materialized_key: Option<(u64, u32)>,
+    pub(crate) materialized_key: Option<(u64, u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
     pub(crate) materialized_mat_indices: HashMap<String, usize>,
@@ -190,7 +190,7 @@ impl EngineOverlay {
     }
 
     pub(crate) fn ensure_doc(&mut self) -> &mut Document {
-        self.doc.get_or_insert_with(Document::default)
+        Arc::make_mut(self.doc.get_or_insert_with(|| Arc::new(Document::default())))
     }
 
     pub(crate) fn begin_turn(&mut self) {
@@ -214,7 +214,7 @@ impl EngineOverlay {
         let previous = self
             .doc
             .as_mut()
-            .map(|doc| std::mem::take(&mut doc.film.liquids))
+            .map(|doc| std::mem::take(&mut Arc::make_mut(doc).film.liquids))
             .unwrap_or_default();
         self.prev_liquids = previous;
         self.liquid_turn_prepared = true;
@@ -227,7 +227,7 @@ impl EngineOverlay {
         let previous = self
             .doc
             .as_mut()
-            .map(|doc| std::mem::take(&mut doc.film.snow))
+            .map(|doc| std::mem::take(&mut Arc::make_mut(doc).film.snow))
             .unwrap_or_default();
         self.prev_snow = previous;
         self.snow_turn_prepared = true;
@@ -359,13 +359,21 @@ pub(crate) fn materialize_overlay_to_engine(
         }
         return Ok(false);
     }
-    if overlay.materialized_key == Some((overlay.liquid_sources_gen, frame))
+    let want_key = (overlay.liquid_sources_gen, overlay.snow_sources_gen, frame);
+    if overlay.materialized_key == Some(want_key)
         && overlay
             .materialized_objects
             .iter()
             .all(|name| engine.find(Kind::Object, name).is_ok())
     {
         return Ok(false);
+    }
+    if let Some(doc) = overlay.doc.as_ref()
+        && !doc.film.liquids.is_empty()
+        && !doc.film.snow.is_empty()
+    {
+        crate::coupling::prepare_coupled_frame(doc, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     }
     let (sample, normals, rain) = sample_overlay_liquids(engine, overlay, frame)?;
 
@@ -625,7 +633,7 @@ pub(crate) fn materialize_overlay_to_engine(
     }
     overlay.materialized_objects = wanted;
     overlay.materialized_mesh_materials = mesh_materials;
-    overlay.materialized_key = Some((overlay.liquid_sources_gen, frame));
+    overlay.materialized_key = Some(want_key);
     Ok(true)
 }
 
@@ -668,6 +676,10 @@ fn append_overlay_snow(
 ) -> Result<bool> {
     if doc.film.snow.is_empty() {
         return Ok(false);
+    }
+    if !doc.film.liquids.is_empty() {
+        crate::coupling::prepare_coupled_frame(doc, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     }
     let camera_id = scene.render.camera;
     let camera = scene
@@ -859,7 +871,7 @@ fn append_overlay_snow(
             mesh.tri_flags.fill(1);
         }
         let hashes = crate::scene::compute_mesh_hashes(&mesh);
-        let mut has_attribute = false;
+        let mut is_rain_film = false;
         for (attr_index, label, values) in &rain {
             if *attr_index != index {
                 continue;
@@ -890,7 +902,9 @@ fn append_overlay_snow(
                 },
             )
             .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
-            has_attribute = true;
+            if matches!(*label, ".cycles.attr.rain_weight" | ".cycles.attr.wet_mask") {
+                is_rain_film = true;
+            }
         }
         let name = scene
             .resources
@@ -900,7 +914,7 @@ fn append_overlay_snow(
         let mut entity = ba_scene_graph::Entity::new(entity_id);
         entity.geometry = mesh_id;
         entity.name = name;
-        if has_attribute {
+        if is_rain_film {
             entity.visibility &= !32;
         }
         scene.entities.insert(entity_id, entity);

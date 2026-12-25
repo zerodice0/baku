@@ -1966,6 +1966,29 @@ fn search_turns_compositor_and_reload_errors_into_concrete_next_steps() {
 }
 
 #[test]
+fn run_directory_selects_blood_and_requires_main() {
+    let runtime = TempDir::new("run-directory");
+    let shot = runtime.path().join("shot");
+    std::fs::create_dir(&shot).unwrap();
+    let entry = shot.join("main.blood");
+    let invoke = || {
+        isolated_cli(runtime.path())
+            .env("BLOOD", runtime.path().join("missing-blood-compiler"))
+            .args(["run", shot.to_str().unwrap(), "--", "beat=2"])
+            .output()
+            .expect("run ba")
+    };
+    let missing = invoke();
+    assert_eq!(error_code(&missing), "NOT_FOUND");
+    assert!(stderr_text(&missing).contains("main.blood"));
+
+    std::fs::write(entry, "use baku\npub fn run(s: baku.Scene) { let _ = s }\n").unwrap();
+    let blood = invoke();
+    assert_eq!(error_code(&blood), "BLOOD_COMPILE_ERROR");
+    assert!(stderr_text(&blood).contains("missing-blood-compiler"));
+}
+
+#[test]
 fn help_summary_and_guide_aliases() {
     let runtime = TempDir::new("guide");
     let run = |args: &[&str]| {
@@ -2005,6 +2028,7 @@ fn help_summary_and_guide_aliases() {
     ] {
         assert!(summary.contains(cue), "{cue}");
     }
+    assert_eq!(run(&["run", "--help"]), run(&["guide", "run"]));
     let guide = run(&["guide"]);
     assert_eq!(run(&["help"]), guide);
     assert!(guide.ends_with(&ba_spec::guide::guide()));
@@ -2026,8 +2050,8 @@ fn help_summary_and_guide_aliases() {
         let edit = run(&[alias, "EdIt"]);
         assert!(edit.starts_with("edit\n") && guide.contains(&edit));
         assert_eq!(
-            run(&[alias, "bpy", "to", "JS"]),
-            run(&["guide", "BPY TO JS"])
+            run(&[alias, "Blood", "API"]),
+            run(&["guide", "BLOOD API"])
         );
 
         let unknown = ba(runtime.path(), &[alias, "missing"]);
@@ -2037,7 +2061,7 @@ fn help_summary_and_guide_aliases() {
         let hint = error["error"]["fix_hint"].as_str().unwrap();
         for cue in [
             "Model",
-            "bpy to JS",
+            "Blood API",
             "CLI",
             "physics",
             "ba commands",

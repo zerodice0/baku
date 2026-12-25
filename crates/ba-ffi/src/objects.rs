@@ -656,7 +656,7 @@ impl<'a> StrandGeometry<'a> {
     }
 }
 
-fn check_strand_attribute(name: &str, components: usize, values: &[f32]) -> Result {
+pub(crate) fn check_strand_attribute(name: &str, components: usize, values: &[f32]) -> Result {
     if matches!(
         name,
         "" | "position" | "radius" | "curve_type" | "cyclic" | "resolution"

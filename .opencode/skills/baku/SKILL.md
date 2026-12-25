@@ -1,66 +1,81 @@
 ---
 name: baku
-description: Native agent-first 3D engine. Use `ba run` and `ba.shape` for modeling, PBR, decals, animation, GPU physics, rendering and media.
+description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.20) for modeling, PBR, shaders, animation, GPU snow/fluid/cloth/rigid physics, Cycles rendering, baking, and `ba edit` for video, contact sheets, and audio mastering.
 ---
 
 # Baku
 
-Author 3D scenes in JS with `ba.shape` (alias `shape`) — Z-up, meters (`cm()`, `mm()`), degrees, sRGB `"#rrggbb"`. Run with `ba run`: native `ba-core`, atomic rollback, inline QA, OIDN on.
+Author 3D scenes in Blood 0.0.20 with `use baku;` — Z-up, meters, XYZ Euler radians, scene-linear RGB (`baku.srgb` for swatches). Run with `ba run`: cached compile, atomic rollback on error, inline QA, OIDN on, zero env vars required.
 
 ## Discovery (tiered)
 
 ```sh
-ba guide --list               # List guide topics
-ba guide shape                # Solids, freeform, ops, anchors & placement
-ba guide materials            # 36 PBR presets, decals, studio, sky & framing
-ba guide scene                # Groups, pivots, keyframes, physics, import & doc edits
-ba guide qa                   # QA, clearances, contact sheets & BA1xx-BA5xx errors
-ba guide run                  # `ba run` flags & examples
+ba guide                      # Single Baku guide (quickstart + capability index)
+ba guide --list               # List focused sections
+ba guide run                  # `ba run` flags, multi-file modules & `-- key=val` args
+ba guide js                   # JavaScript, bpy and macros
+ba guide edit                 # Video/MP4, contact sheets, multi-stem audio, mastering & inspect
+ba guide shape                # Modeling, LODs, UVs, vertex colors & attributes
+ba guide materials            # PBR materials, slots, images, UDIMs & packed saves
+ba guide shaders              # MatGraph Cycles shader nodes & wiring
+ba guide bake                 # `ba bake`, `ba bake.maps`, `ba bake.snow` & lightmaps
+ba guide snow                 # GPU MPM snow, snow-liquid coupling & cache
+ba guide fluid                # GPU APIC/FLIP fluids, smoke, rain & optics
+ba guide scene                # Cameras, lights, animation, cloth/rigid & rendering
+ba guide qa                   # Spatial QA, clearances, contact sheets & BA1xx-BA5xx errors
 ba commands | ba search <q>   # Full CLI/MCP command index
 ba describe <cmd> [--full]    # Command signature, schema & examples
 ```
 
 ## Quick start (single-command loop)
 
-```js
-// scene.js
-const { rbox, cyl, studio, frame, doc, cm, mm } = ba.shape;
-doc.clear();
-const base = rbox(cm(32), cm(24), cm(3), { xy: cm(2), top: mm(5) }).z0(0).mat("walnut").put("Base");
-cyl(cm(7), cm(14), { segs: 64 }).fillet("top_rim", mm(6), 6).on(base).mat("brushed_brass").put("Drum");
-studio("product");
-frame("all", { azimuth: 32, elevation: 20, fill: 0.82 });
+```blood
+// shot/main.blood (sibling .blood files like robot.blood / lib.blood compile together)
+use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let beat = baku.arg_u32("beat", 1u32)
+    s.sky(0.08, 0.11, 0.16)?
+    let steel = s.material("Steel", baku.pbr(0.76, 0.79, 0.84, 0.94, 0.22))?
+    let _ = s.rounded_box("Pedestal", 0.7, 0.7, 0.55, 0.04, 4)?.at(0.0, 0.0, 0.275 * beat.to_f32())?.mat(steel)?
+    let _ = s.light(baku.area(140.0, 1.4).at(-1.6, -1.5, 2.4).look_at(0.0, 0.0, 0.45))?.hide_from_camera()?
+    s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(1.35, -2.65, 1.35).look_at(0.0, 0.0, 0.42) })?
+    s.lint()?
+}
 ```
 
 ```sh
-ba run scene.js --preview --render check.png --device GPU
-ba run scene.js --views four_angles --render sheet.png --spp 16 --device GPU
-ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
+ba run ./shot/ --preview --render check.png --device GPU -- beat=1
+ba run ./shot/ --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU -- beat=2
+ba run ./shot/ --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
+ba edit conform --project reel --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
+ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
 ```
 
 ## Key conventions
 
-- **Zero trig:** Build solids bbox-centered, ground with `.z0(0)`, place with `.on(target)`, `.against(target, side)`, `.attach(anchor)`, `.at([x,y,z])`, `strut(pA, pB, r)`, and `stack(...)`. Aim cameras/lights with `look`.
-- **Immutable values:** Every op returns a new `Shape` or `Mat` (auto-smooth 35 deg preserved). Only `.put(name)`, `.set(name)`, `.commit(name)`, and `doc.*` mutate the session.
-- **Mirror vs flip:** `.mirror("x")` returns original + reflected copy; `.flip("x")` returns the reflected copy only.
-- **sRGB-first PBR:** Pass `"#hex"` or sRGB `[r,g,b]` (use `linear(r,g,b)` only for linear light). Use `mat("preset", { roughness, coat, sss, aniso, anisoRot, dirt, pattern, bump, round })`.
-- **Decals:** `.decal("logo.png", { face: "front", at: [0.5, 0.5], size: 0.05 })` (path confined to `--root`, scalar `size` preserves PNG aspect ratio).
-- **Surgical live edits:** Pass `--session NAME` and use `doc.update(name, patch)`, `doc.replace`, `doc.cut`, `doc.add`, `doc.remove`, `group(..., { pivot })`, `key(...)`, and `turntable(frames)` without rebuilding unrelated parts.
-- **Self-teaching errors:** Single-line `error[BAxxx]` with `got`, `help`, and `fix`. Check `qa` for `watertight`, `open`, `nonWatertight`, `floating`, `clearances`, `warnings`.
-- **Ortho-ruler contact sheets:** `studio("product", { rulers: true })` (or `rulers(true)`) overlays camera-only labeled meter `(X, Z)`, `(Y, Z)`, and `(X, Y)` rulers/grids onto ortho views while keeping 3/4 hero renders and `qa` clean.
-- **Real 3D contact sheets:** Render shot/asset contact sheets directly in Baku 3D (`render.contact_sheet` / `--views`); never substitute 2D `generate_image` plates as 3D shot contact sheets unless explicitly asked for 2D concept art.
-- **Batch & macros:** `ba macro list|show|save|record|run` replays verified JS across files/globs in parallel for zero tokens (built-ins: `qa_audit`, `normalize_pivot`, `material_swap`, `studio_relight`, `turntable`).
+- **4-step loop:** Build/edit in Blood -> render fast preview or `--views` contact sheet -> inspect image + `qa` -> refine in-place on `--session NAME`.
+- **Multi-file modules:** Pass `ba run shot/main.blood` or `ba run ./shot/`; sibling `.blood` modules are compiled and cache-hashed automatically (no wrapper build scripts).
+- **Typed CLI args (zero recompile):** Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or `--arg k=v`. Read with `baku.arg`, `arg_str`, `arg_u32`, `arg_i32`, `arg_f32`, `arg_bool`.
+- **Chaining & return type:** Builders return handles; bind unused results with `let _ = ...` and end `run` with `s.lint()?`.
+- **Warm live edits:** Pass `--session NAME` to keep the scene and Cycles worker warm; update objects/materials/lights/cameras in place without rebuilding unrelated parts.
+- **Sim memory & caching:** Pass a `cache_dir` on multi-frame snow/coupled shots to stream compact `BSNOW002` (deduped + zstd) and `BFLUID01` frames to disk with flat RAM (`BAKU_SIM_RAM_BUDGET_MB`, default 512 MiB). Without `cache_dir`, zero bytes are written to disk and RAM stays bounded.
+- **Video, sheets & audio — use `ba edit` only:** Assemble PNG/EXR sequences to MP4 (`conform`/`build`), compose labeled contact sheets (`sheet`), mix stems with ducking (`stem set`/`remove`), master loudness (`master --lufs -16 --true-peak -1.5`), and inspect/verify (`inspect --audio/--mix/--meter`, `verify --stems`). Never call external video/audio CLI tools.
+- **Real 3D contact sheets:** Render asset/shot sheets directly in Baku (`--views`, `render.contact_sheet`, `s.beats`, `ba edit sheet`); use `--rulers` for orthographic meter scales.
+- **Clean camera lights:** Call `.hide_from_camera()` on area/rim lights that cross the frame; check `s.lint()` and `qa` after edits.
+- **Exact SDK signatures:** Read `references/*.md` (geometry, materials, shader, lighting, fluid, dynamics, characters, diagnosis) or `bindings/blood/*.blood`.
 
-## Other capabilities
+## Capabilities
 
-| Area | Commands |
+| Area | Commands / Guide |
 | --- | --- |
-| Textures & bake | `ba texture`, `ba bake`, `ba bake.maps`, `ba bake.physics` |
-| Physics (native) | `cloth()`, `fluid()`, `rigid()`, `ba.cloth/fluid/rigid.solve` (GPU, in `ba run`) |
-| Shaders & rig | `mat.graph(n=>...)` (`guide shaders`), `rig()`/`.skin()`/`.ik()` (`guide rig`) |
-| Import / sky / DOF | `--in file.{blend,glb,obj,stl}`, `doc.import()`, `sky("nishita")`, `dof` |
-| Video & audio | `ba edit` (PNG/audio to MP4) |
+| Scripting | `ba run <file.blood\|dir/> [-- k=v]`, `ba program.run` (`ba guide run`) |
+| JavaScript | `ba script`, `script.run`, `ba run scene.js`, `ba macro` ([bpy reference](references/js.md)) |
+| Video & audio | `ba edit conform \| build \| sheet \| stem set \| master \| overlay set \| take pick \| inspect \| verify \| export` (`ba guide edit`) |
+| Textures & bake | `ba texture`, `ba bake`, `ba bake.maps`, `ba bake.snow`, `ba bake.physics` (`ba guide bake`) |
+| Physics (GPU) | `s.snow`, `s.blood_jet`/`s.liquid`/`s.vdb_smoke`, `s.couple_snow_liquid`, `ba fluid`, `ba cloth`, `ba rigid`, `ba softbody` (`ba guide snow`, `fluid`) |
+| Shaders & rig | `s.graph(...)` (`ba guide shaders`), armature/pose/IK (`ba guide rig`) |
+| Assets | `--in file.{blend,glb,gltf}`, `ba asset.import`, `ba asset.export`, `ba export.glb` (`ba guide assets`) |
 | Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` |
-| QA & diff | `render.contact_sheet`, `image.diff/stats`, `scene.lint/overlaps`, `spatial.clearance/section`, `mesh.compare`, `snapshot.save/diff/restore`, `camera.fit/project` |
-| MCP | `ba mcp` (4 tools: `ba_run`, `ba_call`, `ba_guide`, `ba_status`, 2.3 KB; attaches PNGs) |
-| Legacy | `ba guide "bpy to JS"` (`--legacy-blender`) |
+| QA & diff | `ba lint`, `ba image stats\|diff`, `ba spatial.clearance\|section`, `ba camera.fit`, `ba snapshot.save\|restore` (`ba guide qa`) |
+| MCP | `ba mcp [--session NAME] [--edit DIR]` |

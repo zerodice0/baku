@@ -46,7 +46,9 @@ mod film_surface;
 pub mod gas_solver;
 pub mod gpu_context;
 pub mod liquid_solver;
-pub use liquid_solver::measure_mgpcg_wave_residual;
+pub use liquid_solver::{
+    DynamicSolidBuffers, LiquidCouplingView, measure_mgpcg_wave_residual,
+};
 pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
@@ -110,7 +112,9 @@ pub mod shaders {
     pub const SURFACE_DROPS: &str = concat!(
         include_str!("../shaders/surface_chart.wgsl"),
         "\n",
-        include_str!("../shaders/surface_drops.wgsl")
+        include_str!("../shaders/surface_drops.wgsl"),
+        "\n",
+        include_str!("../shaders/surface_weather.wgsl")
     );
     pub const SURFACE_MESH: &str = concat!(
         include_str!("../shaders/surface_chart.wgsl"),
@@ -468,6 +472,8 @@ pub mod shaders {
             "surface_drops",
             &[
                 "seed_beads",
+                "heal",
+                "nucleate",
                 "advance",
                 "contacts",
                 "capture",

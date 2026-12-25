@@ -706,7 +706,7 @@ fn load_sequence_frame(
     upload_snow_mesh(ctx.engine, &object, &snow.mesh, &mat)?;
     let elapsed = started.elapsed();
     let attributes = attribute_names(ctx.engine, &object)?;
-    let carried: Vec<&str> = ["snow_state", "custom_normal"]
+    let carried: Vec<&str> = ["snow_state", "snow_stain", "snow_glaze", "custom_normal"]
         .into_iter()
         .filter(|name| attributes.iter().any(|found| found == name))
         .collect();
@@ -866,6 +866,29 @@ fn upload_snow_mesh(
                 MeshAttributeValues::Floats(mesh.surface.as_flattened()),
             )
             .map_err(|error| scene::shim("setting snow_state", error))?;
+        if mesh.stain.len() == vertex_count {
+            engine
+                .mesh_attribute_set(
+                    object,
+                    "snow_stain",
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::FloatColor,
+                    MeshAttributeValues::Floats(mesh.stain.as_flattened()),
+                )
+                .map_err(|error| scene::shim("setting snow_stain", error))?;
+        }
+        if mesh.glaze.len() == vertex_count {
+            let glaze_rgba: Vec<[f32; 4]> = mesh.glaze.iter().map(|&g| [g, g, g, g]).collect();
+            engine
+                .mesh_attribute_set(
+                    object,
+                    "snow_glaze",
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::FloatColor,
+                    MeshAttributeValues::Floats(glaze_rgba.as_flattened()),
+                )
+                .map_err(|error| scene::shim("setting snow_glaze", error))?;
+        }
         if mesh.normals.len() == vertex_count {
             engine
                 .mesh_attribute_set(
@@ -1182,6 +1205,39 @@ fn publish_frames(
     let mut files = Vec::with_capacity(staged.len());
     for (name, source) in staged {
         let target = dest.join(&name);
+        if source.is_dir() && name == "chunks" {
+            std::fs::create_dir_all(&target).map_err(|error| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Creating snow chunk directory '{}': {error}", target.display()),
+                )
+            })?;
+            let chunks = std::fs::read_dir(&source).map_err(|error| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Reading staged snow chunks: {error}"),
+                )
+            })?;
+            for chunk in chunks {
+                let chunk = chunk.map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("Reading staged snow chunk: {error}"),
+                    )
+                })?;
+                let dst_chunk = target.join(chunk.file_name());
+                if dst_chunk.is_file() {
+                    continue;
+                }
+                std::fs::rename(chunk.path(), &dst_chunk).map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("Publishing snow chunk '{}': {error}", dst_chunk.display()),
+                    )
+                })?;
+            }
+            continue;
+        }
         host.before_write(&target)?;
         std::fs::rename(&source, &target).map_err(|error| {
             CommandError::new(
@@ -1780,6 +1836,8 @@ mod tests {
                 [0.9, 0.4, 0.0, 0.6],
             ],
             velocities: vec![[0.0; 3]; 3],
+            stain: Vec::new(),
+            glaze: Vec::new(),
         };
         for frame in [1, 2] {
             cache::write_frame(

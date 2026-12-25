@@ -127,6 +127,46 @@ impl Pass {
     }
 }
 
+pub(super) type AovSpec = (&'static str, &'static str);
+
+fn explicit_pass((kind, name): AovSpec) -> Pass {
+    let (kind, channels, data) = match kind {
+        "depth" => ("depth", "Z", true),
+        "normal" => ("normal", "RGB", true),
+        "albedo" => ("diffuse_color", "RGB", false),
+        "alpha" | "transmittance" | "holdout" => (kind, "V", true),
+        _ => (kind, "RGB", false),
+    };
+    Pass { name: name.into(), kind, channels, data, configured: true }
+}
+
+fn layer_has_holdout(engine: &NativeEngine, handle: Handle) -> bool {
+    let Ok(layer) = engine.value(handle) else { return false };
+    if layer.list("object_bases").filter_map(|base| base.follow("object")).any(|object| {
+        object.field("visibility_flag").or_else(|| object.field("restrictflag"))
+            .is_some_and(|value| value.int("") & (1 << 9) != 0)
+    }) {
+        return true;
+    }
+    let mut pending: Vec<_> = layer.list("layer_collections").map(|child| (child, false)).collect();
+    let mut visited = BTreeSet::new();
+    while let Some((child, inherited)) = pending.pop() {
+        if child.int("flag") & (1 << 4) != 0 || !visited.insert(child.old()) {
+            continue;
+        }
+        let Some(collection) = child.follow("collection") else { continue };
+        if collection.int("flag") & (1 << 3) != 0 {
+            continue;
+        }
+        let holdout = inherited || child.int("flag") & (1 << 5) != 0;
+        if holdout && collection.list("gobject").next().is_some() {
+            return true;
+        }
+        pending.extend(child.list("layer_collections").map(|child| (child, holdout)));
+    }
+    false
+}
+
 struct Layer {
     handle: Handle,
     name: String,
@@ -292,6 +332,7 @@ pub(super) fn render(
     size: [u32; 2],
     timeout: Duration,
     export: bool,
+    explicit: Option<&[AovSpec]>,
     mut draw: impl FnMut(&mut NativeEngine) -> Result<RenderOutput, CommandError>,
 ) -> Result<Products, CommandError> {
     let plan = match compositor::plan(engine) {
@@ -388,6 +429,22 @@ pub(super) fn render(
             continue;
         }
         layer.load(engine)?;
+        if let Some(explicit) = explicit.filter(|_| layer.export) {
+            for pass in layer.passes.iter_mut().skip(1) {
+                pass.configured = false;
+            }
+            for &spec in explicit {
+                let pass = explicit_pass(spec);
+                if matches!(pass.kind, "alpha" | "transmittance" | "holdout") {
+                    continue;
+                }
+                if let Some(existing) = layer.passes.iter_mut().find(|p| p.name == pass.name) {
+                    *existing = pass;
+                } else {
+                    layer.passes.push(pass);
+                }
+            }
+        }
         for &(name, pass) in &requested {
             if name != layer.name || layer.passes.iter().any(|p| p.name == pass) {
                 continue;
@@ -537,6 +594,25 @@ pub(super) fn render(
                     }
                     image
                 };
+            let derived = (layer.export.then_some(explicit).flatten().unwrap_or_default().iter())
+                .filter_map(|&spec| {
+                    let transmittance = |a: f32| if a.is_finite() { (1.0 - a).clamp(0.0, 1.0) } else { 0.0 };
+                    let sample: fn(f32) -> f32 = match spec.0 {
+                        "alpha" => |a| if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 },
+                        "transmittance" => transmittance,
+                        "holdout" if layer_has_holdout(engine, layer.handle) => transmittance,
+                        "holdout" => |_| 0.0,
+                        _ => return None,
+                    };
+                    let pixel = if image.linear.len() == image.pixel_count() {
+                        image.linear.iter().map(|p| [sample(p[3]), 0., 0., 1.]).collect()
+                    } else {
+                        image.rgba.as_chunks::<4>().0.iter()
+                            .map(|p| [sample(f32::from(p[3]) / 255.0), 0., 0., 1.]).collect()
+                    };
+                    Some(ExportPass { layer: layer.name.clone(), pass: explicit_pass(spec), pixel })
+                })
+                .collect::<Vec<_>>();
             if let Some(plane) = super::freestyle::apply(
                 engine,
                 &mut image,
@@ -599,6 +675,7 @@ pub(super) fn render(
                     composite_inputs.push(product);
                 }
             }
+            exr_passes.extend(derived);
             if i == primary {
                 out = Some(image);
             }
@@ -720,6 +797,21 @@ fn decode(
         .collect()
 }
 
+pub(super) fn apply_combined_color_mode(planes: &mut [ExportPass], mode: &str) {
+    for plane in planes.iter_mut().filter(|plane| plane.pass.kind == "combined") {
+        match mode {
+            "BW" => {
+                plane.pass.channels = "Y";
+                for p in &mut plane.pixel {
+                    p[0] = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                }
+            }
+            "RGB" => plane.pass.channels = "RGB",
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn encode_exr(
     passes: Vec<ExportPass>,
     canvas: [u32; 2],
@@ -735,6 +827,7 @@ pub(super) fn encode_exr(
         window[0] as usize,
         window[1] as usize,
     )));
+    attrs.chromaticities = Some(ba_imaging::rec709_chromaticities());
     attrs.other.insert(
         Text::from("BlenderMultiChannel"),
         AttributeValue::Text(Text::from("Blender V2.55.1 and newer")),
@@ -831,6 +924,7 @@ mod tests {
             [8, 8],
             Duration::from_secs(1),
             false,
+            None,
             |engine| engine.render_workbench(8, 8).map_err(render_err),
         )
         .unwrap();

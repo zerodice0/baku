@@ -6,57 +6,75 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Quick start: ba-core studio (default; nothing else to install)
-ba script - <<'JS'
-ba.session.reset();
-ba.material.create({name:"Clay", base_color:[0.6,0.25,0.1,1], roughness:0.5});
-ba.mesh.cube({name:"Box", size:2, material:"Clay", location:[0,0,1]});
-ba.camera.add({location:[0,-8,3], rotation:[1.3,0,0], lens:45});
-ba.light.add({type:"SUN", energy:3, rotation:[0.5,0.3,0]});
-JS
-ba lint
-ba render.frame --width 512 --height 512 --samples 8 --path studio.png
-ba export.glb --path studio.glb
-ba status
+const STUDIO: &str = r#"Baku — Blood 0.0.20 3D, simulation, rendering & media engine
 
-Studio script API: ba.session.reset() takes no options. Set dimensions and samples
-on render.frame. Mesh primitives: cube/plane({size}), uv_sphere({radius}),
-cylinder({radius,depth}), torus({major_radius,minor_radius}). All accept name,
-location, scale, rotation (XYZ radians) and material (name). Material options:
-name, base_color (linear RGBA), metallic, roughness, noise_scale, bump_strength,
-emission_color (linear RGB), emission_strength, transmission (0..1).
-One camera (location, rotation, lens), one light (POINT|AREA|SUN, location,
-rotation, energy, color, size). Use plain lint and export.glb --path FILE.
-Other APIs, including ba.scene, additional lights and bpy operators, may
-move the session to ba-daemon. Render and bake require ba-cycles-worker.
+Quick start (`ba run` — cached compile, atomic rollback, inline QA, zero env vars needed):
+cat <<'EOF' > scene.blood
+use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let beat = baku.arg_u32("beat", 1u32)
+    s.sky(0.08, 0.11, 0.16)?
+    let clay = s.material("Clay", baku.pbr(0.6, 0.25, 0.1, 0.0, 0.5))?
+    let _ = s.box("Box", 2.0, 2.0, 2.0)?.at(0.0, 0.0, beat.to_f32())?.mat(clay)?
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.0, -3.0, 3.0).look_at(0.0, 0.0, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(0.0, -6.0, 2.2).look_at(0.0, 0.0, 1.0) })?
+    s.lint()?
+}
+EOF
+ba run scene.blood --render studio.png --spp 16 --device GPU -- beat=1
+ba run ./shot_dir/ --session s01 -- beat=2 spp=64     # multi-file modules; args never recompile
+ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
+ba edit conform --project reel --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
+ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
+
+Guide sections (`ba guide <section>` or `ba guide --list`):
+  run        ba run flags, multi-file local modules, -- key=val CLI args
+  js         ba script, ba.shape, bpy and macro replay
+  edit       ba edit video/MP4, contact sheets, multi-stem audio, BS.1770 mastering, verify/inspect
+  shape      modeling, LODs, UVs, vertex colors, attributes
+  materials  PBR materials, slots, images, UDIMs, packed saves
+  shaders    MatGraph Cycles shader node graphs (134 nodes)
+  bake       ba bake, ba bake.maps, ba bake.snow, lightmaps
+  assets     glTF/FBX/blend import & export, animation modes
+  snow       GPU MPM snow, snow-liquid coupling, BSNOW002 cache, snow bake maps
+  fluid      GPU APIC/FLIP liquids, smoke, rain, Beer-Lambert optics
+  rig        skeletal rigging, armature pose, IK
+  scene      groups, animation, cloth/rigid physics, cameras, lighting, rendering
+  qa         spatial QA, clearance, contact sheets, BA1xx-BA5xx errors
+  Farm/jobs: ba farm | ba worker | ba status | ba job.wait
+  SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
 
 "#;
 
-pub fn help() -> i32 {
+pub(crate) fn help_text() -> String {
     let mut text = format!(
         r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
-and media engine. Use native CLI/GPU tools or a bpy-style JavaScript API.
-Compatible with .blend files. Use --native-strict to keep a session in process.
+and media engine. Author scenes in Blood 0.0.20 (`ba run *.blood`) or drive
+native CLI/GPU tools directly. Compatible with .blend files (--native-strict
+keeps a session in process).
 
-Quick start: native `ba.shape` studio (nothing else to install)
-  ba run scene.js --render hero.png --spp 32 --out model.glb --device GPU
-  ba guide shape        # unified modeling, anchor & placement reference
-  ba guide --list       # list all tiered shape topics (materials, scene, qa, run)
+Quick start: Blood 0.0.20 direct-engine scripting
+  ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU
+  ba program.run --path scene.blood --render hero.png --device GPU
+  ba guide              # Single Baku guide (quickstart, SDK, edit, physics)
+  ba guide --list       # list all guide sections (run, edit, shaders, ...)
   Native rendering and baking require ba-cycles-worker.
 
 Capabilities
-  Scene       ba script | ba session.open | ba scene.inspect | ba session.save
-  Programs    ba run scene.blood | ba program.run --path scene.blood (Blood 0.0.20)
+  Run         ba run | ba program.run | ba guide run
+  JavaScript  ba script | ba guide js
+  Scene       ba session.open | ba scene.inspect | ba session.save
   Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
   Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
   Texture     ba texture extract | ba texture delight | ba texture project
-  Bake        ba bake | ba bake.maps | ba bake.physics
+  Bake        ba bake (bake.cycles) | ba bake.maps | ba bake.snow | ba bake.physics
   Render      ba render.frame | ba render.contact_sheet | ba render.sequence
   Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
   Checks      ba lint | ba image stats | ba image diff
   Macros      ba macro list | ba macro run | ba macro save | ba macro record
   Assets      ba asset.import | ba asset.export | ba export.glb
-  Edit        ba edit (video and audio)
+  Edit        ba edit (conform MP4, sheet, stem mix, master, inspect, verify)
   Physics     ba fluid | ba rigid | ba cloth | ba softbody
 "#,
         env!("BA_BUILD_VERSION")
@@ -70,7 +88,7 @@ Capabilities
   Updates     ba update | ba changelog
 
 Discovery
-  ba guide [TOPIC]             Full reference or one section
+  ba guide [SECTION]           Full reference or one section (run, edit, ...)
   ba help [TOPIC|CMD]          Same as ba guide; both accept commands
   ba describe <CMD> [--full]   Signature and example or full specification
   ba search <WORDS>            Find matching commands
@@ -78,8 +96,8 @@ Discovery
   ba schema.describe <RNA>     Inspect live properties and sockets
 
 Usage
+  ba [GLOBAL FLAGS] run <FILE.blood | DIR/ | FILE.js | -> [OPTIONS] [-- key=val ...]
   ba [GLOBAL FLAGS] <command> [--param value ...] [--json OBJ]
-  ba [GLOBAL FLAGS] script <FILE | -> [--root DIR] [--params OBJ]
   Typed flags override JSON keys. Use --json - for stdin or --json @file.
   Run ba <command> --help for command usage.
 
@@ -100,6 +118,7 @@ Global flags (anywhere before --)
   -V, --version            Print the version
 
 Environment
+  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.20 compiler binary
   BAKU_GPU=auto|1|0        Select daemon GPU support
   BAKU_DAEMON_BIN          Override the daemon executable
   BAKU_CONFIG              Override the config file path
@@ -107,7 +126,11 @@ Environment
   BA_DAEMON=1              Same as --daemon; conflicts with native flags
 "#,
     );
-    output::print_text(&text);
+    text
+}
+
+pub fn help() -> i32 {
+    output::print_text(&help_text());
     0
 }
 
@@ -726,6 +749,9 @@ mod tests {
             "Actions, slots, keys",
             "Append from a library .blend",
             "Blender 5.3 itself",
+            "Blood API",
+            "JavaScript scripting",
+            "What evaluates natively",
             "bpy to JS",
             "Errors, jobs, config",
             "extensions",
@@ -743,5 +769,49 @@ mod tests {
         assert!(cli.starts_with("CLI\n") && guide.ends_with(&cli));
         assert!(cli.contains("Config keys:") && !cli.contains("{config_keys}"));
         assert!(topic("MCP primer").is_err());
+    }
+
+    #[test]
+    fn help_leads_with_blood_and_lists_fork_commands() {
+        let text = help_text();
+        assert!(text.lines().count() <= 75, "help too long: {} lines", text.lines().count());
+        assert!(text.contains("ba run scene.blood"), "{text}");
+        assert!(text.contains("ba program.run"), "{text}");
+        assert!(text.contains("ba guide"), "{text}");
+        assert!(!text.contains("ba guide blood"), "{text}");
+        assert!(text.contains("ba edit"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("ffmpeg"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("ffprobe"), "{text}");
+        for command in ["ba script", "ba macro", "bake.cycles", "ba bake.snow"] {
+            assert!(text.contains(command), "ba --help is missing {command:?}");
+        }
+        assert!(STUDIO.contains("scene.blood"));
+        assert!(STUDIO.contains("use baku;"));
+        assert!(!STUDIO.contains("ba.session.reset()"));
+    }
+
+    #[test]
+    fn full_guide_and_all_topics_omit_retired_migration_advice() {
+        let forbidden = crate::shape_guide::RETIRED_SCRIPT_ADVICE;
+        let mut texts = vec![
+            ("STUDIO".to_owned(), STUDIO.to_owned()),
+            ("guide".to_owned(), ba_spec::guide::guide()),
+            ("mcp_primer".to_owned(), ba_spec::guide::mcp_primer().to_owned()),
+        ];
+        let names: Vec<String> = topics()
+            .map(|(name, _)| name.to_owned())
+            .chain(["CLI", "shape", "Renders"].into_iter().map(str::to_owned))
+            .collect();
+        for name in names {
+            texts.push((name.clone(), topic(&name).unwrap_or_else(|e| panic!("{name}: {e:?}"))));
+        }
+        for (label, text) in texts {
+            for &needle in forbidden {
+                assert!(
+                    !text.contains(needle),
+                    "{label} contains retired migration advice {needle:?}"
+                );
+            }
+        }
     }
 }

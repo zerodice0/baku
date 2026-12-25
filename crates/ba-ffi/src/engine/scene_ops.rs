@@ -324,6 +324,10 @@ pub(crate) fn save_blend(ctx: &mut EngineCtx<'_>, path: &str) -> Result {
         let frame = ctx.engine.frame().max(0) as u32;
         super::overlay::materialize_overlay_to_engine(ctx.engine, ctx.overlay, frame)?;
     }
+    if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
+        crate::sim_persist::engine_persist_sim_sources(ctx.engine, ctx.overlay)
+            .map_err(crate::engine)?;
+    }
     dom(ctx.engine.file_save_exact(path))?;
     Ok(())
 }
@@ -370,8 +374,10 @@ pub(crate) fn export_bsg1(
             ..Default::default()
         })
         .map_err(|error| invalid(&format!("invalid BSG1 render settings: {error}")))?;
+    // The standalone worker takes the same reduced scene as the live one: no parents, no entity it cannot draw.
+    let view = ba_core::cycles_live::render_view(&snapshot).map_err(crate::engine)?;
     let (descriptor_bytes, arena_bytes) =
-        crate::scene::encode_snapshot(&snapshot).map_err(crate::engine)?;
+        crate::scene::encode_snapshot(&view).map_err(crate::engine)?;
     std::fs::write(arena, arena_bytes).map_err(crate::io)?;
     std::fs::write(descriptor, descriptor_bytes).map_err(crate::io)?;
     Ok(())

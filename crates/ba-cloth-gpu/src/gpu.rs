@@ -23,6 +23,7 @@ struct Step {
     air: V,
     distances: V,
     time: V,
+    follow: V,
     counts: [u32; 4],
     batch: [u32; 4],
 }
@@ -99,6 +100,7 @@ pub struct Solver {
     bindings: wgpu::BindGroup,
     pipelines: Kernels,
     first_frame: bool,
+    launch: bool,
     buckets: u32,
     stride: usize,
     pub bytes: u64,
@@ -404,6 +406,7 @@ impl Solver {
             bindings,
             pipelines,
             first_frame: true,
+            launch: false,
             buckets: buckets as u32,
             stride,
             bytes,
@@ -444,6 +447,13 @@ impl Solver {
         self.capacity
     }
 
+    /// Add the speed of the targets once, at the start of the next frame, for a
+    /// body that is already moving when a take begins. What still swings after
+    /// settling keeps its own motion.
+    pub fn launch(&mut self) {
+        self.launch = true;
+    }
+
     /// Encode all substeps without waiting for GPU completion. The next
     /// scene update can run concurrently with this submission.
     pub fn enqueue(&mut self, targets: &[Point], body: &[Point]) -> Result<()> {
@@ -464,6 +474,7 @@ impl Solver {
         }
         let n = self.model.inv.len();
         let s = self.settings;
+        let launch = std::mem::take(&mut self.launch);
         let [drag, lift, friction] = self.model.air;
         let embedded = self.model.embedded as u32;
         points(targets, n)?;
@@ -547,6 +558,13 @@ impl Solver {
                     k as f32 / steps,
                     band,
                     if s.relax_pins { 1. } else { 0. },
+                ],
+                // The first targets may lie off the rest shape, which is no motion.
+                follow: [
+                    if self.first_frame { 0. } else { s.follow },
+                    f32::from(u8::from(k == 0 && launch)),
+                    0.,
+                    0.,
                 ],
                 counts: [count, bodies, self.buckets - 1, 0],
                 batch: [0, 0, embedded, 0],

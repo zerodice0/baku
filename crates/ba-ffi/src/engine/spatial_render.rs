@@ -297,6 +297,23 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
     if !cfg.exposure.is_finite() || !cfg.gamma.is_finite() || cfg.gamma <= 0.0 {
         return Err(invalid("exposure must be finite and gamma must be > 0"));
     }
+    // The file keeps the same settings, so other programs show the picture alike.
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    ctx.engine
+        .set_str(scene, "view_settings.view_transform", &view)
+        .and_then(|()| {
+            ctx.engine
+                .set_str(scene, "view_settings.look", if look.is_empty() { "None" } else { &look })
+        })
+        .and_then(|()| {
+            ctx.engine
+                .set_f64(scene, "view_settings.exposure", f64::from(cfg.exposure.clamp(-32.0, 32.0)))
+        })
+        .and_then(|()| {
+            ctx.engine
+                .set_f64(scene, "view_settings.gamma", f64::from(cfg.gamma.min(5.0)))
+        })
+        .map_err(super::shim_err)?;
     let doc = ctx.overlay.ensure_doc();
     doc.film.color_config = Some(crate::passes::ColorSettings {
         view_transform: view,
@@ -654,6 +671,23 @@ pub(crate) fn render_frames_to_png(
     device: &str,
     out_png: &str,
 ) -> Result {
+    render_frames_to_png_ex(
+        snapshots, glare, width, height, samples, columns, device, false, out_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frames_to_png_ex(
+    snapshots: Vec<(Arc<Snapshot>, String)>,
+    glare: Option<BaGlareConfig>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    denoise: bool,
+    out_png: &str,
+) -> Result {
     if snapshots.is_empty() || (columns == 0 && snapshots.len() != 1) {
         return Err(invalid("invalid device or frame list"));
     }
@@ -669,12 +703,13 @@ pub(crate) fn render_frames_to_png(
     };
     let mut tiles = Vec::new();
     for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-        let mut img = crate::worker::render_snapshot(
+        let mut img = crate::worker::render_snapshot_opts(
             snapshot.as_ref().clone(),
             width,
             height,
             samples,
             &device,
+            denoise,
         )?;
         if let Some(cfg) = glare {
             apply_glare_rgba8(&mut img, cfg);

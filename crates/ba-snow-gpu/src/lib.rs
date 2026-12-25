@@ -7,8 +7,10 @@
 //! so mass is conserved between the two.
 
 pub mod air;
+pub mod bake_maps;
 pub mod cache;
 pub mod config;
+pub mod coupling;
 pub mod cover;
 pub mod crystal;
 pub mod error;
@@ -22,6 +24,10 @@ mod wind;
 
 pub use air::{PowderConfig, SnowfallConfig, WindConfig};
 pub use config::{SnowCollider, SnowConfig, SnowMaterial};
+pub use coupling::{
+    AUTO_LIQUID_TEMP_C, CoupledStepper, CouplingStats, SnowLiquidCoupling, derive_liquid_temp_c,
+    derive_specific_heat, derive_stain_color, overlap_bounds,
+};
 pub use error::{SnowError, SnowResult};
 pub use session::{Cover, SnowSceneConfig, SnowSession, Surface, Volume, VolumeShape};
 pub use solver::{ContactLoad, SnowSolver, SnowStats};
@@ -42,7 +48,11 @@ pub fn revision() -> [u8; 32] {
         include_str!("../shaders/mesh.wgsl"),
         include_str!("../shaders/air.wgsl"),
         include_str!("../shaders/wind.wgsl"),
+        include_str!("../shaders/couple.wgsl"),
+        include_str!("../shaders/couple_step.wgsl"),
+        include_str!("../shaders/couple_mesh.wgsl"),
         include_str!("cover.rs"),
+        include_str!("coupling.rs"),
         include_str!("solver.rs"),
     ] {
         hash.update(shader.as_bytes());
