@@ -462,21 +462,9 @@ impl NativeEngine {
         let Some(cage) = self.doc.eval_cache.prepared_apply_cage(
             self.document(), self.doc.file.namespace(), object.old(), modifier.old(),
         ) else { return Ok(false) };
-        let source = self.doc.eval_cache.authored_cage(self.document(), mesh.old())?;
-        let active_uv = self.value(mesh)?.string("active_uv_map_attribute");
-        validate_polygons(&source, source.uv_map(active_uv).map_or(&source.uvs, |map| &map.values), true)?;
         if validate_polygons(&cage, &cage.uvs, false).is_err() {
             return Ok(false);
         }
-        let completed;
-        let (edges, links) = if cage.corner_edges.len() == cage.corner_verts.len() {
-            (cage.edges.as_slice(), cage.corner_edges.as_slice())
-        } else if cage.corner_edges.is_empty() {
-            completed = crate::blend_bridge::cage_edge_columns(&cage);
-            (completed.edges.as_slice(), completed.corners.as_slice())
-        } else {
-            return Ok(false);
-        };
         let merged;
         let uvs = if merge_customdata && !deform_only(kind) && !non_geometrical(kind)
             && cage.uvs.len() == cage.corner_verts.len() && !cage.uvs.is_empty()
@@ -488,7 +476,7 @@ impl NativeEngine {
         } else {
             &cage.uvs[..]
         };
-        self.try_write_prepared_modifier(mesh, &cage, edges, links, uvs)
+        self.try_write_prepared_modifier(mesh, &cage, uvs)
     }
 
     /// Bake just this modifier into the original mesh; the remaining stack is untouched.
@@ -752,12 +740,21 @@ mod tests {
             let mut authored = NativeEngine::from_bytes(&reset)?;
             let object = authored.find(Kind::Object, "Cube")?;
             let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            // A quad, a triangle, a fan around one crowded vertex and a pentagon.
+            let mut positions = vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]];
+            let mut face_offsets = vec![0, 4, 7];
+            let mut corner_verts = vec![0, 1, 2, 3, 0, 3, 4];
+            positions.extend((0..13).map(|i| [2. + i as f32, (i % 2) as f32, 0.]));
+            for i in 0..11 {
+                corner_verts.extend([5, 6 + i, 7 + i]);
+                face_offsets.push(corner_verts.len() as i32);
+            }
+            positions.extend([[0., 2., 0.], [1., 2., 0.], [1., 3., 0.], [0.5, 3.5, 0.], [0., 3., 0.]]);
+            corner_verts.extend(18..23);
+            face_offsets.push(corner_verts.len() as i32);
+            let sharp_face = (0..face_offsets.len() - 1).map(|face| face == 0).collect();
             authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
-                positions: vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]],
-                face_offsets: vec![0, 4, 7],
-                corner_verts: vec![0, 1, 2, 3, 0, 3, 4],
-                sharp_face: vec![true, false],
-                ..Default::default()
+                positions, face_offsets, corner_verts, sharp_face, ..Default::default()
             })?;
             let modifier = authored.add_object_modifier(object, kind, Some("Direct"))?;
             match kind {

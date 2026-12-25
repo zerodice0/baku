@@ -896,7 +896,10 @@ impl<'a> ModifierCageColumns<'a> {
     ) -> Option<Self> {
         let [points, edges, faces, corners] = counts;
         const LIMIT: usize = 8_000_000; // Same limit as the polygon Apply path.
-        if points > LIMIT || faces > LIMIT || edges > 3 * LIMIT || corners > 4 * faces
+        // Repeated corners are found by rescanning the face, so very large
+        // polygons stay on the general path.
+        const CORNERS: usize = 64;
+        if points > LIMIT || faces > LIMIT || edges > 3 * LIMIT || corners > 4 * LIMIT
             || edge_rows.0.len() != 8 * edges || offsets.0.len() != 4 * (faces + 1)
             || vertices.0.len() != 4 * corners || corner_edges.0.len() != 4 * corners
         {
@@ -910,35 +913,11 @@ impl<'a> ModifierCageColumns<'a> {
         if index(face_offsets[0]) != 0 || index(face_offsets[faces]) != corners {
             return None;
         }
-        // Match Apply's edge validation without hashing every polygon corner.
-        // Very high valence still uses the general path.
-        let mut heads = vec![u32::MAX; points];
-        let mut next = Vec::with_capacity(edges);
         let endpoints = |edge: &[u8; 8]| {
             edge.as_chunks::<4>().0.first_chunk::<2>().unwrap().map(index)
         };
-        for (e, row) in edge_verts.iter().enumerate() {
-            let [a, b] = endpoints(row);
-            let (lo, hi) = (a.min(b), a.max(b));
-            if lo == hi || hi >= points {
-                return None;
-            }
-            let mut previous = heads[lo];
-            for _ in 0..8 {
-                if previous == u32::MAX {
-                    break;
-                }
-                let [v, w] = endpoints(&edge_verts[previous as usize]);
-                if v.max(w) == hi {
-                    return None;
-                }
-                previous = next[previous as usize];
-            }
-            if previous != u32::MAX {
-                return None;
-            }
-            next.push(heads[lo]);
-            heads[lo] = e as u32;
+        if !unique_edges(points, edge_verts.iter().map(endpoints)) {
+            return None;
         }
         let mut order = if deform { vec![u32::MAX; edges] } else { Vec::new() };
         let mut seen = 0;
@@ -947,7 +926,7 @@ impl<'a> ModifierCageColumns<'a> {
             let span = index(face[0])..index(face[1]);
             let row = point_rows.get(span.clone())?;
             let links = loop_edges.get(span)?;
-            if !matches!(row.len(), 3 | 4) {
+            if !(3..=CORNERS).contains(&row.len()) {
                 return None;
             }
             for (i, (&a, &edge)) in row.iter().zip(links).enumerate() {
@@ -1048,6 +1027,107 @@ impl<'a> ModifierCageColumns<'a> {
         }
         [out_edges, out_offsets, out_vertices, out_links].map(ColumnBytes::Owned)
     }
+}
+
+/// Whether every edge joins two distinct points and no pair occurs twice.
+/// Short adjacency lists avoid hashing each edge; one crowded vertex, such as
+/// the pole of a fan, switches the whole check to a set.
+fn unique_edges(points: usize, edges: impl ExactSizeIterator<Item = [usize; 2]> + Clone) -> bool {
+    const END: u32 = u32::MAX;
+    let mut heads = vec![END; points];
+    let mut next = Vec::with_capacity(edges.len());
+    let mut uppers: Vec<usize> = Vec::with_capacity(edges.len());
+    for (e, [a, b]) in edges.clone().enumerate() {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if lo == hi || hi >= points {
+            return false;
+        }
+        let mut previous = heads[lo];
+        for _ in 0..8 {
+            if previous == END {
+                break;
+            }
+            if uppers[previous as usize] == hi {
+                return false;
+            }
+            previous = next[previous as usize];
+        }
+        if previous != END {
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(edges.len(), Default::default());
+            return edges.into_iter().all(|[a, b]| {
+                a != b && a.max(b) < points && seen.insert((a.min(b), a.max(b)))
+            });
+        }
+        uppers.push(hi);
+        next.push(heads[lo]);
+        heads[lo] = e as u32;
+    }
+    true
+}
+
+/// Element counts of a modern mesh, in point, edge, face, corner order.
+fn element_counts(me: Value<'_>) -> Option<[usize; 4]> {
+    let count = |field, legacy| {
+        usize::try_from(me.int(if me.field(field).is_some() { field } else { legacy })).ok()
+    };
+    Some([
+        count("verts_num", "totvert")?,
+        count("edges_num", "totedge")?,
+        count("faces_num", "totpoly")?,
+        count("corners_num", "totloop")?,
+    ])
+}
+
+/// Borrow a mesh's local columns as they are stored, without decoding them.
+struct StoredColumns<'a, 'file> {
+    doc: &'a Blend<'file>,
+    me: Value<'a>,
+    owner: u64,
+    attrs: &'a [OldAttr],
+}
+
+impl<'a> StoredColumns<'a, '_> {
+    fn block(&self, old: u64) -> Option<SourceColumn<'a>> {
+        let block = self.me.block(old)?;
+        if block.sdna != 0 || block.count != 1 {
+            return None;
+        }
+        Some((self.doc.payload(block), self.doc.shared_local_payload(self.owner, old)?))
+    }
+
+    fn rows(&self, name: &str, domain: i8, data_type: i16, n: usize, width: usize) -> Option<SourceColumn<'a>> {
+        let mut matches = self.attrs.iter()
+            .filter(|a| a.name == name && a.domain == domain && a.data_type == data_type);
+        let a = matches.next()?;
+        if matches.next().is_some() || !a.known || a.is_single || a.array_size != n as i64 {
+            return None;
+        }
+        let (bytes, payload) = self.block(a.values_ptr)?;
+        let len = n.checked_mul(width)?;
+        if bytes.len() != len.next_multiple_of(4) || bytes[len..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        Some((&bytes[..len], payload))
+    }
+
+    /// Positions and polygon columns that ordinary Apply accepts unchanged.
+    fn cage(&self, counts: [usize; 4], deform: bool) -> Option<(SourceColumn<'a>, ModifierCageColumns<'a>)> {
+        let [points, edges, _, corners] = counts;
+        let positions = self.rows("position", DOMAIN_POINT, DT_FLOAT3, points, 12)?;
+        let topology = ModifierCageColumns::new(
+            counts,
+            self.rows(".edge_verts", DOMAIN_EDGE, DT_INT32_2D, edges, 8)?,
+            self.block(self.me.ptr("poly_offset_indices"))?,
+            self.rows(".corner_vert", DOMAIN_CORNER, DT_INT32, corners, 4)?,
+            self.rows(".corner_edge", DOMAIN_CORNER, DT_INT32, corners, 4)?,
+            deform,
+        )?;
+        Some((positions, topology))
+    }
+}
+
+fn finite_floats(bytes: &[u8]) -> bool {
+    bytes.as_chunks::<4>().0.iter().all(|&v| f32::from_le_bytes(v).is_finite())
 }
 
 fn apply_position_column(
@@ -3071,15 +3151,7 @@ impl NativeEngine {
             {
                 return None;
             }
-            let count = |field, legacy| {
-                usize::try_from(me.int(if me.field(field).is_some() { field } else { legacy })).ok()
-            };
-            let counts = [
-                count("verts_num", "totvert")?,
-                count("edges_num", "totedge")?,
-                count("faces_num", "totpoly")?,
-                count("corners_num", "totloop")?,
-            ];
+            let counts = element_counts(me)?;
             let [points, edges, faces, corners] = counts;
             if faces == 0 || points == 0 || edges == 0 || corners == 0 {
                 return None;
@@ -3099,26 +3171,7 @@ impl NativeEngine {
                 }
             }
 
-            let data = |old| {
-                let block = me.block(old)?;
-                if block.sdna != 0 || block.count != 1 {
-                    return None;
-                }
-                Some((doc.payload(block), doc.shared_local_payload(mesh.old(), old)?))
-            };
-            let rows = |name: &str, domain, ty, n: usize, width| {
-                let mut matches = inspect.attrs.iter().filter(|a| a.name == name && a.domain == domain && a.data_type == ty);
-                let a = matches.next()?;
-                if matches.next().is_some() || !a.known || a.is_single || a.array_size != n as i64 {
-                    return None;
-                }
-                let (bytes, payload) = data(a.values_ptr)?;
-                let len = n.checked_mul(width)?;
-                if bytes.len() != len.next_multiple_of(4) || bytes[len..].iter().any(|&b| b != 0) {
-                    return None;
-                }
-                Some((&bytes[..len], payload))
-            };
+            let stored = StoredColumns { doc, me, owner: mesh.old(), attrs: &inspect.attrs };
             let copies = match modifier {
                 DirectModifier::Displace(_) => 1,
                 DirectModifier::Mirror(_) => 2,
@@ -3136,20 +3189,12 @@ impl NativeEngine {
             if points_out > 8_000_000 || faces_out > 8_000_000 || edges_out > 24_000_000 {
                 return None;
             }
-            let raw_positions = rows("position", DOMAIN_POINT, DT_FLOAT3, points, 12)?;
-            let topology = ModifierCageColumns::new(
-                counts,
-                rows(".edge_verts", DOMAIN_EDGE, DT_INT32_2D, edges, 8)?,
-                data(me.ptr("poly_offset_indices"))?,
-                rows(".corner_vert", DOMAIN_CORNER, DT_INT32, corners, 4)?,
-                rows(".corner_edge", DOMAIN_CORNER, DT_INT32, corners, 4)?,
-                matches!(modifier, DirectModifier::Displace(_)),
-            )?;
+            let (raw_positions, topology) = stored.cage(counts, matches!(modifier, DirectModifier::Displace(_)))?;
             let uv_name = rewrite_uv_name(me, &inspect, uv.is_some());
             let uv = match uv {
                 Some(attr) if attr.name == uv_name => {
-                    let (bytes, payload) = rows(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, 8)?;
-                    if !bytes.as_chunks::<4>().0.iter().all(|&v| f32::from_le_bytes(v).is_finite()) {
+                    let (bytes, payload) = stored.rows(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, 8)?;
+                    if !finite_floats(bytes) {
                         return None;
                     }
                     Some(payload)
@@ -3173,7 +3218,7 @@ impl NativeEngine {
                 attrs.push(attr(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, ColumnBytes::Shared(uv)));
             }
             if sharp_face {
-                let (bytes, payload) = rows("sharp_face", DOMAIN_FACE, DT_BOOL, faces, 1)?;
+                let (bytes, payload) = stored.rows("sharp_face", DOMAIN_FACE, DT_BOOL, faces, 1)?;
                 if bytes.iter().any(|&value| value > 1) {
                     return None;
                 }
@@ -3200,17 +3245,25 @@ impl NativeEngine {
         Ok(false)
     }
 
-    // The caller must use the ordinary Apply validation for both polygon cages.
-    // Borrow the typed columns through encoding rather than creating a second
-    // MeshGeometry or re-deriving the edge order from the triangles.
+    // The caller must have applied ordinary Apply validation to `cage`. Its
+    // columns are written as they are, without a second MeshGeometry.
     pub(super) fn try_write_prepared_modifier(
         &mut self,
         mesh: Handle,
         cage: &ba_blend::mesh::Mesh,
-        edges: &[[i32; 2]],
-        links: &[i32],
         uvs: &[[f32; 2]],
     ) -> Result<bool> {
+        // Edges built here from corners alone are unique and linked already.
+        let generated = cage.edges.is_empty() && cage.corner_edges.is_empty();
+        let completed;
+        let (edges, links) = if cage.corner_edges.len() == cage.corner_verts.len() {
+            (cage.edges.as_slice(), cage.corner_edges.as_slice())
+        } else if cage.corner_edges.is_empty() {
+            completed = crate::blend_bridge::cage_edge_columns(cage);
+            (completed.edges.as_slice(), completed.corners.as_slice())
+        } else {
+            return Ok(false);
+        };
         let doc = self.document();
         let me = self.value(mesh)?;
         let Ok(schema) = require_modern_mesh(doc, me) else { return Ok(false) };
@@ -3262,17 +3315,28 @@ impl NativeEngine {
         {
             return Ok(false);
         }
-        let mut unique = rustc_hash::FxHashSet::with_capacity_and_hasher(edges.len(), Default::default());
-        if edges.iter().any(|&[a, b]| {
-            a < 0 || b < 0 || a == b || a as usize >= cage.positions.len() || b as usize >= cage.positions.len()
-                || !unique.insert((a.min(b), a.max(b)))
-        }) || !cage.face_offsets.windows(2).all(|pair| {
-            let span = pair[0] as usize..pair[1] as usize;
-            let face = &cage.corner_verts[span.clone()];
-            face.iter().zip(face.iter().cycle().skip(1)).zip(&links[span]).all(|((&a, &b), &e)| {
-                edges.get(e as usize).is_some_and(|&[u, v]| (a, b) == (u, v) || (a, b) == (v, u))
-            })
-        }) {
+        // The source must pass the same checks as the general path, which
+        // validates it before baking.
+        let stored = StoredColumns { doc, me, owner: mesh.old(), attrs: &inspect.attrs };
+        let Some(counts) = element_counts(me) else { return Ok(false) };
+        let source_valid = schema.header.endian == Endian::Little
+            && stored.cage(counts, false).is_some_and(|((positions, _), _)| finite_floats(positions))
+            && uv_name.is_none_or(|name| {
+                stored.rows(name, DOMAIN_CORNER, DT_FLOAT2, counts[3], 8)
+                    .is_some_and(|(bytes, _)| finite_floats(bytes))
+            });
+        if !source_valid {
+            return Ok(false);
+        }
+        if !generated && !(unique_edges(cage.positions.len(), edges.iter().map(|e| e.map(|v| v as usize)))
+            && cage.face_offsets.windows(2).all(|pair| {
+                let span = pair[0] as usize..pair[1] as usize;
+                let face = &cage.corner_verts[span.clone()];
+                face.iter().zip(face.iter().cycle().skip(1)).zip(&links[span]).all(|((&a, &b), &e)| {
+                    edges.get(e as usize).is_some_and(|&[u, v]| (a, b) == (u, v) || (a, b) == (v, u))
+                })
+            }))
+        {
             return Ok(false);
         }
         fn pad<T: Copy>(values: &[T], len: usize, default: T) -> Cow<'_, [T]> {
