@@ -1359,6 +1359,7 @@ pub struct NativeEngine {
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
     pending_keyframes: Option<Box<animation::PendingKeyframes>>,
+    edit_cage_cache: Option<mesh::CachedEditCage>,
 }
 
 struct CacheGuard {
@@ -1583,6 +1584,7 @@ impl NativeEngine {
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
             pending_keyframes: None,
+            edit_cage_cache: None,
         }
     }
 
@@ -1889,6 +1891,7 @@ impl NativeEngine {
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
         let reset_dom = self.doc.doc_generation != checkpoint.document.doc_generation;
         if reset_dom {
+            self.edit_cage_cache = None;
             self.doc.cache.reset();
             checkpoint.document.cache.reset();
         }
@@ -2042,6 +2045,7 @@ impl NativeEngine {
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
             pending_keyframes: None,
+            edit_cage_cache: None,
         };
         let result = run(&mut staged)?;
         staged.materialize_pending_link().map_err(&map_error)?;

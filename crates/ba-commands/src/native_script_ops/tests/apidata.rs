@@ -365,6 +365,41 @@ return [before,m.vertices.length,m.polygons.length,Array.from(m.polygons[0].vert
 }
 
 #[test]
+fn mesh_edit_cage_matches_reload_across_script_calls_and_authored_changes() {
+    let mut b = Bench::new();
+    b.result(r#"
+const m = D.meshes.new("Cage");
+m.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [], [[0,1,4,3],[1,2,5,4]]);
+const o = D.objects.new("Cage", m);
+C.scene.collection.objects.link(o);
+for (const item of D.objects) item.select_set(false);
+C.view_layer.objects.active = o;
+o.select_set(true);
+m.polygons.foreach_set("select", new Uint8Array([1,0]));
+C.scene.tool_settings.mesh_select_mode = [false,false,true];
+bpy.ops.object.mode_set({mode:"EDIT"});
+return true;
+"#);
+    let extrude = r#"
+const status = [...bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}})];
+const m = D.meshes.get("Cage");
+return [status, m.vertices.length, m.polygons.length, Array.from(m.vertices[m.vertices.length-1].co)];
+"#;
+    assert_eq!(b.result(extrude), json!([["FINISHED"], 10, 6, [1,1,0.125]]));
+    assert!(b.engine.edit_cage_deadline().is_some());
+    let after_one = b.engine.checkpoint();
+    let twice = b.result(extrude);
+    assert!(b.engine.edit_cage_deadline().is_some());
+    b.engine.restore(&after_one).unwrap();
+    assert!(b.engine.edit_cage_deadline().is_none());
+    assert_eq!(b.result(extrude), twice);
+
+    b.result(r#"D.meshes.get("Cage").vertices[0].co = [0,0,5]; return true;"#);
+    b.result(extrude);
+    assert_eq!(b.result(r#"return Array.from(D.meshes.get("Cage").vertices[0].co);"#), json!([0,0,5]));
+}
+
+#[test]
 fn bmesh_connected_weld_keeps_disconnected_coincident_vertices_and_first_target() {
     let mut b = Bench::new();
     let actual = b.result(r#"

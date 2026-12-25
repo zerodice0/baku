@@ -557,7 +557,14 @@ pub(super) fn run_edit(
                 };
                 let verts = mesh.positions.len();
                 let faces = mesh.faces.len();
-                state.attach(&mut mesh);
+                let winding_only = matches!(op["op"].as_str(), Some("recalc_normals" | "flip_normals"));
+                if op["op"] == "subdivide" {
+                    // Subdivision propagates vertex flags and derives the
+                    // other domains after rebuilding the topology.
+                    state.attach_domains(&mut mesh, 1);
+                } else if !winding_only {
+                    state.attach(&mut mesh);
+                }
                 let preserve_active = matches!(
                     op["op"].as_str(),
                     Some(
@@ -592,7 +599,7 @@ pub(super) fn run_edit(
                 let history = state.capture_history(&mesh, marker.is_none());
                 let mut output = mesh.apply_owned(std::slice::from_ref(&op)).map_err(mesh_error)?;
                 let active = marker.map(|index| output.attrs.face_attrs.remove(index).values);
-                let mut after = EditSelection::from_mesh(&output);
+                let mut after = if winding_only { std::mem::take(&mut state) } else { EditSelection::from_mesh(&output) };
                 if op["op"] == "loop_cut" {
                     after.flags.iter_mut().for_each(|a| a.fill(0));
                     for v in &mut after.flags[0][verts..] {
@@ -606,7 +613,7 @@ pub(super) fn run_edit(
                     for v in &mut after.flags[0][verts..] {
                         *v = 1;
                     }
-                    after.reconcile(&output, 1);
+                    after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "bevel" {
                     after.reconcile(&output, 1);
                 } else if op["op"] == "spin" {
@@ -728,6 +735,9 @@ pub(super) fn run_local_edit(
     }
     let e = &mut *run.engine;
     if run.edit_cage.is_none() {
+        if op == "mesh.delete" && e.mesh_delete_selected_face_flat(object)? {
+            return Ok(Some("FINISHED"));
+        }
         run.edit_cage = e.mesh_edit_cage(object)?.map(|cage| (object, cage));
     }
     let Some((_, cage)) = &mut run.edit_cage else { return Ok(None); };

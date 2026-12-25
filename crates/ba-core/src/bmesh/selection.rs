@@ -124,6 +124,26 @@ impl EditSelection {
         self.validate_history();
     }
 
+    /// Reconcile vertex mode on a rebuilt cage with every face edge present.
+    pub fn reconcile_rebuilt_vertices(&mut self, mesh: &Mesh) {
+        if self.hidden[1].iter().any(|&hide| hide != 0) {
+            self.reconcile(mesh, 1);
+            return;
+        }
+        let [verts, edges, faces] = &mut self.flags;
+        for (flag, &hide) in verts.iter_mut().zip(&self.hidden[0]) {
+            if hide != 0 { *flag = 0; }
+        }
+        for (flag, &[a, b]) in edges.iter_mut().zip(&mesh.edges) {
+            *flag = i32::from(verts[a] != 0 && verts[b] != 0);
+            if *flag != 0 { verts[a] = 1; verts[b] = 1; }
+        }
+        for ((flag, face), &hide) in faces.iter_mut().zip(&mesh.faces).zip(&self.hidden[2]) {
+            *flag = i32::from(hide == 0 && face.corners.iter().all(|c| verts[c.vertex] != 0));
+        }
+        self.validate_history();
+    }
+
     pub fn validate_history(&mut self) {
         let flags = &self.flags;
         let mut seen = BTreeSet::new();
@@ -356,11 +376,15 @@ impl EditSelection {
     }
 
     pub fn attach(&self, mesh: &mut Mesh) {
+        self.attach_domains(mesh, 7);
+    }
+
+    pub fn attach_domains(&self, mesh: &mut Mesh, domains: u8) {
         use attrs::{AttrElem, DomainAttr, EdgeDomainAttr};
         mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
         mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
         mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
-        if self.flags[0].iter().any(|&v| v != 0) {
+        if domains & 1 != 0 && self.flags[0].iter().any(|&v| v != 0) {
             mesh.attrs.point_attrs.push(DomainAttr {
                 name: ".select_vert".into(),
                 data_type: 0,
@@ -370,7 +394,7 @@ impl EditSelection {
                     .collect(),
             });
         }
-        if self.flags[1].iter().any(|&v| v != 0) {
+        if domains & 2 != 0 && self.flags[1].iter().any(|&v| v != 0) {
             mesh.attrs.edge_attrs.push(EdgeDomainAttr {
                 name: ".select_edge".into(),
                 data_type: 0,
@@ -385,7 +409,7 @@ impl EditSelection {
                     .collect(),
             });
         }
-        if self.flags[2].iter().any(|&v| v != 0) {
+        if domains & 4 != 0 && self.flags[2].iter().any(|&v| v != 0) {
             mesh.attrs.face_attrs.push(DomainAttr {
                 name: ".select_poly".into(),
                 data_type: 0,
@@ -620,6 +644,27 @@ impl EditSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_vertex_selection_respects_hidden_vertices_and_edges() {
+        let mut mesh = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X + Vec3::Y],
+            faces: vec![Face::new([0, 1, 2]), Face::new([1, 3, 2])],
+            ..Mesh::default()
+        };
+        mesh.rebuild(&FxHashSet::default());
+        let mut previous = EditSelection::from_mesh(&mesh);
+        previous.flags[0].fill(1);
+        previous.hidden[0][3] = 1;
+        let mut direct = previous.clone();
+        previous.reconcile(&mesh, 1);
+        direct.reconcile_rebuilt_vertices(&mesh);
+        assert_eq!(direct, previous);
+        assert_eq!(direct.flags[2], [1, 0]);
+        direct.hidden[1][0] = 1;
+        direct.reconcile_rebuilt_vertices(&mesh);
+        assert_eq!(direct.flags[2], [0, 0]);
+    }
 
     #[test]
     fn parity_mesh_edit_face_history_steps_remove_the_tip() {

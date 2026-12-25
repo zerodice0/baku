@@ -27,9 +27,7 @@ impl EditCage {
             if faces.next().is_some() { return None; }
             face
         };
-        mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
-        mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
-        mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
+        clear_selection_layers(&mut mesh);
         Some(Self {
             mesh, edges: FxHashMap::default(), removed: FxHashSet::default(), face: Some(face),
             history: selection.history, active: selection.active_face, dirty: false, appended: false,
@@ -38,6 +36,41 @@ impl EditCage {
 
     pub fn mesh(&self) -> &Mesh { &self.mesh }
     pub fn face(&self) -> Option<usize> { self.face }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        fn cap<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+        let mesh = &self.mesh;
+        let a = &mesh.attrs;
+        // Include allocated capacity (and allocator/node overhead, rather than
+        // just the serialized element sizes) in the cache admission bound.
+        let mut bytes = cap(&mesh.positions)
+            + cap(&mesh.edges)
+            + cap(&mesh.faces)
+            + mesh.faces.iter().map(|f| cap(&f.corners) + 16).sum::<usize>()
+            + cap(&self.history)
+            + self.edges.capacity() * (2 * std::mem::size_of::<(u64, EdgeInfo)>() + 2)
+            + self.removed.capacity() * (2 * std::mem::size_of::<usize>() + 2)
+            + cap(&a.vertex_group_names)
+            + a.vertex_group_names.iter().map(|n| n.capacity() + 16).sum::<usize>()
+            + cap(&a.vertex_weights)
+            + a.vertex_weights.iter().filter(|r| r.capacity() != 0).map(|r| cap(r) + 16).sum::<usize>()
+            + cap(&a.shape_keys)
+            + a.shape_keys.iter().map(|k| k.name.capacity() + cap(&k.deltas) + 32).sum::<usize>()
+            + cap(&a.edge_attrs)
+            + cap(&a.corner_attrs);
+        for attrs in [&a.point_attrs, &a.face_attrs] {
+            bytes += cap(attrs);
+            bytes += attrs.iter().map(|a| a.name.capacity() + cap(&a.values) + 32).sum::<usize>();
+        }
+        for a in &a.edge_attrs {
+            bytes += a.name.capacity() + a.values.len() * (2 * std::mem::size_of::<(Edge, attrs::AttrElem)>() + 64);
+        }
+        for a in &a.corner_attrs {
+            bytes += a.name.capacity() + cap(&a.values)
+                + a.values.iter().map(|row| cap(row) + 16).sum::<usize>();
+        }
+        bytes
+    }
 
     fn index_boundary(&mut self, face: usize) -> bool {
         // Only the original boundary can be shared with preexisting faces.
@@ -168,8 +201,8 @@ impl EditCage {
         value == Some(&Bool(true))
     }
 
-    pub fn finish(mut self) -> Option<(Mesh, EditSelection, bool)> {
-        if !self.dirty { return None; }
+    pub fn finish(&mut self) -> Option<(EditSelection, bool)> {
+        if !std::mem::take(&mut self.dirty) { return None; }
         if !self.removed.is_empty() {
             let mut deleted: Vec<_> = self.removed.iter().copied().collect();
             deleted.sort_unstable();
@@ -180,14 +213,24 @@ impl EditCage {
                 if row[0] == 2 { row[1] = compact(row[1]); }
             }
             self.mesh.retain_faces(|i| !self.removed.contains(&i));
+            self.removed.clear();
+            self.edges.clear();
         }
         let mut selection = EditSelection::from_mesh(&self.mesh);
-        selection.history = self.history;
+        selection.history = self.history.clone();
         selection.active_face = self.active;
         if let Some(face) = self.face { selection.flags[2][face] = 1; }
         selection.reconcile(&self.mesh, 4);
-        Some((self.mesh, selection, !self.appended))
+        self.history.clone_from(&selection.history);
+        self.active = selection.active_face;
+        Some((selection, !std::mem::take(&mut self.appended)))
     }
+}
+
+fn clear_selection_layers(mesh: &mut Mesh) {
+    mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
+    mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
+    mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
 }
 
 #[cfg(test)]
@@ -236,8 +279,8 @@ mod tests {
         let delete = json!({"op":"delete","selection":{"faces":[expected_face]},"type":"ONLY_FACE"});
         assert!(cage.apply(&delete).unwrap());
         let reference = reference.apply(&[delete]).unwrap();
-        let (actual, selection, _) = cage.finish().unwrap();
-        assert_eq!(actual, reference);
+        let (selection, _) = cage.finish().unwrap();
+        assert_eq!(cage.mesh(), &reference);
         assert!(selection.flags.iter().flatten().all(|&flag| flag == 0));
         assert!(selection.history.is_empty());
     }

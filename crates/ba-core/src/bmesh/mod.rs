@@ -151,7 +151,7 @@ struct Selection {
     ids: BTreeSet<usize>,
 }
 
-const LIMIT: usize = 8_000_000;
+pub(crate) const LIMIT: usize = 8_000_000;
 
 pub const MESH_DELIMIT_FLAGS: [&str; 5] = ["NORMAL", "MATERIAL", "SEAM", "SHARP", "UV"];
 
