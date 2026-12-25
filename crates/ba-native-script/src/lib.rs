@@ -39,8 +39,12 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub use ba_shape::{FallbackRequired, Geometry, model};
-use ba_shape::{MeshRef, Transform, boolean, fallback, text};
+pub use ba_shape::{FallbackRequired, Geometry, Transform, model};
+
+/// Public stage namespace names extracted from the prelude during the build.
+pub const API_NAMES: &str = include_str!(concat!(env!("OUT_DIR"), "/api-names.json"));
+pub use shape::{ShapeArena, ShapeInput, blender_mesh, import_into, publish_mesh};
+use ba_shape::{MeshRef, boolean, fallback, text};
 
 /// An owned, indexed Blender checkpoint before compression.
 pub type RawBlendDocument = ba_blend::Blend<'static>;

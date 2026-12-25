@@ -152,6 +152,7 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
     let (mut command, mut runtime, mut session) = (None, None, None);
     let mut subcommand = None;
     let mut has_args = false;
+    let mut native = env::var("BA_NATIVE").as_deref() == Ok("1");
     while let Some(arg) = tokens.next() {
         if arg == "--" {
             if command.is_none() {
@@ -170,8 +171,8 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
             "--session" => session = Some(inline.or_else(|| tokens.next())?),
             "--runtime-dir" => runtime = Some(inline.or_else(|| tokens.next())?),
             "--disable-extension" => { inline.or_else(|| tokens.next())?; }
-            "--pretty" | "-p" | "--native" | "--native-strict" | "--no-start"
-            | "--no-default-extensions" => {}
+            "--native" | "--native-strict" => native = true,
+            "--pretty" | "-p" | "--no-start" | "--no-default-extensions" => {}
             _ if command.is_none() && !arg.starts_with('-') => command = Some(arg),
             _ if command.is_none() => return None,
             _ => {
@@ -184,7 +185,7 @@ fn select_args(argv: &[String]) -> Option<Selection<'_>> {
         }
     }
     let command = command?;
-    if command == "spatial.visual_diff" {
+    if (!native && command != "run") || command == "spatial.visual_diff" {
         return None;
     }
     if !(matches!(command, "run" | "script" | "script.run" | "export.glb" | "session.save"
@@ -292,9 +293,9 @@ impl Slot {
         Self::for_selection(selection, cwd, &SlotIdentity::read(exe).ok()?)
     }
 
-    pub fn acquire_current(argv: &[String]) -> Option<(Self, PathBuf, PathBuf)> {
+    pub fn acquire_current(argv: &[String], build: &'static str) -> Option<(Self, PathBuf, PathBuf)> {
         let selection = select(argv)?;
-        PROCESS.get()?;
+        init(build);
         let exe = env::current_exe().ok()?;
         let cwd = env::current_dir().ok()?;
         // Linux's /proc/self/exe already supplies the resolved executable path.
@@ -563,7 +564,7 @@ mod tests {
 
     #[test]
     fn parity_session_asset_export_uses_named_resident() {
-        let argv = ["--session", "shape", "asset.export", "--path", "result.glb"].map(str::to_owned);
+        let argv = ["--native", "--session", "shape", "asset.export", "--path", "result.glb"].map(str::to_owned);
         let selection = select_args(&argv).expect("asset export supports the resident");
         assert_eq!(selection.command, "asset.export");
         assert_eq!(selection.session, "shape");

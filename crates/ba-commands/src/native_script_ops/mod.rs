@@ -92,6 +92,8 @@ mod post_files;
 mod rna;
 #[cfg(feature = "script")]
 mod scope;
+#[cfg(feature = "script")]
+mod shape;
 #[cfg(all(test, feature = "script"))]
 mod tests;
 #[cfg(feature = "script")]

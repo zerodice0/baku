@@ -466,6 +466,9 @@ pub(super) enum MeshEditKind {
     Positions,
     Uv,
     Color,
+    Shading,
+    Weights,
+    UnlinkedCopy,
     Points,
     Edges,
     Faces,
@@ -567,6 +570,27 @@ impl Lifetimes {
             self.data.insert((key.owner, key.old), generation);
         } else {
             self.ids.insert(key.old, generation);
+        }
+    }
+
+    fn insert_all(&mut self, mut keys: &[Key], generation: u64) {
+        while let Some(&key) = keys.first() {
+            let Some((page, index, owner)) = self.location(&key) else {
+                self.insert(key, generation);
+                keys = &keys[1..];
+                continue;
+            };
+            let count = keys.iter().take(LIFETIME_PAGE_SIZE - index).enumerate()
+                .take_while(|&(i, next)| {
+                    next.is_data() == key.is_data() && next.owner == key.owner
+                        && key.old.checked_add(i as u64 * 8) == Some(next.old)
+                }).count();
+            let page = Arc::make_mut(self.created.entry(page).or_default());
+            for entry in &mut page.entries[index..index + count] {
+                page.live += usize::from(entry.1 == 0);
+                *entry = (owner, generation);
+            }
+            keys = &keys[count..];
         }
     }
 
@@ -1116,10 +1140,7 @@ impl Document {
                     map.remove(&Key::data(id_old, data_old));
                 }
             }
-            let fresh = generation();
-            for &key in &finished.added {
-                map.insert(key, fresh);
-            }
+            map.insert_all(&finished.added, generation());
         }
 
         let frame_only = preserve_authored_rev && preserve_plan_rev;
@@ -1429,6 +1450,7 @@ pub struct NativeEngine {
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
     pending_keyframes: Option<Box<animation::PendingKeyframes>>,
+    edit_cage_cache: Option<mesh::CachedEditCage>,
 }
 
 struct CacheGuard {
@@ -1675,6 +1697,7 @@ impl NativeEngine {
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
             pending_keyframes: None,
+            edit_cage_cache: None,
         }
     }
 
@@ -1938,8 +1961,8 @@ impl NativeEngine {
         self.doc.doc_generation != checkpoint.document.doc_generation
             || !Arc::ptr_eq(&self.store.head(), &checkpoint.store_head)
     }
-    /// Small changes to validated mesh rows need no renderer or graph rebuild
-    /// to establish that the edit is valid.
+    /// Changes to validated mesh rows need no renderer or graph rebuild to
+    /// establish that the edit is valid.
     pub fn can_defer_mesh_row_evaluation(&self) -> bool {
         let validate = |edits: &MeshRowEdits, safe: &dyn Fn(u64) -> bool| {
             edits.iter().all(|(old, kind, rows)| {
@@ -1947,7 +1970,10 @@ impl NativeEngine {
                     v.ty() == "Mesh" && v.ptr("key") == 0
                 }) else { return false };
                 match kind {
-                    MeshEditKind::Uv => true,
+                    // These edits cannot change topology in the validated scene.
+                    MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
+                    MeshEditKind::UnlinkedCopy => self.doc.blend().mesh_origin(old).is_some()
+                        && self.doc.blend().object_data_users(old).is_empty(),
                     MeshEditKind::Positions => safe(old) && bulk::validated_position_rows(mesh, rows),
                     _ => false,
                 }
@@ -2011,6 +2037,7 @@ impl NativeEngine {
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
         let reset_dom = self.doc.doc_generation != checkpoint.document.doc_generation;
         if reset_dom {
+            self.edit_cage_cache = None;
             self.doc.cache.reset();
             checkpoint.document.cache.reset();
         }
@@ -2163,6 +2190,7 @@ impl NativeEngine {
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
             pending_keyframes: None,
+            edit_cage_cache: None,
         };
         let result = run(&mut staged)?;
         staged.materialize_pending_link().map_err(&map_error)?;
@@ -2181,7 +2209,8 @@ impl NativeEngine {
         guard.active = false;
         Ok(result)
     }
-    fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+    /// Install authored SDNA edits without changing the open file's identity.
+    pub fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         if bytes == self.document().as_bytes() {
             return Ok(());
         }

@@ -1893,8 +1893,7 @@ mod tests {
         Ok((result, blend_bridge::EVAL_COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))))
     }
 
-    #[test]
-    fn checked_mesh_rows_defer_and_reuse_unchanged_render_streams() -> Result<()> {
+    fn patch_eval_scene() -> Result<NativeEngine> {
         use ba_blend::writer::{Geometry, MeshObject, Scene};
         let data = Scene {
             meshes: vec![MeshObject {
@@ -1910,7 +1909,12 @@ mod tests {
             }],
             ..Default::default()
         }.encode(ba_blend::Compression::Raw)?;
-        let mut engine = NativeEngine::from_bytes(&data)?;
+        NativeEngine::from_bytes(&data)
+    }
+
+    #[test]
+    fn checked_mesh_rows_defer_and_reuse_unchanged_render_streams() -> Result<()> {
+        let mut engine = patch_eval_scene()?;
         let object = engine.find(crate::dom::Kind::Object, "Patch")?;
         let checkpoint = engine.checkpoint();
         let before = engine.evaluated_mesh_named("Patch")?;
@@ -1980,6 +1984,64 @@ mod tests {
         assert_eq!(actual[6], [1., 1., 1.]);
         engine.restore(&checkpoint)?;
         assert_eq!(engine.object_bound_box(object, true)?, old_bounds);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_surface_and_weight_edits_match_fresh_evaluation() -> Result<()> {
+        use crate::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+        let mut engine = patch_eval_scene()?;
+        let object = engine.find(Kind::Object, "Patch")?;
+        engine.mesh_attribute_set(object, "Tint", MeshAttributeDomain::Corner, MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(&[0.25; 24]))?;
+        engine.mesh_set_smooth_by_handle(object, true)?;
+        let before = engine.evaluated_mesh_named("Patch")?;
+        let checkpoint = engine.checkpoint();
+        let (_, counts) = count_eval(|| {
+            engine.defer_edit_no_flush(|engine| {
+                engine.mesh_set_float_row(object, "color_attributes.Tint", "color", 0, &[0.625, 0.25, 0.25, 1.])?;
+                engine.mesh_set_smooth_by_handle(object, false)?;
+                engine.vertex_group_assign(object, "Weights", &[1, 3], &[0.25], 0)?;
+                Ok(())
+            })?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        let actual = engine.evaluated_mesh_named("Patch")?;
+        let rebuilt = NativeEngine::from_bytes(engine.exact_save())?;
+        let fresh = rebuilt.evaluated_mesh_named("Patch")?;
+        let mut color = [0.; 4];
+        let reopened = rebuilt.find(Kind::Object, "Patch")?;
+        rebuilt.mesh_float_row(reopened, "color_attributes.Tint", "color", 0, &mut color)?;
+        assert_eq!(color, [0.625, 0.25, 0.25, 1.]);
+        assert_ne!(actual.tri_flags, before.tri_flags);
+        assert_eq!(actual.tri_flags, fresh.tri_flags);
+        assert_eq!(actual.normals, fresh.normals);
+        assert_eq!(rebuilt.mesh_vertex_group_weight(reopened, 0, 3)?, 0.25);
+        Ok(())
+    }
+
+    #[test]
+    fn renamed_unlinked_mesh_copy_retains_geometry_without_lowering_the_scene() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = patch_eval_scene()?;
+        let object = engine.find(Kind::Object, "Patch")?;
+        let mesh = engine.ptr(object, "data")?.unwrap();
+        let expected = engine.mesh_read(mesh)?;
+        let checkpoint = engine.checkpoint();
+        let (_, counts) = count_eval(|| {
+            engine.defer_edit_no_flush(|engine| {
+                let copy = engine.copy_id(mesh)?;
+                engine.set_str(copy, "name", "PatchCopy")
+            })?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let copy = reopened.mesh_read(reopened.find(Kind::Mesh, "PatchCopy")?)?;
+        assert_eq!(copy.positions, expected.positions);
+        assert_eq!(copy.face_offsets, expected.face_offsets);
+        assert_eq!(copy.uvs, expected.uvs);
         Ok(())
     }
 

@@ -49,6 +49,10 @@ impl Clone for Storage {
 }
 
 impl Mesh {
+    pub(crate) fn into_geometry(self) -> Geometry {
+        Arc::unwrap_or_clone(self.0).geometry
+    }
+
     pub(crate) fn derived(&self) -> &Derived {
         &self.0.derived
     }

@@ -111,6 +111,7 @@ impl Stats {
 
 /// Everything a host function of the running program may reach.
 pub(super) struct Run<'a> {
+    pub(super) config: &'a ba_protocol::BaConfig,
     pub(super) engine: &'a mut NativeEngine,
     pub(super) commands: &'a mut dyn CommandHost,
     pub(super) cancel: Option<CancelCheck>,
@@ -122,6 +123,9 @@ pub(super) struct Run<'a> {
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
     pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
     pub(super) edit_cage: Option<(Handle, ba_core::bmesh::EditCage)>,
+    pub(super) shapes: ba_native_script::ShapeArena,
+    pub(super) shape_pending_pose: std::collections::HashMap<ba_core::dom::Handle, [f32; 16]>,
+    pub(super) shape_pending_presentation: Option<Value>,
     pub(super) stats: Stats,
     pub(super) warnings: Vec<String>,
     pub(super) save_problems: Option<Value>,

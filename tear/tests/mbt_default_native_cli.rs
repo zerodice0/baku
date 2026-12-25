@@ -1,5 +1,5 @@
-//! Real processes, one fresh runtime per case. Never pass engine flags on
-//! the default path, and never let a missing worker count as a parity pass.
+//! Real processes, one fresh runtime per case. Exercise the explicit Core
+//! route, and never let a missing worker count as a parity pass.
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -44,7 +44,7 @@ fn ok(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 fn run(dir: &Path, args: &[&str]) -> Value {
-    ok(ba(dir).args(args).output().unwrap())
+    ok(ba(dir).arg("--native").args(args).output().unwrap())
 }
 
 /// The one store of the session these tests use.
@@ -68,7 +68,7 @@ fn files(dir: &Path) -> Vec<String> {
     names
 }
 #[test]
-fn zero_flag_lifecycle_and_abort() {
+fn core_lifecycle_and_abort() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let file = dir.join("scene.blend");
@@ -123,7 +123,7 @@ fn zero_flag_lifecycle_and_abort() {
     assert_eq!(run(dir, &["session.shutdown"])["bye"], true);
     assert_eq!(run(dir, &["status"])["entities"], 0);
 
-    // Studio Moon CSG through plain `ba` (no --native/--session/--runtime-dir flags),
+    // Studio Moon CSG through the explicit Core route,
     // followed by the portable top-level gates. No worker, daemon or oracle is needed.
     let moon_script = json!({"code": oracle_parity::STUDIO}).to_string();
     let built = run(dir, &["script", "--json", moon_script.as_str()]);
@@ -174,6 +174,7 @@ fn move_to_daemon_keeps_transforms_and_active_object() {
             .unwrap())
     };
     call(&[
+        "--native",
         "script",
         "--code",
         r#"ba.mesh.cube({name:"One",location:[4,5,-3],scale:[3,4,5]});ba.mesh.cube({name:"Two",location:[8,0,1]});"#,
@@ -232,7 +233,7 @@ fn interrupted_move_never_replays_the_in_process_document() {
             .output()
             .unwrap())
     };
-    call(&["script", "--code", r#"ba.mesh.cube({name:"Old"});"#]);
+    call(&["--native", "script", "--code", r#"ba.mesh.cube({name:"Old"});"#]);
     let stale = std::fs::read(store(dir).join("scene.bin")).unwrap();
     call(&["--daemon", "session.ping"]);
     // A CLI killed right after the owner record was written leaves the old document.
@@ -250,7 +251,7 @@ fn interrupted_move_never_replays_the_in_process_document() {
     std::fs::write(store(dir).join("scene.bin"), &stale).unwrap();
     call(&["daemon", "stop"]);
     assert_eq!(files(dir), [] as [&str; 0]);
-    let after = call(&["status"]);
+    let after = call(&["--native", "status"]);
     assert_eq!(after["engine"], "ba-core");
     assert_eq!(after["entities"], 0);
 }
@@ -271,7 +272,7 @@ fn saved_project_is_served_in_place_and_an_edited_one_is_never_overwritten() {
     };
     let project = dir.join("project.blend");
     let path = project.to_str().unwrap();
-    call(&["script", "--code", r#"ba.mesh.cube({name:"Saved"});"#]);
+    call(&["--native", "script", "--code", r#"ba.mesh.cube({name:"Saved"});"#]);
     call(&["session.save", "--path", path]);
     let saved = std::fs::read(&project).unwrap();
     call(&["--daemon", "session.ping"]);
@@ -282,7 +283,7 @@ fn saved_project_is_served_in_place_and_an_edited_one_is_never_overwritten() {
     call(&["session.shutdown"]);
     assert_eq!(std::fs::read(&project).unwrap(), saved);
 
-    call(&["session.open", "--path", path]);
+    call(&["--native", "session.open", "--path", path]);
     call(&["script", "--code", r#"ba.mesh.cube({name:"Unsaved"});"#]);
     call(&["--daemon", "session.ping"]);
     let checkpoint = store(dir).join("document.blend");
@@ -329,7 +330,7 @@ fn zero_texels_preserve_original_output() {
 
 #[test]
 #[ignore = "requires BA_CYCLES_WORKER"]
-fn zero_flag_bake_missing_uv_unwraps_simple_atlas() {
+fn core_bake_missing_uv_unwraps_simple_atlas() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let script = json!({"code": oracle_parity::STUDIO}).to_string();
@@ -500,7 +501,7 @@ return await ba.image.save({image:img.name,path:params.path,raw:true,bit_depth:1
             if oracle_side {
                 c.env_remove("BAKU_DAEMON_BIN").env_remove("BA_DAEMON_BIN");
             } else {
-                c.env("BAKU_DAEMON_BIN", path("no-daemon"));
+                c.arg("--native").env("BAKU_DAEMON_BIN", path("no-daemon"));
             }
             c.arg(cmd);
             if cmd != "status" {
@@ -616,7 +617,7 @@ fn no_engine_library_in_session_process_tree() {
     let dir = tmp.path();
     let build = json!({"code": oracle_parity::STUDIO, "params": {"hold_ms": 1200}}).to_string();
     let job = ba(dir)
-        .args(["script", "--json", build.as_str()])
+        .args(["--native", "script", "--json", build.as_str()])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -880,7 +881,7 @@ fn daemon_generation_owns_checkpoint_and_reason() {
             .output()
             .unwrap())
     };
-    call(&["session.reset"]);
+    call(&["--native", "session.reset"]);
     // The deprecated spelling still selects the daemon.
     call(&["--legacy-blender", "session.ping"]);
     call(&["session.ping"]);
@@ -996,7 +997,7 @@ fn installed_package_worker_is_found_beside_the_bin_directory() {
             .env("BAKU_STATE_DIR", dir.join("state"))
             .env("BAKU_SESSION", "proof")
             .env("BAKU_DAEMON_BIN", dir.join("no-daemon"))
-            .arg("status")
+            .args(["--native", "status"])
             .output()
         {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -1106,7 +1107,7 @@ fn parked_and_resumed_daemon_keeps_the_store_document() {
             .output()
             .unwrap())
     };
-    call(&["script", "--code", r#"ba.mesh.cube({name:"Kept"});"#]);
+    call(&["--native", "script", "--code", r#"ba.mesh.cube({name:"Kept"});"#]);
     call(&["--daemon", "session.ping"]);
     let checkpoint = store(dir).join("document.blend");
     let moved = owner(dir);

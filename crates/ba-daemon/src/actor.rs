@@ -227,8 +227,10 @@ impl Actor {
         }
         // An active renderer can report device changes or exit independently.
         let renderer = crate::renderer::local_worker_active().then_some(Duration::from_millis(200));
+        let cage = self.engine.edit_cage_deadline().map(|at| at.saturating_duration_since(Instant::now()));
+        let background = renderer.into_iter().chain(cage);
         if !self.is_idle(shared) {
-            return renderer;
+            return background.min();
         }
         let idle_for = shared.idle_for();
         let limit = self.idle_limit();
@@ -237,7 +239,7 @@ impl Actor {
             deadline.saturating_duration_since(Instant::now()).max(lease.saturating_sub(idle_for))
         });
         let reclaim = self.reclaim_heap_when_idle.then(|| RECLAIM_IDLE.saturating_sub(idle_for));
-        renderer.into_iter().chain(idle).chain(lease).chain(reclaim).min()
+        background.chain(idle).chain(lease).chain(reclaim).min()
     }
 
     /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
@@ -947,7 +949,9 @@ pub(crate) fn run(
             });
             let _ = request.reply.send(result);
         }
-        if actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE {
+        if actor.engine.expire_edit_cage(Instant::now())
+            || (actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE)
+        {
             trim_heap();
             actor.reclaim_heap_when_idle = false;
             diagnostics.activity();
