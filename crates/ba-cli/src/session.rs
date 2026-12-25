@@ -60,6 +60,8 @@ pub struct Session {
     pub socket_path: PathBuf,
     pub token: Option<String>,
     pub pid: Option<u32>,
+    build: Option<String>,
+    protocol: Option<u32>,
     /// Set when the slow path replaced a crashed/stale daemon (`_recovery` in output).
     pub recovery: Option<Value>,
 }
@@ -123,9 +125,10 @@ pub fn runtime_root(globals: &Globals) -> PathBuf {
 /// look hung during any long command), before anything is sent. A daemon that does not answer
 /// is left to the call's own recovery.
 pub fn check_protocol(globals: &Globals, session: &Session) -> Result<(), CliError> {
-    let paths = Paths::resolve(globals.runtime_dir.as_deref());
     let ours = ba_protocol::PROTOCOL_VERSION;
-    let Some(theirs) = paths.manager().protocol_of(&session.session_id) else {
+    let Some(theirs) = session.protocol.or_else(|| {
+        Paths::resolve(globals.runtime_dir.as_deref()).manager().protocol_of(&session.session_id)
+    }) else {
         return Ok(());
     };
     if theirs == ours {
@@ -192,6 +195,9 @@ fn upgrade_requires_positive_evidence_of_age() {
 /// Ask for a checkpoint *before* sending the user's command. No
 /// shutdown fallback: a dirty check on a separate request would race writes.
 pub fn park_stale(session: &Session) -> bool {
+    if session.build.as_deref() == Some(crate::output::cli_build()) {
+        return false;
+    }
     // Only the colocated daemon can be assumed to match this CLI.
     if std::env::var_os("BAKU_DAEMON_BIN").is_some()
         || std::env::var_os("BA_DAEMON_BIN").is_some()
@@ -311,6 +317,8 @@ fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
         socket_path: sock,
         token: Some(rec.token),
         pid: Some(pid),
+        build: rec.build,
+        protocol: (rec.protocol != 0).then_some(rec.protocol),
         recovery: None,
     })
 }
@@ -328,11 +336,14 @@ pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliErro
         return Err(generated_error(name));
     }
     let (client, recovery) = mgr.ensure_running_ex(name).map_err(map_sup_err)?;
+    let record = mgr.read_record(name).filter(|r| r.token == client.token());
     let session = Session {
         session_id: name.to_string(),
         socket_path: client.socket_path().to_path_buf(),
         token: Some(client.token().to_string()),
         pid: mgr.liveness(name).ok().and_then(|l| l.pid()),
+        protocol: record.as_ref().map(|r| r.protocol).filter(|&protocol| protocol != 0),
+        build: record.and_then(|r| r.build),
         recovery,
     };
     // The lock was already held: this call attached to a caller's live or booting worker
@@ -743,6 +754,8 @@ pub fn resolve_for_call(globals: &Globals, start: Start) -> Result<Session, CliE
             socket_path: socket.clone(),
             token,
             pid: None,
+            build: None,
+            protocol: None,
             recovery: None,
         });
     }
