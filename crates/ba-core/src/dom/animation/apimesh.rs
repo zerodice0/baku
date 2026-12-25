@@ -43,6 +43,36 @@ fn rewrite_groups(edit: &mut Edit<'_>, bag: Key, curves: &[u64], groups: &[u64])
 }
 
 impl NativeEngine {
+    pub(in crate::dom) fn group_new_action_curves(
+        &mut self,
+        bag: Handle,
+        ranges: &[(String, usize)],
+    ) -> Result<()> {
+        let (curves, groups) = bags(self.value(bag)?);
+        if !groups.is_empty() || curves.len() != ranges.iter().map(|(_, len)| len).sum::<usize>() {
+            return Err(ShimError::invalid("baked groups do not cover the new action's curves"));
+        }
+        self.edit(|edit| {
+            let mut out = Vec::with_capacity(ranges.len());
+            let mut start = 0;
+            for (name, count) in ranges {
+                let group = edit.add(bag.owner(), "bActionGroup", 1)?;
+                let name = &name[..name.floor_char_boundary(name.len().min(63))];
+                edit.string(group, "name", name)?;
+                edit.ptr(group, "channel_bag", bag.old())?;
+                edit.int(group, "fcurve_range_start", start as i64)?;
+                edit.int(group, "fcurve_range_length", *count as i64)?;
+                edit.int(group, "flag", 1)?;
+                for &address in &curves[start..start + count] {
+                    edit.ptr(Key::data(bag.owner(), address), "grp", group.old)?;
+                }
+                out.push(group.old);
+                start += count;
+            }
+            write_ptr_array(edit, bag.owner(), bag.key, "group_array", "group_array_num", &out)
+        })
+    }
+
     pub fn api_action_group_new(&mut self, h: Handle, name: &str) -> Result<Handle> {
         self.writable(h)?;
         let bag = self.value(h)?;

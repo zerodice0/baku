@@ -382,13 +382,17 @@ impl NativeEngine {
             }
             baked = true;
             let adt = self.animation_data_create(object)?;
-            if !current || self.action_binding_get(adt, false)?.is_none() {
+            let new_action = if !current || self.action_binding_get(adt, false)?.is_none() {
                 if self.get_json(adt, "use_tweak_mode")?.as_bool() == Some(true) {
                     self.nla_tweak(adt, false, true)?;
                 }
                 let action = self.create(Kind::Action, "Action")?;
                 self.action_binding_set(adt, Some(action), false)?;
-            }
+                Some(action)
+            } else {
+                None
+            };
+            let mut groups = Vec::new();
             for subject in subjects {
                 if clear_constraints {
                     for constraint in self.constraints(subject.handle)? {
@@ -398,12 +402,32 @@ impl NativeEngine {
                 if clear_parents && subject.bone.is_none() {
                     self.set_ptr(object, "parent", None)?;
                 }
+                let mut count = 0;
                 for (path, mut keys) in subject.channels {
                     if clean {
                         clean_keys(&mut keys);
                     }
+                    if new_action.is_some() {
+                        count += keys.first().map_or(0, |(_, values)| values.len());
+                    }
                     self.keyframes_insert(subject.handle, &path, &keys)?;
                 }
+                if count != 0 {
+                    let name = if subject.bone.is_some() {
+                        self.value(subject.handle)?.string("name")
+                    } else {
+                        "Action Bake"
+                    };
+                    groups.push((name.to_owned(), count));
+                }
+            }
+            if let Some(action) = new_action {
+                let first = |h, key| self.collection_items(h, key)?.into_iter().next()
+                    .ok_or_else(|| ShimError::missing(format!("baked action {key}")));
+                let layer = first(action, "layers")?;
+                let strip = first(layer, "strips")?;
+                let bag = first(strip, "channelbags")?;
+                self.group_new_action_curves(bag, &groups)?;
             }
         }
         Ok(baked)
