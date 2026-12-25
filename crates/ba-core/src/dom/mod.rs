@@ -453,6 +453,7 @@ enum LocalEditKind {
     Transform,
     ObjectName,
     FirstModifier,
+    ApplyModifier,
     Material,
 }
 
@@ -797,26 +798,29 @@ impl Document {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let use_init_cache = previous.is_none()
+        let use_init_cache = !mesh_columns_validated
+            && previous.is_none()
             && namespace.is_none()
             && document_id.is_none()
             && path.as_os_str().is_empty();
         type CachedInit = (
             [u8; 32],
             Arc<crate::blend_bridge::BlendSidecar>,
-            Arc<Snapshot>,
+            crate::blend_bridge::InitialEvaluation,
         );
         static INIT_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedInit>>> =
             std::sync::OnceLock::new();
-        let init_digest = bytes.filter(|_| use_init_cache).map(|bytes| *blake3::hash(bytes).as_bytes());
+        const MAX_INIT_SOURCE: usize = 2 << 20;
+        let init_digest = bytes.filter(|bytes| use_init_cache && bytes.len() <= MAX_INIT_SOURCE)
+            .map(|bytes| *blake3::hash(bytes).as_bytes());
         let cached_init = init_digest.and_then(|digest| {
             INIT_CACHE
                 .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|(h, _, _)| *h == digest)
-                .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)))
+                .find(|(h, ..)| *h == digest)
+                .map(|(_, file, evaluation)| (Arc::clone(file), evaluation.clone()))
         });
         let (file, evaluated, graph, cache_entry) = if mesh_columns_validated {
             let authored = read_authored()?;
@@ -828,7 +832,7 @@ impl Document {
             ));
             driver_state = Arc::new(drivers::DriverState::default());
             (file, None, graph, None)
-        } else if let Some((cached_file, cached_graph)) = cached_init {
+        } else if let Some((cached_file, evaluation)) = cached_init {
             driver_state = Arc::new(drivers::DriverState::default());
             let namespace = cached_file.namespace();
             let document_id = cached_file.document_id();
@@ -853,7 +857,9 @@ impl Document {
                 ));
                 (file, Some(sampled), graph, None)
             } else {
-                (Self::decouple_sidecar(&cached_file)?, None, cached_graph, None)
+                let file = Self::decouple_sidecar(&cached_file)?;
+                eval_cache.seed_initial_evaluation(&evaluation, plan_rev);
+                (file, None, Arc::clone(cached_file.original()), None)
             }
         } else {
             let authored = read_authored()?;
@@ -892,12 +898,12 @@ impl Document {
                     )?;
                     let sidecar = Arc::new(loaded.sidecar);
                     let graph = Arc::clone(sidecar.original());
-                    let cache_entry = use_init_cache
-                        .then(|| {
-                            init_digest
-                                .map(|digest| (digest, Arc::clone(&sidecar), Arc::clone(&graph)))
-                        })
-                        .flatten();
+                    let cache_entry = init_digest
+                        .filter(|_| sidecar.blend().as_bytes().len() <= MAX_INIT_SOURCE)
+                        .and_then(|digest| {
+                            let evaluation = eval_cache.initial_evaluation()?;
+                            Some((digest, Arc::clone(&sidecar), evaluation))
+                        });
                     let file = if cache_entry.is_some() {
                         Self::decouple_sidecar(&sidecar)?
                     } else {
@@ -907,14 +913,14 @@ impl Document {
                 }
             }
         };
-        if let Some((digest, sidecar, graph)) = cache_entry {
+        if let Some(entry) = cache_entry {
             let cache = INIT_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)));
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.iter().any(|(h, _, _)| *h == digest) {
+            if !guard.iter().any(|(digest, ..)| *digest == entry.0) {
                 if guard.len() >= 8 {
                     guard.remove(0);
                 }
-                guard.push((digest, sidecar, graph));
+                guard.push(entry);
             }
         }
         let original = bytes
@@ -2020,13 +2026,14 @@ impl NativeEngine {
                 return self.doc.plain_mesh_validated.then(Vec::new);
             };
             if !edits.iter().all(|(old, kind, rows)| {
-                let Some(mesh) = self.doc.blend().get(old).filter(|v| v.ty() == "Mesh") else { return false };
+                let Some(mesh) = self.doc.blend().get(old).filter(|v| v.ty() == "Mesh") else {
+                    return false;
+                };
                 match kind {
-                    MeshEditKind::Uv => true,
-                    MeshEditKind::Positions => bulk::validated_position_rows(mesh, rows),
-                    MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => self.doc.plain_mesh_validated && mesh.ptr("key") == 0,
-                    MeshEditKind::UnlinkedCopy => self.doc.plain_mesh_validated && self.doc.blend().mesh_origin(old).is_some()
+                    MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
+                    MeshEditKind::UnlinkedCopy => self.doc.blend().mesh_origin(old).is_some()
                         && self.doc.blend().object_data_users(old).is_empty(),
+                    MeshEditKind::Positions => bulk::validated_position_rows(mesh, rows),
                     _ => false,
                 }
             }) {
@@ -2114,6 +2121,22 @@ impl NativeEngine {
                         })) && warnings.is_empty()
                 })
             }))
+    }
+
+    fn modifier_apply_base(&self) -> Option<u64> {
+        (self.transaction_pending_link.is_none()
+            && (!self.doc.dirty || self.doc.lazy.flushed.get().is_some()))
+            .then_some(self.doc.plan_rev)
+    }
+
+    fn note_modifier_apply(&mut self, base: Option<u64>, object: Handle) {
+        if let Some(base) = base {
+            self.doc.local_edits = Some(LocalEdits {
+                kind: LocalEditKind::ApplyModifier,
+                base,
+                owners: [object.old()].into_iter().collect(),
+            });
+        }
     }
 
     /// Validate at the command boundary while its rollback point is still

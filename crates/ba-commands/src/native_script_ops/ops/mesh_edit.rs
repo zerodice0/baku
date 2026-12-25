@@ -403,6 +403,13 @@ pub(super) fn run_edit(
     let mut done = false;
     let mut boundary_changed = false;
     for o in edit_objects(e, targets)? {
+        if name == "separate" && mode == 4
+            && super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])? == "SELECTED"
+            && e.mesh_separate_face_flat(o)?
+        {
+            done = true;
+            continue;
+        }
         let mut mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
         match name {

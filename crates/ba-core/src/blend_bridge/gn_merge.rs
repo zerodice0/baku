@@ -501,8 +501,16 @@ fn distance_targets(
         // iteration order within an individual bucket does not affect targets.
         let mut grid = rustc_hash::FxHashMap::with_capacity_and_hasher(nverts, Default::default());
         let mut next = vec![usize::MAX; nverts];
+        let mut low = [i64::MAX; 3];
+        let mut high = [i64::MIN; 3];
         for j in selected() {
-            if let Some(prev) = grid.insert(cell_of(positions[j]), j) {
+            let cell = cell_of(positions[j]);
+            let coords = [cell.0, cell.1, cell.2];
+            for k in 0..3 {
+                low[k] = low[k].min(coords[k]);
+                high[k] = high[k].max(coords[k]);
+            }
+            if let Some(prev) = grid.insert(cell, j) {
                 next[j] = prev;
             }
         }
@@ -527,10 +535,15 @@ fn distance_targets(
             if cell.is_infinite() {
                 visit((cx, cy, cz));
             } else {
-                for dx in -1..=1i64 {
-                    for dy in -1..=1i64 {
-                        for dz in -1..=1i64 {
-                            visit((cx.saturating_add(dx), cy.saturating_add(dy), cz.saturating_add(dz)));
+                // A planar (or linear) selection cannot have candidates in
+                // neighbor slabs outside the occupied cell range.
+                let neighbors = |axis: usize, value: i64| {
+                    value.saturating_sub(1).max(low[axis])..=value.saturating_add(1).min(high[axis])
+                };
+                for x in neighbors(0, cx) {
+                    for y in neighbors(1, cy) {
+                        for z in neighbors(2, cz) {
+                            visit((x, y, z));
                         }
                     }
                 }

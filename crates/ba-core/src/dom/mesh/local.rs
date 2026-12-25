@@ -3,6 +3,8 @@
 use super::*;
 use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
 
+mod separate;
+
 const COUNT_FIELDS: [[&str; 4]; 2] = [
     ["totvert", "totedge", "totpoly", "totloop"],
     ["verts_num", "edges_num", "faces_num", "corners_num"],
@@ -103,6 +105,16 @@ impl<'a> DenseColumns<'a> {
             poly_data, topology_proof: Some(proof), uv: UvPlan::Unchanged, uv_fields: [false; 4],
         })
     }
+}
+
+fn number_rows<const N: usize>(bytes: &[u8]) -> impl Iterator<Item = [i32; N]> + '_ {
+    bytes.chunks_exact(N * 4).map(|r| std::array::from_fn(|i| {
+        i32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap())
+    }))
+}
+
+fn compact(i: i32, removed: &[i32]) -> i32 {
+    i - removed.partition_point(|&r| r < i) as i32
 }
 
 fn row<const N: usize>(payload: &BlockPayload, at: usize) -> Option<[u8; N]> {
