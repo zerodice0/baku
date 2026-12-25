@@ -2,7 +2,7 @@ use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, edit::Cach
 use ba_blend::Blend;
 use std::collections::HashSet;
 
-mod grease_pencil;
+pub(super) mod grease_pencil;
 pub use grease_pencil::GpSelectionEdit;
 pub(super) mod apidata;
 mod unlink;

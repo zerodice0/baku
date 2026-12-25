@@ -7,6 +7,8 @@ pub(super) struct EditorClipboard {
     pub(super) keys: Option<std::sync::Arc<super::animation::author::KeyframeClipboard>>,
     pub(super) world: Option<std::sync::Arc<super::animation::bake::WorldClipboard>>,
     pub(super) nodes: Option<std::sync::Arc<super::node_edit::NodeClipboard>>,
+    pub(super) grease: Option<std::sync::Arc<super::ids::grease_pencil::GpClipboard>>,
+    pub(super) sequencer: Option<std::sync::Arc<super::nested::vse::VseClipboard>>,
     pub(super) objects: Option<std::sync::Arc<IdClipboard>>,
     pub(super) pose: Option<std::sync::Arc<std::collections::HashMap<String, super::pose::PoseClipboardTransform>>>,
     pub(super) uv: Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>>,
@@ -98,5 +100,29 @@ impl NativeEngine {
         }
         let active = if autoselect { selected.last().copied() } else { current_active };
         self.select(&selected, active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn editor_clipboard_object_snapshot_survives_source_removal_and_checkpoint_restores_it() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let source = engine.create_object("Clipboard Source", None)?;
+        let scene = engine.active_scene()?;
+        let before = engine.checkpoint();
+        engine.set_json(source, "location", json!([2.0, 4.0, 8.0]))?;
+        assert!(engine.editor_copy_objects(&[source])?);
+        engine.remove(source)?;
+        engine.editor_paste_objects(scene, true, true)?;
+        let pasted = engine.find(Kind::Object, "Clipboard Source")?;
+        assert_eq!(engine.get_json(pasted, "location")?, json!([2.0, 4.0, 8.0]));
+        assert_eq!(engine.active_object(), Some(pasted));
+        engine.restore(&before)?;
+        assert!(engine.editor_paste_objects(engine.active_scene()?, true, true).is_err());
+        Ok(())
     }
 }

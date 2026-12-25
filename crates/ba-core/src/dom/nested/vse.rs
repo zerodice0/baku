@@ -4,6 +4,8 @@ use crate::dom::Kind;
 use ba_blend::Value;
 use std::collections::HashSet;
 
+mod clipboard;
+pub(in crate::dom) use clipboard::VseClipboard;
 mod curves;
 mod mask;
 

@@ -793,6 +793,69 @@ fn paired_input(e: &NativeEngine, tree: Handle, output: i64) -> Result<Option<Ha
 }
 
 impl NativeEngine {
+    pub fn geometry_editor_item_add(
+        &mut self, node: Handle, key: &str, init_from_active: bool, ty: &str, name: &str,
+    ) -> Result<()> {
+        let v = self.value(node)?;
+        let (spec, storage) = family_data(v, key)?;
+        let count = storage.int(spec.count);
+        let active = spec.active.map_or(-1, |field| storage.int(field));
+        let to = if (0..count).contains(&active) { active + 1 } else { count };
+        let mut ty = ty.to_owned();
+        let mut name = name.to_owned();
+        if init_from_active {
+            if let Some(row) = usize::try_from(active).ok().and_then(|i| rows(storage,&spec).nth(i)) {
+                name = row.string("name").to_owned();
+                if let Some(code) = spec.code {
+                    let raw = row.int(code);
+                    ty = if code == "data_type" {
+                        capture_socket(raw).map(|(ty,_)| ty)
+                    } else {
+                        usize::try_from(raw).ok().and_then(|i| SOCKET_NAMES.get(i).copied())
+                    }.unwrap_or("FLOAT").to_owned();
+                }
+            } else {
+                name.clear();
+                ty = if item_value(&spec,"GEOMETRY",self.value(node_tree(self,node)?)?.string("idname")).is_ok()
+                    && spec.code.is_some()
+                { "GEOMETRY" } else { "FLOAT" }.to_owned();
+            }
+        }
+        let item = self.geometry_node_new_item(node,key,&ty,&name)?;
+        if to != count {
+            let id = item.get("identifier").and_then(Value::as_i64).ok_or_else(|| ShimError::missing("socket item identifier"))?;
+            self.geometry_item_edit(node,key,"move",id,to,"")?;
+            self.geometry_item_edit(node,key,"active_index",id,to,"")?;
+        }
+        Ok(())
+    }
+
+    pub fn geometry_editor_item_edit(&mut self, node: Handle, key: &str, movement: i8) -> Result<()> {
+        let (spec, storage) = family_data(self.value(node)?, key)?;
+        let Some(active) = spec.active else {
+            if movement == 0 {
+                let count = storage.int(spec.count);
+                if let Some(row) = rows(storage,&spec).last().filter(|_| count > 2) {
+                    return self.geometry_item_edit(node,key,"remove",row.int("identifier"),0,"");
+                }
+            }
+            return Ok(());
+        };
+        let i = storage.int(active);
+        let Some(row) = usize::try_from(i).ok().and_then(|i| rows(storage,&spec).nth(i)) else { return Ok(()) };
+        let id = row.int("identifier");
+        if movement == 0 {
+            self.geometry_item_edit(node,key,"remove",id,0,"")?;
+        } else {
+            let to = i + i64::from(movement);
+            if (0..storage.int(spec.count)).contains(&to) {
+                self.geometry_item_edit(node,key,"move",id,to,"")?;
+                self.geometry_item_edit(node,key,"active_index",id,to,"")?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn geometry_node_items(&self, node: Handle, key: &str) -> Result<Vec<Value>> {
         let (spec, storage) = family_data(self.value(node)?, key)?;
         Ok(rows(storage, &spec).map(|r| row_json(r, &spec)).collect())

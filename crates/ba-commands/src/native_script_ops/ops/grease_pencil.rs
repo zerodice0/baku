@@ -32,6 +32,16 @@ fn group_context(e: &NativeEngine, t: &Targets, _: &str) -> bool {
 fn edit_context(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mode == "EDIT" && context(e, t, mode)
 }
+
+fn clipboard_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    matches!(mode, "EDIT" | "PAINT_GREASE_PENCIL" | "SCULPT_GREASE_PENCIL")
+        && active(e,t).is_ok_and(|(object,data)| [object,data].into_iter()
+            .all(|h| e.value(h).is_ok_and(|v| v.ptr("id.lib") == 0)))
+}
+
+fn clipboard_has_strokes(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    clipboard_editable(e,t,mode) && e.gp_has_clipboard()
+}
 fn trace_context(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mode == "OBJECT"
         && t.active(e).is_some_and(|o| {
@@ -56,6 +66,18 @@ macro_rules! gp_op {
     ($id:literal,$poll:ident,$run:expr,$($key:literal),*) => {Op {id:concat!("grease_pencil.",$id), keys:&[$($key),*],poll:$poll,run:$run}};
 }
 pub(super) const OPS: &[Op] = &[
+    gp_op!("copy", clipboard_editable, |e, _, t, _| {
+        let (object, data) = active(e,t)?;
+        Ok(if e.gp_copy_clipboard(object,data,t.scene(e)?)? { "FINISHED" } else { "CANCELLED" })
+    },),
+    gp_op!("paste", clipboard_has_strokes, |e, k, t, _| {
+        let (object,data) = active(e,t)?;
+        let by_layer = choice(k,"type","ACTIVE",&["ACTIVE","LAYER"])? == "LAYER";
+        let back = switch(k,"paste_back",false)?;
+        let world = switch(k,"keep_world_transform",false)?;
+        e.gp_paste_clipboard(object,data,t.scene(e)?,by_layer,back,world)?;
+        Ok("FINISHED")
+    },"type","paste_back","keep_world_transform"),
     gp_op!(
         "join_selection",
         context,

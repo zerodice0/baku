@@ -171,6 +171,30 @@ pub(super) fn store(
     records(e, target, path, None, Some((name, kind, domain, array.old)))
 }
 
+pub(super) fn store_columns(
+    e: &mut Edit<'_>, target: Key, path: &str,
+    columns: &[(&str, AttrType, u8, usize, Vec<u8>)],
+) -> Result<()> {
+    let ptr = format!("{path}.dna_attributes");
+    let count = format!("{path}.dna_attributes_num");
+    let old = e.value(target)?.ptr(&ptr);
+    let table = e.add(target.owner, "Attribute", columns.len())?;
+    for (i, (name, kind, domain, n, data)) in columns.iter().enumerate() {
+        let mut name = name.as_bytes().to_vec();
+        name.push(0);
+        let name = e.raw(target.owner, &name)?;
+        let value = array(e, target.owner, *n, data)?;
+        field(e, table, "Attribute", i, "name", name.old)?;
+        field(e, table, "Attribute", i, "data_type", u64::from(kind.0))?;
+        field(e, table, "Attribute", i, "domain", u64::from(*domain))?;
+        field(e, table, "Attribute", i, "data", value.old)?;
+    }
+    e.ptr(target, &ptr, table.old)?;
+    e.int(target, &count, columns.len() as i64)?;
+    if old != 0 { e.delete(Key::data(target.owner, old))?; }
+    Ok(())
+}
+
 pub(super) fn store_on_domain(
     e: &mut Edit<'_>,
     target: Key,

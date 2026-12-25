@@ -1,6 +1,6 @@
 //! Data operations for the node editor, also available in a saved editor context.
 
-use super::data_blocks::{operator_bool, operator_string};
+use super::data_blocks::{operator_bool, operator_int, operator_string};
 use super::animation_editor::{pixel, view_axis};
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
 use serde_json::json;
@@ -16,6 +16,32 @@ const SOCKET_HIDDEN: i64 = 1 << 1;
 const SOCKET_UNAVAILABLE: i64 = 1 << 3;
 const ADD_KEYS: &[&str] = &["settings", "use_transform"];
 const ZONE_KEYS: &[&str] = &["settings", "use_transform", "offset"];
+
+const ITEM_FAMILIES: &[(&str, &str)] = &[
+    ("GeometryNodeCaptureAttribute", "capture_items"),
+    ("NodeClosureOutput", "input_items"),
+    ("NodeClosureOutput", "output_items"),
+    ("NodeCombineBundle", "bundle_items"),
+    ("GeometryNodeMenuSwitch", "enum_items"),
+    ("NodeEvaluateClosure", "input_items"),
+    ("NodeEvaluateClosure", "output_items"),
+    ("CompositorNodeOutputFile", "file_output_items"),
+    ("GeometryNodeForeachGeometryElementOutput", "generation_items"),
+    ("GeometryNodeForeachGeometryElementOutput", "input_items"),
+    ("GeometryNodeForeachGeometryElementOutput", "main_items"),
+    ("FunctionNodeFormatString", "format_items"),
+    ("GeometryNodeIndexSwitch", "index_switch_items"),
+    ("GeometryNodeRepeatOutput", "repeat_items"),
+    ("NodeSeparateBundle", "bundle_items"),
+    ("GeometryNodeSimulationOutput", "state_items"),
+];
+
+macro_rules! item_op {
+    ($name:literal,$family:literal,$suffix:literal,$edit:literal $(,$key:literal)*) => {
+        Op { id: concat!("node.", $name, "_item_", $suffix), keys: &["node_identifier", $($key),*],
+            poll: item_context::<$family>, run: edit_item::<$family,$edit> }
+    };
+}
 
 pub(super) const OPS: &[Op] = &[
     Op { id: "node.add_node", keys: &["settings", "use_transform", "type", "visible_output"], poll: editable, run: add_node },
@@ -50,6 +76,51 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.interface_item_remove", keys: &[], poll: interface_active, run: interface_item::<2> },
     Op { id: "node.duplicate_compositing_node_group", keys: &["SCENE_OT_duplicate_compositor_effect_node_group"], poll: has_compositing_tree, run: duplicate_compositing_tree },
     Op { id: "node.new_compositor_sequencer_node_group", keys: &["name"], poll: |_, _, _| true, run: new_sequencer_compositor },
+    item_op!("capture_attribute",0,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("capture_attribute",0,"move",2,"direction"),
+    item_op!("capture_attribute",0,"remove",0),
+    item_op!("closure_input",1,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("closure_input",1,"move",2,"direction"),
+    item_op!("closure_input",1,"remove",0),
+    item_op!("closure_output",2,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("closure_output",2,"move",2,"direction"),
+    item_op!("closure_output",2,"remove",0),
+    item_op!("combine_bundle",3,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("combine_bundle",3,"move",2,"direction"),
+    item_op!("combine_bundle",3,"remove",0),
+    item_op!("enum_definition",4,"add",1,"show_dialog","init_from_active","item_name"),
+    item_op!("enum_definition",4,"move",2,"direction"),
+    item_op!("enum_definition",4,"remove",0),
+    item_op!("evaluate_closure_input",5,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("evaluate_closure_input",5,"move",2,"direction"),
+    item_op!("evaluate_closure_input",5,"remove",0),
+    item_op!("evaluate_closure_output",6,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("evaluate_closure_output",6,"move",2,"direction"),
+    item_op!("evaluate_closure_output",6,"remove",0),
+    item_op!("file_output",7,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("file_output",7,"move",2,"direction"),
+    item_op!("file_output",7,"remove",0),
+    item_op!("foreach_geometry_element_zone_generation",8,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("foreach_geometry_element_zone_generation",8,"move",2,"direction"),
+    item_op!("foreach_geometry_element_zone_generation",8,"remove",0),
+    item_op!("foreach_geometry_element_zone_input",9,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("foreach_geometry_element_zone_input",9,"move",2,"direction"),
+    item_op!("foreach_geometry_element_zone_input",9,"remove",0),
+    item_op!("foreach_geometry_element_zone_main",10,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("foreach_geometry_element_zone_main",10,"move",2,"direction"),
+    item_op!("foreach_geometry_element_zone_main",10,"remove",0),
+    item_op!("format_string",11,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("format_string",11,"move",2,"direction"),
+    item_op!("format_string",11,"remove",0),
+    item_op!("index_switch",12,"add",1,"show_dialog","init_from_active"),
+    Op { id: "node.index_switch_item_remove", keys: &["index"], poll: item_context::<12>, run: remove_index_item },
+    item_op!("repeat_zone",13,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("repeat_zone",13,"move",2,"direction"),
+    item_op!("repeat_zone",13,"remove",0),
+    item_op!("separate_bundle",14,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("separate_bundle",14,"move",2,"direction"),
+    item_op!("separate_bundle",14,"remove",0),
+    item_op!("simulation_zone",15,"move",2,"direction"),
 ];
 
 fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
@@ -87,6 +158,55 @@ fn has_tree(e: &NativeEngine, t: &Targets, _: &str) -> bool { tree(e, t).is_ok()
 
 pub(super) fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     tree(e, t).and_then(|h| e.value(h)).is_ok_and(|v| v.ptr("id.lib") == 0)
+}
+
+fn item_node<const FAMILY: usize>(e: &NativeEngine, t: &Targets, identifier: Option<i32>) -> Rna<Option<Handle>> {
+    let tree = tree(e,t)?;
+    let node = if let Some(id) = identifier {
+        e.nodes(tree)?.into_iter().find(|&h| e.value(h).is_ok_and(|v| v.int("identifier") == i64::from(id)))
+    } else {
+        t.active_node.or(e.node_tree_active_get(tree)?)
+    };
+    let Some(node) = node else { return Ok(None) };
+    let expected = ITEM_FAMILIES[FAMILY].0;
+    if e.value(node)?.string("idname") == expected { return Ok(Some(node)); }
+    if let Ok(Some(output)) = e.ptr(node,"paired_output")
+        && e.value(output)?.string("idname") == expected
+    {
+        return Ok(Some(output));
+    }
+    Ok(None)
+}
+
+fn item_context<const FAMILY: usize>(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    editable(e,t,mode) && item_node::<FAMILY>(e,t,None).is_ok_and(|h| h.is_some())
+}
+
+fn edit_item<const FAMILY: usize,const EDIT: u8>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let id = kw.contains_key("node_identifier").then(|| operator_int(kw,"node_identifier",0)).transpose()?;
+    let Some(node) = item_node::<FAMILY>(e,t,id)? else { return Ok(CANCELLED) };
+    let key = ITEM_FAMILIES[FAMILY].1;
+    if EDIT == 1 {
+        operator_bool(kw,"show_dialog",false)?;
+        e.geometry_editor_item_add(node,key,operator_bool(kw,"init_from_active",true)?,
+            operator_string(kw,"socket_type","FLOAT")?,operator_string(kw,"item_name","")?)?;
+    } else {
+        let movement = if EDIT == 0 {0}
+            else if choice(kw,"direction","UP",&["UP","DOWN"])? == "UP" {-1} else {1};
+        e.geometry_editor_item_edit(node,key,movement)?;
+    }
+    Ok(FINISHED)
+}
+
+fn remove_index_item(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let Some(node) = item_node::<12>(e,t,None)? else { return Ok(CANCELLED) };
+    let index = operator_int(kw,"index",0)?;
+    let items = e.geometry_node_items(node,ITEM_FAMILIES[12].1)?;
+    let Some(item) = items.get(index as usize) else { return Ok(CANCELLED) };
+    if let Some(id) = item.get("identifier").and_then(Value::as_i64) {
+        e.geometry_item_edit(node, ITEM_FAMILIES[12].1, "remove", id, 0, "")?;
+    }
+    Ok(FINISHED)
 }
 
 fn node_region(e: &NativeEngine, t: &Targets, op: &str) -> bool {
