@@ -2180,6 +2180,7 @@ mod tests {
         assert_eq!(value.field("r.cfra").unwrap().int(""), 1);
         assert_eq!(value.int("simulation_frame_start"), 1);
         assert_eq!(value.int("simulation_frame_end"), 250);
+        assert!(engine.ptr(scene, "world").unwrap().is_none());
 
         let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
         assert_eq!(engine.value(master).unwrap().ty(), "Collection");

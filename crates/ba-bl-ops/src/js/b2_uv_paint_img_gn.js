@@ -656,7 +656,7 @@ function __bl2_create_cycles_material(D, p, img_spec, name) {
     } else {
       const bsdf_transparent = node_tree.nodes.new("ShaderNodeBsdfTransparent");
       const mix_shader = node_tree.nodes.new("ShaderNodeMixShader");
-      node_tree.links.new(mix_shader.inputs["Fac"], tex_image.outputs["Alpha"]);
+      node_tree.links.new(mix_shader.inputs[0], tex_image.outputs["Alpha"]);
       node_tree.links.new(mix_shader.inputs[1], bsdf_transparent.outputs["BSDF"]);
       node_tree.links.new(mix_shader.inputs[2], core_shader.outputs[0]);
       core_shader = mix_shader;
@@ -969,7 +969,7 @@ __bl_register("object.geometry_nodes_move_to_nodes", {
 
 /* ensure_active_color_attribute: the active colour attribute, or a new corner colour layer. */
 function __bl2_ensure_active_color_attribute(me) {
-  const active = me.attributes.active_color;
+  const active = me.color_attributes.active_color;
   if (active !== null && active !== undefined) {
     return active;
   }

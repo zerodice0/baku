@@ -1301,6 +1301,14 @@ impl NativeEngine {
     }
 
     pub fn vse_duplicate(&mut self, h: Handle) -> Result<Handle> {
+        self.vse_duplicate_inner(h, false)
+    }
+
+    pub fn vse_duplicate_for_split(&mut self, h: Handle) -> Result<Handle> {
+        self.vse_duplicate_inner(h, true)
+    }
+
+    fn vse_duplicate_inner(&mut self, h: Handle, split: bool) -> Result<Handle> {
         self.writable(h)?;
         let parent = self.vse_parent(h)?;
         let doc = self.doc.clone();
@@ -1412,6 +1420,10 @@ impl NativeEngine {
                     duplicate(e, child, key, used, remap, pending, depth + 1)?;
                 }
                 Ok(key)
+            }
+            if split {
+                e.unlink(parent.key, "seqbase", h.key)?;
+                e.push(parent.key, "seqbase", h.key)?;
             }
             let root = duplicate(
                 e,

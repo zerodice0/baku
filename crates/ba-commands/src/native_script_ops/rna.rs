@@ -2189,11 +2189,13 @@ fn default_node_name(idname: &str) -> String {
     match idname {
         "NodeGroupInput" => "Group Input".into(),
         "NodeGroupOutput" => "Group Output".into(),
+        "ShaderNodeGroup" | "CompositorNodeGroup" => "Group".into(),
         "ShaderNodeTexImage" => "Image Texture".into(),
         "ShaderNodeBsdfPrincipled" => "Principled BSDF".into(),
         "ShaderNodeBsdfRefraction" => "Refraction BSDF".into(),
         "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => "Glossy BSDF".into(),
         "ShaderNodeBsdfTranslucent" => "Translucent BSDF".into(),
+        "ShaderNodeBsdfTransparent" => "Transparent BSDF".into(),
         "ShaderNodeCameraData" => "Camera Data".into(),
         "ShaderNodeNewGeometry" => "Geometry".into(),
         "ShaderNodeMapRange" => "Map Range".into(),
@@ -2201,10 +2203,13 @@ fn default_node_name(idname: &str) -> String {
         "ShaderNodeOutputWorld" => "World Output".into(),
         "ShaderNodeBackground" => "Background".into(),
         "ShaderNodeEmission" => "Emission".into(),
+        "ShaderNodeMixShader" => "Mix Shader".into(),
         "ShaderNodeNormalMap" => "Normal Map".into(),
         "ShaderNodeBump" => "Bump".into(),
         "ShaderNodeMapping" => "Mapping".into(),
         "ShaderNodeTexCoord" => "Texture Coordinate".into(),
+        "ShaderNodeUVMap" => "UV Map".into(),
+        "ShaderNodeValToRGB" => "Color Ramp".into(),
         "ShaderNodeCombineXYZ" => "Combine XYZ".into(),
         "ShaderNodeSeparateXYZ" => "Separate XYZ".into(),
         "ShaderNodeMath" => "Math".into(),
@@ -2828,7 +2833,7 @@ pub(super) fn populate_default_node_sockets(
             engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
         }
         "ShaderNodeMixShader" => {
-            let f = engine.create_input_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            let f = engine.create_input_socket(node, "NodeSocketFloat", "Fac", "Factor")?;
             engine.set_socket_float(f, 0.5)?;
             engine.create_input_socket(node, "NodeSocketShader", "Shader", "Shader")?;
             engine.create_input_socket(node, "NodeSocketShader", "Shader_001", "Shader")?;
@@ -2904,7 +2909,7 @@ pub(super) fn populate_default_node_sockets(
             engine.set_socket_color(out, [0.5, 0.5, 0.5, 1.0])?;
         }
         "ShaderNodeValToRGB" => {
-            let f = engine.create_input_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            let f = engine.create_input_socket(node, "NodeSocketFloat", "Fac", "Factor")?;
             engine.set_socket_float(f, 0.5)?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
@@ -3565,29 +3570,6 @@ fn basename_or(path: &str, fallback: &str) -> String {
         .to_owned()
 }
 
-fn tree_interface_items(args: Vec<HostValue>) -> Host {
-    step("NodeTree", |run| {
-        let tree = run.refs.record(number(&args, 0)?)?;
-        let items = run.engine.tree_interface_sockets(tree)?;
-        Ok(HostValue::array(items.into_iter().map(
-            |(identifier, name, stype, desc, is_out)| {
-                HostValue::object([
-                    ("identifier", HostValue::from(identifier)),
-                    ("name", HostValue::from(name)),
-                    ("socket_type", HostValue::from(stype.as_str())),
-                    ("bl_socket_idname", HostValue::from(stype)),
-                    ("description", HostValue::from(desc)),
-                    (
-                        "in_out",
-                        HostValue::from(if is_out { "OUTPUT" } else { "INPUT" }),
-                    ),
-                    ("item_type", HostValue::from("SOCKET")),
-                ])
-            },
-        )))
-    })
-}
-
 fn tree_interface_new_socket(args: Vec<HostValue>) -> Host {
     step("NodeTree", |run| {
         let tree = run.refs.record(number(&args, 0)?)?;
@@ -3989,7 +3971,6 @@ pub(super) fn functions() -> HostValue {
         ("idpui", idprop_ui),
         ("assetmark", mark_asset),
         ("assetclear", clear_asset),
-        ("ntitems", tree_interface_items),
         ("spline", legacy_spline),
         ("ntsock", tree_interface_new_socket),
         ("iddata", id_data),

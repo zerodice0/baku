@@ -597,7 +597,7 @@ __bl_register("object.quick_explode", {
           const node_ramp = nodes.new({ type: "ShaderNodeValToRGB" });
           node_ramp.location = [node_x - offset_x, node_y];
           offset_x += 200.0;
-          links.new(node_ramp.outputs["Alpha"], node_mix.inputs["Fac"]);
+          links.new(node_ramp.outputs["Alpha"], node_mix.inputs[0]);
           const color_ramp = node_ramp.color_ramp;
           color_ramp.elements[0].color[3] = 0.0;
           color_ramp.elements[1].color[3] = 1.0;
@@ -613,7 +613,7 @@ __bl_register("object.quick_explode", {
           const node_sep = nodes.new({ type: "ShaderNodeSeparateXYZ" });
           node_sep.location = [node_x - offset_x, node_y];
           offset_x += 200.0;
-          links.new(node_sep.outputs["X"], node_ramp.inputs["Fac"]);
+          links.new(node_sep.outputs["X"], node_ramp.inputs[0]);
           const node_uv = nodes.new({ type: "ShaderNodeUVMap" });
           node_uv.location = [node_x - offset_x, node_y];
           node_uv.uv_map = uv.name;

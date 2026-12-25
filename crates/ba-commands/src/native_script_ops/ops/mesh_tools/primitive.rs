@@ -11,7 +11,7 @@ pub(super) fn quad_sphere(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Vec
     if t.active(e).is_some_and(|o|e.value(o).is_ok_and(|v|v.int("mode")==1 && v.int("type")==1)) {
         return super::super::mesh_edit::add_edit_primitive(e,t,shape,&placement,calc_uvs);
     }
-    add_mesh(e,"Quadsphere",shape,&placement,calc_uvs,None)?;
+    add_mesh(e,"Quadsphere",shape,&placement,calc_uvs,false,None)?;
     DONE
 }
 

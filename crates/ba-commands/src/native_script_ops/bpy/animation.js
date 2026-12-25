@@ -98,6 +98,7 @@ function __animationCollection(p, info) {
       return __wrap(__host.make(this.__h, String(name ?? ""), start, __unwrap(action)));
     });
   } else if (info.owner === "Armature" && info.of === "collections") {
+    __member(p, "is_solo_active", function () { return __host.bonecollsolo(this.__h); });
     __method(p, "new", function (name, parent) {
       if (name && typeof name === "object") { parent = name.parent; name = name.name; }
       else if (parent && parent.__h === undefined) parent = parent.parent;

@@ -85,6 +85,17 @@ fn dispatch(args: Vec<HostValue>) -> Host {
                     let parent = run.engine.vse_parent(h)?;
                     wrap_record(run, parent)
                 }
+                "split" => {
+                    let frame = integer(&args, 2)?;
+                    let hard = match text(&args, 3)?.as_str() {
+                        "HARD" => true,
+                        "SOFT" => false,
+                        _ => return Err(ShimError::value("strip split method must be SOFT or HARD")),
+                    };
+                    let right = run.engine.transaction(|e| super::super::ops::vse::split_strip(e, h, frame, hard))?;
+                    run.touched |= right.is_some();
+                    right.map(|s| wrap_record(run, s)).unwrap_or(HostValue::Null)
+                }
                 "copy" => {
                     run.touched = true;
                     let copy = run.engine.vse_duplicate(h)?;

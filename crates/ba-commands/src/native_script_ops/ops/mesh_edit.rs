@@ -1107,13 +1107,18 @@ pub(super) fn add_edit_primitive(
     if world.determinant().abs() < 1e-30 {
         return Err(ShimError::value("edit object matrix is singular"));
     }
-    let rot = json_vec(placement.rotation.as_ref(), DVec3::ZERO)?;
-    let matrix = world.inverse()
-        * DMat4::from_scale_rotation_translation(
-            json_vec(placement.scale.as_ref(), DVec3::ONE)?,
+    let scale = json_vec(placement.scale.as_ref(), DVec3::ONE)?;
+    let placed = if let Some(cursor) = &placement.matrix {
+        DMat4::from_cols_array(cursor) * DMat4::from_scale(scale)
+    } else {
+        let rot = json_vec(placement.rotation.as_ref(), DVec3::ZERO)?;
+        DMat4::from_scale_rotation_translation(
+            scale,
             DQuat::from_euler(EulerRot::ZYX, rot.z, rot.y, rot.x),
             json_vec(placement.location.as_ref(), DVec3::ZERO)?,
-        );
+        )
+    };
+    let matrix = world.inverse() * placed;
     let mut mesh = e.bmesh_read(target)?;
     let starts = [mesh.positions.len(), mesh.edges.len(), mesh.faces.len()];
     let mut uv = shape.uvs.into_iter();

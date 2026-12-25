@@ -2220,9 +2220,9 @@ fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
                 }
             }
             Encoding::SrgbRgba8 => {
-                item[0] = unit_to_byte(linear_to_srgb(chunk[0]));
-                item[1] = unit_to_byte(linear_to_srgb(chunk[1]));
-                item[2] = unit_to_byte(linear_to_srgb(chunk[2]));
+                item[0] = linear_to_srgb_byte(chunk[0]);
+                item[1] = linear_to_srgb_byte(chunk[1]);
+                item[2] = linear_to_srgb_byte(chunk[2]);
                 item[3] = unit_to_byte(chunk[3]);
             }
             Encoding::LinearRgba8 => {
@@ -3152,6 +3152,20 @@ fn linear_to_srgb(value: f32) -> f32 {
     }
 }
 
+// Blender's byte color setters use the vector approximation of the transfer
+// function. The exact powf curve rounds differently near some byte boundaries.
+fn linear_to_srgb_byte(value: f32) -> u8 {
+    if value < 0.003_130_8 {
+        return unit_to_byte(12.92 * value);
+    }
+    let value = value.min(1.0);
+    let estimate = (value * f32::from_bits(0x5eb504f3)).to_bits() as f32 * (2.0 / 3.0);
+    let estimate = f32::from_bits(estimate as u32);
+    let base = (value * estimate + value * value / estimate.sqrt())
+        * (0.999852 / (3.0 * 0.62996054));
+    unit_to_byte(1.055 * base.sqrt().sqrt() - 0.055)
+}
+
 fn encode_attribute(
     ty: MeshAttributeType,
     values: MeshAttributeValues<'_>,
@@ -3203,9 +3217,9 @@ fn encode_attribute(
                 .iter()
                 .flat_map(|rgba| {
                     [
-                        unit_to_byte(linear_to_srgb(rgba[0])),
-                        unit_to_byte(linear_to_srgb(rgba[1])),
-                        unit_to_byte(linear_to_srgb(rgba[2])),
+                        linear_to_srgb_byte(rgba[0]),
+                        linear_to_srgb_byte(rgba[1]),
+                        linear_to_srgb_byte(rgba[2]),
                         unit_to_byte(rgba[3]),
                     ]
                 })

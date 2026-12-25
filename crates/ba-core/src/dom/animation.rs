@@ -719,12 +719,15 @@ fn update_fcurve(e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec) 
     Ok(())
 }
 
-fn insert_key(keys: &mut Vec<KeyData>, frame: f32, value: f32) {
-    if let Some(existing) = keys.iter_mut().find(|key| key.frame == frame) {
-        existing.value = value;
+fn insert_key(keys: &mut Vec<KeyData>, key: KeyData) {
+    if let Some(existing) = keys.iter_mut().find(|k| k.frame == key.frame) {
+        existing.value = key.value;
+        if key.interpolation == 0 {
+            existing.interpolation = 0;
+        }
         return;
     }
-    keys.push(KeyData::new(frame, value));
+    keys.push(key);
     keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
 }
 
@@ -737,8 +740,7 @@ fn upsert_curve(
     container: &mut Container,
     path: &str,
     array_index: i32,
-    frame: f32,
-    value: f32,
+    key: KeyData,
 ) -> Result<()> {
     if let Some(index) = container
         .curves
@@ -746,7 +748,7 @@ fn upsert_curve(
         .position(|curve| curve.path == path && curve_matches(curve.array_index, array_index))
     {
         let curve = &mut container.curves[index];
-        insert_key(&mut curve.keys, frame, value);
+        insert_key(&mut curve.keys, key);
         update_fcurve(e, container.namespace_owner, curve)?;
         let flags = render_curve_flags(path);
         if flags != 0 {
@@ -755,7 +757,7 @@ fn upsert_curve(
             e.int(key, "flag", old | flags)?;
         }
     } else {
-        let keys = vec![KeyData::new(frame, value)];
+        let keys = vec![key];
         let curve = create_fcurve(e, container.namespace_owner, path, array_index, &keys)?;
         if !container.layered {
             e.push(container.owner_key, "curves", curve.key)?;
@@ -995,6 +997,61 @@ fn delete_keys(
         }
     }
     Ok(removed)
+}
+
+fn group_new_pose_curves(
+    e: &mut Edit<'_>,
+    container: &mut Container,
+    first_new: usize,
+    name: &str,
+) -> Result<()> {
+    let count = container.curves.len() - first_new;
+    if count == 0 || !container.layered {
+        return Ok(());
+    }
+    let bag = container.owner_key;
+    let mut groups = bag.value(e.file).map_or_else(
+        |_| Vec::new(),
+        |value| value_addr_array(e.file, value, "group_array", "group_array_num"),
+    );
+    let mut at = 0;
+    let mut matched = None;
+    for (index, &old) in groups.iter().enumerate() {
+        let key = Key::data(bag.owner, old);
+        let group = e.value(key)?;
+        let len = group.int("fcurve_range_length");
+        at += len;
+        if group.string("name") == name {
+            matched = Some(index);
+            e.int(key, "fcurve_range_length", len + count as i64)?;
+            break;
+        }
+    }
+    let group = if let Some(index) = matched {
+        for &old in &groups[index + 1..] {
+            let key = Key::data(bag.owner, old);
+            let start = read_edit_int(e, key, "fcurve_range_start")?;
+            e.int(key, "fcurve_range_start", start + count as i64)?;
+        }
+        Key::data(bag.owner, groups[index])
+    } else {
+        let key = e.add(bag.owner, "bActionGroup", 1)?;
+        e.string(key, "name", name)?;
+        e.ptr(key, "channel_bag", bag.old)?;
+        e.int(key, "flag", 1)?;
+        e.int(key, "fcurve_range_start", at)?;
+        e.int(key, "fcurve_range_length", count as i64)?;
+        groups.push(key.old);
+        write_ptr_array(e, bag.owner, bag, "group_array", "group_array_num", &groups)?;
+        key
+    };
+    let at = usize::try_from(at).ok().filter(|&at| at <= first_new)
+        .ok_or_else(|| ShimError::invalid("invalid channel group range"))?;
+    for curve in &container.curves[first_new..] {
+        e.ptr(Key::data(bag.owner, curve.addr), "grp", group.old)?;
+    }
+    container.curves[at..].rotate_right(count);
+    Ok(())
 }
 
 fn finalize_container(e: &mut Edit<'_>, container: &Container) -> Result<()> {
@@ -1782,10 +1839,21 @@ impl NativeEngine {
         }
         let targets = self.read_property_components(h, path, index)?;
         let owner = self.animation_owner(h, path)?;
+        let value = self.value(h)?;
+        let group = (value.ty() == "bPoseChannel").then(|| value.string("name").to_owned());
+        let discrete = self.get_json(h, path).is_ok_and(|value| value.is_boolean());
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
+            let first_new = container.curves.len();
             for (array_index, value) in targets {
-                upsert_curve(e, &mut container, &owner.action_path, array_index, frame, value)?;
+                let mut key = KeyData::new(frame, value);
+                if discrete {
+                    key.interpolation = 0;
+                }
+                upsert_curve(e, &mut container, &owner.action_path, array_index, key)?;
+            }
+            if let Some(name) = group {
+                group_new_pose_curves(e, &mut container, first_new, &name)?;
             }
             finalize_container(e, &container)?;
             Ok(())
@@ -2051,7 +2119,7 @@ impl NativeEngine {
             let mut container = prepared_container(e, &first_owner)?;
             for (action_path, values) in &prepared {
                 for (array_index, &val) in values.iter().enumerate() {
-                    upsert_curve(e, &mut container, action_path, array_index as i32, frame_f, val)?;
+                    upsert_curve(e, &mut container, action_path, array_index as i32, KeyData::new(frame_f, val))?;
                 }
             }
             finalize_container(e, &container)?;
