@@ -113,6 +113,7 @@ pub(super) struct CollectionData {
     pub children: Vec<(u64, u64)>,
     pub objects: BTreeMap<usize, u64>,
     next_object: usize,
+    duplicate_links: usize,
     by_object: HashMap<u64, (usize, Vec<u64>)>,
     link_pos: HashMap<u64, usize>,
 }
@@ -132,6 +133,7 @@ impl CollectionData {
             self.objects.insert(index, object);
             (index, Vec::new())
         });
+        self.duplicate_links += usize::from(!links.is_empty());
         links.push(link);
     }
     fn remove_link(&mut self, link: u64, object: u64) {
@@ -142,7 +144,9 @@ impl CollectionData {
             }
         }
         if let Some((index, links)) = self.by_object.get_mut(&object) {
+            let before = links.len();
             links.retain(|old| *old != link);
+            self.duplicate_links -= before.saturating_sub(1) - links.len().saturating_sub(1);
             if links.is_empty() {
                 self.objects.remove(index);
                 self.by_object.remove(&object);
@@ -2377,30 +2381,128 @@ impl NativeEngine {
             .map(|b| self.handle(Key::id(b.ptr("object"))))
             .collect()
     }
-    pub fn select(&mut self, selected: &[Handle], active: Option<Handle>) -> Result<()> {
+    pub fn object_selected(&self, object: Handle) -> Result<bool> {
+        self.value(object)?;
+        let layer = self.view_layer()?;
+        let record = self.value(layer)?;
+        let view = view_data(Some(&self.doc.cache), layer.key, record);
+        Ok(view.bases_for(object.old()).iter().any(|&base| {
+            record.local_get(base).is_some_and(|base| base.int("flag") & 1 != 0)
+        }))
+    }
+
+    pub fn set_object_selected(&mut self, object: Handle, selected: bool) -> Result<()> {
+        self.materialize_pending_link()?;
+        self.value(object)?;
+        if selected && self.kind(object)? != Kind::Object {
+            return Err(ShimError::value("expected an object"));
+        }
         let layer = self.view_layer()?;
         self.writable(layer)?;
-        let mut wanted = HashSet::new();
+        let record = self.value(layer)?;
+        let view = view_data(Some(&self.doc.cache), layer.key, record);
+        let bases = view.bases_for(object.old());
+        if bases.is_empty() && selected {
+            return Err(ShimError::missing("object outside view layer"));
+        }
+        self.edit_view_state(|e| {
+            for (i, &base) in bases.iter().enumerate() {
+                let key = Key::data(layer.owner(), base);
+                let flag = e.value(key)?.int("flag");
+                let next = flag & !1 | i64::from(selected && i == 0);
+                if next != flag {
+                    e.int(key, "flag", next)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Apply selection bits and the active Base pointer without invalidating
+    /// evaluation. These fields don't contribute to the lowered scene.
+    fn edit_view_state(&mut self, stage: impl Fn(&mut Edit<'_>) -> Result<()>) -> Result<()> {
+        if self.has_live_observers() {
+            // Keep the authored change notification used by live subscribers.
+            return self.edit(stage);
+        }
+        fn stage_delta(
+            sidecar: &crate::blend_bridge::BlendSidecar,
+            next_addr: u64,
+            stage: &impl Fn(&mut Edit<'_>) -> Result<()>,
+        ) -> Result<ba_blend::BlockDelta> {
+            let mut edit = Edit::with_next(sidecar.blend(), None, next_addr);
+            stage(&mut edit)?;
+            Ok(edit.finish_meta()?.delta)
+        }
+
+        let delta = stage_delta(&self.doc.file, self.doc.next_addr, &stage)?;
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let update = |doc: &Document, delta| -> Result<_> {
+            let authored = Arc::new(doc.file.with_view_delta(delta)?);
+            let sampled = doc.evaluated.as_ref().map(|file| -> Result<_> {
+                let delta = stage_delta(file, doc.next_addr, &stage)?;
+                Ok(Arc::new(file.with_view_delta(delta)?))
+            }).transpose()?;
+            Ok((authored, sampled))
+        };
+        let (authored, sampled) = update(&self.doc, delta)?;
+        let fresh = generation();
+        let authored_rev = next_authored_rev();
+        if let Some(flushed) = self.doc.lazy.flushed.get() {
+            let mut flushed = (**flushed).clone();
+            let delta = stage_delta(&flushed.file, flushed.next_addr, &stage)?;
+            (flushed.file, flushed.evaluated) = update(&flushed, delta)?;
+            flushed.original = None;
+            flushed.doc_generation = fresh;
+            flushed.authored_rev = authored_rev;
+            let lazy = LazyDoc::default();
+            lazy.published.store(self.doc.lazy.published.load(Ordering::Relaxed), Ordering::Relaxed);
+            let _ = lazy.flushed.set(Arc::new(flushed));
+            self.doc.lazy = Arc::new(lazy);
+        }
+        (self.doc.file, self.doc.evaluated) = (authored, sampled);
+        self.doc.original = None;
+        self.doc.doc_generation = fresh;
+        self.doc.authored_rev = authored_rev;
+        if self.in_transaction {
+            self.transaction_edits = self.transaction_edits.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn select(&mut self, selected: &[Handle], active: Option<Handle>) -> Result<()> {
+        self.materialize_pending_link()?;
+        let layer = self.view_layer()?;
+        self.writable(layer)?;
         for &h in selected.iter().chain(active.iter()) {
             if self.kind(h)? != Kind::Object {
                 return Err(ShimError::value("expected an object"));
             }
         }
-        wanted.extend(selected.iter().map(|h| h.old()));
-        self.edit(|e| {
+        self.edit_view_state(|e| {
+            let mut wanted: HashSet<_> = selected.iter().map(|h| h.old()).collect();
             let mut current = 0;
-            for base in e.value(layer.key)?.list("object_bases") {
+            let view = e.value(layer.key)?;
+            for base in view.list("object_bases") {
                 let object = base.ptr("object");
                 if active.is_some_and(|h| h.old() == object) {
                     current = base.old();
                 }
-                let flag = base.int("flag") & !1 | i64::from(wanted.remove(&object));
-                e.int(Key::data(layer.key.owner, base.old()), "flag", flag)?;
+                let flag = base.int("flag");
+                let next = flag & !1 | i64::from(wanted.remove(&object));
+                if flag != next {
+                    e.int(Key::data(layer.owner(), base.old()), "flag", next)?;
+                }
             }
             if !wanted.is_empty() || (active.is_some() && current == 0) {
                 return Err(ShimError::missing("object outside view layer"));
             }
-            e.ptr(layer.key, "basact", current)
+            if view.ptr("basact") != current {
+                e.ptr(layer.key, "basact", current)?;
+            }
+            Ok(())
         })
     }
 

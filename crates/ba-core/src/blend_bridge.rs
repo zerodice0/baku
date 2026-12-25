@@ -224,6 +224,17 @@ impl BlendSidecar {
         }
         Ok(())
     }
+    /// Apply UI state without discarding the evaluated scene or its polygon data.
+    pub(crate) fn with_view_delta(&self, delta: ba_blend::BlockDelta) -> ba_blend::Result<Self> {
+        Ok(Self {
+            blend: Arc::new(self.blend.with_delta(delta)?),
+            namespace: self.namespace,
+            document_id: self.document_id,
+            original: Arc::clone(&self.original),
+            warnings: self.warnings.clone(),
+            polygons: Arc::clone(&self.polygons),
+        })
+    }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
     pub fn with_original(&self, original: Arc<Snapshot>, warnings: Vec<String>) -> Self {
         Self {

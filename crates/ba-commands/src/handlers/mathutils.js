@@ -151,7 +151,7 @@ class __Matrix {
   }
   static of(m, n) { const o = Object.create(__Matrix.prototype); o.m = m; o.n = n; return o; }
   /* A Matrix property's value (bpy's owned Matrix): read() is its column-major floats, write(a) stores them. */
-  static __owned(read, write) { const o = Object.create(__Matrix.prototype); o.n = Math.round(Math.sqrt(read().length)); return __own(o, "m", read, write); }
+  static __owned(read, write, size) { const o = Object.create(__Matrix.prototype); o.n = size ?? Math.round(Math.sqrt(read().length)); return __own(o, "m", read, write); }
   static identity(n) { n = n === undefined ? 4 : n | 0; const m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1; return __Matrix.of(m, n); }
   static Identity(n) { return __Matrix.identity(n); }
   get length() { return this.n; }
