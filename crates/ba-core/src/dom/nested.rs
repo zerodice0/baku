@@ -12,6 +12,7 @@ pub(super) mod geometry;
 mod modifiers;
 pub(super) mod physics_modifiers;
 pub(super) mod particles;
+mod clip_editor;
 mod particle_cache;
 mod curves_particles;
 mod render;

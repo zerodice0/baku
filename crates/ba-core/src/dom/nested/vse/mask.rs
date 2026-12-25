@@ -34,7 +34,7 @@ impl NativeEngine {
             let s = e.value(spline.key)?;
             let p = Key::data(spline.owner(), s.ptr("points"));
             e.floats(p, "bezt.vec", &[xy[0], xy[1], 0., xy[0], xy[1], 0., xy[0], xy[1], 0.])?;
-            e.floats(p, "bezt.weight", &[1.])?;
+            e.floats(p, "bezt.weight", &[0.])?;
             for name in ["bezt.f1", "bezt.f2", "bezt.f3"] { e.int(p, name, 1)?; }
             e.ptr(layer.key, "act_spline", spline.old())?;
             e.ptr(layer.key, "act_point", p.old)

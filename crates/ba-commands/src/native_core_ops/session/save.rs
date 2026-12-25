@@ -120,7 +120,7 @@ pub(super) fn handle_save(
 /// session.
 fn write_scene(engine: &NativeEngine, dest: &Path, compress: bool) -> Result<u64, ShimError> {
     let authored = engine.document();
-    let plan = unused::write_plan(authored);
+    let plan = unused::write_plan(authored, |id| engine.apidata_session_users(id));
     let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
     write_file(dest, |out| {
         if !linked && !compress {

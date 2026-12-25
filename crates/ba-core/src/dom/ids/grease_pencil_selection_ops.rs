@@ -54,6 +54,44 @@ impl StrokeMap {
 }
 
 impl NativeEngine {
+    pub fn gp_random_selection(
+        &mut self,
+        data: Handle,
+        drawing: Handle,
+        stroke: bool,
+        segment: bool,
+        mut choose: impl FnMut() -> bool,
+    ) -> Result<()> {
+        let d = expected(self, drawing, gp::DRAWING)?;
+        self.writable(drawing)?;
+        let offsets = self.gp_offsets(drawing)?;
+        let materials = self.gp_operation_material_flags(data)?;
+        let material_index = gp::attr(d, gp::GEOMETRY, "material_index");
+        let sel = selection(d);
+        let mut flags = Vec::with_capacity(if stroke { offsets.len().saturating_sub(1) } else { *offsets.last().unwrap_or(&0) });
+        for (curve, span) in offsets.windows(2).enumerate() {
+            let start = span[0];
+            let end = span[1];
+            let editable = material_flags(&materials, material_index, curve) & 6 == 0;
+            if stroke {
+                flags.push(u8::from(if editable { choose() } else {
+                    (start..end).any(|point| gp_point_selection(sel, curve, point))
+                }));
+                continue;
+            }
+            for point in start..end {
+                flags.push(u8::from(if editable { choose() } else { gp_point_selection(sel, curve, point) }));
+            }
+            if editable && segment && end - start >= 2 {
+                let last = flags.len() - 1;
+                let selected = flags[last - 1] | flags[last];
+                flags[last - 1] = selected;
+                flags[last] = selected;
+            }
+        }
+        self.edit(|e| save_selection(e, drawing.key, if stroke { 4 } else { 0 }, &flags))
+    }
+
     pub fn gp_selected_in_editable(&self, data: Handle, drawing: Handle) -> Result<bool> {
         let d = self.value(drawing)?;
         let offsets = self.gp_offsets(drawing)?;

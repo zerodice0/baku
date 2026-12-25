@@ -221,7 +221,8 @@ pub(super) fn generated(v: Value<'_>) -> Result<ImagePixels> {
     let mut pixels = ImagePixels::new(w, h, rgba)?;
     let depth = v.int("gen_depth");
     if depth > 0 {
-        pixels.depth = depth as u32;
+        // SDNA stores channel planes at eight bits per channel; float buffers use 32.
+        pixels.depth = if float && depth <= 32 { depth as u32 * 4 } else { depth as u32 };
     }
     Ok(pixels)
 }

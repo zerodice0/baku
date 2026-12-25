@@ -776,12 +776,7 @@ impl NativeEngine {
         let key = image.key;
         apidata::generated_len(width, height)?;
         let gen_flag = i64::from(float_buffer);
-        let gen_depth = match (float_buffer, alpha) {
-            (true, true) => 128,
-            (true, false) => 96,
-            (false, true) => 32,
-            (false, false) => 24,
-        };
+        let gen_depth = if alpha { 32 } else { 24 };
         self.edit(move |e| {
             if has_field(e.file, "Image", "gen_x") {
                 e.int(key, "gen_x", i64::from(width))?;

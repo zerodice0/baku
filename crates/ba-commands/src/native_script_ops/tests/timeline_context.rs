@@ -57,6 +57,57 @@ return frames;
 }
 
 #[test]
+fn background_grease_pencil_random_selection_is_reproducible_per_drawing() {
+    let result = Bench::new().result(r#"
+const data=D.grease_pencils.new('Drawing');
+const ob=D.objects.new('Pencil',data); C.scene.collection.objects.link(ob);
+C.view_layer.objects.active=ob; ob.select_set(true);
+const drawings=['Front','Back','Locked'].map(name => {
+    const layer=data.layers.new(name,{set_active:true});
+    const drawing=layer.frames.new(1).drawing; drawing.add_strokes([5,3]);
+    for (const stroke of drawing.strokes) for (const p of stroke.points) p.select=false;
+    if (name==='Locked') layer.lock=true;
+    return drawing;
+});
+bpy.ops.object.mode_set({mode:'EDIT'},{object:ob});
+const sample=()=>drawings.map(d=>Array.from(d.strokes,s=>Array.from(s.points,p=>Number(p.select))));
+bpy.ops.grease_pencil.select_random({seed:0});
+const points=sample();
+C.scene.tool_settings.gpencil_selectmode_edit='STROKE';
+bpy.ops.grease_pencil.select_random({seed:1,action:'DESELECT'});
+return [points,sample()];
+"#);
+    assert_eq!(result, json!([
+        [[[1,0,1,0,0],[0,0,1]],[[0,1,1,1,0],[1,1,0]],[[0,0,0,0,0],[0,0,0]]],
+        [[[1,1,1,1,1],[1,1,1]],[[0,0,0,0,0],[1,1,1]],[[0,0,0,0,0],[0,0,0]]]
+    ]));
+}
+
+#[test]
+fn background_paint_creates_the_uv_map_and_links_the_active_image() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+bpy.ops.mesh.primitive_plane_add({});
+bpy.ops.object.mode_set({mode:'TEXTURE_PAINT'});
+const uv=bpy.ops.paint.add_simple_uvs();
+const slot=bpy.ops.paint.add_texture_paint_slot({name:'Pigment',width:8,height:16});
+return [uv,slot,C.object.name];
+"#);
+    assert_eq!(result, json!([["FINISHED"],["FINISHED"],"Plane"]));
+    let object = b.engine.find(Kind::Object, "Plane").unwrap();
+    let mesh = b.engine.mesh_read(object).unwrap();
+    assert_eq!(mesh.uvs[0].map(|p| (p * 10_000.).round() as i32), [1,9999]);
+    let material = b.engine.material_slots(object).unwrap()[0].unwrap();
+    let tree = b.engine.node_tree(material).unwrap().unwrap();
+    let texture = b.engine.node_tree_active_get(tree).unwrap().unwrap();
+    let image = b.engine.ptr(texture, "image").unwrap().unwrap();
+    assert_eq!(b.engine.value(image).unwrap().id_name(), "Pigment");
+    assert!(b.engine.links(tree).unwrap().into_iter().any(|link| {
+        b.engine.value(link).unwrap().ptr("fromnode") == texture.old()
+    }));
+}
+
+#[test]
 fn background_grease_pencil_dissolves_selected_points_on_the_current_drawing() {
     let result = Bench::new().result(r#"
 const data=D.grease_pencils.new('Drawing');
