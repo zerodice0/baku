@@ -1647,6 +1647,8 @@ fn native_render_products(
         return Err(err);
     }
     let (display_view, wb_active) = scene_display_view(eng);
+    let grey = rna_str(eng, "scene.render.image_settings.color_mode").as_deref() == Some("BW");
+    let dither = if grey { rna_f64(eng, "scene.render.dither_intensity").unwrap_or(0.) as f32 } else { 0. };
     let outcome = (|| {
     let config = if effective == "BLENDER_WORKBENCH" {
         None
@@ -1666,6 +1668,7 @@ fn native_render_products(
             render_console::note_cycles_denoiser_fallback();
         }
         let need_linear = export
+            || grey
             || bloom::is_active()
             || wb_active
             || passes::has_compositor(eng)
@@ -1718,7 +1721,10 @@ fn native_render_products(
     let out = &mut products.image;
     if bloom::is_active() {
         bloom::process(out, &display_view);
-    } else if (out.rgba.is_empty() || wb_active) && out.linear.len() == out.pixel_count() {
+    }
+    if grey {
+        display_grey(out, &display_view, dither);
+    } else if !bloom::is_active() && (out.rgba.is_empty() || wb_active) && out.linear.len() == out.pixel_count() {
         display_linear(out, &display_view);
     }
     if let Some(rect) = crop_rect {
@@ -1735,6 +1741,39 @@ fn display_linear(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView) 
     out.rgba.extend(flat.into_iter().map(|v| if v.is_nan() { 0 } else {
         (v.clamp(0.0, 1.0) * 255.0).round() as u8
     }));
+}
+
+fn display_grey(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView, dither: f32) {
+    let luma = |r: u8, g: u8, b: u8| {
+        (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round() as u8
+    };
+    if out.linear.len() != out.pixel_count() {
+        for [r, g, b, a] in out.rgba.as_chunks_mut::<4>().0 {
+            let grey = luma(*r, *g, *b);
+            (*r, *g, *b, *a) = (grey, grey, grey, 255);
+        }
+        return;
+    }
+    out.rgba.clear();
+    out.rgba.reserve(out.linear.len() * 4);
+    for (index, &[r, g, b, _]) in out.linear.iter().enumerate() {
+        // RGB has already been multiplied by alpha: this is the light over black,
+        // so do not unpremultiply before the display transform.
+        let [r, g, b] = view.apply([r, g, b]);
+        let noise = if dither > 0. {
+            // Same triangular noise as the worker's display transform.
+            let x = index as u32 % out.width;
+            let y = out.height - 1 - (index / out.width as usize) as u32;
+            let hash = |n: u32| n.wrapping_mul(1_103_515_245);
+            let n = hash(hash((x >> 1) ^ y) ^ (hash((y >> 1) ^ x) >> 3));
+            let v = n as f32 * (1. / u32::MAX as f32) * 2. - 1.;
+            (1. - (1. - v.abs()).sqrt()).copysign(v) * 0.0033 * dither
+        } else {
+            0.
+        };
+        let grey = ((0.2126 * r + 0.7152 * g + 0.0722 * b + noise).clamp(0., 1.) * 255.).round() as u8;
+        out.rgba.extend_from_slice(&[grey, grey, grey, 255]);
+    }
 }
 
 fn crop_render_output(
@@ -1934,16 +1973,21 @@ fn encode_render_output(
             }
         }
         "JPEG" => {
-            let mut rgb = Vec::with_capacity(count * 3);
-            for px in out.rgba.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&px[..3]);
-            }
+            let (pixels, layout) = if channels == ba_imaging::PngChannels::Grey {
+                (out.rgba.iter().step_by(4).copied().collect(), image::ExtendedColorType::L8)
+            } else {
+                let mut rgb = Vec::with_capacity(count * 3);
+                for px in out.rgba.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                (rgb, image::ExtendedColorType::Rgb8)
+            };
             let mut buf = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(
                 &mut buf,
                 settings.jpeg_quality.clamp(1, 100),
             )
-            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .encode(&pixels, w, h, layout)
             .map_err(|e| io_err(format!("JPEG encode: {e}"), ""))?;
             Ok(buf)
         }
@@ -2361,7 +2405,9 @@ fn render_sequence_run_with(
             if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
                 render_console::note_cycles_denoiser_fallback();
             }
-            let need_linear = format.is_exr() || color_depth == "16";
+            let grey = color_mode == "BW";
+            let need_linear = format.is_exr() || color_depth == "16" || grey;
+            let dither = if grey { rna_f64(eng, "scene.render.dither_intensity").unwrap_or(0.) as f32 } else { 0. };
             let config = LiveConfig::new(worker, w, h, vec![spp])
                 .with_device(backend.clone())
                 .with_denoise(denoise)
@@ -2385,7 +2431,7 @@ fn render_sequence_run_with(
                 let token = eng.cancel_token();
                 super::jobs::install_render_cancel(move || token.cancel());
                 let cancel_check = super::jobs::cancel_check();
-                let out = eng
+                let mut out = eng
                     .render_cycles_snapshot_overlapping(
                         std::sync::Arc::clone(&cur_snap),
                         config.clone(),
@@ -2405,6 +2451,9 @@ fn render_sequence_run_with(
                     .map_err(render_err)?;
                 if backend != "CPU" {
                     KERNELS_READY.store(true, Ordering::Release);
+                }
+                if grey {
+                    display_grey(&mut out, &display_view, dither);
                 }
                 let encoded = encode_render_output(
                     &out,

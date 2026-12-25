@@ -403,6 +403,7 @@ fn polygons(
     object: Handle,
     em: &EvaluatedMesh,
     apply_modifiers: bool,
+    preserve_skin: bool,
 ) -> Option<Mesh> {
     let geometry = engine.mesh_geometry(object).ok()?;
     if geometry.face_offsets.len() < 2 {
@@ -410,7 +411,11 @@ fn polygons(
     }
     // A modifier may change faces without moving a vertex: with any on the
     // object, applied geometry is the evaluated triangles.
-    let modified = engine.modifiers(object).is_ok_and(|m| !m.is_empty());
+    let modified = engine.modifiers(object).is_ok_and(|modifiers| {
+        modifiers.iter().any(|&modifier| {
+            !preserve_skin || !engine.modifier_kind(modifier).is_ok_and(|kind| kind == "ARMATURE")
+        })
+    });
     let same_points = geometry.positions == em.positions;
     if apply_modifiers && (modified || !same_points) {
         return None;
@@ -451,7 +456,7 @@ fn polygons(
     }
     // What a modifier did to normals or UVs is not the base mesh's.
     let evaluated = !modified && same_points && fans(&mesh, em);
-    if apply_modifiers && !evaluated {
+    if apply_modifiers && !evaluated && !preserve_skin {
         return None;
     }
     // UVs the evaluation made, where the base mesh has none.
@@ -532,9 +537,10 @@ pub(super) fn collect_deformed(
             em.uvs = bind.uv.into_vec();
             em.tri_material = bind.tri_material.into_vec();
         }
-        let authored = deformation.is_none().then(|| {
-            object.and_then(|object| polygons(engine, object, &em, selection.apply_modifiers))
-        }).flatten();
+        let preserve_skin = deformation.as_ref().is_some_and(|d| d.rig.is_some());
+        let authored = object.and_then(|object| {
+            polygons(engine, object, &em, selection.apply_modifiers, preserve_skin)
+        });
         // Unapplied, a mesh object is its base mesh: exported even when its
         // modifiers leave nothing, and absent when the base has no faces.
         let base = deformation.is_none() && !selection.apply_modifiers
@@ -2004,6 +2010,8 @@ pub fn build(
             if let Some(rig) = source.skin.and_then(|skin| rigs.get(skin)) {
                 engine.set_ptr(object, "parent", Some(rig.object))?;
                 bind_skin(engine, object, &skin_weights, rig.object, &rig.names)?;
+            } else if let Some(&parent) = model.fbx_parents.get(&Target::Mesh(index)) {
+                engine.set_ptr(object, "parent", Some(parent_objects[parent]))?;
             }
             if let Some(extras) = model.gltf.node_extras.get(&Target::Mesh(index)) {
                 for (key, value) in extras { engine.idprop_set(object, key, value.clone())?; }
@@ -2077,6 +2085,9 @@ pub fn build(
                 engine.set_ptr(object, "parent", Some(mesh_objects[parent]))?;
                 engine.set_vec(object, "rotation_euler", &[std::f32::consts::FRAC_PI_2, 0., 0.])?;
             } else if !usd {
+                if let Some(&parent) = model.fbx_parents.get(&Target::Camera(index)) {
+                    engine.set_ptr(object, "parent", Some(parent_objects[parent]))?;
+                }
                 place(engine, object, &camera.transform, &mut built.warnings)?;
             }
             objects.push(object);
@@ -2136,6 +2147,9 @@ pub fn build(
                 engine.set_ptr(object, "parent", Some(mesh_objects[parent]))?;
                 engine.set_vec(object, "rotation_euler", &[std::f32::consts::FRAC_PI_2, 0., 0.])?;
             } else if !usd {
+                if let Some(&parent) = model.fbx_parents.get(&Target::Light(index)) {
+                    engine.set_ptr(object, "parent", Some(parent_objects[parent]))?;
+                }
                 place(engine, object, &light.transform, &mut built.warnings)?;
             }
             objects.push(object);

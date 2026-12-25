@@ -423,6 +423,11 @@ Like asset.export this may be submitted as a background job: background: true re
                         "type": "boolean",
                         "description": "Include animation. Defaults to on for GLB, glTF and FBX when the document contains actions. Frame bounds also enable animation; STL does not support it."
                     },
+                    "add_leaf_bones": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "FBX only: append terminal bones to preserve the lengths of chain-end bones."
+                    },
                     "export_animation_mode": {
                         "type": "string",
                         "enum": ["ACTIONS", "NLA_TRACKS", "ACTIVE_ACTIONS", "SCENE"],

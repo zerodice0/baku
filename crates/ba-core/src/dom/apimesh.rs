@@ -164,30 +164,32 @@ pub fn texture_space(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
 }
 
 struct MeshTangents<'a> {
-    mesh: &'a Mesh,
+    positions: &'a [[f32; 3]],
+    face_offsets: &'a [u32],
+    corners: &'a [u32],
     uv: &'a [[f32; 2]],
-    normals: Vec<[f32; 3]>,
+    normals: &'a [[f32; 3]],
     values: Vec<[f32; 4]>,
 }
 impl Geometry for MeshTangents<'_> {
     fn num_faces(&self) -> usize {
-        self.mesh.face_count()
+        self.face_offsets.len().saturating_sub(1)
     }
     fn num_vertices_of_face(&self, f: usize) -> usize {
-        (self.mesh.face_offsets[f + 1] - self.mesh.face_offsets[f]) as usize
+        (self.face_offsets[f + 1] - self.face_offsets[f]) as usize
     }
     fn position(&self, f: usize, v: usize) -> [f32; 3] {
-        self.mesh.positions[self.mesh.corner_verts[self.mesh.face_offsets[f] as usize + v] as usize]
+        self.positions[self.corners[self.face_offsets[f] as usize + v] as usize]
     }
     fn normal(&self, f: usize, v: usize) -> [f32; 3] {
-        self.normals[self.mesh.face_offsets[f] as usize + v]
+        self.normals[self.face_offsets[f] as usize + v]
     }
     fn tex_coord(&self, f: usize, v: usize) -> [f32; 2] {
-        self.uv[self.mesh.face_offsets[f] as usize + v]
+        self.uv[self.face_offsets[f] as usize + v]
     }
     fn set_tangent(&mut self, t: Option<TangentSpace>, f: usize, v: usize) {
         if let Some(t) = t {
-            self.values[self.mesh.face_offsets[f] as usize + v] = t.tangent_encoded();
+            self.values[self.face_offsets[f] as usize + v] = t.tangent_encoded();
         }
     }
 }
@@ -198,16 +200,31 @@ pub fn tangents(mesh: &Mesh, uv: &str) -> Result<Vec<[f32; 4]>> {
             "Tangent space computation needs a UV Map, {uv:?} not found, aborting"
         ))
     })?;
-    if faces(mesh).any(|face| face.len() > 4) {
+    corner_tangents(
+        &mesh.positions,
+        bytemuck::cast_slice(&mesh.face_offsets),
+        bytemuck::cast_slice(&mesh.corner_verts),
+        &api_mesh_normals(mesh, "CORNER")?,
+        &uv.values,
+    )
+}
+
+/// MikkTSpace tangents for a validated polygon mesh with one normal and UV per corner.
+pub fn corner_tangents(
+    positions: &[[f32; 3]],
+    face_offsets: &[u32],
+    corners: &[u32],
+    normals: &[[f32; 3]],
+    uv: &[[f32; 2]],
+) -> Result<Vec<[f32; 4]>> {
+    if face_offsets.windows(2).any(|face| face[1] - face[0] > 4) {
         return Err(ShimError::value(
             "Tangent space can only be computed for tris/quads",
         ));
     }
     let mut data = MeshTangents {
-        mesh,
-        uv: &uv.values,
-        normals: api_mesh_normals(mesh, "CORNER")?,
-        values: vec![[0.; 4]; mesh.corner_verts.len()],
+        positions, face_offsets, corners, uv, normals,
+        values: vec![[0.; 4]; corners.len()],
     };
     bevy_mikktspace::generate_tangents(&mut data)
         .map_err(|_| ShimError::invalid("MikkTSpace tangent computation failed"))?;

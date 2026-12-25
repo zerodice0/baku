@@ -4647,7 +4647,9 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         if matches!(format, Format::Fbx | Format::Usd) {
             scene::collect_optics(ctx.engine, &selection, &mut model, &mut written)?;
         }
-        if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() && format != Format::Usd {
+        if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
+            && !matches!(format, Format::Usd | Format::Fbx)
+        {
             return Err(invalid(
                 "Nothing to export: the selection has no mesh geometry",
                 "Name mesh objects in 'objects', or omit it to export the whole scene.",
@@ -4762,9 +4764,19 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 }
             }
             _ => {
+                model.fbx_add_leaf_bones = flag(params, "add_leaf_bones", true)?;
                 if let Some((first, _)) = model.rig_frames {
-                    let objects_move = scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
-                    if !objects_move && !deformation_moves && (animations == Some(true) || ranged) {
+                    scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
+                }
+                fbx::collect_empty_hierarchy(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &samples)?;
+                if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
+                    && model.import_parents.is_empty()
+                {
+                    return Err(invalid("Nothing to export: no selected FBX objects", "Select an object or omit 'objects'."));
+                }
+                objects.extend(model.import_parents.iter().map(|node| node.name.clone()));
+                if model.rig_frames.is_some() {
+                    if model.animations.is_empty() && !deformation_moves && (animations == Some(true) || ranged) {
                         warnings.push(format!(
                             "no object moves or deforms between frames {} and {}: no animation was written",
                             span.0, span.1

@@ -608,8 +608,7 @@ pub struct Skin {
     pub motions: Vec<ArmatureMotion>,
 }
 
-/// One source ancestor of an armature; preserve the hierarchy so a rotated
-/// child of a non-uniformly scaled parent doesn't become one sheared Object.
+/// An empty node, stored before its children with a parent-relative transform.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ImportParent {
     pub name: String,
@@ -750,6 +749,10 @@ pub struct Model {
     /// FBX supplies a scene rate; glTF seconds use the scene's current rate.
     pub(super) import_fps: Option<f64>,
     pub(super) import_parents: Vec<ImportParent>,
+    /// FBX object transforms are parent-relative when an empty node owns them.
+    pub(super) fbx_parents: std::collections::HashMap<Target, usize>,
+    pub(super) fbx_camera_optics: Vec<super::fbx::CameraOptics>,
+    pub(super) fbx_add_leaf_bones: bool,
     pub motions: Vec<Motion>,
     pub bone_motions: Vec<BoneMotion>,
     pub morph_motions: Vec<MorphMotion>,

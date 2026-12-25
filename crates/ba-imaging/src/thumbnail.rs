@@ -204,7 +204,7 @@ pub fn encode_png_from_linear16(
     for px in linear_rgba {
         flat.extend_from_slice(px);
     }
-    view.apply_rgba(&mut flat, true);
+    view.apply_rgba(&mut flat, channels != PngChannels::Grey);
 
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, width, height);

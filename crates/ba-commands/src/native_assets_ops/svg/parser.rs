@@ -70,6 +70,7 @@ fn unescape(s: &str) -> String {
 }
 
 pub fn parse_document(text: &str) -> Result<Dom, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -78,10 +79,14 @@ pub fn parse_document(text: &str) -> Result<Dom, String> {
     let mut root: Option<usize> = None;
 
     while pos < len {
-        let Some(lt_rel) = text[pos..].find('<') else {
+        let lt = text[pos..].find('<').map_or(len, |offset| pos + offset);
+        if stack.is_empty() && !text[pos..lt].trim().is_empty() {
+            return Err("XML parse error: text outside the root element".into());
+        }
+        if lt == len {
             break;
-        };
-        pos += lt_rel + 1;
+        }
+        pos = lt + 1;
         if pos >= len {
             return Err("XML parse error: unexpected EOF after '<'".into());
         }
@@ -158,7 +163,7 @@ pub fn parse_document(text: &str) -> Result<Dom, String> {
         {
             pos += 1;
         }
-        let name = text[name_start..pos].to_ascii_lowercase();
+        let name = &text[name_start..pos];
         if name.is_empty() {
             return Err("XML parse error: empty element name".into());
         }
@@ -225,9 +230,21 @@ pub fn parse_document(text: &str) -> Result<Dom, String> {
             attrs.push((key, value));
         }
 
+        for qualified in std::iter::once(name).chain(attrs.iter().map(|(key, _)| key.as_str())) {
+            let Some((prefix, _)) = qualified.split_once(':') else { continue };
+            if matches!(prefix, "xml" | "xmlns") {
+                continue;
+            }
+            let declaration = format!("xmlns:{prefix}");
+            if !attrs.iter().any(|(key, _)| key == &declaration)
+                && !stack.iter().rev().any(|&i| nodes[i].attr(&declaration).is_some())
+            {
+                return Err(format!("XML parse error: unbound prefix '{prefix}'"));
+            }
+        }
         let idx = nodes.len();
         nodes.push(Node {
-            name,
+            name: name.to_ascii_lowercase(),
             attrs,
             children: Vec::new(),
         });
@@ -235,6 +252,8 @@ pub fn parse_document(text: &str) -> Result<Dom, String> {
             nodes[parent].children.push(idx);
         } else if root.is_none() {
             root = Some(idx);
+        } else {
+            return Err("XML parse error: multiple root elements".into());
         }
         if !self_closing {
             stack.push(idx);

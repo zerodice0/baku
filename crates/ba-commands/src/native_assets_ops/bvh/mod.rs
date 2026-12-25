@@ -536,8 +536,24 @@ fn import_objects(
             if node.has_location() { location.push((time, (loc - heads[i]).to_array().to_vec())); }
             if node.has_rotation() { rotation.push((time, euler.to_array().to_vec())); }
         }
-        if !location.is_empty() { engine.keyframes_insert(objects[i], "delta_location", &location)?; }
-        if !rotation.is_empty() { engine.keyframes_insert(objects[i], "delta_rotation_euler", &rotation)?; }
+        if !location.is_empty() || !rotation.is_empty() {
+            let object = objects[i];
+            let name = engine.value(object)?.id_name().to_owned();
+            let action = engine.create(Kind::Action, &format!("{name}Action"))?;
+            let slot = engine.action_slot_new(action, "OBJECT", &name)?;
+            let layer = engine.action_layer_new(action, "Layer")?;
+            let strip = engine.action_strip_new(layer, "KEYFRAME")?;
+            let bag = engine.action_channelbag(strip, slot, true)?
+                .ok_or_else(|| ShimError::missing("missing BVH channel bag"))?;
+            let adt = engine.animation_data_create(object)?;
+            engine.action_binding_set(adt, Some(action), false)?;
+            engine.action_binding_set(adt, Some(slot), true)?;
+            engine.action_channelbag_append_sampled_group(
+                bag, "Object Transforms",
+                &[("delta_location", &location), ("delta_rotation_euler", &rotation)],
+                false,
+            )?;
+        }
     }
     engine.select(&objects, active)?;
     objects.into_iter().map(|object| Ok(engine.value(object)?.id_name().to_owned())).collect()
