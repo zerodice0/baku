@@ -77,7 +77,7 @@ impl<'a> Session<'a> {
             .expect_err(&format!("{code}: call succeeded"));
         assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{code}: {err:?}");
         assert!(err.message.contains("is not available:"), "{code}: {err:?}");
-        let reason = if code.contains("context_set_value") || code.contains("execute_preset") {
+        let reason = if code.contains("execute_preset") {
             "requires Blender's Python runtime, which Baku does not load"
         } else {
             "Baku does not support this Blender operator"
@@ -100,7 +100,7 @@ fn writes(marker: &Path) -> String {
 
 /// The operators Blender's own Python modules register (scripts/startup) and the no-python
 /// security audit's vectors reached: exec() of a value, a key configuration, an add-on, a preset,
-/// node settings, programs started. None of them is in this lib, and no vector runs.
+/// node settings, programs started. The ones Baku serves take literals only, and no vector runs.
 #[test]
 fn python_operators_do_not_exist() {
     shared_engine(|eng| {
@@ -112,8 +112,6 @@ fn python_operators_do_not_exist() {
         let p = json!({"py": py, "marker": marker.to_string_lossy(), "dir": dir});
 
         for op in [
-            "wm.context_set_value",
-            "wm.context_toggle",
             "wm.url_open",
             "preferences.keyconfig_import",
             "preferences.addon_enable",
@@ -130,15 +128,25 @@ fn python_operators_do_not_exist() {
         }
         // Spelled as Blender's idname too.
         s.unsupported(
-            "await bpy.ops['wm']['context_set_value']({data_path: 'x', value: '1'});",
+            "await bpy.ops['wm']['path_open']({filepath: 'x'});",
             p.clone(),
         );
         // The poll of an unserved operator returns false.
         let poll = s.ok(
             "script.run",
-            json!({"code": "return bpy.ops.wm.context_set_value.poll();"}),
+            json!({"code": "return bpy.ops.script.execute_preset.poll();"}),
         );
         assert_eq!(poll["result"], json!(false), "{poll}");
+        // wm.context_set_value is native. It writes literals, but must not evaluate Python values.
+        let set = "return bpy.ops.wm.context_set_value({data_path: 'scene.frame_end', value: params.value});";
+        s.ok("script.run", json!({"code": set, "params": {"value": "77"}}));
+        for value in [writes(&marker), "70 + 8".into()] {
+            let err = s
+                .run(set, json!({"value": value}))
+                .expect_err("wm.context_set_value evaluated a Python expression");
+            assert!(err.message.contains("Python expressions are not executed"), "{err:?}");
+        }
+        assert_eq!(s.ok("script.run", json!({"code": "return C.scene.frame_end;"}))["result"], json!(77));
         // Node creation is native. It can parse literals, but must not evaluate Python settings.
         let err = s.run(
             r#"const tree = D.node_groups.new("Probe", "ShaderNodeTree");
