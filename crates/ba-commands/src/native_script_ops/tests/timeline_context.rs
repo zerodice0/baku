@@ -147,7 +147,7 @@ fn background_view3d_snap_preserves_animated_edit_at_the_current_frame() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
     let result = b.result(r#"
-const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='View3D');
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceView3D');
 const s=C.scene, ob=C.object;
 ob.location=[1,1,1];ob.keyframe_insert('location',{frame:1});
 ob.location=[3,3,3];ob.keyframe_insert('location',{frame:3});
