@@ -2477,14 +2477,14 @@ fn build_mesh_notes(
                     continue;
                 }
                 if let Some(values) = expand_pairs(&layer.values, layer.domain, &map) {
-                    mesh_note.uv_layers.push(values);
+                    mesh_note.uv_layers.push(values.into());
                 }
             }
         } else if !authored.uvs.is_empty()
             && authored.uvs.len() == authored.corner_verts.len()
             && let Some(values) = expand_pairs(authored.uvs.as_ref(), MeshDomain::Corner, &map)
         {
-            mesh_note.uv_layers.push(values);
+            mesh_note.uv_layers.push(values.into());
         }
         if options.vertex_colors != "NONE" {
             let active_color_index = || -> Option<usize> {

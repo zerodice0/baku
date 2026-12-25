@@ -29,6 +29,7 @@ use crate::native_core_ops::geom::{
 use crate::native_core_ops::spatial::clearance::at_frames_shown;
 use crate::native_core_ops::support::validation;
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
+use ba_core::dom::geom::bvh::BoxBvh;
 use ba_protocol::{CommandError, ErrorCode};
 use baseline::{Baseline, Key, Triangle, Writer};
 use geometry::Bounds;
@@ -401,36 +402,59 @@ impl Scan {
             && self.old.is_none()
             && self.save.is_none()
             && self.samples.len() == 1;
+        if skip_fixed && !meshes.iter().any(|mesh| mesh.animated) {
+            return Vec::new();
+        }
         let ancestors = (!self.include_static).then(|| {
             meshes
                 .iter()
                 .map(|m| hierarchy.chain(&m.name))
                 .collect::<Vec<_>>()
         });
-        let mut order: Vec<_> = (0..meshes.len()).collect();
-        order.sort_unstable_by(|&i, &j| meshes[i].bounds.0.x.total_cmp(&meshes[j].bounds.0.x));
         let mut candidates = Vec::new();
-        for (k, &i) in order.iter().enumerate() {
-            for &j in &order[k + 1..] {
-                if meshes[j].bounds.0.x > meshes[i].bounds.1.x {
-                    break;
+        let mut admit = |i: usize, j: usize| {
+            let ids = (i.min(j), i.max(j));
+            let (a, b) = (&meshes[ids.0], &meshes[ids.1]);
+            if (skip_fixed && !a.animated && !b.animated)
+                || !a.bounds.overlaps(b.bounds)
+                || self.exempt(a, b)
+                || ancestors.as_ref().is_some_and(|chains| {
+                    // A direct head attachment needs the same depth check as
+                    // a sibling mounted on the head bone.
+                    (chains[ids.0].contains(&b.name.as_str())
+                        || chains[ids.1].contains(&a.name.as_str()))
+                        && !fitted::direct_pair(a, b)
+                })
+            {
+                return;
+            }
+            candidates.push(ids);
+        };
+        if meshes.iter().all(|m| {
+            let Bounds(lo, hi) = m.bounds;
+            lo.is_finite() && hi.is_finite() && lo.cmple(hi).all()
+        }) {
+            let arrays = |Bounds(lo, hi): Bounds| (lo.to_array(), hi.to_array());
+            let tree = BoxBvh::build(meshes.iter().map(|m| arrays(m.bounds)));
+            let mut overlaps = Vec::new();
+            for (i, mesh) in meshes.iter().enumerate() {
+                if skip_fixed && !mesh.animated { continue; }
+                tree.overlap_candidates(arrays(mesh.bounds), &mut overlaps);
+                for j in overlaps.drain(..) {
+                    if i < j || (skip_fixed && i > j && !meshes[j].animated) {
+                        admit(i, j);
+                    }
                 }
-                let ids = (i.min(j), i.max(j));
-                let (a, b) = (&meshes[ids.0], &meshes[ids.1]);
-                if (skip_fixed && !a.animated && !b.animated)
-                    || !a.bounds.overlaps(b.bounds)
-                    || self.exempt(a, b)
-                    || ancestors.as_ref().is_some_and(|chains| {
-                        // A direct head attachment needs the same depth check as
-                        // a sibling mounted on the head bone.
-                        (chains[ids.0].contains(&b.name.as_str())
-                            || chains[ids.1].contains(&a.name.as_str()))
-                            && !fitted::direct_pair(a, b)
-                    })
-                {
-                    continue;
+            }
+        } else {
+            // Preserve the original sweep for non-finite boxes.
+            let mut order: Vec<_> = (0..meshes.len()).collect();
+            order.sort_unstable_by(|&i, &j| meshes[i].bounds.0.x.total_cmp(&meshes[j].bounds.0.x));
+            for (k, &i) in order.iter().enumerate() {
+                for &j in &order[k + 1..] {
+                    if meshes[j].bounds.0.x > meshes[i].bounds.1.x { break; }
+                    admit(i, j);
                 }
-                candidates.push(ids);
             }
         }
         // Match the name-major baseline order.
@@ -816,7 +840,13 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
             ));
         }
         let frame = i64::from(frame);
-        let posed = selection::canonical(engine)?;
+        let reevaluated;
+        let posed = if whole {
+            reevaluated = selection::canonical(engine)?;
+            &reevaluated
+        } else {
+            &objects
+        };
         // Every surface as a render shows it: what the camera sees of it can
         // hide a finding, and haze hides none.
         let shown = surfaces::shown(engine)?;
@@ -829,8 +859,12 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
             .iter()
             .map(|o| (o.info.name.as_str(), matrix(&o.info.matrix_world)))
             .collect();
-        let occluders = visibility::Occluders::new(shown.iter().filter(|s| s.camera).collect());
         let camera = cameras.at(engine, frame).filter(visibility::frames_points);
+        let occluders = visibility::Occluders::new(if camera.is_some() {
+            shown.iter().filter(|s| s.camera).collect()
+        } else {
+            Vec::new()
+        });
         let view = View {
             frame,
             camera: camera.as_ref(),
@@ -840,12 +874,11 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
         let mm = selection::metres(engine) * 1000.;
         scan.frame(params, &hierarchy, &view, (meshes, mm), &seen)?;
         if rig {
-            let listed: Vec<_> = selected
-                .iter()
-                .filter_map(|s| posed.iter().find(|o| o.old == s.old))
-                .cloned()
+            let by_address: HashMap<_, _> = posed.iter().map(|o| (o.old, o)).collect();
+            let listed: Vec<_> = selected.iter()
+                .filter_map(|s| by_address.get(&s.old).map(|&o| o.clone()))
                 .collect();
-            let hits = rig::check(engine, params, &posed, &listed, &by_name, &mut sweep, frame)?;
+            let hits = rig::check(engine, params, posed, &listed, &by_name, &mut sweep, frame)?;
             for hit in hits {
                 scan.observe::<true>(hit, None, &view, &HashSet::new())?;
             }
@@ -853,11 +886,7 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
         Ok(())
     })?;
     let mut policy = policy::Suppression::new(params);
-    {
-        let surfaces = capture::surfaces(ctx.engine)?;
-        let by_name = surfaces.iter().map(|s| (s.name.as_str(), s)).collect();
-        policy.count_materials(ctx.engine, params, &objects, &by_name);
-    }
+    policy.count_materials(ctx.engine, params, &objects);
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();
     // Flush joints are useful for review, but never count as defects,

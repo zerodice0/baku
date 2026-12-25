@@ -340,6 +340,15 @@ impl<'a> Edit<'a> {
         self.mesh_row = Some((old, kind, rows));
     }
 
+    /// Consume addresses of DATA blocks replaced before a buffered edit was published.
+    /// Keeping the sequence preserves the stream that immediate edits would save.
+    pub(super) fn skip_block_addresses(&mut self, count: usize) -> Result<()> {
+        self.next = u64::try_from(count).ok().and_then(|n| n.checked_mul(8))
+            .and_then(|n| self.next.checked_add(n))
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        Ok(())
+    }
+
     pub(super) fn note_mesh_copy(&mut self, copy: u64, original: u64) {
         self.mesh_copies.push((copy, original));
     }

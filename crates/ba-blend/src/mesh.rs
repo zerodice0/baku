@@ -134,6 +134,38 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Replace the entire coordinate domain without first copying the old
+    /// coordinate and normal buffers.
+    pub fn with_deformed_positions(
+        self: std::sync::Arc<Self>, positions: Vec<[f32; 3]>,
+    ) -> Self {
+        match std::sync::Arc::try_unwrap(self) {
+            Ok(mesh) => Self { positions, normals: Vec::new(), custom_normals: None, ..mesh },
+            Err(mesh) => Self {
+                old: mesh.old,
+                name: mesh.name.clone(),
+                positions,
+                edges: mesh.edges.clone(),
+                corner_verts: mesh.corner_verts.clone(),
+                corner_edges: mesh.corner_edges.clone(),
+                face_offsets: mesh.face_offsets.clone(),
+                uvs: mesh.uvs.clone(),
+                uv_maps: mesh.uv_maps.clone(),
+                float2_attributes: mesh.float2_attributes.clone(),
+                material_indices: mesh.material_indices.clone(),
+                sharp_face: mesh.sharp_face.clone(),
+                sharp_edge: mesh.sharp_edge.clone(),
+                crease_edges: mesh.crease_edges.clone(),
+                crease_vertices: mesh.crease_vertices.clone(),
+                vertex_groups: mesh.vertex_groups.clone(),
+                weights: mesh.weights.clone(),
+                normals: Vec::new(),
+                custom_normals: None,
+                colors: mesh.colors.clone(),
+            },
+        }
+    }
+
     pub fn decode_corner_normals(&mut self) -> Result<()> {
         split::resolve(self)
     }
@@ -177,7 +209,19 @@ impl Mesh {
     }
 }
 
+/// Within this range, Newell's formula over an i32-sized face cannot overflow
+/// binary32, even at the largest supported number of corners.
+pub fn safe_local_position(coordinate: f32) -> bool {
+    coordinate.abs() <= 1024.
+}
+
 impl Blend<'_> {
+    /// Check raw, ordinary mesh columns without decoding any vertex-sized arrays.
+    /// A rejected mesh must still take the regular reader to diagnose its error.
+    pub fn plain_mesh_columns_valid(&self) -> bool {
+        self.ids("ME").all(|mesh| plain_mesh_columns_valid(self, mesh).unwrap_or(false))
+    }
+
     /// Extract every mesh ID in file order. A malformed mesh yields one
     /// `Err` item and iteration continues with the next ID.
     pub fn meshes(&self) -> impl Iterator<Item = Result<Mesh>> + '_ {
@@ -191,6 +235,38 @@ impl Blend<'_> {
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
         extract_mesh(self, id)
+    }
+
+    /// Bounds of authored mesh positions, without decoding faces, normals or UVs.
+    pub fn mesh_position_bounds(&self, old: u64) -> Result<([f32; 3], [f32; 3])> {
+        let id = self.get(old).filter(|value| value.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing mesh ID"))?;
+        let expected = optional_count(id, "verts_num", "totvert")?;
+        let attrs = read_storage_attrs(id)?;
+        let Some(attr) = position_attr(&attrs) else {
+            return if expected.unwrap_or(0) == 0 {
+                Ok(([0.0; 3], [0.0; 3]))
+            } else {
+                Err(Error::Invalid("missing mesh positions"))
+            };
+        };
+        let count = attr.len(expected)?;
+        if expected.is_some_and(|expected| expected != count) {
+            return Err(Error::Invalid("position count mismatch"));
+        }
+        if count == 0 {
+            return Ok(([0.0; 3], [0.0; 3]));
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for i in 0..if attr.single { 1 } else { count } {
+            let p = decode_f32::<3>(attr.elem(i)?)?;
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        Ok((lo, hi))
     }
 
     /// Read the authored compressed corner normals before render-time decoding.
@@ -598,11 +674,12 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     Ok(mesh)
 }
 
+fn position_attr<'a, 'b>(attrs: &'a [RawAttr<'b>]) -> Option<&'a RawAttr<'b>> {
+    attrs.iter().find(|attr| attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3)
+}
+
 fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Vec<[f32; 3]>> {
-    if let Some(attr) = attrs
-        .iter()
-        .find(|attr| attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3)
-    {
+    if let Some(attr) = position_attr(attrs) {
         let values = decode_attr(attr, verts_n, decode_f32)?;
         if let Some(expected) = verts_n
             && values.len() != expected
@@ -1086,6 +1163,33 @@ pub fn vertex_normals(
     Ok(sums)
 }
 
+/// Recompute one geometric vertex normal from a validated mesh. Incident
+/// faces must have distinct vertex indices and be supplied in face order,
+/// exactly as `vertex_normals` visits them.
+pub fn incident_vertex_normal(
+    positions: &[[f32; 3]], corners: &[i32], offsets: &[i32],
+    vertex: usize, faces: &[u32],
+) -> Result<[f32; 3]> {
+    let p = positions[vertex];
+    if faces.is_empty() {
+        return Ok(normalize(p));
+    }
+    let mut sum = [0.; 3];
+    for &face in faces {
+        let face = face as usize;
+        let verts = &corners[offsets[face] as usize..offsets[face + 1] as usize];
+        let i = verts.iter().position(|&v| v as usize == vertex)
+            .ok_or(Error::Invalid("missing incident vertex"))?;
+        let prev = position_at(positions, verts[(i + verts.len() - 1) % verts.len()])?;
+        let next = position_at(positions, verts[(i + 1) % verts.len()])?;
+        let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+        for (dst, value) in sum.iter_mut().zip(face_normal(positions, verts)?) {
+            *dst += value * angle;
+        }
+    }
+    Ok(normalize(sum))
+}
+
 pub fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {
     let mut n = [0.; 3];
     let mut a = position_at(positions, verts[verts.len() - 1])?;
@@ -1202,12 +1306,21 @@ fn attr_stride(data_type: i16) -> Option<usize> {
 }
 
 fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
+    let mut attrs = Vec::new();
+    visit_storage_attrs(mesh, |attr| {
+        attrs.push(attr);
+        true
+    })?;
+    Ok(attrs)
+}
+
+fn visit_storage_attrs<'a>(mesh: Value<'a>, mut visit: impl FnMut(RawAttr<'a>) -> bool) -> Result<bool> {
     let Some(storage) = mesh.field("attribute_storage") else {
-        return Ok(Vec::new());
+        return Ok(true);
     };
     let count = storage.int("dna_attributes_num");
     if count <= 0 {
-        return Ok(Vec::new());
+        return Ok(true);
     }
     let count = usize::try_from(count).map_err(|_| Error::Invalid("attribute count too large"))?;
     let ptr = storage.ptr("dna_attributes");
@@ -1220,7 +1333,6 @@ fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
     if count > block.count {
         return Err(Error::Invalid("bad attribute count"));
     }
-    let mut attrs = vec_capacity(count)?;
     for attr in storage.array("dna_attributes").take(count) {
         let data_type = i16::try_from(attr.int("data_type"))
             .map_err(|_| Error::Invalid("bad attribute data type"))?;
@@ -1287,7 +1399,7 @@ fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
             }
             data
         };
-        attrs.push(RawAttr {
+        if !visit(RawAttr {
             name,
             data_type,
             domain,
@@ -1296,9 +1408,95 @@ fn read_storage_attrs(mesh: Value<'_>) -> Result<Vec<RawAttr<'_>>> {
             stride,
             old: vals_ptr,
             bytes,
-        });
+        }) {
+            return Ok(false);
+        }
     }
-    Ok(attrs)
+    Ok(true)
+}
+
+fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> {
+    if mesh.ptr("key") != 0 || mesh.ptr("vertex_group_names.first") != 0
+        || mesh.int("totcol") != 0 || find_deform_verts(blend, mesh)?.is_some()
+    {
+        return Ok(false);
+    }
+    let (Some(verts), Some(edges), Some(faces), Some(corners)) = (
+        optional_count(mesh, "verts_num", "totvert")?,
+        optional_count(mesh, "edges_num", "totedge")?,
+        optional_count(mesh, "faces_num", "totpoly")?,
+        optional_count(mesh, "corners_num", "totloop")?,
+    ) else { return Ok(false) };
+    if verts > i32::MAX as usize || faces > corners / 3
+        || corners - 2 * faces > i32::MAX as usize / 3
+    {
+        return Ok(false);
+    }
+
+    let mut found = 0u8;
+    if !visit_storage_attrs(mesh, |attr| {
+        let (flag, rows) = match (attr.name, attr.domain, attr.data_type) {
+            ("position", 0, DT_FLOAT3) => (1, verts),
+            (".edge_verts", 1, DT_INT32_2D) => (2, edges),
+            (".corner_vert", 3, DT_INT32) => (4, corners),
+            (".corner_edge", 3, DT_INT32) => (8, corners),
+            ("sharp_face", 2, DT_BOOL) => (16, faces),
+            ("sharp_edge", 1, DT_BOOL) => (32, edges),
+            (_, 3, DT_FLOAT2) => (64, corners),
+            ("material_index", 2, DT_INT32) => (128, faces),
+            (".select_vert" | ".hide_vert", 0, DT_BOOL) => return attr.len(Some(verts)).is_ok(),
+            (".select_edge" | ".hide_edge", 1, DT_BOOL) => return attr.len(Some(edges)).is_ok(),
+            (".select_poly" | ".hide_poly", 2, DT_BOOL) => return attr.len(Some(faces)).is_ok(),
+            _ => return false,
+        };
+        if (flag != 64 && found & flag != 0) || attr.len(Some(rows)).is_err() {
+            return false;
+        }
+        found |= flag;
+        let words = || attr.bytes[..attr.count * attr.stride].as_chunks::<4>().0.iter()
+            .copied().map(u32::from_le_bytes);
+        match flag {
+            1 => words().map(f32::from_bits).all(safe_local_position),
+            2 | 4 | 8 => {
+                let bound = if flag == 8 { edges } else { verts };
+                words().all(|index| (index as usize) < bound)
+            }
+            16 | 32 => attr.bytes[..attr.count].iter().all(|&value| value == 0),
+            64 => words().map(f32::from_bits).all(f32::is_finite),
+            _ => true,
+        }
+    })? {
+        return Ok(false);
+    }
+    if (verts != 0 && found & 1 == 0) || (edges != 0 && found & 2 == 0)
+        || (corners != 0 && found & 12 != 12)
+    {
+        return Ok(false);
+    }
+    if faces == 0 {
+        return Ok(corners == 0);
+    }
+
+    let ptr = match mesh.ptr("poly_offset_indices") {
+        0 => mesh.ptr("face_offset_indices"),
+        ptr => ptr,
+    };
+    let Some(rows) = mesh.local_payload(ptr).and_then(|data| data.get(..(faces + 1) * 4)) else {
+        return Ok(false);
+    };
+    let offsets = rows.as_chunks::<4>().0;
+    if offsets[0] != [0; 4] || i32::from_le_bytes(offsets[faces]) as usize != corners {
+        return Ok(false);
+    }
+    let mut prior = 0;
+    for offset in &offsets[1..] {
+        let next = i32::from_le_bytes(*offset) as i64;
+        if next - prior < 3 {
+            return Ok(false);
+        }
+        prior = next;
+    }
+    Ok(true)
 }
 
 fn decode_attr<T>(

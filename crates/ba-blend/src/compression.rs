@@ -41,7 +41,37 @@ pub(crate) fn encode(input: &[u8], mode: Compression) -> Result<Vec<u8>> {
     }
 }
 
-pub(crate) fn write_zstd(input: &[u8], out: impl Write) -> Result<()> {
+/// Read discontiguous blocks without changing the zstd frame or its block boundaries.
+pub(crate) fn write_zstd_chunks<'a>(
+    chunks: impl Iterator<Item = &'a [u8]>,
+    out: impl Write,
+) -> Result<()> {
+    struct Chunks<'a, I> {
+        chunks: I,
+        current: &'a [u8],
+    }
+
+    impl<'a, I: Iterator<Item = &'a [u8]>> Read for Chunks<'a, I> {
+        fn read(&mut self, mut out: &mut [u8]) -> io::Result<usize> {
+            let len = out.len();
+            while !out.is_empty() {
+                if self.current.is_empty() {
+                    let Some(next) = self.chunks.next() else { break };
+                    self.current = next;
+                }
+                let n = self.current.len().min(out.len());
+                out[..n].copy_from_slice(&self.current[..n]);
+                self.current = &self.current[n..];
+                out = &mut out[n..];
+            }
+            Ok(len - out.len())
+        }
+    }
+
+    write_zstd(Chunks { chunks, current: &[] }, out)
+}
+
+pub(crate) fn write_zstd(input: impl Read, out: impl Write) -> Result<()> {
     // ruzstd's sink currently unwraps write errors. Keep the first error so
     // failed saves return the actual I/O cause instead of a compressor panic.
     struct Sink<W> {

@@ -37,12 +37,22 @@ impl<'a> Value<'a> {
         if b.sdna == 0 {
             return None;
         }
+        Self::from_payload(file, b, raw_start, i, file.payload_by_raw_start(raw_start, b.len))
+    }
+
+    pub(crate) fn from_payload(
+        file: &'a Blend<'a>,
+        b: &Block,
+        raw_start: usize,
+        i: usize,
+        payload: &'a [u8],
+    ) -> Option<Self> {
+        if b.sdna == 0 {
+            return None;
+        }
         let st = file.dna().structure(b.sdna)?;
         let offset = i.checked_mul(st.size)?;
-        let data = file
-            .payload_by_raw_start(raw_start, b.len)
-            .get(offset..)?
-            .get(..st.size)?;
+        let data = payload.get(offset..)?.get(..st.size)?;
         Some(Self {
             file,
             old: b.old,
@@ -107,7 +117,7 @@ impl<'a> Value<'a> {
             self.offset += f.offset;
             self.count = f.count;
             self.ty = dna.type_name(f.ty);
-            self.sdna = Self::UNKNOWN_SDNA;
+            self.sdna = dna.structure_index_for_type(f.ty).map_or(Self::UNKNOWN_SDNA, |sdna| sdna as u16);
             self.pointer = f.pointer;
         }
         Some(self)
@@ -209,11 +219,11 @@ impl<'a> Value<'a> {
     }
     /// Read an element of an owned typed DATA block.
     pub fn owned_at(self, old: u64, index: usize) -> Option<Self> {
-        let block = self.block(old)?;
+        let block = self.file.local_data_raw(self.start, old)?;
         if index >= block.count {
             return None;
         }
-        Self::new(self.file, block, index)
+        Self::from_raw(self.file, block, index)
     }
     pub fn follow(self, name: &str) -> Option<Self> {
         let field = self.field(name)?;

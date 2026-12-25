@@ -481,16 +481,10 @@ fn animated_scale<'a>(paths: &Paths<'a>, object: Record<'a>) -> [bool; 3] {
 
 fn push_zero_scales<'a>(paths: &Paths<'a>, issues: &mut Vec<Value>) {
     let file = paths.engine.document();
-    for object in file.objects() {
+    for (object, scale) in file.near_zero_scale_objects(ZERO_SCALE) {
         // A scale that is not a number is not a zero.
-        let zero = |axis: usize| object.scale[axis].abs() <= ZERO_SCALE;
-        if !(0..3).any(zero) {
-            continue;
-        }
-        let animated = file
-            .get(object.old)
-            .map(|raw| animated_scale(paths, raw))
-            .unwrap_or_default();
+        let zero = |axis: usize| scale[axis].abs() <= ZERO_SCALE;
+        let animated = animated_scale(paths, object);
         let axes: Vec<&str> = ["X", "Y", "Z"]
             .into_iter()
             .enumerate()
@@ -500,7 +494,7 @@ fn push_zero_scales<'a>(paths: &Paths<'a>, issues: &mut Vec<Value>) {
         if axes.is_empty() {
             continue;
         }
-        let name = &object.name;
+        let name = object.id_name();
         push_issue(
             issues,
             "info",

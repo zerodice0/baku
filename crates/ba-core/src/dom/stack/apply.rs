@@ -1,13 +1,10 @@
 use super::author::deform_only;
 use super::{Handle, Key, NativeEngine, Result, ShimError};
-use crate::bmesh::{
-    Edge, Mesh as Cage,
-    attrs::{AttrElem, CornerDomainAttr, EdgeDomainAttr},
-};
-use crate::dom::mesh::blend_mesh_to_bmesh;
+use crate::bmesh::{Edge, attrs::{AttrElem, ShapeKeyLayer}};
+use crate::dom::mesh::{MeshGeometry, ModifierLayer, mesh_shape_layers};
 use ba_blend::mesh::{ColorAttribute, CustomNormals, Mesh, MeshDomain};
-use glam::Vec2;
-use std::collections::{BTreeMap, HashMap};
+use glam::{Vec2, Vec3};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const NOT_FIRST: &str = "Applied modifier was not first, result may not be as expected";
 const CARRIER: &str = ".baku_apply_attr.";
@@ -141,100 +138,147 @@ fn missing(name: &str, domain: MeshDomain) -> ShimError {
     ))
 }
 
-fn same_topology(a: &Cage, b: &Cage) -> bool {
-    a.positions.len() == b.positions.len()
-        && a.edges == b.edges
-        && a.faces.len() == b.faces.len()
-        && a.faces.iter().zip(&b.faces).all(|(a, b)| {
-            a.corners
-                .iter()
-                .map(|c| c.vertex)
-                .eq(b.corners.iter().map(|c| c.vertex))
-        })
+struct FlatBake {
+    geometry: MeshGeometry,
+    layers: Vec<ModifierLayer>,
+    weights: Vec<Vec<(u32, f32)>>,
+    has_groups: bool,
+    shapes: Vec<ShapeKeyLayer>,
 }
 
-fn merge_uvs(cage: &mut Cage) {
-    let mut pinned: HashMap<usize, Vec<Vec2>> = HashMap::new();
-    let merge = |pinned: &mut HashMap<usize, Vec<Vec2>>, vertex, value: Vec2| {
-        let row = pinned.entry(vertex).or_default();
-        if let Some(&reference) = row.iter().find(|&&uv| uv.distance_squared(value) < 1.0e-10) {
-            reference
+fn merge_uvs(
+    vertices: &[i32],
+    uvs: &mut [[f32; 2]],
+    layers: &mut [ModifierLayer],
+    points: usize,
+) {
+    let mut first = vec![None; points];
+    let mut seams = FxHashMap::<i32, Vec<Vec2>>::default();
+    let merge = |first: &mut [Option<Vec2>], seams: &mut FxHashMap<i32, Vec<Vec2>>, v: i32, uv: &mut [f32; 2]| {
+        let value = Vec2::from_array(*uv);
+        let base = &mut first[v as usize];
+        if let Some(reference) = *base {
+            if reference.distance_squared(value) < 1e-10 {
+                *uv = reference.to_array();
+            } else {
+                let row = seams.entry(v).or_default();
+                if let Some(&reference) = row.iter().find(|&&p| p.distance_squared(value) < 1e-10) {
+                    *uv = reference.to_array();
+                } else {
+                    row.push(value);
+                }
+            }
         } else {
-            row.push(value);
-            value
+            *base = Some(value);
         }
     };
-    for corner in cage.faces.iter_mut().flat_map(|face| &mut face.corners) {
-        corner.uv = merge(&mut pinned, corner.vertex, corner.uv);
+    for (&v, uv) in vertices.iter().zip(uvs) {
+        merge(&mut first, &mut seams, v, uv);
     }
-    for attr in cage
-        .attrs
-        .corner_attrs
-        .iter_mut()
-        .filter(|attr| attr.data_type == 6)
-    {
-        pinned.clear();
-        for (corner, value) in cage
-            .faces
-            .iter()
-            .flat_map(|face| &face.corners)
-            .zip(attr.values.iter_mut().flatten())
-        {
+    for layer in layers.iter_mut().filter(|l| l.domain == MeshDomain::Corner && l.data_type == 6) {
+        first.fill(None);
+        seams.clear();
+        for (&v, value) in vertices.iter().zip(&mut layer.values) {
             if let AttrElem::Float2(uv) = value {
-                *uv = merge(&mut pinned, corner.vertex, Vec2::from_array(*uv)).to_array();
+                merge(&mut first, &mut seams, v, uv);
             }
         }
     }
 }
 
-fn bake(
+fn validate_polygons(mesh: &Mesh, authored: bool) -> Result<()> {
+    let n = mesh.positions.len();
+    const LIMIT: usize = 8_000_000; // BMesh's apply limit.
+    if n > LIMIT || mesh.face_count() > LIMIT || mesh.edges.len() > 3 * LIMIT {
+        return Err(ShimError::invalid("mesh budget exceeded"));
+    }
+    if !mesh.positions.iter().flatten().all(|p| p.is_finite()) {
+        return Err(ShimError::invalid("nonfinite position"));
+    }
+    let mut edges = FxHashSet::default();
+    if mesh.edges.iter().any(|&[a, b]| {
+        a < 0 || b < 0 || a as usize >= n || b as usize >= n || a == b
+            || (authored && !edges.insert(edge(a as usize, b as usize)))
+    }) {
+        return Err(ShimError::invalid("invalid or duplicate edge"));
+    }
+    if mesh.material_indices.iter().take(mesh.face_count()).any(|&i| i < 0) {
+        return Err(ShimError::invalid("negative material index"));
+    }
+    if mesh.corner_verts.is_empty() && mesh.face_offsets.is_empty() {
+        return Ok(());
+    }
+    if mesh.face_offsets.first() != Some(&0)
+        || mesh.face_offsets.last().copied().map(|i| i as usize) != Some(mesh.corner_verts.len())
+    {
+        return Err(ShimError::invalid("invalid face offsets"));
+    }
+    let mut seen = Vec::new();
+    for (face, pair) in mesh.face_offsets.windows(2).enumerate() {
+        if pair[1] < pair[0] || pair[1] - pair[0] < 3 {
+            return Err(ShimError::invalid("invalid face"));
+        }
+        let row = &mesh.corner_verts[pair[0] as usize..pair[1] as usize];
+        if row.len() <= 4 {
+            if row.iter().enumerate().any(|(i, &v)| v as usize >= n || row[..i].contains(&v)) {
+                return Err(ShimError::invalid("invalid face"));
+            }
+        } else {
+            if seen.is_empty() {
+                seen.resize(n, u32::MAX);
+            }
+            for &v in row {
+                let Some(previous) = seen.get_mut(v as usize) else {
+                    return Err(ShimError::invalid("invalid face"));
+                };
+                if *previous == face as u32 {
+                    return Err(ShimError::invalid("invalid face"));
+                }
+                *previous = face as u32;
+            }
+        }
+    }
+    if mesh.uvs.len() == mesh.corner_verts.len() && !mesh.uvs.iter().flatten().all(|v| v.is_finite()) {
+        return Err(ShimError::invalid("invalid face"));
+    }
+    Ok(())
+}
+
+fn bake_flat(
     engine: &NativeEngine,
     object: Handle,
     modifier: Handle,
     kind: &str,
     merge_customdata: bool,
-) -> Result<Cage> {
-    let authored = engine
-        .value(object)?
-        .follow("data")
+) -> Result<FlatBake> {
+    let authored = engine.value(object)?.follow("data")
         .ok_or_else(|| ShimError::invalid("missing mesh data"))?;
     let active_uv = authored.string("active_uv_map_attribute");
-    let mut source = engine.bmesh_read(object)?;
+    let mut source = engine.mesh_read(object)?;
+    if let Some(layer) = source.uv_map(active_uv) {
+        source.uvs = layer.values.clone();
+    }
+    validate_polygons(&source, true)?;
+    let mut layers = engine.modifier_layers(authored, &source)?;
+    let shapes = mesh_shape_layers(engine.document(), authored, source.positions.len(), |i| Vec3::from(source.positions[i]));
     let mut carriers = Vec::new();
-    let mut edges = None;
+    let mut provenance = None;
     let remaps = !deform_only(kind) && !non_geometrical(kind);
+    let mut channels = vec![None; layers.len()];
     if remaps {
-        for attr in &source.attrs.point_attrs {
-            carry(
-                &mut carriers,
-                MeshDomain::Point,
-                attr.values.iter().copied(),
-            );
+        for domain in [MeshDomain::Point, MeshDomain::Face, MeshDomain::Corner] {
+            for (i, layer) in layers.iter().enumerate().filter(|(_, l)| l.domain == domain) {
+                channels[i] = Some(carriers.len());
+                carry(&mut carriers, domain, layer.values.iter().copied());
+            }
         }
-        for attr in &source.attrs.face_attrs {
-            carry(&mut carriers, MeshDomain::Face, attr.values.iter().copied());
-        }
-        for attr in &source.attrs.corner_attrs {
-            carry(
-                &mut carriers,
-                MeshDomain::Corner,
-                attr.values.iter().flatten().copied(),
-            );
-        }
-        if matches!(kind, "ARRAY" | "MIRROR" | "BUILD") && !source.attrs.edge_attrs.is_empty() {
-            edges = Some(carriers.len());
-            carry(
-                &mut carriers,
-                MeshDomain::Point,
-                (0..source.positions.len()).map(|i| AttrElem::Int(i as i32)),
-            );
+        if matches!(kind, "ARRAY" | "MIRROR" | "BUILD") && layers.iter().any(|l| l.domain == MeshDomain::Edge) {
+            provenance = Some(carriers.len());
+            carry(&mut carriers, MeshDomain::Point, (0..source.positions.len()).map(|i| AttrElem::Int(i as i32)));
         }
     }
-    let evaluated = crate::blend_bridge::apply_modifier_cage(
-        engine.document(),
-        object.old(),
-        modifier.old(),
-        |mesh| {
+    let mut evaluated = crate::blend_bridge::apply_modifier_cage(
+        engine.document(), object.old(), modifier.old(), |mesh| {
             if !active_uv.is_empty()
                 && let Some(uv) = mesh.uv_map(active_uv)
             {
@@ -253,187 +297,126 @@ fn bake(
                 }
             }
         },
-    )
-    .map_err(ShimError::from)?;
-    let mut output = blend_mesh_to_bmesh(&evaluated)?;
-    let identical = same_topology(&source, &output);
-    let corners: usize = output.faces.iter().map(|face| face.corners.len()).sum();
-    if corners > 0
-        && evaluated.uvs.len() != corners
-        && engine
-            .mesh_attributes(object)?
-            .iter()
-            .any(|attr| attr.domain == "CORNER" && attr.data_type == "FLOAT2")
+    ).map_err(ShimError::from)?;
+    validate_polygons(&evaluated, false)?;
+    let points = evaluated.positions.len();
+    let corners = evaluated.corner_verts.len();
+    let faces = evaluated.face_count();
+    let edges = evaluated.edges.len();
+    let identical = source.positions.len() == points
+        && source.corner_verts == evaluated.corner_verts
+        && source.edges == evaluated.edges
+        && (corners == 0 || source.face_offsets == evaluated.face_offsets);
+    if corners > 0 && evaluated.uvs.len() != corners
+        && engine.mesh_attributes(object)?.iter().any(|a| a.domain == "CORNER" && a.data_type == "FLOAT2")
     {
         return Err(missing("active UV map", MeshDomain::Corner));
     }
-    if !source.attrs.vertex_weights.iter().all(Vec::is_empty)
-        && evaluated.weights.len() != output.positions.len()
-    {
-        return Err(ShimError::unsupported(
-            "Modifier evaluation did not preserve vertex group weights",
-        ));
+    if source.weights.iter().any(|w| !w.is_empty()) && evaluated.weights.len() != points {
+        return Err(ShimError::unsupported("Modifier evaluation did not preserve vertex group weights"));
     }
-    if !evaluated.vertex_groups.is_empty()
-        && evaluated.vertex_groups != source.attrs.vertex_group_names
-    {
-        return Err(ShimError::unsupported(
-            "Modifier evaluation changed the mesh vertex group list",
-        ));
+    if !evaluated.vertex_groups.is_empty() && evaluated.vertex_groups != source.vertex_groups {
+        return Err(ShimError::unsupported("Modifier evaluation changed the mesh vertex group list"));
     }
-    let mut channels = carriers.iter();
-    if !identical || remaps {
-        for (domain, count, attrs) in [
-            (
-                MeshDomain::Point,
-                output.positions.len(),
-                &mut source.attrs.point_attrs,
-            ),
-            (
-                MeshDomain::Face,
-                output.faces.len(),
-                &mut source.attrs.face_attrs,
-            ),
-        ] {
-            for attr in attrs {
-                let channel = channels.next();
-                if let Some(channel) = channel
-                    && let Some(values) = unpack_carry(&evaluated, channel, count)
-                {
-                    attr.values = values;
-                } else if count == 0 {
-                    attr.values.clear();
-                } else if !identical {
-                    return Err(missing(&attr.name, domain));
+    let provenance = provenance.and_then(|i| find_carry(&evaluated, &carriers[i].names[0], points));
+    let mut edge_ids = None;
+    for (layer, channel) in layers.iter_mut().zip(channels) {
+        let count = match layer.domain {
+            MeshDomain::Point => points,
+            MeshDomain::Face => faces,
+            MeshDomain::Corner => corners,
+            MeshDomain::Edge => {
+                if identical {
+                    continue;
                 }
-            }
-        }
-    }
-    for attr in &mut source.attrs.corner_attrs {
-        let channel = channels.next();
-        let exact_uv = evaluated
-            .uv_map(&attr.name)
-            .filter(|layer| layer.values.len() == corners);
-        if attr.data_type == 6
-            && let Some(uv) = exact_uv
-        {
-            let mut values = uv.values.iter();
-            attr.values = output
-                .faces
-                .iter()
-                .map(|f| {
-                    values
-                        .by_ref()
-                        .take(f.corners.len())
-                        .copied()
-                        .map(AttrElem::Float2)
-                        .collect()
-                })
-                .collect();
-        } else if let Some(channel) = channel
-            && let Some(values) = unpack_carry(&evaluated, channel, corners)
-        {
-            let mut values = values.into_iter();
-            attr.values = output
-                .faces
-                .iter()
-                .map(|f| {
-                    values
-                        .by_ref()
-                        .take(f.corners.len())
-                        .collect()
-                })
-                .collect();
-        } else if corners == 0 {
-            attr.values.clear();
-        } else if !identical {
-            return Err(missing(&attr.name, MeshDomain::Corner));
-        }
-    }
-    if !identical {
-        let provenance = edges
-            .and_then(|i| find_carry(&evaluated, &carriers[i].names[0], output.positions.len()));
-        for attr in &mut source.attrs.edge_attrs {
-            if (attr.name == "sharp_edge" && evaluated.sharp_edge.len() == output.edges.len())
-                || output.edges.is_empty()
-            {
-                attr.values.clear();
+                if edges == 0 || (layer.name == "sharp_edge" && evaluated.sharp_edge.len() == edges) {
+                    layer.values.clear();
+                    continue;
+                }
+                let origins = provenance.ok_or_else(|| missing(&layer.name, layer.domain))?;
+                let ids = edge_ids.get_or_insert_with(|| {
+                    source.edges.iter().enumerate().map(|(i, &[a, b])| {
+                        (edge(a as usize, b as usize), i)
+                    }).collect::<rustc_hash::FxHashMap<_, _>>()
+                });
+                let previous = &layer.values;
+                layer.values = evaluated.edges.iter().map(|&[a, b]| {
+                    let [ai, bi] = [a, b].map(|i| {
+                        let v = origins[i as usize];
+                        int_value([v[0], v[1]]) as usize
+                    });
+                    ids.get(&edge(ai, bi)).and_then(|&i| previous.get(i)).copied()
+                        .ok_or_else(|| missing(&layer.name, layer.domain))
+                }).collect::<Result<_>>()?;
                 continue;
             }
-            let values = provenance.ok_or_else(|| missing(&attr.name, MeshDomain::Edge))?;
-            let src = std::mem::take(&mut attr.values);
-            for &[a, b] in &output.edges {
-                let [ai, bi] =
-                    [a, b].map(|index| int_value([values[index][0], values[index][1]]) as usize);
-                let &v = src
-                    .get(&edge(ai, bi))
-                    .ok_or_else(|| missing(&attr.name, MeshDomain::Edge))?;
-                attr.values.insert(edge(a, b), v);
-            }
+            MeshDomain::Other => unreachable!("modifier storage layer has a mesh domain"),
+        };
+        if layer.domain == MeshDomain::Corner && layer.data_type == 6
+            && let Some(uv) = evaluated.uv_map(&layer.name).filter(|u| u.values.len() == corners)
+        {
+            layer.values = uv.values.iter().copied().map(AttrElem::Float2).collect();
+        } else if let Some(values) = channel.and_then(|i| unpack_carry(&evaluated, &carriers[i], count)) {
+            layer.values = values;
+        } else if count == 0 {
+            layer.values.clear();
+        } else if !identical {
+            return Err(missing(&layer.name, layer.domain));
         }
     }
     if !evaluated.sharp_edge.is_empty() {
-        let values: BTreeMap<_, _> = output
-            .edges
-            .iter()
-            .zip(&evaluated.sharp_edge)
-            .map(|(&[a, b], &v)| (edge(a, b), AttrElem::Bool(v)))
-            .collect();
-        source.attrs.edge_attrs.retain(|a| a.name != "sharp_edge");
-        source.attrs.edge_attrs.push(EdgeDomainAttr {
-            name: "sharp_edge".into(),
-            data_type: 0,
-            default: AttrElem::Bool(false),
-            values,
-        });
+        layers.retain(|layer| layer.domain != MeshDomain::Edge || layer.name != "sharp_edge");
+        let mut values: Vec<_> = evaluated.sharp_edge.iter().take(edges).copied().map(AttrElem::Bool).collect();
+        values.resize(edges, AttrElem::Bool(false));
+        layers.push(ModifierLayer { name: "sharp_edge".into(), data_type: 0, domain: MeshDomain::Edge, values });
     }
-    if let Some(CustomNormals::Float(domain, normals)) = evaluated.custom_normals {
-        let len = match domain {
-            MeshDomain::Point => output.positions.len(),
-            MeshDomain::Face => output.faces.len(),
+    if let Some(CustomNormals::Float(domain, normals)) = evaluated.custom_normals.take() {
+        let expected = match domain {
+            MeshDomain::Point => points,
+            MeshDomain::Face => faces,
             MeshDomain::Corner => corners,
             _ => return Err(missing("custom_normal", domain)),
         };
-        if len != normals.len() {
+        if normals.len() != expected {
             return Err(missing("custom_normal", domain));
         }
-        let mut loop_index = 0;
-        let values = output
-            .faces
-            .iter()
-            .enumerate()
-            .map(|(face, f)| {
-                f.corners
-                    .iter()
-                    .map(|corner| {
-                        let index = match domain {
-                            MeshDomain::Point => corner.vertex,
-                            MeshDomain::Face => face,
-                            _ => loop_index,
-                        };
-                        loop_index += 1;
-                        AttrElem::Float3(normals[index])
-                    })
-                    .collect()
-            })
-            .collect();
-        source
-            .attrs
-            .corner_attrs
-            .retain(|attr| attr.name != "custom_normal");
-        source.attrs.corner_attrs.push(CornerDomainAttr {
-            name: "custom_normal".into(),
-            data_type: 7,
-            default: AttrElem::Float3([0.; 3]),
-            values,
-        });
+        let values = match domain {
+            MeshDomain::Point => evaluated.corner_verts.iter().map(|&v| AttrElem::Float3(normals[v as usize])).collect(),
+            MeshDomain::Face => evaluated.face_offsets.windows(2).enumerate().flat_map(|(f, w)| {
+                std::iter::repeat_n(AttrElem::Float3(normals[f]), (w[1] - w[0]) as usize)
+            }).collect(),
+            MeshDomain::Corner => normals.into_iter().map(AttrElem::Float3).collect(),
+            _ => unreachable!(),
+        };
+        layers.retain(|l| l.domain != MeshDomain::Corner || l.name != "custom_normal");
+        layers.push(ModifierLayer { name: "custom_normal".into(), data_type: 7, domain: MeshDomain::Corner, values });
     }
-    source.attrs.vertex_weights = evaluated.weights;
-    output.attrs = source.attrs;
+    let mut uvs = if evaluated.uvs.len() == corners {
+        evaluated.uvs.to_vec()
+    } else {
+        vec![[0.; 2]; corners]
+    };
     if merge_customdata && remaps && !evaluated.uvs.is_empty() {
-        merge_uvs(&mut output);
+        merge_uvs(&evaluated.corner_verts, &mut uvs, &mut layers, points);
     }
-    Ok(output)
+    evaluated.material_indices.resize(faces, 0);
+    evaluated.sharp_face.resize(faces, false);
+    Ok(FlatBake {
+        geometry: MeshGeometry {
+            positions: evaluated.positions,
+            edges: evaluated.edges,
+            face_offsets: evaluated.face_offsets,
+            corner_verts: evaluated.corner_verts,
+            uvs,
+            material_indices: evaluated.material_indices,
+            sharp_face: evaluated.sharp_face,
+            sharp_edge: Vec::new(),
+        },
+        layers,
+        weights: evaluated.weights,
+        has_groups: !source.vertex_groups.is_empty(),
+        shapes,
+    })
 }
 
 impl NativeEngine {
@@ -518,7 +501,7 @@ impl NativeEngine {
                 "Modifier cannot be applied to a mesh with shape keys",
             ));
         }
-        let cage = bake(self, object, modifier, kind, merge_customdata)?;
+        let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
             let target = if users > 1 {
                 let copy = engine.copy_id(mesh)?;
@@ -536,17 +519,16 @@ impl NativeEngine {
             } else {
                 mesh
             };
-            if !cage.attrs.vertex_group_names.is_empty() {
+            if baked.has_groups {
                 let existing = engine.value(target)?;
-                let verts = existing
-                    .int("totvert")
-                    .max(existing.int("verts_num"))
-                    .max(0) as usize;
-                if verts != cage.positions.len() {
+                let verts = existing.int("totvert").max(existing.int("verts_num")).max(0) as usize;
+                if verts != baked.geometry.positions.len() {
                     engine.replace_mesh_weights(target, &[])?;
                 }
             }
-            engine.bmesh_write(target, &cage)?;
+            engine.write_modifier_geometry(
+                target, baked.geometry, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+            )?;
             engine.remove_object_modifier(object, modifier)?;
             Ok(warning)
         })
@@ -656,6 +638,66 @@ mod tests {
                 (min.min(p[0]), max.max(p[0]))
             });
         (mesh.positions.len(), mesh.face_count(), min, max)
+    }
+
+    #[test]
+    fn polygon_columns_match_bmesh_bake_bytes() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for kind in ["DISPLACE", "ARRAY", "MIRROR", "SOLIDIFY", "SUBSURF", "DECIMATE", "WELD"] {
+            let mut new = NativeEngine::from_bytes(&reset)?;
+            let object = new.find(Kind::Object, "Cube")?;
+            let modifier = new.add_object_modifier(object, kind, Some("Bake"))?;
+            if kind == "DISPLACE" {
+                new.set_json(modifier, "direction", json!("Z"))?;
+            }
+            let scene = new.exact_save();
+            let mut old = NativeEngine::from_bytes(scene)?;
+            let mut new = NativeEngine::from_bytes(scene)?;
+            let object = old.find(Kind::Object, "Cube")?;
+            let modifier = old.modifiers(object)?[0];
+            let previous = bake_flat(&old, object, modifier, kind, true)?;
+            let geometry = previous.geometry;
+            let mut cage = crate::dom::mesh::blend_mesh_to_bmesh(&Mesh {
+                positions: geometry.positions, edges: geometry.edges, face_offsets: geometry.face_offsets,
+                corner_verts: geometry.corner_verts, uvs: geometry.uvs.into(),
+                material_indices: geometry.material_indices, sharp_face: geometry.sharp_face,
+                ..Mesh::default()
+            })?;
+            for l in previous.layers {
+                use crate::bmesh::attrs::{CornerDomainAttr, DomainAttr, EdgeDomainAttr};
+                let default = l.values.first().copied().map(AttrElem::zero_like).unwrap_or(AttrElem::Float(0.));
+                match l.domain {
+                    MeshDomain::Point | MeshDomain::Face => {
+                        let rows = if l.domain == MeshDomain::Point { &mut cage.attrs.point_attrs } else { &mut cage.attrs.face_attrs };
+                        rows.push(DomainAttr { name: l.name, data_type: l.data_type, values: l.values });
+                    }
+                    MeshDomain::Corner => {
+                        let mut values = l.values.into_iter();
+                        cage.attrs.corner_attrs.push(CornerDomainAttr {
+                            name: l.name, data_type: l.data_type, default,
+                            values: cage.faces.iter().map(|f| values.by_ref().take(f.corners.len()).collect()).collect(),
+                        });
+                    }
+                    MeshDomain::Edge => cage.attrs.edge_attrs.push(EdgeDomainAttr {
+                        name: l.name, data_type: l.data_type, default,
+                        values: cage.edges.iter().zip(l.values).map(|(&[a, b], v)| (edge(a, b), v)).collect(),
+                    }),
+                    MeshDomain::Other => unreachable!(),
+                }
+            }
+            old.transaction(|engine| {
+                engine.bmesh_write(object, &cage)?;
+                engine.remove_object_modifier(object, modifier)
+            })?;
+            let object = new.find(Kind::Object, "Cube")?;
+            let modifier = new.modifiers(object)?[0];
+            new.apply_modifier(object, modifier, false, true)?;
+            let expected = old.exact_save();
+            let actual = new.exact_save();
+            let diff = actual.iter().zip(expected).position(|(a, b)| a != b);
+            assert!(actual == expected, "{kind}: flat bake changed the saved file ({} vs {} bytes; first difference {diff:?})", actual.len(), expected.len());
+        }
+        Ok(())
     }
 
     #[test]

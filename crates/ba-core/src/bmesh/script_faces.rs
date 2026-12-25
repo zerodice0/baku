@@ -1,5 +1,6 @@
 use super::{Corner, EditSelection, Face, Mesh, attrs::AttrElem, key};
 use anyhow::{Result, ensure};
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
@@ -210,7 +211,7 @@ impl Mesh {
             self.attrs.push_face(&attrs,&rows);
             self.faces.push(face);
         }
-        self.rebuild(&BTreeSet::new());
+        self.rebuild(&FxHashSet::default());
         let mut out=EditSelection::from_mesh(self);
         out.flags[0][..s.flags[0].len()].copy_from_slice(&s.flags[0]);
         out.flags[2][orig..].fill(1);

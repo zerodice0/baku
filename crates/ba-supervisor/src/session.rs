@@ -76,6 +76,9 @@ pub struct SessionRecord {
     /// reported it at start; 0 when unknown (a record written by an older supervisor).
     #[serde(default)]
     pub protocol: u32,
+    /// Build reported by the daemon that owns this generation's token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 /// How [`SessionManager::await_exit`] waits for a daemon's exit.
@@ -576,26 +579,26 @@ impl SessionManager {
         timeout: Duration,
         expect_session: Option<&str>,
     ) -> Option<Value> {
-        if !record.socket_path.exists() {
-            return None;
-        }
-        let info = exchange_value(
-            &record.socket_path,
-            &record.token,
-            "session.ping",
-            json!({}),
-            timeout,
-        )
-        .ok()?;
-        if info.get("pong").and_then(Value::as_bool) != Some(true) {
-            return None;
-        }
-        if let Some(expected) = expect_session
-            && info.get("session_id").and_then(Value::as_str) != Some(expected)
+        self.probe_response(record, timeout, expect_session)?.result
+    }
+
+    fn probe_response(
+        &self,
+        record: &SessionRecord,
+        timeout: Duration,
+        expect_session: Option<&str>,
+    ) -> Option<Response> {
+        let request = Request::new("session.ping", json!({}))
+            .with_id("supervisor")
+            .with_token(&record.token);
+        let response = exchange(&record.socket_path, &request, timeout).ok()?;
+        let info = response.result.as_ref()?;
+        if !response.ok || info["pong"] != true
+            || expect_session.is_some_and(|expected| info["session_id"].as_str() != Some(expected))
         {
             return None;
         }
-        Some(info)
+        Some(response)
     }
 
     fn socket_dir_allowed(&self, path: &Path) -> bool {
@@ -1059,10 +1062,12 @@ impl SessionManager {
                 .ok()
                 .and_then(|map| map.get(session_id).cloned()),
             protocol: 0,
+            build: None,
         };
-        record.protocol = self
-            .probe(&record, Duration::from_secs(2), Some(session_id))
-            .map_or(0, |pong| pong_protocol(&pong));
+        if let Some(response) = self.probe_response(&record, Duration::from_secs(2), Some(session_id)) {
+            record.protocol = response.result.as_ref().map_or(0, pong_protocol);
+            record.build = response.build;
+        }
         if let Err(e) = self.write_record(&record) {
             self.end_daemon(session_id, None, ExitRule::Within(Duration::ZERO), true)?;
             self.cleanup_files(&record, false);

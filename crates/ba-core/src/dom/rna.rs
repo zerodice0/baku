@@ -154,11 +154,15 @@ impl RnaRef {
                 _ => Err(ShimError::missing(key)),
             },
             Self::Record(h) => {
-                engine.value(*h)?;
+                let record = engine.value(*h)?;
                 if let Ok(value) = engine.ptr(*h, key) {
                     return Ok(ptr(value));
                 }
-                if engine.collection_items(*h, key).is_ok() {
+                // Accessing a collection (for example to set objects.active)
+                // does not need to resolve every one of its member handles.
+                let object_collection = matches!((record.ty(), key),
+                    ("Scene" | "ViewLayer" | "Collection", "objects") | ("Collection", "all_objects"));
+                if object_collection || engine.collection_items(*h, key).is_ok() {
                     return Ok(Ref(Self::Children(*h, key.to_owned())));
                 }
                 Ok(Json(engine.get_json(*h, key)?))

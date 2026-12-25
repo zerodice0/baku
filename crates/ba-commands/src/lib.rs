@@ -186,8 +186,14 @@ impl HandlerRegistry {
     }
 
     pub fn register(&mut self, name: &str, f: HandlerFn) {
-        self.handlers.insert(name.to_string(), f);
-        self.names = self.handlers.keys().cloned().collect();
+        let index = self.names.binary_search_by(|existing| existing.as_str().cmp(name));
+        match index {
+            Ok(_) => *self.handlers.get_mut(name).expect("registered command") = f,
+            Err(index) => {
+                self.handlers.insert(name.to_owned(), f);
+                self.names.insert(index, name.to_owned());
+            }
+        }
     }
 
     pub fn names(&self) -> Vec<String> {

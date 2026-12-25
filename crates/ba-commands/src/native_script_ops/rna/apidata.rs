@@ -887,9 +887,15 @@ fn call(args: Vec<HostValue>) -> Host {
                     .snapshots
                     .get(&h)
                     .map(|cp| cp.doc_generation());
+                let revision = run.engine.doc_generation();
+                // The graph has already observed these validated rows even
+                // though nobody has requested a render snapshot for them.
+                let already_observed_rows = op == "graph_ensure" && !tagged
+                    && previous == Some(revision) && run.engine.can_defer_mesh_row_evaluation();
                 let changed = tagged
-                    || previous.is_some_and(|rev| rev != run.engine.doc_generation())
-                    || run.engine.has_deferred_eval();
+                    || previous.is_some_and(|rev| rev != revision)
+                    || (run.engine.has_deferred_eval() && !already_observed_rows);
+                let mut deferred_rows = false;
                 if op == "graph_update" || tagged {
                     run.engine.depsgraph_update()?;
                     run.engine.refresh_compositor_render_layers()?;
@@ -900,10 +906,15 @@ fn call(args: Vec<HostValue>) -> Host {
                         return Ok(HostValue::Bool(false));
                     }
                     run.engine.refresh_compositor_render_layers()?;
-                    run.engine.flush_deferred_eval()?;
+                    deferred_rows = run.engine.can_defer_mesh_row_evaluation();
+                    if !deferred_rows {
+                        run.engine.flush_deferred_eval()?;
+                    }
                 }
                 super::animation::evaluate_tagged_actions(run);
-                forward_evaluation_warnings(run);
+                if !deferred_rows {
+                    forward_evaluation_warnings(run);
+                }
                 run.apidata_graphs
                     .snapshots
                     .insert(h, run.engine.checkpoint());

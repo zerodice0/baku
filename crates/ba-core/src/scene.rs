@@ -132,15 +132,8 @@ fn copy_raw(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
 }
 
 fn copy_string(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
-    let slab = slab_of(s, h, 14, what)?;
-    let text = decode_string(slab.bytes(), what)?;
-    let got = r
-        .string(&text)
-        .with_context(|| format!("cannot copy {what}"))?;
-    if got != h {
-        bail!("{what} slab hash changed while rebuilding");
-    }
-    Ok(())
+    slab_of(s, h, 14, what)?;
+    r.share(s, h).with_context(|| format!("cannot share {what}"))
 }
 
 fn copy_attributes(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
@@ -148,18 +141,11 @@ fn copy_attributes(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<
         return Ok(());
     }
     let slab = slab_of(s, h, 5, what)?;
-    let mut attrs = decode_attributes(slab.bytes(), what)?;
-    for attr in &attrs {
+    for attr in decode_attributes(slab.bytes(), what)? {
         copy_string(s, r, attr.name, "attribute name")?;
         copy_raw(s, r, attr.data, "attribute data")?;
     }
-    let got = r
-        .attributes(&mut attrs)
-        .with_context(|| format!("cannot copy {what}"))?;
-    if got != h {
-        bail!("{what} slab hash changed while rebuilding");
-    }
-    Ok(())
+    r.share(s, h).with_context(|| format!("cannot share {what}"))
 }
 
 fn copy_motion(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
@@ -179,13 +165,7 @@ fn copy_motion(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> 
             copy_raw(s, r, stream, "motion position stream")?;
         }
     }
-    let got = r
-        .motion(&motion)
-        .with_context(|| format!("cannot copy {what}"))?;
-    if got != h {
-        bail!("{what} slab hash changed while rebuilding");
-    }
-    Ok(())
+    r.share(s, h).with_context(|| format!("cannot share {what}"))
 }
 
 fn copy_graph_resources(s: &Snapshot, r: &mut Resources, graph: &MaterialGraph) -> Result<()> {
@@ -215,13 +195,9 @@ fn copy_graph(s: &Snapshot, r: &mut Resources, h: H, what: &str) -> Result<()> {
     let graph = MaterialGraph::decode(graph_bytes, strings_slab.bytes())
         .with_context(|| format!("invalid {what} graph"))?;
     copy_graph_resources(s, r, &graph)?;
-    let got = r
-        .material(&graph)
-        .with_context(|| format!("cannot copy {what} graph"))?;
-    if got != h {
-        bail!("{what} graph slab hash changed while rebuilding");
-    }
-    Ok(())
+    r.share(s, strings_hash)
+        .with_context(|| format!("cannot share {what} graph strings"))?;
+    r.share(s, h).with_context(|| format!("cannot share {what} graph"))
 }
 
 /// Rebuild a builder `Scene` from a valid BSG1 snapshot without losing any

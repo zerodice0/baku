@@ -416,6 +416,15 @@ pub struct Rig {
     drivers_failed: bool,
 }
 
+fn saved_frame(file: &Blend<'_>) -> Option<f32> {
+    file.ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .or_else(|| file.ids("SC").next())
+        .map(|scene| scene.int("r.cfra") as i32 as f32 + scene.float("r.subframe"))
+}
+
 pub struct SkinFrame {
     /// Bone deformations are blended in armature space, as in Blender,
     /// before transforming the result back to mesh space.
@@ -811,13 +820,7 @@ impl Rig {
                 segments.split(pose.armature(), skin.bind, &skin.basis, &mut skin.weights);
             }
         }
-        let saved_frame = file
-            .ids("GLOB")
-            .next()
-            .and_then(|v| v.follow("curscene"))
-            .filter(|v| v.ty() == "Scene")
-            .or_else(|| file.ids("SC").next())
-            .map(|scene| scene.int("r.cfra") as i32 as f32 + scene.float("r.subframe"));
+        let saved_frame = saved_frame(file);
         let drivers_failed =
             owner_drivers_failed || objects.iter().any(|object| object.drivers_failed);
         Ok(Self {
@@ -837,6 +840,18 @@ impl Rig {
             drivers_failed,
         })
     }
+    /// A frame-only edit changes when an authored saved pose is valid, not
+    /// the prepared bind streams. The caller must keep the source rig and all
+    /// dependencies unchanged, and use this only with a single source file.
+    pub fn refresh_saved_frame(&mut self, file: &Blend<'_>) {
+        self.set_saved_frame(saved_frame(file));
+    }
+
+    fn set_saved_frame(&mut self, frame: Option<f32>) {
+        self.saved_frame = frame;
+        self.external.set_saved_frame(frame);
+    }
+
     /// Whether a driver of the armature or an object it reaches could not
     /// be read.
     pub fn drivers_unsupported(&self) -> bool {

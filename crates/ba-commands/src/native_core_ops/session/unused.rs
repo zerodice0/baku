@@ -8,7 +8,7 @@
 //! another datablock, or of the file's globals, points at it. A pointer Blender does not count
 //! as a user generally keeps its target too. Weak override item references do not.
 
-use ba_blend::{Blend, Block, Dna, Endian};
+use ba_blend::{Blend, Block, BlockDelta, Dna, Endian};
 use std::{collections::{HashMap, HashSet}, io::{self, Write}};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
@@ -412,6 +412,48 @@ pub(super) struct WritePlan(Vec<Splice>);
 impl WritePlan {
     pub(super) fn unchanged(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The linked writer needs to follow references in the filtered scene.
+    /// Apply only the metadata edits, rather than writing and reparsing all
+    /// of the surviving meshes and packed bytes to present that view.
+    pub(super) fn filtered(&self, file: &Blend<'_>) -> ba_blend::Result<Blend<'static>> {
+        let mut delta = BlockDelta::default();
+        let blocks = file.blocks();
+        let mut splices = self.0.iter().peekable();
+        while let Some(splice) = splices.next() {
+            let index = blocks.partition_point(|b| b.start <= splice.start);
+            if splice.len == 0 {
+                delta.deleted_ids.push(blocks[index].old);
+                continue;
+            }
+            let index = index - 1;
+            let block = &blocks[index];
+            let end = block.start + block.len;
+            let mut payload = file.payload(block).to_vec();
+            let mut patch = |s: &Splice| {
+                payload[s.start - block.start..s.end - block.start].copy_from_slice(&s.replacement[..s.len]);
+            };
+            patch(splice);
+            while splices.peek().is_some_and(|s| s.start < end) {
+                patch(splices.next().unwrap());
+            }
+            if block.code == *b"DATA" {
+                let owner = blocks[..index].iter().rev().find(|b| b.code != *b"DATA")
+                    .ok_or(ba_blend::Error::Invalid("unowned save metadata"))?;
+                delta.changed_data.push((owner.old, block.old, payload));
+            } else {
+                delta.changed_ids.push((block.old, payload));
+            }
+        }
+        file.with_delta(delta)
+    }
+
+    pub(super) fn write_zstd(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {
+        file.write_zstd_spliced(
+            out,
+            self.0.iter().map(|s| (s.start..s.end, &s.replacement[..s.len])),
+        )
     }
 
     pub(super) fn write(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {

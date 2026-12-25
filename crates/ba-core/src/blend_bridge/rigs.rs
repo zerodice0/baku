@@ -90,7 +90,16 @@ fn evaluate_rig_in(
 }
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
-    let mut sample = evaluate_pose(file, dir, objects, frame);
+    evaluate_with_programs(file, dir, objects, frame, None)
+}
+
+/// Reuse prepared rig streams across seeks of the same authored revision.
+/// `revision` must not be reused for a channel-patched input.
+pub(super) fn evaluate_with_programs(
+    file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32,
+    programs: Option<(u64, &SkinPrograms)>,
+) -> Sample {
+    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs);
     super::eval::cache_geometry::stage(
         file,
         dir,
@@ -120,6 +129,71 @@ pub(super) fn evaluate_pose_with_targets(
     objects: &[Object],
     frame: f32,
     extra_targets: impl Iterator<Item = u64>,
+) -> Sample {
+    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None)
+}
+
+#[derive(Default)]
+pub(super) struct SkinPrograms(std::sync::Mutex<PreparedSkins>);
+
+#[derive(Default)]
+struct PreparedSkins {
+    revision: Option<u64>,
+    entries: HashMap<u64, PreparedSkin>,
+    units: usize,
+}
+
+struct PreparedSkin {
+    users: Vec<u64>,
+    units: usize,
+    player: AnimatedRig,
+}
+
+impl SkinPrograms {
+    fn sample<T>(
+        &self, revision: u64, armature: u64, users: &[&Object], units: usize,
+        charge_hit: impl FnOnce(), make: impl FnOnce() -> Result<AnimatedRig>,
+        run: impl FnOnce(&mut AnimatedRig) -> Result<T>,
+    ) -> Result<T> {
+        const LIMIT: usize = 2_000_000;
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.revision != Some(revision) {
+            *cache = PreparedSkins { revision: Some(revision), ..Default::default() };
+        }
+        if let Some(entry) = cache.entries.get_mut(&armature)
+            && entry.users.iter().copied().eq(users.iter().map(|o| o.old))
+        {
+            charge_hit();
+            return run(&mut entry.player);
+        }
+        if let Some(old) = cache.entries.remove(&armature) {
+            cache.units -= old.units;
+        }
+        if cache.units > LIMIT.saturating_sub(units) || cache.entries.len() == 64 {
+            cache.units = 0;
+            cache.entries.clear();
+        }
+        let mut player = make()?;
+        let result = run(&mut player)?;
+        if units <= LIMIT && player.rig().skins().len() == users.len() {
+            cache.units += units;
+            cache.entries.insert(armature, PreparedSkin {
+                users: users.iter().map(|o| o.old).collect(),
+                units,
+                player,
+            });
+        }
+        Ok(result)
+    }
+}
+
+fn evaluate_pose_impl(
+    file: &Blend<'_>,
+    dir: &Path,
+    objects: &[Object],
+    frame: f32,
+    extra_targets: impl Iterator<Item = u64>,
+    programs: Option<(u64, &SkinPrograms)>,
 ) -> Sample {
     let mut sample = Sample::default();
     super::eval::nonmesh::collect(file, objects, &mut sample.linked);
@@ -208,7 +282,7 @@ pub(super) fn evaluate_pose_with_targets(
     let engine = Engine::cpu();
     // Rig::read materializes a separate basis and key deltas per skinned
     // object, even for linked users of one cage. Account before binding.
-    let mut remaining = usize::MAX;
+    let remaining = std::cell::Cell::new(usize::MAX);
     for (id, users) in groups {
         let Some(&arm) = by_old.get(&id) else {
             continue;
@@ -238,25 +312,57 @@ pub(super) fn evaluate_pose_with_targets(
         };
         // An unsupported skin must not suppress pose evaluation for
         // bone-parented leaf objects.
-        let skinned = cost
-            .and_then(|n| remaining.checked_sub(n))
-            .and_then(|left| {
-                if users.is_empty() {
-                    return None;
-                }
+        let units = cost.filter(|_| !users.is_empty() && unique(arm));
+        let make = || {
+            let skinned = units.and_then(|n| remaining.get().checked_sub(n)).and_then(|left| {
                 let names: Vec<_> = users.iter().map(|o| o.name.as_str()).collect();
                 let rig = bind(&names).ok()?;
-                remaining = left;
+                remaining.set(left);
                 Some(rig)
             });
-        let result = skinned.map_or_else(|| bind(&[]), Ok).and_then(|rig| {
-            let mut player = AnimatedRig::prepare(&engine, rig)?;
+            AnimatedRig::prepare(&engine, skinned.map_or_else(|| bind(&[]), Ok)?)
+        };
+        let run = |player: &mut AnimatedRig| {
+            if programs.is_some() && linked.is_none() {
+                player.rig_mut().refresh_saved_frame(file);
+            }
             let world = |old| by_old.get(&old).map(|o| Mat4::from_cols_array_2d(&o.matrix_world));
             let pose = evaluate_rig_in(file, player.rig(), arm.old, frame, &world, &sample.poses)?;
             let (pose, meshes) = player.deform(pose)?;
-            Ok((player, pose, meshes))
-        });
-        let (player, pose, meshes) = match result {
+            let armature = player.rig().pose().armature();
+            let rest = armature.bones.iter().map(|b| (b.name.clone(), Mat4::from_cols_array_2d(&b.rest))).collect();
+            let local = armature.bones.iter().enumerate().filter_map(|(i, b)| {
+                player.rig().pose().bone_local(i, &pose.bones, pose.bones[i])
+                    .ok().map(|m| (b.name.clone(), m))
+            }).collect();
+            let special_bones = armature.bones.iter().filter_map(|b| {
+                let (bendy, envelope) = (b.segments > 1, b.flag & (1 << 11) != 0);
+                (bendy || envelope).then(|| (b.name.clone(), (bendy, envelope)))
+            }).collect();
+            let bones = armature.bones.iter().zip(pose.bones)
+                .map(|(b, m)| (b.name.clone(), (m, b.length)))
+                .collect();
+            // The program's CPU output is reused on the next call; copy
+            // coordinates while the caller still holds its program lease.
+            let points: Vec<_> = meshes.iter().map(|mesh| {
+                let points = mesh.positions.cpu().ok()?;
+                points.iter().all(|p| p.is_finite()).then(|| {
+                    points.iter().map(|p| p.truncate().to_array()).collect::<Vec<_>>()
+                })
+            }).collect();
+            Ok((Pose { world: pose.world, bones, rest, local, special_bones }, pose.warnings, points))
+        };
+        let result = if let (Some((revision, cache)), None, Some(units)) = (programs, &linked, units) {
+            // Reserve the same budget on hits as on freshly prepared skins.
+            if let Some(left) = remaining.get().checked_sub(units) {
+                cache.sample(revision, id, &users, units, || remaining.set(left), make, run)
+            } else {
+                make().and_then(|mut player| run(&mut player))
+            }
+        } else {
+            make().and_then(|mut player| run(&mut player))
+        };
+        let (pose, warnings, points) = match result {
             Ok(result) => result,
             Err(error) => {
                 sample.cache_warnings.push(format!(
@@ -265,41 +371,12 @@ pub(super) fn evaluate_pose_with_targets(
                 continue;
             }
         };
-        sample.cache_warnings.extend(pose.warnings.into_iter().map(|warning| {
+        sample.cache_warnings.extend(warnings.into_iter().map(|warning| {
             format!("Object '{}': {warning}", arm.name)
         }));
-        let armature = player.rig().pose().armature();
-        let rest = armature.bones.iter().map(|b| (b.name.clone(), Mat4::from_cols_array_2d(&b.rest))).collect();
-        let local = armature.bones.iter().enumerate().filter_map(|(i, b)| {
-            player.rig().pose().bone_local(i, &pose.bones, pose.bones[i])
-                .ok().map(|m| (b.name.clone(), m))
-        }).collect();
-        let special_bones = armature.bones.iter().filter_map(|b| {
-            let (bendy, envelope) = (b.segments > 1, b.flag & (1 << 11) != 0);
-            (bendy || envelope).then(|| (b.name.clone(), (bendy, envelope)))
-        }).collect();
-        let bones = armature.bones.iter().zip(pose.bones)
-            .map(|(b, m)| (b.name.clone(), (m, b.length)))
-            .collect();
-        sample.poses.insert(
-            id,
-            Pose {
-                world: pose.world,
-                bones,
-                rest,
-                local,
-                special_bones,
-            },
-        );
-        for (user, mesh) in users.iter().zip(meshes) {
-            let Ok(points) = mesh.positions.cpu() else {
-                continue;
-            };
-            if !points.iter().all(|p| p.is_finite()) {
-                continue;
-            }
-            let mut points: Vec<[f32; 3]> =
-                points.iter().map(|p| p.truncate().to_array()).collect();
+        sample.poses.insert(id, pose);
+        for (user, points) in users.iter().zip(points) {
+            let Some(mut points) = points else { continue };
             // Lattices that follow this rig deform with its evaluated pose.
             // A skin that cannot go through all of them is not published.
             let mut lattices = super::eval::lattice_geometry::following(file, user).peekable();

@@ -24,10 +24,13 @@ fn compile_script_builtins() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let operators = builtin_source::source("bl_ops");
-    std::fs::write(out.join("bl_ops-source.hash"), blake3::hash(operators.as_bytes()).as_bytes())
-        .expect("write builtin operator source hash");
-    let modules = builtin_source::compile(operators).expect("compile Baku script builtins");
+    let boot = builtin_source::boot_modules(&builtin_source::source("bl_ops"))
+        .expect("compile Baku script boot image");
+    for (name, compiled) in builtin_source::BOOTS.into_iter().zip(boot) {
+        std::fs::write(out.join(format!("{name}.psbc")), compiled.to_bytes())
+            .expect("write script boot module");
+    }
+    let modules = builtin_source::compile().expect("compile Baku script builtins");
     for (name, (compiled, has_tla)) in modules {
         use std::io::Write;
         let mut file = std::fs::File::create(out.join(format!("{name}.psbc")))

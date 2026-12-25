@@ -12,6 +12,9 @@
 
 use super::math::{V3, add, cross, distance, dot, lerp, normalize, scale, sub};
 
+mod boxes;
+pub use boxes::BoxBvh;
+
 const LEAF_SIZE: usize = 4;
 
 /// Ray directions for the containment vote: unrelated to each other and to the axes.

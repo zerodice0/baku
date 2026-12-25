@@ -476,6 +476,20 @@ fn compute_locked(
 }
 
 fn link_condition(topo: &Topology, faces: &[Face], edge: &EdgeInfo) -> bool {
+    legal_link(
+        faces,
+        edge,
+        |v| topo.vertex_faces(v),
+        |a, b| topo.has_edge(a, b),
+    )
+}
+
+fn legal_link<'a>(
+    faces: &[Face],
+    edge: &EdgeInfo,
+    vertex_faces: impl Fn(u32) -> &'a [u32],
+    has_edge: impl Fn(u32, u32) -> bool,
+) -> bool {
     if edge.count != 1 && edge.count != 2 {
         return false;
     }
@@ -493,7 +507,7 @@ fn link_condition(topo: &Topology, faces: &[Face], edge: &EdgeInfo) -> bool {
     // surviving faces would coincide even though the neighbor test passes.
     if edge.count == 2
         && [u, v].iter().all(|&x| {
-            topo.vertex_faces(x).iter().any(|&f| {
+            vertex_faces(x).iter().any(|&f| {
                 let t = faces[f as usize].verts;
                 t.contains(&e0) && t.contains(&e1)
             })
@@ -501,16 +515,16 @@ fn link_condition(topo: &Topology, faces: &[Face], edge: &EdgeInfo) -> bool {
     {
         return false;
     }
-    let fu = topo.vertex_faces(u);
-    let fv = topo.vertex_faces(v);
+    let fu = vertex_faces(u);
+    let fv = vertex_faces(v);
     let (s, other) = if fu.len() <= fv.len() { (u, v) } else { (v, u) };
-    for &fi in topo.vertex_faces(s) {
+    for &fi in vertex_faces(s) {
         let tri = faces[fi as usize].verts;
         for &w in &tri {
             if w == s || w == other {
                 continue;
             }
-            if w != e0 && w != e1 && topo.has_edge(other, w) {
+            if w != e0 && w != e1 && has_edge(other, w) {
                 return false;
             }
         }
