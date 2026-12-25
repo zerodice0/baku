@@ -51,9 +51,9 @@ fn usage(root: &Value) -> HashMap<usize, Usage> {
     for mesh in array(root, "meshes") {
         for primitive in array(mesh, "primitives") {
             let triangles = primitive["mode"].as_u64().unwrap_or(TRIANGLES) == TRIANGLES;
-            for accessor in primitive["attributes"]
-                .as_object()
-                .into_iter()
+            for accessor in std::iter::once(&primitive["attributes"])
+                .chain(array(primitive, "targets"))
+                .filter_map(Value::as_object)
                 .flat_map(|attributes| attributes.values())
             {
                 if let Some(id) = accessor.as_u64().and_then(|id| usize::try_from(id).ok()) {
@@ -262,7 +262,6 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
                     "byteStride": stride,
                     "count": count,
                     "mode": mode,
-                    "filter": "NONE",
                 });
                 view["buffer"] = json!(placeholder);
                 if *mode == "ATTRIBUTES" {

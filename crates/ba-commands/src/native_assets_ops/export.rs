@@ -4087,6 +4087,7 @@ fn stage_glb(
     let mut variants = Vec::new();
     let cameras: HashSet<_> = scene.cameras.values().map(|c| c.entity).collect();
     let lights: HashSet<_> = scene.lights.values().map(|l| l.entity).collect();
+    let mut variant_names = None;
     for entity in scene.entities.values() {
         if entity.visibility == 0 && entity.flags & 1 == 0 {
             continue;
@@ -4105,7 +4106,7 @@ fn stage_glb(
             if params.materials
                 && let Some(object) = objects.get(&name)
                 && let Ok(Some(data)) = engine.ptr(object, "data")
-                && let Ok(Value::Object(properties)) = engine.idprop_get(data, "gltf2_variants")
+                && let Ok(properties) = super::variants::read_mesh(engine, data, &mut variant_names)
                 && !properties.is_empty()
             {
                 let mut slots: BTreeSet<_> = mesh.tri_material.iter().copied().collect();
@@ -4408,12 +4409,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let gltf_params = parse_gltf_params(params)?;
         let object_index = scene::ObjectIndex::new(ctx.engine);
         let mut deformation = deform::collect(ctx.engine, &object_index, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
-        if compression != "none" && !deformation.meshes.is_empty() {
-            return Err(unsupported(
-                format!("glTF {compression} compression does not support skins or morph targets"),
-                "Use gltf_compression: 'none' to export the deformation.",
-            ));
-        }
         let camera_fovs = gltf_params.cameras && gltf_params.pointer_animation;
         // Bare frame bounds still request a baked slice; glTF's default mode
         // without a range is ACTIONS, as in Blender.

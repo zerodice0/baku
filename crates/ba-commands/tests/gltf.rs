@@ -1159,6 +1159,100 @@ return {
     });
 }
 
+/// Distinct morph deltas expose vertices reordered by a compression codec.
+#[test]
+fn skinned_morph_survives_gltf_compression_in_blender() {
+    shared_engine(|engine| {
+        let Some(stock) = stock_blender() else { return; };
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut state = SessionState::new("test-gltf-deformed-codecs");
+        let mut cfg = BaConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        engine.file_reset(64, 64, 4, 24).unwrap();
+        let script = concat!(include_str!("../../../tools/gltf/bind.js"), "\n", r#"
+            ob.shape_key_add({name:"Basis", from_mix:false});
+            const morph = ob.shape_key_add({name:"Distinct", from_mix:false});
+            const points = new Float32Array(3 * me.vertices.length);
+            me.vertices.foreach_get("co", points);
+            for (let i=0; i<me.vertices.length; i++) points[i*3+1] += (i+1)/10;
+            morph.data.foreach_set("co", points);
+        "#);
+        script_json(&mut make_ctx(engine, &mut state, &mut cfg, &specs, &names), script);
+
+        let mut paths = Vec::new();
+        for codec in ["none", "draco", "meshopt"] {
+            let path = dir.path().join(format!("{codec}.glb"));
+            asset_export(&mut make_ctx(engine, &mut state, &mut cfg, &specs, &names), &json!({
+                "path": path, "gltf_compression": codec, "apply_modifiers": false
+            })).unwrap_or_else(|err| panic!("{codec}: {err:?}"));
+            let doc = gltf_json(&path);
+            assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 2);
+            let primitive = &doc["meshes"][0]["primitives"][0];
+            let target = primitive["targets"][0]["POSITION"].as_u64().unwrap() as usize;
+            let attributes = &primitive["attributes"];
+            for name in ["POSITION", "JOINTS_0", "WEIGHTS_0"] {
+                let index = attributes[name].as_u64().unwrap() as usize;
+                assert_eq!(doc["accessors"][index]["count"], doc["accessors"][target]["count"]);
+            }
+            if codec == "draco" {
+                let encoded = &primitive["extensions"]["KHR_draco_mesh_compression"]["attributes"];
+                for name in ["POSITION", "JOINTS_0", "WEIGHTS_0"] {
+                    assert!(encoded[name].is_number(), "{name} is not in Draco");
+                    let index = attributes[name].as_u64().unwrap() as usize;
+                    assert!(doc["accessors"][index].get("bufferView").is_none());
+                }
+            }
+            if codec == "meshopt" {
+                assert!(doc["extensionsUsed"].as_array().unwrap()
+                    .iter().any(|extension| extension == "EXT_meshopt_compression"));
+            }
+            assert!(doc["accessors"][target]["bufferView"].is_number());
+            paths.push(path);
+        }
+
+        let inputs = serde_json::to_string(&serde_json::to_string(&paths).unwrap()).unwrap();
+        stock_python(&stock, None, &format!(r#"
+import bpy, json
+def scene(path):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=path)
+    obj = next(o for o in bpy.context.scene.objects if o.type == 'MESH')
+    armature = next(o for o in bpy.context.scene.objects if o.type == 'ARMATURE')
+    assert len(armature.data.bones) == 2
+    keyed = obj.data.shape_keys.key_blocks['Distinct'].data
+    points = [tuple(v.co) for v in obj.data.vertices]
+    skin = [{{obj.vertex_groups[g.group].name: g.weight for g in v.groups if g.weight > 1e-6}}
+            for v in obj.data.vertices]
+    morph = [tuple(keyed[i].co - v.co) for i,v in enumerate(obj.data.vertices)]
+    faces = [tuple(p.vertices) for p in obj.data.polygons]
+    return points, skin, morph, faces
+
+def distance(a,b):
+    return max(abs(x-y) for x,y in zip(a,b))
+
+def cycle(face):
+    return min(face[i:]+face[:i] for i in range(len(face)))
+
+plain, *compressed = json.loads({inputs})
+points, skin, morph, faces = scene(plain)
+assert len({{tuple(round(x, 3) for x in d) for d in morph}}) > 1, morph
+canonical = [next(j for j,p in enumerate(points) if distance(base,p) < 1e-6) for base in points]
+for path in compressed:
+    other, weights, deltas, polys = scene(path)
+    assert len(other) == len(points), (path, len(other), len(points))
+    nearest = [min(range(len(points)), key=lambda i: distance(p, points[i])) for p in other]
+    for j,i in enumerate(nearest):
+        assert distance(other[j], points[i]) < 0.0005, (path, other[j], points[i])
+        assert distance(deltas[j], morph[i]) < 0.0005, (path, deltas[j], morph[i])
+        assert skin[i].keys() == weights[j].keys(), (path, weights[j], skin[i])
+        assert all(abs(w-weights[j][g]) < 0.001 for g,w in skin[i].items()), (path, weights[j], skin[i])
+    assert sorted(cycle(tuple(canonical[i] for i in f)) for f in faces) == \
+           sorted(cycle(tuple(canonical[nearest[i]] for i in f)) for f in polys), path
+"#));
+    });
+}
+
 /// \`KHR_materials_variants\` was a private layout only this importer could read. Stock Blender
 /// 5.3's own properties must hold the variant names and the per-slot materials, read here by the
 /// real add-on from a saved .blend.
@@ -1225,10 +1319,13 @@ if not hasattr(bpy.types.Scene, "gltf2_KHR_materials_variants_variants"):
     gltf2_blender_ui.variant_register()
 bpy.ops.wm.open_mainfile(filepath={:?})
 scene = bpy.context.scene
-out = {{"variants": [v.name for v in scene.gltf2_KHR_materials_variants_variants], "meshes": []}}
+out = {{"variants": [[v.name, v.variant_idx] for v in scene.gltf2_KHR_materials_variants_variants],
+       "meshes": [], "defaults": []}}
 for ob in bpy.data.objects:
     if ob.type != 'MESH':
         continue
+    for entry in ob.data.gltf2_variant_default_materials:
+        out["defaults"].append([entry.material_slot_index, entry.default_material.name])
     for entry in ob.data.gltf2_variant_mesh_data:
         out["meshes"].append({{
             "slot": entry.material_slot_index,
@@ -1245,7 +1342,8 @@ print("STOCK_VARIANTS:" + json.dumps(out))
             .find_map(|line| line.strip_prefix("STOCK_VARIANTS:"))
             .unwrap_or_else(|| panic!("stock Blender read no variants: {stdout}"));
         let value: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(value["variants"], json!(["Red", "Blue"]));
+        assert_eq!(value["variants"], json!([["Red", 0], ["Blue", 1]]));
+        assert_eq!(value["defaults"], json!([[0, "DefaultMat"]]));
         let entries = value["meshes"].as_array().cloned().unwrap_or_default();
         assert!(
             entries.iter().any(|entry| {

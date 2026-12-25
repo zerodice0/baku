@@ -3268,11 +3268,26 @@ fn gltf_export_carries_mirrored_weights_without_changing_static_geometry() {
     };
     let baseline = ::gltf::Gltf::from_slice(&std::fs::read(baseline).unwrap()).unwrap();
     assert_eq!(static_data(&doc), static_data(&baseline));
-    let path = dir.path().join("compressed.glb");
+    let load = |uri: &str| Err(format!("unexpected external resource: {uri}"));
+    let raw = gltf::read(&bytes, &load).unwrap();
+    let plain = raw.meshes.iter().find(|mesh| mesh.skin.is_some()).unwrap();
     for compression in ["draco", "meshopt"] {
-        let error = run(&mut engine, "asset.export", json!({"path":text(&path),"gltf_compression":compression})).unwrap_err();
-        assert!(error.message.contains("does not support skins or morph targets"));
-        assert!(!path.exists());
+        let path = dir.path().join(format!("{compression}.glb"));
+        run(&mut engine, "asset.export", json!({"path":text(&path),"objects":["Cube","Strip"],
+            "gltf_compression":compression})).unwrap();
+        let encoded = gltf::read(&std::fs::read(path).unwrap(), &load).unwrap();
+        let skin = encoded.meshes.iter().find(|mesh| mesh.skin.is_some()).unwrap();
+        assert_eq!(skin.positions.len(), plain.positions.len());
+        assert_eq!(skin.weights.len(), plain.weights.len());
+        for (point, weights) in skin.positions.iter().zip(&skin.weights) {
+            assert!(plain.positions.iter().zip(&plain.weights).any(|(p, expected)| {
+                glam::Vec3::from_array(*p).distance(glam::Vec3::from_array(*point)) < 0.0005
+                    && weights.len() == expected.len()
+                    && weights.iter().all(|&(joint, weight)| expected.iter().any(|&(j, w)| {
+                        j == joint && (w - weight).abs() < 0.001
+                    }))
+            }), "{compression}: {point:?} {weights:?}");
+        }
     }
 }
 

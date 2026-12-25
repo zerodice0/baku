@@ -12,6 +12,8 @@ use serde_json::{Map, Number, Value as JsonValue};
 use std::collections::HashSet;
 
 mod apimesh;
+mod registered;
+pub use registered::{RegisteredFields, RegisteredProperty};
 
 const IDP_STRING: u8 = 0;
 const IDP_INT: u8 = 1;
