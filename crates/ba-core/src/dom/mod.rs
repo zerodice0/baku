@@ -14,6 +14,8 @@ mod legacy_curves;
 pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry, fit_draw_stroke};
 pub use custom::{RegisteredFields, RegisteredProperty};
 mod rays;
+mod undo;
+pub use undo::SavedScene;
 mod animation;
 pub use animation::author::{KeyFilter, KeySegmentEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset};
 mod bulk;
@@ -560,6 +562,8 @@ struct Document {
     local_edits: Option<LocalEdits>,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
+    editor_undo: Option<Arc<undo::History>>,
+    undo_bytes: usize,
     next_addr: u64,
     dirty: bool,
     lazy: Arc<LazyDoc>,
@@ -814,6 +818,8 @@ impl Document {
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
+            editor_undo: previous.and_then(|d| d.editor_undo.clone()),
+            undo_bytes: previous.map_or(0, |d| d.undo_bytes),
             dirty: false,
             lazy: Arc::new(LazyDoc::default()),
         };
@@ -922,6 +928,18 @@ impl Document {
         } else {
             None
         };
+
+        if self.editor_undo.is_some() {
+            let delta = &finished.delta;
+            let added = delta.added.iter().map(|b| b.payload.len());
+            let ids = delta.changed_ids.iter().map(|(_, bytes)| bytes.len());
+            let data = delta.changed_data.iter().map(|(_, _, bytes)| bytes.len());
+            let deleted = delta.deleted_data.iter().filter_map(|&(owner, old)| {
+                self.file.blend().local_block_meta(owner, old).map(|b| b.len)
+            });
+            self.undo_bytes = added.chain(ids).chain(data).chain(deleted)
+                .fold(self.undo_bytes, |total, len| total.saturating_add(len));
+        }
 
         // Release any lazily cached flushed copy so `Arc::get_mut` / `Arc::make_mut`
         // can mutate `self.file` and `self.lifetimes` in place when no checkpoint
@@ -1061,6 +1079,8 @@ impl Document {
             local_edits: None,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
+            editor_undo: previous.editor_undo.clone(),
+            undo_bytes: if previous.editor_undo.is_some() { usize::MAX } else { 0 },
             next_addr,
             dirty: true,
             lazy: Arc::new(LazyDoc::default()),

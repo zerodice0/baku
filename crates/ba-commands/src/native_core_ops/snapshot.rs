@@ -12,7 +12,7 @@ use crate::SessionState;
 use crate::blend_digest::{IdDigestCategory, diff_id_digests, digest_blend_ids};
 use crate::state::{SceneAccess, SnapshotMeta};
 use ba_blend::{Blend, Endian};
-use ba_core::dom::NativeEngine;
+use ba_core::dom::{NativeEngine, SavedScene};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,28 @@ const OTHER_KINDS: [&str; 10] = [
 ];
 
 type IdDigest = BTreeMap<(String, String), u64>;
+
+/// Keep only the latest named snapshot warm. The file remains authoritative
+/// after park, across documents and when something replaces the saved copy.
+pub(crate) struct CachedSnapshot {
+    name: String,
+    file: std::fs::Metadata,
+    scene: SavedScene,
+}
+
+fn same_snapshot_file(saved: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
+    if saved.len() != now.len() || saved.modified().ok().zip(now.modified().ok()).is_none_or(|(a, b)| a != b) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        saved.dev() == now.dev() && saved.ino() == now.ino()
+            && (saved.ctime(), saved.ctime_nsec()) == (now.ctime(), now.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    false
+}
 
 fn now_epoch() -> f64 {
     SystemTime::now()
@@ -305,6 +327,9 @@ fn save(
             state.scratch_dir.display()
         ))
     })?;
+    state.snapshot_restore_cache = std::fs::metadata(&path).ok().and_then(|file| {
+        engine.saved_scene().map(|scene| CachedSnapshot { name: name.clone(), file, scene })
+    });
     let save_ms = elapsed_ms(started);
     let objects = object_count(&id_digest);
     let created_at = now_epoch();
@@ -359,22 +384,23 @@ fn restore_to(
     name: &str,
     file_cap: u64,
 ) -> Result<Value, CommandError> {
-    let (path, exists, file_seq, access) = {
+    let (path, file_seq, access, saved_objects) = {
         let meta = require_snapshot(state, name)?;
         (
             meta.path.clone(),
-            meta.path.is_file(),
             meta.file_seq,
             meta.access.clone(),
+            meta.objects,
         )
     };
-    if !exists {
+    let file = std::fs::metadata(&path).ok().filter(|file| file.is_file());
+    let Some(file) = file else {
         return Err(
             not_found(format!("Snapshot file for '{name}' is missing on disk"))
                 .with_hint("Delete the stale entry and save a fresh snapshot.")
                 .with_details(json!({"name": name, "path": path.to_string_lossy()})),
         );
-    }
+    };
 
     // The .blend the session has open, not the snapshot copy it opens to restore the scene.
     let prev_fp = engine.file_path();
@@ -385,9 +411,18 @@ fn restore_to(
     let plan = state.plan_files(file_seq, file_cap, false, refuse)?;
 
     let started = Instant::now();
-    let objects = engine.file_open_copy(&path).map_err(|e| {
-        shim(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
-    })?;
+    let try_cached = state.snapshot_restore_cache.as_ref().filter(|cached| {
+        cached.name == name && same_snapshot_file(&cached.file, &file)
+    });
+    let objects = if let Some(cached) = try_cached
+        && engine.restore_saved_scene(&cached.scene).map_err(shim)?
+    {
+        saved_objects as i32
+    } else {
+        engine.file_open_copy(&path).map_err(|e| {
+            shim(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
+        })?
+    };
     engine.stop_renderer();
     crate::render_executor::reset();
     // A copy of a scene without a file reports the path it recorded; the session keeps its own
