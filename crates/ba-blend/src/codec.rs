@@ -1880,6 +1880,18 @@ impl<'a> Blend<'a> {
         self.block_raw(old)
     }
 
+    /// Return the payload at the same index as [`Self::blocks`] without
+    /// resolving its serialized offset back to an overlay slot.
+    pub fn block_payload_at(&self, index: usize) -> Option<&[u8]> {
+        if self.is_structural() {
+            let layout = self.materialize_layout();
+            let block = layout.layout.blocks.get(index)?;
+            let raw_start = layout.raw_starts[index];
+            return Some(self.payload_by_raw_start(raw_start, block.len));
+        }
+        Some(self.payload_raw(self.layout.blocks.get(index)?))
+    }
+
     pub fn payload(&self, block: &Block) -> &[u8] {
         if self.is_structural() && (block.start & OVERLAY_START_BIT) == 0 {
             let Some(raw_start) = self.raw_start_of_real(block.start) else {

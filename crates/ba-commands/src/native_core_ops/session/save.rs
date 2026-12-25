@@ -159,7 +159,9 @@ fn write_file(dest: &Path, write: impl FnOnce(&mut std::io::BufWriter<&mut std::
     let written = (|| {
         std::fs::create_dir_all(folder)?;
         let mut pending = tempfile::NamedTempFile::new_in(folder)?;
-        let mut out = std::io::BufWriter::new(pending.as_file_mut());
+        // Structural overlays emit many small headers and medium payloads.
+        // Combine them rather than writing each mesh array separately.
+        let mut out = std::io::BufWriter::with_capacity(128 * 1024, pending.as_file_mut());
         write(&mut out)?;
         out.flush()?;
         drop(out);
