@@ -9,8 +9,10 @@ use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+mod curve_tilt;
 mod edge_slide;
 mod explicit;
+mod orientations;
 mod reshape;
 use reshape::{ShapeChange, reshape};
 
@@ -121,6 +123,15 @@ pub(super) const OPS: &[Op] = &[
         "snap","snap_elements","use_snap_project","snap_target","use_snap_self","use_snap_edit","use_snap_nonedit",
         "use_snap_selectable","snap_point","correct_uv","release_confirm","use_accurate"],
         poll: edit_poll, run: |e,k,t,_| explicit::vert_slide(e,k,t) },
+    Op { id: "transform.create_orientation", keys: &["name","use_view","use","overwrite"],
+        poll: orientations::create_poll, run: |e,k,t,_| orientations::create(e,k,t) },
+    Op { id: "transform.select_orientation", keys: &["orientation"],
+        poll: orientations::scene_poll, run: |e,k,t,_| orientations::select(e,k,t) },
+    Op { id: "transform.delete_orientation", keys: &[],
+        poll: orientations::delete_poll, run: |e,_,t,_| orientations::delete(e,t) },
+    Op { id: "transform.tilt", keys: &["value","mirror","use_proportional_edit","proportional_edit_falloff",
+        "proportional_size","use_proportional_connected","use_proportional_projected","snap","release_confirm","use_accurate"],
+        poll: curve_tilt::poll, run: |e,k,t,_| curve_tilt::run(e,k,t) },
     Op {
         id: "transform.vertex_warp",
         keys: &[
@@ -485,9 +496,9 @@ fn orientation(
                 "cursor.matrix",
             )?)))
         }
-        name => Err(ShimError::unsupported(format!(
-            "'orient_type={name}' is not supported for this transform"
-        ))),
+        name => e.transform_orientation_matrix(e.active_scene()?,name)?
+            .map(|mat|DMat3::from_cols_array(&mat.map(f64::from)))
+            .ok_or_else(||ShimError::unsupported(format!("'orient_type={name}' is not supported for this transform"))),
     }
 }
 
@@ -1146,6 +1157,21 @@ fn warp(e: &mut NativeEngine, k: &Kw, t: &Targets) -> Rna<&'static str> {
 mod tests {
     use super::*;
     use ba_core::dom::Kind as Id;
+
+    #[test]
+    fn parity_transform_vert_slide_uses_the_explicit_direction() -> Rna<()> {
+        let mut e=NativeEngine::new()?;
+        e.mesh_upload("Patch",&[0.,0.,0., 1.,0.,0., 0.,1.,0.],&[0,1,2],&[3],false)?;
+        let object=e.find(Id::Object,"Patch")?;
+        let mesh=e.ptr(object,"data")?.unwrap();
+        e.set_i32(object,"mode",1)?;
+        e.foreach_set_ints(mesh,"vertices","select",&[1,0,0])?;
+        let target=Targets{override_active:Some(object),..Targets::default()};
+        let args=json!({"value":0.25,"direction":[1,0,0],"correct_uv":false});
+        assert_eq!(explicit::vert_slide(&mut e,args.as_object().unwrap(),&target)?,"FINISHED");
+        assert_eq!(e.foreach_get_floats(mesh,"vertices","co",3)?,[0.25,0.,0.,1.,0.,0.,0.,1.,0.]);
+        Ok(())
+    }
 
     #[test]
     fn parity_transform_object_scale_and_mirror_preserve_channels() -> Rna<()> {
