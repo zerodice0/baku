@@ -98,11 +98,8 @@ fn mesh_counts(mesh: Value<'_>) -> Result<MeshCounts> {
 }
 
 fn local_payload<'a>(mesh: Value<'a>, old: u64) -> Result<&'a [u8]> {
-    let file: &'a Blend<'a> = mesh.file();
-    let block = mesh
-        .block(old)
-        .ok_or_else(|| ShimError::removed("missing mesh data block"))?;
-    Ok(file.payload(block))
+    mesh.file().local_payload(mesh.old(), old)
+        .ok_or_else(|| ShimError::removed("missing mesh data block"))
 }
 
 fn draw_i16(endian: Endian, bytes: &[u8], offset: usize) -> i16 {
@@ -1180,7 +1177,7 @@ fn find_layer(
         return Ok(None);
     }
     let block = mesh
-        .block(layers_old)
+        .local_block_meta(layers_old)
         .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
     if block.sdna != 0 {
         for (index, layer) in custom.array("layers").take(count).enumerate() {
@@ -4161,7 +4158,7 @@ impl NativeEngine {
                 index,
                 superseded: refs
                     .into_iter()
-                    .filter(|old| *old != 0 && !kept.contains(old) && mesh.block(*old).is_some())
+                    .filter(|old| *old != 0 && !kept.contains(old) && mesh.has_local_block(*old))
                     .collect(),
             });
             (
@@ -4256,7 +4253,7 @@ impl NativeEngine {
             };
             let superseded: Vec<u64> = refs
                 .into_iter()
-                .filter(|old| *old != 0 && !kept.contains(old) && mesh.block(*old).is_some())
+                .filter(|old| *old != 0 && !kept.contains(old) && mesh.has_local_block(*old))
                 .collect();
             (
                 mesh.old(),
