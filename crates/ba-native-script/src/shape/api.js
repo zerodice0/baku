@@ -844,19 +844,20 @@ class __Shape {
             throw __shapeErr("BA201", `part '${name}' already exists in scene`, `put("${name}")`, "use a unique name, pass { unique: true } in loops, { replace: true }, or call .set(name)", `.put("${name}", { unique: true })`);
         }
         const material = this.surface != null ? __shapeCompileMat(this.surface) : (existing?.material ?? null);
-        const res = __call("shape", { kind: "commit", id: this.id, name, replace });
         let rec;
-        if (existing && replace) {
-            rec = existing;
-            __resetPublishedShape(rec);
-            rec.material = material;
-            rec.shape = true;
-            rec.smooth = this.angle !== null;
-            if (rec.smooth) rec.angle = this.angle * Math.PI / 180;
-            rec.shapeAnchors = this.anchors;
+        if (typeof __publishShapePart === "function") {
+            // One host call publishes the part and writes its presentation.
+            const published = __publishShapePart(this, name, replace, material);
+            if (opts.parent) rec = findObject(published);
             changed();
         } else {
-            rec = registerMesh(res.object);
+            const res = __call("shape", { kind: "commit", id: this.id, name, replace });
+            if (existing && replace) {
+                rec = existing;
+                __resetPublishedShape(rec);
+            } else {
+                rec = registerMesh(res.object);
+            }
             rec.shape = true;
             rec.material = material;
             rec.smooth = this.angle !== null;
@@ -884,7 +885,7 @@ class __Shape {
         return __makePart(name);
     }
     set(name, opts = {}) { return this.put(name, { ...opts, replace: true }); }
-    commit(name) { const n = unique(state.objects, name); this.put(n, { replace: false }); return this; }
+    commit(name) { const n = __uniqueObjectName(name); this.put(n, { replace: false }); return this; }
 }
 
 function __shapeId(v) {
@@ -1187,8 +1188,8 @@ function __shapeLight(kind, opts = {}) {
     const color = opts.color ? __parseColor(opts.color, "light.color") : [1, 1, 1];
     const energy = opts.power ?? (t === "SUN" ? 3 : 120);
     const size = Array.isArray(opts.size) ? opts.size[0] : (opts.size ?? 0.8);
-    if (opts.name) { const ex = state.objects.find(o => o.name === opts.name && o.type === "LIGHT"); if (ex) remove(ex); }
-    const name = opts.name ?? unique(state.objects, t === "SUN" ? "Sun" : "Light");
+    if (opts.name) { const ex = findObject(opts.name); if (ex?.type === "LIGHT") remove(ex); }
+    const name = opts.name ?? __uniqueObjectName(t === "SUN" ? "Sun" : "Light");
     const light = addSpecial("LIGHT", { name, type: t, location: at, rotation, color, energy, size });
     const lRec = findObject(light.object);
     if (!opts.visibleCamera) lRec.hide_camera = true;
@@ -1211,7 +1212,7 @@ function __shapeStudio(preset = "product", opts = {}) {
 function __shapeRulers(enabled = true) {
     state.shapeRulers = !!enabled;
     if (!enabled) {
-        for (const item of state.objects.filter(o => o.isRuler)) remove(item);
+        for (const item of __studioObjects(false, true)) remove(item);
     }
     changed();
 }
@@ -1289,7 +1290,7 @@ function __shapeCamera(opts = {}) {
     const rotation = __aimRot(at, lp);
     const lens = opts.lens ?? (18 / Math.tan(__numRange(opts.fov ?? 36, "fov", 5, 160, "BA205") * Math.PI / 360));
     const name = opts.name ?? "Studio Camera";
-    if (!opts.name) for (const item of state.objects.filter(o => o.studioView || o.isRuler)) remove(item);
+    if (!opts.name) for (const item of __studioObjects(true, true)) remove(item);
     else { const ex = findObject(name); if (ex) remove(ex); }
     const cam = addSpecial("CAMERA", { name, location: at, rotation, lens });
     if (opts.active !== false) state.scene.camera = cam.object;
@@ -1363,7 +1364,7 @@ function __shapeFinish() {
     }
     if (__shapeView) {
         const { box, azimuth, elevation, fov, fill, offset, dof, exclude } = __shapeView;
-        for (const item of state.objects.filter(o => o.isRuler)) remove(item);
+        for (const item of __studioObjects(false, true)) remove(item);
         let b = box ?? all;
         if (!box && Array.isArray(exclude) && exclude.length) {
             const keep = state.objects
@@ -1411,7 +1412,7 @@ function __shapeFinish() {
             dist = Math.max(dist, __vDot(dir, p) + Math.max(Math.abs(__vDot(right, p)) * Math.max(1, r / w), Math.abs(__vDot(up, p)) * Math.max(1, w / r)) / (slope * fill));
         }
         const loc = __vAdd(c, __vMul(dir, dist));
-        for (const item of state.objects.filter(o => o.studioView)) remove(item);
+        for (const item of __studioObjects(true, false)) remove(item);
         const cam = addSpecial("CAMERA", { name: "Studio Camera", location: loc, rotation: [Math.PI / 2 - pitch, 0, yaw], lens: 18 / slope });
         state.scene.camera = cam.object;
         findObject(cam.object).studioView = true;
@@ -1467,6 +1468,22 @@ function __applyGroupDelta(name, at, rot) {
     changed();
 }
 
+// Names and armatures are looked up one at a time where the host can, so one
+// write never lists the whole scene.
+function __uniqueObjectName(name) {
+    return typeof __uniqueRnaName === "function" ? __uniqueRnaName(name) : unique(state.objects, name);
+}
+
+function __armatureNamed(name) {
+    return typeof __findRnaArmature === "function" ? __findRnaArmature(name) : (state.armatures ?? []).find(a => a.name === name);
+}
+
+// Objects that carry a studio tag, in scene order.
+function __studioObjects(view, ruler) {
+    return typeof __taggedRnaObjects === "function" ? __taggedRnaObjects(view, ruler)
+        : state.objects.filter(o => (view && o.studioView) || (ruler && o.isRuler));
+}
+
 function __resetPublishedShape(rec) {
     // Live publication has already set matrix_world, including parent space.
     if (typeof __liveShapeDocument !== "undefined") return;
@@ -1481,11 +1498,11 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
     let protoName;
     if (shapeOrName instanceof __Shape) {
         const known = __shapeCommitted.get(shapeOrName);
-        if (known && state.objects.some(o => o.name === known && o.type === "MESH")) {
+        if (known && findObject(known)?.type === "MESH") {
             protoName = known;
         } else {
             const desired = opts.mesh ?? opts.prototype ?? `${prefix}_Proto`;
-            const candidate = findObject(desired) ? unique(state.objects, desired) : desired;
+            const candidate = findObject(desired) ? __uniqueObjectName(desired) : desired;
             shapeOrName.put(candidate, { replace: false });
             __shapeCommitted.set(shapeOrName, candidate);
             protoName = candidate;
@@ -1494,11 +1511,31 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
         protoName = typeof shapeOrName === "string" ? shapeOrName : shapeOrName?.name;
         if (!protoName) throw __shapeErr("BA202", "inst() requires a Shape or a committed part name", String(shapeOrName));
     }
-    const protoRec = state.objects.find(o => o.name === protoName && o.type === "MESH");
+    const found = findObject(protoName);
+    const protoRec = found?.type === "MESH" ? found : undefined;
     if (!protoRec) throw __shapeUnknown("BA202", "part", protoName, state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name));
+    // With every name free the host makes all of them in one call; rows queue
+    // until a material has to be compiled between two of them.
+    const batch = typeof __newShapeInstances === "function"
+        && !__call("shape", { kind: "any_object", names: Array.from(transforms, (_, i) => `${prefix}_${i}`) })
+        ? __newShapeInstances(protoRec) : null;
     const protoData = protoRec.data || protoName;
-    if (!find(state.meshes, protoData)) append(state.meshes, { name: protoData });
-    const activeCollection = state.collections?.[0]?.name ?? "Collection";
+    let activeCollection;
+    if (!batch) {
+        if (!find(state.meshes, protoData)) append(state.meshes, { name: protoData });
+        activeCollection = state.collections?.[0]?.name ?? "Collection";
+    }
+    const compiled = new Map();
+    const materialOf = spec => {
+        const key = JSON.stringify(spec);
+        let name = compiled.get(key);
+        if (name === undefined) {
+            batch?.flush();
+            compiled.set(key, name = __shapeCompileMat(__shapeMat(spec)));
+        }
+        return name;
+    };
+    const protoMaterial = batch ? protoRec.material : undefined;
     const out = [];
     for (let i = 0; i < transforms.length; i++) {
         const tr = transforms[i] ?? {};
@@ -1518,11 +1555,13 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
         }
         const chosenMat = (Array.isArray(tr) ? undefined : tr.mat) ?? opts.mat;
         const material = chosenMat !== undefined && chosenMat !== null
-            ? __shapeCompileMat(__shapeMat(chosenMat))
-            : (protoRec.material ?? null);
+            ? materialOf(chosenMat)
+            : (batch ? protoMaterial : protoRec.material) ?? null;
         const instName = `${prefix}_${i}`;
-        let rec = findObject(instName);
-        if (rec) {
+        let rec = batch ? undefined : findObject(instName);
+        if (batch) {
+            batch.add(instName, location, rotation, scale, material);
+        } else if (rec) {
             if (rec.type !== "MESH") throw __shapeErr("BA201", `object '${instName}' is not a mesh`, rec.type, "choose another prefix");
             rec.data = protoData;
             rec.location = location; rec.rotation = rotation; delete rec.rotation_euler; rec.scale = scale;
@@ -1545,11 +1584,16 @@ function __shapeInst(shapeOrName, transforms, opts = {}) {
                 ...(protoRec.shape === true ? { shape: true } : {}),
                 shapeAnchors: protoRec.shapeAnchors ?? {},
             };
-            append(state.objects, rec);
+            if (typeof __appendRnaObject === "function") __appendRnaObject(rec);
+            else append(state.objects, rec);
         }
-        if (opts.parent) rec.shapeParent = opts.parent;
+        if (opts.parent) {
+            batch?.flush();
+            (batch ? findObject(instName) : rec).shapeParent = opts.parent;
+        }
         out.push(__makePart(instName));
     }
+    batch?.flush();
     changed();
     if (out.length) __flush();
     return out;
@@ -1598,8 +1642,8 @@ function __key(target, frame, pose = {}, opts = {}) {
         finish();
         return;
     }
-    if (target && target.__shapeRig || (state.armatures && state.armatures.some(a => a.name === tName))) {
-        const arm = (state.armatures ?? []).find(a => a.name === tName);
+    const arm = __armatureNamed(tName);
+    if (target && target.__shapeRig || arm) {
         if (!arm) throw __shapeUnknown("BA202", "rig", tName, (state.armatures ?? []).map(a => a.name));
         const boneNames = arm.bones.map(b => b.name);
         for (const [bn, bp] of Object.entries(pose || {})) {
@@ -1625,7 +1669,7 @@ function __turntable(frames = 24, opts = {}) {
     __shapeFinish();
     __shapeView = null;
     __rememberShapePresentation();
-    for (const item of state.objects.filter(o => o.isRuler)) remove(item);
+    for (const item of __studioObjects(false, true)) remove(item);
     __flush();
     const fps = opts.fps ?? 24, azimuth = opts.azimuth ?? 32, elevation = opts.elevation ?? 18;
     const fov = opts.fov ?? 36, fill = opts.fill ?? 0.82, turns = opts.turns ?? 1, loop = opts.loop !== false;
@@ -2192,7 +2236,7 @@ function __ensureEmpty(name, loc) {
 function __skinPart(partName, rigObj, mode = "auto", opts = {}) {
     __flush();
     const rigName = typeof rigObj === "string" ? rigObj : rigObj?.name;
-    const arm = (state.armatures ?? []).find(a => a.name === rigName);
+    const arm = __armatureNamed(rigName);
     if (!arm) throw __shapeUnknown("BA202", "rig", String(rigName), (state.armatures ?? []).map(a => a.name));
     const res = __call("shape", { kind: "skin", opts: { part: partName, bones: arm.bones, mode, ...opts }, rig: rigName });
     if (typeof __liveShapeDocument !== "undefined") return res;

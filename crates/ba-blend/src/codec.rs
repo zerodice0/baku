@@ -1,7 +1,7 @@
 //! A byte-preserving block index. Payloads stay in file order; SDNA is
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
-use im::{OrdMap, Vector};
+use im::{OrdMap, OrdSet, Vector};
 use rustc_hash::FxBuildHasher;
 
 mod references;
@@ -311,6 +311,8 @@ struct IdList {
 struct IdInner {
     by_code: HashMap<[u8; 4], IdList>,
     object_users: Option<OrdMap<(u64, usize), u64>>,
+    /// Objects whose modifier list is not empty.
+    modifier_objects: Option<OrdSet<u64>>,
     scale_candidates: Option<(f32, OrdMap<usize, u64>)>,
 }
 
@@ -1247,8 +1249,12 @@ impl<'a> Blend<'a> {
         }).collect();
         let mut changed_users = Vec::new();
         let mut changed_scale = Vec::new();
+        let mut changed_objects = Vec::new();
         for (old, payload) in &delta.changed_ids {
             if let Some(value) = self.get(*old).filter(|value| value.ty() == "Object") {
+                if field_changed(value, "modifiers", payload) {
+                    changed_objects.push(*old);
+                }
                 if field_changed(value, "data", payload) {
                     removed_users.extend(object_data_user(value).map(|(key, _)| key));
                     changed_users.push(*old);
@@ -1258,6 +1264,9 @@ impl<'a> Blend<'a> {
                 }
             }
         }
+        let removed_objects: Vec<_> = removed.iter()
+            .filter_map(|(old, (code, _))| (code == b"OB\0\0").then_some(*old))
+            .collect();
         let removed_scale: Vec<_> = removed.iter().filter_map(|(old, (code, _))| {
             (*code == *b"OB\0\0").then(|| self.global_raw(*old).map(|block| block.start)).flatten()
         }).collect();
@@ -1477,6 +1486,27 @@ impl<'a> Blend<'a> {
                     users.remove(&key);
                 }
                 users.extend(new_users);
+            }
+        }
+        if self.ids.inner.lock().unwrap_or_else(|e| e.into_inner()).modifier_objects.is_some() {
+            let touched: Vec<_> = changed_objects.into_iter()
+                .chain(inserted.iter().filter_map(|(old, (code, _))| (code == b"OB\0\0").then_some(*old)))
+                .filter_map(|old| Some((old, self.get(old)?.ptr("modifiers.first") != 0)))
+                .collect();
+            if !touched.is_empty() || !removed_objects.is_empty() {
+                let inner = Arc::make_mut(&mut self.ids).inner.get_mut().unwrap_or_else(|e| e.into_inner());
+                if let Some(objects) = &mut inner.modifier_objects {
+                    for old in removed_objects {
+                        objects.remove(&old);
+                    }
+                    for (old, modified) in touched {
+                        if modified {
+                            objects.insert(old);
+                        } else {
+                            objects.remove(&old);
+                        }
+                    }
+                }
             }
         }
         if !removed_scale.is_empty() || !changed_scale.is_empty()
@@ -2661,6 +2691,31 @@ impl<'a> Blend<'a> {
             let value = self.get(old)?;
             Some((value, crate::scene::object_scale(value)))
         })
+    }
+
+    /// Number of ID blocks `ids(code)` visits, without visiting them.
+    pub fn id_count(&self, code: &str) -> usize {
+        let mut key = [0; 4];
+        match key.get_mut(..code.len()) {
+            Some(dst) if !code.is_empty() => {
+                dst.copy_from_slice(code.as_bytes());
+                self.id_olds(key).len()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Objects with at least one modifier, in no particular order.
+    pub fn objects_with_modifiers(&self) -> impl Iterator<Item = Value<'_>> {
+        let cached = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner()).modifier_objects.clone();
+        let objects = cached.unwrap_or_else(|| {
+            let built: OrdSet<u64> = self.ids("OB")
+                .filter(|value| value.ptr("modifiers.first") != 0)
+                .map(|value| value.old())
+                .collect();
+            self.ids.inner.lock().unwrap_or_else(|e| e.into_inner()).modifier_objects.get_or_insert(built).clone()
+        });
+        objects.into_iter().filter_map(|old| self.get(old))
     }
 
     /// Objects using one data ID, in file order (the order of slot updates).

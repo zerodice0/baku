@@ -257,12 +257,19 @@ fn build_geometry<'a>(
         return Err(ShimError::range("mesh exceeds index limits"));
     }
     let mut bounded_positions = true;
+    let mut largest = 0f32;
     for &value in input.positions.iter().flatten() {
         bounded_positions &= crate::blend_bridge::safe_local_position(value);
+        largest = largest.max(value.abs());
         if !value.is_finite() {
             return Err(ShimError::value("non-finite vertex position"));
         }
     }
+    // The general bound holds for a face of any size. A triangle's Newell sum
+    // and its square stay far inside binary32 up to a much larger one, which
+    // world-space parts of a large scene need.
+    bounded_positions |= largest <= 1e6
+        && input.face_offsets.windows(2).all(|face| face[1] - face[0] == 3);
     if !input.uvs.is_empty() && input.uvs.iter().any(|uv| uv.iter().any(|v| !v.is_finite())) {
         return Err(ShimError::value("non-finite uv"));
     }

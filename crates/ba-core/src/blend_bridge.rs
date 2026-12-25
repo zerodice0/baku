@@ -639,6 +639,34 @@ fn world_transform(o: &Object) -> graph::Affine {
     std::array::from_fn(|i| o.matrix_world[i % 4][i / 4])
 }
 
+/// The evaluated world matrix of an object that depends on nothing: no parent,
+/// constraint, animation or rigid body. An identity transform is the identity
+/// wherever the object is linked. A placed object counts only as a direct
+/// member of `scene`'s own collection, which no view layer can leave out.
+pub(crate) fn standalone_world_matrix(
+    blend: &Blend<'_>, object: u64, member: impl FnOnce() -> bool,
+) -> Option<[f32; 16]> {
+    let raw = blend.get(object).filter(|v| v.ty() == "Object")?;
+    if ["parent", "constraints.first", "adt", "rigidbody_object"].iter().any(|field| raw.ptr(field) != 0) {
+        return None;
+    }
+    let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(u8::from(i == j))));
+    let local = ba_blend::scene::local_matrix(raw);
+    if local == identity {
+        return Some(Mat4::IDENTITY.to_cols_array());
+    }
+    if !member() {
+        return None;
+    }
+    // Without a parent the world matrix is the local one.
+    let transform: graph::Affine = std::array::from_fn(|i| local[i % 4][i / 4]);
+    if matrix(transform).determinant() == 0. || !transform.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    // The wire format canonicalizes both signs of zero to +0.
+    Some(matrix(transform.map(|x| if x == 0. { 0. } else { x })).to_cols_array())
+}
+
 fn set_object_transform(entity: &mut Entity, object: &Object) {
     entity.visibility = visibility(object);
     entity.flags &= !Entity::AUTHORED_HIDDEN;

@@ -1,7 +1,7 @@
 //! The shape builders share the native geometry kernels. Publishing a shape writes
 //! only its target Mesh in the live DOM, never a second stage or a temporary blend.
 use super::{rna, scope::{Run, with_run}};
-use ba_core::dom::{Handle, Kind};
+use ba_core::dom::{Handle, Kind, MeshPublish, NativeEngine, WrittenMesh};
 use ba_native_script::{Geometry, ShapeInput, Transform};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{CompiledModule, HostFunction, HostValue};
@@ -99,6 +99,74 @@ fn invalid(message: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
 }
 
+/// The matrix a part is read at: a pose sampled but not flushed, else the
+/// authored matrix where nothing depends on it, else the evaluated one.
+fn world_columns(run: &Run<'_>, object: Handle) -> anyhow::Result<[f32; 16]> {
+    if let Some(&matrix) = run.shape_pending_pose.get(&object) {
+        return Ok(matrix);
+    }
+    if let Some(matrix) = run.engine.standalone_world_matrix(object)? {
+        return Ok(matrix);
+    }
+    Ok(serde_json::from_value(run.engine.get_json(object, "matrix_world")?)?)
+}
+
+fn place(positions: &mut [[f32; 3]], matrix: glam::Mat4) {
+    if matrix != glam::Mat4::IDENTITY {
+        for point in positions {
+            *point = matrix.transform_point3((*point).into()).to_array();
+        }
+    }
+}
+
+/// `obj_bounds` rows already computed at one document generation.
+#[derive(Default)]
+pub(super) struct BoundsCache {
+    generation: u64,
+    rows: std::collections::HashMap<Handle, Value>,
+    /// Positions of meshes that several objects use, by mesh.
+    positions: std::collections::HashMap<Handle, Vec<[f32; 3]>>,
+}
+
+/// The bounds of a mesh part, or `None` where the arena has to answer (and name
+/// the parts it knows).
+fn part_bounds(run: &mut Run<'_>, name: &str) -> Result<Option<Value>, CommandError> {
+    let Ok(object) = run.engine.find(Kind::Object, name) else { return Ok(None) };
+    let generation = run.engine.doc_generation();
+    if run.shape_bounds.generation != generation {
+        run.shape_bounds = BoundsCache { generation, ..Default::default() };
+    }
+    if let Some(row) = run.shape_bounds.rows.get(&object) {
+        return Ok(Some(row.clone()));
+    }
+    let row = (|| -> anyhow::Result<Option<Value>> {
+        let Some(data) = run.engine.ptr(object, "data")? else { return Ok(None) };
+        if run.engine.kind(data)? != Kind::Mesh {
+            return Ok(None);
+        }
+        let matrix = glam::Mat4::from_cols_array(&world_columns(run, object)?);
+        let read = || -> anyhow::Result<Vec<[f32; 3]>> {
+            Ok(run.engine.foreach_get_floats(data, "vertices", "co", 3)?.as_chunks::<3>().0.to_vec())
+        };
+        let mut positions = if run.engine.value(data)?.int("id.us") < 2 {
+            read()?
+        } else if let Some(positions) = run.shape_bounds.positions.get(&data) {
+            positions.clone()
+        } else {
+            let positions = read()?;
+            run.shape_bounds.positions.insert(data, positions.clone());
+            positions
+        };
+        place(&mut positions, matrix);
+        Ok(Some(ba_native_script::placed_bounds(&positions)))
+    })()
+    .map_err(|error| invalid(error.to_string()))?;
+    if let Some(row) = &row {
+        run.shape_bounds.rows.insert(object, row.clone());
+    }
+    Ok(row)
+}
+
 fn input(run: &Run<'_>, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
     let engine = &*run.engine;
     let Some(data) = engine.ptr(object, "data")? else { return Ok(None); };
@@ -118,17 +186,10 @@ fn input(run: &Run<'_>, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
             indices.extend(tris.iter().map(|tri| tri.map(|i| corners[i] as u32)));
         }
     }
-    let cols = match run.shape_pending_pose.get(&object) {
-        Some(&matrix) => matrix,
-        None => serde_json::from_value(engine.get_json(object, "matrix_world")?)?,
-    };
+    let cols = world_columns(run, object)?;
     let matrix = glam::Mat4::from_cols_array(&cols);
     let mut positions = mesh.positions;
-    if matrix != glam::Mat4::IDENTITY {
-        for point in &mut positions {
-            *point = matrix.transform_point3((*point).into()).to_array();
-        }
-    }
+    place(&mut positions, matrix);
     if matrix.determinant() < 0. {
         for face in &mut indices {
             face.swap(1, 2);
@@ -150,18 +211,138 @@ fn input(run: &Run<'_>, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
     Ok(Some(ShapeInput { name, geometry: Geometry { positions, indices }, transform: Transform::default(), metadata }))
 }
 
+/// The writes `put` makes on a published part, in the order the adapter's
+/// property setters made them. A field that is absent is left alone.
+fn dress(engine: &mut NativeEngine, object: Handle, mesh: Handle, part: &Value) -> ba_core::dom::Result<()> {
+    if let Some(wanted) = part.get("material").map(Value::as_str) {
+        let slots = engine.material_slots(object)?;
+        let current = slots.first().copied().flatten()
+            .map(|material| engine.value(material).map(|value| value.id_name().to_owned()))
+            .transpose()?;
+        if wanted != current.as_deref() {
+            let material = wanted.and_then(|name| engine.find(Kind::Material, name).ok());
+            if !slots.is_empty() {
+                engine.set_material_slot(object, 0, material)?;
+            } else if let Some(material) = material {
+                engine.append_material(mesh, material)?;
+            }
+        }
+    }
+    if let Some(smooth) = part.get("smooth").and_then(Value::as_bool) {
+        if engine.idprop_get(object, "_baku_smooth").ok() != Some(json!(smooth)) {
+            let name = engine.value(object)?.id_name().to_owned();
+            engine.mesh_set_smooth(&name, smooth)?;
+            engine.idprop_set(object, "_baku_smooth", json!(smooth))?;
+        }
+        if smooth {
+            let angle = part["angle"].as_f64()
+                .ok_or_else(|| ba_core::dom::ShimError::value("non-finite number"))?;
+            engine.idprop_set(object, "_baku_smooth_angle", rna::number_json(angle))?;
+        }
+    }
+    if let Some(anchors) = part.get("anchors").and_then(Value::as_str)
+        && (part["anchorKeys"].as_u64() != Some(0) || engine.idprop_get(object, "_baku_anchors").is_ok())
+    {
+        engine.idprop_set(object, "_baku_anchors", json!(anchors))?;
+    }
+    Ok(())
+}
+
 fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let name = params["name"].as_str().ok_or_else(|| invalid("error[BA201]: supply a part name"))?;
     let (mesh, uv) = run.shapes.mesh(&params["id"], true).map_err(|e| invalid(e.to_string()))?;
     let geom = ba_native_script::blender_mesh(mesh.positions.clone(),&mesh.indices,uv.to_vec());
-    let (name, object, replaced) = run.engine.transaction(|engine| {
-        let (object, replaced) = ba_native_script::publish_mesh(engine,name,&geom,params["replace"] == true)?;
-        Ok((engine.value(object)?.id_name().to_owned(), object, replaced))
+    let replace = params["replace"] == true;
+    let (name, replaced) = run.engine.publish_meshes(|engine| {
+        // A new part cleans up after itself; a replaced one rolls back as a whole.
+        let published = if replace && engine.find(Kind::Object, name).is_ok() {
+            engine.transaction(|engine| ba_native_script::publish_mesh(engine,name,&geom,true))?
+        } else {
+            ba_native_script::publish_mesh(engine,name,&geom,false)?
+        };
+        let ba_native_script::PublishedMesh { object, replaced, mesh, typed } = published;
+        if let Some(part) = params.get("part") {
+            dress(engine, object, mesh, part)?;
+        }
+        Ok(MeshPublish {
+            value: (engine.value(object)?.id_name().to_owned(), replaced),
+            meshes: vec![WrittenMesh { mesh, typed, new: !replaced }],
+            objects: if replaced { Vec::new() } else { vec![object] },
+        })
     }).map_err(rna::shim_command_error)?;
+    let object = run.engine.find(Kind::Object, &name).map_err(rna::shim_command_error)?;
     run.shape_pending_pose.remove(&object);
     run.wrote = true;
     run.touched = true;
     Ok(json!({"object":name,"replaced":replaced}))
+}
+
+/// `inst` with names that no object has yet: one object per row on the
+/// prototype's mesh, linked to the scene's collection.
+fn instances(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
+    let proto = params["proto"].as_str().unwrap_or("");
+    let rows = params["rows"].as_array().ok_or_else(|| invalid("missing instance rows"))?;
+    let scene = run.engine.active_scene().map_err(rna::shim_command_error)?;
+    let mesh = run.engine.find(Kind::Object, proto)
+        .and_then(|object| run.engine.ptr(object, "data"))
+        .map_err(rna::shim_command_error)?
+        .ok_or_else(|| invalid("the prototype has no mesh"))?;
+    let collection = run.engine.ptr(scene, "master_collection").map_err(rna::shim_command_error)?
+        .ok_or_else(|| invalid("active scene has no master collection"))?;
+    run.wrote = true;
+    run.touched = true;
+    let Run { engine, cancel, budget, .. } = run;
+    let cancelled = || budget.spent() || cancel.as_ref().is_some_and(|check| check());
+    let create = |engine: &mut NativeEngine| {
+        let mut objects = Vec::with_capacity(rows.len());
+        for row in rows {
+            if cancelled() {
+                break;
+            }
+            let object = engine.create_unlinked_object(row["name"].as_str().unwrap_or(""), Some(mesh))?;
+            objects.push(object);
+            engine.link_object(collection, object)?;
+            for (key, field) in [("location", "location"), ("rotation_euler", "rotation"), ("scale", "scale")] {
+                engine.set_json(object, key, row[field].clone())?;
+            }
+            dress(engine, object, mesh, row)?;
+        }
+        Ok(objects)
+    };
+    // The prototype's geometry is as it was, so the new objects need no check
+    // of their own unless a modifier somewhere could read their collection.
+    if engine.document().objects_with_modifiers().next().is_none() {
+        engine.publish_meshes(|engine| {
+            Ok(MeshPublish { value: (), meshes: Vec::new(), objects: create(engine)? })
+        })
+    } else {
+        create(engine).map(drop)
+    }
+    .map_err(rna::shim_command_error)?;
+    if run.cancelled() {
+        return Err(CommandError::new(ErrorCode::JobCancelled, "shape operation cancelled"));
+    }
+    Ok(Value::Null)
+}
+
+/// Names, in `D.objects` order, of objects that set one of `keys`.
+fn tagged(engine: &NativeEngine, keys: &[Value]) -> ba_core::dom::Result<Value> {
+    let truthy = |value: Value| match value {
+        Value::Null => false,
+        Value::Bool(value) => value,
+        Value::Number(value) => value.as_f64() != Some(0.),
+        Value::String(value) => !value.is_empty(),
+        _ => true,
+    };
+    let mut names = Vec::new();
+    for object in ba_core::dom::RnaRef::Ids(Kind::Object).items(engine)? {
+        if keys.iter().filter_map(Value::as_str)
+            .any(|key| engine.idprop_get(object, key).is_ok_and(truthy))
+        {
+            names.push(json!(engine.value(object)?.id_name()));
+        }
+    }
+    Ok(Value::Array(names))
 }
 
 fn bind_skin(run: &mut Run<'_>, params: &Value, weights: &Value) -> Result<(), CommandError> {
@@ -249,7 +430,7 @@ fn simulate(run: &mut Run<'_>, kind: &str, params: &Value) -> Result<Value, Comm
                 let replace = engine.find(Kind::Object,&name).ok()
                     .and_then(|object| engine.ptr(object,"data").ok().flatten())
                     .is_some_and(|mesh| engine.kind(mesh) == Ok(Kind::Mesh));
-                let (object, _) = ba_native_script::publish_mesh(engine,&name,&geom,replace)?;
+                let object = ba_native_script::publish_mesh(engine,&name,&geom,replace)?.object;
                 result["object"] = json!(engine.value(object)?.id_name());
             } else {
                 let object = engine.find(Kind::Object,&name)?;
@@ -280,6 +461,34 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let kind = params["kind"].as_str().unwrap_or("");
     match kind {
         "commit" => return commit(run, params),
+        "instances" => return instances(run, params),
+        "any_object" => {
+            let found = params["names"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                .any(|name| run.engine.find(Kind::Object, name).is_ok());
+            return Ok(json!(found));
+        }
+        "tagged" => {
+            return tagged(run.engine, params["keys"].as_array().map_or(&[][..], Vec::as_slice))
+                .map_err(rna::shim_command_error);
+        }
+        "obj_bounds" => {
+            if let Some(row) = part_bounds(run, params["name"].as_str().unwrap_or(""))? {
+                return Ok(row);
+            }
+        }
+        "obj_bounds_many" => {
+            let names = params["names"].as_array().ok_or_else(|| invalid("missing names"))?;
+            let mut rows = Vec::with_capacity(names.len());
+            for name in names {
+                match part_bounds(run, name.as_str().unwrap_or(""))? {
+                    Some(row) => rows.push(row),
+                    None => break,
+                }
+            }
+            if rows.len() == names.len() {
+                return Ok(Value::Array(rows));
+            }
+        }
         "cloth" | "fluid" | "rigid" => return simulate(run,kind,params),
         "remember_pose" => {
             let object = run.engine.find(Kind::Object, params["name"].as_str().unwrap_or(""))
@@ -288,11 +497,13 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
                 let matrix = run.engine.get_json(object,"matrix_world")
                     .map_err(rna::shim_command_error)?;
                 entry.insert(serde_json::from_value(matrix).map_err(|error| invalid(error.to_string()))?);
+                run.shape_bounds = Default::default();
             }
             return Ok(Value::Null);
         }
         "flush_poses" => {
             run.shape_pending_pose.clear();
+            run.shape_bounds = Default::default();
             return Ok(Value::Null);
         }
         "presentation_remember" => {
