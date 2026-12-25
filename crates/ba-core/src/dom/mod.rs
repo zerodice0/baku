@@ -172,6 +172,8 @@ pub(super) struct DomCache {
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
     default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
     action_reads: animation::ActionReads,
+    ray_scene: Mutex<rays::SceneCache>,
+    ray_meshes: Mutex<rays::MeshCache>,
 }
 
 #[derive(Default)]
@@ -253,6 +255,8 @@ impl DomCache {
         inner.collections.clear();
         inner.views.clear();
         inner.object_collections.clear();
+        drop(inner);
+        *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 
     fn object_collections(&self, old: u64) -> Option<Arc<Vec<u64>>> {
@@ -977,7 +981,12 @@ impl Document {
         if !(preserve_authored_rev && preserve_plan_rev) {
             self.frame_bindings.take();
         }
+        let old_generation = self.doc_generation;
         self.doc_generation = generation();
+        self.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()).record_edit(
+            old_generation, self.doc_generation, finished.object_transforms_only,
+            finished.changed_keys.iter().map(|key| key.owner),
+        );
         self.graph = empty_graph;
         self.original = None;
         if self.object_ids.get().is_some() || Arc::strong_count(&self.object_ids) > 1 {
@@ -2113,6 +2122,7 @@ impl NativeEngine {
     }
     pub fn depsgraph_update(&mut self) -> Result<()> {
         self.materialize_pending_link()?;
+        *self.doc.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
         // A cached lazy evaluation can predate a change to files on disk even
         // if the authored document has not changed since that evaluation.
         self.finish_evaluation(true)

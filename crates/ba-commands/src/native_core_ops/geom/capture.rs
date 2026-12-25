@@ -241,6 +241,21 @@ pub fn surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
     Ok(out)
 }
 
+/// The same names as `surfaces`, without decoding any vertex or corner stream.
+pub fn surface_names(engine: &NativeEngine) -> HashSet<String> {
+    let snapshot = engine.snapshot();
+    let known = named_objects(engine);
+    ba_core::scene::entities(&snapshot)
+        .filter(|entity| snapshot.mesh(entity.geometry).is_some_and(|m| m.triangles != 0))
+        .filter_map(|entity| {
+            let name = entity_name(&snapshot, &entity)?;
+            (known.contains_key(name.as_str())
+                && engine.object_entity_id(&name).is_none_or(|id| id == entity.id))
+                .then_some(name)
+        })
+        .collect()
+}
+
 /// What the scene knows about one object.
 #[derive(Clone, Debug)]
 pub struct ObjectInfo {
@@ -421,12 +436,12 @@ pub fn shared_scene_names(engine: &NativeEngine) -> HashSet<String> {
 /// One object per name, in the document's order: the object each name stands for.
 pub fn objects_by_name(engine: &NativeEngine) -> Result<Vec<ObjectInfo>, CommandError> {
     let file = engine.document();
-    let index = SceneIndex::new(engine);
+    let mut index = SceneIndex::new(engine);
     let named = named_objects(engine);
     Ok(file
         .objects()
         .filter(|object| named.get(object.name.as_str()) == Some(&object.old))
-        .map(|object| object_info(file, &index, &object))
+        .map(|object| object_info(file, &mut index, &object, true))
         .collect())
 }
 
@@ -471,6 +486,20 @@ struct SceneIndex {
     /// `None` when the file has no view layer to read.
     render_enabled: Option<HashSet<u64>>,
     collections: HashMap<u64, Vec<String>>,
+    // Identical position streams can belong to different mesh records.
+    bounds: HashMap<ba_scene_graph::H, Option<(V3, V3)>>,
+    base_bounds: HashMap<u64, Option<(V3, V3)>>,
+}
+
+fn point_bounds(mut points: impl Iterator<Item = V3>) -> Option<(V3, V3)> {
+    let first = points.next()?;
+    Some(points.fold((first, first), |(mut lo, mut hi), p| {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+        (lo, hi)
+    }))
 }
 
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
@@ -519,33 +548,37 @@ impl SceneIndex {
             members: scene_members(scene),
             render_enabled: render_enabled(engine),
             collections: collections_by_object(file, scene),
+            bounds: HashMap::new(),
+            base_bounds: HashMap::new(),
         }
     }
 }
 
 fn object_info(
     file: &Blend<'_>,
-    index: &SceneIndex,
+    index: &mut SceneIndex,
     object: &ba_blend::scene::Object,
+    with_bounds: bool,
 ) -> ObjectInfo {
     let in_scene = index
         .members
         .as_ref()
         .is_none_or(|members| members.contains(&object.old));
     let entity = index.entities.get(&object.name).filter(|_| in_scene);
-    let evaluated_bounds = entity
+    let evaluated_bounds = entity.filter(|_| with_bounds)
         .and_then(|entity| index.snapshot.mesh_view(entity.geometry))
         .and_then(|view| {
-            let points: Vec<V3> = (0..view.positions.len())
-                .filter_map(|i| view.position(i))
-                .map(v3)
-                .collect();
-            aabb_of(&points)
+            *index.bounds.entry(view.record.positions).or_insert_with(|| {
+                point_bounds((0..view.positions.len()).filter_map(|i| view.position(i)).map(v3))
+            })
         });
-    let base_bounds = || {
-        let mesh = file.mesh(object.data).ok()?;
-        let points: Vec<V3> = mesh.positions.iter().map(|&p| v3(p)).collect();
-        aabb_of(&points)
+    let base_bounds = if with_bounds && object.kind == "MESH" && entity.is_none() {
+        *index.base_bounds.entry(object.data).or_insert_with(|| {
+            let mesh = file.mesh(object.data).ok()?;
+            point_bounds(mesh.positions.iter().copied().map(v3))
+        })
+    } else {
+        None
     };
     ObjectInfo {
         name: object.name.clone(),
@@ -566,8 +599,7 @@ fn object_info(
         location: v3(object.loc),
         rotation_euler: v3(object.rot),
         scale: v3(object.scale),
-        bounds_local: evaluated_bounds
-            .or_else(|| (object.kind == "MESH" && entity.is_none()).then(base_bounds)?),
+        bounds_local: evaluated_bounds.or(base_bounds),
         hide_viewport: object.hide_viewport,
         hide_render: object.hide_render,
         renders: in_scene
@@ -594,11 +626,21 @@ fn object_info(
 /// [`objects_by_name`] say which object a name stands for.
 pub fn objects(engine: &NativeEngine) -> Result<Vec<ObjectInfo>, CommandError> {
     let file = engine.document();
-    let index = SceneIndex::new(engine);
+    let mut index = SceneIndex::new(engine);
     Ok(file
         .objects()
-        .map(|object| object_info(file, &index, &object))
+        .map(|object| object_info(file, &mut index, &object, true))
         .collect())
+}
+
+/// Object facts in a caller's order, optionally without scanning position streams.
+pub(crate) fn objects_at(engine: &NativeEngine, olds: &[u64], with_bounds: bool) -> Vec<Option<ObjectInfo>> {
+    if olds.is_empty() { return Vec::new(); }
+    let file = engine.document();
+    let mut index = SceneIndex::new(engine);
+    olds.iter().map(|&old| {
+        file.object(old).map(|object| object_info(file, &mut index, &object, with_bounds))
+    }).collect()
 }
 
 /// The object `name` stands for, or `NotFound`. Each call reads the whole scene's
@@ -609,7 +651,7 @@ pub fn object(engine: &NativeEngine, name: &str) -> Result<ObjectInfo, CommandEr
     let object = file
         .object(handle.old())
         .ok_or_else(|| object_missing(name))?;
-    Ok(object_info(file, &SceneIndex::new(engine), &object))
+    Ok(object_info(file, &mut SceneIndex::new(engine), &object, true))
 }
 
 /// Which side of the frame the sensor size applies to.

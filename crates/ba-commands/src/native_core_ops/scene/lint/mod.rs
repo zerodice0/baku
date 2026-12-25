@@ -816,7 +816,13 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
             ));
         }
         let frame = i64::from(frame);
-        let posed = selection::canonical(engine)?;
+        let reevaluated;
+        let posed = if whole {
+            reevaluated = selection::canonical(engine)?;
+            &reevaluated
+        } else {
+            &objects
+        };
         // Every surface as a render shows it: what the camera sees of it can
         // hide a finding, and haze hides none.
         let shown = surfaces::shown(engine)?;
@@ -840,12 +846,11 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
         let mm = selection::metres(engine) * 1000.;
         scan.frame(params, &hierarchy, &view, (meshes, mm), &seen)?;
         if rig {
-            let listed: Vec<_> = selected
-                .iter()
-                .filter_map(|s| posed.iter().find(|o| o.old == s.old))
-                .cloned()
+            let by_address: HashMap<_, _> = posed.iter().map(|o| (o.old, o)).collect();
+            let listed: Vec<_> = selected.iter()
+                .filter_map(|s| by_address.get(&s.old).map(|&o| o.clone()))
                 .collect();
-            let hits = rig::check(engine, params, &posed, &listed, &by_name, &mut sweep, frame)?;
+            let hits = rig::check(engine, params, posed, &listed, &by_name, &mut sweep, frame)?;
             for hit in hits {
                 scan.observe::<true>(hit, None, &view, &HashSet::new())?;
             }
@@ -853,11 +858,7 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
         Ok(())
     })?;
     let mut policy = policy::Suppression::new(params);
-    {
-        let surfaces = capture::surfaces(ctx.engine)?;
-        let by_name = surfaces.iter().map(|s| (s.name.as_str(), s)).collect();
-        policy.count_materials(ctx.engine, params, &objects, &by_name);
-    }
+    policy.count_materials(ctx.engine, params, &objects);
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();
     // Flush joints are useful for review, but never count as defects,

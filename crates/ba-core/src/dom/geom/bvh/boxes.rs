@@ -1,0 +1,84 @@
+use super::{V3, ray_box};
+
+pub type Bounds = (V3, V3);
+const NONE: usize = usize::MAX;
+
+struct Node {
+    bounds: Bounds,
+    parent: usize,
+    left: usize,
+    right: usize,
+}
+
+/// A top-level BVH for boxes. Leaf indices are the caller's original indices,
+/// so candidate order does not depend on the tree's shape or its refits.
+pub struct BoxBvh {
+    nodes: Vec<Node>,
+    leaves: Vec<usize>,
+}
+
+fn union((a, b): Bounds, (c, d): Bounds) -> Bounds {
+    (std::array::from_fn(|i| a[i].min(c[i])), std::array::from_fn(|i| b[i].max(d[i])))
+}
+
+impl BoxBvh {
+    /// All supplied boxes must have finite bounds and min <= max in every axis.
+    pub fn build(bounds: impl IntoIterator<Item = Bounds>) -> Self {
+        let mut order: Vec<_> = bounds.into_iter().enumerate().collect();
+        let mut tree = Self {
+            nodes: Vec::with_capacity(order.len().saturating_mul(2).saturating_sub(1)),
+            leaves: vec![0; order.len()],
+        };
+        if !order.is_empty() { tree.split(NONE, &mut order); }
+        tree
+    }
+
+    fn split(&mut self, parent: usize, order: &mut [(usize, Bounds)]) -> usize {
+        let here = self.nodes.len();
+        let bounds = order.iter().map(|&(_, bounds)| bounds).reduce(union).unwrap();
+        self.nodes.push(Node { bounds, parent, left: NONE, right: order[0].0 });
+        if order.len() == 1 {
+            self.leaves[order[0].0] = here;
+            return here;
+        }
+        let sum = |i: usize| bounds.1[i] - bounds.0[i];
+        let axis = (0..3).max_by(|&a, &b| f64::total_cmp(&sum(a), &sum(b))).unwrap();
+        let mid = order.len() / 2;
+        order.select_nth_unstable_by(mid, |&(_, a), &(_, b)| {
+            (a.0[axis] + a.1[axis]).total_cmp(&(b.0[axis] + b.1[axis]))
+        });
+        let (left, right) = order.split_at_mut(mid);
+        self.nodes[here].left = self.split(here, left);
+        self.nodes[here].right = self.split(here, right);
+        here
+    }
+
+    /// Replace a leaf box and refit the ancestors on its branch only.
+    pub fn refit(&mut self, index: usize, bounds: Bounds) {
+        let mut i = self.leaves[index];
+        self.nodes[i].bounds = bounds;
+        while self.nodes[i].parent != NONE {
+            i = self.nodes[i].parent;
+            let node = &self.nodes[i];
+            self.nodes[i].bounds = union(self.nodes[node.left].bounds, self.nodes[node.right].bounds);
+        }
+    }
+
+    /// Append candidate leaf indices in their original order.
+    pub fn ray_candidates(&self, origin: V3, direction: V3, limit: f64, out: &mut Vec<usize>) {
+        let start = out.len();
+        if !self.nodes.is_empty() { self.visit(0, origin, direction, limit, out); }
+        out[start..].sort_unstable();
+    }
+
+    fn visit(&self, i: usize, origin: V3, direction: V3, limit: f64, out: &mut Vec<usize>) {
+        let node = &self.nodes[i];
+        if ray_box(origin, direction, limit, node.bounds.0, node.bounds.1).is_none() { return; }
+        if node.left == NONE {
+            out.push(node.right);
+        } else {
+            self.visit(node.left, origin, direction, limit, out);
+            self.visit(node.right, origin, direction, limit, out);
+        }
+    }
+}

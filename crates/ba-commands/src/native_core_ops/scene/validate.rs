@@ -8,8 +8,8 @@
 mod health;
 mod targets;
 
-use super::inspect::{inspect_op, scene_facts, scene_samples};
-use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
+use super::inspect::{scene_facts, scene_samples};
+use crate::native_core_ops::{NativeCommandContext, NativeRegistry, support::shim};
 use ba_blend::Value as Record;
 use ba_core::dom::NativeEngine;
 use ba_protocol::CommandError;
@@ -217,7 +217,7 @@ fn handle_validate(
     let enabled = enabled(engine);
     let (targets, target_issues) = targets::evaluate(engine, &enabled, params)?;
     let inspect = scene_facts(engine)?;
-    let facts = inspect_op(engine, "validate_facts", json!({}))?;
+    let facts = engine.scene_validate_facts().map_err(shim)?;
     let mut issues: Vec<Value> = Vec::new();
 
     let objects: Vec<&Value> = inspect["objects"]
@@ -256,15 +256,20 @@ fn handle_validate(
         }
     }
 
-    let listed = |key: &str, name: &str| {
+    let listed = |key: &str| {
         facts[key]
             .as_array()
-            .is_some_and(|names| names.iter().any(|listed| listed == name))
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<HashSet<_>>()
     };
+    let zero_energy = listed("zero_energy_lights");
+    let empty_meshes = listed("empty_meshes");
     for row in &objects {
         let name = row["name"].as_str().unwrap_or("");
         let kind = row["type"].as_str().unwrap_or("");
-        if kind == "LIGHT" && listed("zero_energy_lights", name) {
+        if kind == "LIGHT" && zero_energy.contains(name) {
             push_issue(
                 &mut issues,
                 "warning",
@@ -273,7 +278,7 @@ fn handle_validate(
                 format!("Light '{name}' has energy 0 and contributes no light"),
             );
         }
-        if kind == "MESH" && listed("empty_meshes", name) {
+        if kind == "MESH" && empty_meshes.contains(name) {
             push_issue(
                 &mut issues,
                 "warning",
