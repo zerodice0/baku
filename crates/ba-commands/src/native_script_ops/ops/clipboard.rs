@@ -20,6 +20,8 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "view3d.pastebuffer", keys: &["autoselect", "active_collection"], poll: object_mode, run: paste_objects },
     Op { id: "anim.world_space_copy", keys: &["range_mode", "start", "end"], poll: world_mode, run: copy_world },
     Op { id: "anim.world_space_paste", keys: &["offset"], poll: world_mode, run: paste_world },
+    Op { id: "sequencer.copy", keys: &[], poll: sequencer_copyable, run: copy_strips },
+    Op { id: "sequencer.paste", keys: &["keep_offset", "x", "y"], poll: sequencer_area, run: paste_strips },
 ];
 
 fn copy_keys<const GRAPH: bool>(
@@ -143,5 +145,44 @@ fn paste_world(
 ) -> Rna<&'static str> {
     let offset = choice(kw, "offset", "NONE", &["NONE", "START"])? == "START";
     e.editor_paste_world_space(&t.selected(e)?, pose_mode(e, t), offset)?;
+    Ok(FINISHED)
+}
+
+fn sequencer_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.area_space(e).is_some_and(|(ty, _)| ty == 8)
+}
+
+fn sequencer_copyable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    sequencer_area(e,t,mode) && t.scene(e).is_ok_and(|scene| e.ptr(scene,"sequence_editor").is_ok_and(|p| p.is_some()))
+}
+
+fn copy_strips(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let scene = t.scene(e)?;
+    let editor = e.ptr(scene,"sequence_editor")?.ok_or_else(|| ShimError::missing("sequence editor"))?;
+    Ok(if e.vse_copy_clipboard(scene,editor)? { FINISHED } else { "CANCELLED" })
+}
+
+fn paste_strips(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let keep = operator_bool(kw,"keep_offset",false)?;
+    let x = operator_int(kw,"x",0)?;
+    let y = operator_int(kw,"y",0)?;
+    let region = t.region.map(|h| e.value(h)).transpose()?;
+    let preview = if let Some(region) = region.filter(|r| r.int("regiontype") == 7) {
+        if keep { Some(None) } else {
+            let to_view = |value: i32, a: &str, b: &str, c: &str, d: &str| -> Rna<f32> {
+                let l = region.int(a);
+                let r = region.int(b);
+                if l == r {
+                    return Err(ShimError::unsupported(format!("x={x}, y={y}: sequencer preview has no View2D mapping")));
+                }
+                Ok(region.float(c) + (value as f32 - l as f32)/(r - l) as f32*(region.float(d)-region.float(c)))
+            };
+            Some(Some([to_view(x,"v2d.mask.xmin","v2d.mask.xmax","v2d.cur.xmin","v2d.cur.xmax")?,
+                       to_view(y,"v2d.mask.ymin","v2d.mask.ymax","v2d.cur.ymin","v2d.cur.ymax")?]))
+        }
+    } else { None };
+    let scene = t.scene(e)?;
+    let editor = e.vse_editor_create(scene)?;
+    e.vse_paste_clipboard(scene,editor,keep,preview)?;
     Ok(FINISHED)
 }

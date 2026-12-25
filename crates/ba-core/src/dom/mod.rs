@@ -1161,6 +1161,7 @@ pub struct Checkpoint {
     transaction_edits: usize,
     transaction_created: Option<u64>,
     transaction_pending_link: Option<PendingLink>,
+    editor_clipboard: EditorClipboard,
 }
 
 impl Checkpoint {
@@ -1609,6 +1610,7 @@ impl NativeEngine {
             transaction_edits: self.transaction_edits,
             transaction_created: self.transaction_created,
             transaction_pending_link: self.transaction_pending_link,
+            editor_clipboard: self.editor_clipboard.clone(),
         }
     }
     /// Compare the authored document without evaluating either revision.
@@ -1654,6 +1656,7 @@ impl NativeEngine {
             self.transaction_edits = checkpoint.transaction_edits;
             self.transaction_created = checkpoint.transaction_created;
             self.transaction_pending_link = checkpoint.transaction_pending_link;
+            self.editor_clipboard = checkpoint.editor_clipboard.clone();
             return Ok(());
         }
         if !self.has_live_observers() {
@@ -1668,6 +1671,7 @@ impl NativeEngine {
             }
             self.doc = checkpoint.document.clone();
             self.epochs = epochs::Epochs::default();
+            self.editor_clipboard = checkpoint.editor_clipboard.clone();
             return Ok(());
         }
         let doc = if checkpoint.document.dirty {
@@ -1676,7 +1680,9 @@ impl NativeEngine {
             checkpoint.document.clone()
         };
         let snap = checkpoint.snapshot_arc();
-        self.publish(doc, (**snap).clone())
+        self.publish(doc, (**snap).clone())?;
+        self.editor_clipboard = checkpoint.editor_clipboard.clone();
+        Ok(())
     }
     /// Keep intermediate states private, even from live render subscribers.
     /// Dropping the candidate rolls back both `Err` and unwinding closures.
@@ -2248,6 +2254,7 @@ impl NativeEngine {
                 doc.graph = self.store.head();
                 self.doc = doc;
                 self.epochs = epochs::Epochs::default();
+                self.editor_clipboard = EditorClipboard::default();
                 Ok(count)
             }
             failed => {
@@ -2284,6 +2291,7 @@ impl NativeEngine {
         // persistent Cycles worker so stale scene/attribute state never leaks.
         self.stop_renderer();
         self.publish(next.doc, (*next.store.head()).clone())?;
+        self.editor_clipboard = EditorClipboard::default();
         Ok(count)
     }
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {

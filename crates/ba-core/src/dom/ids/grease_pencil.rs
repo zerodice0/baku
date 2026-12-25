@@ -12,6 +12,9 @@ use std::collections::HashSet;
 
 #[path = "grease_pencil_attributes.rs"]
 mod attrs;
+#[path = "grease_pencil_clipboard.rs"]
+mod clipboard;
+pub(in crate::dom) use clipboard::GpClipboard;
 #[path = "grease_pencil_conversion.rs"]
 mod conversion;
 #[path = "grease_pencil_convert_types.rs"]
