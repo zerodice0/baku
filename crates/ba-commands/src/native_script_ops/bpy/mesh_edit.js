@@ -319,7 +319,6 @@ function __meshSnapshot(raw, frame, graph) {
   const dense = () => {
     const d=live();
     for (const key of __meshSnapshotKeys) void d[key];
-    loadLayers(d);
     return d;
   };
   const check = (type) => {
@@ -379,7 +378,7 @@ function __meshSnapshot(raw, frame, graph) {
   };
   let pointNormals,epoch=0;
   const invalidateNormals=()=>{pointNormals=undefined;epoch++;};
-  const list = (count, entry, bulk) => {
+  const list = (count, entry, bulk, width=1) => {
     const p = {};
     const length = () => { check(); return count(data); };
     __member(p, "length", length);
@@ -387,7 +386,11 @@ function __meshSnapshot(raw, frame, graph) {
       check();
       const values=bulk?.(attribute,out);
       if (values !== undefined) {
-        if (out.length === values.length && ArrayBuffer.isView(out)) out.set(values);
+        if (width>1 && Array.isArray(values[0])) {
+          if (out.length !== values.length*width) throw new RangeError("mesh column buffer length does not match");
+          let at=0;
+          for (const row of values) for (let j=0;j<width;j++) out[at++]=row[j];
+        } else if (out.length === values.length && ArrayBuffer.isView(out)) out.set(values);
         else {
           for (let i=0;i<values.length;i++) {
             if (i >= out.length) throw new RangeError("mesh column buffer is too small");
@@ -467,10 +470,15 @@ function __meshSnapshot(raw, frame, graph) {
           {[field]:v=>set(i,v)});
         return __typedValue(item,__rnaAttributeValue[type]);
       },(property,out)=>{
-        if (property!==field || (bool && !ArrayBuffer.isView(out))) return;
+        if (property!==field) return;
+        const count=domainCount[domain](data);
         const raw=buffer();
-        return raw?.length===domainCount[domain](data)*width?raw:undefined;
-      });
+        if (raw!==undefined) {
+          return (!bool || ArrayBuffer.isView(out)) && raw.length===count*width?raw:undefined;
+        }
+        const rows=backing?data[backing]:values;
+        return rows.length===count?rows:undefined;
+      },width);
       __method(view,"foreach_set",(property,input)=>__collection_column(view,property,input,true));
       return view;
     };
@@ -505,9 +513,12 @@ function __meshSnapshot(raw, frame, graph) {
   function geometry(op,...args) {
     const d=live();
     if (op==="selection") return [0,0,0];
-    if (op==="snapshot") return {...dense(),attrs:customLayers()
-      .filter(a=>!d.uvs.some(([n])=>a.name===n))
-      .map(a=>[a.name,a.data_type,a.domain,attrStorage.get(a).writeBuffer()])};
+    if (op==="snapshot") {
+      loadLayers(d);
+      return {...dense(),attrs:customLayers()
+        .filter(a=>!d.uvs.some(([n])=>a.name===n))
+        .map(a=>[a.name,a.data_type,a.domain,attrStorage.get(a).writeBuffer()])};
+    }
     if (op==="epoch") return epoch;
     if (op==="weights") return d.weights;
     if (op==="undeformed") return d.restPosition?.[args[0]] ?? d.positions[args[0]];
@@ -583,6 +594,7 @@ function __meshSnapshot(raw, frame, graph) {
       }
       return d.texspace[args[0]];
     }
+    if (op==="tangents") loadLayers(d);
     return __host.apimeshSnapshot(dense(),op,...args);
   }
   __hidden(mesh,"__h",geometry);

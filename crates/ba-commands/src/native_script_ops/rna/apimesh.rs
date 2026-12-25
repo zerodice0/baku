@@ -587,8 +587,11 @@ fn read_snapshot(raw: &Value) -> Rna<ba_blend::mesh::Mesh> {
     {
         return Err(ShimError::value("invalid temporary mesh topology"));
     }
-    let maps: Vec<(String, Vec<[f32; 2]>)> =
-        serde_json::from_value(field("uvs")).map_err(|e| ShimError::value(e.to_string()))?;
+    let maps: Vec<(String, Vec<[f32; 2]>)> = match raw.get("uvs") {
+        Some(maps) => serde_json::from_value(maps.clone())
+            .map_err(|e| ShimError::value(e.to_string()))?,
+        None => Vec::new(),
+    };
     for (name, values) in maps {
         if values.len() != m.corner_verts.len() {
             return Err(ShimError::value("invalid temporary mesh UV count"));

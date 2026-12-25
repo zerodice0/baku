@@ -34,8 +34,10 @@ const check=(mesh,readOnly)=>{
   const uv=attrs.get('UVMap'), map=mesh.uv_layers.get('UVMap');
   const a=new Float32Array(uv.data.length*2), b=new Array(a.length);
   uv.data.foreach_get('vector',a);
+  const normals=new Float32Array(mesh.loops.length*3);
+  mesh.corner_normals.foreach_get('vector',normals);
   map.data.foreach_get('uv',b);
-  eq(Array.from(a),b,'shared UV column');
+  eq(Array.from(a),b,'shared UV column after reading normals');
   if(readOnly) {
     for(const write of [
       ()=>{attrs.active_index=1;},()=>{attrs.get('position').data[0].vector=[0,0,0];},
