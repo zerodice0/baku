@@ -1637,6 +1637,7 @@ pub(super) fn run(
         refs: Refs::default(),
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
+        bmeshes: Vec::new(),
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,

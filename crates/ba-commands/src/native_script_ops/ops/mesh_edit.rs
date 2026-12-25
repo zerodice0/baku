@@ -720,10 +720,10 @@ fn edit_kernel(
         "dissolve_degenerate" | "remove_doubles" => {
             domain = "verts";
             reject(k, "use_unselected", json!(false))?;
-            reject(k, "use_centroid", json!(true))?;
             reject(k, "use_sharp_edge_from_normals", json!(false))?;
             op["distance"] = k.get("threshold").cloned().unwrap_or(json!(0.0001));
             if name == "remove_doubles" {
+                op["use_centroid"] = json!(boolean(k, "use_centroid", true)?);
                 "merge_by_distance"
             } else {
                 name
@@ -986,6 +986,14 @@ fn edit_kernel(
         "spin" => {
             domain = "verts";
             reject(k, "use_normal_flip", json!(false))?;
+            // The Edit Mode operator negates its angle before calling BMesh spin.
+            op["angle"] = json!(-super::number(
+                k,
+                "angle",
+                std::f64::consts::FRAC_PI_2,
+                -f64::from(f32::MAX),
+                f64::from(f32::MAX),
+            )?);
             op["use_duplicate"] = json!(boolean(k, "dupli", false)?);
             let inverse = object_world_dmat4(e, o)?.inverse();
             op["center"] = json!(
@@ -1297,7 +1305,7 @@ fn convert_objects(
     Ok("FINISHED")
 }
 
-fn object_world_dmat4(engine: &NativeEngine, handle: Handle) -> Rna<glam::DMat4> {
+pub(super) fn object_world_dmat4(engine: &NativeEngine, handle: Handle) -> Rna<glam::DMat4> {
     let raw = engine.get_json(handle, "matrix_world")?;
     let arr = raw
         .as_array()

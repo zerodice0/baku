@@ -38,6 +38,7 @@ const BPY: &str = concat!(
 
 /// The builtin module "mathutils": Vector, Matrix, Euler, Quaternion and Color.
 const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
+const BMESH: &str = include_str!("bmesh.js");
 
 /// The builtin module "bpy_extras.object_utils": world_to_camera_view.
 const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_object_utils.js");
@@ -62,9 +63,10 @@ pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __
 pub(super) const STUB_LINES: u32 = 1;
 
 /// The builtin modules in dependency order, by the specifier an import names each by.
-const BUILTINS: [&str; 5] = [
+const BUILTINS: [&str; 6] = [
     "bpy",
     "mathutils",
+    "bmesh",
     "bpy_extras.object_utils",
     "bl_ops",
     BL_OPS_PROGRAM_ID,
@@ -74,6 +76,7 @@ fn source(id: &str) -> String {
     match id {
         "bpy" => BPY.to_owned(),
         "mathutils" => MATHUTILS.to_owned(),
+        "bmesh" => BMESH.to_owned(),
         "bpy_extras.object_utils" => BPY_EXTRAS_OBJECT_UTILS.to_owned(),
         "bl_ops" => ba_bl_ops::js_module_source(),
         BL_OPS_PROGRAM_ID => BL_OPS_PROGRAM.to_owned(),

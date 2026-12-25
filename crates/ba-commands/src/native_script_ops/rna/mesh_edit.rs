@@ -16,6 +16,7 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("meshactface", mesh_active_face),
     ("meshselhistory", mesh_selection_history),
     ("bmeshSelectHistoryStep", mesh_history_step),
+    ("bmesh", bmesh),
     ("uvflag", uv_flag),
     ("attrs", mesh_attributes),
     ("attrnew", mesh_attribute_new),
@@ -35,6 +36,74 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("vgw", vg_weight_fn),
 ];
 pub(super) const DIRECT: &[(&str, Direct)] = &[("foreach", mesh_foreach)];
+
+fn bmesh(args: Vec<HostValue>) -> Host {
+    step("bmesh", |run| {
+        let action = text(&args, 0)?;
+        if action == "new" {
+            let id = run.bmeshes.len();
+            run.bmeshes.push(Some(ba_core::bmesh::Mesh::default()));
+            return Ok(HostValue::Number(id as f64));
+        }
+        let id = number(&args, 1)?;
+        if id < 0. || id.fract() != 0. {
+            return Err(ShimError::value("invalid BMesh handle"));
+        }
+        let slot = run.bmeshes.get_mut(id as usize).filter(|slot| slot.is_some())
+            .ok_or_else(|| ShimError::value("expected a live BMesh"))?;
+        let mesh = slot.as_mut().unwrap();
+        match action.as_str() {
+            "free" => {
+                *slot = None;
+            }
+            "from_mesh" | "to_mesh" => {
+                let source = run.refs.record(number(&args, 2)?)?;
+                if run.engine.value(source)?.ty() != "Mesh" {
+                    return Err(ShimError::value("expected a Mesh data-block"));
+                }
+                if action == "from_mesh" {
+                    let input = run.engine.bmesh_read(source)?;
+                    if mesh.positions.is_empty() {
+                        *mesh = input;
+                    } else {
+                        if !input.attrs.is_empty() {
+                            return Err(ShimError::unsupported("appending a mesh with custom attributes to a populated BMesh"));
+                        }
+                        mesh.append_geometry(input).map_err(|error| ShimError::invalid(error.to_string()))?;
+                    }
+                } else {
+                    run.engine.bmesh_write(source, mesh)?;
+                    run.touched = true;
+                    run.wrote = true;
+                }
+            }
+            "snapshot" => {
+                let verts = HostValue::array(mesh.positions.iter().map(|point| {
+                    HostValue::array(point.to_array().into_iter().map(|v| HostValue::Number(v.into())))
+                }));
+                let indices = |slice: &[usize]| {
+                    HostValue::array(slice.iter().map(|&i| HostValue::Number(i as f64)))
+                };
+                let edges = HostValue::array(mesh.edges.iter().map(|e| indices(e)));
+                let faces = HostValue::array(mesh.faces.iter().map(|face| {
+                    HostValue::array(face.corners.iter().map(|p| HostValue::Number(p.vertex as f64)))
+                }));
+                return Ok(HostValue::array([verts, edges, faces]));
+            }
+            "bevel" => {
+                let settings: Value = serde_json::from_str(&text(&args, 2)?)
+                    .map_err(|error| ShimError::value(error.to_string()))?;
+                let output = mesh.bevel_stock(&settings)
+                    .map_err(|error| ShimError::invalid(error.to_string()))?;
+                return Ok(HostValue::array(output.into_iter().map(|ids| {
+                    HostValue::array(ids.into_iter().map(|i| HostValue::Number(i as f64)))
+                })));
+            }
+            _ => return Err(ShimError::value("unknown BMesh operation")),
+        }
+        Ok(HostValue::Undefined)
+    })
+}
 
 /// The names of a mesh's UV maps, in order.
 fn uv_names(args: Vec<HostValue>) -> Host {

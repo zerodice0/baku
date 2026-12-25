@@ -1162,6 +1162,21 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra_and_strength(
     paid: usize,
     remaining: &mut usize,
 ) -> Option<(Mesh, Option<Vec<i32>>)> {
+    apply_kernel(mesh, params, extra, edge_weights, selected, prior_strength, paid, remaining, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_kernel(
+    mesh: &Mesh,
+    params: &Params,
+    extra: &ExtraParams,
+    edge_weights: Option<&[f32]>,
+    selected: Option<&[bool]>,
+    prior_strength: Option<&[i32]>,
+    paid: usize,
+    remaining: &mut usize,
+    edit_tags: Option<&mut [Vec<usize>; 3]>,
+) -> Option<(Mesh, Option<Vec<i32>>)> {
     let p = params.clone();
     let extra = extra.clone();
     if mesh.positions.is_empty()
@@ -1366,6 +1381,29 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra_and_strength(
             })
             .collect::<Vec<i32>>()
     });
+    if let Some([verts, edges, faces]) = edit_tags {
+        let mut edge_tags = vec![false; bevel.bm.edges.len()];
+        let mut vert_tags = vec![false; bevel.bm.verts.len()];
+        for (index, (slot, face)) in bevel.bm.faces.items.iter().enumerate()
+            .filter(|&(slot, _)| bevel.bm.faces.alive[slot]).enumerate()
+        {
+            if face.fkind >= 2 {
+                faces.push(index);
+                for item in bevel.bm.loops_of_face(slot as u32) {
+                    let corner = &bevel.bm.loops.items[item as usize];
+                    edge_tags[corner.e as usize] = true;
+                    vert_tags[corner.v as usize] = true;
+                }
+            }
+        }
+        for (out, tagged, alive) in [
+            (verts, vert_tags, &bevel.bm.verts.alive),
+            (edges, edge_tags, &bevel.bm.edges.alive),
+        ] {
+            out.extend(tagged.into_iter().zip(alive).filter(|&(_, &alive)| alive)
+                .enumerate().filter_map(|(i, (tagged, _))| tagged.then_some(i)));
+        }
+    }
     let mut out = bevel.bm.to_mesh(mesh, &layers);
     if bevel.extra.harden_normals && bevel.p.offset != 0.0 {
         let mut custom = Vec::with_capacity(out.corner_verts.len());

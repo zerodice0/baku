@@ -171,6 +171,190 @@ return {before,region,replaced,written,img,gen,tiles,preview};
 }
 
 #[test]
+fn parity_bmesh_bevel_default_profile_matches_stock() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import bmesh from 'bmesh';
+const cube = D.objects.Cube.data;
+const results = [];
+for (const profile of [undefined, 0.5]) {
+  const bm = bmesh.new();
+  bm.from_mesh(cube);
+  const opts = {geom: bm.edges, affect: "EDGES", offset: 0.2, segments: 2};
+  if (profile !== undefined) opts.profile = profile;
+  const bevel = bmesh.ops.bevel(bm, opts);
+  const output = D.meshes.new("Bevel");
+  bm.to_mesh(output);
+  const corner = Array.from(output.vertices).find(v => Math.abs(Math.abs(v.co.x) - Math.abs(v.co.y)) < 1e-6
+    && Math.abs(Math.abs(v.co.y) - Math.abs(v.co.z)) < 1e-6);
+  results.push([output.vertices.length, output.edges.length, output.polygons.length, bevel.faces.length,
+    Math.abs(corner.co.x)]);
+  bm.free();
+}
+return [cube.vertices.length, results];
+"#);
+    assert_eq!(actual[0], 8);
+    for (row, (counts, corner)) in actual[1].as_array().unwrap().iter().zip([
+        ([32, 60, 30, 24], 0.8),
+        ([56, 108, 54, 48], 0.91547005),
+    ]) {
+        assert_eq!(&row.as_array().unwrap()[..4], json!(counts).as_array().unwrap());
+        assert!((row[4].as_f64().unwrap() - corner).abs() < 2e-6, "{row}");
+    }
+}
+
+#[test]
+fn parity_curve_primitives_and_edited_nurbs_surface_match_stock() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+bpy.ops.curve.primitive_bezier_circle_add({radius: 2});
+const circle = C.object;
+const spl = circle.data.splines[0];
+const bez = [circle.type, spl.type, spl.use_cyclic_u, spl.bezier_points.length,
+             Array.from(spl.bezier_points[0].co), spl.bezier_points[0].handle_right.y];
+bpy.ops.surface.primitive_nurbs_surface_surface_add({});
+const o = C.object, s = o.data.splines[0];
+s.points[0].co = [-1.5, -1.5, 2, 1];
+const m = o.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+const grid = [o.type, s.point_count_u, s.point_count_v, m.vertices.length, m.edges.length,
+              m.polygons.length, Array.from(m.polygons[0].vertices),
+              [0, 2, 255].map(i => Array.from(m.vertices[i].co))];
+bpy.ops.object.metaball_add({type:'ELLIPSOID'});
+const e = C.object.data.elements[0];
+const meta = [C.object.type, e.type, e.radius, e.size_x, e.size_y];
+bpy.ops.object.empty_add({type:'CIRCLE', radius:0.5});
+return [bez, grid, meta, [C.object.type, C.object.empty_display_type, C.object.empty_display_size]];
+"#);
+    assert_eq!(&actual[0].as_array().unwrap()[..5], &json!(["CURVE", "BEZIER", true, 4, [-2,0,0]]).as_array().unwrap()[..]);
+    assert!((actual[0][5].as_f64().unwrap() - 1.104_250_43).abs() < 1e-6);
+    assert_eq!(&actual[1].as_array().unwrap()[..7], &json!(["SURFACE", 4, 4, 256, 480, 225, [1,17,16,0]]).as_array().unwrap()[..]);
+    for (point, stock) in actual[1][7].as_array().unwrap().iter().zip([
+        [-0.5, -0.500_000_06, 0.750_000_06],
+        [-0.366_666_8, -0.499_999_97, 0.778_757_21],
+        [0.499_999_08, 0.499_999_08, 0.694_445_25],
+    ]) {
+        for (coord, reference) in point.as_array().unwrap().iter().zip(stock) {
+            assert!((coord.as_f64().unwrap() - reference).abs() < 1e-5, "{point} ≠ {stock:?}");
+        }
+    }
+    assert_eq!(&actual[2].as_array().unwrap()[..3], &json!(["META", "ELLIPSOID", 2]).as_array().unwrap()[..]);
+    assert!((actual[2][3].as_f64().unwrap() - 1.2).abs() < 1e-6);
+    assert!((actual[2][4].as_f64().unwrap() - 0.8).abs() < 1e-6);
+    assert_eq!(actual[3], json!(["EMPTY", "CIRCLE", 0.5]));
+}
+
+#[test]
+fn parity_armature_auto_solves_stock_bone_heat_weights() {
+    let mut b = Bench::new();
+    let value = b.result(r#"
+const rig = D.objects.new("Rig", D.armatures.new("Rig"));
+C.scene.collection.objects.link(rig);
+C.view_layer.objects.active = rig;
+rig.select_set(true);
+bpy.ops.object.mode_set({mode:"EDIT"});
+const a = rig.data.edit_bones.new("A");
+a.head = [0,0,0]; a.tail = [0,1,0];
+const b = rig.data.edit_bones.new("B");
+b.head = [0,1,0]; b.tail = [0,2,0]; b.parent = a; b.use_connect = true;
+bpy.ops.object.mode_set({mode:"OBJECT"});
+const mesh = D.meshes.new("Skin");
+mesh.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
+  [[3,2,1,0],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+const skin = D.objects.new("Skin", mesh);
+C.scene.collection.objects.link(skin);
+skin.scale = [0.2,1,0.2]; skin.location.y = 0.75; skin.select_set(true);
+bpy.ops.object.parent_set({type:"ARMATURE_AUTO"});
+return [skin.parent.name, skin.modifiers[0].object.name,
+  Array.from(mesh.vertices, v => Array.from(v.groups, g => [skin.vertex_groups.get(g.group).name, g.weight]))];
+"#);
+    assert_eq!(value[0], "Rig");
+    assert_eq!(value[1], "Rig");
+    let vertices = value[2].as_array().unwrap();
+    assert_eq!(vertices.len(), 8);
+    for (row, (bone, weight)) in vertices.iter().zip([
+        ("A", 0.983643949), ("A", 0.983283281), ("B", 0.987052262), ("B", 0.989829361),
+        ("A", 0.983283281), ("A", 0.983643949), ("B", 0.989829361), ("B", 0.987052262),
+    ]) {
+        assert_eq!(row.as_array().unwrap().len(), 1);
+        assert_eq!(row[0][0], bone);
+        assert!((row[0][1].as_f64().unwrap() - weight).abs() < 2e-5, "{row} ≠ {weight}");
+    }
+}
+
+#[test]
+fn parity_legacy_hair_exposes_unresampled_stock_keys() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const mesh = D.meshes.new("HairMesh");
+mesh.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
+  [[3,2,1,0],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+const o = D.objects.new("Hair", mesh);
+C.scene.collection.objects.link(o);
+C.view_layer.objects.active = o;
+bpy.ops.object.particle_system_add();
+const settings = o.particle_systems[0].settings;
+settings.type = "HAIR"; settings.count = 8; settings.hair_length = 0.4;
+C.scene.frame_set(6);
+const particles = o.evaluated_get(C.evaluated_depsgraph_get()).particle_systems[0].particles;
+return [
+  particles.length, particles.reduce((n,p) => n + p.hair_keys.length, 0),
+  particles.filter(p => p.alive_state === "ALIVE").length,
+  particles[0].hair_keys.map(k => [k.time, k.weight, k.co_local.z, k.co.z])
+];
+"#);
+    assert_eq!(&actual.as_array().unwrap()[..3], &json!([8,48,0]).as_array().unwrap()[..]);
+    for (row, stock) in actual[3].as_array().unwrap().iter().zip([
+        [0.,1.,0.,-1.], [20.,0.8,0.08,-1.08], [40.,0.6,0.16,-1.16],
+        [60.,0.4,0.24,-1.24], [80.,0.2,0.32,-1.32], [100.,0.,0.4,-1.4],
+    ]) {
+        for (value, expected) in row.as_array().unwrap().iter().zip(stock) {
+            assert!((value.as_f64().unwrap() - expected).abs() < 2e-5, "{row} ≠ {stock:?}");
+        }
+    }
+}
+
+#[test]
+fn parity_free_soft_body_falls_with_stock_cpu_integrator() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const o = D.objects.Cube;
+const modifier = o.modifiers.new("Soft Body", "SOFT_BODY");
+modifier.settings.use_goal = false;
+return [1,2,3,4,5,6].map(frame => {
+  C.scene.frame_set(frame);
+  const m = o.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+  return Math.min(...m.vertices.map(v => v.co.z));
+});
+"#);
+    for (actual, stock) in actual.as_array().unwrap().iter().zip([
+        -1.0, -1.005_386_233, -1.020_531_058, -1.045_385_957, -1.079_902_291, -1.124_031_901,
+    ]) {
+        assert!((actual.as_f64().unwrap() - stock).abs() < 1e-5, "{actual} ≠ {stock}");
+    }
+}
+
+#[test]
+fn parity_lattice_modifier_moves_the_mesh_with_stock_default_strength() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const cage = D.lattices.new("Cage");
+const target = D.meshes.new("Target");
+target.from_pydata([[-1,-1,-1], [1,1,1]], [], []);
+const o = D.objects.new("Target", target), l = D.objects.new("Cage", cage);
+C.scene.collection.objects.link(o); C.scene.collection.objects.link(l);
+cage.points[7].co_deform = [0.5, 0.5, 1];
+const mod = o.modifiers.new("Cage", "LATTICE");
+mod.object = l;
+const e = o.evaluated_get(C.evaluated_depsgraph_get());
+return [mod.strength, e.to_mesh().vertices.map(v => v.co.z)];
+"#);
+    assert_eq!(actual[0], 1.0);
+    for (actual, stock) in actual[1].as_array().unwrap().iter().zip([-0.999_995_47, 1.469_396_83]) {
+        assert!((actual.as_f64().unwrap() - stock).abs() < 1e-6, "{actual} ≠ {stock}");
+    }
+}
+
+#[test]
 fn parity_apidata_defaults_data_and_context_stock() {
     let mut b = Bench::new();
     let actual=b.result(r#"

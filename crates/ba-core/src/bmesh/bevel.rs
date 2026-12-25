@@ -131,6 +131,94 @@ impl Profile {
 }
 
 impl Mesh {
+    fn blender_bevel(
+        &self,
+        sel: &Selection,
+        profile: &Profile,
+        edit_tags: Option<&mut [Vec<usize>; 3]>,
+    ) -> Option<Self> {
+        use ba_blend::mesh::Mesh as PolygonMesh;
+
+        // The modifier kernel carries UVs, but not arbitrary paint layers,
+        // shape keys or vertex weights. Keep the attribute-aware editor path
+        // for these until the shared bevel pool can interpolate them too.
+        if !self.attrs.is_empty() {
+            return None;
+        }
+        let edge_indices: BTreeMap<_, _> = self.edges.iter().enumerate()
+            .map(|(i, &[a, b])| (key(a, b), i as i32)).collect();
+        let mut mesh = PolygonMesh {
+            positions: self.positions.iter().map(|p| p.to_array()).collect(),
+            edges: self.edges.iter().map(|edge| edge.map(|v| v as i32)).collect(),
+            face_offsets: vec![0],
+            ..Default::default()
+        };
+        let mut uvs = Vec::new();
+        for face in &self.faces {
+            for (p, q) in face.pairs() {
+                mesh.corner_verts.push(p.vertex as i32);
+                mesh.corner_edges.push(*edge_indices.get(&key(p.vertex, q.vertex))?);
+                uvs.push(p.uv.to_array());
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as i32);
+            mesh.material_indices.push(face.material as i32);
+            mesh.sharp_face.push(!face.smooth);
+        }
+        if uvs.iter().any(|&uv| uv != [0.; 2]) {
+            mesh.uvs = uvs.into();
+        }
+        let output = crate::blend_bridge::bevel_edit_mesh(
+            &mesh, sel.ids.iter().copied(), sel.domain == Domain::Vert,
+            profile.width, profile.segments, profile.curve, profile.clamp, edit_tags,
+        )?;
+        Some(Self {
+            positions: output.positions.into_iter().map(Vec3::from_array).collect(),
+            edges: output.edges.into_iter().map(|e| e.map(|v| v as usize)).collect(),
+            faces: output.face_offsets.windows(2).enumerate().map(|(i, offsets)| Face {
+                corners: (offsets[0] as usize..offsets[1] as usize).map(|j| Corner {
+                    vertex: output.corner_verts[j] as usize,
+                    uv: Vec2::from_array(output.uvs.get(j).copied().unwrap_or_default()),
+                }).collect(),
+                material: output.material_indices.get(i).copied().unwrap_or_default() as u32,
+                smooth: !output.sharp_face.get(i).copied().unwrap_or_default(),
+            }).collect(),
+            attrs: MeshAttrs::default(),
+        })
+    }
+
+    /// BMesh operator with Blender's omitted profile (0) and only manifold edge bevels.
+    pub fn bevel_stock(&mut self, op: &Value) -> Result<[Vec<usize>; 3]> {
+        let profile = Profile {
+            arcs: BTreeMap::new(),
+            width: number(op, "offset", 0.),
+            segments: count(op, "segments", 1, 1000)?,
+            clamp: flag(op, "clamp_overlap", false),
+            curve: number(op, "profile", 0.),
+        };
+        ensure!(profile.width.is_finite() && profile.width >= 0., "invalid bevel offset");
+        ensure!((0. ..=1.).contains(&profile.curve), "invalid bevel profile");
+        let domain = match op["affect"].as_str().unwrap_or("VERTICES") {
+            "VERTICES" => Domain::Vert,
+            "EDGES" => Domain::Edge,
+            _ => bail!("invalid bevel affect"),
+        };
+        let limit = if domain == Domain::Vert { self.positions.len() } else { self.edges.len() };
+        let ids = op["indices"].as_array().context("expected bevel indices")?
+            .iter().map(|v| {
+                let i = usize::try_from(integer(v)?)?;
+                ensure!(i < limit, "bevel element index out of bounds");
+                Ok(i)
+            }).collect::<Result<BTreeSet<_>>>()?;
+        let mut tags = std::array::from_fn(|_| Vec::new());
+        if profile.width != 0. && !ids.is_empty() {
+            let sel = Selection { domain, ids };
+            let output = self.blender_bevel(&sel, &profile, Some(&mut tags))
+                .context("the Blender bevel kernel cannot represent this mesh or its attributes")?;
+            *self = output;
+        }
+        Ok(tags)
+    }
+
     pub(super) fn bevel(&mut self, op: &Value, sel: &Selection) -> Result<()> {
         let mut profile = Profile {
             arcs: BTreeMap::new(),
@@ -172,6 +260,10 @@ impl Mesh {
             }
         }
         if !vertex && selected.is_empty() {
+            return Ok(());
+        }
+        if boundary_selected.is_empty() && let Some(mesh) = self.blender_bevel(sel, &profile, None) {
+            *self = mesh;
             return Ok(());
         }
 

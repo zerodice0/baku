@@ -1131,7 +1131,7 @@ impl Mesh {
             && (theta.abs() - std::f32::consts::TAU).abs() < 1e-5;
         let mut previous: BTreeMap<_, _> = ids.iter().map(|&v| (v, v)).collect();
         for step in 1..=steps {
-            let rotation = glam::Quat::from_axis_angle(axis, -theta * step as f32 / steps as f32);
+            let rotation = glam::Quat::from_axis_angle(axis, theta * step as f32 / steps as f32);
             let current: BTreeMap<_, _> = ids
                 .iter()
                 .map(|&v| {
@@ -1544,6 +1544,32 @@ mod tests {
             .apply(&[json!({"op":"extrude","selection":{"edges":[0]},"offset":[0,0,1]})])
             .unwrap();
         assert_eq!(extrusion.faces[0].area(&extrusion.positions), 2. * Vec3::Y);
+    }
+
+    #[test]
+    fn parity_mesh_edit_spin_advances_about_the_positive_axis() {
+        let mesh = Mesh {
+            positions: vec![Vec3::X, Vec3::X + Vec3::Z],
+            edges: vec![[0, 1]],
+            ..Default::default()
+        };
+        let out = mesh
+            .apply(&[json!({"op":"spin","angle":std::f32::consts::FRAC_PI_2,"steps":4})])
+            .unwrap();
+        assert_eq!((out.positions.len(), out.edges.len(), out.faces.len()), (10, 13, 4));
+        for (ring, [x, y]) in [
+            [1.0, 0.0],
+            [0.923_879_5, 0.382_683_46],
+            [0.707_106_77, 0.707_106_77],
+            [0.382_683_43, 0.923_879_5],
+            [0.0, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(out.positions[ring * 2].abs_diff_eq(Vec3::new(x, y, 0.), 1e-6));
+            assert!(out.positions[ring * 2 + 1].abs_diff_eq(Vec3::new(x, y, 1.), 1e-6));
+        }
     }
 
     #[test]

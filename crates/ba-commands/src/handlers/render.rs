@@ -4069,6 +4069,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     note_gpu_backend(ctx.engine);
     let mut warnings: Vec<String> = Vec::new();
     extend_engine_warnings(ctx.engine, &mut warnings);
+    if fallback {
+        warnings.push("BLENDER_EEVEE was requested, but this frame was rendered with CYCLES.".into());
+    }
     if let Some(reason) = &cpu_warning
         && !warnings.iter().any(|seen| seen == reason)
     {

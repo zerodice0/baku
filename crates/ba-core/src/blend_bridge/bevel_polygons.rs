@@ -591,7 +591,29 @@ impl Bevel {
         let vm1 = if vpipe != NONE {
             self.pipe_adj_vmesh(bv, vpipe)
         } else if self.tri_corner_test(bv) == 1 {
-            self.tri_corner_adj_vmesh(bv)
+            let corner = self.tri_corner_adj_vmesh(bv);
+            if self.pro_super_r == PRO_SQUARE_IN_R && self.extra.custom_profile.is_none() {
+                for i in 0..n_bndv {
+                    for k in 1..ns {
+                        if i > 0 && k <= ns2 {
+                            self.copy_mesh_vert(bv, [i, 0, k], [i - 1, 0, ns - k]);
+                        } else if i == n_bndv - 1 && k > ns2 {
+                            self.copy_mesh_vert(bv, [i, 0, k], [0, 0, ns - k]);
+                        } else {
+                            let at = self.bvs[bv].vmesh.at(i, 0, k);
+                            self.bvs[bv].vmesh.mesh[at].co = corner.mesh[corner.at(i, 0, k)].co;
+                            self.create_mesh_bmvert(bv, i, 0, k);
+                        }
+                    }
+                }
+                if odd != 0 {
+                    let verts = [0, 1, 2].map(|i| self.vm_vert(bv, i, 0, ns2));
+                    let frep = self.frep_for_center_poly(bv);
+                    self.bev_create_ngon(&verts, None, frep, None, bmv, None, mat_nr);
+                }
+                return;
+            }
+            corner
         } else {
             self.adj_vmesh(bv)
         };

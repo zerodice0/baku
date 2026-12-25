@@ -13,6 +13,7 @@ use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
 mod animation;
+mod curve_primitives;
 mod grease_pencil;
 mod mesh_edit;
 mod uv;
@@ -22,6 +23,7 @@ mod simzone;
 mod vse;
 mod freestyle;
 mod particles;
+mod parenting;
 mod rigid;
 
 type Rna<T> = Result<T, ShimError>;
@@ -34,7 +36,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, rigid::OPS]
+    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
@@ -83,6 +85,7 @@ const NATIVE: &[(&str, &[&str])] = &[
     ),
     ("mesh.primitive_monkey_add", &["size"]),
     ("object.empty_add", &["type", "radius"]),
+    ("object.metaball_add", &["type", "radius"]),
     ("object.text_add", &["size"]),
     ("object.volume_import", &["filepath", "relative_path", "use_sequence_detection"]),
     ("object.mode_set", &["mode", "toggle"]),
@@ -109,7 +112,7 @@ const PLACEMENT: &[&str] = &[
 ];
 
 fn accepts_placement(id: &str) -> bool {
-    matches!(
+    id.starts_with("curve.primitive_") || id.starts_with("surface.primitive_") || matches!(
         id,
         "mesh.primitive_plane_add"
             | "mesh.primitive_cube_add"
@@ -122,6 +125,7 @@ fn accepts_placement(id: &str) -> bool {
             | "mesh.primitive_torus_add"
             | "mesh.primitive_monkey_add"
             | "object.empty_add"
+            | "object.metaball_add"
             | "object.text_add"
             | "object.effector_add"
             | "object.camera_add"
@@ -136,6 +140,7 @@ fn spec(canonical: &str) -> Option<(&'static [&'static str], Option<&'static Op>
     }
     NATIVE
         .iter()
+        .chain(curve_primitives::OPS)
         .find(|(id, _)| *id == canonical)
         .map(|(_, keys)| (*keys, None))
 }
@@ -1115,6 +1120,9 @@ fn execute(
     if let Some(extension) = extension {
         return (extension.run)(engine, kwargs, targets, warnings);
     }
+    if op.starts_with("curve.primitive_") || op.starts_with("surface.primitive_") {
+        return curve_primitives::add(op, engine, kwargs, targets);
+    }
     const FILL: &[&str] = &["NOTHING", "NGON", "TRIFAN"];
     if op.starts_with("mesh.primitive_") {
         let placement = Placement::of(kwargs)?;
@@ -1242,12 +1250,30 @@ fn execute(
         }
         "object.empty_add" => {
             let placement = Placement::of(kwargs)?;
-            choice(kwargs, "type", "PLAIN_AXES", &["PLAIN_AXES"]).map_err(|_| {
-                ShimError::unsupported("type: this engine adds a PLAIN_AXES empty only")
-            })?;
+            let kind = choice(kwargs, "type", "PLAIN_AXES", &[
+                "PLAIN_AXES", "ARROWS", "SINGLE_ARROW", "CIRCLE", "CUBE", "CONE", "SPHERE", "IMAGE",
+            ])?;
             let size = number(kwargs, "radius", 1., 0.0001, 1000.)?;
             let object = add_object(engine, "Empty", None, &placement)?;
+            engine.set_json(object, "empty_display_type", json!(kind))?;
             engine.set_json(object, "empty_display_size", json!(size))?;
+        }
+        "object.metaball_add" => {
+            let mut placement = Placement::of(kwargs)?;
+            placement.scale = None;
+            let kind = choice(kwargs, "type", "BALL", &["BALL", "CAPSULE", "PLANE", "ELLIPSOID", "CUBE"])?;
+            let radius = number(kwargs, "radius", 2., 0., 5000.)?;
+            let data = engine.create(Kind::MetaBall, "Mball")?;
+            let element = engine.apidata_mball_element(data, if kind == "CAPSULE" { "TUBE" } else { kind })?;
+            engine.set_json(element, "radius", json!(radius))?;
+            let sizes = if kind == "ELLIPSOID" { [1.2, 0.8, 1.] } else { [1.; 3] };
+            for (property, size) in ["size_x", "size_y", "size_z"].into_iter().zip(sizes) {
+                engine.set_json(element, property, json!(radius * 0.5 * size))?;
+            }
+            let object = add_object(engine, "Mball", Some(data), &placement)?;
+            if placement.enter_editmode {
+                engine.set_i32(object, "mode", 1)?;
+            }
         }
         "object.volume_import" => {
             let placement = Placement::of(kwargs)?;
