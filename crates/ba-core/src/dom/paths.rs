@@ -971,8 +971,20 @@ impl NativeEngine {
         if address == 0 {
             return Ok(None);
         }
-        self.paths_pointer_target_handle(h.owner(), address)
-            .map(Some)
+        let target = self.paths_pointer_target_handle(h.owner(), address)?;
+        if value.ty() == "bNode" {
+            let expected = match key {
+                "image" => Some(Kind::Image),
+                "object" => Some(Kind::Object),
+                _ => None,
+            };
+            if let Some(expected) = expected
+                && Kind::from_type(self.value(target)?.ty()) != expected
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(target))
     }
 
     /// Set or clear a pointer property with type, cycle, linked and driver checks.

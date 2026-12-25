@@ -581,7 +581,7 @@ function __nodetree_members(p, type) {
   __member(p, "interface", function () {
     if ((type === "NodeTree" || type === "GeometryNodeTree") && __host.geoInterface(this.__h)) return __geometryInterface(this);
     const tree = this, iface = __geometryInterfaceMetadata({}, tree);
-    __member(iface, "items_tree", function () { return __array_collection(__host.ntitems(tree.__h)); });
+    __member(iface, "items_tree", function () { return __wrap(__host.get(tree.__h, "interface_items").__r); });
     __method(iface, "new_socket", function (name, opts) {
       let nm = name, o = opts === undefined || opts === null ? {} : opts;
       if (name !== null && typeof name === "object" && !Array.isArray(name)) { o = name; nm = o.name; }

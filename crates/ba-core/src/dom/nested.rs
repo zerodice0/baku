@@ -1140,7 +1140,9 @@ impl NativeEngine {
             floats_if(e, node, "bNode", "locx", &[location[0]])?;
             floats_if(e, node, "bNode", "locy", &[location[1]])?;
             let tree_type = view.string("idname");
-            let width = if tree_type == "ShaderNodeTree" {
+            let width = if matches!(idname.as_str(), "NodeGroupInput" | "NodeGroupOutput") {
+                140.0
+            } else if tree_type == "ShaderNodeTree" {
                 match idname.as_str() {
                     "ShaderNodeBsdfHairPrincipled" | "ShaderNodeBsdfMetallic"
                     | "ShaderNodeBsdfPrincipled" | "ShaderNodeFloatCurve"
