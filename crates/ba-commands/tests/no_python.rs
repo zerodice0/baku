@@ -591,8 +591,8 @@ return ev.location[0];"}),
         );
         assert_eq!(
             value["result"].as_f64(),
-            Some(10.0),
-            "re-blocked driver retains its last evaluated value"
+            Some(0.0),
+            "a re-blocked driver evaluates to 0, as Blender with auto-run off does"
         );
         let validate = s.ok("scene.validate", json!({}));
         let blocked = validate["issues"]

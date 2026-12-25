@@ -715,7 +715,7 @@ fn dotted_names(text: &str) -> Vec<(String, bool)> {
 }
 
 const FILE_EXTENSIONS: &[&str] = &[
-    "json", "blend", "blend1", "png", "jpg", "jpeg", "exr", "mp4", "mov", "mkv", "wav", "flac",
+    "json", "blend", "blend1", "blood", "png", "jpg", "jpeg", "exr", "mp4", "mov", "mkv", "wav", "flac",
     "mp3", "aac", "ogg", "py", "js", "mjs", "md", "txt", "toml", "log", "lock", "sock", "gz",
     "zip", "tar", "so", "dylib", "dll", "exe", "hdr", "tif", "tiff", "webp", "svg", "csv", "yaml",
     "yml", "html", "glsl", "rs", "sh", "cats",

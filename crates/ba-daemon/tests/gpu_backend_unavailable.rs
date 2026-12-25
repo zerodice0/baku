@@ -384,7 +384,7 @@ fn a_gpu_daemon_whose_gpu_backend_fails_runs_gpu_free() {
         for device in ["OPTIX", "CUDA", "HIP"] {
             daemon.call(
                 "config.set",
-                json!({"cycles_device":device,"apply_engine":false,"persist":false}),
+                json!({"cycles_device":device,"apply_engine":false,"persist": false}),
             );
             let err = daemon
                 .try_call("render.frame", json!({"path":root.join("named-gpu.png")}))
@@ -399,7 +399,7 @@ fn a_gpu_daemon_whose_gpu_backend_fails_runs_gpu_free() {
     }
     daemon.call(
         "config.set",
-        json!({"cycles_device":"CPU","apply_engine":false,"persist":false}),
+        json!({"cycles_device":"CPU","apply_engine":false,"persist": false}),
     );
     let before = std::fs::read(&probes).unwrap();
     let status = daemon.call("session.ping", json!({"init_gpu": true}));

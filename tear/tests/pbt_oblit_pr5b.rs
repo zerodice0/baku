@@ -282,8 +282,8 @@ mod native {
     }
 
     /// The same triangles, bounds and world points. `fanned` formats keep each
-    /// polygon's fan, so their area is the same too; a GLB may pick a quad's
-    /// other diagonal.
+    /// polygon's fan, so their area is the same too; a GLB or an STL may pick a
+    /// quad's other diagonal.
     fn same_signature(first: &Model, second: &Model, what: &str, fanned: bool) {
         let (a, b) = (signature(first), signature(second));
         assert_eq!(a.0, b.0, "{what}: triangles");
@@ -355,26 +355,32 @@ mod native {
                     (b.base_color, b.roughness, b.metallic)
                 );
             }
-            // STL: the fanned triangles in order, with their own facet normals.
+            // STL: each polygon's triangles in face order, covering it with its winding.
             let read = ops::stl::read(&ops::stl::write(&source).unwrap(), "x").unwrap();
             assert_eq!(read.triangle_count(), source.triangle_count());
             let soup = &read.meshes[0];
             let mut corner = 0;
             for mesh in &world {
                 for face in mesh.faces() {
-                    for k in 1..face.len() - 1 {
-                        for c in [face.start, face.start + k, face.start + k + 1] {
-                            assert_eq!(corner_position(soup, corner), corner_position(mesh, c));
-                            corner += 1;
-                        }
+                    let ring: Vec<[f32; 3]> =
+                        face.clone().map(|c| corner_position(mesh, c)).collect();
+                    let area = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+                        let [a, b, c] = [a, b, c].map(Vec3::from_array);
+                        (b - a).cross(c - a)
+                    };
+                    let (mut want, mut got) = (Vec3::ZERO, Vec3::ZERO);
+                    for k in 1..ring.len() - 1 {
+                        want += area(ring[0], ring[k], ring[k + 1]);
+                        let [a, b, c] = [0, 1, 2].map(|i| corner_position(soup, corner + i));
+                        assert!([a, b, c].iter().all(|p| ring.contains(p)));
+                        got += area(a, b, c);
+                        corner += 3;
                     }
+                    assert!(close(got.to_array(), want.to_array(), 1e-4), "{got} vs {want}");
                 }
             }
-            assert_eq!(soup.normals.len(), soup.corners.len());
-            for (face, normals) in soup.faces().zip(soup.normals.chunks(3)) {
-                let own = soup.face_normal(face);
-                assert!(normals.iter().all(|n| close(*n, own.to_array(), 1e-5)));
-            }
+            // As Blender's importer by default, stored facet normals are not attached.
+            assert!(soup.normals.is_empty());
             // FBX: the same through the vendored writer and reader.
             let file = dir.join("codec.fbx");
             ops::fbx::write(&source, &file).unwrap();
@@ -465,7 +471,7 @@ mod native {
                 &first,
                 &second,
                 extension,
-                !matches!(extension, "glb" | "gltf"),
+                !matches!(extension, "glb" | "gltf" | "stl"),
             );
             if matches!(extension, "obj" | "fbx") {
                 for mesh in &first.meshes {
