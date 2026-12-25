@@ -1,6 +1,7 @@
 //! Exact OpenSubdiv 3.7.0 adaptive Catmull-Clark limit evaluator (`RefineAdaptive` +
 //! `StencilTableFactory` + `ENDCAP_GREGORY_BASIS` `EvalStencils`/`EvalPatches`)
-//! for closed manifold cages with `levels <= quality`.
+//! for closed manifold cages, including samples inside Gregory endcaps when
+//! the output grid is finer than the adaptive isolation level.
 #![allow(clippy::needless_range_loop)]
 use anyhow::Result;
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
@@ -558,6 +559,106 @@ fn corner_stencil(lvl: &Level, qf: usize, corner: usize, steps: usize) -> Option
     Some(st)
 }
 
+// Interior Gregory convert-to-Bezier masks (Loop, Schaefer, Ni and Castaño).
+// The rings start at this patch's outgoing edge and follow its winding.
+struct GregoryCorner {
+    ring: Vec<[usize; 2]>,
+    edge_points: [Stencil; 3],
+    cos: f32,
+}
+
+fn gregory_corner(lvl: &Level, face: usize, vertex: u32) -> Option<GregoryCorner> {
+    let (_, faces) = order_interior_ring(lvl, vertex)?;
+    let start = faces.iter().position(|&f| f as usize == face)?;
+    let n = faces.len();
+    let ring = faces.iter().cycle().skip(start).take(n).map(|&f| {
+        let quad: &[u32; 4] = lvl.faces[f as usize].as_slice().try_into().ok()?;
+        let i = quad.iter().position(|&v| v == vertex)?;
+        Some([quad[(i + 1) % 4] as usize, quad[(i + 2) % 4] as usize])
+    }).collect::<Option<Vec<_>>>()?;
+    let center = &lvl.stencils[vertex as usize];
+    let valence = n as f64;
+    let angle = std::f64::consts::TAU / valence;
+    let cos = if n == 4 { 0. } else { angle.cos() };
+    let p_weight = 1. / (valence * (valence + 5.));
+    let eigen = 16. / (valence * (cos + 5. + ((cos + 9.) * (cos + 1.)).sqrt()));
+    let tangent = eigen * 0.5 / (valence + 5.);
+    let mut rows: [Stencil; 3] = std::array::from_fn(|_| Stencil::default());
+    for (direction, row) in rows.iter_mut().enumerate() {
+        row.add(center, (valence / (valence + 5.)) as f32);
+        for (i, &[edge, diag]) in ring.iter().enumerate() {
+            let (e, d) = if direction == 0 {
+                (4. * p_weight, p_weight)
+            } else {
+                let j = (i + n - (direction - 1)) % n;
+                let c = |k: usize| (angle * (k % n) as f64).cos() * tangent;
+                let prev = c(j + n - 1);
+                let here = c(j);
+                let next = c(j + 1);
+                (4. * (p_weight + here) + 2. * (prev + next), p_weight + here + next)
+            };
+            row.add(&lvl.stencils[edge], e as f32);
+            row.add(&lvl.stencils[diag], d as f32);
+        }
+    }
+    Some(GregoryCorner { ring, edge_points: rows, cos: cos as f32 })
+}
+
+fn gregory_face(lvl: &Level, face: usize) -> Option<[[Stencil; 5]; 4]> {
+    let quad: &[u32; 4] = lvl.faces[face].as_slice().try_into().ok()?;
+    let corners = quad.iter().map(|&v| gregory_corner(lvl, face, v))
+        .collect::<Option<Vec<_>>>()?;
+    Some(std::array::from_fn(|i| {
+        let near = &corners[i];
+        let make_inner = |forward: bool| {
+            let far = &corners[(i + if forward { 1 } else { 3 }) % 4];
+            let e = if forward { 1 } else { 2 };
+            let mut row = Stencil::default();
+            row.add(&near.edge_points[0], far.cos / 3.);
+            row.add(&near.edge_points[e], (3. - 2. * near.cos - far.cos) / 3.);
+            row.add(&far.edge_points[3 - e], 2. * near.cos / 3.);
+            let n = near.ring.len();
+            let edge = e - 1;
+            let sign = if forward { 1. } else { -1. };
+            let [prev_e, prev_d] = near.ring[(edge + n - 1) % n];
+            let [next_e, _] = near.ring[(edge + 1) % n];
+            let [_, next_d] = near.ring[edge];
+            row.add(&lvl.stencils[prev_e], -sign / 9.);
+            row.add(&lvl.stencils[prev_d], -sign / 18.);
+            row.add(&lvl.stencils[next_d], sign / 18.);
+            row.add(&lvl.stencils[next_e], sign / 9.);
+            row
+        };
+        let [p, ep, em] = near.edge_points.clone();
+        [p, ep, em, make_inner(true), make_inner(false)]
+    }))
+}
+
+fn gregory_sample(face: &[[Stencil; 5]; 4], mut u: f32, mut v: f32) -> Stencil {
+    let bezier = |t: f32| {
+        let a = 1. - t;
+        [a * a * a, 3. * a * a * t, 3. * a * t * t, t * t * t]
+    };
+    let mut result = Stencil::default();
+    for controls in face {
+        let x = bezier(u);
+        let y = bezier(v);
+        let face_weight = x[1] * y[1];
+        let across = if u + v > 0. { u / (u + v) } else { 0. };
+        let weights = [
+            x[0] * y[0], x[1] * y[0], x[0] * y[1],
+            face_weight * across, face_weight * (1. - across),
+        ];
+        for (point, weight) in controls.iter().zip(weights) {
+            if weight != 0. {
+                result.add(point, weight);
+            }
+        }
+        (u, v) = (v, 1. - u);
+    }
+    result
+}
+
 type Patch = [(u32, f32); 16];
 
 enum Sample {
@@ -608,6 +709,7 @@ fn compile_point(
     lvls: &[Level],
     control_ids: &mut [Vec<u32>],
     controls: &mut Vec<Stencil>,
+    endcaps: &mut std::collections::HashMap<usize, [[Stencil; 5]; 4]>,
     quality: usize,
     mut d: usize,
     mut qf: usize,
@@ -664,6 +766,13 @@ fn compile_point(
             return None;
         }
         corner_stencil(&lvls[d], qf, corner, quality - d).map(Sample::Limit)
+    } else if d == quality {
+        use std::collections::hash_map::Entry;
+        let face = match endcaps.entry(qf) {
+            Entry::Occupied(face) => face.into_mut(),
+            Entry::Vacant(face) => face.insert(gregory_face(&lvls[d], qf)?),
+        };
+        Some(Sample::Limit(gregory_sample(face, s, t)))
     } else {
         None
     }
@@ -704,6 +813,7 @@ fn compile(coarse: &Cage, mesh: &Cage, levels: u32, quality: u32, max_depth: usi
     let inv_half = if half > 0 { 1.0f32 / half as f32 } else { 1.0 };
 
     let mut controls = Vec::new();
+    let mut endcaps = std::collections::HashMap::new();
     let mut control_ids: Vec<_> = lvls.iter().map(|lvl| vec![u32::MAX; lvl.nv]).collect();
     let mut samples: Vec<Option<Sample>> = (0..vcount).map(|_| None).collect();
     let mut blocks = quads.chunks_exact(per_corner);
@@ -740,7 +850,7 @@ fn compile(coarse: &Cage, mesh: &Cage, levels: u32, quality: u32, max_depth: usi
                         (1, lvls[0].child_face_offsets[fi] + patch, inv_half)
                     };
                     *sample = Some(compile_point(&lvls, &mut control_ids, &mut controls,
-                        q, d, face, ix as f32 * scale, iy as f32 * scale)?);
+                        &mut endcaps, q, d, face, ix as f32 * scale, iy as f32 * scale)?);
                 }
             }
         }
@@ -763,7 +873,7 @@ pub(super) fn try_project(
     levels: u32,
     quality: u32,
 ) -> Result<bool> {
-    if levels == 0 || levels > quality {
+    if levels == 0 {
         return Ok(false);
     }
     let dimensions = (coarse.vertex_count(), mesh.vertex_count(), levels, quality);
