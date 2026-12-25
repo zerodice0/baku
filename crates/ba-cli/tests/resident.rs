@@ -30,7 +30,7 @@ impl Runtime {
 
     fn command_with(&self, exe: &Path, name: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(exe);
-        cmd.args(["--session", name]).args(args)
+        cmd.args(["--native", "--session", name]).args(args)
             .current_dir(self.0.path())
             .env("BAKU_RUNTIME_DIR", self.0.path())
             .env("BAKU_CONFIG", self.0.path().join("config.json"))

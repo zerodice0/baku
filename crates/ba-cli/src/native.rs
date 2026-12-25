@@ -1186,7 +1186,7 @@ fn route(
         };
     }
     if (g.no_start && !g.native || cmd == "session.shutdown" || cmd.starts_with("job."))
-        && !dir.exists()
+        && !dir.try_exists()?
     {
         return serve("no in-process session; this command requires ba-daemon");
     }
@@ -1201,7 +1201,7 @@ fn route(
     if !g.daemon && !status && !g.native && cmd == "session.ping" && unowned()? {
         return serve("a daemon metadata probe requires ba-daemon");
     }
-    if (status || (cmd == "session.info" && (g.native || !g.no_start))) && !g.daemon && unowned()? {
+    if g.native && (status || cmd == "session.info") && unowned()? {
         let scratch = resident::CommandTemp::new(tempfile::tempdir()?);
         let mut info = match execute(scratch.path(), cmd, p) {
             // A digest or producer fingerprint needs the
@@ -1339,6 +1339,19 @@ fn route(
         output::print_error(&error, g.pretty);
         return Ok(error.exit);
     }
+    if !g.native && !g.daemon && !g.no_start && !native {
+        resident::require_local()?;
+        if g.request_key.is_none() {
+            // Publish daemon ownership before releasing the routing lock. A simultaneous
+            // explicit --native start must not create another document with this name.
+            if let Err(error) = session::resolve_for_call(g, session::Start::for_command(cmd, false)) {
+                output::print_error(&error, g.pretty);
+                return Ok(error.exit);
+            }
+        }
+        drop(guard);
+        return serve("ba-daemon is the default session host");
+    }
     let _active_status = if native
         && !g.daemon
         && g.request_key.is_none()
@@ -1434,10 +1447,10 @@ fn route(
 /// long daemon operation. With `--no-start`, a Core document is left alone so the caller's
 /// `Start::for_command` reports the usual `--no-start` connection error.
 pub(crate) fn handoff_to_daemon_if_native(g: &Globals, reason: &str) -> Result<(), CliError> {
-    if g.no_start {
+    let dir = directory(g);
+    if g.no_start || !dir.exists() {
         return Ok(());
     }
-    let dir = directory(g);
     let guard = lock(&dir).map_err(|e| {
         CliError::connection(format!(
             "cannot lock the session store at {}: {e}",

@@ -136,7 +136,7 @@ mod unix {
     }
 
     pub(crate) fn client(argv: &[String]) -> Option<i32> {
-        let (slot, exe, cwd) = wire::Slot::acquire_current(argv)?;
+        let (slot, exe, cwd) = wire::Slot::acquire_current(argv, crate::output::cli_build())?;
         let client = match slot.connect() {
             Ok(client) => client,
             Err(error) => {

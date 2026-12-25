@@ -30,6 +30,7 @@ fn worker() -> Option<PathBuf> {
 
 fn ba(runtime: &Path, worker: &Path, session: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ba"))
+        .arg("--native")
         .args(args)
         .env_remove("BA_NATIVE")
         .env_remove("BA_DAEMON")
