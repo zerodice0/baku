@@ -1541,7 +1541,8 @@ fn modifier_cage(
     include_modifier: bool,
     prepare: impl FnOnce(&mut Mesh),
 ) -> Result<Mesh> {
-    let file = Blend::parse(file.as_bytes())?.with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+    let file = file.clone_shared().with_root_bound(None)
+        .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
     let mut objects: Vec<_> = file.objects().collect();
     let frame = nodes_mesh::saved_frame(&file)?;
     super::animation::sample(&file, &mut objects, frame);

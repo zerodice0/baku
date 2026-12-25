@@ -8,7 +8,7 @@ use ba_blend::{
 };
 use glam::Vec3;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 type Corner = (i32, usize);
 
