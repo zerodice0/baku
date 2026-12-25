@@ -395,7 +395,10 @@ impl HandlerRegistry {
         if writes && !manages_dirty {
             state.dirty = true;
         }
-        let before = engine.checkpoint();
+        let plain_open = cmd == "session.open"
+            && clean_params.get("run_scripts").and_then(Value::as_bool) != Some(true)
+            && engine.file_open_can_reclaim_evaluation();
+        let before = (!plain_open).then(|| engine.checkpoint());
         let pending_before = engine.animated_writes();
         let mut ctx = CommandContext {
             engine,
@@ -413,7 +416,8 @@ impl HandlerRegistry {
             // script.run validates before committing its document and file
             // journal; nested command calls share that outer boundary.
             if scope.outermost() && !script
-                && let Err(error) = ctx.engine.validate_command_edits(&before)
+                && let Some(before) = &before
+                && let Err(error) = ctx.engine.validate_command_edits(before)
             {
                 set_dirty_override(None);
                 return Err(deferred_edit_error(error));
@@ -476,14 +480,12 @@ impl HandlerRegistry {
                 // The revision first: it tells every published change, also one that left
                 // the bytes as they were (an evaluator attached, an edit made and undone),
                 // without comparing the document.
-                let changed = |engine: &NativeEngine| {
-                    engine.changed_since(&before)
-                        || engine.file_path() != path
-                        || engine.animated_writes() != pending_before
-                };
                 if dirty.is_none()
-                    && changed(ctx.engine)
-                    && let Err(restore) = ctx.engine.restore(&before)
+                    && let Some(before) = &before
+                    && (ctx.engine.changed_since(before)
+                        || ctx.engine.file_path() != path
+                        || ctx.engine.animated_writes() != pending_before)
+                    && let Err(restore) = ctx.engine.restore(before)
                 {
                     return Err(with_rollback_error(e, restore.to_string()));
                 }

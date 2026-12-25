@@ -214,13 +214,18 @@ fn open_with(
     // The open is one transaction: with run_scripts, the session as it is now is kept first, so
     // a block that fails leaves it exactly as it was (its file, its dirty flag, its objects)
     // instead of a different file marked clean.
-    let prior = bool_param(params, "run_scripts", false).then(|| PriorSession {
+    let run_scripts = bool_param(params, "run_scripts", false);
+    let prior = run_scripts.then(|| PriorSession {
         checkpoint: ctx.engine.checkpoint(),
         filepath: ctx.engine.file_path(),
         dirty: ctx.state.dirty,
     });
     // Opening executes nothing: a file's text blocks run only through run_scripts, below.
-    let objects = ctx.engine.file_open(&file).map_err(shim)?;
+    let objects = if run_scripts {
+        ctx.engine.file_open(&file)
+    } else {
+        ctx.engine.file_open_reclaiming_evaluation(&file)
+    }.map_err(shim)?;
     ctx.state.dirty = false;
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     let open_warnings = scene_open_warnings(ctx.engine);
@@ -484,18 +489,26 @@ mod tests {
         let mut h = Harness::factory();
         let home = h.path("home.blend");
         h.ok("session.save", json!({"path": home}));
+        let undo = h.engine.checkpoint();
+        let saved_digest = h.ok("session.info", json!({"digest": true}))["digest"].clone();
         h.engine
             .rna_set_f32_array("D.objects[\"Cube\"].location", &[1.0, 2.0, 3.0])
             .unwrap();
+        h.engine.flush_deferred_eval().unwrap();
         h.state.dirty = true;
         let before = h.engine.document().as_bytes().to_vec();
+        let graph = h.engine.snapshot().root();
+        let digest = h.ok("session.info", json!({"digest": true}))["digest"].clone();
 
         let missing = h.path("missing.blend");
         let corrupt = h.path("corrupt.blend");
+        let legacy = h.path("legacy.blend");
         std::fs::write(&corrupt, b"BLENDER17-01v0503 but nothing else").unwrap();
+        std::fs::write(&legacy, b"BLENDER-v400").unwrap();
         for (path, code) in [
             (&missing, ErrorCode::NotFound),
             (&corrupt, ErrorCode::BlenderError),
+            (&legacy, ErrorCode::BlenderError),
         ] {
             for run_scripts in [false, true] {
                 let error = h.err(
@@ -505,9 +518,33 @@ mod tests {
                 assert_eq!(error.code, code, "{path}: {}", error.message);
                 assert_eq!(h.engine.document().as_bytes(), before, "{path}");
                 assert_eq!(h.engine.file_path(), home, "{path}");
+                assert_eq!(h.engine.snapshot().root(), graph, "{path}");
+                assert_eq!(h.ok("session.info", json!({"digest": true}))["digest"], digest, "{path}");
                 assert!(h.state.dirty, "{path}");
             }
         }
+        // This input passes the codec and fails during evaluation, after a
+        // plain open is allowed to release the old derived scene.
+        let invalid_scene = h.path("invalid-dof.blend");
+        let blend = ba_blend::Blend::parse(&before).unwrap();
+        let camera = blend.ids("CA").next().unwrap();
+        let flag = camera.field("dof.flag").unwrap().file_offset();
+        let aperture = camera.field("dof.aperture_fstop").unwrap().file_offset();
+        let mut invalid = before.clone();
+        invalid[flag] |= 1;
+        invalid[aperture..aperture + 4].copy_from_slice(&(-1.0f32).to_le_bytes());
+        std::fs::write(&invalid_scene, invalid).unwrap();
+        assert!(h.engine.file_open_can_reclaim_evaluation());
+        let error = h.err("session.open", json!({"path": invalid_scene}));
+        assert!(error.message.contains("depth of field"), "{}", error.message);
+        assert_eq!(h.engine.document().as_bytes(), before);
+        assert_eq!(h.engine.snapshot().root(), graph);
+        assert_eq!(h.ok("session.info", json!({"digest": true}))["digest"], digest);
+        assert_eq!(h.engine.file_path(), home);
+        assert!(h.state.dirty);
+
+        h.engine.restore(&undo).unwrap();
+        assert_eq!(h.ok("session.info", json!({"digest": true}))["digest"], saved_digest);
         let error = h.err("session.open", json!({"path": missing}));
         assert!(error.message.contains(&missing), "{}", error.message);
         for params in [json!({}), json!({"path": ""})] {

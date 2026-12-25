@@ -2177,6 +2177,83 @@ impl NativeEngine {
             factory: false,
         })
     }
+    /// A plain open without observers does not need the command's snapshot
+    /// checkpoint: the engine keeps the authoring document until the open succeeds.
+    pub fn file_open_can_reclaim_evaluation(&self) -> bool {
+        self.renderer.is_none() && !self.in_transaction && !self.has_live_observers()
+            && !self.has_deferred_eval()
+    }
+
+    /// Release reproducible derived state before opening a different document.
+    /// Live subscriptions and documents that depend on external inputs keep
+    /// the normal, fully pinned publication path.
+    pub fn file_open_reclaiming_evaluation(&mut self, path: impl AsRef<Path>) -> Result<i32> {
+        if !self.file_open_can_reclaim_evaluation()
+            || !self.doc.stacks.is_empty()
+            || self.doc.has_frame_bindings()
+            || self.doc.blend().ids("PA").next().is_some()
+            || crate::blend_bridge::path_dependent(self.doc.blend())
+        {
+            return self.file_open(path);
+        }
+        let path = path.as_ref();
+        // Missing files, invalid block streams, and unsupported versions
+        // fail here without disturbing either the document or its evaluation.
+        let (blend, original) = read_blend(path)?;
+        let revision = self.store.head().revision();
+        let next_revision = revision.checked_add(1)
+            .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
+        let empty = empty_snapshot();
+        let previous = SceneStore::new(crate::store::retag((*empty).clone(), revision)?);
+        self.doc.eval_cache.clear();
+        self.doc.evaluated = None;
+        self.doc.graph = Arc::clone(&empty);
+        self.doc.lazy = Arc::new(LazyDoc::default());
+        self.doc.transform_edits = None;
+        self.doc.dirty = true;
+        self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
+            self.doc.file.blend().clone_shared(), self.doc.file.namespace(),
+            self.doc.file.document_id(), empty,
+        ));
+        self.store = previous;
+
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+            let mut next = Self::open_blend(blend, path, None, original)?;
+            next.restore_override_values_on_open()?;
+            let count = next.document().ids("OB").count() as i32;
+            let graph = crate::store::retag((*next.store.head()).clone(), next_revision)?;
+            Ok((next.doc, graph, count))
+        }));
+        match loaded {
+            Ok(Ok((mut doc, graph, count))) => {
+                self.store = SceneStore::new(graph);
+                doc.graph = self.store.head();
+                self.doc = doc;
+                self.epochs = epochs::Epochs::default();
+                Ok(count)
+            }
+            failed => {
+                let restored = self.doc.lower_document(false).and_then(|mut doc| {
+                    let graph = crate::store::retag((*doc.graph).clone(), revision)?;
+                    self.store = SceneStore::new(graph);
+                    doc.graph = self.store.head();
+                    self.doc = doc;
+                    Ok(())
+                });
+                match failed {
+                    Ok(Err(error)) => match restored {
+                        Ok(()) => Err(error),
+                        Err(restore) => Err(ShimError::invalid(format!(
+                            "{error}; could not rebuild the previous evaluation: {restore}"
+                        ))),
+                    },
+                    Err(panic) => std::panic::resume_unwind(panic),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
+        }
+    }
+
     pub fn file_open(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         // The authored document and visible snapshot remain available until
         // publish succeeds. The lowering plan is only a memo: it need not
