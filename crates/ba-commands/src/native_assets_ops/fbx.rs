@@ -8,8 +8,9 @@ use super::model::{
     Morph, MorphMotion, MorphTarget, Motion, Projection, Rig, Skin, Target, Texture, Weights, matrix,
     rows, take_frames, z_up_to_y_up,
 };
+use ba_core::dom::{Kind, NativeEngine, ShimError};
 use glam::{DMat4, Mat4};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use ufbx_write::{
     AnimLayer, AnimStack, AttributeMapping, BLENDER_COMPAT_CREATOR, BlendChannel, BoneType,
@@ -95,12 +96,24 @@ fn matrix_matches(a: DMat4, b: DMat4) -> bool {
     })
 }
 
-fn place(fbx: &mut Scene, node: Node, m: DMat4) -> Result<(), String> {
-    place_pose(
-        fbx,
-        node,
-        pose(m).ok_or("an object has a non-finite transform")?,
-    );
+/// The centimetre conversion lives above the object hierarchy, just as in Blender's
+/// FBX exporter: it scales each root's basis and translation, not its mesh data.
+fn object_pose([mut translation, rotation, mut scale]: [Vec3; 3], parented: bool) -> [Vec3; 3] {
+    if parented {
+        translation.x /= 100.;
+        translation.y /= 100.;
+        translation.z /= 100.;
+    } else {
+        scale.x *= 100.;
+        scale.y *= 100.;
+        scale.z *= 100.;
+    }
+    [translation, rotation, scale]
+}
+
+fn place(fbx: &mut Scene, node: Node, m: DMat4, parented: bool) -> Result<(), String> {
+    let trs = pose(m).ok_or("an object has a non-finite transform")?;
+    place_pose(fbx, node, object_pose(trs, parented));
     Ok(())
 }
 
@@ -124,31 +137,48 @@ const MM_TO_INCH: f64 = 1.0 / 25.4;
 /// The film a camera is written with, in millimetres.
 const FILM: (f64, f64) = (36., 24.);
 
-fn write_camera(fbx: &mut Scene, camera: &Camera) -> Result<Node, String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CameraOptics {
+    lens: f64,
+    sensor: [f64; 2],
+    resolution: [f64; 2],
+    pixel_aspect: f64,
+    ortho_scale: f64,
+}
+
+fn write_camera(
+    fbx: &mut Scene, camera: &Camera, transform: DMat4, parented: bool,
+    optics: Option<CameraOptics>,
+) -> Result<Node, String> {
     let node = fbx.create_node(&camera.name);
-    place(fbx, node, y_up(matrix(&camera.transform)) * camera_axes())?;
+    place(fbx, node, transform, parented)?;
     let id = fbx.create_camera(node, &camera.name).0;
-    fbx.set_real(id, "FilmWidth", FILM.0 * MM_TO_INCH)?;
-    fbx.set_real(id, "FilmHeight", FILM.1 * MM_TO_INCH)?;
-    fbx.set_real(id, "FilmAspectRatio", FILM.0 / FILM.1)?;
+    let [sensor_x, sensor_y] = optics.map_or([FILM.0, FILM.1], |o| o.sensor);
+    let [width, height] = optics.map_or([FILM.0, FILM.1], |o| o.resolution);
+    fbx.set_real(id, "FilmWidth", sensor_x * MM_TO_INCH)?;
+    fbx.set_real(id, "FilmHeight", sensor_y * MM_TO_INCH)?;
+    fbx.set_real(id, "FilmAspectRatio", sensor_x / sensor_y)?;
     fbx.set_int(id, "AspectRatioMode", 2)?;
-    fbx.set_real(id, "AspectWidth", FILM.0)?;
-    fbx.set_real(id, "AspectHeight", FILM.1)?;
+    fbx.set_real(id, "AspectWidth", width)?;
+    fbx.set_real(id, "AspectHeight", height)?;
+    fbx.set_real(id, "PixelAspectRatio", optics.map_or(1., |o| o.pixel_aspect))?;
+    fbx.set_int(id, "ApertureMode", 3)?;
+    fbx.set_int(id, "GateFit", 2)?;
     match camera.projection {
         Projection::Perspective { yfov } => {
             // The lens that sees `yfov` over the film's height.
-            let tangent = (f64::from(yfov) * 0.5).tan();
-            let across = 2. * (tangent * FILM.0 / FILM.1).atan();
+            let lens = optics.map_or_else(|| sensor_y * 0.5 / (f64::from(yfov) * 0.5).tan(), |o| o.lens);
+            let angle = |sensor: f64| (2. * (sensor / (2. * lens)).atan()).to_degrees();
             fbx.set_int(id, "CameraProjectionType", 0)?;
-            fbx.set_int(id, "ApertureMode", 3)?;
-            fbx.set_real(id, "FocalLength", FILM.1 * 0.5 / tangent)?;
-            fbx.set_real(id, "FieldOfView", across.to_degrees())?;
-            fbx.set_real(id, "FieldOfViewX", across.to_degrees())?;
-            fbx.set_real(id, "FieldOfViewY", f64::from(yfov).to_degrees())?;
+            fbx.set_real(id, "FocalLength", lens)?;
+            fbx.set_real(id, "FieldOfView", angle(sensor_x))?;
+            fbx.set_real(id, "FieldOfViewX", angle(sensor_x))?;
+            fbx.set_real(id, "FieldOfViewY", angle(sensor_y))?;
         }
         Projection::Orthographic { xmag, ymag } => {
             fbx.set_int(id, "CameraProjectionType", 1)?;
-            fbx.set_real(id, "OrthoZoom", 2. * f64::from(xmag.max(ymag)))?;
+            fbx.set_real(id, "FocalLength", optics.map_or(50., |o| o.lens))?;
+            fbx.set_real(id, "OrthoZoom", optics.map_or(2. * f64::from(xmag.max(ymag)), |o| o.ortho_scale))?;
         }
     }
     fbx.set_real(id, "NearPlane", f64::from(camera.near) * 100.)?;
@@ -168,9 +198,9 @@ fn watts(light: &Light) -> f64 {
     f64::from(light.intensity) * sphere / 683.
 }
 
-fn write_light(fbx: &mut Scene, light: &Light) -> Result<Node, String> {
+fn write_light(fbx: &mut Scene, light: &Light, transform: DMat4, parented: bool) -> Result<Node, String> {
     let node = fbx.create_node(&light.name);
-    place(fbx, node, y_up(matrix(&light.transform)) * light_axes())?;
+    place(fbx, node, transform, parented)?;
     let handle = fbx.create_light(node, &light.name);
     fbx.light_set_type(
         handle,
@@ -196,7 +226,7 @@ fn write_light(fbx: &mut Scene, light: &Light) -> Result<Node, String> {
 struct JointNode {
     node: Node,
     bind: Matrix,
-    inverse_bind: Matrix,
+    inverse_bind: DMat4,
 }
 
 struct RigNodes {
@@ -204,11 +234,9 @@ struct RigNodes {
     joints: Vec<JointNode>,
 }
 
-/// Change the world axes and the translation units, not the node's scale.
+/// World-space bind matrix after the unit conversion at the hierarchy root.
 fn file_bind(m: Mat4) -> DMat4 {
-    let mut m = y_up(m);
-    m.w_axis = (m.w_axis.truncate() * 100.).extend(1.);
-    m
+    DMat4::from_scale(glam::DVec3::splat(100.)) * y_up(m)
 }
 
 fn rig_pose(m: DMat4) -> Result<[Vec3; 3], String> {
@@ -227,9 +255,9 @@ fn joint_local(parent: Mat4, world: Mat4) -> DMat4 {
     parent.as_dmat4().inverse() * world.as_dmat4()
 }
 
-fn write_rig(fbx: &mut Scene, rig: &Rig) -> Result<RigNodes, String> {
+fn write_rig(fbx: &mut Scene, rig: &Rig, add_leaf_bones: bool) -> Result<RigNodes, String> {
     let armature = fbx.create_node(&rig.name);
-    place_pose(fbx, armature, rig_pose(y_up(rig.world))?);
+    place_pose(fbx, armature, object_pose(rig_pose(y_up(rig.world))?, false));
     let mut joints: Vec<JointNode> = Vec::with_capacity(rig.joints.len());
     for joint in &rig.joints {
         let (parent, parent_world) = if let Some(index) = joint.parent {
@@ -244,7 +272,7 @@ fn write_rig(fbx: &mut Scene, rig: &Rig) -> Result<RigNodes, String> {
         fbx.node_set_parent(node, parent);
         // Blender's default FBX basis is +Y along the bone and +X secondary.
         fbx.create_bone(BoneType::LimbNode, node, &joint.name);
-        place_pose(fbx, node, rig_pose(joint_local(parent_world, joint.pose))?);
+        place_pose(fbx, node, object_pose(rig_pose(joint_local(parent_world, joint.pose))?, true));
         let bind = file_bind(joint.rest);
         if !bind.is_finite() || bind.determinant() == 0. {
             return Err(format!(
@@ -257,10 +285,24 @@ fn write_rig(fbx: &mut Scene, rig: &Rig) -> Result<RigNodes, String> {
             bind: Matrix {
                 m: bind.to_cols_array(),
             },
-            inverse_bind: Matrix {
-                m: bind.inverse().to_cols_array(),
-            },
+            inverse_bind: bind.inverse(),
         });
+    }
+    if add_leaf_bones {
+        let mut terminal = vec![true; joints.len()];
+        for parent in rig.joints.iter().filter_map(|joint| joint.parent) {
+            terminal[parent] = false;
+        }
+        for ((joint, parent), leaf) in rig.joints.iter().zip(&joints).zip(terminal) {
+            if !leaf {
+                continue;
+            }
+            let name = format!("{}_end", joint.name);
+            let node = fbx.create_node(&name);
+            fbx.node_set_parent(node, parent.node);
+            fbx.create_bone(BoneType::LimbNode, node, &name);
+            fbx.node_set_translation(node, Vec3 { x: 0., y: f64::from(joint.length), z: 0. });
+        }
     }
     Ok(RigNodes { armature, joints })
 }
@@ -288,8 +330,8 @@ fn write_skin(
     }
     let skin = fbx.create_skin_deformer(data, "");
     fbx.skin_deformer_set_skinning_type(skin, SkinningType::Linear);
-    // Geometry is baked in world space, so its node has an identity bind.
-    let mesh_bind = Matrix::IDENTITY;
+    let mesh_matrix = file_bind(mesh.matrix());
+    let mesh_bind = Matrix { m: mesh_matrix.to_cols_array() };
     fbx.skin_deformer_set_mesh_bind_transform(skin, mesh_bind);
     let bind_pose = fbx.create_bind_pose("BindPose");
     fbx.bind_pose_add_node(bind_pose, node, mesh_bind);
@@ -308,7 +350,7 @@ fn write_skin(
         let cluster = fbx.create_skin_cluster(skin, bone.node, &joint.name);
         fbx.skin_cluster_set_weights(cluster, &indices, &weights)?;
         // FBX stores Transform as inverse(TransformLink) * mesh bind.
-        fbx.skin_cluster_set_transform(cluster, bone.inverse_bind);
+        fbx.skin_cluster_set_transform(cluster, Matrix { m: (bone.inverse_bind * mesh_matrix).to_cols_array() });
         fbx.skin_cluster_set_link_transform(cluster, bone.bind);
     }
     fbx.skin_deformer_set_bind_pose(skin, bind_pose);
@@ -471,7 +513,7 @@ fn write_rig_motions(
             let poses = rig
                 .frames
                 .iter()
-                .map(|&m| rig_pose(y_up(m)))
+                .map(|&m| rig_pose(y_up(m)).map(|trs| object_pose(trs, false)))
                 .collect::<Result<_, _>>()?;
             write_node_motion(
                 fbx,
@@ -479,7 +521,7 @@ fn write_rig_motions(
                 nodes.armature,
                 first,
                 poses,
-                Some(rig_pose(y_up(rig.world))?),
+                Some(object_pose(rig_pose(y_up(rig.world))?, false)),
             )?;
         }
         for (joint, node) in rig.joints.iter().zip(&nodes.joints) {
@@ -498,10 +540,10 @@ fn write_rig_motions(
                 .enumerate()
                 .map(|(offset, &world)| {
                     let parent = parent_frames.get(offset).copied().unwrap_or(parent_pose);
-                    rig_pose(joint_local(parent, world))
+                    rig_pose(joint_local(parent, world)).map(|trs| object_pose(trs, true))
                 })
                 .collect::<Result<_, _>>()?;
-            let current = rig_pose(joint_local(parent_pose, joint.pose))?;
+            let current = object_pose(rig_pose(joint_local(parent_pose, joint.pose))?, true);
             write_node_motion(fbx, timeline, node.node, first, poses, Some(current))?;
         }
     }
@@ -527,6 +569,7 @@ fn write_motions(
     model: &Model,
     nodes: &HashMap<Target, Node>,
     residuals: &HashMap<Target, DMat4>,
+    empties: &[Node],
     rig_nodes: &[RigNodes],
     morphs: &[(BlendChannel, &Morph)],
     fps: f64,
@@ -555,11 +598,7 @@ fn write_motions(
             let Some(&node) = nodes.get(&motion.target) else {
                 continue;
             };
-            let frame_matrix = |transform: &[f32; 12]| match motion.target {
-                Target::Mesh(_) => y_up(matrix(transform)),
-                Target::Camera(_) => y_up(matrix(transform)) * camera_axes(),
-                Target::Light(_) => y_up(matrix(transform)) * light_axes(),
-            };
+            let frame_matrix = |transform| object_transform(model, motion.target, transform);
             let residual = residuals.get(&motion.target).copied().unwrap_or(DMat4::IDENTITY);
             let inverse = residual.inverse();
             let poses = motion
@@ -572,10 +611,23 @@ fn write_motions(
                     if matches!(motion.target, Target::Mesh(_)) && !matrix_matches(pose_matrix(trs) * residual, original) {
                         return Err("an animated mesh has changing shear that FBX cannot store as node transform keys");
                     }
-                    Ok(trs)
+                    Ok(object_pose(trs, model.fbx_parents.contains_key(&motion.target)))
                 })
                 .collect::<Result<_, _>>()?;
             write_node_motion(fbx, &mut timeline, node, motion.first_frame, poses, None)?;
+        }
+        for (empty, &node) in model.import_parents.iter().zip(empties) {
+            let convert = |local: Mat4| if empty.parent.is_some() { local.as_dmat4() } else { y_up(local) };
+            for motion in empty.motions.iter().filter(|motion| motion.animation == index) {
+                let poses = motion.transforms.iter().map(|transform| {
+                    let transform = convert(matrix(transform));
+                    pose(transform).filter(|&p| matrix_matches(pose_matrix(p), transform))
+                        .map(|trs| object_pose(trs, empty.parent.is_some()))
+                        .ok_or("an animated FBX empty has a singular or sheared transform")
+                }).collect::<Result<_, _>>()?;
+                let current = pose(convert(empty.transform)).map(|trs| object_pose(trs, empty.parent.is_some()));
+                write_node_motion(fbx, &mut timeline, node, motion.first_frame, poses, current)?;
+            }
         }
         if index == 0 {
             if let Some(frames) = model.rig_frames {
@@ -611,8 +663,148 @@ pub(super) fn texture_name(texture: &Texture) -> String {
     }
 }
 
-/// Write the model's meshes, cameras, lights, rigs and motions.
-/// Returns the file's size in bytes.
+fn object_transform(model: &Model, target: Target, transform: &[f32; 12]) -> DMat4 {
+    let m = matrix(transform);
+    let m = if model.fbx_parents.contains_key(&target) { m.as_dmat4() } else { y_up(m) };
+    match target {
+        Target::Mesh(_) => m,
+        Target::Camera(_) => m * camera_axes(),
+        Target::Light(_) => m * light_axes(),
+    }
+}
+
+fn object_transform_mut(model: &mut Model, target: Target) -> &mut [f32; 12] {
+    match target {
+        Target::Mesh(index) => &mut model.meshes[index].transform,
+        Target::Camera(index) => &mut model.cameras[index].transform,
+        Target::Light(index) => &mut model.lights[index].transform,
+    }
+}
+
+/// Keep empty ancestors of exported objects, including ancestors outside the selection.
+pub(super) fn collect_empty_hierarchy(
+    engine: &NativeEngine,
+    model: &mut Model,
+    mesh_names: &[String],
+    wanted: Option<&HashSet<String>>,
+    samples: &[super::animation::Frame],
+) -> Result<(), ShimError> {
+    let scene = engine.active_scene()?;
+    let number = |object, property, default| {
+        engine.get_json(object, property).ok().and_then(|v| v.as_f64()).unwrap_or(default)
+    };
+    let resolution = [number(scene, "render.resolution_x", 1920.), number(scene, "render.resolution_y", 1080.)];
+    let pixel_aspect = number(scene, "render.pixel_aspect_x", 1.) / number(scene, "render.pixel_aspect_y", 1.);
+    for camera in &model.cameras {
+        let object = engine.find(Kind::Object, &camera.name)?;
+        let data = engine.ptr(object, "data")?.ok_or_else(|| ShimError::missing("FBX camera data"))?;
+        model.fbx_camera_optics.push(CameraOptics {
+            lens: number(data, "lens", 50.),
+            sensor: [number(data, "sensor_width", 36.), number(data, "sensor_height", 24.)],
+            resolution, pixel_aspect,
+            ortho_scale: number(data, "ortho_scale", 6.),
+        });
+    }
+    let snapshot = engine.snapshot();
+    let mut sources = Vec::new();
+    let mut indices = HashMap::new();
+    for object in engine.items(Kind::Object) {
+        if engine.ptr(object, "data")?.is_some() {
+            continue;
+        }
+        let value = engine.value(object)?;
+        let name = value.id_name();
+        if let Some(id) = engine.object_entity_id(name)
+            && let Some(entity) = snapshot.entity(id)
+        {
+            indices.insert(object, sources.len());
+            sources.push((object, name.to_owned(), id, entity.transform));
+        }
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+
+    let parents: Vec<_> = sources.iter().map(|&(object, ..)| {
+        Ok(engine.ptr(object, "parent")?.and_then(|p| indices.get(&p).copied()))
+    }).collect::<Result<_, ShimError>>()?;
+    let parent_inverse = |transform: &[f32; 12]| {
+        let inverse = matrix(transform).as_dmat4().inverse();
+        if !inverse.is_finite() {
+            return Err(ShimError::value("an FBX empty parent has a singular transform"));
+        }
+        Ok(inverse)
+    };
+    let relative = |transform: &[f32; 12], parent: Option<&[f32; 12]>| {
+        if let Some(parent) = parent {
+            Ok(rows((parent_inverse(parent)? * matrix(transform).as_dmat4()).as_mat4()))
+        } else {
+            Ok(*transform)
+        }
+    };
+    let mut local = Vec::with_capacity(sources.len());
+    for (index, (_, _, _, world)) in sources.iter().enumerate() {
+        local.push(matrix(&relative(world, parents[index].map(|p| &sources[p].3))?));
+    }
+    let targets = mesh_names.iter().enumerate().filter(|&(i, _)| model.meshes[i].rig.is_none())
+        .map(|(i, name)| (Target::Mesh(i), name))
+        .chain(model.cameras.iter().enumerate().map(|(i, c)| (Target::Camera(i), &c.name)))
+        .chain(model.lights.iter().enumerate().map(|(i, l)| (Target::Light(i), &l.name)));
+    let mut children = Vec::new();
+    for (target, name) in targets {
+        if let Ok(object) = engine.find(Kind::Object, name)
+            && let Some(parent) = engine.ptr(object, "parent")?.and_then(|p| indices.get(&p).copied())
+        {
+            children.push((target, engine.object_entity_id(name), parent, [0.; 12]));
+        }
+    }
+    let mut mapping = BTreeMap::new();
+    let read = |index: usize| (sources[index].1.clone(), local[index], parents[index]);
+    for (index, (_, name, _, _)) in sources.iter().enumerate() {
+        if wanted.is_none_or(|names| names.contains(name)) {
+            model.import_parent(index, &mut mapping, read);
+        }
+    }
+    for (target, _, source, world) in &mut children {
+        let parent = model.import_parent(*source, &mut mapping, read);
+        model.fbx_parents.insert(*target, parent);
+        let transform = object_transform_mut(model, *target);
+        *world = *transform;
+        *transform = relative(transform, Some(&sources[*source].3))?;
+    }
+    let Some((first_frame, _)) = model.rig_frames else { return Ok(()) };
+    let still = |frames: &[[f32; 12]]| frames.first().is_none_or(|first| {
+        frames.iter().all(|frame| matrix_matches(matrix(first).as_dmat4(), matrix(frame).as_dmat4()))
+    });
+    let frames = |child: Option<ba_scene_graph::Id>, world: &[f32; 12], parent: Option<usize>| {
+        samples.iter().map(|frame| {
+            let parent = parent.map(|p| frame.transforms.get(&sources[p].2).unwrap_or(&sources[p].3));
+            let world = child.and_then(|id| frame.transforms.get(&id)).unwrap_or(world);
+            relative(world, parent)
+        }).collect::<Result<Vec<_>, ShimError>>()
+    };
+    for (&source, &index) in &mapping {
+        let transforms = frames(Some(sources[source].2), &sources[source].3, parents[source])?;
+        if !still(&transforms) {
+            model.import_parents[index].motions.push(ArmatureMotion { animation: 0, first_frame, transforms });
+        }
+    }
+    model.motions.retain(|motion| !model.fbx_parents.contains_key(&motion.target));
+    for (target, child, parent, world) in children {
+        let transforms = frames(child, &world, Some(parent))?;
+        if !still(&transforms) {
+            model.motions.push(Motion { animation: 0, target, first_frame, transforms });
+        }
+    }
+    if model.motions.is_empty() && model.import_parents.iter().all(|node| node.motions.is_empty()) {
+        model.animations.clear();
+    } else if model.animations.is_empty() {
+        model.animations.push("Animation".into());
+    }
+    Ok(())
+}
+
+/// Write the model as FBX and return the file's size in bytes.
 pub fn write(model: &Model, path: &Path) -> Result<u64, String> {
     write_at(model, path, 24.)
 }
@@ -690,13 +882,26 @@ pub(super) fn write_at_with_textures(
     }
     // Faces without a material share one neutral material where others have one.
     let mut neutral = None;
-    let to_centimetres = Mat4::from_scale(glam::Vec3::splat(100.0)) * z_up_to_y_up();
     let mut nodes: HashMap<Target, Node> = HashMap::new();
     let mut residuals = HashMap::new();
+    let mut empties = Vec::with_capacity(model.import_parents.len());
+    for empty in &model.import_parents {
+        let node = fbx.create_node(&empty.name);
+        let transform = if let Some(parent) = empty.parent {
+            fbx.node_set_parent(node, empties[parent]);
+            empty.transform.as_dmat4()
+        } else {
+            y_up(empty.transform)
+        };
+        let trs = pose(transform).filter(|&p| matrix_matches(pose_matrix(p), transform))
+            .ok_or_else(|| format!("FBX empty '{}' has a singular or sheared transform", empty.name))?;
+        place_pose(&mut fbx, node, object_pose(trs, empty.parent.is_some()));
+        empties.push(node);
+    }
     let rig_nodes = model
         .rigs
         .iter()
-        .map(|rig| write_rig(&mut fbx, rig))
+        .map(|rig| write_rig(&mut fbx, rig, model.fbx_add_leaf_bones))
         .collect::<Result<Vec<_>, _>>()?;
     let mut morphs = Vec::new();
     for (index, source) in model.meshes.iter().enumerate() {
@@ -715,25 +920,30 @@ pub(super) fn write_at_with_textures(
         };
         let node = fbx.create_node(&source.name);
         let geometry_transform = if source.rig.is_some() {
-            to_centimetres * source.matrix()
-        } else {
             let world = y_up(source.matrix());
+            place_pose(&mut fbx, node, object_pose(rig_pose(world)?, false));
+            Mat4::IDENTITY
+        } else {
+            let target = Target::Mesh(index);
+            let parented = model.fbx_parents.contains_key(&target);
+            let world = object_transform(model, target, &source.transform);
             if !world.is_finite() {
                 return Err(format!("mesh '{}' has a non-finite transform", source.name));
             }
             let residual = if let Some(trs) = pose(world) {
                 let reconstructed = pose_matrix(trs);
-                place_pose(&mut fbx, node, trs);
+                place_pose(&mut fbx, node, object_pose(trs, parented));
                 if matrix_matches(reconstructed, world) { DMat4::IDENTITY }
                 else { reconstructed.inverse() * world }
             } else {
                 // A singular static transform can still be baked into the polygon data.
+                place(&mut fbx, node, DMat4::IDENTITY, parented)?;
                 world
             };
             if residual != DMat4::IDENTITY {
                 residuals.insert(Target::Mesh(index), residual);
             }
-            Mat4::from_scale(glam::Vec3::splat(100.)) * residual.as_mat4()
+            residual.as_mat4()
         };
         mesh.apply(geometry_transform);
         let data = fbx.create_mesh(&source.name);
@@ -751,33 +961,29 @@ pub(super) fn write_at_with_textures(
             let normals: Vec<Vec3> = mesh.normals.iter().map(vec3).collect();
             fbx.mesh_set_normals(data, &normals, AttributeMapping::PolygonVertex);
         }
-        if !mesh.uvs.is_empty() {
-            let uvs: Vec<Vec2> = mesh
-                .uvs
-                .iter()
-                .map(|uv| Vec2 {
-                    x: f64::from(uv[0]),
-                    y: f64::from(uv[1]),
-                })
-                .collect();
-            fbx.mesh_set_uvs(data, 0, "UVMap", &uvs, AttributeMapping::PolygonVertex);
-        }
-        for (uv_ch, (uv_name, uv_vals)) in mesh.extra_uvs.iter().enumerate() {
-            if uv_vals.len() == mesh.corners.len() {
-                let uvs: Vec<Vec2> = uv_vals
-                    .iter()
-                    .map(|uv| Vec2 {
-                        x: f64::from(uv[0]),
-                        y: f64::from(uv[1]),
-                    })
-                    .collect();
-                fbx.mesh_set_uvs(
-                    data,
-                    (uv_ch + 1) as i32,
-                    uv_name,
-                    &uvs,
-                    AttributeMapping::PolygonVertex,
-                );
+        let uv_layers = std::iter::once(("UVMap", mesh.uvs.as_slice()))
+            .chain(mesh.extra_uvs.iter().map(|(name, values)| (name.as_str(), values.as_slice())));
+        let tangent_supported = mesh.normals.len() == mesh.corners.len()
+            && mesh.face_offsets.windows(2).all(|face| face[1] - face[0] <= 4);
+        for (index, (name, uvs)) in uv_layers.filter(|(_, uv)| uv.len() == mesh.corners.len()).enumerate() {
+            let set = index as i32;
+            let mapping = AttributeMapping::PolygonVertex;
+            let coords: Vec<_> = uvs.iter().map(|&[x, y]| Vec2 { x: f64::from(x), y: f64::from(y) }).collect();
+            fbx.mesh_set_uvs(data, set, name, &coords, mapping);
+            if tangent_supported {
+                let tangents = ba_core::dom::apimesh::corner_tangents(
+                    &mesh.positions, &mesh.face_offsets, &mesh.corners, &mesh.normals, uvs,
+                ).map_err(|e| e.message)?;
+                let mut directions = Vec::with_capacity(tangents.len());
+                let mut bitangents = Vec::with_capacity(tangents.len());
+                for ([x, y, z, sign], &normal) in tangents.into_iter().zip(&mesh.normals) {
+                    let tangent = glam::Vec3::new(x, y, z);
+                    let bitangent = glam::Vec3::from_array(normal).cross(tangent) * sign;
+                    directions.push(vec3(&tangent.to_array()));
+                    bitangents.push(vec3(&bitangent.to_array()));
+                }
+                fbx.mesh_set_tangents(data, set, name, &directions, mapping);
+                fbx.mesh_set_binormals(data, set, name, &bitangents, mapping);
             }
         }
         for (col_ch, (col_name, col_vals)) in mesh.colors.iter().enumerate() {
@@ -846,12 +1052,22 @@ pub(super) fn write_at_with_textures(
         write_morphs(&mut fbx, source, data, geometry_transform, &mut morphs)?;
     }
     for (index, camera) in model.cameras.iter().enumerate() {
-        nodes.insert(Target::Camera(index), write_camera(&mut fbx, camera)?);
+        let target = Target::Camera(index);
+        nodes.insert(target, write_camera(
+            &mut fbx, camera, object_transform(model, target, &camera.transform),
+            model.fbx_parents.contains_key(&target), model.fbx_camera_optics.get(index).copied(),
+        )?);
     }
     for (index, light) in model.lights.iter().enumerate() {
-        nodes.insert(Target::Light(index), write_light(&mut fbx, light)?);
+        let target = Target::Light(index);
+        nodes.insert(target, write_light(&mut fbx, light, object_transform(model, target, &light.transform), model.fbx_parents.contains_key(&target))?);
     }
-    write_motions(&mut fbx, model, &nodes, &residuals, &rig_nodes, &morphs, fps)?;
+    for (target, &parent) in &model.fbx_parents {
+        if let Some(&node) = nodes.get(target) {
+            fbx.node_set_parent(node, empties[parent]);
+        }
+    }
+    write_motions(&mut fbx, model, &nodes, &residuals, &empties, &rig_nodes, &morphs, fps)?;
     fbx.prepare(false);
     let errors = fbx.take_errors();
     if let Some(error) = fbx.fatal_error().or_else(|| errors.into_iter().next()) {
@@ -1160,6 +1376,24 @@ fn read_skin(
     }).collect();
     Ok((skin, weights, bound, source))
 }
+fn local_object_transform(target: Target, node: &ufbx::Node, parented: bool) -> [f32; 12] {
+    let transform = match target {
+        Target::Mesh(_) => &node.geometry_to_world,
+        Target::Camera(_) | Target::Light(_) => &node.node_to_world,
+    };
+    if parented && let Some(parent) = node.parent.as_ref() {
+        let inverse = dmat(&parent.node_to_world).inverse();
+        if inverse.is_finite() {
+            return rows((inverse * dmat(transform)).as_mat4());
+        }
+        return match target {
+            Target::Mesh(_) => rows((dmat(&node.node_to_parent) * dmat(&node.geometry_to_node)).as_mat4()),
+            _ => affine(&node.node_to_parent),
+        };
+    }
+    affine(transform)
+}
+
 /// Bake each animation stack to the transforms and morph channels it moves.
 #[allow(clippy::too_many_arguments)]
 fn read_motions(
@@ -1180,10 +1414,6 @@ fn read_motions(
     let bone_refs: Vec<_> = rigs.iter().enumerate().flat_map(|(skin, rig)| {
         (0..rig.bones.len()).map(move |joint| (skin, joint))
     }).collect();
-    let transform = |target: &Target, node: &ufbx::Node| affine(match target {
-        Target::Mesh(_) => &node.geometry_to_world,
-        Target::Camera(_) | Target::Light(_) => &node.node_to_world,
-    });
     for stack in scene.anim_stacks.iter() {
         let name: &str = stack.element.name.as_ref();
         if stack.layers.len() > 1 {
@@ -1221,7 +1451,7 @@ fn read_motions(
                 .map_err(|e| format!("cannot evaluate FBX take '{name}': {}", e.description.as_ref() as &str))?;
             for ((node, target), transforms) in placed.iter().zip(&mut series) {
                 let node = pose.nodes.get(*node).ok_or("an animated FBX scene lost a node")?;
-                transforms.push(transform(target, node));
+                transforms.push(local_object_transform(*target, node, model.fbx_parents.contains_key(target)));
             }
             for (&(skin, joint), transforms) in bone_refs.iter().zip(&mut bone_series) {
                 transforms.push(rows(parent_pose(&pose, &rigs[skin], &model.skins[skin], joint)?.as_mat4()));
@@ -1232,9 +1462,10 @@ fn read_motions(
                     transforms.push(affine(&node.node_to_parent));
                 }
             }
-            for (node, _, transforms) in &mut parent_series {
+            for (node, parent, transforms) in &mut parent_series {
                 let node = pose.nodes.get(*node).ok_or("an animated FBX scene lost an armature parent")?;
-                transforms.push(affine(&node.node_to_parent));
+                let source = &model.import_parents[*parent];
+                transforms.push(affine(if source.parent.is_some() { &node.node_to_parent } else { &node.node_to_world }));
             }
             for (&(channel, _, _), weights) in morph_refs.iter().zip(&mut morph_series) {
                 let channel = pose.blend_channels.get(channel).ok_or("an animated FBX scene lost a blend shape")?;
@@ -1249,7 +1480,8 @@ fn read_motions(
         }
         for ((node, target), transforms) in placed.iter().zip(series) {
             let node = &scene.nodes[*node];
-            if keyed.contains(&node.element.element_id) || changed(&transform(target, node), &transforms) {
+            let base = local_object_transform(*target, node, model.fbx_parents.contains_key(target));
+            if keyed.contains(&node.element.element_id) || changed(&base, &transforms) {
                 model.motions.push(Motion { animation: index, target: *target, first_frame: first, transforms });
             }
         }
@@ -1691,8 +1923,35 @@ fn decode(
         }
         None => false,
     });
-    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty() {
-        return Err("the FBX file has no polygon mesh, camera or light".into());
+    let armatures: HashSet<_> = rigs.iter().filter_map(|rig| rig.armature).collect();
+    let is_empty = |index: usize| {
+        let node = &scene.nodes[index];
+        !node.is_root && !armatures.contains(&index)
+            && (node.attrib.is_none() || node.attrib_type == ufbx::ElementType::Empty)
+    };
+    let read_empty = |index: usize| {
+        let node = &scene.nodes[index];
+        let name: &str = node.element.name.as_ref();
+        let parent = parent(index).filter(|&p| is_empty(p));
+        let transform = if parent.is_some() { &node.node_to_parent } else { &node.node_to_world };
+        (name.to_owned(), dmat(transform).as_mat4(), parent)
+    };
+    // The same source empty may already have been created as an armature ancestor.
+    for (index, _) in scene.nodes.iter().enumerate() {
+        if is_empty(index) {
+            model.import_parent(index, &mut import_parents, read_empty);
+        }
+    }
+    for &(index, target) in &placed {
+        if let Some(parent) = parent(index).and_then(|p| import_parents.get(&p).copied()) {
+            model.fbx_parents.insert(target, parent);
+            *object_transform_mut(&mut model, target) = local_object_transform(target, &scene.nodes[index], true);
+        }
+    }
+    if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
+        && model.import_parents.is_empty()
+    {
+        return Err("the FBX file has no polygon mesh, camera, light or empty node".into());
     }
     if use_anim && !scene.anim_stacks.is_empty() {
         let source_rate = scene.settings.frames_per_second;

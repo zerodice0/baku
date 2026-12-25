@@ -1663,7 +1663,7 @@ return 1;
             script_json(
                 &mut ctx,
                 &format!(
-                    "try {{ await bpy.ops.export_scene.fbx({{filepath: {:?}, add_leaf_bones: true}}); return null; }} catch (e) {{ return e.message; }}",
+                    "try {{ await bpy.ops.export_scene.fbx({{filepath: {:?}, apply_unit_scale: false}}); return null; }} catch (e) {{ return e.message; }}",
                     dir.join("refused.fbx")
                 ),
             )
@@ -1671,7 +1671,7 @@ return 1;
         assert!(
             error
                 .as_str()
-                .is_some_and(|message| message.contains("add_leaf_bones")
+                .is_some_and(|message| message.contains("apply_unit_scale")
                     && message.contains("not supported")),
             "an unsupported FBX export keyword was accepted: {error}"
         );
