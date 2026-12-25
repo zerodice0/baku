@@ -1929,6 +1929,30 @@ impl NativeEngine {
         }
         Ok(())
     }
+    /// The evaluated world matrix in Blender's column-major order.
+    pub fn object_world_matrix(&self, object: Handle) -> Result<[f32; 16]> {
+        if self.value(object)?.ty() != "Object" {
+            return Err(ShimError::value("expected an Object"));
+        }
+        self.world_matrix_columns(object)
+    }
+
+    fn world_matrix_columns(&self, object: Handle) -> Result<[f32; 16]> {
+        let doc = self.doc.evaluation()?;
+        if let Some(ob) = doc.graph.entity(doc.evaluated().object_key(object.old())) {
+            if let Some(matrix) = self.world_matrix_with_held_animation(object) {
+                return Ok(matrix.to_cols_array());
+            }
+            let a = ob.transform;
+            return Ok([
+                a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0.,
+                a[3], a[7], a[11], 1.,
+            ]);
+        }
+        // Blender has no evaluated world matrix for an object outside the view layer.
+        Ok(Mat4::IDENTITY.to_cols_array())
+    }
+
     pub fn get_json(&self, h: Handle, path: &str) -> Result<Value> {
         use Field::*;
         let v = self.value(h)?;
@@ -2008,22 +2032,7 @@ impl NativeEngine {
             (Kind::Object, "instance_faces_scale") => {
                 return Ok(json!(v.float("dupfacesca")));
             }
-            (Kind::Object, "matrix_world") => {
-                let flushed = self.doc.dirty.then(|| self.doc.flush_document()).transpose()?;
-                let doc = flushed.as_deref().unwrap_or(&self.doc);
-                if let Some(ob) = doc.graph.entity(doc.evaluated().object_key(h.old())) {
-                    if let Some(matrix) = self.world_matrix_with_held_animation(h) {
-                        return Ok(json!(matrix.to_cols_array()));
-                    }
-                    let a = ob.transform;
-                    return Ok(json!([
-                        a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3],
-                        a[7], a[11], 1.
-                    ]));
-                }
-                // Blender has no evaluated world matrix for an object outside the view layer.
-                return Ok(json!(glam::Mat4::IDENTITY.to_cols_array()));
-            }
+            (Kind::Object, "matrix_world") => return Ok(json!(self.world_matrix_columns(h)?)),
             (Kind::Object, "matrix_basis") => {
                 let m = object_basis_matrix(v);
                 return Ok(json!(m.to_cols_array()));
