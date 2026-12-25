@@ -58,6 +58,8 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "graph.keyframe_jump", keys: &["next"], poll: graph_visible, run: graph_keyframe_jump },
     Op { id: "action.select_column", keys: &["mode"], poll: action_area, run: action_select_columns },
     Op { id: "action.select_less", keys: &[], poll: action_area, run: select_neighbors::<SPACE_ACTION, true> },
+    Op { id: "action.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "axis_range", "tweak"], poll: action_region, run: select_channel_box::<SPACE_ACTION> },
+    Op { id: "action.select_circle", keys: &["x", "y", "radius", "mode", "wait_for_input"], poll: action_region, run: action_select_circle },
     Op { id: "graph.select_less", keys: &[], poll: graph_visible, run: select_neighbors::<SPACE_GRAPH, true> },
     Op { id: "graph.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "axis_range", "include_handles", "tweak", "use_curve_selection"], poll: graph_visible, run: graph_select_region::<false> },
     Op { id: "graph.select_circle", keys: &["x", "y", "radius", "mode", "wait_for_input", "include_handles", "use_curve_selection"], poll: graph_visible, run: graph_select_region::<true> },
@@ -81,8 +83,11 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "nla.actionclip_add", keys: &["action"], poll: nla_editable, run: nla_add_actionclip },
     Op { id: "nla.duplicate", keys: &["linked"], poll: nla_editable, run: nla_duplicate },
     Op { id: "nla.make_single_user", keys: &["confirm"], poll: nla_editable, run: nla_make_single_user },
+    Op { id: "nla.apply_scale", keys: &[], poll: nla_editable, run: nla_apply_scale },
+    Op { id: "nla.snap", keys: &["type"], poll: nla_editable, run: nla_snap },
     Op { id: "nla.meta_add", keys: &[], poll: nla_editable, run: nla_split_or_meta::<true> },
     Op { id: "nla.split", keys: &[], poll: nla_editable, run: nla_split_or_meta::<false> },
+    Op { id: "nla.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "axis_range", "tweak"], poll: nla_window, run: select_channel_box::<SPACE_NLA> },
     Op { id: "nla.move_up", keys: &[], poll: nla_editable, run: edit_nla_strips::<1> },
     Op { id: "nla.move_down", keys: &[], poll: nla_editable, run: edit_nla_strips::<-1> },
 ];
@@ -1104,6 +1109,36 @@ fn nla_make_single_user(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targe
     })
 }
 
+fn nla_apply_scale(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let strips = nla_strips(e, t, true)?;
+    e.transaction(|e| {
+        for strip in strips {
+            if e.value(strip)?.int("flag") & STRIP_SELECTED != 0 { e.nla_strip_apply_scale(strip)?; }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn nla_snap(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let mode = choice(kw, "type", "CFRA", &["CFRA", "NEAREST_FRAME", "NEAREST_SECOND", "NEAREST_MARKER"])?;
+    let scene = e.value(t.scene(e)?)?;
+    let current = scene.int("r.cfra") as f32;
+    let fps = scene.int("r.frs_sec") as f32 / scene.float("r.frs_sec_base");
+    let markers: Vec<_> = if mode == "NEAREST_MARKER" { scene.list("markers").map(|m| m.int("frame") as f32).collect() }
+        else { Vec::new() };
+    let target = |t: f32| match mode {
+        "CFRA" => current,
+        "NEAREST_SECOND" => (t / fps + 0.5).floor() * fps,
+        "NEAREST_MARKER" => markers.iter().copied().min_by(|a,b| (t-a).abs().total_cmp(&(t-b).abs())).unwrap_or((t+0.5).floor()),
+        _ => (t+0.5).floor(),
+    };
+    let tracks = nla_edit_tracks(e, t)?;
+    e.transaction(|e| {
+        for (ad, track) in tracks.into_iter().rev() { e.nla_snap_track(ad, track, target)?; }
+        Ok(FINISHED)
+    })
+}
+
 fn nla_split_or_meta<const META: bool>(
     e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
 ) -> Rna<&'static str> {
@@ -1253,6 +1288,84 @@ fn area_active(e: &NativeEngine, t: &Targets, _: &str) -> bool {
 fn animation_region(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     t.area_space(e).is_some_and(|(ty, _)| matches!(ty, SPACE_GRAPH | SPACE_ACTION | SPACE_NLA))
         && t.region.and_then(|r| e.value(r).ok()).is_some_and(|r| r.int("regiontype") == 0)
+}
+
+fn action_region(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    action_area(e, t, mode) && animation_region(e, t, mode)
+}
+
+fn nla_window(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    nla_area(e, t, mode) && animation_region(e, t, mode)
+}
+
+fn select_channel_box<const SPACE: i64>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let mode = choice(kw, "mode", "SET", &["SET", "ADD", "SUB"])?;
+    operator_bool(kw, "wait_for_input", true)?;
+    operator_bool(kw, "tweak", false)?;
+    let horizontal_only = operator_bool(kw, "axis_range", false)?;
+    let left = pixel(kw, "xmin", 0)? as f32;
+    let right = pixel(kw, "xmax", 0)? as f32;
+    let bottom = pixel(kw, "ymin", 0)? as f32;
+    let top = pixel(kw, "ymax", 0)? as f32;
+    let region = e.value(t.region.ok_or_else(|| ShimError::missing("expected an animation region"))?)?;
+    let x_axis = view_axis(region, true)?;
+    let y_axis = view_axis(region, false)?;
+    let use_axis = horizontal_only.then(|| right - left >= top - bottom);
+    // Blender's background UI widget size is zero, so all channel rows
+    // collapse to the horizontal time axis even with a valid saved View2D.
+    let row_hit = use_axis == Some(true) || (y_axis.view(bottom + 2.)..=y_axis.view(top - 2.)).contains(&0.);
+    let x = (x_axis.view(left), x_axis.view(right));
+    if SPACE == SPACE_NLA {
+        let strips = nla_strips(e, t, false)?;
+        return e.transaction(|e| {
+            for strip in strips {
+                let s = e.value(strip)?;
+                let start = s.float("start");
+                let end = s.float("end");
+                let hit = row_hit && (use_axis == Some(false) || {
+                    let strip_len = end - start;
+                    let rect_len = (x.1 - x.0).abs();
+                    strip_len > 0. && rect_len > 0. && (strip_len == rect_len || (x.0 <= end && x.1 >= start))
+                });
+                if hit || mode == "SET" {
+                    e.set_bool(strip, "select", hit && mode != "SUB")?;
+                    e.set_bool(strip, "active", false)?;
+                }
+            }
+            Ok(FINISHED)
+        });
+    }
+    let space = editor(e, t, SPACE_ACTION).ok_or_else(|| ShimError::missing("expected a Dope Sheet"))?;
+    require_unmapped_time(e, t, space, mode)?;
+    let curves = editor_curves(e, t, space, SPACE_ACTION, false)?;
+    e.transaction(|e| {
+        for curve in curves {
+            if mode == "SET" { e.fcurve_select_keys(curve, Some(false))?; }
+            if row_hit {
+                e.fcurve_select_key_parts(curve, mode != "SUB", false, false, |[frame, _]| {
+                    use_axis == Some(false) || x.0 < frame && frame < x.1
+                })?;
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn action_select_circle(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let mode = choice(kw, "mode", "SET", &["SET", "ADD", "SUB"])?;
+    for key in ["x", "y", "radius"] { pixel(kw, key, 0)?; }
+    operator_bool(kw, "wait_for_input", true)?;
+    // A zero-height background channel cannot be mapped into the gesture
+    // circle. The pre-deselection is still part of SET.
+    if mode != "SET" { return Ok(FINISHED); }
+    let space = editor(e, t, SPACE_ACTION).ok_or_else(|| ShimError::missing("expected a Dope Sheet"))?;
+    let curves = editor_curves(e, t, space, SPACE_ACTION, false)?;
+    e.transaction(|e| {
+        for curve in curves { e.fcurve_select_keys(curve, Some(false))?; }
+        Ok(FINISHED)
+    })
 }
 
 pub(super) struct ViewAxis {

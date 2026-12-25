@@ -38,6 +38,18 @@ fn copy_strip(e: &mut Edit<'_>, strip: Key, action: u64) -> Result<Key> {
     Ok(copy)
 }
 
+fn translate_strip(e: &mut Edit<'_>, strip: Key, delta: f32) -> Result<()> {
+    if delta == 0. { return Ok(()); }
+    let raw = e.value(strip)?;
+    let start = raw.float("start") + delta;
+    let end = raw.float("end") + delta;
+    for child in raw.list("strips") {
+        translate_strip(e, Key::data(strip.owner, child.old()), delta)?;
+    }
+    e.floats(strip, "start", &[start])?;
+    e.floats(strip, "end", &[end])
+}
+
 impl NativeEngine {
     pub fn nla_strip_make_single_user(&mut self, strip: Handle, count_fake: bool) -> Result<()> {
         let raw = self.value(strip)?;
@@ -53,6 +65,71 @@ impl NativeEngine {
             action_users(e, action.old(), -1)?;
             action_users(e, copy.old(), 1)?;
             e.ptr(strip.key, "act", copy.old())
+        })
+    }
+
+    pub fn nla_strip_apply_scale(&mut self, strip: Handle) -> Result<()> {
+        let raw = self.value(strip)?;
+        if raw.int("type") != CLIP { return Ok(()); }
+        let Some(action) = self.ptr(strip, "act")? else { return Ok(()); };
+        let action_data = self.value(action)?;
+        if action_data.ptr("id.lib") != 0 || action_data.ptr("id.override_library") != 0 { return Ok(()); }
+        let action_slot = raw.int("action_slot_handle");
+        let start = raw.float("start");
+        let end = raw.float("end");
+        let scale = match raw.float("scale").abs() { 0. => 1., n => n };
+        let reverse = raw.int("flag") & REVERSE != 0;
+        let base = raw.float("actstart");
+        let map_time = |time: f32| {
+            let distance = scale * (time - base);
+            if reverse { end - distance } else { start + distance }
+        };
+        let action_start = map_time(base);
+        let action_end = map_time(raw.float("actend"));
+        self.nla_strip_make_single_user(strip, true)?;
+        let action = self.ptr(strip, "act")?.ok_or_else(|| ShimError::missing("NLA strip Action"))?;
+        let bags = self.collection_items(action, "channelbags")?;
+        let mut curves = Vec::new();
+        if bags.is_empty() { curves = self.collection_items(action, "fcurves")?; }
+        else {
+            for bag in bags {
+                if self.value(bag)?.int("slot_handle") == action_slot {
+                    curves.extend(self.collection_items(bag, "fcurves")?);
+                }
+            }
+        }
+        for curve in curves {
+            let raw = self.value(curve)?;
+            if raw.ptr("bezt") == 0 { continue; }
+            let decoded = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+            let mut rows: Vec<_> = decoded_keys(Some(raw), &decoded).enumerate().collect();
+            for (_, key) in &mut rows {
+                key.frame = map_time(key.frame);
+                key.handle_left[0] = map_time(key.handle_left[0]);
+                key.handle_right[0] = map_time(key.handle_right[0]);
+                if reverse {
+                    std::mem::swap(&mut key.handle_left, &mut key.handle_right);
+                    std::mem::swap(&mut key.handle_left_type, &mut key.handle_right_type);
+                    std::mem::swap(&mut key.f1, &mut key.f3);
+                }
+            }
+            if reverse { rows.reverse(); }
+            self.editor_write_keys(curve, &rows)?;
+            self.editor_recalculate_handles(curve)?;
+        }
+        let data = self.value(action)?;
+        let explicit_range = (data.int("flag") & (1 << 12) != 0).then(|| {
+            [map_time(data.float("frame_start")), map_time(data.float("frame_end"))]
+        });
+        self.edit(|e| {
+            e.floats(strip.key, "actstart", &[action_start])?;
+            e.floats(strip.key, "actend", &[action_end])?;
+            e.floats(strip.key, "scale", &[1.])?;
+            if let Some([from,to]) = explicit_range {
+                e.floats(action.key, "frame_start", &[from])?;
+                e.floats(action.key, "frame_end", &[to])?;
+            }
+            Ok(())
         })
     }
 
@@ -128,6 +205,43 @@ impl NativeEngine {
             let at = order.iter().position(|&old| old == strip.old()).ok_or_else(|| ShimError::missing("strip on track"))? + 1;
             order.insert(at, copy.old);
             write_list(e, track.key, "strips", &order)
+        })
+    }
+
+    pub fn nla_snap_track(&mut self, adt: Handle, track: Handle, target: impl Fn(f32) -> f32) -> Result<()> {
+        let originals: Vec<_> = self.value(track)?.list("strips").map(|s| {
+            (s.old(), s.float("start"), s.float("end"), s.int("flag") & SELECTED != 0)
+        }).collect();
+        if originals.iter().all(|s| !s.3) { return Ok(()); }
+        let mut remaining: Vec<_> = originals.iter().filter_map(|&(old,start,end,picked)| (!picked).then_some((old,start,end))).collect();
+        let mut destinations = Vec::new();
+        for island in originals.chunk_by(|a,b| a.3 == b.3).filter(|run| run[0].3) {
+            let from = island[0].1;
+            let to = target(from);
+            let delta = to - from;
+            let end = island.last().unwrap().2 + delta;
+            let dest = if remaining.iter().any(|&(_,a,b)| to < b && end > a) {
+                self.nla_track_new(adt, Some(track))?
+            } else {
+                remaining.extend(island.iter().map(|&(old,a,b,_)| (old,a + delta,b + delta)));
+                track
+            };
+            destinations.push((island, dest, delta));
+        }
+        remaining.sort_by(|a,b| a.1.total_cmp(&b.1));
+        let retained: Vec<_> = remaining.into_iter().map(|s| s.0).collect();
+        self.writable(track)?;
+        self.edit(|e| {
+            for (island, dest, delta) in destinations {
+                for &(old, _, _, _) in island {
+                    translate_strip(e, Key::data(track.owner(), old), delta)?;
+                }
+                if dest != track {
+                    let order: Vec<_> = island.iter().map(|s| s.0).collect();
+                    write_list(e, dest.key, "strips", &order)?;
+                }
+            }
+            write_list(e, track.key, "strips", &retained)
         })
     }
 
