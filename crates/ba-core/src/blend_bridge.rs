@@ -1043,6 +1043,51 @@ impl EvalCache {
         Ok(Some((snapshot, polygons)))
     }
 
+    /// Read a translation from the same validated basis as the last snapshot.
+    /// Commands still publish one checked graph containing all their edits.
+    pub(crate) fn pending_world_translation(
+        &self,
+        sidecar: &BlendSidecar,
+        path: &Path,
+        base: u64,
+        owners: &im::HashSet<u64>,
+        object: u64,
+    ) -> Option<[f32; 16]> {
+        if owners.len() != 1 || !owners.contains(&object) {
+            return None;
+        }
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let last = guard.last.as_ref()?;
+        let blend = sidecar.blend();
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let plan = last.plan.as_ref()?;
+        if last.authored_rev != Some(base)
+            || last.dir != dir
+            || last.source_stem.as_deref() != path.file_stem()
+            || last.namespace != sidecar.namespace()
+            || last.document_id != sidecar.document_id()
+            || last.evaluation != blend.evaluation()
+            || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
+            || (last.frame_bits, last.subframe_bits) != frame_bits(blend)
+            || !plan.isolated_transforms.contains(&object)
+        {
+            return None;
+        }
+        let mut entity = last.snapshot.as_ref()?.entity(sidecar.object_key(object))?;
+        let basis = entity.transform;
+        set_object_transform(&mut entity, &blend.object(object)?);
+        for axis in [0, 4, 8] {
+            if entity.transform[axis..axis + 3] != basis[axis..axis + 3]
+                || !entity.transform[axis + 3].is_finite()
+            {
+                return None;
+            }
+        }
+        // The wire format canonicalizes both signs of zero to +0.
+        Some(matrix(entity.transform.map(|x| if x == 0. { 0. } else { x })).to_cols_array())
+    }
+
     pub(crate) fn lower_transform_edits(
         &self,
         sidecar: &BlendSidecar,
@@ -1096,6 +1141,187 @@ impl EvalCache {
             last.base_scene.entities.insert(entity.id, entity);
         }
         // Only the transform-inclusive digest became stale.
+        last.non_scene_hash = None;
+        last.authored_rev = Some(plan_rev);
+        last.snapshot = Some(Arc::clone(&snapshot));
+        let polygons = Arc::clone(&last.polygons);
+        guard.hits += 1;
+        Ok(Some((snapshot, Vec::new(), polygons)))
+    }
+
+    pub(crate) fn lower_object_names(
+        &self,
+        sidecar: &BlendSidecar,
+        dir: &Path,
+        source_stem: Option<&std::ffi::OsStr>,
+        base: u64,
+        plan_rev: u64,
+        owners: &im::HashSet<u64>,
+    ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None); };
+        let blend = sidecar.blend();
+        if last.authored_rev != Some(base)
+            || last.dir != dir
+            || last.source_stem.as_deref() != source_stem
+            || last.namespace != sidecar.namespace()
+            || last.document_id != sidecar.document_id()
+            || last.evaluation != blend.evaluation()
+            || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
+            || (last.frame_bits, last.subframe_bits) != frame_bits(blend)
+        {
+            return Ok(None);
+        }
+        let (Some(plan), Some(previous)) = (&last.plan, &last.snapshot) else {
+            return Ok(None);
+        };
+        let mut patch = graph::SnapshotPatch::default();
+        for &owner in owners {
+            // The static transform proof also rules out geometry re-evaluation
+            // through modifiers, animation and name-sensitive shader inputs.
+            if !plan.isolated_transforms.contains(&owner) {
+                return Ok(None);
+            }
+            let Some(mut entity) = previous.entity(sidecar.object_key(owner)) else { continue; };
+            let Some(raw) = blend.get(owner).filter(|raw| raw.ty() == "Object") else { return Ok(None); };
+            let name = raw.id_name();
+            entity.name = if name.is_empty() { NULL } else { patch.resources.string(name)? };
+            patch.entities_put.push(entity);
+        }
+        let snapshot = if patch.entities_put.is_empty() {
+            Arc::clone(previous)
+        } else {
+            let names = patch.resources.clone();
+            let renamed = patch.entities_put.clone();
+            let snapshot = Arc::new(previous.patch_incremental(patch)?);
+            last.base_scene.resources.extend_from(names);
+            for entity in renamed {
+                last.base_scene.entities.insert(entity.id, entity);
+            }
+            snapshot
+        };
+        last.non_scene_hash = None;
+        last.authored_rev = Some(plan_rev);
+        last.snapshot = Some(Arc::clone(&snapshot));
+        let polygons = Arc::clone(&last.polygons);
+        guard.hits += 1;
+        Ok(Some((snapshot, Vec::new(), polygons)))
+    }
+
+    pub(crate) fn lower_first_modifiers(
+        &self,
+        sidecar: &BlendSidecar,
+        dir: &Path,
+        source_stem: Option<&std::ffi::OsStr>,
+        base: u64,
+        plan_rev: u64,
+        owners: &im::HashSet<u64>,
+    ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None); };
+        let blend = sidecar.blend();
+        if last.authored_rev != Some(base)
+            || last.dir != dir
+            || last.source_stem.as_deref() != source_stem
+            || last.namespace != sidecar.namespace()
+            || last.document_id != sidecar.document_id()
+            || last.evaluation != blend.evaluation()
+            || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
+            || !last.axes.is_empty()
+            || last.has_staged_mesh_attributes
+            || (last.frame_bits, last.subframe_bits) != frame_bits(blend)
+        {
+            return Ok(None);
+        }
+        let (Some(plan), Some(previous)) = (&last.plan, &last.snapshot) else {
+            return Ok(None);
+        };
+        let mut patch = graph::SnapshotPatch::default();
+        let mut polygons = Vec::new();
+        let mut switched = HashSet::new();
+        for &old in owners {
+            if !plan.isolated_transforms.contains(&old) {
+                return Ok(None);
+            }
+            let Some(object) = blend.object(old).filter(|object| object.ty == ObjectType::Mesh
+                && object.modifiers.len() == 1 && is_local_subdivision(object))
+            else {
+                return Ok(None);
+            };
+            if !eval::object_geometry_binding(blend, &object)
+                || !blend.get(object.data).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
+            {
+                return Ok(None);
+            }
+            let Some(mut entity) = previous.entity(sidecar.object_key(old)) else { continue; };
+            let Some(cached) = last.meshes.get(&entity.geometry) else { return Ok(None); };
+            let mut mesh = blend.mesh(object.data)?;
+            if !mesh.colors.is_empty() {
+                return Ok(None);
+            }
+            let worlds = HashMap::new();
+            let skins = HashMap::new();
+            let poses = HashMap::new();
+            let nodes = eval::NodesContext::new(std::slice::from_ref(&object), &skins, &worlds, &poses)
+                .with_geometry_cache(Some(&self.1));
+            let mut warnings = Vec::new();
+            let mut cage = None;
+            let mut remaining = usize::MAX;
+            let Ok(mesh) = eval::lower_in_with_cage_warnings(
+                blend, &mut mesh, &object, &cached.mesh.slots, None, &mut remaining,
+                &nodes, Some(&mut cage), &mut warnings,
+            ) else {
+                return Ok(None);
+            };
+            if !warnings.is_empty() || !mesh.attrs.is_empty() || (mesh.indices.is_empty()
+                && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
+            {
+                return Ok(None);
+            }
+            let mut mesh = Arc::unwrap_or_clone(mesh);
+            ensure_material_uv(&mut mesh, &last.base_scene);
+            let id = key(last.namespace, b"evaluated", old);
+            if let Some(cage) = cage.filter(|cage| {
+                cage.positions.len() == mesh.positions.len() && cage.face_offsets.len() >= 2
+            }) {
+                polygons.push((id, Arc::new(PreviewPolygons::copy_from(&cage))));
+            }
+            switched.insert(entity.id);
+            patch.meshes_remove.push(entity.geometry);
+            entity.geometry = id;
+            patch.meshes_put.push((id, mesh));
+            patch.entities_put.push(entity);
+        }
+        if patch.entities_put.is_empty() {
+            return Ok(None);
+        }
+        let remaining: HashSet<_> = last.base_scene.entities.values()
+            .filter(|entity| !switched.contains(&entity.id)).map(|entity| entity.geometry).collect();
+        patch.meshes_remove.retain(|id| !remaining.contains(id));
+        let removed = patch.meshes_remove.clone();
+        let changed = patch.entities_put.clone();
+        let meshes = patch.meshes_put.iter().map(|(id, mesh)| (*id, mesh.clone())).collect::<Vec<_>>();
+        let snapshot = Arc::new(previous.patch_incremental(patch)?);
+        for entity in changed {
+            last.base_scene.entities.insert(entity.id, entity);
+        }
+        let previews = Arc::make_mut(&mut last.polygons);
+        for id in removed {
+            previews.remove(&id);
+            last.meshes.remove(&id);
+        }
+        previews.extend(polygons);
+        for (id, mesh) in meshes {
+            last.meshes.insert(id, CachedMesh {
+                mesh: Arc::new(mesh), input_hash: 0, reusable: false,
+                safe_local_positions: false, warnings: Vec::new(),
+            });
+        }
+        // Adding a stack changes the dependency proof. Rebuild it on the next
+        // edit that cannot directly reuse this snapshot.
+        last.plan = None;
         last.non_scene_hash = None;
         last.authored_rev = Some(plan_rev);
         last.snapshot = Some(Arc::clone(&snapshot));
@@ -1192,10 +1418,7 @@ impl EvalCache {
         let snapshot = if materials.is_empty() {
             Arc::clone(previous)
         } else {
-            Arc::new(previous.patch_incremental(graph::SnapshotPatch {
-                materials_put: materials.clone(),
-                ..Default::default()
-            })?)
+            Arc::new(previous.patch_materials(materials.clone())?)
         };
         last.base_scene.materials.extend(materials);
         last.material_fingerprints.extend(fingerprint_updates);

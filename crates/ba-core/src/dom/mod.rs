@@ -454,6 +454,8 @@ struct PendingBindAction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalEditKind {
     Transform,
+    ObjectName,
+    FirstModifier,
     Material,
 }
 
@@ -976,6 +978,10 @@ impl Document {
             None
         } else if finished.object_transforms_only {
             Some(LocalEditKind::Transform)
+        } else if finished.object_names_only {
+            Some(LocalEditKind::ObjectName)
+        } else if finished.first_modifier_only {
+            Some(LocalEditKind::FirstModifier)
         } else if keys().all(|key| {
             // Creation/deletion of the Material ID may change binding lookup;
             // only edits to an existing ID and its owned records qualify.
