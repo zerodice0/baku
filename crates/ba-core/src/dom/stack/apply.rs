@@ -462,21 +462,9 @@ impl NativeEngine {
         let Some(cage) = self.doc.eval_cache.prepared_apply_cage(
             self.document(), self.doc.file.namespace(), object.old(), modifier.old(),
         ) else { return Ok(false) };
-        let source = self.doc.eval_cache.authored_cage(self.document(), mesh.old())?;
-        let active_uv = self.value(mesh)?.string("active_uv_map_attribute");
-        validate_polygons(&source, source.uv_map(active_uv).map_or(&source.uvs, |map| &map.values), true)?;
         if validate_polygons(&cage, &cage.uvs, false).is_err() {
             return Ok(false);
         }
-        let completed;
-        let (edges, links) = if cage.corner_edges.len() == cage.corner_verts.len() {
-            (cage.edges.as_slice(), cage.corner_edges.as_slice())
-        } else if cage.corner_edges.is_empty() {
-            completed = crate::blend_bridge::cage_edge_columns(&cage);
-            (completed.edges.as_slice(), completed.corners.as_slice())
-        } else {
-            return Ok(false);
-        };
         let merged;
         let uvs = if merge_customdata && !deform_only(kind) && !non_geometrical(kind)
             && cage.uvs.len() == cage.corner_verts.len() && !cage.uvs.is_empty()
@@ -488,7 +476,7 @@ impl NativeEngine {
         } else {
             &cage.uvs[..]
         };
-        self.try_write_prepared_modifier(mesh, &cage, edges, links, uvs)
+        self.try_write_prepared_modifier(mesh, &cage, uvs)
     }
 
     /// Bake just this modifier into the original mesh; the remaining stack is untouched.
@@ -540,6 +528,7 @@ impl NativeEngine {
         if users <= 1 && key == 0 {
             let direct = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?);
             if self.transaction(|engine| {
+                let topology_basis = engine.topology_rewrite_basis();
                 let written = if let Some(direct) = &direct {
                     engine.try_write_direct_modifier(mesh, direct)?
                 } else {
@@ -548,8 +537,10 @@ impl NativeEngine {
                 if !written && !engine.try_apply_prepared_cage(object, modifier, mesh, kind, merge_customdata)? {
                     return Ok(false);
                 }
+                let proof = engine.topology_proof(mesh);
                 engine.remove_object_modifier(object, modifier)?;
                 engine.note_modifier_apply(base, object);
+                engine.finish_topology_rewrite(topology_basis, mesh, proof);
                 Ok(true)
             })? {
                 return Ok(warning);
@@ -558,6 +549,8 @@ impl NativeEngine {
 
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
+            let topology_basis = (users <= 1 && key == 0 && !baked.has_groups)
+                .then(|| engine.topology_rewrite_basis()).flatten();
             let target = if users > 1 {
                 let copy = engine.copy_id(mesh)?;
                 // The generic ID copy preserves external ID references, including Key.
@@ -584,8 +577,10 @@ impl NativeEngine {
             engine.write_modifier_geometry(
                 target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
+            let proof = engine.topology_proof(target);
             engine.remove_object_modifier(object, modifier)?;
             engine.note_modifier_apply(base, object);
+            engine.finish_topology_rewrite(topology_basis, target, proof);
             Ok(warning)
         })
     }
@@ -752,12 +747,21 @@ mod tests {
             let mut authored = NativeEngine::from_bytes(&reset)?;
             let object = authored.find(Kind::Object, "Cube")?;
             let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            // A quad, a triangle, a fan around one crowded vertex and a pentagon.
+            let mut positions = vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]];
+            let mut face_offsets = vec![0, 4, 7];
+            let mut corner_verts = vec![0, 1, 2, 3, 0, 3, 4];
+            positions.extend((0..13).map(|i| [2. + i as f32, (i % 2) as f32, 0.]));
+            for i in 0..11 {
+                corner_verts.extend([5, 6 + i, 7 + i]);
+                face_offsets.push(corner_verts.len() as i32);
+            }
+            positions.extend([[0., 2., 0.], [1., 2., 0.], [1., 3., 0.], [0.5, 3.5, 0.], [0., 3., 0.]]);
+            corner_verts.extend(18..23);
+            face_offsets.push(corner_verts.len() as i32);
+            let sharp_face = (0..face_offsets.len() - 1).map(|face| face == 0).collect();
             authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
-                positions: vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]],
-                face_offsets: vec![0, 4, 7],
-                corner_verts: vec![0, 1, 2, 3, 0, 3, 4],
-                sharp_face: vec![true, false],
-                ..Default::default()
+                positions, face_offsets, corner_verts, sharp_face, ..Default::default()
             })?;
             let modifier = authored.add_object_modifier(object, kind, Some("Direct"))?;
             match kind {
@@ -873,6 +877,9 @@ mod tests {
 
         engine.apply_modifier(cube, modifier, false, true)?;
         engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
         assert_eq!(engine.eval_cache_stats(), (hits + 1, misses));
         let (_, full) = crate::dom::eval::lower_blend_rev(
             engine.document().clone_shared(),
@@ -902,6 +909,9 @@ mod tests {
 
         engine.apply_modifier(cube, modifier, false, true)?;
         engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
         assert_eq!(engine.eval_cache_stats(), (hits, misses + 1));
         let (_, full) = crate::dom::eval::lower_blend_rev(
             engine.document().clone_shared(),

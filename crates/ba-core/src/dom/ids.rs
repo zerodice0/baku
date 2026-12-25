@@ -1102,6 +1102,9 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, kind, name)?;
             let key = e.add_id(kind, &unique)?;
             set_defaults(e, kind, key, &unique)?;
+            if kind == Kind::Mesh {
+                e.note_mesh_topology(key.old, super::MeshTopologyProof::Typed);
+            }
             Ok(key)
         })?;
         let handle = self.handle(key)?;
@@ -1121,6 +1124,8 @@ impl NativeEngine {
         } else {
             (0, 0)
         };
+        let typed = object_type == 1 && self.doc.mesh_topology.as_ref()
+            .is_some_and(|edits| edits.meshes.contains_key(&data_old));
         let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
@@ -1137,6 +1142,9 @@ impl NativeEngine {
                     e.int(data_key, "id.us", next_us)?;
                 }
                 init_object_material_slots(e, object, data_old)?;
+            }
+            if typed {
+                e.note_topology_neutral();
             }
             Ok(object)
         })?;
@@ -1345,6 +1353,8 @@ impl NativeEngine {
         self.writable(collection)?;
         let object_old = object_target(self, object)?;
         let collection_key = collection.key;
+        let typed = self.doc.mesh_topology.as_ref()
+            .is_some_and(|edits| edits.new_objects.contains(&object_old));
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
             if !collection_object_links(e, collection_key, object_old)?.is_empty() {
                 return Err(fail("object is already linked to the collection"));
@@ -1368,6 +1378,9 @@ impl NativeEngine {
                 {
                     add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &objects, false)?;
                 }
+            }
+            if typed {
+                e.note_topology_neutral();
             }
             Ok(())
         })
