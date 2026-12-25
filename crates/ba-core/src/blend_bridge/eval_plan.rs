@@ -78,6 +78,7 @@ pub(super) struct DependencyPlan {
     /// Authored transforms that affect only their own entity in a scene with
     /// no disk-backed evaluation inputs. Empty when that proof is unavailable.
     pub isolated_transforms: HashSet<u64>,
+    pub isolated_materials: bool,
     /// Active scene block address.
     pub scene_old: u64,
     /// Active world datablock address (authored on Scene).
@@ -1152,9 +1153,17 @@ impl DependencyPlan {
             HashSet::new()
         };
 
+        // Material inputs can reach geometry through node socket ID references
+        // or a driver on a different ID. Leave those scenes on the full path.
+        let isolated_materials = can_incremental && adt_owners.is_empty()
+            && !super::rigid::has_world(source)
+            && !objects.iter().any(|o| o.modifiers.iter().any(|m| m.kind == "NODES"))
+            && !["AR", "KE", "ME"].into_iter().any(|code| blend.ids(code).any(value_has_adt));
+
         Self {
             can_incremental,
             isolated_transforms,
+            isolated_materials,
             scene_old,
             world_old,
             membership,

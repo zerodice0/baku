@@ -80,17 +80,23 @@ pub(super) fn lower_existing_sidecar_rev(
     ))
 }
 
-pub(super) fn lower_transform_edits(
+pub(super) fn lower_local_edits(
     sidecar: &BlendSidecar,
     path: &Path,
     cache: &blend_bridge::EvalCache,
     plan_rev: u64,
-    edits: &super::TransformEdits,
+    edits: &super::LocalEdits,
 ) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let Some((snapshot, warnings, polygons)) = cache.lower_transform_edits(
-        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
-    )? else {
+    let lowered = match edits.kind {
+        super::LocalEditKind::Transform => cache.lower_transform_edits(
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+        ),
+        super::LocalEditKind::Material => cache.lower_material_edits(
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+        ),
+    };
+    let Some((snapshot, warnings, polygons)) = lowered? else {
         return Ok(None);
     };
     Ok(Some((
@@ -1735,6 +1741,189 @@ impl NativeEngine {
 mod tests {
     use super::*;
     use crate::dom::ResetSpec;
+
+    fn material_edit_scene() -> Result<(NativeEngine, Handle, Handle, Handle, Handle)> {
+        use crate::dom::Kind;
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let mesh = engine.ptr(cube, "data")?.unwrap();
+        let material = engine.defer_evaluation(|engine| {
+            let material = engine.create(Kind::Material, "Surface")?;
+            engine.enable_nodes(material)?;
+            engine.clear_materials(mesh)?;
+            engine.append_material(mesh, material)?;
+            Ok(material)
+        })?;
+        let tree = engine.node_tree(material)?.unwrap();
+        Ok((engine, cube, mesh, material, tree))
+    }
+
+    fn material_snapshot(
+        engine: &NativeEngine,
+        name: &str,
+    ) -> Result<(Arc<Snapshot>, Id, ba_scene_graph::MaterialGraph)> {
+        let snapshot = engine.snapshot();
+        let id = engine.doc.evaluated().material_id(name).ok_or_else(|| ShimError::missing("material"))?;
+        let graph = snapshot.material(id).ok_or_else(|| ShimError::missing("material graph"))?;
+        Ok((snapshot, id, graph))
+    }
+
+    fn count_eval<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, blend_bridge::EvalCounts)> {
+        blend_bridge::EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        let result = run()?;
+        Ok((result, blend_bridge::EVAL_COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))))
+    }
+
+    #[test]
+    fn material_socket_edits_patch_only_the_shader() -> Result<()> {
+        let (mut engine, _, _, _, tree) = material_edit_scene()?;
+        let node = engine.find_node(tree, "Principled BSDF")?;
+        let roughness = engine.find_socket(node, "Roughness")?;
+        let (prior, id, _) = material_snapshot(&engine, "Surface")?;
+        let cube_id = engine.object_entity_id("Cube").unwrap();
+        let checkpoint = engine.checkpoint();
+        let (_, counts) = count_eval(|| {
+            engine.defer_edit_no_flush(|engine| engine.set_socket_float(roughness, 0.25))?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        let (patched, _, graph) = material_snapshot(&engine, "Surface")?;
+        assert_ne!(patched.material(id), prior.material(id));
+        assert!(graph.nodes.values().any(|node| {
+            node.params.get("roughness") == Some(&ba_scene_graph::shader::Value::F32(0.25))
+        }));
+        assert_eq!(patched.entity(cube_id), prior.entity(cube_id));
+        assert_eq!(patched.root_record().geometry, prior.root_record().geometry);
+        assert_eq!((counts.material_patches, counts.full_lowers, counts.mesh_lowers), (1, 0, 0));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), patched.root());
+        engine.restore(&checkpoint)?;
+        assert_eq!(engine.snapshot().root(), prior.root());
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.entity, cube_id);
+        Ok(())
+    }
+
+    #[test]
+    fn material_displacement_edits_keep_the_rendered_displacement_graph() -> Result<()> {
+        let (mut engine, _, _, material, tree) = material_edit_scene()?;
+        let height = engine.defer_evaluation(|engine| {
+            engine.set_json(material, "displacement_method", serde_json::json!("DISPLACEMENT"))?;
+            let node = engine.create_node(tree, "ShaderNodeDisplacement", "Relief")?;
+            let height = engine.create_input_socket(node, "NodeSocketFloat", "Height", "Height")?;
+            let scale = engine.create_input_socket(node, "NodeSocketFloat", "Scale", "Scale")?;
+            engine.set_socket_float(scale, 1.0)?;
+            engine.create_input_socket(node, "NodeSocketFloat", "Midlevel", "Midlevel")?;
+            let displacement = engine.create_output_socket(node, "NodeSocketVector", "Displacement", "Displacement")?;
+            let output = engine.find_node(tree, "Material Output")?;
+            let input = engine.find_socket(output, "Displacement")?;
+            engine.create_link(tree, node, displacement, output, input)?;
+            Ok(height)
+        })?;
+        let (_, _, before) = material_snapshot(&engine, "Surface")?;
+        let (_, counts) = count_eval(|| engine.defer_evaluation(|engine| engine.set_socket_float(height, 0.75)))?;
+        let (snapshot, _, after) = material_snapshot(&engine, "Surface")?;
+        assert_ne!(before, after);
+        assert!(after.links.iter().any(|link| link.dst == 0 && link.inlet == "displacement"));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), snapshot.root());
+        assert_eq!(counts.material_patches, 0);
+        assert!(counts.full_lowers > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn material_edits_keep_geometry_node_material_assignment() -> Result<()> {
+        let (mut engine, cube, mesh, material, tree) = material_edit_scene()?;
+        engine.defer_evaluation(|engine| {
+            engine.clear_materials(mesh)?;
+            let group = engine.create_node_group("Assign from geometry", "GeometryNodeTree")?;
+            let (id, ..) = engine.tree_interface_new_socket(group, "Geometry", "OUTPUT", "NodeSocketGeometry", "")?;
+            let model = engine.create_node(group, "GeometryNodeMeshCube", "Cube Geometry")?;
+            let set = engine.create_node(group, "GeometryNodeSetMaterial", "Assign")?;
+            let output = engine.create_node(group, "NodeGroupOutput", "Group Output")?;
+            let cube_output = engine.outputs(model)?[0];
+            let set_input = engine.inputs(set)?[0];
+            let set_output = engine.outputs(set)?[0];
+            let group_input = engine.create_input_socket(output, "NodeSocketGeometry", &id, "Geometry")?;
+            engine.set_bool(output, "is_active_output", true)?;
+            engine.create_link(group, model, cube_output, set, set_input)?;
+            engine.create_link(group, set, set_output, output, group_input)?;
+            let socket = engine.find_socket(set, "Material")?;
+            let value = engine.value(socket)?.ptr("default_value");
+            engine.edit(|edit| edit.ptr(Key::data(group.old(), value), "value", material.old()))?;
+            let modifier = engine.create_modifier(cube, "NODES", "Assign")?;
+            engine.set_ptr(modifier, "node_group", Some(group))
+        })?;
+        let (_, material_id, before) = material_snapshot(&engine, "Surface")?;
+        assert!(engine.evaluated_mesh_named("Cube")?.slots.contains(&material_id));
+        let node = engine.find_node(tree, "Principled BSDF")?;
+        let roughness = engine.find_socket(node, "Roughness")?;
+        let (_, counts) = count_eval(|| engine.defer_evaluation(|engine| engine.set_socket_float(roughness, 0.25)))?;
+        let (snapshot, _, after) = material_snapshot(&engine, "Surface")?;
+        assert_ne!(before, after);
+        assert!(engine.evaluated_mesh_named("Cube")?.slots.contains(&material_id));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), snapshot.root());
+        assert_eq!(counts.material_patches, 0);
+        assert!(counts.full_lowers > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn material_slot_count_edits_remap_face_bindings() -> Result<()> {
+        let (mut engine, _, mesh, _, _) = material_edit_scene()?;
+        let second = engine.create(crate::dom::Kind::Material, "Second")?;
+        engine.append_material(mesh, second)?;
+        engine.set_material_index(mesh, 0, 1)?;
+        let before = engine.evaluated_mesh_named("Cube")?;
+        assert_eq!(before.slots.len(), 2);
+        assert!(before.tri_material.contains(&1));
+        let (_, counts) = count_eval(|| engine.defer_evaluation(|engine| engine.remove_material_slot(mesh, 0)))?;
+        let after = engine.evaluated_mesh_named("Cube")?;
+        assert_eq!(after.slots, [before.slots[1]]);
+        assert!(after.tri_material.iter().all(|&i| i == 0));
+        assert_eq!(before.positions, after.positions);
+        assert_eq!(counts.material_patches, 0);
+        assert!(counts.full_lowers > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn material_edits_are_visible_to_object_drivers() -> Result<()> {
+        let (mut engine, cube, _, material, _) = material_edit_scene()?;
+        engine.idprop_set(material, "travel", serde_json::json!(1.0))?;
+        let driver = engine.driver_add(cube, "location", 0)?[0];
+        let channel = engine.ptr(driver, "driver")?.unwrap();
+        let variable = engine.driver_variable_add(channel, "travel")?;
+        engine.driver_set_variable_type_name(variable, "SINGLE_PROP")?;
+        engine.driver_set_target(variable, 0, Some(material), "[\"travel\"]")?;
+        engine.driver_set_expression(driver, "travel")?;
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 1.);
+        let (_, counts) = count_eval(|| engine.defer_evaluation(|engine| {
+            engine.idprop_set(material, "travel", serde_json::json!(3.0))
+        }))?;
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 3.);
+        assert_eq!(counts.material_patches, 0);
+        assert!(counts.full_lowers > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn keyframe_insert_at_same_pose_reuses_mesh_streams() -> Result<()> {
+        let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        let before = engine.snapshot();
+        let checkpoint = engine.checkpoint();
+        let (_, counts) = count_eval(|| {
+            engine.defer_edit_no_flush(|engine| {
+                engine.keyframe_insert(cube, "location", 0, Some(20.0))?;
+                Ok(())
+            })?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        let after = engine.snapshot();
+        assert_eq!(before.root_record().geometry, after.root_record().geometry);
+        assert_eq!(counts.mesh_lowers, 0);
+        assert_ne!(engine.exact_save(), checkpoint.exact_save());
+        Ok(())
+    }
 
     #[test]
     fn transform_export_samples_match_frame_evaluation_with_subsurf() -> Result<()> {
