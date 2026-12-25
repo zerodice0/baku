@@ -595,26 +595,25 @@ fn command_fn(cmd: String) -> HostFunction {
     })
 }
 
-/// The `ba` namespace: `ba.<group>.<cmd>` for every command of the sorted list under `prefix`.
-fn namespace(prefix: &str, commands: &[String]) -> HostValue {
-    let mut keys: Vec<&str> = commands
-        .iter()
-        .filter_map(|name| name.strip_prefix(prefix)?.split('.').next())
-        .collect();
-    keys.dedup();
-    HostValue::Object(
-        keys.into_iter()
-            .map(|key| {
-                let name = format!("{prefix}{key}");
-                let value = if commands.binary_search(&name).is_ok() {
-                    HostValue::Function(command_fn(name))
-                } else {
-                    namespace(&format!("{name}."), commands)
-                };
-                (key.into(), value)
-            })
-            .collect(),
-    )
+/// The sorted commands for each `ba` group form a contiguous slice.
+fn namespace(prefix_len: usize, mut commands: &[String]) -> HostValue {
+    let mut entries = Vec::new();
+    while let Some((first, rest)) = commands.split_first() {
+        let key = first[prefix_len..].split('.').next().unwrap();
+        let name_len = prefix_len + key.len();
+        let name = &first[..name_len];
+        let following = rest.partition_point(|command| {
+            command.as_bytes().get(name_len) == Some(&b'.') && command.starts_with(name)
+        });
+        let value = if first.len() == name_len {
+            HostValue::Function(command_fn(first.clone()))
+        } else {
+            namespace(name_len + 1, &commands[..following + 1])
+        };
+        entries.push((key.into(), value));
+        commands = &rest[following..];
+    }
+    HostValue::Object(entries)
 }
 
 /// A failed fs call as the Error the program catches.
@@ -945,7 +944,7 @@ fn execute(
     modules: &psychoscript_std::modules::Modules,
     data: Value,
     limits: Limits,
-    commands: &[String],
+    commands: Vec<String>,
     extensions: Option<(ba_ext::Registry, Option<PathBuf>)>,
     (cancel, budget): (Option<CancelCheck>, Arc<Budget>),
 ) -> Result<Option<Outcome>, CommandError> {
@@ -956,48 +955,34 @@ fn execute(
         Some((registry, unbound)) => super::extensions::object(registry, unbound),
         None => HostValue::Undefined,
     };
-    let bulk = super::bulk::object();
-    let mut ba = namespace("", commands);
-    // Also ba.bulk: programs look for everything under ba.
-    if let HostValue::Object(entries) = &mut ba {
-        entries.retain(|(key, _)| *key != "bulk" && *key != "describe" && *key != "search");
-        entries.push(("bulk".into(), bulk.clone()));
-        if !file_carried {
-            entries.push(("ext".into(), super::extensions::native_ext_object(ext_project)));
-        }
-        if !file_carried {
-            entries.push(("describe".into(), super::describe::describe()));
-            entries.push(("search".into(), super::describe::search()));
-        }
-    }
-    let rna = super::rna::functions();
-    let fs = fs_object();
-    let (shape_host, shape_factory) = if file_carried {
-        (HostValue::Undefined, HostValue::Undefined)
-    } else {
-        (super::shape::function(), super::shape::factory())
-    };
-    let (native_aliases, native_operator) = if file_carried {
-        (HostValue::Undefined, HostValue::Undefined)
-    } else {
-        (super::shape::native_aliases(commands), super::shape::native_operator())
-    };
     let runtime = super::modules::runtime(modules).map_err(invalid)?;
     let runtime_modules = modules.clone();
     let runtime = runtime
         .globals(move |run| {
+            let bulk = super::bulk::object();
+            let mut ba = namespace(0, &commands);
+            // Also ba.bulk: programs look for everything under ba.
+            if let HostValue::Object(entries) = &mut ba {
+                entries.retain(|(key, _)| *key != "bulk" && *key != "describe" && *key != "search");
+                entries.push(("bulk".into(), bulk.clone()));
+                if !file_carried {
+                    entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
+                    entries.push(("describe".into(), super::describe::describe()));
+                    entries.push(("search".into(), super::describe::search()));
+                }
+            }
             let mut globals = psychoscript::Extension::globals(&runtime_modules, run);
             globals.extend([
-                ("ba", ba.clone()),
-                ("bulk", bulk.clone()),
+                ("ba", ba),
+                ("bulk", bulk),
                 ("params", HostValue::from_json(&data)),
-                ("__rna", rna.clone()),
-                ("fs", fs.clone()),
+                ("__rna", super::rna::functions()),
+                ("fs", fs_object()),
                 ("__ext", ext.clone()),
-                ("__baku_shape_host", shape_host.clone()),
-                ("__baku_shape_factory", shape_factory.clone()),
-                ("__baku_native_aliases", native_aliases.clone()),
-                ("__baku_native_operator", native_operator.clone()),
+                ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
+                ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
+                ("__baku_native_aliases", if file_carried { HostValue::Undefined } else { super::shape::native_aliases(&commands) }),
+                ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
             ].map(|(name, value)| (name.to_owned(), value)));
             globals
         })
@@ -1724,7 +1709,7 @@ pub(super) fn run(
                         &module_system,
                         data,
                         limits,
-                        &commands,
+                        commands,
                         // A program the .blend carries has no ba.extensions.
                         (!origin.is_file_carried()).then_some((extensions, unbound_lockfile)),
                         (cancel, Arc::clone(&budget)),
