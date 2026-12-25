@@ -216,17 +216,22 @@ pub(in crate::native_script_ops) fn numeric_property_default(ty: &str, path: &st
     let mut ty = TYPES.get(ty)?;
     loop {
         if let Some(property) = ty["properties"].get(path) {
-            if property["type"] != "FLOAT" { return Some(0.); }
+            if !matches!(property["type"].as_str(), Some("FLOAT" | "INT" | "BOOLEAN")) { return Some(0.); }
             let value = property.get("default_array").and_then(|v| v.get(index)).or_else(|| property.get("default"))?;
-            return value.as_f64().map(|v| v as f32);
+            return value.as_f64().map(|v| v as f32).or_else(|| value.as_bool().map(|v| if v { 1. } else { 0. }));
         }
         ty = TYPES.get(ty["base"].as_str()?)?;
     }
 }
 
+static NODES: LazyLock<MetadataTable> =
+    LazyLock::new(|| MetadataTable::new(include_str!("apidata_nodes.json")));
+
+pub(in crate::native_script_ops) fn builtin_keying_set(index: usize) -> Option<&'static str> {
+    NODES.get("$keying_sets")?.get(index)?.get(0)?.as_str()
+}
+
 fn metadata(args: Vec<HostValue>) -> Host {
-    static NODES: LazyLock<MetadataTable> =
-        LazyLock::new(|| MetadataTable::new(include_str!("apidata_nodes.json")));
     let table = optional_text(&args, 0).unwrap_or_default();
     let key = optional_text(&args, 1).unwrap_or_default();
     let find_type = |name: &str| TYPES.get(name).or_else(|| CYCLES_TYPES.get(name));

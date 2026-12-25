@@ -37,6 +37,25 @@ fn family(idname: &str, key: &str) -> Option<Family> {
             "IndexSwitchItem",
             None,
         ),
+        ("GeometryNodeCombineList", "combine_list_items") => (
+            "items", "items_num", None, default_next, "CombineListItem", None,
+        ),
+        ("GeometryNodeClosureToList", "list_items") => (
+            "items", "items_num", Some("active_index"), default_next,
+            "GeometryNodeClosureToListItem", Some("socket_type"),
+        ),
+        ("GeometryNodeFieldToGrid", "grid_items") => (
+            "items", "items_num", Some("active_index"), default_next,
+            "GeometryNodeFieldToGridItem", Some("data_type"),
+        ),
+        ("GeometryNodeViewer", "viewer_items") => (
+            "items", "items_num", Some("active_index"), default_next,
+            "NodeGeometryViewerItem", Some("socket_type"),
+        ),
+        ("GeometryNodeRasterizePoints", "rasterize_items") => (
+            "items", "items_num", Some("active_index"), default_next,
+            "NodeGeometryRasterizePointsItem", Some("type"),
+        ),
         ("GeometryNodeBake", "bake_items") => (
             "items",
             "items_num",
@@ -239,7 +258,12 @@ fn capture_socket(code: i64) -> Option<(&'static str, &'static str)> {
 
 fn item_value(spec: &Family, ty: &str, tree: &str) -> Result<i64> {
     let code = match spec.code {
-        Some("data_type") => capture_type(ty).map(|(code, _)| code),
+        Some("data_type") if spec.row == "NodeGeometryAttributeCaptureItem" => capture_type(ty).map(|(code, _)| code),
+        Some("type") => match ty {
+            "FLOAT" | "SCALAR" => Some(0),
+            "VECTOR" => Some(1),
+            _ => None,
+        },
         Some(_) => item_code(ty).map(|(code, _)| i64::from(code)),
         None => Some(0),
     }
@@ -248,12 +272,15 @@ fn item_value(spec: &Family, ty: &str, tree: &str) -> Result<i64> {
         "NodeSimulationItem" | "NodeGeometryBakeItem" => simzone_items::supports(code),
         "NodeFunctionFormatStringItem" => matches!(code, 0 | 6 | 7),
         "NodeCompositorFileOutputItem" => matches!(code, 0..=2),
+        "GeometryNodeFieldToGridItem" => matches!(code, 0 | 1 | 4 | 6),
         "NodeCombineBundleItem"
         | "NodeSeparateBundleItem"
         | "NodeClosureInputItem"
         | "NodeClosureOutputItem"
         | "NodeEvaluateClosureInputItem"
         | "NodeEvaluateClosureOutputItem"
+        | "NodeGeometryViewerItem"
+        | "GeometryNodeClosureToListItem"
         | "NodeRepeatItem" => {
             let idname = item_code(ty).map(|(_, idname)| idname).unwrap_or_default();
             crate::dom::generated_rna::stock_socket_type(tree, idname)
@@ -281,7 +308,7 @@ fn item_name<'a>(
     code: i64,
 ) -> String {
     let names = siblings.map(|r| r.string("name")).collect::<Vec<_>>();
-    let label = if spec.code == Some("data_type") {
+    let label = if spec.row == "NodeGeometryAttributeCaptureItem" {
         capture_socket(code).and_then(|(_, socket)| {
             SOCKET_NAMES
                 .iter()
@@ -291,7 +318,7 @@ fn item_name<'a>(
         usize::try_from(code).ok()
     };
     let base = if name.is_empty() && spec.row != "NodeCompositorFileOutputItem" {
-        if spec.code.is_none() {
+        if matches!(spec.code, None | Some("type")) {
             "Item"
         } else {
             const LABELS: &[&str] = &[
@@ -345,6 +372,22 @@ fn item_name<'a>(
         }
         sanitized = safe;
         (sanitized.as_str(), '_')
+    } else if spec.row == "NodeFunctionFormatStringItem" {
+        let mut value = String::with_capacity(base.len() + 1);
+        if base.as_bytes().first().is_some_and(|&b| !b.is_ascii_alphabetic() && b != b'_') {
+            value.push('_');
+        }
+        for c in base.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                value.push(c);
+            } else if matches!(c, '-' | '.' | ' ' | '\t') {
+                value.push('_');
+            }
+        }
+        sanitized = value;
+        (sanitized.as_str(), '_')
+    } else if matches!(spec.row, "NodeCombineBundleItem" | "NodeSeparateBundleItem") {
+        (base, '_')
     } else {
         (base, '.')
     };
@@ -380,7 +423,7 @@ fn family_data<'a>(node: Record<'a>, key: &str) -> Result<(Family, Record<'a>)> 
 
 fn row_json(row: Record<'_>, spec: &Family) -> Value {
     let mut item = json!({"identifier":row.int("identifier")});
-    if spec.row != "IndexSwitchItem" {
+    if row.field("name").is_some() {
         item["name"] = json!(row.string("name"));
     }
     if spec.row == "NodeCompositorFileOutputItem" {
@@ -414,10 +457,14 @@ fn row_json(row: Record<'_>, spec: &Family) -> Value {
         );
     }
     match spec.code {
-        Some("data_type") => {
+        Some("data_type") if spec.row == "NodeGeometryAttributeCaptureItem" => {
             item["data_type"] = json!(capture_socket(row.int("data_type")).map_or("", |(ty, _)| ty))
         }
+        Some("type") => item["type"] = json!(if row.int("type") == 1 { "VECTOR" } else { "SCALAR" }),
         Some(code) => {
+            if spec.row == "NodeGeometryViewerItem" {
+                item["auto_remove"] = json!(row.int("flag") & 1 != 0);
+            }
             item["socket_type"] = json!(
                 SOCKET_NAMES
                     .get(row.int(code) as usize)
@@ -463,16 +510,20 @@ fn mirrored_items(
     rows(storage, spec)
         .map(|r| {
             let id = r.int("identifier");
-            let ty = if spec.code == Some("data_type") {
+            let ty = if spec.row == "NodeGeometryAttributeCaptureItem" {
                 capture_socket(r.int("data_type")).map(|(_, s)| s)
             } else {
                 SOCKET_NAMES
-                    .get(r.int("socket_type") as usize)
+                    .get(r.int(spec.code.unwrap_or("socket_type")) as usize)
                     .and_then(|name| item_code(name))
                     .map(|(_, s)| s)
             }
             .ok_or_else(|| ShimError::unsupported("unsupported dynamic socket item type"))?;
-            let id = if prefix == "Value" || prefix == "Attribute" {
+            let id = if spec.row == "NodeGeometryViewerItem" && id == 0 && ty == "NodeSocketGeometry" {
+                "Geometry".to_owned()
+            } else if spec.row == "NodeGeometryViewerItem" && id == 1 && ty != "NodeSocketGeometry" {
+                "Value".to_owned()
+            } else if prefix == "Value" || prefix == "Attribute" {
                 if id == 0 {
                     prefix.to_owned()
                 } else {
@@ -504,6 +555,36 @@ pub(in crate::dom) fn expand_layout(
     let v = e.value(node)?;
     let name = v.string("idname");
     match name {
+        "GeometryNodeClosureToList" | "GeometryNodeFieldToGrid" | "GeometryNodeViewer" | "GeometryNodeRasterizePoints" => {
+            let (key, input, output) = match name {
+                "GeometryNodeClosureToList" => ("list_items", None, Some("List")),
+                "GeometryNodeFieldToGrid" => ("grid_items", Some("Field"), Some("Grid")),
+                "GeometryNodeViewer" => ("viewer_items", Some("Item"), None),
+                _ => ("rasterize_items", Some("Item"), Some("Item")),
+            };
+            let (spec, storage) = family_data(v,key)?;
+            for (sockets,is_input,prefix) in [(inputs,true,input),(outputs,false,output)] {
+                if let Some(prefix) = prefix {
+                    sockets.retain(|s| !(s.identifier.strip_prefix(prefix).is_some_and(|s| s.starts_with('_'))
+                        || name == "GeometryNodeViewer" && matches!(s.identifier.as_str(),"Geometry"|"Value")));
+                    insert_before(sockets,"__extend__",mirrored_items(storage,&spec,prefix,is_input)?);
+                }
+            }
+        }
+        "GeometryNodeCombineList" => {
+            let (spec, storage) = family_data(v,"combine_list_items")?;
+            let socket = SOCKET_NAMES.get(storage.int("data_type") as usize)
+                .and_then(|ty| item_code(ty)).map(|(_,s)| s)
+                .ok_or_else(|| ShimError::value("unsupported Combine List socket type"))?;
+            inputs.retain(|s| !s.identifier.starts_with("Item_"));
+            let items = rows(storage,&spec).enumerate()
+                .map(|(i,r)| simple_socket(socket,&format!("Item_{}",r.int("identifier")),&i.to_string(),true))
+                .collect::<Result<Vec<_>>>()?;
+            insert_before(inputs,"__extend__",items);
+            if let Some(out) = outputs.iter_mut().find(|s| s.identifier == "List" && s.idname != socket) {
+                *out = simple_socket(socket,"List","List",false)?;
+            }
+        }
         "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" => {
             let menu = name == "GeometryNodeMenuSwitch";
             let (spec, storage) = family_data(
@@ -801,27 +882,41 @@ impl NativeEngine {
         let count = storage.int(spec.count);
         let active = spec.active.map_or(-1, |field| storage.int(field));
         let to = if (0..count).contains(&active) { active + 1 } else { count };
-        let mut ty = ty.to_owned();
-        let mut name = name.to_owned();
+        let mut ty = ty;
+        let mut name = std::borrow::Cow::Borrowed(name);
         if init_from_active {
-            if let Some(row) = usize::try_from(active).ok().and_then(|i| rows(storage,&spec).nth(i)) {
-                name = row.string("name").to_owned();
-                if let Some(code) = spec.code {
-                    let raw = row.int(code);
-                    ty = if code == "data_type" {
-                        capture_socket(raw).map(|(ty,_)| ty)
-                    } else {
-                        usize::try_from(raw).ok().and_then(|i| SOCKET_NAMES.get(i).copied())
-                    }.unwrap_or("FLOAT").to_owned();
+            let row = usize::try_from(active).ok().and_then(|i| rows(storage,&spec).nth(i));
+            name = std::borrow::Cow::Borrowed(row.map_or("", |row| row.string("name")));
+            if spec.row == "NodeFunctionFormatStringItem" {
+                let first = name.as_bytes().first().copied().unwrap_or(b'a').to_ascii_lowercase();
+                let first = if first.is_ascii_lowercase() { first - b'a' } else { 0 };
+                let mut used = [false; 26];
+                for item in rows(storage,&spec) {
+                    if let [letter] = item.string("name").as_bytes()
+                        && letter.is_ascii_lowercase()
+                    {
+                        used[(letter - b'a') as usize] = true;
+                    }
                 }
+                if let Some(letter) = (0..26).map(|i| (first+i)%26).find(|&i| !used[i as usize]) {
+                    name = std::borrow::Cow::Owned(char::from(b'a'+letter).to_string());
+                }
+            }
+            if let (Some(row),Some(code)) = (row,spec.code) {
+                let raw = row.int(code);
+                ty = if spec.row == "NodeGeometryAttributeCaptureItem" {
+                    capture_socket(raw).map(|(ty,_)| ty)
+                } else {
+                    usize::try_from(raw).ok().and_then(|i| SOCKET_NAMES.get(i).copied())
+                }.unwrap_or("FLOAT");
+            } else if spec.code.is_some() && item_value(&spec,"GEOMETRY",self.value(node_tree(self,node)?)?.string("idname")).is_ok() {
+                ty = "GEOMETRY";
             } else {
-                name.clear();
-                ty = if item_value(&spec,"GEOMETRY",self.value(node_tree(self,node)?)?.string("idname")).is_ok()
-                    && spec.code.is_some()
-                { "GEOMETRY" } else { "FLOAT" }.to_owned();
+                ty = "FLOAT";
             }
         }
-        let item = self.geometry_node_new_item(node,key,&ty,&name)?;
+        let name = name.into_owned();
+        let item = self.geometry_node_new_item(node,key,ty,&name)?;
         if to != count {
             let id = item.get("identifier").and_then(Value::as_i64).ok_or_else(|| ShimError::missing("socket item identifier"))?;
             self.geometry_item_edit(node,key,"move",id,to,"")?;
@@ -905,7 +1000,8 @@ impl NativeEngine {
             return Err(ShimError::range("socket item identifier space exhausted"));
         }
         let code = item_value(&spec, ty, self.value(tree)?.string("idname"))?;
-        let next_name = item_name(&spec, rows(storage, &spec), name, code);
+        let has_name = !matches!(spec.row, "IndexSwitchItem" | "CombineListItem");
+        let next_name = has_name.then(|| item_name(&spec, rows(storage, &spec), name, code));
         let index_key = if spec.row == "IndexSwitchItem" {
             let index = v
                 .list("inputs")
@@ -928,9 +1024,9 @@ impl NativeEngine {
                     next as u64,
                     endian,
                 );
-                if spec.row != "IndexSwitchItem" {
+                if let Some(next_name) = &next_name {
                     let (offset, len, _) = field_layout(edit, spec.row, "name")?;
-                    let raw = edit.c_string(node.owner(), &next_name)?.old;
+                    let raw = edit.c_string(node.owner(), next_name)?.old;
                     crate::dom::generated_rna::store(
                         &mut edit.bytes_mut(block)?[at + offset..at + offset + len],
                         raw,

@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const OPS: &[Op] = &[
     Op { id: "object.curves_random_add", keys: &["align", "location", "rotation", "scale"], poll: object_mode, run: |e, a, _, _| curves_random(e, a) },
+    Op { id: "object.curves_empty_hair_add", keys: &["align", "location", "rotation", "scale"], poll: |e, t, mode| {
+        mode == "OBJECT" && t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v| v.int("type") == 1))
+    }, run: empty_hair },
     Op { id: "object.pointcloud_random_add", keys: &["align", "location", "rotation", "scale"], poll: object_mode, run: |e, a, _, _| pointcloud_random(e, a) },
     Op { id: "object.skin_loose_mark_clear", keys: &["action"], poll: skin_edit, run: |e, a, t, _| {
         let action = choice(a, "action", "MARK", &["MARK", "CLEAR"])?;
@@ -45,6 +48,26 @@ pub(super) const OPS: &[Op] = &[
         Ok("FINISHED")
     } },
     Op { id: "object.skin_root_mark", keys: &[], poll: skin_edit, run: |e, _, t, _| skin_roots(e, require_active(e, t)?) },
+    Op { id: "object.multires_higher_levels_delete", keys: &["modifier"], poll: mesh_object, run: |e, a, t, _| {
+        let object = require_active(e, t)?;
+        let Some(modifier) = multires_modifier(e, object, a)? else { return Ok("CANCELLED"); };
+        e.multires_delete_higher_levels(object, modifier)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "object.multires_base_apply", keys: &["modifier", "apply_heuristic"], poll: mesh_object, run: |e, a, t, _| {
+        let object = require_active(e, t)?;
+        let Some(modifier) = multires_modifier(e, object, a)? else { return Ok("CANCELLED"); };
+        let heuristic = flag(a, "apply_heuristic", false)?;
+        if e.value(modifier)?.int("totlvl") == 0 { return Ok("FINISHED"); }
+        Err(ShimError::unsupported(format!("apply_heuristic={heuristic}: applying a displaced base requires Blender's Multires reshape and limit-surface reprojection")))
+    } },
+    Op { id: "object.skin_armature_create", keys: &["modifier"], poll: mesh_object, run: |e, a, t, _| {
+        let object = require_active(e, t)?;
+        let name = super::object_author::text(a, "modifier", "")?;
+        let modifier = if name.is_empty() { e.active_modifier(object)? } else { Some(e.find_modifier(object, name)?) };
+        let collection = super::object_author::current_collection(e)?;
+        Ok(if e.skin_armature_create(object, modifier, collection)? { "FINISHED" } else { "CANCELLED" })
+    } },
     Op { id: "object.lattice_add_to_selected", keys: &["fit_to_selected", "radius", "margin", "add_modifiers", "resolution_u", "resolution_v", "resolution_w", "enter_editmode", "align", "location", "rotation", "scale"], poll: object_mode, run: |e, a, t, _| lattice(e, a, t) },
     Op { id: "object.shade_smooth_by_angle", keys: &["angle", "keep_sharp_edges"], poll: object_mode, run: |e, a, t, _| shade(e, a, t, false) },
     Op { id: "object.shade_auto_smooth", keys: &["use_auto_smooth", "angle"], poll: object_mode, run: |e, a, t, _| shade(e, a, t, true) },
@@ -73,6 +96,55 @@ pub(super) const OPS: &[Op] = &[
 ];
 
 fn object_mode(e: &NativeEngine, _: &Targets, mode: &str) -> bool { mode == "OBJECT" && e.active_scene().is_ok() }
+
+fn empty_hair(e: &mut NativeEngine, args: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let _ = choice(args,"align","WORLD",&["WORLD","VIEW","CURSOR"])?;
+    for field in ["location","rotation","scale"] { let _ = super::vector3(args,field)?; }
+    let surface = require_active(e,t)?;
+    let record = e.value(surface)?;
+    if record.ptr("id.lib") != 0 { return Err(ShimError::unsupported("Capture Rest Geometry cannot be added to a linked surface")); }
+    let capture_name = "Capture Rest Geometry";
+    let dynamics_name = "Hair Dynamics";
+    let existing = record.list("modifiers").any(|modifier| {
+        modifier.ty() == "NodesModifierData" && modifier.follow("node_group").is_some_and(|tree| tree.id_name() == capture_name)
+    });
+    let group = |name, library: &str| -> Rna<_> {
+        e.items(Kind::ShaderNodeTree).into_iter().find(|&group| e.value(group).is_ok_and(|value| {
+            value.id_name() == name && value.string("idname") == "GeometryNodeTree"
+                && value.follow("id.lib").is_some_and(|lib| {
+                    let path = lib.string(if lib.field("filepath").is_some() { "filepath" } else { "name" });
+                    std::path::Path::new(path).file_name().is_some_and(|file| file == library)
+                })
+        })).ok_or_else(|| ShimError::unsupported(format!("the Blender Essentials {name:?} geometry node group must already be linked from {library}")))
+    };
+    let capture = if existing { None } else { Some(group(capture_name,"geometry_nodes_essentials.blend")?) };
+    let dynamics = group(dynamics_name,"geometry_nodes_dynamics_assets.blend")?;
+    let uv = record.follow("data").map(|mesh| mesh.string("active_uv_map_attribute").to_owned()).unwrap_or_default();
+    let world = matrix(e,surface,"matrix_world")?;
+    let data = e.create(Kind::Curves,"Curves")?;
+    e.curves_attribute_set_floats(data,"position","POINT",3,&[])?;
+    let curves = place(e,"Curves",Some(data),&super::Placement::of(&Map::new())?)?;
+    e.set_vec(curves,"matrix_world",&world.to_cols_array())?;
+    e.curves_set_surface(data,surface,&uv)?;
+    e.set_object_parent(curves,surface,true)?;
+    if let Some(group) = capture {
+        let modifier = e.add_object_modifier(surface,"NODES",Some(capture_name))?;
+        e.set_ptr(modifier,"node_group",Some(group))?;
+        e.set_nodes_asset_visibility(modifier,true)?;
+    }
+    let modifier = e.add_object_modifier(curves,"NODES",Some(dynamics_name))?;
+    e.set_ptr(modifier,"node_group",Some(dynamics))?;
+    e.set_nodes_asset_visibility(modifier,true)?;
+    e.set_modifier_pin_last(modifier,true)?;
+    e.set_bool(surface,"add_rest_position_attribute",true)?;
+    Ok("FINISHED")
+}
+
+fn multires_modifier(e: &NativeEngine, object: Handle, args: &Map<String, Value>) -> Rna<Option<Handle>> {
+    let name = super::object_author::text(args, "modifier", "")?;
+    let modifier = if name.is_empty() { e.active_modifier(object)? } else { e.modifier_named(object, name)? };
+    Ok(modifier.filter(|&md| e.modifier_kind(md).is_ok_and(|kind| kind == "MULTIRES")))
+}
 
 const SKIN_RADIUS: &str = "skin_modifier_radius";
 const SKIN_ROOT: &str = "skin_modifier_root";

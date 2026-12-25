@@ -31,7 +31,46 @@ pub(super) const OPS: &[Op] = &[
         link_data(e, t, kind)
     } },
     Op { id: "object.track_set", keys: &["type"], poll: active, run: |e, a, t, _| track(e, a, t) },
+    Op { id: "object.make_single_user", keys: &["type", "object", "obdata", "material", "animation", "obdata_animation"], poll: scene, run: make_single_user },
+    Op { id: "object.make_local", keys: &["type"], poll: scene, run: |e, a, t, _| {
+        let kind = choice(a,"type","SELECT_OBJECT",&["SELECT_OBJECT","SELECT_OBDATA","SELECT_OBDATA_MATERIAL","ALL"])?;
+        let collection = current_collection(e)?;
+        e.make_object_local(&t.selected(e)?,collection,kind)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "object.reset_override_library", keys: &[], poll: override_poll, run: |e, _, t, _| {
+        for object in t.selected(e)? { e.reset_object_library_override(object,false)?; }
+        Ok("FINISHED")
+    } },
+    Op { id: "object.clear_override_library", keys: &[], poll: override_poll, run: |e, _, t, _| {
+        for object in t.selected(e)?.into_iter().rev() { e.clear_object_library_override(object)?; }
+        Ok("FINISHED")
+    } },
 ];
+
+fn override_poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    mode == "OBJECT" && t.active(e).is_some_and(|ob| {
+        e.value(ob).is_ok_and(|v| v.ptr("id.lib") == 0 && v.ptr("id.override_library") != 0)
+            && t.selected(e).is_ok_and(|selected| selected.contains(&ob))
+    })
+}
+
+fn make_single_user(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    use ba_core::dom::SingleUserOptions;
+
+    let all = choice(a, "type", "SELECTED_OBJECTS", &["SELECTED_OBJECTS", "ALL"])? == "ALL";
+    let options = SingleUserOptions {
+        objects: flag(a, "object", false)?,
+        data: flag(a, "obdata", false)?,
+        materials: flag(a, "material", false)?,
+        animation: flag(a, "animation", false)?,
+        data_animation: flag(a, "obdata_animation", false)?,
+    };
+    let scene = e.active_scene()?;
+    let selected = if all { None } else { Some(t.selected(e)?) };
+    e.make_single_user(scene, selected.as_deref(), options)?;
+    Ok("FINISHED")
+}
 
 pub(super) fn flag(a: &Map<String, Value>, name: &str, default: bool) -> Rna<bool> {
     a.get(name).map_or(Ok(default), |v| v.as_bool().ok_or_else(|| ShimError::value(format!("'{name}' expects a boolean"))))

@@ -267,6 +267,28 @@ impl NativeEngine {
         })
     }
 
+    pub fn node_editor_interface_panel_without_toggle(&self, tree: Handle) -> Result<Option<Handle>> {
+        let Some(active) = self.node_editor_interface_active(tree)? else { return Ok(None); };
+        let view = self.value(active)?;
+        if view.ty() != "bNodeTreeInterfacePanel" { return Ok(None); }
+        let existing = children(view).into_iter().filter_map(|old| view.get(old)).any(|item| {
+            item.ty() == "bNodeTreeInterfaceSocket" && item.int("flag") & (1 << 8) != 0
+        });
+        Ok((!existing).then_some(active))
+    }
+
+    pub fn node_editor_interface_add_panel_toggle(&mut self, tree: Handle) -> Result<bool> {
+        let Some(panel) = self.node_editor_interface_panel_without_toggle(tree)? else { return Ok(false); };
+        let name = self.value(panel)?.string("name").to_owned();
+        self.transaction(|e| {
+            let socket = e.geometry_interface_new(tree,Some(panel),&name,"",Some(("NodeSocketBool",false)),false)?;
+            e.edit(|edit| edit.int(socket.key,"flag",INPUT | (1 << 8)))?;
+            e.geometry_interface_move(tree,socket,Some(panel),0)?;
+            e.node_editor_set_active_interface(tree,panel)?;
+            Ok(true)
+        })
+    }
+
     pub fn node_editor_interface_duplicate(&mut self, tree: Handle) -> Result<()> {
         let item = self.node_editor_interface_active(tree)?
             .ok_or_else(|| ShimError::missing("node interface has no active item"))?;

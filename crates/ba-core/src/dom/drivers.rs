@@ -1489,6 +1489,18 @@ impl NativeEngine {
         self.edit(move |e| e.int(channel_key, "type", code))
     }
 
+    pub fn driver_set_valid(&mut self, curve: Handle, valid: bool) -> Result<()> {
+        let channel = self.driver_channel_key(curve)?;
+        let flags = channel.value(self.document())?.int("flag");
+        let next = (flags & !1) | i64::from(!valid);
+        if flags != next {
+            self.writable(curve)?;
+            self.edit(|e| e.int(channel, "flag", next))?;
+        }
+        if valid { self.doc.driver_state.clear_fault(channel.owner, channel.old); }
+        Ok(())
+    }
+
     pub fn driver_is_valid(&self, curve: Handle) -> Result<bool> {
         let channel = self.driver_channel_key(curve)?.value(self.document())?;
         if channel.int("flag") & ((1 << 5) | 1) != 0 || self.doc.driver_state.is_faulted(channel.old()) {

@@ -502,17 +502,17 @@ mod live {
         scene.meshes.insert(
             id(1),
             Mesh {
-                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-                indices: vec![[0, 1, 2], [0, 3, 1]],
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].into(),
+                indices: vec![[0, 1, 2], [0, 3, 1]].into(),
                 corner_normals: true,
                 normals: [[0., 0., 1.], [0., 1., 0.]]
                     .into_iter()
                     .flat_map(|n| [n; 3])
                     .collect(),
-                uv: vec![[0., 0.]; 6],
+                uv: vec![[0., 0.]; 6].into(),
                 slots: vec![id(1)],
-                tri_material: vec![0; 2],
-                tri_flags: vec![15, 6],
+                tri_material: vec![0; 2].into(),
+                tri_flags: vec![15, 6].into(),
                 ..Default::default()
             },
         );

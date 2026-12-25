@@ -713,6 +713,84 @@ fn median(mut xs: Vec<f64>) -> f64 {
 }
 
 #[test]
+fn fbx_nla_takes_match_stock_and_preserve_the_scene() {
+    let Some(stock) = stock_blender() else { return };
+    shared_engine(|engine| {
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut state = SessionState::new("test-fbx-takes");
+        let mut cfg = BaConfig::default();
+        let dir = std::env::var_os("BA_FBX_TEST_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("ba-fbx-{}", std::process::id())))
+            .join("takes");
+        std::fs::create_dir_all(&dir).unwrap();
+        engine.file_reset(64, 48, 4, 24).unwrap();
+        let scene_probe = r#"
+const ob = D.objects.get("Animated");
+const ad = ob.animation_data;
+return [ad.action.name, C.scene.frame_current,
+  Array.from(ad.nla_tracks[0].strips, strip => strip.mute), Array.from(ob.location)];
+"#;
+        {
+            let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+            script_json(&mut ctx, r#"
+const me = D.meshes.new("Triangle");
+me.from_pydata([[0,0,0],[0,1,0],[1,0,0]], [], [[0,1,2]]);
+const ob = D.objects.new("Animated", me);
+C.scene.collection.objects.link(ob);
+function action(name, end, distance) {
+  ob.animation_data_create();
+  ob.animation_data.action = D.actions.new(name);
+  ob.location = [0,0,0]; ob.keyframe_insert("location", {frame: 1});
+  ob.location = [distance,0,0]; ob.keyframe_insert("location", {frame: end});
+  return ob.animation_data.action;
+}
+const move = action("Move", 4, 6);
+const idle = action("Idle", 3, 1);
+const ad = ob.animation_data;
+const track = ad.nla_tracks.new();
+track.strips.new("MoveStrip", 11, move).name = "MoveStrip";
+const muted = track.strips.new("Muted", 18, idle);
+muted.mute = true;
+C.scene.frame_set(2);
+return 1;
+"#);
+        }
+        let input = dir.join("takes.blend");
+        save_blend(engine, &input);
+        let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+        let before = script_json(&mut ctx, scene_probe);
+        for all_actions in [false, true] {
+            let native = dir.join(format!("{all_actions}.native.fbx"));
+            let oracle = dir.join(format!("{all_actions}.stock.fbx"));
+            stock_export_fbx(&stock, &input, &oracle, &json!({"bake_anim_use_all_actions": all_actions}));
+            asset_export(&mut ctx, &json!({
+                "path": native, "format": "FBX", "bake_anim_use_all_actions": all_actions,
+            })).unwrap();
+            let native = load_ufbx(&native);
+            let oracle = load_ufbx(&oracle);
+            assert_eq!(native.anim_stacks.len(), if all_actions { 3 } else { 1 });
+            assert_eq!(native.anim_stacks.len(), oracle.anim_stacks.len());
+            for reference in oracle.anim_stacks.iter() {
+                let stack = native.anim_stacks.iter().find(|stack| stack.element.name.as_ref() == reference.element.name.as_ref())
+                    .unwrap_or_else(|| panic!("missing take {}", reference.element.name));
+                assert!(approx(stack.time_begin, reference.time_begin, 1e-8));
+                assert!(approx(stack.time_end, reference.time_end, 1e-8));
+                let t = (reference.time_end + reference.time_begin) * 0.5;
+                let sample = |file: &ufbx::Scene, anim: &ufbx::Anim| {
+                    let evaluated = ufbx::evaluate_scene(file, anim, t, Default::default()).unwrap();
+                    evaluated.nodes.iter().find(|node| node.element.name.as_ref() == "Animated")
+                        .unwrap().local_transform.translation.x
+                };
+                assert!(approx(sample(&native, &stack.anim), sample(&oracle, &reference.anim), 1e-3),
+                    "unexpected sample for {}", stack.element.name);
+            }
+        }
+        assert_eq!(script_json(&mut ctx, scene_probe), before);
+    });
+}
+
+#[test]
 fn fbx_scenes_roundtrip_and_parity() {
     shared_engine(|engine| {
         let specs = SpecRegistry::load_all();
@@ -790,6 +868,7 @@ fn fbx_scenes_roundtrip_and_parity() {
                 "path": native_path,
                 "format": "FBX",
                 "apply_modifiers": apply,
+                "add_leaf_bones": true,
             });
             let python_opts = json!({
                 "use_mesh_modifiers": apply,
@@ -1219,10 +1298,10 @@ fn blender_fbx_corpus_adoption() {
             let python_out = tmp_dir.join(format!("{stem}.python.fbx"));
             let source_blend = tmp_dir.join(format!("{stem}.source.blend"));
 
-            // Export with Native Rust exporter (default options)
+            // Export with the stock Blender operator's default leaf-bone setting.
             let native_res = {
                 let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-                asset_export(&mut ctx, &json!({ "path": native_out }))
+                asset_export(&mut ctx, &json!({ "path": native_out, "add_leaf_bones": true }))
             };
             if let Err(e) = native_res {
                 failed.push((stem, format!("native export failed: {e:?}")));
@@ -1579,6 +1658,112 @@ return ob.location[0];
             let _ = std::fs::remove_dir_all(&dir);
         }
     });
+}
+
+#[test]
+fn fbx_units_preserve_mesh_space_and_world_space_between_exporters() {
+    use ba_core::dom::Kind;
+    use glam::{DMat4, DVec3};
+
+    let Some(stock) = stock_blender() else { return; };
+    let dir = tempfile::tempdir_in(
+        std::env::var_os("BA_FBX_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from),
+    ).unwrap();
+    let native = dir.path().join("native.fbx");
+    let python = dir.path().join("python.fbx");
+    let source = dir.path().join("units.blend");
+    let specs = SpecRegistry::load_all();
+    let names = HandlerRegistry::new().names();
+    let mut state = SessionState::new("test-fbx-units");
+    let mut cfg = BaConfig::default();
+    let mut engine = NativeEngine::new().unwrap();
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    let mut ctx = make_ctx(&mut engine, &mut state, &mut cfg, &specs, &names);
+    script_json(&mut ctx, r#"
+const pivot = D.objects.new("Pivot", null);
+C.scene.collection.objects.link(pivot);
+pivot.location = [2, -3, 5];
+pivot.rotation_euler = [0.2, -0.1, 0.35];
+pivot.scale = [1.25, 2.5, 0.75];
+for (const name of ["RootMesh", "ChildMesh"]) {
+  const mesh = D.meshes.new(name);
+  mesh.from_pydata([[-2, 1, 0], [4, 2, 1], [0, -1, 3]], [], [[0, 1, 2]]);
+  const object = D.objects.new(name, mesh);
+  C.scene.collection.objects.link(object);
+  if (name === "ChildMesh") object.parent = pivot;
+  object.location = [-4, 0.5, 2];
+  object.rotation_euler = [-0.3, 0.25, 0.1];
+  object.scale = [1.5, 0.8, 2];
+}
+return true;
+"#);
+    save_blend(ctx.engine, &source);
+    asset_export(&mut ctx, &json!({"path": native})).unwrap();
+    stock_export_fbx(&stock, &source, &python, &json!({}));
+
+    #[derive(serde::Deserialize)]
+    struct Coordinates {
+        scale: [f64; 3],
+        local: Vec<[f64; 3]>,
+        world: Vec<[f64; 3]>,
+    }
+    let native_dump = |engine: &NativeEngine| -> BTreeMap<String, Coordinates> {
+        ["Pivot", "RootMesh", "ChildMesh"].into_iter().map(|name| {
+            let object = engine.find(Kind::Object, name).unwrap();
+            let scale = serde_json::from_value(engine.get_json(object, "scale").unwrap()).unwrap();
+            let local = if name == "Pivot" { Vec::new() } else {
+                engine.mesh_geometry(object).unwrap().positions.into_iter()
+                    .map(|v| v.map(f64::from)).collect()
+            };
+            let matrix: [f64; 16] = serde_json::from_value(
+                engine.get_json(object, "matrix_world").unwrap(),
+            ).unwrap();
+            let matrix = DMat4::from_cols_array(&matrix);
+            let world = local.iter().map(|&p| matrix.transform_point3(DVec3::from_array(p)).to_array()).collect();
+            (name.into(), Coordinates { scale, local, world })
+        }).collect()
+    };
+    let checker = |label: &str, result: &BTreeMap<String, Coordinates>, expected: &BTreeMap<String, Coordinates>| {
+        for (name, want) in expected {
+            let got = &result[name];
+            assert_vec3(&format!("{label} {name} scale"), got.scale, want.scale, 1e-5);
+            for (space, got, want) in [("local", &got.local, &want.local), ("world", &got.world, &want.world)] {
+                assert_eq!(got.len(), want.len(), "{label} {name} {space}");
+                for (i, (&got, &want)) in got.iter().zip(want).enumerate() {
+                    assert_vec3(&format!("{label} {name} {space} vertex {i}"), got, want, 1e-5);
+                }
+            }
+        }
+    };
+
+    let expected = native_dump(ctx.engine);
+    let paths = serde_json::to_string(&[&native, &python]).unwrap();
+    let paths = serde_json::to_string(&paths).unwrap();
+    let py = format!(r#"
+import bpy, json
+def collect(path):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    assert bpy.ops.import_scene.fbx(filepath=path) == {{'FINISHED'}}
+    output = {{}}
+    for name in ('Pivot', 'RootMesh', 'ChildMesh'):
+        obj = bpy.data.objects[name]
+        coords = [v.co for v in obj.data.vertices] if obj.type == 'MESH' else []
+        output[name] = dict(scale=list(obj.scale), local=[list(co) for co in coords],
+                            world=[list(obj.matrix_world @ co) for co in coords])
+    return output
+print('COORDINATES=' + json.dumps([collect(path) for path in json.loads({paths})]))
+"#);
+    let out = stock_python(&stock, None, &py);
+    let [stock_native, stock_stock] = serde_json::from_str(
+        out.lines().find_map(|line| line.strip_prefix("COORDINATES=")).unwrap(),
+    ).unwrap();
+    checker("Baku→Blender", &stock_native, &expected);
+    checker("Blender→Blender", &stock_stock, &expected);
+    for (path, label) in [(&native, "Baku→Baku"), (&python, "Blender→Baku")] {
+        ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+        asset_import(&mut ctx, &json!({"path": path})).unwrap();
+        checker(label, &native_dump(ctx.engine), &expected);
+    }
 }
 
 /// The public operator endpoints, called as stock calls them: \`bpy.ops.export_scene.fbx\` writes

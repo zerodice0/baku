@@ -450,9 +450,18 @@ fn is_auto_handle(ty: u8) -> bool {
 /// derivatives across interior auto-handle keyframes (with flat auto endpoints).
 fn cont_accel_slope(keys: &[KeyData], index: usize) -> Option<f32> {
     let n = keys.len();
-    if n < 3 || index == 0 || index + 1 >= n {
-        return None;
-    }
+    if n < 3 || index == 0 || index + 1 >= n { return None; }
+    let extremum = |i: usize| {
+        keys[i].handle_left_type == 4 && keys[i].handle_right_type == 4 &&
+            ((keys[i].value >= keys[i - 1].value && keys[i].value >= keys[i + 1].value)
+            || (keys[i].value <= keys[i - 1].value && keys[i].value <= keys[i + 1].value))
+    };
+    if extremum(index) { return Some(0.); }
+    let first = (1..index).rev().find(|&i| extremum(i)).unwrap_or(0);
+    let last = (index + 1..n - 1).find(|&i| extremum(i)).unwrap_or(n - 1);
+    let keys = &keys[first..=last];
+    let index = index - first;
+    let n = keys.len();
     let m = n - 2;
     let mut a = vec![0.0_f64; m];
     let mut b = vec![0.0_f64; m];
@@ -1823,6 +1832,12 @@ impl NativeEngine {
         index: i32,
         frame: Option<f64>,
     ) -> Result<()> {
+        self.keyframe_insert_in_group(h, path, index, frame, None, false).map(|_| ())
+    }
+
+    fn keyframe_insert_in_group(
+        &mut self, h: Handle, path: &str, index: i32, frame: Option<f64>, group: Option<&str>, editor: bool,
+    ) -> Result<bool> {
         if path.is_empty() || path.contains('\0') || path.len() > 4096 {
             return Err(ShimError::value("invalid animation data path"));
         }
@@ -1831,12 +1846,35 @@ impl NativeEngine {
         let frame = self.frame_f32(frame)?;
         if self.value(h)?.ty() == "NlaStrip" {
             if !matches!(index, -1 | 0) { return Err(ShimError::range("NLA control is scalar")); }
-            return self.nla_control_key(h, path, frame);
+            return self.nla_control_key(h, path, frame).map(|_| true);
         }
-        let targets = self.read_property_components(h, path, index)?;
+        let mut targets = self.read_property_components(h, path, index)?;
         let owner = self.animation_owner(h, path)?;
+        let mut edited = false;
+        if editor && owner.action_old != 0 {
+            let action = self.handle(Key::id(owner.action_old))?;
+            let mut curves = self.collection_items(action, "channelbags")?.into_iter()
+                .filter(|&bag| self.value(bag).is_ok_and(|b| b.int("slot_handle") == i64::from(owner.slot_handle)))
+                .map(|bag| self.collection_items(bag, "fcurves")).collect::<Result<Vec<_>>>()?
+                .into_iter().flatten().collect::<Vec<_>>();
+            if owner.slot_handle == 0 && curves.is_empty() { curves = self.collection_items(action, "fcurves")?; }
+            for curve in curves {
+                let raw = self.value(curve)?;
+                if raw.string(fcurve_path_field(raw.file())?) != owner.action_path { continue; }
+                let index = raw.int("array_index") as i32;
+                let Some(at) = targets.iter().position(|&(i, _)| curve_matches(index, i)) else { continue; };
+                let (_, value) = targets.remove(at);
+                if raw.int("flag") & 8 != 0 || raw.follow("grp").is_some_and(|g| g.int("flag") & 4 != 0) { continue; }
+                self.fcurve_editor_insert(curve, frame, value, 0)?;
+                edited = true;
+            }
+            if targets.is_empty() {
+                if edited { self.acknowledge_animated_write(h, path, index); }
+                return Ok(edited);
+            }
+        }
         let value = self.value(h)?;
-        let group = (value.ty() == "bPoseChannel").then(|| value.string("name").to_owned());
+        let group = group.or_else(|| (value.ty() == "bPoseChannel").then(|| value.string("name"))).map(str::to_owned);
         let discrete = self.get_json(h, path).is_ok_and(|value| value.is_boolean());
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
@@ -1863,7 +1901,7 @@ impl NativeEngine {
             Ok(())
         })?;
         self.acknowledge_animated_write(h, path, index);
-        Ok(())
+        Ok(true)
     }
 
     /// Key a property at many frames in one edit, holding boolean values and interpolating numbers.
@@ -3342,6 +3380,41 @@ mod tests {
         assert_ne!(copy, action);
         assert_eq!(engine.get_json(action, "users")?, json!(1));
         assert_eq!(engine.get_json(copy, "users")?, json!(1));
+        Ok(())
+    }
+
+    #[test]
+    fn parity_nla_pushdown_and_unlink_preserve_slot_and_influence() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let object = engine.create_object("Pushdown", None)?;
+        engine.keyframes_insert(object, "location", &[(3.25, vec![1., 0., 0.]), (8.5, vec![5., 0., 0.])])?;
+        let ad = engine.ptr(object, "animation_data")?.unwrap();
+        let action = engine.action_binding_get(ad, false)?.unwrap();
+        let slot = engine.action_binding_get(ad, true)?.unwrap();
+        engine.set_json(ad, "action_influence", json!(0.5))?;
+        engine.set_json(ad, "action_blend_type", json!("ADD"))?;
+        engine.set_json(ad, "action_extrapolation", json!("NOTHING"))?;
+        engine.nla_push_active_action(ad, action)?;
+        assert_eq!(engine.action_binding_get(ad, false)?, None);
+        let track = engine.collection_items(ad, "nla_tracks")?[0];
+        let clip = engine.collection_items(track, "strips")?[0];
+        assert_eq!(engine.action_binding_get(clip, true)?, Some(slot));
+        assert_eq!(engine.get_json(clip, "frame_start")?, json!(3.25));
+        assert_eq!(engine.get_json(clip, "frame_end")?, json!(8.5));
+        let mut reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let object = reopened.find(Kind::Object, "Pushdown")?;
+        let ad = reopened.ptr(object, "animation_data")?.unwrap();
+        let track = reopened.collection_items(ad, "nla_tracks")?[0];
+        let clip = reopened.collection_items(track, "strips")?[0];
+        let control = reopened.collection_items(clip, "fcurves")?[0];
+        assert_eq!(reopened.get_json(clip, "blend_type")?, json!("ADD"));
+        assert_eq!(reopened.get_json(clip, "extrapolation")?, json!("NOTHING"));
+        assert_eq!(reopened.fcurve_point_get(control, 0, "co")?, json!([3.25, 0.5]));
+        let action = reopened.action_binding_get(clip, false)?.unwrap();
+        reopened.action_binding_set(ad, Some(action), false)?;
+        reopened.nla_unlink_active_action(ad, true)?;
+        assert_eq!(reopened.get_json(action, "users")?, json!(1));
+        assert_eq!(reopened.action_binding_get(clip, false)?, Some(action));
         Ok(())
     }
 

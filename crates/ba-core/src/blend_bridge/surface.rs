@@ -1478,7 +1478,7 @@ pub fn material_graph(
     material_graph_with_context(blend, m, scene, base, None, false, &mut Vec::new())
 }
 
-fn material_graph_with_context(
+pub(super) fn material_graph_with_context(
     blend: &Blend<'_>,
     m: &Material,
     scene: &mut Scene,

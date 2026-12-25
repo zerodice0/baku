@@ -54,6 +54,7 @@ pub struct Material {
     pub double_sided: bool,
     /// Per-slot KHR_texture_transform keyed by slot name ("base_color", "normal", etc.).
     pub uv_transforms: BTreeMap<String, UvTransform>,
+    pub(super) fbx_texture_mapping: BTreeMap<&'static str, [[f32; 3]; 3]>,
     /// Per-slot TEXCOORD_n index keyed by slot name.
     pub tex_coords: BTreeMap<String, u32>,
     /// Explicit named UV layer for a material texture slot.
@@ -116,6 +117,7 @@ impl Material {
             alpha_cutoff: 0.5,
             double_sided: true,
             uv_transforms: BTreeMap::new(),
+            fbx_texture_mapping: BTreeMap::new(),
             tex_coords: BTreeMap::new(),
             uv_names: BTreeMap::new(),
             uv_wrap: BTreeMap::new(),
@@ -751,8 +753,11 @@ pub struct Model {
     pub(super) import_parents: Vec<ImportParent>,
     /// FBX object transforms are parent-relative when an empty node owns them.
     pub(super) fbx_parents: std::collections::HashMap<Target, usize>,
+    pub(super) fbx_rig_parents: std::collections::HashMap<Target, super::fbx::RigParent>,
     pub(super) fbx_camera_optics: Vec<super::fbx::CameraOptics>,
     pub(super) fbx_add_leaf_bones: bool,
+    pub(super) fbx_takes: Vec<super::fbx::takes::Take>,
+    pub(super) fbx_force_startend: bool,
     pub motions: Vec<Motion>,
     pub bone_motions: Vec<BoneMotion>,
     pub morph_motions: Vec<MorphMotion>,

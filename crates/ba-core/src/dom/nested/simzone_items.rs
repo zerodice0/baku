@@ -88,12 +88,18 @@ impl NativeEngine {
                         }
                         update_text = Some((index, field, name, row.ptr(field)));
                     }
-                    "socket_type" | "data_type" if spec.code == Some(field) => {
+                    "socket_type" | "data_type" | "type"
+                        if spec.code == Some(field) || field == "socket_type" && spec.row == "GeometryNodeFieldToGridItem" =>
+                    {
+                        let field = spec.code.unwrap();
                         let code = item_value(&spec, text, self.value(tree)?.string("idname"))?;
                         if row.int(field) == code {
                             return Ok(());
                         }
                         update_field = Some((index, field, code));
+                    }
+                    "auto_remove" if spec.row == "NodeGeometryViewerItem" => {
+                        update_field = Some((index, "flag", (row.int("flag") & !1) | i64::from(destination != 0)));
                     }
                     "attribute_domain" | "domain" | "structure_type"
                         if row.field(field).is_some() =>

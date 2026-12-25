@@ -388,7 +388,7 @@ fn sort(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'stat
     Ok("FINISHED")
 }
 
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let mut a = a.bytes().peekable();
     let mut b = b.bytes().peekable();

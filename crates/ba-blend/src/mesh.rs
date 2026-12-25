@@ -473,7 +473,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let raw_corners_count = corner_verts.len();
     let corner_edges = extract_corner_edges(&attrs, Some(raw_corners_count))?;
     let face_offsets =
-        extract_face_offsets(blend, id, &attrs, faces_n, raw_corners_count)?;
+        extract_face_offsets(id, &attrs, faces_n, raw_corners_count)?;
 
     if raw_corners_count != 0 && face_offsets.len() < 2 {
         return Err(Error::Invalid("corners without faces"));
@@ -662,7 +662,6 @@ fn extract_corner_edges(attrs: &[RawAttr<'_>], corners_n: Option<usize>) -> Resu
 }
 
 fn extract_face_offsets(
-    blend: &Blend<'_>,
     id: Value<'_>,
     attrs: &[RawAttr<'_>],
     faces_n: Option<usize>,
@@ -679,10 +678,7 @@ fn extract_face_offsets(
         ptr = id.ptr("face_offset_indices");
     }
     if ptr != 0 {
-        let bytes = id
-            .block(ptr)
-            .map(|b| blend.payload(b))
-            .ok_or(Error::Invalid("missing face offsets"))?;
+        let bytes = id.local_payload(ptr).ok_or(Error::Invalid("missing face offsets"))?;
         let faces = match faces_n {
             Some(count) => count,
             None => {

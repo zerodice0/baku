@@ -325,10 +325,11 @@ pub(crate) fn import_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
 /// `export_scene.fbx`: `asset.export` as FBX.
 pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     const OP: &str = "export_scene.fbx";
-    const SUPPORTED: &str = "filepath, use_selection, use_mesh_modifiers, bake_anim, use_anim, add_leaf_bones";
+    const SUPPORTED: &str = "filepath, use_selection, use_mesh_modifiers, bake_anim, use_anim, add_leaf_bones, bake_anim_use_all_actions, bake_anim_use_nla_strips, bake_anim_force_startend_keying";
     const WHAT: &str = "the .fbx to write";
     let mut params = Map::new();
     params.insert("format".into(), json!("FBX"));
+    params.insert("add_leaf_bones".into(), json!(true));
     for (key, value) in call.kwargs {
         match key.as_str() {
             "filepath" => {
@@ -352,7 +353,8 @@ pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, Comma
             "bake_anim" | "use_anim" => {
                 params.insert("export_animations".into(), value.clone());
             }
-            "add_leaf_bones" => {
+            "add_leaf_bones" | "bake_anim_use_all_actions" | "bake_anim_use_nla_strips"
+            | "bake_anim_force_startend_keying" => {
                 params.insert(key.clone(), value.clone());
             }
             "use_custom_props" if stock_default(value, json!(false)) => {}

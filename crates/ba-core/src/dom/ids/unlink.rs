@@ -77,10 +77,39 @@ fn pointer_offsets(
 /// Clears every pointer to the data-block at `target` outside that data-block and the
 /// records in `skip`, which are already gone. Returns how many were cleared.
 pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
+    rewrite_pointers(e, target, 0, |owner, block, _| !skip.contains(&(owner, block)))
+}
+
+pub(super) fn rewrite_pointers(
+    e: &mut Edit<'_>,
+    target: u64,
+    replacement: u64,
+    include: impl Fn(u64, u64, &str) -> bool,
+) -> Result<usize> {
+    let header = e.file.header();
+    let found = pointer_uses(e,target,include);
+    let mut rewritten = 0;
+    for (key, offsets) in found {
+        let bytes = e.bytes_mut(key)?;
+        for at in offsets {
+            let pointer = bytes.get_mut(at..at + header.pointer_size)
+                .ok_or_else(|| ShimError::range("pointer outside its block"))?;
+            super::super::authoring::write_uint_slice(header.endian, pointer, replacement)?;
+            rewritten += 1;
+        }
+    }
+    Ok(rewritten)
+}
+
+pub(super) fn pointer_uses(
+    e: &Edit<'_>,
+    target: u64,
+    include: impl Fn(u64,u64,&str) -> bool,
+) -> Vec<(Key,Vec<usize>)> {
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
-    let mut found: Vec<(Key, Vec<usize>)> = Vec::new();
+    let mut found = Vec::new();
     for reference in file.pointer_blocks(target) {
         let block = reference.meta;
         let owner = reference.owner;
@@ -89,16 +118,18 @@ pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashS
         } else {
             Key::id(block.old)
         };
-        if owner == target || skip.contains(&(owner, block.old)) || block.sdna == 0 {
+        if owner == target || block.sdna == 0 {
             continue;
         }
         let Some(structure) = dna.structure(block.sdna) else {
             continue;
         };
-        if structure.size == 0 {
+        if structure.size == 0 || !include(owner, block.old, &structure.name) {
             continue;
         }
-        let payload = file.pointer_block_payload(reference);
+        let Ok(payload) = e.bytes(key) else {
+            continue;
+        };
         let mut offsets = Vec::new();
         for index in 0..block.count {
             let start = index * structure.size;
@@ -122,18 +153,7 @@ pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashS
             found.push((key, offsets));
         }
     }
-    let mut cleared = 0;
-    for (key, offsets) in found {
-        let bytes = e.bytes_mut(key)?;
-        for at in offsets {
-            bytes
-                .get_mut(at..at + header.pointer_size)
-                .ok_or_else(|| ShimError::range("pointer outside its block"))?
-                .fill(0);
-            cleared += 1;
-        }
-    }
-    Ok(cleared)
+    found
 }
 
 /// Clears raw `Material **mat` pointer slots on Objects and Meshes pointing at `target`.

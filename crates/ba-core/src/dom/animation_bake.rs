@@ -89,6 +89,7 @@ impl NativeEngine {
         objects: &[Handle],
         pose: bool,
         kind: &str,
+        editor: bool,
     ) -> Result<bool> {
         let use_channel = |names: &[&str]| names.contains(&kind);
         let loc = use_channel(&[
@@ -143,13 +144,51 @@ impl NativeEngine {
                     (scale, "scale"),
                 ] {
                     if write {
-                        self.keyframe_insert(h, path, -1, frame)?;
-                        any = true;
+                        any |= self.keyframe_insert_in_group(h, path, -1, frame, (editor && !pose).then_some("Object Transforms"), editor)?;
                     }
                 }
             }
         }
         Ok(any)
+    }
+
+    pub fn native_absolute_keying_set(&mut self, scene: Handle, name: &str) -> Result<Option<bool>> {
+        let raw = self.value(scene)?;
+        let active = raw.int("active_keyingset");
+        let set = if name == "__ACTIVE__" {
+            if active < 1 { return Ok(None); }
+            raw.list("keyingsets").nth(active as usize - 1)
+        } else {
+            raw.list("keyingsets").find(|set| set.string("idname") == name)
+        };
+        let Some(set) = set else { return Ok(None); };
+        if set.int("flag") & 2 == 0 || set.int("keyingflag") != 0 {
+            return Err(ShimError::unsupported(format!("type={name:?}: non-absolute or configured keying set")));
+        }
+        let mut paths = Vec::new();
+        for path in set.list("paths") {
+            let id = path.ptr("id");
+            if id == 0 { continue; }
+            if path.int("keyingflag") != 0 {
+                return Err(ShimError::unsupported(format!("type={name:?}: configured keying set path")));
+            }
+            let index = if path.int("flag") & 1 != 0 { -1 } else { path.int("array_index") as i32 };
+            let rna_path = path.data("rna_path").and_then(|bytes| bytes.split(|&b| b == 0).next())
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .ok_or_else(|| ShimError::value(format!("type={name:?}: invalid RNA path")))?;
+            let group = match path.int("groupmode") {
+                0 => Some(path.string("group")),
+                2 => Some(set.string("name")),
+                _ => None,
+            };
+            paths.push((self.handle(Key::id(id))?, rna_path.to_owned(), index, group.map(str::to_owned)));
+        }
+        let frame = Some(f64::from(self.frame()) + f64::from(self.subframe()));
+        let mut changed = false;
+        for (id, path, index, group) in &paths {
+            changed |= self.keyframe_insert_in_group(*id, path, *index, frame, group.as_deref(), true)?;
+        }
+        Ok(Some(changed))
     }
 
     /// Sample the shared scene evaluator first, then write the sampled channels as ordinary action keys.

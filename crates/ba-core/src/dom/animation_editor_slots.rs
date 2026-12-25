@@ -98,6 +98,65 @@ fn slot_users(file: &Blend<'_>, action: u64) -> Result<Vec<SlotUse>> {
 }
 
 impl NativeEngine {
+    pub fn merge_action_slot(&mut self, source: Handle, old_slot: Handle, target: Handle) -> Result<()> {
+        self.writable(source)?;
+        self.writable(target)?;
+        for action in [source, target] {
+            let a = self.value(action)?;
+            if a.int("layer_array_num") > 1 || a.int("strip_keyframe_data_array_num") > 1 {
+                return Err(ShimError::unsupported("merging slots in a multi-layer action"));
+            }
+        }
+        let raw = self.value(old_slot)?;
+        let flag_field = if has_field(raw.file(), "ActionSlot", "slot_flags") { "slot_flags" } else { "flag" };
+        let flags = raw.int(flag_field);
+        let handle = raw.int("handle");
+        let identifier = raw.string(slot_name_field(raw.file())).to_owned();
+        let (code, name) = identifier.split_at_checked(2).ok_or_else(|| ShimError::invalid("invalid action slot identifier"))?;
+        let kind = SLOT_TYPES.iter().find(|(_, key)| *key == code).map(|(kind, _)| *kind)
+            .ok_or_else(|| ShimError::unsupported(format!("target type {code:?} for slot {identifier:?}")))?;
+        let uses = slot_users(self.document(), source.old())?;
+        let owners: HashSet<_> = uses.iter().filter(|u| u.slot == handle).map(|u| u.binding.owner).collect();
+        let from = self.collection_items(source, "channelbags")?.into_iter()
+            .find(|&bag| self.value(bag).is_ok_and(|b| b.int("slot_handle") == handle));
+        let slot = self.action_slot_new(target, kind, name)?;
+        let raw = self.value(slot)?;
+        let to = raw.int("handle");
+        let identifier = raw.string(slot_name_field(raw.file())).to_owned();
+        let target_data = if from.is_some() {
+            let layer = match self.collection_items(target, "layers")?.first() {
+                Some(&layer) => layer,
+                None => self.action_layer_new(target, "Layer")?,
+            };
+            let strip = match self.collection_items(layer, "strips")?.first() {
+                Some(&strip) => strip,
+                None => self.action_strip_new(layer, "KEYFRAME")?,
+            };
+            let old = strip_data(self.value(strip)?, self.value(target)?)
+                .ok_or_else(|| ShimError::missing("target Action keyframe data"))?;
+            Some(Key::data(target.old(), old))
+        } else { None };
+        self.edit(|e| {
+            e.int(slot.key, flag_field, flags)?;
+            if let (Some(from), Some(data)) = (from, target_data) {
+                let mut bags: Vec<_> = e.value(data)?.pointers("channelbag_array").collect();
+                let bag = BagCopy::copy(e, e.value(from.key)?, source.old(), target.old())?;
+                e.int(bag, "slot_handle", to)?;
+                bags.push(bag.old);
+                write_ptr_array(e, target.old(), data, "channelbag_array", "channelbag_array_num", &bags)?;
+            }
+            for user in uses.iter().filter(|u| owners.contains(&u.binding.owner)) {
+                e.ptr(user.binding, user.action_field, target.old())?;
+                e.int(user.binding, user.slot_field, to)?;
+                if let Some(field) = user.identifier_field { e.string(user.binding, field, &identifier)?; }
+                action_users(e, source.old(), -1)?;
+                action_users(e, target.old(), 1)?;
+            }
+            Ok(())
+        })?;
+        self.action_slot_remove(source, old_slot)
+    }
+
     pub fn separate_action_slots(&mut self, source: Handle) -> Result<()> {
         self.writable(source)?;
         let a = self.value(source)?;
