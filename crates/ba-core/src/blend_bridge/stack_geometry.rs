@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use glam::Vec3;
-use std::{collections::HashMap, sync::Arc};
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
 use crate::blend_bridge::shared_plan::SharedPlans;
 
 /// A generated cage has corner vertices but no edge indices. Reconstruct
@@ -18,13 +19,18 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
 fn reconstruct(
     corners: &[i32], offsets: &[i32], edges: &mut Vec<[i32; 2]>, corner_edges: &mut Vec<i32>,
 ) -> Result<()> {
-    let mut indices: HashMap<_, _> = edges.iter().enumerate()
-        .map(|(i, &[a, b])| ((a.min(b), a.max(b)), i as i32)).collect();
+    let key = |a: i32, b: i32| (u64::from(a.min(b) as u32) << 32) | u64::from(a.max(b) as u32);
+    let mut indices = FxHashMap::with_capacity_and_hasher(
+        edges.len().max(corners.len() / 2),
+        Default::default(),
+    );
+    indices.extend(edges.iter().enumerate().map(|(i, &[a, b])| (key(a, b), i as i32)));
+    corner_edges.reserve_exact(corners.len());
     for pair in offsets.windows(2) {
         let face = &corners[pair[0] as usize..pair[1] as usize];
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
             ensure!(a != b, "collapsed polygon edge");
-            let id = indices.entry((a.min(b), a.max(b))).or_insert_with(|| {
+            let id = indices.entry(key(a, b)).or_insert_with(|| {
                 let index = edges.len() as i32;
                 edges.push([a, b]);
                 index
