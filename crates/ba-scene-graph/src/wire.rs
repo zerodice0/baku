@@ -125,10 +125,10 @@ impl Entry {
     }
 }
 
-const RAYON_HASH_BYTES: usize = 1 << 16;
-
 pub(crate) fn update_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    if bytes.len() >= RAYON_HASH_BYTES {
+    // Mesh snapshots hash many small streams. Waking the Rayon pool for
+    // each one costs more CPU than hashing the buffer on the caller thread.
+    if bytes.len() >= crate::PARALLEL_BYTES {
         hasher.update_rayon(bytes);
     } else {
         hasher.update(bytes);
@@ -241,12 +241,15 @@ mod tests {
 
     #[test]
     fn parallel_slab_hash_matches_scalar_digest() {
-        let bytes: Vec<u8> = (0..300_000usize).map(|i| (i * 131 + 7) as u8).collect();
-        let parallel = slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-        let scalar: H = slab_hasher(13, 1, 1, bytes.len() as u64, bytes.len() as u64)
-            .update(&bytes)
-            .finalize()
-            .into();
-        assert_eq!(parallel, scalar);
+        let bytes: Vec<u8> = (0..2 * crate::PARALLEL_BYTES + 7).map(|i| (i * 131 + 7) as u8).collect();
+        for len in [crate::PARALLEL_BYTES - 1, crate::PARALLEL_BYTES, bytes.len()] {
+            let data = &bytes[..len];
+            let actual = slab_hash(13, 1, 1, len as u64, data);
+            let scalar: H = slab_hasher(13, 1, 1, len as u64, len as u64)
+                .update(data)
+                .finalize()
+                .into();
+            assert_eq!(actual, scalar);
+        }
     }
 }
