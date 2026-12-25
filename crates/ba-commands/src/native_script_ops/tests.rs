@@ -1102,6 +1102,65 @@ fn topology_rewrite_matches_eager_render_mesh_and_glb_in_a_mixed_scene() {
 }
 
 #[test]
+fn transform_join_and_angle_shading_defer_and_match_eager_evaluation() {
+    let setup = r#"
+        const source = D.objects.get("Cube");
+        source.data.materials.append(D.materials.new("Surface"));
+        source.location = [1, 2, 3];
+        source.scale = [2, 2, 2];
+        const child = D.objects.new("Child", null);
+        C.collection.objects.link(child);
+        child.parent = source;
+        const other = D.objects.new("Other", source.data.copy());
+        C.collection.objects.link(other);
+        other.location.x = 5;
+        other.data.materials.append(D.materials.new("Second"));
+    "#;
+    let changes = [
+        r#"bpy.ops.object.select_all({action: "DESELECT"});
+           const cube = D.objects.get("Cube");
+           cube.select_set(true); C.view_layer.objects.active = cube;
+           bpy.ops.object.transform_apply({location: true, rotation: false, scale: true});"#,
+        r#"bpy.ops.object.shade_smooth_by_angle({angle: 0.5});"#,
+        r#"D.objects.get("Cube").select_set(true); D.objects.get("Other").select_set(true);
+           C.view_layer.objects.active = D.objects.get("Cube");
+           bpy.ops.object.join();"#,
+    ];
+    let readback = r#"
+        const graph = C.evaluated_depsgraph_get();
+        const object = D.objects.get("Cube");
+        const mesh = object.evaluated_get(graph).to_mesh();
+        const co = new Float32Array(mesh.vertices.length * 3);
+        const loops = new Int32Array(mesh.loops.length);
+        mesh.vertices.foreach_get("co", co);
+        mesh.loops.foreach_get("vertex_index", loops);
+        return [Array.from(co), Array.from(loops), Array.from(object.location),
+            Array.from(mesh.polygons, p => [p.use_smooth, p.material_index]),
+            Array.from(mesh.edges, e => e.use_edge_sharp)];
+    "#;
+    // Joining refuses vertex groups, so only the other two operators see one.
+    let weighted = r#"D.objects.get("Cube").vertex_groups.new({name: "Rig"}).add([0, 1, 2], 0.5, "REPLACE");"#;
+    let run = |extra: &str, changes: &[&str], eager| {
+        let mut bench = Bench::new();
+        bench.result(setup);
+        bench.result(extra);
+        bench.engine.flush_deferred_eval().unwrap();
+        for change in changes {
+            bench.result(change);
+            assert!(bench.engine.has_deferred_eval(), "{change}");
+            if eager {
+                bench.engine.flush_deferred_eval().unwrap();
+            }
+        }
+        let authored = bench.engine.exact_save().to_vec();
+        let mesh = bench.result(readback);
+        (authored, mesh, bench.engine.snapshot().root())
+    };
+    assert_eq!(run(weighted, &changes[..2], false), run(weighted, &changes[..2], true));
+    assert_eq!(run("", &changes, false), run("", &changes, true));
+}
+
+#[test]
 fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
     let mut bench = Bench::new();
     assert_eq!(bench.result(r#"

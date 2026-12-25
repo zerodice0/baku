@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-type Blocks<'a> = BTreeMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
+type Blocks<'a> = HashMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
 
 /// Borrowed view: no payload allocation and no self-referential pointers.
 pub struct Validated<'a> {
@@ -43,7 +43,7 @@ impl<'a> Validated<'a> {
         if large.iter().any(|job| !job.2) {
             return Err(Error::Digest);
         }
-        let live = check(root, &blocks, None, None, None)?;
+        let (live, _) = check(root, &blocks, None, None, None, false)?;
         require(live.len() == blocks.len(), "orphan slab")?;
         Ok(Self {
             revision,
@@ -65,9 +65,16 @@ impl<'a> Validated<'a> {
 pub(crate) fn reachable<'a>(
     root: H,
     slabs: impl Iterator<Item = &'a Slab>,
-) -> Result<HashSet<H>, Error> {
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     let blocks = slab_blocks(slabs);
-    check(root, &blocks, None, None, None)
+    check(root, &blocks, None, None, None, true)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EntityEdges {
+    pub names: im::HashMap<H, u32>,
+    pub fixed_names: im::HashSet<H>,
+    pub fixed_entities: im::HashSet<Id>,
 }
 
 #[derive(Default)]
@@ -83,14 +90,24 @@ pub(crate) fn reachable_incremental<'a>(
     trusted_slabs: &im::OrdMap<H, std::sync::Arc<crate::Slab>>,
     trusted_meshes: &HashSet<H>,
     trusted_topo: &TrustedMeshTopo,
-) -> Result<HashSet<H>, Error> {
-    let blocks = slab_blocks(slabs);
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
+    // Both sides iterate in hash order, so one merge pass finds the new slabs.
+    let mut old = trusted_slabs.keys().peekable();
+    let mut fresh = HashSet::new();
+    let blocks = slab_blocks(slabs.inspect(|slab| {
+        let hash = &slab.entry.hash;
+        while old.next_if(|old| *old < hash).is_some() {}
+        if old.peek() != Some(&hash) {
+            fresh.insert(*hash);
+        }
+    }));
     check(
         root,
         &blocks,
-        Some(trusted_slabs),
+        Some(&fresh),
         Some(trusted_meshes),
         Some(trusted_topo),
+        true,
     )
 }
 
@@ -108,7 +125,8 @@ fn max_word(bytes: &[u8]) -> u32 {
 
 struct Walk<'b, 'a> {
     blocks: &'b Blocks<'a>,
-    trusted_slabs: Option<&'b im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
+    /// Slabs absent from the validated base. `None` checks every slab.
+    fresh: Option<&'b HashSet<H>>,
     trusted_meshes: Option<&'b HashSet<H>>,
     trusted_topo: Option<&'b TrustedMeshTopo>,
     live: HashSet<H>,
@@ -117,6 +135,7 @@ struct Walk<'b, 'a> {
     materials: Directory,
     assets: HashSet<H>,
     meshes: HashMap<Id, usize>,
+    entity_edges: Option<EntityEdges>,
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -129,9 +148,7 @@ impl<'a> Walk<'_, 'a> {
             // Charge each distinct slab once; shared references must not
             // exhaust a work budget on a valid scene.
             self.budget = self.budget.checked_sub(e.byte_len).ok_or(Error::Size)?;
-            let already_trusted = self
-                .trusted_slabs
-                .is_some_and(|trusted| trusted.contains_key(&h));
+            let already_trusted = self.fresh.is_some_and(|fresh| !fresh.contains(&h));
             if !already_trusted {
                 match kind {
                     13 if matches!(e.format, 5..=8 | 10) => {
@@ -173,6 +190,13 @@ impl<'a> Walk<'_, 'a> {
         directory(b)
     }
     fn name(&mut self, h: H) -> Result<(), Error> {
+        if let Some(edges) = &mut self.entity_edges {
+            edges.fixed_names.insert(h);
+        }
+        self.single_string(h)
+    }
+
+    fn single_string(&mut self, h: H) -> Result<(), Error> {
         let mut b = self.block(h, 14)?;
         require(u32::read(&mut b)? == 1, "single string")
     }
@@ -180,7 +204,11 @@ impl<'a> Walk<'_, 'a> {
         let b = self.block(h, 6)?;
         let mut c = b;
         H::read(&mut c)?;
-        let strings = self.block(H::read(&mut c)?, 14)?;
+        let table = H::read(&mut c)?;
+        if let Some(edges) = &mut self.entity_edges {
+            edges.fixed_names.insert(table);
+        }
+        let strings = self.block(table, 14)?;
         for resource in shader::validate(b, strings)? {
             match resource {
                 shader::Resource::Image(h) => {
@@ -349,10 +377,7 @@ impl<'a> Walk<'_, 'a> {
             for (id, hash) in page {
                 let e = Entity::decode(self.block(hash, 3)?)?;
                 require(id == e.id && usize::from(id[0]) == key, "entity key")?;
-                let trusted = self
-                    .trusted_slabs
-                    .is_some_and(|t| t.contains_key(&hash));
-                if !trusted {
+                if self.fresh.is_none_or(|fresh| fresh.contains(&hash)) {
                     entity_fields(&e)?;
                 }
                 if e.geometry != [0; 16] {
@@ -364,7 +389,13 @@ impl<'a> Walk<'_, 'a> {
                     require(e.override_slots == NULL, "override without geometry")?;
                 }
                 if e.name != NULL {
-                    self.name(e.name)?;
+                    self.single_string(e.name)?;
+                    if let Some(edges) = &mut self.entity_edges {
+                        *edges.names.entry(e.name).or_insert(0) += 1;
+                    }
+                }
+                if e.parent != [0; 16] && let Some(edges) = &mut self.entity_edges {
+                    edges.fixed_entities.insert(e.parent);
                 }
                 self.motion(e.motion, None)?;
                 self.attrs(e.attrs, None)?;
@@ -402,6 +433,9 @@ impl<'a> Walk<'_, 'a> {
         let cameras = self.directory(root.cameras)?;
         for &h in cameras.values() {
             let c = Camera::decode(self.block(h, 7)?)?;
+            if let Some(edges) = &mut self.entity_edges {
+                edges.fixed_entities.insert(c.entity);
+            }
             require(
                 parents.contains_key(&c.entity)
                     && (1..=2).contains(&c.projection)
@@ -422,6 +456,9 @@ impl<'a> Walk<'_, 'a> {
         }
         for &h in self.directory(root.lights)?.values() {
             let l = Light::decode(self.block(h, 8)?)?;
+            if let Some(edges) = &mut self.entity_edges {
+                edges.fixed_entities.insert(l.entity);
+            }
             require(
                 parents.contains_key(&l.entity)
                     && (1..=4).contains(&l.kind)
@@ -454,6 +491,9 @@ impl<'a> Walk<'_, 'a> {
             require(self.assets.contains(&w.environment), "environment")?;
         }
         let s = RenderSettings::decode(self.block(root.render, 10)?)?;
+        if s.camera != [0; 16] && let Some(edges) = &mut self.entity_edges {
+            edges.fixed_entities.insert(s.camera);
+        }
         let [x, y, right, top] = s.border;
         require(
             s.width
@@ -545,10 +585,11 @@ pub(crate) fn entity_fields(e: &Entity) -> Result<(), Error> {
 fn check(
     root: H,
     blocks: &Blocks<'_>,
-    trusted_slabs: Option<&im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
+    fresh: Option<&HashSet<H>>,
     trusted_meshes: Option<&HashSet<H>>,
     trusted_topo: Option<&TrustedMeshTopo>,
-) -> Result<HashSet<H>, Error> {
+    index_entities: bool,
+) -> Result<(HashSet<H>, Option<EntityEdges>), Error> {
     if blocks.len() > wire::MAX_ENTRIES {
         return Err(Error::Size);
     }
@@ -561,7 +602,7 @@ fn check(
     }
     let mut v = Walk {
         blocks,
-        trusted_slabs,
+        fresh,
         trusted_meshes,
         trusted_topo,
         live: HashSet::with_capacity(blocks.len()),
@@ -569,6 +610,7 @@ fn check(
         materials: Directory::new(),
         assets: HashSet::new(),
         meshes: HashMap::new(),
+        entity_edges: index_entities.then(EntityEdges::default),
     };
     let root = Root::decode(v.block(root, 1)?)?;
     require(
@@ -594,5 +636,5 @@ fn check(
     }
     let parents = v.entities(root.pages)?;
     v.settings(&root, &parents)?;
-    Ok(v.live)
+    Ok((v.live, v.entity_edges))
 }

@@ -57,7 +57,7 @@ pub(super) enum CacheOp {
     CollectionLinkRemoved { collection: Key, link: u64, object: u64 },
     CollectionChildAdded { collection: Key, link: u64, child: u64 },
     CollectionChildRemoved { collection: Key, link: u64, child: u64 },
-    ViewBaseAdded { view_layer: Key, base: u64, object: u64 },
+    ViewBaseAdded { view_layer: Key, base: u64, object: u64, selected: bool },
     ViewBaseRemoved { view_layer: Key, base: u64, object: u64 },
     CollectionDeleted { key: Key },
 }
@@ -72,6 +72,7 @@ pub(super) struct EditFinish {
     pub object_transforms_only: bool,
     pub object_names_only: bool,
     pub first_modifier_only: bool,
+    pub plain_objects: Option<Vec<u64>>,
     pub mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
     pub mesh_topology: Option<(u64, super::MeshTopologyProof)>,
     pub topology_neutral: bool,
@@ -737,12 +738,8 @@ impl<'a> Edit<'a> {
             child,
         });
     }
-    pub(super) fn note_view_base_added(&mut self, view_layer: Key, base: u64, object: u64) {
-        self.ops.push(CacheOp::ViewBaseAdded {
-            view_layer,
-            base,
-            object,
-        });
+    pub(super) fn note_view_base_added(&mut self, view_layer: Key, base: u64, object: u64, selected: bool) {
+        self.ops.push(CacheOp::ViewBaseAdded { view_layer, base, object, selected });
     }
     pub(super) fn note_view_base_removed(
         &mut self,
@@ -880,12 +877,20 @@ impl<'a> Edit<'a> {
             && delta.changed_data.is_empty()
             && delta.shared_data.is_empty()
             && delta.shared_data_runs.is_empty();
-        let first_modifier_only = only_ids
+        // Editing a subdivision modifier re-evaluates only its object, so the
+        // initialization writes that follow `modifiers.new` stay local too.
+        let first_modifier_only = (only_ids
             && matches!((added.as_slice(), delta.changed_ids.as_slice()),
                 ([modifier], [(owner, bytes)]) if modifier.is_data() && modifier.owner == *owner
                     && self.file.get(*owner).is_some_and(|value| value.ty() == "Object"
                         && value.ptr("modifiers.first") == 0
-                        && single_field(value, bytes, "modifiers")));
+                        && single_field(value, bytes, "modifiers"))))
+            || (added.is_empty() && deleted.is_empty() && delta.changed_ids.is_empty()
+                && delta.shared_data.is_empty() && delta.shared_data_runs.is_empty()
+                && !delta.changed_data.is_empty() && delta.changed_data.iter().all(|(owner, old, _)| {
+                    Key::data(*owner, *old).value(self.file)
+                        .is_ok_and(|value| value.ty() == "SubsurfModifierData")
+                }));
         let only_ids = only_ids && added.is_empty();
         let object_names_only = only_ids && !delta.changed_ids.is_empty()
             && delta.changed_ids.iter().all(|(old, bytes)| {
@@ -918,6 +923,11 @@ impl<'a> Edit<'a> {
                 }
                 old[cursor..] == bytes[cursor..]
             });
+        let plain_objects = if object_transforms_only || object_names_only || first_modifier_only {
+            None
+        } else {
+            plain_object_changes(self.file, &delta, &self.ops)
+        };
         let topology_neutral = self.topology_neutral || (only_ids && !delta.changed_ids.is_empty()
             && delta.changed_ids.iter().all(|(old, bytes)| self.file.get(*old).is_some_and(|v| {
                 if v.ty() != "Object" || v.int("type") != 1 || !matches!(v.int("mode"), 0 | 1)
@@ -943,12 +953,119 @@ impl<'a> Edit<'a> {
             object_transforms_only,
             object_names_only,
             first_modifier_only,
+            plain_objects,
             mesh_row: self.mesh_row,
             mesh_topology: self.mesh_topology,
             topology_neutral,
             metadata_only: self.metadata_only,
         })
     }
+}
+
+// Structural object edits may also bump ID users and maintain the collection
+// and view-layer linked lists. Other side effects require the general lower.
+fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -> Option<Vec<u64>> {
+    fn only<const N: usize>(value: Value<'_>, bytes: &[u8], names: [&str; N]) -> bool {
+        let mut ranges = names.map(|name| value.field(name).map(|field| {
+            let start = field.offset() - value.offset();
+            start..start + field.bytes().len()
+        }).unwrap_or_default());
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut cursor = 0;
+        let old = value.bytes();
+        for range in ranges {
+            if range.start < cursor {
+                continue;
+            }
+            if old[cursor..range.start] != bytes[cursor..range.start] {
+                return false;
+            }
+            cursor = range.end;
+        }
+        old[cursor..] == bytes[cursor..]
+    }
+
+    if !delta.shared_data.is_empty() || !delta.shared_data_runs.is_empty()
+        || !delta.mesh_copies.is_empty() || !delta.default_materials.is_empty()
+    {
+        return None;
+    }
+    let mut objects = Vec::new();
+    let mut collections = Vec::new();
+    let mut views = Vec::new();
+    for op in ops {
+        match *op {
+            CacheOp::ObjectCreated { old } | CacheOp::ObjectDeleted { old } => objects.push(old),
+            CacheOp::CollectionLinkAdded { collection, object, .. }
+            | CacheOp::CollectionLinkRemoved { collection, object, .. } => {
+                collections.push(collection);
+                objects.push(object);
+            }
+            CacheOp::ViewBaseAdded { view_layer, object, .. }
+            | CacheOp::ViewBaseRemoved { view_layer, object, .. } => {
+                views.push(view_layer);
+                objects.push(object);
+            }
+            _ => return None,
+        }
+    }
+    let mut created = Vec::new();
+    for block in &delta.added {
+        if block.owner.is_none() {
+            if block.code != *b"OB\0\0" {
+                return None;
+            }
+            created.push(block.old);
+            objects.push(block.old);
+        }
+    }
+    for block in &delta.added {
+        if let Some(owner) = block.owner
+            && !created.contains(&owner)
+            && !file.dna().structure(block.sdna).is_some_and(|ty| {
+                matches!(ty.name.as_str(), "CollectionObject" | "Base")
+            })
+        {
+            return None;
+        }
+    }
+    for &old in &delta.deleted_ids {
+        if !file.get(old).is_some_and(|id| id.ty() == "Object" && matches!(id.int("type"), 0 | 1)) {
+            return None;
+        }
+        objects.push(old);
+    }
+    for (old, bytes) in &delta.changed_ids {
+        let id = file.get(*old)?;
+        if only(id, bytes, ["id.us"]) {
+            continue;
+        }
+        match id.ty() {
+            "Object" if only(id, bytes, ["parent", "parentinv", "parsubstr", "partype", "id.us"]) => {
+                objects.push(*old);
+            }
+            "Collection" if collections.contains(&Key::id(*old)) && only(id, bytes, ["gobject"]) => {}
+            _ => return None,
+        }
+    }
+    for (owner, old, bytes) in &delta.changed_data {
+        let key = Key::data(*owner, *old);
+        let value = key.value(file).ok()?;
+        match value.ty() {
+            "CollectionObject" | "Base" if only(value, bytes, ["next", "prev"]) => {}
+            "Collection" if collections.contains(&key) && only(value, bytes, ["gobject"]) => {}
+            "ViewLayer" if views.contains(&key) && only(value, bytes, ["object_bases", "basact"]) => {}
+            _ => return None,
+        }
+    }
+    for &(owner, old) in &delta.deleted_data {
+        if !delta.deleted_ids.contains(&owner)
+            && !Key::data(owner, old).value(file).is_ok_and(|value| matches!(value.ty(), "Base" | "CollectionObject"))
+        {
+            return None;
+        }
+    }
+    (!objects.is_empty()).then_some(objects)
 }
 
 pub(super) fn write_uint(e: Endian, dst: &mut [u8], value: u64) -> Result<()> {

@@ -1572,6 +1572,16 @@ fn decode_attr<T>(
 ) -> Result<Vec<T>> {
     let count = attr.len(expected)?;
     let mut out = vec_capacity(count)?;
+    // A complete stored column needs one range check, not one per element.
+    let column = (!attr.single && attr.stride != 0 && count <= attr.count)
+        .then(|| count.checked_mul(attr.stride).and_then(|end| attr.bytes.get(..end)))
+        .flatten();
+    if let Some(column) = column {
+        for element in column.chunks_exact(attr.stride) {
+            out.push(decode(element)?);
+        }
+        return Ok(out);
+    }
     for index in 0..count {
         out.push(decode(attr.elem(index)?)?);
     }
