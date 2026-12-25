@@ -9,6 +9,7 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "object.select_more", keys: &[], poll: object_mode, run: |e, _, _, _| hierarchy(e, true) },
     Op { id: "object.select_less", keys: &[], poll: object_mode, run: |e, _, _, _| hierarchy(e, false) },
     Op { id: "object.select_mirror", keys: &["extend"], poll: object_mode, run: |e, a, _, _| mirror(e, flag(a, "extend", false)?) },
+    Op { id: "object.select_random", keys: &["ratio", "seed", "action"], poll: object_mode, run: |e, a, _, _| random(e, a) },
     Op { id: "object.select_same_collection", keys: &["collection"], poll: object_mode, run: |e, a, _, _| same_collection(e, a) },
 ];
 
@@ -130,6 +131,25 @@ fn linked(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'st
         count += 1;
     }
     run_select(e, &objects[..count], extend)?;
+    Ok("FINISHED")
+}
+
+fn random(e: &mut NativeEngine, a: &Map<String, Value>) -> Rna<&'static str> {
+    use super::blender_random::{BlenderRandom, seed};
+    let ratio = super::number(a, "ratio", 0.5, 0.0, 1.0)?;
+    let seed = (seed(a)? as i32).max(0) as u32;
+    let select = choice(a, "action", "SELECT", &["SELECT", "DESELECT"])? == "SELECT";
+    let mut candidates = eligible(e)?;
+    BlenderRandom::new(seed).shuffle(&mut candidates);
+    candidates.truncate((candidates.len() as f32 * ratio) as usize);
+    if select {
+        run_select(e, &candidates, true)?;
+    } else {
+        let hits: HashSet<_> = candidates.into_iter().collect();
+        let mut selected = e.selected_objects()?;
+        selected.retain(|object| !hits.contains(object));
+        e.select(&selected, e.active_object())?;
+    }
     Ok("FINISHED")
 }
 

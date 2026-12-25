@@ -7,7 +7,130 @@ use super::{
 };
 use crate::dom::{Handle, NativeEngine, ShimError, render::LAYER_PASSES};
 
+const EFFECTS: &str = "compositor_effects";
+const ACTIVE: i64 = 1 << 2;
+const SELECTOR: i64 = 1 << 3;
+
 impl NativeEngine {
+    pub fn scene_compositor_effects(&self, scene: Handle) -> Result<Vec<Handle>> {
+        let value = self.value(scene)?;
+        if value.field(EFFECTS).is_none() { return Err(ShimError::unsupported("this .blend schema has no scene compositor effect stack")); }
+        value.list(EFFECTS).map(|effect| self.handle(Key::data(scene.owner(), effect.old()))).collect()
+    }
+
+    pub fn add_scene_compositor_effect(&mut self, scene: Handle, name: &str, source: Option<Handle>) -> Result<Handle> {
+        self.writable(scene)?;
+        let effects = self.scene_compositor_effects(scene)?;
+        let source = source.map(|h| self.value(h)).transpose()?;
+        if source.is_some_and(|v| v.ptr("system_properties") != 0) {
+            return Err(ShimError::unsupported("duplicating a compositor effect with configured input properties is not supported"));
+        }
+        let scene_record = self.value(scene)?;
+        let used = scene_record.list(EFFECTS).map(|e| e.string("name")).collect();
+        let name = crate::dom::ids::view_layers::unique_name(&used, name).into_owned();
+        let node_group = source.map_or(0, |v| v.ptr("node_group"));
+        let flags = source.map_or(3 | SELECTOR, |v| v.int("flags")) | ACTIVE;
+        let expanded = source.map_or(1, |v| v.int("ui_panel_data_expansion"));
+        let key = self.edit(|e| {
+            let key = e.add(scene.owner(), "SceneCompositorEffect", 1)?;
+            e.string(key, "name", &name)?;
+            e.int(key, "flags", flags)?;
+            e.int(key, "ui_panel_data_expansion", expanded)?;
+            e.ptr(key, "node_group", node_group)?;
+            for previous in effects {
+                let flags = e.value(previous.key)?.int("flags");
+                if flags & ACTIVE != 0 { e.int(previous.key, "flags", flags & !ACTIVE)?; }
+            }
+            e.push(scene.key, EFFECTS, key)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn activate_scene_compositor_effect(&mut self, scene: Handle, active: Handle) -> Result<()> {
+        self.writable(scene)?;
+        let effects = self.scene_compositor_effects(scene)?;
+        self.edit(|e| {
+            for effect in effects {
+                let flags = e.value(effect.key)?.int("flags");
+                let next = if effect == active { flags | ACTIVE } else { flags & !ACTIVE };
+                if next != flags { e.int(effect.key, "flags", next)?; }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_scene_compositor_effect(&mut self, scene: Handle, effect: Handle) -> Result<()> {
+        self.writable(scene)?;
+        let value = self.value(effect)?;
+        if value.ptr("system_properties") != 0 {
+            return Err(ShimError::unsupported("removing a compositor effect with configured input properties is not supported"));
+        }
+        let active = value.int("flags") & ACTIVE != 0;
+        let other = self.scene_compositor_effects(scene)?.into_iter().find(|&h| h != effect);
+        self.edit(|e| {
+            if let Some(replacement) = other.filter(|_| active) {
+                let flags = e.value(replacement.key)?.int("flags");
+                e.int(replacement.key, "flags", flags | ACTIVE)?;
+            }
+            e.unlink(scene.key, EFFECTS, effect.key)?;
+            if other.is_none() && e.value(scene.key)?.ptr("compositing_node_group") != 0 {
+                e.ptr(scene.key, "compositing_node_group", 0)?;
+            }
+            e.delete(effect.key)
+        })
+    }
+
+    pub fn move_scene_compositor_effect(&mut self, scene: Handle, mut effects: Vec<Handle>, from: usize, to: usize) -> Result<()> {
+        self.writable(scene)?;
+        if from >= effects.len() || to >= effects.len() { return Err(ShimError::value("Index is out of range")); }
+        if from == to { return Ok(()); }
+        let effect = effects.remove(from);
+        effects.insert(to, effect);
+        self.edit(|e| {
+            e.ptr(scene.key, "compositor_effects.first", effects[0].old())?;
+            e.ptr(scene.key, "compositor_effects.last", effects[effects.len() - 1].old())?;
+            for (i, effect) in effects.iter().enumerate() {
+                e.ptr(effect.key, "previous", i.checked_sub(1).map_or(0, |p| effects[p].old()))?;
+                e.ptr(effect.key, "next", effects.get(i + 1).map_or(0, |h| h.old()))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn assign_scene_compositor_effect_tree(&mut self, effect: Handle, tree: Handle, selector: bool) -> Result<()> {
+        self.writable(effect)?;
+        let row = self.value(effect)?;
+        if row.ptr("system_properties") != 0 {
+            return Err(ShimError::unsupported("replacing a compositor effect's configured input properties is not supported"));
+        }
+        let old = row.ptr("node_group");
+        let flags = (row.int("flags") & !SELECTOR) | if selector { SELECTOR } else { 0 };
+        self.edit(|e| {
+            if old != tree.old() {
+                e.ptr(effect.key, "node_group", tree.old())?;
+            }
+            e.int(effect.key, "flags", flags)
+        })
+    }
+
+    pub fn create_scene_effect_tree(&mut self) -> Result<Handle> {
+        let tree = self.create_node_group("Scene Compositor", "CompositorNodeTree")?;
+        let (source, ..) = self.tree_interface_new_socket(tree, "Image", "INPUT", "NodeSocketColor", "")?;
+        let (destination, ..) = self.tree_interface_new_socket(tree, "Image", "OUTPUT", "NodeSocketColor", "")?;
+        let output = self.create_node_at(tree, "NodeGroupOutput", "Group Output", [200.0, 100.0])?;
+        let input = self.create_node_at(tree, "NodeGroupInput", "Group Input", [-290.0, 100.0])?;
+        let inlet = self.create_input_socket(output, "NodeSocketColor", &destination, "Image")?;
+        let outlet = self.create_output_socket(input, "NodeSocketColor", &source, "Image")?;
+        self.create_link(tree, input, outlet, output, inlet)?;
+        self.edit(|e| {
+            let traits = e.add(tree.old(), "CompositorNodeAssetTraits", 1)?;
+            e.int(traits, "flag", 1 << 1)?;
+            e.ptr(tree.key, "compositor_node_asset_traits", traits.old)
+        })?;
+        Ok(tree)
+    }
+
     pub fn set_compositor_menu_default(&mut self, socket: Handle, value: i32) -> Result<()> {
         let s = self.value(socket)?;
         if s.string("idname") != "NodeSocketMenu" {

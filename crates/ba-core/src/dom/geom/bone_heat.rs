@@ -22,6 +22,39 @@ impl NativeEngine {
         Ok(())
     }
 
+    pub fn set_mesh_vertex_parent(&mut self, parent: Handle, children: &[Handle], indices: &[usize]) -> Result<()> {
+        let world = self.parenting_world(parent)?;
+        if !self.modifiers(parent)?.is_empty() {
+            return Err(ShimError::unsupported("vertex parenting to a mesh with modifiers requires evaluated original-index mapping"));
+        }
+        let mut warnings = Vec::new();
+        let mesh = self.object_polygon_mesh(parent, true, &mut warnings)?
+            .ok_or_else(|| ShimError::missing("parent mesh geometry"))?;
+        if let Some(warning) = warnings.first() { return Err(ShimError::unsupported(warning)); }
+        let vertex = |i: usize| mesh.positions.get(i).copied().map(Vec3::from)
+            .ok_or_else(|| ShimError::range("selected vertex index is outside the evaluated mesh"));
+        let bind = match indices {
+            &[i] => Mat4::from_translation(world.transform_point3(vertex(i)?)),
+            &[i,j,k] => crate::blend_bridge::triangle_parent_matrix(world, [vertex(i)?,vertex(j)?,vertex(k)?]),
+            _ => return Err(ShimError::value("Select either 1 or 3 vertices to parent to")),
+        };
+        let inverse = bind.inverse();
+        if !inverse.is_finite() { return Err(ShimError::value("vertex parent matrix is singular")); }
+        for &child in children {
+            self.set_ptr(child, "parent", Some(parent))?;
+        }
+        self.edit(|e| {
+            for &child in children {
+                e.int(child.key, "partype", if indices.len() == 1 { 5 } else { 6 })?;
+                for (&field, i) in ["par1", "par2", "par3"].iter().zip(indices) {
+                    e.int(child.key, field, *i as i64)?;
+                }
+                e.floats(child.key, "parentinv", &inverse.to_cols_array())?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn parent_mesh_armature(
         &mut self, child: Handle, parent: Handle, kind: &str, mirror: bool,
         keep_transform: bool, warnings: &mut Vec<String>,

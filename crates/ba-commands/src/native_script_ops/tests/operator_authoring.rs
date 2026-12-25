@@ -21,7 +21,10 @@ fn operator_authoring_object_origin_parent_and_material() {
         cube.data.materials.clear();
         cube.data.materials.append(D.materials.new('First'));
         cube.data.materials.append(D.materials.new('Second'));
-        cube.active_material_index = 0;
+        cube.active_material_index = 99;
+        if (cube.active_material_index !== 1) throw new Error('Upper material slot clamp');
+        cube.active_material_index = -2;
+        if (cube.active_material_index !== 0) throw new Error('Lower material slot clamp');
         cube.data.polygons[0].material_index = 1;
         bpy.ops.object.material_slot_move({direction: 'DOWN'});
         const moved = [Array.from(cube.material_slots, s => s.material.name), cube.data.polygons[0].material_index];
@@ -129,8 +132,12 @@ fn operator_authoring_scene_lightgroup_and_switch() {
         const aovs=Array.from(C.view_layer.aovs, a=>a.name);
         bpy.ops.scene.new();
         const next=[C.scene.name,C.scene.objects.length];
+        const fresh=C.scene;
+        bpy.ops.scene.drop_scene_asset({session_uid:D.scenes.get('Scene').session_uid});
+        const byUid=[C.scene.name,C.object.name];
+        bpy.ops.scene.drop_scene_asset({session_uid:fresh.session_uid});
         bpy.ops.scene.delete();
-        return [groups,aovs,next,C.scene.name,C.object.name];
+        return [groups,aovs,next,byUid,C.scene.name,C.object.name];
     "#);
-    assert_eq!(result, json!([["Keep"], ["AOV"], ["Scene.001", 0], "Scene", "Cube"]));
+    assert_eq!(result, json!([["Keep"], ["AOV"], ["Scene.001", 0], ["Scene", "Cube"], "Scene", "Cube"]));
 }

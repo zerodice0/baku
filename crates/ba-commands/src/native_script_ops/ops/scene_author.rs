@@ -1,9 +1,80 @@
-use super::{Op, Rna, Targets, choice, object_author::text};
+use super::{Op, Rna, Targets, choice, count, object_author::{session_id, text}};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use serde_json::{Map, Value};
 
 pub(super) const OPS: &[Op] = &[
     Op { id: "scene.new", keys: &["type"], poll: scene, run: |e, a, _, _| new_scene(e, a, false) },
+    Op { id: "scene.drop_scene_asset", keys: &["session_uid"], poll: scene, run: |e, a, _, _| {
+        let Some(s) = session_id(e, a, Kind::Scene)? else { return Ok("CANCELLED"); };
+        e.activate_scene(s)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.add_compositor_effect", keys: &[], poll: scene, run: |e, _, _, _| {
+        e.add_scene_compositor_effect(e.active_scene()?, "Scene Effect", None)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.remove_compositor_effect", keys: &["name"], poll: scene, run: |e, a, _, _| {
+        let scene = e.active_scene()?;
+        let name = text(a, "name", "Name")?;
+        let effect = effect_named(e, scene, name, false)?;
+        e.remove_scene_compositor_effect(scene, effect)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.duplicate_compositor_effect", keys: &["name"], poll: scene, run: |e, a, _, _| {
+        let scene = e.active_scene()?;
+        let name = text(a, "name", "")?;
+        let effect = effect_named(e, scene, name, true)?;
+        let name = e.value(effect)?.string("name").to_owned();
+        e.add_scene_compositor_effect(scene, &name, Some(effect))?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.set_active_compositor_effect", keys: &["name"], poll: scene, run: |e, a, _, _| {
+        let scene = e.active_scene()?;
+        let effect = effect_named(e, scene, text(a, "name", "")?, false)?;
+        e.activate_scene_compositor_effect(scene, effect)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.move_compositor_effect_to_index", keys: &["name", "index"], poll: scene, run: |e, a, _, _| {
+        let scene = e.active_scene()?;
+        let name = text(a, "name", "")?;
+        let effects = e.scene_compositor_effects(scene)?;
+        let from = effects.iter().position(|&h| e.value(h).is_ok_and(|r| r.string("name") == name))
+            .ok_or_else(|| ShimError::value(format!("No effect '{name}' in scene")))?;
+        let to = count(a, "index", 0, 0, i32::MAX as u32)?;
+        e.move_scene_compositor_effect(scene, effects, from, to)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.new_compositor_effect_node_group", keys: &[], poll: scene, run: |e, _, _, _| {
+        let scene = e.active_scene()?;
+        let tree = e.create_scene_effect_tree()?;
+        let effect = match active_effect(e, scene)? {
+            Some(effect) => effect,
+            None => e.add_scene_compositor_effect(scene, "Scene Effect", None)?,
+        };
+        e.assign_scene_compositor_effect_tree(effect, tree, e.value(effect)?.int("flags") & 8 != 0)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.duplicate_compositor_effect_node_group", keys: &[], poll: scene, run: |e, _, _, _| {
+        let Some(effect) = active_effect(e, e.active_scene()?)? else { return Err(ShimError::value("No active effect to duplicate")); };
+        let Some(tree) = e.ptr(effect, "node_group")? else { return Err(ShimError::value("No node group to duplicate")); };
+        let copy = e.copy_id(tree)?;
+        e.assign_scene_compositor_effect_tree(effect, copy, true)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "scene.add_compositor_effect_node_group_asset", keys: &["asset_library_type", "asset_library_identifier", "relative_asset_identifier", "session_uid"], poll: scene, run: |e, a, _, _| {
+        let library = text(a, "asset_library_type", "LOCAL")?;
+        let identifier = text(a, "asset_library_identifier", "")?;
+        let relative = text(a, "relative_asset_identifier", "")?;
+        let Some(tree) = session_id(e, a, Kind::ShaderNodeTree)? else {
+            return Err(ShimError::unsupported(format!("asset_library_type={library}, asset_library_identifier={identifier:?}, relative_asset_identifier={relative:?}: a loaded Compositor Node Tree session_uid is required")));
+        };
+        let value = e.value(tree)?;
+        if value.string("idname") != "CompositorNodeTree" { return Err(ShimError::value("Asset is not a compositing node group")); }
+        let name = value.id_name().to_owned();
+        let effect = e.add_scene_compositor_effect(e.active_scene()?, &name, None)?;
+        e.assign_scene_compositor_effect_tree(effect, tree, false)?;
+        Ok("FINISHED")
+    } },
     Op { id: "scene.new_sequencer_scene", keys: &["type"], poll: scene, run: |e, a, _, _| new_scene(e, a, true) },
     Op { id: "scene.delete", keys: &[], poll: |e, t, m| scene(e, t, m) && e.items(Kind::Scene).len() > 1, run: |e, _, _, _| {
         e.remove_unlinking(e.active_scene()?)?;
@@ -28,6 +99,18 @@ pub(super) const OPS: &[Op] = &[
         Ok("FINISHED")
     } },
 ];
+
+fn active_effect(e: &NativeEngine, scene: Handle) -> Rna<Option<Handle>> {
+    Ok(e.scene_compositor_effects(scene)?.into_iter().find(|&h| e.value(h).is_ok_and(|v| v.int("flags") & 4 != 0)))
+}
+
+fn effect_named(e: &NativeEngine, scene: Handle, name: &str, default_active: bool) -> Rna<Handle> {
+    if name.is_empty() && default_active {
+        return active_effect(e, scene)?.ok_or_else(|| ShimError::value("No active effect in scene"));
+    }
+    e.scene_compositor_effects(scene)?.into_iter().find(|&h| e.value(h).is_ok_and(|v| v.string("name") == name))
+        .ok_or_else(|| ShimError::value(format!("No effect '{name}' in scene")))
+}
 
 fn scene(e: &NativeEngine, _: &Targets, _: &str) -> bool { e.active_scene().is_ok() }
 fn view_layer(e: &NativeEngine, _: &Targets, _: &str) -> bool {

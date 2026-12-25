@@ -2453,7 +2453,9 @@ impl NativeEngine {
                     Ok(e.raw(owner, &bytes)?.old)
                 };
                 let sock = e.add(owner, "bNodeTreeInterfaceSocket", 1)?;
-                e.int(sock, "item.item_type", 0)?;
+                e.int(sock, "item.item_type", 1)?;
+                let value = geometry::interface::new_value(e, owner, sock_code)?;
+                e.ptr(sock, "socket_data", value)?;
                 let name_ptr = cstr_raw(e, &name_s)?;
                 let desc_ptr = cstr_raw(e, &desc_s)?;
                 let stype_ptr = cstr_raw(e, &stype_s)?;
@@ -2464,7 +2466,12 @@ impl NativeEngine {
                 e.ptr(sock, "identifier", id_ptr)?;
                 e.int(sock, "flag", if is_output { 2 } else { 1 })?;
                 let mut addrs = old_addrs;
-                addrs.push(sock.old);
+                let tree_view = e.value(tree_key)?;
+                let position = addrs.iter().position(|&address| tree_view.get(address).is_some_and(|item|
+                    item.ty() == "bNodeTreeInterfacePanel"
+                        || is_output && item.ty() == "bNodeTreeInterfaceSocket" && item.int("flag") & 2 == 0))
+                    .unwrap_or(addrs.len());
+                addrs.insert(position, sock.old);
                 let mut raw_ptrs = Vec::with_capacity(addrs.len() * header.pointer_size);
                 for addr in &addrs {
                     match (header.endian, header.pointer_size) {

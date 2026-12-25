@@ -1,18 +1,67 @@
-use super::{Op, Rna, Targets, choice, object_author::{active, current_collection, flag, place, placement, reject_view_drop, require_active, text}, object_edit::editable_selection};
+use super::{Op, Rna, Targets, choice, count, object_author::{active, current_collection, flag, place, placement, reject_view_drop, require_active, session_id, text}, object_edit::editable_selection};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use serde_json::{Map, Value};
 
 pub(super) const OPS: &[Op] = &[
     Op { id: "collection.create", keys: &["name"], poll: scene, run: |e, a, t, _| create_group(e, text(a, "name", "")?, &t.selected(e)?) },
+    Op { id: "collection.exporter_add", keys: &["name"], poll: editable_collection, run: |e, a, t, _| {
+        e.apidata_exporter_new(io_collection(e, t)?, text(a, "name", "")?, None)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "collection.exporter_move", keys: &["direction"], poll: editable_collection, run: |e, a, t, _| {
+        let collection = io_collection(e, t)?;
+        let direction = choice(a, "direction", "UP", &["UP", "DOWN"])?;
+        let row = e.value(collection)?;
+        let index = row.int("active_exporter_index").max(0) as usize;
+        let destination = if direction == "UP" { index.checked_sub(1) } else { index.checked_add(1) };
+        let n = row.list("exporters").count();
+        let Some(destination) = destination.filter(|&i| i < n && index < n) else { return Ok("CANCELLED"); };
+        e.apidata_exporter_move(collection, index, destination)?;
+        e.set_i32(collection, "active_exporter_index", destination as i32)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "collection.exporter_remove", keys: &["index"], poll: |e, t, m| {
+        editable_collection(e,t,m) && io_collection(e,t).and_then(|h| e.value(h)).is_ok_and(|c| c.list("exporters").next().is_some())
+    }, run: |e, a, t, _| {
+        let collection = io_collection(e,t)?;
+        let index = count(a, "index", 0, 0, i32::MAX as u32)?;
+        let Some(slot) = e.collection_items(collection, "exporters")?.get(index).copied() else { return Ok("CANCELLED"); };
+        e.apidata_exporter_remove(collection, slot)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "collection.importer_add", keys: &["name", "filepath", "filter_glob", "relative_path"], poll: |e, t, m| {
+        editable_collection(e,t,m) && io_collection(e,t).and_then(|h| e.value(h)).is_ok_and(|v| {
+            v.ptr("importer") == 0 && v.list("gobject").next().is_none() && v.list("children").next().is_none()
+        })
+    }, run: |e, a, t, _| {
+        let name = text(a, "name", "")?;
+        let path = text(a, "filepath", "")?;
+        let _ = text(a, "filter_glob", "")?;
+        let _ = flag(a, "relative_path", true)?;
+        e.add_collection_importer(io_collection(e,t)?, name, path)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "collection.importer_remove", keys: &[], poll: has_importer, run: |e, _, t, _| {
+        e.edit_pending_collection_importer(io_collection(e,t)?, true)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "collection.importer_clear", keys: &[], poll: has_importer, run: |e, _, t, _| {
+        e.edit_pending_collection_importer(io_collection(e,t)?, false)?;
+        Ok("FINISHED")
+    } },
+    Op { id: "collection.importer_make_local", keys: &[], poll: |e,t,m| {
+        has_importer(e,t,m) && io_collection(e,t).and_then(|h| e.collection_importer_path(h)).is_ok_and(|p| !p.is_empty())
+    }, run: |e, _, t, _| {
+        e.edit_pending_collection_importer(io_collection(e,t)?, true)?;
+        Ok("FINISHED")
+    } },
     Op { id: "collection.objects_remove", keys: &["collection"], poll: active, run: |e, a, t, _| remove(e, a, t, "SELECTED") },
     Op { id: "collection.objects_remove_active", keys: &["collection"], poll: active, run: |e, a, t, _| remove(e, a, t, "ACTIVE") },
     Op { id: "collection.objects_remove_all", keys: &[], poll: scene, run: |e, a, t, _| remove(e, a, t, "ALL") },
     Op { id: "object.collection_add", keys: &[], poll: active, run: |e, _, t, _| create_group(e, "", &[require_active(e, t)?]) },
     Op { id: "object.collection_link", keys: &["collection"], poll: active, run: |e, a, t, _| collection_link(e, a, t) },
-    Op { id: "object.collection_unlink", keys: &[], poll: active, run: |e, _, t, _| {
-        let ob = require_active(e, t)?;
-        let collection = current_collection(e)?;
-        if member(e, collection, ob)? { e.unlink_object(collection, ob)?; }
+    Op { id: "object.collection_unlink", keys: &[], poll: can_unlink, run: |e, _, _, _| {
+        e.remove(current_collection(e)?)?;
         Ok("FINISHED")
     } },
     Op { id: "object.make_links_scene", keys: &["scene"], poll: active, run: |e, a, t, _| link_scene(e, a, t) },
@@ -27,6 +76,28 @@ pub(super) const OPS: &[Op] = &[
 ];
 
 fn scene(e: &NativeEngine, _: &Targets, _: &str) -> bool { e.active_scene().is_ok() }
+
+pub(super) fn io_collection(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
+    t.collection.map_or_else(|| current_collection(e), Ok)
+}
+
+fn editable_collection(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    io_collection(e,t).and_then(|h| e.value(h)).is_ok_and(|c| {
+        c.ptr("id.lib") == 0 && c.ptr("id.override_library") == 0
+    })
+}
+
+fn has_importer(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    editable_collection(e,t,mode) && io_collection(e,t).and_then(|h| e.value(h)).is_ok_and(|c| c.ptr("importer") != 0)
+}
+
+fn can_unlink(e: &NativeEngine, _: &Targets, mode: &str) -> bool {
+    mode == "OBJECT" && current_collection(e).is_ok_and(|c| e.value(c).is_ok_and(|v| {
+        v.ptr("id.lib") == 0
+            && v.follow("id.override_library").is_none_or(|over| over.ptr("hierarchy_root") == c.old())
+            && e.active_scene().and_then(|s| e.ptr(s, "collection")).is_ok_and(|root| root != Some(c))
+    }))
+}
 
 fn create_group(e: &mut NativeEngine, name: &str, members: &[Handle]) -> Rna<&'static str> {
     let collection = e.create(Kind::Collection, if name.is_empty() { "Collection" } else { name })?;
@@ -101,13 +172,10 @@ fn instance(e: &mut NativeEngine, a: &Map<String, Value>, external: bool) -> Rna
     let _ = text(a, "name", "Collection")?;
     let name = text(a, "collection", "")?;
     let as_instance = flag(a, "use_instance", true)?;
-    let collection = if let Some(value) = a.get("session_uid") {
-        let uid = value.as_u64().ok_or_else(|| ShimError::value("'session_uid' expects an unsigned integer"))?;
-        if uid == 0 { find_instance_collection(e, name)? } else {
-            let item = e.items(Kind::Collection).into_iter().find(|&c| e.value(c).is_ok_and(|v| v.int("id.session_uid") as u64 == uid));
-            item.ok_or_else(|| ShimError::unsupported(format!("session_uid={uid}: collection is not loaded into this session")))?
-        }
-    } else { find_instance_collection(e, name)? };
+    let collection = match session_id(e, a, Kind::Collection)? {
+        Some(collection) => collection,
+        None => find_instance_collection(e, name)?,
+    };
     if external && !as_instance {
         let parent = current_collection(e)?;
         if parent != collection && !e.collection_items(parent, "children")?.contains(&collection) {

@@ -162,6 +162,19 @@ pub(super) fn set_name(e: &mut Edit<'_>, key: Key, requested: &str) -> Result<()
     Err(ShimError::range("too many duplicate shader effect names"))
 }
 
+fn segment_layout(e: &Edit<'_>, modifier: Key) -> Result<(&'static str, usize, i64, Key, usize)> {
+    let value = e.value(modifier)?;
+    let ty = match value.ty() {
+        "GreasePencilDashModifierData" => "GreasePencilDashModifierSegment",
+        "GreasePencilTimeModifierData" => "GreasePencilTimeModifierSegment",
+        _ => return Err(ShimError::invalid("a Dash or Time modifier is required")),
+    };
+    let dna = e.file.dna();
+    let stride = dna.find(ty).and_then(|id| dna.structure(id)).ok_or_else(|| ShimError::missing(ty))?.size;
+    Ok((ty, value.int("segments_num").max(0) as usize, value.int("segment_active_index"),
+        Key::data(modifier.owner, value.ptr("segments_array")), stride))
+}
+
 impl NativeEngine {
     pub fn gp_effects(&self, object: Handle) -> Result<Vec<Handle>> {
         let v = expected(self, object, "Object")?;
@@ -238,6 +251,50 @@ impl NativeEngine {
         })?;
         self.handle(key)
     }
+    pub fn gp_copy_effect(&mut self, object: Handle, effect: Handle) -> Result<()> {
+        self.writable(object)?;
+        let effects = self.gp_effects(object)?;
+        let at = effects.iter().position(|&h| h == effect).ok_or_else(|| ShimError::value("shader effect is not on this object"))?;
+        let value = self.value(effect)?;
+        let storage = value.ty().to_owned();
+        let name = value.string(NAME).to_owned();
+        self.edit(|e| {
+            let key = e.add(object.old(), &storage, 1)?;
+            let bytes = e.bytes(effect.key)?.to_vec();
+            e.bytes_mut(key)?.copy_from_slice(&bytes);
+            e.ptr(key, "shaderfx.prev", effect.old())?;
+            e.ptr(key, "shaderfx.next", effects.get(at + 1).map_or(0, |h| h.old()))?;
+            set_name(e, key, &name)?;
+            e.ptr(effect.key, "shaderfx.next", key.old)?;
+            if let Some(next) = effects.get(at + 1) {
+                e.ptr(next.key, "shaderfx.prev", key.old)?;
+            } else {
+                e.ptr(object.key, "shader_fx.last", key.old)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn gp_move_effect(&mut self, object: Handle, from: usize, to: usize) -> Result<()> {
+        self.writable(object)?;
+        let mut effects = self.gp_effects(object)?;
+        if from >= effects.len() || to >= effects.len() {
+            return Err(ShimError::range("shader effect index out of range"));
+        }
+        if from == to { return Ok(()); }
+        let effect = effects.remove(from);
+        effects.insert(to, effect);
+        self.edit(|e| {
+            e.ptr(object.key, "shader_fx.first", effects[0].old())?;
+            e.ptr(object.key, "shader_fx.last", effects[effects.len() - 1].old())?;
+            for (i, effect) in effects.iter().enumerate() {
+                e.ptr(effect.key, "shaderfx.prev", i.checked_sub(1).map_or(0, |p| effects[p].old()))?;
+                e.ptr(effect.key, "shaderfx.next", effects.get(i + 1).map_or(0, |h| h.old()))?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn gp_remove_effect(&mut self, object: Handle, effect: Handle) -> Result<()> {
         self.writable(object)?;
         if !self.gp_effects(object)?.contains(&effect) {
@@ -248,6 +305,79 @@ impl NativeEngine {
             e.delete(effect.key)
         })
     }
+    pub fn gp_modifier_segment_insert(&mut self, modifier: Handle) -> Result<()> {
+        self.writable(modifier)?;
+        self.edit(|e| {
+            let (ty, len, active, old, stride) = segment_layout(e, modifier.key)?;
+            let index = (active + 1).clamp(0, len as i64) as usize;
+            let key = e.add(modifier.owner(), ty, len + 1)?;
+            if len > 0 {
+                let bytes = e.bytes(old)?.to_vec();
+                let dest = e.bytes_mut(key)?;
+                dest[..index * stride].copy_from_slice(&bytes[..index * stride]);
+                dest[(index + 1) * stride..].copy_from_slice(&bytes[index * stride..]);
+            }
+            let endian = e.file.header().endian;
+            let dna = e.file.dna();
+            let sdna = dna.find(ty).ok_or_else(|| ShimError::missing(ty))?;
+            let offset = |name| dna.field(sdna, name).map(|f| f.offset).ok_or_else(|| ShimError::missing(name));
+            let name = offset("name")?;
+            const ONE: i32 = 1.0f32.to_bits() as i32;
+            let fields = if ty == "GreasePencilDashModifierSegment" {
+                [("dash", 2_i32), ("gap", 1), ("mat_nr", -1), ("radius", ONE), ("opacity", ONE)].as_slice()
+            } else {
+                [("segment_start", 1), ("segment_end", 2), ("segment_repeat", 1)].as_slice()
+            };
+            let data = &mut e.bytes_mut(key)?[index * stride..(index + 1) * stride];
+            data[name..name + 7].copy_from_slice(b"Segment");
+            for &(field, value) in fields {
+                let start = offset(field)?;
+                data[start..start + 4].copy_from_slice(&match endian {
+                    ba_blend::Endian::Little => value.to_le_bytes(),
+                    ba_blend::Endian::Big => value.to_be_bytes(),
+                });
+            }
+            e.ptr(modifier.key, "segments_array", key.old)?;
+            e.int(modifier.key, "segments_num", (len + 1) as i64)?;
+            e.int(modifier.key, "segment_active_index", index as i64)?;
+            if old.old != 0 { e.delete(old)?; }
+            Ok(())
+        })
+    }
+
+    pub fn gp_modifier_segment_remove(&mut self, modifier: Handle) -> Result<()> {
+        self.writable(modifier)?;
+        self.edit(|e| {
+            let (ty, len, active, old, stride) = segment_layout(e, modifier.key)?;
+            if active < 0 || active as usize >= len { return Err(ShimError::range("invalid active segment")); }
+            let index = active as usize;
+            let address = if len == 1 { 0 } else {
+                let key = e.add(modifier.owner(), ty, len - 1)?;
+                let bytes = e.bytes(old)?.to_vec();
+                let dest = e.bytes_mut(key)?;
+                dest[..index * stride].copy_from_slice(&bytes[..index * stride]);
+                dest[index * stride..].copy_from_slice(&bytes[(index + 1) * stride..]);
+                key.old
+            };
+            e.ptr(modifier.key, "segments_array", address)?;
+            e.int(modifier.key, "segments_num", (len - 1) as i64)?;
+            e.int(modifier.key, "segment_active_index", active.min(len as i64 - 2))?;
+            e.delete(old)
+        })
+    }
+
+    pub fn gp_modifier_segment_move(&mut self, modifier: Handle, to: usize) -> Result<()> {
+        self.writable(modifier)?;
+        self.edit(|e| {
+            let (_, len, active, old, stride) = segment_layout(e, modifier.key)?;
+            if active < 0 || active as usize >= len || to >= len { return Err(ShimError::range("invalid segment index")); }
+            let from = active as usize;
+            let data = e.bytes_mut(old)?;
+            for i in 0..stride { data.swap(from * stride + i, to * stride + i); }
+            e.int(modifier.key, "segment_active_index", to as i64)
+        })
+    }
+
     pub fn gp_clear_effects(&mut self, object: Handle) -> Result<()> {
         self.writable(object)?;
         let effects = self.gp_effects(object)?;

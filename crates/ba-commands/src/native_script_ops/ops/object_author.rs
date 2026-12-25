@@ -49,6 +49,16 @@ pub(super) fn active(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mode == "OBJECT" && t.active(e).is_some_and(|h| e.value(h).is_ok_and(|v| v.ptr("id.lib") == 0))
 }
 
+pub(super) fn mesh_submode(value: &Value) -> Rna<u8> {
+    let modes = value.as_array().ok_or_else(|| ShimError::value(format!("mesh_select_mode={value}: expected an array of VERT, EDGE and FACE")))?;
+    modes.iter().try_fold(0, |mask, item| Ok(mask | match item.as_str() {
+        Some("VERT") => 1,
+        Some("EDGE") => 2,
+        Some("FACE") => 4,
+        _ => return Err(ShimError::value(format!("mesh_select_mode={value}: unknown value {item}"))),
+    }))
+}
+
 pub(super) fn require_active(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     t.active(e).ok_or_else(|| ShimError::missing("active object"))
 }
@@ -139,14 +149,23 @@ pub(super) fn reject_view_drop(a: &Map<String, Value>) -> Rna<()> {
     Ok(())
 }
 
-fn named_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -> Rna<Handle> {
-    if let Some(value) = a.get("session_uid") {
-        let uid = value.as_u64().ok_or_else(|| ShimError::value("'session_uid' expects an unsigned integer"))?;
-        if uid != 0 {
-            return e.items(kind).into_iter().find(|&id| e.value(id).is_ok_and(|v| v.int("id.session_uid") as u64 == uid))
-                .ok_or_else(|| ShimError::unsupported(format!("session_uid={uid}: data-block is not loaded in this session")));
-        }
+pub(super) fn session_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -> Rna<Option<Handle>> {
+    let Some(value) = a.get("session_uid") else { return Ok(None); };
+    let uid = value.as_u64().filter(|&n| n <= (1_u64 << 53) - 1)
+        .ok_or_else(|| ShimError::value(format!("session_uid={value}: expected an exactly representable unsigned integer")))?;
+    if uid == 0 { return Ok(None); }
+    let mut matches = e.items(kind).into_iter().filter(|id| id.session_uid() == uid);
+    let id = matches.next().ok_or_else(|| ShimError::unsupported(format!(
+        "session_uid={uid}: data-block is not loaded in this session"
+    )))?;
+    if matches.next().is_some() {
+        return Err(ShimError::unsupported(format!("session_uid={uid}: more than one data-block matches")));
     }
+    Ok(Some(id))
+}
+
+fn named_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -> Rna<Handle> {
+    if let Some(id) = session_id(e, a, kind)? { return Ok(id); }
     let name = text(a, "name", "")?;
     e.find(kind, name)
 }
@@ -212,7 +231,7 @@ fn copy_modifier(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> R
     let selected = flag(a, "use_selected_objects", false)?;
     let targets = if selected { editable_selection(e, t)? } else { vec![active] };
     for target in targets {
-        let modifier = if name.is_empty() { e.ptr(target, "active_modifier")? } else { e.find_modifier(target, name).ok() };
+        let modifier = if name.is_empty() { e.active_modifier(target)? } else { e.find_modifier(target, name).ok() };
         if let Some(modifier) = modifier {
             e.copy_modifier_to_object(target, modifier, target)?;
         }

@@ -30,6 +30,7 @@ pub(super) fn pointer(ty: &str, key: &str) -> Option<(&'static str, bool)> {
         ("Tex", "node_tree") => ("nodetree", false),
         ("Speaker", "sound") => ("sound", true),
         ("ImagePackedFile", "packed_file") => ("packedfile", false),
+        ("Collection", "importer") => ("importer", false),
         _ => return None,
     })
 }
@@ -1470,7 +1471,7 @@ impl NativeEngine {
         let (_, label) = EXPORTERS
             .iter()
             .find(|(id, _)| id == &ty)
-            .ok_or_else(|| ShimError::value("unknown collection file handler"))?;
+            .ok_or_else(|| ShimError::unsupported(format!("name={ty:?}: unsupported collection export file handler")))?;
         let name = name.unwrap_or(label);
         let name = &name[..name.floor_char_boundary(63)];
         let used = v
@@ -1493,6 +1494,57 @@ impl NativeEngine {
             Ok(k)
         })?;
         self.handle(key)
+    }
+
+    pub fn add_collection_importer(&mut self, collection: Handle, name: &str, filepath: &str) -> Result<()> {
+        self.writable(collection)?;
+        if !EXPORTERS.iter().any(|&(id, _)| id == name) {
+            return Err(ShimError::unsupported(format!("name={name:?}: unsupported collection import file handler")));
+        }
+        let key = self.edit(|e| {
+            let importer = e.add(collection.owner(), "CollectionImport", 1)?;
+            let properties = e.add(collection.owner(), "IDProperty", 1)?;
+            e.int(properties, "type", 6)?;
+            e.string(properties, "name", "import_properties")?;
+            e.string(importer, "fh_idname", name)?;
+            e.int(importer, "flag", 1)?;
+            e.ptr(importer, "import_properties", properties.old)?;
+            e.ptr(collection.key, "importer", importer.old)?;
+            Ok(importer)
+        })?;
+        if !filepath.is_empty() {
+            self.idprop_set(self.handle(key)?, "filepath", json!(filepath))?;
+        }
+        Ok(())
+    }
+
+    pub fn collection_importer_path(&self, collection: Handle) -> Result<String> {
+        let old = self.value(collection)?.ptr("importer");
+        let Some(importer) = owned(self, collection, old)? else { return Ok(String::new()); };
+        let Some(root) = self.value(importer)?.follow("import_properties") else { return Ok(String::new()); };
+        Ok(root.list("data.group").find(|p| p.string("name") == "filepath")
+            .map_or_else(String::new, |p| p.string("data.pointer").to_owned()))
+    }
+
+    pub fn edit_pending_collection_importer(&mut self, collection: Handle, remove: bool) -> Result<()> {
+        self.writable(collection)?;
+        let record = self.value(collection)?;
+        let old = record.ptr("importer");
+        if record.list("gobject").next().is_some() {
+            return Err(ShimError::unsupported(format!(
+                "filepath={:?}: editing a collection importer with an archived library is not supported",
+                self.collection_importer_path(collection)?
+            )));
+        }
+        if !remove { return Ok(()); }
+        let importer = owned(self, collection, old)?.ok_or_else(|| ShimError::missing("collection importer"))?;
+        for key in self.idprop_keys(importer)? { self.idprop_remove(importer, &key)?; }
+        let properties = self.value(importer)?.ptr("import_properties");
+        self.edit(|e| {
+            e.ptr(collection.key, "importer", 0)?;
+            if properties != 0 { e.delete(Key::data(collection.owner(), properties))?; }
+            e.delete(importer.key)
+        })
     }
 
     pub fn apidata_exporter_move(

@@ -75,6 +75,8 @@ pub(super) const OPS: &[Op] = &[
         e.key_block_set_points_flat(block, result.as_flattened())?;
         Ok("FINISHED")
     }),
+    Op { id: "object.join_shapes", keys: &["use_mirror"], poll: mesh, run: |e, a, t, w| copy_shapes(e, a, t, w, true) },
+    Op { id: "object.update_shapes", keys: &["use_mirror"], poll: has_keys, run: |e, a, t, w| copy_shapes(e, a, t, w, false) },
     key!("remove", &["all", "apply_mix"], has_keys, |e, a, t, _| {
         let ob = require_active(e, t)?;
         let all = flag(a, "all", false)?;
@@ -91,6 +93,65 @@ pub(super) const OPS: &[Op] = &[
         Ok("FINISHED")
     }),
 ];
+
+fn copy_shapes(e: &mut NativeEngine, a: &serde_json::Map<String, serde_json::Value>, t: &Targets, warnings: &mut Vec<String>, add: bool) -> Rna<&'static str> {
+    let target = require_active(e, t)?;
+    let mirror = flag(a, "use_mirror", false)?;
+    let mesh = e.mesh_read(target)?;
+    let selected = super::object_edit::editable_selection(e, t)?;
+    let mut copies = Vec::new();
+    for source in selected {
+        if source == target || e.value(source)?.int("type") != 1 { continue; }
+        let name = e.value(source)?.id_name().to_owned();
+        let name = if mirror {
+            if let Some(n) = name.strip_suffix(".L") { format!("{n}.R") }
+            else if let Some(n) = name.strip_suffix(".R") { format!("{n}.L") }
+            else { return Err(ShimError::value("Selected objects' names must use .L or .R suffix")); }
+        } else { name };
+        let mut eval_warnings = Vec::new();
+        let evaluated = e.object_polygon_mesh(source, true, &mut eval_warnings)?;
+        if let Some(warning) = eval_warnings.first() {
+            return Err(ShimError::unsupported(format!("cannot evaluate source shape {name:?}: {warning}")));
+        }
+        let positions = if let Some(evaluated) = evaluated.filter(|m| m.positions.len() == mesh.positions.len()) {
+            evaluated.positions
+        } else { e.mesh_read(source)?.positions };
+        if positions.len() != mesh.positions.len() {
+            warnings.push("Selected meshes must have equal numbers of vertices".into());
+            return Ok("CANCELLED");
+        }
+        copies.push((name, positions));
+    }
+    if copies.is_empty() {
+        warnings.push("No source mesh objects selected".into());
+        return Ok("CANCELLED");
+    }
+    let mut blocks = shape_blocks(e, target)?;
+    let active = (e.value(target)?.int("shapenr") - 1).max(0) as i32;
+    if blocks.is_empty() && add { blocks.push(e.shape_key_add(target, "Basis", false)?); }
+    let mirror_map = mirror.then(|| x_mirror(&mesh.positions));
+    let mut changed = false;
+    for (name, mut positions) in copies {
+        let key = if add { e.shape_key_add(target, &name, false)? } else {
+            let Some(key) = blocks.iter().copied().find(|&key| e.value(key).is_ok_and(|k| k.string("name") == name)) else { continue; };
+            key
+        };
+        if let Some(map) = &mirror_map {
+            let source = positions.clone();
+            for (j, index) in map.iter().copied().enumerate() {
+                if let Some(index) = index {
+                    let [x, y, z] = source[index];
+                    positions[j] = [-x, y, z];
+                }
+            }
+        }
+        e.key_block_set_points_flat(key, positions.as_flattened())?;
+        changed = true;
+    }
+    if !changed { return Err(ShimError::value("No name matches between selected objects and shape keys")); }
+    if add { e.set_i32(target, "active_shape_key_index", active)?; }
+    Ok("FINISHED")
+}
 
 fn mesh(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mode != "EDIT" && t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v|

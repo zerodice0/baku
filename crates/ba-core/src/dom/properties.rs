@@ -1966,6 +1966,7 @@ impl NativeEngine {
             }
             (_, "users") => return Ok(json!(self.doc.id_users(h.old()))),
             (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
+            (Kind::Object, "active_material_index") => return Ok(json!((v.int("actcol") - 1).max(0))),
             (Kind::Object, "type") => {
                 return Ok(json!(
                     ba_blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
@@ -2443,6 +2444,13 @@ impl NativeEngine {
             return self.edit(|e| e.int(object, "softflag", if enable { old | bit } else { old & !bit }));
         }
         let kind = Kind::from_type(v.ty());
+        if kind == Kind::Object && path == "active_material_index" {
+            let requested = value.as_i64().ok_or_else(|| ShimError::value("active_material_index expects an integer"))?;
+            let max = (v.int("totcol") - 1).max(0);
+            self.edit(|e| e.int(h.key, "actcol", requested.clamp(0, max) + 1))?;
+            self.note_animated_write(h, path, -1);
+            return Ok(());
+        }
         let handled = match v.ty() {
             "bNode" => {
                 let idname = v.string("idname");

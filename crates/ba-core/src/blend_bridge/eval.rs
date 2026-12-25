@@ -1429,11 +1429,15 @@ pub(crate) fn apply_modifier_cage(
     modifier_old: u64,
     prepare: impl FnOnce(&mut Mesh),
 ) -> Result<Mesh> {
-    modifier_cage(file, object_old, modifier_old, false, prepare)
+    modifier_cage(file, object_old, modifier_old, false, true, prepare)
 }
 
 pub(crate) fn decimate_face_count(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<usize> {
-    Ok(modifier_cage(file, object_old, modifier_old, true, |_| {})?.face_count())
+    Ok(modifier_cage(file, object_old, modifier_old, true, true, |_| {})?.face_count())
+}
+
+pub(crate) fn mesh_before_modifier(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<Mesh> {
+    modifier_cage(file, object_old, modifier_old, true, false, |_| {})
 }
 
 fn modifier_cage(
@@ -1441,6 +1445,7 @@ fn modifier_cage(
     object_old: u64,
     modifier_old: u64,
     include_prefix: bool,
+    include_modifier: bool,
     prepare: impl FnOnce(&mut Mesh),
 ) -> Result<Mesh> {
     let file = Blend::parse(file.as_bytes())?.with_evaluation(ba_blend::scene::InstanceMode::Viewport);
@@ -1460,7 +1465,7 @@ fn modifier_cage(
     let worlds = objects.iter().map(|o| (o.old, glam::Mat4::from_cols_array_2d(&o.matrix_world))).collect();
     let active = object.modifiers.iter().take_while(|m| m.old != modifier_old)
         .filter(|m| include_prefix && modifier_visible(&file, m) && !skip_in_stack(&m.kind))
-        .chain(std::iter::once(modifier));
+        .chain(include_modifier.then_some(modifier));
     let sample = if active.clone().any(|m| matches!(m.kind.as_str(), "ARMATURE" | "HOOK" | "LATTICE" | "UV_WARP")) {
         super::rigs::evaluate_pose(&file, std::path::Path::new("."), &objects, frame)
     } else {

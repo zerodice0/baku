@@ -33,6 +33,11 @@ pub(super) const OPS: &[Op] = &[
     group!("remove", &["all", "all_unlocked"], has_group, |e, a, t, _| remove(e, a, t)),
     group!("remove_from", &["use_all_groups", "use_all_verts"], group_edit, |e, a, t, _| transform(e, a, t, "REMOVE")),
     group!("sort", &["sort_type"], has_group, |e, a, t, _| sort(e, a, t)),
+    Op { id: "object.vertex_weight_copy", keys: &[], poll: vertex_mask, run: |e, a, t, _| edit_weights(e, a, t, WeightEdit::Copy) },
+    Op { id: "object.vertex_weight_delete", keys: &["weight_group"], poll: vertex_mask, run: |e, a, t, _| edit_weights(e, a, t, WeightEdit::Delete) },
+    Op { id: "object.vertex_weight_normalize_active_vertex", keys: &[], poll: vertex_mask, run: |e, a, t, _| edit_weights(e, a, t, WeightEdit::Normalize) },
+    Op { id: "object.vertex_weight_paste", keys: &["weight_group"], poll: vertex_mask, run: |e, a, t, _| edit_weights(e, a, t, WeightEdit::Paste) },
+    Op { id: "object.vertex_weight_set_active", keys: &["weight_group"], poll: vertex_mask, run: |e, a, t, _| edit_weights(e, a, t, WeightEdit::Active) },
 ];
 
 fn mesh(e: &NativeEngine, t: &Targets, _: &str) -> bool {
@@ -43,6 +48,83 @@ fn has_group(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mesh(e, t, mode) && t.active(e).is_some_and(|ob| e.vertex_group_active_index(ob).is_ok_and(|i| i >= 0))
 }
 fn group_edit(e: &NativeEngine, t: &Targets, mode: &str) -> bool { mode == "EDIT" && has_group(e, t, mode) }
+
+fn vertex_mask(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    mesh(e, t, mode) && (mode == "EDIT" || mode == "WEIGHT_PAINT" && t.active(e).is_some_and(|ob| {
+        e.value(ob).is_ok_and(|v| v.follow("data").is_some_and(|m| m.int("editflag") & (1 << 5) != 0))
+    }))
+}
+
+enum WeightEdit { Copy, Delete, Normalize, Paste, Active }
+
+fn edit_weights(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: WeightEdit) -> Rna<&'static str> {
+    let object = require_active(e, t)?;
+    let groups = e.collection_items(object, "vertex_groups")?;
+    let index = a.get("weight_group").map_or(Ok(-1), |v| v.as_i64().filter(|i| (-1..=i32::MAX as i64).contains(i))
+        .ok_or_else(|| ShimError::value(format!("weight_group={v}: expected an integer from -1 to {}", i32::MAX))))?;
+    if matches!(op, WeightEdit::Active) {
+        if index != -1 { e.set_vertex_group_active_index(object, index as i32)?; }
+        return Ok("FINISHED");
+    }
+    if matches!(op, WeightEdit::Delete | WeightEdit::Paste) {
+        let group = groups.get(index as usize).ok_or_else(|| ShimError::value("Invalid vertex group index"))?;
+        if e.value(*group)?.int("flag") & 1 != 0 { return Err(ShimError::value("Vertex group is locked")); }
+    }
+    let select = e.mesh_edit_selection(object)?;
+    let Some(&[0, vertex]) = select.history.last() else {
+        return Ok(if matches!(op, WeightEdit::Normalize | WeightEdit::Delete) { "CANCELLED" } else { "FINISHED" });
+    };
+    let data = e.value(object)?.follow("data").ok_or_else(|| ShimError::missing("mesh data"))?;
+    if data.int("symmetry") & 1 != 0 && !matches!(op, WeightEdit::Delete) {
+        return Err(ShimError::unsupported("use_mirror_x=true: mirrored active-vertex weight edits are not supported"));
+    }
+    let mut mesh = e.mesh_read(object)?;
+    if mesh.weights.is_empty() {
+        return Ok(if matches!(op, WeightEdit::Normalize) { "CANCELLED" } else { "FINISHED" });
+    }
+    let subset = e.value(e.active_scene()?)?.follow("tool_settings").map_or(0, |s| s.int("vgroupsubset"));
+    let active_group = e.vertex_group_active_index(object)? as u32;
+    let includes = |g: u32| subset != 1 || g == active_group;
+    if matches!(op, WeightEdit::Copy | WeightEdit::Normalize) && !matches!(subset, 0 | 1) {
+        return Err(ShimError::unsupported(format!("tool_settings.vertex_group_subset={subset}: bone filtering is not supported")));
+    }
+    if matches!(op, WeightEdit::Delete) {
+        if let Some(i) = mesh.weights[vertex].iter().position(|&(g, _)| g == index as u32) { mesh.weights[vertex].swap_remove(i); }
+    } else if matches!(op, WeightEdit::Normalize) {
+        let weights = &mut mesh.weights[vertex];
+        let locked = groups.iter().map(|&group| Ok(e.value(group)?.int("flag") & 1 != 0)).collect::<Rna<Vec<_>>>()?;
+        if let [(group, weight)] = weights.as_mut_slice() {
+            if includes(*group) && !locked[*group as usize] { *weight = 1.0; }
+        } else {
+            let mut fixed = 0.0f32;
+            let mut total = 0.0f32;
+            for &(g, w) in weights.iter() {
+                if includes(g) {
+                    if locked[g as usize] { fixed += w; } else { total += w; }
+                }
+            }
+            if total > 0.0 {
+                let scale = (1.0 - fixed).max(0.0) / total;
+                for (g, w) in weights {
+                    if includes(*g) && !locked[*g as usize] { *w = (*w * scale).min(1.0); }
+                }
+            }
+        }
+    } else {
+        let src = mesh.weights[vertex].clone();
+        for id in select.domain_ids(0).filter(|&i| i != vertex) {
+            let out = &mut mesh.weights[id];
+            for group in 0..groups.len() as u32 {
+                if !(if matches!(op, WeightEdit::Paste) { group == index as u32 } else { includes(group) }) { continue; }
+                let weight = src.iter().find_map(|&(g,w)| (g == group).then_some(w));
+                if let Some((_, w)) = out.iter_mut().find(|(g,_)| *g == group) { *w = weight.unwrap_or(0.0); }
+                else if let Some(w) = weight { out.push((group,w)); }
+            }
+        }
+    }
+    e.replace_object_weights(object, &mesh.weights)?;
+    Ok("FINISHED")
+}
 
 fn active_group(e: &NativeEngine, ob: Handle) -> Rna<(usize, Handle)> {
     let index = e.vertex_group_active_index(ob)? as usize;

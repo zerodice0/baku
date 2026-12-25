@@ -221,8 +221,14 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         }
         bump(&mut counts, &known, sc.ptr("world"));
         bump(&mut counts, &known, sc.ptr("clip"));
-        if sc.field("compositing_node_group").is_some() {
+        if sc.list("compositor_effects").next().is_none() && sc.field("compositing_node_group").is_some() {
             bump(&mut counts, &known, sc.ptr("compositing_node_group"));
+        }
+        for effect in sc.list("compositor_effects") {
+            bump(&mut counts, &known, effect.ptr("node_group"));
+            if let Some(properties) = effect.follow("system_properties") {
+                count_id_properties(properties, &known, &mut counts);
+            }
         }
         if let Some(tree) = sc.follow("nodetree").filter(|t| t.ty() == "bNodeTree") {
             count_node_tree(tree, &known, &mut counts);
