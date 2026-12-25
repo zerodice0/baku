@@ -3150,7 +3150,7 @@ fn build_entity_notes(
         {
             let (map, remember) = if let Some(cached) = topology.as_ref().filter(|cached| {
                 cached.offsets == authored.face_offsets && cached.corners == authored.corner_verts
-                    && cached.triangles == bsg_mesh.indices
+                    && *cached.triangles == *bsg_mesh.indices
             }) {
                 (Some(Cow::Borrowed(cached.map.as_slice())), false)
             } else if let Some(map) = authored_corner_map(&authored, &bsg_mesh.indices) {
@@ -3495,6 +3495,7 @@ struct GltfParams {
     all_vertex_colors: bool,
     animation_mode: animation::AnimationMode,
     animation_mode_explicit: bool,
+    force_sampling: bool,
     image_format: String,
     tangents: bool,
     texcoords: bool,
@@ -3585,6 +3586,7 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
         all_vertex_colors: flag(params, "export_all_vertex_colors", true)?,
         animation_mode,
         animation_mode_explicit,
+        force_sampling: flag(params, "export_force_sampling", false)?,
         image_format,
         tangents: flag(params, "export_tangents", true)?,
         texcoords: flag(params, "export_texcoords", true)?,
@@ -4448,11 +4450,11 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         if animate || rewritten {
             let animated = if mode == Some(animation::AnimationMode::NlaTracks) {
                 animation::write_nla(ctx.engine, &object_index, &mut json, &mut bin, base.len(), &mut deformation,
-                    &mesh_nodes, &node_ids, gltf_params.y_up, camera_fovs, &mut warnings)?
+                    &mesh_nodes, &node_ids, gltf_params.y_up, camera_fovs, gltf_params.force_sampling, &mut warnings)?
             } else {
                 animation::write(
                     ctx.engine, &mut json, &mut bin, base.len(), &deformation, &mesh_nodes,
-                    &node_ids, &samples, mode, ranged.then_some(span), &object_index, gltf_params.y_up, &mut warnings,
+                    &node_ids, &samples, mode, gltf_params.force_sampling, ranged.then_some(span), &object_index, gltf_params.y_up, &mut warnings,
                 )?
             };
             rewritten |= animated;

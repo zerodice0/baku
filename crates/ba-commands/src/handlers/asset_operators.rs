@@ -131,10 +131,11 @@ fn run_extra(
 /// `export_scene.gltf`: `asset.export` as GLB or glTF.
 pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     const OP: &str = "export_scene.gltf";
-    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_animation_mode (ACTIONS, ACTIVE_ACTIONS, NLA_TRACKS, SCENE), export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_vertex_color_name, export_all_vertex_colors, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright, export_pointer_animation";
+    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_animation_mode (ACTIONS, ACTIVE_ACTIONS, NLA_TRACKS, SCENE), export_force_sampling, export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_vertex_color_name, export_all_vertex_colors, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright, export_pointer_animation";
     const EXTRA: &[&str] = &[
         "export_current_frame",
         "export_animation_mode",
+        "export_force_sampling",
         "use_mesh_edges",
         "export_yup",
         "export_cameras",
@@ -166,6 +167,7 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
     params.insert("export_lights".into(), json!(false));
     params.insert("export_current_frame".into(), json!(false));
     params.insert("export_tangents".into(), json!(false));
+    params.insert("export_force_sampling".into(), json!(true));
     let mut ignored = Vec::new();
     let unsupported_value = |key: &str, value: &Value| {
         let rendered = value
@@ -200,7 +202,7 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             "export_apply" => {
                 params.insert("apply_modifiers".into(), value.clone());
             }
-            "export_animations" | "export_current_frame" | "use_mesh_edges" => {
+            "export_animations" | "export_current_frame" | "export_force_sampling" | "use_mesh_edges" => {
                 if !value.is_boolean() {
                     return Err(unsupported_value(key, value));
                 }

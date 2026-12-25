@@ -387,6 +387,7 @@ pub(super) fn write(
     node_ids: &[Id],
     samples: &[Frame],
     mode: Option<AnimationMode>,
+    sampled: bool,
     range: Option<(i64, i64)>,
     objects: &super::scene::ObjectIndex,
     y_up: bool,
@@ -397,7 +398,7 @@ pub(super) fn write(
     let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
     let animated = if let Some(mode @ (AnimationMode::Actions | AnimationMode::ActiveActions)) = mode {
         clips::write_actions(engine, objects, &mut writer, deform, mesh_nodes, node_ids,
-            &rig_nodes, axes, mode, range, warnings)?
+            &rig_nodes, axes, mode, sampled, range, warnings)?
     } else {
         append_take(engine, &mut writer, deform, mesh_nodes, node_ids, &rig_nodes,
             samples, axes, "Animation", warnings)?
@@ -531,6 +532,7 @@ pub(super) fn write_nla(
     node_ids: &[Id],
     y_up: bool,
     camera_fovs: bool,
+    sampled: bool,
     warnings: &mut Vec<String>,
 ) -> Result<bool, CommandError> {
     let mut writer = Writer { json, bin, base_len };
@@ -598,7 +600,7 @@ pub(super) fn write_nla(
         }
     }
     let mut clips = if takes.iter().any(|take| take.direct.is_some()) {
-        Some(clips::Clips::new(engine, objects, writer.json, deform, mesh_nodes, node_ids, &rig_nodes, axes)?)
+        Some(clips::Clips::new(engine, objects, writer.json, deform, mesh_nodes, node_ids, &rig_nodes, axes, sampled)?)
     } else {
         None
     };

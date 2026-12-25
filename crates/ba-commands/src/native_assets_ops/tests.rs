@@ -4257,6 +4257,21 @@ fn gltf_keyed_interpolation_survives_export_and_reversed_nla_timing() {
     assert_eq!(times, [1. / 24., 7. / 24.]);
     assert_eq!(values, [0., 0., 36., 12., 3., 0.]);
 
+    let file = dir.path().join("sampled.glb");
+    run(&mut engine, "asset.export", json!({
+        "path": text(&file), "objects": ["Cube"], "export_force_sampling": true,
+    })).unwrap();
+    let sampled = ::gltf::Gltf::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let clip = sampled.animations().next().unwrap();
+    assert_eq!(clip.name(), Some("CubeAction"));
+    let channel = clip.channels().find(|channel| channel.target().property() == Property::Translation).unwrap();
+    assert_eq!(channel.sampler().interpolation(), Interpolation::Linear);
+    let reader = channel.reader(|_| sampled.blob.as_deref());
+    assert_eq!(reader.read_inputs().unwrap().collect::<Vec<_>>(), (1..=7).map(|f| f as f32 / 24.).collect::<Vec<_>>());
+    let Some(ReadOutputs::Translations(values)) = reader.read_outputs() else { panic!("translation output") };
+    let values = values.map(|v| v[0]).collect::<Vec<_>>();
+    assert_eq!((values[0], values[6]), (0., 3.));
+
     let adt = engine.ptr(cube, "adt").unwrap().unwrap();
     let track = engine.nla_track_new(adt, None).unwrap();
     engine.set_json(track, "name", json!("Reverse")).unwrap();

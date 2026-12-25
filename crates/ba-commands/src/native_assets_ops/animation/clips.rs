@@ -26,6 +26,8 @@ pub(super) struct Clips {
     by_action: HashMap<u64, usize>,
     input_cache: HashMap<Vec<u32>, usize>,
     fps: f64,
+    /// Blender's `export_force_sampling`: sample curves per frame and name clips after their action.
+    sampled: bool,
 }
 
 #[derive(Default)]
@@ -163,6 +165,7 @@ impl Clips {
     pub(super) fn new(
         engine: &NativeEngine, objects: &ObjectIndex, doc: &Json, deform: &Deformations,
         mesh_nodes: &[(usize, Id)], node_ids: &[Id], rig_nodes: &[usize], axes: DMat4,
+        sampled: bool,
     ) -> Result<Self, CommandError> {
         let mut owners = Vec::new();
         let mut index = HashMap::new();
@@ -250,7 +253,7 @@ impl Clips {
         let actions = engine.document().actions().collect::<Vec<_>>();
         let by_action = actions.iter().enumerate().map(|(index, action)| (action.old, index)).collect();
         let fps = super::fps(engine)?;
-        Ok(Self { owners, actions, by_action, input_cache: HashMap::new(), fps: if fps.is_finite() && fps > 0. { fps } else { 24. } })
+        Ok(Self { owners, actions, by_action, input_cache: HashMap::new(), fps: if fps.is_finite() && fps > 0. { fps } else { 24. }, sampled })
     }
 
     pub(super) fn supports_strip(&self, owner: Handle, strip: &NlaStrip) -> bool {
@@ -266,7 +269,7 @@ impl Clips {
         let Some(owner) = self.owners.iter().find(|entry| entry.handle == owner) else { return Ok(()) };
         let action = &self.actions[index];
         let curves = bound_curves(action, strip.slot_handle);
-        let timing = Timing::strip(strip, origin, self.fps);
+        let timing = Timing::strip(strip, origin, self.fps, self.sampled);
         emit(owner, &curves, timing, writer, &mut self.input_cache, clip, warnings)
     }
 
@@ -294,7 +297,7 @@ impl Clips {
         let mut groups = Vec::<(String, Vec<usize>)>::new();
         let mut names = HashMap::new();
         for (index, action) in self.actions.iter().enumerate() {
-            let name = if mode == AnimationMode::Actions { self.action_label(&action.name) } else { action.name.clone() };
+            let name = if mode == AnimationMode::Actions && !self.sampled { self.action_label(&action.name) } else { action.name.clone() };
             let group = *names.entry(name.clone()).or_insert_with(|| {
                 groups.push((name, Vec::new()));
                 groups.len() - 1
@@ -305,7 +308,7 @@ impl Clips {
             let mut clip = Clip::default();
             let origin = range.map_or_else(|| indices.iter().flat_map(|&i| self.actions[i].all_fcurves())
                 .flat_map(|c| &c.keyframes).map(|k| k.frame).fold(0., f32::min), |r| (r.0 as f32).min(0.));
-            let timing = Timing { range: range.map(|(a, b)| (a as f32, b as f32)), frame0: 0., time0: 0., scale: 1., origin, fps: self.fps };
+            let timing = Timing { range: range.map(|(a, b)| (a as f32, b as f32)), frame0: 0., time0: 0., scale: 1., origin, fps: self.fps, sampled: self.sampled };
             for index in indices {
                 let action = &self.actions[index];
                 if mode == AnimationMode::ActiveActions {
@@ -365,9 +368,9 @@ impl Clips {
 pub(super) fn write_actions(
     engine: &NativeEngine, objects: &ObjectIndex, writer: &mut Writer<'_>, deform: &Deformations,
     mesh_nodes: &[(usize, Id)], node_ids: &[Id], rig_nodes: &[usize], axes: DMat4,
-    mode: AnimationMode, range: Option<(i64, i64)>, warnings: &mut Vec<String>,
+    mode: AnimationMode, sampled: bool, range: Option<(i64, i64)>, warnings: &mut Vec<String>,
 ) -> Result<bool, CommandError> {
-    let mut clips = Clips::new(engine, objects, writer.json, deform, mesh_nodes, node_ids, rig_nodes, axes)?;
+    let mut clips = Clips::new(engine, objects, writer.json, deform, mesh_nodes, node_ids, rig_nodes, axes, sampled)?;
     clips.write(writer, mode, range, warnings)
 }
 
@@ -459,16 +462,17 @@ struct Timing {
     scale: f32,
     origin: f32,
     fps: f64,
+    sampled: bool,
 }
 
 impl Timing {
-    fn strip(strip: &NlaStrip, origin: f32, fps: f64) -> Self {
+    fn strip(strip: &NlaStrip, origin: f32, fps: f64, sampled: bool) -> Self {
         let reverse = strip.flags & (1 << 11) != 0;
         let scale = strip.scale.abs();
         Self {
             range: Some((strip.actstart, strip.actend)), frame0: strip.actstart,
             time0: if reverse { strip.end } else { strip.start }, scale: if reverse { -scale } else { scale },
-            origin, fps,
+            origin, fps, sampled,
         }
     }
 
@@ -494,7 +498,7 @@ impl Timing {
             Interpolation::Step
         } else if unmodified && !force_bake && segments().all(|k| k.sampled || k.interpolation == 1) {
             Interpolation::Linear
-        } else if unmodified && can_cubic && exact_cubic(curves, &frames) {
+        } else if unmodified && can_cubic && !self.sampled && exact_cubic(curves, &frames) {
             Interpolation::CubicSpline
         } else {
             Interpolation::Bake

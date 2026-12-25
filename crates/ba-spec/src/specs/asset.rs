@@ -429,6 +429,11 @@ Like asset.export this may be submitted as a background job: background: true re
                         "default": "ACTIONS",
                         "description": "glTF animation export mode. Defaults to Blender 5.3's ACTIONS unless frame_start or frame_end is supplied without a mode, which selects SCENE. ACTIONS exports compatible actions; ACTIVE_ACTIONS exports only bound actions; NLA_TRACKS exports unmuted NLA tracks; SCENE samples the evaluated scene over the frame range into one animation."
                     },
+                    "export_force_sampling": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "glTF only: sample curves at every frame, as Blender's operator does by default, and name each clip after its action. When off, keys that glTF can represent exactly are written as authored (STEP, LINEAR or CUBICSPLINE)."
+                    },
                     "export_vertex_color": {
                         "type": "string",
                         "enum": ["MATERIAL", "ACTIVE", "NAME", "NONE", "ALL"],
