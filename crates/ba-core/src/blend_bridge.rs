@@ -1211,9 +1211,20 @@ impl EvalCache {
             return Ok(None);
         }
         let Some(previous) = last.snapshot.as_ref() else { return Ok(None) };
+        // The transform proof can survive the addition of a local modifier.
+        // In that case, also check whether any edited mesh has a derived binding.
+        let row_geometry = if last.plan.as_ref().is_some_and(|plan| plan.plain_objects.is_some()) {
+            None
+        } else {
+            let Some(geometry) = last.row_geometry(blend) else { return Ok(None) };
+            Some(geometry)
+        };
         let mut patch = graph::SnapshotPatch::default();
         let mut replacements = Vec::new();
         for (old, kind, rows) in edits.iter() {
+            if row_geometry.is_some_and(|geometry| geometry.derived.contains_key(&old)) {
+                return Ok(None);
+            }
             let Some(mesh) = blend.get(old).filter(|v| v.ty() == "Mesh" && v.ptr("key") == 0) else {
                 return Ok(None);
             };
@@ -1816,9 +1827,11 @@ impl EvalCache {
                 (id, result, polygon, None)
             };
             ensure_material_uv(&mut mesh, &last.base_scene);
-            if let Some(input) = input {
-                cache_updates.push((id, input, mesh.clone()));
-            }
+            let cache = input.map(|(input_hash, frame_sensitive)| CachedMesh {
+                mesh: Arc::new(mesh.clone()), input_hash, reusable: !frame_sensitive,
+                safe_local_positions: false, warnings: Vec::new(),
+            });
+            cache_updates.push((id, cache));
             if let Some(polygon) = polygon {
                 polygons.push((id, polygon));
             }
@@ -1858,13 +1871,17 @@ impl EvalCache {
             previews.remove(&id);
             last.meshes.remove(&id);
         }
-        previews.extend(polygons);
-        for (id, (input_hash, frame_sensitive), mesh) in cache_updates {
-            last.meshes.insert(id, CachedMesh {
-                mesh: Arc::new(mesh), input_hash, reusable: !frame_sensitive,
-                safe_local_positions: false, warnings: Vec::new(),
-            });
+        for (id, cache) in cache_updates {
+            previews.remove(&id);
+            if let Some(cache) = cache {
+                last.meshes.insert(id, cache);
+            } else {
+                // The prior fingerprint cannot authorize reuse of the replacement
+                // slab, even if undo restores the authored inputs it describes.
+                last.meshes.remove(&id);
+            }
         }
+        previews.extend(polygons);
         if applied {
             // Applying a modifier can change the dependency proof.
             last.plan = None;

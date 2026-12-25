@@ -77,6 +77,8 @@ mod describe;
 #[cfg(feature = "script")]
 mod extensions;
 #[cfg(feature = "script")]
+mod host;
+#[cfg(feature = "script")]
 mod host_io;
 #[cfg(feature = "script")]
 mod modules;

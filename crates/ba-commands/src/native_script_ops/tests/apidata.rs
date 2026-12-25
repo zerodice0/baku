@@ -365,6 +365,58 @@ return [before,m.vertices.length,m.polygons.length,Array.from(m.polygons[0].vert
 }
 
 #[test]
+fn bulk_observes_the_pending_edit_cage_before_read_and_upload() {
+    let mut b = Bench::new();
+    b.result(r#"
+const m = D.meshes.new("Cage");
+m.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [], [[0,1,4,3],[1,2,5,4]]);
+const o = D.objects.new("Cage", m);
+C.scene.collection.objects.link(o);
+for (const item of D.objects) item.select_set(false);
+C.view_layer.objects.active = o;
+o.select_set(true);
+m.polygons.foreach_set("select", new Uint8Array([1,0]));
+C.scene.tool_settings.mesh_select_mode = [false,false,true];
+bpy.ops.object.mode_set({mode:"EDIT"});
+return true;
+"#);
+    let start = b.engine.checkpoint();
+    let extrude = r#"
+const op = () => bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}});
+op(); op();
+"#;
+    let read = b.result(&format!("{extrude}\n{}", r#"
+const r = await bulk.mesh_read({object:"Cage", normals:false});
+return [r.positions.length / 3, D.meshes.get("Cage").vertices.length];
+"#));
+    assert_eq!(read, json!([14, 14]));
+    b.engine.restore(&start).unwrap();
+    b.result(&format!("{extrude}\n{}", r#"
+await bulk.mesh_upload({object:"Cage", positions:new Float32Array([0,0,0, 1,0,0, 0,1,0]),
+  face_vertices:new Int32Array([0,1,2]), face_sizes:new Int32Array([3])});
+return true;
+"#));
+    assert_eq!(b.result(r#"return D.meshes.get("Cage").vertices.length;"#), json!(3));
+}
+
+#[test]
+fn shape_instances_link_to_the_active_collection_with_or_without_name_collisions() {
+    let mut b = Bench::new();
+    let collections = b.result(r#"
+const c = D.collections.new("Props");
+C.scene.collection.children.link(c);
+for (const layer of C.view_layer.layer_collection.children)
+  if (layer.name === "Props") C.view_layer.active_layer_collection = layer;
+ba.shape.box(1).put("Proto");
+ba.shape.inst("Proto", [[1,0,0]], {prefix:"A"});
+D.objects.new("B_1", D.objects.get("Proto").data);
+ba.shape.inst("Proto", [[1,0,0],[2,0,0]], {prefix:"B"});
+return ["A_0","B_0"].map(name => Array.from(D.objects.get(name).users_collection, c => c.name));
+"#);
+    assert_eq!(collections, json!([["Props"], ["Props"]]));
+}
+
+#[test]
 fn mesh_edit_cage_matches_reload_across_script_calls_and_authored_changes() {
     let mut b = Bench::new();
     b.result(r#"

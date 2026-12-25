@@ -1,0 +1,215 @@
+use crate::dom::{Kind, NativeEngine, ResetSpec, Result, ShimError};
+use ba_blend::codec::Blend;
+use serde_json::json;
+
+const OBJECTS: [&str; 6] = ["Cube", "Shared A", "Object B", "Shared B", "Object C", "Shared C"];
+
+fn scene() -> Result<NativeEngine> {
+    let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    engine.defer_evaluation(|e| {
+        let cube = e.find(Kind::Object, OBJECTS[0])?;
+        let a = e.ptr(cube, "data")?.unwrap();
+        let b = e.copy_id(a)?;
+        let c = e.copy_id(a)?;
+        let a1 = e.create_object(OBJECTS[1], Some(a))?;
+        let b0 = e.create_object(OBJECTS[2], Some(b))?;
+        let b1 = e.create_object(OBJECTS[3], Some(b))?;
+        let c0 = e.create_object(OBJECTS[4], Some(c))?;
+        let c1 = e.create_object(OBJECTS[5], Some(c))?;
+
+        e.set_ptr(b0, "parent", Some(a1))?;
+        e.set_ptr(b1, "parent", Some(b0))?;
+        e.set_vec(c1, "location", &[0.75, 0.25, 0.125])?;
+        let constraint = e.create_constraint(c0, "COPY_LOCATION", "Follow")?;
+        e.set_ptr(constraint, "target", Some(b1))?;
+        let sub = e.create_modifier(a1, "SUBSURF", "Smooth")?;
+        e.set_json(sub, "render_levels", 1.into())?;
+        e.create_modifier(b0, "ARRAY", "Repeat")?;
+        e.create_modifier(c0, "DISPLACE", "Displace")?;
+        let boolean = e.create_modifier(cube, "BOOLEAN", "Cut")?;
+        e.set_ptr(boolean, "object", Some(c1))?;
+
+        let shape = e.shape_key_add(c0, "Lift", false)?;
+        let mut points = e.key_block_points(shape)?;
+        points[0][2] += 0.5;
+        e.key_block_set_points_flat(shape, points.as_flattened())?;
+        e.set_json(shape, "value", json!(0.5))?;
+        let curve = e.driver_add(c1, "hide_render", 0)?[0];
+        e.driver_set_expression(curve, "frame > 3")?;
+        let material = e.create(Kind::Material, "Sweep Surface")?;
+        e.enable_nodes(material)?;
+        e.clear_materials(a)?;
+        e.append_material(a, material)?;
+
+        let collection = e.create(Kind::Collection, "Instance source")?;
+        e.link_object(collection, b1)?;
+        let instance = e.create_object("Instance", None)?;
+        e.set_json(instance, "instance_type", json!("COLLECTION"))?;
+        e.set_ptr(instance, "instance_collection", Some(collection))?;
+        e.set_vec(instance, "location", &[4., 0., 0.])?;
+        Ok(())
+    })?;
+    Ok(engine)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
+    AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore,
+}
+
+fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
+    use Edit::*;
+    let object = |e: &NativeEngine, i| e.find(Kind::Object, OBJECTS[i]);
+    let mesh = |e: &NativeEngine, i| Ok::<_, ShimError>(e.ptr(object(e, i)?, "data")?.unwrap());
+    let transient = |e: &NativeEngine| e.find(Kind::Object, "Transient")
+        .or_else(|_| e.find(Kind::Object, "Renamed"));
+    let delta = (1 + value % 7) as f32 / 32.;
+    match edit {
+        Position => {
+            let mesh = mesh(e, [0, 2, 4][value % 3])?;
+            let mut co = e.foreach_get_floats(mesh, "vertices", "co", 3)?;
+            let i = (value / 3) % co.len();
+            co[i] += delta;
+            e.foreach_set_floats(mesh, "vertices", "co", &co)
+        }
+        Extrude | DeleteFace => {
+            let object = object(e, 3)?;
+            let mesh = e.bmesh_read(object)?;
+            let mut selection = e.mesh_edit_selection(object)?;
+            for flags in &mut selection.flags { flags.fill(0); }
+            selection.select_element(&mesh, 2, value % mesh.faces.len(), true)?;
+            e.mesh_write_edit_selection(object, &selection)?;
+            if matches!(edit, DeleteFace) {
+                assert!(e.mesh_delete_selected_face_flat(object)?);
+            } else {
+                let op = json!({"op":"extrude", "offset":[0., 0., delta]});
+                if e.mesh_edit_face_region_flat(object, |_, _| Ok(Some(op.clone())))? != Some(true) {
+                    let mut cage = e.mesh_edit_cage(object)?.unwrap();
+                    assert!(cage.apply(&op).unwrap());
+                    e.mesh_commit_edit_cage(object, cage)?;
+                }
+            }
+            Ok(())
+        }
+        Uv => {
+            let mesh = mesh(e, [0, 2, 4][value % 3])?;
+            let mut uv = e.foreach_get_floats(mesh, "uv_layers.UVMap", "uv", 2)?;
+            let i = (value / 3) % uv.len();
+            uv[i] += delta;
+            e.foreach_set_floats(mesh, "uv_layers.UVMap", "uv", &uv)
+        }
+        Material => {
+            let m = e.find(Kind::Material, "Sweep Surface")?;
+            let tree = e.node_tree(m)?.unwrap();
+            let bsdf = e.find_node(tree, "Principled BSDF")?;
+            e.set_socket_float(e.find_socket(bsdf, "Roughness")?, delta)
+        }
+        Move => e.set_vec(object(e, value % OBJECTS.len())?, "location", &[delta, delta / 2., 0.]),
+        Parent => {
+            let parent = match value % 3 { 0 => None, 1 => Some(object(e, 1)?), _ => Some(object(e, 2)?) };
+            e.set_ptr(object(e, 3)?, "parent", parent)
+        }
+        Add => e.create_object("Transient", Some(mesh(e, 0)?)).map(drop),
+        Delete => e.remove(transient(e)?),
+        Rename => {
+            let object = transient(e)?;
+            let name = if e.find(Kind::Object, "Renamed").is_ok() { "Transient" } else { "Renamed" };
+            e.set_json(object, "name", name.into())
+        }
+        AddModifier => e.add_object_modifier(transient(e)?, "SOLIDIFY", Some("Shell")).map(drop),
+        ModifierSetting => {
+            let sub = e.modifiers(object(e, 1)?)?[0];
+            e.set_json(sub, "render_levels", (1 + value % 2).into())
+        }
+        Apply => {
+            let object = transient(e)?;
+            let modifier = e.modifiers(object)?[0];
+            e.apply_modifier(object, modifier, true, true).map(drop)
+        }
+        Key => {
+            let object = object(e, 2)?;
+            e.set_vec(object, "location", &[delta, 0., 0.])?;
+            e.keyframe_insert(object, "location", 0, Some((1 + value % 8) as f64))
+        }
+        Frame => e.frame_set(1 + (value % 8) as i32),
+        Undo | Redo | Restore => unreachable!(),
+    }
+}
+
+fn assert_cold(e: &NativeEngine, seed: u32, trace: &[(Edit, usize)]) -> Result<()> {
+    let actual = e.snapshot();
+    let mut cold = e.doc.clone();
+    cold.local_edits = None;
+    cold.eval_cache = Default::default();
+    cold.driver_state = Default::default();
+    let expected = cold.lower_document(true)?.graph;
+    // These are content hashes, not revision numbers. The root covers entity
+    // transforms and visibility, mesh positions/topology, UVs and material graphs.
+    if actual.root() != expected.root() {
+        panic!("seed={seed} trace={trace:?}\nincremental: {:?}\nfull: {:?}", actual.root_record(), expected.root_record());
+    }
+    Ok(())
+}
+
+fn trial(seed: u32) -> Result<()> {
+    use Edit::*;
+    let mut e = scene()?;
+    let saved = Blend::from_reader(e.exact_save(), usize::MAX)?;
+    e.editor_undo_push()?;
+    let mut state = seed.wrapping_add(1);
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize
+    };
+    let mut trace = Vec::new();
+    let mut deck = [Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
+        AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore];
+    for _ in 0..3 {
+        for i in (1..deck.len()).rev() { deck.swap(i, next() % (i + 1)); }
+        for edit in deck {
+            let transient = e.find(Kind::Object, "Transient").or_else(|_| e.find(Kind::Object, "Renamed")).ok();
+            let has_modifier = transient.map(|obj| e.modifiers(obj)).transpose()?.is_some_and(|m| !m.is_empty());
+            let legal = match edit {
+                Add => transient.is_none(),
+                Delete | Rename => transient.is_some(),
+                AddModifier => transient.is_some() && !has_modifier,
+                Apply => has_modifier,
+                Undo => e.editor_undo_available(false),
+                Redo => e.editor_undo_available(true),
+                _ => true,
+            };
+            if !legal { continue; }
+            let value = next();
+            trace.push((edit, value));
+            let result = match edit {
+                Undo | Redo => e.editor_undo_step(matches!(edit, Redo)).map(|changed| assert!(changed)),
+                Restore => e.open_copy_blend(saved.clone_shared(), None, None).and_then(|_| e.editor_undo_push()),
+                _ => (|| {
+                    let checkpoint = e.checkpoint();
+                    e.defer_edit_no_flush(|e| apply(e, edit, value))?;
+                    e.validate_command_edits(&checkpoint)?;
+                    // Observe the incremental result before an undo record can trigger another evaluation.
+                    assert_cold(&e, seed, &trace)?;
+                    e.editor_undo_push()
+                })(),
+            };
+            if let Err(error) = result { panic!("seed={seed} trace={trace:?}: {error:?}"); }
+            if matches!(edit, Undo | Redo | Restore) { assert_cold(&e, seed, &trace)?; }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_deferred_edits_match_cold_evaluation() -> Result<()> {
+    // To replay one seed, set BA_EVAL_SEEDS to an inclusive range such as 28..28.
+    let seeds = std::env::var("BA_EVAL_SEEDS").ok();
+    let (first, last) = seeds.as_deref().and_then(|s| s.split_once("..")).map_or((0, 3), |(a, b)| {
+        (a.parse().expect("first seed"), b.parse().expect("last seed"))
+    });
+    for seed in first..=last { trial(seed)?; }
+    Ok(())
+}

@@ -6,7 +6,7 @@ use super::rna::{command_thrown, not_serving};
 use super::scope::with_run;
 use ba_protocol::{CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use psychoscript::{HostFunction, HostValue};
+use psychoscript::HostValue;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
@@ -34,7 +34,7 @@ fn serving(name: &str) -> Result<(), HostValue> {
 /// `ba.describe(name)`: a command's or a script function's short form, or its whole spec with
 /// `{full: true}`.
 pub(super) fn describe() -> HostValue {
-    HostValue::Function(HostFunction::new(|args, _| {
+    HostValue::Function(super::host::sync(|args, _| {
         const NAME: &str = "ba.describe";
         serving(NAME)?;
         let name = text(&args);
@@ -74,7 +74,7 @@ pub(super) fn describe() -> HostValue {
 /// `ba.search(words)`: `{query, count, matches: [{name, category, summary}]}`, and `nearest`
 /// when nothing matched.
 pub(super) fn search() -> HostValue {
-    HostValue::Function(HostFunction::new(|args, _| {
+    HostValue::Function(super::host::sync(|args, _| {
         serving("ba.search")?;
         let query = text(&args);
         let registry = specs();
