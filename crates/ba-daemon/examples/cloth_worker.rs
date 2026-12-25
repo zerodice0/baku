@@ -100,6 +100,7 @@ return true;
             },
             scratch: scratch.path().to_owned(),
             metal_tile_cap: None,
+            extensions: ba_ffi::loaded_extension_paths(),
         }
     };
     let rest = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
