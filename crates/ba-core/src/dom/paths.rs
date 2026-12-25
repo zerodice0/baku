@@ -369,6 +369,12 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
 }
 
 fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
+    if matches!(v.ty(), "SpaceImage" | "SpaceClip") && key == "mask" {
+        return Some("mask_info.mask".to_owned());
+    }
+    if v.ty() == "Scene" && key == "active_clip" {
+        return Some("clip".to_owned());
+    }
     // Legacy Scene.nodetree remains in saved DNA but isn't in Blender 5.3 RNA.
     if v.ty() == "Scene" && key == "node_tree" { return None; }
     if let Some(field) = render::pointer_field(v, key)
@@ -412,8 +418,10 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
     match ty {
         "Tex" if key == "image" => kinds(&[Kind::Image]),
         "Speaker" if key == "sound" => kinds(&[Kind::Sound]),
+        "ToolSettings" if key == "image_paint.palette" => kinds(&[Kind::Palette]),
         "Scene" => match key {
             "camera" => kinds(OBJECT_KINDS),
+            "active_clip" => kinds(&[Kind::MovieClip]),
             "world" => kinds(WORLD_KINDS),
             "collection" | "master_collection" => None,
             "set" => kinds(SCENE_KINDS),
@@ -1204,14 +1212,21 @@ impl NativeEngine {
     }
 
     fn paths_resolve_leaf(&self, steps: &[Step]) -> Result<Leaf> {
-        let (root, mut pos) = split_root(steps);
+        let (root, pos) = split_root(steps);
+        self.paths_resolve_from(&steps[pos..], root, None)
+    }
+
+    fn paths_resolve_from(&self, steps: &[Step], root: Root, start: Option<Handle>) -> Result<Leaf> {
+        let mut pos = 0;
         #[derive(Clone, Copy)]
         enum Location {
             Handle(Handle),
             Data,
             Context,
         }
-        let mut location = match root {
+        let mut location = if let Some(handle) = start {
+            Location::Handle(handle)
+        } else { match root {
             Root::Scene => {
                 let handle = self.active_scene()?;
                 if pos >= steps.len() {
@@ -1221,7 +1236,7 @@ impl NativeEngine {
             }
             Root::Data => Location::Data,
             Root::Context => Location::Context,
-        };
+        }};
         if pos >= steps.len() {
             return match location {
                 Location::Handle(handle) => Ok(Leaf::Handle(handle)),
@@ -1593,6 +1608,57 @@ impl NativeEngine {
         } else {
             Json::Array(items)
         }))
+    }
+
+    /// Resolve an RNA property path relative to a context override's handle.
+    fn operator_leaf(&self, handle: Handle, path: &str) -> Result<Leaf> {
+        self.paths_resolve_from(&parse_path(path)?, Root::Scene, Some(handle))
+    }
+
+    pub fn operator_path_get(&self, handle: Handle, path: &str) -> Result<Json> {
+        match self.operator_leaf(handle, path)? {
+            Leaf::Property { handle, steps } => self.paths_get_property_json(handle, &steps),
+            _ => Err(ShimError::unsupported(format!("'{path}' is not a scalar or array RNA property"))),
+        }
+    }
+
+    pub fn operator_path_set(&mut self, handle: Handle, path: &str, value: Json) -> Result<bool> {
+        match self.operator_leaf(handle, path)? {
+            Leaf::Property { handle, steps } => {
+                self.paths_set_property_json(handle, &steps, value)?;
+                Ok(!matches!(steps.first(), Some(Step::Key(_))))
+            }
+            _ => Err(ShimError::unsupported(format!("'{path}' is not a writable scalar or array RNA property"))),
+        }
+    }
+
+    pub fn operator_path_set_id(&mut self, handle: Handle, path: &str, name: &str) -> Result<()> {
+        let Leaf::Pointer { handle, key } = self.operator_leaf(handle, path)? else {
+            return Err(ShimError::value(format!("'{path}' is not an ID pointer")));
+        };
+        let spec = pointer_write_spec(self.value(handle)?, &key)
+            .ok_or_else(|| ShimError::unsupported(format!("unsupported ID pointer '{path}'")))?;
+        let target = self.paths_pointer_target_by_name(handle, &spec, name).ok();
+        self.set_ptr(handle, &key, target)
+    }
+
+    pub fn operator_path_int_bounds(&self, handle: Handle, path: &str) -> Result<Option<(i64, i64)>> {
+        if let Leaf::Property { handle, steps } = self.operator_leaf(handle, path)?
+            && let Some(key) = steps_are_fields(&steps)
+        {
+            return Ok(super::properties::operator_int_bounds(self.value(handle)?, &key));
+        }
+        Ok(None)
+    }
+
+    pub fn operator_path_enum(&self, handle: Handle, path: &str) -> Result<&'static [(&'static str, i64)]> {
+        if let Leaf::Property { handle, steps } = self.operator_leaf(handle, path)?
+            && let Some(key) = steps_are_fields(&steps)
+            && let Some(items) = super::properties::operator_enum(self.value(handle)?, &key)
+        {
+            return Ok(items);
+        }
+        Err(ShimError::unsupported(format!("unsupported enum property '{path}'")))
     }
 
     fn paths_get_property_json(&self, handle: Handle, steps: &[Step]) -> Result<Json> {

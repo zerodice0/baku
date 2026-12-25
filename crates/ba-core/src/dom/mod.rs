@@ -11,12 +11,14 @@ pub use actions::BoundAction;
 mod authoring;
 mod assets;
 mod legacy_curves;
-pub use legacy_curves::{LegacyBezierPoint, LegacySplineGeometry};
+pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry, fit_draw_stroke};
+pub use custom::{RegisteredFields, RegisteredProperty};
 mod rays;
 mod animation;
 pub use animation::author::{KeyFilter, KeySegmentEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset};
 mod bulk;
-pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
+pub use bulk::{MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
+pub use crate::blend_bridge::MeshDataTransfer;
 mod custom;
 pub mod drivers;
 mod edit;
@@ -38,6 +40,7 @@ pub mod eval;
 pub mod geom;
 pub mod gpu_gate;
 mod ids;
+pub use ids::GpSelectionEdit;
 mod inspect;
 mod library;
 pub mod media;
@@ -53,7 +56,8 @@ pub mod vse {
 }
 mod paths;
 mod pose;
-pub use pose::{EvaluatedBone, EvaluatedPose};
+mod pose_ops;
+pub use pose::{EvaluatedBone, EvaluatedPose, PoseClipboardTransform};
 mod properties;
 pub use properties::init_studio_cycles;
 pub mod render;
@@ -165,6 +169,7 @@ pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
     default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
+    action_reads: animation::ActionReads,
 }
 
 #[derive(Default)]
@@ -1219,6 +1224,7 @@ pub struct NativeEngine {
     transaction_pending_link: Option<PendingLink>,
     defer_eval_depth: usize,
     freestyle_clipboard: Option<std::sync::Arc<nested::freestyle::LineSetClipboard>>,
+    legacy_curve_row: Option<((Handle,usize,usize),bool)>,
     editor_clipboard: EditorClipboard,
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
@@ -1353,6 +1359,9 @@ impl NativeEngine {
             original = None;
         }
         ba_blend::linker::materialize_file_links(&mut blend, path)?;
+        if ids::repair_image_stereo_formats(&mut blend)? {
+            original = None;
+        }
         let mut doc = Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?;
         doc.original = original;
         Ok(Self::from_document(doc))
@@ -1360,6 +1369,14 @@ impl NativeEngine {
 
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
         Ok(Self::from_document(Document::parse(bytes, path, None)?))
+    }
+
+    pub fn uv_copy_islands(&mut self, islands: Vec<crate::bmesh::uv::ClipboardIsland>) {
+        self.editor_clipboard.uv = Some(islands.into());
+    }
+
+    pub fn uv_clipboard(&self) -> Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>> {
+        self.editor_clipboard.uv.clone()
     }
 
     fn from_document(doc: Document) -> Self {
@@ -1380,6 +1397,7 @@ impl NativeEngine {
             transaction_pending_link: None,
             defer_eval_depth: 0,
             freestyle_clipboard: None,
+            legacy_curve_row: None,
             editor_clipboard: Default::default(),
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
@@ -1708,6 +1726,7 @@ impl NativeEngine {
             let outer_created = self.transaction_created.take();
             let outer_pending = self.transaction_pending_link.take();
             let freestyle_clipboard = self.freestyle_clipboard.clone();
+            let legacy_curve_row = self.legacy_curve_row;
             let editor_clipboard = self.editor_clipboard.clone();
             self.in_transaction = true;
             self.transaction_base = Some(backup.clone());
@@ -1720,6 +1739,7 @@ impl NativeEngine {
                 Ok(Ok(value)) => {
                     if let Err(error) = self.materialize_pending_link() {
                         self.freestyle_clipboard = freestyle_clipboard;
+                        self.legacy_curve_row = legacy_curve_row;
                         self.editor_clipboard = editor_clipboard;
                         self.transaction_pending_link = None;
                         self.transaction_pending_link = outer_pending;
@@ -1738,6 +1758,7 @@ impl NativeEngine {
                             let graph = doc.graph.clone();
                             if let Err(error) = self.publish(doc, (*graph).clone()) {
                                 self.freestyle_clipboard = freestyle_clipboard;
+                                self.legacy_curve_row = legacy_curve_row;
                                 self.editor_clipboard = editor_clipboard;
                                 self.doc = backup;
                                 guard.active = false;
@@ -1751,6 +1772,7 @@ impl NativeEngine {
                 }
                 Ok(Err(error)) => {
                     self.freestyle_clipboard = freestyle_clipboard;
+                    self.legacy_curve_row = legacy_curve_row;
                     self.editor_clipboard = editor_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
@@ -1760,6 +1782,7 @@ impl NativeEngine {
                 }
                 Err(payload) => {
                     self.freestyle_clipboard = freestyle_clipboard;
+                    self.legacy_curve_row = legacy_curve_row;
                     self.editor_clipboard = editor_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
@@ -1790,6 +1813,7 @@ impl NativeEngine {
             transaction_pending_link: None,
             defer_eval_depth: 0,
             freestyle_clipboard: self.freestyle_clipboard.clone(),
+            legacy_curve_row: self.legacy_curve_row,
             editor_clipboard: self.editor_clipboard.clone(),
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
@@ -1807,6 +1831,7 @@ impl NativeEngine {
             self.publish_evaluation(doc.clone()).map_err(map_error)?;
         }
         self.freestyle_clipboard = staged.freestyle_clipboard;
+        self.legacy_curve_row = staged.legacy_curve_row;
         self.editor_clipboard = staged.editor_clipboard;
         guard.active = false;
         Ok(result)
@@ -2319,6 +2344,9 @@ impl NativeEngine {
             original = None;
         }
         ba_blend::linker::materialize_file_links(&mut blend, &home)?;
+        if ids::repair_image_stereo_formats(&mut blend)? {
+            original = None;
+        }
         let mut doc = Document::parse_input(
             None,
             home,

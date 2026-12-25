@@ -46,7 +46,7 @@ fn boolean(args: &Map<String, Value>, name: &str) -> Rna<bool> {
     })
 }
 
-fn editable_selection(e: &mut NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
+pub(super) fn editable_selection(e: &mut NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
     let mut selected = t.selected(e)?;
     let layer = e.view_layer()?;
     let mut keep = 0;

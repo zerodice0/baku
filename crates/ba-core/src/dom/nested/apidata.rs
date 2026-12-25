@@ -166,6 +166,16 @@ impl NativeEngine {
         })
     }
 
+    pub fn apidata_text_editor_unlink(&mut self, space: Handle, text: Handle) -> Result<()> {
+        if self.value(space)?.ty() != "SpaceText" || self.value(text)?.ty() != "Text" {
+            return Err(ShimError::value("expected a text editor and Text data-block"));
+        }
+        if self.value(space)?.ptr("text") == text.old() {
+            self.edit(|e| e.ptr(space.key, "text", 0))?;
+        }
+        self.remove_unlinking(text).map(|_| ())
+    }
+
     pub fn apidata_text_make_internal(&mut self, h: Handle) -> Result<()> {
         let record = self.value(h)?;
         if record.ty() != "Text" {
@@ -585,6 +595,91 @@ impl NativeEngine {
             _ => json!(loc.floats::<3>(field)),
         })
     }
+    pub fn lattice_make_regular(&mut self, h:Handle)->Result<()>{
+        self.writable(h)?;
+        let dims=self.apidata_lattice_dims(h)?;
+        let v=self.value(h)?;
+        if v.ptr("key")!=0{return Err(ShimError::unsupported("regularizing a lattice with shape keys is not supported"))}
+        let axes=lattice_axes(dims,false,v.int("flag")&1!=0);
+        let previous=v.ptr("def");
+        self.edit(|edit|{
+            write_lattice(edit,h.key,dims,axes,(0..dims.into_iter().product()).map(|i|coords(dims,axes,i)))?;
+            edit.delete(Key::data(h.owner(),previous))
+        })
+    }
+
+    pub fn lattice_write_edit_points(
+        &mut self,
+        h:Handle,
+        points:&[(Option<[f32;3]>,bool)],
+    )->Result<()> {
+        self.writable(h)?;
+        if self.apidata_lattice_dims(h)?.into_iter().product::<usize>()!=points.len() {
+            return Err(ShimError::range("lattice point count mismatch"));
+        }
+        let address=self.value(h)?.ptr("def");
+        self.edit(|edit|{
+            let dna=edit.file.dna();
+            let schema=dna.find("BPoint").ok_or_else(||ShimError::missing("BPoint schema"))?;
+            let size=dna.structure(schema).unwrap().size;
+            let flag=dna.field(schema,"f1").ok_or_else(||ShimError::missing("BPoint.f1"))?;
+            let vector=dna.field(schema,"vec").ok_or_else(||ShimError::missing("BPoint.vec"))?.offset;
+            let endian=edit.file.header().endian;
+            let byte=flag.offset+if endian==ba_blend::Endian::Little{0}else{flag.size-1};
+            for (row,(pos,on)) in edit.bytes_mut(Key::data(h.owner(),address))?.chunks_exact_mut(size).zip(points){
+                row[byte]=(row[byte]&!1)|u8::from(*on);
+                if let Some(pos)=pos {
+                    for (i,f) in pos.iter().enumerate() {
+                        row[vector+i*4..vector+(i+1)*4].copy_from_slice(&match endian {
+                            ba_blend::Endian::Little=>f.to_le_bytes(),
+                            ba_blend::Endian::Big=>f.to_be_bytes(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn mball_edit_elements(
+        &mut self,
+        h:Handle,
+        changes:&[(Handle,i64)],
+        removes:&[Handle],
+        duplicates:&[(Handle,[f32;3])],
+    )->Result<()> {
+        self.writable(h)?;
+        self.edit(|edit|{
+            for &(element,flag) in changes {edit.int(element.key,"flag",flag)?;}
+            for &element in removes {
+                if edit.value(h.key)?.ptr("lastelem")==element.old() {
+                    edit.ptr(h.key,"lastelem",0)?;
+                }
+                edit.unlink(h.key,"elems",element.key)?;
+                edit.delete(element.key)?;
+            }
+            for &(element,delta) in duplicates {
+                let data=edit.bytes(element.key)?.to_vec();
+                let value=edit.value(element.key)?;
+                let position=["x","y","z"].map(|field|value.float(field));
+                let flag=value.int("flag");
+                let copy=edit.add(h.owner(),"MetaElem",1)?;
+                edit.bytes_mut(copy)?.copy_from_slice(&data);
+                edit.ptr(copy,"next",0)?;
+                edit.ptr(copy,"prev",0)?;
+                for (i,field) in ["x","y","z"].into_iter().enumerate(){
+                    edit.floats(copy,field,&[position[i]+delta[i]])?;
+                }
+                edit.int(copy,"flag",flag|1)?;
+                edit.push(h.key,"elems",copy)?;
+                if edit.value(h.key)?.field("lastelem").is_some() {
+                    edit.ptr(h.key,"lastelem",copy.old)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn apidata_mball_element(&mut self, h: Handle, ty: &str) -> Result<Handle> {
         self.writable(h)?;
         let (t, s) = match ty {

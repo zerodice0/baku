@@ -33,6 +33,9 @@ mod layers_ops;
 mod lineart_bake;
 #[path = "grease_pencil_operators.rs"]
 mod operators;
+#[path = "grease_pencil_selection_ops.rs"]
+mod selection_ops;
+pub use selection_ops::GpSelectionEdit;
 #[path = "grease_pencil_projection.rs"]
 mod projection;
 #[path = "grease_pencil_properties.rs"]

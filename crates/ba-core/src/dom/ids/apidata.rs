@@ -143,6 +143,23 @@ pub(super) fn defaults(e: &mut Edit<'_>, kind: Kind, k: Key) -> Result<()> {
 }
 
 impl NativeEngine {
+    /// Set the subtype and subtype-specific defaults of a newly created light probe.
+    pub fn set_light_probe_subtype(&mut self, probe: Handle, kind: &str) -> Result<()> {
+        if self.kind(probe)? != Kind::LightProbe { return Err(ShimError::value("expected a light probe")); }
+        self.writable(probe)?;
+        let (code, clip, influence) = match kind {
+            "Sphere" => (0, 0.8, 2.5),
+            "Plane" => (1, 0.001, 0.1),
+            "Volume" => (2, 0.01, 0.3),
+            _ => return Err(ShimError::value(format!("unknown light probe type {kind}"))),
+        };
+        self.edit(|e| {
+            e.int(probe.key, "type", code)?;
+            e.floats(probe.key, "clipsta", &[clip])?;
+            e.floats(probe.key, "distinf", &[influence])
+        })
+    }
+
     pub fn apidata_ids(&self) -> Vec<Handle> {
         self.document()
             .blocks()
@@ -260,6 +277,11 @@ impl NativeEngine {
         let users = std::sync::Arc::make_mut(&mut self.doc.apidata_cleared_users);
         *users.entry(h.old()).or_default() -= 1;
         Ok(())
+    }
+
+    /// Extra users held by this session but not represented by an authored ID pointer.
+    pub fn apidata_session_users(&self, old: u64) -> usize {
+        self.doc.apidata_cleared_users.get(&old).map_or(0, |&n| n.saturating_neg().max(0) as usize)
     }
 
     pub fn apidata_user_clear(&mut self, h: Handle) -> Result<()> {
@@ -383,17 +405,33 @@ impl NativeEngine {
         })?;
         self.handle(k).map(Some)
     }
+    pub fn toggle_authored_object_mode(&mut self, object: Handle, mode: i32, back: bool) -> Result<()> {
+        self.writable(object)?;
+        let record = self.value(object)?;
+        if record.ty() != "Object" {
+            return Err(ShimError::value("expected an Object for a mode change"));
+        }
+        let old = record.int("mode");
+        let restore = record.int("restore_mode");
+        let mode = i64::from(mode);
+        let next = if old == mode { if back { restore } else { 0 } } else { mode };
+        self.edit(|e| {
+            e.int(object.key, "mode", next)?;
+            e.int(object.key, "restore_mode", old)
+        })
+    }
+
     pub fn apidata_brush_mode(&mut self, h: Handle, mode: &str) -> Result<()> {
         let bits = match mode {
             "SCULPT" => 2,
             "VERTEX_PAINT" => 4,
             "WEIGHT_PAINT" => 8,
             "TEXTURE_PAINT" => 16,
-            "PAINT_GREASE_PENCIL" => 1 << 9,
-            "SCULPT_GREASE_PENCIL" => 1 << 10,
-            "WEIGHT_GREASE_PENCIL" => 1 << 11,
-            "VERTEX_GREASE_PENCIL" => 1 << 12,
-            "SCULPT_CURVES" => 1 << 15,
+            "PAINT_GREASE_PENCIL" => 1 << 8,
+            "SCULPT_GREASE_PENCIL" => 1 << 9,
+            "WEIGHT_GREASE_PENCIL" => 1 << 10,
+            "VERTEX_GREASE_PENCIL" => 1 << 11,
+            "SCULPT_CURVES" => 1 << 12,
             _ => return Err(ShimError::value("unknown brush paint mode")),
         };
         self.writable(h)?;

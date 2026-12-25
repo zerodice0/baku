@@ -170,10 +170,13 @@ impl Run<'_> {
     }
 
     pub(super) fn object_mode(&self, handle: Handle) -> &str {
-        if let Some(mode) = self.modes.get(&handle.old()) {
-            return mode.as_str();
+        let record = self.engine.value(handle).ok();
+        if record.is_some_and(|v| v.ptr("id.lib") != 0) {
+            if let Some(mode) = self.modes.get(&handle.old()) {
+                return mode.as_str();
+            }
         }
-        match self.engine.value(handle).map(|v| v.int("mode")).unwrap_or(0) {
+        match record.map_or(0, |v| v.int("mode")) {
             1 => "EDIT",
             2 => "SCULPT",
             4 => "VERTEX_PAINT",
@@ -181,6 +184,11 @@ impl Run<'_> {
             16 => "TEXTURE_PAINT",
             32 => "PARTICLE_EDIT",
             64 => "POSE",
+            256 => "PAINT_GREASE_PENCIL",
+            512 => "SCULPT_GREASE_PENCIL",
+            1024 => "WEIGHT_GREASE_PENCIL",
+            2048 => "VERTEX_GREASE_PENCIL",
+            4096 => "SCULPT_CURVES",
             _ => "OBJECT",
         }
     }

@@ -23,7 +23,7 @@ pub(super) mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
 #[path = "data_transfer.rs"]
-mod data_transfer;
+pub(super) mod data_transfer;
 #[path = "deform.rs"]
 mod deform;
 #[path = "displace_image.rs"]
@@ -91,7 +91,7 @@ mod smooth_modifier;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
 #[path = "stack_ops/mod.rs"]
-mod stack_ops;
+pub(super) mod stack_ops;
 #[path = "subdiv_order.rs"]
 mod subdiv_order;
 #[path = "subdivision.rs"]
@@ -1233,6 +1233,47 @@ pub(super) fn lower_in_with_cage_warnings(
     lower_in_with_cage_impl(file, mesh, object, slots, skin, remaining, nodes, None, warnings, true).map(Arc::new)
 }
 
+pub(super) fn subdivision_polygon(
+    file: &Blend<'_>, mesh: &Mesh, owner: &Object, slots: &[Id], remaining: &mut usize,
+    nodes: &NodesContext, warnings: &mut Vec<String>,
+    cache_key: Option<(&evaluated_geometry_cache::GeometryCache, evaluated_geometry_cache::Key)>,
+) -> Result<Arc<Mesh>> {
+    let content = cache_key.and_then(|(cache, _)| {
+        evaluated_geometry_cache::content_key(file, mesh, owner, slots).map(|key| (cache, key))
+    });
+    let _flight = content.map(|(cache, key)| cache.reserve(key));
+    if let (Some((cache, revision)), Some((_, key))) = (cache_key, content)
+        && let Some(cage) = cache.polygon(key, Some(remaining))
+    {
+        cache.alias(revision, key, owner.old);
+        return Ok(cage);
+    }
+
+    ensure!(!(owner.hide_viewport && owner.hide_render), "disabled mesh uses the shared authored binding");
+    let initial = *remaining;
+    let warnings_before = warnings.len();
+    let active = owner.modifiers.iter()
+        .filter(|m| modifier_visible(file, m) && !skip_in_stack(&m.kind));
+    let StackResult::Mesh(mut cage) = run_stack(
+        file, owner, mesh, active, slots, remaining, nodes, StackEnd::Cage { charge_base: true },
+        None, warnings, true,
+    )? else {
+        unreachable!("local subdivision produces a polygon cage");
+    };
+    cage.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
+    let mut cage = Arc::new(cage);
+    complete_cage(&mut cage);
+
+    if let Some((cache, revision)) = cache_key
+        && warnings.len() == warnings_before
+    {
+        let key = content.map_or(revision, |(_, key)| key);
+        cache.insert_polygon(key, &cage, initial - *remaining);
+        cache.alias(revision, key, owner.old);
+    }
+    Ok(cage)
+}
+
 /// Whether an armature modifier leaves every vertex where it is: it has no armature, or no bone
 /// of it reaches the mesh through a vertex group or an envelope.
 fn armature_moves_nothing(
@@ -1455,7 +1496,7 @@ enum StackResult {
 #[derive(Clone, Copy)]
 enum StackEnd {
     Render,
-    Cage,
+    Cage { charge_base: bool },
     Before(u64),
 }
 
@@ -1469,11 +1510,15 @@ pub(crate) fn apply_modifier_cage(
     modifier_old: u64,
     prepare: impl FnOnce(&mut Mesh),
 ) -> Result<Mesh> {
-    modifier_cage(file, object_old, modifier_old, false, prepare)
+    modifier_cage(file, object_old, modifier_old, false, true, prepare)
 }
 
 pub(crate) fn decimate_face_count(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<usize> {
-    Ok(modifier_cage(file, object_old, modifier_old, true, |_| {})?.face_count())
+    Ok(modifier_cage(file, object_old, modifier_old, true, true, |_| {})?.face_count())
+}
+
+pub(crate) fn mesh_before_modifier(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<Mesh> {
+    modifier_cage(file, object_old, modifier_old, true, false, |_| {})
 }
 
 fn modifier_cage(
@@ -1481,6 +1526,7 @@ fn modifier_cage(
     object_old: u64,
     modifier_old: u64,
     include_prefix: bool,
+    include_modifier: bool,
     prepare: impl FnOnce(&mut Mesh),
 ) -> Result<Mesh> {
     let file = Blend::parse(file.as_bytes())?.with_evaluation(ba_blend::scene::InstanceMode::Viewport);
@@ -1500,7 +1546,7 @@ fn modifier_cage(
     let worlds = objects.iter().map(|o| (o.old, glam::Mat4::from_cols_array_2d(&o.matrix_world))).collect();
     let active = object.modifiers.iter().take_while(|m| m.old != modifier_old)
         .filter(|m| include_prefix && modifier_visible(&file, m) && !skip_in_stack(&m.kind))
-        .chain(std::iter::once(modifier));
+        .chain(include_modifier.then_some(modifier));
     let sample = if active.clone().any(|m| matches!(m.kind.as_str(), "ARMATURE" | "HOOK" | "LATTICE" | "UV_WARP")) {
         super::rigs::evaluate_pose(&file, std::path::Path::new("."), &objects, frame)
     } else {
@@ -1512,7 +1558,7 @@ fn modifier_cage(
     nodes.active.borrow_mut().push(object.old);
     match run_stack(
         &file, object, &source, active, &slots, &mut 64_000_000,
-        &nodes, StackEnd::Cage, None, &mut warnings, false,
+        &nodes, StackEnd::Cage { charge_base: false }, None, &mut warnings, false,
     )? {
         StackResult::Mesh(mut mesh) => {
             ensure!(warnings.is_empty(), "modifier application warning: {}", warnings.join("; "));
@@ -2977,8 +3023,11 @@ fn run_stack<'a>(
             }
         }
     }
-    if matches!(end, StackEnd::Cage) {
+    if let StackEnd::Cage { charge_base } = end {
         let mesh = if stack.is_empty() {
+            if charge_base && current.is_none() {
+                charge(remaining, source.positions.len().max(source.corner_verts.len()))?;
+            }
             current.unwrap_or_else(|| source.clone())
         } else {
             evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?

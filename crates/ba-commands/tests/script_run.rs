@@ -115,7 +115,8 @@ fn legacy_fluid_operators_are_unavailable() {
             assert_eq!(s.script(&code).unwrap()["result"], false);
             let code = format!("await bpy.ops.fluid.{op}({{}});");
             let err = s.script(&code).unwrap_err();
-            assert!(err.message.contains("MANTAFLOW"), "{err:?}");
+            assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+            assert!(err.message.contains("does not support Blender's Mantaflow solver"), "{err:?}");
         }
     });
 }
@@ -578,17 +579,16 @@ fn python_operators_are_refused_however_spelled() {
             assert!(err.message.contains(expected), "{module}.{name}: {err:?}");
         }
 
-        // An operator Blender's own Python modules register does not exist here: no interpreter
-        // is loaded, so nothing defines it and the call is NOT_FOUND, as no_python.rs requires of
-        // this lib. It is not refused: a refusal would mean the operator exists.
+        // A Blender-known operator with no implementation remains uncallable and
+        // explains which runtime the operator would need.
         let err = s
             .call(
                 "script.run",
                 json!({"code": format!("return bpy.ops['SCRIPT']['execute_preset']({{filepath: {:?}}});", py.to_string_lossy())}),
             )
             .unwrap_err();
-        assert_eq!(err.code.as_str(), "NOT_FOUND", "{err:?}");
-        assert!(err.message.contains("Operator not found"), "{err:?}");
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert!(err.message.contains("requires Blender's Python runtime, which Baku does not load"), "{err:?}");
 
         assert!(!marker.exists(), "Python script executed");
         let _ = std::fs::remove_dir_all(&dir);

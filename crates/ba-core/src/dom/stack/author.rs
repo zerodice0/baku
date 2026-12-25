@@ -105,7 +105,7 @@ fn flags(value: Record<'_>) -> i64 {
     value.int("modifier.flag")
 }
 
-fn pointer_offsets(dna: &Dna, sdna: usize, base: usize, out: &mut Vec<(usize, bool)>) {
+fn pointer_offsets<'a>(dna: &'a Dna, sdna: usize, base: usize, out: &mut Vec<(usize, &'a str, bool)>) {
     let Some(ty) = dna.structure(sdna) else {
         return;
     };
@@ -116,8 +116,9 @@ fn pointer_offsets(dna: &Dna, sdna: usize, base: usize, out: &mut Vec<(usize, bo
             let runtime = matches!(
                 name,
                 "runtime" | "error" | "_pad1" | "_pad2" | "fluid_mutex" | "scratch"
-            ) || name.ends_with("_sharing_info");
-            out.extend((0..field.count).map(|i| (offset + i * dna.pointer_size(), runtime)));
+            ) || name.ends_with("_sharing_info")
+                || ty.name == "CurveProfile" && matches!(name, "table" | "segments");
+            out.extend((0..field.count).map(|i| (offset + i * dna.pointer_size(), name, runtime)));
         } else if let Some(child) = dna.find(dna.type_name(field.ty)) {
             let stride = dna.type_size(field.ty);
             for i in 0..field.count {
@@ -127,13 +128,13 @@ fn pointer_offsets(dna: &Dna, sdna: usize, base: usize, out: &mut Vec<(usize, bo
     }
 }
 
-struct ModifierCopy<'file> {
+struct OwnedDataCopy<'file> {
     source: Record<'file>,
     owner: u64,
     addresses: HashMap<u64, u64>,
 }
 
-impl ModifierCopy<'_> {
+impl OwnedDataCopy<'_> {
     fn write(
         &mut self,
         e: &mut Edit<'_>,
@@ -145,7 +146,7 @@ impl ModifierCopy<'_> {
     ) -> Result<()> {
         if depth > 128 {
             return Err(ShimError::unsupported(
-                "modifier-owned data is nested too deeply",
+                "owned data is nested too deeply",
             ));
         }
         let file = e.file;
@@ -159,21 +160,21 @@ impl ModifierCopy<'_> {
         }
         let dst = e.bytes_mut(target)?;
         if dst.len() != payload.len() {
-            return Err(ShimError::invalid("invalid modifier data block size"));
+            return Err(ShimError::invalid("invalid owned data block size"));
         }
         dst.copy_from_slice(payload);
-        for (offset, runtime) in pointers {
-            // The new modifier has fresh ListBase links.
+        for (offset, name, runtime) in pointers {
+            // Top-level list items get fresh ListBase links from their caller.
             if depth == 0 && offset < 2 * size {
                 continue;
             }
             let bytes = payload
                 .get(offset..offset + size)
-                .ok_or_else(|| ShimError::invalid("truncated modifier pointer"))?;
+                .ok_or_else(|| ShimError::invalid("truncated owned data pointer"))?;
             let old = match size {
                 8 => endian.u64(bytes.try_into().unwrap()),
                 4 => u64::from(endian.u32(bytes.try_into().unwrap())),
-                _ => return Err(ShimError::invalid("unsupported modifier pointer width")),
+                _ => return Err(ShimError::invalid("unsupported owned data pointer width")),
             };
             if old == 0 {
                 continue;
@@ -191,7 +192,7 @@ impl ModifierCopy<'_> {
                 } else {
                     let structure = dna
                         .structure(block.sdna)
-                        .ok_or_else(|| ShimError::invalid("unknown modifier data type"))?;
+                        .ok_or_else(|| ShimError::invalid("unknown owned data type"))?;
                     let copy = e.add(self.owner, &structure.name, block.count)?;
                     self.addresses.insert(old, copy.old());
                     self.write(e, copy, block.sdna, block.count, data, depth + 1)?;
@@ -205,7 +206,8 @@ impl ModifierCopy<'_> {
                 // Referenced data-blocks are shared, never deep-copied.
                 old
             } else {
-                return Err(ShimError::unsupported("modifier has unresolved owned data"));
+                let ty = dna.structure(sdna).map_or("", |ty| ty.name.as_str());
+                return Err(ShimError::unsupported(format!("{ty}.{name} has unresolved owned data")));
             };
             let bytes = match endian {
                 Endian::Little => new.to_le_bytes(),
@@ -798,7 +800,7 @@ impl NativeEngine {
                 .value(target_modifier.key)?
                 .string("modifier.name")
                 .to_owned();
-            let mut copy = ModifierCopy {
+            let mut copy = OwnedDataCopy {
                 source: owner,
                 owner: target.old(),
                 addresses: HashMap::from([
@@ -851,15 +853,15 @@ impl NativeEngine {
     ) -> Result<Handle> {
         let record = self.value(modifier)?;
         let name = record.string("modifier.name").to_owned();
-        if source == target || self.find_modifier(source, &name)? != modifier {
+        if self.find_modifier(source, &name)? != modifier {
             return Err(ShimError::invalid(
-                "expected a modifier on a different source object",
+                "expected a modifier on the source object",
             ));
         }
         let kind = self.modifier_kind(modifier)?;
-        if matches!(kind, "HOOK" | "COLLISION" | "PARTICLE_SYSTEM" | "SKIN") {
+        if matches!(kind, "COLLISION" | "PARTICLE_SYSTEM" | "SKIN") || kind == "HOOK" && source != target {
             return Err(ShimError::unsupported(format!(
-                "Copying {kind} modifiers to another object is not supported"
+                "Copying {kind} modifiers in this context is not supported"
             )));
         }
         self.check_modifier_add(target, kind)?;
@@ -878,8 +880,11 @@ impl NativeEngine {
             };
             let uid = engine.next_modifier_uid(target)?;
             let existing = engine.modifiers(target)?;
-            let mut to =
-                engine.modifier_insertion_index(&existing, kind, src_flags & PIN_LAST != 0)?;
+            let mut to = if source == target {
+                existing.iter().position(|&h| h == modifier).ok_or_else(|| ShimError::missing("source modifier"))? + 1
+            } else {
+                engine.modifier_insertion_index(&existing, kind, src_flags & PIN_LAST != 0)?
+            };
             if let Some(mapped) = mapped {
                 if let Some(index) = existing.iter().position(|&h| {
                     engine.value(h).is_ok_and(|m| {
@@ -900,7 +905,7 @@ impl NativeEngine {
                     .dna()
                     .find(src.ty())
                     .ok_or_else(|| ShimError::invalid("missing modifier SDNA"))?;
-                let mut copy = ModifierCopy {
+                let mut copy = OwnedDataCopy {
                     source: owner,
                     owner: target.old(),
                     addresses: HashMap::from([(modifier.old(), h.old())]),
@@ -943,6 +948,55 @@ impl NativeEngine {
             engine.relink_modifier_range(target, stack, from, to)?;
             engine.set_active_modifier(target, Some(h))?;
             Ok(h)
+        })
+    }
+
+    /// Duplicate a scene's settings but not its scene data, collections or view layers.
+    pub fn copy_empty_scene(&mut self, source: Handle, name: &str) -> Result<Handle> {
+        use crate::dom::{Kind, ids::init_scene, unique_name};
+        if self.kind(source)? != Kind::Scene { return Err(ShimError::value("expected a Scene")); }
+        let key = self.edit(|e| {
+            let owner = e.value(source.key)?;
+            let key = e.add_id(Kind::Scene, &unique_name(e.file, Kind::Scene, name)?)?;
+            let mut copy = OwnedDataCopy { source: owner, owner: key.old, addresses: HashMap::new() };
+            for field in ["r", "unit", "physics_settings", "eevee", "display_settings", "view_settings",
+                          "sequencer_colorspace_settings", "display"] {
+                let Some(record) = owner.field(field) else { continue; };
+                let sdna = e.file.dna().find(record.ty()).ok_or_else(|| ShimError::missing(field))?;
+                let staged = e.add(key.old, record.ty(), 1)?;
+                copy.write(e, staged, sdna, 1, record.bytes(), 1)?;
+                let bytes = e.bytes(staged)?.to_vec();
+                e.field(key, field)?.copy_from_slice(&bytes);
+                e.delete(staged)?;
+            }
+            if owner.field("lay").is_some() { e.int(key, "lay", owner.int("lay"))?; }
+            init_scene(e, key)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    /// Replace an object's constraint list with independent copies of the source list.
+    pub fn replace_object_constraints(&mut self, source: Handle, target: Handle) -> Result<()> {
+        if source == target { return Ok(()); }
+        self.writable(target)?;
+        self.transaction(|engine| {
+            for old in engine.constraints(target)? { engine.remove_constraint(target, old)?; }
+            engine.edit(|e| {
+                let owner = e.value(source.key)?;
+                let mut copy = OwnedDataCopy { source: owner, owner: target.old(), addresses: HashMap::new() };
+                let sdna = e.file.dna().find("bConstraint")
+                    .ok_or_else(|| ShimError::missing("bConstraint SDNA"))?;
+                for constraint in owner.list("constraints") {
+                    let item = e.add(target.old(), "bConstraint", 1)?;
+                    copy.addresses.insert(constraint.old(), item.old());
+                    copy.write(e, item, sdna, 1, constraint.bytes(), 0)?;
+                    e.ptr(item, "next", 0)?;
+                    e.ptr(item, "prev", 0)?;
+                    e.push(target.key, "constraints", item)?;
+                }
+                Ok(())
+            })
         })
     }
 

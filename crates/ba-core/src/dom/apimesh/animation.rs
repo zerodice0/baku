@@ -16,7 +16,7 @@ fn fcurve_range(v: Value<'_>) -> Option<[f32; 2]> {
     Some([first, frames.last().unwrap_or(first)])
 }
 
-pub(in crate::dom) fn flip_side(name: &str) -> String {
+pub fn flip_side(name: &str) -> String {
     let (base, suffix) = name
         .rsplit_once('.')
         .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|x| x.is_ascii_digit()))

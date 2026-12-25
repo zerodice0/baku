@@ -284,14 +284,14 @@ pub(super) const OPS: &[Op] = &[
     },
 ];
 
-fn edit_poll(e: &NativeEngine, targets: &Targets, mode: &str) -> bool {
+pub(super) fn edit_poll(e: &NativeEngine, targets: &Targets, mode: &str) -> bool {
     mode == "EDIT"
         && targets
             .active(e)
             .is_some_and(|o| e.value(o).is_ok_and(|v| v.int("type") == 1))
 }
 
-fn edit_objects(e: &NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
+pub(super) fn edit_objects(e: &NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
     let active = t
         .active(e)
         .ok_or_else(|| ShimError::missing("active edit mesh"))?;
@@ -334,7 +334,7 @@ fn reject(k: &Map<String, Value>, name: &str, default: Value) -> Rna<()> {
     Ok(())
 }
 
-fn run_edit(
+pub(super) fn run_edit(
     e: &mut NativeEngine,
     name: &str,
     k: &Map<String, Value>,
@@ -696,7 +696,7 @@ fn mesh_error(error: anyhow::Error) -> ShimError {
     ShimError::value(format!("{error:#}"))
 }
 
-fn json_vec(v: Option<&Value>, default: DVec3) -> Rna<DVec3> {
+pub(super) fn json_vec(v: Option<&Value>, default: DVec3) -> Rna<DVec3> {
     v.map_or(Ok(default), |v| {
         serde_json::from_value::<[f64; 3]>(v.clone())
             .ok()
@@ -858,6 +858,8 @@ fn edit_kernel(
         }
         "extrude_region"
         | "extrude_region_move"
+        | "extrude_region_shrink_fatten"
+        | "extrude_region_repeat_step"
         | "extrude_context"
         | "extrude_context_move"
         | "extrude_faces_move"
@@ -884,6 +886,9 @@ fn edit_kernel(
             reject(k, "use_dissolve_ortho_edges", json!(false))?;
             reject(k, "mirror", json!(false))?;
             op["individual"] = json!(face_only);
+            if matches!(name, "extrude_region_shrink_fatten" | "extrude_region_repeat_step") {
+                op["blender_side_uv"] = json!(true);
+            }
             if let Some(translate) = k.get("TRANSFORM_OT_translate") {
                 let opts = translate
                     .as_object()
@@ -958,7 +963,6 @@ fn edit_kernel(
             reject(k, "smooth_falloff", json!("SMOOTH"))?;
             op["cuts"] = k.get("number_cuts").cloned().unwrap_or(json!(1));
             op["ring_only"] = json!(boolean(k, "ngon", true)?);
-            op["keep_single_edge_face"] = json!(true);
             name
         }
         "loopcut" | "loopcut_slide" => {
@@ -1152,9 +1156,10 @@ pub(super) fn add_edit_primitive(
     Ok("FINISHED")
 }
 
-pub(super) fn select_primitive(e: &mut NativeEngine, mesh: Handle) -> Rna<()> {
+pub(super) fn select_primitive(e: &mut NativeEngine, mesh: Handle, active_face: Option<usize>) -> Rna<()> {
     let mut state = e.mesh_edit_selection(mesh)?;
     state.flags.iter_mut().for_each(|f| f.fill(1));
+    state.active_face = active_face;
     e.mesh_write_edit_selection(mesh, &state)
 }
 

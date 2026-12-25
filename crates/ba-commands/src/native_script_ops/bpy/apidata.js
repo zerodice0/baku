@@ -99,6 +99,7 @@ const __AD_EVAL_READ_METHODS = new Set([
   "is_property_hidden","is_property_readonly","is_property_set","is_property_overridable_library",
   "evaluated_get","id_eval_get","visible_get","select_get","hide_get","holdout_get","indirect_only_get",
   "user_of_id","to_mesh","to_mesh_clear","ray_cast","closest_point_on_mesh","calc_matrix_camera",
+  "calc_loop_triangles",
 ]);
 function __adEvalView(value, graph) {
   if(value===null || typeof value!=="object" || value===graph) return value;
@@ -106,7 +107,8 @@ function __adEvalView(value, graph) {
   let cache=graphs.get(graph);
   if(!cache){cache=new WeakMap();graphs.set(graph,cache);}
   if(cache.has(value))return cache.get(value);
-  if(Array.isArray(value))return Object.freeze(value.map(item=>__adEvalView(item,graph)));
+  // RNA collections implemented as arrays still need their collection methods.
+  if(Array.isArray(value) && typeof value.get!=="function")return Object.freeze(value.map(item=>__adEvalView(item,graph)));
   if(ArrayBuffer.isView(value))return value.slice();
   if(value instanceof Set)return new Set(value);
   if(typeof value.toArray==="function" && value.__type===undefined){
@@ -248,6 +250,10 @@ function __adMembers(p,t) {
   else if(type==="LayerCollection")__adLayerCollection(p);
   else if(type==="ViewLayer")__adViewLayer(p);
   else if(type==="Scene")__adScene(p);
+  else if(type==="TransformOrientation")__member(p,"matrix",function(){
+    const m=__adRaw(this,"matrix");
+    return __Matrix([0,1,2].map(i=>[m[i],m[i+3],m[i+6]]));
+  });
   else if(type==="KeyingSet"||type==="KeyingSetPath")__adKeyingRecord(p,type);
   else if(type==="WindowManager"){
     __adRecord(p,"active_window","owned","windows.first");
@@ -264,6 +270,17 @@ function __adMembers(p,t) {
     __member(p,"height",function(){return __adRaw(this,"winy");});
     // A headless area has no onscreen view to invalidate.
     __method(p,"tag_redraw",function(){});
+  }
+  else if(type==="Region"){
+    const types=["WINDOW","HEADER","CHANNELS","TEMPORARY","UI","TOOLS","TOOL_PROPS","PREVIEW","HUD",
+      "NAVIGATION_BAR","EXECUTE","FOOTER","TOOL_HEADER","XR","ASSET_SHELF","ASSET_SHELF_HEADER","SCRUBBING"];
+    __member(p,"type",function(){return types[__adRaw(this,"regiontype")];});
+  }
+  else if(type==="SpaceImageEditor"){
+    __member(p,"type",()=>"IMAGE_EDITOR");
+    const get=o=>__adRaw(o,"cursor_location"),set=(o,v)=>__adRaw(o,"cursor_location",__unwrap(v));
+    __member(p,"cursor_location",function(){const o=this;return __custom_vec(2,"v",()=>get(o),v=>set(o,v));},
+      function(v){set(this,v);});
   }
   else if(type==="SpaceFileBrowser"){
     __member(p,"type",()=>"FILE_BROWSER");

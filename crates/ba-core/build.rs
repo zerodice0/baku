@@ -76,7 +76,7 @@ fn main() {
         .warnings(false)
         .define("NDEBUG", None)
         .flag_if_supported("-std=gnu99");
-    for name in ["curve_fit_cubic", "curve_fit_cubic_refit", "generic_heap"] {
+    for name in ["curve_fit_corners_detect", "curve_fit_cubic", "curve_fit_cubic_refit", "generic_heap"] {
         fitter.file(format!("{SRC}/intern/{name}.c"));
     }
     fitter.compile("ba_grease_pencil_curve_fit");

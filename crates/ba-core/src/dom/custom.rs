@@ -12,6 +12,8 @@ use serde_json::{Map, Number, Value as JsonValue};
 use std::collections::HashSet;
 
 mod apimesh;
+mod registered;
+pub use registered::{RegisteredFields, RegisteredProperty};
 
 const IDP_STRING: u8 = 0;
 const IDP_INT: u8 = 1;
@@ -153,7 +155,7 @@ fn field_span(dna: &Dna, root_ty: &str, path: &str) -> Result<(usize, usize)> {
 }
 
 fn id_properties_path(dna: &Dna, ty: &str) -> Option<&'static str> {
-    ["id.properties", "id_properties", "properties", "prop", "export_properties"]
+    ["id.properties", "id_properties", "properties", "prop", "export_properties", "import_properties"]
         .into_iter()
         .find(|path| field_span(dna, ty, path).is_ok())
 }

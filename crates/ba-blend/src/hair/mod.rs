@@ -319,6 +319,8 @@ fn faces(mesh: &Mesh) -> Option<Vec<Face>> {
         match verts.len() {
             0..=2 => {}
             3 => push(&[0, 1, 2]),
+            // The fourth vertex of Blender's legacy MFace distinguishes quads from triangles.
+            4 if verts[2] == 0 || verts[3] == 0 => push(&[2, 3, 0, 1]),
             4 => push(&[0, 1, 2, 3]),
             n => {
                 crate::triangulate::triangles(

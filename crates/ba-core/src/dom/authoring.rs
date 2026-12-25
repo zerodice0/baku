@@ -474,40 +474,14 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::invalid("shape keys require a Mesh object"))?;
         let mesh_h = self.handle(Key::id(mesh_old))?;
         self.writable(mesh_h)?;
-        let mesh_geom = self.mesh_read(mesh_h)?;
-        let base_positions = mesh_geom.positions;
         let existing_key_old = self.value(mesh_h)?.ptr("key");
-
-        let mut points = base_positions.clone();
-        if from_mix
-            && existing_key_old != 0
-            && let Ok(Some(sk)) = ba_blend::shape::shape_keys(self.value(mesh_h)?)
-            && sk.relative
-            && !sk.blocks.is_empty()
-        {
-            let basis_idx = 0usize;
-            if sk.blocks[basis_idx].positions.len() == points.len() {
-                points.copy_from_slice(&sk.blocks[basis_idx].positions);
-                for (bi, blk) in sk.blocks.iter().enumerate() {
-                    if bi == basis_idx || blk.muted || blk.value == 0.0 {
-                        continue;
-                    }
-                    let rel_idx = blk.relative.min(sk.blocks.len() - 1);
-                    let rel_pts = &sk.blocks[rel_idx].positions;
-                    if blk.positions.len() == points.len() && rel_pts.len() == points.len() {
-                        for i in 0..points.len() {
-                            points[i][0] += blk.value * (blk.positions[i][0] - rel_pts[i][0]);
-                            points[i][1] += blk.value * (blk.positions[i][1] - rel_pts[i][1]);
-                            points[i][2] += blk.value * (blk.positions[i][2] - rel_pts[i][2]);
-                        }
-                    }
-                }
-            }
-        }
-
+        let points = if from_mix && existing_key_old != 0 {
+            self.mesh_shape_key_mix(object, mesh_h)?
+        } else {
+            self.mesh_read(mesh_h)?.positions
+        };
         let endian = self.document().header().endian;
-        let flat: Vec<f32> = points.iter().flatten().copied().collect();
-        let raw_bytes = write_f32_bytes(endian, &flat);
+        let raw_bytes = write_f32_bytes(endian, points.as_flattened());
         let totelem = points.len() as i64;
         let requested = if name.is_empty() { "Key" } else { name }.to_owned();
         let ob_key = object.key;
@@ -675,6 +649,170 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    fn mesh_shape_key_mix(&self, object: Handle, mesh: Handle) -> Result<Vec<[f32; 3]>> {
+        let mut shape = ba_blend::shape::shape_keys(self.value(mesh)?)?
+            .ok_or_else(|| ShimError::missing("mesh has no shape keys"))?;
+        if !shape.relative {
+            return Err(ShimError::unsupported("mixing absolute shape keys is not supported"));
+        }
+        let ob = self.value(object)?;
+        let active = (ob.int("shapenr") - 1).max(0) as usize;
+        if ob.int("shapeflag") & 1 != 0 && let Some(block) = shape.blocks.get_mut(active) {
+            return Ok(std::mem::take(&mut block.positions));
+        }
+        let Some(basis) = shape.blocks.first() else { return Ok(self.mesh_read(mesh)?.positions); };
+        let mut points = basis.positions.clone();
+        let group_names = self.mesh_vertex_group_names(object)?;
+        for block in shape.blocks.iter().skip(1) {
+            if block.muted || block.value == 0.0 { continue; }
+            let reference = shape.blocks.get(block.relative).unwrap_or(basis);
+            if points.len() != block.positions.len() || points.len() != reference.positions.len() { continue; }
+            let weights = (!block.vertex_group.is_empty() && group_names.contains(&block.vertex_group))
+                .then(|| self.vertex_group_weights(object, &block.vertex_group, points.len())).transpose()?;
+            for i in 0..points.len() {
+                let weight = block.value * weights.as_ref().map_or(1.0, |w| w[i]);
+                for axis in 0..3 {
+                    points[i][axis] += weight * (block.positions[i][axis] - reference.positions[i][axis]);
+                }
+            }
+        }
+        Ok(points)
+    }
+
+    pub fn apply_mesh_shape_key_mix(&mut self, object: Handle, keep_basis: bool) -> Result<()> {
+        let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh data"))?;
+        let points = self.mesh_shape_key_mix(object, mesh)?;
+        self.foreach_set_floats(mesh, "vertices", "co", points.as_flattened())?;
+        if keep_basis {
+            let key = self.ptr(mesh, "shape_keys")?.ok_or_else(|| ShimError::missing("mesh shape keys"))?;
+            let blocks = self.collection_items(key, "key_blocks")?;
+            if let Some(&basis) = blocks.first() {
+                self.key_block_set_points_flat(basis, points.as_flattened())?;
+                for &block in blocks.iter().skip(1).rev() { self.shape_key_remove(object, block)?; }
+                self.set_i32(object, "active_shape_key_index", 0)?;
+            }
+        } else {
+            self.clear_mesh_shape_keys_operator(object)?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_mesh_shape_keys_operator(&mut self, object: Handle) -> Result<()> {
+        let active = self.value(object)?.int("shapenr");
+        self.shape_key_clear(object)?;
+        self.edit(|e| e.int(object.key, "shapenr", active))
+    }
+
+    pub fn copy_mesh_shape_key(&mut self, object: Handle, block: Handle) -> Result<Handle> {
+        let source = self.value(block)?;
+        let name = source.string("name").to_owned();
+        let copied = self.shape_key_add(object, &name, false)?;
+        let key = self.handle(Key::id(block.owner()))?;
+        let mut blocks = self.collection_items(key, "key_blocks")?;
+        let insertion = blocks.iter().position(|&h| h == block).ok_or_else(|| ShimError::missing("shape key"))? + 1;
+        self.edit(|e| {
+            let source = e.value(block.key)?;
+            let prev = e.value(copied.key)?.ptr("prev");
+            let next = e.value(copied.key)?.ptr("next");
+            let uid = e.value(copied.key)?.int("uid");
+            let name = e.value(copied.key)?.string("name").to_owned();
+            let data = e.value(copied.key)?.ptr("data");
+            if let Some(points) = source.data("data") {
+                let dst = e.bytes_mut(Key::data(copied.owner(), data))?;
+                if dst.len() != points.len() { return Err(ShimError::invalid("shape key and mesh point counts differ")); }
+                dst.copy_from_slice(points);
+            }
+            e.bytes_mut(copied.key)?.copy_from_slice(source.bytes());
+            e.ptr(copied.key, "prev", prev)?;
+            e.ptr(copied.key, "next", next)?;
+            e.ptr(copied.key, "data", data)?;
+            e.int(copied.key, "uid", uid)?;
+            e.string(copied.key, "name", &name)?;
+            if insertion < blocks.len() - 1 {
+                for item in &blocks[insertion..] { e.unlink(key.key, "block", item.key)?; }
+                blocks[insertion..].rotate_right(1);
+                for item in &blocks {
+                    let relative = e.value(item.key)?.int("relative");
+                    if relative >= insertion as i64 { e.int(item.key, "relative", relative + 1)?; }
+                }
+                for item in &blocks[insertion..] { e.push(key.key, "block", item.key)?; }
+            }
+            e.int(object.key, "shapenr", insertion as i64 + 1)
+        })?;
+        Ok(copied)
+    }
+
+    /// Relink non-basis shapes, preserving their UID and relative reference.
+    pub fn move_mesh_shape_key(&mut self, object: Handle, blocks: &[Handle], from: usize, to: usize) -> Result<()> {
+        if from == 0 || to == 0 || from >= blocks.len() || to >= blocks.len() {
+            return Err(ShimError::range("shape key movement must stay after the basis"));
+        }
+        if from == to { return Ok(()); }
+        let key = self.handle(Key::id(blocks[0].owner()))?;
+        self.writable(key)?;
+        self.writable(object)?;
+        let remap = |i| {
+            if i == from { to }
+            else if from < to && i > from && i <= to { i - 1 }
+            else if from > to && i >= to && i < from { i + 1 }
+            else { i }
+        };
+        self.edit(|e| {
+            for item in &blocks[1..] {
+                let relative = e.value(item.key)?.int("relative").max(0) as usize;
+                if relative != remap(relative) { e.int(item.key, "relative", remap(relative) as i64)?; }
+                e.unlink(key.key, "block", item.key)?;
+            }
+            for i in 1..blocks.len() {
+                let source = if i == to { from }
+                    else if from < to && i >= from && i < to { i + 1 }
+                    else if from > to && i > to && i <= from { i - 1 }
+                    else { i };
+                e.push(key.key, "block", blocks[source].key)?;
+            }
+            e.int(object.key, "shapenr", to as i64 + 1)
+        })
+    }
+
+    pub fn move_mesh_shape_key_to_basis(&mut self, object: Handle, block: Handle) -> Result<()> {
+        let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh data"))?;
+        let key = self.ptr(mesh, "shape_keys")?.ok_or_else(|| ShimError::missing("mesh shape keys"))?;
+        if self.value(key)?.int("type") == 0 { return Err(ShimError::unsupported("moving the basis of absolute shape keys")); }
+        let blocks = self.collection_items(key, "key_blocks")?;
+        let pos = blocks.iter().position(|&h| h == block).ok_or_else(|| ShimError::missing("shape key"))?;
+        if pos == 0 { return Ok(()); }
+        self.writable(key)?;
+        self.writable(object)?;
+        let points = self.key_block_points(block)?;
+        self.foreach_set_floats(mesh, "vertices", "co", points.as_flattened())?;
+        self.edit(|e| {
+            for item in &blocks { e.unlink(key.key, "block", item.key)?; }
+            e.push(key.key, "block", block.key)?;
+            for (i, item) in blocks.iter().enumerate() {
+                let relative = e.value(item.key)?.int("relative") as usize;
+                let relative = if i == 0 || i == pos || relative == pos { 0 } else if relative < pos { relative + 1 } else { relative };
+                e.int(item.key, "relative", relative as i64)?;
+                if i != pos { e.push(key.key, "block", item.key)?; }
+            }
+            e.ptr(key.key, "refkey", block.old())?;
+            e.int(object.key, "shapenr", 1)
+        })
+    }
+
+    pub fn remove_mesh_shape_key_operator(&mut self, object: Handle, block: Handle) -> Result<()> {
+        let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh data"))?;
+        let key = self.ptr(mesh, "shape_keys")?.ok_or_else(|| ShimError::missing("mesh shape keys"))?;
+        let blocks = self.collection_items(key, "key_blocks")?;
+        if blocks.first() == Some(&block) && let Some(&next) = blocks.get(1) {
+            let points = self.key_block_points(next)?;
+            self.foreach_set_floats(mesh, "vertices", "co", points.as_flattened())?;
+        }
+        let index = self.value(object)?.int("shapenr");
+        self.shape_key_remove(object, block)?;
+        if blocks.len() > 1 { self.edit(|e| e.int(object.key, "shapenr", (index - 1).max(1)))?; }
+        Ok(())
     }
 
     pub fn key_block_points(&self, kb: Handle) -> Result<Vec<[f32; 3]>> {

@@ -122,6 +122,13 @@ impl<'a> Edit<'a> {
         key.value(self.file)
     }
 
+    pub(super) fn read_action(&self, value: Value<'_>) -> Option<Arc<ba_blend::rig::Action>> {
+        match self.cache.as_ref() {
+            Some(cache) => cache.action_reads.get(value),
+            None => ba_blend::rig::action(value).map(Arc::new),
+        }
+    }
+
     fn exists_id(&self, id: u64) -> bool {
         if self.deleted.contains(&Key::id(id)) {
             return false;
@@ -643,15 +650,20 @@ impl<'a> Edit<'a> {
             default_materials: std::mem::take(&mut self.default_materials),
             ..Default::default()
         };
-        let mut added = Vec::with_capacity(self.added.len());
+        let mut added = std::mem::take(&mut self.added);
         let mut deleted = Vec::with_capacity(self.deleted.len());
-        let mut changed_keys = Vec::with_capacity(self.changed.len());
+        if !self.deleted.is_empty() {
+            added.retain(|key| {
+                let live = !self.deleted.contains(key) && !self.deleted.contains(&Key::id(key.owner));
+                if !live {
+                    self.changed.remove(key);
+                }
+                live
+            });
+        }
+        delta.added.reserve_exact(added.len());
 
-        for &key in &self.added {
-            if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
-                self.changed.remove(&key);
-                continue;
-            }
+        for &key in &added {
             let meta = self.added_blocks[&key];
             let payload = self.shared.remove(&key).or_else(|| self.changed.remove(&key).map(BlockPayload::from))
                 .ok_or_else(|| ShimError::removed("missing staged block payload"))?;
@@ -663,9 +675,9 @@ impl<'a> Edit<'a> {
                 count: meta.count,
                 payload,
             });
-            added.push(key);
         }
 
+        let mut changed_keys = Vec::with_capacity(self.changed.len());
         for &key in &self.deleted {
             if self.added_blocks.contains_key(&key) {
                 continue;

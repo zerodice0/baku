@@ -195,6 +195,27 @@ pub(super) fn store_columns(
     Ok(())
 }
 
+pub(super) fn store_on_domain(
+    e: &mut Edit<'_>,
+    target: Key,
+    path: &str,
+    name: &str,
+    kind: AttrType,
+    domain: u8,
+    bytes: &[u8],
+) -> Result<()> {
+    let v = e.value(target)?;
+    let Some(index) = gp::attributes(v, path).position(|a| a.name == name) else {
+        return store(e, target, path, name, kind, domain, bytes.len(), bytes);
+    };
+    let table = Key::data(target.owner, v.ptr(&format!("{path}.dna_attributes")));
+    let new = array(e, target.owner, bytes.len(), bytes)?;
+    field(e, table, "Attribute", index, "storage_type", 0)?;
+    field(e, table, "Attribute", index, "domain", u64::from(domain))?;
+    field(e, table, "Attribute", index, "data_type", u64::from(kind.0))?;
+    field(e, table, "Attribute", index, "data", new.old)
+}
+
 fn array(e: &mut Edit<'_>, owner: u64, count: usize, data: &[u8]) -> Result<Key> {
     let raw = if data.is_empty() {
         0

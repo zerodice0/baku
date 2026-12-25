@@ -499,6 +499,18 @@ pub(in crate::dom) fn set_pointer(
 }
 
 impl NativeEngine {
+    pub fn set_nodes_asset_visibility(&mut self, modifier: Handle, hide_datablock: bool) -> Result<()> {
+        self.writable(modifier)?;
+        let md = self.value(modifier)?;
+        let hide_manage = hide_datablock && md.follow("node_group")
+            .and_then(|tree| tree.follow("geometry_node_asset_traits"))
+            .is_some_and(|traits| traits.int("flag") & (1 << 11) != 0);
+        let flags = if hide_datablock {
+            (md.int("flag") & !3) | 1 | (i64::from(hide_manage) << 1)
+        } else { md.int("flag") & !1 };
+        self.edit(|e| e.int(modifier.key, "flag", flags))
+    }
+
     pub fn geometry_modifier_inputs(&self, h: Handle) -> Result<Vec<String>> {
         let Some(tree) = self.value(h)?.follow("node_group") else {
             return Ok(Vec::new());

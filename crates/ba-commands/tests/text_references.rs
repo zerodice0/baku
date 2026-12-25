@@ -755,6 +755,7 @@ fn typed_root(word: &str) -> Option<&'static str> {
         "world" => "__probe.world",
         "light" => "__probe.light",
         "image" => "__probe.image",
+        "interface" => "__probe.geometry.interface",
         "view_layer" => "C.view_layer",
         _ => return None,
     })
@@ -1083,7 +1084,7 @@ return true;"#}),
         "const __probe = {material: D.materials.new('__probe'), \
          object: D.objects.new('__probe', D.meshes.new('__probe_ob')), mesh: D.meshes.new('__probe'), \
          world: D.worlds.new('__probe'), light: D.lights.new('__probe', 'POINT'), \
-         image: D.images.new('__probe', 4, 4)};\n\
+         image: D.images.new('__probe', 4, 4), geometry: D.node_groups.new('__probe', 'GeometryNodeTree')};\n\
          C.scene.collection.objects.link(__probe.object);\n\
          __probe.object.animation_data_create(); __probe.object.animation_data.action = D.actions.new('__probe');\n\
          const r = [];\n",

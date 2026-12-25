@@ -352,6 +352,9 @@ mod scene_validate_zero_scale;
 #[cfg(feature = "script")]
 #[path = "scene_watch.rs"]
 mod scene_watch;
+#[cfg(feature = "script")]
+#[path = "script_rig_geometry_ops.rs"]
+mod script_rig_geometry_ops;
 #[path = "scratch_owner.rs"]
 mod scratch_owner;
 #[cfg(feature = "script")]

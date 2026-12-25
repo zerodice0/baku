@@ -10,6 +10,8 @@ pub(super) struct EditorClipboard {
     pub(super) grease: Option<std::sync::Arc<super::ids::grease_pencil::GpClipboard>>,
     pub(super) sequencer: Option<std::sync::Arc<super::nested::vse::VseClipboard>>,
     pub(super) objects: Option<std::sync::Arc<IdClipboard>>,
+    pub(super) pose: Option<std::sync::Arc<std::collections::HashMap<String, super::pose::PoseClipboardTransform>>>,
+    pub(super) uv: Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>>,
 }
 
 struct IdRef {

@@ -7,12 +7,14 @@ use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use std::collections::{HashMap, HashSet};
 
 pub(super) mod apidata;
-mod animation;
+pub(super) mod animation;
 pub(super) mod geometry;
 mod modifiers;
 pub(super) mod physics_modifiers;
 pub(super) mod particles;
+mod clip_editor;
 mod particle_cache;
+mod curves_particles;
 mod render;
 pub(crate) mod vse;
 pub(super) mod freestyle;
@@ -864,6 +866,27 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Whether the typed data has the standard object target pointer.
+    pub fn constraint_accepts_target(&self, constraint: Handle) -> Result<bool> {
+        let value = self.value(constraint)?;
+        Ok(value.follow("data").is_some_and(|data| {
+            data.field(if data.ty() == "bShrinkwrapConstraint" { "target" } else { "tar" }).is_some()
+        }))
+    }
+
+    pub fn set_active_object_constraint(&mut self, object: Handle, constraint: Handle) -> Result<()> {
+        self.writable(object)?;
+        let constraints = self.constraints(object)?;
+        if !constraints.contains(&constraint) { return Err(ShimError::missing("constraint is not on this object")); }
+        self.edit(|e| {
+            for item in constraints {
+                let flag = e.value(item.key)?.int("flag");
+                e.int(item.key, "flag", (flag & !16) | if item == constraint { 16 } else { 0 })?;
+            }
+            Ok(())
+        })
+    }
+
     /// Unlink and delete a constraint and its typed data block.
     pub fn remove_constraint(&mut self, owner_handle: Handle, constraint: Handle) -> Result<()> {
         let owner_ty = self.value(owner_handle)?.ty();
@@ -1137,7 +1160,28 @@ impl NativeEngine {
             floats_if(e, node, "bNode", "location", &location)?;
             floats_if(e, node, "bNode", "locx", &[location[0]])?;
             floats_if(e, node, "bNode", "locy", &[location[1]])?;
-            e.floats(node, "width", &[160.0_f32])?;
+            let tree_type = view.string("idname");
+            let width = if tree_type == "ShaderNodeTree" {
+                match idname.as_str() {
+                    "ShaderNodeBsdfHairPrincipled" | "ShaderNodeBsdfMetallic"
+                    | "ShaderNodeBsdfPrincipled" | "ShaderNodeFloatCurve"
+                    | "ShaderNodeRGBCurve" | "ShaderNodeTexEnvironment" | "ShaderNodeTexImage"
+                    | "ShaderNodeValToRGB" | "ShaderNodeVectorCurve"
+                    | "ShaderNodeVolumeCoefficients" | "ShaderNodeVolumePrincipled" => 240.0,
+                    "ShaderNodeTexBrick" => 180.0,
+                    "ShaderNodeBlackbody" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfDiffuse"
+                    | "ShaderNodeBsdfGlass" | "ShaderNodeBsdfHair" | "ShaderNodeBsdfRefraction"
+                    | "ShaderNodeBsdfToon" | "ShaderNodeHueSaturation" | "ShaderNodeLightFalloff"
+                    | "ShaderNodeNormalMap" | "ShaderNodeSubsurfaceScattering"
+                    | "ShaderNodeTangent" | "ShaderNodeTexNoise" | "ShaderNodeTexSky"
+                    | "ShaderNodeTexVoronoi" | "ShaderNodeTexWave" | "ShaderNodeUVMap"
+                    | "ShaderNodeVolumeScatter" | "ShaderNodeWavelength" => 160.0,
+                    _ => 140.0,
+                }
+            } else {
+                160.0
+            };
+            e.floats(node, "width", &[width])?;
             e.floats(node, "height", &[100.0_f32])?;
             e.floats(node, "color", &[0.608_f32, 0.608, 0.608])?;
             if has_seed {
@@ -1147,7 +1191,6 @@ impl NativeEngine {
                     identifier.saturating_add(1).min(i64::from(i32::MAX)),
                 )?;
             }
-            let tree_type = view.string("idname");
             if tree_type == "GeometryNodeTree" && Self::geometry_node_name(&idname).is_some() {
                 if idname.starts_with("GeometryNode") || idname.starts_with("FunctionNode") {
                     geometry::init_node(e, node, &idname)?;
@@ -1975,6 +2018,182 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Rename a set of bones simultaneously, retaining their pose channel records.
+    pub fn rename_armature_bones(
+        &mut self,
+        armature: Handle,
+        names: &[(Handle, String, String)],
+        flip: bool,
+    ) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.writable(armature)?;
+        let renamed: HashSet<_> = names.iter().map(|(bone, _, _)| *bone).collect();
+        let mut taken = self.bones(armature)?.into_iter()
+            .filter(|bone| !renamed.contains(bone))
+            .map(|bone| self.value(bone).map(|v| v.string("name").to_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut by_name = HashMap::new();
+        let mut bone_writes = Vec::with_capacity(names.len());
+        for (bone, old, proposed) in names {
+            let mut new = unique_child_name(proposed, MAX_TEXT, &taken);
+            if flip && new != *proposed {
+                let mut unavailable = taken.clone();
+                unavailable.push(new);
+                new = unique_child_name(proposed, MAX_TEXT, &unavailable);
+            }
+            taken.push(new.clone());
+            by_name.insert(old.as_str(), new.clone());
+            bone_writes.push((bone.key, new));
+        }
+        let mut writes = Vec::new();
+        let objects = self.items(Kind::Object);
+        let rigs: HashSet<_> = objects.iter().copied().filter(|&obj| {
+            self.value(obj).is_ok_and(|v| v.ptr("data") == armature.old())
+        }).map(Handle::old).collect();
+        let mut meshes = HashSet::new();
+        for object in objects {
+            let v = self.value(object)?;
+            if rigs.contains(&object.old()) {
+                if v.ptr("adt") != 0 {
+                    return Err(ShimError::unsupported("renaming bones with animation data is not supported"));
+                }
+                if let Some(pose) = v.follow("pose") {
+                    for chan in pose.list("chanbase") {
+                        if let Some(name) = by_name.get(chan.string("name")) {
+                            writes.push((Key::data(object.old(), chan.old()), "name", name.clone()));
+                        }
+                    }
+                }
+            }
+            if rigs.contains(&v.ptr("parent")) && v.int("partype") & 15 == 4 {
+                if let Some(name) = by_name.get(v.string("parsubstr")) {
+                    writes.push((object.key, "parsubstr", name.clone()));
+                }
+            }
+            if v.list("modifiers").any(|m| m.ty() == "ArmatureModifierData" && rigs.contains(&m.ptr("object"))) {
+                let owner = v.follow("data").filter(|d| d.field("vertex_group_names").is_some()).unwrap_or(v);
+                if meshes.insert(owner.old()) {
+                    for group in owner.list(if owner.ty() == "Object" { "defbase" } else { "vertex_group_names" }) {
+                        if let Some(name) = by_name.get(group.string("name")) {
+                            writes.push((Key::data(owner.old(), group.old()), "name", name.clone()));
+                        }
+                    }
+                }
+            }
+            let pose_constraints = v.follow("pose").into_iter().flat_map(|p| p.list("chanbase")).flat_map(|c| c.list("constraints"));
+            for constraint in v.list("constraints").chain(pose_constraints) {
+                let Some(data) = constraint.follow("data") else { continue };
+                for (target, subtarget) in [("tar", "subtarget"), ("poletar", "polesubtarget"), ("target", "subtarget")] {
+                    if rigs.contains(&data.ptr(target)) {
+                        if let Some(name) = by_name.get(data.string(subtarget)) {
+                            writes.push((Key::data(object.old(), data.old()), subtarget, name.clone()));
+                        }
+                    }
+                }
+                for target in data.list("targets") {
+                    if rigs.contains(&target.ptr("tar")) {
+                        if let Some(name) = by_name.get(target.string("subtarget")) {
+                            writes.push((Key::data(object.old(), target.old()), "subtarget", name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.edit(|edit| {
+            for (key, name) in bone_writes { edit.string(key, "name", &name)?; }
+            for (key, field, name) in writes { edit.string(key, field, &name)?; }
+            Ok(())
+        })
+    }
+
+    /// Set edit-selection and visibility flags without touching rest geometry.
+    pub fn set_armature_bone_flags(&mut self, bones: &[(Handle, i64)]) -> Result<()> {
+        for &(bone, _) in bones {
+            self.writable(bone)?;
+            if self.value(bone)?.ty() != "Bone" {
+                return Err(ShimError::invalid("expected a bone"));
+            }
+        }
+        if bones.is_empty() {
+            return Ok(());
+        }
+        self.edit(|edit| {
+            for &(bone, flag) in bones {
+                edit.int(bone.key, "flag", flag)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Unlike the RNA setter, changing operator focus does not select the bone.
+    pub fn set_armature_bone_focus(&mut self, armature: Handle, bone: Option<Handle>) -> Result<()> {
+        self.writable(armature)?;
+        self.edit(|edit| edit.ptr(armature.key, "act_bone", bone.map_or(0, Handle::old)))
+    }
+
+    /// Copy the authored parameters of a bone without copying its structural links.
+    pub fn copy_armature_bone_settings(
+        &mut self,
+        from: Handle,
+        to: Handle,
+        color: bool,
+    ) -> Result<()> {
+        self.writable(to)?;
+        self.edit(|edit| {
+            for field in ["weight", "dist", "xwidth", "zwidth", "rad_head", "rad_tail",
+                "ease1", "ease2", "curveInX", "curveInY", "curveOutX", "curveOutY", "roll1",
+                "roll2"] {
+                let value = edit.value(from.key)?;
+                if value.field(field).is_some() {
+                    let f = value.float(field);
+                    edit.floats(to.key, field, &[f])?;
+                }
+            }
+            for field in ["segments", "bbone_flag", "bbone_prev_type", "bbone_next_type",
+                "bbone_prev_flag", "bbone_next_flag", "bbone_mapping_mode", "inherit_scale_mode",
+                "color.palette_index", "color.custom.solid", "color.custom.select",
+                "color.custom.active"] {
+                if !color && field.starts_with("color.") {
+                    continue;
+                }
+                if field.starts_with("color.custom.") {
+                    for i in 0..3 {
+                        let index = format!("{field}[{i}]");
+                        let value = edit.value(from.key)?;
+                        if value.field(&index).is_some() {
+                            let n = value.int(&index);
+                            edit.int(to.key, &index, n)?;
+                        }
+                    }
+                } else {
+                    let value = edit.value(from.key)?;
+                    if value.field(field).is_some() {
+                        let n = value.int(field);
+                        edit.int(to.key, field, n)?;
+                    }
+                }
+            }
+            for field in ["scale_in", "scale_out"] {
+                let value = edit.value(from.key)?;
+                if value.field(field).is_some() {
+                    let fs = value.floats::<3>(field);
+                    edit.floats(to.key, field, &fs)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_armature_bone_radii(&mut self, bone: Handle, head: f32, tail: f32) -> Result<()> {
+        self.writable(bone)?;
+        self.edit(|edit| {
+            edit.floats(bone.key, "rad_head", &[head])?;
+            edit.floats(bone.key, "rad_tail", &[tail])
+        })
+    }
+
     /// Remove a bone and its descendant subtree, keeping both bone lists valid.
     pub fn remove_bone(&mut self, armature: Handle, bone: Handle) -> Result<()> {
         if self.value(armature)?.ty() != "bArmature" {
@@ -2000,6 +2219,16 @@ impl NativeEngine {
                 stack.push(child);
             }
         }
+        let removed: HashSet<u64> = removal.iter().map(|bone| bone.old()).collect();
+        let active_removed = removed.contains(&self.value(armature)?.ptr("act_bone"));
+        let mut members = Vec::new();
+        for collection in self.bone_collection_items(armature, "collections_all")? {
+            for item in self.value(collection)?.list("bones") {
+                if removed.contains(&item.ptr("bone")) {
+                    members.push((collection.key, Key::data(armature.old(), item.old())));
+                }
+            }
+        }
         let mut links = Vec::with_capacity(removal.len());
         for &handle in &removal {
             let parent = self.value(handle)?.ptr("parent");
@@ -2008,6 +2237,13 @@ impl NativeEngine {
         let owner = armature.key.owner;
         let armature_key = armature.key;
         self.edit(move |e| {
+            if active_removed {
+                e.ptr(armature_key, "act_bone", 0)?;
+            }
+            for (collection, member) in members {
+                e.unlink(collection, "bones", member)?;
+                e.delete(member)?;
+            }
             for &(bone_key, parent_old) in &links {
                 if parent_old == 0 {
                     e.unlink(armature_key, "bonebase", bone_key)?;
@@ -2168,6 +2404,27 @@ impl NativeEngine {
         arm_tail: [f32; 3],
         arm_roll: f32,
     ) -> Result<()> {
+        self.write_edit_bone_geometry(bone, arm_head, arm_tail, arm_roll, true)
+    }
+
+    pub fn set_edit_bone_rest_geometry(
+        &mut self,
+        bone: Handle,
+        arm_head: [f32; 3],
+        arm_tail: [f32; 3],
+        arm_roll: f32,
+    ) -> Result<()> {
+        self.write_edit_bone_geometry(bone, arm_head, arm_tail, arm_roll, false)
+    }
+
+    fn write_edit_bone_geometry(
+        &mut self,
+        bone: Handle,
+        arm_head: [f32; 3],
+        arm_tail: [f32; 3],
+        arm_roll: f32,
+        sync_radii: bool,
+    ) -> Result<()> {
         finite3(arm_head, "bone head")?;
         finite3(arm_tail, "bone tail")?;
         if !arm_roll.is_finite() {
@@ -2184,7 +2441,9 @@ impl NativeEngine {
         let owner = bone.owner();
         let bone_key = bone.key;
         self.edit(move |e| {
-            Self::sync_edit_bone_radii(e, bone_key)?;
+            if sync_radii {
+                Self::sync_edit_bone_radii(e, bone_key)?;
+            }
             if parent_old != 0 && flag & (1 << 4) != 0 {
                 let parent = Key::data(owner, parent_old);
                 let v = e.value(parent)?;
@@ -2438,7 +2697,9 @@ impl NativeEngine {
                     Ok(e.raw(owner, &bytes)?.old)
                 };
                 let sock = e.add(owner, "bNodeTreeInterfaceSocket", 1)?;
-                e.int(sock, "item.item_type", 0)?;
+                e.int(sock, "item.item_type", 1)?;
+                let value = geometry::interface::new_value(e, owner, sock_code)?;
+                e.ptr(sock, "socket_data", value)?;
                 let name_ptr = cstr_raw(e, &name_s)?;
                 let desc_ptr = cstr_raw(e, &desc_s)?;
                 let stype_ptr = cstr_raw(e, &stype_s)?;
@@ -2449,7 +2710,12 @@ impl NativeEngine {
                 e.ptr(sock, "identifier", id_ptr)?;
                 e.int(sock, "flag", if is_output { 2 } else { 1 })?;
                 let mut addrs = old_addrs;
-                addrs.push(sock.old);
+                let tree_view = e.value(tree_key)?;
+                let position = addrs.iter().position(|&address| tree_view.get(address).is_some_and(|item|
+                    item.ty() == "bNodeTreeInterfacePanel"
+                        || is_output && item.ty() == "bNodeTreeInterfaceSocket" && item.int("flag") & 2 == 0))
+                    .unwrap_or(addrs.len());
+                addrs.insert(position, sock.old);
                 let mut raw_ptrs = Vec::with_capacity(addrs.len() * header.pointer_size);
                 for addr in &addrs {
                     match (header.endian, header.pointer_size) {

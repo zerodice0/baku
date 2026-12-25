@@ -1,8 +1,8 @@
 use super::*;
 
-const LAYER: &str = "GreasePencilLayer";
+pub(super) const LAYER: &str = "GreasePencilLayer";
 
-fn active(e: &NativeEngine, t: &Targets) -> Rna<(Handle, Handle)> {
+pub(super) fn active(e: &NativeEngine, t: &Targets) -> Rna<(Handle, Handle)> {
     let ob = t
         .active(e)
         .ok_or_else(|| ShimError::invalid("no active Grease Pencil object"))?;
@@ -14,7 +14,7 @@ fn active(e: &NativeEngine, t: &Targets) -> Rna<(Handle, Handle)> {
         .ok_or_else(|| ShimError::missing("Grease Pencil object data"))?;
     Ok((ob, data))
 }
-fn active_layer(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
+pub(super) fn active_layer(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     e.gp_active_node(active(e, t)?.1, false)?
         .ok_or_else(|| ShimError::missing("active Grease Pencil layer"))
 }

@@ -350,6 +350,35 @@ fn editor_curves(e: &NativeEngine, t: &Targets, space: Handle, ty: i64, edit: bo
     editor_curve_channels(e, t, space, ty, edit, ty == SPACE_GRAPH)
 }
 
+pub(super) fn navigation_curves(e: &NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
+    if let Some((ty, space)) = t.area_space(e)
+        && matches!(ty, SPACE_ACTION | SPACE_GRAPH)
+    {
+        return editor_curves(e, t, space, ty, false);
+    }
+    let scene = t.scene(e)?;
+    let mut owners = t.selected(e)?;
+    owners.push(scene);
+    let mut out = Vec::new();
+    for owner in owners {
+        let Some(ad) = e.ptr(owner, "animation_data")? else { continue; };
+        let Some(action) = e.ptr(ad, "action")? else { continue; };
+        let bags = e.collection_items(action, "channelbags")?;
+        if bags.is_empty() {
+            out.extend(e.collection_items(action, "fcurves")?);
+        } else {
+            let binding = e.value(ad)?;
+            let slot = if binding.field("slot_handle").is_some() { binding.int("slot_handle") } else { binding.int("action_slot_handle") };
+            for bag in bags {
+                if e.value(bag)?.int("slot_handle") == slot {
+                    out.extend(e.collection_items(bag, "fcurves")?);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn editor_curve_channels(e: &NativeEngine, t: &Targets, space: Handle, ty: i64, edit: bool, only_visible: bool) -> Rna<Vec<Handle>> {
     let view = e.value(space)?;
     let action_mode = ty == SPACE_ACTION && view.int("mode") == 0;
@@ -1001,7 +1030,7 @@ fn number(kw: &Map<String, Value>, key: &str, fallback: f32) -> Rna<f32> {
     })
 }
 
-fn playback_range(e: &NativeEngine, scene: Handle) -> Rna<(i32, i32)> {
+pub(super) fn playback_range(e: &NativeEngine, scene: Handle) -> Rna<(i32, i32)> {
     let v = e.value(scene)?;
     let fields = if e.get_json(scene, "use_preview_range")?.as_bool() == Some(true) {
         ("r.psfra", "r.pefra")

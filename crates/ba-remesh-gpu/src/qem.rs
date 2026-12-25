@@ -313,31 +313,35 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+const PARALLEL_ITEMS: usize = 4096;
+
 fn face_geometries(faces: &[Face], pos: &[[f32; 3]]) -> Vec<FaceGeom> {
-    faces
-        .par_iter()
-        .map(|face| {
-            if !face.alive {
-                return FaceGeom::default();
-            }
-            let a = v3(pos[face.verts[0] as usize]);
-            let b = v3(pos[face.verts[1] as usize]);
-            let c = v3(pos[face.verts[2] as usize]);
-            let n = cross(sub(b, a), sub(c, a));
-            let len2 = dot(n, n);
-            if !len2.is_finite() || len2 <= 0.0 {
-                return FaceGeom::default();
-            }
-            let len = len2.sqrt();
-            let normal = [n[0] / len, n[1] / len, n[2] / len];
-            let d = -dot(normal, a);
-            FaceGeom {
-                normal,
-                area: 0.5 * len,
-                d,
-            }
-        })
-        .collect()
+    let face_geometry = |face: &Face| {
+        if !face.alive {
+            return FaceGeom::default();
+        }
+        let a = v3(pos[face.verts[0] as usize]);
+        let b = v3(pos[face.verts[1] as usize]);
+        let c = v3(pos[face.verts[2] as usize]);
+        let n = cross(sub(b, a), sub(c, a));
+        let len2 = dot(n, n);
+        if !len2.is_finite() || len2 <= 0.0 {
+            return FaceGeom::default();
+        }
+        let len = len2.sqrt();
+        let normal = [n[0] / len, n[1] / len, n[2] / len];
+        let d = -dot(normal, a);
+        FaceGeom {
+            normal,
+            area: 0.5 * len,
+            d,
+        }
+    };
+    if faces.len() >= PARALLEL_ITEMS {
+        faces.par_iter().map(face_geometry).collect()
+    } else {
+        faces.iter().map(face_geometry).collect()
+    }
 }
 
 fn build_quadrics(
@@ -347,20 +351,22 @@ fn build_quadrics(
     add_boundary: bool,
 ) -> Vec<Quadric> {
     let nverts = pos.len();
-    let mut quads: Vec<Quadric> = (0..nverts)
-        .into_par_iter()
-        .map(|v| {
-            let mut q = Quadric::default();
-            for &fi in topo.vertex_faces(v as u32) {
-                let f = fi as usize;
-                let g = geom[f];
-                if g.area > 0.0 {
-                    q.add_plane(g.normal, g.d, g.area);
-                }
+    let quadric = |v: usize| {
+        let mut q = Quadric::default();
+        for &fi in topo.vertex_faces(v as u32) {
+            let f = fi as usize;
+            let g = geom[f];
+            if g.area > 0.0 {
+                q.add_plane(g.normal, g.d, g.area);
             }
-            q
-        })
-        .collect();
+        }
+        q
+    };
+    let mut quads: Vec<_> = if nverts >= PARALLEL_ITEMS {
+        (0..nverts).into_par_iter().map(quadric).collect()
+    } else {
+        (0..nverts).map(quadric).collect()
+    };
     if add_boundary {
         for e in &topo.edges {
             if e.count == 1 {
@@ -806,17 +812,23 @@ fn simplify(mesh: &Mesh, settings: Decimate, exact: bool) -> Result<Mesh> {
             topo: &topo,
             locked: &locked,
         };
-        let mut candidates: Vec<Candidate> = topo
-            .edges
-            .par_iter()
-            .filter_map(|e| eval_edge(&ctx, e))
-            .collect();
-        candidates.par_sort_unstable_by(|a, b| {
+        let candidate = |edge: &EdgeInfo| eval_edge(&ctx, edge);
+        let mut candidates: Vec<_> = if topo.edges.len() >= PARALLEL_ITEMS {
+            topo.edges.par_iter().filter_map(candidate).collect()
+        } else {
+            topo.edges.iter().filter_map(candidate).collect()
+        };
+        let order = |a: &Candidate, b: &Candidate| {
             a.cost
                 .total_cmp(&b.cost)
                 .then_with(|| a.u.cmp(&b.u))
                 .then_with(|| a.v.cmp(&b.v))
-        });
+        };
+        if candidates.len() >= PARALLEL_ITEMS {
+            candidates.par_sort_unstable_by(order);
+        } else {
+            candidates.sort_unstable_by(order);
+        }
 
         let remaining = current_tris - target;
         let mut reduction_sum = 0usize;

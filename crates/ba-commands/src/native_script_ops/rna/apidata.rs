@@ -807,9 +807,9 @@ fn call(args: Vec<HostValue>) -> Host {
             }
             "curve_mapping_property" => {
                 let property = text(&args, 2)?;
-                let field = optional_text(&args, 3);
+                let field = embedded_curve_field(&args, 3)?;
                 let set = args.get(4).map(to_json).transpose()?;
-                let value = run.engine.curve_mapping_property(h, field.as_deref(), &property, set.as_ref())?;
+                let value = run.engine.curve_mapping_property(h, field, &property, set.as_ref())?;
                 run.touched |= set.is_some();
                 HostValue::from_json(&value)
             }
@@ -1167,7 +1167,7 @@ fn legacy_random() -> u32 {
     thread_local! { static RNG:RefCell<ba_blend::hair::apidata::TextureRng>=RefCell::new(ba_blend::hair::apidata::TextureRng::new()); }
     RNG.with(|r| r.borrow_mut().sample())
 }
-pub(super) fn read_bounded(p: &Path) -> Rna<Vec<u8>> {
+pub(in crate::native_script_ops) fn read_bounded(p: &Path) -> Rna<Vec<u8>> {
     use std::io::Read;
     const MAX: u64 = 32 << 20;
     let f = std::fs::File::open(p)?;

@@ -273,6 +273,20 @@ pub(super) fn modifier_animation_field<'a>(
     Some((record.field(field)?.at(index)?, value))
 }
 
+pub(super) fn operator_enum(record: Record<'_>, name: &str) -> Option<&'static [(&'static str, i64)]> {
+    match mapping(record, name)? {
+        Field::Enum(_, items) | Field::MaskedEnum(_, _, items) => Some(items),
+        _ => None,
+    }
+}
+
+pub(super) fn operator_int_bounds(record: Record<'_>, name: &str) -> Option<(i64, i64)> {
+    match mapping(record, name)? {
+        Field::Int(_, min, max) => Some((min, max)),
+        _ => None,
+    }
+}
+
 fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
     if let Some(field) = render::mapping(record, name)
         .or_else(|| freestyle::mapping(record, name))
@@ -1969,6 +1983,7 @@ impl NativeEngine {
             }
             (_, "users") => return Ok(json!(self.doc.id_users(h.old()))),
             (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
+            (Kind::Object, "active_material_index") => return Ok(json!((v.int("actcol") - 1).max(0))),
             (Kind::Object, "type") => {
                 return Ok(json!(
                     ba_blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
@@ -2096,6 +2111,7 @@ impl NativeEngine {
                 };
                 return Ok(json!(name));
             }
+            (Kind::Mesh, "attributes_active_index") => return Ok(json!(v.int(path))),
             (Kind::Scene, "render.bake.uv_layer") => {
                 let name = system_group(v, "bake")
                     .and_then(|group| group_member(group, "uv_layer"))
@@ -2446,6 +2462,13 @@ impl NativeEngine {
             return self.edit(|e| e.int(object, "softflag", if enable { old | bit } else { old & !bit }));
         }
         let kind = Kind::from_type(v.ty());
+        if kind == Kind::Object && path == "active_material_index" {
+            let requested = value.as_i64().ok_or_else(|| ShimError::value("active_material_index expects an integer"))?;
+            let max = (v.int("totcol") - 1).max(0);
+            self.edit(|e| e.int(h.key, "actcol", requested.clamp(0, max) + 1))?;
+            self.note_animated_write(h, path, -1);
+            return Ok(());
+        }
         let handled = match v.ty() {
             "bNode" => {
                 let idname = v.string("idname");
@@ -2794,6 +2817,11 @@ impl NativeEngine {
             (Kind::ShapeKey, "use_relative") => {
                 let b = boolean()?;
                 return self.edit(move |e| e.int(key, "type", i64::from(b)));
+            }
+            (Kind::Mesh, "attributes_active_index") => {
+                let n = value.as_i64().filter(|&n| n >= -1 && n <= i64::from(i32::MAX))
+                    .ok_or_else(|| ShimError::value("expected an active attribute index"))?;
+                return self.edit(move |e| e.int(key, "attributes_active_index", n));
             }
             (Kind::Object, "active_shape_key_index") => {
                 let n = value

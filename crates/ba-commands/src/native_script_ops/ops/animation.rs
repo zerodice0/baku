@@ -55,9 +55,7 @@ pub(super) const OPS: &[Op] = &[
             "bake_types",
             "channel_types",
         ],
-        poll: |engine, targets, mode| {
-            matches!(mode, "OBJECT" | "POSE") && targets.active(engine).is_some()
-        },
+        poll: |_, _, _| true,
         run: bake,
     },
     Op {

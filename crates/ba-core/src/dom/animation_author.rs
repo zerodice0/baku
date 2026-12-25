@@ -1845,6 +1845,43 @@ impl NativeEngine {
             .collect()
     }
 
+    pub fn active_bone_collection(&self, arm: Handle) -> Result<Option<Handle>> {
+        let value = self.value(arm)?;
+        let name = value.string("active_collection_name");
+        Ok(self.bone_collection_items(arm, "collections_all")?.into_iter().find(|&c| {
+            self.value(c).is_ok_and(|v| v.string("name") == name)
+        }))
+    }
+
+    pub fn set_active_bone_collection(
+        &mut self,
+        arm: Handle,
+        collection: Option<Handle>,
+    ) -> Result<()> {
+        self.writable(arm)?;
+        let name = match collection {
+            Some(c) if c.owner() == arm.old() && self.value(c)?.ty() == "BoneCollection" => {
+                self.value(c)?.string("name").to_owned()
+            }
+            None => String::new(),
+            Some(_) => return Err(ShimError::value("collection belongs to another armature")),
+        };
+        self.edit(|edit| edit.string(arm.key, "active_collection_name", &name))
+    }
+
+    pub fn bone_visible_in_collections(&self, bone: Handle) -> Result<bool> {
+        let collections = self.bone_collection_items(bone, "collections")?;
+        if collections.is_empty() {
+            return Ok(true);
+        }
+        for collection in collections {
+            if self.bone_collection_visibility(collection, true)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn bone_collection_parent(&self, collection: Handle) -> Result<Option<Handle>> {
         let c = self.value(collection)?;
         require(c, "BoneCollection")?;
@@ -1866,6 +1903,22 @@ impl NativeEngine {
             })
             .map(|p| typed_handle(self, collection, p.old()))
             .transpose()
+    }
+
+    pub fn move_bone_collection(&mut self, collection: Handle, up: bool) -> Result<bool> {
+        let parent = self.bone_collection_parent(collection)?;
+        let arm = self.document().get(collection.owner())
+            .ok_or_else(|| ShimError::missing("missing armature"))?;
+        let (mut roots, mut children) = collection_tree(arm)?;
+        let siblings = parent.map_or(&mut roots, |h| children.get_mut(&h.old()).unwrap());
+        let index = siblings.iter().position(|&old| old == collection.old())
+            .ok_or_else(|| ShimError::invalid("bone collection has no parent or root entry"))?;
+        let adjacent = if up { index.checked_sub(1) } else { (index + 1 < siblings.len()).then_some(index + 1) };
+        let Some(adjacent) = adjacent else { return Ok(false) };
+        siblings.swap(index, adjacent);
+        self.writable(collection)?;
+        self.edit(|e| write_bone_collections(e, Key::id(collection.owner()), &roots, &children))?;
+        Ok(true)
     }
 
     pub fn bone_collection_set_parent(
@@ -2717,6 +2770,43 @@ impl NativeEngine {
         self.writable(curve)?;
         self.edit(|e| replace_keys(e, curve.key, &keys))?;
         Ok(index)
+    }
+
+    /// Insert the same value on a series of frames of each given curve in one edit.
+    pub fn pose_propagate_keys(&mut self, values: &[(Handle, f32)], frames: &[f32]) -> Result<()> {
+        let mut edits = Vec::with_capacity(values.len());
+        for &(curve, value) in values {
+            self.writable(curve)?;
+            let raw = self.value(curve)?;
+            let decoded = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+            let mut keys: Vec<_> = decoded_keys(Some(raw), &decoded).collect();
+            for &frame in frames {
+                let i = keys.partition_point(|k| k.frame < frame);
+                let replacement = [Some(i), i.checked_sub(1)].into_iter().flatten()
+                    .find(|&j| keys.get(j).is_some_and(|k| (k.frame - frame).abs() < 0.01));
+                if let Some(j) = replacement {
+                    let key = &mut keys[j];
+                    let delta = value - key.value;
+                    key.value = value;
+                    key.handle_left[1] += delta;
+                    key.handle_right[1] += delta;
+                    key.f1 |= 1;
+                    key.f2 |= 1;
+                    key.f3 |= 1;
+                } else {
+                    let mut key = KeyData::new(frame, value);
+                    if let Some(neighbor) = i.checked_sub(1).and_then(|j| keys.get(j)).or_else(|| keys.get(i)) {
+                        key.interpolation = neighbor.interpolation;
+                    }
+                    keys.insert(i, key);
+                }
+            }
+            edits.push((curve.key, keys));
+        }
+        self.edit(move |e| {
+            for (curve, keys) in edits { replace_keys(e, curve, &keys)?; }
+            Ok(())
+        })
     }
 
     pub fn fcurve_remove_key(&mut self, curve: Handle, index: usize) -> Result<()> {

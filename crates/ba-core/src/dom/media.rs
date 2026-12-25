@@ -396,12 +396,7 @@ fn set_text_lines_in(e: &mut Edit<'_>, key: Key, lines: &[Vec<u8>]) -> Result<()
     Ok(())
 }
 
-fn set_image_packed_bytes_in(
-    e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, tile: Option<i64>,
-) -> Result<()> {
-    if path.as_bytes().contains(&0) {
-        return Err(ShimError::invalid("path contains NUL"));
-    }
+fn remove_image_packs(e: &mut Edit<'_>, key: Key, tile: Option<i64>) -> Result<()> {
     let owner = key.old;
     let mut old_items = Vec::new();
     let mut old_direct = Vec::new();
@@ -452,6 +447,17 @@ fn set_image_packed_bytes_in(
         }
     }
 
+    Ok(())
+}
+
+fn set_image_packed_bytes_in(
+    e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, tile: Option<i64>,
+) -> Result<()> {
+    if path.as_bytes().contains(&0) {
+        return Err(ShimError::invalid("path contains NUL"));
+    }
+    remove_image_packs(e, key, tile)?;
+    let owner = key.old;
     let size =
         i64::try_from(bytes.len()).map_err(|_| ShimError::range("packed image is too large"))?;
     if size > i64::from(i32::MAX) {
@@ -770,12 +776,7 @@ impl NativeEngine {
         let key = image.key;
         apidata::generated_len(width, height)?;
         let gen_flag = i64::from(float_buffer);
-        let gen_depth = match (float_buffer, alpha) {
-            (true, true) => 128,
-            (true, false) => 96,
-            (false, true) => 32,
-            (false, false) => 24,
-        };
+        let gen_depth = if alpha { 32 } else { 24 };
         self.edit(move |e| {
             if has_field(e.file, "Image", "gen_x") {
                 e.int(key, "gen_x", i64::from(width))?;
@@ -889,6 +890,14 @@ impl NativeEngine {
             }
         }
         Ok(fallback)
+    }
+
+    pub fn remove_image_packed_bytes(&mut self, image: Handle) -> Result<()> {
+        self.writable(image)?;
+        if self.value(image)?.ty() != "Image" {
+            return Err(ShimError::value("expected an Image"));
+        }
+        self.edit(|e| remove_image_packs(e, image.key, None))
     }
 
     pub fn set_image_packed_bytes(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {

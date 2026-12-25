@@ -28,6 +28,7 @@ pub mod usd;
 pub mod scene;
 pub mod stl;
 pub mod texture;
+mod variants;
 
 #[cfg(test)]
 mod p0_parity_tests;

@@ -279,26 +279,62 @@ impl Mesh {
                 }
             }
         }
+        let existing = if flag(op, "blender_side_uv", false) {
+            let top_faces: BTreeSet<_> = tops.values().copied().collect();
+            let mut adjacent = BTreeMap::new();
+            for (f, face) in self.faces.iter().enumerate() {
+                if top_faces.contains(&f) || (cap && ids.contains(&f)) {
+                    continue;
+                }
+                for (j, (a, b)) in face.pairs().enumerate() {
+                    let edge = key(a.vertex, b.vertex);
+                    if uses.get(&edge) == Some(&1) {
+                        let next = (j + 1) % face.corners.len();
+                        adjacent.entry(edge).or_insert((f, j, next));
+                    }
+                }
+            }
+            Some(adjacent)
+        } else {
+            None
+        };
         for (i, j, a, b) in border {
-            let target=tops[&i];
+            let target = tops[&i];
             let face = &self.faces[target];
             let ring = &face.corners;
             let nj = (j + 1) % ring.len();
-            let quad = face.child([a, b, ring[nj], ring[j]]);
+            let mut quad = face.child([a, b, ring[nj], ring[j]]);
             let mut f_attr = self.attrs.capture_face(target);
-            if extrude && let Some(k)=select { f_attr[k]=attrs::AttrElem::Bool(false); }
+            if extrude && let Some(k) = select {
+                f_attr[k] = attrs::AttrElem::Bool(false);
+            }
             let orig_ca = &orig_corners_ca[&i];
             let cur_ca = self.attrs.capture_face_corners(target, ring.len());
+            let mut data = [
+                orig_ca[j].clone(),
+                orig_ca[nj].clone(),
+                cur_ca[nj].clone(),
+                cur_ca[j].clone(),
+            ];
+            if let Some(adjacent) = &existing {
+                let uv = adjacent.get(&key(a.vertex, b.vertex)).map(|&(f, mut a_i, mut b_i)| {
+                    if self.faces[f].corners[b_i].vertex == a.vertex {
+                        std::mem::swap(&mut a_i, &mut b_i);
+                    }
+                    (f, a_i, b_i)
+                });
+                for (c, end) in [0, 1, 1, 0].into_iter().enumerate() {
+                    let src = uv.map(|(f, a, b)| (f, if end == 0 { a } else { b }));
+                    quad.corners[c].uv = src.map_or(Vec2::ZERO, |(f,l)| self.faces[f].corners[l].uv);
+                    for (k, layer) in self.attrs.corner_attrs.iter().enumerate() {
+                        if matches!(layer.default, attrs::AttrElem::Float2(_)) {
+                            data[c][k] = src.map_or(attrs::AttrElem::Float2([0.;2]), |(f,l)| layer.values[f][l]);
+                        }
+                    }
+                }
+            }
             self.faces.push(quad);
-            self.attrs.push_face(
-                &f_attr,
-                &[
-                    orig_ca[j].clone(),
-                    orig_ca[nj].clone(),
-                    cur_ca[nj].clone(),
-                    cur_ca[j].clone(),
-                ],
-            );
+            self.attrs.push_face(&f_attr, &data);
         }
         Ok(())
     }

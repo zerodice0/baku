@@ -949,8 +949,9 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         }
     }
 
-    let any_smooth = (0..face_count).any(|i| is_smooth(m, i));
-    let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
+    let sharp = &m.sharp_face[..m.sharp_face.len().min(face_count)];
+    let any_smooth = sharp.len() < face_count || sharp.contains(&false);
+    let any_flat = sharp.contains(&true);
     let fans = if custom_point.is_none()
         && custom_corner.is_none()
         && custom_face.is_none()
@@ -961,6 +962,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     } else {
         None
     };
+    let corner_normals = face_count > 0
+        && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
     let vertex_normals = if let Some(values) =
         custom_point.or_else(|| (!m.normals.is_empty()).then_some(m.normals.as_slice()))
     {
@@ -971,6 +974,11 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             .iter()
             .map(|&normal| checked_normal(normal, "vertex normal"))
             .collect::<Result<Vec<_>>>()?
+    } else if corner_normals {
+        // All emitted corners have a face, custom, or fan normal. Keep the
+        // validation above for supplied vertex normals, but do not derive
+        // any that the wire mesh will discard.
+        Vec::new()
     } else {
         compute_vertex_normals(
             &m.positions,
@@ -980,12 +988,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         )
     };
 
-    let corner_normals = face_count > 0
-        && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
-
-    let triangle_capacity = m.face_offsets.windows(2).fold(0usize, |sum, pair| {
-        sum.saturating_add((pair[1] - pair[0]) as usize - 2)
-    });
+    // Validated face spans cover the corner stream and have at least three vertices.
+    let triangle_capacity = m.corner_verts.len() - 2 * face_count;
     if triangle_capacity > i32::MAX as usize / 3 {
         bail!("too many triangles");
     }
@@ -1029,35 +1033,29 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             if verts[0] == verts[1] || verts[1] == verts[2] || verts[0] == verts[2] {
                 continue;
             }
-            indices.push([
-                u32::try_from(verts[0]).map_err(|_| anyhow!("mesh too large"))?,
-                u32::try_from(verts[1]).map_err(|_| anyhow!("mesh too large"))?,
-                u32::try_from(verts[2]).map_err(|_| anyhow!("mesh too large"))?,
-            ]);
+            indices.push(verts.map(|vertex| vertex as u32));
             tri_material.push(material);
             tri_flags.push(flag);
             if has_uvs {
-                for corner in corners {
-                    uvs.push(m.uvs[corner]);
-                }
+                uvs.extend_from_slice(&corners.map(|corner| m.uvs[corner]));
             }
             if corner_normals {
-                for corner in corners {
-                    let normal = if let Some(values) = custom_corner {
-                        checked_normal(values[corner], "corner normal")?
-                    } else if let Some(values) = custom_face {
-                        checked_normal(values[face], "face normal")?
-                    } else if custom_point.is_some() {
-                        vertex_normals[m.corner_verts[corner] as usize]
-                    } else if let Some(flat_normal) = flat_normal {
-                        flat_normal
-                    } else if let Some(values) = &fans {
-                        values[corner]
-                    } else {
-                        vertex_normals[m.corner_verts[corner] as usize]
-                    };
-                    corner_normal_values.push(normal);
-                }
+                let values = if let Some(normal) = flat_normal {
+                    [normal; 3]
+                } else if let Some(values) = custom_face {
+                    [checked_normal(values[face], "face normal")?; 3]
+                } else if let Some(values) = custom_corner {
+                    [
+                        checked_normal(values[corners[0]], "corner normal")?,
+                        checked_normal(values[corners[1]], "corner normal")?,
+                        checked_normal(values[corners[2]], "corner normal")?,
+                    ]
+                } else if let Some(values) = &fans {
+                    corners.map(|corner| values[corner])
+                } else {
+                    verts.map(|vertex| vertex_normals[vertex as usize])
+                };
+                corner_normal_values.extend_from_slice(&values);
             }
         }
     }

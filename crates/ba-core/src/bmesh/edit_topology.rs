@@ -12,7 +12,7 @@ impl Mesh {
         }
     }
 
-    fn retain_faces(&mut self, keep: impl Fn(usize) -> bool) {
+    pub(super) fn retain_faces(&mut self, keep: impl Fn(usize) -> bool) {
         fn retain<T>(items: &mut Vec<T>, keep: &impl Fn(usize) -> bool) {
             let mut i = 0;
             items.retain(|_| {
@@ -30,7 +30,7 @@ impl Mesh {
         }
     }
 
-    fn retain_edges(&mut self, keep: impl Fn(usize, Edge) -> bool) {
+    pub(super) fn retain_edges(&mut self, keep: impl Fn(usize, Edge) -> bool) {
         let mut i = 0;
         self.edges.retain(|&[a, b]| {
             let ok = keep(i, key(a, b));
@@ -243,7 +243,7 @@ impl Mesh {
         uses
     }
 
-    fn join_faces_across(&mut self, edges: &BTreeSet<Edge>) -> Result<BTreeSet<Edge>> {
+    pub(super) fn join_faces_across(&mut self, edges: &BTreeSet<Edge>) -> Result<BTreeSet<Edge>> {
         // Merge regions across allowed internal edges, then trace each outer boundary once.
         let uses = self.uses();
         let mut parents: Vec<_> = (0..self.faces.len()).collect();
@@ -988,7 +988,7 @@ impl Mesh {
     pub(super) fn edit_duplicate(&mut self, op: &Value, sel: &Selection) -> Result<()> {
         match op["op"].as_str().unwrap_or("") {
             "solidify" => self.solidify(op, &sel.ids)?,
-            "spin" => self.spin(op, &sel.ids)?,
+            "spin" => self.spin(op, &sel.ids,None)?,
             "symmetrize" => self.symmetrize(op, &sel.ids)?,
             _ => unreachable!(),
         }
@@ -1086,7 +1086,41 @@ impl Mesh {
         Ok(())
     }
 
-    fn spin(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
+    pub fn screw_edit_profile(&mut self,s:&EditSelection,steps:usize,turns:usize,axis:Vec3,center:Vec3,world:glam::Mat4)->Result<bool> {
+        let ids:BTreeSet<_>=s.domain_ids(0).collect();
+        if ids.len()<2{return Ok(false);}
+        ensure!(axis.length_squared()>0.,"'axis={axis}': Invalid/unset axis");
+        let edge_ids:BTreeSet<_>=s.domain_ids(1).collect();
+        let mut degree=vec![0u8;self.positions.len()];
+        let uses=self.uses();
+        for (i,&[a,b]) in self.edges.iter().enumerate() {
+            if edge_ids.contains(&i) {
+                ensure!(!uses.contains_key(&key(a,b)),"'axis={axis}' screw currently requires a wire profile");
+                degree[a]=degree[a].saturating_add(1);degree[b]=degree[b].saturating_add(1);
+            } else {
+                ensure!(!ids.contains(&a)||!ids.contains(&b),"'axis={axis}' screw needs the entire connected profile selected");
+            }
+        }
+        let ends=ids.iter().copied().filter(|&i|degree[i]==1).collect::<Vec<_>>();
+        let [a,b]=ends.as_slice() else {anyhow::bail!("select a string of connected vertices for 'axis={axis}'");};
+        ensure!(ids.iter().all(|&i|(1..=2).contains(&degree[i])) && edge_ids.len()+1==ids.len(),
+            "select one connected wire profile for 'axis={axis}'");
+        let mut d=world.transform_vector3(self.positions[*a]-self.positions[*b])/(steps as f32);
+        if world.z_axis.truncate().dot(d)>0. {d=-d;}
+        let total=steps.checked_mul(turns).context("screw step count overflow")?;
+        if total==0{return Ok(false);}
+        let opts=serde_json::json!({"steps":total,"angle":std::f32::consts::TAU*turns as f32,
+            "axis":axis.to_array(),"center":center.to_array(),"use_auto_merge":false});
+        self.spin(&opts,&ids,Some((world,d)))?;
+        let mut out=EditSelection::from_mesh(self);
+        for row in &mut out.flags {row.fill(0);}
+        for i in self.positions.len()-ids.len()..self.positions.len() {out.flags[0][i]=1;}
+        out.reconcile(self,1);
+        out.attach(self);
+        Ok(true)
+    }
+
+    fn spin(&mut self, op: &Value, ids: &BTreeSet<usize>, screw:Option<(glam::Mat4,Vec3)>) -> Result<()> {
         let steps = count(op, "steps", 12, 10_000)?;
         let theta = number(op, "angle", std::f32::consts::FRAC_PI_2);
         let center = vector(op, "center", Vec3::ZERO)?;
@@ -1130,6 +1164,8 @@ impl Mesh {
             && flag(op, "use_auto_merge", true)
             && (theta.abs() - std::f32::consts::TAU).abs() < 1e-5;
         let mut previous: BTreeMap<_, _> = ids.iter().map(|&v| (v, v)).collect();
+        let back=screw.map(|(world,_)|world.inverse());
+        ensure!(back.is_none_or(|m|m.is_finite()),"screw object transform is singular");
         for step in 1..=steps {
             let rotation = glam::Quat::from_axis_angle(axis, theta * step as f32 / steps as f32);
             let current: BTreeMap<_, _> = ids
@@ -1140,7 +1176,11 @@ impl Mesh {
                         if merge_end && step == steps {
                             v
                         } else {
-                            self.add_copy(v, center + rotation * (self.positions[v] - center))
+                            let p=self.positions[v];
+                            let q=if let Some((world,d))=screw {
+                                back.unwrap().transform_point3(center+rotation*(world.transform_point3(p)-center+d*step as f32))
+                            } else {center + rotation * (p - center)};
+                            self.add_copy(v,q)
                         },
                     )
                 })

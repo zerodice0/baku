@@ -29,7 +29,9 @@ pub(super) fn pointer(ty: &str, key: &str) -> Option<(&'static str, bool)> {
         ("Tex", "image") => ("ima", true),
         ("Tex", "node_tree") => ("nodetree", false),
         ("Speaker", "sound") => ("sound", true),
+        ("ToolSettings", "image_paint.palette") => ("imapaint.paint.palette", true),
         ("ImagePackedFile", "packed_file") => ("packedfile", false),
+        ("Collection", "importer") => ("importer", false),
         _ => return None,
     })
 }
@@ -584,7 +586,10 @@ impl NativeEngine {
         let v = self.value(h)?;
         let (field, ty) = match (v.ty(), p) {
             ("ScrArea", "winx" | "winy") => (p, "int"),
+            ("ARegion", "regiontype") => ("regiontype", "int"),
             ("SpaceFile", "browse_mode") => ("browse_mode", "int"),
+            ("SpaceImage", "cursor_location") => ("cursor", "vec2"),
+            ("TransformOrientation", "matrix") => ("mat", "mat3"),
             ("bNode", "flag") => ("flag", "int"),
             ("bNode", "type_legacy") => ("type_legacy", "int"),
             ("bNodeSocket", "flag") => ("flag", "int"),
@@ -681,7 +686,7 @@ impl NativeEngine {
                     field,
                     &[set.as_f64().ok_or_else(|| ShimError::value(p))? as f32],
                 ),
-                "vec3" | "vec4" => e.floats(
+                "vec2" | "vec3" | "vec4" => e.floats(
                     h.key,
                     field,
                     &serde_json::from_value::<Vec<f32>>(set).map_err(|_| ShimError::value(p))?,
@@ -700,6 +705,8 @@ impl NativeEngine {
             "bool" => json!(v.int(field) != 0),
             "float" => json!(v.float(field)),
             "text" => json!(v.string(field)),
+            "vec2" => json!(v.floats::<2>(field)),
+            "mat3" => json!(v.floats::<9>(field)),
             "vec3" => json!(v.floats::<3>(field)),
             "vec4" => json!(v.floats::<4>(field)),
             "vec2i" => json!(v.field(field).map(|f| [
@@ -1447,6 +1454,69 @@ impl NativeEngine {
         self.remove_keying_paths(set, Some(self.handle(Key::data(set.owner(), path.old()))?), index - 1)
     }
 
+    pub fn transform_orientation_matrix(&self, scene: Handle, name: &str) -> Result<Option<[f32; 9]>> {
+        Ok(self.value(scene)?.list("transform_spaces").find(|x| x.string("name") == name)
+            .map(|x| x.floats("mat")))
+    }
+
+    pub fn create_transform_orientation(&mut self, scene:Handle, name:&str, mat:&[f32;9], overwrite:bool, activate:bool) -> Result<()> {
+        self.writable(scene)?;
+        let record=self.value(scene)?;
+        let name=&name[..name.floor_char_boundary(63)];
+        let previous=overwrite.then(||record.list("transform_spaces").find(|x|x.string("name")==name)).flatten()
+            .map(|v|Key::data(scene.owner(),v.old()));
+        let name=if overwrite {name.to_owned()}else{
+            let used=record.list("transform_spaces").map(|x|x.string("name")).collect::<HashSet<_>>();
+            crate::dom::ids::view_layers::unique_name(&used,name).into_owned()
+        };
+        self.transaction(|this| {
+            this.edit(|e| {
+                let k=if let Some(k)=previous {k}else{
+                    let k=e.add(scene.owner(),"TransformOrientation",1)?;
+                    e.string(k,"name",&name)?;
+                    e.push(scene.key,"transform_spaces",k)?;
+                    k
+                };
+                e.floats(k,"mat",mat)
+            })?;
+            if activate {this.apidata_orientation(scene,0,Some(&name))?;}
+            Ok(())
+        })
+    }
+
+    pub fn can_delete_transform_orientation(&self, scene: Handle) -> Result<bool> {
+        let record=self.value(scene)?;
+        let slot=record.field("orientation_slots").and_then(|v|v.at(0)).ok_or_else(||ShimError::missing("transform orientation slot"))?;
+        Ok(slot.int("type")==1024 && slot.int("index_custom")>=0)
+    }
+
+    pub fn delete_transform_orientation(&mut self,scene:Handle)->Result<()> {
+        self.writable(scene)?;
+        let record=self.value(scene)?;
+        let slots=record.field("orientation_slots").ok_or_else(||ShimError::missing("transform orientation slots"))?;
+        let index=slots.at(0).ok_or_else(||ShimError::missing("transform orientation slot"))?.int("index_custom");
+        let old=record.list("transform_spaces").nth(index as usize).ok_or_else(||ShimError::missing("active transform orientation"))?.old();
+        let updates=(0..4).filter_map(|i|{
+            let slot=slots.at(i)?;
+            let which=slot.field("index_custom")?;
+            let ty=slot.field("type")?;
+            (ty.int("")==1024 && which.int("")>=index).then_some((
+                ty.offset()-slots.offset(),which.offset()-slots.offset(),which.int("")
+            ))
+        }).collect::<Vec<_>>();
+        self.edit(|e| {
+            let k=Key::data(scene.owner(),old);
+            e.unlink(scene.key,"transform_spaces",k)?;
+            e.delete(k)?;
+            let dst=e.field(scene.key,"orientation_slots")?;
+            for (ty,idx,value) in updates {
+                let next=if value==index {dst[ty..ty+4].fill(0);-1}else{value-1};
+                dst[idx..idx+4].copy_from_slice(&(next as i32).to_le_bytes());
+            }
+            Ok(())
+        })
+    }
+
     pub fn apidata_orientation(
         &mut self,
         scene: Handle,
@@ -1529,7 +1599,7 @@ impl NativeEngine {
         let (_, label) = EXPORTERS
             .iter()
             .find(|(id, _)| id == &ty)
-            .ok_or_else(|| ShimError::value("unknown collection file handler"))?;
+            .ok_or_else(|| ShimError::unsupported(format!("name={ty:?}: unsupported collection export file handler")))?;
         let name = name.unwrap_or(label);
         let name = &name[..name.floor_char_boundary(63)];
         let used = v
@@ -1552,6 +1622,57 @@ impl NativeEngine {
             Ok(k)
         })?;
         self.handle(key)
+    }
+
+    pub fn add_collection_importer(&mut self, collection: Handle, name: &str, filepath: &str) -> Result<()> {
+        self.writable(collection)?;
+        if !EXPORTERS.iter().any(|&(id, _)| id == name) {
+            return Err(ShimError::unsupported(format!("name={name:?}: unsupported collection import file handler")));
+        }
+        let key = self.edit(|e| {
+            let importer = e.add(collection.owner(), "CollectionImport", 1)?;
+            let properties = e.add(collection.owner(), "IDProperty", 1)?;
+            e.int(properties, "type", 6)?;
+            e.string(properties, "name", "import_properties")?;
+            e.string(importer, "fh_idname", name)?;
+            e.int(importer, "flag", 1)?;
+            e.ptr(importer, "import_properties", properties.old)?;
+            e.ptr(collection.key, "importer", importer.old)?;
+            Ok(importer)
+        })?;
+        if !filepath.is_empty() {
+            self.idprop_set(self.handle(key)?, "filepath", json!(filepath))?;
+        }
+        Ok(())
+    }
+
+    pub fn collection_importer_path(&self, collection: Handle) -> Result<String> {
+        let old = self.value(collection)?.ptr("importer");
+        let Some(importer) = owned(self, collection, old)? else { return Ok(String::new()); };
+        let Some(root) = self.value(importer)?.follow("import_properties") else { return Ok(String::new()); };
+        Ok(root.list("data.group").find(|p| p.string("name") == "filepath")
+            .map_or_else(String::new, |p| p.string("data.pointer").to_owned()))
+    }
+
+    pub fn edit_pending_collection_importer(&mut self, collection: Handle, remove: bool) -> Result<()> {
+        self.writable(collection)?;
+        let record = self.value(collection)?;
+        let old = record.ptr("importer");
+        if record.list("gobject").next().is_some() {
+            return Err(ShimError::unsupported(format!(
+                "filepath={:?}: editing a collection importer with an archived library is not supported",
+                self.collection_importer_path(collection)?
+            )));
+        }
+        if !remove { return Ok(()); }
+        let importer = owned(self, collection, old)?.ok_or_else(|| ShimError::missing("collection importer"))?;
+        for key in self.idprop_keys(importer)? { self.idprop_remove(importer, &key)?; }
+        let properties = self.value(importer)?.ptr("import_properties");
+        self.edit(|e| {
+            e.ptr(collection.key, "importer", 0)?;
+            if properties != 0 { e.delete(Key::data(collection.owner(), properties))?; }
+            e.delete(importer.key)
+        })
     }
 
     pub fn apidata_exporter_move(
@@ -1614,6 +1735,16 @@ impl NativeEngine {
                 e.delete(exporter.key)?;
                 e.int(collection.key, "active_exporter_index", active)
             })
+        })
+    }
+
+    pub fn apidata_palette_reorder(&mut self, palette: Handle, sorted: &[Handle]) -> Result<()> {
+        self.writable(palette)?;
+        let original = self.collection_items(palette, "colors")?;
+        self.edit(|e| {
+            for h in original { e.unlink(palette.key, "colors", h.key)?; }
+            for h in sorted { e.push(palette.key, "colors", h.key)?; }
+            e.int(palette.key, "active_color", -1)
         })
     }
 

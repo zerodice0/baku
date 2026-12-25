@@ -490,17 +490,49 @@ impl NativeEngine {
         .map_err(invalid)?;
         self.api_pose_basis_set(h, local)
     }
+    /// Bake final evaluated armature-space matrices into the selected local channels.
+    pub fn api_pose_visual_apply(&mut self, object: Handle, selected: &[Handle]) -> Result<()> {
+        let Some(&first) = selected.first() else { return Ok(()) };
+        if first.owner() != object.old() {
+            return Err(ShimError::invalid("expected pose bones of the active armature"));
+        }
+        let (rig, frame, _) = self.api_pose_rig(first)?;
+        let arm = rig.pose().armature();
+        let rest = |i: usize| Mat4::from_cols_array_2d(&arm.bones[i].rest);
+        let mut values = Vec::with_capacity(selected.len());
+        for &h in selected {
+            let name = self.value(h)?.string("name");
+            let Some((i, b)) = arm.bones.iter().enumerate().find(|(_, b)| b.name == name) else {
+                return Err(ShimError::missing(format!("evaluated bone {name:?}")));
+            };
+            let basis = convert_bone_space(
+                b,
+                frame.bones[i],
+                rest(i),
+                b.parent.map(|j| (frame.bones[j], rest(j))),
+                true,
+            ).map_err(invalid)?;
+            values.push((h, basis));
+        }
+        for (h, basis) in values {
+            self.api_pose_basis_set(h, basis)?;
+        }
+        Ok(())
+    }
+
     pub fn api_pose_basis_set(&mut self, h: Handle, basis: Mat4) -> Result<()> {
         if !basis.is_finite() {
             return Err(ShimError::value("matrix_basis must be finite"));
         }
-        let mode = self.value(h)?.int("rotmode");
+        let value = self.value(h)?;
+        let mode = value.int("rotmode");
+        let size_field = if value.field("scale").is_some() { "scale" } else { "size" };
         let (location, scale, euler, quat, (axis, angle)) =
             super::super::properties::decompose_matrix(&basis, mode as i32)?;
         self.writable(h)?;
         self.edit(|e| {
             e.floats(h.key, "loc", &location)?;
-            e.floats(h.key, "size", &scale)?;
+            e.floats(h.key, size_field, &scale)?;
             match mode {
                 -1 => {
                     e.floats(h.key, "rotAngle", &[angle])?;

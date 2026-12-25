@@ -169,10 +169,10 @@ fn decimate_segment(rows: &mut [(usize, KeyData)], removed: &mut [bool], ratio: 
         if i == 0 || i == n-1 { return; }
         let [left,right] = links[i];
         let coords = &samples[left*STEPS..=right*STEPS];
-        if let Some((error, handles)) = crate::grease_pencil_curve_fit::fit_segment(coords, tangents[left][1], tangents[right][0])
+        if let Some(([l, r], error)) = crate::grease_pencil_curve_fit::fit_between(coords, [tangents[left][1], tangents[right][0]])
             && error < error_limit
         {
-            estimates[i] = handles;
+            estimates[i] = [[l[0], l[1]], [r[0], r[1]]];
             queue.push(std::cmp::Reverse((error.to_bits(),i,left,right)));
         }
     };

@@ -4,7 +4,8 @@ use super::{
     ktx2,
     model::{
         ArmatureMotion, BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model,
-        MorphMotion, MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform, rows,
+        MorphMotion, MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform,
+        VariantMapping, rows,
         take_frames, y_up_to_z_up,
     },
 };
@@ -1006,9 +1007,6 @@ fn decode(
             .map(|w| w.to_vec())
             .unwrap_or_default();
         let mut morph_deltas: Vec<Vec<[f32; 3]>> = vec![Vec::new(); morph_count];
-        // Per-variant slot mapping for KHR_materials_variants.
-        let mut variant_slots: BTreeMap<usize, Vec<Option<usize>>> = BTreeMap::new();
-
         for (prim_idx, primitive) in source.primitives().enumerate() {
             let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
             let Some(positions) = reader.read_positions() else {
@@ -1224,21 +1222,25 @@ fn decode(
             };
             let slot = mesh.slots.len() as u32;
             mesh.slots.push(primitive.material().index());
-            // Parse KHR_materials_variants per-primitive mappings
+            // Keep explicit mappings, including ones that name the default material.
             if let Some(mappings) = mesh_json["primitives"][prim_idx]["extensions"]
                 ["KHR_materials_variants"]["mappings"]
                 .as_array()
             {
                 for mapping in mappings {
-                    let mat_opt = mapping["material"].as_u64().map(|m| m as usize);
-                    for v_val in mapping["variants"].as_array().into_iter().flatten() {
-                        if let Some(vi) = v_val.as_u64() {
-                            let entry = variant_slots.entry(vi as usize).or_default();
-                            if entry.len() <= slot as usize {
-                                entry.resize(slot as usize + 1, None);
-                            }
-                            entry[slot as usize] = mat_opt;
-                        }
+                    let variants: Vec<_> = mapping["variants"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|index| usize::try_from(index).ok())
+                        .filter(|&index| index < model.variants.len())
+                        .collect();
+                    if !variants.is_empty() {
+                        mesh.variant_materials.push(VariantMapping {
+                            slot: slot as usize,
+                            material: mapping["material"].as_u64()
+                                .and_then(|index| usize::try_from(index).ok())
+                                .filter(|&index| index < model.materials.len()),
+                            variants,
+                        });
                     }
                 }
             }
@@ -1321,21 +1323,6 @@ fn decode(
                 });
             }
         }
-        for (vi, mut slots) in variant_slots {
-            slots.resize(mesh.slots.len(), None);
-            for (si, slot_mat) in slots.iter_mut().enumerate() {
-                if slot_mat.is_none() {
-                    *slot_mat = mesh.slots[si];
-                }
-            }
-            let vname = model
-                .variants
-                .get(vi)
-                .cloned()
-                .unwrap_or_else(|| format!("Variant_{vi}"));
-            mesh.variant_materials.push((vname, slots));
-        }
-
         // A primitive without normals is flat; one without UVs maps to the origin.
         if unlit.len() == mesh.face_count() {
             mesh.normals.clear();

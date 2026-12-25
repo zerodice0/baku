@@ -1213,8 +1213,12 @@ fn object_modifier_patch(
 /// Objects whose modifier channels are animated by an action or driver on another object.
 pub(crate) fn visit_foreign_modifier_targets(
     owner: ba_blend::Value<'_>,
+    preloaded: Option<&[ba_blend::rig::Action]>,
     mut visit: impl FnMut(u64),
 ) {
+    if owner.ptr("parent") == 0 {
+        return;
+    }
     let Some(adt) = owner.follow("adt") else { return; };
     let mut path = |path: &str| {
         if path.starts_with("parent.")
@@ -1227,9 +1231,18 @@ pub(crate) fn visit_foreign_modifier_targets(
         let actions = std::iter::once(data.action).chain(
             data.tracks.iter().flat_map(|track| track.strips.iter().map(|strip| strip.action)),
         );
-        for action in actions.filter_map(|id| owner.file().get(id).and_then(ba_blend::rig::action)) {
+        let mut visit_action = |action: &ba_blend::rig::Action| {
             for curve in action.all_fcurves().filter(|curve| curve.flag & (1 << 4) == 0) {
                 path(curve.path());
+            }
+        };
+        for id in actions.filter(|&id| id != 0) {
+            if let Some(actions) = preloaded {
+                if let Ok(i) = actions.binary_search_by_key(&id, |action| action.old) {
+                    visit_action(&actions[i]);
+                }
+            } else if let Some(action) = owner.file().get(id).and_then(ba_blend::rig::action) {
+                visit_action(&action);
             }
         }
     }
@@ -1242,7 +1255,7 @@ impl NativeEngine {
     pub fn has_foreign_modifier_animation(&self) -> bool {
         self.document().ids("OB").any(|owner| {
             let mut found = false;
-            visit_foreign_modifier_targets(owner, |_| found = true);
+            visit_foreign_modifier_targets(owner, None, |_| found = true);
             found
         })
     }

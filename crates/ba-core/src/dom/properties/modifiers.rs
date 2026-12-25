@@ -1015,6 +1015,53 @@ impl NativeEngine {
         })
     }
 
+    pub fn reset_hook_bind(&mut self, hook: Handle) -> Result<()> {
+        self.writable(hook)?;
+        let data = self.value(hook)?;
+        let target = data.ptr("object");
+        if target == 0 { return Ok(()); }
+        let transform = self.hook_bind(hook, target, data.string("subtarget"))?;
+        self.edit(|e| e.floats(hook.key, "parentinv", &transform))
+    }
+
+    /// Capture the evaluated input cage (or discard it if already bound).
+    pub fn toggle_corrective_smooth_bind(&mut self, object: Handle, modifier: Handle) -> Result<()> {
+        self.writable(modifier)?;
+        let md = self.value(modifier)?;
+        let old = md.ptr("bind_coords");
+        if md.int("modifier.mode") & 1 == 0 {
+            return Err(ShimError::value("Modifier is disabled"));
+        }
+        let (count, bytes) = if old != 0 {
+            (0, Vec::new())
+        } else {
+            if md.int("rest_source") != 1 {
+                return Err(ShimError::unsupported("rest_source=ORCO: binding needs rest_source=BIND"));
+            }
+            let mesh = crate::blend_bridge::mesh_before_modifier(self.document(), object.old(), modifier.old())
+                .map_err(|e| ShimError::unsupported(format!("could not evaluate the mesh before the modifier: {e:#}")))?;
+            let mut bytes = Vec::with_capacity(mesh.positions.len() * 12);
+            let endian = md.header().endian;
+            for &value in mesh.positions.as_flattened() {
+                bytes.extend_from_slice(&match endian {
+                    ba_blend::Endian::Little => value.to_le_bytes(),
+                    ba_blend::Endian::Big => value.to_be_bytes(),
+                });
+            }
+            (mesh.positions.len(), bytes)
+        };
+        self.edit(|e| {
+            let address = if bytes.is_empty() { 0 } else { e.raw(object.old(), &bytes)?.old };
+            e.ptr(modifier.key, "bind_coords", address)?;
+            if e.value(modifier.key)?.field("bind_coords_sharing_info").is_some() {
+                e.ptr(modifier.key, "bind_coords_sharing_info", 0)?;
+            }
+            e.int(modifier.key, "bind_coords_num", count as i64)?;
+            if old != 0 { e.delete(Key::data(object.old(), old))?; }
+            Ok(())
+        })
+    }
+
     /// Assign or clear the source mesh object on a `DataTransferModifierData` record.
     pub fn set_data_transfer_object(
         &mut self,

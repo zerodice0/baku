@@ -67,7 +67,7 @@ fn init_cloth(e: &mut Edit<'_>, system: Key, cache: Key) -> Result<()> {
     e.ptr(system, "clmd", clmd.old)
 }
 
-fn persist_keys(e: &mut Edit<'_>, system: Key, strands: &[Strand]) -> Result<()> {
+pub(in crate::dom::nested) fn persist_keys(e: &mut Edit<'_>, system: Key, strands: &[Strand], baked: bool) -> Result<()> {
     let rows = e.add(system.owner, "ParticleData", strands.len())?;
     let mut hair_index = 1;
     for (i, s) in strands.iter().enumerate() {
@@ -82,8 +82,8 @@ fn persist_keys(e: &mut Edit<'_>, system: Key, strands: &[Strand]) -> Result<()>
             ("num", s.face as u64),
             ("num_dmcache", u32::MAX as u64),
             ("totkey", s.keys.len() as u64),
-            ("hair_index", hair_index),
-            ("alive", 3),
+            ("hair_index", if baked { hair_index } else { 0 }),
+            ("alive", if baked { 3 } else { 0 }),
         ] {
             put(e, rows, "ParticleData", i, name, v)?;
         }
@@ -112,7 +112,7 @@ pub(super) fn store(
         init_cloth(e, system, cache)?;
     }
     if let Some(strands) = &cloth.generated {
-        persist_keys(e, system, strands)?;
+        persist_keys(e, system, strands, true)?;
     }
     remove_frames(e, cache)?;
     let endian = e.file.header().endian;

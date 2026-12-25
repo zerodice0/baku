@@ -470,15 +470,23 @@ impl NativeEngine {
                     let n = a.kind.components();
                     let mut bytes = Vec::with_capacity(total * n * 4);
                     for (c, w) in offsets.windows(2).enumerate() {
+                        let clip_to_selection = flag("clip_to_selection", false);
+                        let mut run_start = w[0];
+                        let mut run_end = if clip_to_selection { w[0] } else { w[1] };
                         for p in w[0]..w[1] {
                             let center = a
                                 .element(p)
                                 .ok_or_else(|| ShimError::range("truncated smoothing attribute"))?;
-                            let cyclic = curve_bool(d, "cyclic", c, false);
+                            let selected = point_selected(d, c, p);
+                            if clip_to_selection && selected && p >= run_end {
+                                run_start = p;
+                                run_end = (p + 1..w[1]).find(|&q| !point_selected(d, c, q)).unwrap_or(w[1]);
+                            }
+                            let cyclic = curve_bool(d, "cyclic", c, false) && run_start == w[0] && run_end == w[1];
                             let ends = flag("smooth_ends", false);
-                            if !point_selected(d, c, p)
-                                || !cyclic && !ends && (p == w[0] || p == w[1] - 1)
-                                || w[1] - w[0] == 1
+                            if !selected
+                                || !cyclic && !ends && (p == run_start || p == run_end - 1)
+                                || run_end - run_start == 1
                             {
                                 bytes.extend_from_slice(center);
                                 continue;
@@ -486,13 +494,13 @@ impl NativeEngine {
                             let keep = flag("keep_shape", false) && name == "position";
                             let mut sum = [0.; 3];
                             let mut total = 0f64;
-                            let len = (w[1] - w[0]) as isize;
-                            let idx = (p - w[0]) as isize;
+                            let len = (run_end - run_start) as isize;
+                            let idx = (p - run_start) as isize;
                             let base = center.as_chunks::<4>().0;
                             for (q, weight) in
                                 gp::smooth_weights(steps, len, idx, cyclic, ends, keep)
                             {
-                                let other = a.element(w[0] + q).ok_or_else(|| {
+                                let other = a.element(run_start + q).ok_or_else(|| {
                                     ShimError::range("truncated smoothing attribute")
                                 })?;
                                 for (i, &value) in other.as_chunks::<4>().0.iter().enumerate() {

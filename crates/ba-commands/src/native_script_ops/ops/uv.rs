@@ -12,7 +12,7 @@ use ba_core::{
         MeshAttributeValues, NativeEngine, ShimError,
     },
 };
-use glam::{DMat3, DVec2, DVec3};
+use glam::{DMat3, DMat4, DVec2, DVec3};
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, f64::consts::FRAC_PI_2};
 
@@ -95,6 +95,12 @@ pub(super) const OPS: &[Op] = &[
         run: sphere_project,
     },
     Op {
+        id: "uv.project_from_view",
+        keys: &["orthographic","camera_bounds","correct_aspect","clip_to_bounds","scale_to_bounds"],
+        poll: project_from_view_poll,
+        run: project_from_camera,
+    },
+    Op {
         id: "uv.reset",
         keys: &[],
         poll: edit_mesh,
@@ -149,7 +155,7 @@ fn edit_mesh(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
             .is_some_and(|o| e.value(o).is_ok_and(|v| v.int("type") == 1))
 }
 
-fn edit_uv(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+pub(super) fn edit_uv(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     edit_mesh(e, t, mode)
         && t.active(e).is_some_and(|o| {
             e.mesh_attributes(o).is_ok_and(|attrs| {
@@ -177,7 +183,7 @@ fn require_false(p: &Kw, key: &str) -> Rna<()> {
     Ok(())
 }
 
-fn setting_int(e: &NativeEngine, setting: &str, default: i64) -> Rna<i64> {
+pub(super) fn setting_int(e: &NativeEngine, setting: &str, default: i64) -> Rna<i64> {
     let scene = e.active_scene()?;
     Ok(e.ptr(scene, "tool_settings")?
         .map(|h| {
@@ -197,7 +203,7 @@ fn sync(e: &NativeEngine) -> Rna<bool> {
     Ok(setting_int(e, "uv_flag", 1)? & 1 != 0)
 }
 
-fn flags(e: &NativeEngine, h: Handle, name: &str, len: usize) -> Rna<Vec<bool>> {
+pub(super) fn flags(e: &NativeEngine, h: Handle, name: &str, len: usize) -> Rna<Vec<bool>> {
     match e.foreach_get_ints(h, "attributes", name, 1) {
         Ok(v) if v.len() == len => Ok(v.into_iter().map(|n| n != 0).collect()),
         Ok(_) => Err(ShimError::invalid(format!(
@@ -208,7 +214,7 @@ fn flags(e: &NativeEngine, h: Handle, name: &str, len: usize) -> Rna<Vec<bool>> 
     }
 }
 
-fn set_flags(
+pub(super) fn set_flags(
     e: &mut NativeEngine,
     h: Handle,
     name: &str,
@@ -752,6 +758,81 @@ fn project(
         uv::bound_projection(&top, &mut m.coords, &m.pinned, bounds);
     }
     finish(e, &work, OK)
+}
+
+fn project_from_view_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool {
+    edit_mesh(e,t,mode)
+        && t.area_space(e).is_some_and(|(kind,_)|kind==1)
+        && t.region.and_then(|h|e.value(h).ok()).and_then(|v|v.follow("regiondata"))
+            .is_some_and(|v|v.ty()=="RegionView3D")
+}
+
+fn project_from_camera(e:&mut NativeEngine,p:&Kw,t:&Targets,w:&mut Vec<String>)->Rna<&'static str> {
+    let bounds_flag=flag(p,"camera_bounds",true)?;
+    let aspect_correct=flag(p,"correct_aspect",true)?;
+    let bounds=bounds(p)?;
+    if flag(p,"orthographic",false)? {
+        return Err(ShimError::unsupported("'orthographic=true' requires the editor's orthographic view matrix"));
+    }
+    let scene=t.scene(e)?;
+    let region=t.region.and_then(|h|e.value(h).ok()).and_then(|v|v.follow("regiondata"));
+    let Some((1,space))=t.area_space(e).filter(|_|region.is_some_and(|v|v.int("persp")==2)) else {
+        return Err(ShimError::unsupported(format!("'camera_bounds={bounds_flag}' requires an active camera view")));
+    };
+    let camera=e.ptr(space,"camera")?.or(e.ptr(scene,"camera")?)
+        .ok_or_else(||ShimError::unsupported(format!("'camera_bounds={bounds_flag}' requires an active scene camera")))?;
+    let lens=e.ptr(camera,"data")?.ok_or_else(||ShimError::missing("camera data"))?;
+    let lens=e.value(lens)?;
+    let ortho=match lens.int("type") {
+        0=>false,1=>true,_=>return Err(ShimError::unsupported(format!("'camera_bounds={bounds_flag}' with nonlinear camera optics"))),
+    };
+    let world=super::mesh_edit::object_world_dmat4(e,camera)?;
+    let rigid=DMat4::from_cols(world.x_axis.normalize(),world.y_axis.normalize(),world.z_axis.normalize(),world.w_axis).inverse();
+    let factor=if ortho {f64::from(lens.float("ortho_scale")).recip()}else{f64::from(lens.float("lens")/lens.float("sensor_x"))};
+    if !rigid.is_finite()||!factor.is_finite(){return Err(ShimError::value("camera transform or optics is singular"));}
+    let ratio=if bounds_flag {
+        let render=e.value(scene)?;
+        let x=render.int("r.xsch") as f64*f64::from(render.float("r.xasp"));
+        let y=render.int("r.ysch") as f64*f64::from(render.float("r.yasp"));
+        x/y
+    }else{1.};
+    let mult=DVec2::new(1f64.max(ratio.recip()),1f64.max(ratio));
+    let shift=DVec2::splat(0.5)-mult*DVec2::new(lens.float("shiftx").into(),lens.float("shifty").into());
+    let mut work=load(e,t,true,false)?;
+    let mut min=DVec2::splat(f64::INFINITY);
+    let mut max=DVec2::splat(f64::NEG_INFINITY);
+    for m in &mut work {
+        let to_camera=rigid*super::mesh_edit::object_world_dmat4(e,m.object)?;
+        let slots=if aspect_correct{e.material_slots(m.object)?}else{Vec::new()};
+        let mut ratios=vec![None;slots.len()];
+        for f in (0..m.selected.len()).filter(|&i|m.selected[i]){
+            let index=m.mesh.material_indices.get(f).copied().unwrap_or(0) as usize;
+            let aspect=if let Some(&Some(material))=slots.get(index){
+                if let Some(v)=ratios[index]{v}else{
+                    let v=material_aspect(e,material,w)?;ratios[index]=Some(v);v
+                }
+            }else{1.};
+            let scale=if aspect>1.{DVec2::new(aspect.recip(),1.)}else{DVec2::new(1.,aspect)};
+            for l in m.mesh.face_offsets[f] as usize..m.mesh.face_offsets[f+1] as usize {
+                let p=to_camera.transform_point3(glam::Vec3::from(m.mesh.positions[m.mesh.corner_verts[l] as usize]).as_dvec3());
+                let d=if ortho{factor}else{-factor/(if p.z==0.{0.00001}else{p.z})};
+                let p=DVec2::new(p.x,p.y)*d*mult+shift;
+                let p=(p-DVec2::splat(0.5))*scale+DVec2::splat(0.5);
+                m.coords[l]=if matches!(bounds,Bounds::Clip){p.clamp(DVec2::ZERO,DVec2::ONE)}else{p};
+                min=min.min(p);max=max.max(p);
+            }
+        }
+    }
+    if matches!(bounds,Bounds::Scale) {
+        let size=max-min;
+        let scale=DVec2::new(if size.x>0.{size.x.recip()}else{0.},if size.y>0.{size.y.recip()}else{0.});
+        for m in &mut work {
+            for f in (0..m.selected.len()).filter(|&i|m.selected[i]){
+                for l in m.mesh.face_offsets[f] as usize..m.mesh.face_offsets[f+1] as usize {m.coords[l]=(m.coords[l]-min)*scale;}
+            }
+        }
+    }
+    finish(e,&work,Ok("CANCELLED"))
 }
 
 fn cube_project(

@@ -272,6 +272,7 @@ fn decide(
     ids: &HashMap<u64, usize>,
     info: &HashMap<usize, Datablock>,
     targets: &[HashMap<u64, usize>],
+    session_users: &impl Fn(u64) -> usize,
 ) -> Written {
     let address = |group: usize| {
         groups
@@ -297,6 +298,7 @@ fn decide(
                 && !datablock.fake_user
                 && datablock.shapes == 0
                 && !pointed_at.contains_key(&address(group))
+                && session_users(address(group)) == 0
         {
             mark(&mut left_out, group);
         }
@@ -459,7 +461,7 @@ impl<W: Write> Write for SpliceWriter<'_, W> {
 }
 
 /// Plan only the bytes changed by saving: unused blocks, user counts and weak pointers.
-pub(super) fn write_plan(file: &Blend<'_>) -> WritePlan {
+pub(super) fn write_plan(file: &Blend<'_>, session_users: impl Fn(u64) -> usize) -> WritePlan {
     let blocks = file.blocks();
     let groups = groups(blocks);
     let ids: HashMap<u64, usize> = groups
@@ -487,7 +489,7 @@ pub(super) fn write_plan(file: &Blend<'_>) -> WritePlan {
         .iter()
         .map(|group| targets(file, group, &ids, &mut layouts, &mut arrays))
         .collect();
-    let written = decide(blocks, &groups, &ids, &info, &targets);
+    let written = decide(blocks, &groups, &ids, &info, &targets, &session_users);
 
     let endian = file.header().endian;
     let mut changes = Vec::new();
@@ -508,7 +510,8 @@ pub(super) fn write_plan(file: &Blend<'_>) -> WritePlan {
             continue;
         };
         let mut users =
-            written.users.get(&old).copied().unwrap_or(0) + usize::from(datablock.fake_user);
+            written.users.get(&old).copied().unwrap_or(0) + usize::from(datablock.fake_user)
+                + session_users(old);
         if datablock.is_library {
             users += written.linked_from.get(&old).copied().unwrap_or(0);
         }
@@ -589,7 +592,7 @@ mod tests {
 
     fn written_stream(file: &Blend<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
-        write_plan(file).write(file, &mut bytes).unwrap();
+        write_plan(file, |_| 0).write(file, &mut bytes).unwrap();
         bytes
     }
 
@@ -693,7 +696,7 @@ mod tests {
         for h in [Harness::factory(), Harness::empty()] {
             let document = h.engine.document();
             assert!(
-                write_plan(document).unchanged(),
+                write_plan(document, |_| 0).unchanged(),
                 "a fresh scene holds nothing unused"
             );
         }
@@ -749,6 +752,19 @@ mod tests {
     }
 
     #[test]
+    fn local_editor_ids_keep_their_initial_user_for_the_next_save() {
+        let mut h = Harness::factory();
+        let texture = h.engine.create(Kind::Texture, "Paint Texture").unwrap();
+        h.engine.apidata_add_initial_user(texture).unwrap();
+        let src = h.engine.document();
+        let mut bytes = Vec::new();
+        write_plan(src, |id| h.engine.apidata_session_users(id)).write(src, &mut bytes).unwrap();
+        let reopened = NativeEngine::from_bytes(&bytes).unwrap();
+        assert!(reopened.find(Kind::Texture, "Paint Texture").is_ok());
+        assert!(written(&reopened, "TE").is_empty());
+    }
+
+    #[test]
     fn a_child_collection_and_its_objects_are_used() {
         let mut h = Harness::factory();
         let scene = h.engine.active_scene().unwrap();
@@ -760,6 +776,6 @@ mod tests {
         h.engine.unlink_object(master, cube).unwrap();
         assert_eq!(written(&h.engine, "GR"), ["Props"]);
         assert_eq!(written(&h.engine, "OB"), ["Camera", "Cube", "Light"]);
-        assert!(write_plan(h.engine.document()).unchanged());
+        assert!(write_plan(h.engine.document(), |_| 0).unchanged());
     }
 }

@@ -32,6 +32,81 @@ fn stepped(removed: &[usize], reference: i64, to_none: bool) -> i64 {
 }
 
 impl NativeEngine {
+    /// Replace the deform-vertex storage without renaming or renumbering groups.
+    pub fn replace_object_weights(&mut self, object: Handle, weights: &[Vec<(u32, f32)>]) -> Result<()> {
+        let (mesh, owner) = self.mesh_and_object(object)?;
+        let mesh_old = mesh.old();
+        let count = mesh_counts(mesh)?.verts;
+        if !(weights.is_empty() || weights.len() == count) { return Err(ShimError::range("wrong mesh weight vertex count")); }
+        let groups = group_names(mesh, owner).0.len();
+        if weights.iter().flatten().any(|&(g, w)| g as usize >= groups || !w.is_finite() || !(0.0..=1.0).contains(&w)) {
+            return Err(ShimError::value("invalid mesh deform weight"));
+        }
+        let mesh = self.handle(Key::id(mesh_old))?;
+        self.writable(object)?;
+        self.writable(mesh)?;
+        self.replace_mesh_weights(mesh, weights)
+    }
+
+    pub fn mirrored_vertex_groups(&self, object: Handle) -> Result<Vec<u32>> {
+        let names = self.mesh_vertex_group_names(object)?;
+        let map: std::collections::HashMap<_, _> = names.iter().enumerate()
+            .map(|(i, name)| (name.as_str(), i as u32)).collect();
+        Ok(names.iter().enumerate().map(|(i, name)| {
+            map.get(crate::dom::apimesh::flip_side(name).as_str()).copied().unwrap_or(i as u32)
+        }).collect())
+    }
+
+    /// Reorder the group list, preserving named weights and one-based group references.
+    pub fn reorder_mesh_vertex_groups(&mut self, object: Handle, order: &[usize]) -> Result<()> {
+        let (mesh, ob) = self.mesh_and_object(object)?;
+        let mesh_key = Key::id(mesh.old());
+        let (names, placement, _) = group_names(mesh, ob);
+        let (owner, list) = match placement {
+            Placement::MeshNames => (mesh_key, "vertex_group_names"),
+            Placement::MeshDefbase => (mesh_key, "defbase"),
+            Placement::ObjectDefbase => (object.key, "defbase"),
+        };
+        let mut remap = vec![usize::MAX; names.len()];
+        if order.len() != remap.len() { return Err(ShimError::invalid("invalid vertex group order")); }
+        for (i, &old) in order.iter().enumerate() {
+            let Some(slot) = remap.get_mut(old) else { return Err(ShimError::invalid("invalid vertex group index")); };
+            if *slot != usize::MAX { return Err(ShimError::invalid("duplicate vertex group index")); }
+            *slot = i;
+        }
+        if order.iter().copied().eq(0..names.len()) { return Ok(()); }
+        let active = self.vertex_group_active_index(object)?;
+        let count = mesh_counts(mesh)?.verts;
+        let (cleanup, layer) = dvert_cleanup_and_layer(mesh, count)?;
+        let mut weights = extracted_mesh(mesh)?.weights;
+        for (group, _) in weights.iter_mut().flatten() {
+            if let Some(&new) = remap.get(*group as usize) { *group = new as u32; }
+        }
+        self.writable(object)?;
+        self.writable(self.handle(mesh_key)?)?;
+        self.edit(|e| {
+            let records: Vec<_> = e.value(owner)?.list(list).map(|v| Key::data(owner.owner, v.old())).collect();
+            if records.len() != order.len() { return Err(ShimError::invalid("invalid vertex group list")); }
+            for &item in &records { e.unlink(owner, list, item)?; }
+            for &old in order { e.push(owner, list, records[old])?; }
+            rebuild_weights(e, mesh_key.old, &weights, &cleanup, layer)?;
+            let endian = e.file.header().endian;
+            for old in e.file.get(object.old()).into_iter().flat_map(|v| v.list("particlesystem")) {
+                if let Ok(fields) = e.field(Key::data(object.old(), old.old()), "vgroup") {
+                    for slot in fields.as_chunks_mut::<2>().0 {
+                        let index = draw_i16(endian, slot, 0);
+                        if index > 0 && let Some(&new) = remap.get(index as usize - 1) {
+                            put_i16(endian, slot, (new + 1) as i16);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if active >= 0 { self.set_vertex_group_active_index(object, remap[active as usize] as i32)?; }
+        Ok(())
+    }
+
     /// Removes the vertex groups `names` from a mesh (a Mesh, or an Object using one), or
     /// every group when `all`. Their weights go with them, and the groups after them are
     /// renumbered as Blender renumbers them: in the weights, in the active group and in the

@@ -1759,6 +1759,7 @@ pub fn build(
 ) -> Result<Built, CommandError> {
     Ok(engine.transaction(|engine| engine.defer_edit_no_flush(|engine| {
         let mut built = Built::default();
+        let variant_indices = super::variants::register_scene(engine, &model.variants)?;
         if let Some(rate) = model.import_fps {
             let scene = engine.active_scene()?;
             engine.set_json(scene, "render.fps", json!(rate.round() as i32))?;
@@ -1861,36 +1862,29 @@ pub fn build(
             let name = id_name(engine, &mesh.name, "Mesh");
             let data = engine.create(Kind::Mesh, &name)?;
             let object = engine.create_object(&name, Some(data))?;
-            // A slot without a material stays empty; a mesh with no material
-            // at all has no slots.
+            // Variants address slots, so preserve their positions even when
+            // two primitives share a material or start with empty slots.
+            let indexed_variants = !mesh.variant_materials.is_empty();
+            let allow_merge = options.merge_material_slots && !indexed_variants;
             let mut slot_map = Vec::with_capacity(mesh.slots.len());
             let mut used: Vec<Option<Handle>> = Vec::new();
-            let filler = mesh
-                .slots
-                .iter()
-                .flatten()
-                .next()
-                .map(|&index| materials[index]);
-            for slot in &mesh.slots {
-                let (Some(filler), material) = (filler, slot.map(|index| materials[index])) else {
-                    break;
-                };
-                let allow_merge = options.merge_material_slots && mesh.variant_materials.is_empty();
-                let position = used
-                    .iter()
-                    .position(|&other| other == material)
-                    .filter(|_| allow_merge);
-                slot_map.push(match position {
-                    Some(position) => position as i32,
-                    None => {
-                        engine.append_material(data, material.unwrap_or(filler))?;
-                        if material.is_none() {
-                            engine.set_material_slot(data, used.len(), None)?;
+            if indexed_variants || mesh.slots.iter().any(Option::is_some) {
+                for slot in &mesh.slots {
+                    let material = slot.map(|index| materials[index]);
+                    let position = allow_merge.then(|| used.iter().position(|&other| other == material)).flatten();
+                    slot_map.push(match position {
+                        Some(position) => position as i32,
+                        None => {
+                            if let Some(material) = material {
+                                engine.append_material(data, material)?;
+                            } else {
+                                engine.append_empty_material_slot(data)?;
+                            }
+                            used.push(material);
+                            used.len() as i32 - 1
                         }
-                        used.push(material);
-                        used.len() as i32 - 1
-                    }
-                });
+                    });
+                }
             }
             let (sharp_face, sharp_edge) = shading(&mesh);
             let material_indices = if mesh.face_slots.is_empty() || used.is_empty() {
@@ -2003,24 +1997,7 @@ pub fn build(
                 }
             }
             mesh_keys.push(targets);
-            // Store KHR_materials_variants metadata on the mesh datablock so it round-trips
-            if !variant_materials.is_empty() {
-                let mut vmap = serde_json::Map::new();
-                for (vname, slots) in &variant_materials {
-                    let mat_names: Vec<Value> = slots
-                        .iter()
-                        .map(|opt| match opt.and_then(|i| materials.get(i)) {
-                            Some(&mh) => engine
-                                .value(mh)
-                                .map(|v| json!(v.id_name()))
-                                .unwrap_or(Value::Null),
-                            None => Value::Null,
-                        })
-                        .collect();
-                    vmap.insert(vname.clone(), Value::Array(mat_names));
-                }
-                let _ = engine.idprop_set(data, "gltf2_variants", Value::Object(vmap));
-            }
+            super::variants::store_mesh(engine, data, &variant_materials, &variant_indices, &used, &materials)?;
             engine.set_vec(object, "location", &location)?;
             engine.set_vec(object, "rotation_euler", &rotation)?;
             engine.set_vec(object, "scale", &scale)?;

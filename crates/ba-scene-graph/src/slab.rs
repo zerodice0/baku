@@ -658,6 +658,57 @@ impl Snapshot {
             .filter(|h| !old.slabs.slabs.contains_key(h))
     }
 
+    /// Materialize a scene mesh, sharing its numeric allocations when the
+    /// snapshot was built in-process. Wire-loaded slabs still decode from LE.
+    pub fn mesh_owned(&self, id: Id) -> Result<(MeshRecord, Mesh), Error> {
+        fn stream<T: Codec, const STRIDE: usize>(
+            snapshot: &Snapshot,
+            hash: H,
+            share: impl FnOnce(&Payload) -> Option<MeshArray<T>>,
+        ) -> Result<MeshArray<T>, Error> {
+            if hash == NULL {
+                return Ok(MeshArray::default());
+            }
+            let slab = snapshot.slab(hash).ok_or(Error::Reference)?;
+            if cfg!(target_endian = "little")
+                && let Some(array) = share(&slab.bytes)
+            {
+                return Ok(array);
+            }
+            slab.bytes().as_chunks::<STRIDE>().0.iter().map(|row| T::decode(row)).collect()
+        }
+        macro_rules! stream {
+            ($hash:expr, $stride:expr, $kind:ident) => {
+                stream::<_, $stride>(self, $hash, |payload| match payload {
+                    Payload::$kind(array) => Some(array.clone()),
+                    _ => None,
+                })?
+            };
+        }
+        let record = self.mesh(id).ok_or(Error::Reference)?;
+        let attrs = if record.attrs == NULL {
+            Vec::new()
+        } else {
+            self.bytes(record.attrs).ok_or(Error::Reference)?
+                .as_chunks::<80>().0.iter().map(|row| Attribute::decode(row))
+                .collect::<Result<_, _>>()?
+        };
+        let mesh = Mesh {
+            positions: stream!(record.positions, 12, Float3),
+            indices: stream!(record.indices, 12, Indices),
+            normals: stream!(record.normals, 12, Float3),
+            corner_normals: record.flags != 0,
+            uv: stream!(record.uv, 8, Float2),
+            tri_material: stream!(record.tri_material, 4, MeshWords),
+            tri_flags: stream!(record.tri_flags, 1, MeshBytes),
+            slots: self.bytes(record.slots).ok_or(Error::Reference)?.as_chunks::<16>().0.to_vec(),
+            attrs,
+            author_topology: record.author_topology,
+            deform: record.deform,
+        };
+        Ok((record, mesh))
+    }
+
     /// Return the pre-computed `(positions_hash, indices_hash)` for a mesh ID.
     pub fn mesh_stream_hashes(&self, id: Id) -> Option<(H, H)> {
         let m = self.mesh(id)?;

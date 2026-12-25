@@ -98,6 +98,52 @@ enum Cmap<'a> {
     },
 }
 
+/// FreeType-style family and style label for the first face in an SFNT file.
+pub fn sfnt_display_name(data: &[u8]) -> Option<String> {
+    let face = if data.get(..4)? == b"ttcf" {
+        usize::try_from(u32_at(data, 12)?).ok()?
+    } else { 0 };
+    let header = data.get(face..)?;
+    if !matches!(u32_at(header, 0)?, 0x0001_0000 | 0x7472_7565 | 0x4f54_544f) { return None; }
+    let count = usize::from(u16_at(header, 4)?);
+    let tables = header.get(12..12 + count * 16)?;
+    let name = tables.chunks_exact(16).find(|row| row.get(..4) == Some(b"name"))?;
+    let start = usize::try_from(u32_at(name, 8)?).ok()?;
+    let len = usize::try_from(u32_at(name, 12)?).ok()?;
+    let table = data.get(start..start.checked_add(len)?)?;
+    let count = usize::from(u16_at(table, 2)?);
+    let strings = usize::from(u16_at(table, 4)?);
+    let records = table.get(6..6 + count * 12)?;
+    let lookup = |ids: &[u16]| -> Option<String> {
+        for &id in ids {
+            let best = records.chunks_exact(12).filter_map(|row| {
+                if u16_at(row, 6)? != id { return None; }
+                let platform = u16_at(row, 0)?;
+                let lang = u16_at(row, 4)?;
+                let priority = match (platform,lang) {
+                    (3,0x409) => 0, (0,_) => 1, (3,_) => 2, (1,0) => 3, _ => return None,
+                };
+                let start = strings + usize::from(u16_at(row, 10)?);
+                let bytes = table.get(start..start+usize::from(u16_at(row, 8)?))?;
+                Some((priority,platform,bytes))
+            }).min_by_key(|r|r.0);
+            if let Some((_,platform,bytes)) = best {
+                let value=if platform==1 { std::str::from_utf8(bytes).ok().map(str::to_owned) }
+                    else { String::from_utf16(&bytes.chunks_exact(2).map(|b|u16::from_be_bytes([b[0],b[1]])).collect::<Vec<_>>()).ok() };
+                if let Some(value)=value.filter(|s| !s.is_empty()&&!s.contains('\0')) {return Some(value);}
+            }
+        }
+        None
+    };
+    let family = lookup(&[16,1]);
+    let style = lookup(&[17,2]);
+    match (family,style) {
+        (Some(family),Some(style)) => Some(format!("{family} {style}")),
+        (Some(family),None) => Some(family),
+        _ => lookup(&[4]),
+    }
+}
+
 impl<'a> Font<'a> {
     fn parse(data: &'a [u8]) -> Option<Self> {
         if data.len() < 12 {

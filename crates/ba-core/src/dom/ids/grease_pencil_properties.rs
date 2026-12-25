@@ -452,6 +452,28 @@ impl NativeEngine {
         if let Some(a) = attr.filter(|a| a.domain == domain) {
             return attrs::get(a, index);
         }
+        if prop == "select" && let Some(a) = attr {
+            let (points, curves) = gp::counts(v).ok_or_else(|| ShimError::range("Grease Pencil drawing size"))?;
+            let offsets = v.data("geometry.curve_offsets")
+                .and_then(|bytes| bytes.get(..4 * (curves + 1)))
+                .ok_or_else(|| ShimError::range("invalid Grease Pencil stroke offsets"))?
+                .as_chunks::<4>().0;
+            let offset = |bytes| v.header().endian.u32(bytes) as usize;
+            let selected = if domain == 0 {
+                let curve = offsets.partition_point(|&start| offset(start) <= index)
+                    .checked_sub(1).filter(|&curve| curve < curves)
+                    .ok_or_else(|| ShimError::range("point outside stroke offsets"))?;
+                gp_point_selection(Some(a), curve, index)
+            } else {
+                let start = offset(offsets[index]);
+                let end = offset(offsets[index + 1]);
+                if start >= end || end > points {
+                    return Err(ShimError::range("invalid Grease Pencil stroke offsets"));
+                }
+                (start..end).any(|point| gp_point_selection(Some(a), index, point))
+            };
+            return Ok(json!(selected));
+        }
         defaults
             .map(|(_, _, value)| value)
             .ok_or_else(|| ShimError::missing(name))

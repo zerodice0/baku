@@ -63,6 +63,25 @@ pub(super) fn apply(
 }
 
 fn construct(mesh: &Mesh, s: &Settings) -> Result<Mesh> {
+    construct_mapped(mesh,s,true).map(|(mesh,_)|mesh)
+}
+
+pub(crate) fn edit_wireframe(mesh:&Mesh, thickness:f32, offset:f32, boundary:bool, even:bool, relative:bool, crease:Option<f32>) -> Result<EditWireframe> {
+    let flags=2|4*i64::from(boundary)|8*i64::from(even)|16*i64::from(relative)|32*i64::from(crease.is_some());
+    let options=Settings{thickness,offset,flags,crease:crease.unwrap_or_default(),min_weight:0.,mat_offset:0,max_mat:0,group:None};
+    let input=original_cage(mesh)?;
+    let (mesh, map)=construct_mapped(&input,&options,false)?;
+    Ok(EditWireframe{mesh,points:map.point,faces:map.face,corners:map.corner})
+}
+
+pub(crate) struct EditWireframe {
+    pub(crate) mesh:Mesh,
+    pub(crate) points:Vec<usize>,
+    pub(crate) faces:Vec<usize>,
+    pub(crate) corners:Vec<usize>,
+}
+
+fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(Mesh,Remap)> {
     let replace = s.flags & 2 != 0;
     let boundary = s.flags & 4 != 0;
     let even = s.flags & 8 != 0;
@@ -235,7 +254,10 @@ fn construct(mesh: &Mesh, s: &Settings) -> Result<Mesh> {
                         } else {
                             tangent
                         };
-                        let s = if even { distance_scale(d1, d2) } else { 1. };
+                        let s = if even {
+                            let project = |v: Vec3| (v - normal * v.dot(normal)).normalize_or_zero();
+                            distance_scale(project(d1), project(d2))
+                        } else { 1. };
                         (tangent, s)
                     };
                     rim[p] = Some(add_point(
@@ -281,7 +303,7 @@ fn construct(mesh: &Mesh, s: &Settings) -> Result<Mesh> {
     }
     super::stack_geometry::edges(&mut out)?;
     map.edge.resize(out.edges.len(), NEW);
-    map.attributes(mesh, &mut out);
+    if copy_attributes {map.attributes(mesh, &mut out);}
     if s.mat_offset != 0 {
         out.material_indices.resize(out.face_count(), 0);
         for mat in &mut out.material_indices[first_wire..] {
@@ -313,7 +335,7 @@ fn construct(mesh: &Mesh, s: &Settings) -> Result<Mesh> {
             });
         }
     }
-    Ok(out)
+    Ok((out,map))
 }
 
 fn add_point(out: &mut Mesh, map: &mut Remap, src: usize, co: Vec3) -> i32 {

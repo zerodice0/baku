@@ -28,6 +28,14 @@ fn unsolved(name: &str, error: impl std::fmt::Display) -> ShimError {
     ShimError::unsupported(format!("armature '{name}' cannot be posed: {error}"))
 }
 
+#[derive(Clone, Copy)]
+pub struct PoseClipboardTransform {
+    pub location: [f32; 3],
+    pub scale: [f32; 3],
+    pub rotation: [f32; 4],
+    pub rotation_mode: i64,
+}
+
 const IDENTITY4: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0,
@@ -307,6 +315,49 @@ impl NativeEngine {
             Ok(())
         })?;
         self.ptr(object, "pose")
+    }
+
+    pub fn pose_copy_to_clipboard(&mut self, channels: &[Handle]) -> Result<()> {
+        let mut values = std::collections::HashMap::with_capacity(channels.len());
+        for &channel in channels {
+            let record=self.value(channel)?;
+            let rotation_mode=record.int("rotmode");
+            let rotation=match rotation_mode {
+                0=>record.floats::<4>("quat"),
+                -1=>{
+                    let [x,y,z]=record.floats::<3>("rotAxis");
+                    [record.float("rotAngle"),x,y,z]
+                }
+                _=>{
+                    let [x,y,z]=record.floats::<3>("eul");
+                    [x,y,z,0.]
+                }
+            };
+            values.insert(record.string("name").to_owned(),PoseClipboardTransform {
+                location:record.floats("loc"),
+                scale:record.floats(if record.field("scale").is_some(){"scale"}else{"size"}),
+                rotation,rotation_mode,
+            });
+        }
+        self.editor_clipboard.pose=Some(std::sync::Arc::new(values));
+        Ok(())
+    }
+
+    pub fn pose_clipboard(&self)->Option<&std::collections::HashMap<String,PoseClipboardTransform>> {
+        self.editor_clipboard.pose.as_deref()
+    }
+
+    pub fn pose_bones(&self, object: Handle) -> Result<Vec<Handle>> {
+        match self.ptr(object, "pose")? {
+            Some(pose) => self.collection_items(pose, "bones"),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn find_pose_bone(&self, object: Handle, name: &str) -> Result<Handle> {
+        self.pose_bones(object)?.into_iter()
+            .find(|&h| self.value(h).is_ok_and(|v| v.string("name") == name))
+            .ok_or_else(|| ShimError::missing(format!("pose bone {name:?}")))
     }
 
     /// Sync `bPose` on every editable Object referencing `armature`.

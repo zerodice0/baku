@@ -1,7 +1,9 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, edit::CacheOp};
+use ba_blend::Blend;
 use std::collections::HashSet;
 
 pub(super) mod grease_pencil;
+pub use grease_pencil::GpSelectionEdit;
 pub(super) mod apidata;
 mod unlink;
 pub(super) mod view_layers;
@@ -32,6 +34,30 @@ fn has_field(e: &Edit<'_>, ty: &str, path: &str) -> bool {
         sdna = next;
     }
     false
+}
+
+fn init_image_stereo_format(edit: &mut Edit<'_>, image: Key) -> Result<()> {
+    let format = edit.add(image.old, "Stereo3dFormat", 1)?;
+    // Blender's image-save path dereferences this per-image default.
+    edit.ptr(image, "stereo3d_format", format.old)
+}
+
+pub(super) fn repair_image_stereo_formats(file: &mut Blend<'static>) -> Result<bool> {
+    if file.dna().find("Stereo3dFormat").is_none() {
+        return Ok(false);
+    }
+    let mut missing = file.ids("IM").filter(|image| {
+        image.ty() == "Image" && image.ptr("stereo3d_format") == 0
+    }).peekable();
+    if missing.peek().is_none() {
+        return Ok(false);
+    }
+    let mut edit = Edit::new(file);
+    for image in missing {
+        init_image_stereo_format(&mut edit, Key::id(image.old()))?;
+    }
+    file.apply_delta_in_place(edit.finish_meta()?.delta)?;
+    Ok(true)
 }
 
 fn int_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: i64) -> Result<()> {
@@ -651,7 +677,7 @@ fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<St
     None
 }
 
-fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
+fn set_object_defaults(e: &mut Edit<'_>, key: Key, empty: bool) -> Result<()> {
     const IDENT4: [f32; 16] = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
@@ -662,7 +688,9 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     }
     floats_if(e, key, "Object", "dsize", &[0.0, 0.0, 0.0])?;
     floats_if(e, key, "Object", "dscale", &[1.0, 1.0, 1.0])?;
-    floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
+    if empty {
+        floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
+    }
     floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
     e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
@@ -674,7 +702,7 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
     e.floats(key, "empty_drawsize", &[1.0])?;
     floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
-    e.int(key, "empty_drawtype", 1)?;
+    e.int(key, "empty_drawtype", 2)?; // OB_EMPTY_PLAINAXES
     int_if(e, key, "Object", "dt", 5)?;
     int_if(e, key, "Object", "duplicator_visibility_flag", 3)?;
     e.int(key, "trackflag", 1)?;
@@ -683,7 +711,7 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     Ok(())
 }
 
-fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
+pub(super) fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
     let owner = scene.owner;
     let master = e.add(owner, "Collection", 1)?;
     e.string(master, "id.name", "GRScene Collection")?;
@@ -703,7 +731,7 @@ fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
 
 fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()> {
     match kind {
-        Kind::Object => set_object_defaults(e, key)?,
+        Kind::Object => set_object_defaults(e, key, true)?,
         Kind::ParticleSettings => super::nested::particles::defaults(e, key)?,
         Kind::Texture => super::nested::particles::texture_defaults(e, key)?,
         Kind::GreasePencil => grease_pencil::defaults(e, key)?,
@@ -823,6 +851,9 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         Kind::Action => {}
         Kind::LineStyle => super::nested::freestyle::style_defaults(e, key)?,
         Kind::Image => {
+            if has_field(e, "Image", "stereo3d_format") {
+                init_image_stereo_format(e, key)?;
+            }
             if has_field(e, "Image", "tiles") {
                 let tile = e.add(key.old, "ImageTile", 1)?;
                 e.int(tile, "tile_number", 1001)?;
@@ -1090,7 +1121,7 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
-            set_object_defaults(e, object)?;
+            set_object_defaults(e, object, object_type == 0)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
@@ -1131,7 +1162,7 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
-            set_object_defaults(e, object)?;
+            set_object_defaults(e, object, object_type == 0)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
@@ -1336,6 +1367,19 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    pub fn apidata_collection_link_state_set(&mut self, entry: Handle, state: &str) -> Result<()> {
+        if !matches!(self.value(entry)?.ty(), "CollectionObject" | "CollectionChild") {
+            return Err(ShimError::value("expected a collection membership"));
+        }
+        let flag = match state {
+            "INCLUDE" => 0,
+            "EXCLUDE" => 1,
+            _ => return Err(ShimError::value(format!("link_state={state}: invalid light linking state"))),
+        };
+        self.writable(entry)?;
+        self.edit(|edit| edit.int(entry.key, "light_linking.link_state", flag))
     }
 
     pub fn unlink_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
@@ -2094,6 +2138,35 @@ mod tests {
         assert_eq!(value.int("source"), 4);
         let tiles: Vec<_> = value.list("tiles").map(|t| t.int("tile_number")).collect();
         assert_eq!(tiles, [1001]);
+    }
+
+    #[test]
+    fn repairs_missing_image_stereo_format_on_open_and_resave() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("legacy.blend");
+        let saved = dir.path().join("saved.blend");
+
+        let mut engine = NativeEngine::new()?;
+        let image = engine.create(Kind::Image, "Texture")?;
+        let frame = engine.value(image)?.follow("stereo3d_format").unwrap();
+        assert_eq!(frame.ty(), "Stereo3dFormat");
+        let frame = Key::data(image.key.old, frame.old());
+        let existing = engine.create(Kind::Image, "Existing")?;
+        let existing_format = engine.value(existing)?.ptr("stereo3d_format");
+        engine.edit(|e| {
+            e.ptr(image.key, "stereo3d_format", 0)?;
+            e.delete(frame)
+        })?;
+
+        // Preserve a compressed legacy file's bytes until the open migration.
+        engine.file_save(&legacy, true, true)?;
+        let mut opened = NativeEngine::open(&legacy)?;
+        opened.save(&saved)?;
+        let file = Blend::from_reader(std::fs::File::open(saved)?, usize::MAX)?;
+        let lookup = |name| file.ids("IM").find(|value| value.id_name() == name).unwrap();
+        assert_eq!(lookup("Texture").follow("stereo3d_format").unwrap().ty(), "Stereo3dFormat");
+        assert_eq!(lookup("Existing").ptr("stereo3d_format"), existing_format);
+        Ok(())
     }
 
     #[test]

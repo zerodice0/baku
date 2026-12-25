@@ -12,13 +12,17 @@ mod coordinates;
 mod corner_uv;
 pub use corner_uv::remap_corners_uv;
 mod eval;
+pub use eval::data_transfer::MeshDataTransfer;
 pub(crate) use eval::bevel_edit_mesh;
 pub(crate) use eval::particles;
 use eval::{cache_geometry::{CacheInputCapture, ExternalCacheInputs}, evaluated_geometry_cache::GeometryCache};
 pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
-pub(crate) use eval::{apply_modifier_cage, decimate_face_count, nonmesh::conversion_mesh};
+pub(crate) use eval::{apply_modifier_cage, decimate_face_count, mesh_before_modifier, nonmesh::conversion_mesh};
+pub(crate) use eval::nodes_mesh::gn_topology::edit_hull;
+pub(crate) use eval::stack_ops::wireframe::edit_wireframe;
+pub(crate) use eval::stack_ops::decimate::edit_reduction;
 pub(crate) fn with_scene_time(
     file: &Blend<'_>, scene: ba_blend::Value<'_>, frame: i32, subframe: f32,
 ) -> Result<Blend<'static>> {
@@ -1234,7 +1238,7 @@ fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
         .or_else(|| blend.ids("SC").next())
 }
 
-fn hash_block(hasher: &mut blake3::Hasher, block: &ba_blend::Block, payload: &[u8]) {
+fn hash_block(hasher: &mut blake3::Hasher, block: ba_blend::BlockMeta, payload: &[u8]) {
     hasher.update(&block.code);
     hasher.update(&block.old.to_le_bytes());
     hasher.update(&(block.sdna as u64).to_le_bytes());
@@ -1380,12 +1384,9 @@ fn scene_has_time_mods(
 }
 
 fn id_or_tree_has_adt(id: ba_blend::Value<'_>) -> bool {
-    if id.field("adt").is_some() && id.ptr("adt") != 0 {
-        return true;
-    }
-    id.follow("nodetree")
-        .filter(|t| t.ty() == "bNodeTree")
-        .is_some_and(|t| t.field("adt").is_some() && t.ptr("adt") != 0)
+    id.ptr("adt") != 0
+        || id.follow("nodetree")
+            .is_some_and(|tree| tree.ty() == "bNodeTree" && tree.ptr("adt") != 0)
 }
 
 fn scene_has_animated_shaders(blend: &Blend<'_>) -> bool {
@@ -1806,12 +1807,19 @@ fn lower_materials(
             }
         }
         let material = Material::from_value(raw);
-        let mut evaluated = material.clone();
-        animation::sample_material(blend, raw, frame, &mut evaluated);
+        let sampled;
+        let evaluated = if id_or_tree_has_adt(raw) {
+            let mut value = material.clone();
+            animation::sample_material(blend, raw, frame, &mut value);
+            sampled = value;
+            &sampled
+        } else {
+            &material
+        };
         let mut graph = surface::material_with_context(
-            blend, &evaluated, scene, dir, Some(worlds), true, &mut warnings,
+            blend, evaluated, scene, dir, Some(worlds), true, &mut warnings,
         ).with_context(|| format!("material {}", material.name))?;
-        if let Some(axis) = generated::lower(&evaluated, &mut graph, scene, objects)? {
+        if let Some(axis) = generated::lower(evaluated, &mut graph, scene, objects)? {
             axes.insert(id, axis);
         }
         if canonical {
@@ -2570,7 +2578,9 @@ fn lower_impl(
     let frame = scene.frame as f32 + scene.subframe;
     let world_animated = world_is_animated(blend);
     let mut objects: Vec<_> = blend.objects().collect();
-    let influences = animation::sample_with_warnings(blend, &mut objects, frame, &mut warnings);
+    let action_inputs = collect_cache.then(|| eval_plan::ActionInputs::read(blend));
+    let actions = action_inputs.as_ref().map(|inputs| (inputs.actions.as_slice(), &inputs.stacks));
+    let influences = animation::sample_with_actions(blend, &mut objects, frame, &mut warnings, actions);
     let rigs::Sample {
         skins,
         poses,
@@ -2864,7 +2874,6 @@ fn lower_impl(
     let batch_size = workers.map_or(1, |pool| 2 * pool.current_num_threads());
     let mut batch = Vec::new().into_iter();
     let sources = std::iter::from_fn(|| {
-        use rayon::prelude::*;
         let mut next = || mesh_sources.next().map(|(old, mesh)| (old, mesh, bindings.remove(&old), None));
         let Some(workers) = workers else {
             return next();
@@ -2873,22 +2882,22 @@ fn lower_impl(
             return Some(item);
         }
         let mut window: Vec<_> = std::iter::from_fn(next).take(batch_size).collect();
-        // Most source records need only a few lookups. Split larger batches
-        // rather than waking a worker for each candidate, especially when
-        // equal cages converge on one evaluation flight.
-        workers.install(|| window.par_iter_mut().with_min_len(4).for_each(|(old, linked, users, prepared)| {
-            let Some(users) = users.as_ref().filter(|users| users.len() == 1) else { return };
-            let Some((id, slots)) = users.first_key_value() else { return };
-            let Some(&owner) = evaluated.get(id) else { return };
+        let mut subdivide = window.iter_mut().filter_map(|(old, linked, users, prepared)| {
+            let (id, slots) = users.as_ref().filter(|users| users.len() == 1)?.first_key_value()?;
+            let &owner = evaluated.get(id)?;
             if linked.is_some() || skins.contains_key(&owner.old)
                 || !is_local_subdivision(owner)
                 || !blend.get(*old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
             {
-                return;
+                return None;
             }
             let stamp = input(*old, *id, slots, Some(owner));
-            let work = unchanged(id, stamp.0, stamp.1).is_none().then(|| {
-                let mut mesh = blend.mesh(*old).with_context(|| format!("mesh {old}"))?;
+            let (_, result) = prepared.insert((stamp, None));
+            unchanged(id, stamp.0, stamp.1).is_none().then_some((*old, owner, slots, result))
+        });
+        let prepare = |(old, owner, slots, result): (u64, &Object, &Vec<Id>, &mut Option<_>)| {
+            let work = (|| {
+                let mut mesh = blend.mesh(old).with_context(|| format!("mesh {old}"))?;
                 let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
                     .with_simzone_dir(dir)
                     .with_cache_meshes(&cache_meshes)
@@ -2901,9 +2910,22 @@ fn lower_impl(
                     &nodes, Some(&mut cage), &mut warnings,
                 );
                 Ok::<_, anyhow::Error>((mesh, result, cage, warnings, usize::MAX - budget))
-            });
-            *prepared = Some((stamp, work));
-        }));
+            })();
+            *result = Some(work);
+        };
+        if let Some(first) = subdivide.next() {
+            if let Some(second) = subdivide.next() {
+                let prepare = &prepare;
+                workers.in_place_scope(|scope| {
+                    for job in std::iter::once(second).chain(subdivide) {
+                        scope.spawn(move |_| prepare(job));
+                    }
+                    prepare(first);
+                });
+            } else {
+                prepare(first);
+            }
+        }
         batch = window.into_iter();
         batch.next()
     });
@@ -3258,10 +3280,7 @@ fn lower_impl(
             ) else {
                 continue;
             };
-            let q = tri_to_quat(v1, v2, v3);
-            let mut local_tri = Mat4::from_quat(q);
-            local_tri.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
-            par_world * local_tri
+            triangle_parent_matrix(par_world, [v1, v2, v3])
         };
         let solved = parmat * parent_local;
         if solved.is_finite()
@@ -3372,19 +3391,9 @@ fn lower_impl(
         }
     }
     polygons.retain(|id, _| used_meshes.contains(id));
-    let plan = if collect_cache {
-        Some(eval_plan::DependencyPlan::analyze(
-            blend,
-            &objects,
-            &worlds,
-            &scene,
-            &authored_materials,
-            membership,
-            namespace,
-        ))
-    } else {
-        None
-    };
+    let plan = action_inputs.map(|inputs| eval_plan::DependencyPlan::analyze(
+        blend, &objects, &worlds, &scene, &authored_materials, membership, namespace, inputs,
+    ));
     Ok(LoweredScene {
         scene,
         skins_hash,
@@ -3848,6 +3857,12 @@ pub fn save_store_to_blend<'a>(
     tmp.write_all(&bytes)?;
     tmp.persist(path)?;
     Ok(())
+}
+
+pub(crate) fn triangle_parent_matrix(world: Mat4, [v1, v2, v3]: [Vec3; 3]) -> Mat4 {
+    let mut local = Mat4::from_quat(tri_to_quat(v1, v2, v3));
+    local.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
+    world * local
 }
 
 fn tri_to_quat(v1: Vec3, v2: Vec3, v3: Vec3) -> glam::Quat {
@@ -4417,18 +4432,29 @@ impl PolygonFrame {
                 } else {
                     &objects[index.saturating_sub(steps)..index]
                 };
-                use rayon::prelude::*;
-                workers.install(|| window.par_iter().filter(|other| {
+                let mut candidates = window.iter().filter(|other| {
                     is_local_subdivision(other)
                         && !self.inputs.rigs.skins.contains_key(&other.old)
                         && self.file.get(other.data).is_some_and(|raw| {
                             raw.ptr("key") == 0 && raw.ptr("id.lib") == 0
                         })
-                }).for_each(|other| {
+                });
+                let prepare = |other: &Object| {
                     let _ = self.inputs.mesh(
                         &self.file, &self.directory, other, &mut Vec::new(), true, None, cache, || {},
                     );
-                }));
+                };
+                if let Some(first) = candidates.next() {
+                    if let Some(second) = candidates.next() {
+                        let prepare = &prepare;
+                        workers.in_place_scope(|scope| {
+                            for job in std::iter::once(second).chain(candidates) {
+                                scope.spawn(move |_| prepare(job));
+                            }
+                            prepare(first);
+                        });
+                    }
+                }
             }
         })
     }
@@ -4540,6 +4566,17 @@ impl PolygonInputs {
             .with_simzone_dir(dir)
             .with_cache_meshes(cache_meshes)
             .with_geometry_cache(cache.map(|(_, cache)| cache));
+        if skin.is_none() && is_local_subdivision(owner) {
+            return match eval::subdivision_polygon(
+                blend, &mesh, owner, &slots, &mut remaining, &nodes, warnings, cache_key,
+            ) {
+                Ok(cage) => Some(cage),
+                Err(error) => {
+                    warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
+                    None
+                }
+            };
+        }
         let mut cage = None;
         if let Err(error) = eval::lower_in_with_cage_warnings(
             blend, &mut mesh, owner, &slots, skin, &mut remaining, &nodes, Some(&mut cage), warnings,
