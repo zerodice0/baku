@@ -308,8 +308,10 @@ function __meshSnapshot(raw, frame, graph) {
   };
   const expanded = {};
   const flat = key => expanded[key] ? undefined : column(key);
-  const span = (key, start, width) => columns[key] === undefined
-    ? columns.column(key,start,width) : columns[key].subarray(start,start+width);
+  const span = (key, start, width) => {
+    const cached=columns[key];
+    return cached===undefined ? columns.column(key,start,width) : cached?.subarray(start,start+width)??null;
+  };
   const scalarAt = (d,key,i) => expanded[key] ? d[key][i] : span(key,i,1)[0];
   const store = (key,value) => {
     expanded[key] = true;
@@ -446,14 +448,15 @@ function __meshSnapshot(raw, frame, graph) {
       return values;
     };
     const get=(i)=>{
-      const raw=buffer();
-      if (raw===undefined) {
+      const columnKey=backing||key;
+      if (backing ? expanded[backing] : values!==undefined) {
         const row=(backing?live()[backing]:values)[i];
         return bool?!!row:row;
       }
-      const at=i*width;
-      if (width>1) return Array.from(raw.subarray(at,at+width));
-      return bool?!!raw[at]:raw[at];
+      const row=span(columnKey,i*width,width);
+      if (row===null) throw __err(TypeError, "unsupported mesh attribute '"+name+"'","RNA_TYPE");
+      if (width>1) return Array.from(row);
+      return bool?!!row[0]:row[0];
     };
     const set=(i,v)=>{
       check();

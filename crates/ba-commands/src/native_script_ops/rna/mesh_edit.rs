@@ -110,12 +110,7 @@ fn bmesh(args: Vec<HostValue>) -> Host {
 fn uv_names(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        let mesh = run.engine.mesh_read(handle)?;
-        Ok(HostValue::array(
-            mesh.uv_maps
-                .iter()
-                .map(|layer| HostValue::from(layer.name.as_str())),
-        ))
+        Ok(HostValue::array(run.engine.mesh_uv_names(handle)?.into_iter().map(HostValue::from)))
     })
 }
 
@@ -471,13 +466,13 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
         }
         let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
         let name = unique_attribute_name(&taken, &name);
-        let mesh = run.engine.mesh_read(handle)?;
-        let elements = match domain {
-            MeshAttributeDomain::Point => mesh.positions.len(),
-            MeshAttributeDomain::Edge => mesh.edges.len(),
-            MeshAttributeDomain::Face => mesh.face_count(),
-            MeshAttributeDomain::Corner => mesh.corner_verts.len(),
+        let collection = match domain {
+            MeshAttributeDomain::Point => "vertices",
+            MeshAttributeDomain::Edge => "edges",
+            MeshAttributeDomain::Face => "polygons",
+            MeshAttributeDomain::Corner => "loops",
         };
+        let elements = run.engine.mesh_collection_len(handle, collection)?;
         let count = elements
             .checked_mul(ty.width())
             .ok_or_else(|| ShimError::range("attribute too large"))?;
@@ -506,8 +501,13 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
                         .cycle()
                         .take(count)
                         .collect(),
-                    MeshAttributeType::Float2 if copy_active_uv && mesh.uvs.len() == elements => {
-                        mesh.uvs.iter().flatten().copied().collect()
+                    MeshAttributeType::Float2 if copy_active_uv => {
+                        let mesh = run.engine.mesh_read(handle)?;
+                        if mesh.uvs.len() == elements {
+                            mesh.uvs.iter().flatten().copied().collect()
+                        } else {
+                            vec![0.; count]
+                        }
                     }
                     _ => vec![0.; count],
                 };
@@ -773,29 +773,33 @@ fn snapshot_attribute_layout(
     Ok(HostValue::array([HostValue::Number(active as f64), rows]))
 }
 
-fn snapshot_attribute_column(
-    mesh: &ba_blend::mesh::Mesh, source: Option<ba_blend::Value<'_>>, name: &str,
+fn snapshot_attribute_column<'a>(
+    mesh: &ba_blend::mesh::Mesh,
+    source: impl FnOnce() -> Option<ba_blend::Value<'a>>,
+    name: &str, range: Option<(usize, usize)>,
 ) -> Rna<HostValue> {
     use ba_core::dom::{MeshAttributeColumn, NativeEngine};
     for (prefix, ty) in SNAPSHOT_NODE_TYPES {
         if let Some(attr) = mesh.colors.iter().find(|attr| attr.name.strip_prefix(prefix) == Some(name)) {
+            let width = if ty == "FLOAT_VECTOR" { 3 } else { 1 };
+            let rows = snapshot_slice(&attr.values, range.map(|(at, len)| (at / width, len / width)));
             return Ok(match ty {
-                "INT" => i32_array(&attr.values.iter().map(|v| v[0].to_bits() as i32).collect::<Vec<_>>()),
-                "BOOLEAN" => HostValue::Bytes(attr.values.iter().map(|v| u8::from(v[0] != 0.0)).collect()),
-                "FLOAT_VECTOR" => f32_array(&attr.values.iter().flat_map(|v| [v[0], v[1], v[2]]).collect::<Vec<_>>()),
-                _ => f32_array(&attr.values.iter().map(|v| v[0]).collect::<Vec<_>>()),
+                "INT" => i32_array(&rows.iter().map(|v| v[0].to_bits() as i32).collect::<Vec<_>>()),
+                "BOOLEAN" => HostValue::Bytes(rows.iter().map(|v| u8::from(v[0] != 0.0)).collect()),
+                "FLOAT_VECTOR" => f32_array(&rows.iter().flat_map(|v| [v[0], v[1], v[2]]).collect::<Vec<_>>()),
+                _ => f32_array(&rows.iter().map(|v| v[0]).collect::<Vec<_>>()),
             });
         }
     }
     if let Some(a) = mesh.uv_map(name).or_else(|| mesh.float2_attributes.iter().find(|a| a.name == name)) {
-        return Ok(f32_array(a.values.as_flattened()));
+        return Ok(f32_array(snapshot_slice(a.values.as_flattened(), range)));
     }
     if let Some(a) = mesh.colors.iter().find(|a| a.name == name) {
-        return Ok(f32_array(a.values.as_flattened()));
+        return Ok(f32_array(snapshot_slice(a.values.as_flattened(), range)));
     }
-    Ok(match source.map(|m| NativeEngine::mesh_attribute_column(m, name)).transpose()?.flatten() {
-        Some(MeshAttributeColumn::Floats(values)) => f32_array(&values),
-        Some(MeshAttributeColumn::Ints(values)) => i32_array(&values),
+    Ok(match source().map(|m| NativeEngine::mesh_attribute_column(m, name)).transpose()?.flatten() {
+        Some(MeshAttributeColumn::Floats(values)) => f32_array(snapshot_slice(&values, range)),
+        Some(MeshAttributeColumn::Ints(values)) => i32_array(snapshot_slice(&values, range)),
         None => HostValue::Null,
     })
 }
@@ -934,8 +938,8 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                     .map_or(HostValue::Null, HostValue::from),
                 "weights" => HostValue::from_json(&json!(mesh.weights)),
                 key if key.starts_with("attribute:") => snapshot_attribute_column(
-                    &mesh, same_topology().then(|| document.get(source_old)).flatten(),
-                    &key["attribute:".len()..],
+                    &mesh, || same_topology().then(|| document.get(source_old)).flatten(),
+                    &key["attribute:".len()..], range,
                 ).map_err(|e| thrown(&e))?,
                 _ => HostValue::Undefined,
             })
@@ -1094,21 +1098,7 @@ fn vg_add_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
         let (obj, gname, _) = vg_owner_object(run, vg)?;
-        let idx_json = to_json(
-            args.get(1)
-                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
-        )?;
-        let arr = idx_json.as_array().ok_or_else(|| {
-            ShimError::rna_type("VertexGroup.add: index expects an array of integers")
-        })?;
-        let mut indices = Vec::with_capacity(arr.len());
-        for item in arr {
-            let i = item
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| ShimError::value("vertex index expects integer"))?;
-            indices.push(i);
-        }
+        let indices = vg_indices(&args, "add")?;
         let weight = number(&args, 2)? as f32;
         if !weight.is_finite() {
             return Err(ShimError::value("weight must be finite"));
@@ -1127,10 +1117,8 @@ fn vg_add_fn(args: Vec<HostValue>) -> Host {
         if indices.is_empty() {
             return Ok(HostValue::Undefined);
         }
-        let weights = vec![weight.clamp(0.0, 1.0); indices.len()];
         run.touched = true;
-        run.engine
-            .vertex_group_assign(obj, &gname, &indices, &weights, mode)?;
+        run.engine.vertex_group_assign(obj, &gname, &indices, &[weight.clamp(0.0, 1.0)], mode)?;
         Ok(HostValue::Undefined)
     })
 }
@@ -1139,44 +1127,43 @@ fn vg_remove_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
         let (obj, gname, _) = vg_owner_object(run, vg)?;
-        let idx_json = to_json(
-            args.get(1)
-                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
-        )?;
-        let arr = idx_json.as_array().ok_or_else(|| {
-            ShimError::value("VertexGroup.remove: index expects an array of integers")
-        })?;
-        let mut indices = Vec::with_capacity(arr.len());
-        for item in arr {
-            let i = item
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| ShimError::value("vertex index expects integer"))?;
-            indices.push(i);
-        }
+        let indices = vg_indices(&args, "remove")?;
         if indices.is_empty() {
             return Ok(HostValue::Undefined);
         }
-        let zeros = vec![0.0_f32; indices.len()];
         run.touched = true;
-        run.engine
-            .vertex_group_assign(obj, &gname, &indices, &zeros, 0)?;
+        run.engine.vertex_group_assign(obj, &gname, &indices, &[0.0], 0)?;
         Ok(HostValue::Undefined)
     })
+}
+
+fn vg_indices(args: &[HostValue], operation: &str) -> Rna<Vec<i32>> {
+    let value = args.get(1).ok_or_else(|| ShimError::value("expected vertex indices"))?;
+    let HostValue::Array(items) = value else {
+        let message = format!("VertexGroup.{operation}: index expects an array of integers");
+        return Err(if operation == "add" { ShimError::rna_type(message) } else { ShimError::value(message) });
+    };
+    items.iter().map(|item| {
+        let Some(HostValue::Number(n)) = item else {
+            return Err(ShimError::value("vertex index expects integer"));
+        };
+        if *n == f64::from(*n as i32) {
+            Ok(*n as i32)
+        } else {
+            Err(ShimError::value("vertex index expects integer"))
+        }
+    }).collect()
 }
 
 fn vg_weight_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
-        let (obj, gname, _) = vg_owner_object(run, vg)?;
+        let (obj, _, group) = vg_owner_object(run, vg)?;
         let v_idx = number(&args, 1)?;
         if !v_idx.is_finite() || v_idx.fract() != 0.0 || v_idx < 0.0 {
             return Err(ShimError::range("vertex index out of range"));
         }
-        let weights = run.engine.mesh_vertex_group_weights(obj, &gname)?;
-        let Some(&w) = weights.get(v_idx as usize) else {
-            return Err(ShimError::range("vertex index out of range"));
-        };
+        let w = run.engine.mesh_vertex_group_weight(obj, group, v_idx as usize)?;
         Ok(HostValue::Number(f64::from(w)))
     })
 }
@@ -1447,6 +1434,11 @@ fn column(
     } else {
         (items / count).max(1)
     };
+    if layout != Column::Byte
+        && run.engine.mesh_copy_column_to_le_bytes(handle, collection, attribute, layout == Column::Float, bytes)?
+    {
+        return Ok(());
+    }
     let short = |expected: usize| {
         ShimError::value(format!(
             "foreach_get('{attribute}'): expected an array of {expected} items, got {items}"

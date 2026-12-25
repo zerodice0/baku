@@ -1143,21 +1143,11 @@ fn read_group_weights(
         .position(|name| name == group)
         .ok_or_else(|| ShimError::missing(format!("vertex group {group:?}")))?;
     let mut out = vec![0.0_f32; vertices];
-    if vertices == 0 {
-        return Ok(out);
-    }
-    let extracted = extracted_mesh(mesh)?;
-    if extracted.weights.is_empty() {
-        return Ok(out);
-    }
-    if extracted.weights.len() != verts {
-        return Err(ShimError::value("vertex weight count mismatch"));
-    }
-    for (i, slot) in out.iter_mut().enumerate() {
-        if let Some(entries) = extracted.weights.get(i)
-            && let Some(&(_, weight)) = entries.iter().find(|(nr, _)| *nr as usize == index)
-        {
-            *slot = weight;
+    if vertices != 0 && let Some((_, payload)) = deform_payload(mesh)? {
+        let layout = DeformLayout::new(mesh.file())?;
+        let mut record = vec![0; layout.vert_size];
+        for (vertex, slot) in out.iter_mut().enumerate() {
+            *slot = layout.read_group(mesh, &payload, vertex, index, &mut record)?;
         }
     }
     Ok(out)
@@ -2816,6 +2806,15 @@ fn add_group(e: &mut Edit, owner: u64, list: &str, name: &str) -> Result<()> {
     e.push(parent, list, group)
 }
 
+fn deform_payload(mesh: Value<'_>) -> Result<Option<(LayerInfo, BlockPayload)>> {
+    let domain = if mesh.field("vert_data").is_some() { "vert_data" } else { "vdata" };
+    find_layer(mesh, domain, CD_MDEFORMVERT, None)?
+        .map(|layer| mesh.file().shared_local_payload(mesh.old(), layer.data_old)
+            .map(|payload| (layer, payload))
+            .ok_or_else(|| ShimError::removed("missing vertex weights")))
+        .transpose()
+}
+
 struct DeformLayout {
     endian: Endian,
     pointer: usize,
@@ -2884,6 +2883,21 @@ impl DeformLayout {
         (draw_u32(self.endian, bytes, self.group), draw_f32(self.endian, bytes, self.value))
     }
 
+    fn read_group(
+        &self, mesh: Value<'_>, payload: &BlockPayload, vertex: usize, group: usize, record: &mut [u8],
+    ) -> Result<f32> {
+        let (old, count) = self.vertex(payload, vertex, record)?;
+        if count != 0 {
+            for weights in self.weights(mesh, old, count)?.chunks_exact(self.weight_size) {
+                let (index, value) = self.weight(weights);
+                if index as usize == group {
+                    return Ok(value);
+                }
+            }
+        }
+        Ok(0.0)
+    }
+
     fn encode(&self, entries: &[(u32, f32)]) -> Result<BlockPayload> {
         let mut bytes = vec![0; entries.len() * self.weight_size];
         for (dst, &(group, weight)) in bytes.chunks_exact_mut(self.weight_size).zip(entries) {
@@ -2894,8 +2908,8 @@ impl DeformLayout {
         Ok(bytes.into())
     }
 
-    fn one(&self, recent: &mut Option<(u32, BlockPayload)>, group: u32, weight: f32) -> Result<BlockPayload> {
-        let bits = weight.to_bits();
+    fn one(&self, recent: &mut Option<((u32, u32), BlockPayload)>, group: u32, weight: f32) -> Result<BlockPayload> {
+        let bits = (group, weight.to_bits());
         if let Some((prev, encoded)) = recent && *prev == bits {
             return Ok(encoded.clone());
         }
@@ -2928,14 +2942,100 @@ fn rebuild_weight_rows<'a>(
     let bytes = nverts.checked_mul(layout.vert_size)
         .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
     let mut vertices = vec![0; bytes];
+    let mut recent = None;
     for (i, entries) in rows {
-        let data = e.add_shared_data(mesh_old, layout.weight_sdna, entries.len(), layout.encode(entries)?)?;
+        let encoded = if let [(group, weight)] = entries {
+            layout.one(&mut recent, *group, *weight)?
+        } else {
+            layout.encode(entries)?
+        };
+        let data = e.add_shared_data(mesh_old, layout.weight_sdna, entries.len(), encoded)?;
         layout.write_vertex(&mut vertices[i * layout.vert_size..], data.old, entries.len())?;
     }
     let dvert_old = if nverts == 0 { 0 } else {
         e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices.into())?.old
     };
     set_deform_layer(e, mesh_old, dvert_old, cleanup, layer)
+}
+
+fn weight_after(mut current: f32, updates: &[(usize, f32)], mode: i32) -> f32 {
+    for &(_, value) in updates {
+        current = match mode {
+            0 => value,
+            1 => current + value,
+            _ => current - value,
+        }.clamp(0.0, 1.0);
+    }
+    current
+}
+
+fn patch_weight_rows(
+    e: &mut Edit, mesh_old: u64, layer: LayerInfo, mut vertices: BlockPayload,
+    group: u32, updates: &[(usize, f32)], mode: i32,
+) -> Result<i32> {
+    let mesh = e.value(Key::id(mesh_old))?;
+    let layout = DeformLayout::new(e.file)?;
+    let mut record = vec![0; layout.vert_size];
+    let mut count_assigned = 0;
+    let mut recent = None;
+    let mut changed = false;
+    for rows in updates.chunk_by(|a, b| a.0 == b.0) {
+        let vertex = rows[0].0;
+        let (old, count) = layout.vertex(&vertices, vertex, &mut record)?;
+        let bytes = if count == 0 { &[] } else { layout.weights(mesh, old, count)? };
+        let found = bytes.chunks_exact(layout.weight_size).enumerate()
+            .find_map(|(i, raw)| {
+                let (index, weight) = layout.weight(raw);
+                (index == group).then_some((i, weight))
+            });
+        let next = weight_after(found.map_or(0.0, |(_, weight)| weight), rows, mode);
+        count_assigned += i32::from(next > 0.0);
+        match (found, next > 0.0) {
+            (Some((_, prev)), true) if prev.to_bits() == next.to_bits() => (),
+            (Some((i, _)), true) => {
+                let key = Key::data(mesh_old, old);
+                let meta = e.file.local_block_meta(mesh_old, old)
+                    .ok_or_else(|| ShimError::removed("vertex weights missing"))?;
+                if count == 1 && meta.len == layout.weight_size {
+                    e.set_shared_data(key, layout.one(&mut recent, group, next)?)?;
+                } else {
+                    let next = match layout.endian { Endian::Little => next.to_le_bytes(), Endian::Big => next.to_be_bytes() };
+                    e.patch_data(key, i * layout.weight_size + layout.value, &next)?;
+                }
+            }
+            (None, false) => (),
+            _ => {
+                let n = if found.is_some() { count - 1 } else { count + 1 };
+                let new = if n == 0 {
+                    0
+                } else {
+                    let payload = if count == 0 {
+                        layout.one(&mut recent, group, next)?
+                    } else {
+                        let mut weights = Vec::with_capacity(n);
+                        weights.extend(bytes.chunks_exact(layout.weight_size).enumerate()
+                            .filter(|(i, _)| found.is_none_or(|(found, _)| *i != found))
+                            .map(|(_, raw)| layout.weight(raw)));
+                        if found.is_none() {
+                            weights.push((group, next));
+                        }
+                        layout.encode(&weights)?
+                    };
+                    e.add_shared_data(mesh_old, layout.weight_sdna, n, payload)?.old
+                };
+                if old != 0 {
+                    e.delete(Key::data(mesh_old, old))?;
+                }
+                layout.write_vertex(&mut record, new, n)?;
+                vertices.write_at(vertex * layout.vert_size, &record).unwrap();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        e.set_shared_data(Key::data(mesh_old, layer.data_old), vertices)?;
+    }
+    Ok(count_assigned)
 }
 
 fn set_deform_layer(
@@ -3618,6 +3718,16 @@ fn struct_layout_of(dna: &ba_blend::Dna, ty: &str, field: &str) -> Result<(usize
     Ok((size, field_offset(dna, ty, field)?))
 }
 impl NativeEngine {
+    /// Names of stored UV layers, without loading their coordinates.
+    pub fn mesh_uv_names(&self, h: Handle) -> Result<Vec<String>> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let counts = mesh_counts(mesh)?;
+        Ok(collect_attrs(mesh, &counts)?.into_iter()
+            .filter(|attr| attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2)
+            .map(|attr| attr.name)
+            .collect())
+    }
+
     /// Compute loop triangles for a mesh or mesh object (matching `Mesh.calc_loop_triangles()`).
     pub fn mesh_loop_triangles(&self, h: Handle) -> Result<Vec<MeshLoopTriangle>> {
         let (mesh, _) = self.mesh_and_object(h)?;
@@ -3656,6 +3766,27 @@ impl NativeEngine {
         }
         let (mesh, object) = self.mesh_and_object(h)?;
         read_ints(mesh, object, collection, attribute, width)
+    }
+
+    /// Copy the stored little-endian column directly when its RNA representation
+    /// matches the SDNA encoding. Derived and transformed columns use the usual getters.
+    pub fn mesh_copy_column_to_le_bytes(
+        &self, h: Handle, collection: &str, attribute: &str, floats: bool, out: &mut [u8],
+    ) -> Result<bool> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let Ok(plan) = resolve_write_target(mesh, collection, attribute) else { return Ok(false) };
+        let Location::Existing { old, offset, stride, .. } = plan.location else { return Ok(false) };
+        if out.is_empty() || plan.single || !matches!(plan.endian, Endian::Little)
+            || plan.encoding != if floats { Encoding::F32 } else { Encoding::I32 }
+            || stride != plan.width * 4
+            || plan.width == 4 && attribute == "color_srgb"
+            || plan.count.checked_mul(stride) != Some(out.len())
+        {
+            return Ok(false);
+        }
+        mesh.file().read_local_payload(mesh.old(), old, offset, out)
+            .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))?;
+        Ok(true)
     }
 
     /// Read one fixed-width float row without decoding the rest of its column.
@@ -4461,6 +4592,18 @@ impl NativeEngine {
         read_group_weights(mesh, object, group, vertices, counts.verts)
     }
 
+    /// Read the weight of a single vertex without expanding the mesh.
+    pub fn mesh_vertex_group_weight(&self, h: Handle, group: usize, vertex: usize) -> Result<f32> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        check_mesh_row(vertex, mesh_counts(mesh)?.verts)?;
+        let Some((_, payload)) = deform_payload(mesh)? else {
+            return Ok(0.0);
+        };
+        let layout = DeformLayout::new(mesh.file())?;
+        let mut record = vec![0; layout.vert_size];
+        layout.read_group(mesh, &payload, vertex, group, &mut record)
+    }
+
     /// All vertices' weights for one group.
     pub fn mesh_vertex_group_weights(&self, h: Handle, group: &str) -> Result<Vec<f32>> {
         let (mesh, object) = self.mesh_and_object(h)?;
@@ -4603,125 +4746,66 @@ impl NativeEngine {
                 "vertex weights must be finite and in [0, 1]",
             ));
         }
-        let mesh_old;
-        let nverts;
-        let needs_create;
-        let placement;
-        let object_old;
-        let mut all_weights;
-        let cleanup;
-        let layer;
-        let assigned;
-        {
-            let (mesh, object) = self.mesh_and_object(h)?;
-            mesh_old = mesh.old();
-            let counts = mesh_counts(mesh)?;
-            nverts = counts.verts;
-            let updates: Vec<(usize, f32)> = if indices.is_empty() {
-                if weights.len() != nverts {
-                    return Err(ShimError::value(format!(
-                        "expected {nverts} weights (one per vertex), got {}",
-                        weights.len()
-                    )));
-                }
-                weights.iter().enumerate().map(|(i, &w)| (i, w)).collect()
-            } else {
-                if weights.is_empty() || (weights.len() != 1 && weights.len() != indices.len()) {
-                    return Err(ShimError::value(
-                        "weights must match indices, or be one scalar weight",
-                    ));
-                }
-                let mut updates = Vec::with_capacity(indices.len());
-                for (j, &index) in indices.iter().enumerate() {
-                    if index < 0 || index as usize >= nverts {
-                        return Err(ShimError::range(format!(
-                            "vertex index {index} out of range 0..{nverts}"
-                        )));
-                    }
-                    let weight = if weights.len() == 1 {
-                        weights[0]
-                    } else {
-                        weights[j]
-                    };
-                    updates.push((index as usize, weight));
-                }
-                updates
-            };
-            let (names, placement_local, object_old_local) = group_names(mesh, object);
-            if matches!(placement_local, Placement::ObjectDefbase) && object_old_local.is_none() {
-                return Err(ShimError::invalid(
-                    "object vertex group list requires an object handle",
-                ));
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let mesh_old = mesh.old();
+        let nverts = mesh_counts(mesh)?.verts;
+        let updates: Vec<(usize, f32)> = if indices.is_empty() {
+            if weights.len() != nverts {
+                return Err(ShimError::value(format!(
+                    "expected {nverts} weights (one per vertex), got {}", weights.len()
+                )));
             }
-            placement = placement_local;
-            object_old = object_old_local;
-            let group_index = match names.iter().position(|name| name == group) {
-                Some(index) => index,
-                None => names.len(),
-            };
-            needs_create = group_index == names.len();
-            let gidx = u32::try_from(group_index)
-                .map_err(|_| ShimError::range("too many vertex groups"))?;
-            let extracted = extracted_mesh(mesh)?;
-            all_weights = extracted.weights;
-            if all_weights.len() < nverts {
-                all_weights.resize_with(nverts, Vec::new);
-            } else if all_weights.len() > nverts {
-                all_weights.truncate(nverts);
+            weights.iter().copied().enumerate().collect()
+        } else {
+            if weights.is_empty() || (weights.len() != 1 && weights.len() != indices.len()) {
+                return Err(ShimError::value("weights must match indices, or be one scalar weight"));
             }
-            let mut touched: HashSet<usize> = HashSet::new();
-            for (vertex, weight) in updates {
-                let entries = &mut all_weights[vertex];
-                let current = entries
-                    .iter()
-                    .find(|(nr, _)| *nr == gidx)
-                    .map_or(0.0, |(_, weight)| *weight);
-                let next = match mode {
-                    0 => weight,
-                    1 => current + weight,
-                    _ => current - weight,
+            let mut updates = Vec::with_capacity(indices.len());
+            for (j, &index) in indices.iter().enumerate() {
+                if index < 0 || index as usize >= nverts {
+                    return Err(ShimError::range(format!("vertex index {index} out of range 0..{nverts}")));
                 }
-                .clamp(0.0, 1.0);
-                set_weight(entries, gidx, next);
-                touched.insert(vertex);
+                updates.push((index as usize, if weights.len() == 1 { weights[0] } else { weights[j] }));
             }
-            assigned = touched
-                .iter()
-                .filter(|&&vertex| {
-                    all_weights[vertex]
-                        .iter()
-                        .any(|(nr, weight)| *nr == gidx && *weight > 0.0)
-                })
-                .count() as i32;
-            let (cleanup_local, layer_local) = dvert_cleanup_and_layer(mesh, nverts)?;
-            cleanup = cleanup_local;
-            layer = layer_local;
-        }
+            if !updates.is_sorted_by_key(|&(index, _)| index) {
+                updates.sort_by_key(|&(index, _)| index);
+            }
+            updates
+        };
+        let (names, placement, object_old) = group_names(mesh, object);
+        let group_index = names.iter().position(|name| name == group).unwrap_or(names.len());
+        let gidx = u32::try_from(group_index).map_err(|_| ShimError::range("too many vertex groups"))?;
+        let source = deform_payload(mesh)?;
+        let (cleanup, layer) = if source.is_none() {
+            dvert_cleanup_and_layer(mesh, nverts)?
+        } else {
+            (Vec::new(), None)
+        };
         self.writable(h)?;
-        let mesh_handle = self.handle(Key::id(mesh_old))?;
-        self.writable(mesh_handle)?;
+        self.writable(self.handle(Key::id(mesh_old))?)?;
         self.check_driven(h, &format!("vertex_groups.{group}.weights"))?;
         self.edit(|e| {
-            if needs_create {
+            if group_index == names.len() {
                 match placement {
-                    Placement::MeshNames => {
-                        add_group(e, mesh_old, "vertex_group_names", group)?;
-                    }
-                    Placement::MeshDefbase => {
-                        add_group(e, mesh_old, "defbase", group)?;
-                    }
+                    Placement::MeshNames => add_group(e, mesh_old, "vertex_group_names", group)?,
+                    Placement::MeshDefbase => add_group(e, mesh_old, "defbase", group)?,
                     Placement::ObjectDefbase => {
-                        let owner = object_old.ok_or_else(|| {
-                            ShimError::invalid("missing object for defbase group")
-                        })?;
+                        let owner = object_old.ok_or_else(|| ShimError::invalid("missing object for defbase group"))?;
                         add_group(e, owner, "defbase", group)?;
                     }
                 }
             }
-            rebuild_weights(e, mesh_old, &all_weights, &cleanup, layer)?;
-            Ok(())
-        })?;
-        Ok(assigned)
+            if let Some((existing, vertices)) = source {
+                return patch_weight_rows(e, mesh_old, existing, vertices, gidx, &updates, mode);
+            }
+            let rows: Vec<_> = updates.chunk_by(|a, b| a.0 == b.0).filter_map(|rows| {
+                let value = weight_after(0.0, rows, mode);
+                (value > 0.0).then_some((rows[0].0, (gidx, value)))
+            }).collect();
+            rebuild_weight_rows(e, mesh_old, nverts,
+                rows.iter().map(|(i, entry)| (*i, std::slice::from_ref(entry))), &cleanup, layer)?;
+            Ok(rows.len() as i32)
+        })
     }
 }
 fn set_weight(entries: &mut Vec<(u32, f32)>, group: u32, value: f32) {
@@ -4973,9 +5057,8 @@ mod tests {
             .next()
             .ok_or_else(|| ShimError::missing("CustomData layer"))?;
         assert_ne!(layer.ptr("data"), 0);
-        assert_ne!(layer.ptr("data"), data_old);
+        assert_eq!(layer.ptr("data"), data_old);
         assert_eq!(layer.ptr("sharing_info"), 0);
-        assert!(value.block(data_old).is_none());
         assert_eq!(
             engine.vertex_group_weights(object, "Bone", 8)?,
             vec![0.25; 8]
@@ -5076,6 +5159,28 @@ mod tests {
             .take(count)
             .map(|attr| attr.string("name").to_string())
             .collect())
+    }
+
+    #[test]
+    fn copied_mesh_rows_remain_independent_after_save() -> Result<()> {
+        let (mut engine, mesh) = triangle()?;
+        engine.mesh_attribute_set(mesh, "UV", MeshAttributeDomain::Corner, MeshAttributeType::Float2,
+            MeshAttributeValues::Floats(&[0.0, 0.5, 0.25, 0.75, 1.0, 0.5]))?;
+        let clone = engine.copy_id(mesh)?;
+        let clone_name = engine.value(clone)?.id_name().to_owned();
+        engine.mesh_set_float_row(clone, "uv_layers.UV", "uv", 1, &[0.125, 0.375])?;
+        engine.mesh_set_float_row(mesh, "uv_layers.UV", "uv", 2, &[0.625, 0.875])?;
+        let mut out = [0.0; 2];
+        engine.mesh_float_row(mesh, "uv_layers.UV", "uv", 1, &mut out)?;
+        assert_eq!(out, [0.25, 0.75]);
+        engine.mesh_float_row(clone, "uv_layers.UV", "uv", 2, &mut out)?;
+        assert_eq!(out, [1.0, 0.5]);
+        let bytes = engine.exact_save().to_vec();
+        let reopened = NativeEngine::from_bytes(&bytes)?;
+        let clone = reopened.find(Kind::Mesh, &clone_name)?;
+        assert_eq!(reopened.foreach_get_floats(clone, "uv_layers.UV", "uv", 2)?,
+            [0.0, 0.5, 0.125, 0.375, 1.0, 0.5]);
+        Ok(())
     }
 
     #[test]
