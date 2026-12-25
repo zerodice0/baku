@@ -427,10 +427,16 @@ struct PendingBindAction {
     need_adt: bool,
 }
 
-/// Object transform writes since the last evaluated revision. Other changes
-/// go through the general dependency evaluation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalEditKind {
+    Transform,
+    Material,
+}
+
+/// Edits in a single dependency domain since the last evaluated revision.
 #[derive(Clone)]
-struct TransformEdits {
+struct LocalEdits {
+    kind: LocalEditKind,
     base: u64,
     owners: im::HashSet<u64>,
 }
@@ -544,7 +550,7 @@ struct Document {
     eval_cache: Arc<crate::blend_bridge::EvalCache>,
     authored_rev: u64,
     plan_rev: u64,
-    transform_edits: Option<TransformEdits>,
+    local_edits: Option<LocalEdits>,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
     next_addr: u64,
@@ -796,7 +802,7 @@ impl Document {
             eval_cache,
             authored_rev,
             plan_rev,
-            transform_edits: None,
+            local_edits: None,
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
@@ -893,11 +899,21 @@ impl Document {
             (deleted_ids, changed_kinds, deleted_kinds)
         };
 
-        let can_patch = finished.object_transforms_only && !preserve_plan_rev;
         let base = (!self.dirty || self.lazy.flushed.get().is_some()).then_some(self.plan_rev);
-        let transform_owners = can_patch.then(|| {
-            finished.delta.changed_ids.iter().map(|(old, _)| *old).collect::<Vec<_>>()
-        });
+        let keys = || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys);
+        let kind = if preserve_plan_rev || (base.is_none() && self.local_edits.is_none()) {
+            None
+        } else if finished.object_transforms_only {
+            Some(LocalEditKind::Transform)
+        } else if keys().all(|key| {
+            // Creation/deletion of the Material ID may change binding lookup;
+            // only edits to an existing ID and its owned records qualify.
+            self.file.blend().id_block_meta(key.owner).is_some_and(|b| b.code == *b"MA\0\0")
+        }) && finished.added.iter().chain(&finished.deleted).all(|key| key.is_data()) {
+            Some(LocalEditKind::Material)
+        } else {
+            None
+        };
 
         // Release any lazily cached flushed copy so `Arc::get_mut` / `Arc::make_mut`
         // can mutate `self.file` and `self.lifetimes` in place when no checkpoint
@@ -920,15 +936,16 @@ impl Document {
         self.cache
             .apply_edit_classified(&finished.ops, &changed_kinds, &deleted_kinds);
 
-        if let Some(owners) = transform_owners {
+        if let Some(kind) = kind {
             if let Some(base) = base {
-                self.transform_edits = Some(TransformEdits { base, owners: im::HashSet::new() });
+                self.local_edits = Some(LocalEdits { kind, base, owners: im::HashSet::new() });
             }
-            if let Some(edits) = &mut self.transform_edits {
-                edits.owners.extend(owners);
+            self.local_edits = self.local_edits.take().filter(|edits| edits.kind == kind);
+            if let Some(edits) = &mut self.local_edits {
+                edits.owners.extend(keys().map(|key| key.owner));
             }
         } else {
-            self.transform_edits = None;
+            self.local_edits = None;
         }
 
         if !finished.added.is_empty() || !finished.deleted.is_empty() {
@@ -1023,7 +1040,7 @@ impl Document {
             eval_cache: Arc::clone(&previous.eval_cache),
             authored_rev: next_authored_rev(),
             plan_rev: next_authored_rev(),
-            transform_edits: None,
+            local_edits: None,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
             next_addr,
@@ -1077,12 +1094,13 @@ impl Document {
         doc.lazy = Arc::new(LazyDoc::default());
         doc.dirty = false;
         doc.evaluated = None;
-        doc.transform_edits = None;
+        doc.local_edits = None;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
         if self.stacks.is_empty()
-            && let Some(edits) = &self.transform_edits
-            && let Some((sidecar, graph)) = eval::lower_transform_edits(
+            && let Some(edits) = &self.local_edits
+            && (edits.kind == LocalEditKind::Transform || !refresh)
+            && let Some((sidecar, graph)) = eval::lower_local_edits(
                 &self.file, &self.path, &self.eval_cache, self.plan_rev, edits,
             )?
         {
@@ -1489,7 +1507,7 @@ impl NativeEngine {
     }
 
     fn invalidate_staged_evaluation(&mut self) {
-        self.doc.transform_edits = None;
+        self.doc.local_edits = None;
         self.doc.doc_generation = generation();
         self.doc.dirty = true;
         self.doc.lazy = Arc::new(LazyDoc::default());
@@ -1992,7 +2010,7 @@ impl NativeEngine {
     pub fn set_denoise_use_gpu_override(&mut self, value: Option<bool>) -> Option<bool> {
         let prev = self.doc.denoise_use_gpu_override;
         if prev != value {
-            self.doc.transform_edits = None;
+            self.doc.local_edits = None;
             self.doc.denoise_use_gpu_override = value;
             self.doc.dirty = true;
             self.doc.lazy = Arc::new(LazyDoc::default());
@@ -2258,7 +2276,7 @@ impl NativeEngine {
         self.doc.evaluated = None;
         self.doc.graph = Arc::clone(&empty);
         self.doc.lazy = Arc::new(LazyDoc::default());
-        self.doc.transform_edits = None;
+        self.doc.local_edits = None;
         self.doc.dirty = true;
         self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
             self.doc.file.blend().clone_shared(), self.doc.file.namespace(),
