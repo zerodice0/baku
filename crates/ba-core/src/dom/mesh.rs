@@ -866,6 +866,17 @@ impl From<Vec<u8>> for ColumnBytes {
 }
 
 impl ColumnBytes {
+    fn uniform_flag(&self, count: usize) -> bool {
+        let uniform = |chunks: &mut dyn Iterator<Item = &[u8]>| {
+            let mut values = chunks.flatten().take(count);
+            values.next().is_none_or(|flag| *flag <= 1 && values.all(|other| other == flag))
+        };
+        match self {
+            Self::Owned(bytes) => uniform(&mut std::iter::once(bytes.as_slice())),
+            Self::Shared(bytes) => uniform(&mut bytes.chunks()),
+        }
+    }
+
     fn write(self, edit: &mut Edit<'_>, owner: u64) -> Result<u64> {
         match self {
             Self::Owned(bytes) if bytes.is_empty() => Ok(0),
@@ -1120,6 +1131,7 @@ struct GeometryColumns {
     poly_data: Option<ColumnBytes>,
     uv_name: String,
     sharp_edge: bool,
+    bounded_positions: bool,
 }
 
 fn active_uv_valid(me: Value<'_>, inspect: &Inspect) -> bool {
@@ -1161,6 +1173,8 @@ fn is_proven_render_column(attr: &OutAttr) -> bool {
         | (".select_vert", DOMAIN_POINT, DT_BOOL)
         | (".select_edge", DOMAIN_EDGE, DT_BOOL)
         | (".select_poly", DOMAIN_FACE, DT_BOOL))
+        || (attr.name == "sharp_face" && attr.data_type == DT_BOOL && attr.domain == DOMAIN_FACE
+            && attr.existing.is_none() && attr.bytes.uniform_flag(attr.count))
 }
 
 fn mesh_key(owner: u64) -> Key {
@@ -2140,6 +2154,7 @@ impl NativeEngine {
         self.finish_geometry_plan(me, schema, inspect, GeometryColumns {
             attrs, extra_start, counts: built.counts(), poly_data, uv_name,
             sharp_edge: !built.sharp_edge.is_empty(),
+            bounded_positions: built.bounded_positions,
         }, drop_incompatible)
     }
 
@@ -2151,7 +2166,7 @@ impl NativeEngine {
         columns: GeometryColumns,
         drop_incompatible: bool,
     ) -> Result<RewritePlan> {
-        let GeometryColumns { mut attrs, extra_start, counts: lengths, poly_data, uv_name, sharp_edge } = columns;
+        let GeometryColumns { mut attrs, extra_start, counts: lengths, poly_data, uv_name, sharp_edge, bounded_positions } = columns;
         let doc = self.document();
         let keep_active = active_uv_valid(me, &inspect);
         let default_name_ok = inspect.uv.default != 0
@@ -2235,6 +2250,20 @@ impl NativeEngine {
         }
 
         attrs.extend(preserved);
+        let typed = bounded_positions && lengths[3] - 2 * lengths[2] <= i32::MAX as usize / 3
+            && attrs.iter().enumerate().all(|(i, attr)| {
+                if attr.existing.is_some() {
+                    false
+                } else if i < extra_start {
+                    is_proven_render_column(attr) || (attr.name == uv_name && attr.domain == DOMAIN_CORNER
+                        && attr.data_type == DT_FLOAT2)
+                } else {
+                    matches!((attr.name.as_str(), attr.domain, attr.data_type),
+                        (".select_vert", DOMAIN_POINT, DT_BOOL)
+                        | (".select_edge", DOMAIN_EDGE, DT_BOOL)
+                        | (".select_poly", DOMAIN_FACE, DT_BOOL))
+                }
+            });
         keep.extend([
             me.ptr("mat"),
             me.ptr("active_color_attribute"),
@@ -2358,12 +2387,6 @@ impl NativeEngine {
                 .field(mesh_sdna, "clone_uv_map_attribute")
                 .is_some(),
         ];
-        let typed = built.bounded_positions
-            && built.corner_verts.len() - 2 * built.face_count <= i32::MAX as usize / 3
-            && attrs.iter().all(|a| {
-                is_proven_render_column(a) ||
-                    (a.existing.is_none() && a.domain == DOMAIN_CORNER && a.data_type == DT_FLOAT2)
-            });
         Ok(RewritePlan {
             owner: me.old(),
             schema,
@@ -3208,6 +3231,7 @@ impl NativeEngine {
                 poly_data: Some(offsets),
                 uv_name,
                 sharp_edge: false,
+                bounded_positions: true,
             }, false))
         })().transpose()?;
         if let Some(plan) = plan {
@@ -3470,6 +3494,15 @@ impl NativeEngine {
     /// Meshes with additional layers stay on the BMesh path.
     pub fn mesh_delete_selected_face_flat(&mut self, h: Handle) -> Result<bool> {
         let target = self.mesh_target_write(h)?;
+        if let Some((plan, active_face)) = self.mesh_delete_selected_face_plan(target)? {
+            return self.transaction(|e| {
+                e.apply_plan(plan)?;
+                if active_face.is_some() {
+                    e.mesh_write_history(target, &crate::bmesh::EditSelection { active_face, ..Default::default() })?;
+                }
+                Ok(true)
+            });
+        }
         let doc = self.document();
         let me = self.value(target)?;
         if me.ptr("key") != 0 || me.ptr("dvert") != 0
@@ -3640,7 +3673,7 @@ impl NativeEngine {
         self.set_i32(copy, "mode", 0)?;
         self.set_ptr(copy, "data", Some(mesh))?;
         self.mesh_write_edit_geometry(copy, part, state, false)?;
-        self.finish_topology_rewrite(basis, mesh);
+        self.finish_topology_rewrite(basis, mesh, super::MeshTopologyProof::Inspect);
         Ok(())
     }
 

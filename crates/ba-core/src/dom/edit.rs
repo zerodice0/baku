@@ -920,7 +920,18 @@ impl<'a> Edit<'a> {
             });
         let topology_neutral = self.topology_neutral || (only_ids && !delta.changed_ids.is_empty()
             && delta.changed_ids.iter().all(|(old, bytes)| self.file.get(*old).is_some_and(|v| {
-                v.ty() == "Object" && v.int("type") == 1 && single_field(v, bytes, "mode")
+                if v.ty() != "Object" || v.int("type") != 1 || !matches!(v.int("mode"), 0 | 1)
+                    || !single_field(v, bytes, "mode")
+                {
+                    return false;
+                }
+                let field = v.field("mode").unwrap();
+                let start = field.offset() - v.offset();
+                let Ok(word) = bytes[start..start + field.bytes().len()].try_into() else { return false };
+                matches!(match v.header().endian {
+                    Endian::Little => i32::from_le_bytes(word),
+                    Endian::Big => i32::from_be_bytes(word),
+                }, 0 | 1)
             })));
         Ok(EditFinish {
             delta,

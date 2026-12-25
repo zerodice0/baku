@@ -310,8 +310,10 @@ impl NativeEngine {
         let frame = blend_bridge::PolygonFrame::new(file, dir, doc.file.namespace(), actions, programs);
         let mut warnings = Vec::new();
         owners.iter().all(|&owner| {
-            frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
-                .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh))
+            let Some(raw) = authored.get(owner) else { return false };
+            frame.has_finite_transform(owner)
+                && (raw.int("type") == 0 || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
+                    .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
                 && warnings.is_empty()
         })
     }

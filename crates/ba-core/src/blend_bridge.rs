@@ -1702,15 +1702,24 @@ pub(crate) fn topology_dependencies(
     let schema = |block: ba_blend::codec::PointerBlock| {
         blend.dna().structure(block.meta.sdna).map(|s| s.name.as_str())
     };
+    let driver_target = |ty| matches!(ty, "DriverVar" | "DriverTarget" | "FCurve");
     let mut users = blend.object_data_users(old);
-    if !blend.pointer_blocks(old).all(|block| {
-        block.owner == old || users.contains(&block.owner) && block.meta.code == *b"OB\0\0"
-            || block.owner == mesh.ptr("key") && schema(block) == Some("Key")
-    }) {
-        return false;
-    }
     let direct = users.len();
+    for block in blend.pointer_blocks(old) {
+        if block.owner == old || (block.meta.code == *b"OB\0\0" && users[..direct].contains(&block.owner))
+            || (block.owner == mesh.ptr("key") && schema(block) == Some("Key"))
+        {
+            continue;
+        }
+        if schema(block).is_some_and(driver_target) {
+            users.push(block.owner);
+        } else {
+            return false;
+        }
+    }
     let mut seen = HashSet::new();
+    let mut collections = Vec::new();
+    let mut seen_collections = HashSet::new();
     let mut at = 0;
     while at < users.len() {
         let object = users[at];
@@ -1719,36 +1728,65 @@ pub(crate) fn topology_dependencies(
         if !seen.insert(object) {
             continue;
         }
-        let Some(raw) = blend.get(object).filter(|v| v.ty() == "Object" && v.int("type") == 1) else {
+        let Some(raw) = blend.get(object).filter(|v| v.ty() == "Object" && matches!(v.int("type"), 0 | 1)) else {
             return false;
         };
-        if raw.ptr("adt") != 0 || raw.ptr("particlesystem.first") != 0 {
+        let Some(decoded) = blend.object(object) else { return false };
+        if raw.ptr("particlesystem.first") != 0
+            || decoded.modifiers.iter().any(|m| matches!(m.kind.as_str(), "NODES" | "PARTICLE_SYSTEM"))
+        {
             return false;
         }
-        let active = blend.object(object).is_some_and(|object| object.modifiers.iter().any(|modifier| {
-            eval::modifier_visible(blend, modifier)
-        }));
-        if !is_direct || !typed || active || mesh.ptr("key") != 0 {
+        let active = decoded.modifiers.iter().any(|modifier| eval::modifier_visible(blend, modifier));
+        if !is_direct || !typed || active || mesh.ptr("key") != 0 || mesh.ptr("adt") != 0 || raw.ptr("adt") != 0 {
             cages.push(object);
         }
         for block in blend.pointer_blocks(object) {
-            if block.owner == object || matches!(schema(block), Some("Base" | "CollectionObject")) {
+            if block.owner == object {
                 continue;
             }
-            if let Some(ty) = schema(block) {
-                if ty == "Object" && blend.get(block.owner).is_some_and(|child| {
-                    child.ptr("parent") == object && child.int("partype") & 15 == 0
-                }) {
+            match schema(block) {
+                Some("Base") => {}
+                Some("CollectionObject") => {
+                    if let Some(owner) = blend.get(block.owner) {
+                        match owner.ty() {
+                            "Collection" => collections.push(owner.old()),
+                            "Scene" => collections.extend(Some(owner.ptr("master_collection")).filter(|&old| old != 0)),
+                            _ => return false,
+                        }
+                    }
+                }
+                Some("Object") if blend.get(block.owner).is_some_and(|child| child.ptr("parent") == object) => {
+                    if blend.get(block.owner).is_some_and(|child| matches!(child.int("partype") & 15, 5 | 6)) {
+                        users.push(block.owner);
+                    }
+                }
+                Some(ty) if (ty.ends_with("ModifierData") && ty != "NodesModifierData")
+                    || ty.contains("Constraint") || driver_target(ty) =>
+                {
+                    users.push(block.owner);
+                }
+                _ => return false,
+            }
+        }
+        while let Some(collection) = collections.pop() {
+            if !seen_collections.insert(collection) {
+                continue;
+            }
+            for block in blend.pointer_blocks(collection) {
+                if block.owner == collection {
                     continue;
                 }
-                if ty.ends_with("ModifierData") && ty != "NodesModifierData" {
-                    users.push(block.owner);
-                    continue;
+                match schema(block) {
+                    Some("CollectionChild") if blend.get(block.owner).is_some_and(|owner| owner.ty() == "Collection") => {
+                        collections.push(block.owner);
+                    }
+                    Some("CollectionChild") if blend.get(block.owner).is_some_and(|owner| owner.ty() == "Scene") => {}
+                    Some("LayerCollection" | "Scene") => {}
+                    Some(ty) if ty.ends_with("ModifierData") && ty != "NodesModifierData" => users.push(block.owner),
+                    _ => return false,
                 }
             }
-            // Constraints, geometry-node references, vertex parenting, and
-            // drivers may change values beyond the polygon cage.
-            return false;
         }
     }
     true
@@ -5360,6 +5398,13 @@ impl PolygonFrame {
             file, directory: directory.into(), namespace, inputs, by_old, warnings,
             last_read: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }
+    }
+
+    pub(crate) fn has_finite_transform(&self, object: u64) -> bool {
+        self.inputs.worlds.get(&object).is_some_and(|world| {
+            let det = world.determinant();
+            world.is_finite() && det.is_finite() && det != 0.0
+        })
     }
 
     pub(crate) fn mesh(

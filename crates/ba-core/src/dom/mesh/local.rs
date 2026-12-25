@@ -3,6 +3,7 @@
 use super::*;
 use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
 
+mod delete;
 mod separate;
 
 const COUNT_FIELDS: [[&str; 4]; 2] = [

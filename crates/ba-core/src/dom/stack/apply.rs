@@ -785,6 +785,9 @@ mod tests {
 
         engine.apply_modifier(cube, modifier, false, true)?;
         engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
         assert_eq!(engine.eval_cache_stats(), (hits + 1, misses));
         let (_, full) = crate::dom::eval::lower_blend_rev(
             engine.document().clone_shared(),
@@ -814,6 +817,9 @@ mod tests {
 
         engine.apply_modifier(cube, modifier, false, true)?;
         engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
         assert_eq!(engine.eval_cache_stats(), (hits, misses + 1));
         let (_, full) = crate::dom::eval::lower_blend_rev(
             engine.document().clone_shared(),

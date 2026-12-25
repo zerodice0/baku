@@ -510,6 +510,13 @@ struct MeshTopologyEdits {
     base: u64,
     plain_base: bool,
     meshes: im::HashMap<u64, MeshTopologyProof>,
+    new_objects: im::HashSet<u64>,
+}
+
+impl MeshTopologyEdits {
+    fn new(base: u64, plain_base: bool) -> Self {
+        Self { base, plain_base, meshes: im::HashMap::new(), new_objects: im::HashSet::new() }
+    }
 }
 
 const LIFETIME_PAGE_SIZE: usize = 32;
@@ -1075,23 +1082,6 @@ impl Document {
         let preserve_plan_rev = preserve_plan_rev || metadata_only;
         let base = (!self.dirty || self.lazy.flushed.get().is_some()
             || (self.plain_mesh_validated && self.mesh_rows.is_none())).then_some(self.plan_rev);
-        if !metadata_only && (finished.mesh_topology.is_some() || finished.topology_neutral) {
-            if let Some(base) = base {
-                self.mesh_topology = Some(MeshTopologyEdits {
-                    base,
-                    plain_base: self.plain_mesh_validated,
-                    meshes: im::HashMap::new(),
-                });
-            }
-            if let (Some(edits), Some((mesh, proof))) = (&mut self.mesh_topology, finished.mesh_topology) {
-                let old = edits.meshes.entry(mesh).or_insert(proof);
-                if proof != MeshTopologyProof::Local {
-                    *old = proof;
-                }
-            }
-        } else if !metadata_only {
-            self.mesh_topology = None;
-        }
         let keys = || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys);
         let kind = if preserve_plan_rev || (base.is_none() && self.local_edits.is_none()) {
             None
@@ -1154,6 +1144,28 @@ impl Document {
 
         self.cache
             .apply_edit_classified(&finished.ops, &changed_kinds, &deleted_kinds);
+
+        if !metadata_only && (finished.mesh_topology.is_some() || finished.topology_neutral) {
+            if let Some(base) = base {
+                self.mesh_topology = Some(MeshTopologyEdits::new(base, self.plain_mesh_validated));
+            }
+            if let Some(edits) = &mut self.mesh_topology {
+                if let Some((mesh, proof)) = finished.mesh_topology {
+                    let old = edits.meshes.entry(mesh).or_insert(proof);
+                    if proof != MeshTopologyProof::Local {
+                        *old = proof;
+                    }
+                }
+                if finished.topology_neutral {
+                    edits.new_objects.extend(finished.ops.iter().filter_map(|op| match op {
+                        edit::CacheOp::ObjectCreated { old } => Some(*old),
+                        _ => None,
+                    }));
+                }
+            }
+        } else if !metadata_only {
+            self.mesh_topology = None;
+        }
 
         if let Some(kind) = kind {
             if let Some(base) = base {
@@ -2051,21 +2063,14 @@ impl NativeEngine {
         if !self.doc.dirty || self.doc.lazy.flushed.get().is_some()
             || (self.doc.plain_mesh_validated && self.doc.mesh_rows.is_none())
         {
-            Some(MeshTopologyEdits {
-                base: self.doc.plan_rev,
-                plain_base: self.doc.plain_mesh_validated,
-                meshes: im::HashMap::new(),
-            })
+            Some(MeshTopologyEdits::new(self.doc.plan_rev, self.doc.plain_mesh_validated))
         } else {
             self.doc.mesh_topology.clone()
         }
     }
 
-    fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle) {
+    fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle, proof: MeshTopologyProof) {
         if let Some(mut basis) = basis {
-            let proof = self.doc.mesh_topology.as_ref()
-                .and_then(|edits| edits.meshes.get(&mesh.old()).copied())
-                .unwrap_or(MeshTopologyProof::Inspect);
             basis.meshes.insert(mesh.old(), proof);
             self.doc.mesh_topology = Some(basis);
         }

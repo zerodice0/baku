@@ -274,8 +274,9 @@ impl NativeEngine {
         let Some(input) = FaceInput::load(&source) else { return Ok(false); };
         let Some(split) = Split::read(&source, input, face) else { return Ok(false); };
         let Split { selected, retained, counts, offsets, state } = split;
-        let plan = source.plan(retained, counts, offsets)?;
+        let plan = source.plan(retained, counts, offsets, true)?;
         self.transaction(move |e| {
+            let basis = e.topology_rewrite_basis();
             let copy = e.object_copy_linked(object)?;
             let data = e.copy_id(target)?;
             e.set_i32(copy, "mode", 0)?;
@@ -284,8 +285,10 @@ impl NativeEngine {
             let extra = [".select_vert", ".select_edge", ".select_poly"].into_iter().zip(flags).enumerate()
                 .map(|(domain, (name, count))| selected_column(name, domain as i8, count, 0..count)).collect();
             let copy_plan = e.build_replace_plan(data, &selected, false, extra, false, GeometrySharing::None, EdgeOrder::FaceLoops)?;
+            let proof = copy_plan.topology_proof.unwrap();
             e.apply_plan(copy_plan)?;
             e.mesh_write_history(data, &EditSelection::default())?;
+            e.finish_topology_rewrite(basis, data, proof);
             e.apply_plan(plan)?;
             e.mesh_write_history(target, &state)?;
             Ok(true)
