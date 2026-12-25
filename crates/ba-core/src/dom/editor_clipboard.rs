@@ -5,6 +5,7 @@ use std::collections::HashMap;
 #[derive(Clone, Default)]
 pub(super) struct EditorClipboard {
     pub(super) keys: Option<std::sync::Arc<super::animation::author::KeyframeClipboard>>,
+    pub(super) world: Option<std::sync::Arc<super::animation::bake::WorldClipboard>>,
     pub(super) nodes: Option<std::sync::Arc<super::node_edit::NodeClipboard>>,
     pub(super) objects: Option<std::sync::Arc<IdClipboard>>,
 }

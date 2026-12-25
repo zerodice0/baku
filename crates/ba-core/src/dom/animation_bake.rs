@@ -4,6 +4,10 @@ use ba_anim::rig::Rig;
 use glam::Mat4;
 use std::collections::BTreeMap;
 
+#[path = "animation_world_clipboard.rs"]
+mod world_clipboard;
+pub(in crate::dom) use world_clipboard::WorldClipboard;
+
 fn from_json(value: serde_json::Value) -> Result<Mat4> {
     let m: [f32; 16] = serde_json::from_value(value)?;
     Ok(Mat4::from_cols_array(&m))

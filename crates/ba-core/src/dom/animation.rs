@@ -13,7 +13,7 @@ use std::collections::HashSet;
 #[path = "animation_author.rs"]
 pub(super) mod author;
 #[path = "animation_bake.rs"]
-mod bake;
+pub(super) mod bake;
 mod bvh;
 mod apimesh;
 mod pose_action;
