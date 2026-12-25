@@ -1,6 +1,7 @@
 //! Data operations for the node editor, also available in a saved editor context.
 
 use super::data_blocks::{operator_bool, operator_string};
+use super::animation_editor::{pixel, view_axis};
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
 use serde_json::json;
 use std::collections::HashSet;
@@ -25,11 +26,21 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.add_foreach_geometry_element_zone", keys: ZONE_KEYS, poll: geometry_tree, run: zone::<2> },
     Op { id: "node.add_closure_zone", keys: ZONE_KEYS, poll: bundle_tree, run: zone::<3> },
     Op { id: "node.select_all", keys: &["action"], poll: has_tree, run: select_all },
+    Op { id: "node.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "tweak"], poll: node_region, run: select_region::<false> },
+    Op { id: "node.select_circle", keys: &["x", "y", "radius", "mode", "wait_for_input"], poll: node_region, run: select_region::<true> },
     Op { id: "node.hide_toggle", keys: &[], poll: has_tree, run: toggle_display::<0> },
     Op { id: "node.hide_socket_toggle", keys: &[], poll: has_tree, run: toggle_display::<1> },
     Op { id: "node.collapse_hide_unused_toggle", keys: &[], poll: has_tree, run: toggle_display::<2> },
     Op { id: "node.mute_toggle", keys: &[], poll: editable, run: mute_toggle },
     Op { id: "node.duplicate", keys: &["keep_inputs", "linked"], poll: editable, run: duplicate },
+    Op { id: "node.add_color", keys: &["color", "gamma", "has_alpha"], poll: editable, run: background_node_placement::<0> },
+    Op { id: "node.join", keys: &[], poll: editable, run: background_node_placement::<1> },
+    Op { id: "node.duplicate_move", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
+    Op { id: "node.duplicate_move_keep_inputs", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
+    Op { id: "node.duplicate_move_linked", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
+    Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: background_node_placement::<3> },
+    Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<3> },
+    Op { id: "node.test_inlining_shader_nodes", keys: &[], poll: editable, run: inline_shader_nodes },
     Op { id: "node.group_make", keys: &[], poll: editable, run: group_make },
     Op { id: "node.delete", keys: &[], poll: editable, run: cut_nodes::<0> },
     Op { id: "node.delete_reconnect", keys: &[], poll: editable, run: cut_nodes::<1> },
@@ -76,6 +87,44 @@ fn has_tree(e: &NativeEngine, t: &Targets, _: &str) -> bool { tree(e, t).is_ok()
 
 fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     tree(e, t).and_then(|h| e.value(h)).is_ok_and(|v| v.ptr("id.lib") == 0)
+}
+
+fn node_region(e: &NativeEngine, t: &Targets, op: &str) -> bool {
+    has_tree(e, t, op) && t.region.and_then(|r| e.value(r).ok()).is_some_and(|r| r.int("regiontype") == 0)
+}
+
+fn select_region<const CIRCLE: bool>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let mode = choice(kw, "mode", "SET", &["SET", "ADD", "SUB"])?;
+    operator_bool(kw, "wait_for_input", true)?;
+    let region = e.value(t.region.ok_or_else(|| ShimError::missing("the node editor has no window region"))?)?;
+    let x_axis = view_axis(region, true)?;
+    let y_axis = view_axis(region, false)?;
+    // Background Blender loads node draw bounds as empty rectangles at the
+    // origin; their displayed bounds are computed only when drawing an editor.
+    let hit = if CIRCLE {
+        let x = x_axis.view(pixel(kw, "x", 0)? as f32);
+        let y = y_axis.view(pixel(kw, "y", 0)? as f32);
+        let width = region.int("winrct.xmax") as f32 - region.int("winrct.xmin") as f32;
+        if width <= 0. { return Err(ShimError::unsupported("saved node window has no width for circle selection")); }
+        let radius = pixel(kw, "radius", 25)?.max(1) as f32 * x_axis.span / width;
+        x * x + y * y <= radius * radius
+    } else {
+        operator_bool(kw, "tweak", false)?;
+        let [left, right] = ["xmin", "xmax"].map(|name| pixel(kw, name, 0).map(|x| x_axis.view(x as f32)));
+        let [bottom, top] = ["ymin", "ymax"].map(|name| pixel(kw, name, 0).map(|y| y_axis.view(y as f32)));
+        (left?..=right?).contains(&0.) && (bottom?..=top?).contains(&0.)
+    };
+    if !hit && mode != "SET" { return Ok(FINISHED); }
+    let nodes = e.nodes(tree(e, t)?)?;
+    let select = hit && mode != "SUB";
+    e.transaction(|e| {
+        for node in nodes {
+            if (e.value(node)?.int("flag") & SELECTED != 0) != select { e.set_bool(node, "select", select)?; }
+        }
+        Ok(FINISHED)
+    })
 }
 
 fn geometry_tree(e: &NativeEngine, t: &Targets, op: &str) -> bool {
@@ -336,6 +385,63 @@ fn duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut
     let linked = operator_bool(kw, "linked", true)?;
     let tree = tree(e, t)?;
     if e.editor_duplicate_nodes(tree, keep, linked)? { Ok(FINISHED) } else { Ok(CANCELLED) }
+}
+
+fn background_node_placement<const KIND: u8>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    if KIND != 0 && nodes_selected(e, tree(e, t)?)?.is_empty() {
+        return Ok(if KIND == 2 { CANCELLED } else { FINISHED });
+    }
+    Err(ShimError::unsupported(format!(
+        "args={}: background Blender node placement requires a nonzero UI scale to keep node locations finite",
+        Value::Object(kw.clone()),
+    )))
+}
+
+fn inline_shader_nodes(
+    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let host = tree(e, t)?;
+    let tree_value = e.value(host)?;
+    let kind = tree_value.string("idname").to_owned();
+    let group_node = match kind.as_str() {
+        "GeometryNodeTree" => "GeometryNodeGroup",
+        "ShaderNodeTree" => "ShaderNodeGroup",
+        "CompositorNodeTree" => "CompositorNodeGroup",
+        "TextureNodeTree" => "TextureNodeGroup",
+        _ => return Err(ShimError::unsupported(format!("shader inlining for tree type {kind:?}"))),
+    };
+    let name = format!("NT{} Inlined", tree_value.id_name());
+    let mut stack = vec![host];
+    let mut visited = HashSet::new();
+    while let Some(tree) = stack.pop() {
+        if !visited.insert(tree) { continue; }
+        for node in e.nodes(tree)? {
+            let value = e.value(node)?;
+            let id = value.string("idname");
+            if matches!(id, "ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" |
+                "ShaderNodeOutputAOV" | "ShaderNodeOutputLineStyle" | "GeometryNodeWarning")
+            {
+                return Err(ShimError::unsupported(format!("evaluating {id} while inlining a shader node tree")));
+            }
+            if matches!(id, "GeometryNodeGroup" | "ShaderNodeGroup" | "CompositorNodeGroup" | "TextureNodeGroup")
+                && let Some(nested) = e.ptr(node, "id")?
+            {
+                stack.push(nested);
+            }
+        }
+    }
+    e.transaction(|e| {
+        // With no shader output sockets or side-effect nodes, there is no
+        // work scheduled in the inliner and the generated tree remains empty.
+        let out = e.create_node_group(&name, &kind)?;
+        deselect(e, host)?;
+        let node = make_node(e, host, group_node, [0., 0.])?;
+        e.set_ptr(node, "node_tree", Some(out))?;
+        e.node_tree_active_set(host, Some(node))?;
+        Ok(FINISHED)
+    })
 }
 
 fn group_make(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {

@@ -3242,6 +3242,38 @@ mod tests {
     }
 
     #[test]
+    fn parity_nla_editors_preserve_clip_bounds_and_action_users() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let ob = engine.create_object("Split", None)?;
+        engine.keyframes_insert(ob, "location", &[(2., vec![3., 0., 0.]), (8., vec![12., 0., 0.])])?;
+        let adt = engine.ptr(ob, "animation_data")?.unwrap();
+        let action = engine.action_binding_get(adt, false)?.unwrap();
+        engine.action_binding_set(adt, None, false)?;
+        let track = engine.nla_track_new(adt, None)?;
+        let original = engine.nla_strip_new(track, "Clip", 12, action)?;
+        engine.nla_strip_split(adt, track, original, 15.)?;
+        let clips = engine.collection_items(track, "strips")?;
+        let bounds = |e: &NativeEngine, strip| {
+            let s = e.value(strip).unwrap();
+            [s.float("start"), s.float("end"), s.float("actstart"), s.float("actend")]
+        };
+        assert_eq!(bounds(&engine, clips[0]), [12., 15., 2., 5.]);
+        assert_eq!(bounds(&engine, clips[1]), [15., 18., 5., 8.]);
+        engine.nla_strip_group_selected(adt, track)?;
+        let meta = engine.collection_items(track, "strips")?[0];
+        assert_eq!(engine.collection_items(meta, "strips")?, clips);
+        assert_eq!(engine.get_json(action, "users")?, json!(2));
+        engine.nla_strip_split(adt, track, meta, 15.)?;
+        assert_eq!(engine.collection_items(track, "strips")?, clips);
+        engine.nla_strip_make_single_user(clips[1], false)?;
+        let copy = engine.action_binding_get(clips[1], false)?.unwrap();
+        assert_ne!(copy, action);
+        assert_eq!(engine.get_json(action, "users")?, json!(1));
+        assert_eq!(engine.get_json(copy, "users")?, json!(1));
+        Ok(())
+    }
+
+    #[test]
     fn layered_keyframes_insert_update_and_evaluate_bsg1() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let object = engine.create_object("Cube", None)?;

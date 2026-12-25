@@ -1,6 +1,15 @@
 use super::*;
 use serde_json::{Value as Json, json};
 
+#[path = "animation_editor_keys.rs"]
+mod editor_keys;
+pub use editor_keys::KeySegmentEdit;
+#[path = "animation_editor_filters.rs"]
+mod editor_filters;
+pub use editor_filters::KeyFilter;
+#[path = "animation_editor_nla.rs"]
+mod editor_nla;
+
 pub(crate) const MODIFIER_TYPES: &[(&str, i64, &str, &str)] = &[
     ("GENERATOR", 1, "FMod_Generator", "Generator"),
     (
@@ -1035,6 +1044,70 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    pub fn action_editor_ungroup_curve(&mut self, curve: Handle) -> Result<()> {
+        let record = self.value(curve)?;
+        let Some(group) = record.follow("grp") else { return Ok(()); };
+        let bag_field = if group.field("channelbag").is_some() { "channelbag" } else { "channel_bag" };
+        let bag = group.follow(bag_field).ok_or_else(|| ShimError::unsupported("ungrouping legacy action F-Curves"))?;
+        let bag_key = Key::data(curve.owner(), bag.old());
+        let group_key = Key::data(curve.owner(), group.old());
+        let mut curves = value_addr_array(bag.file(), bag, "fcurve_array", "fcurve_array_num");
+        let position = curves.iter().position(|&old| old == curve.old()).ok_or_else(|| ShimError::missing("channel group F-Curve"))?;
+        let len = group.int("fcurve_range_length") - 1;
+        curves[position..].rotate_left(1);
+        self.writable(curve)?;
+        self.edit(|e| {
+            let groups = value_addr_array(e.file, e.value(bag_key)?, "group_array", "group_array_num");
+            e.ptr(curve.key, "grp", 0)?;
+            e.int(group_key, "fcurve_range_length", len)?;
+            let mut start = 0;
+            for &old in &groups {
+                let key = Key::data(curve.owner(), old);
+                e.int(key, "fcurve_range_start", start)?;
+                start += read_edit_int(e, key, "fcurve_range_length")?;
+            }
+            if len == 0 {
+                let mut groups = groups;
+                groups.retain(|&old| old != group_key.old);
+                write_ptr_array(e, curve.owner(), bag_key, "group_array", "group_array_num", &groups)?;
+                e.delete(group_key)?;
+            }
+            write_ptr_array(e, curve.owner(), bag_key, "fcurve_array", "fcurve_array_num", &curves)
+        })
+    }
+
+    pub fn action_editor_remove_empty_group(&mut self, group: Handle) -> Result<()> {
+        let value = self.value(group)?;
+        if value.int("fcurve_range_length") != 0 { return Ok(()); }
+        let bag_field = if value.field("channelbag").is_some() { "channelbag" } else { "channel_bag" };
+        let Some(bag) = value.follow(bag_field) else { return Ok(()); };
+        let mut groups = value_addr_array(bag.file(), bag, "group_array", "group_array_num");
+        groups.retain(|&old| old != group.old());
+        let bag_key = Key::data(group.owner(), bag.old());
+        self.writable(group)?;
+        self.edit(|e| {
+            write_ptr_array(e, group.owner(), bag_key, "group_array", "group_array_num", &groups)?;
+            e.delete(group.key)
+        })
+    }
+
+    pub fn animation_channel_select(&mut self, channel: Handle, selected: bool) -> Result<()> {
+        let value = self.value(channel)?;
+        let (flag, clear_active) = match value.ty() {
+            "bActionGroup" => (1, 2),
+            "NlaTrack" => (2, 1),
+            "AnimData" => (1 << 14, 1 << 15),
+            "ActionSlot" => return self.set_bool(channel, "select", selected),
+            "FCurve" => return self.graph_editor_set_curve_selected(channel, selected, selected && value.int("flag") & 4 != 0),
+            _ => return Err(ShimError::invalid("expected an animation channel")),
+        };
+        let flags = value.int("flag");
+        let new = flags & !(flag | clear_active) | if selected { flag } else { 0 };
+        if new == flags { return Ok(()); }
+        self.writable(channel)?;
+        self.edit(|e| e.int(channel.key, "flag", new))
+    }
+
     pub fn action_channelbag_fcurve_remove(&mut self, bag: Handle, fc: Handle) -> Result<()> {
         let v = self.value(bag)?;
         require(v, "ActionChannelBag")?;
@@ -1175,11 +1248,15 @@ fn animation_binding_fields(v: Value<'_>) -> Result<(&'static str, &'static str)
 }
 
 fn delete_strip(e: &mut Edit<'_>, key: Key) -> Result<()> {
-    let v = e.value(key)?;
-    let action = v.ptr("act");
-    for old in records(v, "strips") {
+    for old in records(e.value(key)?, "strips") {
         delete_strip(e, Key::data(key.owner, old))?;
     }
+    delete_strip_record(e, key)
+}
+
+fn delete_strip_record(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let v = e.value(key)?;
+    let action = v.ptr("act");
     for old in records(v, "fcurves") {
         delete_fcurve(e, Key::data(key.owner, old))?;
     }
@@ -1310,6 +1387,11 @@ impl NativeEngine {
         start: i32,
         action: Handle,
     ) -> Result<Handle> {
+        self.nla_strip_try_new(track, name, start, action)?
+            .ok_or_else(|| ShimError::value("NLA strip overlaps another strip in this track"))
+    }
+
+    pub fn nla_strip_try_new(&mut self, track: Handle, name: &str, start: i32, action: Handle) -> Result<Option<Handle>> {
         let v = self.value(track)?;
         require(v, "NlaTrack")?;
         let a = self.value(action)?;
@@ -1357,9 +1439,7 @@ impl NativeEngine {
         let mut at = 0;
         for other in v.list("strips") {
             if start < other.float("end") && stop > other.float("start") {
-                return Err(ShimError::value(
-                    "NLA strip overlaps another strip in this track",
-                ));
+                return Ok(None);
             }
             if other.float("start") < start {
                 at += 1;
@@ -1402,7 +1482,7 @@ impl NativeEngine {
             write_list(e, track.key, "strips", &order)?;
             Ok(s)
         })?;
-        self.handle(strip)
+        self.handle(strip).map(Some)
     }
 
     pub fn nla_strip_move_track(
@@ -2524,25 +2604,40 @@ impl NativeEngine {
     }
 
     fn editor_write_keys(&mut self, curve: Handle, rows: &[(usize, KeyData)]) -> Result<()> {
+        self.editor_store_keys(curve, rows.iter().map(|&(i, key)| (Some(i), key)), -1)
+    }
+
+    fn editor_store_keys(
+        &mut self, curve: Handle, rows: impl ExactSizeIterator<Item = (Option<usize>, KeyData)>, active: i64,
+    ) -> Result<()> {
         let storage = self.value(curve)?.ptr("bezt");
         self.writable(curve)?;
         self.edit(|e| {
-            let next = if rows.is_empty() { 0 } else {
+            let count = rows.len();
+            let next = if count == 0 { 0 } else {
                 let layout = bez_layout(e.file)?;
                 let endian = e.file.header().endian;
-                let block = e.add(curve.owner(), "BezTriple", rows.len())?;
-                let source = e.file.local_payload(curve.owner(), storage)
-                    .ok_or_else(|| ShimError::missing("BezTriple array"))?;
-                for (&(old, key), dest) in rows.iter().zip(e.bytes_mut(block)?.chunks_exact_mut(layout.size)) {
-                    let old = old * layout.size;
-                    dest.copy_from_slice(&source[old .. old + layout.size]);
+                let block = e.add(curve.owner(), "BezTriple", count)?;
+                let source = e.file.local_payload(curve.owner(), storage).unwrap_or_default();
+                for ((old, key), dest) in rows.zip(e.bytes_mut(block)?.chunks_exact_mut(layout.size)) {
+                    if let Some(old) = old {
+                        let offset = old * layout.size;
+                        let from = source.get(offset .. offset + layout.size)
+                            .ok_or_else(|| ShimError::missing("BezTriple record"))?;
+                        dest.copy_from_slice(from);
+                    } else {
+                        for (field, value) in [(layout.back, key.back), (layout.amplitude, key.amplitude), (layout.period, key.period)] {
+                            if let Some(field) = field { put_f32(dest, field.offset, value, endian)?; }
+                        }
+                    }
                     for (axis, n) in [(0,key.handle_left[0]), (1,key.handle_left[1]),
                         (3,key.frame), (4,key.value), (6,key.handle_right[0]), (7,key.handle_right[1])]
                     {
                         put_f32(dest, layout.vec.offset + axis * 4, n, endian)?;
                     }
                     for (field, value) in [(layout.h1,key.handle_left_type), (layout.h2,key.handle_right_type),
-                        (layout.f1,key.f1), (layout.f2,key.f2), (layout.f3,key.f3)]
+                        (layout.f1,key.f1), (layout.f2,key.f2), (layout.f3,key.f3),
+                        (layout.ipo,key.interpolation), (layout.key_type,key.key_type), (layout.easing,key.easing)]
                     {
                         put_optional_uint(dest, 0, field, u64::from(value), endian)?;
                     }
@@ -2550,9 +2645,10 @@ impl NativeEngine {
                 block.old
             };
             e.ptr(curve.key, "bezt", next)?;
-            e.int(curve.key, "totvert", rows.len() as i64)?;
-            e.int(curve.key, "active_keyframe_index", -1)?;
-            e.delete(Key::data(curve.owner(), storage))
+            e.int(curve.key, "totvert", count as i64)?;
+            e.int(curve.key, "active_keyframe_index", active)?;
+            if storage != 0 { e.delete(Key::data(curve.owner(), storage))?; }
+            Ok(())
         })
     }
 

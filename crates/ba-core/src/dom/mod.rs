@@ -15,6 +15,7 @@ pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, Le
 pub use custom::{RegisteredFields, RegisteredProperty};
 mod rays;
 mod animation;
+pub use animation::author::{KeyFilter, KeySegmentEdit};
 mod bulk;
 pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
 mod custom;
