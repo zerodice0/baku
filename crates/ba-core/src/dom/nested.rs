@@ -864,6 +864,27 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Whether the typed data has the standard object target pointer.
+    pub fn constraint_accepts_target(&self, constraint: Handle) -> Result<bool> {
+        let value = self.value(constraint)?;
+        Ok(value.follow("data").is_some_and(|data| {
+            data.field(if data.ty() == "bShrinkwrapConstraint" { "target" } else { "tar" }).is_some()
+        }))
+    }
+
+    pub fn set_active_object_constraint(&mut self, object: Handle, constraint: Handle) -> Result<()> {
+        self.writable(object)?;
+        let constraints = self.constraints(object)?;
+        if !constraints.contains(&constraint) { return Err(ShimError::missing("constraint is not on this object")); }
+        self.edit(|e| {
+            for item in constraints {
+                let flag = e.value(item.key)?.int("flag");
+                e.int(item.key, "flag", (flag & !16) | if item == constraint { 16 } else { 0 })?;
+            }
+            Ok(())
+        })
+    }
+
     /// Unlink and delete a constraint and its typed data block.
     pub fn remove_constraint(&mut self, owner_handle: Handle, constraint: Handle) -> Result<()> {
         let owner_ty = self.value(owner_handle)?.ty();

@@ -199,6 +199,30 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Change the authoring scene and the active window's matching view layer.
+    pub fn activate_scene(&mut self, scene: Handle) -> Result<()> {
+        if self.kind(scene)? != Kind::Scene { return Err(ShimError::value("expected a Scene")); }
+        let record = self.value(scene)?;
+        let first = record.list("view_layers").next().ok_or_else(|| ShimError::missing("scene has no view layers"))?;
+        let name = first.string("name").to_owned();
+        let layer = first.old();
+        let old = self.active_scene()?.old();
+        let glob = self.document().ids("GLOB").next().ok_or_else(|| ShimError::missing("document has no FileGlobal"))?.old();
+        self.edit(|e| {
+            let global = Key::id(glob);
+            e.ptr(global, "curscene", scene.old())?;
+            e.ptr(global, "cur_view_layer", layer)?;
+            for wm in e.file.ids("WM") {
+                for window in wm.list("windows").filter(|w| w.ptr("scene") == old) {
+                    let key = Key::data(wm.old(), window.old());
+                    e.ptr(key, "scene", scene.old())?;
+                    e.string(key, "view_layer_name", &name)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Select the view layer used by context lookups and render evaluation.
     pub fn set_view_layer(&mut self, layer: Handle) -> Result<()> {
         let scene = self.active_scene()?;
@@ -259,7 +283,9 @@ impl NativeEngine {
             return Err(ShimError::value("invalid render pass name"));
         }
         let names: HashSet<_> = view.list(list).map(|p| p.string("name")).collect();
-        let name = unique_name(&names, name);
+        let name = if names.contains(name) {
+            (1..).map(|i| format!("{name}_{i:03}")).find(|name| !names.contains(name.as_str())).unwrap()
+        } else { name.to_owned() };
         let key = self.edit(|e| {
             let item = e.add(layer.owner(), ty, 1)?;
             e.string(item, "name", &name)?;

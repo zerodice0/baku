@@ -23,7 +23,7 @@ pub(super) mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
 #[path = "data_transfer.rs"]
-mod data_transfer;
+pub(super) mod data_transfer;
 #[path = "deform.rs"]
 mod deform;
 #[path = "displace_image.rs"]

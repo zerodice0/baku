@@ -15,6 +15,7 @@ use ba_blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
 mod attributes;
+pub use attributes::MeshAttributeInfo;
 mod groups;
 
 const CD_MDEFORMVERT: i64 = 2;
@@ -4149,8 +4150,7 @@ impl NativeEngine {
             let old_verts = value.int("verts_num").max(value.int("totvert")).max(0) as usize;
             dvert_cleanup_and_layer(value, old_verts)?
         };
-        let owned = weights.to_vec();
-        self.edit(move |e| rebuild_weights(e, mesh_old, &owned, &cleanup, layer))
+        self.edit(|e| rebuild_weights(e, mesh_old, weights, &cleanup, layer))
     }
 
     pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {

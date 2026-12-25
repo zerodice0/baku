@@ -1,11 +1,11 @@
 //! Listing a mesh's attributes.
 
 use super::{
-    DOMAIN_CORNER, DOMAIN_EDGE, DOMAIN_FACE, DOMAIN_POINT, DT_BOOL, DT_BYTE_COLOR, DT_FLOAT,
+    DOMAIN_CORNER, DOMAIN_EDGE, DOMAIN_FACE, DOMAIN_POINT, DT_BOOL, DT_BYTE_COLOR, DT_FLOAT, MeshAttributeDomain,
     DT_FLOAT_COLOR, DT_FLOAT2, DT_FLOAT3, DT_INT8, DT_INT16_2D, DT_INT32, DT_INT32_2D,
     DT_QUATERNION, collect_attrs, mesh_counts,
 };
-use crate::dom::{Handle, NativeEngine, Result};
+use crate::dom::{Handle, NativeEngine, Result, ShimError};
 
 /// One attribute of a mesh, with Blender's names for its domain and its type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,18 @@ pub struct MeshAttributeInfo {
 }
 
 impl NativeEngine {
+    pub fn mesh_attribute_domain_count(&self, h: Handle, domain: MeshAttributeDomain) -> Result<usize> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        Ok(domain.count(&mesh_counts(mesh)?))
+    }
+
+    pub fn set_mesh_active_attribute(&mut self, mesh: Handle, name: &str) -> Result<()> {
+        self.writable(mesh)?;
+        let index = self.mesh_attributes(mesh)?.iter().position(|a| a.name == name)
+            .ok_or_else(|| ShimError::missing(format!("attribute {name:?}")))?;
+        self.edit(|e| e.int(mesh.key, "attributes_active_index", index as i64))
+    }
+
     /// The attributes a mesh (a Mesh, or an Object using one) stores, in stored order. An
     /// attribute on a domain or of a type Blender has no name for is left out.
     pub fn mesh_attributes(&self, h: Handle) -> Result<Vec<MeshAttributeInfo>> {

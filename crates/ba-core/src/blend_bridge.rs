@@ -12,6 +12,7 @@ mod coordinates;
 mod corner_uv;
 pub use corner_uv::remap_corners_uv;
 mod eval;
+pub use eval::data_transfer::MeshDataTransfer;
 pub(crate) use eval::bevel_edit_mesh;
 pub(crate) use eval::particles;
 use eval::{cache_geometry::{CacheInputCapture, ExternalCacheInputs}, evaluated_geometry_cache::GeometryCache};

@@ -17,6 +17,17 @@ mod curve_primitives;
 mod grease_pencil;
 mod mesh_edit;
 mod object_edit;
+mod object_author;
+mod object_material;
+mod object_shapes;
+mod object_transform;
+mod object_selection;
+mod object_geometry;
+mod object_transfer;
+mod object_weights;
+mod collection_author;
+mod geometry_author;
+mod scene_author;
 mod uv;
 mod modifiers;
 mod render;
@@ -40,6 +51,7 @@ struct Op {
 fn extension(id: &str) -> Option<&'static Op> {
     [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS]
         .into_iter()
+        .chain([object_author::OPS, object_material::OPS, object_shapes::OPS, object_transform::OPS, object_weights::OPS, object_selection::OPS, object_geometry::OPS, object_transfer::OPS, collection_author::OPS, geometry_author::OPS, scene_author::OPS])
         .flatten()
         .find(|op| op.id == id)
 }
@@ -1046,14 +1058,10 @@ fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
 
 fn duplicate(
     engine: &mut NativeEngine,
-    kwargs: &Map<String, Value>,
+    linked: bool,
     targets: &Targets,
+    result: Option<&mut Vec<Handle>>,
 ) -> Rna<&'static str> {
-    let linked = match kwargs.get("linked") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        _ => return Err(ShimError::value("'linked' expects a boolean")),
-    };
     let objects = targets.selected(engine)?;
     if objects.is_empty() {
         return Ok("CANCELLED");
@@ -1101,6 +1109,9 @@ fn duplicate(
         let active = targets.active(engine).and_then(|object| copies.get(&object.old())).copied();
         let selected: Vec<_> = objects.iter().map(|object| copies[&object.old()]).collect();
         engine.select(&selected, active)?;
+    }
+    if let Some(result) = result {
+        result.extend(objects.iter().map(|ob| copies[&ob.old()]));
     }
     Ok("FINISHED")
 }
@@ -1500,7 +1511,7 @@ fn execute(
             }
             if !changed { return Ok("CANCELLED"); }
         }
-        "object.duplicate" => return duplicate(engine, kwargs, targets),
+        "object.duplicate" => return duplicate(engine, object_author::flag(kwargs, "linked", false)?, targets, None),
         "object.delete" => {
             let doomed = targets.selected(engine)?;
             if doomed.is_empty() {
@@ -1680,13 +1691,13 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 "{name}: poll() failed, context is incorrect"
             ))));
         }
-        if op == "object.mode_set" {
+        if matches!(op.as_str(), "object.mode_set" | "object.editmode_toggle") {
             let started = Instant::now();
             let step = (|| -> Rna<&'static str> {
                 let target = targets
                     .active(run.engine)
                     .ok_or_else(|| ShimError::invalid("context has no active object"))?;
-                let requested = choice(
+                let requested = if op == "object.editmode_toggle" { "EDIT" } else { choice(
                     &kwargs,
                     "mode",
                     "OBJECT",
@@ -1699,12 +1710,8 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         "WEIGHT_PAINT",
                         "TEXTURE_PAINT",
                     ],
-                )?;
-                let toggle = match kwargs.get("toggle") {
-                    None => false,
-                    Some(Value::Bool(b)) => *b,
-                    Some(_) => return Err(ShimError::value("'toggle' expects a boolean")),
-                };
+                )? };
+                let toggle = op == "object.editmode_toggle" || object_author::flag(&kwargs, "toggle", false)?;
                 let next = if toggle && run.object_mode(target) == requested {
                     "OBJECT"
                 } else {

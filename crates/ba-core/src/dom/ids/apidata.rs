@@ -143,6 +143,23 @@ pub(super) fn defaults(e: &mut Edit<'_>, kind: Kind, k: Key) -> Result<()> {
 }
 
 impl NativeEngine {
+    /// Set the subtype and subtype-specific defaults of a newly created light probe.
+    pub fn set_light_probe_subtype(&mut self, probe: Handle, kind: &str) -> Result<()> {
+        if self.kind(probe)? != Kind::LightProbe { return Err(ShimError::value("expected a light probe")); }
+        self.writable(probe)?;
+        let (code, clip, influence) = match kind {
+            "Sphere" => (0, 0.8, 2.5),
+            "Plane" => (1, 0.001, 0.1),
+            "Volume" => (2, 0.01, 0.3),
+            _ => return Err(ShimError::value(format!("unknown light probe type {kind}"))),
+        };
+        self.edit(|e| {
+            e.int(probe.key, "type", code)?;
+            e.floats(probe.key, "clipsta", &[clip])?;
+            e.floats(probe.key, "distinf", &[influence])
+        })
+    }
+
     pub fn apidata_ids(&self) -> Vec<Handle> {
         self.document()
             .blocks()
