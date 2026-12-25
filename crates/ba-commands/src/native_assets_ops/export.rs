@@ -3202,10 +3202,18 @@ fn build_entity_notes(
                 };
                 // Check if any assigned material references a vertex color attribute in its node tree
                 // (matching Blender 5.3 io_scene_gltf2 manage_VC).
-                let material_slots = engine.material_slots(object).unwrap_or_default();
+                let use_material_color = !authored.colors.is_empty()
+                    && params.vertex_color == "MATERIAL";
+                let needs_material_slots = use_material_color || (!authored.colors.is_empty()
+                    && params.vertex_color == "NAME" && params.all_vertex_colors);
+                let material_slots = if needs_material_slots {
+                    engine.material_slots(object).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let has_material = material_slots.iter().any(Option::is_some);
                 let mut material_vc: Option<Option<String>> = None;
-                for mat_handle in material_slots.iter().flatten() {
+                for mat_handle in material_slots.iter().flatten().filter(|_| use_material_color) {
                     if let Ok(mat_val) = engine.value(*mat_handle)
                         && let Some(tree_val) = mat_val.follow("nodetree")
                         && tree_val.ty() == "bNodeTree"
