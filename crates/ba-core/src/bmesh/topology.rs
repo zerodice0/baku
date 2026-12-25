@@ -220,12 +220,13 @@ impl Mesh {
             let p = |i: usize| self.positions[c[i].vertex];
             crate::triangulate::triangles(c.len(), |i| p(i).to_array(), &mut tris)?;
             if c.len() == 4 {
-                let shorter = p(1).distance_squared(p(3)) < p(0).distance_squared(p(2));
+                let primary = p(0).distance_squared(p(2));
+                let alternate = p(1).distance_squared(p(3));
                 let alternate = match op["quad_method"].as_str() {
                     Some("FIXED") => false,
                     Some("ALTERNATE") => true,
-                    Some("LONG_EDGE") => !shorter,
-                    Some("SHORT_EDGE") => shorter,
+                    Some("LONG_EDGE") => alternate >= primary,
+                    Some("SHORT_EDGE") => alternate <= primary,
                     _ => {
                         let area = f.area(&self.positions);
                         let convex = (0..4).all(|j| {
@@ -234,7 +235,7 @@ impl Mesh {
                                 .dot(area)
                                 > 0.
                         });
-                        if convex { shorter } else { tris[0][2] == 3 }
+                        if convex { alternate <= primary } else { tris[0][2] == 3 }
                     }
                 };
                 tris = if alternate {
