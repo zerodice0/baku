@@ -10,7 +10,7 @@ use super::rna::{command_thrown, not_serving};
 use super::scope::with_run;
 use ba_ext::{ExtError, ExtErrorCode, Registry};
 use ba_protocol::{CommandError, ErrorCode};
-use psychoscript::{HostFunction, HostValue, TypedArray, TypedKind};
+use psychoscript::{HostValue, TypedArray, TypedKind};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,7 @@ fn function(
     name: &'static str,
     body: impl Fn(&[HostValue]) -> Host + Send + Sync + 'static,
 ) -> HostValue {
-    HostValue::Function(HostFunction::new(move |args, _| {
+    HostValue::Function(super::host::sync(move |args, _| {
         match with_run(|run| run.cancelled()) {
             Some(true) => return Err(HostValue::Interrupt),
             Some(false) => {}

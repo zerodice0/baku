@@ -103,9 +103,9 @@ pub(super) fn prewarm() {
 }
 
 pub(super) fn load_operators() -> psychoscript::HostValue {
-    use psychoscript::{HostFunction, HostValue};
+    use psychoscript::HostValue;
     static MODULE: OnceLock<Result<CompiledModule, String>> = OnceLock::new();
-    HostValue::Function(HostFunction::direct(|ctx, _| {
+    HostValue::Function(super::host::direct(|ctx, _| {
         let module = MODULE.get_or_init(|| {
             if [
                 ("BLENDER_SYSTEM_DATAFILES", option_env!("BLENDER_SYSTEM_DATAFILES")),
@@ -125,8 +125,8 @@ pub(super) fn load_operators() -> psychoscript::HostValue {
 }
 
 pub(super) fn knows_js_operator() -> psychoscript::HostValue {
-    use psychoscript::{HostFunction, HostValue};
-    HostValue::Function(HostFunction::new(|args, _| {
+    use psychoscript::HostValue;
+    HostValue::Function(super::host::pure(|args, _| {
         let known = match args.first() {
             Some(HostValue::String(id)) => ba_bl_ops::is_native_bl_op(&id.to_string_lossy()),
             _ => false,

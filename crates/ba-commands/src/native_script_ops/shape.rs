@@ -1,10 +1,10 @@
 //! The shape builders share the native geometry kernels. Publishing a shape writes
 //! only its target Mesh in the live DOM, never a second stage or a temporary blend.
-use super::{rna, scope::{Run, with_run}};
+use super::{host, rna, scope::{Run, with_run}};
 use ba_core::dom::{Handle, Kind, MeshPublish, NativeEngine, WrittenMesh};
 use ba_native_script::{Geometry, ShapeInput, Transform};
 use ba_protocol::{CommandError, ErrorCode};
-use psychoscript::{CompiledModule, HostFunction, HostValue};
+use psychoscript::{CompiledModule, HostValue};
 use serde_json::{Value, json};
 
 // Use an accessor so scripts that only use bpy never allocate shape helpers.
@@ -58,7 +58,7 @@ pub(super) fn native_aliases(commands: &[String]) -> HostValue {
 }
 
 pub(super) fn native_operator() -> HostValue {
-    HostValue::Function(HostFunction::new(|args, _| {
+    HostValue::Function(host::pure(|args, _| {
         let known = args.first().and_then(HostValue::to_json).is_some_and(|id| {
             id.as_str().and_then(|id| id.split_once('.')).is_some_and(|(group, name)| {
                 api_names()["ops"][group].as_array().is_some_and(|ops| {
@@ -77,7 +77,7 @@ pub(super) fn compat() -> HostValue {
             CompiledModule::from_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/native_compat.psbc")))
                 .map_err(|error| error.to_string())
         });
-    HostValue::Function(HostFunction::direct(|ctx, _| {
+    HostValue::Function(host::direct(|ctx, _| {
         let module = MODULE.as_ref().map_err(|error| ctx.error(error))?;
         ctx.eval_compiled(module)
     }))
@@ -89,7 +89,7 @@ pub(super) fn factory() -> HostValue {
             CompiledModule::from_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/shape.psbc")))
                 .map_err(|error| error.to_string())
         });
-    HostValue::Function(HostFunction::direct(|ctx, _| {
+    HostValue::Function(host::direct(|ctx, _| {
         let module = MODULE.as_ref().map_err(|error| ctx.error(error))?;
         ctx.eval_compiled(module)
     }))
@@ -278,17 +278,21 @@ fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
 }
 
 /// `inst` with names that no object has yet: one object per row on the
-/// prototype's mesh, linked to the scene's collection.
+/// prototype's mesh, linked to the active collection.
 fn instances(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let proto = params["proto"].as_str().unwrap_or("");
     let rows = params["rows"].as_array().ok_or_else(|| invalid("missing instance rows"))?;
-    let scene = run.engine.active_scene().map_err(rna::shim_command_error)?;
     let mesh = run.engine.find(Kind::Object, proto)
         .and_then(|object| run.engine.ptr(object, "data"))
         .map_err(rna::shim_command_error)?
         .ok_or_else(|| invalid("the prototype has no mesh"))?;
-    let collection = run.engine.ptr(scene, "master_collection").map_err(rna::shim_command_error)?
-        .ok_or_else(|| invalid("active scene has no master collection"))?;
+    // C.collection is the collection of the active layer, not the scene root.
+    let collection = (|| {
+        let layer = run.engine.view_layer()?;
+        run.engine.ptr(layer, "active_layer_collection")?
+            .map(|layer| run.engine.ptr(layer, "collection")).transpose().map(Option::flatten)
+    })().map_err(rna::shim_command_error)?
+        .ok_or_else(|| invalid("active layer has no collection"))?;
     run.wrote = true;
     run.touched = true;
     let Run { engine, cancel, budget, .. } = run;
@@ -599,7 +603,7 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
 }
 
 pub(super) fn function() -> HostValue {
-    HostValue::Function(HostFunction::new(|args, _| {
+    HostValue::Function(host::sync(|args, _| {
         let params = args.first().and_then(HostValue::to_json).ok_or_else(|| {
             HostValue::from(psychoscript::Failure::new("TypeError", "shape expects an operation object"))
         })?;

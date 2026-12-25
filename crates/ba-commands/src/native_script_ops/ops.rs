@@ -1767,10 +1767,10 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             return Err(HostValue::Interrupt);
         }
         let local_edit = !poll && mesh_edit::local_edit_candidate(&op, &kwargs);
-        if !local_edit && !poll {
-            run.flush_edit_cage().map_err(|error| thrown(&error))?;
-        }
-        run.flush_keyframes().map_err(|error| thrown(&error))?;
+        use super::host::{Boundary, publish};
+        // Operator probes and a following cage edit can keep the current batch.
+        let boundary = if local_edit || poll { Boundary::EditOperator } else { Boundary::Document };
+        publish(run, boundary).map_err(|error| thrown(&error))?;
         let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
         let registered = spec(&op);
         let host_io = super::host_io::binding(&op);
@@ -2026,10 +2026,12 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         let started = Instant::now();
         let mut warnings = Vec::new();
         let result = (|| {
-            if local_edit && let Some(status) = mesh_edit::run_local_edit(run, &op, &kwargs, &targets)? {
-                return Ok(status);
+            if local_edit {
+                if let Some(status) = mesh_edit::run_local_edit(run, &op, &kwargs, &targets)? {
+                    return Ok(status);
+                }
+                run.flush_edit_cage()?;
             }
-            run.flush_edit_cage()?;
             run.engine.transaction(|engine| {
                 execute(engine, &op, extension, &kwargs, &targets, &mut warnings)
             })
