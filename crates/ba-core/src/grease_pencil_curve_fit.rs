@@ -5,6 +5,19 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn curve_fit_cubic_to_points_single_fl(
+        points: *const f32,
+        len: c_uint,
+        cache: *const f32,
+        dims: c_uint,
+        threshold: f32,
+        tangent_l: *const f32,
+        tangent_r: *const f32,
+        handle_l: *mut f32,
+        handle_r: *mut f32,
+        error: *mut f32,
+        error_index: *mut c_uint,
+    ) -> c_int;
     fn curve_fit_cubic_to_points_refit_fl(
         points: *const f32,
         points_len: c_uint,
@@ -21,6 +34,21 @@ unsafe extern "C" {
         output_corners_len: *mut c_uint,
     ) -> c_int;
     fn free(address: *mut c_void);
+}
+
+pub(crate) fn fit_segment(points: &[[f32; 3]], left: [f32; 3], right: [f32; 3]) -> Option<(f32, [[f32; 2]; 2])> {
+    let len = c_uint::try_from(points.len()).ok()?;
+    if len < 2 { return None; }
+    let (mut lhs, mut rhs, mut error, mut index) = ([0.; 3], [0.; 3], f32::MAX, 0);
+    // SAFETY: the arrays contain len*3 components and three components per
+    // tangent and handle. A null length cache asks the fitter to compute it.
+    let status = unsafe {
+        curve_fit_cubic_to_points_single_fl(
+            points.as_ptr().cast(), len, ptr::null(), 3, 0.,
+            left.as_ptr(), right.as_ptr(), lhs.as_mut_ptr(), rhs.as_mut_ptr(), &mut error, &mut index,
+        )
+    };
+    (status == 0).then_some((error, [[lhs[0], lhs[1]], [rhs[0], rhs[1]]]))
 }
 
 struct NativeBuffer<T>(*mut T);

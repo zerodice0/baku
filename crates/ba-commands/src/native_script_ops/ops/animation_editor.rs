@@ -67,6 +67,7 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "graph.ease", keys: &["factor", "sharpness"], poll: graph_editable, run: graph_adjust_segment::<1> },
     Op { id: "graph.scale_from_neighbor", keys: &["factor", "anchor"], poll: graph_editable, run: graph_adjust_segment::<2> },
     Op { id: "graph.equalize_handles", keys: &["side", "handle_length", "flatten"], poll: graph_editable, run: graph_equalize_handles },
+    Op { id: "graph.decimate", keys: &["mode", "factor", "remove_error_margin"], poll: graph_editable, run: graph_decimate },
     Op { id: "graph.gaussian_smooth", keys: &["factor", "sigma", "filter_width"], poll: graph_editable, run: graph_smooth::<true> },
     Op { id: "graph.butterworth_smooth", keys: &["cutoff_frequency", "filter_order", "samples_per_frame", "blend", "blend_in_out"], poll: graph_editable, run: graph_smooth::<false> },
     Op { id: "graph.select_all", keys: &["action"], poll: graph_visible, run: graph_select_all },
@@ -775,6 +776,24 @@ fn graph_select_region<const CIRCLE: bool>(
                     let selected = e.value(curve)?.int("flag") & 2 != 0;
                     e.graph_editor_set_curve_selected(curve, selected, curve == active)?;
                 }
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_decimate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, warnings: &mut Vec<String>) -> Rna<&'static str> {
+    let mode = choice(kw, "mode", "RATIO", &["RATIO", "ERROR"])?;
+    let factor = number(kw, "factor", 1./3.)?.clamp(0.,1.);
+    let margin = number(kw, "remove_error_margin", 0.)?.max(0.);
+    let (ratio,error) = if mode == "ERROR" { (1.,margin*margin) } else { (factor,f32::MAX) };
+    if ratio == 0. || error == 0. { return Ok(FINISHED); }
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let curves = editor_curves(e, t, space, SPACE_GRAPH, true)?;
+    e.transaction(|e| {
+        for curve in curves {
+            if !e.fcurve_decimate_selection(curve, ratio, error)? {
+                warnings.push("Decimate: Skipping non linear/Bézier keyframes!".into());
             }
         }
         Ok(FINISHED)
