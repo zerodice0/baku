@@ -4629,18 +4629,25 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     } else {
         let mut deform = if matches!(format, Format::Fbx | Format::Usd) {
             let objects = scene::ObjectIndex::new(ctx.engine);
-            deform::collect(ctx.engine, &objects, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?
+            let mut deform = deform::collect(ctx.engine, &objects, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
+            if format == Format::Fbx {
+                deform.collect_fbx_rigs(ctx.engine, &objects, wanted.as_ref())?;
+            }
+            deform
         } else {
             deform::Deformations::default()
         };
-        let samples = if animate && matches!(format, Format::Fbx | Format::Usd) {
+        let (fbx_actions, fbx_nla) = if format == Format::Fbx && animate && !ranged {
+            (flag(params, "bake_anim_use_all_actions", true)?, flag(params, "bake_anim_use_nla_strips", true)?)
+        } else { (false, false) };
+        let samples = if animate && matches!(format, Format::Fbx | Format::Usd) && !fbx_actions && !fbx_nla {
             deform.sample(ctx.engine, span, false, &mut warnings)?
         } else {
             Vec::new()
         };
         let deformation_moves = deform.moves();
         let (mut model, mut written) = scene::collect_deformed(
-            ctx.engine, &selection, wanted.as_ref(), &mut deform, &*ctx.files,
+            ctx.engine, &selection, wanted.as_ref(), &mut deform, &*ctx.files, format == Format::Fbx,
         )?;
         scene::append_warnings(&mut warnings, std::mem::take(&mut model.warnings));
         let mesh_names = written.clone();
@@ -4673,7 +4680,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                         let fi = i32::try_from(f).map_err(|_| failed("frame out of range"))?;
                         ctx.engine.frame_set(fi)?;
                         let (mut frame_model, _) = scene::collect_deformed(
-                            ctx.engine, &selection, wanted.as_ref(), &mut Default::default(), &*ctx.files,
+                            ctx.engine, &selection, wanted.as_ref(), &mut Default::default(), &*ctx.files, false,
                         )?;
                         scene::append_warnings(&mut warnings, std::mem::take(&mut frame_model.warnings));
                         let base = stem.trim_end_matches('#');
@@ -4769,12 +4776,18 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                     scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
                 }
                 fbx::collect_empty_hierarchy(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &samples)?;
+                fbx::collect_rig_children(ctx.engine, &mut model, &mesh_names, &samples)?;
+                if fbx_actions || fbx_nla {
+                    model.fbx_force_startend = flag(params, "bake_anim_force_startend_keying", true)?;
+                    fbx::takes::collect(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &deform, &mut warnings, fbx_actions, fbx_nla)?;
+                }
                 if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
-                    && model.import_parents.is_empty()
+                    && model.import_parents.is_empty() && model.rigs.is_empty()
                 {
                     return Err(invalid("Nothing to export: no selected FBX objects", "Select an object or omit 'objects'."));
                 }
                 objects.extend(model.import_parents.iter().map(|node| node.name.clone()));
+                objects.extend(model.rigs.iter().map(|rig| rig.name.clone()));
                 if model.rig_frames.is_some() {
                     if model.animations.is_empty() && !deformation_moves && (animations == Some(true) || ranged) {
                         warnings.push(format!(

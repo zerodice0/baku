@@ -168,12 +168,12 @@ pub(super) fn kind_of(engine: &NativeEngine, node: Handle) -> String {
 }
 
 /// The image a Principled input is fed by, when that is an Image Texture node.
-fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<Handle> {
+fn linked_image(engine: &NativeEngine, tree: Handle, node: Handle, input: &str) -> Option<(Handle, Handle)> {
     let (source, output) = source_of(engine, tree, node, input)?;
     if kind_of(engine, source) != "ShaderNodeTexImage" || output != "Color" {
         return None;
     }
-    engine.ptr(source, "image").ok()?
+    Some((source, engine.ptr(source, "image").ok()??))
 }
 
 /// The image whose `channel` a Principled input reads through a Separate Color node.
@@ -188,11 +188,11 @@ fn separated_image(
     if kind_of(engine, separate) != "ShaderNodeSeparateColor" || output != channel {
         return None;
     }
-    linked_image(engine, tree, separate, "Color")
+    linked_image(engine, tree, separate, "Color").map(|(_, image)| image)
 }
 
 /// The image and strength of the Normal Map node feeding the Normal input.
-fn normal_image(engine: &NativeEngine, tree: Handle, node: Handle) -> Option<(Handle, f32)> {
+fn normal_image(engine: &NativeEngine, tree: Handle, node: Handle) -> Option<(Handle, Handle, f32)> {
     let (map, _) = source_of(engine, tree, node, "Normal")?;
     if kind_of(engine, map) != "ShaderNodeNormalMap" {
         return None;
@@ -209,7 +209,7 @@ fn normal_image(engine: &NativeEngine, tree: Handle, node: Handle) -> Option<(Ha
     tangent
         .then(|| linked_image(engine, tree, map, "Color"))
         .flatten()
-        .map(|image| (image, strength))
+        .map(|(node, image)| (node, image, strength))
 }
 
 /// The model's index of an image, added when it is new.
@@ -228,13 +228,14 @@ pub(super) fn read_material(
     handle: Handle,
     model: &mut Model,
 ) -> DomResult<Material> {
-    read_material_with(engine, handle, model, &|image, model| Ok(texture_of(engine, image, model)))
+    read_material_with(engine, handle, model, false, &|image, model| Ok(texture_of(engine, image, model)))
 }
 
 fn read_material_with(
     engine: &NativeEngine,
     handle: Handle,
     model: &mut Model,
+    fbx: bool,
     texture: &dyn Fn(Handle, &mut Model) -> DomResult<Option<usize>>,
 ) -> DomResult<Material> {
     let value = engine.value(handle)?;
@@ -277,8 +278,22 @@ fn read_material_with(
     if let Some(color) = floats::<3>(socket_value(engine, node, "Emission Color")) {
         material.emissive = color.map(|c| c * strength);
     }
-    if let Some(image) = linked_image(engine, tree, node, "Base Color") {
+    let mut mapping = |slot, image_node| {
+        if fbx
+            && let Some((source, _)) = source_of(engine, tree, image_node, "Vector")
+            && kind_of(engine, source) == "ShaderNodeMapping"
+        {
+            let value = |name, default| floats::<3>(socket_value(engine, source, name)).unwrap_or(default);
+            material.fbx_texture_mapping.insert(slot, [
+                value("Location", [0.; 3]),
+                value("Rotation", [0.; 3]),
+                value("Scale", [1.; 3]),
+            ]);
+        }
+    };
+    if let Some((source, image)) = linked_image(engine, tree, node, "Base Color") {
         material.texture = texture(image, model)?;
+        mapping("DiffuseColor", source);
     }
     // One image holds both: roughness in green, metallic in blue.
     let roughness = separated_image(engine, tree, node, "Roughness", "Green");
@@ -287,13 +302,15 @@ fn read_material_with(
             material.metallic_roughness_texture = texture(image, model)?;
         }
     }
-    if let Some((image, strength)) = normal_image(engine, tree, node) {
+    if let Some((source, image, strength)) = normal_image(engine, tree, node) {
         material.normal_texture = texture(image, model)?;
         material.normal_scale = strength;
+        mapping("NormalMap", source);
     }
-    if let Some(image) = linked_image(engine, tree, node, "Emission Color") {
+    if let Some((source, image)) = linked_image(engine, tree, node, "Emission Color") {
         material.emissive_texture = texture(image, model)?;
         material.emissive = [strength; 3];
+        mapping("EmissiveColor", source);
     }
     Ok(material)
 }
@@ -405,7 +422,7 @@ fn polygons(
     apply_modifiers: bool,
     preserve_skin: bool,
 ) -> Option<Mesh> {
-    let geometry = engine.mesh_geometry(object).ok()?;
+    let geometry = engine.mesh_read(object).ok()?;
     if geometry.face_offsets.len() < 2 {
         return None;
     }
@@ -420,12 +437,22 @@ fn polygons(
     if apply_modifiers && (modified || !same_points) {
         return None;
     }
+    polygon_geometry(em, geometry, apply_modifiers, preserve_skin, !modified && same_points)
+}
+
+fn polygon_geometry(
+    em: &EvaluatedMesh,
+    geometry: ba_blend::mesh::Mesh,
+    apply_modifiers: bool,
+    preserve_skin: bool,
+    evaluated: bool,
+) -> Option<Mesh> {
     let mut mesh = Mesh::named(em.name.as_str());
     mesh.positions = geometry.positions;
     mesh.face_offsets = geometry.face_offsets.iter().map(|&o| o as u32).collect();
     mesh.corners = geometry.corner_verts.iter().map(|&v| v as u32).collect();
     if geometry.uvs.len() == mesh.corners.len() {
-        mesh.uvs = geometry.uvs;
+        mesh.uvs = geometry.uvs.to_vec();
     }
     // The base mesh of a file is indexed before it is trusted.
     let corners = mesh.corners.len();
@@ -455,7 +482,7 @@ fn polygons(
             .collect();
     }
     // What a modifier did to normals or UVs is not the base mesh's.
-    let evaluated = !modified && same_points && fans(&mesh, em);
+    let evaluated = evaluated && fans(&mesh, em);
     if apply_modifiers && !evaluated && !preserve_skin {
         return None;
     }
@@ -508,7 +535,7 @@ pub fn collect(
     selection: &Selection,
 ) -> Result<(Model, Vec<String>), CommandError> {
     let wanted = wanted(engine, selection)?;
-    collect_deformed(engine, selection, wanted.as_ref(), &mut Deformations::default(), &super::files::DirectFiles)
+    collect_deformed(engine, selection, wanted.as_ref(), &mut Deformations::default(), &super::files::DirectFiles, false)
 }
 
 pub(super) fn collect_deformed(
@@ -517,6 +544,7 @@ pub(super) fn collect_deformed(
     wanted: Option<&HashSet<String>>,
     deform: &mut Deformations,
     files: &dyn super::files::FileHost,
+    fbx: bool,
 ) -> Result<(Model, Vec<String>), CommandError> {
     let mut model = Model::default();
     append_warnings(&mut model.warnings, engine.warnings());
@@ -539,7 +567,13 @@ pub(super) fn collect_deformed(
         }
         let preserve_skin = deformation.as_ref().is_some_and(|d| d.rig.is_some());
         let authored = object.and_then(|object| {
-            polygons(engine, object, &em, selection.apply_modifiers, preserve_skin)
+            polygons(engine, object, &em, selection.apply_modifiers, preserve_skin).or_else(|| {
+                if !fbx || !selection.apply_modifiers || preserve_skin {
+                    return None;
+                }
+                let geometry = engine.evaluated_polygon_mesh(object, &mut model.warnings).ok()??;
+                polygon_geometry(&em, geometry, false, false, true)
+            })
         });
         // Unapplied, a mesh object is its base mesh: exported even when its
         // modifiers leave nothing, and absent when the base has no faces.
@@ -566,7 +600,7 @@ pub(super) fn collect_deformed(
                 Some(handle) => Some(match materials.get(&handle.old()) {
                     Some(&index) => index,
                     None => {
-                        let material = read_material_with(engine, handle, &mut model, &|image, model| {
+                        let material = read_material_with(engine, handle, &mut model, fbx, &|image, model| {
                             let name = engine.value(image)?.id_name().to_owned();
                             if let Some(index) = model.textures.iter().position(|t| t.name == name) {
                                 return Ok(Some(index));
@@ -2076,6 +2110,12 @@ pub fn build(
                     let half = f64::from(finite(yfov, 0.8)).min(3.1) * 0.5;
                     engine.set_json(data, "lens", json!((sensor * 0.5 / half.tan()).max(1.)))?;
                 }
+            }
+            if let Some(optics) = model.fbx_camera_optics.get(index) {
+                engine.set_json(data, "lens", json!(optics.lens))?;
+                engine.set_json(data, "sensor_width", json!(optics.sensor[0]))?;
+                engine.set_json(data, "sensor_height", json!(optics.sensor[1]))?;
+                engine.set_json(data, "sensor_fit", json!("AUTO"))?;
             }
             if let Some(&optics) = model.usd.cameras.get(index) {
                 super::usd::set_camera(engine, data, optics, matches!(camera.projection, Projection::Orthographic { .. }))?;

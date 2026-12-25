@@ -713,6 +713,84 @@ fn median(mut xs: Vec<f64>) -> f64 {
 }
 
 #[test]
+fn fbx_nla_takes_match_stock_and_preserve_the_scene() {
+    let Some(stock) = stock_blender() else { return };
+    shared_engine(|engine| {
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut state = SessionState::new("test-fbx-takes");
+        let mut cfg = BaConfig::default();
+        let dir = std::env::var_os("BA_FBX_TEST_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("ba-fbx-{}", std::process::id())))
+            .join("takes");
+        std::fs::create_dir_all(&dir).unwrap();
+        engine.file_reset(64, 48, 4, 24).unwrap();
+        let scene_probe = r#"
+const ob = D.objects.get("Animated");
+const ad = ob.animation_data;
+return [ad.action.name, C.scene.frame_current,
+  Array.from(ad.nla_tracks[0].strips, strip => strip.mute), Array.from(ob.location)];
+"#;
+        {
+            let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+            script_json(&mut ctx, r#"
+const me = D.meshes.new("Triangle");
+me.from_pydata([[0,0,0],[0,1,0],[1,0,0]], [], [[0,1,2]]);
+const ob = D.objects.new("Animated", me);
+C.scene.collection.objects.link(ob);
+function action(name, end, distance) {
+  ob.animation_data_create();
+  ob.animation_data.action = D.actions.new(name);
+  ob.location = [0,0,0]; ob.keyframe_insert("location", {frame: 1});
+  ob.location = [distance,0,0]; ob.keyframe_insert("location", {frame: end});
+  return ob.animation_data.action;
+}
+const move = action("Move", 4, 6);
+const idle = action("Idle", 3, 1);
+const ad = ob.animation_data;
+const track = ad.nla_tracks.new();
+track.strips.new("MoveStrip", 11, move).name = "MoveStrip";
+const muted = track.strips.new("Muted", 18, idle);
+muted.mute = true;
+C.scene.frame_set(2);
+return 1;
+"#);
+        }
+        let input = dir.join("takes.blend");
+        save_blend(engine, &input);
+        let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+        let before = script_json(&mut ctx, scene_probe);
+        for all_actions in [false, true] {
+            let native = dir.join(format!("{all_actions}.native.fbx"));
+            let oracle = dir.join(format!("{all_actions}.stock.fbx"));
+            stock_export_fbx(&stock, &input, &oracle, &json!({"bake_anim_use_all_actions": all_actions}));
+            asset_export(&mut ctx, &json!({
+                "path": native, "format": "FBX", "bake_anim_use_all_actions": all_actions,
+            })).unwrap();
+            let native = load_ufbx(&native);
+            let oracle = load_ufbx(&oracle);
+            assert_eq!(native.anim_stacks.len(), if all_actions { 3 } else { 1 });
+            assert_eq!(native.anim_stacks.len(), oracle.anim_stacks.len());
+            for reference in oracle.anim_stacks.iter() {
+                let stack = native.anim_stacks.iter().find(|stack| stack.element.name.as_ref() == reference.element.name.as_ref())
+                    .unwrap_or_else(|| panic!("missing take {}", reference.element.name));
+                assert!(approx(stack.time_begin, reference.time_begin, 1e-8));
+                assert!(approx(stack.time_end, reference.time_end, 1e-8));
+                let t = (reference.time_end + reference.time_begin) * 0.5;
+                let sample = |file: &ufbx::Scene, anim: &ufbx::Anim| {
+                    let evaluated = ufbx::evaluate_scene(file, anim, t, Default::default()).unwrap();
+                    evaluated.nodes.iter().find(|node| node.element.name.as_ref() == "Animated")
+                        .unwrap().local_transform.translation.x
+                };
+                assert!(approx(sample(&native, &stack.anim), sample(&oracle, &reference.anim), 1e-3),
+                    "unexpected sample for {}", stack.element.name);
+            }
+        }
+        assert_eq!(script_json(&mut ctx, scene_probe), before);
+    });
+}
+
+#[test]
 fn fbx_scenes_roundtrip_and_parity() {
     shared_engine(|engine| {
         let specs = SpecRegistry::load_all();

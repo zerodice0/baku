@@ -697,6 +697,32 @@ pub(super) fn collect(
 }
 
 impl Deformations {
+    pub(super) fn collect_fbx_rigs(
+        &mut self,
+        engine: &NativeEngine,
+        objects: &scene::ObjectIndex,
+        wanted: Option<&HashSet<String>>,
+    ) -> Result<(), CommandError> {
+        let mut by_data = None;
+        for name in scene::object_names(engine) {
+            if wanted.is_some_and(|wanted| !wanted.contains(&name)) {
+                continue;
+            }
+            let Some(object) = objects.get(&name) else { continue };
+            if self.armatures.contains(&object) || engine.value(object)?.int("type") != 25 {
+                continue;
+            }
+            let Some(data) = engine.ptr(object, "data")? else { continue };
+            let armatures = by_data.get_or_insert_with(|| {
+                engine.document().armatures().map(|arm| (arm.old, arm)).collect::<HashMap<_, _>>()
+            });
+            let Some(armature) = armatures.get(&data.old()) else { continue };
+            self.rigs.push(make_rig(engine, object, armature)?);
+            self.armatures.push(object);
+        }
+        Ok(())
+    }
+
     fn remove_unused_rigs(&mut self) {
         let used: HashSet<_> = self.meshes.values().filter_map(|mesh| mesh.rig).collect();
         if used.len() == self.rigs.len() {
