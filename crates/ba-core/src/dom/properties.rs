@@ -2687,7 +2687,7 @@ impl NativeEngine {
                 let mode = string()?;
                 let mode = modes.iter().find(|&&(name, _)| mode == name)
                     .map(|&(_, mode)| mode)
-                    .ok_or_else(|| ShimError::value("invalid rotation mode"))?;
+                    .ok_or_else(|| ShimError::rna_type(format!("enum {mode:?} not found")))?;
                 let previous = v.int("rotmode");
                 if previous == mode {
                     return Ok(());

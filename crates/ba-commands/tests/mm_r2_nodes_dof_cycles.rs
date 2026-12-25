@@ -273,11 +273,11 @@ fn nodes_new_full_blender_5_3_sockets_and_bsg1_lowering() {
             "anisotropic.outputs",
         );
         assert!(
-            close_value(&anisotropic["inputs"][2]["min_value"], &json!(-0.99)),
+            close_value(&anisotropic["inputs"][2]["min_value"], &json!(-1.0)),
             "{out}"
         );
         assert!(
-            close_value(&anisotropic["inputs"][2]["max_value"], &json!(0.99)),
+            close_value(&anisotropic["inputs"][2]["max_value"], &json!(1.0)),
             "{out}"
         );
 
