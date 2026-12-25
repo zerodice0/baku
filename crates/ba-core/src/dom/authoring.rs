@@ -1414,9 +1414,7 @@ impl NativeEngine {
         let data = ob.follow("data");
         let authored_bounds = || data.filter(|mesh| mesh.ty() == "Mesh").map(|mesh| {
             let mut cache = self.doc.cache.position_bounds.lock().unwrap_or_else(|error| error.into_inner());
-            cache.bounds(mesh).map_or_else(
-                || self.document().mesh_position_bounds(mesh.old()).map_err(Into::into), Ok,
-            )
+            cache.bounds(mesh)
         });
         if evaluated {
             if self.doc.stacks.is_empty() && ob.int("type") == 1 && ob.ptr("modifiers.first") == 0

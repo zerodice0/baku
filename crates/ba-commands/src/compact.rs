@@ -32,6 +32,8 @@ fn bytes(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value).expect("JSON value").len()
 }
 
+pub(crate) const COLLECTION_NAMES_PER_TYPE: usize = 24;
+
 /// Share one budget across all variable-length sections. Take one entry per section
 /// per pass so a crowd of lights cannot displace the scene's rigs, materials or shots.
 /// Collections are still breadth-first here, so a prefix keeps the ancestors intact.
@@ -87,7 +89,7 @@ pub(crate) fn bound_overview(obj: &mut Map<String, Value>) {
                 // Even a single node can have hundreds of long, escaped names. Give
                 // every type a share rather than dropping the entire root and its children.
                 for list in by_type.values_mut().filter_map(Value::as_array_mut) {
-                    list.truncate(24);
+                    list.truncate(COLLECTION_NAMES_PER_TYPE);
                 }
                 if bytes(by_type) > 3072 {
                     let share = 3072 / by_type.len().max(1);

@@ -1,5 +1,6 @@
 //! Explicit Blender editor undo steps over the document's shared block revisions.
-use super::{Checkpoint, Document, Lifetimes, NativeEngine, Result, generation};
+use super::{Checkpoint, Document, NativeEngine, Result, generation};
+use crate::blend_bridge::path_dependent;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -33,9 +34,19 @@ impl History {
 }
 
 impl NativeEngine {
-    /// Record an explicit editor step without serializing or evaluating the scene.
+    /// Record an explicit editor step without serializing the scene.
     pub fn editor_undo_push(&mut self) -> Result<()> {
         self.materialize_pending_link()?;
+        // The next step's edits can use the pinned graph as their incremental
+        // base. Leave files and unsupported intermediate states deferred.
+        if self.in_transaction && self.doc.dirty && !path_dependent(self.document())
+            && let Ok(evaluated) = self.doc.evaluation()
+        {
+            let mut doc = evaluated.clone();
+            doc.editor_undo = self.doc.editor_undo.clone();
+            doc.undo_bytes = self.doc.undo_bytes;
+            self.doc = doc;
+        }
         let mut checkpoint = self.checkpoint();
         // A step stores the scene, not the stack that owns it.
         checkpoint.document.editor_undo = None;
@@ -63,19 +74,20 @@ impl NativeEngine {
 pub struct SavedScene(Document);
 
 impl NativeEngine {
-    /// An on-disk snapshot of a self-contained scene can reuse its evaluation.
-    /// Only use an evaluation we already have, without making snapshot.save
-    /// evaluate a document that would otherwise just be written.
+    /// Pin a self-contained snapshot's evaluation so restore can use it.
     pub fn saved_scene(&self) -> Option<SavedScene> {
-        let source = if self.doc.dirty { self.doc.lazy.flushed.get()?.as_ref() } else { &self.doc };
-        if source.evaluated.is_some() || !source.stacks.is_empty()
-            || source.has_frame_bindings() || super::super::blend_bridge::path_dependent(source.blend())
-            || !source.dirty_images.is_empty() || !source.ephemeral_packed.is_empty()
+        let doc = &self.doc;
+        if !doc.stacks.is_empty() || doc.has_frame_bindings() || path_dependent(doc.blend())
+            || !doc.dirty_images.is_empty() || !doc.ephemeral_packed.is_empty()
         {
             return None;
         }
-        let mut portable = source.blend().clone_shared();
+        let mut portable = doc.blend().clone_shared();
         if portable.clean_file_paths() {
+            return None;
+        }
+        let source = doc.evaluation().ok()?;
+        if source.evaluated.is_some() {
             return None;
         }
         let mut doc = source.clone();
@@ -103,12 +115,16 @@ impl NativeEngine {
         }
         let mut doc = saved.0.clone();
         let fresh = generation();
-        doc.lifetimes = Lifetimes::new(doc.next_addr, fresh);
+        doc.lifetimes.generation_floor = fresh;
         doc.generation = fresh;
         doc.doc_generation = fresh;
         doc.cache = Arc::default();
-        let graph = (*doc.graph).clone();
-        self.publish(doc, graph)?;
+        if !self.has_live_observers() && self.renderer.is_none() {
+            self.publish_restored_snapshot(doc)?;
+        } else {
+            let graph = (*doc.graph).clone();
+            self.publish(doc, graph)?;
+        }
         Ok(true)
     }
 }
@@ -117,6 +133,30 @@ impl NativeEngine {
 mod tests {
     use super::*;
     use crate::dom::Kind;
+
+    #[test]
+    fn restored_snapshot_reopens_handles_without_resurrecting_a_prior_lifetime() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(&crate::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        // Use a fresh ID so the test also exercises the paged lifetime table.
+        let added = engine.create(Kind::Object, "Added")?;
+        let entity = engine.snapshot().root();
+        let saved = engine.saved_scene().expect("self-contained scene");
+        engine.set_vec(cube, "location", &[1., 0., 0.])?;
+
+        assert!(engine.restore_saved_scene(&saved)?);
+        assert!(engine.value(cube).is_err());
+        assert!(engine.value(added).is_err());
+        let reopened = engine.find(Kind::Object, "Added")?;
+        assert_eq!(engine.value(reopened)?.id_name(), "Added");
+        assert_eq!(engine.snapshot().root(), entity);
+        assert!(engine.restore_saved_scene(&saved)?);
+        assert!(engine.value(reopened).is_err());
+        Ok(())
+    }
 
     #[test]
     fn editor_history_survives_transactions_and_discards_the_redo_branch() -> Result<()> {

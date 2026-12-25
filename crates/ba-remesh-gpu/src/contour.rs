@@ -97,33 +97,68 @@ fn range(extent: IVec3) -> impl Iterator<Item = IVec3> {
     })
 }
 
-fn nearest(p: DVec3, triangle: Triangle) -> DVec3 {
-    let [a, b, c] = triangle.p;
-    let ab = b - a;
-    let ac = c - a;
-    let plane = p - triangle.normal * (p - a).dot(triangle.normal);
-    let ap = plane - a;
-    let (u, v, w) = (ab.dot(ab), ab.dot(ac), ac.dot(ac));
-    let det = u * w - v * v;
-    if det > 0. {
-        let s = (w * ab.dot(ap) - v * ac.dot(ap)) / det;
-        let t = (u * ac.dot(ap) - v * ab.dot(ap)) / det;
-        if s >= 0. && t >= 0. && s + t <= 1. {
-            return plane;
+struct TriangleDistance {
+    triangle: Triangle,
+    directions: [DVec3; 3],
+    lengths_squared: [f64; 3],
+    ac: DVec3,
+    ab_ac: f64,
+    ac_ac: f64,
+    determinant: f64,
+}
+
+impl TriangleDistance {
+    fn new(triangle: Triangle) -> Self {
+        let [a, b, c] = triangle.p;
+        let ab = b - a;
+        let ac = c - a;
+        let directions = [ab, c - b, a - c];
+        let lengths_squared = directions.map(DVec3::length_squared);
+        let ab_ac = ab.dot(ac);
+        let ac_ac = ac.dot(ac);
+        let determinant = lengths_squared[0] * ac_ac - ab_ac * ab_ac;
+        Self {
+            triangle,
+            directions,
+            lengths_squared,
+            ac,
+            ab_ac,
+            ac_ac,
+            determinant,
         }
     }
-    let projected = |a: DVec3, b: DVec3| {
-        let d = b - a;
-        if d.length_squared() == 0. {
-            a
-        } else {
-            a + d * ((p - a).dot(d) / d.length_squared()).clamp(0., 1.)
+
+    #[inline(always)]
+    fn squared(&self, p: DVec3) -> f64 {
+        let [a, b, c] = self.triangle.p;
+        let ab = self.directions[0];
+        let plane = p - self.triangle.normal * (p - a).dot(self.triangle.normal);
+        if self.determinant > 0. {
+            let ap = plane - a;
+            let ab_ap = ab.dot(ap);
+            let ac_ap = self.ac.dot(ap);
+            let s = (self.ac_ac * ab_ap - self.ab_ac * ac_ap) / self.determinant;
+            let t = (self.lengths_squared[0] * ac_ap - self.ab_ac * ab_ap) / self.determinant;
+            if s >= 0. && t >= 0. && s + t <= 1. {
+                return plane.distance_squared(p);
+            }
         }
-    };
-    [projected(a, b), projected(b, c), projected(c, a)]
-        .into_iter()
-        .min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
-        .unwrap_or(a)
+        let projected_distance = |a: DVec3, d: DVec3, len: f64| {
+            let nearest = if len == 0. {
+                a
+            } else {
+                a + d * ((p - a).dot(d) / len).clamp(0., 1.)
+            };
+            nearest.distance_squared(p)
+        };
+        let mut best = projected_distance(a, ab, self.lengths_squared[0]);
+        let d = projected_distance(b, self.directions[1], self.lengths_squared[1]);
+        if d.total_cmp(&best).is_lt() {
+            best = d;
+        }
+        let d = projected_distance(c, self.directions[2], self.lengths_squared[2]);
+        if d.total_cmp(&best).is_lt() { d } else { best }
+    }
 }
 
 fn ray_triangle(p: DVec3, direction: DVec3, t: Triangle) -> Option<f64> {
@@ -232,16 +267,22 @@ pub fn contour_mesh(
                 .saturating_mul(extent.y as usize)
                 .saturating_mul(extent.z as usize),
         )?;
-        for off in range(extent) {
-            let cell = low + off;
-            let p = cell.as_dvec3();
-            let d = nearest(p, triangle).distance_squared(p);
-            let sample = &mut grid[index(cell)];
-            if d < sample.dist {
-                *sample = Sample {
-                    dist: d,
-                    triangle: id,
-                };
+        let distance = TriangleDistance::new(triangle);
+        let width = extent.z as usize;
+        for x in low.x..=high.x {
+            let px = f64::from(x);
+            for y in low.y..=high.y {
+                let py = f64::from(y);
+                let start = index(IVec3::new(x, y, low.z));
+                for (sample, z) in grid[start..start + width].iter_mut().zip(low.z..=high.z) {
+                    let d = distance.squared(DVec3::new(px, py, f64::from(z)));
+                    if d < sample.dist {
+                        *sample = Sample {
+                            dist: d,
+                            triangle: id,
+                        };
+                    }
+                }
             }
         }
         if normal.x.abs() > 1e-13 {

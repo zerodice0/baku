@@ -92,6 +92,12 @@ pub(super) fn lower_local_edits(
         super::LocalEditKind::Transform => cache.lower_transform_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
         ),
+        super::LocalEditKind::ObjectName => cache.lower_object_names(
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+        ),
+        super::LocalEditKind::FirstModifier => cache.lower_first_modifiers(
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+        ),
         super::LocalEditKind::Material => cache.lower_material_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
         ),
@@ -1816,6 +1822,71 @@ mod tests {
         Ok((snapshot, id, graph))
     }
 
+    #[test]
+    fn isolated_rename_changes_only_the_evaluated_object_name() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        let (before, id) = (engine.snapshot(), engine.object_entity_id("Cube").unwrap());
+        let (_, counts) = count_eval(|| {
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|engine| engine.set_json(cube, "name", "Renamed".into()))?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        let after = engine.snapshot();
+        assert_eq!(engine.object_entity_id("Renamed"), Some(id));
+        assert_eq!(engine.object_entity_id("Cube"), None);
+        assert_ne!(before.entity(id).unwrap().name, after.entity(id).unwrap().name);
+        assert_eq!(before.root_record().geometry, after.root_record().geometry);
+        assert_eq!(counts.full_lowers, 0);
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), after.root());
+        Ok(())
+    }
+
+    #[test]
+    fn first_subdivision_matches_a_full_scene_lower_with_shared_mesh_users() -> Result<()> {
+        let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        let mesh = engine.ptr(cube, "data")?.unwrap();
+        engine.create_object("Twin", Some(mesh))?;
+        let before = engine.snapshot();
+        let cube_id = engine.object_entity_id("Cube").unwrap();
+        let twin_id = engine.object_entity_id("Twin").unwrap();
+        let geometry = before.entity(twin_id).unwrap().geometry;
+        let (_, counts) = count_eval(|| {
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|engine| engine.create_modifier(cube, "SUBSURF", "Sub"))?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        let after = engine.snapshot();
+        assert_eq!(after.entity(twin_id).unwrap().geometry, geometry);
+        assert_ne!(after.entity(cube_id).unwrap().geometry, geometry);
+        assert_eq!(counts.full_lowers, 0);
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), after.root());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_matrix_reads_match_the_published_translation() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
+        let checkpoint = engine.checkpoint();
+        let observed = engine.defer_edit_no_flush(|engine| {
+            engine.set_vec(cube, "location", &[3., 4., -0.])?;
+            let first = engine.object_world_matrix(cube)?;
+            assert_eq!(first[12], 3.);
+            assert!(engine.doc.lazy.flushed.get().is_none());
+            engine.set_vec(cube, "location", &[7., 4., -0.])?;
+            engine.object_world_matrix(cube)
+        })?;
+        engine.validate_command_edits(&checkpoint)?;
+        assert_eq!(observed.map(f32::to_bits), engine.object_world_matrix(cube)?.map(f32::to_bits));
+        assert_eq!(observed[12], 7.);
+        Ok(())
+    }
+
     fn count_eval<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, blend_bridge::EvalCounts)> {
         blend_bridge::EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
         let result = run()?;
@@ -2230,6 +2301,48 @@ mod tests {
             engine.frame_set(frame)?;
             for entity in crate::scene::entities(&engine.snapshot()) {
                 assert_eq!(transforms[&entity.id], entity.transform, "frame {frame}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_modifier_cage_matches_render_with_and_without_shared_modes() -> Result<()> {
+        use crate::dom::Kind;
+        use serde_json::json;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for (kind, property, value) in [
+            ("DISPLACE", "strength", json!(0.25)),
+            ("ARRAY", "count", json!(3)),
+            ("MIRROR", "merge_threshold", json!(0.01)),
+            ("SOLIDIFY", "thickness", json!(0.25)),
+            ("WELD", "merge_threshold", json!(0.25)),
+            ("SUBSURF", "levels", json!(1)),
+        ] {
+            let mut engine = NativeEngine::from_bytes(&bytes)?;
+            let cube = engine.find(Kind::Object, "Cube")?;
+            let modifier = engine.defer_edit_no_flush(|engine| {
+                let modifier = engine.create_modifier(cube, kind, "Test")?;
+                engine.set_json(modifier, property, value)?;
+                if kind == "SUBSURF" {
+                    engine.set_json(modifier, "render_levels", json!(1))?;
+                }
+                Ok(modifier)
+            })?;
+            for visible in [true, false] {
+                engine.defer_edit_no_flush(|engine| engine.set_json(modifier, "show_render", json!(visible)))?;
+                let mut warnings = Vec::new();
+                let viewport = engine.evaluated_polygon_mesh(cube, &mut warnings)?.unwrap();
+                assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+                let actual = engine.evaluated_mesh_named("Cube")?;
+                let expected = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Cube")?;
+                assert_eq!(actual.positions, expected.positions, "{kind}, {visible}");
+                assert_eq!(actual.normals, expected.normals, "{kind}, {visible}");
+                assert_eq!(actual.triangles, expected.triangles, "{kind}, {visible}");
+                assert_eq!(actual.uvs, expected.uvs, "{kind}, {visible}");
+                if visible {
+                    assert_eq!(viewport.positions, actual.positions, "{kind}");
+                }
             }
         }
         Ok(())

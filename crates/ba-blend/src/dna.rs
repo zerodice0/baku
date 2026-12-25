@@ -27,6 +27,7 @@ pub struct Dna {
     by_name: HashMap<String, usize>,
     by_type: Box<[Option<NonZeroU16>]>,
     fields_by_name: Vec<OnceLock<HashMap<Box<str>, usize>>>,
+    id_name_ranges: Box<[Option<(u16, u16)>]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +183,7 @@ impl Dna {
 
         // Most Blender structures are never queried in a given session.
         let fields_by_name = (0..struct_count).map(|_| OnceLock::new()).collect();
-        Ok(Self {
+        let mut dna = Self {
             names,
             types,
             type_sizes,
@@ -190,7 +191,29 @@ impl Dna {
             by_name,
             by_type,
             fields_by_name,
-        })
+            id_name_ranges: Box::default(),
+        };
+        // Resolve the two ID members without filling the per-structure field maps.
+        let field = |sdna: usize, name: &str| {
+            let structure = &dna.structures[sdna];
+            let find = |needle| structure.fields.iter().find(|field| {
+                let full = dna.member_name(field.name);
+                full == needle || &full[bare_name_range(full)] == needle
+            });
+            find(name).or_else(|| find(vse::member(&structure.name, name)?))
+        };
+        dna.id_name_ranges = (0..dna.structures.len()).map(|sdna| {
+            let (offset, id) = if dna.structures[sdna].name == "ID" {
+                (0, sdna)
+            } else {
+                let inline = field(sdna, "id").filter(|field| !field.pointer)?;
+                (inline.offset, dna.structure_index_for_type(inline.ty)?)
+            };
+            let name = field(id, "name").filter(|field| !field.pointer)?;
+            let start = offset + name.offset;
+            Some((u16::try_from(start).ok()?, u16::try_from(start + name.size).ok()?))
+        }).collect();
+        Ok(dna)
     }
 
     /// Encode the schema back to a canonical little-endian DNA1 payload.
@@ -288,6 +311,11 @@ impl Dna {
         });
         let field = index.get(name).or_else(|| index.get(vse::member(&structure.name, name)?))?;
         structure.fields.get(*field)
+    }
+
+    pub(crate) fn id_name_range(&self, sdna: usize) -> Option<Range<usize>> {
+        let (start, end) = self.id_name_ranges.get(sdna).copied().flatten()?;
+        Some(usize::from(start)..usize::from(end))
     }
 
     /// Name of type index `ty`, or the empty string when out of range.

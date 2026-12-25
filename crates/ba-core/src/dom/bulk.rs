@@ -1689,10 +1689,27 @@ type PositionBounds = ([f32; 3], [f32; 3]);
 #[derive(Default)]
 pub(super) struct PositionBoundsCache {
     previous: Option<(BlockPayload, Vec<PositionBounds>)>,
+    last: Option<(u64, u64, PositionBounds)>,
 }
 
 impl PositionBoundsCache {
-    pub(super) fn bounds(&mut self, mesh: Value<'_>) -> Option<PositionBounds> {
+    pub(super) fn bounds(&mut self, mesh: Value<'_>) -> Result<PositionBounds> {
+        let owner = mesh.old();
+        let revision = mesh.file().id_revision(owner);
+        if let Some((cached_owner, cached_revision, bounds)) = self.last
+            && cached_owner == owner && revision == Some(cached_revision)
+        {
+            return Ok(bounds);
+        }
+        let bounds = match self.raw_bounds(mesh) {
+            Some(bounds) => bounds,
+            None => mesh.file().mesh_position_bounds(owner)?,
+        };
+        self.last = revision.map(|revision| (owner, revision, bounds));
+        Ok(bounds)
+    }
+
+    fn raw_bounds(&mut self, mesh: Value<'_>) -> Option<PositionBounds> {
         const GROUP: usize = 12 * 341;
         const EMPTY: PositionBounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         let payload = position_payload(mesh)?;

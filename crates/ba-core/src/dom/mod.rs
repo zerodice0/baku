@@ -181,6 +181,7 @@ pub(super) struct DomCache {
     ray_scene: Mutex<rays::SceneCache>,
     ray_meshes: Mutex<rays::MeshCache>,
     position_bounds: Mutex<bulk::PositionBoundsCache>,
+    inspect_meshes: Mutex<inspect::MeshSummaries>,
 }
 
 #[derive(Default)]
@@ -263,6 +264,7 @@ impl DomCache {
         inner.views.clear();
         inner.object_collections.clear();
         drop(inner);
+        *self.position_bounds.lock().unwrap_or_else(|e| e.into_inner()) = bulk::PositionBoundsCache::default();
         *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 
@@ -446,6 +448,8 @@ struct PendingBindAction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalEditKind {
     Transform,
+    ObjectName,
+    FirstModifier,
     Material,
 }
 
@@ -502,19 +506,23 @@ struct Lifetimes {
     data: im::HashMap<(u64, u64), u64, rustc_hash::FxBuildHasher>,
     first_created: u64,
     created: im::HashMap<u64, Arc<LifetimePage>, rustc_hash::FxBuildHasher>,
+    // Reopening a saved document invalidates every previously issued handle,
+    // without re-inserting the unchanged set of tracked keys.
+    generation_floor: u64,
 }
 
 impl Lifetimes {
     fn new(first_created: u64, imported: u64) -> Self {
-        Self { imported, ids: Default::default(), data: Default::default(), first_created, created: Default::default() }
+        Self { imported, ids: Default::default(), data: Default::default(), first_created, created: Default::default(), generation_floor: 0 }
     }
 
     fn for_blend(file: &Blend<'_>, first_created: u64, fresh: u64, previous: Option<&Document>) -> Self {
         let Some(previous) = previous else { return Self::new(first_created, fresh) };
-        let mut lifetimes = Self::new(first_created, previous.lifetimes.imported);
+        let imported = previous.lifetimes.imported.max(previous.lifetimes.generation_floor);
+        let mut lifetimes = Self::new(first_created, imported);
         for key in keys(file) {
             let lifetime = previous.lifetimes.get(previous.blend(), &key).unwrap_or(fresh);
-            if lifetime != lifetimes.imported {
+            if lifetime != imported {
                 lifetimes.insert(key, lifetime);
             }
         }
@@ -533,21 +541,21 @@ impl Lifetimes {
     }
 
     fn get(&self, file: &Blend<'_>, key: &Key) -> Option<u64> {
-        if let Some((page, index, owner)) = self.location(key) {
+        let lifetime = if let Some((page, index, owner)) = self.location(key) {
             let (actual_owner, lifetime) = self.created.get(&page)?.entries[index];
-            return (actual_owner == owner && lifetime != 0).then_some(lifetime);
-        }
-        if key.is_data() {
+            (actual_owner == owner && lifetime != 0).then_some(lifetime)?
+        } else if key.is_data() {
             self.data.get(&(key.owner, key.old)).copied().or_else(|| {
                 file.local_block_meta(key.owner, key.old)
                     .filter(|block| block.sdna != 0)
                     .map(|_| self.imported)
-            })
+            })?
         } else {
             self.ids.get(&key.old).copied().or_else(|| {
                 file.id_block_meta(key.old).filter(|block| block.sdna != 0).map(|_| self.imported)
-            })
-        }
+            })?
+        };
+        Some(lifetime.max(self.generation_floor))
     }
 
     fn insert(&mut self, key: Key, generation: u64) {
@@ -1020,6 +1028,10 @@ impl Document {
             None
         } else if finished.object_transforms_only {
             Some(LocalEditKind::Transform)
+        } else if finished.object_names_only {
+            Some(LocalEditKind::ObjectName)
+        } else if finished.first_modifier_only {
+            Some(LocalEditKind::FirstModifier)
         } else if keys().all(|key| {
             // Creation/deletion of the Material ID may change binding lookup;
             // only edits to an existing ID and its owned records qualify.
@@ -1821,15 +1833,10 @@ impl NativeEngine {
         if !self.in_transaction {
             let head = self.store.head();
             if doc.graph.root() != head.root() {
-                let graph = (*doc.graph).clone();
                 if !self.has_live_observers() && self.renderer.is_none() {
-                    let revision = head.revision().checked_add(1)
-                        .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
-                    self.store = SceneStore::new(crate::store::retag(graph, revision)?);
-                    doc.graph = self.store.head();
-                    self.doc = doc;
-                    return Ok(());
+                    return self.publish_restored_snapshot(doc);
                 }
+                let graph = (*doc.graph).clone();
                 return self.publish(doc, graph);
             }
             doc.graph = head;
@@ -1837,9 +1844,30 @@ impl NativeEngine {
         self.doc = doc;
         Ok(())
     }
+    /// Install an already validated graph without diffing it against the discarded head.
+    /// Callers have no live readers of the current store.
+    fn publish_restored_snapshot(&mut self, mut doc: Document) -> Result<()> {
+        let revision = self.store.head().revision().checked_add(1)
+            .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
+        let graph = (*doc.graph).clone();
+        if graph.revision() > revision {
+            return self.publish(doc, graph);
+        }
+        self.store = SceneStore::new(crate::store::retag(graph, revision)?);
+        doc.graph = self.store.head();
+        self.doc = doc;
+        self.epochs = epochs::Epochs::default();
+        Ok(())
+    }
+
     pub fn exact_save(&self) -> &[u8] {
         self.doc.bytes()
     }
+    /// The visible store's revision without evaluating deferred authored edits.
+    pub fn published_scene_revision(&self) -> u64 {
+        self.store.head().revision()
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         if self.doc.dirty {
             match self.doc.flush_document() {
@@ -2072,8 +2100,7 @@ impl NativeEngine {
                             self.doc.graph = head;
                         } else {
                             let doc = self.doc.clone();
-                            let graph = doc.graph.clone();
-                            if let Err(error) = self.publish(doc, (*graph).clone()) {
+                            if let Err(error) = self.publish_evaluation(doc) {
                                 self.freestyle_clipboard = freestyle_clipboard;
                                 self.legacy_curve_row = legacy_curve_row;
                                 self.editor_clipboard = editor_clipboard;
@@ -2427,10 +2454,7 @@ impl NativeEngine {
     }
 
     fn handle(&self, key: Key) -> Result<Handle> {
-        let generation = self
-            .doc
-            .lifetimes
-            .get(self.doc.blend(), &key)
+        let generation = self.doc.lifetimes.get(self.doc.blend(), &key)
             .ok_or_else(|| ShimError::removed("unknown handle"))?;
         Ok(Handle { key, generation, row: None })
     }

@@ -36,6 +36,7 @@ serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = "2.6"
 tempfile.workspace = true
 thiserror.workspace = true
+wide = "1.8"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net"] }
