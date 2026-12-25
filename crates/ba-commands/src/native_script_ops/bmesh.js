@@ -279,8 +279,7 @@ const ops = Object.freeze({
   },
   remove_doubles(bm, options = {}) {
     const {verts, dist, use_connected} = optionsFor("remove_doubles", options, {verts: [], dist: 0, use_connected: false});
-    unsupported("use_connected", use_connected);
-    return run(bm, "remove_doubles", {op: "merge_by_distance", distance: dist}, [indices(meshHandle(bm), verts, 0), empty, empty]);
+    return run(bm, "remove_doubles", {op: "merge_by_distance", distance: dist, use_connected}, [indices(meshHandle(bm), verts, 0), empty, empty]);
   },
   recalc_face_normals(bm, options = {}) {
     const {faces} = optionsFor("recalc_face_normals", options, {faces: []});

@@ -82,9 +82,14 @@ impl Mesh {
                 Ok(Vec::new())
             }
             "remove_doubles" => {
-                let verts = verts()?;
-                if verts.len() > 1 {
-                    self.weld(&verts, number(op, "distance", 0.), false)?;
+                let distance = number(op, "distance", 0.);
+                if flag(op, "use_connected", false) {
+                    self.weld_connected(indices[0], distance)?;
+                } else {
+                    let verts = verts()?;
+                    if verts.len() > 1 && distance >= 0. {
+                        self.weld(&verts, distance, false)?;
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -95,6 +100,10 @@ impl Mesh {
                 if !inset && ids.is_empty() {
                     ids = edges()?;
                     domain = Domain::Edge;
+                    if ids.is_empty() {
+                        ids = verts()?;
+                        domain = Domain::Vert;
+                    }
                 }
                 let mut result = blank();
                 if ids.is_empty() {
@@ -104,6 +113,13 @@ impl Mesh {
                 self.check_growth(if inset { "inset" } else { "extrude" }, op, &sel)?;
                 let start = self.faces.len();
                 let start_vert = self.positions.len();
+                if domain == Domain::Vert {
+                    // Standalone input vertices duplicate and get a connecting
+                    // edge; that edge is not part of Blender's output slot.
+                    self.region_faces(op, &sel, None)?;
+                    result[0].extend(start_vert..self.positions.len());
+                    return Ok(vec![("geom", result)]);
+                }
                 let old = self.face_edges();
                 let loose = self.loose();
                 let mut tops = Vec::new();

@@ -365,6 +365,37 @@ return [before,m.vertices.length,m.polygons.length,Array.from(m.polygons[0].vert
 }
 
 #[test]
+fn bmesh_connected_weld_keeps_disconnected_coincident_vertices_and_first_target() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import bmesh from "bmesh";
+const me = D.meshes.new("Connected");
+me.from_pydata([[0,0,0],[0.125,0,0],[0,0,0],[0.25,0,0]], [[0,1],[1,3]], []);
+const bm = bmesh.new();
+bm.from_mesh(me);
+bmesh.ops.remove_doubles(bm, {verts:[bm.verts[1],bm.verts[0],bm.verts[2],bm.verts[3]],dist:0.2,use_connected:true});
+return Array.from(bm.verts, v => v.co.x);
+"#);
+    assert_eq!(actual, json!([0.125, 0]));
+}
+
+#[test]
+fn bmesh_extrude_single_vertex_returns_the_duplicate_not_the_connection() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import bmesh from "bmesh";
+const me = D.meshes.new("Wire");
+me.from_pydata([[1,2,3]], [], []);
+const bm = bmesh.new();
+bm.from_mesh(me);
+const {geom} = bmesh.ops.extrude_face_region(bm, {geom: [bm.verts[0]]});
+bmesh.ops.translate(bm, {verts: geom, vec: [0,0,2]});
+return [geom.map(v=>Array.from(v.co)), Array.from(bm.edges[0].verts, v=>Array.from(v.co))];
+"#);
+    assert_eq!(actual, json!([[[1,2,5]], [[1,2,3],[1,2,5]]]));
+}
+
+#[test]
 fn parity_bmesh_stock_operators_expose_blender_output_slots() {
     let mut b = Bench::new();
     let actual = b.result(r#"

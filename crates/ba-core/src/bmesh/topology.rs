@@ -178,6 +178,60 @@ impl Mesh {
         Ok(())
     }
 
+    pub(super) fn weld_connected(&mut self, ids: Option<&[i32]>, distance: f32) -> Result<()> {
+        let n = self.positions.len();
+        let count = ids.map_or(n, <[i32]>::len);
+        let selected = || (0..count).map(move |i| ids.map_or(i, |ids| ids[i] as usize));
+        ensure!(selected().all(|i| i < n), "BMesh element index out of bounds");
+        if count < 2 || distance <= 0. {
+            return Ok(());
+        }
+        let mut pending = vec![false; n];
+        for i in selected() { pending[i] = true; }
+        let mut links = vec![(Vec::new(), Vec::new()); n];
+        for &[a, b] in &self.edges {
+            if pending[a] && pending[b] {
+                links[a].0.push(b);
+                links[b].0.push(a);
+            }
+        }
+        for (i, face) in self.faces.iter().enumerate().filter(|(_, face)| face.corners.len() > 3) {
+            for c in &face.corners {
+                if pending[c.vertex] { links[c.vertex].1.push(i); }
+            }
+        }
+        let mut map: Vec<_> = (0..n).collect();
+        let mut keep = vec![true; n];
+        let mut seen_faces = vec![usize::MAX; self.faces.len()];
+        let mut stack = Vec::new();
+        let mut changed = false;
+        let distance_squared = distance * distance;
+        for root in selected() {
+            if !std::mem::take(&mut pending[root]) { continue; }
+            let origin = self.positions[root];
+            stack.push(root);
+            while let Some(vertex) = stack.pop() {
+                let mut visit = |other: usize| {
+                    if pending[other] && origin.distance_squared(self.positions[other]) < distance_squared {
+                        pending[other] = false;
+                        map[other] = root;
+                        keep[other] = false;
+                        changed = true;
+                        stack.push(other);
+                    }
+                };
+                for &other in &links[vertex].0 { visit(other); }
+                for &i in &links[vertex].1 {
+                    if seen_faces[i] == root { continue; }
+                    seen_faces[i] = root;
+                    for c in &self.faces[i].corners { visit(c.vertex); }
+                }
+            }
+        }
+        if changed { self.weld_map(&map, keep); }
+        Ok(())
+    }
+
     pub(super) fn weld_map(&mut self, map: &[usize], keep: Vec<bool>) {
         self.weld_map_with_wires(map, keep, false);
     }
