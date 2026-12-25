@@ -856,6 +856,28 @@ fn mesh_columns_read_and_write_in_place() {
 }
 
 #[test]
+fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.result(r#"
+const o = D.objects.get("Cube"), m = o.data;
+const uv = m.uv_layers.new({name:"Rows",do_init:false});
+uv.data[1].uv = [0.25,0.75];
+const t = o.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+const before = t.vertices[1].co.toArray();
+const small = t.uv_layers.get("Rows").data[1].uv.toArray();
+const offsets = [t.polygons[0].loop_start,t.polygons[0].loop_total,
+  t.loops[1].vertex_index===m.loops[1].vertex_index];
+const values = new Float32Array(3*t.vertices.length);
+t.vertices.foreach_get("co",values);
+t.vertices[1].co.z = 6;
+const uvValues = new Float32Array(t.loops.length*2);
+t.uv_layers.get("Rows").data.foreach_get("uv",uvValues);
+return [before.every((x,i)=>x===values[3+i]),small,[uvValues[2],uvValues[3]],offsets,
+  t.vertices[1].co.z,m.vertices[1].co.z===before[2]];
+"#), json!([true, [0.25, 0.75], [0.25, 0.75], [0, 4, true], 6, true]));
+}
+
+#[test]
 fn mathutils_is_the_run_s_own() {
     let mut bench = Bench::new();
     assert_eq!(

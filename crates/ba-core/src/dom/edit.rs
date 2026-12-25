@@ -70,6 +70,7 @@ pub(super) struct EditFinish {
     pub ops: Vec<CacheOp>,
     pub next_addr: u64,
     pub object_transforms_only: bool,
+    pub mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
 }
 
 pub(super) struct Edit<'a> {
@@ -79,6 +80,7 @@ pub(super) struct Edit<'a> {
     changed: HashMap<Key, Vec<u8>>,
     shared: HashMap<Key, BlockPayload>,
     mesh_copies: Vec<(u64, u64)>,
+    mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
     default_materials: Vec<u64>,
     added: Vec<Key>,
     deleted: HashSet<Key>,
@@ -110,6 +112,7 @@ impl<'a> Edit<'a> {
             changed: HashMap::default(),
             shared: HashMap::default(),
             mesh_copies: Vec::new(),
+            mesh_row: None,
             default_materials: Vec::new(),
             added: Vec::new(),
             deleted: HashSet::default(),
@@ -272,6 +275,13 @@ impl<'a> Edit<'a> {
         self.cache.clone()
     }
 
+    pub(super) fn add_owned_raw_data(&mut self, owner: u64, mut bytes: Vec<u8>) -> Result<Key> {
+        let len = bytes.len().checked_next_multiple_of(4)
+            .ok_or_else(|| ShimError::range("block size overflow"))?;
+        bytes.resize(len, 0);
+        self.add_shared_data(owner, 0, 1, bytes.into())
+    }
+
     pub(super) fn add_shared_data(
         &mut self, owner: u64, sdna: usize, count: usize, payload: BlockPayload,
     ) -> Result<Key> {
@@ -293,6 +303,10 @@ impl<'a> Edit<'a> {
         self.added.reserve(count);
         self.shared.reserve(count);
         Ok(self.next)
+    }
+
+    pub(super) fn note_mesh_row(&mut self, old: u64, kind: super::MeshEditKind, rows: std::ops::Range<usize>) {
+        self.mesh_row = Some((old, kind, rows));
     }
 
     pub(super) fn note_mesh_copy(&mut self, copy: u64, original: u64) {
@@ -360,6 +374,67 @@ impl<'a> Edit<'a> {
             self.changed.insert(key, copy);
         }
         Ok(self.changed.get_mut(&key).unwrap().as_mut_slice())
+    }
+
+    /// Patch DATA without materializing its untouched bytes.
+    pub(super) fn patch_data(&mut self, key: Key, offset: usize, bytes: &[u8]) -> Result<()> {
+        let block = self.block(key)?;
+        let end = offset.checked_add(bytes.len())
+            .filter(|&end| end <= block.len)
+            .ok_or_else(|| ShimError::range("mesh buffer extends past data block"))?;
+        if let Some(buf) = self.changed.get_mut(&key) {
+            buf[offset..end].copy_from_slice(bytes);
+            return Ok(());
+        }
+        let staged = self.shared.remove(&key);
+        let was_staged = staged.is_some();
+        let mut payload = staged.or_else(|| self.file.shared_local_payload(key.owner, key.old))
+            .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
+        let mut input = bytes;
+        let same = payload.slice(offset..end).unwrap().chunks().all(|chunk| {
+            let (current, tail) = input.split_at(chunk.len());
+            input = tail;
+            current == chunk
+        });
+        if !same {
+            payload.write_at(offset, bytes).unwrap();
+            self.shared.insert(key, payload);
+        } else if was_staged {
+            self.shared.insert(key, payload);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_shared_data(&mut self, key: Key, payload: BlockPayload) -> Result<()> {
+        let block = self.block(key)?;
+        if !key.is_data() || block.len != payload.len() {
+            return Err(ShimError::range("edited DATA block length mismatch"));
+        }
+        self.changed.remove(&key);
+        self.shared.insert(key, payload);
+        Ok(())
+    }
+
+    /// Replace a raw DATA block with an already encoded owned buffer.
+    pub(super) fn replace_raw_data(&mut self, key: Key, bytes: Vec<u8>) -> Result<()> {
+        let block = self.block(key)?;
+        if block.len != bytes.len() {
+            return Err(ShimError::range("edited block length mismatch"));
+        }
+        if self.shared.get(&key).is_some() || self.changed.get(&key).is_some() {
+            return self.patch_data(key, 0, &bytes);
+        }
+        let current = self.file.shared_local_payload(key.owner, key.old)
+            .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
+        let mut input = bytes.as_slice();
+        if !current.chunks().all(|chunk| {
+            let (current, tail) = input.split_at(chunk.len());
+            input = tail;
+            current == chunk
+        }) {
+            self.shared.insert(key, bytes.into());
+        }
+        Ok(())
     }
 
     fn range(&self, key: Key, path: &str) -> Result<std::ops::Range<usize>> {
@@ -677,7 +752,7 @@ impl<'a> Edit<'a> {
             });
         }
 
-        let mut changed_keys = Vec::with_capacity(self.changed.len());
+        let mut changed_keys = Vec::with_capacity(self.changed.len() + self.shared.len());
         for &key in &self.deleted {
             if self.added_blocks.contains_key(&key) {
                 continue;
@@ -713,9 +788,17 @@ impl<'a> Edit<'a> {
             changed_keys.push(key);
         }
 
+        for (key, payload) in self.shared {
+            if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
+                continue;
+            }
+            delta.shared_data.push((key.owner, key.old, payload));
+            changed_keys.push(key);
+        }
         let object_transforms_only = added.is_empty()
             && deleted.is_empty()
             && delta.changed_data.is_empty()
+            && delta.shared_data.is_empty()
             && delta.changed_ids.iter().all(|(old, bytes)| {
                 let Some(value) = self.file.get(*old).filter(|value| value.ty() == "Object") else {
                     return false;
@@ -748,6 +831,7 @@ impl<'a> Edit<'a> {
             ops: self.ops,
             next_addr: self.next,
             object_transforms_only,
+            mesh_row: self.mesh_row,
         })
     }
 }
