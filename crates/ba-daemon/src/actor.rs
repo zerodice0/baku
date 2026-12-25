@@ -726,10 +726,13 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         command: req.cmd.clone(),
         since: Instant::now(),
     });
-    // Small, validated row edits can stay authored-only until a script reads
-    // evaluated data. In particular, do not lower a cage a restore discards.
-    let defer_preview = matches!(req.cmd.as_str(), "script.run" | "program.run" | "snapshot.restore")
-        && actor.engine.can_defer_mesh_row_evaluation();
+    // Validated geometry can stay authored-only for metadata and script reads.
+    // Do not lower the old scene just to discard it on open, reset or restore.
+    let defer_preview = matches!(
+        req.cmd.as_str(),
+        "script.run" | "program.run" | "session.info" | "session.open" | "session.reset"
+            | "snapshot.restore"
+    ) && actor.engine.can_defer_mesh_row_evaluation();
     if !defer_preview {
         let _ = actor.engine.flush_deferred_eval();
     }
