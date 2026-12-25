@@ -584,7 +584,10 @@ impl NativeEngine {
         let v = self.value(h)?;
         let (field, ty) = match (v.ty(), p) {
             ("ScrArea", "winx" | "winy") => (p, "int"),
+            ("ARegion", "regiontype") => ("regiontype", "int"),
             ("SpaceFile", "browse_mode") => ("browse_mode", "int"),
+            ("SpaceImage", "cursor_location") => ("cursor", "vec2"),
+            ("TransformOrientation", "matrix") => ("mat", "mat3"),
             ("bNode", "flag") => ("flag", "int"),
             ("bNode", "type_legacy") => ("type_legacy", "int"),
             ("bNodeSocket", "flag") => ("flag", "int"),
@@ -681,7 +684,7 @@ impl NativeEngine {
                     field,
                     &[set.as_f64().ok_or_else(|| ShimError::value(p))? as f32],
                 ),
-                "vec3" | "vec4" => e.floats(
+                "vec2" | "vec3" | "vec4" => e.floats(
                     h.key,
                     field,
                     &serde_json::from_value::<Vec<f32>>(set).map_err(|_| ShimError::value(p))?,
@@ -700,6 +703,8 @@ impl NativeEngine {
             "bool" => json!(v.int(field) != 0),
             "float" => json!(v.float(field)),
             "text" => json!(v.string(field)),
+            "vec2" => json!(v.floats::<2>(field)),
+            "mat3" => json!(v.floats::<9>(field)),
             "vec3" => json!(v.floats::<3>(field)),
             "vec4" => json!(v.floats::<4>(field)),
             "vec2i" => json!(v.field(field).map(|f| [
@@ -1445,6 +1450,69 @@ impl NativeEngine {
         let path = record.list("paths").nth(offset)
             .ok_or_else(|| ShimError::missing("no active keying set path"))?;
         self.remove_keying_paths(set, Some(self.handle(Key::data(set.owner(), path.old()))?), index - 1)
+    }
+
+    pub fn transform_orientation_matrix(&self, scene: Handle, name: &str) -> Result<Option<[f32; 9]>> {
+        Ok(self.value(scene)?.list("transform_spaces").find(|x| x.string("name") == name)
+            .map(|x| x.floats("mat")))
+    }
+
+    pub fn create_transform_orientation(&mut self, scene:Handle, name:&str, mat:&[f32;9], overwrite:bool, activate:bool) -> Result<()> {
+        self.writable(scene)?;
+        let record=self.value(scene)?;
+        let name=&name[..name.floor_char_boundary(63)];
+        let previous=overwrite.then(||record.list("transform_spaces").find(|x|x.string("name")==name)).flatten()
+            .map(|v|Key::data(scene.owner(),v.old()));
+        let name=if overwrite {name.to_owned()}else{
+            let used=record.list("transform_spaces").map(|x|x.string("name")).collect::<HashSet<_>>();
+            crate::dom::ids::view_layers::unique_name(&used,name).into_owned()
+        };
+        self.transaction(|this| {
+            this.edit(|e| {
+                let k=if let Some(k)=previous {k}else{
+                    let k=e.add(scene.owner(),"TransformOrientation",1)?;
+                    e.string(k,"name",&name)?;
+                    e.push(scene.key,"transform_spaces",k)?;
+                    k
+                };
+                e.floats(k,"mat",mat)
+            })?;
+            if activate {this.apidata_orientation(scene,0,Some(&name))?;}
+            Ok(())
+        })
+    }
+
+    pub fn can_delete_transform_orientation(&self, scene: Handle) -> Result<bool> {
+        let record=self.value(scene)?;
+        let slot=record.field("orientation_slots").and_then(|v|v.at(0)).ok_or_else(||ShimError::missing("transform orientation slot"))?;
+        Ok(slot.int("type")==1024 && slot.int("index_custom")>=0)
+    }
+
+    pub fn delete_transform_orientation(&mut self,scene:Handle)->Result<()> {
+        self.writable(scene)?;
+        let record=self.value(scene)?;
+        let slots=record.field("orientation_slots").ok_or_else(||ShimError::missing("transform orientation slots"))?;
+        let index=slots.at(0).ok_or_else(||ShimError::missing("transform orientation slot"))?.int("index_custom");
+        let old=record.list("transform_spaces").nth(index as usize).ok_or_else(||ShimError::missing("active transform orientation"))?.old();
+        let updates=(0..4).filter_map(|i|{
+            let slot=slots.at(i)?;
+            let which=slot.field("index_custom")?;
+            let ty=slot.field("type")?;
+            (ty.int("")==1024 && which.int("")>=index).then_some((
+                ty.offset()-slots.offset(),which.offset()-slots.offset(),which.int("")
+            ))
+        }).collect::<Vec<_>>();
+        self.edit(|e| {
+            let k=Key::data(scene.owner(),old);
+            e.unlink(scene.key,"transform_spaces",k)?;
+            e.delete(k)?;
+            let dst=e.field(scene.key,"orientation_slots")?;
+            for (ty,idx,value) in updates {
+                let next=if value==index {dst[ty..ty+4].fill(0);-1}else{value-1};
+                dst[idx..idx+4].copy_from_slice(&(next as i32).to_le_bytes());
+            }
+            Ok(())
+        })
     }
 
     pub fn apidata_orientation(

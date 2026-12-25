@@ -248,6 +248,10 @@ function __adMembers(p,t) {
   else if(type==="LayerCollection")__adLayerCollection(p);
   else if(type==="ViewLayer")__adViewLayer(p);
   else if(type==="Scene")__adScene(p);
+  else if(type==="TransformOrientation")__member(p,"matrix",function(){
+    const m=__adRaw(this,"matrix");
+    return __Matrix([0,1,2].map(i=>[m[i],m[i+3],m[i+6]]));
+  });
   else if(type==="KeyingSet"||type==="KeyingSetPath")__adKeyingRecord(p,type);
   else if(type==="WindowManager"){
     __adRecord(p,"active_window","owned","windows.first");
@@ -264,6 +268,17 @@ function __adMembers(p,t) {
     __member(p,"height",function(){return __adRaw(this,"winy");});
     // A headless area has no onscreen view to invalidate.
     __method(p,"tag_redraw",function(){});
+  }
+  else if(type==="Region"){
+    const types=["WINDOW","HEADER","CHANNELS","TEMPORARY","UI","TOOLS","TOOL_PROPS","PREVIEW","HUD",
+      "NAVIGATION_BAR","EXECUTE","FOOTER","TOOL_HEADER","XR","ASSET_SHELF","ASSET_SHELF_HEADER","SCRUBBING"];
+    __member(p,"type",function(){return types[__adRaw(this,"regiontype")];});
+  }
+  else if(type==="SpaceImageEditor"){
+    __member(p,"type",()=>"IMAGE_EDITOR");
+    const get=o=>__adRaw(o,"cursor_location"),set=(o,v)=>__adRaw(o,"cursor_location",__unwrap(v));
+    __member(p,"cursor_location",function(){const o=this;return __custom_vec(2,"v",()=>get(o),v=>set(o,v));},
+      function(v){set(this,v);});
   }
   else if(type==="SpaceFileBrowser"){
     __member(p,"type",()=>"FILE_BROWSER");
