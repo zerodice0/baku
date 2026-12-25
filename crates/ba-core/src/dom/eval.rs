@@ -1804,6 +1804,29 @@ mod tests {
     }
 
     #[test]
+    fn mixed_material_edit_validates_the_mesh_before_publishing() -> Result<()> {
+        let (mut engine, _, mesh, _, tree) = material_edit_scene()?;
+        let node = engine.find_node(tree, "Principled BSDF")?;
+        let roughness = engine.find_socket(node, "Roughness")?;
+        let checkpoint = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| {
+            engine.set_socket_float(roughness, 0.25)?;
+            let key = Key::id(mesh.old());
+            let mesh = engine.value(mesh)?;
+            let count = if mesh.field("verts_num").is_some() { "verts_num" } else { "totvert" };
+            let vertices = mesh.int(count);
+            engine.edit(|edit| edit.int(key, count, vertices + 1))
+        })?;
+        let (_, counts) = count_eval(|| Ok(engine.validate_command_edits(&checkpoint).unwrap_err()))?;
+        assert!(counts.full_lowers > 0);
+        assert_eq!(counts.material_patches, 0);
+        engine.restore(&checkpoint)?;
+        assert_eq!(engine.snapshot().root(), checkpoint.snapshot().root());
+        assert_eq!(engine.exact_save(), checkpoint.exact_save());
+        Ok(())
+    }
+
+    #[test]
     fn material_displacement_edits_keep_the_rendered_displacement_graph() -> Result<()> {
         let (mut engine, _, _, material, tree) = material_edit_scene()?;
         let height = engine.defer_evaluation(|engine| {
