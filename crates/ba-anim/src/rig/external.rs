@@ -39,6 +39,12 @@ pub(super) struct Sources {
 }
 
 impl Sources {
+    pub(super) fn set_saved_frame(&mut self, frame: Option<f32>) {
+        for source in self.rigs.values_mut() {
+            source.rig.set_saved_frame(frame);
+        }
+    }
+
     pub(super) fn bind<'a>(
         &mut self,
         object: Value<'a>,

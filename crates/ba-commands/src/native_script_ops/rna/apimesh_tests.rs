@@ -522,6 +522,40 @@ return [initial, changed, next, temp.vertices.length];
 }
 
 #[test]
+fn getting_the_same_deferred_graph_keeps_evaluated_mesh_handles_live() {
+    let actual = js(r#"
+const object = D.objects.get("Cube");
+C.evaluated_depsgraph_get();
+object.data.vertices[0].co.z = 0.125;
+const mesh = object.evaluated_get(C.evaluated_depsgraph_get()).data;
+const vertex = mesh.vertices[0];
+C.evaluated_depsgraph_get();
+return [mesh.vertices.length, vertex.co.z];
+"#);
+    assert_eq!(actual, json!([8, 0.125]));
+}
+
+#[test]
+fn temporary_evaluated_mesh_columns_survive_until_cleared_or_replaced() {
+    let actual = js(r#"
+const object = D.objects.get("Cube");
+const evaluated = object.evaluated_get(C.evaluated_depsgraph_get());
+const first = evaluated.to_mesh();
+const second = object.evaluated_get(C.evaluated_depsgraph_get()).to_mesh();
+const isRemoved = m => {
+  try { m.vertices[0].co.z; return false; }
+  catch (e) { return e instanceof ReferenceError; }
+};
+const replaced = isRemoved(first);
+const count = second.vertices.length;
+evaluated.to_mesh_clear();
+const third = evaluated.to_mesh();
+return [replaced, isRemoved(second), count, third.vertices[0].co.z === object.data.vertices[0].co.z];
+"#);
+    assert_eq!(actual, json!([true, true, 8, true]));
+}
+
+#[test]
 fn parity_apimesh_hair_mutation_and_normals() {
     let actual = js(r#"
 const hair=D.hair_curves.new('Hair');
