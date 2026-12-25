@@ -344,12 +344,9 @@ pub fn capture_status_snapshot(
     cached_entities: Option<u64>,
 ) -> (Value, u64) {
     let entities = cached_entities.unwrap_or_else(|| {
-        engine
-            .scene_inspect_json()
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v["objects_total"].as_u64())
-            .unwrap_or(0)
+        engine.active_scene().ok()
+            .and_then(|scene| engine.value(scene).ok())
+            .map_or(0, |scene| scene.file().ids("OB").count() as u64)
     });
     let filepath = engine.file_path();
     let mut info = json!({
