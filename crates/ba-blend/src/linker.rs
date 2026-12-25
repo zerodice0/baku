@@ -1379,12 +1379,18 @@ pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result
         }
         ids.insert(id.old, (id.library, id.code));
     }
-    if !has_expanded {
+    let blocks = file.blocks();
+    // Blender reads full ID blocks after a Library into that Library's Main.
+    // New local IDs can be appended there even when every link is already
+    // serialized as a placeholder or belongs to a packed archive.
+    if !has_expanded && !blocks.iter().skip_while(|b| b.code != *b"LI\0\0").any(|b| {
+        b.code != *b"DATA" && !by_library.contains_key(&b.old) && !ids.contains_key(&b.old)
+            && id_value(file, b).is_some()
+    }) {
         return Ok(Cow::Borrowed(file.as_bytes()));
     }
 
     let mut plan = Plan::new(file);
-    let blocks = file.blocks();
     let mut references = HashMap::<u64, (usize, bool)>::new();
     for &old in roots {
         if ids.contains_key(&old) {
