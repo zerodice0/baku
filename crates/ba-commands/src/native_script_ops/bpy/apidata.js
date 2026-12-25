@@ -398,6 +398,7 @@ function __adScene(p) {
     const scene=this;return __adCollection(Array.from({length:4},(_,i)=>{
       const slot={};__adRna(slot,"TransformOrientationSlot");
       __member(slot,"type",()=>__ad("orientation",scene,i)[0],v=>__ad("orientation",scene,i,v));
+      __member(slot,"use",()=>__ad("orientation_use",scene,i),v=>__ad("orientation_use",scene,i,__adType(v,"boolean","TransformOrientationSlot.use")));
       __member(slot,"custom_orientation",()=>__wrap(__ad("orientation",scene,i)[1]));
       __method(slot,"path_from_id",k=>"transform_orientation_slots["+i+"]"+(k?"."+k:""));
       return slot;
@@ -406,9 +407,33 @@ function __adScene(p) {
 }
 function __adKeyingSets(scene,all){
   const local=()=>__wrap(__host.get(scene.__h,"keying_sets").__r);
-  const builtin=__adKeyingSets.memo??=__host.apidatameta("node","$keying_sets").map(([bl_idname,bl_label,bl_description])=>{
-    const set={bl_idname,bl_label,bl_description,name:bl_idname,is_path_absolute:false,paths:__adCollection([])};
-    __adRna(set,"KeyingSet");return Object.freeze(set);
+  const builtin=__adKeyingSets.memo??=__host.apidatameta("node","$keying_sets").map(([id,label,description])=>{
+    const type_info={}, paths=__adCollection([]);
+    let options=new Set(id.startsWith("BUILTIN_KSI_Visual")?["INSERTKEY_VISUAL"]:[]);
+    const set={type_info,paths};
+    __adRna(type_info,id);
+    for(const [key,initial] of [["bl_idname",id],["bl_label",label],["bl_description",description]]){
+      let value=initial;
+      __member(set,key,()=>value,v=>{value=__adType(v,"string",key);});
+      __member(type_info,key,()=>initial);
+    }
+    __member(type_info,"bl_options",()=>new Set(options),v=>{
+      const allowed=__adMeta("KeyingSetInfo").properties.get("bl_options").enum_items;
+      const next=new Set(v);
+      for(const option of next) if(!allowed.get(option)) throw __err(TypeError,"invalid keying set option "+option,"RNA_VALUE");
+      options=next;
+    });
+    __member(set,"is_path_absolute",()=>false);
+    __member(paths,"active",()=>null);
+    __member(paths,"active_index",()=>0);
+    const visual=options.has("INSERTKEY_VISUAL"), needed=options.has("INSERTKEY_NEEDED");
+    for(const [key,initial] of [["use_insertkey_override_needed",needed],["use_insertkey_override_visual",visual],
+      ["use_insertkey_needed",needed],["use_insertkey_visual",visual]]){
+      let value=initial;
+      __member(set,key,()=>value,v=>{value=__adType(v,"boolean",key);});
+    }
+    __adRna(set,"KeyingSet");
+    return Object.freeze(set);
   });
   const p=Object.create(local());
   const vals=()=>all?[...local(),...builtin]:local().values();
@@ -464,9 +489,24 @@ function __adWindow(p){
   __member(p,"screen",function(){const hook=__wrap(__ad("owned",this,"workspace_hook"));const layout=hook?__wrap(__ad("owned",hook,"act_layout")):null;return layout?__wrap(__ad("owned",layout,"screen")):null;});
   __member(p,"view_layer",function(){return this.scene?.view_layers.get(__adRaw(this,"view_layer_name"))??null;},function(v){__host.vlset(v?.__h);});
 }
-function __adSub(p,h,prefix) {
-  if(prefix!=="render"&&prefix!=="view_settings")return;
-  __adRna(p,prefix==="render"?"RenderSettings":"ColorManagedViewSettings");
+function __adSub(p,h,prefix,type) {
+  if (__CYCLES_SUBS[type]?.[prefix]) return;
+  const names={
+    Scene:{render:"RenderSettings",view_settings:"ColorManagedViewSettings",eevee:"SceneEEVEE",
+      display_settings:"ColorManagedDisplaySettings",unit_settings:"UnitSettings",cursor:"View3DCursor"},
+    Camera:{dof:"CameraDOFSettings",stereo:"CameraStereoData"},
+    Image:{colorspace_settings:"ColorManagedInputColorspaceSettings"},
+    ViewLayer:{freestyle_settings:"FreestyleSettings"},
+    ToolSettings:{image_paint:"ImagePaint",gpencil_sculpt:"GPencilSculptSettings",
+      curve_paint_settings:"CurvePaintSettings",paint_mode:"PaintModeSettings",uv_sculpt:"UvSculpt"},
+  };
+  let meta=__adMeta(type);
+  for(const part of prefix.split(".")){
+    const name=part==="unified_paint_settings"?"UnifiedPaintSettings":names[meta.identifier]?.[part];
+    meta=name===undefined?meta.properties.get(part)?.fixed_type:__adMeta(name);
+    if(!meta) break;
+  }
+  if(meta) __adRna(p,meta.identifier);
   if(prefix==="render")__method(p,"frame_path",function(opts={}){return __host.apidata("frame_path",h,typeof opts==="number"?{frame:opts}:opts);});
 }
 function __adLattice(p) {
@@ -606,7 +646,7 @@ function __adNode(p){
       }
       if(best!==null){
         const link={from_node:this,to_node:this,from_socket:best,to_socket:out,is_valid:true,is_muted:false,multi_input_sort_id:0,is_hidden:best.hide||out.hide};
-        __adRna(link,"NodeLink");links.push(link);
+        __adRna(link,"NodeInternalLink");links.push(link);
       }
     }
     return __adCollection(links);
@@ -616,7 +656,11 @@ function __adSocket(p){
   __adRecord(p,"node","socket_owner");
   __member(p,"show_expanded",function(){return !(__adRaw(this,"flag")&64);},function(v){__adRaw(this,"flag",(__adRaw(this,"flag")&~64)|(__adType(v,"boolean","show_expanded")?0:64));});
   __member(p,"is_inactive",function(){return !this.is_unavailable&&this.is_linked&&this.links.values().every(l=>l.is_muted);});
-  __member(p,"bl_label",function(){return this.type[0]+this.type.slice(1).toLowerCase();});
+  __member(p,"bl_label",function(){
+    const type=this.type;
+    return ({CUSTOM:"",VALUE:"Float",RGBA:"Color",INT:"Integer",INT_VECTOR:"Integer Vector"})[type] ??
+      (type[0]+type.slice(1).toLowerCase());
+  });
 }
 function __adLink(p){
   __member(p,"is_hidden",function(){

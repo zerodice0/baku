@@ -468,6 +468,27 @@ def bind(records, node_type, base, key, prop):
     return row
 
 
+def emit_socket_structures(names, output):
+    # A fresh unlinked tree captures default inference, not the declared display shape.
+    tree = bpy.data.node_groups.new('RNA default socket structures', 'GeometryNodeTree')
+    for name in names:
+        tree.nodes.new(name)
+    bpy.context.view_layer.update()
+    values = {}
+    for node in tree.nodes:
+        sides = [
+            {socket.identifier: socket.inferred_structure_type
+             for socket in sockets if socket.inferred_structure_type != 'SINGLE'}
+            for sockets in (node.inputs, node.outputs)
+        ]
+        if any(sides):
+            values[node.bl_idname] = sides
+    rows = [json.dumps(name) + ':' + json.dumps(sides, separators=(',', ':'), sort_keys=True)
+            for name, sides in sorted(values.items())]
+    output.write_text('{\n' + ',\n'.join(rows) + '\n}\n')
+    bpy.data.node_groups.remove(tree)
+
+
 def emit(work, corpus):
     records=Records(work/'node-rna-stock.blend')
     b=records.blend
@@ -517,6 +538,7 @@ def emit(work, corpus):
             all_nodes.setdefault(family,{})[name]=schema
     output=pathlib.Path(__file__).with_name('node_rna53.json')
     output.write_text(json.dumps(all_nodes, separators=(',', ':'), ensure_ascii=False) + '\n')
+    emit_socket_structures(all_nodes['GeometryNodeTree'], output.with_name('socket_structure53.json'))
     (work/'node-rna-uncovered.json').write_text(json.dumps(uncovered,indent=2)+'\n')
     print('Generated node RNA bindings:', dict(stats))
 

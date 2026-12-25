@@ -80,6 +80,18 @@ pub(super) fn write_curve_points(
     Ok(())
 }
 
+fn curve_mapping<'a>(
+    record: ba_blend::Value<'a>,
+    inline_field: Option<&str>,
+) -> Option<ba_blend::Value<'a>> {
+    if record.ty() == "CurveMapping" {
+        return Some(record);
+    }
+    let field = inline_field.unwrap_or("curve_mapping");
+    record.field(field).filter(|value| value.ty() == "CurveMapping")
+        .or_else(|| record.follow(curve_mapping_field(record)).filter(|value| value.ty() == "CurveMapping"))
+}
+
 fn curve_count(record: ba_blend::Value<'_>) -> usize {
     match (record.ty(), record.string("idname")) {
         ("CurvesModifierData", _) | (_, "ShaderNodeRGBCurve" | "CompositorNodeCurveRGB" | "TextureNodeCurveRGB") => 4,
@@ -410,9 +422,21 @@ impl NativeEngine {
         &self,
         node: Handle,
     ) -> Result<(bool, &'static str, [f32; 4], Vec<Vec<(f32, f32, i16)>>)> {
+        self.read_curve_mapping_at(node, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn read_curve_mapping_at(
+        &self,
+        node: Handle,
+        field: Option<&str>,
+    ) -> Result<(bool, &'static str, [f32; 4], Vec<Vec<(f32, f32, i16)>>)> {
         let view = self.value(node)?;
         let default_curves = curve_count(view);
-        let Some(cm) = view.field("curve_mapping").or_else(|| view.follow(curve_mapping_field(view))) else {
+        let Some(cm) = curve_mapping(view, field) else {
+            if field.is_some() {
+                return Err(ShimError::missing("CurveMapping"));
+            }
             return Ok((
                 true,
                 "EXTRAPOLATED",
@@ -429,9 +453,12 @@ impl NativeEngine {
         };
         let mut curves = Vec::with_capacity(default_curves);
         if let Some(cm_arr) = cm.field("cm") {
-            for i in 0..default_curves {
+            for i in 0..4 {
                 if let Some(c) = cm_arr.at(i) {
-                    let n = c.int("totpoint").clamp(0, 2048) as usize;
+                    if c.ptr("curve") == 0 {
+                        break;
+                    }
+                    let n = c.int("totpoint").max(0) as usize;
                     let mut pts = Vec::with_capacity(n);
                     for pt in c.array("curve").take(n) {
                         pts.push((pt.float("x"), pt.float("y"), pt.int("flag") as i16));
@@ -448,6 +475,9 @@ impl NativeEngine {
     /// Ensure the mapping has control points. Evaluation tables remain runtime-only.
     pub fn ensure_curve_mapping(&mut self, h: Handle) -> Result<()> {
         let v = self.value(h)?;
+        if v.ty() == "CurveMapping" || v.follow(curve_mapping_field(v)).is_some_and(|v| v.ty() == "CurveMapping") {
+            return Ok(());
+        }
         let Some(inline) = v.field("curve_mapping") else {
             let (n, lo, hi) = match v.string("idname") {
                 "ShaderNodeRGBCurve" | "CompositorNodeCurveRGB" | "TextureNodeCurveRGB" => (4, 0., 1.),
@@ -475,6 +505,7 @@ impl NativeEngine {
             _ => vec![(lo, bottom, 0), (hi, top, 0)],
         };
         let extend = if inline.int("flag") == 0 { "EXTRAPOLATED" } else { extend };
+        curves.resize_with(curve_count(v), || default.clone());
         for curve in &mut curves {
             if curve.len() < 2 {
                 curve.clone_from(&default);
@@ -491,26 +522,27 @@ impl NativeEngine {
         extend: &str,
         curves: &[Vec<(f32, f32, i16)>],
     ) -> Result<()> {
+        self.write_curve_mapping_at(node, None, use_clip, extend, curves)
+    }
+
+    pub fn write_curve_mapping_at(
+        &mut self,
+        node: Handle,
+        inline_field: Option<&str>,
+        use_clip: bool,
+        extend: &str,
+        curves: &[Vec<(f32, f32, i16)>],
+    ) -> Result<()> {
         let extend_horiz = match extend {
             "HORIZONTAL" => true,
             "EXTRAPOLATED" => false,
             _ => return Err(ShimError::value(format!("invalid extend '{extend}'"))),
         };
         self.writable(node)?;
-        let inline = self.value(node)?.field("curve_mapping").is_some();
-        let field = curve_mapping_field(self.value(node)?);
-        if !inline && field == "storage" && self.value(node)?.ptr(field) == 0 {
+        if curve_mapping(self.value(node)?, inline_field).is_none() && inline_field.is_none() {
             self.ensure_curve_mapping(node)?;
         }
-        let (key, prefix) = if inline {
-            (node.key, "curve_mapping.")
-        } else {
-            let old = self.value(node)?.ptr(field);
-            if old == 0 {
-                return Err(ShimError::unsupported("CurveMapping storage unavailable"));
-            }
-            (Key::data(node.owner(), old), "")
-        };
+        let (key, prefix) = self.curve_mapping_write_target(node, inline_field)?;
         self.edit(|e| {
             let flag = format!("{prefix}flag");
             let value = e.value(key)?;
@@ -520,9 +552,102 @@ impl NativeEngine {
             let next = (previous & !17) | i64::from(use_clip) | (i64::from(!extend_horiz) << 4);
             let timestamp = format!("{prefix}changed_timestamp");
             let changed = value.int(&timestamp).saturating_add(1);
-            write_curve_points(e, key, prefix, curves, None)?;
+            write_curve_points(e, key, &prefix, curves, None)?;
             e.int(key, &flag, next)?;
             e.int(key, &timestamp, changed)
+        })
+    }
+
+    fn curve_mapping_write_target(&self, node: Handle, field: Option<&str>) -> Result<(Key, String)> {
+        let record = self.value(node)?;
+        let mapping = curve_mapping(record, field).ok_or_else(|| ShimError::missing("CurveMapping"))?;
+        if mapping.old() != record.old() {
+            return Ok((Key::data(node.owner(), mapping.old()), String::new()));
+        }
+        let prefix = if record.ty() == "CurveMapping" {
+            String::new()
+        } else {
+            format!("{}.", field.unwrap_or("curve_mapping"))
+        };
+        Ok((node.key, prefix))
+    }
+
+    pub fn curve_mapping_property(
+        &mut self,
+        node: Handle,
+        field: Option<&str>,
+        property: &str,
+        set: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let mapping = curve_mapping(self.value(node)?, field).ok_or_else(|| ShimError::missing("CurveMapping"))?;
+        // Blender's initialize() builds transient interpolation tables, not persistent data.
+        // Baku samples the stored curve points directly, so only the mapped curves are needed.
+        if property == "initialize" {
+            let curves = mapping.field("cm").ok_or_else(|| ShimError::missing("CurveMapping.cm"))?;
+            for curve in (0..4).filter_map(|i| curves.at(i)) {
+                let count = curve.int("totpoint");
+                if count != 0 && (count < 2 || curve.ptr("curve") == 0) {
+                    return Err(ShimError::value("CurveMapping has invalid curve points"));
+                }
+            }
+            return Ok(serde_json::Value::Null);
+        }
+        let (rna_field, bound) = match property {
+            "tone" => ("tone", None),
+            "black_level" => ("black", None),
+            "white_level" => ("white", None),
+            "clip_min_x" => ("clipr.xmin", Some((-100.0, mapping.float("clipr.xmax")))),
+            "clip_min_y" => ("clipr.ymin", Some((-100.0, mapping.float("clipr.ymax")))),
+            "clip_max_x" => ("clipr.xmax", Some((mapping.float("clipr.xmin"), 100.0))),
+            "clip_max_y" => ("clipr.ymax", Some((mapping.float("clipr.ymin"), 100.0))),
+            _ => return Err(ShimError::missing(property)),
+        };
+        if let Some(value) = set {
+            self.writable(node)?;
+            let (key, prefix) = self.curve_mapping_write_target(node, field)?;
+            let path = format!("{prefix}{rna_field}");
+            let number = |v: &serde_json::Value| {
+                v.as_f64().map(|n| n as f32).filter(|n| n.is_finite())
+                    .ok_or_else(|| ShimError::value("expected a finite number"))
+            };
+            if let Some((min, max)) = bound {
+                let n = number(value)?.max(min).min(max);
+                self.edit(|e| e.floats(key, &path, &[n]))?;
+            } else if property == "tone" {
+                let tone = match value.as_str() {
+                    Some("STANDARD") => 0,
+                    Some("FILMLIKE") => 2,
+                    _ => return Err(ShimError::value("expected STANDARD or FILMLIKE")),
+                };
+                self.edit(|e| e.int(key, &path, tone))?;
+            } else {
+                let values = value.as_array().filter(|v| v.len() == 3)
+                    .ok_or_else(|| ShimError::value("expected three color components"))?;
+                let rgb = [number(&values[0])?, number(&values[1])?, number(&values[2])?];
+                let (black, white) = if property == "black_level" {
+                    (rgb, mapping.floats::<3>("white"))
+                } else {
+                    (mapping.floats::<3>("black"), rgb)
+                };
+                let multiplier: [f32; 3] = std::array::from_fn(|i| {
+                    (white[i] - black[i]).max(1e-5).recip()
+                });
+                let changed = mapping.int("changed_timestamp").saturating_add(1);
+                self.edit(|e| {
+                    e.floats(key, &path, &rgb)?;
+                    e.floats(key, &format!("{prefix}bwmul"), &multiplier)?;
+                    e.int(key, &format!("{prefix}changed_timestamp"), changed)
+                })?;
+            }
+            return Ok(serde_json::Value::Null);
+        }
+        Ok(if bound.is_some() {
+            json!(mapping.float(rna_field))
+        } else if property == "tone" {
+            json!(if mapping.int(rna_field) == 2 { "FILMLIKE" } else { "STANDARD" })
+        } else {
+            json!(mapping.floats::<3>(rna_field))
         })
     }
 

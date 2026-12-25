@@ -27,7 +27,122 @@ fn text_position(lines: &[String], [line, ch]: TextPos, negative: bool) -> (usiz
     (row, offset(&lines[row], ch))
 }
 
+pub(in crate::dom) fn paint_radius_path(paint: ba_blend::Value<'_>) -> &'static str {
+    if paint.field("unified_paint_settings.unprojected_size").is_some() {
+        "unified_paint_settings.unprojected_size"
+    } else {
+        "unified_paint_settings.unprojected_radius"
+    }
+}
+
+pub(in crate::dom) fn paint_record<'a>(
+    record: ba_blend::Value<'a>,
+    path: &str,
+) -> Option<(ba_blend::Value<'a>, &'static str)> {
+    if record.ty() == "ToolSettings" && path.starts_with("image_paint.") {
+        let paint = record.field("imapaint.paint")?;
+        return Some((paint, "imapaint.paint"));
+    }
+    Some((record.field("paint").filter(|v| v.ty() == "Paint")?, "paint"))
+}
+
 impl NativeEngine {
+    pub fn apidata_orientation_use(
+        &mut self, scene: Handle, index: usize, set: Option<bool>,
+    ) -> Result<bool> {
+        let scene_record = self.value(scene)?;
+        let slots = scene_record.field("orientation_slots")
+            .ok_or_else(|| ShimError::missing("transform orientation slots"))?;
+        let flag = slots.at(index).and_then(|slot| slot.field("flag"))
+            .ok_or_else(|| ShimError::range("transform orientation slot index"))?;
+        let old = flag.int("") as u8;
+        let Some(enabled) = set else { return Ok(old & 1 != 0) };
+        self.writable(scene)?;
+        let offset = flag.offset() - slots.offset();
+        self.edit(|edit| {
+            edit.field(scene.key, "orientation_slots")?[offset] = (old & !1) | u8::from(enabled);
+            Ok(())
+        })?;
+        Ok(enabled)
+    }
+
+    pub fn apidata_paint_pointer(&self, h: Handle, path: &str) -> Result<Option<Option<Handle>>> {
+        let Some((paint, _)) = paint_record(self.value(h)?, path) else {
+            return Ok(None);
+        };
+        let name = path.strip_prefix("image_paint.").unwrap_or(path);
+        let field = match name {
+            "brush" | "brush_asset_reference" | "cavity_curve" | "mesh_automasking_settings" | "palette" => name,
+            _ => return Ok(None),
+        };
+        let address = paint.ptr(field);
+        Ok(Some(if address == 0 {
+            None
+        } else if let Some(local) = paint.local_get(address) {
+            Some(self.handle(Key::data(h.owner(), local.old()))?)
+        } else {
+            Some(self.handle(Key::id(address))?)
+        }))
+    }
+
+    pub fn apidata_set_vertex_weight(
+        &mut self,
+        mesh: Handle,
+        vertex: usize,
+        index: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.writable(mesh)?;
+        let record = self.value(mesh)?;
+        if record.ty() != "Mesh" {
+            return Err(ShimError::invalid("expected a Mesh"));
+        }
+        let dvert = record
+            .field("vert_data")
+            .or_else(|| record.field("vdata"))
+            .and_then(|data| {
+                data.array("layers")
+                    .take(data.int("totlayer").max(0) as usize)
+                    .find(|layer| layer.int("type") == 2)
+            })
+            .map_or_else(|| record.ptr("dvert"), |layer| layer.ptr("data"));
+        let weight = value.as_f64().filter(|n| n.is_finite())
+            .ok_or_else(|| ShimError::value("expected a finite vertex weight"))?.clamp(0., 1.) as f32;
+        let owner = mesh.owner();
+        self.edit(|e| {
+            let mesh = e.value(mesh.key)?;
+            let layout = |ty, field| super::geometry::field_layout(e, ty, field);
+            let (ptr, width, stride) = layout("MDeformVert", "dw")?;
+            let (count, _, _) = layout("MDeformVert", "totweight")?;
+            let (field, _, weight_stride) = layout("MDeformWeight", "weight")?;
+            let verts = mesh.local_block_meta(dvert)
+                .filter(|b| b.count > vertex && e.file.dna().structure(b.sdna).is_some_and(|s| s.name == "MDeformVert"))
+                .ok_or_else(|| ShimError::missing("vertex deform weights"))?;
+            let data = e.bytes(Key::data(owner, verts.old))?;
+            let row = data.get(vertex * stride..(vertex + 1) * stride)
+                .ok_or_else(|| ShimError::range("vertex deform record"))?;
+            let little = e.file.header().endian == ba_blend::Endian::Little;
+            let count = row[count..count + 4].try_into().unwrap();
+            let count = if little { i32::from_le_bytes(count) } else { i32::from_be_bytes(count) };
+            if index >= count.max(0) as usize {
+                return Err(ShimError::range("vertex weight index"));
+            }
+            let mut bytes = [0; 8];
+            let target = if little { &mut bytes[..width] } else { &mut bytes[8 - width..] };
+            target.copy_from_slice(&row[ptr..ptr + width]);
+            let address = if little { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) };
+            let weights = mesh.local_block_meta(address)
+                .filter(|b| b.count > index && e.file.dna().structure(b.sdna).is_some_and(|s| s.name == "MDeformWeight"))
+                .ok_or_else(|| ShimError::missing("vertex group weight"))?;
+            let offset = index * weight_stride + field;
+            let dest = e.bytes_mut(Key::data(owner, weights.old))?.get_mut(offset..offset + 4)
+                .ok_or_else(|| ShimError::range("vertex weight field"))?;
+            let bytes = if little { weight.to_le_bytes() } else { weight.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+            Ok(())
+        })
+    }
+
     pub fn apidata_text_positions(&self, h: Handle) -> Result<[TextPos; 2]> {
         let v = self.value(h)?;
         let mut pairs = [[0, 0]; 2];

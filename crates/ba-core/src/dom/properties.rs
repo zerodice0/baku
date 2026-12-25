@@ -30,6 +30,7 @@ const IDP_FLOAT: i64 = 2;
 const IDP_GROUP: i64 = 6;
 const IDP_DOUBLE: i64 = 8;
 const IDP_BOOLEAN: i64 = 10;
+const IDP_FLAG_STATIC_TYPE: i64 = 1 << 4;
 /// The subtype of a UTF-8 string property.
 const IDP_STRING_UTF8: i64 = 0;
 
@@ -472,7 +473,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             Bit("shapeflag", 1)
         }
         ("Object", "use_shape_key_edit_mode") if record.field("shapeflag").is_some() => {
-            Bit("shapeflag", 2)
+            Bit("shapeflag", 1 << 2)
         }
         ("Object", "pass_index") if record.field("index").is_some() => Int("index", 0, 32767),
         ("Object", "display_type") => Enum(
@@ -491,13 +492,13 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Object", "empty_display_type") => Enum(
             "empty_drawtype",
             &[
-                ("PLAIN_AXES", 1),
-                ("ARROWS", 2),
-                ("SINGLE_ARROW", 3),
-                ("CIRCLE", 4),
+                ("PLAIN_AXES", 2),
+                ("ARROWS", 1),
+                ("SINGLE_ARROW", 4),
+                ("CIRCLE", 3),
                 ("CUBE", 5),
-                ("CONE", 6),
-                ("SPHERE", 7),
+                ("CONE", 7),
+                ("SPHERE", 6),
                 ("IMAGE", 8),
             ],
         ),
@@ -2178,7 +2179,7 @@ impl NativeEngine {
                     geometry::get(self, h, path)?
                 }
             }
-            "bNodeTree" | "NodesModifierData" | "bNodeTreeInterfaceSocket" | "bNodeTreeInterfacePanel" => {
+            "bNodeTree" | "NodesModifierData" | "bNodeSocket" | "bNodeTreeInterfaceSocket" | "bNodeTreeInterfacePanel" => {
                 geometry::get(self, h, path)?
             }
             ty if ty.ends_with("ModifierData") => modifiers::get(self, h, path)?,
@@ -2228,6 +2229,18 @@ impl NativeEngine {
         }
         let Some(field) = mapping(v, path) else {
             return super::generated_rna::get(v, h.owner(), path)
+                .or_else(|| {
+                    let (paint, _) = super::nested::apidata::paint_record(v, path)?;
+                    let name = path.strip_prefix("image_paint.").unwrap_or(path);
+                    match name {
+                        "unified_paint_settings.size" => Some(Ok(json!(paint.int(name)))),
+                        "unified_paint_settings.unprojected_size" => {
+                            let field = super::nested::apidata::paint_radius_path(paint);
+                            Some(Ok(json!(paint.float(field))))
+                        }
+                        _ => super::generated_rna::get(paint, h.owner(), name),
+                    }
+                })
                 .unwrap_or_else(|| Err(ShimError::missing(format!("{}.{}", v.ty(), path))));
         };
         Ok(match field {
@@ -2437,7 +2450,8 @@ impl NativeEngine {
                 self.set_fluid_settings_type(h, path, arg)?;
                 true
             }
-            "Sequence" | "Strip" | "StripElem" | "TextVars" | "MaskSpline" | "MaskLayer" => vse::set(self, h, path, &value)?,
+            "Sequence" | "Strip" | "StripElem" | "TextVars" | "MaskSpline" | "MaskLayer"
+            | "SeqTimelineChannel" => vse::set(self, h, path, &value)?,
             "PointCache" if matches!(path, "is_baked" | "is_outdated") => return Err(ShimError::read_only(path)),
             "PointCache" if path == "name" => rigid::cache_name_set(self, h, &value)?,
             "Scene" if path.starts_with("cursor") => mesh_edit::set(self, h, path, &value)?,
@@ -2528,6 +2542,20 @@ impl NativeEngine {
                 bytes[idx] = code;
                 Ok(())
             });
+        }
+        if kind == Kind::Camera && path == "dof.aperture_blades" {
+            let blades = value
+                .as_i64()
+                .filter(|&n| i32::try_from(n).is_ok())
+                .ok_or_else(|| ShimError::value("expected an integer aperture blade count"))?;
+            let blades = match blades {
+                1 | 2 if v.int("dof.aperture_blades") == 0 => 3,
+                1 | 2 => 0,
+                n => n,
+            };
+            self.edit(|e| e.int(key, "dof.aperture_blades", blades))?;
+            self.note_animated_write(h, path, -1);
+            return Ok(());
         }
         if kind == Kind::Scene && path == "render.bake.uv_layer" {
             let text = string()?;
@@ -2837,11 +2865,37 @@ impl NativeEngine {
         } else if let Some(spec) = mapping(v, path) {
             spec
         } else {
-            return if self.set_generated_rna(h, path, &value, index)? {
-                Ok(())
-            } else {
-                Err(ShimError::read_only(path))
-            };
+            if self.set_generated_rna(h, path, &value, index)? {
+                return Ok(());
+            }
+            if super::nested::apidata::paint_record(self.value(h)?, path).is_some() {
+                let name = path.strip_prefix("image_paint.").unwrap_or(path);
+                return self.edit(|edit| {
+                    let owner = edit.value(key)?;
+                    let (paint, prefix) = super::nested::apidata::paint_record(owner, path)
+                        .ok_or_else(|| ShimError::missing(path))?;
+                    match name {
+                        "unified_paint_settings.size" => {
+                            let size = number(&value)?.clamp(1.0, 10_000.0) as i64;
+                            let old = paint.int(name);
+                            let scale = if old == 0 { size as f32 } else { size as f32 / old as f32 };
+                            let field = super::nested::apidata::paint_radius_path(paint);
+                            let physical = paint.float(field) * scale;
+                            edit.int(key, &format!("{prefix}.{name}"), size)?;
+                            edit.floats(key, &format!("{prefix}.{field}"), &[physical])
+                        }
+                        "unified_paint_settings.unprojected_size" => {
+                            let size = number(&value)?.clamp(0.001, f64::from(f32::MAX)) as f32;
+                            let field = super::nested::apidata::paint_radius_path(paint);
+                            edit.floats(key, &format!("{prefix}.{field}"), &[size])
+                        }
+                        _ => super::generated_rna::write_inline(
+                            edit, key, owner.ty(), 0, prefix, paint, name, &value,
+                        ),
+                    }
+                });
+            }
+            return Err(ShimError::read_only(path));
         };
         self.edit(|e| match spec {
             Number(k, min, max) => {
@@ -3055,12 +3109,13 @@ impl NativeEngine {
 
     fn set_scene_cycles(&mut self, scene: Handle, key: &str, value: Value) -> Result<()> {
         let stored = scene_cycles_storage(key, value)?;
+        let registered = Self::is_scene_cycles_property(key);
         let record = self.value(scene)?;
         if record.field("id.system_properties").is_none() || system_group(record, "cycles").is_some() {
             if key == "denoising_use_gpu" {
-                return self.with_preserved_plan_rev(|eng| eng.set_group_value(scene, "cycles", key, stored));
+                return self.with_preserved_plan_rev(|eng| eng.set_group_member(scene, "cycles", key, stored, registered));
             }
-            return self.set_group_value(scene, "cycles", key, stored);
+            return self.set_group_member(scene, "cycles", key, stored, registered);
         }
 
         // Blender 5.3 reads registered Cycles RNA from the system group, not
@@ -3079,9 +3134,12 @@ impl NativeEngine {
         if let Some(group) = &mut legacy {
             group.insert(key.to_owned(), stored.clone());
         }
-        system.insert(key.to_owned(), stored);
+        system.insert(key.to_owned(), stored.clone());
         self.transaction(|engine| {
             engine.edit(|e| super::custom::init_system_group(e, scene.old(), "cycles", &Value::Object(system)))?;
+            if registered {
+                engine.set_system_property(scene, "cycles", key, &stored, true)?;
+            }
             if let Some(legacy) = legacy {
                 engine.idprop_set(scene, "cycles", Value::Object(legacy))?;
             }
@@ -3145,6 +3203,8 @@ fn scene_cycles_storage(key: &str, value: Value) -> Result<Value> {
             return Err(ShimError::range("cycles.adaptive_min_samples"));
         }
         json!(n)
+    } else if CYCLES_FLOATS.iter().any(|(name, _)| *name == key) {
+        json!(number(&value)?)
     } else {
         value
     })
@@ -3279,17 +3339,47 @@ impl NativeEngine {
             }
             other => return Err(ShimError::read_only(format!("Material.cycles.{other}"))),
         };
-        self.set_group_value(material, "cycles", key, stored)
+        self.set_registered_group_value(material, "cycles", key, stored)
     }
 
-    /// Writes one member of a settings property group that an ID holds in its system
-    /// properties, or among its custom properties when it has no such system group.
+    /// Write a registered RNA member, creating its system group if the ID supports it.
+    pub fn set_registered_group_value(
+        &mut self,
+        id: Handle,
+        group: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<()> {
+        let record = self.value(id)?;
+        if record.field("id.system_properties").is_none() || system_group(record, group).is_some() {
+            return self.set_group_member(id, group, key, value, true);
+        }
+        self.writable(id)?;
+        self.transaction(|engine| {
+            engine.edit(|edit| {
+                super::custom::init_system_group(edit, id.old(), group, &json!({}))
+            })?;
+            engine.set_group_member(id, group, key, value, true)
+        })
+    }
+
     pub fn set_group_value(
         &mut self,
         id: Handle,
         group_name: &str,
         key: &str,
         stored: Value,
+    ) -> Result<()> {
+        self.set_group_member(id, group_name, key, stored, false)
+    }
+
+    fn set_group_member(
+        &mut self,
+        id: Handle,
+        group_name: &str,
+        key: &str,
+        stored: Value,
+        registered: bool,
     ) -> Result<()> {
         let record = self.value(id)?;
         if system_group(record, group_name).is_none() {
@@ -3319,7 +3409,7 @@ impl NativeEngine {
                         e.push(root, "data.group", group)?;
                         e.int(root, "len", members + 1)
                     })?;
-                    engine.set_group_value(id, group_name, key, stored)
+                    engine.set_group_member(id, group_name, key, stored, registered)
                 });
             }
             let mut group = self
@@ -3337,11 +3427,11 @@ impl NativeEngine {
             .ok()
             .and_then(|v| v.as_object().cloned());
         let Some(mut copy) = copy else {
-            return self.set_system_property(id, group_name, key, &stored);
+            return self.set_system_property(id, group_name, key, &stored, registered);
         };
         copy.insert(key.to_owned(), stored.clone());
         self.transaction(|staged| {
-            staged.set_system_property(id, group_name, key, &stored)?;
+            staged.set_system_property(id, group_name, key, &stored, registered)?;
             staged.idprop_set(id, group_name, Value::Object(copy))
         })
     }
@@ -3354,6 +3444,7 @@ impl NativeEngine {
         group_name: &str,
         key: &str,
         value: &Value,
+        registered: bool,
     ) -> Result<()> {
         self.writable(id)?;
         let what = format!("{group_name}.{key}");
@@ -3377,16 +3468,23 @@ impl NativeEngine {
             }
             (
                 Key::data(owner, group.old()),
-                member.map(|member| (Key::data(owner, member.old()), member.int("type"))),
+                member.map(|member| (Key::data(owner, member.old()), member.int("type"), member.int("flag"))),
                 member
                     .filter(|member| member.int("type") == IDP_STRING)
                     .map_or(0, |member| member.ptr("data.pointer")),
             )
         };
-        let stored = stored(value, member.map(|(_, ty)| ty), &what)?;
+        // Registered FloatProperty members use SDNA's single-precision tag, regardless
+        // of the serialized JSON number or a stale tag from a legacy writer.
+        let preferred = if registered {
+            value.is_f64().then_some(IDP_FLOAT)
+        } else {
+            member.map(|(_, ty, _)| ty)
+        };
+        let stored = stored(value, preferred, &what)?;
         self.edit(|e| {
             let item = match member {
-                Some((item, _)) => {
+                Some((item, _, _)) => {
                     // The text of a string is a block of its own.
                     if text != 0 && e.bytes(Key::data(owner, text)).is_ok() {
                         e.delete(Key::data(owner, text))?;
@@ -3403,6 +3501,9 @@ impl NativeEngine {
                 }
             };
             e.int(item, "type", stored.ty())?;
+            if registered {
+                e.int(item, "flag", member.map_or(0, |(_, _, flag)| flag) | IDP_FLAG_STATIC_TYPE)?;
+            }
             for (field, cleared) in [("subtype", 0), ("len", 0), ("totallen", 0)] {
                 e.int(item, field, cleared)?;
             }
@@ -3513,7 +3614,7 @@ impl NativeEngine {
             }
             _ => return Err(ShimError::read_only(format!("cycles_curves.{key}"))),
         };
-        self.set_group_value(scene, "cycles_curves", key, stored)
+        self.set_registered_group_value(scene, "cycles_curves", key, stored)
     }
 
     fn get_node_extra(v: Record<'_>, path: &str) -> Result<Option<Value>> {
@@ -5196,8 +5297,8 @@ mod tests {
             // Nothing was written among the custom properties.
             assert_eq!(engine.idprop_keys(scene)?, custom);
         }
-        // The member that was there is set in place; the new ones follow it, a number
-        // with a fraction as a double.
+        // The existing member stays in place; registered floats use Blender's
+        // single-precision tag whether or not the assigned number is whole.
         let after = system_cycles(&engine);
         assert_eq!(after[0], ("sampling_pattern".to_owned(), 1, before[0].2));
         let stored: Vec<_> = after.iter().map(|m| (m.0.as_str(), m.1)).collect();
@@ -5205,15 +5306,14 @@ mod tests {
             stored[1..],
             [
                 ("max_bounces", 1),
-                ("film_exposure", 8),
+                ("film_exposure", IDP_FLOAT),
                 ("samples", 1),
                 ("use_denoising", 1),
                 ("device", 1)
             ]
         );
-        // A member keeps its type where the new value fits it.
         engine.set_json(scene, "cycles.film_exposure", json!(4))?;
-        assert_eq!(system_cycles(&engine)[2].1, 8);
+        assert_eq!(system_cycles(&engine)[2].1, IDP_FLOAT);
         assert_eq!(engine.get_json(scene, "cycles.film_exposure")?, json!(4.0));
         assert_eq!(render_profile(&engine)[9], "4");
         Ok(())

@@ -147,7 +147,19 @@ const __apiMeshElementTypes={vertices:"MeshVertex",edges:"MeshEdge",loops:"MeshL
 function __apiMeshElement(e, h, type, i) {
   __adRna(e,__apiMeshElementTypes[type]);
   if (type === "vertices") {
-    __member(e, "groups", () => __array_collection((__apiMeshColumn(h,"weights")[i]??[]).map(([group,weight]) => ({group, weight}))));
+    __member(e, "groups", () => {
+      const groups = () => __apiMeshColumn(h, "weights")[i] ?? [];
+      return __indexed_view({}, () => groups().length, index => {
+        const item = {};
+        __adRna(item, "VertexGroupElement");
+        __member(item, "group", () => groups()[index][0]);
+        __member(item, "weight", () => groups()[index][1], weight => {
+          if (typeof h === "function") throw __err(TypeError, "evaluated vertex group weights are read-only", "RNA_READ_ONLY");
+          __apiMeshCall(h, "weight_set", i, index, __adType(weight, "number", "weight"));
+        });
+        return Object.preventExtensions(item);
+      });
+    });
     __member(e, "undeformed_co", () => __apiVector(__apiMeshCall(h, "undeformed", i)));
   } else if (type === "edges") {
     __member(e, "key", () => { const [a,b] = e.vertices; return a < b ? [a,b] : [b,a]; });

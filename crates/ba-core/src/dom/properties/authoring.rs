@@ -14,6 +14,14 @@ static METADATA: LazyLock<Metadata> = LazyLock::new(|| {
         .expect("generated Blender node metadata")
 });
 
+// Blender 5.3's unconnected geometry sockets, indexed by node class, direction and identifier.
+// Single-valued declarations are omitted. Load this only for an inferred-structure query.
+static SOCKET_STRUCTURE: LazyLock<BTreeMap<String, [BTreeMap<String, String>; 2]>> =
+    LazyLock::new(|| {
+        serde_json::from_str(include_str!("../nested/socket_structure53.json"))
+            .expect("generated Blender socket structures")
+    });
+
 const PREVIEW: i64 = 1;
 const AUDIO_MUTE: i64 = 1;
 const AUDIO_SYNC: i64 = 2;
@@ -181,34 +189,47 @@ pub(super) fn get(
         ("bNode", "height") => json!(record.float("height")),
         ("bNodeSocket", "bl_subtype_label") => json!(METADATA.2.get(record.string("idname"))?),
         ("bNodeSocket", "inferred_structure_type" | "is_icon_visible") => {
-            let owner = engine.document().get(h.owner())?;
+            let owner = record.file().get(h.owner())?;
             let tree = if owner.ty() == "bNodeTree" {
                 owner
             } else {
-                owner
-                    .follow("nodetree")
-                    .or_else(|| owner.follow("compositing_node_group"))?
+                owner.follow("nodetree").or_else(|| owner.follow("compositing_node_group"))?
             };
-            if tree.string("idname") == "GeometryNodeTree" {
-                // The geometry depsgraph, not the saved socket flags, infers these states.
-                return None;
+            if path == "inferred_structure_type" && tree.string("idname") != "GeometryNodeTree" {
+                return Some(json!("DYNAMIC"));
             }
-            if path == "inferred_structure_type" {
-                json!("DYNAMIC")
-            } else {
-                let flags = record.int("flag");
-                let socket_owner = tree.list("nodes").find(|node| {
-                    node.list(if record.int("in_out") == 1 {
-                        "inputs"
-                    } else {
-                        "outputs"
-                    })
+            let output = record.int("in_out") == 2;
+            let socket_owner = tree.list("nodes").find(|node| {
+                node.list(if output { "outputs" } else { "inputs" })
                     .any(|socket| socket.old() == h.old())
-                })?;
+            })?;
+            let flags = record.int("flag");
+            if path == "is_icon_visible" {
                 json!(
                     flags & ((1 << 1) | (1 << 3)) == 0
                         && (socket_owner.int("flag") & (1 << 3) != 0 || flags & (1 << 14) == 0)
                 )
+            } else {
+                let shape = record.int("display_shape");
+                let id = record.string("identifier");
+                let node = socket_owner.string("idname");
+                let structure = match shape {
+                    6 => "SINGLE",
+                    0 | 2 | 7 | 8 if !tree.list("links").any(|link| {
+                        [link.ptr("fromnode"), link.ptr("tonode")].contains(&socket_owner.old())
+                    }) => {
+                        if id == "__extend__" || matches!(node, "NodeGroupInput" | "NodeGroupOutput") {
+                            "DYNAMIC"
+                        } else {
+                            SOCKET_STRUCTURE.get(node)
+                                .and_then(|sides| sides[usize::from(output)].get(id))
+                                .map_or("SINGLE", String::as_str)
+                        }
+                    }
+                    // Dynamic socket structures depend on live node topology.
+                    _ => return None,
+                };
+                json!(structure)
             }
         }
         ("bNode", "dimensions") => {

@@ -133,8 +133,11 @@ function __custom_vec(len, sub, get, set) {
 }
 function __out(h, key, r) {
   if (r === null || r === undefined || typeof r !== "object") return r;
-  if (r.__r !== undefined) return __wrap(r.__r);
-  if (r.__rna_subrecord === true) return __sub(h, key, "RNA");
+  if (r.__r !== undefined) {
+    const item=__wrap(r.__r);
+    return item?.__type === "CurveMapping" ? __curveMapping(r.__r) : item;
+  }
+  if (r.__rna_subrecord === true) return __sub(h, key, __host.info(h).t);
   if (Array.isArray(r) && r.length > 0 && (typeof r[0] === "number" || typeof r[0] === "boolean")) {
     if (r.length === 16 && __leaf(key).startsWith("matrix")) { return __Matrix.__owned(() => __Matrix(__host.get(h, key)).m, (a) => __host.set(h, key, Array.from(a))); }
     return __live(h, key, r.length);
@@ -163,7 +166,7 @@ const __SC = new Map();
 function __sub(h, prefix, type) {
   const id = h + ":" + prefix; let o = __SC.get(id); if (o !== undefined) return o;
   const sub_proto = {}, cycle = __CYCLES_SUBS[type]?.[prefix];
-  __adSub(sub_proto, h, prefix);
+  __adSub(sub_proto, h, prefix, type);
   if (type === "Image" && prefix === "colorspace_settings") {
     __member(sub_proto, "is_data", function () { return __host.get(h, "colorspace_settings.name") === "Non-Color"; });
   }
@@ -201,6 +204,7 @@ function __sub(h, prefix, type) {
   o = __host.hi(sub_proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     if (prefix === "render" && k === "image_settings") return __sub(h, "render.image_settings", type);
+    if (prefix === "render" && k === "motion_blur_shutter_curve") return __curveMapping(h, "AUTO", "r.mblur_shutter_curve");
     if (prefix === "render" && k === "bake") return __sub(h, "render.bake", type);
     if (prefix === "color" && k === "custom") return __sub(h, "color.custom", type);
     const r = __host.get(h, prefix + "." + k);
@@ -240,7 +244,18 @@ const __RS = function (k, v, computed) {
   if (computed && this.__type.endsWith("Modifier") && this.type === "NODES") {
     throw __err(TypeError, "Nodes modifiers do not support custom properties. To set an interface input, use mod.properties.inputs[id].value.", "RNA_TYPE");
   }
-  if (__host.has(this.__h, k)) { __host.set(this.__h, k, __unwrap(v)); return; }
+  if (__host.has(this.__h, k)) {
+    if (k === "inverse_matrix" && this.__type === "Constraint" && this.type === "CHILD_OF") {
+      // Blender reads nested sequences as columns; mathutils.Matrix retains its row order.
+      const rows = v instanceof __Matrix ? v.toArray() : v;
+      const cols = Array.isArray(rows) && rows.length === 4 &&
+          rows.every(row => Array.isArray(row) && row.length === 4) && !(v instanceof __Matrix);
+      __host.set(this.__h, k, cols ? rows.map((_, r) => rows.map(row => row[r])) : rows);
+    } else {
+      __host.set(this.__h, k, __unwrap(v));
+    }
+    return;
+  }
   if (computed) {
     if (this.__eval) throw __err(TypeError, "an evaluated data-block is read-only", "RNA_READ_ONLY");
     __idprop_set(this.__h, k, v);
@@ -661,12 +676,20 @@ function __color_ramp_member(p, supports, unavailable) {
     const save = (state) => { __host.crset(h, JSON.stringify(state)); };
     const makeElem = (idx) => {
       const el = {};
+      __adRna(el, "ColorRampElement");
+      __member(el, "alpha", () => read().elements[idx]?.color[3], v => {
+        const s = read(), element = s.elements[idx];
+        if (!element) throw __err(ReferenceError, "ColorRampElement was removed", "RNA_REMOVED");
+        element.color[3] = Math.max(0, Math.min(1, __adType(v, "number", "alpha")));
+        save(s);
+      });
       __member(el, "position", () => { const s = read(); return s.elements[idx] ? s.elements[idx].position : 0; }, (v) => { const s = read(); if (s.elements[idx]) { s.elements[idx].position = Number(v); s.elements.sort((a, b) => a.position - b.position); save(s); } });
       __member(el, "color", () => { const s = read(); return s.elements[idx] ? s.elements[idx].color : [0, 0, 0, 1]; }, (v) => { const s = read(); const arr = Array.from(__unwrap(v)).map(Number); if (s.elements[idx]) { s.elements[idx].color = arr; save(s); } });
       __hidden(el, "__cr_idx", idx);
       return el;
     };
     const ramp = {};
+    __adRna(ramp, "ColorRamp");
     __member(ramp, "interpolation", () => read().interpolation, (v) => { const s = read(); s.interpolation = String(v); save(s); });
     __member(ramp, "color_mode", () => read().color_mode, (v) => { const s = read(); s.color_mode = String(v); save(s); });
     __member(ramp, "hue_interpolation", () => read().hue_interpolation, (v) => { const s = read(); s.hue_interpolation = String(v); save(s); });
@@ -715,13 +738,32 @@ function __curve_mapping_member(p, property, supports) {
   __member(p, property, function () { return supports(this) ? __curveMapping(this.__h) : undefined; });
 }
 
-function __curveMapping(h, defaultHandle = "AUTO") {
-    const read = () => JSON.parse(__host.cmget(h));
-    const save = (state) => { __host.cmset(h, JSON.stringify(state)); };
+function __curveMapping(h, defaultHandle = "AUTO", field = null) {
+    const read = () => JSON.parse(__host.cmget(h, field));
+    const save = (state) => { __host.cmset(h, JSON.stringify(state), field); };
     const makePoint = (ci, pi) => {
       const pt = {};
-      __member(pt, "location", () => { const s = read(); const p0 = s.curves[ci] && s.curves[ci][pi]; return p0 ? [p0.x, p0.y] : [0, 0]; }, (v) => { const s = read(); const arr = Array.from(__unwrap(v)).map(Number); if (s.curves[ci] && s.curves[ci][pi]) { s.curves[ci][pi].x = arr[0]; s.curves[ci][pi].y = arr[1]; save(s); } });
-      __member(pt, "handle_type", () => { const s = read(); const p0 = s.curves[ci] && s.curves[ci][pi]; return p0 ? p0.handle_type : "AUTO"; }, (v) => { const s = read(); if (s.curves[ci] && s.curves[ci][pi]) { s.curves[ci][pi].handle_type = String(v); save(s); } });
+      const point = state => {
+        const p=state.curves[ci]?.[pi];
+        if(!p) throw __err(ReferenceError, "CurveMapPoint was removed", "RNA_REMOVED");
+        return p;
+      };
+      const get = () => { const {x,y}=point(read()); return [x,y]; };
+      const set = v => {
+        const state=read(), p=point(state), a=__unwrap(v);
+        if(!Array.isArray(a) || a.length!==2) throw __err(TypeError, "expected two curve point coordinates", "RNA_VALUE");
+        [p.x,p.y]=a; save(state);
+      };
+      __adRna(pt, "CurveMapPoint");
+      __member(pt, "location", () => __custom_vec(2,"v",get,set), set);
+      __member(pt, "handle_type", () => point(read()).handle_type, v => {
+        const state=read(); point(state).handle_type=String(v); save(state);
+      });
+      __member(pt, "select", () => !!(point(read()).flag&1), v => {
+        const state=read(), p=point(state);
+        p.flag=(p.flag&~1)|+__adType(v,"boolean","CurveMapPoint.select");
+        save(state);
+      });
       __hidden(pt, "__cm_pi", pi);
       __hidden(pt, "__cm_curve", ci);
       __hidden(pt, "__cm_map", h);
@@ -729,6 +771,7 @@ function __curveMapping(h, defaultHandle = "AUTO") {
     };
     const makeCurve = (ci) => {
       const crv = {};
+      __adRna(crv, "CurveMap");
       __member(crv, "points", () => {
         const proto = {};
         __member(proto, "length", () => (read().curves[ci] || []).length);
@@ -756,6 +799,12 @@ function __curveMapping(h, defaultHandle = "AUTO") {
       return crv;
     };
     const mapping = {};
+    __adRna(mapping, "CurveMapping");
+    for (const prop of ["tone","clip_min_x","clip_min_y","clip_max_x","clip_max_y","black_level","white_level"]){
+      const get=()=>__host.apidata("curve_mapping_property",h,prop,field);
+      const set=v=>__host.apidata("curve_mapping_property",h,prop,field,__unwrap(v));
+      __member(mapping,prop,prop.endsWith("_level")?()=>__custom_vec(3,"k",get,set):get,set);
+    }
     __member(mapping, "use_clip", () => read().use_clip, (v) => { const s = read(); s.use_clip = !!v; save(s); });
     __member(mapping, "extend", () => read().extend, (v) => { const s = read(); s.extend = String(v); save(s); });
     __member(mapping, "curves", () => {
@@ -781,7 +830,10 @@ function __curveMapping(h, defaultHandle = "AUTO") {
       }
       save(s);
     });
-    __method(mapping, "initialize", () => { __host.cminit(h); });
+    __method(mapping, "initialize", () => {
+      if (field === null) __host.cminit(h);
+      else __host.apidata("curve_mapping_property",h,"initialize",field);
+    });
     return mapping;
 }
 
@@ -969,12 +1021,14 @@ function __opfn(id) {
     return __script_op(id, __C, __D, kw, override);
   };
   f.poll = function (override) {
-    if (!valid) return false;
-    override = __adActiveOverride(override);
-    if (__host.hasop(id) || !__blops_has(id)) {
+    if (valid && __host.hasop(id)) {
+      override = __adActiveOverride(override);
       return __host.op(id, null, override === undefined || override === null ? null : __over(override));
     }
-    return __script_poll(id, __C, __D, override);
+    if (!valid || !__blops_has(id)) {
+      throw __err(ReferenceError, 'Polling operator "bpy.ops.' + id + '" error, could not be found', "RNA_TYPE");
+    }
+    return __script_poll(id, __C, __D, __adActiveOverride(override));
   };
   return f;
 }

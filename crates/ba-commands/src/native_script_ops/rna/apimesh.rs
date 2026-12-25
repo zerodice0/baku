@@ -803,6 +803,13 @@ fn mesh(args: Vec<HostValue>) -> Host {
             "normals_domain" => json!(api_mesh_normals_domain(&e.mesh_read(h)?)),
             "has_custom_normals" => json!(e.mesh_read(h)?.custom_normals.is_some()),
             "weights" => json!(e.mesh_read(h)?.weights),
+            "weight_set" => {
+                e.apidata_set_vertex_weight(
+                    h, index(&args, 2)?, index(&args, 3)?, &value(&args, 4)?,
+                )?;
+                run.touched = true;
+                return Ok(HostValue::Undefined);
+            }
             "undeformed" => json!(e.api_mesh_undeformed(h, index(&args, 2)?)?),
             "loose_edges" => {
                 let mesh = e.mesh_read(h)?;

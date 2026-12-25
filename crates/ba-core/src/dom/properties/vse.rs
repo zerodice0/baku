@@ -247,6 +247,7 @@ pub(super) fn get(
     key: &str,
 ) -> Result<Option<Value>> {
     let out = match (vse::record_type(v), key) {
+        ("SeqTimelineChannel", "number") => json!(v.int("index")),
         ("MaskLayer", "use_fill_holes") => json!(v.int("flag") & 64 == 0),
         ("MaskSpline", "use_fill") => json!(v.int("flag") & 4 == 0),
         ("MaskSpline", "use_cyclic") => json!(v.int("flag") & 2 != 0),
@@ -335,6 +336,29 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, key: &str, value: &Value
             .ok_or_else(|| ShimError::value("expected a string"))
     };
     match (vse::record_type(v), key) {
+        ("SeqTimelineChannel", "number") => return Err(ShimError::read_only(key)),
+        ("SeqTimelineChannel", "name") => {
+            let editing = doc.blend().get(h.owner()).and_then(|scene| scene.follow("ed"))
+                .ok_or_else(|| ShimError::missing("sequence editor"))?;
+            let owner = if editing.list("channels").any(|item| item.old() == h.old()) {
+                editing
+            } else {
+                tree(editing).into_iter().map(|(_, strip)| strip)
+                    .find(|strip| strip.list("channels").any(|item| item.old() == h.old()))
+                    .ok_or_else(|| ShimError::missing("timeline channel owner"))?
+            };
+            let names = || owner.list("channels").filter(|item| item.old() != h.old())
+                .map(|item| item.string("name"));
+            let requested = string()?;
+            let requested = if requested.is_empty() { "Channel" } else { requested };
+            let requested = &requested[..requested.floor_char_boundary(requested.len().min(63))];
+            if names().any(|name| name == requested) {
+                let name = super::super::ids::view_layers::unique_name(&names().collect(), requested);
+                engine.edit(|e| e.string(h.key, "name", &name))?;
+            } else {
+                engine.edit(|e| e.string(h.key, "name", requested))?;
+            }
+        }
         ("MaskSpline", "use_cyclic") => engine.vse_mask_set_cyclic(
             h,
             value
