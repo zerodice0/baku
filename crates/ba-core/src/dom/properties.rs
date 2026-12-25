@@ -1937,6 +1937,30 @@ impl NativeEngine {
         self.world_matrix_columns(object)
     }
 
+    /// `matrix_world` of an object that depends on nothing while edits are
+    /// still unevaluated, without evaluating them. `None` when the value needs
+    /// evaluation or is already evaluated.
+    pub fn standalone_world_matrix(&self, object: Handle) -> Result<Option<[f32; 16]>> {
+        if !self.doc.dirty
+            || self.doc.lazy.flushed.get().is_some()
+            || !self.doc.stacks.is_empty()
+            || self.doc.pending_frame.is_some()
+            || self.doc.pending_bind.is_some()
+            || !self.doc.pending_studio_props.is_empty()
+            || !self.doc.pending_writes.is_empty()
+        {
+            return Ok(None);
+        }
+        let scene = self.active_scene()?;
+        let master = self.ptr(scene, "master_collection")?;
+        let master = master.map(|master| Ok::<_, ShimError>((master.key, self.value(master)?))).transpose()?;
+        Ok(crate::blend_bridge::standalone_world_matrix(self.document(), object.old(), || {
+            master.is_some_and(|(key, value)| {
+                !self.doc.collection_data(key, value).object_links(object.old()).is_empty()
+            })
+        }))
+    }
+
     fn world_matrix_columns(&self, object: Handle) -> Result<[f32; 16]> {
         if self.doc.dirty
             && self.doc.lazy.flushed.get().is_none()

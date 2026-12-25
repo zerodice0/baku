@@ -1744,6 +1744,7 @@ pub(super) fn run(
         shapes: Default::default(),
         shape_pending_pose: Default::default(),
         shape_pending_presentation: None,
+        shape_bounds: Default::default(),
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,

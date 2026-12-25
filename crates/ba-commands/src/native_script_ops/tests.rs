@@ -3647,3 +3647,32 @@ fn shader_nodes_extra_props_color_ramp_curves_group_and_material_slot_link() {
     assert_eq!(res["slot_mat_after"], "ObjLinkedMat");
     assert_eq!(res["mesh_mat_still"], "Audit17Mat");
 }
+
+#[test]
+fn shape_writes_read_the_same_before_and_after_evaluation() {
+    let mut bench = Bench::new();
+    bench.engine.flush_deferred_eval().unwrap();
+    // Far parts, a shared prototype and a replaced part, none of them evaluated.
+    bench.result("ba.shape.polygon(6,.5,.5).at([2000,0,0]).put('Far'); return 1;");
+    bench.result("ba.shape.inst('Far',[[1,2,3],{at:[0,4,0],rot:30,scale:2}]); return 1;");
+    bench.result("ba.shape.box(1,2,3).put('Box'); ba.shape.box(1,1,1).at([9,0,0]).set('Box'); return 1;");
+    assert!(bench.engine.has_deferred_eval());
+    let read = "return ['Far','Inst_0','Inst_1','Box'].map(name => {
+        const b = ba.shape.doc.bounds(name);
+        return [b.min, b.max];
+    });";
+    let unevaluated = bench.result(read);
+    assert!(bench.engine.has_deferred_eval());
+    bench.engine.flush_deferred_eval().unwrap();
+    assert_eq!(bench.result(read), unevaluated);
+    assert_eq!(unevaluated[3], json!([[8.5, -0.5, -0.5], [9.5, 0.5, 0.5]]));
+
+    let modified = |bench: &Bench| bench.engine.document().objects_with_modifiers().count();
+    assert_eq!(modified(&bench), 0);
+    bench.result("D.objects.get('Box').modifiers.new('B','BEVEL'); return 1;");
+    assert_eq!(modified(&bench), 1);
+    bench.result("const o = D.objects.get('Box'); o.modifiers.remove(o.modifiers.get('B')); return 1;");
+    assert_eq!(modified(&bench), 0);
+    bench.result("D.objects.get('Far').modifiers.new('B','BEVEL'); D.objects.remove(D.objects.get('Far'),{do_unlink:true}); return 1;");
+    assert_eq!(modified(&bench), 0);
+}

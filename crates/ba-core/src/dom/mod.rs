@@ -479,6 +479,23 @@ struct PendingBindAction {
     need_adt: bool,
 }
 
+/// What a [`NativeEngine::publish_meshes`] run wrote.
+pub struct MeshPublish<T> {
+    pub value: T,
+    /// Meshes the run wrote.
+    pub meshes: Vec<WrittenMesh>,
+    /// Objects the run created on those meshes.
+    pub objects: Vec<Handle>,
+}
+
+pub struct WrittenMesh {
+    pub mesh: Handle,
+    /// Its geometry was checked column by column as it was written.
+    pub typed: bool,
+    /// The run created it, and only new objects of the run use it.
+    pub new: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalEditKind {
     Transform,
@@ -555,15 +572,19 @@ struct MeshTopologyEdits {
     base: u64,
     plain_base: bool,
     meshes: im::HashMap<u64, MeshTopologyProof>,
+    /// Meshes written since a command boundary last checked them. Any edit
+    /// that could change a checked cage drops this whole record instead.
+    unchecked: im::HashSet<u64>,
     new_objects: im::HashSet<u64>,
 }
 
 impl MeshTopologyEdits {
     fn new(base: u64, plain_base: bool) -> Self {
-        Self { base, plain_base, meshes: im::HashMap::new(), new_objects: im::HashSet::new() }
+        Self { base, plain_base, meshes: im::HashMap::new(), unchecked: im::HashSet::new(), new_objects: im::HashSet::new() }
     }
 
     fn record(&mut self, mesh: u64, proof: MeshTopologyProof) {
+        self.unchecked.insert(mesh);
         let old = self.meshes.entry(mesh).or_insert(proof);
         // A local proof covers only the rows it wrote. It keeps an earlier
         // requirement to inspect other columns.
@@ -1895,6 +1916,40 @@ impl NativeEngine {
             .is_none_or(LiveRenderer::is_explicit_only)
             && self.epochs.readers.iter().all(|r| r.strong_count() == 0))
     }
+    /// Publish freshly written meshes and objects without the transaction's
+    /// copy of the document: `run` must remove what it created before it fails.
+    /// Live observers still get one transaction. The proof that lets the command
+    /// boundary check only the written cages survives the publication.
+    pub fn publish_meshes<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<MeshPublish<T>>) -> Result<T> {
+        if self.has_live_observers() {
+            return self.transaction(|engine| run(engine).map(|published| published.value));
+        }
+        let basis = self.topology_rewrite_basis();
+        // The writers record their proof in here as they go.
+        self.doc.mesh_topology.clone_from(&basis);
+        let published = run(self)?;
+        if let Some(mut basis) = basis {
+            // Nothing can depend on a new mesh and its new object while no
+            // object has a modifier, so its typed write is the whole check.
+            let independent = self.document().objects_with_modifiers().next().is_none();
+            for WrittenMesh { mesh, typed, new } in published.meshes {
+                let proof = if typed { MeshTopologyProof::Typed } else { MeshTopologyProof::Inspect };
+                basis.record(mesh.old(), proof);
+                if independent && typed && new {
+                    basis.unchecked.remove(&mesh.old());
+                }
+            }
+            basis.new_objects.extend(published.objects.iter().map(|object| object.old()));
+            self.doc.mesh_topology = Some(basis);
+        }
+        Ok(published.value)
+    }
+
+    /// Whether the writer of `mesh`'s geometry checked every render input column.
+    pub fn mesh_write_is_typed(&self, mesh: Handle) -> bool {
+        matches!(self.topology_proof(mesh), MeshTopologyProof::Typed)
+    }
+
     pub fn document(&self) -> &Blend<'static> {
         self.doc.blend()
     }
@@ -2227,12 +2282,13 @@ impl NativeEngine {
         *self.doc.lazy.topology_validation.get_or_init(|| {
             let file = self.doc.blend();
             let cache = &self.doc.eval_cache;
-            let basis = (edits.plain_base || edits.meshes.is_empty()).then_some(None)
+            let basis = (edits.plain_base || edits.unchecked.is_empty()).then_some(None)
                 .or_else(|| cache.topology_basis(&self.doc.file, &self.doc.path, edits.base).map(Some));
             let Some(basis) = basis else { return false };
             let mut evaluate = Vec::new();
             let referrers = file.id_referrers();
-            for (&old, &proof) in &edits.meshes {
+            for &old in &edits.unchecked {
+                let Some(&proof) = edits.meshes.get(&old) else { return false };
                 let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
                 // The basis revision validated the retained rows; positions
                 // only need to stay in the range lowering never rechecks.
@@ -2316,6 +2372,11 @@ impl NativeEngine {
                 }
             }
             self.flush_deferred_eval()?;
+        }
+        if self.doc.lazy.topology_validation.get() == Some(&true)
+            && let Some(edits) = &mut self.doc.mesh_topology
+        {
+            edits.unchecked.clear();
         }
         Ok(())
     }
