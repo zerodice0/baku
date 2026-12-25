@@ -232,8 +232,14 @@ pub struct Mesh {
     /// Imported meshes only: relative shape-key deltas and default weights.
     /// Animation is indexed separately in [`Model::morph_motions`].
     pub morph_targets: Vec<MorphTarget>,
-    /// KHR_materials_variants per-variant slot material overrides: (variant_name, slots).
-    pub variant_materials: Vec<(String, Vec<Option<usize>>)>,
+    pub variant_materials: Vec<VariantMapping>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantMapping {
+    pub slot: usize,
+    pub material: Option<usize>,
+    pub variants: Vec<usize>,
 }
 
 impl Mesh {

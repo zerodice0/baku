@@ -1225,10 +1225,13 @@ if not hasattr(bpy.types.Scene, "gltf2_KHR_materials_variants_variants"):
     gltf2_blender_ui.variant_register()
 bpy.ops.wm.open_mainfile(filepath={:?})
 scene = bpy.context.scene
-out = {{"variants": [v.name for v in scene.gltf2_KHR_materials_variants_variants], "meshes": []}}
+out = {{"variants": [[v.name, v.variant_idx] for v in scene.gltf2_KHR_materials_variants_variants],
+       "meshes": [], "defaults": []}}
 for ob in bpy.data.objects:
     if ob.type != 'MESH':
         continue
+    for entry in ob.data.gltf2_variant_default_materials:
+        out["defaults"].append([entry.material_slot_index, entry.default_material.name])
     for entry in ob.data.gltf2_variant_mesh_data:
         out["meshes"].append({{
             "slot": entry.material_slot_index,
@@ -1245,7 +1248,8 @@ print("STOCK_VARIANTS:" + json.dumps(out))
             .find_map(|line| line.strip_prefix("STOCK_VARIANTS:"))
             .unwrap_or_else(|| panic!("stock Blender read no variants: {stdout}"));
         let value: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(value["variants"], json!(["Red", "Blue"]));
+        assert_eq!(value["variants"], json!([["Red", 0], ["Blue", 1]]));
+        assert_eq!(value["defaults"], json!([[0, "DefaultMat"]]));
         let entries = value["meshes"].as_array().cloned().unwrap_or_default();
         assert!(
             entries.iter().any(|entry| {

@@ -4081,6 +4081,7 @@ fn stage_glb(
     let mut variants = Vec::new();
     let cameras: HashSet<_> = scene.cameras.values().map(|c| c.entity).collect();
     let lights: HashSet<_> = scene.lights.values().map(|l| l.entity).collect();
+    let mut variant_names = None;
     for entity in scene.entities.values() {
         if entity.visibility == 0 && entity.flags & 1 == 0 {
             continue;
@@ -4099,7 +4100,7 @@ fn stage_glb(
             if params.materials
                 && let Some(object) = objects.get(&name)
                 && let Ok(Some(data)) = engine.ptr(object, "data")
-                && let Ok(Value::Object(properties)) = engine.idprop_get(data, "gltf2_variants")
+                && let Ok(properties) = super::variants::read_mesh(engine, data, &mut variant_names)
                 && !properties.is_empty()
             {
                 let mut slots: BTreeSet<_> = mesh.tri_material.iter().copied().collect();

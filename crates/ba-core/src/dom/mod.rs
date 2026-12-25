@@ -12,6 +12,7 @@ mod authoring;
 mod assets;
 mod legacy_curves;
 pub use legacy_curves::{LegacyBezierPoint, LegacySplineGeometry};
+pub use custom::{RegisteredFields, RegisteredProperty};
 mod rays;
 mod animation;
 mod bulk;
