@@ -659,6 +659,35 @@ fn next_address(file: &Blend<'_>) -> u64 {
     next.max(max.saturating_add(8))
 }
 
+/// A mesh's translation does not invalidate validation of its local geometry
+/// or the linear part of its transform.
+fn mesh_translation_only(object: Value<'_>, replacement: &[u8]) -> bool {
+    if object.int("type") != 1 {
+        return false;
+    }
+    let [Some(location), Some(delta)] = ["loc", "dloc"].map(|name| object.field(name)) else {
+        return false;
+    };
+    let mut positions = [location, delta].map(|field| {
+        let start = field.offset() - object.offset();
+        start..start + field.bytes().len()
+    });
+    positions.sort_unstable_by_key(|range| range.start);
+    let [loc, delta] = positions;
+    let old = object.bytes();
+    if loc.len() != 12 || delta.len() != 12 || loc.end > delta.start
+        || old.len() != replacement.len() || delta.end > old.len()
+        || old[..loc.start] != replacement[..loc.start]
+        || old[loc.end..delta.start] != replacement[loc.end..delta.start]
+        || old[delta.end..] != replacement[delta.end..]
+    {
+        return false;
+    }
+    replacement[loc].as_chunks::<4>().0.iter()
+        .zip(replacement[delta].as_chunks::<4>().0)
+        .all(|(&loc, &delta)| (f32::from_le_bytes(loc) + f32::from_le_bytes(delta)).is_finite())
+}
+
 impl Document {
     fn parse(bytes: &[u8], path: PathBuf, previous: Option<&Self>) -> Result<Self> {
         Self::parse_input(
@@ -979,6 +1008,10 @@ impl Document {
         };
 
         let metadata_only = finished.metadata_only;
+        let validated_translation = self.plain_mesh_validated && finished.object_transforms_only
+            && finished.delta.changed_ids.iter().all(|(old, bytes)| {
+                self.blend().get(*old).is_some_and(|object| mesh_translation_only(object, bytes))
+            });
         let preserve_plan_rev = preserve_plan_rev || metadata_only;
         let base = (!self.dirty || self.lazy.flushed.get().is_some()
             || (self.plain_mesh_validated && self.mesh_rows.is_none())).then_some(self.plan_rev);
@@ -1053,7 +1086,7 @@ impl Document {
                 range.start = range.start.min(rows.start);
                 range.end = range.end.max(rows.end);
             }
-        } else if !metadata_only {
+        } else if !metadata_only && !validated_translation {
             self.mesh_rows = None;
             self.plain_mesh_validated = false;
         }
