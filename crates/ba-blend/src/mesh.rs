@@ -242,8 +242,14 @@ impl Blend<'_> {
         let id = self.get(old).filter(|value| value.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
         let expected = optional_count(id, "verts_num", "totvert")?;
-        let attrs = read_storage_attrs(id)?;
-        let Some(attr) = position_attr(&attrs) else {
+        let mut positions = None;
+        visit_storage_attrs(id, |attr| {
+            if positions.is_none() && is_position_attr(&attr) {
+                positions = Some(attr);
+            }
+            true
+        })?;
+        let Some(attr) = positions else {
             return if expected.unwrap_or(0) == 0 {
                 Ok(([0.0; 3], [0.0; 3]))
             } else {
@@ -674,8 +680,12 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     Ok(mesh)
 }
 
+fn is_position_attr(attr: &RawAttr<'_>) -> bool {
+    attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3
+}
+
 fn position_attr<'a, 'b>(attrs: &'a [RawAttr<'b>]) -> Option<&'a RawAttr<'b>> {
-    attrs.iter().find(|attr| attr.name == "position" && attr.domain == 0 && attr.data_type == DT_FLOAT3)
+    attrs.iter().find(|attr| is_position_attr(attr))
 }
 
 fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Vec<[f32; 3]>> {
