@@ -588,21 +588,12 @@ __bl_register("object.make_dupli_face", {
   exec: function (C, D) {
     const SCALE_FAC = 0.01;
     const offset = 0.5 * SCALE_FAC;
-    const base_tri = [
+    const base_quad = [
       Vector([-offset, -offset, 0.0]),
       Vector([offset, -offset, 0.0]),
       Vector([offset, offset, 0.0]),
       Vector([-offset, offset, 0.0]),
     ];
-    const matrix_to_quad = function (matrix) {
-      const trans = matrix.to_translation();
-      const rot = matrix.to_3x3();
-      const out = [];
-      for (const corner of base_tri) {
-        out.push(rot.matmul(corner).add(trans));
-      }
-      return out;
-    };
     const linked = new Map();
     const order = [];
     for (const obj of __bl_selected(C)) {
@@ -631,30 +622,19 @@ __bl_register("object.make_dupli_face", {
       const group = linked.get(key);
       const data = group.data;
       const objects = group.objects;
-      const face_verts = [];
+      const vertices = [], faces = [];
       for (const obj of objects) {
-        for (const v of matrix_to_quad(obj.matrix_world)) {
-          face_verts.push(v[0], v[1], v[2]);
+        const start = vertices.length;
+        const matrix = obj.matrix_world;
+        const trans = matrix.to_translation(), rot = matrix.to_3x3();
+        for (const corner of base_quad) {
+          const v = rot.matmul(corner).add(trans);
+          vertices.push([v[0], v[1], v[2]]);
         }
-      }
-      const nbr_verts = face_verts.length / 3;
-      const nbr_faces = nbr_verts / 4;
-      const faces = [];
-      for (let i = 0; i < nbr_verts; i++) {
-        faces.push(i);
+        faces.push([start, start + 1, start + 2, start + 3]);
       }
       const mesh = D.meshes.new(data.name + "_dupli");
-      mesh.vertices.add(nbr_verts);
-      mesh.loops.add(nbr_faces * 4);
-      mesh.polygons.add(nbr_faces);
-      mesh.vertices.foreach_set("co", new Float32Array(face_verts));
-      mesh.loops.foreach_set("vertex_index", new Int32Array(faces));
-      const loop_start = new Int32Array(nbr_faces);
-      for (let i = 0; i < nbr_faces; i++) {
-        loop_start[i] = i * 4;
-      }
-      mesh.polygons.foreach_set("loop_start", loop_start);
-      mesh.update();
+      mesh.from_pydata(vertices, [], faces, false);
       const ob_new = D.objects.new(mesh.name, mesh);
       C.collection.objects.link(ob_new);
       let ob_inst;

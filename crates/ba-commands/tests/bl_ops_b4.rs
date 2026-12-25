@@ -592,6 +592,39 @@ arm.bones.active = arm.bones['Bone'];
 }
 
 #[test]
+fn frame_set_reads_ordinary_action_matches_stock() {
+    let Some(stock) = stock_blender() else { return; };
+    let dir = tempfile::tempdir().unwrap();
+    let py = r#"
+cube = box('Cube', (1, 1, 1))
+for frame, x in ((1, 0), (10, 3)):
+    cube.location.x = x
+    cube.keyframe_insert('location', index=0, frame=frame)
+bpy.context.scene.frame_set(10)
+bpy.context.scene.frame_set(1)
+"#;
+    let js = r#"
+const cube = _box('Cube', [1, 1, 1]);
+for (const [frame, x] of [[1, 0], [10, 3]]) {
+    cube.location[0] = x;
+    cube.keyframe_insert('location', 0, frame);
+}
+C.scene.frame_set(10);
+C.scene.frame_set(1);
+"#;
+    let want = theirs(&stock, dir.path(), "ordinary_action", py);
+    shared_engine(|eng| {
+        let got = ours(
+            eng,
+            &mut SessionState::new("teartest-ordinary-action-frame"),
+            &mut BaConfig::default(),
+            js,
+        );
+        assert_same("ordinary action location", &got["objects"][0]["location"], &want["objects"][0]["location"]);
+    });
+}
+
+#[test]
 fn batch_four_operators_match_stock_blender() {
     let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b4_{}", std::process::id()));

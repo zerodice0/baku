@@ -1044,6 +1044,7 @@ impl NativeEngine {
         bag: Handle,
         path: &str,
         index: i32,
+        group: Option<&str>,
     ) -> Result<Handle> {
         let v = self.value(bag)?;
         require(v, "ActionChannelBag")?;
@@ -1061,10 +1062,20 @@ impl NativeEngine {
                 "F-Curve already exists for this path and index",
             ));
         }
+        let group = group.filter(|name| !name.is_empty());
+        if group.is_some_and(|name| name.contains('\0')) {
+            return Err(ShimError::value("group name contains a NUL byte"));
+        }
         self.writable(bag)?;
         let key = self.edit(|e| {
             let fc = create_fcurve(e, bag.owner(), path, index, &[])?.key;
-            curves.push(fc.old);
+            if let Some(name) = group {
+                let name = &name[..name.floor_char_boundary(name.len().min(63))];
+                let at = extend_channel_group(e, bag.key, curves.len(), std::iter::once(fc.old), name)?;
+                curves.insert(at, fc.old);
+            } else {
+                curves.push(fc.old);
+            }
             write_ptr_array(
                 e,
                 bag.owner(),

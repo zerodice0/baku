@@ -720,114 +720,6 @@ fn check_material(engine: &NativeEngine, material: Handle) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum SocketValueSpec {
-    Bool(bool),
-    Color([f32; 4]),
-    Float { factor: bool, value: f32 },
-    Vector([f32; 3]),
-}
-
-struct SocketSpec {
-    identifier: &'static str,
-    name: &'static str,
-    ty: i64,
-    flag: i64,
-    limit: i64,
-    in_out: i64,
-    idname: &'static str,
-    value: Option<SocketValueSpec>,
-    linked: bool,
-}
-
-impl SocketSpec {
-    fn input(identifier: &'static str, name: &'static str, ty: i64, idname: &'static str) -> Self {
-        Self {
-            identifier,
-            name,
-            ty,
-            flag: 64,
-            limit: 1,
-            in_out: 1,
-            idname,
-            value: None,
-            linked: false,
-        }
-    }
-
-    fn value(mut self, value: SocketValueSpec) -> Self {
-        self.value = Some(value);
-        self
-    }
-
-    fn unavailable(mut self) -> Self {
-        self.flag |= super::nested::geometry::SOCK_UNAVAILABLE;
-        self
-    }
-
-    fn linked(mut self) -> Self {
-        self.linked = true;
-        self.flag |= 4;
-        self
-    }
-}
-
-fn add_socket(
-    edit: &mut Edit,
-    material_id: u64,
-    node_key: Key,
-    list: &str,
-    spec: &SocketSpec,
-) -> Result<Key> {
-    let key = edit.add(material_id, "bNodeSocket", 1)?;
-    let flag = if spec.linked {
-        spec.flag | 4
-    } else {
-        spec.flag
-    };
-    edit.string(key, "identifier", spec.identifier)?;
-    edit.string(key, "name", spec.name)?;
-    edit.int(key, "type", spec.ty)?;
-    edit.int(key, "flag", flag)?;
-    edit.int(key, "limit", spec.limit)?;
-    edit.int(key, "in_out", spec.in_out)?;
-    edit.string(key, "idname", spec.idname)?;
-    if let Some(value) = spec.value {
-        let value_key = match value {
-            SocketValueSpec::Color(color) => {
-                let key = edit.add(material_id, "bNodeSocketValueRGBA", 1)?;
-                edit.floats(key, "value", &color)?;
-                key
-            }
-            SocketValueSpec::Float { factor, value } => {
-                let key = edit.add(material_id, "bNodeSocketValueFloat", 1)?;
-                edit.int(key, "subtype", i64::from(factor) * 15)?;
-                edit.floats(key, "value", &[value])?;
-                edit.floats(key, "min", &[0.0])?;
-                edit.floats(key, "max", &[if factor { 1.0 } else { f32::MAX }])?;
-                key
-            }
-            SocketValueSpec::Bool(value) => {
-                let key = edit.add(material_id, "bNodeSocketValueBoolean", 1)?;
-                edit.int(key, "value", i64::from(value))?;
-                key
-            }
-            SocketValueSpec::Vector(value) => {
-                let key = edit.add(material_id, "bNodeSocketValueVector", 1)?;
-                edit.int(key, "subtype", 0)?;
-                edit.floats(key, "value", &[value[0], value[1], value[2], 0.0])?;
-                edit.floats(key, "min", &[f32::MIN])?;
-                edit.floats(key, "max", &[f32::MAX])?;
-                edit.int(key, "dimensions", 3)?;
-                key
-            }
-        };
-        edit.ptr(key, "default_value", value_key.old)?;
-    }
-    edit.push(node_key, list, key)?;
-    Ok(key)
-}
-
 pub(super) struct ShaderTreeTemplate {
     blocks: Vec<ShaderTreeBlock>,
     relocated_size: usize,
@@ -941,21 +833,18 @@ pub(super) fn write_shader_tree(
     edit.floats(output, "color", &[0.608; 3])?;
     edit.push(tree, "nodes", output)?;
 
-    let surface_spec = SocketSpec::input("Surface", "Surface", 3, "NodeSocketShader").linked();
-    let surface = add_socket(edit, material_id, output, "inputs", &surface_spec)?;
-    for spec in [
-        SocketSpec::input("Volume", "Volume", 3, "NodeSocketShader"),
-        SocketSpec::input("Displacement", "Displacement", 1, "NodeSocketVector")
-            .value(SocketValueSpec::Vector([0.0; 3])),
-        SocketSpec::input("Thickness", "Thickness", 0, "NodeSocketFloat").value(
-            SocketValueSpec::Float {
-                factor: false,
-                value: 0.0,
-            },
-        ),
-    ] {
-        add_socket(edit, material_id, output, "inputs", &spec)?;
+    let [output_inputs, _] =
+        super::generated_rna::stock_node_sockets("ShaderNodeTree", "ShaderNodeOutputMaterial")
+            .expect("Material Output declaration");
+    let mut surface = None;
+    for decl in output_inputs {
+        let linked = decl.identifier == "Surface";
+        let (socket, _) = super::nested::geometry::add_socket_with_data(edit, output, true, decl, linked)?;
+        if linked {
+            surface = Some(socket);
+        }
     }
+    let surface = surface.expect("Material Output Surface input");
 
     let principled = edit.add(material_id, "bNode", 1)?;
     edit.string(principled, "name", "Principled BSDF")?;
@@ -974,170 +863,28 @@ pub(super) fn write_shader_tree(
     edit.floats(principled, "color", &[0.608; 3])?;
     edit.push(tree, "nodes", principled)?;
 
-    let factor = |value| SocketValueSpec::Float {
-        factor: true,
-        value,
-    };
-    let scalar = |value| SocketValueSpec::Float {
-        factor: false,
-        value,
-    };
-    let color = |value: [f32; 4]| SocketValueSpec::Color(value);
-    let vector = |value: [f32; 3]| SocketValueSpec::Vector(value);
-    let boolv = |value: bool| SocketValueSpec::Bool(value);
-    let inputs = [
-        SocketSpec::input("Base Color", "Base Color", 2, "NodeSocketColor")
-            .value(color(base_color)),
-        SocketSpec::input("Metallic", "Metallic", 0, "NodeSocketFloatFactor")
-            .value(factor(metallic)),
-        SocketSpec::input("Roughness", "Roughness", 0, "NodeSocketFloatFactor")
-            .value(factor(roughness)),
-        SocketSpec::input("IOR", "IOR", 0, "NodeSocketFloat").value(scalar(1.5)),
-        SocketSpec::input("Alpha", "Alpha", 0, "NodeSocketFloatFactor").value(factor(1.0)),
-        SocketSpec::input("Thin Wall", "Thin Wall", 4, "NodeSocketBool").value(boolv(false)),
-        SocketSpec::input("Normal", "Normal", 1, "NodeSocketVector").value(vector([0.0; 3])),
-        SocketSpec::input("Weight", "Weight", 0, "NodeSocketFloat")
-            .value(scalar(0.0))
-            .unavailable(),
-        SocketSpec::input(
-            "Diffuse Roughness",
-            "Diffuse Roughness",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.0)),
-        SocketSpec::input(
-            "Subsurface Weight",
-            "Subsurface Weight",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.0)),
-        SocketSpec::input(
-            "Subsurface Radius",
-            "Subsurface Radius",
-            1,
-            "NodeSocketVector",
-        )
-        .value(vector([1.0, 0.2, 0.1])),
-        SocketSpec::input(
-            "Subsurface Scale",
-            "Subsurface Scale",
-            0,
-            "NodeSocketFloatDistance",
-        )
-        .value(scalar(0.005)),
-        SocketSpec::input(
-            "Subsurface IOR",
-            "Subsurface IOR",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(1.4)),
-        SocketSpec::input(
-            "Subsurface Anisotropy",
-            "Subsurface Anisotropy",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.0)),
-        SocketSpec::input(
-            "Specular IOR Level",
-            "Specular IOR Level",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.5)),
-        SocketSpec::input("Specular Tint", "Specular Tint", 2, "NodeSocketColor")
-            .value(color([1.0; 4])),
-        SocketSpec::input("Anisotropic", "Anisotropic", 0, "NodeSocketFloatFactor")
-            .value(factor(0.0)),
-        SocketSpec::input(
-            "Anisotropic Rotation",
-            "Anisotropic Rotation",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.0)),
-        SocketSpec::input("Tangent", "Tangent", 1, "NodeSocketVector").value(vector([0.0; 3])),
-        SocketSpec::input(
-            "Transmission Weight",
-            "Transmission Weight",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.0)),
-        SocketSpec::input(
-            "Transmission Dispersion Scale",
-            "Transmission Dispersion Scale",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.0)),
-        SocketSpec::input(
-            "Transmission Dispersion Abbe Number",
-            "Transmission Dispersion Abbe Number",
-            0,
-            "NodeSocketFloat",
-        )
-        .value(scalar(20.0)),
-        SocketSpec::input("Coat Weight", "Coat Weight", 0, "NodeSocketFloatFactor")
-            .value(factor(0.0)),
-        SocketSpec::input(
-            "Coat Roughness",
-            "Coat Roughness",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.03)),
-        SocketSpec::input("Coat IOR", "Coat IOR", 0, "NodeSocketFloat").value(scalar(1.5)),
-        SocketSpec::input("Coat Tint", "Coat Tint", 2, "NodeSocketColor").value(color([1.0; 4])),
-        SocketSpec::input("Coat Normal", "Coat Normal", 1, "NodeSocketVector")
-            .value(vector([0.0; 3])),
-        SocketSpec::input("Sheen Weight", "Sheen Weight", 0, "NodeSocketFloatFactor")
-            .value(factor(0.0)),
-        SocketSpec::input(
-            "Sheen Roughness",
-            "Sheen Roughness",
-            0,
-            "NodeSocketFloatFactor",
-        )
-        .value(factor(0.5)),
-        SocketSpec::input("Sheen Tint", "Sheen Tint", 2, "NodeSocketColor").value(color([1.0; 4])),
-        SocketSpec::input("Emission Color", "Emission Color", 2, "NodeSocketColor")
-            .value(color([1.0; 4])),
-        SocketSpec::input(
-            "Emission Strength",
-            "Emission Strength",
-            0,
-            "NodeSocketFloat",
-        )
-        .value(scalar(0.0)),
-        SocketSpec::input(
-            "Thin Film Thickness",
-            "Thin Film Thickness",
-            0,
-            "NodeSocketFloatWavelength",
-        )
-        .value(scalar(0.0)),
-        SocketSpec::input("Thin Film IOR", "Thin Film IOR", 0, "NodeSocketFloat")
-            .value(scalar(1.33)),
-    ];
-    for spec in &inputs {
-        add_socket(edit, material_id, principled, "inputs", spec)?;
+    let [principled_inputs, principled_outputs] =
+        super::generated_rna::stock_node_sockets("ShaderNodeTree", "ShaderNodeBsdfPrincipled")
+            .expect("Principled BSDF declaration");
+    for decl in principled_inputs {
+        let (_, data) = super::nested::geometry::add_socket_with_data(edit, principled, true, decl, false)?;
+        let values: &[f32] = match decl.identifier.as_str() {
+            "Base Color" => &base_color,
+            "Metallic" => std::slice::from_ref(&metallic),
+            "Roughness" => std::slice::from_ref(&roughness),
+            _ => continue,
+        };
+        edit.floats(Key::data(material_id, data), "value", values)?;
     }
-    let bsdf_spec = SocketSpec {
-        identifier: "BSDF",
-        name: "BSDF",
-        ty: 3,
-        flag: 64 | 4,
-        limit: 4095,
-        in_out: 2,
-        idname: "NodeSocketShader",
-        value: None,
-        linked: true,
-    };
-    let bsdf = add_socket(edit, material_id, principled, "outputs", &bsdf_spec)?;
+    let mut bsdf = None;
+    for decl in principled_outputs {
+        let linked = decl.identifier == "BSDF";
+        let (socket, _) = super::nested::geometry::add_socket_with_data(edit, principled, false, decl, linked)?;
+        if linked {
+            bsdf = Some(socket);
+        }
+    }
+    let bsdf = bsdf.expect("Principled BSDF output");
 
     let link = edit.add(material_id, "bNodeLink", 1)?;
     edit.ptr(link, "fromnode", principled.old)?;

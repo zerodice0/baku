@@ -66,7 +66,7 @@ function __animationCollection(p, info) {
         if (path && typeof path === "object") { opts = path; path = opts.data_path; }
         const index = typeof opts === "number" ? opts : (opts?.index ?? 0);
         if (opts?.action_group) throw __err(Error, "F-Curve groups are not supported by this constructor", "RNA_UNSUPPORTED");
-        return __wrap(__host.make(this.__h, String(path), index));
+        return __wrap(__host.make(this.__h, String(path), index, opts?.group_name ?? null));
       });
     }
   } else if ((info.owner === "FCurve" || info.owner === "NlaStrip") && info.of === "modifiers") {

@@ -422,12 +422,6 @@ function __pl_fcurve_index(index) {
   return index < 0 ? 0 : index;
 }
 
-function __pl_new_bone_curve(channelbag, path, index, name) {
-  const curve = channelbag.fcurves.new(path, { index });
-  curve.group = channelbag.groups.get(name) ?? channelbag.groups.new(name);
-  return curve;
-}
-
 /* _store_bone_property: one channel's value, as a single key at the source frame. */
 function __pl_store_bone_property(creator, channelbag, bone_name, property_path, array_index) {
   const bone = creator.find_bone(bone_name);
@@ -445,7 +439,7 @@ function __pl_store_bone_property(creator, channelbag, bone_name, property_path,
     fcurve = channelbag.fcurves.find(rna_path, { index: index });
   }
   if (fcurve === null || fcurve === undefined) {
-    fcurve = __pl_new_bone_curve(channelbag, rna_path, index, bone_name);
+    fcurve = channelbag.fcurves.new(rna_path, { index, group_name: bone_name });
     creator.channels.add(key);
   }
   fcurve.keyframe_points.insert(creator.params.src_frame_nr, value);
@@ -491,7 +485,7 @@ function __pl_store_animated_parameters(creator, channelbag) {
       /* A once-animated property no longer exists. */
       continue;
     }
-    const dst_fcurve = __pl_new_bone_curve(channelbag, fcurve.data_path, fcurve.array_index, bone_name);
+    const dst_fcurve = channelbag.fcurves.new(fcurve.data_path, { index: fcurve.array_index, group_name: bone_name });
     creator.channels.add(key);
     dst_fcurve.keyframe_points.insert(frame, typeof value === "boolean" ? Number(value) : value);
     dst_fcurve.update();

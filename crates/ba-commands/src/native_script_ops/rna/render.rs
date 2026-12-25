@@ -120,11 +120,6 @@ pub(super) fn sockets(
     idname: &str,
 ) -> Rna<bool> {
     match idname {
-        "ShaderNodeOutputAOV" => {
-            let color = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
-            engine.set_socket_color(color, [0.0, 0.0, 0.0, 1.0])?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Value", "Value")?;
-        }
         "CompositorNodeRLayers" => {
             let scene = engine.active_scene()?;
             engine.set_ptr(node, "scene", Some(scene))?;

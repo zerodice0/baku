@@ -127,7 +127,12 @@ pub(super) fn create(
         }
         ("ActionChannelBag", "fcurves") => {
             run.engine
-                .action_channelbag_fcurve_new(*owner, &text(args, 1)?, int_arg(args, 2)?)?
+                .action_channelbag_fcurve_new(
+                    *owner,
+                    &text(args, 1)?,
+                    int_arg(args, 2)?,
+                    optional_text(args, 3).as_deref(),
+                )?
         }
         ("AnimData", "drivers") => {
             let id = run.engine.animation_data_owner(*owner)?;
