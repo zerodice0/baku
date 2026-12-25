@@ -13,9 +13,10 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("Mask", "frame_start") => Int("sfra", -1048574, 1048574),
         ("Mask", "frame_end") => Int("efra", -1048574, 1048574),
         ("Mask", "active_layer_index") => Int("masklay_act", -1, 4096),
-        ("MaskLayer", "hide") => Bit("visibility_flag", 1),
-        ("MaskLayer", "hide_select") => Bit("visibility_flag", 2),
-        ("MaskLayer", "hide_render") => Bit("visibility_flag", 4),
+        ("MaskLayer", "hide" | "hide_select" | "hide_render") => Bit(
+            if v.field("restrictflag").is_some() {"restrictflag"} else {"visibility_flag"},
+            match key {"hide"=>1,"hide_select"=>2,_=>4},
+        ),
         ("MaskLayer", "select") => Bit("flag", 32),
         ("MaskLayer", "alpha") => Number("alpha", 0., 1.),
         ("MaskLayer", "blend") => Enum(

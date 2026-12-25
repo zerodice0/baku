@@ -10,6 +10,11 @@ const VIEW_3D: i64 = 1;
 pub(super) const OPS: &[Op] = &[
     Op { id: "clip.change_frame", keys: &["frame"], poll: clip_editor, run: clip_change_frame },
     Op { id: "screen.frame_jump", keys: &["end"], poll: has_scene, run: frame_jump },
+    Op { id: "screen.frame_offset", keys: &["delta"], poll: has_scene, run: frame_offset },
+    Op { id: "view3d.snap_cursor_to_active", keys: &[], poll: view, run: snap_cursor::<0> },
+    Op { id: "view3d.snap_cursor_to_center", keys: &[], poll: view, run: snap_cursor::<1> },
+    Op { id: "view3d.snap_cursor_to_grid", keys: &[], poll: view, run: snap_cursor::<2> },
+    Op { id: "view3d.snap_cursor_to_selected", keys: &[], poll: view, run: snap_cursor::<3> },
     Op { id: "screen.time_jump", keys: &["backward"], poll: has_scene, run: time_jump },
     Op { id: "screen.marker_jump", keys: &["next"], poll: has_scene, run: marker_jump },
     Op { id: "screen.keyframe_jump", keys: &["next"], poll: has_scene, run: keyframe_jump },
@@ -39,6 +44,77 @@ pub(super) fn jump(e: &mut NativeEngine, scene: Handle, frame: i32) -> Rna<&'sta
 
 fn current(e: &NativeEngine, scene: Handle) -> Rna<i32> {
     Ok(e.value(scene)?.int("r.cfra") as i32)
+}
+
+fn frame_offset(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let scene=t.scene(e)?;
+    let delta=super::data_blocks::operator_int(k,"delta",0)?;
+    jump(e,scene,current(e,scene)?.saturating_add(delta))
+}
+
+fn snap_cursor<const MODE:u8>(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let scene=t.scene(e)?;
+    let at=match MODE {
+        1=>{
+            e.set_json(scene,"cursor.rotation_quaternion",json!([1.,0.,0.,0.]))?;
+            e.set_json(scene,"cursor.rotation_euler",json!([0.,0.,0.]))?;
+            DVec3::ZERO
+        }
+        2=>{
+            let (_,space)=t.area_space(e).ok_or_else(||ShimError::missing("no 3D view"))?;
+            let grid=f64::from(e.value(space)?.float("grid"));
+            if !grid.is_finite()||grid<=0.{return Err(ShimError::value("3D view has no positive grid scale"));}
+            let p=DVec3::from_array(e.value(scene)?.floats::<3>("cursor.location").map(f64::from));
+            p.map(|n|((n/grid)+0.5).floor()*grid)
+        }
+        0=>{
+            let Some(active)=t.active(e) else {return Ok(CANCELLED);};
+            let object=e.value(active)?;
+            let world=object_world_dmat4(e,active)?;
+            if object.int("mode")==0 { world.w_axis.truncate() }
+            else if object.int("mode")==1 && object.int("type")==1{
+                let geo=e.mesh_geometry(active)?;
+                let state=e.mesh_edit_selection(active)?;
+                let point=|i:usize|DVec3::from_array(geo.positions[i].map(f64::from));
+                let history=state.history.last().copied().or_else(||state.active_face.map(|i|[2,i]));
+                let Some([domain,i])=history else{return Ok(CANCELLED);};
+                let at=match domain{
+                    0=>point(i),
+                    1=>{let [a,b]=geo.edges[i];(point(a as usize)+point(b as usize))*0.5},
+                    2=>{
+                        let vertices=&geo.corner_verts[geo.face_offsets[i] as usize..geo.face_offsets[i+1] as usize];
+                        vertices.iter().map(|&i|point(i as usize)).sum::<DVec3>()/vertices.len() as f64
+                    }
+                    _=>return Ok(CANCELLED),
+                };
+                world.transform_point3(at)
+            }else{return Err(ShimError::unsupported("snap cursor to active component in this object mode"));}
+        }
+        _=>{
+            let mut sum=DVec3::ZERO;
+            let mut min=DVec3::splat(f64::INFINITY);
+            let mut max=DVec3::splat(f64::NEG_INFINITY);
+            let mut count=0;
+            let mut add=|p:DVec3|{sum+=p;min=min.min(p);max=max.max(p);count+=1;};
+            for object in t.selected(e)? {
+                let v=e.value(object)?;
+                let world=object_world_dmat4(e,object)?;
+                if v.int("mode")==0 {add(world.w_axis.truncate());}
+                else if v.int("mode")==1 && v.int("type")==1 {
+                    let geo=e.mesh_read_geometry(object)?;
+                    let state=e.mesh_edit_selection(object)?;
+                    for (p,(&sel,&hidden)) in geo.positions.iter().zip(state.flags[0].iter().zip(&state.hidden[0])){
+                        if sel!=0&&hidden==0{add(world.transform_point3(DVec3::from_array(p.map(f64::from))));}
+                    }
+                } else {return Err(ShimError::unsupported("snap cursor to selected components in this object mode"));}
+            }
+            if count==0{return Ok(CANCELLED);}
+            let bounds=e.ptr(scene,"tool_settings")?.is_some_and(|h|e.get_json(h,"transform_pivot_point").is_ok_and(|v|v=="BOUNDING_BOX_CENTER"));
+            if bounds{(min+max)*0.5}else{sum/f64::from(count)}
+        }
+    };
+    e.set_json(scene,"cursor.location",json!(at.to_array()))?;
+    Ok(FINISHED)
 }
 
 fn frame_jump(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {

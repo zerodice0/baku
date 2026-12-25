@@ -355,6 +355,50 @@ impl NativeEngine {
         self.apidata_image_evict(h);
         Ok(())
     }
+    pub fn apidata_tile_active(&self, image: Handle) -> Result<Option<Handle>> {
+        let v=self.value(image)?;
+        if v.ty()!="Image"||v.int("source")!=6{return Ok(None);}
+        let i=v.int("active_tile_index").max(0) as usize;
+        v.list("tiles").nth(i).map(|t|self.handle(Key::data(image.owner(),t.old()))).transpose()
+    }
+
+    pub fn apidata_tile_remove_active(&mut self, image: Handle) -> Result<bool> {
+        let Some(tile)=self.apidata_tile_active(image)? else{return Ok(false);};
+        let v=self.value(image)?;
+        let count=v.list("tiles").count();
+        if count<=1{return Ok(false);}
+        let index=v.int("active_tile_index");
+        let number=self.value(tile)?.int("tile_number");
+        self.writable(image)?;
+        self.edit(|e|{
+            super::remove_image_packs(e,image.key,Some(number))?;
+            e.unlink(image.key,"tiles",tile.key)?;
+            e.delete(tile.key)?;
+            e.int(image.key,"active_tile_index",index.min(count as i64-2))
+        })?;
+        self.image_clear_dirty(image,true);
+        self.apidata_image_evict(image);
+        Ok(true)
+    }
+
+    pub fn apidata_tile_generate(&mut self, image: Handle, size: [i32;2], kind: i64, rgba: [f32;4], float: bool, alpha: bool) -> Result<bool> {
+        let Some(tile)=self.apidata_tile_active(image)? else{return Ok(false);};
+        let number=self.value(tile)?.int("tile_number");
+        self.writable(image)?;
+        self.edit(|e|{
+            super::remove_image_packs(e,image.key,Some(number))?;
+            e.int(tile.key,"gen_x",i64::from(size[0]))?;
+            e.int(tile.key,"gen_y",i64::from(size[1]))?;
+            e.int(tile.key,"gen_type",kind)?;
+            e.int(tile.key,"gen_flag",2|i64::from(float))?;
+            e.int(tile.key,"gen_depth",if alpha{32}else{24})?;
+            e.floats(tile.key,"gen_color",&rgba)
+        })?;
+        self.image_clear_dirty(image,true);
+        self.apidata_image_evict(image);
+        Ok(true)
+    }
+
     /// Read only bytes present in the document; this path never resolves a filepath.
     pub fn apidata_inline_image(&self, h: Handle) -> Result<Option<ImagePixels>> {
         self.apidata_inline_tile(h, None)

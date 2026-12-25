@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn background_sequencer_changes_reassigned_effect_and_tags_selection() {
+    let result=Bench::new().result(r#"
+const scene=C.scene, ed=scene.sequence_editor_create();
+const a=ed.strips.new_effect('A','COLOR',1,1,{length:20});
+const b=ed.strips.new_effect('B','COLOR',2,7,{length:20});
+const c=ed.strips.new_effect('C','COLOR',3,9,{length:8});
+const effect=ed.strips.new_effect('Mix','CROSS',4,1,{input1:a,input2:b});
+a.select=false;b.select=true;c.select=true;effect.select=true;ed.active_strip=effect;
+const ctx={sequencer_scene:scene};
+const assign=bpy.ops.sequencer.reassign_inputs({},ctx);
+const type=bpy.ops.sequencer.change_effect_type({type:'ADD'},ctx);
+bpy.ops.sequencer.strip_color_tag_set({color:'COLOR_03'},ctx);
+return [assign,type,effect.type,effect.left_handle,effect.right_handle,Array.from(ed.strips,s=>s.color_tag)];
+"#);
+    assert_eq!(result,json!([["FINISHED"],["FINISHED"],"ADD",9,17,["NONE","COLOR_03","COLOR_03","COLOR_03"]]));
+}
+
+#[test]
+fn background_grease_pencil_selection_growth_split_and_opacity() {
+    let result=Bench::new().result(r#"
+const data=D.grease_pencils.new('Ink');
+const ob=D.objects.new('Pencil',data);C.scene.collection.objects.link(ob);
+C.view_layer.objects.active=ob;ob.select_set(true);
+const d=data.layers.new('Ink',{set_active:true}).frames.new(1).drawing;d.add_strokes([5]);
+const stroke=d.strokes[0];
+for (let i=0;i<5;i++){stroke.points[i].position=[i,0,0];stroke.points[i].select=i===2;}
+bpy.ops.object.mode_set({mode:'EDIT'},{object:ob});
+bpy.ops.grease_pencil.select_more({});
+bpy.ops.grease_pencil.set_uniform_opacity({opacity_stroke:0.25});
+bpy.ops.grease_pencil.stroke_split({});
+return Array.from(d.strokes,s=>Array.from(s.points,p=>[p.position[0],p.select,p.opacity]));
+"#);
+    assert_eq!(result,json!([[[1,true,0.25],[2,true,0.25],[3,true,0.25]],
+        [[0,false,0.25],[1,false,0.25]],[[3,false,0.25],[4,false,0.25]]]));
+}
+
+
+#[test]
 fn background_sequencer_edits_strip_selection_and_timing() {
     let result = Bench::new().result(r#"
 const scene=C.scene, editor=scene.sequence_editor_create();

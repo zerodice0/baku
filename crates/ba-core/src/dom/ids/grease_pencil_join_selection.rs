@@ -219,7 +219,7 @@ impl NativeEngine {
         out.push(joined);
         self.transaction(|e| {
             e.defer_evaluation(|e| {
-                e.edit(|edit| write_curves(edit, dest.key, &out))?;
+                e.edit(|edit| write_curves(edit, dest.key, &out, false))?;
                 for (drawing, selected) in selected {
                     if drawing == dest {
                         continue;
@@ -233,6 +233,77 @@ impl NativeEngine {
                 }
                 Ok(true)
             })
+        })
+    }
+
+    pub fn gp_move_selected_curves(&mut self, source: &[(Handle,Handle)], target: Handle, frame: i32, join_fill: bool) -> Result<()> {
+        let mut receiver = self.gp_frame_at(target,frame)?.map(|key| self.gp_frame_drawing(target,key)).transpose()?.flatten();
+        let mut moved = Vec::new();
+        let mut keep = HashMap::new();
+        let mut chosen = Vec::new();
+        for &(layer,drawing) in source {
+            if !join_fill && layer==target && receiver!=Some(drawing) { continue; }
+            let value=self.value(drawing)?;
+            let offsets=self.gp_offsets(drawing)?;
+            if layer!=target {
+                let a=self.value(layer)?;
+                let b=self.value(target)?;
+                let af=|v: Value<'_>| (v.floats::<3>("translation"),v.floats::<3>("rotation"),v.floats::<3>("scale"),v.ptr("base.parent"));
+                if af(a)!=af(b) {
+                    return Err(ShimError::unsupported("moving Grease Pencil strokes across different layer transforms"));
+                }
+            }
+            let mut remainder=Vec::new();
+            for (c,w) in offsets.windows(2).enumerate() {
+                let range=w[0]..w[1];
+                let select=range.clone().any(|i|point_selected(value,c,i));
+                let curve=Curve{source:drawing,index:c,segments:vec![Segment{drawing,curve:c,range,reversed:false}],cyclic:gp::attr(value,gp::GEOMETRY,"cyclic").and_then(|a|a.int(c)).unwrap_or(0)!=0,select};
+                if select {
+                    if receiver==Some(drawing) {
+                        chosen.push(c);
+                        remainder.push(curve);
+                    } else { moved.push(curve); }
+                } else { remainder.push(curve); }
+            }
+            keep.insert(drawing,remainder);
+        }
+        if moved.is_empty() && (!join_fill || chosen.len()<2) {return Ok(());}
+        if receiver.is_none() {
+            self.gp_edit_frame(target,"new",frame,0,false)?;
+            receiver=self.gp_frame_drawing(target,frame)?;
+        }
+        let dest=receiver.ok_or_else(||ShimError::missing("destination drawing"))?;
+        let mut original=if let Some(existing)=keep.remove(&dest){existing}else{
+            let d=self.value(dest)?;
+            self.gp_offsets(dest)?.windows(2).enumerate().map(|(c,w)| {
+                let range=w[0]..w[1];
+                let select=range.clone().any(|i|point_selected(d,c,i));
+                Curve{source:dest,index:c,segments:vec![Segment{drawing:dest,curve:c,range,reversed:false}],cyclic:gp::attr(d,gp::GEOMETRY,"cyclic").and_then(|a|a.int(c)).unwrap_or(0)!=0,select}
+            }).collect()
+        };
+        if !join_fill {
+            let mut selected=Vec::new();
+            original.retain(|c|if c.select{selected.push(c.clone());false}else{true});
+            moved.extend(selected);
+        }
+        chosen.extend(original.len()..original.len()+moved.len());
+        let curves=original.into_iter().chain(moved).collect::<Vec<_>>();
+        self.edit(|e|{
+            write_curves(e,dest.key,&curves,true)?;
+            if join_fill {
+                let d=e.value(dest.key)?;
+                let col=gp::attr(d,gp::GEOMETRY,"fill_id");
+                let mut ids=(0..curves.len()).map(|i|col.and_then(|a|a.int(i)).unwrap_or(0) as i32).collect::<Vec<_>>();
+                let id=ids.iter().copied().max().unwrap_or(0).saturating_add(1);
+                for i in chosen {ids[i]=id;}
+                let bytes=ids.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+                attrs::store(e,dest.key,gp::GEOMETRY,"fill_id",AttrType(3),4,ids.len(),&bytes)?;
+            }
+            for (d,left) in keep {
+                if left.is_empty(){subset(e,d.key,false,false,|_|false)?;}
+                else{write_curves(e,d.key,&left,true)?;}
+            }
+            Ok(())
         })
     }
 }
@@ -266,7 +337,7 @@ fn deselect(e: &mut Edit<'_>, drawing: Key) -> Result<()> {
     }
     Ok(())
 }
-fn write_curves(e: &mut Edit<'_>, d: Key, curves: &[Curve]) -> Result<()> {
+fn write_curves(e: &mut Edit<'_>, d: Key, curves: &[Curve], preserve_selection: bool) -> Result<()> {
     let mut offsets = vec![0];
     let mut columns = BTreeMap::new();
     let mut sources = HashMap::new();
@@ -353,6 +424,12 @@ fn write_curves(e: &mut Edit<'_>, d: Key, curves: &[Curve]) -> Result<()> {
     let kind = old_selection.map_or(AttrType(0), |a| a.kind);
     let mut selection = Vec::new();
     for (i, c) in curves.iter().enumerate() {
+        if preserve_selection && domain==0 {
+            for s in &c.segments {
+                selection.extend(s.range.clone().map(|p|u8::from(point_selected(sources[&s.drawing],s.curve,p))));
+            }
+            continue;
+        }
         selection.resize(
             selection.len()
                 + if domain == 4 {
