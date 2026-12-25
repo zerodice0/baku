@@ -3102,7 +3102,7 @@ impl CornerMapCache<'_> {
         };
         self.offsets == authored.face_offsets
             && self.corners == authored.corner_verts
-            && self.triangles == evaluated.indices
+            && self.triangles == evaluated.indices.as_slice()
             && self.nearest.as_ref().is_none_or(|(source, target)| {
                 same_positions(source, &authored.positions)
                     && same_positions(target, &evaluated.positions)
@@ -3488,7 +3488,7 @@ fn build_entity_notes(
                 let entry = CornerMapCache {
                     offsets: std::mem::take(&mut authored.face_offsets),
                     corners: std::mem::take(&mut authored.corner_verts),
-                    triangles: &bsg_mesh.indices,
+                    triangles: bsg_mesh.indices.as_slice(),
                     nearest: nearest.then(|| (std::mem::take(&mut authored.positions), bsg_mesh.positions.as_slice())),
                     map,
                 };

@@ -87,9 +87,9 @@ impl<'a> Reusable<'a> {
         }
         hash.write_usize(mesh.tri_material.len());
         hash.write_usize(uv_layers.len());
-        sample(&mut hash, &mesh.positions);
-        sample(&mut hash, &mesh.normals);
-        sample(&mut hash, &mesh.uv);
+        sample(&mut hash, mesh.positions.as_slice());
+        sample(&mut hash, mesh.normals.as_slice());
+        sample(&mut hash, mesh.uv.as_slice());
         for layer in uv_layers {
             sample(&mut hash, layer);
         }
