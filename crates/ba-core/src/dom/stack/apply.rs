@@ -456,6 +456,41 @@ impl NativeEngine {
         ))
     }
 
+    fn try_apply_prepared_cage(
+        &mut self, object: Handle, modifier: Handle, mesh: Handle, kind: &str, merge_customdata: bool,
+    ) -> Result<bool> {
+        let Some(cage) = self.doc.eval_cache.prepared_apply_cage(
+            self.document(), self.doc.file.namespace(), object.old(), modifier.old(),
+        ) else { return Ok(false) };
+        let source = self.doc.eval_cache.authored_cage(self.document(), mesh.old())?;
+        let active_uv = self.value(mesh)?.string("active_uv_map_attribute");
+        validate_polygons(&source, source.uv_map(active_uv).map_or(&source.uvs, |map| &map.values), true)?;
+        if validate_polygons(&cage, &cage.uvs, false).is_err() {
+            return Ok(false);
+        }
+        let completed;
+        let (edges, links) = if cage.corner_edges.len() == cage.corner_verts.len() {
+            (cage.edges.as_slice(), cage.corner_edges.as_slice())
+        } else if cage.corner_edges.is_empty() {
+            completed = crate::blend_bridge::cage_edge_columns(&cage);
+            (completed.edges.as_slice(), completed.corners.as_slice())
+        } else {
+            return Ok(false);
+        };
+        let merged;
+        let uvs = if merge_customdata && !deform_only(kind) && !non_geometrical(kind)
+            && cage.uvs.len() == cage.corner_verts.len() && !cage.uvs.is_empty()
+        {
+            let mut copy = cage.uvs.to_vec();
+            merge_uvs(&cage.corner_verts, &mut copy, &mut [], cage.positions.len());
+            merged = copy;
+            &merged
+        } else {
+            &cage.uvs[..]
+        };
+        self.try_write_prepared_modifier(mesh, &cage, edges, links, uvs)
+    }
+
     /// Bake just this modifier into the original mesh; the remaining stack is untouched.
     pub fn apply_modifier(
         &mut self,
@@ -502,18 +537,23 @@ impl NativeEngine {
             ));
         }
         let base = (users <= 1).then(|| self.modifier_apply_base()).flatten();
-        if users <= 1
-            && let Some(direct) = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?)
-            && self.transaction(|engine| {
-                if !engine.try_write_direct_modifier(mesh, &direct)? {
+        if users <= 1 && key == 0 {
+            let direct = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?);
+            if self.transaction(|engine| {
+                let written = if let Some(direct) = &direct {
+                    engine.try_write_direct_modifier(mesh, direct)?
+                } else {
+                    false
+                };
+                if !written && !engine.try_apply_prepared_cage(object, modifier, mesh, kind, merge_customdata)? {
                     return Ok(false);
                 }
                 engine.remove_object_modifier(object, modifier)?;
                 engine.note_modifier_apply(base, object);
                 Ok(true)
-            })?
-        {
-            return Ok(warning);
+            })? {
+                return Ok(warning);
+            }
         }
 
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
@@ -712,7 +752,7 @@ mod tests {
             let mut authored = NativeEngine::from_bytes(&reset)?;
             let object = authored.find(Kind::Object, "Cube")?;
             let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
-            authored.mesh_replace(mesh, &MeshGeometry {
+            authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
                 positions: vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]],
                 face_offsets: vec![0, 4, 7],
                 corner_verts: vec![0, 1, 2, 3, 0, 3, 4],
@@ -742,7 +782,67 @@ mod tests {
             let modifier = actual.modifiers(object)?[0];
             let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
             let plan = crate::blend_bridge::modifiers::direct_modifier(actual.value(modifier)?).unwrap();
-            assert!(actual.try_write_direct_modifier(mesh, &plan)?, "{kind} did not accept canonical source");
+            assert!(actual.try_write_direct_modifier(mesh, &plan)?, "{kind} did not accept from_pydata");
+            actual.remove_object_modifier(object, modifier)?;
+            assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_cage_columns_match_general_apply_with_uv_and_slots() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for (kind, weld_pair) in [
+            ("ARRAY", false), ("MIRROR", false), ("SOLIDIFY", false), ("SUBSURF", false),
+            ("WELD", false), ("WELD", true),
+        ] {
+            let mut authored = NativeEngine::from_bytes(&reset)?;
+            let object = authored.find(Kind::Object, "Cube")?;
+            let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            for name in ["Paint A", "Paint B"] {
+                let material = authored.create(Kind::Material, name)?;
+                authored.append_material(mesh, material)?;
+            }
+            authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
+                positions: vec![[0., 0., 0.], [if weld_pair { 0. } else { 1. }, 0., 0.], [2., 0., 0.],
+                    [0., 1., 0.], [1., 1., 0.], [2., 1., 0.]],
+                face_offsets: vec![0, 4, 8],
+                corner_verts: vec![0, 1, 4, 3, 1, 2, 5, 4],
+                uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.],
+                    [1.000001, 0.], [2., 0.], [2., 1.], [1., 1.]],
+                material_indices: vec![0, 1],
+                sharp_face: vec![true, false],
+                ..Default::default()
+            })?;
+            let modifier = authored.add_object_modifier(object, kind, Some("Bake"))?;
+            if kind == "MIRROR" {
+                authored.set_json(modifier, "use_mirror_merge", json!(false))?;
+            }
+            let input = authored.exact_save();
+            let mut expected = NativeEngine::from_bytes(input)?;
+            let mut actual = NativeEngine::from_bytes(input)?;
+            let object = expected.find(Kind::Object, "Cube")?;
+            let modifier = expected.modifiers(object)?[0];
+            let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
+            let baked = bake_flat(&expected, object, modifier, kind, true)?;
+            expected.write_modifier_geometry(
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+            )?;
+            expected.remove_object_modifier(object, modifier)?;
+
+            let object = actual.find(Kind::Object, "Cube")?;
+            let modifier = actual.modifiers(object)?[0];
+            let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
+            let mut warnings = Vec::new();
+            assert!(actual.object_polygon_columns(object, true, &mut warnings, None)?.is_some());
+            assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+            let cage = actual.doc.eval_cache.prepared_apply_cage(
+                actual.document(), actual.doc.file.namespace(), object.old(), modifier.old(),
+            ).unwrap_or_else(|| panic!("{kind} did not cache its polygon cage"));
+            assert!(actual.try_apply_prepared_cage(object, modifier, mesh, kind, true)?,
+                "{kind}: rejected cage: edges={}, links={}, loops={}, UVs={}, sharp_edges={}, custom_normals={}",
+                cage.edges.len(), cage.corner_edges.len(), cage.corner_verts.len(), cage.uvs.len(),
+                cage.sharp_edge.len(), cage.custom_normals.is_some());
             actual.remove_object_modifier(object, modifier)?;
             assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
         }

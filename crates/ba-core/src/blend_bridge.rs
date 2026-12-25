@@ -1058,6 +1058,40 @@ impl EvalCache {
         Some(owners)
     }
 
+    pub(crate) fn prepared_apply_cage(
+        &self, blend: &Blend<'_>, namespace: Id, object: u64, modifier: u64,
+    ) -> Option<Arc<ba_blend::mesh::Mesh>> {
+        use ba_blend::scene::InstanceMode;
+        let viewport;
+        let file = if blend.evaluation() == InstanceMode::Viewport {
+            blend
+        } else {
+            viewport = blend.clone_shared().with_evaluation(InstanceMode::Viewport);
+            &viewport
+        };
+        let mut owner = file.object(object).filter(|owner| owner.ty == ObjectType::Mesh)?;
+        let [active] = owner.modifiers.as_slice() else { return None };
+        if active.old != modifier || !active.show_viewport
+            || file.get(owner.data)?.ptr("key") != 0
+            || file.get(owner.old)?.ptr("adt") != 0
+        {
+            return None;
+        }
+        if !matches!(active.kind.as_str(), "SOLIDIFY" | "SUBSURF" | "WELD")
+            && modifiers::direct_modifier(file.get(modifier)?).is_none()
+        {
+            return None;
+        }
+        animation::viewport_stack(&mut owner);
+        let slots: Vec<_> = if owner.material_slots.is_empty() {
+            vec![key(namespace, b"MA", 0)]
+        } else {
+            owner.material_slots.iter().map(|slot| key(namespace, b"MA", slot.material)).collect()
+        };
+        let revision = eval::evaluated_geometry_cache::key(file, None, &owner, &slots)?;
+        self.1.polygon(revision, Some(&mut 64_000_000))
+    }
+
     pub(crate) fn cage_valid_without_lowering(mesh: &ba_blend::mesh::Mesh) -> bool {
         geometry::cage_valid_without_lowering(mesh)
     }
