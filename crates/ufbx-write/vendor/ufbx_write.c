@@ -18,10 +18,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
-#include <emmintrin.h>
-#define UFBXWI_SSE2_MATCH_LENGTH 1
-#endif
 
 // -- Math
 // TODO: External
@@ -2166,20 +2162,6 @@ static ufbxwi_forceinline uint32_t ufbxwi_deflate_hash4_fast(const void *data, u
 static ufbxwi_forceinline int32_t ufbxwi_lz_match_length_fast(const char *data, const char *match, int32_t max_len)
 {
 	int32_t len = 0;
-	#if defined(UFBXWI_SSE2_MATCH_LENGTH)
-	// The fast caller reserves sixteen readable bytes past max_len. Compare
-	// the same sixteen-byte round as the scalar path before advancing.
-	do {
-		__m128i a = _mm_loadu_si128((const __m128i *)(data + len));
-		__m128i b = _mm_loadu_si128((const __m128i *)(match + len));
-		unsigned unequal = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) ^ 0xffffu;
-		if (unequal != 0) {
-			len += __builtin_ctz(unequal);
-			break;
-		}
-		len += 16;
-	} while (len < max_len);
-	#else
 	ufbxwi_lz_word delta = 0;
 
 	do {
@@ -2193,7 +2175,6 @@ static ufbxwi_forceinline int32_t ufbxwi_lz_match_length_fast(const char *data, 
 	} while (len < max_len);
 
 	len += (int32_t)ufbxwi_lz_word_low_zero_bytes(delta);
-	#endif
 	return len < max_len ? len : max_len;
 }
 
