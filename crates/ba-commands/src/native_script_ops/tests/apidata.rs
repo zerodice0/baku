@@ -31,6 +31,11 @@ const check=(mesh,readOnly)=>{
     a.data.foreach_get(prop,typed);
     eq(Array.from(typed),out.map(Number),name+' typed foreach_get');
   }
+  const uv=attrs.get('UVMap'), map=mesh.uv_layers.get('UVMap');
+  const a=new Float32Array(uv.data.length*2), b=new Array(a.length);
+  uv.data.foreach_get('vector',a);
+  map.data.foreach_get('uv',b);
+  eq(Array.from(a),b,'shared UV column');
   if(readOnly) {
     for(const write of [
       ()=>{attrs.active_index=1;},()=>{attrs.get('position').data[0].vector=[0,0,0];},
