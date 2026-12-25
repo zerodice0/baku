@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::{Value as Json, json};
 
+#[path = "animation_editor_keys.rs"]
+mod editor_keys;
+pub use editor_keys::KeySegmentEdit;
+
 pub(crate) const MODIFIER_TYPES: &[(&str, i64, &str, &str)] = &[
     ("GENERATOR", 1, "FMod_Generator", "Generator"),
     (
@@ -2471,25 +2475,40 @@ impl NativeEngine {
     }
 
     fn editor_write_keys(&mut self, curve: Handle, rows: &[(usize, KeyData)]) -> Result<()> {
+        self.editor_store_keys(curve, rows.iter().map(|&(i, key)| (Some(i), key)), -1)
+    }
+
+    fn editor_store_keys(
+        &mut self, curve: Handle, rows: impl ExactSizeIterator<Item = (Option<usize>, KeyData)>, active: i64,
+    ) -> Result<()> {
         let storage = self.value(curve)?.ptr("bezt");
         self.writable(curve)?;
         self.edit(|e| {
-            let next = if rows.is_empty() { 0 } else {
+            let count = rows.len();
+            let next = if count == 0 { 0 } else {
                 let layout = bez_layout(e.file)?;
                 let endian = e.file.header().endian;
-                let block = e.add(curve.owner(), "BezTriple", rows.len())?;
-                let source = e.file.local_payload(curve.owner(), storage)
-                    .ok_or_else(|| ShimError::missing("BezTriple array"))?;
-                for (&(old, key), dest) in rows.iter().zip(e.bytes_mut(block)?.chunks_exact_mut(layout.size)) {
-                    let old = old * layout.size;
-                    dest.copy_from_slice(&source[old .. old + layout.size]);
+                let block = e.add(curve.owner(), "BezTriple", count)?;
+                let source = e.file.local_payload(curve.owner(), storage).unwrap_or_default();
+                for ((old, key), dest) in rows.zip(e.bytes_mut(block)?.chunks_exact_mut(layout.size)) {
+                    if let Some(old) = old {
+                        let offset = old * layout.size;
+                        let from = source.get(offset .. offset + layout.size)
+                            .ok_or_else(|| ShimError::missing("BezTriple record"))?;
+                        dest.copy_from_slice(from);
+                    } else {
+                        for (field, value) in [(layout.back, key.back), (layout.amplitude, key.amplitude), (layout.period, key.period)] {
+                            if let Some(field) = field { put_f32(dest, field.offset, value, endian)?; }
+                        }
+                    }
                     for (axis, n) in [(0,key.handle_left[0]), (1,key.handle_left[1]),
                         (3,key.frame), (4,key.value), (6,key.handle_right[0]), (7,key.handle_right[1])]
                     {
                         put_f32(dest, layout.vec.offset + axis * 4, n, endian)?;
                     }
                     for (field, value) in [(layout.h1,key.handle_left_type), (layout.h2,key.handle_right_type),
-                        (layout.f1,key.f1), (layout.f2,key.f2), (layout.f3,key.f3)]
+                        (layout.f1,key.f1), (layout.f2,key.f2), (layout.f3,key.f3),
+                        (layout.ipo,key.interpolation), (layout.key_type,key.key_type), (layout.easing,key.easing)]
                     {
                         put_optional_uint(dest, 0, field, u64::from(value), endian)?;
                     }
@@ -2497,9 +2516,10 @@ impl NativeEngine {
                 block.old
             };
             e.ptr(curve.key, "bezt", next)?;
-            e.int(curve.key, "totvert", rows.len() as i64)?;
-            e.int(curve.key, "active_keyframe_index", -1)?;
-            e.delete(Key::data(curve.owner(), storage))
+            e.int(curve.key, "totvert", count as i64)?;
+            e.int(curve.key, "active_keyframe_index", active)?;
+            if storage != 0 { e.delete(Key::data(curve.owner(), storage))?; }
+            Ok(())
         })
     }
 

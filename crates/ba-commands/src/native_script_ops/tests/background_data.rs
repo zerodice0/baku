@@ -134,6 +134,44 @@ return [snap,snapped,duplicate,duplicated,deleted,points(),
 }
 
 #[test]
+fn background_animation_operators_insert_and_select_key_columns() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
+const ob=C.object;
+ob.select_set(true);
+for(const [frame,x] of [[2,2],[5,5],[8,3]]){
+ ob.location=[x,x*2,0];
+ ob.keyframe_insert('location',{frame});
+}
+const curves=ob.animation_data.action.fcurves;
+for(let i=0;i<curves.length;i++){
+ const f=curves[i]; f.lock=i!==0;
+ for(const k of f.keyframe_points){
+  k.handle_left_type=k.handle_right_type='FREE';
+  k.handle_left=[k.co[0]-1,k.co[1]];
+  k.handle_right=[k.co[0]+1,k.co[1]];
+ }
+}
+C.scene.frame_set(3);
+const insert=bpy.ops.action.keyframe_insert({},ctx);
+const points=curves[0].keyframe_points;
+const rounded=x=>Math.round(x*100000);
+const before=[rounded(points[0].handle_right[0]),rounded(points[1].co[1]),points[1].handle_left_type];
+const column=bpy.ops.action.select_column({mode:'CFRA'},ctx);
+const selected=curves.map(c=>c.keyframe_points.filter(k=>k.select_control_point).map(k=>k.co[0]));
+const less=bpy.ops.action.select_less({},ctx);
+return [insert,before,column,selected,less,points.filter(k=>k.select_control_point).length];
+"#);
+    assert_eq!(actual, json!([
+        ["FINISHED"], [233333,277778,"ALIGNED"], ["FINISHED"], [[3],[],[]],
+        ["FINISHED"], 0,
+    ]));
+}
+
+#[test]
 fn background_data_operators_create_datablocks() {
     let mut b = Bench::new();
     let actual = b.result(r#"

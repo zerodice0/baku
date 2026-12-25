@@ -2,6 +2,7 @@
 
 use super::data_blocks::operator_bool;
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
+use ba_core::dom::KeySegmentEdit;
 use std::collections::HashSet;
 
 const FINISHED: &str = "FINISHED";
@@ -49,6 +50,19 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "graph.clean", keys: &["threshold", "channels"], poll: graph_editable, run: clean_keys::<SPACE_GRAPH> },
     Op { id: "action.snap", keys: &["type"], poll: action_area, run: snap_keys::<SPACE_ACTION> },
     Op { id: "graph.snap", keys: &["type"], poll: graph_editable, run: snap_keys::<SPACE_GRAPH> },
+    Op { id: "action.mirror", keys: &["type"], poll: action_area, run: mirror_keys::<SPACE_ACTION> },
+    Op { id: "graph.mirror", keys: &["type"], poll: graph_editable, run: mirror_keys::<SPACE_GRAPH> },
+    Op { id: "action.keyframe_insert", keys: &["type"], poll: action_area, run: insert_keys::<SPACE_ACTION> },
+    Op { id: "graph.keyframe_insert", keys: &["type"], poll: graph_editable, run: insert_keys::<SPACE_GRAPH> },
+    Op { id: "graph.click_insert", keys: &["frame", "value", "extend"], poll: graph_active, run: graph_click_insert },
+    Op { id: "graph.keyframe_jump", keys: &["next"], poll: graph_visible, run: graph_keyframe_jump },
+    Op { id: "action.select_column", keys: &["mode"], poll: action_area, run: action_select_columns },
+    Op { id: "action.select_less", keys: &[], poll: action_area, run: select_neighbors::<SPACE_ACTION, true> },
+    Op { id: "graph.select_less", keys: &[], poll: graph_visible, run: select_neighbors::<SPACE_GRAPH, true> },
+    Op { id: "graph.breakdown", keys: &["factor"], poll: graph_editable, run: graph_adjust_segment::<0> },
+    Op { id: "graph.ease", keys: &["factor", "sharpness"], poll: graph_editable, run: graph_adjust_segment::<1> },
+    Op { id: "graph.scale_from_neighbor", keys: &["factor", "anchor"], poll: graph_editable, run: graph_adjust_segment::<2> },
+    Op { id: "graph.equalize_handles", keys: &["side", "handle_length", "flatten"], poll: graph_editable, run: graph_equalize_handles },
     Op { id: "graph.select_all", keys: &["action"], poll: graph_visible, run: graph_select_all },
     Op { id: "graph.hide", keys: &["unselected"], poll: graph_area, run: graph_hide },
     Op { id: "graph.cursor_set", keys: &["frame", "value"], poll: graph_area, run: graph_cursor_set },
@@ -71,6 +85,13 @@ fn action_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
 
 fn graph_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     editor(e, t, SPACE_GRAPH).is_some()
+}
+
+fn graph_active(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    editor(e, t, SPACE_GRAPH).is_some_and(|space| {
+        editor_curves(e, t, space, SPACE_GRAPH, false)
+            .is_ok_and(|curves| curves.into_iter().any(|c| e.value(c).is_ok_and(|v| v.int("flag") & 4 != 0)))
+    })
 }
 
 fn graph_visible(e: &NativeEngine, t: &Targets, _: &str) -> bool {
@@ -339,6 +360,224 @@ fn snap_keys<const SPACE: i64>(
     };
     e.transaction(|e| {
         for curve in curves { e.fcurve_snap_selected(curve, mode == "HORIZONTAL", value, time)?; }
+        Ok(FINISHED)
+    })
+}
+
+fn require_unmapped_time(e: &NativeEngine, t: &Targets, space: Handle, operation: &str) -> Rna<()> {
+    for (_, ad) in animation_data(e, t, space)? {
+        if e.value(ad)?.int("flag") & ADT_TWEAK_MODE != 0 {
+            return Err(ShimError::unsupported(format!("{operation}: remapping NLA tweak-mode time")));
+        }
+    }
+    Ok(())
+}
+
+fn mirror_keys<const SPACE: i64>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let kinds: &[&str] = if SPACE == SPACE_GRAPH {
+        &["CFRA", "MARKER", "YAXIS", "VALUE", "XAXIS"]
+    } else { &["CFRA", "YAXIS", "XAXIS", "MARKER"] };
+    let mode = choice(kw, "type", "CFRA", kinds)?;
+    let space = editor(e, t, SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    require_unmapped_time(e, t, space, mode)?;
+    let scene = e.value(t.scene(e)?)?;
+    let view = e.value(space)?;
+    let (time, pivot) = match mode {
+        "MARKER" => {
+            let Some(marker) = scene.list("markers").find(|m| m.int("flag") & 1 != 0) else { return Ok(FINISHED); };
+            (true, marker.int("frame") as f32)
+        }
+        "YAXIS" => (true, 0.),
+        "XAXIS" => (false, 0.),
+        "VALUE" => {
+            if view.int("flag") & (1 << 14) != 0 {
+                return Err(ShimError::unsupported("type=VALUE with Graph Editor normalization enabled"));
+            }
+            (false, view.float("cursorVal"))
+        }
+        _ if SPACE == SPACE_GRAPH && view.int("mode") == 1 => (true, view.float("cursorTime")),
+        _ => (true, scene.int("r.cfra") as f32),
+    };
+    let curves = editor_curves(e, t, space, SPACE, true)?;
+    e.transaction(|e| {
+        for curve in curves { e.fcurve_mirror_selected(curve, time, pivot)?; }
+        Ok(FINISHED)
+    })
+}
+
+fn scene_key_type(e: &NativeEngine, scene: Handle) -> Rna<u8> {
+    Ok(e.value(scene)?.follow("toolsettings").map_or(0, |v| v.int("keyframe_type") as u8))
+}
+
+fn insert_keys<const SPACE: i64>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let kinds: &[&str] = if SPACE == SPACE_GRAPH {
+        &["ALL", "SEL", "ACTIVE", "CURSOR_ACTIVE", "CURSOR_SEL"]
+    } else { &["ALL", "SEL", "GROUP"] };
+    let mode = choice(kw, "type", "ALL", kinds)?;
+    let space = editor(e, t, SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    require_unmapped_time(e, t, space, mode)?;
+    let scene = t.scene(e)?;
+    let view = e.value(space)?;
+    let drivers = SPACE == SPACE_GRAPH && view.int("mode") == 1;
+    let frame = if drivers { view.float("cursorTime") } else { e.value(scene)?.int("r.cfra") as f32 };
+    let cursor = mode.starts_with("CURSOR_").then(|| view.float("cursorVal"));
+    if cursor.is_some() && view.int("flag") & (1 << 14) != 0 {
+        return Err(ShimError::unsupported(format!("type={mode}: Graph Editor normalization is enabled")));
+    }
+    let selected = |record: ba_blend::Value<'_>| {
+        let flags = record.int("flag");
+        let group = record.follow("grp");
+        match mode {
+            "ALL" => true,
+            "ACTIVE" | "CURSOR_ACTIVE" => flags & 4 != 0,
+            "GROUP" => group.is_some_and(|g| g.int("flag") & 2 != 0),
+            _ => if SPACE == SPACE_ACTION && let Some(g) = group.filter(|g| g.int("flag") & 8 == 0) {
+                g.int("flag") & 1 != 0
+            } else { flags & 2 != 0 },
+        }
+    };
+    let editable = editor_curves(e, t, space, SPACE, true)?;
+    let all_channels = editor_curve_channels(e, t, space, SPACE, false, false)?;
+    let key_type = scene_key_type(e, scene)?;
+    e.transaction(|e| {
+        if SPACE == SPACE_GRAPH && !editable.iter().any(|&c| e.value(c).is_ok_and(selected)) {
+            return Err(ShimError::value(format!("type={mode}: no matching editable F-Curves")));
+        }
+        for curve in all_channels { e.fcurve_select_keys(curve, Some(false))?; }
+        for curve in editable {
+            if !selected(e.value(curve)?) { continue; }
+            let value = if let Some(cursor) = cursor { cursor } else { e.fcurve_evaluate(curve, frame)? };
+            e.fcurve_editor_insert(curve, frame, value, key_type)?;
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_click_insert(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let frame = number(kw, "frame", 1.)?;
+    let value = number(kw, "value", 1.)?;
+    let extend = operator_bool(kw, "extend", false)?;
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    require_unmapped_time(e, t, space, "click_insert")?;
+    if e.value(space)?.int("flag") & (1 << 14) != 0 {
+        return Err(ShimError::unsupported(format!("value={value}: Graph Editor normalization is enabled")));
+    }
+    let curves = editor_curves(e, t, space, SPACE_GRAPH, false)?;
+    let Some(curve) = curves.iter().copied().find(|&c| e.value(c).is_ok_and(|v| v.int("flag") & 4 != 0)) else {
+        return Ok(CANCELLED);
+    };
+    let key_type = scene_key_type(e, t.scene(e)?)?;
+    e.transaction(|e| {
+        if !extend { for curve in curves { e.fcurve_select_keys(curve, Some(false))?; } }
+        e.fcurve_editor_insert(curve, frame, value, key_type)?;
+        Ok(FINISHED)
+    })
+}
+
+fn graph_keyframe_jump(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let next = operator_bool(kw, "next", true)?;
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    require_unmapped_time(e, t, space, "keyframe_jump")?;
+    let scene = t.scene(e)?;
+    let r = e.value(scene)?;
+    let frame = r.int("r.cfra") as f32 + r.float("r.subframe");
+    let wrap = r.int("r.flag") & (1 << 4) != 0;
+    let (start, end) = if wrap { playback_range(e, scene)? } else { (i32::MIN, i32::MAX) };
+    let mut best: Option<f32> = None;
+    let mut first: Option<f32> = None;
+    let nearer = |x: f32, y: f32| if next { x < y } else { x > y };
+    for curve in editor_curves(e, t, space, SPACE_GRAPH, true)? {
+        let values = e.value(curve)?;
+        for key in values.array("bezt").take(values.int("totvert").max(0) as usize) {
+            let key = key.floats::<9>("vec")[3];
+            if !(start as f32..=end as f32).contains(&key) { continue; }
+            if first.is_none_or(|previous| nearer(key, previous)) { first = Some(key); }
+            if nearer(frame, key) && best.is_none_or(|previous| nearer(key, previous)) { best = Some(key); }
+        }
+    }
+    let Some(frame) = best.or(if wrap { first } else { None }) else { return Ok(CANCELLED); };
+    write_frame(e, scene, frame.floor() as i32, frame - frame.floor())?;
+    Ok(FINISHED)
+}
+
+fn action_select_columns(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let mode = choice(kw,"mode","KEYS",&["KEYS","CFRA","MARKERS_COLUMN","MARKERS_BETWEEN"])?;
+    let space = editor(e, t, SPACE_ACTION).ok_or_else(|| ShimError::missing("expected a Dope Sheet"))?;
+    require_unmapped_time(e, t, space, mode)?;
+    let scene = e.value(t.scene(e)?)?;
+    let curves = editor_curves(e, t, space, SPACE_ACTION, false)?;
+    let mut frames = Vec::new();
+    if mode == "CFRA" {
+        frames.push(scene.int("r.cfra") as f32);
+    } else if mode == "KEYS" {
+        for &curve in &curves {
+            let r = e.value(curve)?;
+            frames.extend(r.array("bezt").take(r.int("totvert").max(0) as usize).filter_map(|v| {
+                (v.int("f2") & 1 != 0).then(|| v.floats::<9>("vec")[3])
+            }));
+        }
+    } else {
+        frames.extend(scene.list("markers").filter_map(|m| (m.int("flag") & 1 != 0).then(|| m.int("frame") as f32)));
+    }
+    if frames.is_empty() { return Ok(FINISHED); }
+    frames.sort_by(f32::total_cmp);
+    frames.dedup();
+    let matched = |frame: f32| if mode == "MARKERS_BETWEEN" {
+        (frames[0]-0.5..=frames[frames.len()-1]+0.5).contains(&frame)
+    } else {
+        let i=frames.partition_point(|&f| f < frame-0.0001);
+        frames.get(i).is_some_and(|&f| f <= frame+0.0001)
+    };
+    e.transaction(|e| {
+        for curve in curves { e.fcurve_select_columns(curve, matched)?; }
+        Ok(FINISHED)
+    })
+}
+
+fn select_neighbors<const SPACE: i64, const LESS: bool>(
+    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let space = editor(e, t, SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    let curves = editor_curves(e, t, space, SPACE, false)?;
+    e.transaction(|e| {
+        for curve in curves { e.fcurve_select_neighbors(curve, LESS)?; }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_adjust_segment<const OP: u8>(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let factor = number(kw, "factor", 0.)?;
+    let adjustment = match OP {
+        0 => KeySegmentEdit::Breakdown { factor },
+        1 => KeySegmentEdit::Ease { factor, sharpness: number(kw, "sharpness", 2.)?.max(0.001) },
+        2 => KeySegmentEdit::ScaleFromNeighbor {
+            factor,
+            from_left: choice(kw, "anchor", "LEFT", &["LEFT", "RIGHT"])? == "LEFT",
+        },
+        _ => unreachable!(),
+    };
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let curves = editor_curves(e, t, space, SPACE_GRAPH, true)?;
+    e.transaction(|e| {
+        for curve in curves {
+            if e.value(curve)?.int("flag") & 2 != 0 { e.fcurve_adjust_segments(curve, adjustment)?; }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn graph_equalize_handles(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let side = choice(kw, "side", "LEFT", &["LEFT", "RIGHT", "BOTH"])?;
+    let length = number(kw, "handle_length", 5.)?.max(0.1);
+    let flatten = operator_bool(kw, "flatten", false)?;
+    let space = editor(e, t, SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let curves = editor_curves(e, t, space, SPACE_GRAPH, true)?;
+    e.transaction(|e| {
+        for curve in curves { e.fcurve_equalize_handles(curve, side != "RIGHT", side != "LEFT", length, flatten)?; }
         Ok(FINISHED)
     })
 }

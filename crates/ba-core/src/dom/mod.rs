@@ -14,6 +14,7 @@ mod legacy_curves;
 pub use legacy_curves::{LegacyBezierPoint, LegacySplineGeometry};
 mod rays;
 mod animation;
+pub use animation::author::KeySegmentEdit;
 mod bulk;
 pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
 mod custom;
