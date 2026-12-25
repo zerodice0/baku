@@ -34,6 +34,11 @@ const ITEM_FAMILIES: &[(&str, &str)] = &[
     ("GeometryNodeRepeatOutput", "repeat_items"),
     ("NodeSeparateBundle", "bundle_items"),
     ("GeometryNodeSimulationOutput", "state_items"),
+    ("GeometryNodeClosureToList", "list_items"),
+    ("GeometryNodeCombineList", "combine_list_items"),
+    ("GeometryNodeFieldToGrid", "grid_items"),
+    ("GeometryNodeViewer", "viewer_items"),
+    ("GeometryNodeRasterizePoints", "rasterize_items"),
 ];
 
 macro_rules! item_op {
@@ -113,7 +118,7 @@ pub(super) const OPS: &[Op] = &[
     item_op!("format_string",11,"move",2,"direction"),
     item_op!("format_string",11,"remove",0),
     item_op!("index_switch",12,"add",1,"show_dialog","init_from_active"),
-    Op { id: "node.index_switch_item_remove", keys: &["index"], poll: item_context::<12>, run: remove_index_item },
+    Op { id: "node.index_switch_item_remove", keys: &["index"], poll: item_context::<12>, run: remove_index_item::<12> },
     item_op!("repeat_zone",13,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
     item_op!("repeat_zone",13,"move",2,"direction"),
     item_op!("repeat_zone",13,"remove",0),
@@ -121,6 +126,20 @@ pub(super) const OPS: &[Op] = &[
     item_op!("separate_bundle",14,"move",2,"direction"),
     item_op!("separate_bundle",14,"remove",0),
     item_op!("simulation_zone",15,"move",2,"direction"),
+    item_op!("closure_to_list",16,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("closure_to_list",16,"move",2,"direction"),
+    item_op!("closure_to_list",16,"remove",0),
+    item_op!("combine_list",17,"add",1,"show_dialog","init_from_active"),
+    Op { id: "node.combine_list_item_remove", keys: &["index"], poll: item_context::<17>, run: remove_index_item::<17> },
+    item_op!("field_to_grid",18,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("field_to_grid",18,"move",2,"direction"),
+    item_op!("field_to_grid",18,"remove",0),
+    item_op!("geometry_nodes_viewer",19,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("geometry_nodes_viewer",19,"move",2,"direction"),
+    item_op!("geometry_nodes_viewer",19,"remove",0),
+    item_op!("rasterize_points",20,"add",1,"show_dialog","init_from_active","item_name"),
+    item_op!("rasterize_points",20,"move",2,"direction"),
+    item_op!("rasterize_points",20,"remove",0),
 ];
 
 fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
@@ -198,13 +217,14 @@ fn edit_item<const FAMILY: usize,const EDIT: u8>(e: &mut NativeEngine, kw: &Map<
     Ok(FINISHED)
 }
 
-fn remove_index_item(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let Some(node) = item_node::<12>(e,t,None)? else { return Ok(CANCELLED) };
+fn remove_index_item<const FAMILY:usize>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let Some(node) = item_node::<FAMILY>(e,t,None)? else { return Ok(CANCELLED) };
     let index = operator_int(kw,"index",0)?;
-    let items = e.geometry_node_items(node,ITEM_FAMILIES[12].1)?;
+    let key = ITEM_FAMILIES[FAMILY].1;
+    let items = e.geometry_node_items(node,key)?;
     let Some(item) = items.get(index as usize) else { return Ok(CANCELLED) };
     if let Some(id) = item.get("identifier").and_then(Value::as_i64) {
-        e.geometry_item_edit(node, ITEM_FAMILIES[12].1, "remove", id, 0, "")?;
+        e.geometry_item_edit(node,key,"remove",id,0,"")?;
     }
     Ok(FINISHED)
 }

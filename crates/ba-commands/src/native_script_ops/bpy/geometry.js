@@ -113,8 +113,9 @@ function __geometryItems(node, key) {
   __member(items, "length", () => read().length);
   __method(items, "new", function (type, name) {
     if (key === "enum_items") return wrap(__host.geoNodeNewItem(node.__h, key, "", String(type?.name ?? type ?? "")));
-    if (key === "index_switch_items") return wrap(__host.geoNodeNewItem(node.__h, key, "", ""));
-    if (type !== null && typeof type === "object") { name = type.name; type = type.socket_type ?? type.data_type; }
+    if (key === "index_switch_items" || key === "combine_list_items") return wrap(__host.geoNodeNewItem(node.__h, key, "", ""));
+    if (key === "rasterize_items") return wrap(__host.geoNodeNewItem(node.__h, key, "SCALAR", String(type?.name ?? type ?? "")));
+    if (type !== null && typeof type === "object") { name = type.name; type = type.socket_type ?? type.data_type ?? type.type; }
     return wrap(__host.geoNodeNewItem(node.__h, key, String(type), String(name ?? "")));
   });
   __method(items, "get", function (name) {
@@ -189,7 +190,7 @@ function __geometryMembers(p, type) {
   if (type === "bNodeTreeInterfaceSocket" || type === "bNodeTreeInterfacePanel") {
     __member(p, "parent", function () { return __wrap(__host.geoInterfaceParent(this.__h)); });
   } else if (type === "Node") {
-    for (const key of ["enum_items", "index_switch_items", "bake_items", "capture_items", "repeat_items", "state_items", "input_items", "main_items", "generation_items", "output_items", "format_items", "bundle_items", "file_output_items"]) {
+    for (const key of ["enum_items", "index_switch_items", "bake_items", "capture_items", "repeat_items", "state_items", "input_items", "main_items", "generation_items", "output_items", "format_items", "bundle_items", "file_output_items", "list_items", "combine_list_items", "grid_items", "viewer_items", "rasterize_items"]) {
       __member(p, key, function () { return __geometryItems(this, key); });
     }
     __member(p, "enum_definition", function () { return this.bl_idname === "GeometryNodeMenuSwitch" ? this : undefined; });
