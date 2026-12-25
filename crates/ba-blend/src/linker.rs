@@ -9,7 +9,7 @@
 //! Inspect lists an ID's two-letter code, unprefixed name and asset metadata stored
 //! in its `AssetMetaData` data-block, including catalog UUID/simple name and tags.
 
-use crate::codec::BlockPayload;
+use crate::codec::{BlockPayload, SerializedChunk};
 use crate::{AddedBlockSpec, Blend, Block, BlockDelta, Compression, Dna, Endian, Error, Header, Result, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1345,9 +1345,37 @@ pub(crate) fn library_stream<'a>(file: &'a Blend<'_>) -> Result<Cow<'a, [u8]>> {
 }
 
 pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result<Cow<'a, [u8]>> {
+    let Some(chunks) = library_chunks(file, roots)? else {
+        return Ok(Cow::Borrowed(file.as_bytes()));
+    };
+    let mut bytes = Vec::with_capacity(chunks.iter().map(|chunk| chunk.as_ref().len()).sum());
+    write_chunks(&chunks, &mut bytes, Compression::Raw)?;
+    Ok(Cow::Owned(bytes))
+}
+
+pub(crate) fn write_library_stream(file: &Blend<'_>, out: impl std::io::Write, mode: Compression) -> Result<()> {
+    let Some(chunks) = library_chunks(file, &[])? else {
+        return file.write(out, mode);
+    };
+    write_chunks(&chunks, out, mode)
+}
+
+fn write_chunks(chunks: &[SerializedChunk<'_>], mut out: impl std::io::Write, mode: Compression) -> Result<()> {
+    match mode {
+        Compression::Raw => {
+            for chunk in chunks {
+                out.write_all(chunk.as_ref())?;
+            }
+            Ok(())
+        }
+        Compression::Zstd => crate::compression::write_zstd_chunks(chunks.iter().map(SerializedChunk::as_ref), out),
+    }
+}
+
+fn library_chunks<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result<Option<Vec<SerializedChunk<'a>>>> {
     let mut libraries: Vec<_> = file.libraries().collect();
     if libraries.is_empty() && file.linked_ids().next().is_none() {
-        return Ok(Cow::Borrowed(file.as_bytes()));
+        return Ok(None);
     }
     let mut seen = HashSet::new();
     for library in &libraries {
@@ -1383,7 +1411,7 @@ pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result
         b.code != *b"DATA" && !by_library.contains_key(&b.old) && !ids.contains_key(&b.old)
             && id_value(file, b).is_some()
     }) {
-        return Ok(Cow::Borrowed(file.as_bytes()));
+        return Ok(None);
     }
 
     let mut plan = Plan::new(file);
@@ -1418,13 +1446,7 @@ pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result
     let sdna = dna.find("ID").ok_or(Error::Invalid("missing ID SDNA"))?;
     let name_size = dna.structure(sdna).ok_or(Error::Invalid("missing ID SDNA"))?.size;
     let mut groups = HashMap::<u64, Vec<usize>>::new();
-    let mut out = Vec::with_capacity(file.as_bytes().len().min(1024 * 1024));
-    out.extend_from_slice(&file.as_bytes()[..blocks[0].start - h.block_size()]);
-    let append = |out: &mut Vec<u8>, range: std::ops::Range<usize>| {
-        let start = blocks[range.start].start - h.block_size();
-        let end = blocks[range.end - 1].start + blocks[range.end - 1].len;
-        out.extend_from_slice(&file.as_bytes()[start..end]);
-    };
+    let mut out = vec![SerializedChunk::Bytes(file.file_header_bytes())];
     let mut tail = None;
     let mut globals = Vec::new();
     let mut i = 0;
@@ -1447,7 +1469,7 @@ pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result
         } else if block.code == *b"GLOB" {
             globals.push(group.clone());
         } else if !by_library.contains_key(&old) {
-            append(&mut out, group.clone());
+            file.append_serialized_blocks(group.clone(), &mut out)?;
         }
         i = group.end;
     }
@@ -1460,16 +1482,17 @@ pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result
         if members.is_empty() && library.packed.is_none() && !archive_parents.contains(&library.old) {
             continue;
         }
-        let at = out.len();
         let group = plan.group(index[&library.old]);
-        append(&mut out, group.clone());
         let b = &blocks[group.start];
-        write_int_field(dna, b.sdna, &mut out[at + h.block_size()..at + h.block_size() + b.len],
-            "id.us", members.len().max(1) as u64, h.endian)?;
+        let mut payload = file.payload(b).to_vec();
+        write_int_field(dna, b.sdna, &mut payload, "id.us", members.len().max(1) as u64, h.endian)?;
+        out.push(file.serialized_block_header(group.start)?);
+        out.push(SerializedChunk::Owned(payload));
+        file.append_serialized_blocks(group.start + 1..group.end, &mut out)?;
         for i in members {
             let source = &blocks[i];
             if source.code == *b"ID\0\0" || library.flag & crate::linked::LIBRARY_FLAG_IS_ARCHIVE != 0 {
-                append(&mut out, plan.group(i));
+                file.append_serialized_blocks(plan.group(i), &mut out)?;
                 continue;
             }
             let id = id_value(file, source).ok_or(Error::Invalid("missing linked ID"))?;
@@ -1486,17 +1509,17 @@ pub fn library_stream_selected<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result
             let block = Block {
                 code: *b"ID\0\0", sdna, count: 1, len: payload.len(), start: 0, old: source.old,
             };
-            out.extend(block.encode(h)?);
-            out.extend(payload);
+            out.push(SerializedChunk::Header(block.encoded(h)?));
+            out.push(SerializedChunk::Owned(payload));
         }
     }
     for group in globals {
-        append(&mut out, group);
+        file.append_serialized_blocks(group, &mut out)?;
     }
     if let Some(tail) = tail {
-        append(&mut out, tail..blocks.len());
+        file.append_serialized_blocks(tail..blocks.len(), &mut out)?;
     }
-    Ok(Cow::Owned(out))
+    Ok(Some(out))
 }
 
 /// Whether localization can retain the ID address without retargeting linked users.

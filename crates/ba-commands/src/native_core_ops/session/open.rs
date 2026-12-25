@@ -199,11 +199,12 @@ fn lazy_open_matches_the_eager_mesh_after_an_authored_transform() {
 
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("scene.blend");
-    let mut source = NativeEngine::new().unwrap();
-    source.file_save_exact(&path).unwrap();
+    let mut h = super::super::testkit::Harness::factory();
+    h.engine.file_save_exact(&path).unwrap();
     let mut eager = NativeEngine::open(&path).unwrap();
+    let source = &mut h.engine;
     source.file_open_reclaiming_evaluation(&path).unwrap();
-    for engine in [&mut source, &mut eager] {
+    for engine in [&mut *source, &mut eager] {
         let object = engine.find(Kind::Object, "Cube").unwrap();
         engine.set_json(object, "location", json!([1.0, 2.0, 3.0])).unwrap();
     }

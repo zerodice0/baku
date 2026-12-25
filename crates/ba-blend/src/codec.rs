@@ -2366,6 +2366,47 @@ impl<'a> Blend<'a> {
         }).as_slice()
     }
 
+    pub(crate) fn file_header_bytes(&self) -> &[u8] {
+        &self.bytes.as_slice()[..self.header.len_bytes()]
+    }
+
+    pub(crate) fn serialized_block_header(&self, i: usize) -> Result<SerializedChunk<'_>> {
+        let block = &self.blocks()[i];
+        let raw_start = self.materialized_layout.get().map_or(block.start, |layout| layout.raw_starts[i]);
+        if raw_start & OVERLAY_START_BIT != 0 {
+            Ok(SerializedChunk::Header(block.encoded(self.header)?))
+        } else {
+            Ok(SerializedChunk::Bytes(&self.bytes.as_slice()[raw_start - self.header.block_size()..raw_start]))
+        }
+    }
+
+    pub(crate) fn append_serialized_blocks<'s>(
+        &'s self,
+        range: std::ops::Range<usize>,
+        chunks: &mut Vec<SerializedChunk<'s>>,
+    ) -> Result<()> {
+        for i in range {
+            let block = &self.blocks()[i];
+            chunks.push(self.serialized_block_header(i)?);
+            let raw_start = self.materialized_layout.get().map_or(block.start, |layout| layout.raw_starts[i]);
+            if let Some(overlay) = self.overlay.as_ref() {
+                let payload = if raw_start & OVERLAY_START_BIT != 0 {
+                    overlay.added[raw_start & !OVERLAY_START_BIT].as_ref().map(|entry| &entry.payload)
+                } else {
+                    overlay.base_overrides.get(&raw_start)
+                };
+                if let Some(payload) = payload {
+                    chunks.extend(payload.chunks().map(SerializedChunk::Bytes));
+                    continue;
+                }
+            }
+            if block.len != 0 {
+                chunks.push(SerializedChunk::Bytes(&self.bytes.as_slice()[raw_start..raw_start + block.len]));
+            }
+        }
+        Ok(())
+    }
+
     fn write_raw(&self, mut out: impl Write) -> Result<()> {
         self.raw_chunks(|chunk| Ok(out.write_all(chunk.as_ref())?))
     }
@@ -2558,9 +2599,10 @@ fn compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
     Ok(())
 }
 
-enum SerializedChunk<'a> {
+pub(crate) enum SerializedChunk<'a> {
     Bytes(&'a [u8]),
     Header([u8; 32]),
+    Owned(Vec<u8>),
 }
 
 impl AsRef<[u8]> for SerializedChunk<'_> {
@@ -2568,6 +2610,7 @@ impl AsRef<[u8]> for SerializedChunk<'_> {
         match self {
             Self::Bytes(bytes) => bytes,
             Self::Header(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
         }
     }
 }
