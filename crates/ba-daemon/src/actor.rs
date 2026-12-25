@@ -124,12 +124,15 @@ struct Actor {
     /// The live config generation `config` reflects (handlers::config::live_config).
     config_generation: u64,
     cached_entities: Option<(u64, u64)>,
+    reclaim_heap_when_idle: bool,
     registered_names: Vec<String>,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
 }
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
+/// Short calls within one editing burst can reuse the arena pages.
+const RECLAIM_IDLE: Duration = Duration::from_millis(200);
 
 pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {
@@ -233,7 +236,8 @@ impl Actor {
         let lease = shared.unclaimed().zip(shared.lease).map(|(deadline, lease)| {
             deadline.saturating_duration_since(Instant::now()).max(lease.saturating_sub(idle_for))
         });
-        renderer.into_iter().chain(idle).chain(lease).min()
+        let reclaim = self.reclaim_heap_when_idle.then(|| RECLAIM_IDLE.saturating_sub(idle_for));
+        renderer.into_iter().chain(idle).chain(lease).chain(reclaim).min()
     }
 
     /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
@@ -293,15 +297,16 @@ impl Actor {
             )
         };
         self.state.extensions_project = prev_ext;
-        // Large requests can free whole pages inside a glibc arena. Return
-        // them at the work boundary, without walking arenas for small edits.
-        if started.elapsed() >= Duration::from_millis(100)
-            || matches!(
-                admitted.cmd(),
-                "session.reset" | "session.open" | "snapshot.restore"
-            )
-        {
+        if matches!(
+            admitted.cmd(),
+            "session.reset" | "session.open" | "snapshot.restore"
+        ) {
             trim_heap();
+            self.reclaim_heap_when_idle = false;
+        } else if cfg!(all(target_os = "linux", target_env = "gnu"))
+            && started.elapsed() >= Duration::from_millis(100)
+        {
+            self.reclaim_heap_when_idle = true;
         }
         if admitted.cmd() == "session.info"
             && let Ok(Value::Object(ref mut info)) = result
@@ -450,6 +455,7 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) -> bool {
         let before = actor.state.producer_generation();
         actor.run_job(job);
         trim_heap();
+        actor.reclaim_heap_when_idle = false;
         ran = true;
         if actor.state.producer_generation() != before {
             scene_changed(shared);
@@ -873,6 +879,7 @@ pub(crate) fn run(
         config,
         config_generation: 0,
         cached_entities: None,
+        reclaim_heap_when_idle: false,
         registered_names,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
@@ -931,6 +938,11 @@ pub(crate) fn run(
                 actor.observe(request.read, revision)
             });
             let _ = request.reply.send(result);
+        }
+        if actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE {
+            trim_heap();
+            actor.reclaim_heap_when_idle = false;
+            diagnostics.activity();
         }
         if let Some(reason) = actor.unclaimed_exit(&shared) {
             break reason;

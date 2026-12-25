@@ -9,26 +9,6 @@ use ba_daemon::ServerOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn configure_heap() {
-    // Keep medium mesh buffers on standalone mappings instead of raising the
-    // threshold after large allocations. Leave arenas unconstrained: limiting
-    // them slowed parallel mesh evaluation substantially.
-    let tunables = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
-    for (legacy, tunable, key, value) in [
-        ("MALLOC_MMAP_THRESHOLD_", "glibc.malloc.mmap_threshold", libc::M_MMAP_THRESHOLD, 128 << 10),
-        ("MALLOC_TRIM_THRESHOLD_", "glibc.malloc.trim_threshold", libc::M_TRIM_THRESHOLD, 256 << 10),
-    ] {
-        if std::env::var_os(legacy).is_none()
-            && !tunables.split(':').any(|entry| entry.split_once('=').is_some_and(|(name, _)| name == tunable))
-        {
-            // SAFETY: these are supported glibc tuning options, applied before
-            // the daemon spawns any of its worker threads.
-            unsafe { libc::mallopt(key, value) };
-        }
-    }
-}
-
 fn parse_bool(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -72,8 +52,6 @@ fn usage() {
 }
 
 fn main() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    configure_heap();
     let first = std::env::args_os().nth(1);
     if matches!(first.as_deref().and_then(std::ffi::OsStr::to_str), Some("--help" | "-h")) {
         usage();
