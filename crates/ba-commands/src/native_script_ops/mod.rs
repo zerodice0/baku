@@ -99,6 +99,14 @@ mod tests;
 #[cfg(feature = "script")]
 mod vm;
 
+/// Build the process's shared script boot image on a background thread, so a
+/// daemon's first script does not wait for it. A script that arrives earlier waits
+/// on the same one-time initialization.
+pub fn prewarm() {
+    #[cfg(feature = "script")]
+    modules::prewarm();
+}
+
 /// Release the current actor thread's scratch VM state between requests.
 pub fn reclaim_idle_caches() {
     #[cfg(feature = "script")]

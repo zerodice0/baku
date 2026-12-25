@@ -1055,6 +1055,10 @@ function __opfn(id) {
       return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
     }
     if (__blops_has(id)) return __script_op(id, __C, __D, kw, override);
+    /* The one native-stage operator that is a session command here. */
+    if (id === "wm.save_as_mainfile" && __baku_native_compat !== undefined) {
+      return __baku_native_compat()({ data: __D, context: __C, ops: __ops }, ba)["ops." + id](kw);
+    }
     if (__baku_native_operator?.(id)) return __baku_native_required("bpy.ops." + id);
     return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
   };

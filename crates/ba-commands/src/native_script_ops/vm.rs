@@ -623,6 +623,8 @@ struct HostBindings {
     bulk: HostValue,
     rna: HostValue,
     fs: HostValue,
+    operator_loader: HostValue,
+    known_js_operator: HostValue,
     aliases: HostValue,
 }
 
@@ -639,7 +641,12 @@ impl HostBindings {
         } else {
             super::shape::native_aliases(&commands)
         };
-        Self { commands, file_carried, ba, bulk, rna: super::rna::functions(), fs: fs_object(), aliases }
+        Self {
+            commands, file_carried, ba, bulk, rna: super::rna::functions(), fs: fs_object(),
+            operator_loader: super::modules::load_operators(),
+            known_js_operator: super::modules::knows_js_operator(),
+            aliases,
+        }
     }
 }
 
@@ -733,6 +740,12 @@ fn fs_write(
     Ok(HostValue::from(full))
 }
 
+fn write_bytes_type(path: &str) -> CommandError {
+    invalid(format!(
+        "fs.write_bytes('{path}', data): expected an ArrayBuffer or typed array view"
+    ))
+}
+
 /// The `fs` global.
 fn fs_object() -> HostValue {
     HostValue::object([
@@ -809,11 +822,17 @@ fn fs_object() -> HostValue {
                 let data = match args.get(1) {
                     Some(HostValue::TypedArray(array)) => array.to_vec(),
                     Some(HostValue::Bytes(bytes) | HostValue::Buffer(bytes)) => bytes.clone(),
-                    _ => {
-                        return Err(invalid(format!(
-                            "fs.write_bytes('{path}', data): expected an ArrayBuffer or typed array view"
-                        )));
-                    }
+                    Some(HostValue::Array(items)) => items
+                        .iter()
+                        .map(|item| match item {
+                            Some(HostValue::Number(n)) if (0.0..=255.0).contains(n) && n.fract() == 0. => {
+                                Some(*n as u8)
+                            }
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| write_bytes_type(&path))?,
+                    _ => return Err(write_bytes_type(&path)),
                 };
                 fs_write(run, "write_bytes", &path, &data)
             }),
@@ -1035,8 +1054,11 @@ fn execute(
                 ("__rna", bindings.rna.clone()),
                 ("fs", bindings.fs.clone()),
                 ("__ext", ext.clone()),
+                ("__baku_load_operators", bindings.operator_loader.clone()),
+                ("__baku_js_operator", bindings.known_js_operator.clone()),
                 ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
                 ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
+                ("__baku_native_compat", if file_carried { HostValue::Undefined } else { super::shape::compat() }),
                 ("__baku_native_aliases", bindings.aliases.clone()),
                 ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
             ].map(|(name, value)| (name.to_owned(), value)));

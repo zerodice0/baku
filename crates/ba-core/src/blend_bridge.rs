@@ -1790,6 +1790,7 @@ struct CachedReuse<'a> {
     axes: &'a HashMap<Id, usize>,
     world_warnings: &'a [String],
     material_warnings: &'a [String],
+    canonical_material: Option<&'a MaterialGraph>,
 }
 
 struct LoweredScene {
@@ -2458,7 +2459,9 @@ fn lower_materials(
         let canonical = blend.is_default_material(raw.old());
         if canonical {
             defaults.push(id);
-            if let Some(graph) = &default_graph {
+            // These are the writer's unchanged default node trees. Their
+            // graph contains no scene, object or external resource references.
+            if let Some(graph) = default_graph.as_ref().or(reuse.and_then(|cached| cached.canonical_material)) {
                 scene.materials.insert(id, graph.clone());
                 continue;
             }
@@ -4262,6 +4265,8 @@ fn lower_cached_snapshot(
                     axes: &last.axes,
                     world_warnings: &last.world_warnings,
                     material_warnings: &last.material_warnings,
+                    canonical_material: last.canonical_materials.first()
+                        .and_then(|id| last.base_scene.materials.get(id)),
                 };
                 lower_impl(
                     blend,
@@ -4405,6 +4410,7 @@ fn lower_cached_snapshot(
             axes: &cached.axes,
             world_warnings: &cached.world_warnings,
             material_warnings: &cached.material_warnings,
+            canonical_material: None,
         };
         lower_impl(
             blend,
