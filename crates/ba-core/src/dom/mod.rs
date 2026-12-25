@@ -2209,7 +2209,8 @@ impl NativeEngine {
         guard.active = false;
         Ok(result)
     }
-    fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+    /// Install authored SDNA edits without changing the open file's identity.
+    pub fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         if bytes == self.document().as_bytes() {
             return Ok(());
         }

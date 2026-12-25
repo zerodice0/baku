@@ -189,7 +189,7 @@ fn switched_off_nothing_exists_and_nothing_is_written() {
                 "{how}: ba {args:?}: {error}"
             );
         }
-        let status = ok(&run(&["status"]));
+        let status = ok(&run(&["--native", "status"]));
         assert_eq!(status["engine"], "ba-core");
         assert!(status.get("tasks").is_none());
         let mut command = off.command(&["mcp", "--session", "tasks"]);

@@ -214,10 +214,7 @@ fn status_returns_under_200ms_during_active_foreground_render() {
             cmd
         };
 
-        let mut init_args = vec!["--session", session];
-        if use_daemon {
-            init_args.push("--daemon");
-        }
+        let mut init_args = vec!["--session", session, if use_daemon { "--daemon" } else { "--native" }];
         init_args.extend(["session.reset", "--width", "32", "--height", "32"]);
         parse_ok(mk_cmd().args(&init_args).output().unwrap());
 

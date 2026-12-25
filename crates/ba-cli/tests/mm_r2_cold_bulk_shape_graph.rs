@@ -15,6 +15,10 @@ fn ba(dir: &Path, runtime: &Path, args: &[&str]) -> Output {
         .env("BAKU_CONFIG", runtime.join("config.json"))
         .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", runtime)
+        .env_remove("BA_NATIVE")
+        .env_remove("BA_DAEMON")
+        .env_remove("BAKU_SOCKET")
+        .env_remove("BAKU_TOKEN")
         .env_remove("BAKU_SCRIPT_MODULE_PATHS")
         .output()
         .unwrap()
@@ -77,7 +81,7 @@ fn run_cold(
     let output = ba(
         &root,
         &runtime,
-        &["--session", session, "script", &file, "--root", "."],
+        &["--native", "--session", session, "script", &file, "--root", "."],
     );
     let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
         panic!(
@@ -88,6 +92,53 @@ fn run_cold(
         )
     });
     (root, runtime, output, value)
+}
+
+#[test]
+fn default_session_keeps_scene_edits_in_the_same_daemon() {
+    struct Runtime(tempfile::TempDir);
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            let dir = self.0.path();
+            let _ = ba(dir, dir, &["daemon", "stop", "--all", "--kill"]);
+        }
+    }
+    let root = Runtime(tempfile::tempdir_in(ba_test_support::test_root()).unwrap());
+    let dir = root.0.path();
+    let run = |args: &[&str]| {
+        let mut options = vec!["--session", "switch"];
+        options.extend_from_slice(args);
+        ba(dir, dir, &options)
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{}", text(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let cold = run(&["--no-start", "script.run", "--code", "throw Error('ran');"]);
+    assert_eq!(cold.status.code(), Some(1), "{}", text(&cold));
+    assert!(text(&cold).contains("CONNECTION_ERROR"), "{}", text(&cold));
+    ok(&["script.run", "--code", "ba.shape.box(1).put('Before');"]);
+    assert_eq!(ok(&["status"])["engine"], "ba-daemon");
+    let owner = ok(&["session.ping"])["pid"].clone();
+    assert!(owner.is_number());
+    let code = "ba.shape.doc.update('Before', {move:[1,2,3]}); \
+        ba.shape.timeline({start:3,end:9}); return [ba.shape.doc.get('Before').center, C.scene.frame_end];";
+    let result = ok(&["--no-start", "script.run", "--code", code]);
+    assert_eq!(result_of(&result), &serde_json::json!([[1,2,3],9]));
+    assert_eq!(ok(&["status"])["engine"], "ba-daemon");
+    assert_eq!(ok(&["session.ping"])["pid"], owner);
+    let strict = run(&["--native-strict", "script.run", "--code", "throw Error('ran');"]);
+    assert!(!strict.status.success(), "{}", text(&strict));
+    assert!(text(&strict).contains("FallbackRequired"), "{}", text(&strict));
+    ok(&["session.shutdown"]);
+
+    ok(&["--native", "script.run", "--code", "ba.shape.box(1).put('Local');"]);
+    assert_eq!(ok(&["status"])["engine"], "ba-core");
+    let result = ok(&["script.run", "--code", "return ba.shape.doc.has('Local');"]);
+    assert_eq!(result_of(&result), &Value::Bool(true));
+    assert_eq!(ok(&["--native-strict", "status"])["engine"], "ba-core");
+    ok(&["session.shutdown"]);
 }
 
 #[test]

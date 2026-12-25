@@ -85,7 +85,7 @@ fn in_process_solves_queue_before_touching_the_gpu() {
     let prefix = root.join("slot");
     let command = |session: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ba"));
-        cmd.args(["--session", session])
+        cmd.args(["--native", "--session", session])
             .env("BAKU_CONFIG", root.join("config.json"))
             .env("BAKU_RUNTIME_DIR", root.join("runtime"))
             .env("BAKU_DAEMON_BIN", root.join("no-daemon"))

@@ -892,7 +892,7 @@ impl SessionManager {
             self.gpu_decision()
         };
         if parked_gpu.is_some() {
-            command.env("BAKU_REQUIRE_CHECKPOINT", "1");
+            command.env("BAKU_REQUIRE_CHECKPOINT", "1").arg("--park-on-idle");
         }
         if gpu.enabled {
             command.arg("--gpu");

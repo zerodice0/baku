@@ -23,6 +23,7 @@ pub struct StopWait {
 pub struct Paths {
     pub root: Option<PathBuf>,
     pub idle_shutdown_secs: Option<u64>,
+    pub(crate) park_on_idle: bool,
 }
 
 impl Paths {
@@ -30,6 +31,7 @@ impl Paths {
         Self {
             root: explicit.map(Path::to_path_buf),
             idle_shutdown_secs: None,
+            park_on_idle: false,
         }
     }
 
@@ -37,6 +39,7 @@ impl Paths {
         Self {
             root: globals.runtime_dir.clone(),
             idle_shutdown_secs: globals.idle_shutdown_secs,
+            park_on_idle: false,
         }
     }
 
@@ -51,7 +54,11 @@ impl Paths {
         if let Some(secs) = self.idle_shutdown_secs {
             cfg.idle_shutdown_secs = secs;
         }
-        SessionManager::new(self.root.clone(), cfg)
+        let mut manager = SessionManager::new(self.root.clone(), cfg);
+        if self.park_on_idle {
+            manager.daemon = manager.daemon.arg("--park-on-idle");
+        }
+        manager
     }
 }
 
