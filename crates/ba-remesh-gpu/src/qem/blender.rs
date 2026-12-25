@@ -1,8 +1,6 @@
 //! Modifier collapse policy (unweighted face quadrics, one legal collapse at a time).
-use super::{
-    Face, Quadric, Topology, cross, dot, edge_key, face_geometries, link_condition, sub, v3,
-};
-use anyhow::{Context, Result, ensure};
+use super::{EdgeInfo, Face, NONE, Quadric, cross, dot, edge_key, face_geometries, legal_link, sub, v3};
+use anyhow::{Result, ensure};
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -149,6 +147,167 @@ fn candidate(
     cost.is_finite().then_some(Candidate { cost, target })
 }
 
+fn sides([a, b, c]: [u32; 3]) -> [[u32; 3]; 3] {
+    [[a, b, c], [b, c, a], [c, a, b]]
+}
+
+/// Edge IDs are stable even if a collapse rewires an edge. The heap uses these
+/// IDs for updates and tie order; only the incident triangles are rewritten.
+struct CollapseTopology {
+    index: HashMap<u64, usize>,
+    ends: Vec<[u32; 2]>,
+    users: Vec<u32>,
+    vertex_faces: Vec<Vec<u32>>,
+    face_edges: Vec<[usize; 3]>,
+}
+
+impl CollapseTopology {
+    fn new(edges: &[[u32; 2]], triangles: &[[u32; 3]], points: usize) -> (Self, Vec<(usize, usize)>) {
+        let mut topo = Self {
+            index: edges
+                .iter()
+                .enumerate()
+                .map(|(i, &[a, b])| (edge_key(a, b), i))
+                .collect(),
+            ends: edges.to_vec(),
+            users: vec![0; edges.len()],
+            vertex_faces: vec![Vec::new(); points],
+            face_edges: Vec::with_capacity(triangles.len()),
+        };
+        let mut surface = Vec::with_capacity(edges.len());
+        for (i, &vertices) in triangles.iter().enumerate() {
+            for v in vertices {
+                topo.vertex_faces[v as usize].push(i as u32);
+            }
+            let ids = sides(vertices).map(|[a, b, _]| {
+                let id = *topo.index.entry(edge_key(a, b)).or_insert_with(|| {
+                    let id = topo.ends.len();
+                    topo.ends.push([a.min(b), a.max(b)]);
+                    topo.users.push(0);
+                    id
+                });
+                if topo.users[id] == 0 {
+                    surface.push((id, i));
+                }
+                topo.users[id] += 1;
+                id
+            });
+            topo.face_edges.push(ids);
+        }
+        (topo, surface)
+    }
+
+    fn vertex_faces(&self, v: u32) -> &[u32] {
+        &self.vertex_faces[v as usize]
+    }
+
+    fn legal(&self, id: usize, faces: &[Face]) -> bool {
+        if !(1..=2).contains(&self.users[id]) {
+            return false;
+        }
+        let [a, b] = self.ends[id];
+        let (u, v) = (a.min(b), a.max(b));
+        let mut edge = EdgeInfo {
+            u,
+            v,
+            count: 0,
+            opp: [NONE; 2],
+            faces: [NONE; 2],
+        };
+        let ring = if self.vertex_faces(u).len() <= self.vertex_faces(v).len() {
+            self.vertex_faces(u)
+        } else {
+            self.vertex_faces(v)
+        };
+        let mut previous = NONE;
+        for &fi in ring {
+            if fi == previous {
+                continue;
+            }
+            previous = fi;
+            for [a, b, opposite] in sides(faces[fi as usize].verts) {
+                if a.min(b) == u && a.max(b) == v {
+                    edge.add_face(fi, opposite);
+                }
+            }
+            if edge.count == self.users[id] as u16 {
+                break;
+            }
+        }
+        legal_link(
+            faces,
+            &edge,
+            |v| self.vertex_faces(v),
+            |a, b| self.index.get(&edge_key(a, b)).is_some_and(|&e| self.users[e] != 0),
+        )
+    }
+
+    fn collapse(
+        &mut self,
+        id: usize,
+        heap: &mut EdgeHeap,
+        faces: &mut [Face],
+        ring: &mut Vec<u32>,
+    ) -> usize {
+        let [keep, remove] = self.ends[id];
+        // Iterate the removed faces in source order, matching the insertion
+        // and removal order of the original heap for equal priorities.
+        std::mem::swap(ring, &mut self.vertex_faces[remove as usize]);
+        ring.sort_unstable();
+        ring.dedup();
+        for &fi in &*ring {
+            for &v in &faces[fi as usize].verts {
+                if v == keep || v == remove {
+                    continue;
+                }
+                if let Some(id) = self.index.remove(&edge_key(remove, v)) {
+                    let key = edge_key(keep, v);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) {
+                        slot.insert(id);
+                        self.ends[id] = self.ends[id].map(|v| if v == remove { keep } else { v });
+                    } else {
+                        heap.remove(id);
+                        self.ends[id] = [keep; 2];
+                    }
+                }
+            }
+        }
+        self.index.remove(&edge_key(keep, remove));
+        self.ends[id] = [keep; 2];
+
+        let mut removed = 0;
+        for fi in ring.drain(..) {
+            let face = &mut faces[fi as usize];
+            let edges = &mut self.face_edges[fi as usize];
+            for &id in edges.iter() {
+                self.users[id] -= 1;
+            }
+            if face.verts.contains(&keep) {
+                face.alive = false;
+                removed += 1;
+                for v in face.verts {
+                    if v != remove {
+                        self.vertex_faces[v as usize].retain(|&f| f != fi);
+                    }
+                }
+            } else {
+                for v in &mut face.verts {
+                    if *v == remove {
+                        *v = keep;
+                        self.vertex_faces[keep as usize].push(fi);
+                    }
+                }
+                *edges = sides(face.verts).map(|[a, b, _]| {
+                    let id = self.index[&edge_key(a, b)];
+                    self.users[id] += 1;
+                    id
+                });
+            }
+        }
+        removed
+    }
+}
+
 pub struct CollapseResult {
     pub positions: Vec<[f32; 3]>,
     /// Final original point index for every original point.
@@ -166,7 +325,6 @@ pub fn modifier_collapse(
     ratio: f32,
     mut weights: Option<Vec<f32>>,
     weight_factor: f32,
-    budget: &mut usize,
 ) -> Result<CollapseResult> {
     ensure!(
         ratio.is_finite() && (0.0..=1.0).contains(&ratio),
@@ -187,14 +345,7 @@ pub fn modifier_collapse(
     let mut parent: Vec<_> = (0..n as u32).collect();
     let mut steps = Vec::new();
     let mut quads = vec![Quadric::default(); n];
-    let mut topology_edges = edges.to_vec();
-    let mut index: HashMap<_, _> = edges
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, [a, b])| (edge_key(a, b), i))
-        .collect();
-    let mut topo = Topology::build(&faces, n);
+    let (mut topo, surface) = CollapseTopology::new(edges, triangles, n);
     let geom = face_geometries(&faces, &pos);
     let mut normals = vec![Vec3::ZERO; n];
     for (face, plane) in faces.iter().zip(&geom) {
@@ -209,35 +360,29 @@ pub fn modifier_collapse(
         }
     }
     normals.iter_mut().for_each(|n| *n = n.normalize_or_zero());
-    for edge in &topo.edges {
-        index.entry(edge_key(edge.u, edge.v)).or_insert_with(|| {
-            let i = topology_edges.len();
-            topology_edges.push([edge.u, edge.v]);
-            i
-        });
-        if edge.count != 1 {
+    for (id, first_face) in surface {
+        if topo.users[id] != 1 {
             continue;
         }
-        let a = v3(pos[edge.u as usize]);
-        let b = v3(pos[edge.v as usize]);
-        let mut normal = cross(sub(b, a), geom[edge.faces[0] as usize].normal);
+        let [a, b] = topo.ends[id];
+        let (u, v) = (a.min(b), a.max(b));
+        let a = v3(pos[u as usize]);
+        let b = v3(pos[v as usize]);
+        let mut normal = cross(sub(b, a), geom[first_face].normal);
         let len = dot(normal, normal).sqrt();
         if len <= f32::EPSILON as f64 {
             continue;
         }
         normal = normal.map(|v| v / len);
-        for v in [edge.u, edge.v] {
+        for v in [u, v] {
             quads[v as usize].add_plane(normal, -dot(normal, a), 100.);
         }
     }
     let target = (triangles.len() as f32 * ratio) as usize;
     let mut alive = faces.len();
-    let mut heap = EdgeHeap::new(topology_edges.len());
-    for (id, &[u, v]) in topology_edges.iter().enumerate() {
-        let Some(e) = topo.table.find(edge_key(u, v)) else {
-            continue;
-        };
-        if topo.edges[e].count <= 2
+    let mut heap = EdgeHeap::new(topo.ends.len());
+    for (id, &[u, v]) in topo.ends.iter().enumerate() {
+        if (1..=2).contains(&topo.users[id])
             && let Some(c) = candidate(
                 [u, v],
                 &pos,
@@ -251,6 +396,7 @@ pub fn modifier_collapse(
         }
     }
     let mut affected = Vec::new();
+    let mut ring = Vec::new();
     while alive > target {
         let Some((id, mut picked)) = heap.pop() else {
             break;
@@ -258,44 +404,17 @@ pub fn modifier_collapse(
         if !picked.cost.is_finite() {
             break;
         }
-        let [keep, remove] = topology_edges[id];
-        let Some(e) = topo.table.find(edge_key(keep, remove)) else {
+        if topo.users[id] == 0 {
             continue;
-        };
-        let e = &topo.edges[e];
+        }
+        let [keep, remove] = topo.ends[id];
         let x = picked.target;
-        *budget = budget
-            .checked_sub(topo.vertex_faces(keep).len() + topo.vertex_faces(remove).len())
-            .context("decimate work budget exceeded")?;
-        if !link_condition(&topo, &faces, e) || flipped(&topo, &faces, &pos, [keep, remove], x) {
+        if !topo.legal(id, &faces) || flipped(&topo, &faces, &pos, [keep, remove], x) {
             picked.cost = f32::INFINITY;
             heap.set(id, picked);
             continue;
         }
-        *budget = budget
-            .checked_sub(topo.edges.len().saturating_add(alive))
-            .context("decimate work budget exceeded")?;
-        affected.clear();
-        for &fi in topo.vertex_faces(remove) {
-            for &v in &faces[fi as usize].verts {
-                if v == keep || v == remove {
-                    continue;
-                }
-                let from = edge_key(remove, v);
-                if let Some(id) = index.remove(&from) {
-                    if index.contains_key(&edge_key(keep, v)) {
-                        heap.remove(id);
-                        topology_edges[id] = [keep, keep];
-                    } else {
-                        index.insert(edge_key(keep, v), id);
-                        topology_edges[id] =
-                            topology_edges[id].map(|p| if p == remove { keep } else { p });
-                    }
-                }
-            }
-        }
-        index.remove(&edge_key(keep, remove));
-        topology_edges[id] = [keep, keep];
+        alive -= topo.collapse(id, &mut heap, &mut faces, &mut ring);
         let a = v3(pos[keep as usize]);
         let d = sub(v3(pos[remove as usize]), a);
         let t = if dot(d, d) > 0. {
@@ -303,19 +422,6 @@ pub fn modifier_collapse(
         } else {
             0.5
         };
-        for &fi in topo.vertex_faces(remove) {
-            let face = &mut faces[fi as usize];
-            if face.verts.contains(&keep) {
-                face.alive = false;
-                alive -= 1;
-            } else {
-                for w in &mut face.verts {
-                    if *w == remove {
-                        *w = keep;
-                    }
-                }
-            }
-        }
         parent[remove as usize] = keep;
         steps.push((keep as usize, remove as usize, t));
         pos[keep as usize] = x.map(|v| v as f32);
@@ -328,21 +434,15 @@ pub fn modifier_collapse(
             let (k, r) = (keep as usize, remove as usize);
             w[k] = (w[k] + (w[r] - w[k]) * t).clamp(0., 1.);
         }
-        topo = Topology::build(&faces, n);
+        affected.clear();
         for &fi in topo.vertex_faces(keep) {
-            let t = faces[fi as usize].verts;
-            for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
-                affected.push(index[&edge_key(a, b)]);
-            }
+            affected.extend_from_slice(&topo.face_edges[fi as usize]);
         }
         affected.sort_unstable();
         affected.dedup();
         for &id in &affected {
-            let [u, v] = topology_edges[id];
-            if topo
-                .table
-                .find(edge_key(u, v))
-                .is_some_and(|e| topo.edges[e].count <= 2)
+            let [u, v] = topo.ends[id];
+            if (1..=2).contains(&topo.users[id])
                 && let Some(c) = candidate(
                     [u, v],
                     &pos,
@@ -359,11 +459,12 @@ pub fn modifier_collapse(
         }
     }
     for i in 0..n {
-        let mut root = parent[i];
-        while parent[root as usize] != root {
-            root = parent[root as usize];
+        let mut root = parent[i] as usize;
+        while parent[root] as usize != root {
+            parent[root] = parent[parent[root] as usize];
+            root = parent[root] as usize;
         }
-        parent[i] = root;
+        parent[i] = root as u32;
     }
     Ok(CollapseResult {
         positions: pos,
@@ -378,7 +479,7 @@ pub fn modifier_collapse(
 }
 
 fn flipped(
-    topo: &Topology,
+    topo: &CollapseTopology,
     faces: &[Face],
     pos: &[[f32; 3]],
     endpoints: [u32; 2],
@@ -402,4 +503,57 @@ fn flipped(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qem::{Topology, link_condition};
+
+    #[test]
+    fn successive_collapses_match_rebuilt_adjacency() {
+        let mut faces = Vec::new();
+        let width = 7;
+        for y in 0..width - 1 {
+            for x in 0..width - 1 {
+                let a = y * width + x;
+                faces.extend([[a, a + 1, a + width], [a + 1, a + width + 1, a + width]]);
+            }
+        }
+        // A third user of a shared edge must remain non-manifold until
+        // an adjacent collapse actually removes one of its triangles.
+        faces.push([1, width, width * width]);
+        let n = (width * width + 1) as usize;
+        let (mut live, _) = CollapseTopology::new(&[], &faces, n);
+        let mut faces: Vec<_> = faces.into_iter().map(|verts| Face {
+            verts,
+            alive: true,
+            ..Face::default()
+        }).collect();
+        let mut heap = EdgeHeap::new(live.ends.len());
+        let mut ring = Vec::new();
+        for iteration in 0..24 {
+            let rebuilt = Topology::build(&faces, n);
+            for vertex in 0..n as u32 {
+                let mut incident = live.vertex_faces(vertex).to_vec();
+                incident.sort_unstable();
+                assert_eq!(incident, rebuilt.vertex_faces(vertex));
+            }
+            for (id, &[a, b]) in live.ends.iter().enumerate() {
+                let edge = rebuilt.table.find(edge_key(a, b));
+                if live.users[id] == 0 {
+                    if edge.is_some() {
+                        assert_ne!(live.index.get(&edge_key(a, b)), Some(&id));
+                    }
+                } else {
+                    let edge = &rebuilt.edges[edge.unwrap()];
+                    assert_eq!(live.users[id].min(3), u32::from(edge.count));
+                    assert_eq!(live.legal(id, &faces), link_condition(&rebuilt, &faces, edge));
+                }
+            }
+            let id = (0..live.ends.len()).cycle().skip(iteration * 17).take(live.ends.len())
+                .find(|&id| live.legal(id, &faces)).unwrap();
+            assert!((1..=2).contains(&live.collapse(id, &mut heap, &mut faces, &mut ring)));
+        }
+    }
 }
