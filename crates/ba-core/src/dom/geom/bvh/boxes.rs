@@ -64,6 +64,27 @@ impl BoxBvh {
         }
     }
 
+    /// Append leaves whose bounds touch or overlap `bounds`.
+    pub fn overlap_candidates(&self, bounds: Bounds, out: &mut Vec<usize>) {
+        if !self.nodes.is_empty() {
+            self.visit_overlaps(0, bounds, out);
+        }
+    }
+
+    fn visit_overlaps(&self, i: usize, bounds: Bounds, out: &mut Vec<usize>) {
+        let node = &self.nodes[i];
+        let (lo, hi) = node.bounds;
+        if (0..3).any(|k| bounds.0[k] > hi[k] || bounds.1[k] < lo[k]) {
+            return;
+        }
+        if node.left == NONE {
+            out.push(node.right);
+        } else {
+            self.visit_overlaps(node.left, bounds, out);
+            self.visit_overlaps(node.right, bounds, out);
+        }
+    }
+
     /// Append candidate leaf indices in their original order.
     pub fn ray_candidates(&self, origin: V3, direction: V3, limit: f64, out: &mut Vec<usize>) {
         let start = out.len();
@@ -80,5 +101,31 @@ impl BoxBvh {
             self.visit(node.left, origin, direction, limit, out);
             self.visit(node.right, origin, direction, limit, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touching_boxes_are_found_after_moving_between_branches() {
+        let boxes = (0..64).map(|i| {
+            let y = f64::from(i * 4);
+            ([0., y, 0.], [1., y + 2., 1.])
+        });
+        let mut tree = BoxBvh::build(boxes);
+        let mut candidates = Vec::new();
+        let search = ([0., 138., 0.], [1., 140., 1.]);
+        tree.overlap_candidates(search, &mut candidates);
+        candidates.sort_unstable();
+        assert_eq!(candidates, [34, 35]);
+
+        tree.refit(5, ([0., 139., 1.], [1., 139., 1.]));
+        tree.refit(35, ([0., 0., 0.], [1., 2., 1.]));
+        candidates.clear();
+        tree.overlap_candidates(search, &mut candidates);
+        candidates.sort_unstable();
+        assert_eq!(candidates, [5, 34]);
     }
 }
