@@ -113,6 +113,17 @@ pub struct PreviewPolygonView<'a> {
 }
 
 impl PreviewPolygons {
+    pub(crate) fn vertex_normal(
+        &self, vertex: usize, position: impl Fn(i32) -> ba_blend::Result<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
+        let plan = self.row_plan.get_or_init(|| {
+            geometry::MeshRowPlan::build(self.vertex_count, &self.corner_verts, &self.face_offsets)
+        }).as_ref()?;
+        ba_blend::mesh::incident_vertex_normal_with(
+            position, &self.corner_verts, &self.face_offsets, vertex, plan.faces(vertex),
+        ).ok()
+    }
+
     pub fn view(&self) -> PreviewPolygonView<'_> {
         PreviewPolygonView {
             vertex_count: self.vertex_count,
@@ -929,6 +940,42 @@ impl EvalCache {
                 && last.plan.as_ref().is_some_and(|plan| !plan.path_dependent && plan.can_incremental)
                 && last.snapshot.as_ref().is_some_and(|cached| cached.root() == snapshot.root())
         })
+    }
+
+    pub(crate) fn object_property_is_metadata(
+        &self, sidecar: &BlendSidecar, path: &Path, base: u64, object: u64, name: &str,
+    ) -> bool {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        guard.last.as_ref().is_some_and(|last| {
+            last.authored_rev == Some(base)
+                && last.namespace == sidecar.namespace()
+                && last.document_id == sidecar.document_id()
+                && last.dir == dir && last.source_stem.as_deref() == path.file_stem()
+                && last.evaluation == sidecar.blend().evaluation()
+                && last.warnings.is_empty() && last.external_cache_inputs.is_empty()
+                && last.plan.as_ref().is_some_and(|plan| {
+                    plan.isolated_materials && plan.isolated_transforms.contains(&object)
+                })
+                && !last.base_scene.materials.values().any(|material| material.nodes.values().any(|node| {
+                    node.ty == "attribute"
+                        && matches!(node.params.get("attribute"), Some(graph::shader::Value::Str(attr))
+                            if attr.strip_prefix(".cycles.obj.").or_else(|| attr.strip_prefix(".cycles.inst.")) == Some(name))
+                }))
+        })
+    }
+
+    pub(crate) fn authored_normal_topology(
+        &self, sidecar: &BlendSidecar, rev: u64, old: u64,
+    ) -> Option<Arc<PreviewPolygons>> {
+        let cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let last = cache.last.as_ref().filter(|last| {
+            last.authored_rev == Some(rev) && last.document_id == sidecar.document_id()
+                && last.namespace == sidecar.namespace()
+        })?;
+        let id = key(last.namespace, b"ME", old);
+        last.polygons.get(&id).filter(|_| last.meshes.get(&id)
+            .is_some_and(|mesh| mesh.safe_local_positions)).map(Arc::clone)
     }
 
     /// Call `validate` with the revision that established a complete, valid
