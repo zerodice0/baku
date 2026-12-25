@@ -590,7 +590,7 @@ pub struct BlockDelta {
     pub changed_ids: Vec<(u64, Vec<u8>)>,
     /// Same-length payload replacements for surviving DATA blocks: `(owner_old, data_old, payload)`.
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
-    /// Same-length shared replacements for raw DATA blocks (no SDNA references).
+    /// Same-length DATA replacements, retaining shared backing or sparse pages.
     pub shared_data: Vec<(u64, u64, BlockPayload)>,
     /// Mesh IDs created by copying an existing local, shape-key-free mesh.
     pub mesh_copies: Vec<(u64, u64)>,
@@ -1002,12 +1002,14 @@ impl<'a> Blend<'a> {
         }
 
         let mut resolved_shared_data = Vec::with_capacity(delta.shared_data.len());
+        let mut shared_pointers = false;
         for (owner, old, payload) in &delta.shared_data {
             let block = self.local_data_by_owner_raw(*owner, *old)
                 .ok_or(Error::Invalid("missing edited DATA block"))?;
-            if block.len != payload.len() || block.sdna != 0 {
-                return Err(Error::Invalid("shared replacement needs same-length raw DATA"));
+            if block.len != payload.len() {
+                return Err(Error::Invalid("shared replacement needs same-length DATA"));
             }
+            shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(block.sdna));
             resolved_shared_data.push(block.start);
         }
 
@@ -1044,7 +1046,9 @@ impl<'a> Blend<'a> {
 
         // Infallible mutation phase.
         self.update_authoring_identity(&delta);
-        if let Some(mut references) = self.references.take() {
+        if let Some(mut references) = self.references.take()
+            && !shared_pointers
+        {
             references.edited(self, &delta);
             self.references = OnceLock::from(references);
         }

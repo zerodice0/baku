@@ -23,6 +23,10 @@ pub(super) struct References {
 }
 
 impl References {
+    pub(super) fn records_pointers(&self, sdna: usize) -> bool {
+        self.offsets.get(sdna).is_some_and(|offsets| !offsets.is_empty())
+    }
+
     fn build(file: &Blend<'_>) -> Self {
         let dna = file.dna();
         let mut offsets = Vec::new();

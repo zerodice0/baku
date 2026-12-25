@@ -265,6 +265,9 @@ impl DomCache {
     }
 
     fn classify_key(file: &Blend<'_>, key: Key) -> u8 {
+        if key.is_data() && file.local_block_meta(key.owner, key.old).is_some_and(|b| b.sdna == 0) {
+            return 0;
+        }
         let Ok(value) = key.value(file) else {
             return 0;
         };
@@ -443,6 +446,33 @@ struct LocalEdits {
     owners: im::HashSet<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum MeshEditKind {
+    Positions,
+    Uv,
+    Color,
+    Points,
+    Edges,
+    Faces,
+    Corners,
+}
+
+#[derive(Clone)]
+pub(super) struct MeshRowEdits {
+    base: u64,
+    ranges: im::HashMap<(u64, MeshEditKind), std::ops::Range<usize>>,
+}
+
+impl MeshRowEdits {
+    pub(super) fn base_plan_rev(&self) -> u64 {
+        self.base
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, MeshEditKind, std::ops::Range<usize>)> + '_ {
+        self.ranges.iter().map(|(&(old, kind), range)| (old, kind, range.clone()))
+    }
+}
+
 const LIFETIME_PAGE_SIZE: usize = 32;
 
 #[derive(Clone, Default)]
@@ -554,6 +584,7 @@ struct Document {
     authored_rev: u64,
     plan_rev: u64,
     local_edits: Option<LocalEdits>,
+    mesh_rows: Option<MeshRowEdits>,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
     next_addr: u64,
@@ -807,6 +838,7 @@ impl Document {
             authored_rev,
             plan_rev,
             local_edits: None,
+            mesh_rows: None,
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
@@ -952,6 +984,19 @@ impl Document {
             self.local_edits = None;
         }
 
+        if let Some((old, kind, rows)) = finished.mesh_row.filter(|_| !preserve_plan_rev) {
+            if let Some(base) = base {
+                self.mesh_rows = Some(MeshRowEdits { base, ranges: im::HashMap::new() });
+            }
+            if let Some(edits) = &mut self.mesh_rows {
+                let range = edits.ranges.entry((old, kind)).or_insert(rows.clone());
+                range.start = range.start.min(rows.start);
+                range.end = range.end.max(rows.end);
+            }
+        } else {
+            self.mesh_rows = None;
+        }
+
         if !finished.added.is_empty() || !finished.deleted.is_empty() {
             let map = &mut self.lifetimes;
             for &key in &finished.deleted {
@@ -1046,6 +1091,7 @@ impl Document {
             authored_rev: next_authored_rev(),
             plan_rev: next_authored_rev(),
             local_edits: None,
+            mesh_rows: None,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
             next_addr,
@@ -1094,12 +1140,17 @@ impl Document {
         Ok(Some(staged.doc))
     }
 
+    pub(super) fn mesh_row_edits(&self, base_plan_rev: u64) -> Option<&MeshRowEdits> {
+        self.mesh_rows.as_ref().filter(|edits| edits.base_plan_rev() == base_plan_rev)
+    }
+
     fn lower_document(&self, refresh: bool) -> Result<Document> {
         let mut doc = self.clone();
         doc.lazy = Arc::new(LazyDoc::default());
         doc.dirty = false;
         doc.evaluated = None;
         doc.local_edits = None;
+        doc.mesh_rows = None;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
         if self.stacks.is_empty()
@@ -1513,6 +1564,7 @@ impl NativeEngine {
 
     fn invalidate_staged_evaluation(&mut self) {
         self.doc.local_edits = None;
+        self.doc.mesh_rows = None;
         self.doc.doc_generation = generation();
         self.doc.dirty = true;
         self.doc.lazy = Arc::new(LazyDoc::default());
@@ -2021,6 +2073,7 @@ impl NativeEngine {
         let prev = self.doc.denoise_use_gpu_override;
         if prev != value {
             self.doc.local_edits = None;
+            self.doc.mesh_rows = None;
             self.doc.denoise_use_gpu_override = value;
             self.doc.dirty = true;
             self.doc.lazy = Arc::new(LazyDoc::default());
@@ -2287,6 +2340,7 @@ impl NativeEngine {
         self.doc.graph = Arc::clone(&empty);
         self.doc.lazy = Arc::new(LazyDoc::default());
         self.doc.local_edits = None;
+        self.doc.mesh_rows = None;
         self.doc.dirty = true;
         self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
             self.doc.file.blend().clone_shared(), self.doc.file.namespace(),
