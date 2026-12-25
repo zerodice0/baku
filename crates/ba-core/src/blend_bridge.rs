@@ -1004,6 +1004,15 @@ impl EvalCache {
             .unwrap_or_else(|error| error.into_inner())
             .last = None;
     }
+    pub(crate) fn reclaim(&self) {
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        cache.last = None;
+        cache.owner_hashes = Default::default();
+        drop(cache);
+        self.1.reclaim();
+        *self.2.0.lock().unwrap_or_else(|e| e.into_inner()) = AuthoredCageEntries::default();
+    }
+
     pub(crate) fn can_reuse_static_snapshot(&self, plan_rev: u64, snapshot: &Snapshot) -> bool {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.last.as_ref().is_some_and(|last| {
@@ -2401,6 +2410,7 @@ struct CachedReuse<'a> {
     axes: &'a HashMap<Id, usize>,
     world_warnings: &'a [String],
     material_warnings: &'a [String],
+    canonical_material: Option<&'a MaterialGraph>,
 }
 
 struct LoweredScene {
@@ -3070,7 +3080,9 @@ fn lower_materials(
         let canonical = blend.is_default_material(raw.old());
         if canonical {
             defaults.push(id);
-            if let Some(graph) = &default_graph {
+            // These are the writer's unchanged default node trees. Their
+            // graph contains no scene, object or external resource references.
+            if let Some(graph) = default_graph.as_ref().or(reuse.and_then(|cached| cached.canonical_material)) {
                 scene.materials.insert(id, graph.clone());
                 continue;
             }
@@ -4864,6 +4876,8 @@ fn lower_cached_snapshot(
                     axes: &last.axes,
                     world_warnings: &last.world_warnings,
                     material_warnings: &last.material_warnings,
+                    canonical_material: last.canonical_materials.first()
+                        .and_then(|id| last.base_scene.materials.get(id)),
                 };
                 lower_impl(
                     blend,
@@ -5007,6 +5021,7 @@ fn lower_cached_snapshot(
             axes: &cached.axes,
             world_warnings: &cached.world_warnings,
             material_warnings: &cached.material_warnings,
+            canonical_material: None,
         };
         lower_impl(
             blend,

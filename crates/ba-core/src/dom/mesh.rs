@@ -614,10 +614,9 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
             uv,
         });
     }
-    let block = me
-        .block(array_old)
+    let payload = me
+        .local_payload(array_old)
         .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;
-    let payload = doc.payload(block);
     let needed = count
         .checked_mul(schema.attr_size)
         .ok_or_else(|| ShimError::range("mesh attribute array size"))?;
@@ -632,10 +631,9 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
         let name = if name_ptr == 0 {
             String::new()
         } else {
-            let block = me
-                .block(name_ptr)
+            let bytes = me
+                .local_payload(name_ptr)
                 .ok_or_else(|| ShimError::invalid("missing mesh attribute name"))?;
-            let bytes = doc.payload(block);
             let end = bytes
                 .iter()
                 .position(|&byte| byte == 0)
@@ -653,10 +651,9 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
                 if data_ptr == 0 {
                     return Err(ShimError::invalid("missing mesh attribute storage"));
                 }
-                let block = me
-                    .block(data_ptr)
+                let bytes = me
+                    .local_payload(data_ptr)
                     .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;
-                let bytes = doc.payload(block);
                 if bytes.len() < schema.array_size {
                     return Err(ShimError::invalid("truncated attribute array record"));
                 }
@@ -669,10 +666,9 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
                 if data_ptr == 0 {
                     return Err(ShimError::invalid("missing mesh attribute storage"));
                 }
-                let block = me
-                    .block(data_ptr)
+                let bytes = me
+                    .local_payload(data_ptr)
                     .ok_or_else(|| ShimError::invalid("missing mesh attribute single"))?;
-                let bytes = doc.payload(block);
                 if bytes.len() < schema.single_size {
                     return Err(ShimError::invalid("truncated attribute single record"));
                 }
@@ -729,7 +725,7 @@ fn vdata_only_holds_weights(me: Value<'_>) -> Result<bool> {
         return Ok(false);
     }
     let block = me
-        .block(layers)
+        .local_block_meta(layers)
         .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
     if block.sdna != 0 {
         for layer in custom.array("layers").take(count) {
@@ -751,7 +747,9 @@ fn vdata_only_holds_weights(me: Value<'_>) -> Result<bool> {
         .field(layer_sdna, "type")
         .map(|field| field.offset)
         .ok_or_else(|| ShimError::unsupported("missing SDNA field CustomDataLayer.type"))?;
-    let bytes = me.file().payload(block);
+    let bytes = me
+        .local_payload(layers)
+        .ok_or_else(|| ShimError::removed("missing custom data layers"))?;
     let header = me.header();
     for index in 0..count {
         let base = index
@@ -1101,11 +1099,11 @@ struct StoredColumns<'a, 'file> {
 
 impl<'a> StoredColumns<'a, '_> {
     fn block(&self, old: u64) -> Option<SourceColumn<'a>> {
-        let block = self.me.block(old)?;
+        let block = self.me.local_block_meta(old)?;
         if block.sdna != 0 || block.count != 1 {
             return None;
         }
-        Some((self.doc.payload(block), self.doc.shared_local_payload(self.owner, old)?))
+        Some((self.me.local_payload(old)?, self.doc.shared_local_payload(self.owner, old)?))
     }
 
     fn rows(&self, name: &str, domain: i8, data_type: i16, n: usize, width: usize) -> Option<SourceColumn<'a>> {
@@ -1206,7 +1204,7 @@ struct GeometryColumns {
 
 fn active_uv_valid(me: Value<'_>, inspect: &Inspect) -> bool {
     inspect.uv.active != 0
-        && me.block(inspect.uv.active).is_some()
+        && me.has_local_block(inspect.uv.active)
         && !inspect.uv.active_name.is_empty()
         && inspect.uv.active_name.len() < 256
         && !inspect.uv.active_name.contains('\0')
@@ -1574,8 +1572,8 @@ impl NativeEngine {
                     0 if old_count == 0 || attr.is_single => &[][..],
                     old => {
                         let size = if attr.is_single { stride } else { old_count * stride };
-                        let block = record.block(old).ok_or_else(|| ShimError::invalid("missing point attribute data"))?;
-                        e.file.payload(block).get(..size).ok_or_else(|| ShimError::invalid("truncated point attribute data"))?
+                        let data = record.local_payload(old).ok_or_else(|| ShimError::invalid("missing point attribute data"))?;
+                        data.get(..size).ok_or_else(|| ShimError::invalid("truncated point attribute data"))?
                     }
                 };
                 if !attr.is_single && attr.array_size != old_count as i64 {
@@ -1676,11 +1674,11 @@ impl NativeEngine {
             let mut grow_weights = |e: &mut Edit<'_>, old: u64| -> Result<u64> {
                 if old == 0 { return Ok(0); }
                 if let Some(&dest) = moved.get(&old) { return Ok(dest); }
-                let block = record.block(old).ok_or_else(|| ShimError::invalid("missing deform vertex data"))?;
+                let data = record.local_payload(old).ok_or_else(|| ShimError::invalid("missing deform vertex data"))?;
                 let dna = e.file.dna();
                 let stride = dna.find("MDeformVert").and_then(|i| dna.structure(i)).map(|s| s.size)
                     .ok_or_else(|| ShimError::unsupported("missing deform vertex SDNA"))?;
-                let source = e.file.payload(block).get(..old_count * stride)
+                let source = data.get(..old_count * stride)
                     .ok_or_else(|| ShimError::invalid("truncated deform vertex data"))?;
                 let dest = e.add(owner, "MDeformVert", count)?;
                 e.bytes_mut(dest)?[..source.len()].copy_from_slice(source);
@@ -2021,7 +2019,7 @@ impl NativeEngine {
             .filter(|&address| {
                 address != 0
                     && !keep.contains(&address)
-                    && me.block(address).is_some()
+                    && me.has_local_block(address)
                     && seen.insert(address)
             })
             .collect();
@@ -2110,7 +2108,7 @@ impl NativeEngine {
         let endian = schema.header.endian;
         let native = matches!(endian, Endian::Little) == cfg!(target_endian = "little");
         let payload = |old| {
-            let block = me.block(old)?;
+            let block = me.local_block_meta(old)?;
             if block.sdna != 0 || block.count != 1 {
                 return None;
             }
@@ -2254,10 +2252,10 @@ impl NativeEngine {
         let doc = self.document();
         let keep_active = active_uv_valid(me, &inspect);
         let default_name_ok = inspect.uv.default != 0
-            && me.block(inspect.uv.default).is_some()
+            && me.has_local_block(inspect.uv.default)
             && inspect.uv.default_name == inspect.uv.active_name;
         let default_layer_survives = inspect.uv.default != 0
-            && me.block(inspect.uv.default).is_some()
+            && me.has_local_block(inspect.uv.default)
             && !inspect.uv.default_name.is_empty()
             && inspect.uv.default_name != uv_name
             && inspect.attrs.iter().any(|attr| {
@@ -2367,7 +2365,7 @@ impl NativeEngine {
                 inspect.uv.stencil,
                 inspect.uv.clone,
             ] {
-                if address != 0 && me.block(address).is_some() {
+                if address != 0 && me.has_local_block(address) {
                     superseded.push(address);
                 }
             }
@@ -2387,7 +2385,7 @@ impl NativeEngine {
                 keep.insert(inspect.uv.default);
             }
             for address in [inspect.uv.stencil, inspect.uv.clone, inspect.uv.default] {
-                if address != 0 && !keep.contains(&address) && me.block(address).is_some() {
+                if address != 0 && !keep.contains(&address) && me.has_local_block(address) {
                     superseded.push(address);
                 }
             }
@@ -2403,7 +2401,7 @@ impl NativeEngine {
                 inspect.uv.stencil,
                 inspect.uv.clone,
             ] {
-                if address != 0 && me.block(address).is_some() {
+                if address != 0 && me.has_local_block(address) {
                     superseded.push(address);
                 }
             }
@@ -2416,7 +2414,7 @@ impl NativeEngine {
             }
         };
         let history = me.ptr("mselect");
-        if history != 0 && me.block(history).is_some() {
+        if history != 0 && me.has_local_block(history) {
             superseded.push(history);
         }
 
@@ -2426,7 +2424,7 @@ impl NativeEngine {
             .filter(|&address| {
                 address != 0
                     && !keep.contains(&address)
-                    && me.block(address).is_some()
+                    && me.has_local_block(address)
                     && seen.insert(address)
             })
             .collect();
@@ -2947,9 +2945,9 @@ fn visit_mesh_extra_attrs(
         if !attr.is_single && attr.array_size as usize != count {
             continue;
         }
-        let Some(block) = me.block(attr.values_ptr) else { continue };
+        let Some(data) = me.local_payload(attr.values_ptr) else { continue };
         if let Some(values) = decode_attr_elems(
-            attr.data_type, doc.payload(block), count, attr.is_single, schema.header.endian,
+            attr.data_type, data, count, attr.is_single, schema.header.endian,
         ) {
             visit(attr, values);
         }

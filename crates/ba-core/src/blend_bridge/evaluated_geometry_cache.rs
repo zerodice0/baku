@@ -318,6 +318,10 @@ pub(in crate::blend_bridge) struct GeometryCache {
 }
 
 impl GeometryCache {
+    pub(in crate::blend_bridge) fn reclaim(&self) {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Cache::default();
+    }
+
     pub(in crate::blend_bridge) fn get(
         &self, key: Key, remaining: &mut usize,
     ) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {

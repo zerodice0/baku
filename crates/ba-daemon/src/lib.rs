@@ -964,6 +964,11 @@ fn serve_in_runtime(
         ba_supervisor::parking::resumed(&opts.runtime_root, &opts.session_id)?;
     }
     println!("READY {}", socket_path.display());
+    // A CLI's default session is started for the request that follows, mostly a
+    // script. The work overlaps that request's arrival instead of following it.
+    if park_on_idle {
+        ba_commands::native_script_ops::prewarm();
+    }
     let session_id = opts.session_id.clone();
     // The task system's wake rule "a job I named ended" (config `tasks`, read as it is then).
     let (tasks_root, tasks_session) = (opts.runtime_root.clone(), session_id.clone());

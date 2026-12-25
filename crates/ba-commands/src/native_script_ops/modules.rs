@@ -4,7 +4,7 @@
 
 use super::origin::{ScriptOrigin, denied};
 use crate::handlers::script_modules::{self, Loader, Roots, SourceLimits, Stats};
-use psychoscript::{CompiledModule, Extension, Limits, Runtime};
+use psychoscript::{CompiledModule, Extension, Limits, ProgramOptions, Runtime};
 use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -30,57 +30,115 @@ pub(super) fn sources() -> &'static [(&'static str, String)] {
 
 /// Whether a stack frame's file is one of this host's modules rather than the program's.
 pub(super) fn builtin_frame(file: &str) -> bool {
-    BUILTINS.contains(&file) || builtin_source::BOOTS.contains(&file) || file == "fs" || file.starts_with("std:")
+    BUILTINS.contains(&file) || builtin_source::BOOTS.contains(&file)
+        || file == builtin_source::OPERATORS || file == "fs" || file.starts_with("std:")
 }
 
-fn load_builtins() -> Option<Compiled> {
-    macro_rules! module {
-        ($id:literal) => {{
-            let (flag, code) = include_bytes!(concat!(env!("OUT_DIR"), "/", $id, ".psbc")).split_first()?;
-            ($id, (CompiledModule::from_bytes(code).ok()?, *flag != 0))
+fn compiled(id: &str) -> Result<&'static (CompiledModule, bool), String> {
+    macro_rules! builtin {
+        ($name:literal) => {{
+            static MODULE: OnceLock<Option<(CompiledModule, bool)>> = OnceLock::new();
+            MODULE.get_or_init(|| {
+                let (flag, code) = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".psbc")).split_first()?;
+                Some((CompiledModule::from_bytes(code).ok()?, *flag != 0))
+            }).as_ref()
         }};
     }
-    Some([
-        module!("bpy"), module!("mathutils"), module!("bmesh"), module!("bpy_extras.object_utils"),
-        module!("bl_ops"), module!("bl_ops.program"),
-    ].into_iter().collect())
+    let module = match id {
+        "bpy" => builtin!("bpy"),
+        "mathutils" => builtin!("mathutils"),
+        "bmesh" => builtin!("bmesh"),
+        "bpy_extras.object_utils" => builtin!("bpy_extras.object_utils"),
+        "bl_ops" => builtin!("bl_ops"),
+        "bl_ops.program" => builtin!("bl_ops.program"),
+        _ => None,
+    };
+    if let Some(module) = module {
+        return Ok(module);
+    }
+    static FALLBACK: LazyLock<Result<Compiled, String>> = LazyLock::new(builtin_source::compile);
+    FALLBACK.as_ref().map_err(Clone::clone)?.get(id)
+        .ok_or_else(|| format!("builtin module '{id}' was not compiled"))
 }
 
-fn compiled() -> &'static Result<Compiled, String> {
-    static COMPILED: LazyLock<Result<Compiled, String>> = LazyLock::new(|| {
-        load_builtins().map_or_else(builtin_source::compile, Ok)
-    });
-    &COMPILED
+static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn boot_heap_bytes() -> usize {
+    RUNTIME.get().and_then(|runtime| runtime.as_ref().ok())
+        .map_or(0, |runtime| runtime.retained_bytes_dedup(&mut Default::default()))
 }
 
 /// A fresh VM for every run, with the immutable tables and bytecode of the
 /// built-ins shared for the life of the process.
 pub(super) fn runtime(modules: &Modules) -> Result<Runtime, String> {
-    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        let mut boot = if [
-            ("BLENDER_SYSTEM_DATAFILES", option_env!("BLENDER_SYSTEM_DATAFILES")),
-            ("BLENDER_SYSTEM_RESOURCES", option_env!("BLENDER_SYSTEM_RESOURCES")),
-        ].into_iter().all(|(key, built)| {
-            std::env::var_os(key).as_deref() == built.map(std::ffi::OsStr::new)
-        }) {
-            [
-                include_bytes!(concat!(env!("OUT_DIR"), "/mathutils.boot.psbc")).as_slice(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/bl_ops.boot.psbc")).as_slice(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/bpy.boot.psbc")).as_slice(),
-            ].into_iter().map(CompiledModule::from_bytes)
-                .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
-        } else {
-            // An install can choose different Blender datafiles from the build host.
-            builtin_source::boot_modules(&source("bl_ops"))?
-        };
+        let mut boot = [
+            include_bytes!(concat!(env!("OUT_DIR"), "/mathutils.boot.psbc")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/bpy.boot.psbc")).as_slice(),
+        ].into_iter().map(CompiledModule::from_bytes)
+            .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
         boot.extend(modules.boot_modules());
         Ok(Runtime::make().boot_modules(boot).offload(false))
     }).clone()
 }
 
-pub(super) fn compile_builtins() {
-    let _ = compiled();
+pub(super) fn prewarm() {
+    struct BuiltinsOnly;
+    impl ModuleLoader for BuiltinsOnly {
+        fn load(&self, _: Option<&str>, _: &str) -> Result<Option<LoadedModule>, String> {
+            Ok(None)
+        }
+    }
+    // A thread that cannot start leaves the work to the first script.
+    let _ = std::thread::Builder::new().name("ba-script-prewarm".into()).spawn(|| {
+        prepare_prelude();
+        if let Ok(runtime) = runtime(&Modules::new(BuiltinsOnly))
+            && let Ok(program) = runtime.compile("0")
+        {
+            // Starting a program, without running it, builds the cached boot image.
+            drop(runtime.program(&program, &ProgramOptions::new()));
+        }
+    });
+}
+
+pub(super) fn load_operators() -> psychoscript::HostValue {
+    use psychoscript::{HostFunction, HostValue};
+    static MODULE: OnceLock<Result<CompiledModule, String>> = OnceLock::new();
+    HostValue::Function(HostFunction::direct(|ctx, _| {
+        let module = MODULE.get_or_init(|| {
+            if [
+                ("BLENDER_SYSTEM_DATAFILES", option_env!("BLENDER_SYSTEM_DATAFILES")),
+                ("BLENDER_SYSTEM_RESOURCES", option_env!("BLENDER_SYSTEM_RESOURCES")),
+            ].into_iter().all(|(key, built)| {
+                std::env::var_os(key).as_deref() == built.map(std::ffi::OsStr::new)
+            }) {
+                CompiledModule::from_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/bl_ops.boot.psbc")))
+                    .map_err(|error| error.to_string())
+            } else {
+                // An install can have different shipped assets than the build host.
+                builtin_source::operator_module()
+            }
+        }).as_ref().map_err(|error| ctx.error(error))?;
+        ctx.eval_compiled(module)
+    }))
+}
+
+pub(super) fn knows_js_operator() -> psychoscript::HostValue {
+    use psychoscript::{HostFunction, HostValue};
+    HostValue::Function(HostFunction::new(|args, _| {
+        let known = match args.first() {
+            Some(HostValue::String(id)) => ba_bl_ops::is_native_bl_op(&id.to_string_lossy()),
+            _ => false,
+        };
+        Ok(known.into())
+    }))
+}
+
+pub(super) fn prepare_prelude() {
+    for name in ["bpy", "mathutils", "bl_ops"] {
+        let _ = compiled(name);
+    }
 }
 
 /// The builtins first, then the session's loader for everything else.
@@ -103,10 +161,7 @@ impl ModuleLoader for NativeLoader {
             _ => specifier,
         };
         if BUILTINS.contains(&specifier) {
-            let compiled = compiled().as_ref().map_err(Clone::clone)?;
-            let (module, has_tla) = compiled
-                .get(specifier)
-                .ok_or_else(|| format!("builtin module '{specifier}' was not compiled"))?;
+            let (module, has_tla) = compiled(specifier)?;
             return Ok(Some(LoadedModule::Compiled {
                 id: specifier.to_string(),
                 module: module.clone(),
