@@ -635,7 +635,13 @@ function __faceBasis(side) {
 
 // Tracked world-space metadata for parts & groups
 let __shapeRig, __shapeView, __shapeWorldSet, __shapeTargetRes, __shapeCommitted;
-function __shapeReset() { __shapeRig = null; __shapeView = null; __shapeWorldSet = false; }
+function __shapeReset() {
+    __shapeRig = null; __shapeView = null; __shapeWorldSet = false;
+    __rememberShapePresentation();
+}
+function __rememberShapePresentation() {
+    if (typeof __saveShapePresentation === "function") __saveShapePresentation();
+}
 function __shapeInit() {
     __shapeReset();
     __shapeTargetRes = null;
@@ -1150,6 +1156,7 @@ function __shapeWorld(opts = {}) {
     w.tree = tree;
     state.scene.world = name;
     changed();
+    __rememberShapePresentation();
 }
 
 function __shapeSky(modelOrOpts = "nishita", opts = {}) {
@@ -1198,6 +1205,7 @@ function __shapeStudio(preset = "product", opts = {}) {
         __shapeRulers(opts.rulers);
     }
     __shapeRig = { preset, opts };
+    __rememberShapePresentation();
 }
 
 function __shapeRulers(enabled = true) {
@@ -1254,6 +1262,7 @@ function __shapeFrame(target = "all", opts = {}) {
         offset = opts.offset.slice();
     }
     __shapeView = { box, deferred: target === "all" || target == null, azimuth, elevation, fov, fill, offset, dof: opts.dof ?? null, exclude: opts.exclude ?? null };
+    __rememberShapePresentation();
 }
 
 function __applyDof(camData, dof, at, defaultDist) {
@@ -1289,6 +1298,7 @@ function __shapeCamera(opts = {}) {
     __applyDof(cData, opts.dof, at, Math.hypot(lp[0] - at[0], lp[1] - at[1], lp[2] - at[2]));
     __shapeView = null;
     changed();
+    __rememberShapePresentation();
     return cam.object;
 }
 
@@ -1412,6 +1422,7 @@ function __shapeFinish() {
         if (!__shapeView.deferred) __shapeView = null;
         changed();
     }
+    __rememberShapePresentation();
 }
 
 // Groups (world-pose-preserving pivot capture + active delta), Instancing, Animation, Physics, Surgical doc.*
@@ -1613,6 +1624,7 @@ function __key(target, frame, pose = {}, opts = {}) {
 function __turntable(frames = 24, opts = {}) {
     __shapeFinish();
     __shapeView = null;
+    __rememberShapePresentation();
     for (const item of state.objects.filter(o => o.isRuler)) remove(item);
     __flush();
     const fps = opts.fps ?? 24, azimuth = opts.azimuth ?? 32, elevation = opts.elevation ?? 18;
@@ -2161,6 +2173,7 @@ __shapeWorld.graph = function(fn, opts = {}) {
     state.scene.view_settings.view_transform = "AgX";
     if (opts.exposure !== undefined) state.scene.view_settings.exposure = opts.exposure;
     changed();
+    __rememberShapePresentation();
 };
 
 // --- Declarative Skeletal Rig, Skinning & Pose Builder (`rig(name, bones, opts)`) ---
@@ -2324,7 +2337,12 @@ const __shapeApi = Object.freeze({
     solvePhysics: __solvePhysics, import: __import, compare: __compare,
     rig: __shapeRigCreate, doc: __doc, qa: __qa, clearance: __clearance, _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps,
     _surfaces: (names) => { __flush(); return __call("shape", { kind: "surfaces", names: names ?? null }); },
-    _setRes: (w, h) => { __shapeTargetRes = [w, h]; state.scene.render.resolution_x = w; state.scene.render.resolution_y = h; },
+    _setRes: (w, h) => {
+        __shapeTargetRes = [w, h];
+        state.scene.render.resolution_x = w;
+        state.scene.render.resolution_y = h;
+        __rememberShapePresentation();
+    },
     _evalFrame: (f) => {
         if (typeof __evalShapeFrame === "function") return __evalShapeFrame(f);
         if (!state.curves || !state.curves.length) return false;

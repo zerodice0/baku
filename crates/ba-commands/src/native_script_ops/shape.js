@@ -6,7 +6,7 @@ const __call = (cmd, args) => {
     if (cmd === "shape") return kernel(args);
     if (cmd === "studio.image") {
         const image = ops.image.open({ filepath: args.path });
-        if (image && image.has("FINISHED")) {
+        if (image.includes("FINISHED")) {
             const name = args.path.replace(/\\/g, "/").split("/").pop();
             return { name: D.images.get(name)?.name ?? name };
         }
@@ -240,6 +240,8 @@ function __evalShapeFrame(frame) {
 function wrapCamera(data) {
     return {
         name: data.name,
+        set clip_start(value) { data.clip_start = value; },
+        set clip_end(value) { data.clip_end = value; },
         set dof(settings) {
             for (const [key, value] of Object.entries(settings)) {
                 data.dof[key] = key === "focus_object" && value !== null ? D.objects.get(value) : value;
@@ -251,6 +253,7 @@ function wrapWorld(world) {
     return {
         name: world.name,
         get use_nodes() { return world.use_nodes; }, set use_nodes(v) { world.use_nodes = v; },
+        set color(v) { world.color = v.slice(0,3); },
         set tree(v) { applyTree(world,v); },
     };
 }
@@ -279,6 +282,7 @@ function append(items, rec) {
             if (rec.use_nodes) w.use_nodes = true;
             if (rec.color) w.color = rec.color.slice(0,3);
             Object.defineProperty(rec,"tree",{set(v) { applyTree(w,v); }});
+            Object.defineProperty(rec,"color",{set(v) { w.color=v.slice(0,3); }});
             return;
         }
         default: throw new TypeError("This shape row is not backed by an RNA collection");
@@ -289,8 +293,11 @@ const state = {
     get materials() { return rows(D.materials,"materials",m=>({name:m.name,shape_sig:m.get("_baku_shape_sig",null)})); },
     get meshes() { return rows(D.meshes,"meshes"); },
     get cameras() { return rows(D.cameras,"cameras",wrapCamera); },
+    get lights() { return rows(D.lights,"lights"); },
     get collections() { return rows(D.collections,"collections"); },
     get worlds() { return rows(D.worlds,"worlds",wrapWorld); },
+    get shapeRulers() { return C.scene.get("_baku_shape_rulers",false); },
+    set shapeRulers(value) { C.scene["_baku_shape_rulers"] = value; },
     get shapeGroups() { return JSON.parse(C.scene.get("_baku_shape_groups","{}")); },
     set shapeGroups(value) {
         const scene = C.scene;
@@ -321,12 +328,61 @@ function recordFor(name, type, data, transform) {
 function addSpecial(kind, opts) {
     const data = kind === "CAMERA" ? D.cameras.new(opts.name) : D.lights.new(opts.name,opts.type);
     if (kind === "CAMERA") { own(data,"lens",opts.lens); own(data,"type",opts.type); own(data,"ortho_scale",opts.ortho_scale); }
-    else { own(data,"energy",opts.energy); own(data,"color",opts.color); own(data,"size",opts.size); }
+    else {
+        own(data,"energy",opts.energy);
+        own(data,"color",opts.color);
+        if (opts.type === "AREA") own(data,"size",opts.size);
+        else if (opts.type === "POINT") own(data,"shadow_soft_size",opts.size);
+    }
     const ob=D.objects.new(opts.name,data);
     C.collection.objects.link(ob);
     ob.location=opts.location; ob.rotation_euler=opts.rotation;
     return {object:ob.name};
 }
+const meshFields = {
+    cube({name,size,scale,location}) {
+        const status = ops.mesh.primitive_cube_add({size,scale,location});
+        if (!status.includes("FINISHED")) throw new Error("Cannot create a studio ground");
+        const object = C.object;
+        object.name = name;
+        object.data.name = object.name;
+        return {object:object.name};
+    }
+};
+
+let presentationDeferred = false;
+function __saveShapePresentation() {
+    if (!__shapeRig && !__shapeView) {
+        if (presentationDeferred) kernel({kind:"presentation_remember",pending:null});
+        presentationDeferred = false;
+        return;
+    }
+    const focus = __shapeView?.dof?.focus;
+    const target = focus instanceof __Shape ? {solid:focus.id}
+        : focus?.__shapePart ? {part:focus.name} : null;
+    const view = target ? {...__shapeView,dof:{...__shapeView.dof,focus:null}} : __shapeView;
+    kernel({kind:"presentation_remember",pending:{
+        rig:__shapeRig,view,target,resolution:__shapeTargetRes,world:__shapeWorldSet,
+    }});
+    presentationDeferred = true;
+}
+
+function __finishDeferredPresentation(saved) {
+    if (saved) {
+        __shapeRig = saved.rig;
+        __shapeView = saved.view;
+        __shapeTargetRes = saved.resolution;
+        __shapeWorldSet = saved.world;
+        const target = saved.target;
+        if (target) {
+            __shapeView.dof.focus = target.solid !== undefined
+                ? new __Shape(target.solid) : __makePart(target.part);
+        }
+    }
+    __shapeFinish();
+    __flush();
+}
+
 function supportedBindings(prefix, bindings, supported) {
     const api = {};
     for (const name of Object.keys(bindings)) {
@@ -348,6 +404,8 @@ function shapeBindings() {
         _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps, _surfaces: __shapeApi._surfaces,
         _setRes: __shapeApi._setRes, _evalFrame: __shapeApi._evalFrame,
         key: __key, timeline: __timeline, turntable: __turntable,
+        studio: __shapeStudio, rulers: __shapeRulers, world: __shapeWorld, sky: __shapeSky,
+        light: __shapeLight, frame: __shapeFrame, camera: __shapeCamera, group: __shapeGroup,
         doc: supportedBindings("ba.shape.doc", __doc, {
             list: __doc.list, has: __doc.has, get: __doc.get, toShape: __doc.toShape,
             bounds: __doc.bounds, import: __doc.import, info: __doc.info,

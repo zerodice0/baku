@@ -52,7 +52,7 @@ fn compile_shape() -> psychoscript::CompiledModule {
     const SHADERS: &str = include_str!("../ba-native-script/src/node_api.js");
     let code = format!(
         "return function(bpy, ba, kernel, requireNative) {{\n{ADAPTER}\n{SHADERS}\n{SHAPES}\n\
-         __shapeInit(); return shapeBindings();\n}};"
+         __shapeInit(); return {{ api: shapeBindings(), finish: __finishDeferredPresentation }};\n}};"
     );
     psychoscript::Runtime::make().compile_module(&code, "shape")
         .unwrap_or_else(|error| panic!("compile shape module: {}", error.message))

@@ -2656,6 +2656,42 @@ fn native_stage_document_edits_and_keyframes_agree_across_runs() {
 }
 
 #[test]
+fn native_stage_studio_finishes_a_deferred_frame_after_await_and_return() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const shape = ba.shape;
+        shape._setRes(400,300);
+        shape.sky({model:'nishita',sunElevation:25});
+        shape.studio('product');
+        const box = shape.box(2).put('Hero');
+        shape.group('Figures', [box]);
+        shape.frame(box, {view:'front', dof:{focus:box, fstop:4}});
+        await Promise.resolve();
+        shape.doc.update('Figures',{move:[0,0,0.25]});
+        return shape.doc.has('Studio Camera');
+    "#;
+    let expected = native.run("script.run", &json!({"code":setup})).unwrap();
+    assert_eq!(expected["result"], false);
+    assert_eq!(daemon.result(setup), expected["result"]);
+    let review = r#"
+        const shape = ba.shape;
+        const camera = D.objects.get('Studio Camera');
+        const approx = xyz => Array.from(xyz,x=>Math.round(x*10000)/10000);
+        return {
+            lights: ['Fill','Key','Rim'].filter(n=>D.objects.get(n)?.type === 'LIGHT'),
+            floor: shape.doc.has('Studio Ground'),
+            world: C.scene.world.name,
+            camera: approx(camera.location),
+            resolution: [C.scene.render.resolution_x,C.scene.render.resolution_y],
+            groups: shape.doc.info().groups,
+        };
+    "#;
+    let expected = native.run("script.run", &json!({"code":review})).unwrap();
+    assert_eq!(daemon.result(review), expected["result"]);
+}
+
+#[test]
 fn solid_boolean_and_linked_instances_agree_with_the_native_stage() {
     let code = r#"
         const tool = ba.shape.box(1).move(1, 0, 0);

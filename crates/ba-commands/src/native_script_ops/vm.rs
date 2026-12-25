@@ -921,6 +921,23 @@ impl Drop for Watch {
     }
 }
 
+fn presentation_program(modules: &psychoscript_std::modules::Modules)
+    -> Result<&'static psychoscript::Compiled, CommandError>
+{
+    static COMPILED: std::sync::OnceLock<Result<psychoscript::Compiled, CommandError>> =
+        std::sync::OnceLock::new();
+    COMPILED.get_or_init(|| {
+        let source = format!(
+            "{STUB} {}\nglobalThis.__baku_finish_shape(__baku_shape_host({{kind:'presentation_take'}}));",
+            super::shape::BIND,
+        );
+        modules.prepare_entry(&source,"<shape presentation>",false)
+            .map_err(|error| invalid(error.to_string()))?
+            .compile(&Runtime::make())
+            .map_err(|error| invalid(error.message.to_string()))
+    }).as_ref().map_err(Clone::clone)
+}
+
 fn execute(
     compiled: &psychoscript::Compiled,
     modules: &psychoscript_std::modules::Modules,
@@ -964,10 +981,10 @@ fn execute(
         (super::shape::native_aliases(commands), super::shape::native_operator())
     };
     let runtime = super::modules::runtime(modules).map_err(invalid)?;
-    let modules = modules.clone();
-    let program = runtime
+    let runtime_modules = modules.clone();
+    let runtime = runtime
         .globals(move |run| {
-            let mut globals = psychoscript::Extension::globals(&modules, run);
+            let mut globals = psychoscript::Extension::globals(&runtime_modules, run);
             globals.extend([
                 ("ba", ba.clone()),
                 ("bulk", bulk.clone()),
@@ -982,16 +999,33 @@ fn execute(
             ].map(|(name, value)| (name.to_owned(), value)));
             globals
         })
-        .limits(limits)
-        .program_lines(compiled.line_offset() + STUB_LINES + 1, u32::MAX)
-        .program(compiled, &ProgramOptions::new());
-    let _watch = Watch::start(cancel, Arc::clone(&budget), program.suspender())?;
+        .limits(limits);
+    let run_once = |compiled: &psychoscript::Compiled| -> Result<Option<Outcome>, CommandError> {
+        let program = runtime.clone()
+            .program_lines(compiled.line_offset() + STUB_LINES + 1, u32::MAX)
+            .program(compiled, &ProgramOptions::new());
+        let _watch = Watch::start(cancel.clone(), Arc::clone(&budget), program.suspender())?;
+        match program.run_resumable() {
+            Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
+            // The budget or the cancel check explains an interrupt or a suspension.
+            Ok(RunOutcome::Suspended(_)) | Err(_) => Ok(None),
+        }
+    };
     let admission = budget.admission();
     crate::handlers::gpu::with_admission_wait(admission, || {
-        let run = || with_budget(budget, || match program.run_resumable() {
-            Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
-            // Stopped by the watcher or interrupted by a host call: the budget or a cancel says why.
-            Ok(RunOutcome::Suspended(_)) | Err(_) => Ok(None),
+        let run = || with_budget(Arc::clone(&budget), || {
+            let Some(mut outcome) = run_once(compiled)? else { return Ok(None); };
+            let pending = with_run(|run| run.shape_pending_presentation.is_some()).unwrap_or(false);
+            if outcome.result.is_ok() && pending {
+                // The user's program ended. Finish its pending presentation in the
+                // same document transaction, without re-executing user code.
+                let Some(completed) = run_once(presentation_program(modules)?)? else { return Ok(None); };
+                if let Err(error) = completed.result { outcome.result = Err(error); }
+                outcome.logs.extend(completed.logs);
+                outcome.warnings.extend(completed.warnings);
+                outcome.truncated |= completed.truncated;
+            }
+            Ok(Some(outcome))
         });
         if file_carried { ba_core::blend_bridge::without_external_reads(run) } else { run() }
     })
@@ -1653,6 +1687,7 @@ pub(super) fn run(
         bmeshes: Vec::new(),
         shapes: Default::default(),
         shape_pending_pose: Default::default(),
+        shape_pending_presentation: None,
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,

@@ -1,7 +1,7 @@
 //! The shape builders share the native geometry kernels. Publishing a shape writes
 //! only its target Mesh in the live DOM, never a second stage or a temporary blend.
 use super::{rna, scope::{Run, with_run}};
-use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_core::dom::{Handle, Kind};
 use ba_native_script::{Geometry, ShapeInput, Transform};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{CompiledModule, HostFunction, HostValue};
@@ -12,7 +12,11 @@ pub(super) const BIND: &str = concat!(
     "if (__baku_shape_host !== undefined) { ",
     "const host = __baku_shape_host, api = ba, bpy = __ba_bpy.default, load = __baku_shape_factory; ",
     "const requireNative = name => { throw new TypeError(name + ' is not implemented by the daemon'); }; ",
-    "let sdk; const shape = () => sdk ??= load()(bpy, api, host, requireNative); ",
+    "let sdk; const shape = () => (sdk ??= load()(bpy, api, host, requireNative)).api; ",
+    "Object.defineProperty(globalThis,'__baku_finish_shape',{value:saved=>{ if(saved) shape(); sdk?.finish(saved); }}); ",
+    "for (const [group,key] of [['session','save'],['export','glb']]) { ",
+    "const fn = api[group]?.[key]; if (typeof fn === 'function') api[group][key] = (...args) => { sdk?.finish(); return fn(...args); }; ",
+    "} ",
     "const expose = key => ({enumerable:true, configurable:true, get:() => key === 'shape' ? shape() : shape()[key]}); ",
     "for (const key of ['shape','mat','studio']) Object.defineProperty(api,key,expose(key)); ",
     "Object.defineProperty(globalThis,'shape',expose('shape')); ",
@@ -164,6 +168,11 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
             run.shape_pending_pose.clear();
             return Ok(Value::Null);
         }
+        "presentation_remember" => {
+            run.shape_pending_presentation = params.get("pending").filter(|value| !value.is_null()).cloned();
+            return Ok(Value::Null);
+        }
+        "presentation_take" => return Ok(run.shape_pending_presentation.take().unwrap_or(Value::Null)),
         "import" => {
             let mut options = params["opts"].clone();
             let path = options["path"].as_str().ok_or_else(|| invalid("shape.import requires a file path"))?;
