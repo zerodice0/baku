@@ -39,6 +39,11 @@ impl AnimatedRig {
         &self.rig
     }
 
+    /// The prepared programs contain no saved-pose metadata.
+    pub fn rig_mut(&mut self) -> &mut Rig {
+        &mut self.rig
+    }
+
     /// Enqueue evaluation. Output buffers are reused on the next call; consume
     /// them on the same queue before submitting the next sample.
     pub fn evaluate(&mut self, time: f32) -> Result<(Frame, Vec<Mesh>)> {

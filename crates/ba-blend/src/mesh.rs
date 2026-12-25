@@ -134,6 +134,38 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Replace the entire coordinate domain without first copying the old
+    /// coordinate and normal buffers.
+    pub fn with_deformed_positions(
+        self: std::sync::Arc<Self>, positions: Vec<[f32; 3]>,
+    ) -> Self {
+        match std::sync::Arc::try_unwrap(self) {
+            Ok(mesh) => Self { positions, normals: Vec::new(), custom_normals: None, ..mesh },
+            Err(mesh) => Self {
+                old: mesh.old,
+                name: mesh.name.clone(),
+                positions,
+                edges: mesh.edges.clone(),
+                corner_verts: mesh.corner_verts.clone(),
+                corner_edges: mesh.corner_edges.clone(),
+                face_offsets: mesh.face_offsets.clone(),
+                uvs: mesh.uvs.clone(),
+                uv_maps: mesh.uv_maps.clone(),
+                float2_attributes: mesh.float2_attributes.clone(),
+                material_indices: mesh.material_indices.clone(),
+                sharp_face: mesh.sharp_face.clone(),
+                sharp_edge: mesh.sharp_edge.clone(),
+                crease_edges: mesh.crease_edges.clone(),
+                crease_vertices: mesh.crease_vertices.clone(),
+                vertex_groups: mesh.vertex_groups.clone(),
+                weights: mesh.weights.clone(),
+                normals: Vec::new(),
+                custom_normals: None,
+                colors: mesh.colors.clone(),
+            },
+        }
+    }
+
     pub fn decode_corner_normals(&mut self) -> Result<()> {
         split::resolve(self)
     }
@@ -1084,6 +1116,33 @@ pub fn vertex_normals(
         *sum = normalize(if used[i] { *sum } else { positions[i] });
     }
     Ok(sums)
+}
+
+/// Recompute one geometric vertex normal from a validated mesh. Incident
+/// faces must have distinct vertex indices and be supplied in face order,
+/// exactly as `vertex_normals` visits them.
+pub fn incident_vertex_normal(
+    positions: &[[f32; 3]], corners: &[i32], offsets: &[i32],
+    vertex: usize, faces: &[u32],
+) -> Result<[f32; 3]> {
+    let p = positions[vertex];
+    if faces.is_empty() {
+        return Ok(normalize(p));
+    }
+    let mut sum = [0.; 3];
+    for &face in faces {
+        let face = face as usize;
+        let verts = &corners[offsets[face] as usize..offsets[face + 1] as usize];
+        let i = verts.iter().position(|&v| v as usize == vertex)
+            .ok_or(Error::Invalid("missing incident vertex"))?;
+        let prev = position_at(positions, verts[(i + verts.len() - 1) % verts.len()])?;
+        let next = position_at(positions, verts[(i + 1) % verts.len()])?;
+        let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+        for (dst, value) in sum.iter_mut().zip(face_normal(positions, verts)?) {
+            *dst += value * angle;
+        }
+    }
+    Ok(normalize(sum))
 }
 
 pub fn face_normal(positions: &[[f32; 3]], verts: &[i32]) -> Result<[f32; 3]> {

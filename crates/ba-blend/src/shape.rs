@@ -59,6 +59,16 @@ pub struct KeyBlock {
 /// `key` pointer that cannot be resolved to a `Key` block is an error, as are
 /// malformed block lists, unsupported element sizes and truncated data arrays.
 pub fn shape_keys(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
+    read_keys(mesh, true)
+}
+
+/// Read shape channels and topology metadata without decoding positions.
+/// The caller must separately validate or reuse the coordinate arrays.
+pub fn shape_key_metadata(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
+    read_keys(mesh, false)
+}
+
+fn read_keys(mesh: Value<'_>, with_positions: bool) -> Result<Option<ShapeKeys>> {
     let key = if mesh.ty() == "Key" {
         mesh
     } else {
@@ -105,7 +115,7 @@ pub fn shape_keys(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
         if item.ty() != "KeyBlock" {
             return Err(Error::Invalid("invalid shape key block"));
         }
-        let block = parse_block(item, elemsize)?;
+        let block = parse_block(item, elemsize, with_positions)?;
         olds.push(item.old());
         blocks.push(block);
     }
@@ -129,7 +139,7 @@ pub fn shape_keys(mesh: Value<'_>) -> Result<Option<ShapeKeys>> {
     }))
 }
 
-fn parse_block(block: Value<'_>, elemsize: i64) -> Result<KeyBlock> {
+fn parse_block(block: Value<'_>, elemsize: i64, with_positions: bool) -> Result<KeyBlock> {
     let relative = match first_non_pointer(block, &["relative"]) {
         Some(field) => {
             let value = field.int("");
@@ -149,7 +159,7 @@ fn parse_block(block: Value<'_>, elemsize: i64) -> Result<KeyBlock> {
         }
         None => 0,
     };
-    let positions = read_positions(block, totelem, elemsize)?;
+    let positions = if with_positions { read_positions(block, totelem, elemsize)? } else { Vec::new() };
     let interpolation = i32::try_from(field_int(block, &["type", "interpolation"])).unwrap_or(0);
     let flag = field_int(block, &["flag"]);
     Ok(KeyBlock {

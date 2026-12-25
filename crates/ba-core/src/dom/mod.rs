@@ -1153,6 +1153,18 @@ impl Document {
         doc.mesh_rows = None;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
+        if !refresh && self.stacks.is_empty()
+            && let Some(edits) = &self.mesh_rows
+            && let Some((snapshot, polygons)) = self.eval_cache.lower_position_edits(
+                &self.file, &self.path, self.plan_rev, edits,
+            )?
+        {
+            doc.file = Arc::new(self.file.with_original_and_polygons(
+                Arc::clone(&snapshot), Vec::new(), polygons,
+            ));
+            doc.graph = snapshot;
+            return Ok(doc);
+        }
         if self.stacks.is_empty()
             && let Some(edits) = &self.local_edits
             && (edits.kind == LocalEditKind::Transform || !refresh)
@@ -1722,6 +1734,41 @@ impl NativeEngine {
         self.doc.doc_generation != checkpoint.document.doc_generation
             || !Arc::ptr_eq(&self.store.head(), &checkpoint.store_head)
     }
+    /// Small changes to validated mesh rows need no renderer or graph rebuild
+    /// to establish that the edit is valid.
+    pub fn can_defer_mesh_row_evaluation(&self) -> bool {
+        self.doc.dirty
+            && self.doc.stacks.is_empty()
+            && self.doc.pending_frame.is_none()
+            && self.doc.pending_bind.is_none()
+            && self.doc.pending_studio_props.is_empty()
+            && self.transaction_pending_link.is_none()
+            && !self.has_live_observers()
+            && self.renderer.is_none()
+            && self.doc.eval_cache.can_defer_mesh_rows(&self.doc.file, &self.doc.path, |base, safe| {
+                self.doc.mesh_row_edits(base).is_some_and(|edits| {
+                    edits.iter().all(|(old, kind, mut rows)| {
+                        let Some(mesh) = self.doc.blend().get(old).filter(|v| {
+                            v.ty() == "Mesh" && v.ptr("key") == 0
+                        }) else { return false };
+                        match kind {
+                            MeshEditKind::Uv => true,
+                            MeshEditKind::Positions => {
+                                // Large writes are better validated by the
+                                // ordinary sequential lowering path.
+                                safe(old) && rows.len() <= 256 && rows.all(|index| {
+                                    let mut values = [0.; 3];
+                                    Self::read_mesh_float_row(mesh, "vertices", "co", index, &mut values).is_ok()
+                                        && values.into_iter().all(crate::blend_bridge::safe_local_position)
+                                })
+                            }
+                            _ => false,
+                        }
+                    })
+                })
+            })
+    }
+
     /// Validate at the command boundary while its rollback point is still
     /// available. Explicitly deferred interactive edits retain their policy.
     pub fn validate_command_edits(&mut self, checkpoint: &Checkpoint) -> Result<()> {
@@ -1729,6 +1776,7 @@ impl NativeEngine {
             && self.defer_eval_depth == 0
             && self.doc.doc_generation != checkpoint.document.doc_generation
             && self.has_deferred_eval()
+            && !self.can_defer_mesh_row_evaluation()
         {
             self.flush_deferred_eval()?;
         }
