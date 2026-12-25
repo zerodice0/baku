@@ -1938,6 +1938,22 @@ impl NativeEngine {
     }
 
     fn world_matrix_columns(&self, object: Handle) -> Result<[f32; 16]> {
+        if self.doc.dirty
+            && self.doc.lazy.flushed.get().is_none()
+            && self.doc.stacks.is_empty()
+            && self.doc.pending_frame.is_none()
+            && self.doc.pending_bind.is_none()
+            && self.doc.pending_studio_props.is_empty()
+            && self.doc.pending_writes.is_empty()
+            && let Some(edits) = self.doc.local_edits.as_ref().filter(|edits| {
+                edits.kind == super::LocalEditKind::Transform
+            })
+            && let Some(columns) = self.doc.eval_cache.pending_world_translation(
+                &self.doc.file, &self.doc.path, edits.base, &edits.owners, object.old(),
+            )
+        {
+            return Ok(columns);
+        }
         let doc = self.doc.evaluation()?;
         if let Some(ob) = doc.graph.entity(doc.evaluated().object_key(object.old())) {
             if let Some(matrix) = self.world_matrix_with_held_animation(object) {

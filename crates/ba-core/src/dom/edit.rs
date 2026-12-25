@@ -70,6 +70,8 @@ pub(super) struct EditFinish {
     pub ops: Vec<CacheOp>,
     pub next_addr: u64,
     pub object_transforms_only: bool,
+    pub object_names_only: bool,
+    pub first_modifier_only: bool,
     pub mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
 }
 
@@ -804,10 +806,30 @@ impl<'a> Edit<'a> {
             delta.shared_data.push((key.owner, key.old, payload));
             changed_keys.push(key);
         }
-        let object_transforms_only = added.is_empty()
-            && deleted.is_empty()
+        let single_field = |value: Value<'_>, bytes: &[u8], field: &str| {
+            let Some(field) = value.field(field) else { return false; };
+            let start = field.offset() - value.offset();
+            let end = start + field.bytes().len();
+            let old = value.bytes();
+            old[..start] == bytes[..start] && old[end..] == bytes[end..]
+        };
+        let only_ids = deleted.is_empty()
             && delta.changed_data.is_empty()
-            && delta.shared_data.is_empty()
+            && delta.shared_data.is_empty();
+        let first_modifier_only = only_ids
+            && matches!((added.as_slice(), delta.changed_ids.as_slice()),
+                ([modifier], [(owner, bytes)]) if modifier.is_data() && modifier.owner == *owner
+                    && self.file.get(*owner).is_some_and(|value| value.ty() == "Object"
+                        && value.ptr("modifiers.first") == 0
+                        && single_field(value, bytes, "modifiers")));
+        let only_ids = only_ids && added.is_empty();
+        let object_names_only = only_ids && !delta.changed_ids.is_empty()
+            && delta.changed_ids.iter().all(|(old, bytes)| {
+                self.file.get(*old).is_some_and(|value| {
+                    value.ty() == "Object" && single_field(value, bytes, "id.name")
+                })
+            });
+        let object_transforms_only = only_ids && !object_names_only
             && delta.changed_ids.iter().all(|(old, bytes)| {
                 let Some(value) = self.file.get(*old).filter(|value| value.ty() == "Object") else {
                     return false;
@@ -840,6 +862,8 @@ impl<'a> Edit<'a> {
             ops: self.ops,
             next_addr: self.next,
             object_transforms_only,
+            object_names_only,
+            first_modifier_only,
             mesh_row: self.mesh_row,
         })
     }

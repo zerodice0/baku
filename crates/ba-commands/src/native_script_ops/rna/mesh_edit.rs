@@ -24,7 +24,6 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("attrrem", mesh_attribute_remove),
     ("meshnewfromobject", mesh_new_from_object),
     ("objectmeshsnapshot", object_mesh_snapshot),
-    ("obbb", ob_bound_box_fn),
     ("obdim", ob_dimensions_fn),
     ("obray", ob_ray_cast_fn),
     ("obclosest", ob_closest_fn),
@@ -35,7 +34,11 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("vgrem", vg_remove_fn),
     ("vgw", vg_weight_fn),
 ];
-pub(super) const DIRECT: &[(&str, Direct)] = &[("foreach", mesh_foreach), ("pydata", mesh_from_pydata)];
+pub(super) const DIRECT: &[(&str, Direct)] = &[
+    ("foreach", mesh_foreach),
+    ("pydata", mesh_from_pydata),
+    ("obbb", ob_bound_box_fn),
+];
 
 #[derive(Default)]
 pub(in crate::native_script_ops) struct ScriptBMesh {
@@ -1049,12 +1052,14 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     })
 }
 
-fn ob_bound_box_fn(args: Vec<HostValue>) -> Host {
-    step("Object", |run| {
-        let ob = run.refs.record(number(&args, 0)?)?;
-        let eval = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let bb = run.engine.object_bound_box(ob, eval)?;
-        Ok(HostValue::from_json(&json!(bb)))
+fn ob_bound_box_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let ob = run.refs.record(vm_number(&args, 0)?)?;
+        let evaluated = args.get(1).as_bool() == Some(true);
+        let rows = run.engine.object_bound_box(ob, evaluated)?.map(|row| {
+            cx.array(&row.map(vm_float))
+        });
+        Ok(cx.array(&rows))
     })
 }
 

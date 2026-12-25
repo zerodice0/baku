@@ -542,11 +542,17 @@ function __color_list(mesh, what, pick, make) {
   return list;
 }function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
 function __object_members(p) {
-  __member(p, "name", function () { return __host.get(this.__h, "name"); }, function (name) { __RS.call(this, "name", name, false); });
+  __hidden(p, "__rna_label", "Object");
+  __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { __RS.call(this, "name", name, false); });
+  __member(p, "matrix_world", function () {
+    const h = this.__h, nonfinite = __host.obmat(h, true);
+    if (nonfinite !== undefined) return nonfinite;
+    return __Matrix.__owned(() => new Float32Array(__host.obmat(h).buffer), (a) => __host.set(h, "matrix_world", Array.from(a)), 4);
+  }, function (value) { __RS.call(this, "matrix_world", value, false); });
   __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
   __method(p, "select_get", function () { return __host.selget(this.__h); });
   __member(p, "dimensions", function () { const ob = this, ev = !!this.__eval; return __custom_vec(3, "v", () => __host.obdim(ob.__h, ev), (target) => { const cur = __host.obdim(ob.__h, ev), sc = ob.scale.toArray(); ob.scale = [cur[0] > 1e-8 ? sc[0] * (target[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (target[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (target[2] / cur[2]) : sc[2]]; }); }, function (v) { const t = __unwrap(v), cur = __host.obdim(this.__h, !!this.__eval), sc = this.scale.toArray(); this.scale = [cur[0] > 1e-8 ? sc[0] * (t[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (t[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (t[2] / cur[2]) : sc[2]]; });
-  __member(p, "bound_box", function () { return __host.obbb(this.__h, !!this.__eval); });
+  __member(p, "bound_box", function () { return __host.obbb(this.__h, false); });
   __member(p, "light_linking", function () {
     const h = this.__h, settings = {};
     for (const field of ["receiver_collection", "blocker_collection"]) {
@@ -928,7 +934,6 @@ function __wrap(h) {
   let o;
   if (info === "Object") {
     o = __host.hi(__proto("Object"), __RG, __RS, __RD);
-    __hidden(o, "__rna_label", "Object");
   }
   else if (info.k === "coll") {
     const p = Object.create(__CB); __hidden(p, "__type", info.t);

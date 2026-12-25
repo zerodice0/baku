@@ -577,6 +577,7 @@ impl Scene {
             revision: 0,
             root: hash,
             slabs: r,
+            payload_bytes: 0,
         };
         if let Some(base) = base {
             s.prune_and_validate_incremental(base)?;
@@ -592,6 +593,7 @@ pub struct Snapshot {
     revision: u64,
     root: H,
     slabs: Resources,
+    payload_bytes: u64,
 }
 
 impl Snapshot {
@@ -627,6 +629,7 @@ impl Snapshot {
             revision,
             root,
             slabs,
+            payload_bytes: len,
         };
         Validated::new(descriptor, result.slabs().map(Slab::bytes))?;
         Ok(result)
@@ -722,6 +725,105 @@ impl Snapshot {
         }
         let slab = self.slab(hash).ok_or(Error::Reference)?;
         decode_directory(slab.bytes())
+    }
+
+    /// Replace existing shader graphs without re-checking unrelated meshes and entities.
+    pub fn patch_materials(&self, materials: Vec<(Id, MaterialGraph)>) -> Result<Snapshot, Error> {
+        if let Some(snapshot) = self.patch_material_graphs(&materials)? {
+            return Ok(snapshot);
+        }
+        self.patch_incremental(SnapshotPatch { materials_put: materials, ..Default::default() })
+    }
+
+    fn patch_material_graphs(&self, edits: &[(Id, MaterialGraph)]) -> Result<Option<Self>, Error> {
+        use std::collections::HashSet;
+
+        let mut root = self.root_record();
+        let old_directory = root.materials;
+        let mut directory = decode_directory(self.slabs.get(old_directory))?;
+        let mut seen = HashSet::with_capacity(edits.len());
+        if edits.iter().any(|(id, _)| !directory.contains_key(id) || !seen.insert(*id)) {
+            return Ok(None);
+        }
+        let mut slabs = self.slabs.clone();
+        let strings = |r: &Resources, graph: H| -> Result<H, Error> {
+            H::decode(r.get(graph).get(32..64).ok_or(Error::Reference)?)
+        };
+        let mut old_graphs = HashSet::new();
+        let mut new_slabs = HashSet::new();
+        for (id, graph) in edits {
+            let old = directory[id];
+            let new = slabs.material(graph)?;
+            if old == new {
+                continue;
+            }
+            let a = strings(&slabs, old)?;
+            let b = strings(&slabs, new)?;
+            let old_refs = shader::validate(slabs.get(old), slabs.get(a))?;
+            let new_refs = shader::validate(slabs.get(new), slabs.get(b))?;
+            // Identical external references inherit the old image/ramp validation.
+            // Changed references require checking their roles in the full graph.
+            if new_refs != old_refs {
+                return Ok(None);
+            }
+            old_graphs.insert(old);
+            new_slabs.extend([new, b]);
+            directory.insert(*id, new);
+        }
+        if old_graphs.is_empty() {
+            return self.with_revision(0).map(Some);
+        }
+        let mut used_graphs: HashSet<_> = directory.values().copied().collect();
+        let world = World::decode(slabs.get(root.world))?;
+        if world.shader != NULL {
+            used_graphs.insert(world.shader);
+        }
+        for h in decode_directory(slabs.get(root.lights))?.into_values() {
+            let light = Light::decode(slabs.get(h))?;
+            if light.shader != NULL {
+                used_graphs.insert(light.shader);
+            }
+        }
+        let used_strings: HashSet<_> = used_graphs.iter()
+            .map(|&h| strings(&slabs, h)).collect::<Result<_, _>>()?;
+        let mut retired = HashSet::from([self.root, old_directory]);
+        for old in old_graphs {
+            if used_graphs.contains(&old) {
+                continue;
+            }
+            retired.insert(old);
+            let table = strings(&slabs, old)?;
+            if !used_strings.contains(&table) {
+                // All non-shader string references use one-string tables.
+                // A shared name needs the ordinary cross-reference walk.
+                if u32::read(&mut slabs.get(table))? == 1 {
+                    return Ok(None);
+                }
+                retired.insert(table);
+            }
+        }
+        root.materials = slabs.directory(&directory)?;
+        let root_hash = slabs.record(1, &root)?;
+        new_slabs.extend([root_hash, root.materials]);
+        let mut payload_bytes = self.payload_bytes;
+        for h in retired {
+            if !new_slabs.contains(&h)
+                && let Some(slab) = slabs.slabs.remove(&h)
+            {
+                payload_bytes -= slab.entry.byte_len;
+            }
+        }
+        for h in new_slabs {
+            if !self.slabs.slabs.contains_key(&h) {
+                payload_bytes = payload_bytes.checked_add(slabs.slabs[&h].entry.byte_len)
+                    .ok_or(Error::Size)?;
+            }
+        }
+        require(
+            payload_bytes <= wire::MAX_BYTES && slabs.slabs.len() <= wire::MAX_ENTRIES,
+            "snapshot size",
+        )?;
+        Ok(Some(Self { revision: 0, root: root_hash, slabs, payload_bytes }))
     }
 
     /// Apply a targeted incremental delta to this already-validated snapshot,
@@ -1085,6 +1187,7 @@ impl Snapshot {
             revision: 0,
             root: hash,
             slabs: r,
+            payload_bytes: 0,
         };
         next.prune_and_validate_incremental(self)?;
         Ok(next)
@@ -1162,13 +1265,16 @@ impl Snapshot {
     }
 
     fn prune(&mut self, live: &std::collections::HashSet<H>) {
-        let dead: Vec<_> = self
-            .slabs
-            .slabs
-            .keys()
-            .filter(|h| !live.contains(*h))
-            .copied()
-            .collect();
+        let mut bytes = 0;
+        let dead: Vec<_> = self.slabs.slabs.iter().filter_map(|(&hash, slab)| {
+            if live.contains(&hash) {
+                bytes += slab.entry.byte_len;
+                None
+            } else {
+                Some(hash)
+            }
+        }).collect();
+        self.payload_bytes = bytes;
         for h in dead {
             self.slabs.slabs.remove(&h);
         }
@@ -1274,6 +1380,7 @@ impl Snapshot {
             revision,
             root: hash,
             slabs: r,
+            payload_bytes: self.payload_bytes,
         };
         if structural {
             next.prune_and_validate()?;
@@ -1342,6 +1449,28 @@ mod incremental_tests {
         assert_eq!(a.indices, b.indices);
         assert_eq!(source.positions[0][2].to_bits(), 0x8000_0000);
         assert_eq!(&resources.get(a.positions)[8..12], &[0; 4]);
+    }
+
+    #[test]
+    fn material_patch_keeps_shared_shader_slabs_and_prunes_unshared_ones() {
+        let old = MaterialGraph::principled([0.2, 0.3, 0.4]);
+        let new = MaterialGraph::principled([0.9, 0.8, 0.7]);
+        let mut scene = Scene::default();
+        let a = [1; 16];
+        let b = [2; 16];
+        scene.materials.insert(a, old.clone());
+        scene.materials.insert(b, old);
+        let base = scene.clone().build().unwrap();
+        let old_hash = base.directory_hashes(base.root_record().materials).unwrap()[&a];
+        let one = base.patch_materials(vec![(a, new.clone())]).unwrap();
+        scene.materials.insert(a, new.clone());
+        let expected = scene.clone().build().unwrap();
+        assert_eq!(one.descriptor(), expected.descriptor());
+        assert!(one.bytes(old_hash).is_some());
+        let two = one.patch_materials(vec![(b, new.clone())]).unwrap();
+        scene.materials.insert(b, new);
+        assert_eq!(two.descriptor(), scene.build().unwrap().descriptor());
+        assert!(two.bytes(old_hash).is_none());
     }
 
     #[test]
