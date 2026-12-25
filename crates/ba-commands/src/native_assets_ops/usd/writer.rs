@@ -3,7 +3,7 @@ use crate::native_assets_ops::model::{
     LightKind, Material, Mesh, Model, Projection, Target, matrix,
 };
 use glam::Mat4;
-use openusd::{sdf, usdc, usdz};
+use openusd::{sdf::{self, AbstractData}, usda, usdc, usdz, vt::Value};
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Display, Write},
@@ -11,6 +11,52 @@ use std::{
 };
 
 type Textures = Vec<(String, Vec<u8>)>;
+type ArrayFields = Vec<(String, Value)>;
+
+struct MeshArrays<'a> {
+    path: &'a str,
+    fields: &'a mut ArrayFields,
+}
+
+impl MeshArrays<'_> {
+    fn record(
+        &mut self, out: &mut String, decl: &str, mode: Option<&str>, value: Value,
+    ) {
+        let (_, name) = decl.split_once(' ').unwrap();
+        // The text describes the same property and metadata as USDA. Insert
+        // its typed final value in place before the crate writer sees it.
+        let _ = write!(out, "{decl} = []");
+        if let Some(mode) = mode {
+            let _ = write!(out, " (interpolation = \"{mode}\")");
+        }
+        out.push('\n');
+        self.fields.push((format!("{}.{}", self.path, name), value));
+    }
+
+    fn tuples3(&mut self, out: &mut String, decl: &str, rows: &[[f32; 3]], mode: Option<&str>) {
+        if rows.iter().flatten().all(|v| v.is_finite()) {
+            self.record(out, decl, mode, Value::Vec3fVec(rows.iter().copied().map(Into::into).collect()));
+        } else {
+            attr_tuples(out, decl, rows, mode);
+        }
+    }
+
+    fn tuples2(&mut self, out: &mut String, decl: &str, rows: &[[f32; 2]], mode: Option<&str>) {
+        if rows.iter().flatten().all(|v| v.is_finite()) {
+            self.record(out, decl, mode, Value::Vec2fVec(rows.iter().copied().map(Into::into).collect()));
+        } else {
+            attr_tuples(out, decl, rows, mode);
+        }
+    }
+
+    fn ints<I: Iterator<Item = usize>>(&mut self, out: &mut String, decl: &str, values: impl Fn() -> I) {
+        if let Ok(rows) = values().map(i32::try_from).collect::<Result<Vec<_>, _>>() {
+            self.record(out, decl, None, Value::IntVec(rows));
+        } else {
+            attr_array(out, decl, values());
+        }
+    }
+}
 
 pub(super) fn ident(name: &str) -> String {
     let mut id = String::with_capacity(name.len());
@@ -116,6 +162,7 @@ fn mesh_body(
     model: &Model,
     material_paths: &[String],
     index: usize,
+    mut arrays: Option<MeshArrays<'_>>,
 ) {
     let polygon = matches!(kind, Geometry::Polygon { .. });
     let animated = model.usd.mesh_samples.get(&index);
@@ -132,6 +179,8 @@ fn mesh_body(
             out.push_str(",\n");
         }
         out.push_str("}\n");
+    } else if let Some(arrays) = arrays.as_mut() {
+        arrays.tuples3(out, "point3f[] points", &mesh.positions, None);
     } else {
         attr_tuples(out, "point3f[] points", &mesh.positions, None);
     }
@@ -165,25 +214,28 @@ fn mesh_body(
                     out.push_str(",\n");
                 }
                 out.push_str("}\n");
+            } else if let Some(arrays) = arrays.as_mut() {
+                arrays.ints(out, "int[] faceVertexCounts", || mesh.faces().map(|f| f.len()));
+                arrays.ints(out, "int[] faceVertexIndices", || mesh.corners.iter().map(|&v| v as usize));
             } else {
                 attr_array(out, "int[] faceVertexCounts", mesh.faces().map(|f| f.len()));
                 attr_array(out, "int[] faceVertexIndices", &mesh.corners);
             }
             if !mesh.normals.is_empty() {
-                attr_tuples(
-                    out,
-                    "normal3f[] normals",
-                    &mesh.normals,
-                    Some("faceVarying"),
-                );
+                let decl = "normal3f[] normals";
+                if let Some(arrays) = arrays.as_mut() {
+                    arrays.tuples3(out, decl, &mesh.normals, Some("faceVarying"));
+                } else {
+                    attr_tuples(out, decl, &mesh.normals, Some("faceVarying"));
+                }
             }
             if !mesh.uvs.is_empty() {
-                attr_tuples(
-                    out,
-                    "texCoord2f[] primvars:st",
-                    &mesh.uvs,
-                    Some("faceVarying"),
-                );
+                let decl = "texCoord2f[] primvars:st";
+                if let Some(arrays) = arrays.as_mut() {
+                    arrays.tuples2(out, decl, &mesh.uvs, Some("faceVarying"));
+                } else {
+                    attr_tuples(out, decl, &mesh.uvs, Some("faceVarying"));
+                }
             }
             let mut names = HashSet::from([
                 "st".to_owned(),
@@ -192,12 +244,12 @@ fn mesh_body(
             ]);
             for (name, uv) in &mesh.extra_uvs {
                 let name = unique(name, &mut names);
-                attr_tuples(
-                    out,
-                    &format!("texCoord2f[] primvars:{name}"),
-                    uv,
-                    Some("faceVarying"),
-                );
+                let decl = format!("texCoord2f[] primvars:{name}");
+                if let Some(arrays) = arrays.as_mut() {
+                    arrays.tuples2(out, &decl, uv, Some("faceVarying"));
+                } else {
+                    attr_tuples(out, &decl, uv, Some("faceVarying"));
+                }
             }
             if let Some((_, values)) = mesh
                 .colors
@@ -598,7 +650,8 @@ fn light_body(out: &mut String, model: &Model, index: usize) {
     }
 }
 
-fn stage(model: &Model, images: &[String]) -> Result<Vec<u8>, String> {
+fn stage(model: &Model, images: &[String], binary: bool) -> Result<(Vec<u8>, ArrayFields), String> {
+    let mut arrays = Vec::new();
     let mut out =
         String::from("#usda 1.0\n(\ndefaultPrim = \"World\"\nmetersPerUnit = 1\nupAxis = \"Z\"\n");
     if let Some(rate) = model.usd.fps {
@@ -640,6 +693,7 @@ fn stage(model: &Model, images: &[String]) -> Result<Vec<u8>, String> {
         children[parent].push(i);
     }
     let mut stack = Vec::new();
+    let mut paths = if binary { vec![String::new(); nodes.len()] } else { Vec::new() };
     let mut names = HashMap::<usize, HashSet<String>>::new();
     names.entry(root).or_default().insert("Materials".into());
     if root_schema == "SkelRoot" {
@@ -655,13 +709,15 @@ fn stage(model: &Model, images: &[String]) -> Result<Vec<u8>, String> {
         }
         let node = &nodes[i];
         let used = names.entry(node.parent.unwrap_or(root)).or_default();
-        prim(
-            &mut out,
-            model,
-            node,
-            &unique(&node.name, used),
-            &material_paths,
-        )?;
+        let name = unique(&node.name, used);
+        let mesh_arrays = if binary {
+            let parent = node.parent.map_or("/World", |parent| paths[parent].as_str());
+            paths[i] = format!("{parent}/{name}");
+            Some(MeshArrays { path: &paths[i], fields: &mut arrays })
+        } else {
+            None
+        };
+        prim(&mut out, model, node, &name, &material_paths, mesh_arrays)?;
         stack.push((i, true));
         for &child in children[i].iter().rev() {
             stack.push((child, false));
@@ -681,13 +737,10 @@ fn stage(model: &Model, images: &[String]) -> Result<Vec<u8>, String> {
                 purpose: "default".into(),
                 geometry,
             };
-            prim(
-                &mut out,
-                model,
-                &node,
-                &unique(name, names),
-                &material_paths,
-            )?;
+            let name = unique(name, names);
+            let path = binary.then(|| format!("/World/{name}"));
+            let mesh_arrays = path.as_deref().map(|path| MeshArrays { path, fields: &mut arrays });
+            prim(&mut out, model, &node, &name, &material_paths, mesh_arrays)?;
             out.push_str("}\n");
             Ok(())
         };
@@ -717,7 +770,7 @@ fn stage(model: &Model, images: &[String]) -> Result<Vec<u8>, String> {
         }
     }
     out.push_str("}\n");
-    Ok(out.into_bytes())
+    Ok((out.into_bytes(), arrays))
 }
 
 fn prim(
@@ -726,6 +779,7 @@ fn prim(
     node: &Node,
     name: &str,
     material_paths: &[String],
+    arrays: Option<MeshArrays<'_>>,
 ) -> Result<(), String> {
     let (schema, api) = match node.target {
         None => ("Xform", None),
@@ -816,6 +870,7 @@ fn prim(
                 model,
                 material_paths,
                 i,
+                arrays,
             );
             if skeletal {
                 super::skel_write::mesh(out, model, i)?;
@@ -826,6 +881,26 @@ fn prim(
         None => {}
     }
     Ok(())
+}
+
+#[test]
+fn typed_mesh_fields_write_the_same_binary_as_usda_fields() {
+    let mut mesh = Mesh::named("Triangle");
+    mesh.positions = vec![[0., -0., f32::from_bits(1)], [2., 0., 0.], [0., 2.3, 0.]];
+    mesh.face_offsets = vec![0, 3];
+    mesh.corners = vec![0, 1, 2];
+    mesh.normals = vec![[0., 0., 1.]; 3];
+    mesh.uvs = vec![[0., 0.], [1., 0.], [0., 1.]];
+    mesh.extra_uvs = vec![("UV 2".into(), mesh.uvs.clone())];
+    let model = Model { meshes: vec![mesh], ..Default::default() };
+
+    let (text, _) = stage(&model, &[], false).unwrap();
+    let baseline = sdf::Layer::from_bytes("baku.usda", text).unwrap();
+    let mut expected = Cursor::new(Vec::new());
+    usdc::CrateWriter::write(baseline.data(), &mut expected).unwrap();
+    let mut actual = Cursor::new(Vec::new());
+    write(&model, "usdc", "triangle", &mut actual).unwrap();
+    assert!(actual.into_inner() == expected.into_inner());
 }
 
 pub(in super::super) fn write(
@@ -852,16 +927,21 @@ pub(in super::super) fn write(
             format!("{name}_texture_{i}.{ext}")
         })
         .collect();
-    let text = stage(model, &image_names).map_err(io::Error::other)?;
+    let (text, arrays) = stage(model, &image_names, extension != "usda").map_err(io::Error::other)?;
     if extension == "usda" {
         out.write_all(&text)?;
     } else {
-        let layer = sdf::Layer::from_bytes("baku.usda", text).map_err(|e| io::Error::other(e.to_string()))?;
+        let text = std::str::from_utf8(&text).expect("USDA was generated as UTF-8");
+        let mut data = usda::parse(text).map_err(|e| io::Error::other(e.to_string()))?;
+        for (path, value) in arrays {
+            let path = path.parse::<sdf::Path>().map_err(io::Error::other)?;
+            data.set_field(&path, "default", value);
+        }
         if extension == "usdz" {
             // The archive API needs the individual crate member as bytes,
             // but its output can go directly to the staging file.
             let mut binary = Cursor::new(Vec::new());
-            usdc::CrateWriter::write(layer.data(), &mut binary).map_err(|e| io::Error::other(e.to_string()))?;
+            usdc::CrateWriter::write(&data, &mut binary).map_err(|e| io::Error::other(e.to_string()))?;
             let mut archive = usdz::ArchiveWriter::new(out);
             archive.add_layer(&format!("{name}.usdc"), binary.get_ref()).map_err(|e| io::Error::other(e.to_string()))?;
             for (name, texture) in image_names.iter().zip(&model.textures) {
@@ -870,7 +950,7 @@ pub(in super::super) fn write(
             archive.finish().map_err(|e| io::Error::other(e.to_string()))?;
             return Ok(Vec::new());
         }
-        usdc::CrateWriter::write(layer.data(), out).map_err(|e| io::Error::other(e.to_string()))?;
+        usdc::CrateWriter::write(&data, out).map_err(|e| io::Error::other(e.to_string()))?;
     }
     Ok(image_names.into_iter().zip(&model.textures)
         .map(|(name, texture)| (name, texture.bytes.clone())).collect())

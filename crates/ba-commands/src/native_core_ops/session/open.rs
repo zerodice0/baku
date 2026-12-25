@@ -215,6 +215,7 @@ fn open_checks_mesh_columns_before_replacing_the_scene() {
     std::fs::write(&path, &raw).unwrap();
     let eager = NativeEngine::open(&path).unwrap();
     h.ok("session.open", json!({"path": path}));
+    assert!(h.engine.has_deferred_eval(), "checked mesh should not need eager evaluation");
     assert_eq!(
         h.engine.evaluated_mesh_named("Triangle").unwrap().positions,
         eager.evaluated_mesh_named("Triangle").unwrap().positions,
