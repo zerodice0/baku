@@ -411,13 +411,14 @@ fn shade(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, auto: bool) 
     let enable = auto && flag(a, "use_auto_smooth", true)?;
     let mut asset = None;
     let mut seen = HashSet::new();
+    let mut rewrite = (!auto).then(|| e.begin_mesh_rewrite());
     for ob in editable_selection(e, t)? {
         let Some(mesh) = e.ptr(ob, "data")? else { continue; };
         if e.kind(mesh)? != Kind::Mesh {
             return Err(ShimError::unsupported("shading by angle on non-mesh geometry"));
         }
         if seen.insert(mesh) {
-            let raw = e.mesh_read(mesh)?;
+            let raw = e.mesh_read_columns(mesh)?;
             if auto {
                 e.foreach_set_ints(mesh, "polygons", "use_smooth", &vec![i32::from(enable); raw.face_count()])?;
             } else {
@@ -438,6 +439,9 @@ fn shade(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, auto: bool) 
                 }).collect();
                 e.foreach_set_ints(mesh, "polygons", "use_smooth", &vec![1; raw.face_count()])?;
                 e.foreach_set_ints(mesh, "edges", "use_edge_sharp", &sharp)?;
+                if let Some(rewrite) = &mut rewrite {
+                    e.note_rewritten_flags(rewrite, mesh);
+                }
             }
         }
         if auto {
@@ -464,6 +468,9 @@ fn shade(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, auto: bool) 
                 e.set_json(modifier, "use_pin_to_last", Value::Bool(true))?;
             }
         }
+    }
+    if let Some(rewrite) = rewrite {
+        e.finish_mesh_rewrite(rewrite);
     }
     Ok("FINISHED")
 }
