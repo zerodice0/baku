@@ -1837,6 +1837,9 @@ impl NativeEngine {
 }
 
 #[cfg(test)]
+mod deferral_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dom::ResetSpec;
@@ -1923,6 +1926,67 @@ mod tests {
             full.eval_cache = Default::default();
             assert_eq!(engine.snapshot().root(), full.lower_document(true)?.graph.root());
         }
+
+        let cube_before = engine.evaluated_mesh_named("Cube")?;
+        let twin_before = engine.evaluated_mesh_named("Twin")?;
+        let checkpoint = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| {
+            let mut co = engine.foreach_get_floats(mesh, "vertices", "co", 3)?;
+            for z in co.iter_mut().skip(2).step_by(3) {
+                *z += 10.0;
+            }
+            engine.foreach_set_floats(mesh, "vertices", "co", &co)
+        })?;
+        engine.validate_command_edits(&checkpoint)?;
+        for (name, before) in [("Cube", cube_before), ("Twin", twin_before)] {
+            let after = engine.evaluated_mesh_named(name)?;
+            assert_eq!(after.positions.len(), before.positions.len());
+            for (a, b) in after.positions.iter().zip(before.positions) {
+                assert!((a[2] - b[2] - 10.0).abs() < 1e-5, "{name}: {a:?}, {b:?}");
+            }
+        }
+        let mut full = engine.doc.clone();
+        full.eval_cache = Default::default();
+        assert_eq!(engine.snapshot().root(), full.lower_document(true)?.graph.root());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_modifier_application_does_not_reuse_the_applied_mesh() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec { factory: true, ..Default::default() }.encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let light = engine.find(Kind::Object, "Light")?;
+        let subdivision = engine.defer_evaluation(|engine| {
+            let sub = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+            engine.set_json(sub, "levels", 1.into())?;
+            engine.set_json(sub, "render_levels", 3.into())?;
+            engine.create_modifier(cube, "SOLIDIFY", "Shell")?;
+            Ok(sub)
+        })?;
+        let before = engine.evaluated_mesh_named("Cube")?;
+        engine.editor_undo_push()?;
+        let (applied, counts) = count_eval(|| {
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|engine| engine.apply_modifier(cube, subdivision, false, true))?;
+            engine.validate_command_edits(&checkpoint)?;
+            engine.evaluated_mesh_named("Cube")
+        })?;
+        assert_eq!(counts.full_lowers, 0);
+        assert_ne!(applied.triangles.len(), before.triangles.len());
+        engine.editor_undo_push()?;
+        assert!(engine.editor_undo_step(false)?);
+        let checkpoint = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| engine.set_vec(light, "location", &[3., 4., 5.]))?;
+        engine.validate_command_edits(&checkpoint)?;
+        let after = engine.evaluated_mesh_named("Cube")?;
+        assert_eq!(after.triangles, before.triangles);
+        assert_eq!(after.positions, before.positions);
+        let mut full = engine.doc.clone();
+        full.eval_cache = Default::default();
+        assert_eq!(engine.snapshot().root(), full.lower_document(true)?.graph.root());
         Ok(())
     }
 

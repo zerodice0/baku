@@ -4,8 +4,8 @@ use super::*;
 use ba_core::dom::{
     MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, mesh::MeshGeometry,
 };
-use psychoscript::{HostFunction, TypedArray, TypedKind};
-use super::super::bulk::{f32_array, i32_array};
+use psychoscript::{TypedArray, TypedKind};
+use super::super::{bulk::{f32_array, i32_array}, host};
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("uvnames", uv_names),
@@ -1092,7 +1092,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let object_old = object.old();
         let captured = std::sync::Mutex::new(Some((backing, document, original_rest)));
         let matches_authored = std::sync::OnceLock::new();
-        let column = HostFunction::new(move |args, _| -> Host {
+        let column = host::sync(move |args, _| -> Host {
             let mut captured = captured.lock().unwrap();
             // The VM retains registered host functions until the run ends.
             // A no-argument call releases the buffers without keeping a second callback.

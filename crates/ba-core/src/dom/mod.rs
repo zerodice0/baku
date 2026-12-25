@@ -3229,7 +3229,16 @@ impl NativeEngine {
         path: impl AsRef<Path>,
         document_path: Option<&Path>,
     ) -> Result<i32> {
-        let (mut blend, mut original) = read_blend(path.as_ref())?;
+        let (blend, original) = read_blend(path.as_ref())?;
+        self.open_copy_blend(blend, original, document_path)
+    }
+
+    fn open_copy_blend(
+        &mut self,
+        mut blend: Blend<'static>,
+        mut original: Option<Arc<Vec<u8>>>,
+        document_path: Option<&Path>,
+    ) -> Result<i32> {
         // Prefer the authoring session's live document path (for resolving //
         // relative caches/textures when a .blend was moved between directories
         // or machines), falling back to self.doc.path or GLOB.filename.

@@ -1,6 +1,7 @@
 use super::author::deform_only;
 use super::{Handle, Key, NativeEngine, Result, ShimError};
 use crate::bmesh::{Edge, attrs::{AttrElem, ShapeKeyLayer}};
+use crate::blend_bridge::modifiers::DirectModifier;
 use crate::dom::mesh::{MeshGeometry, ModifierLayer, mesh_shape_layers};
 use ba_blend::mesh::{ColorAttribute, CustomNormals, Mesh, MeshDomain};
 use glam::{Vec2, Vec3};
@@ -142,7 +143,8 @@ struct FlatBake {
     geometry: MeshGeometry,
     corner_edges: Vec<i32>,
     layers: Vec<ModifierLayer>,
-    weights: Vec<Vec<(u32, f32)>>,
+    // `None` when the stored vertex groups stay as they are.
+    weights: Option<Vec<Vec<(u32, f32)>>>,
     has_groups: bool,
     shapes: Vec<ShapeKeyLayer>,
 }
@@ -302,10 +304,12 @@ fn bake_flat(
     let corners = evaluated.corner_verts.len();
     let faces = evaluated.face_count();
     let edges = evaluated.edges.len();
-    let identical = source.positions.len() == points
+    let same_faces = source.positions.len() == points
         && source.corner_verts == evaluated.corner_verts
-        && source.edges == evaluated.edges
         && (corners == 0 || source.face_offsets == evaluated.face_offsets);
+    let identical = same_faces && source.edges == evaluated.edges;
+    // A deformation may only renumber edges; its other elements stay put.
+    let kept = !remaps && same_faces;
     if corners > 0 && evaluated.uvs.len() != corners
         && engine.mesh_attributes(object)?.iter().any(|a| a.domain == "CORNER" && a.data_type == "FLOAT2")
     {
@@ -332,7 +336,11 @@ fn bake_flat(
                     layer.values.clear();
                     continue;
                 }
-                let origins = provenance.ok_or_else(|| missing(&layer.name, layer.domain))?;
+                let origins = match provenance {
+                    Some(origins) => Some(origins),
+                    None if kept && edges == source.edges.len() => None,
+                    None => return Err(missing(&layer.name, layer.domain)),
+                };
                 let ids = edge_ids.get_or_insert_with(|| {
                     source.edges.iter().enumerate().map(|(i, &[a, b])| {
                         (edge(a as usize, b as usize), i)
@@ -340,9 +348,12 @@ fn bake_flat(
                 });
                 let previous = &layer.values;
                 layer.values = evaluated.edges.iter().map(|&[a, b]| {
-                    let [ai, bi] = [a, b].map(|i| {
-                        let v = origins[i as usize];
-                        int_value([v[0], v[1]]) as usize
+                    let [ai, bi] = [a, b].map(|i| match origins {
+                        Some(origins) => {
+                            let v = origins[i as usize];
+                            int_value([v[0], v[1]]) as usize
+                        }
+                        None => i as usize,
                     });
                     ids.get(&edge(ai, bi)).and_then(|&i| previous.get(i)).copied()
                         .ok_or_else(|| missing(&layer.name, layer.domain))
@@ -359,7 +370,7 @@ fn bake_flat(
             layer.values = values;
         } else if count == 0 {
             layer.values.clear();
-        } else if !identical {
+        } else if !identical && !kept {
             return Err(missing(&layer.name, layer.domain));
         }
     }
@@ -400,6 +411,9 @@ fn bake_flat(
     }
     evaluated.material_indices.resize(faces, 0);
     evaluated.sharp_face.resize(faces, false);
+    // Unchanged weights keep their stored blocks.
+    let weights = (points != source.positions.len() || evaluated.weights != source.weights)
+        .then_some(evaluated.weights);
     Ok(FlatBake {
         geometry: MeshGeometry {
             positions: evaluated.positions,
@@ -413,7 +427,7 @@ fn bake_flat(
         },
         corner_edges: evaluated.corner_edges,
         layers,
-        weights: evaluated.weights,
+        weights,
         has_groups: !source.vertex_groups.is_empty(),
         shapes,
     })
@@ -454,6 +468,18 @@ impl NativeEngine {
             self.modifier_kind(modifier)?,
             (index > 0).then_some(NOT_FIRST),
         ))
+    }
+
+    /// Skinned positions from the stored points and weights alone. `None`
+    /// leaves the armature to the general path, which also reports its errors.
+    fn direct_armature(&self, object: Handle, modifier: Handle, mesh: Handle) -> Option<DirectModifier> {
+        let positions = self.stored_positions(mesh)?;
+        let (vertex_groups, weights) = ba_blend::mesh::vertex_weights(
+            self.document(), self.value(mesh).ok()?, positions.len(),
+        ).ok()?;
+        let source = Mesh { positions, vertex_groups, weights, ..Default::default() };
+        crate::blend_bridge::apply_armature_positions(self.document(), object.old(), modifier.old(), &source)
+            .ok().map(DirectModifier::Positions)
     }
 
     fn try_apply_prepared_cage(
@@ -526,7 +552,11 @@ impl NativeEngine {
         }
         let base = (users <= 1).then(|| self.modifier_apply_base()).flatten();
         if users <= 1 && key == 0 {
-            let direct = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?);
+            let direct = if kind == "ARMATURE" {
+                self.direct_armature(object, modifier, mesh)
+            } else {
+                crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?)
+            };
             if self.transaction(|engine| {
                 let topology_basis = engine.topology_rewrite_basis();
                 let written = if let Some(direct) = &direct {
@@ -549,7 +579,8 @@ impl NativeEngine {
 
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
-            let topology_basis = (users <= 1 && key == 0 && !baked.has_groups)
+            // Rewritten vertex groups are not covered by the column proof.
+            let topology_basis = (users <= 1 && key == 0 && (!baked.has_groups || baked.weights.is_none()))
                 .then(|| engine.topology_rewrite_basis()).flatten();
             let target = if users > 1 {
                 let copy = engine.copy_id(mesh)?;
@@ -787,6 +818,94 @@ mod tests {
             let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
             let plan = crate::blend_bridge::modifiers::direct_modifier(actual.value(modifier)?).unwrap();
             assert!(actual.try_write_direct_modifier(mesh, &plan)?, "{kind} did not accept from_pydata");
+            actual.remove_object_modifier(object, modifier)?;
+            assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deform_apply_keeps_weights_and_layers() -> Result<()> {
+        use MeshAttributeDomain::{Corner, Edge, Face, Point};
+        use MeshAttributeType as Type;
+        use MeshAttributeValues::{Floats, Ints};
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for kind in ["DISPLACE", "ARMATURE"] {
+            let mut authored = NativeEngine::from_bytes(&reset)?;
+            let object = authored.find(Kind::Object, "Cube")?;
+            let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            for name in ["Paint A", "Paint B"] {
+                let material = authored.create(Kind::Material, name)?;
+                authored.append_material(mesh, material)?;
+            }
+            authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [2., 0., 0.], [0., 1., 0.], [1., 1., 0.], [2., 1., 0.]],
+                face_offsets: vec![0, 4, 8],
+                corner_verts: vec![0, 1, 4, 3, 1, 2, 5, 4],
+                uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.], [1., 0.], [2., 0.], [2., 1.], [1., 1.]],
+                material_indices: vec![0, 1],
+                sharp_face: vec![true, false],
+                ..Default::default()
+            })?;
+            let ramp: Vec<f32> = (0..24).map(|i| i as f32 / 37.).collect();
+            authored.mesh_attribute_set(mesh, "Second", Corner, Type::Float2, Floats(&ramp[..16]))?;
+            authored.mesh_attribute_set(mesh, "Col", Point, Type::FloatColor, Floats(&ramp))?;
+            authored.mesh_attribute_set(mesh, "crease_edge", Edge, Type::Float, Floats(&ramp[..7]))?;
+            authored.mesh_attribute_set(mesh, "sharp_edge", Edge, Type::Bool, Ints(&[1, 0, 0, 1, 0, 1, 0]))?;
+            authored.mesh_attribute_set(mesh, "tag", Face, Type::Int, Ints(&[7, 9]))?;
+            authored.mesh_attribute_set(mesh, "heat", Point, Type::Float, Floats(&ramp[..6]))?;
+            for (name, weights) in [("All", [0.5; 6]), ("Mask", [1., 0.75, 0.5, 0.25, 0., 1.])] {
+                authored.vertex_group_new(object, name)?;
+                authored.vertex_group_assign(object, name, &[0, 1, 2, 3, 4, 5], &weights, 0)?;
+            }
+            let modifier = if kind == "ARMATURE" {
+                let armature = authored.create(Kind::Armature, "Rig")?;
+                let rig = authored.create_object("Rig", Some(armature))?;
+                authored.create_bone_with_roll(armature, "All", [0.; 3], [0., 0., 1.], None, 0.)?;
+                authored.ensure_object_pose(rig)?;
+                let bone = authored.pose_bones(rig)?[0];
+                authored.set_vec(bone, "location", &[0.25, 0.5, 0.75])?;
+                let modifier = authored.add_object_modifier(object, kind, Some("Bake"))?;
+                authored.set_ptr(modifier, "object", Some(rig))?;
+                authored.set_bool(modifier, "use_vertex_groups", true)?;
+                authored.set_json(modifier, "vertex_group", json!("Mask"))?;
+                modifier
+            } else {
+                let modifier = authored.add_object_modifier(object, kind, Some("Bake"))?;
+                authored.set_json(modifier, "direction", json!("Z"))?;
+                modifier
+            };
+            assert_eq!(authored.modifiers(object)?, [modifier]);
+            let input = authored.exact_save();
+            let original = authored.mesh_read(mesh)?;
+
+            let mut expected = NativeEngine::from_bytes(input)?;
+            let mut actual = NativeEngine::from_bytes(input)?;
+            let object = expected.find(Kind::Object, "Cube")?;
+            let modifier = expected.modifiers(object)?[0];
+            let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
+            let baked = bake_flat(&expected, object, modifier, kind, true)?;
+            assert!(baked.weights.is_none(), "{kind}: unchanged vertex groups would be rewritten");
+            expected.write_modifier_geometry(
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+            )?;
+            expected.remove_object_modifier(object, modifier)?;
+            let applied = expected.mesh_read(mesh)?;
+            assert_ne!(applied.positions, original.positions, "{kind} did not move the points");
+            assert_eq!(applied.weights, original.weights, "{kind}");
+            assert_eq!(applied.colors.len(), original.colors.len(), "{kind}");
+            assert_eq!(applied.colors[0].values, original.colors[0].values, "{kind}");
+
+            let object = actual.find(Kind::Object, "Cube")?;
+            let modifier = actual.modifiers(object)?[0];
+            let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
+            let plan = if kind == "ARMATURE" {
+                actual.direct_armature(object, modifier, mesh)
+            } else {
+                crate::blend_bridge::modifiers::direct_modifier(actual.value(modifier)?)
+            };
+            let plan = plan.unwrap_or_else(|| panic!("{kind} has no direct plan"));
+            assert!(actual.try_write_direct_modifier(mesh, &plan)?, "{kind} rejected a layered mesh");
             actual.remove_object_modifier(object, modifier)?;
             assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
         }

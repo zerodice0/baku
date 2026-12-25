@@ -7,7 +7,7 @@
 use super::scope::{Run, with_run};
 use ba_core::dom::{BA_ERR_NOT_FOUND, Handle, Kind, RnaRef, RnaValue, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
-use psychoscript::{Args, HostCtx, HostError, HostFunction, HostValue, Val};
+use psychoscript::{Args, HostCtx, HostError, HostValue, Val};
 use serde_json::{Value, json};
 
 pub(super) mod apidata;
@@ -165,7 +165,7 @@ fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'
     })
 }
 
-fn number(args: &[HostValue], index: usize) -> Rna<f64> {
+pub(super) fn number(args: &[HostValue], index: usize) -> Rna<f64> {
     match args.get(index) {
         Some(HostValue::Number(n)) => Ok(*n),
         _ => Err(ShimError::invalid(format!(
@@ -2758,28 +2758,8 @@ fn repair_utf8(_args: Vec<HostValue>) -> Host {
     }).unwrap_or_else(|| Err(not_serving("text repair")))
 }
 
-/// Keep ascending keys buffered across plain reads and writes of the same
-/// authored channel. Other host calls can observe the Action or change its
-/// binding, so they see a published document.
-fn flush_keyframes_before(name: &str, args: &[HostValue]) -> Result<(), HostValue> {
-    if matches!(name, "kf" | "root" | "info" | "opcheck" | "fnrefuse" | "cwd" | "warn" | "utf8val") {
-        return Ok(());
-    }
-    with_run(|run| {
-        let Some((handle, path, index)) = run.engine.pending_keyframe_target() else {
-            return Ok(());
-        };
-        let same_channel = matches!(name, "get" | "set" | "seti")
-            && number(args, 0).is_ok_and(|id| run.refs.record(id).ok() == Some(handle))
-            && matches!(args.get(1), Some(HostValue::String(key)) if key.to_string_lossy() == path);
-        if same_channel && (name != "get" || run.keyframe_value_is_held(handle, path, index)) {
-            return Ok(());
-        }
-        run.flush_keyframes().map_err(|error| thrown(&error))
-    }).unwrap_or(Ok(()))
-}
-
 pub(super) fn functions() -> HostValue {
+    use super::host;
     let direct: &[(&str, Direct)] = &[
         ("cvforeach", curves_foreach),
         ("hi", host_items),
@@ -2853,16 +2833,11 @@ pub(super) fn functions() -> HostValue {
         .copied()
         .map(|(name, f)| {
             // `new Vector(...)` makes one as `Vector(...)` does.
-            let pure = matches!(name, "hi" | "Vector" | "global" | "gget" | "gset");
-            let function = HostFunction::direct(move |cx, args| {
-                if !pure
-                    && let Some(Err(error)) =
-                        with_run(|run| run.flush_edit_cage().and_then(|()| run.flush_keyframes()))
-                {
-                    return Err(cx.error(&error.message));
-                }
-                f(cx, args)
-            });
+            let function = if matches!(name, "hi" | "Vector" | "global" | "gget" | "gset") {
+                host::pure_direct(f)
+            } else {
+                host::direct(f)
+            };
             let function = if name == "Vector" {
                 function.constructible()
             } else {
@@ -2887,28 +2862,20 @@ pub(super) fn functions() -> HostValue {
     entries.extend(plain.iter().chain(lanes.into_iter().flatten()).copied().map(|(name, f)| {
         (
             name.into(),
-            HostValue::Function(HostFunction::new(move |args, _| {
-                if !matches!(name, "opcheck" | "fnrefuse" | "cwd" | "warn")
-                    && let Some(Err(error)) = with_run(|run| run.flush_edit_cage())
-                {
-                    return Err(thrown(&error));
-                }
-                flush_keyframes_before(name, &args)?;
-                f(args)
-            })),
+            HostValue::Function(host::rna(name, f)),
         )
     }));
     entries.push((
         "op".into(),
-        HostValue::Function(HostFunction::new(|args, _| super::ops::call(args))),
+        HostValue::Function(host::operator()),
     ));
     entries.push((
         "hasop".into(),
-        HostValue::Function(HostFunction::new(|args, _| super::ops::has(args))),
+        HostValue::Function(host::pure(|args, _| super::ops::has(args))),
     ));
     entries.push((
         "knownop".into(),
-        HostValue::Function(HostFunction::new(|args, _| super::ops::known(args))),
+        HostValue::Function(host::pure(|args, _| super::ops::known(args))),
     ));
     entries.push(("windows".into(), HostValue::Bool(cfg!(windows))));
     HostValue::Object(entries)

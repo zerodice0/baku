@@ -8,7 +8,7 @@ use ba_core::dom::{
     BA_ERR_NOT_FOUND, Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues,
 };
 use ba_protocol::{CommandError, ErrorCode};
-use psychoscript::{HostFunction, HostValue, TypedArray, TypedKind};
+use psychoscript::{HostValue, TypedArray, TypedKind};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -1097,7 +1097,7 @@ type Body = fn(&mut Run<'_>, &[HostValue]) -> Call<HostValue>;
 /// One bulk function of the program: checked against the run's policy, timed and recorded like
 /// a command.
 fn function(name: &'static str, body: Body) -> HostValue {
-    HostValue::Function(HostFunction::new(move |args, call| {
+    HostValue::Function(super::host::sync(move |args, call| {
         let location = call.location().map(super::vm::program_location);
         let outcome = with_run(|run| {
             if run.cancelled() {

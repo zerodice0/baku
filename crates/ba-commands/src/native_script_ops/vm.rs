@@ -13,7 +13,7 @@ use crate::native_core_ops::mesh::buffers::with_columns;
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{
     DiagnosticKind, HostError, HostFunction, HostValue, LimitNames, Limits, Outcome,
-    ProgramOptions, Returned, RunOutcome, Runtime, Suspender, TypedArray, TypedKind,
+    ProgramOptions, RunOutcome, Runtime, Suspender, TypedArray, TypedKind,
 };
 use psychoscript_std::modules::ModuleError;
 use serde_json::{Map, Value, json};
@@ -441,8 +441,6 @@ pub(super) fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Va
             ));
         }
     }
-    run.flush_edit_cage().map_err(super::rna::shim_command_error)?;
-    run.flush_keyframes().map_err(super::rna::shim_command_error)?;
     // A background job is a client's handle on a call, not something a program can wait on.
     if params.get("background") == Some(&Value::Bool(true)) {
         return Err(invalid(
@@ -555,7 +553,7 @@ fn rolled_back_to(run: &Run<'_>) -> Option<(Value, String)> {
 /// A command as a function of the program: it runs at the call, in order, and the program gets
 /// a promise of its result.
 fn command_fn(cmd: String) -> HostFunction {
-    HostFunction::new(move |args, call| {
+    super::host::promise(move |args, call| {
         let location = call.location().map(program_location);
         let result = with_run(|run| {
             if run.cancelled() {
@@ -585,13 +583,12 @@ fn command_fn(cmd: String) -> HostFunction {
             }
             result
         });
-        let value = match result {
+        match result {
             Some(Ok(value)) => Ok(HostValue::from_json(&value)),
             Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
             Some(Err(error)) => Err(command_thrown(&cmd, &error)),
             None => Err(not_serving(&cmd)),
-        };
-        Returned::Pending(Box::pin(std::future::ready(value)))
+        }
     })
 }
 
@@ -695,7 +692,7 @@ fn fs_call(
     op: &'static str,
     body: fn(&mut Run<'_>, &[HostValue]) -> Result<HostValue, CommandError>,
 ) -> HostValue {
-    HostValue::Function(HostFunction::new(move |args, _| {
+    HostValue::Function(super::host::sync(move |args, _| {
         let outcome = with_run(|run| {
             if run.cancelled() {
                 return Err(HostValue::Interrupt);
