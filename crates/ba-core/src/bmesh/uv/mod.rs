@@ -1,6 +1,8 @@
 //! UV charts on face corners. Neither editing nor cutting a chart changes mesh topology.
 
 mod pack;
+mod clipboard;
+pub use clipboard::ClipboardIsland;
 mod project;
 mod solve;
 

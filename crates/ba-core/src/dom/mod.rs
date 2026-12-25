@@ -1217,6 +1217,7 @@ pub struct NativeEngine {
     defer_eval_depth: usize,
     freestyle_clipboard: Option<std::sync::Arc<nested::freestyle::LineSetClipboard>>,
     pose_clipboard: Option<std::sync::Arc<std::collections::HashMap<String, pose::PoseClipboardTransform>>>,
+    uv_clipboard: Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>>,
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
@@ -1362,6 +1363,14 @@ impl NativeEngine {
         Ok(Self::from_document(Document::parse(bytes, path, None)?))
     }
 
+    pub fn uv_copy_islands(&mut self, islands: Vec<crate::bmesh::uv::ClipboardIsland>) {
+        self.uv_clipboard=Some(islands.into());
+    }
+
+    pub fn uv_clipboard(&self)->Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>> {
+        self.uv_clipboard.clone()
+    }
+
     fn from_document(doc: Document) -> Self {
         let graph = (*doc.graph).clone();
         Self {
@@ -1381,6 +1390,7 @@ impl NativeEngine {
             defer_eval_depth: 0,
             freestyle_clipboard: None,
             pose_clipboard: None,
+            uv_clipboard: None,
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
@@ -1704,6 +1714,7 @@ impl NativeEngine {
             let outer_pending = self.transaction_pending_link.take();
             let freestyle_clipboard = self.freestyle_clipboard.clone();
             let pose_clipboard = self.pose_clipboard.clone();
+            let uv_clipboard = self.uv_clipboard.clone();
             self.in_transaction = true;
             self.transaction_base = Some(backup.clone());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
@@ -1716,6 +1727,7 @@ impl NativeEngine {
                     if let Err(error) = self.materialize_pending_link() {
                         self.freestyle_clipboard = freestyle_clipboard;
                         self.pose_clipboard = pose_clipboard;
+                        self.uv_clipboard = uv_clipboard;
                         self.transaction_pending_link = None;
                         self.transaction_pending_link = outer_pending;
                         self.doc = backup;
@@ -1734,6 +1746,7 @@ impl NativeEngine {
                             if let Err(error) = self.publish(doc, (*graph).clone()) {
                                 self.freestyle_clipboard = freestyle_clipboard;
                                 self.pose_clipboard = pose_clipboard;
+                                self.uv_clipboard = uv_clipboard;
                                 self.doc = backup;
                                 guard.active = false;
                                 guard.doc.clear_caches();
@@ -1747,6 +1760,7 @@ impl NativeEngine {
                 Ok(Err(error)) => {
                     self.freestyle_clipboard = freestyle_clipboard;
                     self.pose_clipboard = pose_clipboard;
+                    self.uv_clipboard = uv_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
                     guard.active = false;
@@ -1756,6 +1770,7 @@ impl NativeEngine {
                 Err(payload) => {
                     self.freestyle_clipboard = freestyle_clipboard;
                     self.pose_clipboard = pose_clipboard;
+                    self.uv_clipboard = uv_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
                     guard.active = false;
@@ -1786,6 +1801,7 @@ impl NativeEngine {
             defer_eval_depth: 0,
             freestyle_clipboard: self.freestyle_clipboard.clone(),
             pose_clipboard: self.pose_clipboard.clone(),
+            uv_clipboard: self.uv_clipboard.clone(),
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
@@ -1803,6 +1819,7 @@ impl NativeEngine {
         }
         self.freestyle_clipboard = staged.freestyle_clipboard;
         self.pose_clipboard = staged.pose_clipboard;
+        self.uv_clipboard = staged.uv_clipboard;
         guard.active = false;
         Ok(result)
     }

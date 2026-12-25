@@ -9,7 +9,9 @@ use glam::DVec2;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, ops::Range};
 
+mod clipboard;
 mod coordinates;
+mod cursor;
 
 type Kw=Map<String,Value>;
 const OK:Rna<&str>=Ok("FINISHED");
@@ -22,6 +24,36 @@ const FACE:&str=".uv_select_face";
 mod tests {
     use super::*;
     use ba_core::dom::{Kind, MeshAttributeType, MeshAttributeValues};
+
+    #[test]
+    fn parity_background_uv_clipboard_restores_selected_island_only() -> Rna<()> {
+        let mut e=NativeEngine::new()?;
+        e.mesh_upload("Patch",&[0.,0.,0., 1.,0.,0., 1.,1.,0., 0.,1.,0.,
+            2.,0.,0., 3.,0.,0., 3.,1.,0., 2.,1.,0.],&[0,1,2,3,4,5,6,7],&[4,4],false)?;
+        let object=e.find(Kind::Object,"Patch")?;
+        let mesh=e.ptr(object,"data")?.unwrap();
+        e.set_i32(object,"mode",1)?;
+        let settings=e.ptr(e.active_scene()?,"tool_settings")?.unwrap();
+        e.set_json(settings,"use_uv_select_sync",json!(false))?;
+        e.set_json(settings,"uv_select_mode",json!("VERTEX"))?;
+        e.mesh_set_select_mode(4)?;
+        e.foreach_set_ints(mesh,"polygons","select",&[1,1])?;
+        let uv=[0.,0., 0.5,0., 0.5,0.5, 0.,0.5, 1.,0., 1.5,0., 1.5,0.5, 1.,0.5];
+        e.mesh_attribute_set(mesh,"Atlas",Domain::Corner,MeshAttributeType::Float2,
+            MeshAttributeValues::Floats(&uv))?;
+        set_flags(&mut e,mesh,VERT,Domain::Corner,&[true,true,true,true,false,false,false,false])?;
+        let target=Targets{override_active:Some(object),..Targets::default()};
+        let k=Kw::new();
+        assert_eq!(clipboard::copy(&mut e,&k,&target)?,"FINISHED");
+        let moved=uv.map(|v|v+2.);
+        e.mesh_attribute_set(mesh,"Atlas",Domain::Corner,MeshAttributeType::Float2,
+            MeshAttributeValues::Floats(&moved))?;
+        assert_eq!(clipboard::paste(&mut e,&k,&target)?,"FINISHED");
+        let after=e.foreach_get_floats(mesh,"uv_layers","Atlas.uv",2)?;
+        assert_eq!(&after[..8],&uv[..8]);
+        assert_eq!(&after[8..],&moved[8..]);
+        Ok(())
+    }
 
     #[test]
     fn parity_background_uv_align_and_weld_only_selected_corners() -> Rna<()> {
@@ -62,11 +94,13 @@ pub(super) const OPS:&[Op]=&[
     uvop!("remove_doubles", coordinates::merge,"threshold","use_unselected","use_shared_vertex"),
     uvop!("move_on_axis", coordinates::move_axis,"type","axis","distance"),
     uvop!("copy_mirrored_faces", coordinates::copy_mirrored,"mesh_axis","uv_axis","precision"),
+    uvop!("copy", clipboard::copy),
+    uvop!("paste", clipboard::paste),
+    Op{id:"uv.cursor_set",keys:&["location"],poll:cursor::set_poll,run:|e,k,t,_|cursor::set(e,k,t)},
+    Op{id:"uv.snap_cursor",keys:&["target"],poll:cursor::poll,run:|e,k,t,_|cursor::snap(e,k,t)},
     uvop!("hide", hide,"unselected"),
     uvop!("reveal", reveal,"select"),
     uvop!("mark_seam", mark_seam,"clear"),
-    uvop!("project_from_view", |_,k:&Kw,_|Err(ShimError::unsupported(format!("uv.project_from_view requires a VIEW_3D projection matrix; orthographic={}",k.get("orthographic").unwrap_or(&Value::Bool(false))))),
-        "orthographic","camera_bounds","correct_aspect","clip_to_bounds","scale_to_bounds"),
     uvop!("rip", rip,"mirror","release_confirm","use_accurate","location"),
     uvop!("rip_move", rip_move,"UV_OT_rip","TRANSFORM_OT_translate"),
     uvop!("select_all", select_all,"action"),
