@@ -2,7 +2,7 @@
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, count, number};
 use super::armature_edit::{CANCELLED, FINISHED, boolean, nested, reject_extra, translation};
 use super::blender_random::{BlenderRandom, seed};
-use ba_core::dom::{api_mesh_triangles, geom::TriBvh};
+use ba_core::dom::{Kind, api_mesh_triangles, geom::TriBvh};
 use glam::{EulerRot, Quat, Vec3};
 
 const SELECTION: &str = ".selection";
@@ -71,10 +71,13 @@ fn select(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
     if op=="set_selection_domain" {
         let as_curves=choice(k,"domain","POINT",&["POINT","CURVE"])?=="CURVE";
         if as_curves==sel.per_curve{return Ok(FINISHED)}
-        let values:Vec<_>=if as_curves {(0..sel.offsets.len()-1).map(|i|u8::from(sel.curve(i))).collect()}
+        if sel.handles.iter().any(Option::is_some) {
+            return Err(ShimError::unsupported(format!("'domain' = 'CURVE' with separate Bézier handle selection attributes")));
+        }
+        let values:Vec<_>=if as_curves {(0..sel.offsets.len()-1).map(|i|u8::from(sel.points(i).all(|p|sel.main[p]!=0))).collect()}
             else {(0..sel.offsets.len()-1).flat_map(|i| std::iter::repeat_n(sel.main[i],sel.points(i).len())).collect()};
         e.set_str(h,"selection_domain",if as_curves{"CURVE"}else{"POINT"})?;
-        e.curves_bool_attribute_set(h,SELECTION,as_curves,values)?;
+        if has_attr(e,h,SELECTION)? { e.curves_bool_attribute_set(h,SELECTION,as_curves,values)?; }
         return Ok(FINISHED);
     }
     if op=="select_random" {
@@ -211,9 +214,6 @@ fn topology(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'
             pieces.push(part);
         }
     }
-    if pieces.iter().chain(&second).any(|(_,points,_)|points.len()<2) {
-        return Err(ShimError::unsupported(format!("'{op}' would produce a one-point curve, which the strand evaluator cannot publish")));
-    }
     if op=="separate"{
         let copy=e.object_copy_linked(ob)?;
         let data=e.copy_id(h)?;
@@ -304,9 +304,13 @@ fn change(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
             }
         }
         "tilt_clear"=>{
-            if has_attr(e,h,"tilt")?{
-                let n=*sel.offsets.last().unwrap();
-                let mut v=e.curves_attribute_get_floats(h,"tilt",1)?;
+            let n=*sel.offsets.last().unwrap();
+            let has_tilt=has_attr(e,h,"tilt")?;
+            let chosen=picked.iter().map(|&i|sel.points(i).filter(|&point|sel.point(i,point)).count()).sum::<usize>();
+            if chosen==n && has_tilt {
+                e.curves_remove_attribute(h,"tilt",false)?;
+            } else if chosen != 0 && chosen<n {
+                let mut v=if has_tilt {e.curves_attribute_get_floats(h,"tilt",1)?} else {vec![0.;n]};
                 if v.len()==1{v.resize(n,v[0]);}
                 if v.len()!=n{return Err(ShimError::invalid("tilt attribute has wrong length"));}
                 for i in picked{for point in sel.points(i){if sel.point(i,point){v[point]=0.;}}}
@@ -369,30 +373,43 @@ fn snap(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str> 
         let uv=v.data("surface_uv_map").and_then(|s|s.split(|&c|c==0).next()).and_then(|s|std::str::from_utf8(s).ok());
         (e.ptr(h,"surface")?.ok_or_else(||ShimError::invalid("Curves has no surface"))?,uv.unwrap_or("").to_owned())
     };
-    let mut warnings=Vec::new();
-    let mesh=e.evaluated_polygon_mesh(surface,&mut warnings)?.ok_or_else(||ShimError::invalid("surface has no evaluated mesh"))?;
-    if !warnings.is_empty(){return Err(ShimError::unsupported(format!("surface evaluation: {}",warnings.join("; "))))}
-    let uv=mesh.uv_map(&uv_name).map(|v|v.values.as_ref());
+    let mesh=surface_mesh(e,surface)?;
+    snap_nearest(e,ob,h,surface,&mesh,&uv_name)?;
+    Ok(FINISHED)
+}
+
+fn surface_mesh(e:&NativeEngine,surface:Handle)->Rna<ba_blend::mesh::Mesh>{
+    let mesh=e.ptr(surface,"data")?.ok_or_else(||ShimError::invalid("surface has no mesh"))?;
+    e.document().mesh(mesh.old()).map_err(|err|ShimError::value(err.to_string()))
+}
+
+fn snap_nearest(e:&mut NativeEngine,ob:Handle,h:Handle,surface:Handle,mesh:&ba_blend::mesh::Mesh,uv_name:&str)->Rna<()> {
+    let uv=mesh.uv_map(uv_name).map(|v|v.values.as_ref());
     let to_surface=super::mesh_edit::object_world_dmat4(e,surface)?.inverse()*super::mesh_edit::object_world_dmat4(e,ob)?;
     let to_hair=to_surface.inverse();
     if !to_surface.is_finite()||!to_hair.is_finite(){return Err(ShimError::value("Curves to surface transform is singular"));}
-    let corners=api_mesh_triangles(&mesh)?;
+    let corners=api_mesh_triangles(mesh)?;
     let coords:Vec<_>=mesh.positions.iter().map(|&p|p.map(f64::from)).collect();
     let triangles:Vec<_>=corners.iter().map(|(ids,_)|ids.map(|i|mesh.corner_verts[i] as u32)).collect();
     let tree=TriBvh::build(&coords,&triangles);
     let offsets=e.api_curves_offsets(h)?;
     let n=*offsets.last().unwrap();
     let mut points=get_positions(e,h,"position",n)?;
-    let mut delta=Vec::with_capacity(offsets.len()-1);
-    let mut attachments=uv.map(|_|Vec::with_capacity(2*(offsets.len()-1)));
-    for pair in offsets.windows(2){
+    let existing=has_attr(e,h,"surface_uv_coordinate")?;
+    let m=offsets.len()-1;
+    let mut attachments=if existing {
+        let mut values=e.curves_attribute_get_floats(h,"surface_uv_coordinate",2)?;
+        if values.len()==2 && m>1 {values=values.repeat(m);}
+        if values.len()!=2*m{return Err(ShimError::invalid("invalid surface UV coordinate count"));}
+        values
+    } else {vec![0.;2*m]};
+    for (i,pair) in offsets.windows(2).enumerate(){
         let root=points[pair[0]].as_dvec3();
-        let hit=tree.closest_point(to_surface.transform_point3(root).to_array()).ok_or_else(||ShimError::invalid("surface has no valid triangles"))?;
+        let Some(hit)=tree.closest_point(to_surface.transform_point3(root).to_array()) else{continue;};
         let point=glam::DVec3::from(hit.point);
         let change=(to_hair.transform_point3(point)-root).as_vec3();
         for p in &mut points[pair[0]..pair[1]]{*p+=change;}
-        delta.push(change);
-        if let (Some(uv),Some(out))=(uv,attachments.as_mut()){
+        if let Some(uv)=uv {
             let tri=corners[hit.triangle as usize].0;
             let [a,b,c]=tri.map(|i|glam::DVec3::from(coords[mesh.corner_verts[i] as usize]));
             let (u,v,r)=(b-a,c-a,point-a);
@@ -400,19 +417,125 @@ fn snap(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str> 
             let y=(v.dot(v)*r.dot(u)-u.dot(v)*r.dot(v))/common;
             let z=(u.dot(u)*r.dot(v)-u.dot(v)*r.dot(u))/common;
             let [a,b,c]=tri.map(|i|uv[i]);
-            for j in 0..2 {out.push((f64::from(a[j])*(1.-y-z)+f64::from(b[j])*y+f64::from(c[j])*z) as f32);}
+            for j in 0..2 {attachments[2*i+j]=(f64::from(a[j])*(1.-y-z)+f64::from(b[j])*y+f64::from(c[j])*z) as f32;}
         }
     }
     put_positions(e,h,"position",&points)?;
-    for name in ["handle_left","handle_right"] {
-        if !has_attr(e,h,name)?{continue}
-        let mut handles=get_positions(e,h,name,n)?;
-        for (&change,pair) in delta.iter().zip(offsets.windows(2)) {
-            for p in &mut handles[pair[0]..pair[1]]{*p+=change;}
+    e.curves_attribute_set_floats(h,"surface_uv_coordinate","CURVE",2,&attachments)
+}
+
+fn surface_set_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
+    t.active(e).is_some_and(|h|e.value(h).is_ok_and(|v|v.int("type")==1))
+}
+fn surface_deform_exists(e:&NativeEngine,ob:Handle)->Rna<bool> {
+    let mut trees=Vec::new();
+    for modifier in e.modifiers(ob)? {
+        if e.modifier_kind(modifier)?=="NODES" {
+            if let Some(tree)=e.ptr(modifier,"node_group")? {trees.push(tree);}
         }
-        put_positions(e,h,name,&handles)?;
     }
-    if let Some(uvw)=attachments {e.curves_attribute_set_floats(h,"surface_uv_coordinate","CURVE",2,&uvw)?;}
+    let mut visited=std::collections::HashSet::new();
+    while let Some(tree)=trees.pop() {
+        if !visited.insert(tree) {continue;}
+        for node in e.nodes(tree)? {
+            match e.value(node)?.string("idname"){
+                "GeometryNodeDeformCurvesOnSurface"=>return Ok(true),
+                "GeometryNodeGroup"=>if let Some(sub)=e.ptr(node,"id")? {trees.push(sub);},
+                _=>{}
+            }
+        }
+    }
+    Ok(false)
+}
+fn surface_set(e:&mut NativeEngine,t:&Targets)->Rna<&'static str> {
+    let surface=t.active(e).unwrap();
+    let objects=t.selected(e)?.into_iter().filter(|&h|e.value(h).is_ok_and(|v|v.int("type")==27)).collect::<Vec<_>>();
+    if objects.is_empty(){return Ok(FINISHED);}
+    let mesh=surface_mesh(e,surface)?;
+    let surface_data=e.ptr(surface,"data")?.unwrap();
+    let uv=e.value(surface_data)?.string("active_uv_map_attribute").to_owned();
+    for ob in objects {
+        let h=e.ptr(ob,"data")?.ok_or_else(||ShimError::missing("Curves data"))?;
+        snap_nearest(e,ob,h,surface,&mesh,&uv)?;
+        if !surface_deform_exists(e,ob)? {
+            let tree=e.create_node_group("Surface Deform","GeometryNodeTree")?;
+            e.set_json(tree,"is_modifier",Value::Bool(true))?;
+            let input=e.create_node_at(tree,"NodeGroupInput","Group Input",[-200.,0.])?;
+            let output=e.create_node_at(tree,"NodeGroupOutput","Group Output",[200.,0.])?;
+            let deform=e.create_node(tree,"GeometryNodeDeformCurvesOnSurface","Deform Curves on Surface")?;
+            for direction in ["OUTPUT","INPUT"] {e.tree_interface_new_socket(tree,"Geometry",direction,"NodeSocketGeometry","")?;}
+            let socket=|handles:Vec<Handle>|handles.first().copied().ok_or_else(||ShimError::missing("surface deformation geometry socket"));
+            let a=socket(e.outputs(input)?)?;
+            let b=socket(e.inputs(deform)?)?;
+            let c=socket(e.outputs(deform)?)?;
+            let d=socket(e.inputs(output)?)?;
+            e.create_link(tree,input,a,deform,b)?;
+            e.create_link(tree,deform,c,output,d)?;
+            let modifier=e.create_modifier(ob,"NODES","Surface Deform")?;
+            e.set_ptr(modifier,"node_group",Some(tree))?;
+        }
+        e.curves_set_surface(h,surface,&uv)?;
+        e.set_object_parent(ob,surface,true)?;
+    }
+    e.set_json(surface,"add_rest_position_attribute",Value::Bool(true))?;
+    Ok(FINISHED)
+}
+
+fn attribute_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool {
+    edit_poll(e,t,mode) && target(e,t).is_ok_and(|(_,h)|e.curves_has_active_attribute(h).unwrap_or(false))
+}
+
+fn attribute_set(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str>{
+    let (_,h)=target(e,t)?;
+    let sel=&Selection::read(e,h)?;
+    let curve_mask:Vec<_>=(0..sel.offsets.len()-1).map(|i|u8::from(sel.curve(i))).collect();
+    let point_mask:Vec<_>=(0..sel.offsets.len()-1).flat_map(|i|sel.points(i).map(move |p|u8::from(sel.point(i,p)))).collect();
+    Ok(if e.curves_fill_active_attribute(h,&point_mask,&curve_mask,k)?{FINISHED}else{CANCELLED})
+}
+
+fn particle_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {t.active(e).is_some()}
+fn convert_particle(e:&mut NativeEngine,t:&Targets)->Rna<&'static str>{
+    let object=t.active(e).unwrap();
+    let Some(system)=e.active_particle_system(object)? else{return Ok(CANCELLED);};
+    let ps=e.value(system)?;
+    let part=ps.follow("part").ok_or_else(||ShimError::missing("particle settings"))?;
+    let name=ps.string("name").to_owned();
+    let world=super::mesh_edit::object_world_dmat4(e,object)?;
+    if world.determinant()==0. {return Err(ShimError::value("particle emitter transform is singular"));}
+    let mut counts=Vec::new();
+    let mut positions=Vec::new();
+    if part.int("type")==2 {
+        let child_type=part.int("childtype");
+        let parents=child_type==0 || part.int("draw")&(1<<8)!=0;
+        if e.modifiers(object)?.into_iter().any(|m|e.value(m).is_ok_and(|v|v.ptr("psys")!=system.old()&&v.int("modifier.mode")&1!=0)) {
+            return Err(ShimError::unsupported("particle conversion from an emitter with an evaluated modifier stack is not supported"));
+        }
+        let (mut data,warnings)=e.particle_frame_data(system,None)?;
+        if !warnings.is_empty(){return Err(ShimError::unsupported(format!("particle path evaluation: {}",warnings.join("; "))));}
+        let sampled:Vec<[f32;3]>=serde_json::from_value(data["paths"].take()).map_err(|err|ShimError::invalid(err.to_string()))?;
+        let offsets:Vec<usize>=serde_json::from_value(data["offsets"].take()).map_err(|err|ShimError::invalid(err.to_string()))?;
+        let indices:Vec<usize>=serde_json::from_value(data["path_indices"].take()).map_err(|err|ShimError::invalid(err.to_string()))?;
+        let parent_count=data["parent_count"].as_u64().unwrap_or(0) as usize;
+        let inverse=world.inverse();
+        for (r,index) in offsets.windows(2).zip(indices) {
+            if r[1]-r[0]>=2 && (parents || index>=parent_count) {
+                counts.push(r[1]-r[0]);
+                positions.extend(sampled[r[0]..r[1]].iter().map(|&p|inverse.transform_point3(Vec3::from(p).as_dvec3()).as_vec3()));
+            }
+        }
+    }
+    let scene=t.scene(e)?;
+    let collection=e.ptr(e.view_layer()?,"active_layer_collection")?.and_then(|c|e.ptr(c,"collection").ok().flatten())
+        .or(e.ptr(scene,"master_collection")?).ok_or_else(||ShimError::missing("active collection"))?;
+    let data=e.create(Kind::Curves,&name)?;
+    let new=e.create_unlinked_object(&name,Some(data))?;
+    e.link_object(collection,new)?;
+    e.set_json(new,"matrix_world",serde_json::json!(world.as_mat4().to_cols_array()))?;
+    if !counts.is_empty(){
+        e.api_curves_edit(data,"add",&counts,None)?;
+        put_positions(e,data,"position",&positions)?;
+    }
+    e.select(&[new],Some(new))?;
     Ok(FINISHED)
 }
 
@@ -444,6 +567,9 @@ ops!{
     "select_more"=>[] edit_poll |e,k,t,_|select(e,k,t,"select_more");
     "select_random"=>["probability","seed"] edit_poll |e,k,t,_|select(e,k,t,"select_random");
     "snap_curves_to_surface"=>["attach_mode"] snap_poll |e,k,t,_|snap(e,k,t);
+    "surface_set"=>[] surface_set_poll |e,_,t,_|surface_set(e,t);
+    "attribute_set"=>["value_float","value_float_vector_2d","value_float_vector_3d","value_float_vector_4d","value_int","value_int_vector_2d","value_color","value_bool"] attribute_poll |e,k,t,_|attribute_set(e,k,t);
+    "convert_from_particle_system"=>[] particle_poll |e,_,t,_|convert_particle(e,t);
     "select_linked"=>[] edit_poll |e,k,t,_|select(e,k,t,"select_linked");
     "set_selection_domain"=>["domain"] edit_poll |e,k,t,_|select(e,k,t,"set_selection_domain");
 }

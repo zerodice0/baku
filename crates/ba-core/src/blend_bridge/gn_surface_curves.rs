@@ -72,11 +72,33 @@ pub(in crate::blend_bridge::eval) fn render_output(
         defaults = vec![0.01;count];
         &defaults
     };
-    let Some(mut proxy) = ba_blend::strands::control_proxy(&geo.positions,radii,&layout.ends,&layout.cyclic,*budget)?
+    let lengths=|| layout.ends.iter().copied().scan(0,|start,end| {
+        let range=*start..end;
+        *start=end;
+        Some(range)
+    });
+    let mut compact_ends=Vec::new();
+    let mut compact_cyclic=Vec::new();
+    let mut compact_points=Vec::new();
+    let mut compact_radii=Vec::new();
+    let compact=lengths().any(|r|r.len()<2);
+    if compact {
+        charge(budget,count+layout.ends.len())?;
+        for (i,r) in lengths().enumerate().filter(|(_,r)|r.len()>=2) {
+            compact_points.extend_from_slice(&geo.positions[r.clone()]);
+            compact_radii.extend_from_slice(&radii[r]);
+            compact_ends.push(compact_points.len());
+            compact_cyclic.push(layout.cyclic[i]);
+        }
+    }
+    let (positions,radii,ends,cyclic)=if compact {
+        (&compact_points[..],&compact_radii[..],&compact_ends[..],&compact_cyclic[..])
+    }else{(&geo.positions[..],radii,&layout.ends[..],&layout.cyclic[..])};
+    let Some(mut proxy) = ba_blend::strands::control_proxy(positions,radii,ends,cyclic,*budget)?
     else { return Ok((BlendMesh {old:source.old,name:source.name.clone(),..BlendMesh::default()},None)); };
     charge(budget,proxy.corner_verts.len())?;
-    let keys = shader_hair::encode_keys(&proxy,count,layout.ends.len(),layout.ends.iter().copied(),
-        geo.positions.iter().flatten().copied(),radii.iter().copied())?;
+    let keys = shader_hair::encode_keys(&proxy,positions.len(),ends.len(),ends.iter().copied(),
+        positions.iter().flatten().copied(),radii.iter().copied())?;
     charge(budget,keys.len().div_ceil(12))?;
     let mut attributes = Vec::new();
     for attr in &geo.attrs {
@@ -84,7 +106,7 @@ pub(in crate::blend_bridge::eval) fn render_output(
             || matches!(attr.name.as_str(),"position"|"radius"|"cyclic"|"curve_type"|"resolution")
             || !matches!(attr.domain,Domain::Face|Domain::Point) { continue; }
         let name = attr.name.strip_prefix(".ba_f2.").unwrap_or(&attr.name);
-        let (width, values) = match &attr.data {
+        let (width, mut values):(_,Vec<f32>) = match &attr.data {
             Data::Bool(v) => (1,v.iter().map(|&b|f32::from(u8::from(b))).collect()),
             Data::Int(v) => (1,v.iter().map(|&i|i as f32).collect()),
             Data::Float(v) => (1,v.clone()),
@@ -94,13 +116,23 @@ pub(in crate::blend_bridge::eval) fn render_output(
             Data::Matrix(_) => continue, // Matrices are not shader strand attributes.
         };
         charge(budget,attr.data.len())?;
+        if compact {
+            let mut dest=0;
+            for (i,r) in lengths().enumerate().filter(|(_,r)|r.len()>=2) {
+                let range=if attr.domain==Domain::Face {i..i+1}else{r};
+                let n=range.len()*width;
+                values.copy_within(range.start*width..range.end*width,dest);
+                dest+=n;
+            }
+            values.truncate(dest);
+        }
         attributes.push(ba_blend::strands::StrandAttribute {
-            name:name.into(),per_strand:attr.domain==Domain::Face,width,values,
+            name:name.into(),per_strand:attr.domain==Domain::Face,width:width as u8,values,
         });
     }
     proxy.old = source.old;
     proxy.name = source.name.clone();
-    Ok((proxy,Some(shader_hair::EvaluatedHair {keys,attributes,points:count,strands:layout.ends.len(),material})))
+    Ok((proxy,Some(shader_hair::EvaluatedHair {keys,attributes,points:positions.len(),strands:ends.len(),material})))
 }
 
 struct Surface<'a> {
