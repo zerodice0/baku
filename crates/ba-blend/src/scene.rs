@@ -621,6 +621,12 @@ pub struct ModifierSummary {
 
 pub type Modifier = ModifierSummary;
 
+/// Names of the object's modifiers, in stack order, without decoding their settings.
+pub fn object_modifier_kinds<'a>(object: Value<'a>) -> impl Iterator<Item = &'static str> + 'a {
+    object.list("modifiers")
+        .map(|v| modifier_kind(v.field("modifier").unwrap_or(v).int("type") as i32))
+}
+
 fn modifier_kind(id: i32) -> &'static str {
     match id {
         1 => "SUBSURF",
@@ -1471,6 +1477,16 @@ impl<'a> Blend<'a> {
     /// Iterate typed objects in file order.
     pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
         self.ids("OB").map(|v| Object::from_value(self, v))
+    }
+
+    /// Read object rows selected by their inexpensive ID records.
+    pub fn objects_matching<'b>(&'b self, select: impl FnMut(&Value<'b>) -> bool + 'b) -> impl Iterator<Item = Object> + 'b {
+        self.ids("OB").filter(select).map(|v| Object::from_value(self, v))
+    }
+
+    /// Read material assignments without decoding object transforms or modifiers.
+    pub fn object_material_slots(&self, object: Value<'_>) -> Vec<MaterialSlot> {
+        read_material_slots(self, object)
     }
 
     /// Decode a single object by BHead address. Do not rescan and decode

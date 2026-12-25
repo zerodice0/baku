@@ -349,14 +349,18 @@ impl ObjectInfo {
 }
 
 /// Entity names are stored as one length-prefixed string.
-fn entity_name(snapshot: &Snapshot, entity: &Entity) -> Option<String> {
+fn entity_name_ref<'a>(snapshot: &'a Snapshot, entity: &Entity) -> Option<&'a str> {
     let bytes = snapshot.bytes(entity.name)?;
     let text = bytes.get(8..)?;
     let len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
     (len == text.len())
-        .then(|| std::str::from_utf8(text).ok().map(str::to_string))
+        .then(|| std::str::from_utf8(text).ok())
         .flatten()
         .filter(|name| !name.is_empty())
+}
+
+fn entity_name(snapshot: &Snapshot, entity: &Entity) -> Option<String> {
+    entity_name_ref(snapshot, entity).map(str::to_owned)
 }
 
 fn entities_by_name(engine: &NativeEngine, snapshot: &Snapshot) -> HashMap<String, Entity> {
@@ -693,14 +697,107 @@ pub fn objects(engine: &NativeEngine) -> Result<Vec<ObjectInfo>, CommandError> {
         .collect())
 }
 
-/// Object facts in a caller's order, optionally without scanning position streams.
-pub(crate) fn objects_at(engine: &NativeEngine, olds: &[u64], with_bounds: bool) -> Vec<Option<ObjectInfo>> {
-    if olds.is_empty() { return Vec::new(); }
-    let file = engine.document();
-    let mut index = SceneIndex::new(engine);
-    olds.iter().map(|&old| {
-        file.object(old).map(|object| object_info(file, &mut index, &object, with_bounds))
-    }).collect()
+type Bounds = (V3, V3);
+type MeshCounts = (u32, u32);
+
+#[derive(Clone, Copy)]
+struct MeshSummary {
+    counts: MeshCounts,
+    positions: ba_scene_graph::H,
+}
+
+/// Evaluation data that scene.inspect adds to its authored rows. No render,
+/// collection or material slot index is needed to get matrices and boxes.
+pub(crate) struct InspectGeometry<'a> {
+    engine: &'a NativeEngine,
+    snapshot: Arc<Snapshot>,
+    entities: std::cell::OnceCell<HashMap<String, Entity>>,
+    members: std::cell::OnceCell<Option<HashSet<u64>>>,
+    meshes: HashMap<ba_scene_graph::Id, Option<MeshSummary>>,
+    bounds: HashMap<ba_scene_graph::H, Option<Bounds>>,
+    base_bounds: HashMap<u64, Option<Bounds>>,
+}
+
+impl<'a> InspectGeometry<'a> {
+    pub(crate) fn new(engine: &'a NativeEngine) -> Self {
+        Self {
+            engine,
+            snapshot: engine.snapshot(),
+            entities: Default::default(),
+            members: Default::default(),
+            meshes: Default::default(),
+            bounds: Default::default(),
+            base_bounds: Default::default(),
+        }
+    }
+
+    pub(crate) fn read(&mut self, old: u64, with_matrix: bool, with_bounds: bool)
+        -> (Option<M4>, Option<Bounds>, Option<MeshCounts>)
+    {
+        let file = self.engine.document();
+        let Some(raw) = file.get(old).filter(|raw| raw.ty() == "Object") else {
+            return (None, None, None);
+        };
+        let is_mesh = raw.int("type") == 1;
+        let name = raw.id_name();
+        let direct = (is_mesh || with_matrix || with_bounds)
+            .then(|| self.engine.object_entity_id(name)).flatten();
+        let direct_entity = direct.and_then(|id| self.snapshot.entity(id));
+        let counts = if is_mesh {
+            direct_entity.as_ref().and_then(|entity| self.mesh(entity.geometry)).map(|record| record.counts)
+        } else { None };
+        if !with_matrix && !with_bounds {
+            return (None, None, counts);
+        }
+
+        let entity = if self.members.get_or_init(|| scene_members(active_scene(self.engine)))
+            .as_ref().is_none_or(|members| members.contains(&old))
+        {
+            if direct.is_some() {
+                direct_entity.filter(|entity| entity_name_ref(&self.snapshot, entity) == Some(name))
+            } else {
+                self.entities.get_or_init(|| entities_by_name(self.engine, &self.snapshot)).get(name).cloned()
+            }
+        } else { None };
+        let local_bounds = if with_bounds {
+            if let Some(entity) = &entity {
+                self.mesh(entity.geometry).and_then(|record| {
+                    *self.bounds.entry(record.positions).or_insert_with(|| {
+                        let points = self.snapshot.bytes(record.positions)?.as_chunks::<12>().0;
+                        // The evaluated snapshot already checked the wire floats.
+                        point_bounds(points.iter().map(|p| {
+                            let (words, _) = p.as_chunks::<4>();
+                            std::array::from_fn(|axis| f64::from(f32::from_le_bytes(words[axis])))
+                        }))
+                    })
+                })
+            } else if is_mesh {
+                let data = raw.ptr("data");
+                *self.base_bounds.entry(data).or_insert_with(|| {
+                    let mesh = file.mesh(data).ok()?;
+                    point_bounds(mesh.positions.iter().copied().map(v3))
+                })
+            } else { None }
+        } else { None };
+        let matrix = (with_matrix || local_bounds.is_some()).then(|| {
+            if let Some(entity) = &entity {
+                Some(entity_matrix(&entity.transform, entity.visibility, entity.flags, || Authored::of(file, old)))
+            } else {
+                Some(mat4_of(&file.object(old)?.matrix_world))
+            }
+        }).flatten();
+        let bounds = local_bounds.zip(matrix).and_then(|((min, max), matrix)| {
+            aabb_of(&box_corners(min, max).map(|p| transform_point(&matrix, p)))
+        });
+        (matrix.filter(|_| with_matrix), bounds, counts)
+    }
+
+    fn mesh(&mut self, id: ba_scene_graph::Id) -> Option<MeshSummary> {
+        *self.meshes.entry(id).or_insert_with(|| self.snapshot.mesh(id).map(|record| MeshSummary {
+            counts: (record.vertices, record.triangles),
+            positions: record.positions,
+        }))
+    }
 }
 
 /// The object `name` stands for, or `NotFound`. Each call reads the whole scene's

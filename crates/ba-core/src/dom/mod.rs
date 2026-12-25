@@ -180,6 +180,7 @@ pub(super) struct DomCache {
     action_reads: animation::ActionReads,
     ray_scene: Mutex<rays::SceneCache>,
     ray_meshes: Mutex<rays::MeshCache>,
+    inspect_meshes: Mutex<inspect::MeshSummaries>,
 }
 
 #[derive(Default)]
