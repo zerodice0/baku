@@ -17,6 +17,10 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "text.line_break", keys: &[], poll: space_editable, run: line_break },
     Op { id: "text.delete", keys: &["type"], poll: space_editable, run: delete },
     Op { id: "text.make_internal", keys: &[], poll: editable, run: make_internal },
+    Op { id: "text.indent", keys: &[], poll: editable, run: indent },
+    Op { id: "text.unindent", keys: &[], poll: editable, run: unindent },
+    Op { id: "text.comment_toggle", keys: &["type"], poll: editable, run: comment_toggle },
+    Op { id: "text.move_lines", keys: &["direction"], poll: editable, run: move_lines },
 ];
 
 fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
@@ -99,6 +103,114 @@ fn duplicate_line(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: 
             e.apidata_text_cursor(h, a, b, false)?;
         }
     }
+    Ok(FINISHED)
+}
+
+fn edit_line_prefix(
+    e: &mut NativeEngine,
+    h: Handle,
+    prefix: &str,
+    remove: bool,
+    require_all: bool,
+    toggle: bool,
+) -> Rna<&'static str> {
+    let [mut a, mut b] = e.apidata_text_positions(h)?;
+    if a > b { std::mem::swap(&mut a, &mut b); }
+    let selected = a != b;
+    let mut lines = e.text_lines(h)?;
+    let first = a[0] as usize;
+    let last = b[0] as usize;
+    let block = &mut lines[first..=last];
+    let removable = !require_all || block.iter().all(|line| {
+        line.starts_with(prefix) || line.bytes().all(|ch| matches!(ch, b' ' | b'\t'))
+    });
+    let has_prefix = block.iter().any(|line| line.starts_with(prefix));
+    let remove = (remove && removable) || (toggle && removable && has_prefix);
+    let add = !remove && (!require_all || toggle);
+    if remove || add {
+        let width = prefix.len() as i64;
+        for (i, line) in block.iter_mut().enumerate() {
+            if remove && line.starts_with(prefix) {
+                line.drain(..prefix.len());
+                if i == 0 { a[1] = (a[1] - width).max(0); }
+                if i == last - first { b[1] = (b[1] - width).max(0); }
+            } else if add && (!selected || !line.is_empty()) {
+                line.insert_str(0, prefix);
+                if i == last - first { b[1] += width; }
+                if i == 0 && (!selected || a[1] != 0) { a[1] += width; }
+            }
+        }
+    }
+    e.transaction(|e| {
+        e.set_text_lines(h, &lines)?;
+        e.apidata_text_cursor(h, a, b, false)
+    })?;
+    Ok(FINISHED)
+}
+
+fn indentation(e: &NativeEngine, h: Handle) -> Rna<&'static str> {
+    Ok(if e.value(h)?.int("flags") & TABS_AS_SPACES != 0 { "    " } else { "\t" })
+}
+
+fn indent(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let h = text(e, t)?;
+    let prefix = indentation(e, h)?;
+    let [a, b] = e.apidata_text_positions(h)?;
+    if a == b {
+        let width = if prefix == "\t" { 1 } else {
+            let lines = e.text_lines(h)?;
+            let line = &lines[a[0] as usize];
+            let offset = line.char_indices().nth(a[1] as usize).map_or(line.len(), |(i, _)| i);
+            4 - offset % 4
+        };
+        e.apidata_text_region(h, None, Some(&prefix[..width]), false)?;
+        return Ok(FINISHED);
+    }
+    edit_line_prefix(e, h, prefix, false, false, false)
+}
+
+fn unindent(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let h = text(e, t)?;
+    let prefix = indentation(e, h)?;
+    edit_line_prefix(e, h, prefix, true, false, false)
+}
+
+fn comment_toggle(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let h = text(e, t)?;
+    let kind = choice(kw, "type", "TOGGLE", &["TOGGLE", "COMMENT", "UNCOMMENT"])?;
+    let value = e.value(h)?;
+    let name = value.string("id.name");
+    let extension = name.split_once('.').map_or("", |(_, ext)| ext);
+    let prefix = if ["glsl", "osl", "pov", "inc", "mcr", "mac", "ini"]
+        .iter().any(|known| extension.eq_ignore_ascii_case(known))
+    { "//" } else { "#" };
+    let require_all = kind != "COMMENT";
+    edit_line_prefix(e, h, prefix, kind == "UNCOMMENT", require_all, kind == "TOGGLE")
+}
+
+fn move_lines(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    ensure_not_live(e, t)?;
+    let h = text(e, t)?;
+    let dir = choice(kw, "direction", "DOWN", &["UP", "DOWN"])?;
+    let [a, b] = e.apidata_text_positions(h)?;
+    let [mut start, mut end] = [a.min(b), a.max(b)];
+    let mut lines = e.text_lines(h)?;
+    let first = start[0] as usize;
+    let last = end[0] as usize;
+    let offset = match dir {
+        "UP" if first > 0 => { lines[first - 1..=last].rotate_left(1); -1 }
+        "DOWN" if last + 1 < lines.len() => { lines[first..=last + 1].rotate_right(1); 1 }
+        _ => {
+            if a > b { e.apidata_text_cursor(h, start, end, false)?; }
+            return Ok(FINISHED);
+        }
+    };
+    start[0] += offset;
+    end[0] += offset;
+    e.transaction(|e| {
+        e.set_text_lines(h, &lines)?;
+        e.apidata_text_cursor(h, start, end, false)
+    })?;
     Ok(FINISHED)
 }
 

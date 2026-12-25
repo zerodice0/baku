@@ -122,3 +122,31 @@ return [before,selected,[first,enable,second,D.use_autopack],asset];
         [["FINISHED"],null,true,false]
     ]));
 }
+
+#[test]
+fn background_data_operators_edit_selected_text_lines() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const t=D.texts.new('Color.osl');t.indentation='SPACES';t.from_string('first\néclair\n\nlast');
+t.select_set(2,0,1,0);
+return C.temp_override({edit_text:t},()=>{
+    const op=bpy.ops.text;
+    const snapshot=()=>[t.as_string(),t.current_line_index,t.current_character,t.select_end_line_index,t.select_end_character];
+    op.comment_toggle();
+    const commented=snapshot();
+    op.move_lines();
+    const moved=snapshot();
+    op.comment_toggle({type:'UNCOMMENT'});
+    op.indent();
+    const indented=snapshot();
+    op.unindent();
+    return [commented,moved,indented,snapshot()];
+});
+"#);
+    assert_eq!(actual, json!([
+        ["first\n//éclair\n\nlast",1,0,2,0],
+        ["first\nlast\n//éclair\n",2,0,3,0],
+        ["first\nlast\n    éclair\n",2,0,3,0],
+        ["first\nlast\néclair\n",2,0,3,0]
+    ]));
+}
