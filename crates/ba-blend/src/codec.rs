@@ -1,7 +1,8 @@
 //! A byte-preserving block index. Payloads stay in file order; SDNA is
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
-use im::{HashMap as CowMap, HashSet as CowSet, OrdMap, Vector};
+use im::{OrdMap, Vector};
+use rustc_hash::FxBuildHasher;
 
 mod references;
 pub use references::PointerBlock;
@@ -16,6 +17,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+type CowMap<K, V> = im::HashMap<K, V, FxBuildHasher>;
+type CowSet<K> = im::HashSet<K, FxBuildHasher>;
 
 fn next_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -98,7 +102,7 @@ impl NameIndex {
 
     fn ensure(inner: &mut NameInner, file: &Blend<'_>, key: [u8; 2]) {
         inner.names.entry(key).or_insert_with(|| {
-            let mut names = ByName::new();
+            let mut names = ByName::default();
             if let Ok(code) = std::str::from_utf8(&key) {
                 for value in file.ids(code) {
                     let identity = IdName::from_value(value);
@@ -546,20 +550,61 @@ struct BlockOverlay {
     added_ids: CowMap<u64, usize>,
     /// Added DATA slot indices per owning ID in insertion order.
     added_data_order: CowMap<u64, Vector<usize>>,
-    /// Added DATA lookup scoped by owner: `(owner_old, data_old) -> slot_idx`.
-    added_data_by_owner: CowMap<(u64, u64), usize>,
-    /// Added DATA unscoped lookup: `data_old -> slot_idx` (`usize::MAX` if duplicated).
-    added_data_unique: CowMap<u64, usize>,
+    /// DATA address to arena slot; `SCOPED_DATA` marks a collided address.
+    added_data: CowMap<u64, usize>,
+    scoped_added_data: CowMap<(u64, u64), usize>,
     /// Number of currently live added blocks.
     live_added_count: usize,
     /// True once any block has been added or deleted.
     structural: bool,
 }
 
+const SCOPED_DATA: usize = usize::MAX;
+
+impl BlockOverlay {
+    fn data_entry(&self, owner: u64, old: u64) -> Option<&AddedBlock> {
+        let mut slot = *self.added_data.get(&old)?;
+        if slot == SCOPED_DATA {
+            slot = *self.scoped_added_data.get(&(owner, old))?;
+        }
+        let entry = self.added.get(slot)?.as_ref()?;
+        (entry.owner_old == owner).then_some(entry)
+    }
+
+    fn insert_data(&mut self, owner: u64, old: u64, slot: usize) {
+        match self.added_data.entry(old) {
+            im::hashmap::Entry::Vacant(entry) => {
+                entry.insert(slot);
+            }
+            im::hashmap::Entry::Occupied(mut entry) => {
+                let previous = *entry.get();
+                if previous != SCOPED_DATA {
+                    let previous_owner = self.added[previous].as_ref().unwrap().owner_old;
+                    self.scoped_added_data.insert((previous_owner, old), previous);
+                    entry.insert(SCOPED_DATA);
+                }
+                self.scoped_added_data.insert((owner, old), slot);
+            }
+        }
+    }
+
+    fn remove_data(&mut self, owner: u64, old: u64, slot: usize) {
+        match self.added_data.get(&old).copied() {
+            Some(found) if found == slot => {
+                self.added_data.remove(&old);
+            }
+            Some(SCOPED_DATA) if self.scoped_added_data.get(&(owner, old)) == Some(&slot) => {
+                self.scoped_added_data.remove(&(owner, old));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Lazily computed file-order block directory with exact serialized `start`
 /// offsets. Built without copying any block payload bytes.
 struct MaterializedLayout {
-    layout: BlockLayout,
+    layout: Arc<BlockLayout>,
     /// Parallel to `layout.blocks`: maps each materialized index back to its
     /// internal raw token (base `block.start` or `OVERLAY_START_BIT | slot`).
     raw_starts: Vec<usize>,
@@ -578,7 +623,7 @@ pub struct Blend<'a> {
     id_revisions: CowMap<u64, u64>,
     mesh_origins: CowMap<u64, (u64, u64)>,
     default_materials: CowSet<u64>,
-    materialized_layout: OnceLock<MaterializedLayout>,
+    materialized_layout: OnceLock<Arc<MaterializedLayout>>,
     materialized_bytes: OnceLock<Vec<u8>>,
     layout: Arc<BlockLayout>,
     dna: Arc<Dna>,
@@ -616,7 +661,7 @@ impl<'a> Blend<'a> {
             id_revisions: self.id_revisions.clone(),
             mesh_origins: self.mesh_origins.clone(),
             default_materials: self.default_materials.clone(),
-            materialized_layout: OnceLock::new(),
+            materialized_layout: self.materialized_layout.clone(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::clone(&self.layout),
             dna: Arc::clone(&self.dna),
@@ -642,7 +687,7 @@ impl<'a> Blend<'a> {
             if bytes.len() != expected {
                 return Err(Error::Invalid("in-place blend byte length mismatch"));
             }
-            Arc::new(ml.layout.clone())
+            Arc::clone(&ml.layout)
         } else {
             if bytes.len() != self.bytes.as_slice().len() {
                 return Err(Error::Invalid("in-place blend byte length mismatch"));
@@ -654,9 +699,9 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::Shared(Arc::new(bytes)),
             overlay: None,
             base_revision: next_revision(),
-            id_revisions: CowMap::new(),
-            mesh_origins: CowMap::new(),
-            default_materials: CowSet::new(),
+            id_revisions: CowMap::default(),
+            mesh_origins: CowMap::default(),
+            default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout,
@@ -916,10 +961,7 @@ impl<'a> Blend<'a> {
             if let Some(dslots) = ov.added_data_order.remove(&id_old) {
                 for dslot in dslots {
                     if let Some(entry) = ov.added.get_mut(dslot).and_then(Option::take) {
-                        ov.added_data_by_owner.remove(&(id_old, entry.block.old));
-                        if ov.added_data_unique.get(&entry.block.old) == Some(&dslot) {
-                            ov.added_data_unique.remove(&entry.block.old);
-                        }
+                        ov.remove_data(id_old, entry.block.old, dslot);
                         ov.live_added_count -= 1;
                     }
                 }
@@ -927,12 +969,11 @@ impl<'a> Blend<'a> {
         }
 
         for (owner_old, data_old) in delta.deleted_data {
-            if let Some(slot) = ov.added_data_by_owner.remove(&(owner_old, data_old)) {
+            if let Some(entry) = ov.data_entry(owner_old, data_old) {
+                let slot = entry.block.start & !OVERLAY_START_BIT;
+                ov.remove_data(owner_old, data_old, slot);
                 if ov.added.get_mut(slot).and_then(Option::take).is_some() {
                     ov.live_added_count -= 1;
-                }
-                if ov.added_data_unique.get(&data_old) == Some(&slot) {
-                    ov.added_data_unique.remove(&data_old);
                 }
             } else {
                 ov.deleted_data.insert((owner_old, data_old));
@@ -996,11 +1037,7 @@ impl<'a> Blend<'a> {
             if is_data {
                 ov.added_data_order.entry(owner_old).or_default().push_back(slot);
                 if spec.old != 0 {
-                    ov.added_data_by_owner.insert((owner_old, spec.old), slot);
-                    ov.added_data_unique
-                        .entry(spec.old)
-                        .and_modify(|existing| *existing = usize::MAX)
-                        .or_insert(slot);
+                    ov.insert_data(owner_old, spec.old, slot);
                 }
             } else {
                 ov.added_id_order.push_back(slot);
@@ -1133,9 +1170,9 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::Shared(Arc::new(bytes)),
             overlay: None,
             base_revision: next_revision(),
-            id_revisions: CowMap::new(),
-            mesh_origins: CowMap::new(),
-            default_materials: CowSet::new(),
+            id_revisions: CowMap::default(),
+            mesh_origins: CowMap::default(),
+            default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1267,9 +1304,9 @@ impl<'a> Blend<'a> {
             bytes: BlendBytes::from_cow(bytes),
             overlay: None,
             base_revision: next_revision(),
-            id_revisions: CowMap::new(),
-            mesh_origins: CowMap::new(),
-            default_materials: CowSet::new(),
+            id_revisions: CowMap::default(),
+            mesh_origins: CowMap::default(),
+            default_materials: CowSet::default(),
             materialized_layout: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
@@ -1308,7 +1345,7 @@ impl<'a> Blend<'a> {
             let mut raw_to_real = HashMap::with_capacity(cap);
             let mut index = HashMap::with_capacity(self.layout.index.len() + ov.added_ids.len());
             let mut unique_data = HashMap::with_capacity(
-                self.layout.unique_data.len() + ov.added_data_by_owner.len(),
+                self.layout.unique_data.len() + ov.added_data.len(),
             );
             let mut owners = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
             let mut owner_olds = Vec::with_capacity(self.layout.owners.len() + ov.added_ids.len());
@@ -1403,18 +1440,18 @@ impl<'a> Blend<'a> {
                 }
             }
 
-            MaterializedLayout {
-                layout: BlockLayout {
+            Arc::new(MaterializedLayout {
+                layout: Arc::new(BlockLayout {
                     blocks,
                     index,
                     unique_data,
                     scoped,
                     owners,
                     owner_olds,
-                },
+                }),
                 raw_starts,
                 raw_to_real,
-            }
+            })
         })
     }
 
@@ -1433,7 +1470,7 @@ impl<'a> Blend<'a> {
                 .take()
                 .expect("as_bytes populated materialized_layout");
             self.bytes = BlendBytes::Shared(Arc::new(bytes));
-            self.layout = Arc::new(ml.layout);
+            self.layout = Arc::clone(&ml.layout);
             self.overlay = None;
             self.ids = Arc::default();
             self.references = OnceLock::new();
@@ -1556,8 +1593,7 @@ impl<'a> Blend<'a> {
             let entry = ov.added.get(slot)?.as_ref()?;
             let owner_old = entry.owner_old;
             if ov.added_ids.contains_key(&owner_old) {
-                let &dslot = ov.added_data_by_owner.get(&(owner_old, old))?;
-                return ov.added.get(dslot)?.as_ref().map(|a| &a.block);
+                return ov.data_entry(owner_old, old).map(|entry| &entry.block);
             }
             let base_start = self
                 .layout
@@ -1573,8 +1609,8 @@ impl<'a> Blend<'a> {
         if ov.deleted_ids.contains(&owner_old) {
             return None;
         }
-        if let Some(&dslot) = ov.added_data_by_owner.get(&(owner_old, old)) {
-            return ov.added.get(dslot)?.as_ref().map(|a| &a.block);
+        if let Some(entry) = ov.data_entry(owner_old, old) {
+            return Some(&entry.block);
         }
         if ov.deleted_data.contains(&(owner_old, old)) {
             return None;
@@ -1611,9 +1647,9 @@ impl<'a> Blend<'a> {
 
     fn unique_data_raw(&self, old: u64) -> Option<&Block> {
         if let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural)
-            && let Some(&slot) = ov.added_data_unique.get(&old)
+            && let Some(&slot) = ov.added_data.get(&old)
         {
-            if slot == usize::MAX || self.base_unique_data_live(old).is_some() {
+            if slot == SCOPED_DATA || self.base_unique_data_live(old).is_some() {
                 return None;
             }
             return ov.added.get(slot)?.as_ref().map(|a| &a.block);
@@ -1990,6 +2026,31 @@ impl<'a> Blend<'a> {
             .filter(|b| b.sdna != 0)
             .flat_map(move |b| (0..b.count).filter_map(move |i| Value::from_raw(self, b, i)))
     }
+    /// Compare exact raw streams without serializing either document.
+    pub fn same_bytes(&self, other: &Blend<'_>) -> bool {
+        let a = self.bytes.as_slice();
+        let b = other.bytes.as_slice();
+        match (&self.overlay, &other.overlay) {
+            (None, None) => return std::ptr::eq(a, b) || a == b,
+            (Some(a_overlay), Some(b_overlay))
+                if std::ptr::eq(a, b) && Arc::ptr_eq(a_overlay, b_overlay) => return true,
+            _ => {}
+        }
+        if self.header != other.header {
+            return false;
+        }
+        let a = self.blocks();
+        let b = other.blocks();
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+            if a != b {
+                return false;
+            }
+            let a = self.payload(a);
+            let b = other.payload(b);
+            std::ptr::eq(a, b) || a == b
+        })
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         let Some(ov) = self.overlay.as_deref() else {
             return self.bytes.as_slice();
@@ -2086,14 +2147,38 @@ impl<'a> Blend<'a> {
     }
 
     pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
-        compression::encode(self.as_bytes(), mode)
-    }
-    pub fn write(&self, mut out: impl Write, mode: Compression) -> Result<()> {
-        match mode {
-            Compression::Raw => self.write_raw(&mut out)?,
-            Compression::Zstd => out.write_all(&self.to_bytes(mode)?)?,
+        let raw = self.bytes.as_slice();
+        if self.overlay.as_ref().is_none_or(|ov| !ov.structural && ov.base_overrides.is_empty()) {
+            return compression::encode(raw, mode);
         }
-        Ok(())
+        if let Some(bytes) = self.materialized_bytes.get() {
+            return compression::encode(bytes, mode);
+        }
+        let size = if self.is_structural() {
+            self.blocks().last().map_or(self.header.len_bytes(), |b| b.start + b.len)
+        } else {
+            raw.len()
+        };
+        let mut bytes = Vec::with_capacity(size);
+        self.write_raw(&mut bytes)?;
+        match mode {
+            Compression::Raw => Ok(bytes),
+            Compression::Zstd => compression::encode(&bytes, mode),
+        }
+    }
+    pub fn write(&self, out: impl Write, mode: Compression) -> Result<()> {
+        match mode {
+            Compression::Raw => self.write_raw(out),
+            Compression::Zstd => {
+                if let Some(bytes) = self.materialized_bytes.get() {
+                    compression::write_zstd(bytes, out)
+                } else if self.overlay.as_ref().is_none_or(|ov| !ov.structural && ov.base_overrides.is_empty()) {
+                    compression::write_zstd(self.bytes.as_slice(), out)
+                } else {
+                    compression::write_zstd(&self.to_bytes(Compression::Raw)?, out)
+                }
+            }
+        }
     }
 }
 
@@ -2143,6 +2228,40 @@ fn id_revision_tracks_owned_payloads_and_distinguishes_checkpoint_branches() {
     mutated.data_mut_in(other, data).unwrap()[0] ^= 4;
     assert_ne!(first.id_revision(other), mutated.id_revision(other));
     assert_eq!(first.id_revision(owner), mutated.id_revision(owner));
+}
+
+#[cfg(test)]
+#[test]
+fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
+    let blend = Blend::parse(include_bytes!("../tests/instances.blend")).unwrap();
+    let object = blend.ids("OB").next().unwrap().old();
+    let scene = blend.ids("SC").next().unwrap().old();
+    let address = u64::MAX;
+    let added = [(object, 1), (scene, 2)].into_iter().map(|(owner, byte)| AddedBlockSpec {
+        owner: Some(owner),
+        code: *b"DATA",
+        old: address,
+        sdna: 0,
+        count: 1,
+        payload: vec![byte].into(),
+    }).collect();
+    let mut edited = blend.with_delta(BlockDelta { added, ..Default::default() }).unwrap();
+    let checkpoint = edited.clone_shared();
+    let stream = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
+    assert!(edited.same_bytes(&stream));
+    assert!(!edited.same_bytes(&blend));
+    assert_eq!(edited.local_payload(object, address), Some([1].as_slice()));
+    assert_eq!(edited.local_payload(scene, address), Some([2].as_slice()));
+
+    edited.apply_delta_in_place(BlockDelta {
+        deleted_data: vec![(object, address)],
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(edited.local_payload(object, address), None);
+    assert_eq!(edited.local_payload(scene, address), Some([2].as_slice()));
+    assert_eq!(checkpoint.local_payload(object, address), Some([1].as_slice()));
+    assert!(checkpoint.same_bytes(&stream));
+    assert!(!checkpoint.same_bytes(&edited));
 }
 
 #[cfg(test)]

@@ -2090,7 +2090,7 @@ impl NativeEngine {
             &[action.old()],
             Mode::Append,
         )?;
-        super::write_file(Path::new(&path), &merged.bytes)?;
+        super::write_file(Path::new(&path), |out| Ok(std::io::Write::write_all(out, &merged.bytes)?))?;
         Ok(())
     }
 }

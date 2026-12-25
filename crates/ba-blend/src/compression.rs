@@ -4,11 +4,11 @@ use crate::{Error, Result};
 use flate2::read::MultiGzDecoder;
 use ruzstd::{
     decoding::{FrameDecoder, StreamingDecoder},
-    encoding::{CompressionLevel, compress_to_vec},
+    encoding::{CompressionLevel, compress},
 };
 use std::{
     borrow::Cow,
-    io::{self, Read},
+    io::{self, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -33,9 +33,43 @@ pub(crate) fn decode(input: &[u8], limit: usize) -> Result<Cow<'_, [u8]>> {
 pub(crate) fn encode(input: &[u8], mode: Compression) -> Result<Vec<u8>> {
     match mode {
         Compression::Raw => Ok(input.to_vec()),
-        Compression::Zstd => catch_unwind(|| compress_to_vec(input, CompressionLevel::Fastest))
-            .map_err(|_| Error::Invalid("zstd compression failed")),
+        Compression::Zstd => {
+            let mut bytes = Vec::new();
+            write_zstd(input, &mut bytes)?;
+            Ok(bytes)
+        }
     }
+}
+
+pub(crate) fn write_zstd(input: &[u8], out: impl Write) -> Result<()> {
+    // ruzstd's sink currently unwraps write errors. Keep the first error so
+    // failed saves return the actual I/O cause instead of a compressor panic.
+    struct Sink<W> {
+        out: W,
+        error: Option<io::Error>,
+    }
+    impl<W: Write> Write for Sink<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.error.is_none() {
+                self.error = self.out.write_all(bytes).err();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.error.is_none() {
+                self.error = self.out.flush().err();
+            }
+            Ok(())
+        }
+    }
+
+    let mut sink = Sink { out, error: None };
+    let result = catch_unwind(AssertUnwindSafe(|| compress(input, &mut sink, CompressionLevel::Fastest)));
+    if let Some(error) = sink.error {
+        return Err(error.into());
+    }
+    result.map_err(|_| Error::Invalid("zstd compression failed"))
 }
 
 fn append(source: impl Read, out: &mut Vec<u8>, limit: usize) -> Result<()> {

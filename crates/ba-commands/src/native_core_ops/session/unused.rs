@@ -9,9 +9,7 @@
 //! as a user generally keeps its target too. Weak override item references do not.
 
 use ba_blend::{Blend, Block, Dna, Endian};
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::{collections::HashMap, io::{self, Write}, rc::Rc};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 
@@ -235,31 +233,34 @@ struct Datablock {
     /// override: the counts a reader asks what reopening would lose. A local datablock keeps
     /// the count it has, which no reader trusts, so a scene without linked data is written
     /// byte for byte.
-    users_at: Option<usize>,
+    users_at: Option<(usize, [u8; 4])>,
 }
 
 fn datablock(file: &Blend<'_>, head: &Block) -> Option<Datablock> {
     let id = file.get(head.old)?;
     // A placeholder is the header alone; any other datablock starts with it.
-    let prefix = if id.ty() == "ID" { "" } else { "id." };
-    let field = |name: &str| format!("{prefix}{name}");
-    id.field(&field("flag"))?;
+    let placeholder = id.ty() == "ID";
+    let record = id;
+    let id = if placeholder { id } else { id.field("id")? };
+    let flag = id.field("flag")?.int("");
     let code: &[u8] = &head.code[..2];
-    let library = id.ptr(&field("lib"));
-    let linked = library != 0 || id.ty() == "ID";
-    let users_at = id
-        .field(&field("us"))
-        .filter(|users| users.bytes().len() == 4)
-        .filter(|_| linked || code == b"LI" || id.ptr(&field("override_library")) != 0)
-        .and_then(|users| head.start.checked_add(users.offset()));
+    let library = id.ptr("lib");
+    let linked = library != 0 || placeholder;
+    let users_at = if linked || code == b"LI" || id.ptr("override_library") != 0 {
+        id.field("us").and_then(|users| {
+            Some((head.start.checked_add(users.offset())?, users.bytes().try_into().ok()?))
+        })
+    } else {
+        None
+    };
     Some(Datablock {
         linked,
         library,
         is_library: code == b"LI",
-        fake_user: id.int(&field("flag")) & ID_FLAG_FAKEUSER != 0,
-        runtime: id.int(&field("tag")) & (1 << 2) != 0,
+        fake_user: flag & ID_FLAG_FAKEUSER != 0,
+        runtime: id.int("tag") & (1 << 2) != 0,
         always_written: ALWAYS_WRITTEN.iter().any(|kept| kept.as_slice() == code),
-        shapes: if code == b"KE" { id.ptr("from") } else { 0 },
+        shapes: if code == b"KE" { record.ptr("from") } else { 0 },
         users_at,
     })
 }
@@ -405,9 +406,64 @@ fn mark(flags: &mut [bool], index: usize) {
     }
 }
 
-/// The document's stream as a save writes it. Borrowed when nothing is left out and the user
-/// counts it stores for linked data are already the stream's own.
-pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
+struct Splice {
+    start: usize,
+    end: usize,
+    replacement: [u8; 8],
+    len: usize,
+}
+
+pub(super) struct WritePlan(Vec<Splice>);
+
+impl WritePlan {
+    pub(super) fn unchanged(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn write(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {
+        file.write(SpliceWriter { out, splices: &self.0, offset: 0 }, ba_blend::Compression::Raw)
+    }
+}
+
+struct SpliceWriter<'a, W> {
+    out: W,
+    splices: &'a [Splice],
+    offset: usize,
+}
+
+impl<W: Write> Write for SpliceWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut rest = bytes;
+        while let Some((splice, tail)) = self.splices.split_first() {
+            let before = splice.start.saturating_sub(self.offset);
+            if before >= rest.len() {
+                break;
+            }
+            if self.offset <= splice.start {
+                self.out.write_all(&rest[..before])?;
+                self.out.write_all(&splice.replacement[..splice.len])?;
+            }
+            let next = (splice.end - self.offset).min(rest.len());
+            self.offset += next;
+            rest = &rest[next..];
+            if self.offset == splice.end {
+                self.splices = tail;
+            } else {
+                break;
+            }
+        }
+        self.out.write_all(rest)?;
+        self.offset += rest.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Plan only the bytes changed by saving: unused blocks, user counts and weak pointers.
+pub(super) fn write_plan(file: &Blend<'_>) -> WritePlan {
     let blocks = file.blocks();
     let groups = groups(blocks);
     let ids: HashMap<u64, usize> = groups
@@ -436,19 +492,15 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
         .collect();
     let written = decide(blocks, &groups, &ids, &info, &targets);
 
-    let bytes = file.as_bytes();
     let endian = file.header().endian;
-    let mut out: Option<Vec<u8>> = None;
+    let mut changes = Vec::new();
     // Linked data stores the users the stream shows for it, so whoever reads the file next
     // finds counts that are true of it.
     for (&group, datablock) in &info {
         if marked(&written.left_out, group) {
             continue;
         }
-        let Some((at, end)) = datablock
-            .users_at
-            .and_then(|at| Some((at, at.checked_add(4)?)))
-        else {
+        let Some((at, previous)) = datablock.users_at else {
             continue;
         };
         let Some(old) = groups
@@ -471,20 +523,17 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
             Endian::Little => users.to_le_bytes(),
             Endian::Big => users.to_be_bytes(),
         };
-        if bytes.get(at..end) != Some(&stored[..])
-            && let Some(slot) = out.get_or_insert_with(|| bytes.to_vec()).get_mut(at..end)
-        {
-            slot.copy_from_slice(&stored);
+        if previous != stored {
+            let mut replacement = [0; 8];
+            replacement[..4].copy_from_slice(&stored);
+            changes.push(Splice { start: at, end: at + 4, replacement, len: 4 });
         }
     }
-    if !written.left_out.contains(&true) {
-        return out.map_or(Cow::Borrowed(bytes), Cow::Owned);
-    }
-
-    let mut out = out.unwrap_or_else(|| bytes.to_vec());
     // These are weak selectors, not users. Preserve the name and index in
     // the override operation but clear pointers to IDs absent from the file.
-    if let Some(sdna) = file.dna().find("IDOverrideLibraryPropertyOperation") {
+    if written.left_out.contains(&true)
+        && let Some(sdna) = file.dna().find("IDOverrideLibraryPropertyOperation")
+    {
         let stride = file.dna().structure(sdna).map_or(0, |s| s.size);
         let width = file.header().pointer_size;
         if stride >= width {
@@ -502,7 +551,7 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
                         };
                         if ids.get(&address).is_some_and(|&group| marked(&written.left_out, group)) {
                             let at = block.start + i * stride + field.offset;
-                            out[at..at + width].fill(0);
+                            changes.push(Splice { start: at, end: at + width, replacement: [0; 8], len: width });
                         }
                     }
                 }
@@ -510,38 +559,29 @@ pub(super) fn written_stream<'a>(file: &'a Blend<'_>) -> Cow<'a, [u8]> {
         }
     }
 
-    // Close the gaps the left-out datablocks leave, front to back.
     let block_size = file.header().block_size();
-    let (mut read, mut write) = (0, 0);
-    for group in groups
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| marked(&written.left_out, *index))
-        .map(|(_, group)| group)
-    {
-        let ends = blocks
-            .get(group.head)
-            .zip(group.end.checked_sub(1).and_then(|last| blocks.get(last)));
-        let Some((start, end)) = ends.map(|(first, last)| {
-            (
-                first.start.saturating_sub(block_size),
-                last.start.saturating_add(last.len),
-            )
-        }) else {
-            return Cow::Borrowed(bytes);
-        };
-        if start < read || end < start || end > out.len() {
-            // Blocks that are not where their headers say: write the document as it is.
-            return Cow::Borrowed(bytes);
+    for (index, group) in groups.iter().enumerate() {
+        if marked(&written.left_out, index) {
+            let last = &blocks[group.end - 1];
+            changes.push(Splice {
+                start: blocks[group.head].start - block_size,
+                end: last.start + last.len,
+                replacement: [0; 8],
+                len: 0,
+            });
         }
-        out.copy_within(read..start, write);
-        write += start - read;
-        read = end;
     }
-    let tail = out.len() - read;
-    out.copy_within(read.., write);
-    out.truncate(write + tail);
-    Cow::Owned(out)
+    // A deleted group can cover a weak pointer patch. Keep only the deletion.
+    changes.sort_unstable_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut end = 0;
+    changes.retain(|s| {
+        if s.start < end {
+            return false;
+        }
+        end = s.end;
+        true
+    });
+    WritePlan(changes)
 }
 #[cfg(test)]
 mod tests {
@@ -549,6 +589,12 @@ mod tests {
     use super::*;
     use ba_core::dom::{Kind, NativeEngine};
     use serde_json::json;
+
+    fn written_stream(file: &Blend<'_>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_plan(file).write(file, &mut bytes).unwrap();
+        bytes
+    }
 
     /// The names of the datablocks of `code` in the stream a save of `engine` writes.
     fn written(engine: &NativeEngine, code: &str) -> Vec<String> {
@@ -650,7 +696,7 @@ mod tests {
         for h in [Harness::factory(), Harness::empty()] {
             let document = h.engine.document();
             assert!(
-                matches!(written_stream(document), Cow::Borrowed(_)),
+                write_plan(document).unchanged(),
                 "a fresh scene holds nothing unused"
             );
         }
@@ -694,7 +740,7 @@ mod tests {
         assert!(h.engine.find(Kind::Material, "Orphan").is_ok());
 
         // What is written is a scene of its own: it opens, and nothing in it is unused.
-        let stream = written_stream(h.engine.document()).into_owned();
+        let stream = written_stream(h.engine.document());
         assert!(stream.len() < live.len());
         let reopened = NativeEngine::from_bytes(&stream).expect("the written scene opens");
         assert_eq!(reopened.document().ids("OB").count(), 4);
@@ -717,9 +763,6 @@ mod tests {
         h.engine.unlink_object(master, cube).unwrap();
         assert_eq!(written(&h.engine, "GR"), ["Props"]);
         assert_eq!(written(&h.engine, "OB"), ["Camera", "Cube", "Light"]);
-        assert!(matches!(
-            written_stream(h.engine.document()),
-            Cow::Borrowed(_)
-        ));
+        assert!(write_plan(h.engine.document()).unchanged());
     }
 }
