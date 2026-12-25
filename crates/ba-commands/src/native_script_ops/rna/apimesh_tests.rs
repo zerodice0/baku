@@ -556,6 +556,26 @@ return [replaced, isRemoved(second), count, third.vertices[0].co.z === object.da
 }
 
 #[test]
+fn undeformed_mesh_reads_pin_original_position_and_uv_pages() {
+    let actual = js(r#"
+const object = D.objects.get("Cube"), authored = object.data;
+const a = C.evaluated_depsgraph_get();
+const before = object.evaluated_get(a).to_mesh();
+const firstZ = authored.vertices[0].co.z;
+const firstUv = authored.uv_layers.active.data[0].uv.x;
+authored.vertices[0].co.z = firstZ + 0.25;
+authored.uv_layers.active.data[0].uv.x = firstUv + 0.125;
+const b = C.evaluated_depsgraph_get();
+const current = object.evaluated_get(b).data;
+return [before.vertices[0].co.z === firstZ, before.uv_layers.active.data[0].uv.x === firstUv,
+  current.vertices[0].co.z === firstZ + 0.25, current.uv_layers.active.data[0].uv.x === firstUv + 0.125,
+  current.polygons[0].vertices.length === authored.polygons[0].vertices.length &&
+  current.polygons[0].vertices[1] === authored.polygons[0].vertices[1]];
+"#);
+    assert_eq!(actual, json!([true, true, true, true, true]));
+}
+
+#[test]
 fn parity_apimesh_hair_mutation_and_normals() {
     let actual = js(r#"
 const hair=D.hair_curves.new('Hair');

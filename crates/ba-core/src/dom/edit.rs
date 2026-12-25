@@ -71,6 +71,7 @@ pub(super) struct EditFinish {
     pub next_addr: u64,
     pub object_transforms_only: bool,
     pub mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
+    pub metadata_only: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -81,6 +82,7 @@ pub(super) struct Edit<'a> {
     shared: HashMap<Key, BlockPayload>,
     mesh_copies: Vec<(u64, u64)>,
     mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
+    metadata_only: bool,
     default_materials: Vec<u64>,
     added: Vec<Key>,
     deleted: HashSet<Key>,
@@ -113,6 +115,7 @@ impl<'a> Edit<'a> {
             shared: HashMap::default(),
             mesh_copies: Vec::new(),
             mesh_row: None,
+            metadata_only: false,
             default_materials: Vec::new(),
             added: Vec::new(),
             deleted: HashSet::default(),
@@ -303,6 +306,10 @@ impl<'a> Edit<'a> {
         self.added.reserve(count);
         self.shared.reserve(count);
         Ok(self.next)
+    }
+
+    pub(super) fn note_metadata_only(&mut self) {
+        self.metadata_only = true;
     }
 
     pub(super) fn note_mesh_row(&mut self, old: u64, kind: super::MeshEditKind, rows: std::ops::Range<usize>) {
@@ -841,6 +848,7 @@ impl<'a> Edit<'a> {
             next_addr: self.next,
             object_transforms_only,
             mesh_row: self.mesh_row,
+            metadata_only: self.metadata_only,
         })
     }
 }

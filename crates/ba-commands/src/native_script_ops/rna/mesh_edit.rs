@@ -898,63 +898,61 @@ fn snapshot_slice<T>(values: &[T], range: Option<(usize, usize)>) -> &[T] {
     }
 }
 
+enum MeshSnapshotBacking {
+    Authored(ba_core::dom::AuthoredMeshColumns, std::sync::OnceLock<Rna<ba_blend::mesh::Mesh>>),
+    Cage(std::sync::Arc<ba_blend::mesh::Mesh>),
+}
+
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
     step("Object.to_mesh", |run| {
         let object = run.refs.record(number(&args, 0)?)?;
         let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let mut warnings = Vec::new();
-        let mut slots = Vec::new();
-        let mesh = run.engine.object_polygon_mesh_in(
-            object,
-            evaluated,
-            &mut warnings,
-            Some(&mut slots),
-        )?;
-        mesh_warnings(run, warnings);
-        let Some(read) = mesh else {
-            return Ok(HostValue::from_json(&Value::Null));
-        };
-        let mesh = &*read.mesh;
+        let value = run.engine.value(object)?;
+        let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
+        let (backing, source_old, authored, original_rest, rest_position, name, lengths, slots) =
+            if let Some((mesh, columns)) = run.engine.object_authored_mesh_columns(object, evaluated)? {
+                let name = if mesh.id_name().is_empty() { value.id_name() } else { mesh.id_name() };
+                let lengths = columns.lengths();
+                (MeshSnapshotBacking::Authored(columns, Default::default()),
+                    mesh.old(), true, None, rest, HostValue::from(name), lengths,
+                    run.engine.object_conversion_materials(object)?)
+            } else {
+                let mut warnings = Vec::new();
+                let mut slots = Vec::new();
+                let read = run.engine.object_polygon_mesh_in(object, evaluated, &mut warnings, Some(&mut slots))?;
+                let Some(read) = read else {
+                    mesh_warnings(run, warnings);
+                    return Ok(HostValue::Null);
+                };
+                let mesh = &*read.mesh;
+                let original_rest = (rest && !read.authored).then(|| run.engine.mesh_read(object)).transpose()?;
+                let rest_position = rest && (read.authored || original_rest.as_ref().is_some_and(|original| {
+                    original.corner_verts == mesh.corner_verts
+                        && original.face_offsets == mesh.face_offsets
+                        && original.positions.len() == mesh.positions.len()
+                }));
+                if rest && !rest_position {
+                    warnings.push(format!(
+                        "Object '{}': evaluation cannot yet propagate rest_position through topology-changing modifiers",
+                        value.id_name()
+                    ));
+                }
+                let name = if read.name().is_empty() { value.id_name() } else { read.name() };
+                let name = HostValue::from(name);
+                let lengths = [mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len(), mesh.corner_verts.len()];
+                mesh_warnings(run, warnings);
+                (MeshSnapshotBacking::Cage(read.mesh), read.source_old, read.authored,
+                    original_rest, rest_position, name, lengths, slots)
+            };
         let materials = HostValue::array(slots.into_iter().map(|slot| {
             slot.map_or(HostValue::Null, |mat| HostValue::Number(run.refs.intern(RnaRef::Record(mat))))
         }));
-        let value = run.engine.value(object)?;
-        let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
-        let original_rest = (rest && !read.authored).then(|| run.engine.mesh_read(object)).transpose()?;
-        let rest_position = if rest {
-            let original = original_rest.as_ref().unwrap_or(mesh);
-            if original.corner_verts == mesh.corner_verts
-                && original.face_offsets == mesh.face_offsets
-                && original.positions.len() == mesh.positions.len()
-            {
-                true
-            } else {
-                let warning = format!(
-                    "Object '{}': evaluation cannot yet propagate rest_position through topology-changing modifiers",
-                    run.engine.value(object)?.id_name()
-                );
-                mesh_warnings(run, vec![warning]);
-                false
-            }
-        } else {
-            false
-        };
-        let name = if read.name().is_empty() {
-            run.engine.value(object)?.id_name()
-        } else {
-            read.name()
-        };
-        let name = HostValue::from(name);
-        let lengths = HostValue::array([
-            mesh.positions.len(), mesh.edges.len(), mesh.face_offsets.len(), mesh.corner_verts.len(),
-        ].map(|n| HostValue::Number(n as f64)));
+        let lengths = HostValue::array(lengths.map(|n| HostValue::Number(n as f64)));
         // Capture the authored stream as well as the evaluated cage, so a
         // later column read never uses bytes from a subsequent document edit.
         let document = run.engine.document_arc();
-        let authored = read.authored;
-        let source_old = read.source_old;
         let object_old = object.old();
-        let captured = std::sync::Mutex::new(Some((read.mesh, document, original_rest)));
+        let captured = std::sync::Mutex::new(Some((backing, document, original_rest)));
         let matches_authored = std::sync::OnceLock::new();
         let column = HostFunction::new(move |args, _| -> Host {
             let mut captured = captured.lock().unwrap();
@@ -964,7 +962,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 drop(captured.take());
                 return Ok(HostValue::Undefined);
             }
-            let (Some(HostValue::String(key)), Some((mesh, document, original_rest))) =
+            let (Some(HostValue::String(key)), Some((backing, document, original_rest))) =
                 (args.first(), captured.as_ref())
             else {
                 return Ok(HostValue::Undefined);
@@ -972,6 +970,29 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             let range = match (args.get(1), args.get(2)) {
                 (Some(HostValue::Number(start)), Some(HostValue::Number(len))) => Some((*start as usize, *len as usize)),
                 _ => None,
+            };
+            let key = key.to_string_lossy();
+            let key = key.as_ref();
+            let mesh = match backing {
+                MeshSnapshotBacking::Cage(mesh) => mesh.as_ref(),
+                MeshSnapshotBacking::Authored(columns, mesh) => {
+                    match key {
+                        "uvNames" => return Ok(HostValue::array(columns.uv_names().map(HostValue::from))),
+                        "activeUV" => return Ok(document.get(source_old).map(|m| m.string("active_uv_map_attribute"))
+                            .filter(|name| !name.is_empty()).map_or(HostValue::Null, HostValue::from)),
+                        "restPosition" if !rest_position => return Ok(HostValue::Null),
+                        _ => {}
+                    }
+                    if let Some(bytes) = columns.read_words(key, range) {
+                        let kind = match key {
+                            "edges" | "offsets" | "corners" | "cornerEdges" => TypedKind::I32,
+                            _ => TypedKind::F32,
+                        };
+                        return Ok(HostValue::TypedArray(TypedArray::new(kind, bytes).expect("whole words")));
+                    }
+                    mesh.get_or_init(|| document.mesh(source_old).map_err(Into::into))
+                        .as_ref().map_err(|error| thrown(error))?
+                }
             };
             let f32_column = |values: &[f32]| f32_array(snapshot_slice(values, range));
             let i32_column = |values: &[i32]| i32_array(snapshot_slice(values, range));
@@ -991,7 +1012,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                         .is_none_or(|count| usize::try_from(count.int("")).ok() == Some(mesh.positions.len()))
                 }) && document.mesh(source_old).is_ok_and(|source| matches(&source))
             });
-            Ok(match key.to_string_lossy().as_ref() {
+            Ok(match key {
                 "positions" => f32_column(mesh.positions.as_flattened()),
                 "edges" => i32_column(mesh.edges.as_flattened()),
                 "offsets" => i32_column(&mesh.face_offsets),
