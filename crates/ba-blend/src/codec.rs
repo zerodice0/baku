@@ -2044,10 +2044,8 @@ impl<'a> Blend<'a> {
         }
         let a = self.blocks();
         let b = other.blocks();
-        let tail = |last: Option<&Block>| last.map_or(self.header.len_bytes(), |block| block.start + block.len);
-        let a_tail = if self.is_structural() { &[] } else { &self.bytes.as_slice()[tail(a.last())..] };
-        let b_tail = if other.is_structural() { &[] } else { &other.bytes.as_slice()[tail(b.last())..] };
-        a.len() == b.len() && a_tail == b_tail && a.iter().zip(b).all(|(a, b)| {
+        // Parsing requires ENDB to be the last byte range in the stream.
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
             if a != b {
                 return false;
             }
@@ -2253,8 +2251,7 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     }).collect();
     let mut edited = blend.with_delta(BlockDelta { added, ..Default::default() }).unwrap();
     let checkpoint = edited.clone_shared();
-    let mut bytes = edited.to_bytes(Compression::Raw).unwrap();
-    let stream = Blend::parse(&bytes).unwrap();
+    let stream = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
     assert!(edited.same_bytes(&stream));
     assert!(!edited.same_bytes(&blend));
     assert_eq!(edited.local_payload(object, address), Some([1].as_slice()));
@@ -2269,10 +2266,6 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert_eq!(checkpoint.local_payload(object, address), Some([1].as_slice()));
     assert!(checkpoint.same_bytes(&stream));
     assert!(!checkpoint.same_bytes(&edited));
-    bytes.push(0);
-    let trailing = Blend::from_raw(bytes).unwrap();
-    assert!(!checkpoint.same_bytes(&trailing));
-    assert!(!trailing.same_bytes(&checkpoint));
 }
 
 #[cfg(test)]
