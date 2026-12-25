@@ -12,6 +12,7 @@ mod split;
 pub mod usd;
 
 use crate::{Blend, Dna, Error, Result, Value};
+use rayon::prelude::*;
 
 const DT_BOOL: i16 = 0;
 const DT_INT16_2D: i16 = 2;
@@ -1021,6 +1022,20 @@ fn custom_data_layer_offsets(dna: &Dna) -> Result<(usize, usize, usize)> {
     Ok((stride, ty.offset, data.offset))
 }
 
+/// Vertex group weights of a mesh ID, exactly as [`Blend::mesh`] decodes them.
+pub fn vertex_weights(
+    blend: &Blend<'_>,
+    id: Value<'_>,
+    vertex_count: usize,
+) -> Result<(Vec<String>, Vec<Vec<(u32, f32)>>)> {
+    let groups: Vec<String> = id
+        .list("vertex_group_names")
+        .map(|group| group.string("name").to_string())
+        .collect();
+    let weights = extract_weights(blend, id, vertex_count, &groups)?;
+    Ok((groups, weights))
+}
+
 fn extract_weights(
     blend: &Blend<'_>,
     id: Value<'_>,
@@ -1040,8 +1055,7 @@ fn extract_weights(
     if bytes.len() < need {
         return Err(Error::Invalid("truncated vertex weights"));
     }
-    let mut weights = vec_capacity(vertex_count)?;
-    for vertex in 0..vertex_count {
+    let row = |vertex: usize| -> Result<Vec<(u32, f32)>> {
         let base = vertex * STRIDE;
         let dw_ptr = u64_at(bytes, base)?;
         let totweight_i = i32_at(bytes, base + POINTER_SIZE)?;
@@ -1051,8 +1065,7 @@ fn extract_weights(
         let totweight = usize::try_from(totweight_i)
             .map_err(|_| Error::Invalid("vertex weight count too large"))?;
         if totweight == 0 {
-            weights.push(Vec::new());
-            continue;
+            return Ok(Vec::new());
         }
         if dw_ptr == 0 {
             return Err(Error::Invalid("missing vertex weights"));
@@ -1073,7 +1086,24 @@ fn extract_weights(
             let weight = f32_at(entry, 4)?;
             group_weights.push((group, weight));
         }
-        weights.push(group_weights);
+        Ok(group_weights)
+    };
+    let mut weights = vec_capacity(vertex_count)?;
+    // Every row is a block of its own; large meshes decode chunks in parallel.
+    const CHUNK: usize = 1 << 15;
+    if vertex_count <= CHUNK {
+        for vertex in 0..vertex_count {
+            weights.push(row(vertex)?);
+        }
+        return Ok(weights);
+    }
+    let chunks: Vec<Result<Vec<_>>> = (0..vertex_count.div_ceil(CHUNK))
+        .into_par_iter()
+        .map(|chunk| (chunk * CHUNK..vertex_count.min((chunk + 1) * CHUNK)).map(row).collect())
+        .collect();
+    // The first failing chunk reports, as the sequential decode would.
+    for chunk in chunks {
+        weights.extend(chunk?);
     }
     Ok(weights)
 }

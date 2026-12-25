@@ -291,6 +291,9 @@ fn mirror_options_supported(raw: ba_blend::Value<'_>) -> bool {
 
 /// The subset of modifier settings with a direct, independent column plan.
 pub(crate) enum DirectModifier {
+    /// Already evaluated point positions of a deformation that keeps the
+    /// stored topology.
+    Positions(Vec<[f32; 3]>),
     Displace(Option<Vec3>),
     Array(Array),
     Mirror(Mat4),

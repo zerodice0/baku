@@ -1593,6 +1593,34 @@ pub(crate) fn apply_modifier_cage(
     modifier_cage(file, object_old, modifier_old, false, true, Some(source))
 }
 
+/// [`apply_modifier_cage`] for an armature, which only moves points: `mesh`
+/// needs just the stored positions, vertex groups and weights.
+pub(crate) fn apply_armature_positions(
+    file: &Blend<'_>,
+    object_old: u64,
+    modifier_old: u64,
+    mesh: &Mesh,
+) -> Result<Vec<[f32; 3]>> {
+    let file = file.clone_shared().with_root_bound(None)
+        .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+    let mut objects: Vec<_> = file.objects().collect();
+    let frame = nodes_mesh::saved_frame(&file)?;
+    super::animation::sample(&file, &mut objects, frame);
+    let object = objects.iter().find(|o| o.old == object_old).context("missing modifier owner")?;
+    let modifier = object.modifiers.iter().find(|m| m.old == modifier_old).context("modifier is not on the owner")?;
+    ensure!(modifier.kind == "ARMATURE", "not an armature modifier");
+    let points = mesh.positions.len();
+    ensure!(mesh.weights.len() == points, "missing generated armature weights");
+    ensure!(
+        super::rigs::generated_skin_cost(&file, object)?.saturating_add(points) <= 64_000_000,
+        "skin exceeds the application budget"
+    );
+    let worlds = objects.iter().map(|o| (o.old, glam::Mat4::from_cols_array_2d(&o.matrix_world))).collect();
+    let sample = super::rigs::evaluate_poses(&file, std::path::Path::new("."), &objects, frame);
+    let nodes = NodesContext::new(&objects, &sample.skins, &worlds, &sample.poses);
+    super::rigs::skin_generated(&file, object, modifier, mesh, None, &nodes, false)
+}
+
 pub(crate) fn decimate_face_count(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<usize> {
     Ok(modifier_cage(file, object_old, modifier_old, true, true, None)?.face_count())
 }
@@ -2676,7 +2704,7 @@ fn run_stack<'a>(
             charge(remaining, super::rigs::generated_skin_cost(file, object)?)?;
             let saved_prev = mesh.positions.clone();
             mesh.positions =
-                super::rigs::skin_generated(file, object, m, &mesh, prev_cos.as_deref(), nodes)
+                super::rigs::skin_generated(file, object, m, &mesh, prev_cos.as_deref(), nodes, true)
                     .context("unsupported armature stack")?;
             prev_deform_cos = Some(saved_prev);
             mesh.normals.clear();
