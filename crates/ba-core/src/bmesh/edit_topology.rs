@@ -38,7 +38,7 @@ impl Mesh {
             ok
         });
         if !self.attrs.edge_attrs.is_empty() {
-            let edges: BTreeSet<_> = self.edges.iter().map(|&[a, b]| key(a, b)).collect();
+            let edges: FxHashSet<_> = self.edges.iter().map(|&[a, b]| key(a, b)).collect();
             for attr in &mut self.attrs.edge_attrs {
                 attr.values.retain(|k, _| edges.contains(k));
             }
@@ -1422,15 +1422,34 @@ impl Mesh {
 
     /// Compact the original cage in place after copying the other parts.
     pub fn retain_geometry(mut self, verts: &[usize], edges: &[usize], faces: &[usize]) -> Mesh {
-        let wanted: BTreeSet<_> = faces.iter().copied().collect();
-        let kept_boundary = self.face_edges_for(&wanted);
-        let edges: FxHashSet<_> = edges.iter().copied().collect();
-        let mut keep = vec![false; self.positions.len()];
-        for &i in verts {
-            keep[i] = true;
+        let mut face_keep = vec![false; self.faces.len()];
+        for &i in faces { face_keep[i] = true; }
+        let mut edge_keep = vec![false; self.edges.len()];
+        for &i in edges { edge_keep[i] = true; }
+        let face_edges = || faces.iter().flat_map(|&i| {
+            self.faces[i].pairs().map(|(a, b)| key(a.vertex, b.vertex))
+        });
+        if edges.len() > self.edges.len() / 2 {
+            // For a small split, only the excluded edges need a boundary lookup.
+            let mut pending: FxHashMap<_, _> = self.edges.iter().enumerate()
+                .filter_map(|(i, &[a, b])| (!edge_keep[i]).then(|| (key(a, b), i)))
+                .collect();
+            if !pending.is_empty() {
+                for edge in face_edges() {
+                    if let Some(i) = pending.remove(&edge) {
+                        edge_keep[i] = true;
+                        if pending.is_empty() { break; }
+                    }
+                }
+            }
+            self.retain_edges(|i, _| edge_keep[i]);
+        } else {
+            let boundary: FxHashSet<_> = face_edges().collect();
+            self.retain_edges(|i, e| edge_keep[i] || boundary.contains(&e));
         }
-        self.retain_faces(|i| wanted.contains(&i));
-        self.retain_edges(|i, e| kept_boundary.contains(&e) || edges.contains(&i));
+        self.retain_faces(|i| face_keep[i]);
+        let mut keep = vec![false; self.positions.len()];
+        for &i in verts { keep[i] = true; }
         self.remove_unused(keep);
         self
     }
@@ -1499,6 +1518,23 @@ mod tests {
             faces,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn separate_retains_shared_boundary_and_authored_wires_in_order() {
+        let mut mesh = panels();
+        mesh.positions.push(Vec3::new(3., 0., 0.));
+        mesh.edges.push([5, 6]);
+        mesh.rebuild(&FxHashSet::default());
+        let shared = key(1, 4);
+        let other_edges: Vec<_> = mesh.edges.iter().enumerate()
+            .filter_map(|(i, &[a, b])| (key(a, b) != shared).then_some(i))
+            .collect();
+        let expected = mesh.extract_geometry(&[], &other_edges, &[1]);
+        let actual = mesh.clone().retain_geometry(&[], &other_edges, &[1]);
+        assert_eq!(actual, expected);
+        let wire = mesh.extract_geometry(&[], &[0], &[1]);
+        assert_eq!(mesh.retain_geometry(&[], &[0], &[1]), wire);
     }
 
     #[test]

@@ -2,9 +2,6 @@
 //! editing; deletion compacts them in order only when the DOM needs the cage.
 use super::{selection::signature, *};
 
-// BMesh budgets bound vertex and edge indices to 32 bits.
-fn packed([a, b]: Edge) -> u64 { ((a as u64) << 32) | b as u64 }
-
 #[derive(Clone, Copy)]
 struct EdgeInfo {
     index: u32,
@@ -30,9 +27,7 @@ impl EditCage {
             if faces.next().is_some() { return None; }
             face
         };
-        mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
-        mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
-        mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
+        clear_selection_layers(&mut mesh);
         Some(Self {
             mesh, edges: FxHashMap::default(), removed: FxHashSet::default(), face: Some(face),
             history: selection.history, active: selection.active_face, dirty: false, appended: false,
@@ -42,15 +37,50 @@ impl EditCage {
     pub fn mesh(&self) -> &Mesh { &self.mesh }
     pub fn face(&self) -> Option<usize> { self.face }
 
+    pub(crate) fn resident_bytes(&self) -> usize {
+        fn cap<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+        let mesh = &self.mesh;
+        let a = &mesh.attrs;
+        // Include allocated capacity (and allocator/node overhead, rather than
+        // just the serialized element sizes) in the cache admission bound.
+        let mut bytes = cap(&mesh.positions)
+            + cap(&mesh.edges)
+            + cap(&mesh.faces)
+            + mesh.faces.iter().map(|f| cap(&f.corners) + 16).sum::<usize>()
+            + cap(&self.history)
+            + self.edges.capacity() * (2 * std::mem::size_of::<(u64, EdgeInfo)>() + 2)
+            + self.removed.capacity() * (2 * std::mem::size_of::<usize>() + 2)
+            + cap(&a.vertex_group_names)
+            + a.vertex_group_names.iter().map(|n| n.capacity() + 16).sum::<usize>()
+            + cap(&a.vertex_weights)
+            + a.vertex_weights.iter().filter(|r| r.capacity() != 0).map(|r| cap(r) + 16).sum::<usize>()
+            + cap(&a.shape_keys)
+            + a.shape_keys.iter().map(|k| k.name.capacity() + cap(&k.deltas) + 32).sum::<usize>()
+            + cap(&a.edge_attrs)
+            + cap(&a.corner_attrs);
+        for attrs in [&a.point_attrs, &a.face_attrs] {
+            bytes += cap(attrs);
+            bytes += attrs.iter().map(|a| a.name.capacity() + cap(&a.values) + 32).sum::<usize>();
+        }
+        for a in &a.edge_attrs {
+            bytes += a.name.capacity() + a.values.len() * (2 * std::mem::size_of::<(Edge, attrs::AttrElem)>() + 64);
+        }
+        for a in &a.corner_attrs {
+            bytes += a.name.capacity() + cap(&a.values)
+                + a.values.iter().map(|row| cap(row) + 16).sum::<usize>();
+        }
+        bytes
+    }
+
     fn index_boundary(&mut self, face: usize) -> bool {
         // Only the original boundary can be shared with preexisting faces.
         // Subsequent selected faces use those edges or vertices added here.
         let mut boundary: FxHashMap<_, _> = self.mesh.faces[face].pairs()
-            .map(|(a, b)| (packed(key(a.vertex, b.vertex)), EdgeInfo { index: u32::MAX, faces: 0 }))
+            .map(|(a, b)| (packed_edge(key(a.vertex, b.vertex)), EdgeInfo { index: u32::MAX, faces: 0 }))
             .collect();
         let mut missing = boundary.len();
         for (i, &[a, b]) in self.mesh.edges.iter().enumerate() {
-            if let Some(edge) = boundary.get_mut(&packed(key(a, b))) {
+            if let Some(edge) = boundary.get_mut(&packed_edge(key(a, b))) {
                 edge.index = i as u32;
                 missing -= 1;
                 if missing == 0 { break; }
@@ -59,7 +89,7 @@ impl EditCage {
         if missing != 0 { return false; }
         for face in &self.mesh.faces {
             for (a, b) in face.pairs() {
-                if let Some(edge) = boundary.get_mut(&packed(key(a.vertex, b.vertex))) {
+                if let Some(edge) = boundary.get_mut(&packed_edge(key(a.vertex, b.vertex))) {
                     edge.faces += 1;
                 }
             }
@@ -90,7 +120,7 @@ impl EditCage {
                 signature(&self.mesh, d, i).map(|sig| (d, i, sig))
             }).collect();
             let mut top = Vec::with_capacity(1);
-            self.mesh.offset_region(op, &[face], |e| self.edges[&packed(e)].faces as usize, Some(&mut top))?;
+            self.mesh.offset_region(op, &[face], |e| self.edges[&packed_edge(e)].faces as usize, Some(&mut top), None)?;
             if !self.mesh.positions[vertex_start..].iter().all(|p| p.is_finite())
                 || std::iter::once(face).chain(face_start..self.mesh.faces.len())
                     .any(|i| self.mesh.faces[i].corners.iter().any(|c| !c.uv.is_finite()))
@@ -118,11 +148,11 @@ impl EditCage {
                 bail!("nonfinite position or corner UV");
             }
             for (a,b) in old.pairs() {
-                self.edges.get_mut(&packed(key(a.vertex,b.vertex))).unwrap().faces -= 1;
+                self.edges.get_mut(&packed_edge(key(a.vertex,b.vertex))).unwrap().faces -= 1;
             }
             for i in std::iter::once(face).chain(face_start..self.mesh.faces.len()) {
                 for (a,b) in self.mesh.faces[i].pairs() {
-                    let edge = packed(key(a.vertex,b.vertex));
+                    let edge = packed_edge(key(a.vertex,b.vertex));
                     let row = self.edges.entry(edge).or_insert_with(|| {
                         let index = self.mesh.edges.len() as u32;
                         self.mesh.edges.push([a.vertex,b.vertex]);
@@ -142,7 +172,7 @@ impl EditCage {
                 let j = self.remap(d, i, &sig)?;
                 let selected = match d {
                     0 => boundary.corners.iter().any(|c| c.vertex == j),
-                    1 => boundary.pairs().any(|(a,b)| self.edges[&packed(key(a.vertex,b.vertex))].index as usize == j),
+                    1 => boundary.pairs().any(|(a,b)| self.edges[&packed_edge(key(a.vertex,b.vertex))].index as usize == j),
                     _ => top == j,
                 };
                 (selected && !self.hidden(d, j)).then_some([d,j])
@@ -171,8 +201,8 @@ impl EditCage {
         value == Some(&Bool(true))
     }
 
-    pub fn finish(mut self) -> Option<(Mesh, EditSelection, bool)> {
-        if !self.dirty { return None; }
+    pub fn finish(&mut self) -> Option<(EditSelection, bool)> {
+        if !std::mem::take(&mut self.dirty) { return None; }
         if !self.removed.is_empty() {
             let mut deleted: Vec<_> = self.removed.iter().copied().collect();
             deleted.sort_unstable();
@@ -183,14 +213,24 @@ impl EditCage {
                 if row[0] == 2 { row[1] = compact(row[1]); }
             }
             self.mesh.retain_faces(|i| !self.removed.contains(&i));
+            self.removed.clear();
+            self.edges.clear();
         }
         let mut selection = EditSelection::from_mesh(&self.mesh);
-        selection.history = self.history;
+        selection.history = self.history.clone();
         selection.active_face = self.active;
         if let Some(face) = self.face { selection.flags[2][face] = 1; }
         selection.reconcile(&self.mesh, 4);
-        Some((self.mesh, selection, !self.appended))
+        self.history.clone_from(&selection.history);
+        self.active = selection.active_face;
+        Some((selection, !std::mem::take(&mut self.appended)))
     }
+}
+
+fn clear_selection_layers(mesh: &mut Mesh) {
+    mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
+    mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
+    mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
 }
 
 #[cfg(test)]
@@ -239,8 +279,8 @@ mod tests {
         let delete = json!({"op":"delete","selection":{"faces":[expected_face]},"type":"ONLY_FACE"});
         assert!(cage.apply(&delete).unwrap());
         let reference = reference.apply(&[delete]).unwrap();
-        let (actual, selection, _) = cage.finish().unwrap();
-        assert_eq!(actual, reference);
+        let (selection, _) = cage.finish().unwrap();
+        assert_eq!(cage.mesh(), &reference);
         assert!(selection.flags.iter().flatten().all(|&flag| flag == 0));
         assert!(selection.history.is_empty());
     }

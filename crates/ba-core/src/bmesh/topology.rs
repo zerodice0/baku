@@ -77,7 +77,8 @@ impl Mesh {
         use_centroid: bool,
     ) -> Result<()> {
         ensure!(radius.is_finite() && radius >= 0., "invalid weld distance");
-        let mut cells = FxHashMap::<[i64; 3], Vec<usize>>::default();
+        let mut cells = FxHashMap::<[i64; 3], usize>::with_capacity_and_hasher(ids.len(), Default::default());
+        let mut next = vec![usize::MAX; self.positions.len()];
         let mut map = (0..self.positions.len()).collect::<Vec<_>>();
         let mut keep = self.loose();
         let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -97,18 +98,20 @@ impl Mesh {
                             cell[1].saturating_add(y),
                             cell[2].saturating_add(z),
                         ];
-                        if let Some(indices) = cells.get(&at) {
-                            for &j in indices {
+                        if let Some(&head) = cells.get(&at) {
+                            let mut j = head;
+                            while j != usize::MAX {
                                 if p.distance(self.positions[j].as_dvec3()) <= radius as f64 {
                                     target = target.min(j);
                                 }
+                                j = next[j];
                             }
                         }
                     }
                 }
             }
             if target == i {
-                cells.entry(cell).or_default().push(i);
+                if let Some(head) = cells.insert(cell, i) { next[i] = head; }
             } else {
                 map[i] = target;
                 keep[target] |= keep[i];
@@ -358,16 +361,44 @@ impl Mesh {
     pub(super) fn orient(&mut self, ids: &BTreeSet<usize>) -> Result<()> {
         const MISSING: u32 = u32::MAX;
         const NONMANIFOLD: u32 = u32::MAX - 1;
-        let mut uses = FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
+        let mut first = FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
+        let mut offsets = Vec::with_capacity(self.faces.len() + 1);
+        let corners: usize = self.faces.iter().map(|f| f.corners.len()).sum();
+        ensure!(corners < NONMANIFOLD as usize, "too many mesh corners");
+        let mut opposite = Vec::<u32>::with_capacity(corners);
+        let mut tags = Vec::with_capacity(corners);
         for (i, face) in self.faces.iter().enumerate() {
+            offsets.push(opposite.len());
             for (a, b) in face.pairs() {
-                let row = uses.entry(key(a.vertex, b.vertex)).or_insert([MISSING; 2]);
-                let tag = ((i as u32) << 1) | u32::from(a.vertex < b.vertex);
-                if row[0] == MISSING { row[0] = tag; }
-                else if row[1] == MISSING { row[1] = tag; }
-                else { row[1] = NONMANIFOLD; }
+                let here = opposite.len() as u32;
+                tags.push(((i as u32) << 1) | u32::from(a.vertex < b.vertex));
+                let edge = packed_edge(key(a.vertex, b.vertex));
+                match first.entry(edge) {
+                    std::collections::hash_map::Entry::Vacant(row) => {
+                        row.insert(here);
+                        opposite.push(MISSING);
+                    }
+                    std::collections::hash_map::Entry::Occupied(row) => {
+                        let a = *row.get();
+                        let b = opposite[a as usize];
+                        match b {
+                            MISSING => {
+                                opposite[a as usize] = here;
+                                opposite.push(a);
+                            }
+                            NONMANIFOLD => opposite.push(NONMANIFOLD),
+                            _ => {
+                                opposite[a as usize] = NONMANIFOLD;
+                                opposite[b as usize] = NONMANIFOLD;
+                                opposite.push(NONMANIFOLD);
+                            }
+                        }
+                    }
+                }
             }
         }
+        offsets.push(opposite.len());
+        drop(first);
         const OUTSIDE: u8 = 0;
         const UNVISITED: u8 = 1;
         const FORWARD: u8 = 2;
@@ -379,46 +410,53 @@ impl Mesh {
             if flips[root] != UNVISITED {
                 continue;
             }
-            let origin = self.positions[self.faces[root].corners[0].vertex].as_dvec3();
             let mut component = vec![root];
             flips[root] = FORWARD;
-            let mut volume = 0.;
             let mut closed = true;
             let mut anchors = 0isize;
             let mut at = 0;
             while at < component.len() {
                 let i = component[at];
                 at += 1;
-                let f = &self.faces[i];
                 let flip = flips[i] == FLIP;
-                let p = |c: Corner| self.positions[c.vertex].as_dvec3() - origin;
-                for (a, b) in f.pairs() {
-                    let incident = uses[&key(a.vertex, b.vertex)];
-                    closed &= incident[1] != MISSING;
-                    ensure!(incident[1] != NONMANIFOLD, "nonmanifold edge");
-                    volume += p(f.corners[0]).dot(p(a).cross(p(b))) * if flip { -1. } else { 1. };
-                    for tag in incident.into_iter().take_while(|&tag| tag != MISSING) {
-                        let j = (tag >> 1) as usize;
-                        let dir = tag & 1 != 0;
-                        if i == j {
-                            continue;
+                for k in offsets[i]..offsets[i + 1] {
+                    let mate = opposite[k];
+                    ensure!(mate != NONMANIFOLD, "nonmanifold edge");
+                    if mate == MISSING {
+                        closed = false;
+                        continue;
+                    }
+                    let tag = tags[mate as usize];
+                    let j = (tag >> 1) as usize;
+                    let invert = flip ^ ((tag ^ tags[k]) & 1 == 0);
+                    match flips[j] {
+                        OUTSIDE => {
+                            closed = false;
+                            anchors += if invert { 1 } else { -1 };
                         }
-                        let invert = flip ^ (dir == (a.vertex < b.vertex));
-                        match flips[j] {
-                            OUTSIDE => {
-                                closed = false;
-                                anchors += if invert { 1 } else { -1 };
-                            }
-                            UNVISITED => {
-                                component.push(j);
-                                flips[j] = if invert { FLIP } else { FORWARD };
-                            }
-                            direction => ensure!((direction == FLIP) == invert, "non-orientable surface"),
+                        UNVISITED => {
+                            component.push(j);
+                            flips[j] = if invert { FLIP } else { FORWARD };
                         }
+                        direction => ensure!((direction == FLIP) == invert, "non-orientable surface"),
                     }
                 }
             }
-            let invert = if closed { volume < 0. } else { anchors > 0 };
+            let invert = if closed {
+                let origin = self.positions[self.faces[root].corners[0].vertex].as_dvec3();
+                let p = |c: Corner| self.positions[c.vertex].as_dvec3() - origin;
+                let mut volume = 0.;
+                for &i in &component {
+                    let face = &self.faces[i];
+                    let sign = if flips[i] == FLIP { -1. } else { 1. };
+                    for (a, b) in face.pairs() {
+                        volume += p(face.corners[0]).dot(p(a).cross(p(b))) * sign;
+                    }
+                }
+                volume < 0.
+            } else {
+                anchors > 0
+            };
             reverse.extend(component.into_iter().filter(|&i| (flips[i] == FLIP) ^ invert));
         }
         for i in reverse {

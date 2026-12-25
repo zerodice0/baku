@@ -365,6 +365,41 @@ return [before,m.vertices.length,m.polygons.length,Array.from(m.polygons[0].vert
 }
 
 #[test]
+fn mesh_edit_cage_matches_reload_across_script_calls_and_authored_changes() {
+    let mut b = Bench::new();
+    b.result(r#"
+const m = D.meshes.new("Cage");
+m.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [], [[0,1,4,3],[1,2,5,4]]);
+const o = D.objects.new("Cage", m);
+C.scene.collection.objects.link(o);
+for (const item of D.objects) item.select_set(false);
+C.view_layer.objects.active = o;
+o.select_set(true);
+m.polygons.foreach_set("select", new Uint8Array([1,0]));
+C.scene.tool_settings.mesh_select_mode = [false,false,true];
+bpy.ops.object.mode_set({mode:"EDIT"});
+return true;
+"#);
+    let extrude = r#"
+const status = [...bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}})];
+const m = D.meshes.get("Cage");
+return [status, m.vertices.length, m.polygons.length, Array.from(m.vertices[m.vertices.length-1].co)];
+"#;
+    assert_eq!(b.result(extrude), json!([["FINISHED"], 10, 6, [1,1,0.125]]));
+    assert!(b.engine.edit_cage_deadline().is_some());
+    let after_one = b.engine.checkpoint();
+    let twice = b.result(extrude);
+    assert!(b.engine.edit_cage_deadline().is_some());
+    b.engine.restore(&after_one).unwrap();
+    assert!(b.engine.edit_cage_deadline().is_none());
+    assert_eq!(b.result(extrude), twice);
+
+    b.result(r#"D.meshes.get("Cage").vertices[0].co = [0,0,5]; return true;"#);
+    b.result(extrude);
+    assert_eq!(b.result(r#"return Array.from(D.meshes.get("Cage").vertices[0].co);"#), json!([0,0,5]));
+}
+
+#[test]
 fn bmesh_connected_weld_keeps_disconnected_coincident_vertices_and_first_target() {
     let mut b = Bench::new();
     let actual = b.result(r#"
@@ -393,6 +428,65 @@ bmesh.ops.translate(bm, {verts: geom, vec: [0,0,2]});
 return [geom.map(v=>Array.from(v.co)), Array.from(bm.edges[0].verts, v=>Array.from(v.co))];
 "#);
     assert_eq!(actual, json!([[[1,2,5]], [[1,2,3],[1,2,5]]]));
+}
+
+#[test]
+fn bmesh_extrude_region_keeps_originals_until_an_input_edge_touches_an_outside_face() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import bmesh from "bmesh";
+const me = D.meshes.new("Strip and Island");
+me.from_pydata(
+  [[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0],[4,0,0],[5,0,0],[5,1,0],[4,1,0]],
+  [], [[0,1,4,3],[1,2,5,4],[6,7,8,9]]
+);
+return [
+  [[0],0,false,false], [[0],0,false,true], [[0],1,false,false], [[0],2,false,false],
+  [[0],2,true,false], [[0],2,true,true], [[0,2],2,false,false], [[0,1],2,false,false],
+].map(([ids, include, use_keep_orig, skip_input_flip]) => {
+  const bm = bmesh.new();
+  bm.from_mesh(me);
+  const input = ids.map(i => bm.faces[i]);
+  const edges = include === 2 ? [...new Set(input.flatMap(f => Array.from(f.edges)))]
+    : include === 1 ? [input[0].edges[0]] : [];
+  const {geom} = bmesh.ops.extrude_face_region(bm, {geom:[...edges,...input], use_keep_orig, skip_input_flip});
+  const newVerts = geom.filter(e => e.co !== undefined);
+  bmesh.ops.translate(bm, {verts:newVerts, vec:[0,0,1]});
+  const original = ids.map(i => {
+    const signature = Array.from(me.polygons[i].vertices).slice().sort((a,b)=>a-b).join();
+    const face = Array.from(bm.faces).find(f => Array.from(f.verts, v=>v.index).sort((a,b)=>a-b).join() === signature);
+    return face ? Array.from(face.verts, v=>v.index) : null;
+  });
+  return [bm.faces.length, geom.length, original];
+});
+"#);
+    assert_eq!(actual, json!([
+        [8,9,[[0,3,4,1]]], [8,9,[[0,1,4,3]]], [8,9,[[0,3,4,1]]], [7,9,[null]],
+        [8,9,[[0,3,4,1]]], [8,9,[[0,1,4,3]]], [11,18,[null,null]], [11,15,[[0,3,4,1],[1,4,5,2]]],
+    ]));
+}
+
+#[test]
+fn pydata_row_forms_keep_coordinates_edge_order_and_wrapping_indices() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import {Vector} from "mathutils";
+const custom = [9,9,9]; custom.toArray = () => [0,1,0];
+const rows = [Vector([0,0,0]), ["1",0,0], new Float64Array([0,1,0])];
+return [rows, {0:rows[0],1:rows[1],2:rows[2],length:3}, [rows[0],rows[1],custom]].map((verts, i) => {
+  const m = D.meshes.new("Triangle"+i);
+  m.from_pydata(verts, [[4294967296,1]], [[0,1,2]]);
+  return [Array.from(m.vertices, v=>v.co.toArray()), Array.from(m.edges, e=>Array.from(e.vertices))];
+});
+"#);
+    let triangle = json!([[[0,0,0], [1,0,0], [0,1,0]], [[0,1], [0,2], [1,2]]]);
+    assert_eq!(actual, json!([triangle, triangle, triangle]));
+    assert_eq!(b.result(r#"
+const me = D.meshes.new("Invalid");
+return [[[0,1]], [[0,1,NaN]]].map(rows => {
+  try { me.from_pydata(rows, [], []); } catch (error) { return [error.name, error.code]; }
+});
+"#), json!([["TypeError","RNA_VALUE"],["Error","RNA_VALUE"]]));
 }
 
 #[test]
