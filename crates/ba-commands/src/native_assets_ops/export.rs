@@ -2928,46 +2928,58 @@ pub(super) fn authored_corner_map(
     (triangle == triangles.len()).then_some(map)
 }
 
-fn partition_vertices(positions: &[[f32; 3]], vertices: &mut [usize], axis: usize) {
+struct NearestVertex {
+    point: [f32; 3],
+    index: usize,
+    axis: usize,
+}
+
+fn partition_vertices(vertices: &mut [NearestVertex]) {
     if vertices.len() < 2 {
         return;
     }
+    // A cyclic split repeatedly visits both halves on a flat or thin mesh.
+    // Use the widest axis of this partition before choosing its median.
+    let mut lo = vertices[0].point;
+    let mut hi = lo;
+    for v in &vertices[1..] {
+        for i in 0..3 {
+            lo[i] = lo[i].min(v.point[i]);
+            hi[i] = hi[i].max(v.point[i]);
+        }
+    }
+    let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let mut axis = usize::from(extent[1] > extent[0]);
+    if extent[2] > extent[axis] {
+        axis = 2;
+    }
     let mid = vertices.len() / 2;
-    let (left, _, right) = vertices.select_nth_unstable_by(mid, |&a, &b| {
-        positions[a][axis].total_cmp(&positions[b][axis])
+    let (left, root, right) = vertices.select_nth_unstable_by(mid, |a, b| {
+        a.point[axis].total_cmp(&b.point[axis])
     });
-    let next = (axis + 1) % 3;
-    partition_vertices(positions, left, next);
-    partition_vertices(positions, right, next);
+    root.axis = axis;
+    partition_vertices(left);
+    partition_vertices(right);
 }
 
-fn nearest_vertex(
-    positions: &[[f32; 3]],
-    vertices: &[usize],
-    p: [f32; 3],
-    axis: usize,
-    best: &mut (f32, usize),
-) {
-    if vertices.is_empty() {
-        return;
-    }
+fn nearest_vertex(vertices: &[NearestVertex], p: [f32; 3], best: &mut (f32, usize)) {
     let (left, tail) = vertices.split_at(vertices.len() / 2);
-    let (&index, right) = tail.split_first().unwrap();
-    let other = positions[index];
-    let [dx, dy, dz] = [p[0] - other[0], p[1] - other[1], p[2] - other[2]];
+    let Some((root, right)) = tail.split_first() else { return };
+    let [x, y, z] = root.point;
+    let delta = [p[0] - x, p[1] - y, p[2] - z];
+    let [dx, dy, dz] = delta;
     let d2 = dx * dx + dy * dy + dz * dz;
     // The exhaustive search chose the first vertex for exact ties.
-    if d2 < best.0 || (d2 == best.0 && index < best.1) {
-        *best = (d2, index);
+    if d2 < best.0 || (d2 == best.0 && root.index < best.1) {
+        *best = (d2, root.index);
     }
-    let d = [dx, dy, dz][axis];
+    let d = delta[root.axis];
     let (near, far) = if d <= 0.0 { (left, right) } else { (right, left) };
-    let next = (axis + 1) % 3;
     if !near.is_empty() {
-        nearest_vertex(positions, near, p, next, best);
+        nearest_vertex(near, p, best);
     }
     if !far.is_empty() && d * d <= best.0 {
-        nearest_vertex(positions, far, p, next, best);
+        nearest_vertex(far, p, best);
     }
 }
 
@@ -2996,14 +3008,15 @@ fn nearest_corner_map(
             }
         }
     }
-    let mut vertices: Vec<_> = authored.positions.iter().enumerate()
-        .filter_map(|(i, p)| p.iter().all(|v| v.is_finite()).then_some(i))
+    let mut vertices: Vec<_> = authored.positions.iter().copied().enumerate()
+        .filter_map(|(index, point)| point.iter().all(|v| v.is_finite())
+            .then_some(NearestVertex { point, index, axis: 0 }))
         .collect();
-    partition_vertices(&authored.positions, &mut vertices, 0);
+    partition_vertices(&mut vertices);
     let find = |p: [f32; 3]| {
         let mut best = (f32::INFINITY, 0);
         if p.iter().all(|v| v.is_finite()) {
-            nearest_vertex(&authored.positions, &vertices, p, 0, &mut best);
+            nearest_vertex(&vertices, p, &mut best);
         }
         best.1
     };
@@ -3185,7 +3198,11 @@ fn build_entity_notes(
             && let Ok(mut authored) = engine.mesh_read(object)
             && let Some(bsg_mesh) = scene.meshes.get(&entity.geometry)
         {
-            let (map, nearest) = if let Some(hit) = topology.iter()
+            let transfer_uvs = params.texcoords && (!authored.uv_maps.is_empty() || !authored.uvs.is_empty());
+            let transfer_colors = params.vertex_color != "NONE" && !authored.colors.is_empty();
+            let (map, nearest) = if !(transfer_uvs || transfer_colors || params.attributes) {
+                (None, false)
+            } else if let Some(hit) = topology.iter()
                 .position(|cached| cached.matches(&authored, bsg_mesh))
             {
                 let entry = topology.remove(hit).unwrap();
@@ -3212,7 +3229,7 @@ fn build_entity_notes(
             }
             let mut mesh_note = MeshNote::default();
             if let Some(map) = &map {
-                if !authored.uv_maps.is_empty() {
+                if transfer_uvs && !authored.uv_maps.is_empty() {
                     for layer in &authored.uv_maps {
                         if layer.domain != ba_blend::mesh::MeshDomain::Corner
                             || layer.values.len() != authored.corner_verts.len()
@@ -3223,7 +3240,7 @@ fn build_entity_notes(
                             mesh_note.uv_layers.push(values);
                         }
                     }
-                } else if !authored.uvs.is_empty()
+                } else if transfer_uvs
                     && authored.uvs.len() == authored.corner_verts.len()
                     && let Some(values) = expand_pairs(
                         authored.uvs.as_ref(),
