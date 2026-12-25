@@ -2728,7 +2728,7 @@ impl NativeEngine {
         let curve_data = ba_blend::rig::driver_curve(raw)
             .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
         let mut keys = decoded_keys(Some(raw), &curve_data).collect();
-        insert_key(&mut keys, frame, value);
+        insert_key(&mut keys, KeyData::new(frame, value));
         let index = keys.partition_point(|k| k.frame < frame);
         self.writable(curve)?;
         self.edit(|e| replace_keys(e, curve.key, &keys))?;
