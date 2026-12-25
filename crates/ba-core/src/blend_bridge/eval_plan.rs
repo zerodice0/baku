@@ -38,6 +38,7 @@ pub(super) struct CachedDynMesh {
     pub base_indices_hash: H,
 }
 
+#[derive(Clone)]
 pub(super) enum CachedStagedAttrKind {
     StaticPoint {
         raw_bytes: Arc<Vec<u8>>,
@@ -58,11 +59,13 @@ pub(super) enum CachedStagedAttrKind {
     Pointiness,
 }
 
+#[derive(Clone)]
 pub(super) struct CachedStagedAttr {
     pub label: String,
     pub kind: CachedStagedAttrKind,
 }
 
+#[derive(Clone)]
 pub(super) struct DynStagedAttrEntry {
     pub entity_id: Id,
     pub geom_id: Id,
@@ -71,6 +74,7 @@ pub(super) struct DynStagedAttrEntry {
 }
 
 /// Classified dependency graph for one authored revision of a `.blend` document.
+#[derive(Clone)]
 pub(super) struct DependencyPlan {
     /// Whether this authored revision is eligible for incremental frame-only
     /// snapshot patching.
@@ -133,7 +137,7 @@ pub(super) struct DependencyPlan {
     pub cached_actions: Arc<Vec<ba_blend::rig::Action>>,
     pub cached_stacks: Arc<ba_anim::fmodifier::Stacks>,
     /// Cached base meshes, prepared shape keys, and CSR normal/triangulation caches for dynamic meshes.
-    pub dyn_mesh_cache: HashMap<u64, CachedDynMesh>,
+    pub dyn_mesh_cache: Arc<HashMap<u64, CachedDynMesh>>,
     /// Pre-extracted staged shader attributes (`BAATTR02`) for dynamic geometry objects.
     pub dyn_staged_attrs: Vec<DynStagedAttrEntry>,
     /// For dynamic materials that had generic attributes rewritten to `.cycles.attr.*`,
@@ -1195,7 +1199,7 @@ impl DependencyPlan {
             adt_owners,
             cached_actions,
             cached_stacks,
-            dyn_mesh_cache,
+            dyn_mesh_cache: Arc::new(dyn_mesh_cache),
             dyn_staged_attrs,
             mat_staged_generic_names,
             mat_active_uv_labels,
