@@ -70,7 +70,7 @@ impl FileStamp {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::blend_bridge) struct ExternalCacheInputs(HashMap<PathBuf, Option<FileStamp>>);
 
 impl ExternalCacheInputs {

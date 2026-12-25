@@ -1881,9 +1881,9 @@ mod tests {
 
     #[test]
     fn pending_matrix_reads_match_the_published_translation() -> Result<()> {
-        let mut engine = NativeEngine::from_bytes(
-            &ResetSpec { factory: true, ..Default::default() }.encode()?,
-        )?;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        drop(NativeEngine::from_bytes(&bytes)?);
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
         let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
         let checkpoint = engine.checkpoint();
         let observed = engine.defer_edit_no_flush(|engine| {
@@ -2037,7 +2037,8 @@ mod tests {
     #[test]
     fn renamed_unlinked_mesh_copy_retains_geometry_without_lowering_the_scene() -> Result<()> {
         use crate::dom::Kind;
-        let mut engine = patch_eval_scene()?;
+        let initial = patch_eval_scene()?;
+        let mut engine = NativeEngine::from_bytes(initial.exact_save())?;
         let object = engine.find(Kind::Object, "Patch")?;
         let mesh = engine.ptr(object, "data")?.unwrap();
         let expected = engine.mesh_read(mesh)?;
