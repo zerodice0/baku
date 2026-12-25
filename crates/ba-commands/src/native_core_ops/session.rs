@@ -346,7 +346,7 @@ pub fn capture_status_snapshot(
     let entities = cached_entities.unwrap_or_else(|| {
         engine.active_scene().ok()
             .and_then(|scene| engine.value(scene).ok())
-            .map_or(0, |scene| scene.file().ids("OB").count() as u64)
+            .map_or(0, |scene| scene.file().id_count("OB") as u64)
     });
     let filepath = engine.file_path();
     let mut info = json!({
