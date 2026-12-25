@@ -2851,17 +2851,21 @@ fn attach_object_attributes(
 /// Unknown modifier/constraint sources are conservative: their input may be on
 /// disk even when the file has no separate CacheFile or Image datablock.
 pub(crate) fn path_dependent(blend: &Blend<'_>) -> bool {
-    path_dependent_impl(blend, false)
+    blend.ids("LI").next().is_some() || path_dependent_assets(blend)
 }
 
 /// Polygon queries only need the sampled cage. These local modifiers do not
 /// make its frame depend on disk when all their input IDs are local.
 pub(crate) fn polygon_path_dependent(blend: &Blend<'_>) -> bool {
-    path_dependent_impl(blend, true)
+    blend.ids("LI").next().is_some() || path_dependent_impl(blend, true)
+}
+
+pub(crate) fn path_dependent_assets(blend: &Blend<'_>) -> bool {
+    path_dependent_impl(blend, false)
 }
 
 fn path_dependent_impl(blend: &Blend<'_>, polygon: bool) -> bool {
-    if ["LI", "IM", "VO", "VF", "SO", "CF", "MC", "NT"].into_iter().any(|code| blend.ids(code).next().is_some())
+    if ["IM", "VO", "VF", "SO", "CF", "MC", "NT"].into_iter().any(|code| blend.ids(code).next().is_some())
         || rigid::has_world(source_scene(blend))
         || blend.ids("OB").any(|object| {
             object.ptr("constraints.first") != 0 || object.list("modifiers").any(|modifier| {

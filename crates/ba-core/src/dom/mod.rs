@@ -601,6 +601,7 @@ struct Document {
     undo_bytes: usize,
     next_addr: u64,
     dirty: bool,
+    validate_library_geometry: bool,
     lazy: Arc<LazyDoc>,
 }
 
@@ -867,6 +868,7 @@ impl Document {
             editor_undo: previous.and_then(|d| d.editor_undo.clone()),
             undo_bytes: previous.map_or(0, |d| d.undo_bytes),
             dirty: mesh_columns_validated,
+            validate_library_geometry: false,
             lazy: Arc::new(LazyDoc::default()),
         };
         if !mesh_columns_validated {
@@ -1139,6 +1141,7 @@ impl Document {
             undo_bytes: if previous.editor_undo.is_some() { usize::MAX } else { 0 },
             next_addr,
             dirty: true,
+            validate_library_geometry: false,
             lazy: Arc::new(LazyDoc::default()),
         }
     }
@@ -1191,6 +1194,7 @@ impl Document {
         let mut doc = self.clone();
         doc.lazy = Arc::new(LazyDoc::default());
         doc.dirty = false;
+        doc.validate_library_geometry = false;
         doc.evaluated = None;
         doc.local_edits = None;
         doc.mesh_rows = None;
@@ -1493,19 +1497,41 @@ impl NativeEngine {
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
-        let mesh_columns_validated = allow_validated_mesh_deferral
-            && Self::can_defer_plain_mesh_open(&blend, path);
+        let identity = allow_validated_mesh_deferral.then(|| {
+            crate::blend_bridge::derive_identity(&blend, None, None)
+        });
+        let mesh_columns_validated = identity.is_some_and(|identity| {
+            Self::validate_plain_mesh_scene(&blend, path, identity, false)
+        });
         let mut doc = Document::parse_input(
-            None, path.to_owned(), None, None, None, None, mesh_columns_validated, || Ok(blend),
+            None, path.to_owned(), None,
+            identity.map(|(namespace, _)| namespace),
+            identity.map(|(_, document_id)| document_id),
+            None, mesh_columns_validated, || Ok(blend),
         )?;
         doc.original = original;
         Ok(Self::from_document(doc))
     }
 
-    fn can_defer_plain_mesh_open(blend: &Blend<'static>, path: &Path) -> bool {
+    fn validate_plain_mesh_scene(
+        blend: &Blend<'static>,
+        path: &Path,
+        (namespace, document_id): (ba_scene_graph::Id, ba_scene_graph::Id),
+        allow_resolved_libraries: bool,
+    ) -> bool {
+        let has_external_geometry = if allow_resolved_libraries {
+            blend.linked_ids().any(|id| blend.get(id.old).is_none_or(|v| v.ty() == "ID"))
+                || crate::blend_bridge::path_dependent_assets(blend)
+        } else {
+            crate::blend_bridge::path_dependent(blend)
+        };
         if blend.ids("ME").next().is_none()
-            || ["AC", "KE", "AR", "PA", "LI"].into_iter().any(|code| blend.ids(code).next().is_some())
-            || crate::blend_bridge::path_dependent(blend)
+            || ["AC", "KE", "AR", "PA"].into_iter().any(|code| blend.ids(code).next().is_some())
+            || has_external_geometry
+            || ["SC", "ME", "MA", "WO", "LA", "CA", "NT"].into_iter()
+                .flat_map(|code| blend.ids(code))
+                .any(|id| id.ptr("adt") != 0
+                    || id.follow("nodetree").is_some_and(|tree| tree.ptr("adt") != 0))
             || blend.ids("OB").any(|object| {
                 let ty = object.int("type");
                 !matches!(ty, 1 | 10 | 11) || object.ptr("adt") != 0 || object.ptr("parent") != 0
@@ -1537,7 +1563,7 @@ impl NativeEngine {
             let metadata = blend.with_delta(edit.finish_meta()?.delta)?;
             let dir = path.parent().unwrap_or_else(|| Path::new("."));
             let loaded = crate::blend_bridge::load_blend_cached_rev(
-                metadata, dir, path.file_stem(), None, None, None, None,
+                metadata, dir, path.file_stem(), Some(namespace), Some(document_id), None, None,
             )?;
             if !loaded.sidecar.warnings().is_empty() {
                 return Err(ShimError::invalid("scene requires evaluation"));
@@ -1873,6 +1899,22 @@ impl NativeEngine {
             && self.has_deferred_eval()
             && !self.can_defer_mesh_row_evaluation()
         {
+            if std::mem::take(&mut self.doc.validate_library_geometry)
+                && self.doc.stacks.is_empty()
+                && self.doc.pending_frame.is_none()
+                && self.doc.pending_bind.is_none()
+                && self.doc.pending_studio_props.is_empty()
+                && self.renderer.is_none()
+                && !self.has_live_observers()
+            {
+                self.materialize_pending_link()?;
+                if Self::validate_plain_mesh_scene(
+                    self.doc.blend(), &self.doc.path,
+                    (self.doc.file.namespace(), self.doc.file.document_id()), true,
+                ) {
+                    return Ok(());
+                }
+            }
             self.flush_deferred_eval()?;
         }
         Ok(())

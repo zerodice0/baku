@@ -545,6 +545,7 @@ fn load_library(
         engine.transaction(|staged| {
             if !blend.same_bytes(staged.document()) {
                 staged.replace_blend(blend, None)?;
+                staged.doc.validate_library_geometry = !make_override;
             }
             if placement != "none" {
                 let scene = staged.active_scene()?;
@@ -2626,6 +2627,18 @@ mod tests {
         });
         std::fs::write(&library, source.encode(Compression::Raw)?)?;
         let path = library.to_string_lossy().into_owned();
+
+        for link in [false, true] {
+            let mut engine = NativeEngine::new()?;
+            let before = engine.checkpoint();
+            engine.library_json("load", &json!({
+                "path": path, "link": link, "placement": "scene", "datablocks": {"objects": ["Prop"]},
+            }).to_string())?;
+            engine.validate_command_edits(&before)?;
+            let mesh = engine.evaluated_mesh_named("Prop")?;
+            assert_eq!(mesh.positions, source.meshes[0].geometry.positions);
+            assert_eq!(mesh.triangles, [[0, 1, 2]]);
+        }
 
         let mut engine = NativeEngine::new()?;
         let req = json!({"path": path, "datablocks": {"objects": ["Prop"]}}).to_string();
