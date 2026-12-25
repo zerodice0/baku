@@ -805,6 +805,10 @@ fn call(args: Vec<HostValue>) -> Host {
                     HostValue::from_json(&json!(co.into_iter().zip(radius).collect::<Vec<_>>()))
                 }
             }
+            "graph_present" => HostValue::Bool(
+                run.engine.view_layer().is_ok_and(|active| active == h)
+                    || run.apidata_graphs.snapshots.contains_key(&h),
+            ),
             "graph_ids" => {
                 let ids = run.engine.apidata_graph_ids(h)?;
                 handles(run, ids)

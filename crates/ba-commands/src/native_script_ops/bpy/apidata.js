@@ -92,28 +92,79 @@ function __adChildPath(root, target) {
   };
   return walk(root,"",new Set());
 }
+const __AD_EVAL_CALLBACKS = new Set(["filter","map","forEach","find","findIndex","some","every"]);
+const __AD_EVAL_READ_METHODS = new Set([
+  "get","keys","items","values","filter","map","forEach","find","findIndex","some","every",
+  "count","index","slice","toArray","foreach_get","copy","path_resolve","path_from_id","as_pointer",
+  "is_property_hidden","is_property_readonly","is_property_set","is_property_overridable_library",
+  "evaluated_get","id_eval_get","visible_get","select_get","hide_get","holdout_get","indirect_only_get",
+  "user_of_id","to_mesh","to_mesh_clear","ray_cast","closest_point_on_mesh","calc_matrix_camera",
+]);
+function __adEvalView(value, graph) {
+  if(value===null || typeof value!=="object" || value===graph) return value;
+  const graphs=__adEvalView.graphs??=new WeakMap();
+  let cache=graphs.get(graph);
+  if(!cache){cache=new WeakMap();graphs.set(graph,cache);}
+  if(cache.has(value))return cache.get(value);
+  if(Array.isArray(value))return Object.freeze(value.map(item=>__adEvalView(item,graph)));
+  if(ArrayBuffer.isView(value))return value.slice();
+  if(value instanceof Set)return new Set(value);
+  if(typeof value.toArray==="function" && value.__type===undefined){
+    return typeof value.copy==="function"?value.copy():Object.freeze(value.toArray());
+  }
+  const fail=()=>{throw __err(TypeError,"evaluated data is read-only","RNA_READ_ONLY");};
+  const proto={};
+  if(typeof value[Symbol.iterator]==="function")__method(proto,Symbol.iterator,function*(){
+    for(const item of value)yield __adEvalView(item,graph);
+  });
+  const proxy=__host.hi(proto,k=>{
+    if(k==="then"||k==="toJSON")return undefined;
+    const item=value[k];
+    if(k==="original"||k==="rna_type"||k==="bl_rna"||String(k).startsWith("__"))return item;
+    if(typeof item!=="function"){
+      if(item && item.__h!==undefined && __AD_ID_TYPES.has(item.__type))return __adEvaluated(item,graph);
+      return __adEvalView(item,graph);
+    }
+    if(!__AD_EVAL_READ_METHODS.has(k))return fail;
+    return (...args)=>{
+      if(__AD_EVAL_CALLBACKS.has(k) && typeof args[0]==="function"){
+        const fn=args[0];
+        args[0]=(...values)=>fn(...values.map(item=>__adEvalView(item,graph)));
+      }
+      const result=item.apply(value,args);
+      return k==="to_mesh"||k==="copy"||k==="evaluated_get"||k==="id_eval_get"
+        ?result:__adEvalView(result,graph);
+    };
+  },fail,fail);
+  cache.set(value,proxy);
+  cache.set(proxy,proxy);
+  return proxy;
+}
 function __adEvaluated(o, graph) {
   if(o.__eval)return o;
-  if(o.__type==="Object"){
-    graph ??= __C.view_layer.depsgraph;
-    const graphs = __adEvaluated.objects ??= new WeakMap();
-    let cache = graphs.get(graph);
-    if (!cache) { cache = new Map(); graphs.set(graph, cache); }
-    if (!cache.has(o.__h)) cache.set(o.__h, __evaluatedObject(o.__h, graph));
-    return cache.get(o.__h);
-  }
-  const cache=__adEvaluated.memo??=new Map();
+  graph ??= __adGraph(__C.view_layer);
+  const graphs=__adEvaluated.graphs??=new WeakMap();
+  let cache=graphs.get(graph);
+  if(!cache){cache=new Map();graphs.set(graph,cache);}
   if(cache.has(o.__h))return cache.get(o.__h);
+  if(o.__type==="Object"){
+    const result=__adEvalView(__evaluatedObject(o.__h,graph),graph);
+    cache.set(o.__h,result);
+    return result;
+  }
   const p=Object.create(__proto(o.__type));
   __hidden(p,"__eval",true);
   __member(p,"original",()=>o);
-  __member(p,"is_runtime_data",()=>true);
-  const result=__host.hi(p,__RG,()=>{throw __err(TypeError,"evaluated data is read-only","RNA_READ_ONLY");});
-  __hidden(result,"__h",o.__h);cache.set(o.__h,result);return result;
+  if (__AD_ID_TYPES.has(o.__type)) __member(p,"is_runtime_data",()=>true);
+  const evaluated=__host.hi(p,__RG);
+  __hidden(evaluated,"__h",o.__h);
+  const result=__adEvalView(evaluated,graph);
+  cache.set(o.__h,result);
+  return result;
 }
 const __AD_ID_NAMES={AC:"ACTION",AR:"ARMATURE",BR:"BRUSH",CA:"CAMERA",CF:"CACHEFILE",CU:"CURVE",CV:"CURVES",GD:"GREASEPENCIL_LEGACY",GP:"GREASEPENCIL",GR:"COLLECTION",IM:"IMAGE",KE:"KEY",LA:"LIGHT",LI:"LIBRARY",LP:"LIGHT_PROBE",LS:"LINESTYLE",LT:"LATTICE",MA:"MATERIAL",MB:"META",MC:"MOVIECLIP",ME:"MESH",MS:"MASK",NT:"NODETREE",OB:"OBJECT",PA:"PARTICLE",PC:"PAINTCURVE",PL:"PALETTE",PT:"POINTCLOUD",SC:"SCENE",SO:"SOUND",SK:"SPEAKER",SR:"SCREEN",TE:"TEXTURE",TX:"TEXT",VF:"FONT",VO:"VOLUME",WM:"WINDOWMANAGER",WO:"WORLD",WS:"WORKSPACE"};
 const __AD_RNA_NAMES={Tex:"Texture",MetaElem:"MetaElement",ImageTile:"UDIMTile",PreviewImage:"ImagePreview",bGPdata:"Annotation",bSound:"Sound",bScreen:"Screen",wmWindow:"Window",wmWindowManager:"WindowManager"};
-const __AD_ID_TYPES=new Set(["Action","Armature","Brush","Camera","CacheFile","Curve","Curves","Annotation","GreasePencil","Collection","Image","Key","Light","Library","LightProbe","FreestyleLineStyle","Lattice","Material","MetaBall","MovieClip","Mesh","Mask","NodeTree","GeometryNodeTree","ShaderNodeTree","CompositorNodeTree","TextureNodeTree","Object","ParticleSettings","PaintCurve","Palette","PointCloud","Scene","Sound","Speaker","Screen","Texture","Text","VectorFont","Volume","WindowManager","World","WorkSpace","ID"]);
+const __AD_ID_TYPES=new Set(["Action","Armature","Brush","Camera","CacheFile","Curve","Curves","SurfaceCurve","TextCurve","Annotation","GreasePencil","Collection","Image","Key","Light","Library","LightProbe","FreestyleLineStyle","Lattice","Material","MetaBall","MovieClip","Mesh","Mask","NodeTree","GeometryNodeTree","ShaderNodeTree","CompositorNodeTree","TextureNodeTree","Object","ParticleSettings","PaintCurve","Palette","PointCloud","Scene","Sound","Speaker","Screen","Texture","Text","VectorFont","Volume","WindowManager","World","WorkSpace","ID"]);
 function __adID(p) {
   if(p.__type!=="GreasePencil")__member(p,"id_type",function(){return __AD_ID_NAMES[__ad("id_type",this)];});
   __member(p,"original",function(){return __wrap(this.__h);});
@@ -122,7 +173,7 @@ function __adID(p) {
   for(const key of ["is_embedded_data","is_library_indirect","is_linked_packed","is_missing","deep_hash","name_full"])__member(p,key,function(){return __ad("idflags",this,key);});
   __member(p,"preview",function(){return __wrap(__ad("preview",this));});
   __adRecord(p,"library_weak_reference","id_pointer","library_weak_reference");
-  if(!Object.hasOwn(p,"evaluated_get"))__method(p,"evaluated_get",function(graph){__adRequireGraph(graph?.depsgraph??graph);return __adEvaluated(this);});
+  if(!Object.hasOwn(p,"evaluated_get"))__method(p,"evaluated_get",function(graph){graph=graph?.depsgraph??graph;__adRequireGraph(graph);return __adEvaluated(this,graph);});
   __method(p,"rename",function(name,opts){return __ad("rename",this,__adType(name?.name??name,"string","name"),name?.mode??opts?.mode??opts??"NEVER");});
   __method(p,"update_tag",function(opts){__ad("update_tag",this,opts?.refresh??opts??[]);});
   __method(p,"user_clear",function(){__ad("user_clear",this);});
@@ -173,8 +224,8 @@ function __adStruct(p) {
 }
 function __adMembers(p,t) {
   const type=__AD_RNA_NAMES[t]??t;
-  __adRna(p,type==="Node" ? function(){return this.bl_idname??"Node";} : type==="Texture" ? function(){return __AD_TEX_RNA[this.type]??"Texture";} : type==="Modifier" ? function(){return this.__rna_label??type;} : type);
-  if(__AD_ID_TYPES.has(type)||type==="TextCurve"||type==="SurfaceCurve")__adID(p);
+  __adRna(p,type==="Node" || type==="NodeSocket" ? function(){return this.bl_idname || type;} : type==="Texture" ? function(){return __AD_TEX_RNA[this.type]??"Texture";} : type==="Modifier" ? function(){return this.__rna_label??type;} : type);
+  if(__AD_ID_TYPES.has(type))__adID(p);
   if(type==="Text")__adText(p);
   else if(type==="TextLine")__member(p,"body",function(){return __ad("text_body",this);},function(v){__ad("text_body",this,__adType(v,"string","TextLine.body"));});
   else if(type==="Collection")__adCollectionMembers(p);
@@ -315,7 +366,7 @@ function __adLayerCollection(p) {
   __member(p,"is_visible",function(){return this.visible_get();});
 }
 function __adViewLayer(p) {
-  __member(p,"depsgraph",function(){return __adGraph(this);});
+  __member(p,"depsgraph",function(){return __ad("graph_present",this)?__adGraph(this):null;});
   __method(p,"update",function(){
     if (__ad("graph_update",this)) __meshInvalidateEvaluation("view_layer.update()", this.depsgraph);
   });
@@ -695,8 +746,9 @@ function __adGraph(layer){
   __hidden(graph,"__adGraph",true);__adRna(graph,"Depsgraph");
   __refused_members(graph,"Depsgraph",["debug_relations_graphviz","debug_stats_gnuplot"]);
   __member(graph,"scene",()=>layer.id_data);
-  __member(graph,"scene_eval",()=>__adEvaluated(layer.id_data));
+  __member(graph,"scene_eval",()=>__adEvaluated(layer.id_data,graph));
   __member(graph,"view_layer",()=>layer);
+  __member(graph,"view_layer_eval",()=>__adEvaluated(layer,graph));
   __member(graph,"mode",()=>"VIEWPORT");
   __member(graph,"objects",()=>__adCollection(__ad("graph_objects",layer).map(h=>__adEvaluated(__wrap(h),graph))));
   __member(graph,"ids",()=>__adCollection(__ad("graph_ids",layer).map(h=>__adEvaluated(__wrap(h),graph))));
@@ -704,7 +756,11 @@ function __adGraph(layer){
     const original=__wrap(r.object),object=__adEvaluated(original,graph), repr={object,instance_object:r.instance?object:null,is_instance:r.instance,parent:r.instance?__adEvaluated(__wrap(r.parent),graph):null,matrix_world:__Matrix(r.matrix),persistent_id:r.persistent_id,random_id:r.random_id,show_self:r.show_self,show_particles:r.show_particles};
     __adRna(repr,"DepsgraphObjectInstance");return repr;
   }));
-  __member(graph,"updates",()=>__ad("graph_updates",layer).map(r=>({id:__wrap(r.id),is_updated_transform:r.transform,is_updated_geometry:r.geometry,is_updated_shading:r.shading})));
+  __member(graph,"updates",()=>__ad("graph_updates",layer).map(r=>{
+    const update={id:__adEvaluated(__wrap(r.id),graph),is_updated_transform:r.transform,is_updated_geometry:r.geometry,is_updated_shading:r.shading};
+    __adRna(update,"DepsgraphUpdate");
+    return Object.freeze(update);
+  }));
   cache.set(layer,graph);return graph;
 }
 function __adCtxMembers(p){

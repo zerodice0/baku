@@ -269,3 +269,43 @@ return {empty,points,curve,sample,manual:action.frame_range.toArray(),auto:actio
         "animation",
     );
 }
+
+#[test]
+fn rna_persistence_evaluated_view_layer_and_read_only_records() {
+    let actual = js(r#"
+const original=C.view_layer;
+const other=C.scene.view_layers.new("Other");
+const graph=C.evaluated_depsgraph_get();
+const ev=graph.objects.get("Cube"), originalName=ev.original.name;
+const refusals=[];
+for(const write of [
+  ()=>{ev.name="Mutated";},
+  ()=>{ev["custom"]=7;},
+  ()=>{graph.scene_eval.render.resolution_x=3;},
+  ()=>{graph.view_layer_eval.name="Mutated Layer";},
+]){
+  try{write();refusals.push(null);}catch(e){refusals.push(e.code);}
+}
+return [other.depsgraph===null,graph.view_layer===original,
+        graph.view_layer_eval!==original,graph.view_layer_eval.name,
+        graph.scene_eval.camera===graph.objects.get("Camera"),
+        ev.is_evaluated,ev.original===D.objects["Cube"],
+        ev.original.name===originalName,refusals];
+"#);
+    assert_eq!(actual,json!([true,true,true,"ViewLayer",true,true,true,true,
+        ["RNA_READ_ONLY","RNA_READ_ONLY","RNA_READ_ONLY","RNA_READ_ONLY"]]));
+}
+
+#[test]
+fn rna_persistence_evaluated_id_dependencies_precede_object_data() {
+    let actual = js(r#"
+const data=D.meshes.new("Child Data");
+const child=D.objects.new("Child",data);
+const parent=D.objects.new("Dependency",null);
+C.scene.collection.objects.link(child);
+child.parent=parent;
+const graph=C.evaluated_depsgraph_get();
+return graph.ids.map(id=>id.name).filter(name=>["Child","Child Data","Dependency"].includes(name));
+"#);
+    assert_eq!(actual,json!(["Child","Dependency","Child Data"]));
+}
