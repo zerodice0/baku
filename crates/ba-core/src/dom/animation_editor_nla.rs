@@ -134,6 +134,10 @@ impl NativeEngine {
     }
 
     pub fn nla_strip_duplicate(&mut self, adt: Handle, from: Handle, strip: Handle, linked: bool) -> Result<()> {
+        self.nla_strip_duplicate_at(adt, from, strip, linked).map(|_| ())
+    }
+
+    pub fn nla_strip_duplicate_at(&mut self, adt: Handle, from: Handle, strip: Handle, linked: bool) -> Result<(Handle, Handle)> {
         let source = self.value(strip)?;
         let flags = source.int("flag");
         if !linked && source.ptr("strips.first") != 0 {
@@ -146,11 +150,18 @@ impl NativeEngine {
         let track = match next.map(|h| self.value(h)).transpose()? {
             Some(raw) if raw.int("flag") & (1 << 4) != 0 => self.nla_track_new(adt, None)?,
             Some(raw) if !raw.list("strips").any(|s| start < s.float("end") && end > s.float("start")) => next.unwrap(),
+            _ if next.is_none() => {
+                let new = self.nla_track_new(adt, Some(from))?;
+                let mut order = records(self.value(adt)?, "nla_tracks");
+                order.rotate_right(1);
+                self.edit(|e| write_list(e, adt.key, "nla_tracks", &order))?;
+                new
+            }
             _ => self.nla_track_new(adt, Some(from))?,
         };
         let action = self.ptr(strip, "act")?.map(|a| if linked { Ok(a) } else { self.copy_id(a) }).transpose()?;
         self.writable(track)?;
-        self.edit(|e| {
+        let copy = self.edit(|e| {
             let copy = copy_strip(e, strip.key, action.map_or(0, Handle::old))?;
             e.string(copy, "name", &name)?;
             e.int(strip.key, "flag", flags & !(ACTIVE | SELECTED))?;
@@ -158,6 +169,28 @@ impl NativeEngine {
             let mut order = records(raw, "strips");
             let at = raw.list("strips").take_while(|s| s.float("start") <= start).count();
             order.insert(at, copy.old);
+            write_list(e, track.key, "strips", &order)?;
+            Ok(copy)
+        })?;
+        Ok((track, self.handle(copy)?))
+    }
+
+    pub fn nla_strip_move_frames(&mut self, track: Handle, strip: Handle, delta: f32) -> Result<()> {
+        let original = self.value(strip)?;
+        let start = original.float("start");
+        let length = original.float("end") - start;
+        let target = start + delta;
+        let others: Vec<_> = self.value(track)?.list("strips").filter(|s| s.old() != strip.old())
+            .map(|s| (s.old(), s.float("start"), s.float("end"))).collect();
+        let fits = |x: f32| others.iter().all(|&(_, a, b)| x >= b || x + length <= a);
+        let at = if fits(target) { target } else {
+            others.iter().flat_map(|&(_, a, b)| [a - length,b]).filter(|&x| fits(x))
+                .min_by(|a,b| (target-a).abs().total_cmp(&(target-b).abs())).unwrap_or(start)
+        };
+        let mut order: Vec<_> = others.iter().map(|&(old, _, _)| old).collect();
+        order.insert(others.partition_point(|&(_, x, _)| x < at), strip.old());
+        self.edit(|e| {
+            translate_strip(e, strip.key, at - start)?;
             write_list(e, track.key, "strips", &order)
         })
     }

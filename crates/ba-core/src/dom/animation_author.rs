@@ -1044,6 +1044,70 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    pub fn action_editor_ungroup_curve(&mut self, curve: Handle) -> Result<()> {
+        let record = self.value(curve)?;
+        let Some(group) = record.follow("grp") else { return Ok(()); };
+        let bag_field = if group.field("channelbag").is_some() { "channelbag" } else { "channel_bag" };
+        let bag = group.follow(bag_field).ok_or_else(|| ShimError::unsupported("ungrouping legacy action F-Curves"))?;
+        let bag_key = Key::data(curve.owner(), bag.old());
+        let group_key = Key::data(curve.owner(), group.old());
+        let mut curves = value_addr_array(bag.file(), bag, "fcurve_array", "fcurve_array_num");
+        let position = curves.iter().position(|&old| old == curve.old()).ok_or_else(|| ShimError::missing("channel group F-Curve"))?;
+        let len = group.int("fcurve_range_length") - 1;
+        curves[position..].rotate_left(1);
+        self.writable(curve)?;
+        self.edit(|e| {
+            let groups = value_addr_array(e.file, e.value(bag_key)?, "group_array", "group_array_num");
+            e.ptr(curve.key, "grp", 0)?;
+            e.int(group_key, "fcurve_range_length", len)?;
+            let mut start = 0;
+            for &old in &groups {
+                let key = Key::data(curve.owner(), old);
+                e.int(key, "fcurve_range_start", start)?;
+                start += read_edit_int(e, key, "fcurve_range_length")?;
+            }
+            if len == 0 {
+                let mut groups = groups;
+                groups.retain(|&old| old != group_key.old);
+                write_ptr_array(e, curve.owner(), bag_key, "group_array", "group_array_num", &groups)?;
+                e.delete(group_key)?;
+            }
+            write_ptr_array(e, curve.owner(), bag_key, "fcurve_array", "fcurve_array_num", &curves)
+        })
+    }
+
+    pub fn action_editor_remove_empty_group(&mut self, group: Handle) -> Result<()> {
+        let value = self.value(group)?;
+        if value.int("fcurve_range_length") != 0 { return Ok(()); }
+        let bag_field = if value.field("channelbag").is_some() { "channelbag" } else { "channel_bag" };
+        let Some(bag) = value.follow(bag_field) else { return Ok(()); };
+        let mut groups = value_addr_array(bag.file(), bag, "group_array", "group_array_num");
+        groups.retain(|&old| old != group.old());
+        let bag_key = Key::data(group.owner(), bag.old());
+        self.writable(group)?;
+        self.edit(|e| {
+            write_ptr_array(e, group.owner(), bag_key, "group_array", "group_array_num", &groups)?;
+            e.delete(group.key)
+        })
+    }
+
+    pub fn animation_channel_select(&mut self, channel: Handle, selected: bool) -> Result<()> {
+        let value = self.value(channel)?;
+        let (flag, clear_active) = match value.ty() {
+            "bActionGroup" => (1, 2),
+            "NlaTrack" => (2, 1),
+            "AnimData" => (1 << 14, 1 << 15),
+            "ActionSlot" => return self.set_bool(channel, "select", selected),
+            "FCurve" => return self.graph_editor_set_curve_selected(channel, selected, selected && value.int("flag") & 4 != 0),
+            _ => return Err(ShimError::invalid("expected an animation channel")),
+        };
+        let flags = value.int("flag");
+        let new = flags & !(flag | clear_active) | if selected { flag } else { 0 };
+        if new == flags { return Ok(()); }
+        self.writable(channel)?;
+        self.edit(|e| e.int(channel.key, "flag", new))
+    }
+
     pub fn action_channelbag_fcurve_remove(&mut self, bag: Handle, fc: Handle) -> Result<()> {
         let v = self.value(bag)?;
         require(v, "ActionChannelBag")?;

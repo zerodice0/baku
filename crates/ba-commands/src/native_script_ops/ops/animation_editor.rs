@@ -76,12 +76,17 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "graph.previewrange_set", keys: &[], poll: graph_area, run: graph_preview_range },
     Op { id: "graph.keys_to_samples", keys: &[], poll: graph_selected, run: graph_to_samples },
     Op { id: "anim.change_frame", keys: &["frame", "snap", "seq_solo_preview", "pass_through_on_strip_handles"], poll: change_frame_poll, run: change_frame },
+    Op { id: "anim.channels_ungroup", keys: &[], poll: grouping_editor, run: edit_channels::<false> },
+    Op { id: "anim.channels_delete", keys: &[], poll: channels_editor, run: edit_channels::<true> },
+    Op { id: "anim.channels_select_all", keys: &["action"], poll: channels_selection, run: select_channels },
     Op { id: "anim.previewrange_set", keys: &["xmin", "xmax", "ymin", "ymax", "wait_for_input"], poll: animation_region, run: define_preview_range },
     Op { id: "anim.keyframe_clear_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<true> },
     Op { id: "anim.keyframe_delete_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<false> },
     Op { id: "nla.delete", keys: &[], poll: nla_editable, run: edit_nla_strips::<0> },
     Op { id: "nla.actionclip_add", keys: &["action"], poll: nla_editable, run: nla_add_actionclip },
     Op { id: "nla.duplicate", keys: &["linked"], poll: nla_editable, run: nla_duplicate },
+    Op { id: "nla.duplicate_move", keys: &["NLA_OT_duplicate", "TRANSFORM_OT_translate"], poll: nla_editable, run: nla_duplicate_move::<false> },
+    Op { id: "nla.duplicate_linked_move", keys: &["NLA_OT_duplicate", "TRANSFORM_OT_translate"], poll: nla_editable, run: nla_duplicate_move::<true> },
     Op { id: "nla.make_single_user", keys: &["confirm"], poll: nla_editable, run: nla_make_single_user },
     Op { id: "nla.apply_scale", keys: &[], poll: nla_editable, run: nla_apply_scale },
     Op { id: "nla.snap", keys: &["type"], poll: nla_editable, run: nla_snap },
@@ -194,6 +199,92 @@ fn animation_data(e: &NativeEngine, t: &Targets, space: Handle) -> Rna<Vec<(Hand
         }
     }
     Ok(out)
+}
+
+fn channel_space(e: &NativeEngine, t: &Targets) -> Option<(i64, Handle)> {
+    t.region?;
+    [SPACE_ACTION, SPACE_GRAPH, SPACE_NLA].into_iter().find_map(|ty| editor(e, t, ty).map(|h| (ty, h)))
+}
+
+fn channels_editor(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    channel_space(e, t).is_some()
+}
+
+fn channels_selection(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    channel_space(e, t).is_some_and(|(ty, _)| ty != SPACE_NLA || nla_editable(e, t, mode))
+}
+
+fn grouping_editor(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    channel_space(e, t).is_some_and(|(ty, s)| e.value(s).is_ok_and(|s| match ty {
+        SPACE_ACTION => matches!(s.int("mode"), 0 | 3),
+        SPACE_GRAPH => s.int("mode") == 0,
+        _ => false,
+    }))
+}
+
+fn edit_channels<const DELETE: bool>(
+    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let (ty, space) = channel_space(e, t).ok_or_else(|| ShimError::missing("expected an animation channels region"))?;
+    if ty == SPACE_NLA {
+        return Err(ShimError::unsupported("deleting NLA track and strip control channels"));
+    }
+    let curves = editor_curve_channels(e, t, space, ty, DELETE, false)?;
+    e.transaction(|e| {
+        for curve in curves {
+            let raw = e.value(curve)?;
+            let channels_selected = raw.follow("grp").is_some_and(|g| {
+                let flags = g.int("flag");
+                flags & 1 != 0 && (DELETE || ty == SPACE_ACTION && flags & 8 == 0)
+            });
+            if raw.int("flag") & 2 == 0 && !channels_selected { continue; }
+            if DELETE {
+                let group = e.ptr(curve, "grp")?;
+                e.fcurve_remove_disposable(curve)?;
+                if let Some(group) = group { e.action_editor_remove_empty_group(group)?; }
+            } else {
+                e.action_editor_ungroup_curve(curve)?;
+            }
+        }
+        Ok(FINISHED)
+    })
+}
+
+fn select_channels(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let action = choice(kw, "action", "TOGGLE", SELECT_ACTIONS)?;
+    let (ty, space) = channel_space(e, t).ok_or_else(|| ShimError::missing("expected an animation channels region"))?;
+    if ty == SPACE_ACTION {
+        // Background Dope Sheet selection does not build a channel selection tree.
+        return Ok(FINISHED);
+    }
+    let mut channels = Vec::new();
+    if ty == SPACE_NLA {
+        for (_, ad) in animation_data(e, t, space)? {
+            channels.push((ad, e.value(ad)?.int("flag") & (1 << 14) != 0));
+            for track in e.collection_items(ad, "nla_tracks")? {
+                channels.push((track, e.value(track)?.int("flag") & 2 != 0));
+            }
+        }
+    } else {
+        let mut groups = HashSet::new();
+        for curve in editor_curve_channels(e, t, space, ty, false, false)? {
+            channels.push((curve, e.value(curve)?.int("flag") & 2 != 0));
+            if let Some(group) = e.ptr(curve, "grp")? && groups.insert(group) {
+                channels.push((group, e.value(group)?.int("flag") & 1 != 0));
+            }
+        }
+    }
+    let change = Selection::from_choice(action, action == "TOGGLE" && channels.iter().any(|&(_, selected)| selected));
+    e.transaction(|e| {
+        for (h, selected) in channels {
+            e.animation_channel_select(h, match change {
+                Selection::Select => true,
+                Selection::Deselect => false,
+                Selection::Invert => !selected,
+            })?;
+        }
+        Ok(FINISHED)
+    })
 }
 
 fn animdata_fcurves(e: &NativeEngine, ad: Handle, action: Handle) -> Rna<Vec<Handle>> {
@@ -1095,6 +1186,51 @@ fn nla_duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: 
             }
         }
         Ok(if changed { FINISHED } else { CANCELLED })
+    })
+}
+
+fn nla_duplicate_move<const LINKED: bool>(
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let properties = |name| kw.get(name).map(|v| {
+        v.as_object().ok_or_else(|| ShimError::value(format!("{name}={v}: expected operator arguments")))
+    }).transpose();
+    let mut linked = LINKED;
+    if let Some(args) = properties("NLA_OT_duplicate")? {
+        for (key, value) in args {
+            if key != "linked" { return Err(ShimError::unsupported(format!("NLA_OT_duplicate.{key}={value}"))); }
+        }
+        linked = operator_bool(args, "linked", LINKED)?;
+    }
+    let mut delta = 0.;
+    if let Some(args) = properties("TRANSFORM_OT_translate")? {
+        for (key, value) in args {
+            if key != "value" { return Err(ShimError::unsupported(format!("TRANSFORM_OT_translate.{key}={value}"))); }
+        }
+        if let Some(value) = args.get("value") {
+            let [x, y, z] = serde_json::from_value::<[f32; 3]>(value.clone())
+                .map_err(|_| ShimError::value(format!("TRANSFORM_OT_translate.value={value}: expected XYZ numbers")))?;
+            if !x.is_finite() || y != 0. || z != 0. {
+                return Err(ShimError::unsupported(format!("TRANSFORM_OT_translate.value={value}: only finite frame offsets along X are supported")));
+            }
+            delta = x;
+        }
+    }
+    let tracks = nla_edit_tracks(e, t)?;
+    e.transaction(|e| {
+        let mut copies = Vec::new();
+        for (ad, track) in tracks.into_iter().rev() {
+            for strip in e.collection_items(track, "strips")? {
+                if e.value(strip)?.int("flag") & STRIP_SELECTED != 0 {
+                    copies.push(e.nla_strip_duplicate_at(ad, track, strip, linked)?);
+                }
+            }
+        }
+        if copies.is_empty() { return Ok(CANCELLED); }
+        if delta != 0. {
+            for (track, copy) in copies { e.nla_strip_move_frames(track, copy, delta)?; }
+        }
+        Ok(FINISHED)
     })
 }
 
