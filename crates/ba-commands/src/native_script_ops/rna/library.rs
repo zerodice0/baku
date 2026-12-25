@@ -16,6 +16,7 @@ use std::path::Path;
 pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("lib", library),
     ("libcatalog", asset_catalog),
+    ("assetLocalCatalog", asset_local_catalog),
     ("librecord", library_record),
     ("libid", library_id),
     ("libwrite", library_write),
@@ -191,6 +192,18 @@ fn asset_catalog(args: Vec<HostValue>) -> Host {
         Ok(HostValue::from_json(&result))
     })
     .unwrap_or_else(|| Err(not_serving("D.libraries.catalog")))
+}
+
+fn asset_local_catalog(args: Vec<HostValue>) -> Host {
+    super::step("local asset catalog", |run| {
+        let action = run.refs.record(super::number(&args, 0)?)?;
+        let path = text(&args, 1)?;
+        run.engine.asset_assign_local_catalog(action, &path, || {
+            crate::native_assets_ops::library::random_uuid().map_err(|e| ShimError::value(e.message))
+        })?;
+        run.touched = true;
+        Ok(HostValue::Undefined)
+    })
 }
 
 fn library_id(args: Vec<HostValue>) -> Host {

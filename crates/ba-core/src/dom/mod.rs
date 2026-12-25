@@ -538,6 +538,7 @@ struct Document {
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
     apidata_cleared_users: Arc<HashMap<u64,i64>>,
+    local_asset_catalogs: Arc<HashMap<String, String>>,
     dirty_images: Arc<HashSet<u64>>,
     ephemeral_packed: Arc<HashSet<u64>>,
     apidata_buffers: Arc<std::sync::Mutex<media::ApiImageBuffers>>,
@@ -786,6 +787,7 @@ impl Document {
             object_ids: Arc::new(std::sync::OnceLock::new()),
             users_cache: Arc::new(std::sync::OnceLock::new()),
             apidata_cleared_users: previous.map(|d| Arc::clone(&d.apidata_cleared_users)).unwrap_or_default(),
+            local_asset_catalogs: previous.map(|d| Arc::clone(&d.local_asset_catalogs)).unwrap_or_default(),
             dirty_images: previous
                 .map(|d| Arc::clone(&d.dirty_images))
                 .unwrap_or_default(),
@@ -1017,6 +1019,7 @@ impl Document {
             object_ids: Arc::new(OnceLock::new()),
             users_cache: Arc::new(OnceLock::new()),
             apidata_cleared_users: Arc::clone(&previous.apidata_cleared_users),
+            local_asset_catalogs: Arc::clone(&previous.local_asset_catalogs),
             dirty_images: Arc::clone(&previous.dirty_images),
             ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
             apidata_buffers: Arc::clone(&previous.apidata_buffers),

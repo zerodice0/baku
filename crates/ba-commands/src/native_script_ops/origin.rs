@@ -403,6 +403,15 @@ impl Policy {
         canonical: &str,
         kwargs: &serde_json::Map<String, serde_json::Value>,
     ) -> Option<CommandError> {
+        if canonical == "poselib.create_pose_asset"
+            && kwargs.get("asset_library_reference").and_then(serde_json::Value::as_str)
+                .is_some_and(|library| library != "LOCAL")
+        {
+            return Some(CommandError::new(
+                ErrorCode::ValidationError,
+                "poselib.create_pose_asset only supports LOCAL; external asset libraries require writing a separate file",
+            ));
+        }
         let path = kwargs.get("filepath").and_then(serde_json::Value::as_str);
         if let Some(error) = self.operator_refusal(canonical, path) {
             return Some(error);

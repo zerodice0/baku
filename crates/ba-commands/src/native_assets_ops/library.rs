@@ -390,7 +390,7 @@ fn within(text: &str, limit: usize) -> &str {
 }
 
 /// A random version 4 UUID, as asset catalog ids are.
-fn random_uuid() -> Result<String, CommandError> {
+pub(crate) fn random_uuid() -> Result<String, CommandError> {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).map_err(|e| {
         CommandError::new(

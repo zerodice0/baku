@@ -155,6 +155,33 @@ impl NativeEngine {
         })
     }
 
+    /// Assign a catalog in the current document without writing a catalog definition file.
+    pub fn asset_assign_local_catalog(
+        &mut self,
+        id: Handle,
+        path: &str,
+        new_id: impl FnOnce() -> Result<String>,
+    ) -> Result<()> {
+        let path = path
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/")
+            .replace(':', "-");
+        if path.is_empty() {
+            return self.asset_mark(id);
+        }
+        let name = path.replace('/', "-");
+        if let Some(uuid) = self.doc.local_asset_catalogs.get(&path).cloned() {
+            return self.asset_assign_catalog(id, &uuid, &name);
+        }
+        let uuid = new_id()?;
+        self.asset_assign_catalog(id, &uuid, &name)?;
+        std::sync::Arc::make_mut(&mut self.doc.local_asset_catalogs).insert(path, uuid);
+        Ok(())
+    }
+
     pub fn asset_clear(&mut self, id: Handle) -> Result<()> {
         let v = self.value(id)?;
         if v.field("id.asset_data").is_none() {

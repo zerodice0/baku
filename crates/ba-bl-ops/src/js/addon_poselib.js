@@ -995,6 +995,68 @@ __bl_register("asset.assign_action", {
   },
 });
 
+function __pl_extract_pose_slot(ob, strip, action) {
+  const slot = action.slots.new(ob.id_type, ob.name);
+  const animation = ob.animation_data;
+  const animated = new Set();
+  if (animation?.action && animation.action_slot) {
+    for (const layer of animation.action.layers) {
+      for (const source of layer.strips) {
+        const bag = source.channelbag(animation.action_slot);
+        if (bag) for (const curve of bag.fcurves) {
+          animated.add(curve.array_index + ":" + curve.data_path);
+        }
+      }
+    }
+  }
+  let bag = null;
+  const store = (path, index, value) => {
+    bag ??= strip.channelbag(slot, {ensure: true});
+    const curve = bag.fcurves.new(path, {index});
+    const key = curve.keyframe_points.insert(1, Number(value));
+    key.handle_left_type = key.handle_right_type = "AUTO";
+  };
+  for (const bone of ob.pose.bones) {
+    if (!bone.select) continue;
+    const rotation = bone.rotation_mode === "QUATERNION" ? ["rotation_quaternion", 4]
+      : bone.rotation_mode === "AXIS_ANGLE" ? ["rotation_axis_angle", 4]
+      : ["rotation_euler", 3];
+    for (const [prop, size] of [["location", 3], ["scale", 3], rotation, ...__PL_BBONE_PROPS]) {
+      const value = bone[prop], path = bone.path_from_id(prop);
+      if (size === 0) store(path, 0, value);
+      else for (let i = 0; i < size; i++) store(path, i, value[i]);
+    }
+    if (animated.size === 0) continue;
+    for (const [key, value] of bone.items()) {
+      const path = bone.path_from_id("[" + JSON.stringify(key) + "]");
+      if (typeof value === "number" || typeof value === "boolean") {
+        if (animated.has("0:" + path)) store(path, 0, value);
+      } else if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+        for (let i = 0; i < value.length; i++) {
+          if (typeof value[i] === "number" && animated.has(i + ":" + path)) store(path, i, value[i]);
+        }
+      }
+    }
+  }
+}
+
+__bl_register("poselib.create_pose_asset", {
+  poll: C => C.object?.mode === "POSE" && !!C.object.pose,
+  exec: function (C, D, props) {
+    if (!props.pose_name) __pl_report_error("No name set");
+    const active = C.active_object ?? C.object;
+    const objects = __pl_selected_objects(C).filter(ob => ob.pose);
+    if (!objects.includes(active)) objects.push(active);
+    const action = D.actions.new(props.pose_name);
+    action.user_clear();
+    const strip = action.layers.new("pose").strips.new("KEYFRAME");
+    for (const ob of objects) __pl_extract_pose_slot(ob, strip, action);
+    if (props.catalog_path) __rna.assetLocalCatalog(action.__h, props.catalog_path);
+    else action.asset_mark();
+    return ["FINISHED"];
+  }
+});
+
 __bl_register("poselib.copy_as_asset", {
   poll: __pl_pose_asset_creator_poll,
   exec: function (C, D) {

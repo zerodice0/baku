@@ -1105,12 +1105,13 @@ POLLS = polls();
     let _ = std::fs::remove_dir_all(&keep);
 }
 
-/// Stock Blender's live operator RNA for the five, as one JSON object.
+/// Stock Blender's live operator RNA for the pose operators, as one JSON object.
 fn stock_operator_metadata(stock: &Path, dir: &Path) -> Value {
     let script = dir.join("poselib-operator-metadata.py");
     let ids = [
         "asset.assign_action",
         "poselib.copy_as_asset",
+        "poselib.create_pose_asset",
         "poselib.paste_asset",
         "poselib.pose_asset_select_bones",
         "poselib.restore_previous_action",
@@ -1202,6 +1203,7 @@ fn pose_library_metadata_is_the_live_stock_rna() {
     let ids = [
         "asset.assign_action",
         "poselib.copy_as_asset",
+        "poselib.create_pose_asset",
         "poselib.paste_asset",
         "poselib.pose_asset_select_bones",
         "poselib.restore_previous_action",
@@ -1451,10 +1453,39 @@ ob.pose.bones.get("bone_2").select = false;
 ob.pose.bones.get("bone").keyframe_insert('["bool_test"]');
 ob.pose.bones.get("bone").keyframe_insert('["float_test"]');
 check(D.actions.length === 1, "one action for the custom properties");
+const oldAction = ob.animation_data.action;
+C.scene.frame_set(7);
+let refusal = "";
+try {{
+  bpy.ops.poselib.create_pose_asset({{pose_name: "external_asset", asset_library_reference: "Test Library"}});
+}} catch (error) {{
+  refusal = error.message;
+}}
+check(refusal.includes("external asset libraries require writing a separate file"),
+  "external library writes are refused");
+check(D.actions.length === 1, "the refused call did not create an action");
 bpy.ops.poselib.create_pose_asset({{pose_name: "local_asset",
   asset_library_reference: "LOCAL", catalog_path: "unit_test"}});
 check(D.actions.length === 2, "local poses are stored as actions");
-return {{curves: checkPoseAsset(D.actions.get("local_asset"), true)}};
+check(ob.animation_data.action === oldAction, "the active action is unchanged");
+const action = D.actions.get("local_asset");
+const curves = checkPoseAsset(action, true);
+const channels = action.layers[0].strips[0].channelbags[0].fcurves;
+check(channels[3].data_path.endsWith(".scale") && channels[6].data_path.endsWith(".rotation_quaternion"),
+  "scale precedes rotation, as in the stock core operator");
+check(channels[0].group === null && channels[0].keyframe_points[0].handle_left_type === "AUTO",
+  "core pose keys are ungrouped and use automatic handles");
+const catalog = action.asset_data.catalog_id;
+check(action.asset_data.catalog_simple_name === "unit_test" &&
+  catalog !== "00000000-0000-0000-0000-000000000000" && action.use_fake_user && action.users === 1,
+  "local catalog and fake user are recorded");
+ob.pose.bones.get("bone").select = false;
+bpy.ops.poselib.create_pose_asset({{pose_name: "empty_pose", catalog_path: "/ unit_test /"}});
+const empty = D.actions.get("empty_pose");
+check(empty.slots.length === 1 && empty.layers[0].strips[0].channelbags.length === 0,
+  "the core operator still creates an asset when no bone is selected");
+check(empty.asset_data.catalog_id === catalog, "the same catalog path reuses its ID");
+return {{curves}};
 "#
     );
     let custom = format!(

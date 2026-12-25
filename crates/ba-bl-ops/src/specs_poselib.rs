@@ -1,13 +1,7 @@
-//! The Pose Library add-on's operators (scripts/addons_core/pose_library/operators.py):
-//! asset.assign_action, poselib.copy_as_asset, poselib.paste_asset,
-//! poselib.pose_asset_select_bones and poselib.restore_previous_action.
-//!
-//! Read from the live RNA of stock Blender 5.3.0 with the add-on enabled: labels and
-//! descriptions are its bl_label/bl_description, options its bl_options, and the two properties
-//! are POSELIB_OT_pose_asset_select_bones' BoolProperty annotations (the other four declare
-//! none). Their bodies are in js/addon_poselib.js.
+//! Pose Library operators from stock Blender 5.3.0 RNA. `poselib.create_pose_asset`
+//! is a core operator; the others are provided by the Pose Library add-on.
 
-use crate::{OpSpec, PropDefault, PropKind, PropSpec};
+use crate::{EnumItem, OpSpec, PropDefault, PropKind, PropSpec};
 
 pub static SPECS: &[OpSpec] = &[
     OpSpec {
@@ -26,6 +20,74 @@ pub static SPECS: &[OpSpec] = &[
         options: &["REGISTER"],
         props: &[],
         requires_file_io: true,
+        context_requirement: crate::ContextRequirement::PoseArmature,
+        ..OpSpec::PLAIN
+    },
+    OpSpec {
+        id: "poselib.create_pose_asset",
+        label: "Create Pose Asset...",
+        description: "Create a new asset from the selected bones in the scene",
+        options: &["REGISTER", "UNDO"],
+        props: &[
+            PropSpec {
+                name: "pose_name",
+                label: "Pose Name",
+                description: "Name for the new pose asset",
+                kind: PropKind::String,
+                subtype: "NONE",
+                array_length: 0,
+                is_enum_flag: false,
+                default: PropDefault::Str(""),
+                min: None,
+                max: None,
+                soft_min: None,
+                soft_max: None,
+                items: &[],
+                is_hidden: false,
+                is_required: false,
+                options: &[],
+            },
+            PropSpec {
+                name: "asset_library_reference",
+                label: "Library",
+                description: "Asset library used to store the new pose",
+                kind: PropKind::Enum,
+                subtype: "NONE",
+                array_length: 0,
+                is_enum_flag: false,
+                default: PropDefault::Str("LOCAL"),
+                min: None,
+                max: None,
+                soft_min: None,
+                soft_max: None,
+                items: &[EnumItem {
+                    id: "LOCAL",
+                    label: "Current File",
+                    description: "External asset libraries require writing a separate file",
+                }],
+                is_hidden: false,
+                is_required: false,
+                options: &[],
+            },
+            PropSpec {
+                name: "catalog_path",
+                label: "Catalog",
+                description: "Catalog to use for the new asset",
+                kind: PropKind::String,
+                subtype: "NONE",
+                array_length: 0,
+                is_enum_flag: false,
+                default: PropDefault::Str(""),
+                min: None,
+                max: None,
+                soft_min: None,
+                soft_max: None,
+                items: &[],
+                is_hidden: false,
+                is_required: false,
+                options: &[],
+            },
+        ],
         context_requirement: crate::ContextRequirement::PoseArmature,
         ..OpSpec::PLAIN
     },

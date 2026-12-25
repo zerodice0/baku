@@ -783,7 +783,7 @@ mod capture {
         let data = unpack();
         assert_eq!(
             blake3::hash(&data).to_hex().as_str(),
-            "aa921b345b0c2c942d647e3a2369f761b6c0e01db3508154337e6be2aa29f508"
+            "02e150992bfbfab74b7a44b4af39d89624e0ed0a01366cf6df340abe26f4b51c"
         );
         if cfg!(not(debug_assertions)) {
             assert_eq!(pack(&data), FRAME);
