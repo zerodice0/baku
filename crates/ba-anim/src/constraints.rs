@@ -1198,6 +1198,12 @@ fn mat3_normalized_to_compatible_eul_ordered(m: Mat3, old: &[f32; 3], order: i32
     if d1 > d2 { e2 } else { e1 }
 }
 
+pub fn compatible_xyz_euler(angles: [f32; 3], previous: [f32; 3]) -> [f32; 3] {
+    let [x,y,z] = angles;
+    let matrix = Mat3::from_rotation_z(z) * Mat3::from_rotation_y(y) * Mat3::from_rotation_x(x);
+    mat3_normalized_to_compatible_eul_ordered(matrix,&previous,1)
+}
+
 fn mat3_to_eul_ordered(m: Mat3, order: i32) -> [f32; 3] {
     mat3_normalized_to_eul_ordered(normalize_m3(m), order)
 }

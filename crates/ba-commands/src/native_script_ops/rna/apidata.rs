@@ -216,9 +216,9 @@ pub(in crate::native_script_ops) fn numeric_property_default(ty: &str, path: &st
     let mut ty = TYPES.get(ty)?;
     loop {
         if let Some(property) = ty["properties"].get(path) {
-            if property["type"] != "FLOAT" { return Some(0.); }
+            if !matches!(property["type"].as_str(), Some("FLOAT" | "INT" | "BOOLEAN")) { return Some(0.); }
             let value = property.get("default_array").and_then(|v| v.get(index)).or_else(|| property.get("default"))?;
-            return value.as_f64().map(|v| v as f32);
+            return value.as_f64().map(|v| v as f32).or_else(|| value.as_bool().map(|v| if v { 1. } else { 0. }));
         }
         ty = TYPES.get(ty["base"].as_str()?)?;
     }

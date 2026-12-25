@@ -227,6 +227,34 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    pub fn editor_activate_fmodifier(&mut self, parent: Handle, active: Handle) -> Result<()> {
+        let mods = self.collection_items(parent,"modifiers")?;
+        self.edit(|e| {
+            for m in mods {
+                let flags = e.value(m.key)?.int("flag");
+                let next = (flags & !(1<<2)) | if m == active { 1<<2 } else { 0 };
+                if flags != next { e.int(m.key,"flag",next)?; }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn editor_reveal_fcurve(&mut self, curve: Handle, select: bool) -> Result<()> {
+        let raw = self.value(curve)?;
+        let flag = raw.int("flag");
+        let group = raw.follow("grp").filter(|g| g.int("flag") & (1<<5) != 0)
+            .map(|g| (Key::data(curve.owner(),g.old()),g.int("flag")));
+        if flag & 1 != 0 && group.is_none() { return Ok(()); }
+        self.writable(curve)?;
+        self.edit(|e| {
+            if flag & 1 == 0 {
+                e.int(curve.key,"flag", (flag | 1) & !2 | if select { 2 } else { 0 })?;
+            }
+            if let Some((group,flag)) = group { e.int(group,"flag",flag & !(1<<5))?; }
+            Ok(())
+        })
+    }
+
     pub fn fmodifier_remove(&mut self, parent: Handle, item: Handle) -> Result<()> {
         let v = self.value(parent)?;
         let mut order = records(v, "modifiers");

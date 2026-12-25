@@ -34,6 +34,11 @@ const ITEM_FAMILIES: &[(&str, &str)] = &[
     ("GeometryNodeRepeatOutput", "repeat_items"),
     ("NodeSeparateBundle", "bundle_items"),
     ("GeometryNodeSimulationOutput", "state_items"),
+    ("GeometryNodeClosureToList", "list_items"),
+    ("GeometryNodeCombineList", "combine_list_items"),
+    ("GeometryNodeFieldToGrid", "grid_items"),
+    ("GeometryNodeViewer", "viewer_items"),
+    ("GeometryNodeRasterizePoints", "rasterize_items"),
 ];
 
 macro_rules! item_op {
@@ -67,12 +72,18 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.test_inlining_shader_nodes", keys: &[], poll: editable, run: inline_shader_nodes },
-    Op { id: "node.group_make", keys: &[], poll: editable, run: group_make },
+    Op { id: "node.group_make", keys: &[], poll: editable, run: group_make::<false> },
+    Op { id: "node.group_insert", keys: &[], poll: editable, run: group_make::<true> },
+    Op { id: "node.group_ungroup", keys: &[], poll: editable, run: ungroup },
     Op { id: "node.delete", keys: &[], poll: editable, run: cut_nodes::<0> },
     Op { id: "node.delete_reconnect", keys: &[], poll: editable, run: cut_nodes::<1> },
     Op { id: "node.links_detach", keys: &[], poll: editable, run: cut_nodes::<2> },
+    Op { id: "node.parent_set", keys: &[], poll: editable, run: parent_set },
+    Op { id: "node.detach", keys: &[], poll: editable, run: detach },
+    Op { id: "node.detach_translate_attach", keys: &["NODE_OT_detach", "TRANSFORM_OT_translate", "NODE_OT_attach"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.interface_item_new", keys: &["item_type"], poll: editable, run: interface_item::<0> },
     Op { id: "node.interface_item_duplicate", keys: &[], poll: interface_active, run: interface_item::<1> },
+    Op { id: "node.interface_item_new_panel_toggle", keys: &[], poll: panel_without_toggle, run: panel_toggle },
     Op { id: "node.interface_item_remove", keys: &[], poll: interface_active, run: interface_item::<2> },
     Op { id: "node.duplicate_compositing_node_group", keys: &["SCENE_OT_duplicate_compositor_effect_node_group"], poll: has_compositing_tree, run: duplicate_compositing_tree },
     Op { id: "node.new_compositor_sequencer_node_group", keys: &["name"], poll: |_, _, _| true, run: new_sequencer_compositor },
@@ -113,7 +124,7 @@ pub(super) const OPS: &[Op] = &[
     item_op!("format_string",11,"move",2,"direction"),
     item_op!("format_string",11,"remove",0),
     item_op!("index_switch",12,"add",1,"show_dialog","init_from_active"),
-    Op { id: "node.index_switch_item_remove", keys: &["index"], poll: item_context::<12>, run: remove_index_item },
+    Op { id: "node.index_switch_item_remove", keys: &["index"], poll: item_context::<12>, run: remove_index_item::<12> },
     item_op!("repeat_zone",13,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
     item_op!("repeat_zone",13,"move",2,"direction"),
     item_op!("repeat_zone",13,"remove",0),
@@ -121,6 +132,20 @@ pub(super) const OPS: &[Op] = &[
     item_op!("separate_bundle",14,"move",2,"direction"),
     item_op!("separate_bundle",14,"remove",0),
     item_op!("simulation_zone",15,"move",2,"direction"),
+    item_op!("closure_to_list",16,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("closure_to_list",16,"move",2,"direction"),
+    item_op!("closure_to_list",16,"remove",0),
+    item_op!("combine_list",17,"add",1,"show_dialog","init_from_active"),
+    Op { id: "node.combine_list_item_remove", keys: &["index"], poll: item_context::<17>, run: remove_index_item::<17> },
+    item_op!("field_to_grid",18,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("field_to_grid",18,"move",2,"direction"),
+    item_op!("field_to_grid",18,"remove",0),
+    item_op!("geometry_nodes_viewer",19,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("geometry_nodes_viewer",19,"move",2,"direction"),
+    item_op!("geometry_nodes_viewer",19,"remove",0),
+    item_op!("rasterize_points",20,"add",1,"show_dialog","init_from_active","item_name"),
+    item_op!("rasterize_points",20,"move",2,"direction"),
+    item_op!("rasterize_points",20,"remove",0),
 ];
 
 fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
@@ -198,13 +223,14 @@ fn edit_item<const FAMILY: usize,const EDIT: u8>(e: &mut NativeEngine, kw: &Map<
     Ok(FINISHED)
 }
 
-fn remove_index_item(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let Some(node) = item_node::<12>(e,t,None)? else { return Ok(CANCELLED) };
+fn remove_index_item<const FAMILY:usize>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let Some(node) = item_node::<FAMILY>(e,t,None)? else { return Ok(CANCELLED) };
     let index = operator_int(kw,"index",0)?;
-    let items = e.geometry_node_items(node,ITEM_FAMILIES[12].1)?;
+    let key = ITEM_FAMILIES[FAMILY].1;
+    let items = e.geometry_node_items(node,key)?;
     let Some(item) = items.get(index as usize) else { return Ok(CANCELLED) };
     if let Some(id) = item.get("identifier").and_then(Value::as_i64) {
-        e.geometry_item_edit(node, ITEM_FAMILIES[12].1, "remove", id, 0, "")?;
+        e.geometry_item_edit(node,key,"remove",id,0,"")?;
     }
     Ok(FINISHED)
 }
@@ -564,20 +590,53 @@ fn inline_shader_nodes(
     })
 }
 
-fn group_make(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn group_make<const INSERT:bool>(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let tree = tree(e, t)?;
     let space = space(e, t);
+    let existing = if INSERT {
+        let Some(node) = t.active_node.or(e.node_tree_active_get(tree)?) else { return Ok(CANCELLED); };
+        if e.value(node)?.string("idname") != "GeometryNodeGroup" { return Ok(CANCELLED); }
+        Some(node)
+    } else { None };
     e.transaction(|e| {
-        let Some(wrapper) = e.editor_group_geometry_nodes(tree)? else { return Ok(CANCELLED); };
+        let Some(wrapper) = e.editor_group_geometry_nodes(tree,existing)? else { return Ok(CANCELLED); };
         if let Some(space) = space { e.editor_enter_node_group(space, wrapper)?; }
         Ok(FINISHED)
     })
+}
+
+fn ungroup(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    Ok(if e.editor_ungroup_nodes(graph)? { FINISHED } else { CANCELLED })
 }
 
 fn cut_nodes<const KIND: u8>(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let tree = tree(e, t)?;
     e.editor_cut_nodes(tree, KIND != 0, KIND != 2)?;
     Ok(FINISHED)
+}
+
+fn parent_set(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    let Some(frame) = t.active_node.or(e.node_tree_active_get(graph)?) else { return Ok(CANCELLED); };
+    if e.value(frame)?.string("idname") != "NodeFrame" { return Ok(CANCELLED); }
+    e.editor_parent_nodes(graph,Some(frame))?;
+    Ok(FINISHED)
+}
+
+fn detach(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    e.editor_parent_nodes(graph,None)?;
+    Ok(FINISHED)
+}
+
+fn panel_without_toggle(e: &NativeEngine, t: &Targets, op: &str) -> bool {
+    editable(e,t,op) && tree(e,t).and_then(|tree| e.node_editor_interface_panel_without_toggle(tree)).is_ok_and(|p| p.is_some())
+}
+
+fn panel_toggle(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    Ok(if e.node_editor_interface_add_panel_toggle(graph)? { FINISHED } else { CANCELLED })
 }
 
 fn interface_active(e: &NativeEngine, t: &Targets, op: &str) -> bool {

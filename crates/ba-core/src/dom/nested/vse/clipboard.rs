@@ -30,6 +30,7 @@ pub(in crate::dom) struct VseClipboard {
     frame: i32,
     source_scene: u64,
     left: i32,
+    animated_strip: Option<String>,
 }
 
 fn parent(e: &NativeEngine, editor: Handle) -> Result<Handle> {
@@ -82,6 +83,34 @@ fn capture_records(e: &NativeEngine, scene: Handle, rows: &[StripState]) -> Resu
     Ok((records,deps))
 }
 
+fn animated_strip(scene: Value<'_>, strips: &[StripState]) -> Option<String> {
+    let adt = scene.follow("adt")?;
+    let labels: HashSet<_> = strips.iter().map(|strip| strip.label.as_str()).collect();
+    let find = |curve: Value<'_>| {
+        let path = curve.string("rna_path");
+        let literal = ["sequence_editor.strips_all[", "sequence_editor.sequences_all["]
+            .into_iter().find_map(|prefix| path.strip_prefix(prefix))?;
+        let mut strings = serde_json::Deserializer::from_str(literal).into_iter::<String>();
+        let name = strings.next()?.ok()?;
+        (literal.get(strings.byte_offset()..)?.starts_with(']') && labels.contains(name.as_str()))
+            .then_some(name)
+    };
+    if let Some(name) = adt.list("drivers").find_map(find) {
+        return Some(name);
+    }
+    let action = adt.follow("action")?;
+    let slot = adt.int("slot_handle");
+    action.list("curves").chain(action
+        .pointers("strip_keyframe_data_array")
+        .filter_map(|ptr| action.get(ptr))
+        .flat_map(|strip| strip.pointers("channelbag_array"))
+        .filter_map(|ptr| action.get(ptr))
+        .filter(|bag| bag.int("slot_handle") == slot)
+        .flat_map(|bag| bag.pointers("fcurve_array"))
+        .filter_map(|ptr| action.get(ptr)))
+        .find_map(find)
+}
+
 fn overlaps(a: [i32; 2], b: [i32; 2]) -> bool { a[0] < b[1] && b[0] < a[1] }
 
 impl NativeEngine {
@@ -111,6 +140,7 @@ impl NativeEngine {
             left = left.min(bounds(s, rate)[0]);
             collect_strips(s,None,rate,&mut rows,0)?;
         }
+        let animated_strip = animated_strip(scene_raw, &rows);
         let (records,ids) = capture_records(self,scene,&rows)?;
         self.edit(|e| {
             for row in rows.iter().filter(|row| row.parent.is_none() && row.flag & 1 == 0) {
@@ -118,12 +148,17 @@ impl NativeEngine {
             }
             Ok(())
         })?;
-        self.editor_clipboard.sequencer = Some(std::sync::Arc::new(VseClipboard {rows,records,ids,active,frame,source_scene:scene.old(),left}));
+        self.editor_clipboard.sequencer = Some(std::sync::Arc::new(VseClipboard {rows,records,ids,active,frame,source_scene:scene.old(),left,animated_strip}));
         Ok(true)
     }
 
     pub fn vse_paste_clipboard(&mut self, scene: Handle, editor: Handle, keep_offset: bool, preview: Option<Option<[f32; 2]>>) -> Result<()> {
         let clip = self.editor_clipboard.sequencer.clone().ok_or_else(|| ShimError::value("No data to paste"))?;
+        if let Some(name) = &clip.animated_strip {
+            return Err(ShimError::unsupported(format!(
+                "cannot paste sequencer strip {name:?}: sequencer clipboard does not transfer F-Curves or drivers"
+            )));
+        }
         let root = parent(self,editor)?;
         self.writable(root)?;
         let scene_raw = self.value(scene)?;
