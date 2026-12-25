@@ -368,6 +368,14 @@ struct Logs {
     session: String,
 }
 
+thread_local! {
+    static LOCAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn local_worker_active() -> bool {
+    LOCAL_WORKER.get()
+}
+
 pub struct Local {
     runtime: std::path::PathBuf,
     owner: Owner,
@@ -404,6 +412,7 @@ impl Local {
     }
     fn retire(&mut self) {
         self.lane = None;
+        LOCAL_WORKER.set(false);
         self.working = false;
         gpu::renderer_state(
             json!({"enabled":true,"backend":"lazy","cycles_device":self.cycles}),
@@ -444,6 +453,14 @@ impl Local {
     }
     fn status(&self, state: Value) {
         gpu::renderer_state(state, self.lane.as_ref().map(|l| l.child.id()))
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        if self.lane.is_some() {
+            LOCAL_WORKER.set(false);
+        }
     }
 }
 
@@ -488,6 +505,7 @@ impl RenderExecutor for Local {
         )? {
             Message::Ready(status) => {
                 self.lane = Some(lane);
+                LOCAL_WORKER.set(true);
                 self.working = true;
                 self.status(status);
                 Ok(false)

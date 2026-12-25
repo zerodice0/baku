@@ -27,7 +27,8 @@ fn next_revision() -> u64 {
 type CachedDna = (Weak<Dna>, Arc<[u8]>);
 static DNA_CACHE: OnceLock<Mutex<Vec<CachedDna>>> = OnceLock::new();
 
-fn parse_dna_cached(payload: &[u8], header: Header) -> Result<Arc<Dna>> {
+pub(crate) fn parse_dna_cached(payload: &[u8], header: Header) -> Result<Arc<Dna>> {
+    header.validate()?;
     let cache = DNA_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(weak, _)| weak.strong_count() > 0);

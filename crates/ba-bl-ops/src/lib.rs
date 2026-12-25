@@ -1430,7 +1430,7 @@ pub fn builtin_modules() -> Vec<(&'static str, String)> {
 /// table as JSON and the datafiles roots the environment names. A single module scope, so a batch
 /// file registers through the runtime's register without imports.
 pub fn js_module_source() -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(JS_PARTS.iter().map(|part| part.len() + 1).sum());
     for part in JS_PARTS {
         out.push_str(part);
         if !part.ends_with('\n') {

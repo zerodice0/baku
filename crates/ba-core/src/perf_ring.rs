@@ -29,6 +29,8 @@ pub const RECORD_BYTES: usize = 64;
 /// Number of spans in the per-process 4 MiB ring (`65,536 * 64 == 4,194,304` bytes).
 pub const RING_CAPACITY: usize = 65_536;
 const RING_MASK: u64 = (RING_CAPACITY as u64) - 1;
+const CHUNK_CAPACITY: usize = 1024;
+const CHUNK_COUNT: usize = RING_CAPACITY / CHUNK_CAPACITY;
 
 /// Anomaly lookback window flushed automatically (`5` seconds in nanoseconds).
 pub const ANOMALY_WINDOW_NS: u64 = 5_000_000_000;
@@ -404,20 +406,13 @@ struct Slot {
 }
 
 impl Slot {
-    fn empty() -> Self {
-        Self {
+    fn chunk() -> Box<[Self]> {
+        let mut slots = Vec::with_capacity(CHUNK_CAPACITY);
+        slots.resize_with(CHUNK_CAPACITY, || Self {
             stamp: AtomicU64::new(0),
-            words: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
-        }
+            words: [const { AtomicU64::new(0) }; 8],
+        });
+        slots.into_boxed_slice()
     }
 }
 
@@ -426,7 +421,8 @@ struct OutputConfig {
     session: String,
 }
 
-/// Lock-free 65,536-entry (4 MiB payload) binary span ring buffer.
+/// 65,536-entry (4 MiB payload) binary span ring buffer with lock-free writes
+/// once the corresponding chunk has been allocated.
 pub struct PerfRing {
     origin: Instant,
     wall_origin_ns: u64,
@@ -435,17 +431,13 @@ pub struct PerfRing {
     flushed_seq: AtomicU64,
     last_anomaly_ns: AtomicU64,
     dumping: AtomicBool,
-    slots: Box<[Slot]>,
+    chunks: [OnceLock<Box<[Slot]>>; CHUNK_COUNT],
     config: Mutex<Option<OutputConfig>>,
     flush_lock: Mutex<()>,
 }
 
 impl PerfRing {
     pub fn new(role: PerfRole) -> Self {
-        let mut vec = Vec::with_capacity(RING_CAPACITY);
-        for _ in 0..RING_CAPACITY {
-            vec.push(Slot::empty());
-        }
         let wall_origin_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64);
@@ -457,7 +449,7 @@ impl PerfRing {
             flushed_seq: AtomicU64::new(0),
             last_anomaly_ns: AtomicU64::new(0),
             dumping: AtomicBool::new(false),
-            slots: vec.into_boxed_slice(),
+            chunks: [const { OnceLock::new() }; CHUNK_COUNT],
             config: Mutex::new(None),
             flush_lock: Mutex::new(()),
         }
@@ -496,7 +488,7 @@ impl PerfRing {
         )
     }
 
-    /// Record a span into the lock-free ring (`~30-50 ns`, zero syscalls on normal path).
+    /// Record a span, allocating a chunk only when it is first used.
     /// Automatically triggers a rate-limited 5-second raw `.bperf` dump on latency anomalies.
     #[inline]
     pub fn record(&self, mut span: PerfSpan) {
@@ -517,7 +509,9 @@ impl PerfRing {
         });
 
         let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
-        let slot = &self.slots[(seq & RING_MASK) as usize];
+        let index = (seq & RING_MASK) as usize;
+        let chunk = self.chunks[index / CHUNK_CAPACITY].get_or_init(Slot::chunk);
+        let slot = &chunk[index % CHUNK_CAPACITY];
         let odd = (seq << 1) | 1;
         let even = (seq + 1) << 1;
         slot.stamp.store(odd, Ordering::Release);
@@ -567,7 +561,11 @@ impl PerfRing {
         }
         let mut out = Vec::with_capacity((head.saturating_sub(start_seq)) as usize);
         for seq in start_seq..head {
-            let slot = &self.slots[(seq & RING_MASK) as usize];
+            let index = (seq & RING_MASK) as usize;
+            let Some(chunk) = self.chunks[index / CHUNK_CAPACITY].get() else {
+                continue;
+            };
+            let slot = &chunk[index % CHUNK_CAPACITY];
             let expected_even = (seq + 1) << 1;
             let s1 = slot.stamp.load(Ordering::Acquire);
             if s1 != expected_even {

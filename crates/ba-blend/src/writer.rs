@@ -324,7 +324,7 @@ impl Schema {
     fn load() -> Result<Self> {
         let header = Header::parse(b"BLENDER17-01v0503")?;
         let bytes = compression::decode(include_bytes!("dna.bin.gz"), 1 << 20)?;
-        let dna = Arc::new(Dna::parse(&bytes, header)?);
+        let dna = crate::codec::parse_dna_cached(&bytes, header)?;
         let bytes = compression::decode(include_bytes!("defaults.bin.gz"), 1 << 20)?;
         let mut rest = &bytes[..];
         let mut defaults = HashMap::new();

@@ -124,12 +124,15 @@ struct Actor {
     /// The live config generation `config` reflects (handlers::config::live_config).
     config_generation: u64,
     cached_entities: Option<(u64, u64)>,
+    reclaim_heap_when_idle: bool,
     registered_names: Vec<String>,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
 }
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
+/// Short calls within one editing burst can reuse the arena pages.
+const RECLAIM_IDLE: Duration = Duration::from_millis(200);
 
 pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {
@@ -218,6 +221,25 @@ impl Actor {
         !limit.is_zero() && self.is_idle(shared) && shared.idle_for() >= limit
     }
 
+    fn next_wake(&self, shared: &Shared) -> Option<Duration> {
+        if !shared.observers.lock().unwrap().is_empty() {
+            return Some(Duration::ZERO);
+        }
+        // An active renderer can report device changes or exit independently.
+        let renderer = crate::renderer::local_worker_active().then_some(Duration::from_millis(200));
+        if !self.is_idle(shared) {
+            return renderer;
+        }
+        let idle_for = shared.idle_for();
+        let limit = self.idle_limit();
+        let idle = (!limit.is_zero()).then(|| limit.saturating_sub(idle_for));
+        let lease = shared.unclaimed().zip(shared.lease).map(|(deadline, lease)| {
+            deadline.saturating_duration_since(Instant::now()).max(lease.saturating_sub(idle_for))
+        });
+        let reclaim = self.reclaim_heap_when_idle.then(|| RECLAIM_IDLE.saturating_sub(idle_for));
+        renderer.into_iter().chain(idle).chain(lease).chain(reclaim).min()
+    }
+
     /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
     /// kept: the lease promises to start work at once, not to warm a worker nobody asked for.
     /// Any real operation claims it (`Shared::claim`), so an unclaimed session that expires here
@@ -280,6 +302,11 @@ impl Actor {
             "session.reset" | "session.open" | "snapshot.restore"
         ) {
             trim_heap();
+            self.reclaim_heap_when_idle = false;
+        } else if cfg!(all(target_os = "linux", target_env = "gnu"))
+            && started.elapsed() >= Duration::from_millis(100)
+        {
+            self.reclaim_heap_when_idle = true;
         }
         if admitted.cmd() == "session.info"
             && let Ok(Value::Object(ref mut info)) = result
@@ -418,7 +445,8 @@ pub(crate) fn trim_heap() {
 }
 
 /// Run queued jobs back to back until the queue is empty or shutdown is requested.
-fn drain_jobs(actor: &mut Actor, shared: &Shared) {
+fn drain_jobs(actor: &mut Actor, shared: &Shared) -> bool {
+    let mut ran = false;
     while !stopping(actor, shared) {
         let Some(job) = actor.queue.take_next() else {
             break;
@@ -427,12 +455,15 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
         let before = actor.state.producer_generation();
         actor.run_job(job);
         trim_heap();
+        actor.reclaim_heap_when_idle = false;
+        ran = true;
         if actor.state.producer_generation() != before {
             scene_changed(shared);
         }
         shared.publish_config(&actor.config);
         actor.publish_status(shared);
     }
+    ran
 }
 
 fn scene_changed(shared: &Shared) {
@@ -444,6 +475,7 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
         // A wake is only a nudge to look at the queue: it changes nothing, so it is not activity.
         ActorMsg::Wake => {}
+        ActorMsg::ConfigChanged => actor.refresh_config(shared),
         ActorMsg::BinRpc { call, reply, gone } => {
             use ba_ui_rpc::binary::{Call, RenderedFrame, Response as BinResp};
             let is_render = matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
@@ -830,6 +862,7 @@ pub(crate) fn run(
     shared: Arc<Shared>,
     rx: Receiver<ActorMsg>,
     park_on_idle: bool,
+    diagnostics: &mut crate::Diagnostics,
 ) -> Result<Option<ba_supervisor::FileLock>, String> {
     cmd_jobs::set_engine_ready(true);
 
@@ -846,6 +879,7 @@ pub(crate) fn run(
         config,
         config_generation: 0,
         cached_entities: None,
+        reclaim_heap_when_idle: false,
         registered_names,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
@@ -864,18 +898,22 @@ pub(crate) fn run(
     let reason: &str = loop {
         // Re-check writers between samples, even when multiple observers'
         // Wake messages were coalesced by the preceding drain.
-        let wait = if shared.observers.lock().unwrap().is_empty() {
-            Duration::from_millis(200)
-        } else {
-            Duration::ZERO
+        let next = match actor.next_wake(&shared) {
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        match rx.recv_timeout(wait) {
-            Ok(msg) => handle_msg(&mut actor, &shared, msg),
-            Err(RecvTimeoutError::Timeout) => actor.refresh_config(&shared),
+        match next {
+            Ok(msg) => {
+                for msg in std::iter::once(msg).chain(rx.try_iter()) {
+                    let activity = !matches!(msg, ActorMsg::Wake | ActorMsg::ConfigChanged);
+                    handle_msg(&mut actor, &shared, msg);
+                    if activity {
+                        diagnostics.activity();
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break "all clients closed",
-        }
-        while let Ok(msg) = rx.try_recv() {
-            handle_msg(&mut actor, &shared, msg);
         }
         if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
@@ -884,7 +922,9 @@ pub(crate) fn run(
             break "server shutdown";
         }
 
-        drain_jobs(&mut actor, &shared);
+        if drain_jobs(&mut actor, &shared) {
+            diagnostics.activity();
+        }
         if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
         }
@@ -898,6 +938,11 @@ pub(crate) fn run(
                 actor.observe(request.read, revision)
             });
             let _ = request.reply.send(result);
+        }
+        if actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE {
+            trim_heap();
+            actor.reclaim_heap_when_idle = false;
+            diagnostics.activity();
         }
         if let Some(reason) = actor.unclaimed_exit(&shared) {
             break reason;

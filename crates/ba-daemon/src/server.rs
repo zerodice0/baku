@@ -90,6 +90,8 @@ pub(crate) enum ActorMsg {
         gone: Arc<AtomicBool>,
     },
     Wake,
+    /// The session settings file may have changed outside the daemon.
+    ConfigChanged,
 }
 
 /// State shared between the accept loop, connection threads and the actor.

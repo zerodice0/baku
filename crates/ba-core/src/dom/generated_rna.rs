@@ -4,7 +4,7 @@ use super::{Edit, Handle, NativeEngine, Result, ShimError, edit::Key, nested::ge
 use ba_blend::{Endian, Value as Record};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::OnceLock};
 
 #[derive(Deserialize)]
 struct Property {
@@ -84,10 +84,7 @@ enum Resource {
     VectorFont,
 }
 
-type Table = BTreeMap<String, BTreeMap<String, Property>>;
-static TABLE: LazyLock<Table> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("nested/rna53.json")).expect("generated Blender RNA table")
-});
+type Properties = BTreeMap<String, Property>;
 
 #[derive(Deserialize)]
 struct NodeSchema(
@@ -99,15 +96,42 @@ struct NodeSchema(
     Option<Resource>,
 );
 
-static NODES: LazyLock<BTreeMap<String, BTreeMap<String, NodeSchema>>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("nested/node_rna53.json"))
-        .expect("generated Blender node RNA")
-});
+struct Row<T> {
+    name: &'static str,
+    span: Range<usize>,
+    value: OnceLock<T>,
+}
+
+impl<T> Row<T> {
+    const fn new(name: &'static str, start: usize, end: usize) -> Self {
+        Self { name, span: start..end, value: OnceLock::new() }
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/generated_rna_index.rs"));
+
+fn row<T: Deserialize<'static>>(
+    table: &'static [Row<T>],
+    source: &'static str,
+    name: &str,
+) -> Option<&'static T> {
+    let row = &table[table.binary_search_by(|row| row.name.cmp(name)).ok()?];
+    Some(row.value.get_or_init(|| {
+        serde_json::from_str(&source[row.span.clone()]).expect("generated Blender RNA row")
+    }))
+}
+
+fn properties(ty: &str) -> Option<&'static Properties> {
+    row(&TABLE, include_str!("nested/rna53.json"), ty)
+}
+
+fn stock_node(tree: &str, idname: &str) -> Option<&'static NodeSchema> {
+    let nodes = NODES[NODES.binary_search_by(|(name, _)| name.cmp(&tree)).ok()?].1;
+    row(nodes, include_str!("nested/node_rna53.json"), idname)
+}
 
 pub(super) fn stock_socket_type(tree: &str, idname: &str) -> bool {
-    NODES
-        .get(tree)
-        .and_then(|nodes| nodes.get("NodeReroute"))
+    stock_node(tree, "NodeReroute")
         .and_then(|schema| schema.2.get("socket_idname"))
         .and_then(|property| property.accepted_strings.as_ref())
         .is_some_and(|types| types.iter().any(|ty| ty == idname))
@@ -117,7 +141,7 @@ pub(super) fn stock_node_layout(
     tree: &str,
     idname: &str,
 ) -> Option<[Vec<geometry::SocketDecl>; 2]> {
-    Some(NODES.get(tree)?.get(idname)?.3.clone())
+    Some(stock_node(tree, idname)?.3.clone())
 }
 
 pub(super) fn init_node(
@@ -127,7 +151,7 @@ pub(super) fn init_node(
     idname: &str,
     flags: i64,
 ) -> Result<bool> {
-    let Some(schema) = NODES.get(tree).and_then(|types| types.get(idname)) else {
+    let Some(schema) = stock_node(tree, idname) else {
         return Ok(false);
     };
     geometry::write_fields(e, key, 0, "bNode", &schema.0)?;
@@ -156,10 +180,7 @@ pub(super) fn init_node_resource(
     tree: &str,
     idname: &str,
 ) -> Result<()> {
-    let Some(resource) = NODES
-        .get(tree)
-        .and_then(|types| types.get(idname))
-        .and_then(|schema| schema.5.as_ref())
+    let Some(resource) = stock_node(tree, idname).and_then(|schema| schema.5.as_ref())
     else {
         return Ok(());
     };
@@ -192,9 +213,7 @@ fn node_schema(record: Record<'_>, owner: u64) -> Option<&'static NodeSchema> {
     } else {
         owner.follow("nodetree")?
     };
-    NODES
-        .get(tree.string("idname"))?
-        .get(record.string("idname"))
+    stock_node(tree.string("idname"), record.string("idname"))
 }
 
 fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Binding<'a>> {
@@ -208,15 +227,15 @@ fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Bindin
             .flatten();
         let subtype = match (table_type, name) {
             ("Tex", "use_flip_axis") => match owner.int("type") {
-                5 => TABLE.get("Tex/5")?.get(name),
-                8 => TABLE.get("Tex/8")?.get(name),
+                5 => properties("Tex/5")?.get(name),
+                8 => properties("Tex/8")?.get(name),
                 _ => None,
             },
             _ => None,
         };
         let (spec, parent, id_prefix) = match node_spec
             .or(subtype)
-            .or_else(|| TABLE.get(table_type).and_then(|ty| ty.get(name)))
+            .or_else(|| properties(table_type).and_then(|ty| ty.get(name)))
         {
             Some(spec) if spec.owner == "storage" => {
                 let parent = owner.follow("storage")?;
@@ -226,17 +245,17 @@ fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Bindin
             Some(spec) => (spec, owner, ""),
             None if table_type == "bConstraint" => {
                 let parent = owner.follow("data")?;
-                let spec = TABLE.get(parent.ty())?.get(name)?;
+                let spec = properties(parent.ty())?.get(name)?;
                 owned = Some(parent.old());
                 (spec, parent, "")
             }
             None if table_type == owner.ty() => {
                 if let Some(base) = owner.field("modifier").filter(|v| v.ty() == "ModifierData")
-                    && let Some(spec) = TABLE.get("ModifierData")?.get(name)
+                    && let Some(spec) = properties("ModifierData")?.get(name)
                 {
                     (spec, base, "modifier.")
                 } else {
-                    (TABLE.get("ID")?.get(name)?, owner.field("id")?, "id.")
+                    (properties("ID")?.get(name)?, owner.field("id")?, "id.")
                 }
             }
             None => return None,
@@ -577,7 +596,7 @@ impl NativeEngine {
     pub fn populate_stock_node_sockets(&mut self, tree: Handle, node: Handle) -> Result<()> {
         let tree_type = self.value(tree)?.string("idname");
         let node_type = self.value(node)?.string("idname");
-        let Some(schema) = NODES.get(tree_type).and_then(|types| types.get(node_type)) else {
+        let Some(schema) = stock_node(tree_type, node_type) else {
             return Ok(());
         };
         self.writable(node)?;

@@ -66,6 +66,7 @@ mod jobs;
 mod observe;
 pub mod renderer;
 mod server;
+mod session_watch;
 
 use ba_commands::NativeEngine;
 use ba_commands::handlers::config;
@@ -73,10 +74,10 @@ use ba_protocol::transport;
 use ba_supervisor::boot::{self, Stage};
 use server::{ActorMsg, Shared};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use jobs::{
     CancelInfo, DaemonBackend, JobKind, JobOutcome, JobQueue, JobRecord, JobState, NewJob,
@@ -190,9 +191,6 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     Some((metadata.creation_time(), metadata.last_write_time()))
 }
 
-/// How often the daemon checks that its socket and life lock files are still its own.
-const WATCH_TICK: Duration = Duration::from_millis(200);
-
 /// The lease of a session started eagerly for a caller that has not used it yet, when
 /// `BAKU_UNCLAIMED=1`.
 const MAX_UNCLAIMED_SECS: u64 = 24 * 60 * 60;
@@ -223,46 +221,40 @@ pub fn unclaimed_lease_from_env() -> Option<Duration> {
     }
 }
 
-/// Watch the session's two files until `stop` disconnects. A socket file removed or replaced
-/// under the daemon is bound again (holding the lock, the daemon owns the path; clients find it
-/// only there). A life lock file removed or replaced means every other process now sees the
-/// session as gone and may start a successor: the daemon exits at once, deleting nothing (none of
-/// the session's paths are its own any more), like a crash.
-fn watch_session_files(
-    life: Arc<ba_supervisor::LifeLock>,
-    socket_path: PathBuf,
-    mut identity: (u64, u64),
-    accept: Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
+/// A socket removed under the daemon is bound again. If the life lock was replaced, exit
+/// without touching paths that may now belong to a successor.
+fn check_session_files(
+    life: &ba_supervisor::LifeLock,
+    socket_path: &Path,
+    identity: &mut (u64, u64),
+    accept: &std::sync::Mutex<Option<thread::JoinHandle<()>>>,
     spawn_accept: impl Fn(transport::Listener) -> thread::JoinHandle<()>,
-    stop: mpsc::Receiver<()>,
-) {
-    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(WATCH_TICK) {
-        if !life.still_at_path() {
+) -> bool {
+    if !life.still_at_path() {
+        eprintln!(
+            "ba-daemon: the session lock file {} was removed or replaced; exiting without touching the session's files",
+            life.path().display()
+        );
+        // SAFETY: _exit neither runs destructors nor removes the successor's files.
+        unsafe { libc::_exit(3) };
+    }
+    if file_identity(socket_path) == Some(*identity) {
+        return true;
+    }
+    match bind_socket(socket_path) {
+        Ok((listener, bound)) => {
+            *identity = bound;
             eprintln!(
-                "ba-daemon: the session lock file {} was removed or replaced; exiting without touching the session's files",
-                life.path().display()
+                "ba-daemon: the socket file {} was removed or replaced; bound it again",
+                socket_path.display()
             );
-            // SAFETY: _exit ends the process without running destructors or atexit handlers,
-            // which would remove files that may now belong to a successor. The C runtime's
-            // _exit has the same meaning on Windows (ExitProcess, no atexit).
-            unsafe { libc::_exit(3) };
+            // The previous loop is still blocked on the unlinked socket.
+            *accept.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawn_accept(listener));
+            true
         }
-        if file_identity(&socket_path) == Some(identity) {
-            continue;
-        }
-        match bind_socket(&socket_path) {
-            Ok((listener, bound)) => {
-                identity = bound;
-                eprintln!(
-                    "ba-daemon: the socket file {} was removed or replaced; bound it again",
-                    socket_path.display()
-                );
-                // The previous accept loop keeps waiting on its unlinked socket; it holds
-                // nothing a client can reach and ends with the process.
-                let handle = spawn_accept(listener);
-                *accept.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-            }
-            Err(error) => eprintln!("ba-daemon: cannot bind the socket again: {error}"),
+        Err(error) => {
+            eprintln!("ba-daemon: cannot bind the socket again: {error}");
+            false
         }
     }
 }
@@ -743,8 +735,74 @@ pub fn serve_with_gpu_mode(
     })
 }
 
-fn daemon_diag_path(runtime_root: &Path, session_id: &str) -> PathBuf {
-    ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json"))
+struct Diagnostics {
+    report: Arc<std::sync::Mutex<MemoryReport>>,
+    sampled: Instant,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+struct MemoryReport {
+    path: PathBuf,
+    pid: u32,
+    peak: u64,
+}
+
+impl Diagnostics {
+    fn new(runtime_root: &Path, session_id: &str) -> Self {
+        let mut report = MemoryReport {
+            path: ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json")),
+            pid: std::process::id(),
+            peak: 0,
+        };
+        report.write(false);
+        Self {
+            report: Arc::new(std::sync::Mutex::new(report)),
+            sampled: Instant::now(),
+            writer: None,
+        }
+    }
+
+    fn activity(&mut self) {
+        if self.sampled.elapsed() < Duration::from_secs(1)
+            || self.writer.as_ref().is_some_and(|writer| !writer.is_finished())
+        {
+            return;
+        }
+        self.sampled = Instant::now();
+        let report = Arc::clone(&self.report);
+        // The atomic diagnostic receipt includes a flush to disk. An
+        // interactive request queued behind this one must not wait on it.
+        self.writer = thread::Builder::new()
+            .name("ba-daemon-diag".into())
+            .spawn(move || report.lock().unwrap_or_else(|e| e.into_inner()).write(false))
+            .ok();
+    }
+
+    fn finish(self, clean_exit: bool) {
+        if let Some(writer) = self.writer {
+            let _ = writer.join();
+        }
+        self.report.lock().unwrap_or_else(|e| e.into_inner()).write(clean_exit);
+    }
+}
+
+impl MemoryReport {
+    fn write(&mut self, clean_exit: bool) {
+        let rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
+        self.peak = self.peak.max(rss);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            // SAFETY: getrusage initializes the structure on success. macOS
+            // reports ru_maxrss in bytes; Linux reports it in KiB.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+                let max = unsafe { usage.assume_init() }.ru_maxrss.max(0) as u64;
+                let scale = if cfg!(target_os = "linux") { 1024 } else { 1 };
+                self.peak = self.peak.max(max * scale);
+            }
+        }
+        write_daemon_diag(&self.path, self.pid, rss, self.peak, clean_exit);
+    }
 }
 
 fn write_daemon_diag(path: &Path, pid: u32, last_rss: u64, peak_rss: u64, clean_exit: bool) {
@@ -800,12 +858,9 @@ fn serve_in_runtime(
     // Clean up scratch dirs of dead daemons in this runtime; the current process is skipped and
     // remove_unowned_dir never races a live OwnedDir.
     ba_supervisor::liveness::prune_stale_scratch_dirs(&opts.runtime_root);
-    let diag_path = daemon_diag_path(&opts.runtime_root, &opts.session_id);
-    let diag_pid = std::process::id();
-    let initial_rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
-    write_daemon_diag(&diag_path, diag_pid, initial_rss, initial_rss, false);
-    let peak_rss = Arc::new(AtomicU64::new(initial_rss));
+    let mut diagnostics = Diagnostics::new(&opts.runtime_root, &opts.session_id);
     let runtime_fs = ba_supervisor::runtime_fs_network(&opts.runtime_root);
+    let poll_files = runtime_fs.is_some();
     if let Some(fs) = &runtime_fs {
         eprintln!(
             "ba-daemon: warning: the runtime folder {} is on {fs}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BAKU_RUNTIME_DIR to a local folder)",
@@ -904,7 +959,7 @@ fn serve_in_runtime(
             .map_err(retained)?;
     }
     boot::enter(Stage::Socket);
-    let (listener, identity) = bind_socket(&socket_path)?;
+    let (listener, mut identity) = bind_socket(&socket_path)?;
     if restore.is_some() {
         ba_supervisor::parking::resumed(&opts.runtime_root, &opts.session_id)?;
     }
@@ -957,53 +1012,18 @@ fn serve_in_runtime(
         thread::spawn(move || server::accept_loop(listener, shared, tx, opts))
     };
     let accept = Arc::new(std::sync::Mutex::new(Some(spawn_accept(listener))));
-    let (stop_watch, watch_stopped) = mpsc::channel::<()>();
     let watcher = {
         let (life, socket_path, accept) =
             (Arc::clone(&life), socket_path.clone(), Arc::clone(&accept));
-        thread::spawn(move || {
-            watch_session_files(
-                life,
-                socket_path,
-                identity,
-                accept,
-                spawn_accept,
-                watch_stopped,
-            )
-        })
+        let paths = [life.path().to_owned(), socket_path.clone(), config::config_path()];
+        session_watch::spawn(&paths, poll_files, move || {
+            let checked = check_session_files(&life, &socket_path, &mut identity, &accept, &spawn_accept);
+            let _ = tx.send(ActorMsg::ConfigChanged);
+            checked
+        }).map_err(|error| format!("watch session files: {error}"))?
     };
 
     let runtime_root = opts.runtime_root.clone();
-    // Lightweight RSS heartbeat for the CLI's actionable daemon socket-close diagnostics.
-    let diag_stop = Arc::new(AtomicBool::new(false));
-    let diag_heartbeat = {
-        let (path, stop, peak) = (
-            diag_path.clone(),
-            Arc::clone(&diag_stop),
-            Arc::clone(&peak_rss),
-        );
-        thread::Builder::new()
-            .name("ba-daemon-diag".into())
-            .spawn(move || {
-                let mut ticks = 0u32;
-                let mut last = ba_supervisor::residency::memory::rss().unwrap_or(0);
-                while !stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(100));
-                    ticks = ticks.wrapping_add(1);
-                    if !ticks.is_multiple_of(10) {
-                        continue;
-                    }
-                    last = ba_supervisor::residency::memory::rss().unwrap_or(last);
-                    let mut peak_now = peak.load(Ordering::Relaxed);
-                    if last > peak_now {
-                        peak_now = last;
-                        peak.store(peak_now, Ordering::Relaxed);
-                    }
-                    write_daemon_diag(&path, diag_pid, last, peak_now, false);
-                }
-            })
-            .ok()
-    };
     let result = actor::run(
         engine,
         opts,
@@ -1012,22 +1032,14 @@ fn serve_in_runtime(
         Arc::clone(&shared),
         rx,
         park_on_idle,
+        &mut diagnostics,
     );
-    if let Some(handle) = diag_heartbeat {
-        diag_stop.store(true, Ordering::Relaxed);
-        if handle.join().is_err() {
-            eprintln!("[baku] diagnostics heartbeat thread panicked");
-        }
-    }
-    let final_rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
-    let final_peak = peak_rss.load(Ordering::Relaxed).max(final_rss);
-    write_daemon_diag(&diag_path, diag_pid, final_rss, final_peak, result.is_ok());
+    diagnostics.finish(result.is_ok());
 
     drop(permit);
     ba_commands::render_executor::install(None);
     // Stop the watch first, so nothing binds the socket again once it is removed below.
-    drop(stop_watch);
-    let _ = watcher.join();
+    watcher.stop();
     shared.shutdown.store(true, Ordering::SeqCst);
     // Wake the blocking accept() loop immediately without polling.
     let _ = transport::connect(&socket_path);
