@@ -27,6 +27,7 @@ use ba_protocol::{CommandError, ErrorCode};
 use ba_scene_graph::Id;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -3074,6 +3075,13 @@ fn custom_attribute_name(name: &str) -> String {
     }
 }
 
+struct CornerMapCache<'a> {
+    offsets: Vec<i32>,
+    corners: Vec<i32>,
+    triangles: &'a [[u32; 3]],
+    map: Vec<(usize, usize, usize)>,
+}
+
 fn build_entity_notes(
     engine: &NativeEngine,
     objects: &scene::ObjectIndex,
@@ -3085,6 +3093,7 @@ fn build_entity_notes(
     let mut notes = EntityNotes::new();
     let mut uv_names: Vec<String> = Vec::new();
     let mut active_uv_name: Option<String> = None;
+    let mut topology: Option<CornerMapCache<'_>> = None;
     for entity in scene.entities.values() {
         let name = name_of(entity.name);
         if name.is_empty() {
@@ -3136,11 +3145,20 @@ fn build_entity_notes(
         }
         if entity.geometry != [0; 16]
             && let Some(object) = object
-            && let Ok(authored) = engine.mesh_read(object)
+            && let Ok(mut authored) = engine.mesh_read(object)
             && let Some(bsg_mesh) = scene.meshes.get(&entity.geometry)
         {
-            let map = authored_corner_map(&authored, &bsg_mesh.indices)
-                .or_else(|| nearest_corner_map(&authored, bsg_mesh));
+            let (map, remember) = if let Some(cached) = topology.as_ref().filter(|cached| {
+                cached.offsets == authored.face_offsets && cached.corners == authored.corner_verts
+                    && cached.triangles == bsg_mesh.indices
+            }) {
+                (Some(Cow::Borrowed(cached.map.as_slice())), false)
+            } else if let Some(map) = authored_corner_map(&authored, &bsg_mesh.indices) {
+                (Some(Cow::Owned(map)), true)
+            } else {
+                // Nearest-corner fallback also depends on positions, not just topology.
+                (nearest_corner_map(&authored, bsg_mesh).map(Cow::Owned), false)
+            };
             for layer in &authored.uv_maps {
                 if !uv_names.contains(&layer.name) {
                     uv_names.push(layer.name.clone());
@@ -3202,10 +3220,17 @@ fn build_entity_notes(
                 };
                 // Check if any assigned material references a vertex color attribute in its node tree
                 // (matching Blender 5.3 io_scene_gltf2 manage_VC).
-                let material_slots = engine.material_slots(object).unwrap_or_default();
+                let inspect_color_materials = !authored.colors.is_empty()
+                    && (params.vertex_color == "MATERIAL"
+                        || (params.vertex_color == "NAME" && params.all_vertex_colors));
+                let material_slots = if inspect_color_materials {
+                    engine.material_slots(object).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let has_material = material_slots.iter().any(Option::is_some);
                 let mut material_vc: Option<Option<String>> = None;
-                for mat_handle in material_slots.iter().flatten() {
+                for mat_handle in material_slots.iter().flatten().filter(|_| params.vertex_color == "MATERIAL") {
                     if let Ok(mat_val) = engine.value(*mat_handle)
                         && let Some(tree_val) = mat_val.follow("nodetree")
                         && tree_val.ty() == "bNodeTree"
@@ -3426,6 +3451,18 @@ fn build_entity_notes(
                 mesh_note.name = engine.value(data).ok().map(|value| value.id_name().to_owned());
                 if params.extras {
                     mesh_note.extras = collect_extras(engine, data);
+                }
+            }
+            if remember && let Some(Cow::Owned(map)) = map {
+                let bytes = map.capacity().saturating_mul(size_of::<(usize, usize, usize)>())
+                    + (authored.face_offsets.capacity() + authored.corner_verts.capacity()) * size_of::<i32>();
+                if bytes <= 4 << 20 {
+                    topology = Some(CornerMapCache {
+                        offsets: std::mem::take(&mut authored.face_offsets),
+                        corners: std::mem::take(&mut authored.corner_verts),
+                        triangles: &bsg_mesh.indices,
+                        map,
+                    });
                 }
             }
             note.mesh = Some(mesh_note);
@@ -4395,20 +4432,26 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             return Ok(report);
         }
         let read_back = |e: String| failed(format!("Could not read back the exported glTF: {e}"));
-        let (mut container, glb_len) = gltf::read_staged_glb(&staged).map_err(read_back)?;
-        let rewrite = |json, bin| gltf::rewrite_staged_glb(&staged, json, bin)
+        let (mut json, mut base, glb_len) = gltf::read_staged_glb(&staged).map_err(read_back)?;
+        // Only operations that rewrite existing views need the entire BIN in
+        // memory. Plain and animated GLB exports leave geometry on disk.
+        let mut bin = if format == Format::Gltf || policy.max_texture_edge.is_some() || compression != "none" {
+            gltf::read_bin(&staged, std::mem::take(&mut base)).map_err(read_back)?
+        } else {
+            Vec::new()
+        };
+        let rewrite = |json, bin| gltf::rewrite_staged_glb(&staged, json, base.clone(), bin)
             .map_err(|e| failed(format!("Could not update the exported glTF: {e}")));
-        let mut bin = container.bin.take().unwrap_or_default();
         // Textures are resized before the geometry is compressed: a
         // compressed file's views cannot be moved.
         let mut rewritten = !mesh_nodes.is_empty();
         if animate || rewritten {
             let animated = if mode == Some(animation::AnimationMode::NlaTracks) {
-                animation::write_nla(ctx.engine, &object_index, &mut container.json, &mut bin, &mut deformation,
+                animation::write_nla(ctx.engine, &object_index, &mut json, &mut bin, base.len(), &mut deformation,
                     &mesh_nodes, &node_ids, gltf_params.y_up, camera_fovs, &mut warnings)?
             } else {
                 animation::write(
-                    ctx.engine, &mut container.json, &mut bin, &deformation, &mesh_nodes,
+                    ctx.engine, &mut json, &mut bin, base.len(), &deformation, &mesh_nodes,
                     &node_ids, &samples, mode, ranged.then_some(span), &object_index, gltf_params.y_up, &mut warnings,
                 )?
             };
@@ -4422,9 +4465,9 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 ));
             }
         }
-        rewritten |= attach_variants(&mut container.json, variants);
+        rewritten |= attach_variants(&mut json, variants);
         if qa {
-            report["bytes"] = json!(rewrite(&container.json, &bin)?);
+            report["bytes"] = json!(rewrite(&json, &bin)?);
             report["path"] = json!(path);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
@@ -4434,7 +4477,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         }
         if let Some(edge) = policy.max_texture_edge {
             let resized =
-                gltf::cap_textures(&mut container.json, &mut bin, edge as u32).map_err(|e| {
+                gltf::cap_textures(&mut json, &mut bin, edge as u32).map_err(|e| {
                     failed(format!("max_texture_edge: {e}"))
                         .with_hint("Nothing was written. Omit max_texture_edge for this file.")
                 })?;
@@ -4442,19 +4485,31 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         }
         if compression != "none" && !bin.is_empty() {
             match compression {
-                "draco" => draco::compress(&mut container.json, &mut bin, params),
-                _ => meshopt::compress(&mut container.json, &mut bin),
+                "draco" => draco::compress(&mut json, &mut bin, params),
+                _ => meshopt::compress(&mut json, &mut bin),
             }
             .map_err(|e| failed(format!("glTF {compression} compression failed: {e}")))?;
             bin.resize(bin.len().next_multiple_of(4), 0);
-            container.json["buffers"][0]["byteLength"] = json!(bin.len());
+            json["buffers"][0]["byteLength"] = json!(bin.len());
             rewritten = true;
         }
         let (mut receipt, contributors) = gltf::measure(
-            &container.json, &bin, policy.budget.as_ref(),
+            &json,
+            |range| {
+                let outside = || "image lies outside the binary chunk".to_string();
+                if base.is_empty() {
+                    bin.get(range).map(std::borrow::Cow::Borrowed).ok_or_else(outside)
+                } else if range.end <= base.len() {
+                    gltf::read_bin(&staged, base.start + range.start..base.start + range.end)
+                        .map(std::borrow::Cow::Owned)
+                } else {
+                    Err(outside())
+                }
+            },
+            policy.budget.as_ref(),
         ).map_err(read_back)?;
         let (file_bytes, total) = if format == Format::Glb {
-            let len = if rewritten { rewrite(&container.json, &bin)? } else { glb_len };
+            let len = if rewritten { rewrite(&json, &bin)? } else { glb_len };
             outputs.push(Output {
                 path: path.clone(),
                 data: Payload::Staged(staged),
@@ -4464,7 +4519,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             let (bin_path, bin_name) = sidecar(ctx, &path, "bin")?;
             let image_sidecars =
                 separate_images.then(|| path.file_name().unwrap_or_default().to_string_lossy());
-            let files = gltf::split(container.json, bin, &bin_name, image_sidecars.as_deref())
+            let files = gltf::split(json, bin, &bin_name, image_sidecars.as_deref())
                 .map_err(read_back)?;
             let size = files.text.len() as u64;
             let mut total = size + files.bin.len() as u64;

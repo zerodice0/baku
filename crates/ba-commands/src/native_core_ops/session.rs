@@ -186,8 +186,7 @@ pub fn cached_sequence_digest(
             state.digest_cache.hits += 1;
             return Ok(digests.for_camera(cam));
         }
-        let digests =
-            crate::blend_digest::sequence_camera_digests(engine.document().as_bytes())?;
+        let digests = crate::blend_digest::sequence_camera_document_digests(engine.document())?;
         let out = digests.for_camera(cam);
         state.digest_cache.sequence_cameras = Some((stamp, digests));
         state.digest_cache.misses += 1;
@@ -199,7 +198,7 @@ pub fn cached_sequence_digest(
         state.digest_cache.hits += 1;
         return Ok(digest);
     }
-    let digest = crate::blend_digest::sequence_digest(engine.document().as_bytes())?;
+    let digest = crate::blend_digest::sequence_document_digest(engine.document())?;
     state.digest_cache.sequence = Some((stamp, digest));
     state.digest_cache.misses += 1;
     Ok(digest)
@@ -258,7 +257,7 @@ fn scene_digest(
         cached.clone()
     } else {
         let cameras = camera_names(engine)?;
-        let computed = crate::blend_digest::digest_blend(engine.document().as_bytes(), &cameras)
+        let computed = crate::blend_digest::digest_document(engine.document(), &cameras)
             .map_err(|message| CommandError::new(ErrorCode::BlenderError, message))?;
         state.digest_cache.scene = Some((stamp, computed.clone()));
         state.digest_cache.misses += 1;
@@ -289,7 +288,7 @@ fn producer(
         ctx.state.digest_cache.hits += 1;
         cached
     } else {
-        let computed = crate::blend_digest::producer_digest(ctx.engine.document().as_bytes())
+        let computed = crate::blend_digest::producer_document_digest(ctx.engine.document())
             .map_err(invalid_state)?;
         ctx.state.digest_cache.producer = Some((stamp, computed));
         ctx.state.digest_cache.misses += 1;
@@ -818,6 +817,31 @@ mod tests {
             .unwrap();
         let moved = h.ok("session.info", json!({"digest": true}))["digest"].clone();
         assert_ne!(moved["scene"], first["scene"]);
+
+        // The live digest borrows edited blocks, and agrees with the byte
+        // reader both for unsaved edits and after an actual save and reopen.
+        for save_and_reopen in [false, true] {
+            if save_and_reopen {
+                let path = h.path("edited.blend");
+                h.ok("session.save", json!({"path": path}));
+                h.ok("session.open", json!({"path": path}));
+                assert_eq!(h.ok("session.info", json!({"digest": true}))["digest"], moved);
+            }
+            let document = h.engine.document();
+            let bytes = document.to_bytes(ba_blend::Compression::Raw).unwrap();
+            let cameras = camera_names(&h.engine).unwrap();
+            assert_eq!(
+                crate::blend_digest::digest_document(document, &cameras).unwrap(),
+                crate::blend_digest::digest_blend(&bytes, &cameras).unwrap()
+            );
+            assert_eq!(
+                crate::blend_digest::sequence_document_digest(document).unwrap(),
+                crate::blend_digest::sequence_digest(&bytes).unwrap()
+            );
+            let live = crate::blend_digest::sequence_camera_document_digests(document).unwrap();
+            let saved = crate::blend_digest::sequence_camera_digests(&bytes).unwrap();
+            assert_eq!(live.for_camera("Camera"), saved.for_camera("Camera"));
+        }
 
         let mut empty = Harness::empty();
         let none = empty.ok("session.info", json!({"digest": true}))["digest"].clone();

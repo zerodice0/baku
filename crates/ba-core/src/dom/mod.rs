@@ -425,6 +425,40 @@ struct TransformEdits {
     owners: im::HashSet<u64>,
 }
 
+/// Keep ID and scoped DATA lifetimes in distinct maps. The owning address is
+/// redundant for IDs, and DATA keys need only their two serialized addresses.
+#[derive(Clone, Default)]
+struct Lifetimes {
+    ids: im::HashMap<u64, u64, rustc_hash::FxBuildHasher>,
+    data: im::HashMap<(u64, u64), u64, rustc_hash::FxBuildHasher>,
+}
+
+impl Lifetimes {
+    fn get(&self, key: &Key) -> Option<&u64> {
+        if key.is_data() { self.data.get(&(key.owner, key.old)) } else { self.ids.get(&key.old) }
+    }
+
+    fn contains_key(&self, key: &Key) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert(&mut self, key: Key, generation: u64) {
+        if key.is_data() {
+            self.data.insert((key.owner, key.old), generation);
+        } else {
+            self.ids.insert(key.old, generation);
+        }
+    }
+
+    fn remove(&mut self, key: &Key) {
+        if key.is_data() {
+            self.data.remove(&(key.owner, key.old));
+        } else {
+            self.ids.remove(&key.old);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Document {
     file: Arc<crate::blend_bridge::BlendSidecar>,
@@ -440,11 +474,11 @@ struct Document {
     stacks: std::collections::BTreeMap<Key, eval::StackHook>,
     // A raw stream already lives in Blend; keep only the original compressed
     // representation separately, until the first actual edit.
-    original: Option<Arc<[u8]>>,
+    original: Option<Arc<Vec<u8>>>,
     path: PathBuf,
     generation: u64,
     doc_generation: u64,
-    lifetimes: im::HashMap<Key, u64>,
+    lifetimes: Lifetimes,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
     apidata_cleared_users: Arc<HashMap<u64,i64>>,
@@ -497,22 +531,14 @@ fn next_address(file: &Blend<'_>) -> u64 {
 
 impl Document {
     fn parse(bytes: &[u8], path: PathBuf, previous: Option<&Self>) -> Result<Self> {
-        Self::parse_from(bytes, path, previous, false)
-    }
-    /// A real file read cleans path separators; in-memory reparses do not.
-    fn parse_from(
-        bytes: &[u8],
-        path: PathBuf,
-        previous: Option<&Self>,
-        on_disk: bool,
-    ) -> Result<Self> {
-        Self::parse_with_identity(
-            bytes,
+        Self::parse_input(
+            Some(bytes),
             path,
             previous,
-            on_disk,
             previous.map(|doc| doc.file.namespace()),
             previous.map(|doc| doc.file.document_id()),
+            None,
+            || Ok(Blend::from_reader(bytes, usize::MAX)?),
         )
     }
     /// A cached initial sidecar is shared by every engine built from the same
@@ -536,49 +562,6 @@ impl Document {
                 cached.polygons_map(),
             ),
         ))
-    }
-    fn parse_with_identity(
-        bytes: &[u8],
-        path: PathBuf,
-        previous: Option<&Self>,
-        on_disk: bool,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
-    ) -> Result<Self> {
-        Self::parse_with_identity_and_cache(
-            bytes,
-            path,
-            previous,
-            on_disk,
-            namespace,
-            document_id,
-            None,
-        )
-    }
-    fn parse_with_identity_and_cache(
-        bytes: &[u8],
-        path: PathBuf,
-        previous: Option<&Self>,
-        on_disk: bool,
-        namespace: Option<ba_scene_graph::Id>,
-        document_id: Option<ba_scene_graph::Id>,
-        reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
-    ) -> Result<Self> {
-        if on_disk {
-            let mut blend = Blend::from_reader(bytes, usize::MAX)?;
-            let raw = (!blend.clean_file_paths()).then_some(bytes);
-            ba_blend::linker::materialize_file_links(&mut blend, &path)?;
-            return Self::parse_input(raw, path, previous, namespace, document_id, reuse_cache, || Ok(blend));
-        }
-        Self::parse_input(
-            Some(bytes),
-            path,
-            previous,
-            namespace,
-            document_id,
-            reuse_cache,
-            || Ok(Blend::from_reader(bytes, usize::MAX)?),
-        )
     }
 
     fn parse_input(
@@ -712,9 +695,11 @@ impl Document {
                 guard.push((digest, sidecar, graph));
             }
         }
-        let original = bytes.filter(|bytes| !bytes.starts_with(b"BLENDER")).map(Arc::from);
+        let original = bytes
+            .filter(|bytes| !bytes.starts_with(b"BLENDER"))
+            .map(|bytes| Arc::new(bytes.to_vec()));
         let fresh = generation();
-        let mut lifetimes = im::HashMap::new();
+        let mut lifetimes = Lifetimes::default();
         for key in keys(file.blend()) {
             let lifetime = previous
                 .and_then(|d| d.lifetimes.get(&key))
@@ -939,10 +924,10 @@ impl Document {
             (Blend::from_bytes_with_dna(bytes, previous.blend().dna_arc())?, None)
         } else {
             let blend = Blend::from_reader(bytes.as_slice(), usize::MAX)?;
-            (blend, Some(Arc::<[u8]>::from(bytes)))
+            (blend, Some(Arc::new(bytes)))
         };
         let fresh = generation();
-        let mut lifetimes = im::HashMap::new();
+        let mut lifetimes = Lifetimes::default();
         for key in keys(&blend) {
             let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
@@ -1104,8 +1089,16 @@ impl Document {
     }
     fn bytes(&self) -> &[u8] {
         self.original
-            .as_deref()
-            .unwrap_or_else(|| self.file.blend().as_bytes())
+            .as_ref()
+            .map_or_else(|| self.file.blend().as_bytes(), |bytes| bytes.as_slice())
+    }
+
+    fn same_bytes(&self, other: &Self) -> bool {
+        match (&self.original, &other.original) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (None, None) => self.blend().same_bytes(other.blend()),
+            _ => false,
+        }
     }
 }
 
@@ -1237,6 +1230,17 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
         bytes
     }
 }
+fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
+    let mut raw = std::fs::read(path)?;
+    raw.truncate(strip_fluid_trailer(&raw).len());
+    if raw.starts_with(b"BLENDER") {
+        Ok((Blend::from_raw(raw)?, None))
+    } else {
+        let blend = Blend::from_reader(raw.as_slice(), usize::MAX)?;
+        Ok((blend, Some(Arc::new(raw))))
+    }
+}
+
 impl NativeEngine {
     pub fn new() -> Result<Self> {
         Self::from_bytes(&ResetSpec::default().encode()?)
@@ -1257,47 +1261,27 @@ impl NativeEngine {
         Ok(engine)
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let mut raw = std::fs::read(path)?;
-        let stream_len = strip_fluid_trailer(&raw).len();
-        raw.truncate(stream_len);
-        let doc = if raw.starts_with(b"BLENDER") {
-            let mut blend = Blend::from_raw(raw)?;
-            blend.clean_file_paths();
-            ba_blend::linker::materialize_file_links(&mut blend, path)?;
-            Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?
-        } else {
-            Document::parse_from(&raw, path.to_owned(), None, true)?
-        };
-        Ok(Self::from_document(doc))
+        Self::open_at(path, None)
     }
     pub fn open_at(path: impl AsRef<Path>, frame: Option<i32>) -> Result<Self> {
         let path = path.as_ref();
-        let raw = std::fs::read(path)?;
-        let bytes = strip_fluid_trailer(&raw);
-        if let Some(frame) = frame {
-            if !(-1_048_574..=1_048_574).contains(&frame) {
-                return Err(ShimError::range("frame outside scene limits"));
-            }
-            let blend = Blend::from_reader(bytes, usize::MAX)?;
-            let current = scene(&blend).map_or(1, |v| v.int("r.cfra") as i32);
-            if current != frame {
-                let target = scene(&blend).ok_or_else(|| ShimError::missing("no scene"))?;
-                let mut edit = Edit::new(&blend);
-                edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
-                let patched = edit.finish()?;
-                let doc = Document::parse_from(&patched, path.to_owned(), None, true)?;
-                return Ok(Self::from_document(doc));
-            }
-        }
-        let doc = Document::parse_from(bytes, path.to_owned(), None, true)?;
-        Ok(Self::from_document(doc))
+        let (blend, original) = read_blend(path)?;
+        Self::open_blend(blend, path, frame, original)
     }
-    pub(crate) fn from_parsed_at(mut blend: Blend<'static>, path: &Path, frame: Option<i32>) -> Result<Self> {
+    pub(crate) fn from_parsed_at(blend: Blend<'static>, path: &Path, frame: Option<i32>) -> Result<Self> {
         let raw = blend.as_bytes();
         if strip_fluid_trailer(raw).len() != raw.len() {
             return Self::open_at(path, frame);
         }
+        Self::open_blend(blend, path, frame, None)
+    }
+
+    fn open_blend(
+        mut blend: Blend<'static>,
+        path: &Path,
+        frame: Option<i32>,
+        mut original: Option<Arc<Vec<u8>>>,
+    ) -> Result<Self> {
         if let Some(frame) = frame {
             if !(-1_048_574..=1_048_574).contains(&frame) {
                 return Err(ShimError::range("frame outside scene limits"));
@@ -1309,11 +1293,15 @@ impl NativeEngine {
                 edit.int(Key::id(target.old()), "r.cfra", frame.into())?;
                 let finished = edit.finish_meta()?;
                 blend.apply_delta_in_place(finished.delta)?;
+                original = None;
             }
         }
-        blend.clean_file_paths();
+        if blend.clean_file_paths() {
+            original = None;
+        }
         ba_blend::linker::materialize_file_links(&mut blend, path)?;
-        let doc = Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?;
+        let mut doc = Document::parse_input(None, path.to_owned(), None, None, None, None, || Ok(blend))?;
+        doc.original = original;
         Ok(Self::from_document(doc))
     }
 
@@ -1573,7 +1561,7 @@ impl NativeEngine {
     /// Compare the authored document without evaluating either revision.
     pub fn authored_changed_since(&self, checkpoint: &Checkpoint) -> bool {
         self.doc.doc_generation != checkpoint.document.doc_generation
-            && self.exact_save() != checkpoint.exact_save()
+            && !self.doc.same_bytes(&checkpoint.document)
     }
     /// Detect authored or already published changes without evaluating a
     /// candidate that may be about to be rolled back.
@@ -1746,7 +1734,7 @@ impl NativeEngine {
         staged.materialize_pending_link().map_err(&map_error)?;
         let doc = staged.doc.evaluation().map_err(&map_error)?;
         if doc.doc_generation != self.doc.doc_generation
-            && doc.blend().as_bytes() != self.document().as_bytes()
+            && !doc.blend().same_bytes(self.document())
         {
             // Subscribers follow authored edits, including ones the graph does not show.
             self.publish(doc.clone(), (*doc.graph).clone()).map_err(&map_error)?;
@@ -2144,13 +2132,15 @@ impl NativeEngine {
         })
     }
     pub fn file_open(&mut self, path: impl AsRef<Path>) -> Result<i32> {
+        // The authored document and visible snapshot remain available until
+        // publish succeeds. The lowering plan is only a memo: it need not
+        // coexist with evaluation of a different file.
+        self.doc.eval_cache.clear();
         let mut next = Self::open(path)?;
         next.restore_override_values_on_open()?;
         let count = next.document().ids("OB").count() as i32;
         // Opening a different .blend replaces the scene; drop any prior
-        // persistent Cycles worker and clear cached lowering state so stale
-        // scene/attribute state never leaks.
-        self.doc.eval_cache.clear();
+        // persistent Cycles worker so stale scene/attribute state never leaks.
         self.stop_renderer();
         self.publish(next.doc, (*next.store.head()).clone())?;
         Ok(count)
@@ -2163,8 +2153,7 @@ impl NativeEngine {
         path: impl AsRef<Path>,
         document_path: Option<&Path>,
     ) -> Result<i32> {
-        let raw = std::fs::read(path)?;
-        let bytes = strip_fluid_trailer(&raw);
+        let (mut blend, mut original) = read_blend(path.as_ref())?;
         // Prefer the authoring session's live document path (for resolving //
         // relative caches/textures when a .blend was moved between directories
         // or machines), falling back to self.doc.path or GLOB.filename.
@@ -2172,21 +2161,25 @@ impl NativeEngine {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.doc.path.clone());
-        if home.as_os_str().is_empty() {
-            let copy = Blend::from_reader(bytes, usize::MAX)?;
-            if let Some(global) = copy.ids("GLOB").next() {
-                home = PathBuf::from(global.string("filename"));
-            }
+        if home.as_os_str().is_empty()
+            && let Some(global) = blend.ids("GLOB").next()
+        {
+            home = PathBuf::from(global.string("filename"));
         }
-        let doc = Document::parse_with_identity_and_cache(
-            bytes,
+        if blend.clean_file_paths() {
+            original = None;
+        }
+        ba_blend::linker::materialize_file_links(&mut blend, &home)?;
+        let mut doc = Document::parse_input(
+            None,
             home,
             None,
-            true,
             Some(self.doc.file.namespace()),
             Some(self.doc.file.document_id()),
             Some(Arc::clone(&self.doc.eval_cache)),
+            || Ok(blend),
         )?;
+        doc.original = original;
         let count = doc.file.blend().ids("OB").count() as i32;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)?;
@@ -2229,28 +2222,32 @@ impl NativeEngine {
     // The legacy exact copy is always an uncompressed stream: digests and
     // restores parse its blocks. `exact_save` keeps the original encoding.
     pub fn file_save_exact_bytes(&self, _path: impl AsRef<Path>) -> Result<Vec<u8>> {
-        Ok(self.document().as_bytes().to_vec())
+        Ok(self.document().to_bytes(Compression::Raw)?)
     }
     pub fn file_save_exact_against(&self, _path: impl AsRef<Path>, _base: &[u8]) -> Result<&[u8]> {
         Ok(self.document().as_bytes())
     }
     pub fn file_save_exact(&self, path: impl AsRef<Path>) -> Result<u64> {
-        write_file(path.as_ref(), self.document().as_bytes())
+        write_file(path.as_ref(), |out| Ok(self.document().write(out, Compression::Raw)?))
     }
     pub fn file_save(&mut self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
         let path = path.as_ref();
-        let len = if compress {
-            write_file(path, &self.document().to_bytes(Compression::Zstd)?)?
-        } else {
-            write_file(path, self.document().as_bytes())?
-        };
+        let mode = if compress { Compression::Zstd } else { Compression::Raw };
+        let len = write_file(path, |out| Ok(self.document().write(out, mode)?))?;
         if !copy {
             self.doc.path = path.to_owned();
         }
         Ok(len)
     }
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<u64> {
-        let len = write_file(path.as_ref(), self.exact_save())?;
+        let len = write_file(path.as_ref(), |out| {
+            if let Some(bytes) = &self.doc.original {
+                out.write_all(bytes)?;
+            } else {
+                self.document().write(out, Compression::Raw)?;
+            }
+            Ok(())
+        })?;
         self.doc.path = path.as_ref().to_owned();
         Ok(len)
     }
@@ -2265,14 +2262,17 @@ impl NativeEngine {
     }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<u64> {
+fn write_file(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<&mut std::fs::File>) -> Result<()>) -> Result<u64> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-    pending.write_all(bytes)?;
-    pending.flush()?;
+    let mut out = std::io::BufWriter::new(pending.as_file_mut());
+    write(&mut out)?;
+    out.flush()?;
+    drop(out);
+    let len = pending.as_file().metadata()?.len();
     pending.persist(path).map_err(|e| e.error)?;
-    Ok(bytes.len() as u64)
+    Ok(len)
 }

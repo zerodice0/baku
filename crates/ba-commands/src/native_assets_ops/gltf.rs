@@ -13,8 +13,10 @@ use base64::Engine;
 use glam::Mat4;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashSet},
-    io::{BufRead, Cursor, Read, Seek, Write},
+    io::{BufRead, Cursor, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::Path,
 };
 
@@ -46,18 +48,27 @@ pub fn container(bytes: &[u8]) -> Result<Container, String> {
         let json = serde_json::from_slice(bytes).map_err(|e| format!("invalid glTF JSON: {e}"))?;
         return Ok(Container { json, bin: None });
     }
-    glb_chunks(Cursor::new(bytes), bytes.len() as u64)
+    let (json, bin) = glb_index(Cursor::new(bytes), bytes.len() as u64)?;
+    Ok(Container { json, bin: bin.map(|range| bytes[range].to_vec()) })
 }
 
-/// Read a staged GLB without keeping a duplicate of its binary chunk.
-pub(super) fn read_staged_glb(path: &Path) -> Result<(Container, u64), String> {
+/// Locate the existing BIN on disk; animation only appends accessors to it.
+pub(super) fn read_staged_glb(path: &Path) -> Result<(Value, Range<usize>, u64), String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let container = glb_chunks(std::io::BufReader::new(file), len)?;
-    Ok((container, len))
+    let (json, bin) = glb_index(std::io::BufReader::new(file), len)?;
+    Ok((json, bin.unwrap_or_default(), len))
 }
 
-fn glb_chunks(mut file: impl BufRead + Seek, file_len: u64) -> Result<Container, String> {
+pub(super) fn read_bin(path: &Path, range: Range<usize>) -> Result<Vec<u8>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(range.start as u64)).map_err(|e| e.to_string())?;
+    let mut data = vec![0; range.len()];
+    file.read_exact(&mut data).map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+fn glb_index(mut file: impl BufRead + Seek, file_len: u64) -> Result<(Value, Option<Range<usize>>), String> {
     let truncated = || "truncated GLB".to_string();
     let mut header = [0; 12];
     file.read_exact(&mut header[..8]).map_err(|_| "unsupported GLB version".to_string())?;
@@ -93,17 +104,13 @@ fn glb_chunks(mut file: impl BufRead + Seek, file_len: u64) -> Result<Container,
                 }
             }
             b"BIN\0" if bin.is_none() => {
-                let mut data = Vec::with_capacity(len);
-                file.by_ref().take(len as u64).read_to_end(&mut data).map_err(|_| truncated())?;
-                if data.len() != len {
-                    return Err(truncated());
-                }
-                bin = Some(data);
+                bin = Some(at as usize - len..at as usize);
+                file.seek_relative(len as i64).map_err(|_| truncated())?;
             }
             _ => file.seek_relative(len as i64).map_err(|_| truncated())?,
         }
     }
-    Ok(Container { json: json.ok_or("GLB has no JSON chunk")?, bin })
+    Ok((json.ok_or("GLB has no JSON chunk")?, bin))
 }
 
 fn percent_decode(uri: &str) -> String {
@@ -1449,8 +1456,9 @@ fn decode(
 /// `gltf` receipt, with the contributors requested by the budget kept separately.
 pub(super) type Contributors = BTreeMap<&'static str, Vec<Value>>;
 
-pub(super) fn measure(
-    json: &Value, bin: &[u8], budget: Option<&serde_json::Map<String, Value>>,
+pub(super) fn measure<'a>(
+    json: &Value, mut image_bytes: impl FnMut(Range<usize>) -> Result<Cow<'a, [u8]>, String>,
+    budget: Option<&serde_json::Map<String, Value>>,
 ) -> Result<(Value, Contributors), String> {
     let mut contributors = BTreeMap::new();
     let mut record = |limit, name: &str, value| {
@@ -1573,10 +1581,10 @@ pub(super) fn measure(
             as usize];
         let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
         let len = view["byteLength"].as_u64().unwrap_or(0) as usize;
-        let data = start
-            .checked_add(len)
-            .and_then(|end| bin.get(start..end))
+        let end = start.checked_add(len)
             .ok_or_else(|| format!("image {image} lies outside the binary chunk"))?;
+        let data = image_bytes(start..end)?;
+        let data = data.as_ref();
         // PNG, JPEG and WebP decode to RGBA8 with a full mip chain; a KTX2
         // image is held as its format and level count say.
         let (width, height, resident) = if ktx2::is_ktx2(data) {
@@ -2397,35 +2405,34 @@ fn bake(
     model.import_frames.push(frames);
     Ok(())
 }
-struct GlbChunks<'a> {
+struct GlbChunks {
     text: Vec<u8>,
-    bin: &'a [u8],
     bin_len: usize,
     total: u32,
 }
 
-impl<'a> GlbChunks<'a> {
-    fn new(json: &Value, bin: &'a [u8]) -> Result<Self, String> {
+impl GlbChunks {
+    fn new(json: &Value, bin_len: usize) -> Result<Self, String> {
         let mut text = serde_json::to_vec(json).map_err(|e| e.to_string())?;
         text.resize(text.len().next_multiple_of(4), b' ');
-        let bin_len = bin.len().next_multiple_of(4);
-        let chunk = if bin.is_empty() { 0 } else { 8 + bin_len };
+        let chunk = if bin_len == 0 { 0 } else { 8 + bin_len.next_multiple_of(4) };
         let total = u32::try_from(12 + 8 + text.len() + chunk)
             .map_err(|_| "the GLB would exceed 4 GiB".to_string())?;
-        Ok(Self { text, bin, bin_len, total })
+        Ok(Self { text, bin_len, total })
     }
 
-    fn write(&self, mut out: impl Write) -> std::io::Result<()> {
+    fn write<W: Write>(&self, mut out: W, bin: impl FnOnce(&mut W) -> std::io::Result<()>) -> std::io::Result<()> {
         out.write_all(b"glTF\x02\0\0\0")?;
         out.write_all(&self.total.to_le_bytes())?;
         out.write_all(&(self.text.len() as u32).to_le_bytes())?;
         out.write_all(b"JSON")?;
         out.write_all(&self.text)?;
-        if !self.bin.is_empty() {
-            out.write_all(&(self.bin_len as u32).to_le_bytes())?;
+        if self.bin_len > 0 {
+            let aligned = self.bin_len.next_multiple_of(4);
+            out.write_all(&(aligned as u32).to_le_bytes())?;
             out.write_all(b"BIN\0")?;
-            out.write_all(self.bin)?;
-            out.write_all(&[0; 3][..self.bin_len - self.bin.len()])?;
+            bin(&mut out)?;
+            out.write_all(&[0; 3][..aligned - self.bin_len])?;
         }
         Ok(())
     }
@@ -2433,17 +2440,33 @@ impl<'a> GlbChunks<'a> {
 
 /// A GLB file of the document and its binary chunk.
 pub fn pack(json: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
-    let chunks = GlbChunks::new(json, bin)?;
+    let chunks = GlbChunks::new(json, bin.len())?;
     let mut out = Vec::with_capacity(chunks.total as usize);
-    chunks.write(&mut out).map_err(|e| e.to_string())?;
+    chunks.write(&mut out, |out| out.write_all(bin)).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
 /// Rewrite a private staged GLB. The caller publishes it only after validation.
-pub(super) fn rewrite_staged_glb(path: &Path, json: &Value, bin: &[u8]) -> Result<u64, String> {
-    let chunks = GlbChunks::new(json, bin)?;
-    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    chunks.write(&mut file).map_err(|e| e.to_string())?;
+pub(super) fn rewrite_staged_glb(
+    path: &Path, json: &Value, base: Range<usize>, bin: &[u8],
+) -> Result<u64, String> {
+    let chunks = GlbChunks::new(json, base.len() + bin.len())?;
+    let write = || -> std::io::Result<()> {
+        let mut pending = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        chunks.write(pending.as_file_mut(), |out| {
+            if !base.is_empty() {
+                let mut source = std::fs::File::open(path)?;
+                source.seek(SeekFrom::Start(base.start as u64))?;
+                if std::io::copy(&mut source.take(base.len() as u64), out)? != base.len() as u64 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            out.write_all(bin)
+        })?;
+        pending.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    };
+    write().map_err(|e| e.to_string())?;
     Ok(u64::from(chunks.total))
 }
 
@@ -2492,12 +2515,21 @@ mod import_tests {
     fn gltf_chunk_streaming_preserves_container_layout() {
         let fixture = b"glTF\x02\0\0\0\x24\0\0\0\x04\0\0\0JSON{}  \x04\0\0\0BIN\0\x01\x02\x03\0";
         let stream = std::io::BufReader::with_capacity(3, Cursor::new(fixture));
-        let result = glb_chunks(stream, fixture.len() as u64).unwrap();
-        assert_eq!(result.json, json!({}));
-        assert_eq!(result.bin.as_deref(), Some([1, 2, 3, 0].as_slice()));
-        let mut bytes = Vec::new();
-        GlbChunks::new(&result.json, &[1, 2, 3]).unwrap().write(&mut bytes).unwrap();
-        assert_eq!(bytes, fixture);
+        let (json, range) = glb_index(stream, fixture.len() as u64).unwrap();
+        assert_eq!(json, json!({}));
+        let range = range.unwrap();
+        assert_eq!(fixture[range.clone()], [1, 2, 3, 0]);
+        assert_eq!(pack(&json, &[1, 2, 3]).unwrap(), fixture);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged.glb");
+        std::fs::write(&path, fixture).unwrap();
+        let json = json!({"buffers":[{"byteLength":7}]});
+        rewrite_staged_glb(&path, &json, range, &[4, 5, 6]).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            pack(&json, &[1, 2, 3, 0, 4, 5, 6]).unwrap()
+        );
     }
 
     #[test]

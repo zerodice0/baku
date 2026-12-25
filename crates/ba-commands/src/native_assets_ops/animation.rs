@@ -161,12 +161,13 @@ fn push(root: &mut Value, key: &str, value: Value) -> usize {
 struct Writer<'a> {
     json: &'a mut Value,
     bin: &'a mut Vec<u8>,
+    base_len: usize,
 }
 
 impl Writer<'_> {
     fn accessor(&mut self, values: &[f32], kind: &str, bounds: bool) -> usize {
         self.bin.resize(self.bin.len().next_multiple_of(4), 0);
-        let offset = self.bin.len();
+        let offset = self.base_len + self.bin.len();
         for value in values {
             self.bin.extend(value.to_le_bytes());
         }
@@ -197,7 +198,7 @@ impl Writer<'_> {
         if !self.json["buffers"].is_array() {
             self.json["buffers"] = json!([{}]);
         }
-        self.json["buffers"][0]["byteLength"] = json!(self.bin.len());
+        self.json["buffers"][0]["byteLength"] = json!(self.base_len + self.bin.len());
     }
 
     fn append_deformations(
@@ -380,6 +381,7 @@ pub(super) fn write(
     engine: &NativeEngine,
     json: &mut Value,
     bin: &mut Vec<u8>,
+    base_len: usize,
     deform: &Deformations,
     mesh_nodes: &[(usize, Id)],
     node_ids: &[Id],
@@ -390,7 +392,7 @@ pub(super) fn write(
     y_up: bool,
     warnings: &mut Vec<String>,
 ) -> Result<bool, CommandError> {
-    let mut writer = Writer { json, bin };
+    let mut writer = Writer { json, bin, base_len };
     let axes = axes(y_up);
     let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
     let animated = if let Some(mode @ (AnimationMode::Actions | AnimationMode::ActiveActions)) = mode {
@@ -523,6 +525,7 @@ pub(super) fn write_nla(
     objects: &super::scene::ObjectIndex,
     json: &mut Value,
     bin: &mut Vec<u8>,
+    base_len: usize,
     deform: &mut Deformations,
     mesh_nodes: &[(usize, Id)],
     node_ids: &[Id],
@@ -530,7 +533,7 @@ pub(super) fn write_nla(
     camera_fovs: bool,
     warnings: &mut Vec<String>,
 ) -> Result<bool, CommandError> {
-    let mut writer = Writer { json, bin };
+    let mut writer = Writer { json, bin, base_len };
     let axes = axes(y_up);
     let rig_nodes = writer.append_deformations(deform, mesh_nodes, axes, warnings);
     let mut takes = Vec::<NlaTake>::new();

@@ -1125,7 +1125,24 @@ fn shared_dna(bytes: &[u8]) -> Option<Arc<Sdna>> {
 }
 
 fn parse_scene<'a>(bytes: &'a ExactSave<'_>) -> Result<Parsed<'a>, String> {
-    let blocks = parse_blocks(bytes)?;
+    parse_scene_blocks(parse_blocks(bytes)?)
+}
+
+fn parse_document<'a>(document: &'a ba_blend::Blend<'_>) -> Result<Parsed<'a>, String> {
+    let blocks = document.blocks().iter()
+        .take_while(|block| &block.code != b"ENDB")
+        .map(|block| Block {
+            code: block.code,
+            sdna: block.sdna,
+            old: block.old,
+            nr: block.count,
+            data: Cow::Borrowed(document.payload(block)),
+        })
+        .collect();
+    parse_scene_blocks(blocks)
+}
+
+fn parse_scene_blocks(blocks: Vec<Block<'_>>) -> Result<Parsed<'_>, String> {
     let dna = blocks
         .iter()
         .find(|b| &b.code == b"DNA1")
@@ -1288,8 +1305,12 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
 }
 
 /// Unlike shot tiles, a general derivative has no separate frame/camera key.
-pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
-    let scene = digest_scene(bytes, &[], true)?;
+pub(crate) fn producer_document_digest(document: &ba_blend::Blend<'_>) -> Result<u64, String> {
+    producer_scene_digest(&parse_document(document)?)
+}
+
+fn producer_scene_digest(document: &Parsed<'_>) -> Result<u64, String> {
+    let scene = digest_parsed(document, &[], true);
     match scene.uncacheable {
         Some(why) => Err(format!("Cannot cache a derivative: {why}")),
         None => Ok(scene.global),
@@ -1300,11 +1321,11 @@ pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
 /// isolated emitter identified by the live render dependency walk.
 #[cfg(feature = "farm")]
 pub(crate) fn verify_farm_save(bytes: &[u8], inactive: &BTreeSet<String>) -> Result<(), String> {
-    if inactive.is_empty() {
-        return producer_digest(bytes).map(drop);
-    }
     let save = ExactSave::from(bytes);
     let scene = parse_scene(&save)?;
+    if inactive.is_empty() {
+        return producer_scene_digest(&scene).map(drop);
+    }
     let why = uncacheable_except(&scene.blocks, &scene.dna, |index| {
         scene.groups.get(scene.owner[index]).is_some_and(|g| {
             g.code == *b"OB"
@@ -1347,13 +1368,27 @@ pub fn digest_exact(
     cameras: &[String],
     include_scene_routing: bool,
 ) -> Result<SceneDigest, String> {
-    let scene = parse_scene(bytes)?;
+    Ok(digest_parsed(&parse_scene(bytes)?, cameras, include_scene_routing))
+}
+
+pub(crate) fn digest_document(
+    document: &ba_blend::Blend<'_>,
+    cameras: &[String],
+) -> Result<SceneDigest, String> {
+    Ok(digest_parsed(&parse_document(document)?, cameras, false))
+}
+
+fn digest_parsed(
+    scene: &Parsed<'_>,
+    cameras: &[String],
+    include_scene_routing: bool,
+) -> SceneDigest {
     let Parsed {
         blocks,
         dna,
         groups,
         ..
-    } = &scene;
+    } = scene;
     let uncacheable = uncacheable(blocks, dna);
 
     // Canonicalise and hash every datablock; record who points at whom (ignoring membership
@@ -1366,7 +1401,7 @@ pub fn digest_exact(
     }
     let referrers = canon.referrers;
 
-    let (local, owned_by_cam) = isolated_cameras(&scene, &referrers, cameras);
+    let (local, owned_by_cam) = isolated_cameras(scene, &referrers, cameras);
 
     let mut global = DefaultHasher::new();
     let mut datablocks = 0;
@@ -1404,12 +1439,12 @@ pub fn digest_exact(
         );
     }
 
-    Ok(SceneDigest {
+    SceneDigest {
         global: global.finish(),
         cameras: out,
         uncacheable,
         datablocks,
-    })
+    }
 }
 
 /// SHA-256 of one take's whole render-relevant content: every datablock that can reach a
@@ -1629,12 +1664,20 @@ fn all_camera_names(scene: &Parsed<'_>) -> Vec<String> {
 
 /// Compute persistent SHA-256 global + per-isolated-camera sequence digests.
 pub(crate) fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, String> {
-    let save = ExactSave::from(bytes);
-    let scene = parse_scene(&save)?;
+    sequence_camera_parsed(&parse_scene(&ExactSave::from(bytes))?)
+}
+
+pub(crate) fn sequence_camera_document_digests(
+    document: &ba_blend::Blend<'_>,
+) -> Result<SequenceCameraDigests, String> {
+    sequence_camera_parsed(&parse_document(document)?)
+}
+
+fn sequence_camera_parsed(scene: &Parsed<'_>) -> Result<SequenceCameraDigests, String> {
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
         return Err(format!("Cannot identify a take: {why}"));
     }
-    let Parsed { dna, groups, .. } = &scene;
+    let Parsed { dna, groups, .. } = scene;
     let mut canon = scene.canon(false);
     if let Some(fp) = dna.member("Scene", &["r", "filepath"]) {
         canon.scene_zero.push(fp);
@@ -1647,8 +1690,8 @@ pub(crate) fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDige
         }
     }
     let referrers = canon.referrers;
-    let cam_names = all_camera_names(&scene);
-    let (local, owned_by_cam) = isolated_cameras(&scene, &referrers, &cam_names);
+    let cam_names = all_camera_names(scene);
+    let (local, owned_by_cam) = isolated_cameras(scene, &referrers, &cam_names);
 
     let library = |gi: usize| groups[gi].library.map(|lib| groups[lib].name.as_str());
     let sort_key = |gi: usize| (groups[gi].code, groups[gi].name.as_str(), library(gi));
@@ -1702,12 +1745,18 @@ pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
-    let save = ExactSave::from(bytes);
-    let scene = parse_scene(&save)?;
+    sequence_parsed(&parse_scene(&ExactSave::from(bytes))?)
+}
+
+pub(crate) fn sequence_document_digest(document: &ba_blend::Blend<'_>) -> Result<[u8; 32], String> {
+    sequence_parsed(&parse_document(document)?)
+}
+
+fn sequence_parsed(scene: &Parsed<'_>) -> Result<[u8; 32], String> {
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
         return Err(format!("Cannot identify a take: {why}"));
     }
-    Ok(strong_scene_hash(&scene))
+    Ok(strong_scene_hash(scene))
 }
 
 /// SHA-256 over every render-relevant datablock in name order, with scene routing included.

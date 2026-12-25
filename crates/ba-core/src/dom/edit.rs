@@ -2,10 +2,8 @@
 //! DATA blocks must follow their ID, and their addresses are only unique within it.
 use super::{Kind, Result, ShimError};
 use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value, codec::BlockPayload};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct Key {
@@ -108,13 +106,13 @@ impl<'a> Edit<'a> {
         Self {
             file,
             cache,
-            added_blocks: HashMap::new(),
-            changed: HashMap::new(),
-            shared: HashMap::new(),
+            added_blocks: HashMap::default(),
+            changed: HashMap::default(),
+            shared: HashMap::default(),
             mesh_copies: Vec::new(),
             default_materials: Vec::new(),
             added: Vec::new(),
-            deleted: HashSet::new(),
+            deleted: HashSet::default(),
             ops: Vec::new(),
             next,
         }
@@ -600,10 +598,10 @@ impl<'a> Edit<'a> {
         let file = self.file;
         let finish = self.finish_meta()?;
         if finish.delta.is_empty() {
-            return Ok(file.as_bytes().to_vec());
+            return Ok(file.to_bytes(ba_blend::Compression::Raw)?);
         }
         let next = file.with_delta(finish.delta)?;
-        Ok(next.as_bytes().to_vec())
+        Ok(next.into_bytes(ba_blend::Compression::Raw)?)
     }
 
     pub(super) fn finish_meta(mut self) -> Result<EditFinish> {

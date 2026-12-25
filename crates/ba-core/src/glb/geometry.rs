@@ -42,6 +42,51 @@ fn bits(x: f32) -> u32 {
     if x == 0. { 0 } else { x.to_bits() }
 }
 
+/// Geometry without per-object deformation or material-dependent textures can
+/// share a prepared binary chunk even when its mesh and material IDs differ.
+#[derive(Clone, Copy)]
+pub(super) struct Reusable<'a> {
+    mesh: &'a Mesh,
+    uv_layers: &'a [Vec<[f32; 2]>],
+    transform: [u32; 12],
+    slots: usize,
+}
+
+impl<'a> Reusable<'a> {
+    pub fn new(
+        mesh: &'a Mesh, note: Option<&'a MeshNote>, slots: &[Id],
+        materials: &MaterialNotes, transform: [f32; 12],
+    ) -> Option<Self> {
+        if note.is_some_and(|note| {
+            note.lines.is_some() || !note.colors.is_empty() || !note.custom.is_empty()
+                || !note.deformation.influences.is_empty() || !note.deformation.morphs.is_empty()
+        }) || slots.iter().any(|id| materials.get(id).is_some_and(|m| m.textured() || m.normal.is_some())) {
+            return None;
+        }
+        Some(Self {
+            mesh,
+            uv_layers: note.map_or(&[], |note| note.uv_layers.as_slice()),
+            transform: transform.map(f32::to_bits),
+            slots: slots.len(),
+        })
+    }
+
+    pub fn matches(self, other: Self) -> bool {
+        fn same_floats<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) -> bool {
+            std::ptr::eq(a, b) || (a.len() == b.len() && a.as_flattened().iter()
+                .zip(b.as_flattened()).all(|(&a, &b)| a.to_bits() == b.to_bits()))
+        }
+        let (a, b) = (self.mesh, other.mesh);
+        self.slots == other.slots && self.transform == other.transform
+            && (std::ptr::eq(a, b)
+                || (a.corner_normals == b.corner_normals && a.indices == b.indices
+                    && a.tri_material == b.tri_material && same_floats(&a.positions, &b.positions)
+                    && same_floats(&a.normals, &b.normals) && same_floats(&a.uv, &b.uv)))
+            && (std::ptr::eq(self.uv_layers, other.uv_layers) || (self.uv_layers.len() == other.uv_layers.len()
+                && self.uv_layers.iter().zip(other.uv_layers).all(|(a, b)| same_floats(a, b))))
+    }
+}
+
 struct Layers<'a> {
     uv: Vec<&'a [[f32; 2]]>,
     colors: Vec<&'a [[f32; 4]]>,
@@ -147,8 +192,8 @@ impl Input<'_> {
         let seams = corner_normals || !layers.uv.is_empty() || !layers.colors.is_empty() || !layers.custom.is_empty();
         let mut seen = FxHashMap::<(u32, u64), u32>::default();
         let mut representatives = Vec::<(usize, u32)>::with_capacity(if seams { capacity } else { 0 });
-        let mut vertices = if seams || mesh.positions.len() > corners.saturating_mul(4) {
-            seen.reserve(if seams { corners } else { capacity });
+        let mut vertices = if mesh.positions.len() > corners.saturating_mul(4) {
+            seen.reserve(capacity);
             Vec::new()
         } else {
             vec![u32::MAX; mesh.positions.len()]
@@ -187,11 +232,21 @@ impl Input<'_> {
                     }
                     Ok(index)
                 };
-                let index = if let Some(index) = vertices.get_mut(v as usize) {
-                    if *index == MISSING {
-                        *index = insert(MISSING, &mut representatives)?;
+                let first = vertices.get_mut(v as usize);
+                let direct = if let Some(first) = first {
+                    if *first == MISSING {
+                        *first = insert(MISSING, &mut representatives)?;
+                        Some(*first)
+                    } else if !seams || layers.same_corner(mesh, corner_normals, c, representatives[*first as usize].0) {
+                        Some(*first)
+                    } else {
+                        None
                     }
-                    *index
+                } else {
+                    None
+                };
+                let index = if let Some(index) = direct {
+                    index
                 } else {
                     let mut hash = FxHasher::default();
                     if seams {

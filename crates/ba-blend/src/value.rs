@@ -12,9 +12,12 @@ pub struct Value<'a> {
     data: &'a [u8],
     ty: &'a str,
     count: usize,
+    sdna: u16,
     pointer: bool,
 }
 impl<'a> Value<'a> {
+    // The SDNA type and structure tables are indexed by signed 16-bit values.
+    const UNKNOWN_SDNA: u16 = u16::MAX;
     /// Construct a view from a block with a serialized (real) `start` offset
     /// (such as one returned by `Blend::blocks()`).
     pub(crate) fn new(file: &'a Blend<'a>, b: &Block, i: usize) -> Option<Self> {
@@ -48,6 +51,7 @@ impl<'a> Value<'a> {
             data,
             ty: &st.name,
             count: 1,
+            sdna: b.sdna as u16,
             pointer: false,
         })
     }
@@ -93,11 +97,17 @@ impl<'a> Value<'a> {
             if self.pointer {
                 return None;
             }
-            let f = dna.field(dna.find(self.ty)?, segment)?;
+            let sdna = if self.sdna == Self::UNKNOWN_SDNA {
+                dna.find(self.ty)?
+            } else {
+                usize::from(self.sdna)
+            };
+            let f = dna.field(sdna, segment)?;
             self.data = self.data.get(f.offset..)?.get(..f.size)?;
             self.offset += f.offset;
             self.count = f.count;
             self.ty = dna.type_name(f.ty);
+            self.sdna = Self::UNKNOWN_SDNA;
             self.pointer = f.pointer;
         }
         Some(self)

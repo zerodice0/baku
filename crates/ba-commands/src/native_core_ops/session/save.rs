@@ -73,8 +73,7 @@ pub(super) fn handle_save(
         let _ = ctx.engine.transaction(|scratch| -> Result<(), ShimError> {
             let res = scratch
                 .remap_relative_paths(&from, &to)
-                .and_then(|_| encode_scene(scratch, compress))
-                .and_then(|stream| write_file(&dest, &stream))
+                .and_then(|_| write_scene(scratch, &dest, compress))
                 .map_err(shim);
             copy_bytes = Some(res);
             Err(ShimError::invalid("read-only copy"))
@@ -89,9 +88,7 @@ pub(super) fn handle_save(
         } else {
             None
         };
-        let written = encode_scene(ctx.engine, compress)
-            .and_then(|stream| write_file(&dest, &stream))
-            .map_err(shim);
+        let written = write_scene(ctx.engine, &dest, compress).map_err(shim);
         match written {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -121,56 +118,62 @@ pub(super) fn handle_save(
 
 /// The scene as a save writes it: without the datablocks nothing uses, which stay in the
 /// session.
-fn encode_scene(engine: &NativeEngine, compress: bool) -> Result<Cow<'_, [u8]>, ShimError> {
+fn write_scene(engine: &NativeEngine, dest: &Path, compress: bool) -> Result<u64, ShimError> {
     let authored = engine.document();
-    let stream = unused::written_stream(authored);
-    if !compress && authored.ids("LI").next().is_none() && authored.linked_ids().next().is_none() {
-        return Ok(stream);
-    }
-    let parsed;
-    let file = if matches!(stream, Cow::Borrowed(_)) {
-        engine.document()
-    } else {
-        parsed = Blend::parse(&stream)?;
-        &parsed
-    };
-    let linked = ba_blend::linked::serialize_library_references(file)?;
-    if let Cow::Owned(linked) = linked {
-        let validated = Blend::parse(&linked)?;
-        return Ok(Cow::Owned(if compress {
-            validated.to_bytes(Compression::Zstd)?
+    let plan = unused::write_plan(authored);
+    let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
+    write_file(dest, |out| {
+        if !linked && !compress {
+            return Ok(plan.write(authored, out)?);
+        }
+        let mode = if compress { Compression::Zstd } else { Compression::Raw };
+        let filtered;
+        let file = if plan.unchanged() {
+            authored
         } else {
-            linked
-        }));
-    }
-    if compress {
-        return Ok(Cow::Owned(file.to_bytes(Compression::Zstd)?));
-    }
-    Ok(stream)
+            let mut bytes = Vec::new();
+            plan.write(authored, &mut bytes)?;
+            filtered = Blend::from_raw(bytes)?;
+            &filtered
+        };
+        if linked && let Cow::Owned(bytes) = ba_blend::linked::serialize_library_references(file)? {
+            if compress {
+                return Ok(Blend::from_raw(bytes)?.write(out, mode)?);
+            }
+            Blend::parse(&bytes)?;
+            out.write_all(&bytes)?;
+            return Ok(());
+        }
+        Ok(file.write(out, mode)?)
+    })
 }
 
 /// Write `bytes` to `dest`, making the folders it lacks. The file is replaced only once the
 /// whole stream is on disk, and a write that fails leaves no folder it made.
-fn write_file(dest: &Path, bytes: &[u8]) -> Result<u64, ShimError> {
+fn write_file(dest: &Path, write: impl FnOnce(&mut std::io::BufWriter<&mut std::fs::File>) -> Result<(), ShimError>) -> Result<u64, ShimError> {
     let folder = dest
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let made = crate::file_rollback::missing_dirs(Some(folder));
-    let written = std::fs::create_dir_all(folder).and_then(|()| {
+    let written = (|| {
+        std::fs::create_dir_all(folder)?;
         let mut pending = tempfile::NamedTempFile::new_in(folder)?;
-        pending.write_all(bytes)?;
-        pending.flush()?;
+        let mut out = std::io::BufWriter::new(pending.as_file_mut());
+        write(&mut out)?;
+        out.flush()?;
+        drop(out);
+        let len = pending.as_file().metadata()?.len();
         pending.as_file().sync_all()?;
         pending.persist(dest).map_err(|e| e.error)?;
-        Ok(bytes.len() as u64)
-    });
+        Ok(len)
+    })();
     if written.is_err() {
         for folder in made.iter().rev() {
             let _ = std::fs::remove_dir(folder);
         }
     }
-    Ok(written?)
+    written
 }
 /// The `problems` block for the file written at `dest`: what opening it will not bring back.
 /// Only linked data can be lost, and it is read from the file as written, so its libraries
