@@ -1805,6 +1805,29 @@ impl NativeEngine {
         self.replace_geometry_on(mesh, geometry, true)
     }
 
+    /// `mesh_replace_dropping_attrs` which records its column checks in `rewrite`.
+    pub fn mesh_replace_within(
+        &mut self,
+        rewrite: &mut super::MeshRewrite,
+        h: Handle,
+        geometry: &MeshGeometry,
+    ) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        let plan = self.build_replace_plan(mesh, geometry, true, Vec::new(), false, GeometrySharing::None, EdgeOrder::FaceLoops)?;
+        let proof = plan.topology_proof;
+        self.apply_plan(plan)?;
+        if let (Some(edits), Some(proof)) = (&mut rewrite.0, proof) {
+            edits.record(mesh.old(), proof);
+        }
+        Ok(())
+    }
+
+    /// Editable columns without the derived vertex normals.
+    pub fn mesh_read_columns(&self, h: Handle) -> Result<ba_blend::mesh::Mesh> {
+        let mesh = self.mesh_target_read(h)?;
+        Ok(self.document().mesh_for_edit(mesh.old())?)
+    }
+
     /// Replace geometry and all KeyBlock positions as one edit. `positions` follows
     /// the current KeyBlock list order and includes the reference block.
     pub fn mesh_replace_dropping_attrs_with_key_positions(

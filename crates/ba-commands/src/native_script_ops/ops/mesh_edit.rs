@@ -1557,6 +1557,10 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
     let active_color_attr = active_mesh_val.string("active_color_attribute").to_owned();
     let default_color_attr = active_mesh_val.string("default_color_attribute").to_owned();
 
+    // Consumed objects which nothing references leave evaluation unchanged.
+    let mut rewrite = mesh_objects[1..].iter().all(|&obj| engine.only_listed_in_scene(obj))
+        .then(|| engine.begin_mesh_rewrite());
+
     let mut snapshots: Vec<SourceSnapshot> = Vec::with_capacity(mesh_objects.len());
     for &obj in &mesh_objects {
         let world = object_world_dmat4(engine, obj)?;
@@ -1565,7 +1569,7 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         } else {
             active_inv * world
         };
-        let mesh = engine.mesh_read(obj)?;
+        let mesh = engine.mesh_read_columns(obj)?;
         let materials = engine.material_slots(obj)?;
         let uv_layers: Vec<(String, Vec<[f32; 2]>)> = mesh
             .uv_maps
@@ -1771,7 +1775,10 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         sharp_face,
         sharp_edge,
     };
-    engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?;
+    match &mut rewrite {
+        Some(rewrite) => engine.mesh_replace_within(rewrite, active_mesh_handle, &geometry)?,
+        None => engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?,
+    }
 
     // Write merged UV layers.
     for (name, flat) in &merged_uvs {
@@ -1889,6 +1896,12 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
     let consumed: Vec<Handle> = snapshots[1..].iter().map(|s| s.object).collect();
     delete(engine, &consumed)?;
     engine.select(&[active], Some(active))?;
+    if let Some(mut rewrite) = rewrite {
+        if !attr_order.is_empty() {
+            engine.note_unchecked_columns(&mut rewrite, active_mesh_handle);
+        }
+        engine.finish_mesh_rewrite(rewrite);
+    }
     Ok("FINISHED")
 }
 

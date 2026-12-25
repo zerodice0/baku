@@ -525,6 +525,60 @@ impl MeshTopologyEdits {
     fn new(base: u64, plain_base: bool) -> Self {
         Self { base, plain_base, meshes: im::HashMap::new(), new_objects: im::HashSet::new() }
     }
+
+    fn record(&mut self, mesh: u64, proof: MeshTopologyProof) {
+        let old = self.meshes.entry(mesh).or_insert(proof);
+        // A local proof covers only the rows it wrote. It keeps an earlier
+        // requirement to inspect other columns.
+        if proof != MeshTopologyProof::Local {
+            *old = proof;
+        }
+    }
+}
+
+/// Validation carried across an operator which rewrites columns in several edits.
+/// The individual edits forget it. `finish_mesh_rewrite` restores it after the
+/// caller has accounted for everything they changed.
+pub struct MeshRewrite(Option<MeshTopologyEdits>);
+
+impl NativeEngine {
+    pub fn begin_mesh_rewrite(&self) -> MeshRewrite {
+        MeshRewrite(self.topology_rewrite_basis())
+    }
+
+    /// Only booleans which cannot make evaluation fail changed on `mesh`.
+    pub fn note_rewritten_flags(&self, rewrite: &mut MeshRewrite, mesh: Handle) {
+        if let Some(edits) = &mut rewrite.0 {
+            edits.record(mesh.old(), MeshTopologyProof::Local);
+        }
+    }
+
+    /// Columns without a typed check changed on `mesh`.
+    pub fn note_unchecked_columns(&self, rewrite: &mut MeshRewrite, mesh: Handle) {
+        if let Some(edits) = &mut rewrite.0 {
+            edits.record(mesh.old(), MeshTopologyProof::Inspect);
+        }
+    }
+
+    /// Defer the render evaluation of these rewrites to its first read.
+    pub fn finish_mesh_rewrite(&mut self, rewrite: MeshRewrite) {
+        if let Some(edits) = rewrite.0 {
+            self.doc.mesh_topology = Some(edits);
+        }
+    }
+
+    /// Removing this object cannot change how another data-block evaluates.
+    pub fn only_listed_in_scene(&self, object: Handle) -> bool {
+        let blend = self.doc.blend();
+        let old = object.old();
+        blend.get(old).is_some_and(|object| {
+            object.ptr("modifiers.first") == 0 && object.ptr("constraints.first") == 0
+                && object.ptr("particlesystem.first") == 0 && object.ptr("adt") == 0
+        }) && blend.pointer_blocks(old).all(|block| {
+            block.owner == old || blend.dna().structure(block.meta.sdna)
+                .is_some_and(|structure| matches!(structure.name.as_str(), "Base" | "CollectionObject"))
+        })
+    }
 }
 
 const LIFETIME_PAGE_SIZE: usize = 32;
@@ -1159,10 +1213,7 @@ impl Document {
             }
             if let Some(edits) = &mut self.mesh_topology {
                 if let Some((mesh, proof)) = finished.mesh_topology {
-                    let old = edits.meshes.entry(mesh).or_insert(proof);
-                    if proof != MeshTopologyProof::Local {
-                        *old = proof;
-                    }
+                    edits.record(mesh, proof);
                 }
                 if finished.topology_neutral {
                     edits.new_objects.extend(finished.ops.iter().filter_map(|op| match op {
@@ -2099,7 +2150,7 @@ impl NativeEngine {
 
     fn finish_topology_rewrite(&mut self, basis: Option<MeshTopologyEdits>, mesh: Handle, proof: MeshTopologyProof) {
         if let Some(mut basis) = basis {
-            basis.meshes.insert(mesh.old(), proof);
+            basis.record(mesh.old(), proof);
             self.doc.mesh_topology = Some(basis);
         }
     }
