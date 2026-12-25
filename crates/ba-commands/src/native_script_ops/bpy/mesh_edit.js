@@ -280,12 +280,13 @@ function __meshClearTemporary(object, call) {
   if (temporary) { temporary.clear(call); map.delete(object); }
 }
 
+const __meshSnapshotWidths = {positions:3, normals:3, edges:2, offsets:1, corners:1, cornerEdges:1,
+  materialIndices:1, sharpFaces:0, sharpEdges:0, customNormals:3, restPosition:3};
+const __meshSnapshotKeys = Object.keys(__meshSnapshotWidths);
+
 function __meshSnapshot(raw, frame, graph) {
-  let columns = raw, freedBy;
-  let data = {name:raw.name, materials:raw.materials};
+  let columns = raw, data, freedBy;
   const lengths = {positions:raw.lengths[0], edges:raw.lengths[1], offsets:raw.lengths[2], corners:raw.lengths[3]};
-  const widths = {positions:3, normals:3, edges:2, offsets:1, corners:1, cornerEdges:1,
-    materialIndices:1, sharpFaces:0, sharpEdges:0, customNormals:3, restPosition:3};
   const column = key => columns[key] === undefined
     ? (columns[key] = columns.column(key)) : columns[key];
   const unfold = (column, width) => {
@@ -306,20 +307,15 @@ function __meshSnapshot(raw, frame, graph) {
     delete columns[key];
     Object.defineProperty(data,key,{value,writable:true,enumerable:true,configurable:true});
   };
-  for (const key of [...Object.keys(widths),"weights","activeUV"]) Object.defineProperty(data,key,{
-    enumerable:true,configurable:true,
-    get(){const value=widths[key]===undefined?column(key):unfold(column(key),widths[key]);store(key,value);return value;},
-    set(value){store(key,value);}
-  });
   const count = (d,key) => lengths[key] ?? d[key].length;
   const scalar = (d,key) => flat(key) ?? d[key];
   const dense = () => {
     const d=live();
-    for (const key of Object.keys(widths)) void d[key];
+    for (const key of __meshSnapshotKeys) void d[key];
     loadLayers(d);
     return d;
   };
-  const live = (type) => {
+  const check = (type) => {
     if (freedBy) throw __err(ReferenceError,
       `${freedBy} freed this mesh from ob.to_mesh(); call ob.to_mesh() again or read D.meshes[...]`, "RNA_REMOVED");
     const a = frame?.removed, b = graph?.removed;
@@ -331,6 +327,22 @@ function __meshSnapshot(raw, frame, graph) {
         ? `${invalidated.call} invalidated the evaluated mesh this ${type} belongs to; reacquire it via ob.evaluated_get(depsgraph).data or read D.meshes[...]`
         : `${invalidated.call} invalidated this evaluated mesh; reacquire it via ob.evaluated_get(depsgraph) or read D.meshes[...]`;
       throw __err(ReferenceError, message, "RNA_REMOVED");
+    }
+  };
+  const live = (type) => {
+    check(type);
+    if (!data) {
+      data = {name:columns.name, materials:columns.materials};
+      for (const key of [...__meshSnapshotKeys,"weights","activeUV"]) Object.defineProperty(data,key,{
+        enumerable:true,configurable:true,
+        get(){
+          const width = __meshSnapshotWidths[key];
+          const value = width===undefined ? column(key) : unfold(column(key),width);
+          store(key,value);
+          return value;
+        },
+        set(value){store(key,value);}
+      });
     }
     return data;
   };
@@ -362,9 +374,10 @@ function __meshSnapshot(raw, frame, graph) {
   const invalidateNormals=()=>{pointNormals=undefined;epoch++;};
   const list = (count, entry, bulk) => {
     const p = {};
-    __member(p, "length", () => count(live()));
+    const length = () => { check(); return count(data); };
+    __member(p, "length", length);
     __method(p, "foreach_get", function (attribute, out) {
-      const d=live();
+      check();
       const values=bulk?.(attribute);
       if (values !== undefined) {
         if (out.length === values.length && ArrayBuffer.isView(out)) out.set(values);
@@ -377,7 +390,7 @@ function __meshSnapshot(raw, frame, graph) {
         }
         return;
       }
-      const n = count(d);
+      const n = count(data);
       let at = 0;
       for (let i = 0; i < n; i++) {
         const value = entry(i)[attribute];
@@ -394,7 +407,7 @@ function __meshSnapshot(raw, frame, graph) {
       }
       if (at !== out.length) throw new RangeError("mesh column buffer length does not match");
     });
-    return __indexed_view(p, () => count(live()), entry);
+    return __indexed_view(p, length, entry);
   };
   const mesh = {};
   __hidden(mesh, "__temporary_mesh", true);
@@ -561,7 +574,7 @@ function __meshSnapshot(raw, frame, graph) {
   };
   for (const [key,makeView] of Object.entries(views)) {
     let view;
-    __member(mesh,key,()=>{live();return view??=makeView();});
+    __member(mesh,key,()=>{check();return view??=makeView();});
   }
   __member(mesh,"materials",()=>live().materials.map(h=>h===null?null:__wrap(h)));
   __member(mesh,"uv_layers",()=>{

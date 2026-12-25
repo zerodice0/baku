@@ -1,0 +1,38 @@
+#[cfg(feature = "script")]
+#[path = "src/native_script_ops/builtin_source.rs"]
+mod builtin_source;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    #[cfg(feature = "script")]
+    compile_script_builtins();
+}
+
+#[cfg(feature = "script")]
+fn compile_script_builtins() {
+    for path in [
+        "src/native_script_ops/builtin_source.rs",
+        "src/native_script_ops/bpy.js",
+        "src/native_script_ops/bpy",
+        "src/native_script_ops/bmesh.js",
+        "src/handlers/mathutils.js",
+        "src/handlers/bpy_extras_object_utils.js",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    for name in ["BLENDER_SYSTEM_DATAFILES", "BLENDER_SYSTEM_RESOURCES"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let operators = builtin_source::source("bl_ops");
+    std::fs::write(out.join("bl_ops-source.hash"), blake3::hash(operators.as_bytes()).as_bytes())
+        .expect("write builtin operator source hash");
+    let modules = builtin_source::compile(operators).expect("compile Baku script builtins");
+    for (name, (compiled, has_tla)) in modules {
+        use std::io::Write;
+        let mut file = std::fs::File::create(out.join(format!("{name}.psbc")))
+            .expect("create compiled script builtin");
+        file.write_all(&[u8::from(has_tla)]).expect("write builtin await flag");
+        file.write_all(&compiled.to_bytes()).expect("write compiled script builtin");
+    }
+}

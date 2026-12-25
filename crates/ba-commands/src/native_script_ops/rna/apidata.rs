@@ -2,7 +2,8 @@ use super::*;
 use crate::handlers::assets::{Journal, SessionFiles};
 use crate::native_assets_ops::files::{FileHost, Output};
 use ba_core::dom::NativeEngine;
-use std::{collections::HashSet, path::Path, sync::LazyLock};
+use serde_json::value::RawValue;
+use std::{collections::{HashMap, HashSet}, path::Path, sync::{LazyLock, OnceLock}};
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("apidata", call),
@@ -191,13 +192,28 @@ fn cycles_member(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// Index the generated metadata without decoding property tables for types
+/// the script never uses.
+struct MetadataTable(HashMap<String, (&'static RawValue, OnceLock<Value>)>);
+
+impl MetadataTable {
+    fn new(source: &'static str) -> Self {
+        let entries: HashMap<String, &RawValue> =
+            serde_json::from_str(source).expect("generated Blender metadata");
+        Self(entries.into_iter().map(|(name, raw)| (name, (raw, OnceLock::new()))).collect())
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        let (raw, parsed) = self.0.get(name)?;
+        Some(parsed.get_or_init(|| serde_json::from_str(raw.get()).expect("generated Blender metadata")))
+    }
+}
+
 fn metadata(args: Vec<HostValue>) -> Host {
-    static TYPES: LazyLock<Value> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("apidata_rna.json")).expect("Blender RNA metadata")
-    });
-    static NODES: LazyLock<Value> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("apidata_nodes.json")).expect("Blender node metadata")
-    });
+    static TYPES: LazyLock<MetadataTable> =
+        LazyLock::new(|| MetadataTable::new(include_str!("apidata_rna.json")));
+    static NODES: LazyLock<MetadataTable> =
+        LazyLock::new(|| MetadataTable::new(include_str!("apidata_nodes.json")));
     let table = optional_text(&args, 0).unwrap_or_default();
     let key = optional_text(&args, 1).unwrap_or_default();
     let find_type = |name: &str| TYPES.get(name).or_else(|| CYCLES_TYPES.get(name));
