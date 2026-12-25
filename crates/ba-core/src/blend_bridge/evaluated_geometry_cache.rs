@@ -72,14 +72,17 @@ fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher,
 
 /// Only these stacks use the same inputs in both modes when enabled in both.
 pub(in crate::blend_bridge) fn mode_independent(file: &Blend<'_>, object: &Object) -> bool {
-    object.modifiers.iter().all(|m| {
-        let visible = modifier_visible(file, m);
-        m.show_viewport == m.show_render
-            && (!visible || (independent(file, m) && match m.kind.as_str() {
-                "ARRAY" | "MIRROR" | "SOLIDIFY" | "WELD" | "DISPLACE" => true,
-                "SUBSURF" => m.levels == m.render_levels,
-                _ => false,
-            }))
+    object.modifiers.iter().all(|m| row_modifier(file, m, false))
+}
+
+pub(in crate::blend_bridge) fn row_modifier(
+    file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary, allow_skin: bool,
+) -> bool {
+    m.show_viewport == m.show_render && (!m.show_render || match m.kind.as_str() {
+        "ARMATURE" => allow_skin,
+        "ARRAY" | "MIRROR" | "SOLIDIFY" | "WELD" | "DISPLACE" => independent(file, m),
+        "SUBSURF" => m.levels == m.render_levels,
+        _ => false,
     })
 }
 
@@ -334,7 +337,7 @@ impl GeometryCache {
         Some((Arc::clone(&entry.cage), entry.prepared_conversion?, entry.cost))
     }
 
-    /// Materialize the edge domain only when the polygon mesh is observed.
+    /// Borrow the generated columns without materializing missing edge indices.
     pub(in crate::blend_bridge) fn polygon(&self, key: Key, remaining: Option<&mut usize>) -> Option<Arc<Mesh>> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let key = cache.aliases.get(&key).map_or(key, |alias| alias.entry);
@@ -346,19 +349,6 @@ impl GeometryCache {
         let used = cache.clock;
         let entry = cache.entries.get_mut(&key).unwrap();
         entry.used = used;
-        if entry.cage.corner_edges.len() != entry.cage.corner_verts.len()
-            && entry.cage.corner_edges.is_empty()
-        {
-            let mesh = Arc::make_mut(&mut entry.cage);
-            let before = allocation(&mesh.edges);
-            let _ = super::stack_geometry::cage_edges(mesh);
-            let added = allocation(&mesh.edges) - before + allocation(&mesh.corner_edges);
-            entry.bytes += added;
-            let cage = Arc::clone(&entry.cage);
-            cache.bytes += added;
-            cache.make_room(0);
-            return Some(cage);
-        }
         Some(Arc::clone(&entry.cage))
     }
 

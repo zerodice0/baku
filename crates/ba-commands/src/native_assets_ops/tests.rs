@@ -3003,6 +3003,107 @@ fn skinned_gltf() -> Vec<u8> {
 }
 
 #[test]
+fn glb_skinned_morph_rows_stay_deferred_and_match_a_fresh_render_mesh() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strip.glb");
+    let mut doc: Value = serde_json::from_slice(&skinned_gltf()).unwrap();
+    let uri = doc["buffers"][0]["uri"].as_str().unwrap();
+    let mut bin = base64::engine::general_purpose::STANDARD.decode(uri.split_once(',').unwrap().1).unwrap();
+    let mut attribute = |values: &[f32], ty: &str| {
+        let offset = bin.len();
+        bin.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        let view = views.len();
+        views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": bin.len() - offset}));
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        let index = accessors.len();
+        accessors.push(json!({"bufferView": view, "componentType": 5126, "count": 4, "type": ty}));
+        index
+    };
+    let normal = attribute(&[0.6, 0., 0.8].repeat(4), "VEC3");
+    let uv = attribute(&[0.,0., 1.,0., 0.,1., 1.,1.], "VEC2");
+    let color = attribute(&[0.25, 0.5, 0.75, 1.].repeat(4), "VEC4");
+    let morph = attribute(&[0., 0., 0.25].repeat(4), "VEC3");
+    doc["accessors"][morph]["min"] = json!([0., 0., 0.25]);
+    doc["accessors"][morph]["max"] = json!([0., 0., 0.25]);
+    let second_indices = doc["accessors"].as_array().unwrap().len();
+    doc["accessors"][3]["count"] = json!(3);
+    doc["accessors"].as_array_mut().unwrap().push(json!({
+        "bufferView": 3, "byteOffset": 6, "componentType": 5123, "count": 3, "type": "SCALAR"
+    }));
+    let attrs = json!({"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2,
+                       "NORMAL": normal, "TEXCOORD_0": uv, "COLOR_0": color});
+    doc["meshes"][0]["primitives"] = json!([
+        {"attributes": attrs, "indices": 3, "material": 0, "targets": [{"POSITION": morph}]},
+        {"attributes": attrs, "indices": second_indices, "material": 1, "targets": [{"POSITION": morph}]}
+    ]);
+    doc["meshes"][0]["weights"] = json!([0.5]);
+    doc["materials"] = json!([{"name":"Red"}, {"name":"Blue"}]);
+    doc["buffers"][0] = json!({"byteLength": bin.len()});
+    let mut json_bytes = serde_json::to_vec(&doc).unwrap();
+    json_bytes.resize(json_bytes.len().next_multiple_of(4), b' ');
+    let mut glb = Vec::new();
+    glb.extend(*b"glTF");
+    glb.extend(2u32.to_le_bytes());
+    glb.extend(((28 + json_bytes.len() + bin.len()) as u32).to_le_bytes());
+    for (kind, bytes) in [(b"JSON", json_bytes), (b"BIN\0", bin)] {
+        glb.extend((bytes.len() as u32).to_le_bytes());
+        glb.extend(kind);
+        glb.extend(bytes);
+    }
+    std::fs::write(&path, glb).unwrap();
+
+    let mut engine = NativeEngine::new().unwrap();
+    run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let strip = engine.find(Kind::Object, "Strip").unwrap();
+    let parent = engine.create_object("Parent", None).unwrap();
+    engine.set_vec(parent, "location", &[1., 2., 3.]).unwrap();
+    engine.set_vec(strip, "scale", &[2., 1., 0.75]).unwrap();
+    engine.set_ptr(strip, "parent", Some(parent)).unwrap();
+    engine.flush_deferred_eval().unwrap();
+    let authored = engine.document().mesh(engine.ptr(strip, "data").unwrap().unwrap().old()).unwrap();
+    assert!(authored.custom_normals.is_some() && !authored.uvs.is_empty());
+    assert!(!authored.colors.is_empty() && !authored.weights.is_empty());
+    assert_eq!(engine.mesh_geometry(strip).unwrap().material_indices, [0, 1]);
+    let before = engine.evaluated_mesh_named("Strip").unwrap();
+    assert!(!before.normals.is_empty());
+    assert_eq!(before.tri_material, [0, 1]);
+    let final_vertex = 99 % authored.positions.len();
+    let mut final_row = authored.positions[final_vertex];
+    final_row[0] += 100. / 128.;
+    for i in 0..100 {
+        let cp = engine.checkpoint();
+        let mut row = authored.positions[i % authored.positions.len()];
+        row[i % 3] += (i + 1) as f32 / 128.;
+        engine.defer_edit_no_flush(|engine| {
+            engine.mesh_set_float_row(strip, "vertices", "co", i % authored.positions.len(), &row)
+        }).unwrap();
+        assert!(engine.can_defer_graph_render(), "edit {i}");
+        let mut warnings = Vec::new();
+        let cage = engine.object_polygon_columns(strip, true, &mut warnings, None).unwrap().unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cage.mesh.positions.len(), authored.positions.len());
+        engine.validate_command_edits(&cp).unwrap();
+        assert!(engine.has_deferred_eval(), "edit {i}");
+    }
+    let actual = engine.evaluated_mesh_named("Strip").unwrap();
+    let expected = NativeEngine::from_bytes(engine.exact_save()).unwrap().evaluated_mesh_named("Strip").unwrap();
+    // The active imported morph supplies its own basis. An edit to Mesh
+    // positions persists without overriding the positions supplied by the Key.
+    let current = engine.mesh_geometry(strip).unwrap();
+    assert_eq!(current.positions[final_vertex], final_row);
+    assert_eq!(actual.positions, before.positions);
+    assert_eq!(actual.positions, expected.positions);
+    assert_eq!(actual.transform, expected.transform);
+    assert_eq!(actual.normals, expected.normals);
+    assert_eq!(actual.corner_normals, expected.corner_normals);
+    assert_eq!(actual.triangles, expected.triangles);
+    assert_eq!(actual.tri_material, expected.tri_material);
+    assert_eq!(actual.uvs, expected.uvs);
+}
+
+#[test]
 fn gltf_skin_is_imported_as_an_armature_with_weights() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("strip.gltf");

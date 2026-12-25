@@ -47,12 +47,12 @@ struct EdgeKey {
     existing: Vec<[i32; 2]>,
 }
 
-struct CageEdges {
-    edges: Vec<[i32; 2]>,
-    corners: Vec<i32>,
+pub struct CageEdgeColumns {
+    pub edges: Vec<[i32; 2]>,
+    pub corners: Vec<i32>,
 }
 
-static CAGE_EDGES: SharedPlans<EdgeKey, Option<Arc<CageEdges>>> = SharedPlans::new(8 << 20, 16);
+static CAGE_EDGES: SharedPlans<EdgeKey, Option<Arc<CageEdgeColumns>>> = SharedPlans::new(8 << 20, 16);
 
 /// Only callers that read the edge domain need to reconstruct missing edges.
 /// The authored edge order, including loose edges, is part of the plan key.
@@ -60,7 +60,28 @@ pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
     if mesh.corner_edges.len() == mesh.corner_verts.len() || !mesh.corner_edges.is_empty() {
         return edges(mesh);
     }
-    let plan = CAGE_EDGES.get(
+    if let Some(plan) = cached_edge_columns(mesh) {
+        mesh.edges.clone_from(&plan.edges);
+        mesh.corner_edges.clone_from(&plan.corners);
+        Ok(())
+    } else {
+        edges(mesh)
+    }
+}
+
+pub(in crate::blend_bridge) fn cage_edge_columns(mesh: &Mesh) -> Arc<CageEdgeColumns> {
+    cached_edge_columns(mesh).unwrap_or_else(|| {
+        let mut edges = mesh.edges.clone();
+        let mut corners = Vec::new();
+        // As in `complete_cage`, expose the portion reconstructed before a
+        // collapsed edge if the original polygon cage was malformed.
+        let _ = reconstruct(&mesh.corner_verts, &mesh.face_offsets, &mut edges, &mut corners);
+        Arc::new(CageEdgeColumns { edges, corners })
+    })
+}
+
+fn cached_edge_columns(mesh: &Mesh) -> Option<Arc<CageEdgeColumns>> {
+    CAGE_EDGES.get(
         |key| key.corners == mesh.corner_verts && key.offsets == mesh.face_offsets
             && key.existing == mesh.edges,
         || EdgeKey {
@@ -77,20 +98,13 @@ pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
             if result.is_err() {
                 return (None, usize::MAX);
             }
-            let bytes = size_of::<EdgeKey>() + size_of::<CageEdges>()
+            let bytes = size_of::<EdgeKey>() + size_of::<CageEdgeColumns>()
                 + size_of_val(mesh.corner_verts.as_slice()) + size_of_val(mesh.face_offsets.as_slice())
                 + size_of_val(mesh.edges.as_slice()) + new_edges.capacity() * size_of::<[i32; 2]>()
                 + corner_edges.capacity() * size_of::<i32>();
-            (Some(Arc::new(CageEdges { edges: new_edges, corners: corner_edges })), bytes)
+            (Some(Arc::new(CageEdgeColumns { edges: new_edges, corners: corner_edges })), bytes)
         },
-    );
-    if let Some(plan) = plan {
-        mesh.edges.clone_from(&plan.edges);
-        mesh.corner_edges.clone_from(&plan.corners);
-        Ok(())
-    } else {
-        edges(mesh)
-    }
+    )
 }
 
 #[cfg(test)]

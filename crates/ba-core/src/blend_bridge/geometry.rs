@@ -929,14 +929,15 @@ pub(super) fn lower_owned(m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     Ok(output)
 }
 
-fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
+fn validate_mesh_columns(m: &BlendMesh, slots: usize, bounded_positions: bool) -> Result<(usize, bool)> {
     if m.positions.len() > i32::MAX as usize {
         bail!("mesh too large");
     }
-    if m.positions
-        .iter()
-        .any(|position| position.iter().any(|value| !value.is_finite()))
-    {
+    if if bounded_positions {
+        !m.positions.iter().flatten().copied().all(ba_blend::mesh::safe_local_position)
+    } else {
+        m.positions.iter().flatten().any(|value| !value.is_finite())
+    } {
         bail!("non-finite vertex position");
     }
 
@@ -963,7 +964,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         }
         m.face_offsets.len() - 1
     };
-    if face_count > 0 && slots.is_empty() {
+    if face_count > 0 && slots == 0 {
         bail!("mesh has faces but no material slots");
     }
     if !m.material_indices.is_empty() && m.material_indices.len() != face_count {
@@ -988,6 +989,37 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         }
     }
 
+    if m.corner_verts.len() - 2 * face_count > i32::MAX as usize / 3 {
+        bail!("too many triangles");
+    }
+    Ok((face_count, has_uvs))
+}
+
+pub(super) fn cage_valid_without_lowering(m: &BlendMesh) -> bool {
+    let Ok((faces, _)) = validate_mesh_columns(m, 1, true) else { return false };
+    let finite = |values: &[[f32; 3]]| values.iter().flatten().all(|v| v.is_finite());
+    let sharp = &m.sharp_face[..m.sharp_face.len().min(faces)];
+    let all_flat = sharp.len() == faces && sharp.iter().all(|&bit| bit);
+    let fan = |pairs| fan_normals(m, &face_normals(m, 1), pairs).is_ok();
+    let auto = || all_flat || (!sharp.contains(&true) && !m.sharp_edge.contains(&true)) || fan(None);
+    let check_point = || m.normals.is_empty() || (m.normals.len() == m.positions.len() && finite(&m.normals));
+    // Explicit float normals don't depend on a fan. Check only the supplied
+    // column; encoded or split normals must follow the original fan rules.
+    match m.custom_normals.as_ref() {
+        Some(CustomNormals::Float(MeshDomain::Point, values)) => values.len() == m.positions.len() && finite(values),
+        Some(CustomNormals::Float(MeshDomain::Corner, values)) => {
+            values.len() == m.corner_verts.len() && finite(values) && check_point()
+        }
+        Some(CustomNormals::Float(MeshDomain::Face, values)) => values.len() == faces && finite(values) && check_point(),
+        Some(CustomNormals::Encoded(_, pairs)) if pairs.iter().all(|p| *p == [0, 0]) => auto() && check_point(),
+        Some(CustomNormals::Encoded(MeshDomain::Corner, pairs)) => fan(Some(pairs)) && check_point(),
+        None => auto() && check_point(),
+        _ => false,
+    }
+}
+
+fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
+    let (face_count, has_uvs) = validate_mesh_columns(m, slots.len(), false)?;
     let last_slot = slots.len().saturating_sub(1);
     let workers = if face_count >= 131_072 {
         std::thread::available_parallelism()
@@ -1075,9 +1107,6 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
 
     // Validated face spans cover the corner stream and have at least three vertices.
     let triangle_capacity = m.corner_verts.len() - 2 * face_count;
-    if triangle_capacity > i32::MAX as usize / 3 {
-        bail!("too many triangles");
-    }
     let mut indices = Vec::with_capacity(triangle_capacity);
     let mut uvs = Vec::new();
     if has_uvs {
