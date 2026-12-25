@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque}, cmp::Ordering};
+use std::{cmp::Ordering,collections::{BTreeMap, BTreeSet, VecDeque}};
 use ba_core::bmesh::attrs::AttrElem;
 
 type W = Vec<String>;
@@ -323,24 +323,75 @@ fn element_center(m:&Mesh,d:usize,i:usize)->Vec3 {
 
 #[derive(Clone,Copy)]
 struct Distance(f32,usize);
-impl PartialEq for Distance {fn eq(&self,o:&Self)->bool{self.cmp(o)==Ordering::Equal}}
-impl Eq for Distance{}
-impl PartialOrd for Distance {fn partial_cmp(&self,o:&Self)->Option<Ordering>{Some(self.cmp(o))}}
-impl Ord for Distance {fn cmp(&self,o:&Self)->Ordering{o.0.total_cmp(&self.0).then_with(||o.1.cmp(&self.1))}}
+
+// Blender's minimum heap leaves equal priorities in place during sift-up
+// and sift-down, so some equal-length paths depend on insertion order.
+struct PathQueue(Vec<Distance>);
+impl PathQueue {
+    fn push(&mut self,value:Distance) {
+        let mut i=self.0.len();
+        self.0.push(value);
+        while i>0 {
+            let parent=(i-1)/2;
+            if value.0>=self.0[parent].0 {break;}
+            self.0[i]=self.0[parent];i=parent;
+        }
+        self.0[i]=value;
+    }
+    fn pop(&mut self)->Option<Distance> {
+        if self.0.is_empty(){return None;}
+        let result=self.0.swap_remove(0);
+        if !self.0.is_empty(){
+            let value=self.0[0];
+            let mut i=0;
+            while i*2+1<self.0.len(){
+                let left=i*2+1;
+                let mut next=left;
+                if let Some(right)=self.0.get(left+1) && right.0<self.0[left].0 {next=left+1;}
+                if value.0<=self.0[next].0 {break;}
+                self.0[i]=self.0[next];i=next;
+            }
+            self.0[i]=value;
+        }
+        Some(result)
+    }
+}
 
 pub(super) fn shortest_path(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
+    shortest_path_edit(e,k,t,false)
+}
+
+pub(super) fn shortest_path_edit(e:&mut NativeEngine,k:&Kw,t:&Targets,pick:bool)->Rna<&'static str> {
+    let goal = if pick {
+        let index = k.get("index").map_or(Ok(-1), |v| v.as_i64().ok_or_else(|| ShimError::value(format!("'index={v}' expects an integer"))))?;
+        if index < 0 { return CANCEL; }
+        Some(index as usize)
+    } else {None};
+    let active = t.active(e);
     let edge_mode=choice(k,"edge_mode","SELECT",&["SELECT","SEAM","SHARP","CREASE","BEVEL","FREESTYLE"])?;
     unsupported(k,"use_fill",json!(false))?;
     let face_step=flag(k,"use_face_step",false)?;
     let topology=flag(k,"use_topology_distance",false)?;
     let (skip,nth,offset)=interval(k,0)?;
-    update(e,t,|_,_,m,s,mode| {
+    update(e,t,|_,o,m,s,mode| {
         let d=domain(mode);
         if d!=0 && face_step {return Err(ShimError::unsupported("'use_face_step=true' for edge/face shortest path"));}
-        if edge_mode!="SELECT" {return Err(ShimError::unsupported(format!("'edge_mode={edge_mode}' is not supported by shortest_path_select")));}
-        let pair=s.history.iter().rev().filter(|[p,_]|*p==d).take(2).map(|p|p[1]).collect::<Vec<_>>();
-        let pair=if pair.len()==2 {pair}else{s.domain_ids(d).take(3).collect()};
-        let &[goal,start]=pair.as_slice() else {return Ok(false)};
+        if edge_mode!="SELECT" {return Err(ShimError::unsupported(format!("'edge_mode={edge_mode}' is not supported by shortest path")));}
+        let history = || s.history.iter().rev().filter(|[p,_]| *p == d).map(|p|p[1]);
+        let (goal,start) = if let Some(i)=goal {
+            if Some(o)!=active || s.hidden[d].get(i)!=Some(&0) { return Ok(false); }
+            let Some(a)=history().next().or(if d==2 {s.active_face} else {None}) else {
+                s.select_element(m,d,i,true).map_err(invalid)?;
+                return Ok(true);
+            };
+            if i==a { return Ok(false); }
+            (i,a)
+        } else {
+            let pair=history().take(2).collect::<Vec<_>>();
+            let pair=if pair.len()==2 {pair}else{s.domain_ids(d).take(3).collect()};
+            let &[goal,start]=pair.as_slice() else {return Ok(false)};
+            (goal,start)
+        };
         let mut graph=adjacency(m,d);
         if face_step {
             for face in &m.faces {
@@ -349,7 +400,7 @@ pub(super) fn shortest_path(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<
         }
         let mut prev=vec![usize::MAX;graph.len()];
         let mut distance=vec![f32::INFINITY;graph.len()];
-        let mut queue=BinaryHeap::from([Distance(0.,start)]);
+        let mut queue=PathQueue(vec![Distance(0.,start)]);
         distance[start]=0.;
         while let Some(Distance(cost,i))=queue.pop(){
             if i==goal {break}
@@ -366,6 +417,11 @@ pub(super) fn shortest_path(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<
         while current!=start{current=prev[current];path.push(current);}
         let on=i32::from(!path.iter().all(|&i|s.flags[d][i]!=0));
         for (length,i) in path.into_iter().rev().enumerate(){if (length as i64+offset).rem_euclid((skip+nth) as i64)>=skip as i64{s.flags[d][i]=on;}}
+        if pick && s.flags[d][goal]!=0 {
+            s.history.retain(|&p| p != [d,goal]);
+            s.history.push([d,goal]);
+            if d==2 { s.active_face=Some(goal); }
+        }
         flush(s,m,d);
         Ok(true)
     })

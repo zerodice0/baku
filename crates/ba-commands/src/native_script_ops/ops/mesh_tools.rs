@@ -123,6 +123,7 @@ pub(super) const OPS: &[Op] = &[
     edit!("faces_select_linked_flat", mesh_select::flat, "sharpness"),
     edit!("select_boundary_loop_multi", mesh_select::boundary, "extend", "delimit_edge_loop"),
     edit!("loop_to_region", mesh_select::loop_region, "select_bigger"),
+    edit!("shortest_path_pick", |e,k,t,_| mesh_select::shortest_path_edit(e,k,t,true), "edge_mode", "use_face_step", "use_topology_distance", "use_fill", "skip", "nth", "offset", "index"),
     edit!("shortest_path_select", mesh_select::shortest_path, "edge_mode", "use_face_step", "use_topology_distance", "use_fill", "skip", "nth", "offset"),
     Op { id: "mesh.select_ungrouped", keys: &["extend"], poll: |e,t,m| edit_poll(e,t,m) && e.mesh_select_mode().is_ok_and(|m| m & 1 != 0)
         && t.active(e).is_some_and(|o| e.mesh_vertex_group_names(o).is_ok_and(|g| !g.is_empty())), run: mesh_select::ungrouped },
