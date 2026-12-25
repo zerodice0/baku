@@ -61,6 +61,7 @@ struct Plan {
     topology: Arc<Topology>,
     face_owner: Vec<u32>,
     vertex_count: usize,
+    source_has_two_faces_per_edge: bool,
     cpu_topology: OnceLock<(Buf<u32>, Buf<u32>)>,
 }
 
@@ -298,6 +299,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     let mut weights = Vec::<f32>::new();
     let mut atom = Vec::new();
     let mut composed = Vec::new();
+    let mut source_has_two_faces_per_edge = false;
 
     for level in 0..levels {
         let topo = Topology {
@@ -362,6 +364,9 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             }
         }
 
+        if level == 0 {
+            source_has_two_faces_per_edge = edges.iter().all(|e| e.face_count == 2);
+        }
         let e_count = edges.len();
         let f_count = faces.len();
         let new_v = cur_v
@@ -604,16 +609,23 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         }),
         face_owner: cur_owner,
         vertex_count: cur_v,
+        source_has_two_faces_per_edge,
         cpu_topology: OnceLock::new(),
     })
 }
 
 impl Subsurf {
     pub fn apply(&self, e: &Engine, m: &Mesh) -> Result<Mesh> {
+        self.apply_with_source_domain(e, m).map(|(mesh, _)| mesh)
+    }
+
+    /// Also report whether every used source edge has exactly two faces,
+    /// a necessary condition for closed-manifold limit patch evaluation.
+    pub fn apply_with_source_domain(&self, e: &Engine, m: &Mesh) -> Result<(Mesh, bool)> {
         m.validate()?;
         let orig_v = m.vertex_count();
         if self.levels == 0 || orig_v == 0 || m.topology.face_count() == 0 {
-            return Ok(m.clone());
+            return Ok((m.clone(), false));
         }
         ensure!(
             m.uvs.is_empty() || m.uvs.len() == orig_v,
@@ -700,10 +712,11 @@ impl Subsurf {
                 Buf::from_cpu(plan.topology.face_offsets.clone()),
             )).clone()
         });
-        Mesh::from_parts_with_topology(
+        let mesh = Mesh::from_parts_with_topology(
             e, out_pos, out_uv, Arc::clone(&plan.topology), out_materials, out_smooth, topology_buffers,
             !m.normals.is_empty(),
-        )
+        )?;
+        Ok((mesh, plan.source_has_two_faces_per_edge))
     }
 
     /// Source face index of every face produced by this subdivision.

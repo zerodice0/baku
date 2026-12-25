@@ -931,11 +931,12 @@ fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> R
                     Step::SubdivisionUv(_, quality, uv_smooth) => Some((uv_smooth & 7, *quality)),
                     _ => None,
                 };
-                let mut next = match op {
+                let (mut next, source_has_two_faces_per_edge) = match op {
+                    Modifier::Subsurf(subsurf) => subsurf.apply_with_source_domain(&engine, &cage)?,
                     Modifier::Solidify(shell) if index + 1 == stack.len() => {
-                        shell.apply_cage(&engine, &cage, false, false)?
+                        (shell.apply_cage(&engine, &cage, false, false)?, false)
                     }
-                    _ => op.apply(&engine, &cage)?,
+                    _ => (op.apply(&engine, &cage)?, false),
                 };
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
@@ -951,7 +952,7 @@ fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> R
                         alembic_subd::project(&engine, mesh, &cage, &mut next, s.levels, *quality, *flags)?
                     } else { false };
                     if !creased {
-                        subdivision::project(&engine, &mut next, corners)?;
+                        subdivision::project(&engine, &mut next, corners, source_has_two_faces_per_edge)?;
                     }
                 }
                 next.validate()?;
