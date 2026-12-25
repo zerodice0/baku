@@ -267,18 +267,28 @@ pub(in crate::dom) fn add_socket(
     input: bool,
     decl: &SocketDecl,
 ) -> Result<Key> {
+    add_socket_with_data(e, node, input, decl, false).map(|(socket, _)| socket)
+}
+
+pub(in crate::dom) fn add_socket_with_data(
+    e: &mut Edit<'_>,
+    node: Key,
+    input: bool,
+    decl: &SocketDecl,
+    linked: bool,
+) -> Result<(Key, u64)> {
     let socket = e.add(node.owner, "bNodeSocket", 1)?;
     e.string(socket, "idname", &decl.idname)?;
     e.string(socket, "identifier", &decl.identifier)?;
     e.string(socket, "name", super::fit_prefix(&decl.name, 63))?;
     e.int(socket, "type", i64::from(decl.code))?;
-    e.int(socket, "flag", decl.flag)?;
+    e.int(socket, "flag", decl.flag | (i64::from(linked) << 2))?;
     e.int(socket, "limit", decl.limit)?;
     e.int(socket, "in_out", if input { 1 } else { 2 })?;
     let value = create_socket_data(e, node.owner, decl)?;
     e.ptr(socket, "default_value", value)?;
     e.push(node, if input { "inputs" } else { "outputs" }, socket)?;
-    Ok(socket)
+    Ok((socket, value))
 }
 
 fn create_socket_data(e: &mut Edit<'_>, owner: u64, decl: &SocketDecl) -> Result<u64> {
@@ -536,8 +546,9 @@ pub(in crate::dom) fn refresh_declaration(e: &mut NativeEngine, h: Handle) -> Re
             .each_ref()
             .map(|group| group.iter().map(|&i| decl.3[i].clone()).collect())
     } else {
-        crate::dom::generated_rna::stock_node_layout(tree_type, idname)
+        crate::dom::generated_rna::stock_node_sockets(tree_type, idname)
             .ok_or_else(|| ShimError::missing("unknown node declaration"))?
+            .clone()
     };
     dynamic::expand_layout(e, h, &mut inputs, &mut outputs)?;
     sync_sockets(e, tree, h, [&inputs, &outputs])

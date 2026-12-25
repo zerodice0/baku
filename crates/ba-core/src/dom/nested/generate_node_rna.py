@@ -138,6 +138,8 @@ def inventory(work):
                 base = output_tree().nodes.new(name)
             base.name = f'N{next(serial)}'
             out = nodes[name] = {'base': base.name, 'label': base.bl_label, 'isolated': isolated, 'properties': {}}
+            if family == 'ShaderNodeTree':
+                out['socket_order'] = [[s.identifier for s in side] for side in (base.inputs, base.outputs)]
             for p in base.bl_rna.properties:
                 if p.identifier in BASE:
                     continue
@@ -505,11 +507,16 @@ def emit(work, corpus):
             flag=b.integer('bNode',raw,'flag')
             storage=records.storage(base)
             sockets = []
-            for side in ('inputs','outputs'):
-                sockets.append([
+            for i, side in enumerate(('inputs','outputs')):
+                declarations = [
                     dict(idname=stype, identifier=identifier, name=label, code=code, flag=flag, limit=limit, default=default)
                     for stype,identifier,label,code,flag,limit,default in b.sockets(raw, side)
-                ])
+                ]
+                if order := node.get('socket_order'):
+                    # Saving may move implicit light sockets after the other inputs.
+                    rank = {identifier: position for position, identifier in enumerate(order[i])}
+                    declarations.sort(key=lambda socket: rank.get(socket['identifier'], len(rank)))
+                sockets.append(declarations)
             resources = [p['default']['id'] for p in node['properties'].values()
                          if isinstance(p.get('default'),dict) and 'id' in p['default']]
             assert len(resources)<=1, (name,resources)

@@ -339,6 +339,113 @@ def dump():
         "particles": sorted(p.name for p in bpy.data.particles),
     }
 "#;
+#[test]
+fn shader_socket_defaults_match_stock_after_reopen() {
+    let Some(stock) = crate::support::stock_blender() else { return; };
+    let dir = tempfile::tempdir().unwrap();
+    let dump_sockets = r#"
+def socket_rows(sockets):
+    def default(s):
+        v = getattr(s, 'default_value', None)
+        if v is None or isinstance(v, (bool, int, float, str)):
+            return v
+        if isinstance(v, bpy.types.ID):
+            return v.name
+        return list(v)
+    return [[s.name, s.identifier, default(s), s.hide, s.hide_value, s.enabled] for s in sockets]
+
+def node_row(node):
+    return [socket_rows(node.inputs), socket_rows(node.outputs)]
+"#;
+    let py = format!("{dump_sockets}\n{}", r#"
+template = bpy.data.materials.new("Shader template")
+template.use_nodes = True
+group = bpy.data.node_groups.new("Shader probes", "ShaderNodeTree")
+nodes = {}
+for name in sorted(dir(bpy.types)):
+    if not name.startswith("ShaderNode") and name not in {"NodeGroupInput", "NodeGroupOutput"}:
+        continue
+    try:
+        node = group.nodes.new(name)
+    except RuntimeError:
+        continue
+    nodes[name] = node_row(node)
+RESULT["extra"] = [nodes, {n.bl_idname: node_row(n) for n in template.node_tree.nodes}]
+"#);
+    let expected = theirs(&stock, dir.path(), "shader_sockets", &py);
+    let want = &expected["case_extra"];
+    shared_engine(|eng| {
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("teartest-shader-socket-defaults");
+        let mut cfg = BaConfig::default();
+        let mut call = |command: &str, args: Value| {
+            handlers.dispatch(command, &args, eng, &mut state, &mut cfg, &specs)
+                .unwrap_or_else(|error| panic!("{command}: {error:?}"))
+        };
+        call("session.reset", json!({}));
+        let ids: Vec<_> = want[0].as_object().unwrap().keys().collect();
+        let read_result = |out: Value| -> Value {
+            if let Some(path) = out.get("result_file").and_then(Value::as_str) {
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+            } else {
+                out["result"].clone()
+            }
+        };
+        let bindings = read_result(call("script.run", json!({
+            "code": r#"
+const template = D.materials.new('Shader template');
+template.use_nodes = true;
+template.use_fake_user = true;
+const group = D.node_groups.new('Shader probes', 'ShaderNodeTree');
+group.use_fake_user = true;
+const probes = {};
+for (const id of params.ids) probes[id] = group.nodes.new(id).name;
+return probes;
+"#,
+            "params": {"ids": ids},
+        })));
+        let probe = json!({
+            "code": r#"
+const sockets = collection => [...collection].map(s => {
+  const v = s.default_value;
+  const value = v?.id_type ? v.name : v != null && typeof v === 'object' ? Array.from(v) : v ?? null;
+  return [s.name, s.identifier, value, s.hide, s.hide_value, s.enabled];
+});
+const row = n => [sockets(n.inputs), sockets(n.outputs)];
+const group = D.node_groups['Shader probes'];
+return [Object.fromEntries(Object.entries(params.bindings).map(([id, name]) => [id, row(group.nodes[name])])),
+  Object.fromEntries([...D.materials['Shader template'].node_tree.nodes].map(n => [n.bl_idname, row(n)]))];
+"#,
+            "params": {"bindings": bindings},
+        });
+        let got = read_result(call("script.run", probe.clone()));
+        let blend = dir.path().join("shader-sockets.blend");
+        call("session.save", json!({"path": blend}));
+        call("session.open", json!({"path": blend}));
+        let reopened = read_result(call("script.run", probe));
+        let py = format!(r#"{dump_sockets}
+bpy.ops.wm.open_mainfile(filepath={blend})
+bindings = {bindings}
+group = bpy.data.node_groups['Shader probes']
+template = bpy.data.materials['Shader template']
+RESULT['extra'] = [{{id: node_row(group.nodes[name]) for id, name in bindings.items()}},
+                  {{n.bl_idname: node_row(n) for n in template.node_tree.nodes}}]
+"#, blend = json!(blend.to_string_lossy()));
+        let loaded = theirs(&stock, dir.path(), "shader_sockets_open", &py);
+        let stock_reopened = &loaded["case_extra"];
+        if let Some(path) = std::env::var_os("BA_SHADER_SOCKET_AUDIT") {
+            std::fs::write(
+                path,
+                json!({"stock": want, "baku": got, "reopened": reopened, "stock_reopened": stock_reopened}).to_string(),
+            ).unwrap();
+        }
+        assert_same("shader socket declarations", &got, want);
+        assert_same("Baku reopens shader socket declarations", &reopened, &got);
+        assert_same("Blender reopens shader socket declarations", stock_reopened, want);
+    });
+}
+
 fn short(value: &Value) -> String {
     let text = value.to_string();
     if text.len() <= 160 {

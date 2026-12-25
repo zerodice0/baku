@@ -2773,14 +2773,7 @@ impl NativeEngine {
                 })
                 .collect();
             for node in nodes {
-                engine.create_socket_typed(
-                    node,
-                    is_output,
-                    sock_code,
-                    socket_type,
-                    &identifier,
-                    name,
-                )?;
+                engine.sync_group_node_sockets(node, Some(tree))?;
             }
             Ok(())
         })?;

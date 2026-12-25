@@ -137,11 +137,15 @@ pub(super) fn stock_socket_type(tree: &str, idname: &str) -> bool {
         .is_some_and(|types| types.iter().any(|ty| ty == idname))
 }
 
-pub(super) fn stock_node_layout(
+pub(super) fn stock_node_sockets(
     tree: &str,
     idname: &str,
-) -> Option<[Vec<geometry::SocketDecl>; 2]> {
-    Some(stock_node(tree, idname)?.3.clone())
+) -> Option<&'static [Vec<geometry::SocketDecl>; 2]> {
+    let idname = match idname {
+        "ShaderNodeBsdfGlossy" => "ShaderNodeBsdfAnisotropic",
+        _ => idname,
+    };
+    Some(&stock_node(tree, idname)?.3)
 }
 
 pub(super) fn init_node(
@@ -596,12 +600,12 @@ impl NativeEngine {
     pub fn populate_stock_node_sockets(&mut self, tree: Handle, node: Handle) -> Result<()> {
         let tree_type = self.value(tree)?.string("idname");
         let node_type = self.value(node)?.string("idname");
-        let Some(schema) = stock_node(tree_type, node_type) else {
+        let Some(sockets) = stock_node_sockets(tree_type, node_type) else {
             return Ok(());
         };
         self.writable(node)?;
         self.edit(|e| {
-            for (i, sockets) in schema.3.iter().enumerate() {
+            for (i, sockets) in sockets.iter().enumerate() {
                 for socket in sockets {
                     geometry::add_socket(e, node.key, i == 0, socket)?;
                 }
