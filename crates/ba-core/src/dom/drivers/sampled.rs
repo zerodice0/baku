@@ -3,13 +3,14 @@
 use crate::dom::{Handle, NativeEngine, Result};
 use ba_anim::{action::Values, driver::{DriverFaults, DriverSamples, Drivers, driver_signature}};
 use ba_blend::{Blend, Value};
-use std::{collections::HashMap, sync::{Arc, Mutex}};
+use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock}};
 
 /// Per authored snapshot: sharing it is safe because the document and frame
 /// are fixed. A successive snapshot inherits values, but not stale warnings.
 #[derive(Default)]
 pub(in crate::dom) struct DriverState {
     previous: Arc<HashMap<u64, Arc<Values>>>,
+    owners: Arc<OnceLock<Vec<(u64, bool)>>>,
     data: Mutex<FrameSamples>,
 }
 
@@ -27,6 +28,15 @@ struct OwnerSamples {
 
 impl DriverState {
     pub(in crate::dom) fn next(&self, file: &Blend<'_>) -> Self {
+        self.advance(file, false)
+    }
+
+    /// A frame-only edit keeps the driver definitions and their owners unchanged.
+    pub(in crate::dom) fn next_frame(&self, file: &Blend<'_>) -> Self {
+        self.advance(file, true)
+    }
+
+    fn advance(&self, file: &Blend<'_>, same_drivers: bool) -> Self {
         let mut previous = Arc::clone(&self.previous);
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         for (&owner, sample) in &data.owners {
@@ -50,9 +60,13 @@ impl DriverState {
             }
         }
         let faults = data.faults.iter().filter(|&(id, fault)| {
-            file.get(*id).is_some_and(|d| d.ty() == "ChannelDriver" && driver_signature(d) == fault.signature)
+            same_drivers || file.get(*id).is_some_and(|d| d.ty() == "ChannelDriver" && driver_signature(d) == fault.signature)
         }).map(|(&id, fault)| (id, fault.clone())).collect();
         drop(data);
+        let data = Mutex::new(FrameSamples { faults, ..Default::default() });
+        if same_drivers {
+            return Self { previous, owners: Arc::clone(&self.owners), data };
+        }
         let mut changed = Vec::new();
         for (&owner, sampled) in previous.iter() {
             let Some(adt) = file.get(owner).and_then(|owner| owner.follow("adt")) else {
@@ -74,7 +88,7 @@ impl DriverState {
             let previous = Arc::make_mut(&mut previous);
             if let Some(values) = values { previous.insert(owner, values); } else { previous.remove(&owner); }
         }
-        Self { previous, data: Mutex::new(FrameSamples { faults, ..Default::default() }) }
+        Self { previous, owners: Arc::default(), data }
     }
 
     pub(in crate::dom) fn sample(&self, owner: Value<'_>, frame: f32, action: &Values) -> Arc<Values> {
@@ -122,21 +136,33 @@ impl DriverState {
     }
 
     pub(in crate::dom) fn sample_frame(&self, file: &Blend<'_>) {
-        let Some(channel_dna) = file.dna().find("ChannelDriver") else { return; };
-        if !file.blocks().iter().any(|b| b.sdna == channel_dna) { return; }
+        let owners = self.owners.get_or_init(|| {
+            let Some(channel_dna) = file.dna().find("ChannelDriver") else { return Vec::new(); };
+            if !file.blocks().iter().any(|b| b.sdna == channel_dna) { return Vec::new(); }
+            let mut owners = Vec::new();
+            let mut visit = |old, is_tree, id: Value<'_>| {
+                if id.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0) {
+                    owners.push((old, is_tree));
+                }
+            };
+            for block in file.blocks() {
+                if block.code[2] != 0 || block.old == 0 { continue; }
+                let Some(id) = file.get(block.old) else { continue };
+                visit(block.old, false, id);
+                if let Some(tree) = id.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree") {
+                    visit(block.old, true, tree);
+                }
+            }
+            owners
+        });
+        if owners.is_empty() { return; }
         let frame = super::super::scene(file).map_or(1.0, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
         let no_action = Values::new();
-        let visit = |id: Value<'_>| {
-            if id.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0) {
+        for &(old, is_tree) in owners {
+            if let Some(id) = file.get(old)
+                .and_then(|id| if is_tree { id.follow("nodetree") } else { Some(id) })
+            {
                 self.sample(id, frame, &no_action);
-            }
-        };
-        for block in file.blocks() {
-            if block.code[2] != 0 || block.old == 0 { continue; }
-            let Some(id) = file.get(block.old) else { continue };
-            visit(id);
-            if let Some(tree) = id.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree") {
-                visit(tree);
             }
         }
     }

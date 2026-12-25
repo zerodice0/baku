@@ -323,6 +323,39 @@ fn library() -> (tempfile::TempDir, String) {
 }
 
 #[test]
+fn buffered_keyframes_publish_on_read_and_respect_script_rollback() {
+    let program = r#"
+        const o = D.objects['Cube'];
+        for (let f=1; f<=17; f++) {
+            o.location.x = f % 6;
+            o.keyframe_insert('location', {index:0, frame:f});
+            BARRIER
+        }
+        return o.animation_data.action.fcurves[0].keyframe_points.length;
+    "#;
+    let mut eager = Bench::new();
+    let mut buffered = Bench::new();
+    assert_eq!(eager.result(&program.replace("BARRIER", "void o.animation_data;")), 17);
+    assert_eq!(buffered.result(&program.replace("BARRIER", "")), 17);
+    assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
+
+    let extra = r#"
+        const o = D.objects['Cube'];
+        for (let f=18; f<=22; f++) {
+            o.location.x = f;
+            o.keyframe_insert('location', {index:0, frame:f});
+        }
+        throw Error('stop');
+    "#;
+    buffered.fails(extra);
+    assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
+    assert!(buffered.request(json!({"code": extra, "atomic": false})).is_err());
+    assert_eq!(buffered.result(
+        "return D.objects['Cube'].animation_data.action.fcurves[0].keyframe_points.length;"
+    ), 22);
+}
+
+#[test]
 fn data_and_context_read_the_document() {
     let mut bench = Bench::new();
     assert_eq!(

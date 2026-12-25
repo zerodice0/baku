@@ -14,6 +14,8 @@ mod legacy_curves;
 pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry, fit_draw_stroke};
 pub use custom::{RegisteredFields, RegisteredProperty};
 mod rays;
+mod undo;
+pub use undo::SavedScene;
 mod animation;
 pub use animation::author::{KeyFilter, KeySegmentEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset};
 mod bulk;
@@ -176,6 +178,8 @@ pub(super) struct DomCache {
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
     default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
     action_reads: animation::ActionReads,
+    ray_scene: Mutex<rays::SceneCache>,
+    ray_meshes: Mutex<rays::MeshCache>,
 }
 
 #[derive(Default)]
@@ -257,6 +261,8 @@ impl DomCache {
         inner.collections.clear();
         inner.views.clear();
         inner.object_collections.clear();
+        drop(inner);
+        *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 
     fn object_collections(&self, old: u64) -> Option<Arc<Vec<u64>>> {
@@ -591,6 +597,8 @@ struct Document {
     mesh_rows: Option<MeshRowEdits>,
     denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
+    editor_undo: Option<Arc<undo::History>>,
+    undo_bytes: usize,
     next_addr: u64,
     dirty: bool,
     lazy: Arc<LazyDoc>,
@@ -856,6 +864,8 @@ impl Document {
             denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
+            editor_undo: previous.and_then(|d| d.editor_undo.clone()),
+            undo_bytes: previous.map_or(0, |d| d.undo_bytes),
             dirty: mesh_columns_validated,
             lazy: Arc::new(LazyDoc::default()),
         };
@@ -967,6 +977,18 @@ impl Document {
             None
         };
 
+        if self.editor_undo.is_some() {
+            let delta = &finished.delta;
+            let added = delta.added.iter().map(|b| b.payload.len());
+            let ids = delta.changed_ids.iter().map(|(_, bytes)| bytes.len());
+            let data = delta.changed_data.iter().map(|(_, _, bytes)| bytes.len());
+            let deleted = delta.deleted_data.iter().filter_map(|&(owner, old)| {
+                self.file.blend().local_block_meta(owner, old).map(|b| b.len)
+            });
+            self.undo_bytes = added.chain(ids).chain(data).chain(deleted)
+                .fold(self.undo_bytes, |total, len| total.saturating_add(len));
+        }
+
         // Release any lazily cached flushed copy so `Arc::get_mut` / `Arc::make_mut`
         // can mutate `self.file` and `self.lifetimes` in place when no checkpoint
         // holds a reference.
@@ -1032,13 +1054,22 @@ impl Document {
             }
         }
 
-        self.driver_state = Arc::new(self.driver_state.next(self.file.blend()));
-        // An edit preserving both revisions only samples the current scene
-        // frame; an authored edit can change an object's extension binding.
-        if !(preserve_authored_rev && preserve_plan_rev) {
+        let frame_only = preserve_authored_rev && preserve_plan_rev;
+        self.driver_state = Arc::new(if frame_only {
+            self.driver_state.next_frame(self.file.blend())
+        } else {
+            self.driver_state.next(self.file.blend())
+        });
+        // An authored edit can change an object's extension binding.
+        if !frame_only {
             self.frame_bindings.take();
         }
+        let old_generation = self.doc_generation;
         self.doc_generation = generation();
+        self.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()).record_edit(
+            old_generation, self.doc_generation, finished.object_transforms_only,
+            finished.changed_keys.iter().map(|key| key.owner),
+        );
         self.graph = empty_graph;
         self.original = None;
         if self.object_ids.get().is_some() || Arc::strong_count(&self.object_ids) > 1 {
@@ -1104,6 +1135,8 @@ impl Document {
             mesh_rows: None,
             denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
+            editor_undo: previous.editor_undo.clone(),
+            undo_bytes: if previous.editor_undo.is_some() { usize::MAX } else { 0 },
             next_addr,
             dirty: true,
             lazy: Arc::new(LazyDoc::default()),
@@ -1325,6 +1358,7 @@ pub struct NativeEngine {
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
+    pending_keyframes: Option<Box<animation::PendingKeyframes>>,
 }
 
 struct CacheGuard {
@@ -1548,6 +1582,7 @@ impl NativeEngine {
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
+            pending_keyframes: None,
         }
     }
 
@@ -2006,6 +2041,7 @@ impl NativeEngine {
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
+            pending_keyframes: None,
         };
         let result = run(&mut staged)?;
         staged.materialize_pending_link().map_err(&map_error)?;
@@ -2289,6 +2325,7 @@ impl NativeEngine {
     }
     pub fn depsgraph_update(&mut self) -> Result<()> {
         self.materialize_pending_link()?;
+        *self.doc.cache.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
         // A cached lazy evaluation can predate a change to files on disk even
         // if the authored document has not changed since that evaluation.
         self.finish_evaluation(true)

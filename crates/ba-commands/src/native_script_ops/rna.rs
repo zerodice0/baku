@@ -2698,6 +2698,27 @@ fn repair_utf8(_args: Vec<HostValue>) -> Host {
     }).unwrap_or_else(|| Err(not_serving("text repair")))
 }
 
+/// Keep ascending keys buffered across plain reads and writes of the same
+/// authored channel. Other host calls can observe the Action or change its
+/// binding, so they see a published document.
+fn flush_keyframes_before(name: &str, args: &[HostValue]) -> Result<(), HostValue> {
+    if matches!(name, "kf" | "root" | "info" | "opcheck" | "fnrefuse" | "cwd" | "warn" | "utf8val") {
+        return Ok(());
+    }
+    with_run(|run| {
+        let Some((handle, path, index)) = run.engine.pending_keyframe_target() else {
+            return Ok(());
+        };
+        let same_channel = matches!(name, "get" | "set" | "seti")
+            && number(args, 0).is_ok_and(|id| run.refs.record(id).ok() == Some(handle))
+            && matches!(args.get(1), Some(HostValue::String(key)) if key.to_string_lossy() == path);
+        if same_channel && (name != "get" || run.keyframe_value_is_held(handle, path, index)) {
+            return Ok(());
+        }
+        run.flush_keyframes().map_err(|error| thrown(&error))
+    }).unwrap_or(Ok(()))
+}
+
 pub(super) fn functions() -> HostValue {
     let direct: &[(&str, Direct)] = &[
         ("cvforeach", curves_foreach),
@@ -2772,7 +2793,10 @@ pub(super) fn functions() -> HostValue {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let pure = matches!(name, "hi" | "Vector" | "global" | "gget" | "gset");
             let function = HostFunction::direct(move |cx, args| {
-                if !pure && let Some(Err(error)) = with_run(|run| run.flush_edit_cage()) {
+                if !pure
+                    && let Some(Err(error)) =
+                        with_run(|run| run.flush_edit_cage().and_then(|()| run.flush_keyframes()))
+                {
                     return Err(cx.error(&error.message));
                 }
                 f(cx, args)
@@ -2807,6 +2831,7 @@ pub(super) fn functions() -> HostValue {
                 {
                     return Err(thrown(&error));
                 }
+                flush_keyframes_before(name, &args)?;
                 f(args)
             })),
         )
