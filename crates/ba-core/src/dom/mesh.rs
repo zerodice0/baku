@@ -810,6 +810,30 @@ impl NativeEngine {
         Ok(self.document().mesh(mesh.old())?)
     }
 
+    /// The length of an RNA mesh collection, without decoding its geometry.
+    pub fn mesh_collection_len(&self, h: Handle, collection: &str) -> Result<usize> {
+        let handle = self.mesh_target_read(h)?;
+        let mesh = self.value(handle)?;
+        let (name, legacy) = match collection {
+            "vertices" => ("verts_num", "totvert"),
+            "edges" => ("edges_num", "totedge"),
+            "polygons" => ("faces_num", "totpoly"),
+            "loops" => ("corners_num", "totloop"),
+            other => return Err(ShimError::unsupported(format!("unsupported mesh collection '{other}'"))),
+        };
+        if let Some(count) = mesh.field(name).or_else(|| mesh.field(legacy)) {
+            return usize::try_from(count.int(""))
+                .map_err(|_| ShimError::invalid("negative mesh count"));
+        }
+        let mesh = self.document().mesh(handle.old())?;
+        Ok(match collection {
+            "vertices" => mesh.positions.len(),
+            "edges" => mesh.edges.len(),
+            "polygons" => mesh.face_count(),
+            _ => mesh.corner_verts.len(),
+        })
+    }
+
     /// Write a polygon extraction to a newly allocated editable Mesh ID.
     pub fn mesh_from_polygon_result(
         &mut self, name: &str, mesh: &ba_blend::mesh::Mesh, source_old: u64, materials: &[Option<Handle>],

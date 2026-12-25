@@ -822,6 +822,10 @@ fn mesh_columns_read_and_write_in_place() {
         bench.result("const me = D.objects.get('Cube').data; const co = new Float32Array(me.vertices.length * 3); me.vertices.foreach_get('co', co); co[0] = 5; me.vertices.foreach_set('co', co); const back = new Float32Array(co.length); me.vertices.foreach_get('co', back); const corners = new Int32Array(me.loops.length); me.loops.foreach_get('vertex_index', corners); const sizes = new Int32Array(me.polygons.length); me.polygons.foreach_get('loop_total', sizes); me.shade_smooth(); const smooth = new Uint8Array(me.polygons.length); me.polygons.foreach_get('use_smooth', smooth); return [back[0], me.vertices.length, me.edges.length, me.polygons.length, me.loops.length, Math.max(...corners), Array.from(sizes), Array.from(smooth)];"),
         json!([5, 8, 12, 6, 24, 7, [4, 4, 4, 4, 4, 4], [1, 1, 1, 1, 1, 1]])
     );
+    assert_eq!(
+        bench.result("const me = D.objects.get('Cube').data; const co = Array(me.vertices.length * 3).fill(0); me.vertices.foreach_get('co', co); co[1] = 7.25; me.vertices.foreach_set('co', co); const smooth = Array(me.polygons.length).fill(false); smooth[0] = true; me.polygons.foreach_set('use_smooth', smooth); me.polygons.foreach_get('use_smooth', smooth); return [me.vertices[0].co.y, smooth];"),
+        json!([7.25, [true, false, false, false, false, false]])
+    );
     for (code, needle) in [
         (
             "const me = D.objects.get('Cube').data; me.vertices.foreach_get('co', new Float32Array(5));",

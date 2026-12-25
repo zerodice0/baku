@@ -122,7 +122,7 @@ fn mesh_len(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
         Ok(HostValue::Number(
-            mesh_count(run, handle, &text(&args, 1)?)? as f64,
+            run.engine.mesh_collection_len(handle, &text(&args, 1)?)? as f64,
         ))
     })
 }
@@ -611,7 +611,7 @@ fn uv_flag(args: Vec<HostValue>) -> Host {
             return Err(ShimError::value("invalid UV loop flag"));
         }
         let index = number(&args, 2)?;
-        let count = mesh_count(run, mesh, "loops")?;
+        let count = run.engine.mesh_collection_len(mesh, "loops")?;
         if index < 0. || index.fract() != 0. || index >= count as f64 {
             return Err(ShimError::range("UV loop index out of range"));
         }
@@ -1310,7 +1310,19 @@ fn mesh_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val
         }
     };
     let write = args.get(4).as_bool() == Some(true);
-    let Some(bytes) = cx.bytes_mut(args.get(3)) else {
+    let (typed, plain) = (args.get(3), args.get(6));
+    let plain_len = if args.len() > 6 {
+        // The JS path retains ordinary property access for sparse arrays and
+        // array proxies. Dense buffers can be copied with the VM's index API.
+        let Some(len) = cx.array_len(plain) else { return Ok(Val::bool(false)) };
+        if write {
+            copy_mesh_array_in(cx, plain, typed, layout, args.get(8))?;
+        }
+        Some(len)
+    } else {
+        None
+    };
+    let Some(bytes) = cx.bytes_mut(typed) else {
         return Err(fail(
             cx,
             &ShimError::value("foreach: expected a typed array"),
@@ -1324,13 +1336,71 @@ fn mesh_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val
         column(run, handle, &collection, &attribute, layout, write, bytes)
     });
     match outcome {
-        Some(Ok(())) => Ok(Val::undefined()),
+        Some(Ok(())) => {
+            if let Some(len) = plain_len {
+                if !write {
+                    let boolean = args.get(7).as_bool() == Some(true);
+                    for i in 0..len as u32 {
+                        let value = cx.get_index(typed, i)?;
+                        let value = if boolean {
+                            Val::bool(value.as_f64().is_some_and(|v| v != 0.0))
+                        } else {
+                            value
+                        };
+                        cx.set_index(plain, i, value)?;
+                    }
+                }
+                return Ok(Val::bool(true));
+            }
+            Ok(Val::undefined())
+        }
         Some(Err(mut error)) => {
             let function = if write { "foreach_set" } else { "foreach_get" };
             error.message = format!("{function}('{attribute}'): {}", error.message);
             Err(fail(cx, &error))
         }
         None => Err(cx.error("foreach: the session is no longer serving this script")),
+    }
+}
+
+fn copy_mesh_array_in<'a>(
+    cx: &mut HostCtx<'a>,
+    plain: Val<'a>,
+    typed: Val<'a>,
+    layout: Column,
+    coerce: Val<'a>,
+) -> Result<(), Val<'a>> {
+    let mut i = 0u32;
+    loop {
+        let len = match cx.array_len(plain) {
+            Some(len) => len,
+            None => cx.get(plain, "length")?.as_f64().unwrap_or(0.0) as usize,
+        };
+        if i as usize >= len {
+            return Ok(());
+        }
+        // Like the JS array path, test the type before fetching the value.
+        // An inherited getter on an array hole can see both accesses.
+        let boolean = cx.get_index(plain, i)?.as_bool().is_some();
+        let value = cx.get_index(plain, i)?;
+        let number = if boolean {
+            match (value.as_bool(), value.as_f64()) {
+                (Some(b), _) => Some(f64::from(u8::from(b))),
+                (_, Some(n)) => Some(n),
+                _ => cx.call(coerce, Val::undefined(), &[value])?.as_f64(),
+            }
+        } else {
+            value.as_f64()
+        };
+        let Some(number) = number.filter(|v| v.is_finite()
+            && (layout != Column::Int || *v == f64::from(*v as i32))) else {
+            let error = cx.type_error("foreach_set expects finite values of the column's type");
+            let code = cx.string("RNA_VALUE");
+            cx.set(error, "code", code)?;
+            return Err(error);
+        };
+        cx.set_index(typed, i, Val::num(number))?;
+        i += 1;
     }
 }
 
@@ -1355,22 +1425,6 @@ fn unique_attribute_name(taken: &[String], name: &str) -> String {
             return candidate;
         }
     }
-}
-
-/// The elements of a mesh collection: vertices, edges, polygons or loops.
-fn mesh_count(run: &Run<'_>, handle: Handle, collection: &str) -> Rna<usize> {
-    let mesh = run.engine.mesh_read(handle)?;
-    Ok(match collection {
-        "vertices" => mesh.positions.len(),
-        "edges" => mesh.edges.len(),
-        "polygons" => mesh.face_count(),
-        "loops" => mesh.corner_verts.len(),
-        other => {
-            return Err(ShimError::unsupported(format!(
-                "unsupported mesh collection '{other}'"
-            )));
-        }
-    })
 }
 
 fn typed(value: Option<&HostValue>) -> Rna<&TypedArray> {
@@ -1480,8 +1534,8 @@ fn column(
     }
     let base = collection.split(['.', '[', ':']).next().unwrap_or("");
     let count = match base {
-        "uv_layers" | "uv_layer" => mesh_count(run, handle, "loops")?,
-        "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
+        "uv_layers" | "uv_layer" => run.engine.mesh_collection_len(handle, "loops")?,
+        "vertices" | "edges" | "polygons" | "loops" => run.engine.mesh_collection_len(handle, base)?,
         // An attribute holds one value for each element of its own domain.
         "attributes" | "color_attributes" => {
             let name = collection.split_once('.').map_or("", |(_, name)| name);

@@ -431,6 +431,9 @@ function __mesh_foreach(mesh, collection, attr, arr, write) {
   }
   const integral = __host.meshcolint(mesh.__h, collection, attr, write);
   const data = integral ? new Int32Array(arr.length) : new Float32Array(arr.length);
+  const kind = data.constructor.name;
+  const boolean = !write && __bool_column.has(attr);
+  if (__host.foreach(mesh.__h, collection, attr, data, write, kind, arr, boolean, __mesh_column_number)) return;
   if (write) for (let i = 0; i < arr.length; ++i) {
     const v = typeof arr[i] === "boolean" ? +arr[i] : arr[i];
     if (!Number.isFinite(v) || (integral && (v < -2147483648 || v > 2147483647 || !Number.isInteger(v)))) {
@@ -438,11 +441,11 @@ function __mesh_foreach(mesh, collection, attr, arr, write) {
     }
     data[i] = v;
   }
-  __host.foreach(mesh.__h, collection, attr, data, write, data.constructor.name);
-  const boolean = __bool_column.has(attr);
+  __host.foreach(mesh.__h, collection, attr, data, write, kind);
   if (!write) for (let i = 0; i < data.length; ++i) arr[i] = boolean ? data[i] !== 0 : data[i];
 }
 const __bool_column = new Set(["use_smooth","select","hide","use_seam","use_edge_sharp"]);
+function __mesh_column_number(value) { return +value; }
 function __elements(mesh, name) {
   const p = {};
   __member(p, "length", function () { return __host.mlen(mesh.__h, name); });
