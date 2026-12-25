@@ -2860,7 +2860,7 @@ impl NativeEngine {
     pub fn bmesh_read(&self, h: Handle) -> Result<crate::bmesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
         let doc = self.document();
-        let mut authored = doc.mesh(mesh.old())?;
+        let mut authored = doc.mesh_for_edit(mesh.old())?;
         let value = self.value(mesh)?;
         let active = value.string("active_uv_map_attribute");
         if let Some(uv) = authored.uv_map(active) {

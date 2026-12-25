@@ -225,16 +225,26 @@ impl Blend<'_> {
     /// Extract every mesh ID in file order. A malformed mesh yields one
     /// `Err` item and iteration continues with the next ID.
     pub fn meshes(&self) -> impl Iterator<Item = Result<Mesh>> + '_ {
-        self.ids("ME").map(|id| extract_mesh(self, id))
+        self.ids("ME").map(|id| extract_mesh(self, id, true))
     }
 
     /// Read one mesh without materializing unrelated meshes in the same file.
     pub fn mesh(&self, old: u64) -> Result<Mesh> {
+        self.read_mesh(old, true)
+    }
+
+    /// Read editable geometry and explicit normal attributes, omitting
+    /// derived vertex normals when no custom normal layer is present.
+    pub fn mesh_for_edit(&self, old: u64) -> Result<Mesh> {
+        self.read_mesh(old, false)
+    }
+
+    fn read_mesh(&self, old: u64, compute_normals: bool) -> Result<Mesh> {
         let id = self
             .get(old)
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
-        extract_mesh(self, id)
+        extract_mesh(self, id, compute_normals)
     }
 
     /// Bounds of authored mesh positions, without decoding faces, normals or UVs.
@@ -532,7 +542,7 @@ impl RawAttr<'_> {
     }
 }
 
-fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
+fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, compute_normals: bool) -> Result<Mesh> {
     let old = id.old();
     let name = id.id_name().to_string();
     let verts_n = optional_count(id, "verts_num", "totvert")?;
@@ -631,12 +641,18 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         .map(|group| group.string("name").to_string())
         .collect();
     let weights = extract_weights(blend, id, positions.len(), &vertex_groups)?;
-    let normals = vertex_normals(
-        &positions,
-        &corner_verts,
-        &face_offsets,
-        custom_normals.as_ref(),
-    )?;
+    let normals = if compute_normals || custom_normals.is_some() {
+        vertex_normals(&positions, &corner_verts, &face_offsets, custom_normals.as_ref())?
+    } else {
+        // Preserve the range and face-size checks the normal pass would make.
+        if face_offsets.windows(2).any(|w| w[1] - w[0] < 3) {
+            return Err(Error::Invalid("invalid polygon"));
+        }
+        if corner_verts.iter().any(|&v| v as usize >= positions.len()) {
+            return Err(Error::Invalid("invalid corner vertex"));
+        }
+        Vec::new()
+    };
 
     let mut mesh = Mesh {
         old,

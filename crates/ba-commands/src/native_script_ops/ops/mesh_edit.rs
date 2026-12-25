@@ -633,7 +633,7 @@ pub(super) fn run_edit(
                     }
                     after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "bevel" {
-                    after.reconcile(&output, 1);
+                    after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "spin" {
                     let count = state.domain_ids(0).count();
                     let steps = op["steps"].as_f64().unwrap_or(12.) as usize;
@@ -676,6 +676,8 @@ pub(super) fn run_edit(
                         *v = 1;
                     }
                     after.reconcile(&output, mode | 4);
+                } else if mode == 1 && (winding_only || op["op"] == "merge_by_distance" || op["op"] == "triangulate") {
+                    after.reconcile_rebuilt_vertices(&output);
                 } else {
                     after.reconcile(&output, mode);
                 }
