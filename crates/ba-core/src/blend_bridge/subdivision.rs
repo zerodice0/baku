@@ -1084,6 +1084,14 @@ fn loop_order(
     if loops.len() != quads.len() {
         return None;
     }
+    // Level one produces one child per coarse corner, grouped by coarse
+    // face in both layouts. All children of a face include its unique
+    // center; matching within each short group proves the full permutation.
+    if levels == 1
+        && let Some(order) = first_level_loop_order(base, &starts, quads, &loops)
+    {
+        return Some(order);
+    }
     let mut lookup = HashMap::with_capacity(quads.len());
     for (face, &quad) in quads.iter().enumerate() {
         let (key, shift) = canonical(quad);
@@ -1100,6 +1108,41 @@ fn loop_order(
         corners.extend((0..4).map(|k| 4 * face + (source_shift + 4 - shift + k) % 4));
     }
     Some((corners, faces))
+}
+
+fn first_level_loop_order(
+    base: &BaseCage, centers: &[usize], quads: &[[i32; 4]], expected: &[[usize; 4]],
+) -> Option<LoopOrder> {
+    let mut corners = Vec::with_capacity(quads.len() * 4);
+    let mut faces = Vec::with_capacity(quads.len());
+    let mut start = 0;
+    for (face, &center) in base.faces.iter().zip(centers) {
+        let n = face.len();
+        if !(3..=4).contains(&n) || face.iter().enumerate().any(|(i, v)| face[..i].contains(v)) {
+            return None;
+        }
+        let source = quads.get(start..start + n)?;
+        let target = expected.get(start..start + n)?;
+        let mut used = 0u8;
+        for wanted in target {
+            debug_assert!(wanted.contains(&center));
+            let first = wanted[0] as i32;
+            let (child, rotation) = source.iter().enumerate().find_map(|(i, quad)| {
+                if used & (1 << i) != 0 {
+                    return None;
+                }
+                let shift = quad.iter().position(|&v| v == first)?;
+                (1..4).all(|k| quad[(shift + k) & 3] == wanted[k] as i32).then_some((i, shift))
+            })?;
+            used |= 1 << child;
+            let face = start + child;
+            faces.push(face);
+            corners.extend((0..4).map(|k| 4 * face + ((rotation + k) & 3)));
+        }
+        debug_assert_eq!(used.count_ones() as usize, n);
+        start += n;
+    }
+    (start == quads.len()).then_some((corners, faces))
 }
 
 // Vertices already follow Blender's layout. Reorder the quads, and rotate

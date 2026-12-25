@@ -16,6 +16,16 @@ pub use eval::data_transfer::MeshDataTransfer;
 pub(crate) use eval::bevel_edit_mesh;
 pub(crate) use eval::particles;
 use eval::{cache_geometry::{CacheInputCapture, ExternalCacheInputs}, evaluated_geometry_cache::GeometryCache};
+pub use eval::stack_geometry::CageEdgeColumns;
+
+/// Derive the edge domain of a cage with corners but no corner-edge column.
+pub fn cage_edge_columns(mesh: &ba_blend::mesh::Mesh) -> Arc<CageEdgeColumns> {
+    eval::stack_geometry::cage_edge_columns(mesh)
+}
+
+pub(crate) fn complete_polygon_edges(mesh: &mut Arc<ba_blend::mesh::Mesh>) {
+    eval::complete_cage(mesh);
+}
 pub(crate) use eval::cache_geometry::with_fresh_cache_archives;
 pub(crate) use eval::lattice_geometry::grease_pencil_lattice;
 pub(crate) use eval::lattice_geometry::hook_falloff;
@@ -54,7 +64,7 @@ pub(crate) use surface::light_settings::check_links as check_light_links;
 pub(crate) use surface::stage_vector_motion;
 pub(crate) use surface::spectral::blackbody_rgb as light_temperature_rgb;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
-mod modifiers;
+pub(crate) mod modifiers;
 mod operations;
 pub mod osl;
 pub(crate) mod ramp;
@@ -804,6 +814,11 @@ fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
 #[derive(Default)]
 pub struct EvalCache(std::sync::Mutex<EvalCacheInner>, GeometryCache, AuthoredCages, rigs::SkinPrograms);
 
+/// An immutable seed for an in-memory document cache hit. Keep the render
+/// snapshot and its dependency proof together.
+#[derive(Clone)]
+pub(crate) struct InitialEvaluation(Arc<CachedLower>);
+
 /// Document-local decoded cage cache. A frame seek or modifier edit does not
 /// change the mesh ID's revision; undo can also reuse a still-resident cage.
 #[derive(Default)]
@@ -910,6 +925,29 @@ impl AuthoredCages {
 }
 
 impl EvalCache {
+    pub(crate) fn initial_evaluation(&self) -> Option<InitialEvaluation> {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let last = guard.last.as_ref()?;
+        if last.plan.as_ref().is_none_or(|plan| plan.path_dependent)
+            || !last.external_cache_inputs.is_empty()
+        {
+            return None;
+        }
+        let mut remaining: usize = 8 << 20;
+        for bytes in last.base_scene.assets.0.values().map(Vec::len).chain(
+            last.meshes.values().map(|mesh| eval::evaluated_geometry_cache::render_bytes(&mesh.mesh)),
+        ) {
+            remaining = remaining.checked_sub(bytes)?;
+        }
+        Some(InitialEvaluation(Arc::new((**last).clone())))
+    }
+
+    pub(crate) fn seed_initial_evaluation(&self, seed: &InitialEvaluation, plan_rev: u64) {
+        let mut last = (*seed.0).clone();
+        last.authored_rev = Some(plan_rev);
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).last = Some(Arc::new(last));
+    }
+
     pub(crate) fn authored_cage(&self, blend: &Blend<'_>, old: u64) -> Result<Arc<ba_blend::mesh::Mesh>> {
         self.2.get(blend, old)
     }
@@ -964,7 +1002,8 @@ impl EvalCache {
                 && last.evaluation == sidecar.blend().evaluation()
                 && last.warnings.is_empty() && last.external_cache_inputs.is_empty()
                 && last.plan.as_ref().is_some_and(|plan| {
-                    plan.isolated_materials && plan.isolated_transforms.contains(&object)
+                    plan.isolated_materials && (plan.isolated_transforms.contains(&object)
+                        || last.row_geometry(sidecar.blend()).is_some_and(|geometry| geometry.objects.contains(&object)))
                 })
                 && !last.base_scene.materials.values().any(|material| material.nodes.values().any(|node| {
                     node.ty == "attribute"
@@ -987,31 +1026,97 @@ impl EvalCache {
             .is_some_and(|mesh| mesh.safe_local_positions)).map(Arc::clone)
     }
 
-    /// Call `validate` with the revision that established a complete, valid
-    /// scene. The caller must prove all edits since it are in-place mesh rows
-    /// whose layout and unaffected dependencies are unchanged.
-    pub(crate) fn can_defer_mesh_rows(
-        &self, sidecar: &BlendSidecar, path: &Path, validate: impl FnOnce(u64, &dyn Fn(u64) -> bool) -> bool,
-    ) -> bool {
+    /// Return the objects whose changed cage must be validated before commit.
+    /// Unaffected outputs are already covered by the matching render revision.
+    pub(crate) fn mesh_row_dependencies(
+        &self, sidecar: &BlendSidecar, path: &Path, edits: &crate::dom::MeshRowEdits,
+    ) -> Option<Vec<u64>> {
         let cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(last) = cache.last.as_ref() else { return false };
+        let last = cache.last.as_ref()?;
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let blend = sidecar.blend();
-        last.namespace == sidecar.namespace()
-            && last.document_id == sidecar.document_id()
-            && last.dir == dir
-            && last.source_stem.as_deref() == path.file_stem()
-            && last.evaluation == blend.evaluation()
-            && last.warnings.is_empty()
-            && last.external_cache_inputs.is_empty()
-            && last.axes.is_empty()
-            && last.plan.as_ref().is_some_and(|plan| {
-                plan.isolated_materials && !plan.isolated_transforms.is_empty()
-            })
-            && last.authored_rev.is_some_and(|rev| validate(rev, &|mesh| {
-                last.meshes.get(&key(last.namespace, b"ME", mesh))
-                    .is_some_and(|cached| cached.safe_local_positions)
-            }))
+        if last.authored_rev != Some(edits.base_plan_rev())
+            || last.namespace != sidecar.namespace()
+            || last.document_id != sidecar.document_id()
+            || last.dir != dir
+            || last.source_stem.as_deref() != path.file_stem()
+            || last.evaluation != blend.evaluation()
+            || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
+            || !last.axes.is_empty()
+        {
+            return None;
+        }
+        let geometry = last.row_geometry(blend)?;
+        let mut owners = Vec::new();
+        for (old, kind, _) in edits.iter() {
+            // The command validator checked the copied mesh has no object users.
+            if kind == crate::dom::MeshEditKind::UnlinkedCopy {
+                continue;
+            }
+            if let Some(derived) = geometry.derived.get(&old) {
+                owners.extend_from_slice(derived);
+            } else if !last.meshes.get(&key(last.namespace, b"ME", old))
+                .is_some_and(|cached| cached.safe_local_positions)
+            {
+                return None;
+            }
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        Some(owners)
+    }
+
+    pub(crate) fn topology_basis(
+        &self, sidecar: &BlendSidecar, path: &Path, revision: u64,
+    ) -> Option<TopologyBasis> {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let last = guard.last.as_ref()?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        (last.authored_rev == Some(revision)
+            && last.namespace == sidecar.namespace() && last.document_id == sidecar.document_id()
+            && last.dir == dir && last.source_stem.as_deref() == path.file_stem()
+            && last.evaluation == sidecar.blend().evaluation()
+            && last.external_cache_inputs.is_empty())
+            .then(|| TopologyBasis(Arc::clone(last)))
+    }
+
+    pub(crate) fn prepared_apply_cage(
+        &self, blend: &Blend<'_>, namespace: Id, object: u64, modifier: u64,
+    ) -> Option<Arc<ba_blend::mesh::Mesh>> {
+        use ba_blend::scene::InstanceMode;
+        let viewport;
+        let file = if blend.evaluation() == InstanceMode::Viewport {
+            blend
+        } else {
+            viewport = blend.clone_shared().with_evaluation(InstanceMode::Viewport);
+            &viewport
+        };
+        let mut owner = file.object(object).filter(|owner| owner.ty == ObjectType::Mesh)?;
+        let [active] = owner.modifiers.as_slice() else { return None };
+        if active.old != modifier || !active.show_viewport
+            || file.get(owner.data)?.ptr("key") != 0
+            || file.get(owner.old)?.ptr("adt") != 0
+        {
+            return None;
+        }
+        if !matches!(active.kind.as_str(), "SOLIDIFY" | "SUBSURF" | "WELD")
+            && modifiers::direct_modifier(file.get(modifier)?).is_none()
+        {
+            return None;
+        }
+        animation::viewport_stack(&mut owner);
+        let slots: Vec<_> = if owner.material_slots.is_empty() {
+            vec![key(namespace, b"MA", 0)]
+        } else {
+            owner.material_slots.iter().map(|slot| key(namespace, b"MA", slot.material)).collect()
+        };
+        let revision = eval::evaluated_geometry_cache::key(file, None, &owner, &slots)?;
+        self.1.polygon(revision, Some(&mut 64_000_000))
+    }
+
+    pub(crate) fn cage_valid_without_lowering(mesh: &ba_blend::mesh::Mesh) -> bool {
+        geometry::cage_valid_without_lowering(mesh)
     }
 
     /// Replace only position and normal slabs for a strictly local edit.
@@ -1265,7 +1370,7 @@ impl EvalCache {
         Ok(Some((snapshot, Vec::new(), polygons)))
     }
 
-    pub(crate) fn lower_first_modifiers(
+    pub(crate) fn lower_modifier_edits(
         &self,
         sidecar: &BlendSidecar,
         dir: &Path,
@@ -1273,6 +1378,7 @@ impl EvalCache {
         base: u64,
         plan_rev: u64,
         owners: &im::HashSet<u64>,
+        applied: bool,
     ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None); };
@@ -1291,58 +1397,83 @@ impl EvalCache {
         {
             return Ok(None);
         }
-        let (Some(plan), Some(previous)) = (&last.plan, &last.snapshot) else {
+        let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else {
             return Ok(None);
         };
+        if applied && (!plan.can_incremental || polygon_path_dependent(blend)) {
+            return Ok(None);
+        }
         let mut patch = graph::SnapshotPatch::default();
         let mut polygons = Vec::new();
         let mut switched = HashSet::new();
+        let mut cache_updates = Vec::new();
         for &old in owners {
-            if !plan.isolated_transforms.contains(&old) {
-                return Ok(None);
-            }
-            let Some(object) = blend.object(old).filter(|object| object.ty == ObjectType::Mesh
-                && object.modifiers.len() == 1 && is_local_subdivision(object))
-            else {
+            let Some(object) = blend.object(old).filter(|o| o.ty == ObjectType::Mesh) else {
                 return Ok(None);
             };
-            if !eval::object_geometry_binding(blend, &object)
-                || !blend.get(object.data).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
+            let evaluated = eval::object_geometry_binding(blend, &object);
+            if !blend.get(object.data).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0) {
+                return Ok(None);
+            }
+            if applied {
+                if plan.geometry_targets.contains(&old) || !isolated_modifier_apply(blend, &object) {
+                    return Ok(None);
+                }
+            } else if !plan.isolated_transforms.contains(&old)
+                || object.modifiers.len() != 1 || !is_local_subdivision(&object) || !evaluated
             {
                 return Ok(None);
             }
             let Some(mut entity) = previous.entity(sidecar.object_key(old)) else { continue; };
             let Some(cached) = last.meshes.get(&entity.geometry) else { return Ok(None); };
-            let mut mesh = blend.mesh(object.data)?;
+            let Ok(mut mesh) = blend.mesh(object.data) else { return Ok(None); };
             if !mesh.colors.is_empty() {
                 return Ok(None);
             }
-            let worlds = HashMap::new();
-            let skins = HashMap::new();
-            let poses = HashMap::new();
-            let nodes = eval::NodesContext::new(std::slice::from_ref(&object), &skins, &worlds, &poses)
-                .with_geometry_cache(Some(&self.1));
-            let mut warnings = Vec::new();
-            let mut cage = None;
-            let mut remaining = usize::MAX;
-            let Ok(mesh) = eval::lower_in_with_cage_warnings(
-                blend, &mut mesh, &object, &cached.mesh.slots, None, &mut remaining,
-                &nodes, Some(&mut cage), &mut warnings,
-            ) else {
-                return Ok(None);
+            let (id, mut mesh, polygon, input) = if evaluated {
+                let worlds = HashMap::new();
+                let skins = HashMap::new();
+                let poses = HashMap::new();
+                let nodes = eval::NodesContext::new(std::slice::from_ref(&object), &skins, &worlds, &poses)
+                    .with_geometry_cache(Some(&self.1));
+                let mut warnings = Vec::new();
+                let mut cage = None;
+                let mut remaining = usize::MAX;
+                let Ok(result) = eval::lower_in_with_cage_warnings(
+                    blend, &mut mesh, &object, &cached.mesh.slots, None, &mut remaining,
+                    &nodes, Some(&mut cage), &mut warnings,
+                ) else {
+                    return Ok(None);
+                };
+                if !warnings.is_empty() || !result.attrs.is_empty() || (result.indices.is_empty()
+                    && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
+                {
+                    return Ok(None);
+                }
+                let polygon = cage.as_deref().and_then(|cage| preview_polygons(cage, &result));
+                let id = key(last.namespace, b"evaluated", old);
+                // A first local subdivision can reuse this binding on a later pose-only edit.
+                let input = (!applied).then(|| mesh_input_hash(
+                    blend, object.data, id, &result.slots, Some(&object),
+                    &HashMap::new(), &worlds, &skins, &poses, &last.material_fingerprints,
+                ));
+                (id, Arc::unwrap_or_clone(result), polygon, input)
+            } else {
+                let id = if object.material_slots.iter().any(|s| s.linked_to_object) {
+                    key(last.namespace, b"override", old)
+                } else {
+                    key(last.namespace, b"ME", object.data)
+                };
+                let Ok(result) = geometry::lower(&mesh, cached.mesh.slots.clone()) else { return Ok(None); };
+                let polygon = preview_polygons(&mesh, &result);
+                (id, result, polygon, None)
             };
-            if !warnings.is_empty() || !mesh.attrs.is_empty() || (mesh.indices.is_empty()
-                && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
-            {
-                return Ok(None);
-            }
-            let mut mesh = Arc::unwrap_or_clone(mesh);
             ensure_material_uv(&mut mesh, &last.base_scene);
-            let id = key(last.namespace, b"evaluated", old);
-            if let Some(cage) = cage.filter(|cage| {
-                cage.positions.len() == mesh.positions.len() && cage.face_offsets.len() >= 2
-            }) {
-                polygons.push((id, Arc::new(PreviewPolygons::copy_from(&cage))));
+            if let Some(input) = input {
+                cache_updates.push((id, input, mesh.clone()));
+            }
+            if let Some(polygon) = polygon {
+                polygons.push((id, polygon));
             }
             switched.insert(entity.id);
             patch.meshes_remove.push(entity.geometry);
@@ -1358,7 +1489,6 @@ impl EvalCache {
         patch.meshes_remove.retain(|id| !remaining.contains(id));
         let removed = patch.meshes_remove.clone();
         let changed = patch.entities_put.clone();
-        let meshes = patch.meshes_put.iter().map(|(id, mesh)| (*id, mesh.clone())).collect::<Vec<_>>();
         let snapshot = Arc::new(previous.patch_incremental(patch)?);
         for entity in changed {
             last.base_scene.entities.insert(entity.id, entity);
@@ -1369,15 +1499,20 @@ impl EvalCache {
             last.meshes.remove(&id);
         }
         previews.extend(polygons);
-        for (id, mesh) in meshes {
+        for (id, (input_hash, frame_sensitive), mesh) in cache_updates {
             last.meshes.insert(id, CachedMesh {
-                mesh: Arc::new(mesh), input_hash: 0, reusable: false,
+                mesh: Arc::new(mesh), input_hash, reusable: !frame_sensitive,
                 safe_local_positions: false, warnings: Vec::new(),
             });
         }
-        // Adding a stack changes the dependency proof. Rebuild it on the next
-        // edit that cannot directly reuse this snapshot.
-        last.plan = None;
+        if applied {
+            // Applying a modifier can change the dependency proof.
+            last.plan = None;
+        } else {
+            // A first local subdivision preserves the material and frame proofs.
+            plan.isolated_transforms.retain(|old| !owners.contains(old));
+        }
+        last.row_geometry.take();
         last.non_scene_hash = None;
         last.authored_rev = Some(plan_rev);
         last.snapshot = Some(Arc::clone(&snapshot));
@@ -1591,6 +1726,116 @@ struct EvalCacheInner {
 
 pub(crate) use ba_blend::mesh::safe_local_position;
 
+pub(crate) struct TopologyBasis(Arc<CachedLower>);
+
+impl TopologyBasis {
+    pub(crate) fn bounded_positions(&self, mesh: u64) -> bool {
+        self.0.meshes.get(&key(self.0.namespace, b"ME", mesh))
+            .is_some_and(|cached| cached.safe_local_positions)
+    }
+}
+
+/// Find cage evaluations affected by one mesh rewrite, not by unrelated
+/// features in the scene. Unknown consumers retain command-boundary validation
+/// through the full bridge.
+pub(crate) fn topology_dependencies(
+    blend: &Blend<'_>, mesh: ba_blend::Value<'_>, typed: bool, cages: &mut Vec<u64>,
+) -> bool {
+    let old = mesh.old();
+    let schema = |block: ba_blend::codec::PointerBlock| {
+        blend.dna().structure(block.meta.sdna).map(|s| s.name.as_str())
+    };
+    let driver_target = |ty| matches!(ty, "DriverVar" | "DriverTarget" | "FCurve");
+    let mut users = blend.object_data_users(old);
+    let direct = users.len();
+    for block in blend.pointer_blocks(old) {
+        if block.owner == old || (block.meta.code == *b"OB\0\0" && users[..direct].contains(&block.owner))
+            || (block.owner == mesh.ptr("key") && schema(block) == Some("Key"))
+        {
+            continue;
+        }
+        if schema(block).is_some_and(driver_target) {
+            users.push(block.owner);
+        } else {
+            return false;
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut collections = Vec::new();
+    let mut seen_collections = HashSet::new();
+    let mut at = 0;
+    while at < users.len() {
+        let object = users[at];
+        let is_direct = at < direct;
+        at += 1;
+        if !seen.insert(object) {
+            continue;
+        }
+        let Some(raw) = blend.get(object).filter(|v| v.ty() == "Object" && matches!(v.int("type"), 0 | 1)) else {
+            return false;
+        };
+        let Some(decoded) = blend.object(object) else { return false };
+        if raw.ptr("particlesystem.first") != 0
+            || decoded.modifiers.iter().any(|m| matches!(m.kind.as_str(), "NODES" | "PARTICLE_SYSTEM"))
+        {
+            return false;
+        }
+        let active = decoded.modifiers.iter().any(|modifier| eval::modifier_visible(blend, modifier));
+        if !is_direct || !typed || active || mesh.ptr("key") != 0 || mesh.ptr("adt") != 0 || raw.ptr("adt") != 0 {
+            cages.push(object);
+        }
+        for block in blend.pointer_blocks(object) {
+            if block.owner == object {
+                continue;
+            }
+            match schema(block) {
+                Some("Base") => {}
+                Some("CollectionObject") => {
+                    if let Some(owner) = blend.get(block.owner) {
+                        match owner.ty() {
+                            "Collection" => collections.push(owner.old()),
+                            "Scene" => collections.extend(Some(owner.ptr("master_collection")).filter(|&old| old != 0)),
+                            _ => return false,
+                        }
+                    }
+                }
+                Some("Object") if blend.get(block.owner).is_some_and(|child| child.ptr("parent") == object) => {
+                    if blend.get(block.owner).is_some_and(|child| matches!(child.int("partype") & 15, 5 | 6)) {
+                        users.push(block.owner);
+                    }
+                }
+                Some(ty) if (ty.ends_with("ModifierData") && ty != "NodesModifierData")
+                    || ty.contains("Constraint") || driver_target(ty) =>
+                {
+                    users.push(block.owner);
+                }
+                _ => return false,
+            }
+        }
+        while let Some(collection) = collections.pop() {
+            if !seen_collections.insert(collection) {
+                continue;
+            }
+            for block in blend.pointer_blocks(collection) {
+                if block.owner == collection {
+                    continue;
+                }
+                match schema(block) {
+                    Some("CollectionChild") if blend.get(block.owner).is_some_and(|owner| owner.ty() == "Collection") => {
+                        collections.push(block.owner);
+                    }
+                    Some("CollectionChild") if blend.get(block.owner).is_some_and(|owner| owner.ty() == "Scene") => {}
+                    Some("LayerCollection" | "Scene") => {}
+                    Some(ty) if ty.ends_with("ModifierData") && ty != "NodesModifierData" => users.push(block.owner),
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
 struct CachedMesh {
     input_hash: u64,
     mesh: Arc<graph::Mesh>,
@@ -1622,6 +1867,13 @@ fn cache_meshes(
 }
 
 
+#[derive(Clone)]
+struct RowGeometry {
+    objects: HashSet<u64>,
+    derived: HashMap<u64, Vec<u64>>,
+}
+
+#[derive(Clone)]
 struct CachedLower {
     authored_rev: Option<u64>,
     non_scene_hash: Option<[u8; 32]>,
@@ -1657,9 +1909,41 @@ struct CachedLower {
     material_warnings: Vec<String>,
     canonical_materials: Vec<Id>,
     warnings: Vec<String>,
+    row_geometry: std::sync::OnceLock<Option<RowGeometry>>,
 }
 
 impl CachedLower {
+    fn row_geometry(&self, file: &Blend<'_>) -> Option<&RowGeometry> {
+        self.row_geometry.get_or_init(|| {
+            self.plan.as_ref().filter(|plan| plan.isolated_materials)?;
+            if polygon_path_dependent(file) {
+                return None;
+            }
+            let mut result = RowGeometry { objects: HashSet::new(), derived: HashMap::new() };
+            for obj in file.objects() {
+                let raw = file.get(obj.old)?;
+                // Vertex parents and external geometry consumers cannot be
+                // certified by validating just the edited object's cage.
+                if matches!(raw.int("partype") & 15, 5 | 6)
+                    || obj.modifiers.iter().any(|m| !eval::evaluated_geometry_cache::row_modifier(file, m, true))
+                {
+                    return None;
+                }
+                if obj.ty == ObjectType::Mesh && let Some(mesh) = raw.follow("data") {
+                    result.objects.insert(obj.old);
+                    if mesh.ptr("key") != 0 || obj.modifiers.iter().any(|m| m.show_render) {
+                        if self.has_staged_mesh_attributes && obj.modifiers.iter().any(|m| {
+                            m.show_render && matches!(m.kind.as_str(), "ARRAY" | "MIRROR" | "SOLIDIFY" | "WELD" | "SUBSURF")
+                        }) {
+                            return None;
+                        }
+                        result.derived.entry(mesh.old()).or_default().push(obj.old);
+                    }
+                }
+            }
+            Some(result)
+        }).as_ref()
+    }
     #[allow(clippy::too_many_arguments)]
     fn from_lowered(
         lowered: LoweredScene,
@@ -1743,6 +2027,7 @@ impl CachedLower {
             material_warnings,
             canonical_materials,
             warnings,
+            row_geometry: Default::default(),
         }
     }
 
@@ -2289,6 +2574,7 @@ fn hash_id_and_owned_data(
     }
 }
 
+#[derive(Clone)]
 struct MaterialFingerprint {
     authored: [u8; 32],
     // A certified surface-only edit keeps the mesh inputs unchanged. Keep
@@ -2607,6 +2893,29 @@ pub(crate) struct EvalCounts {
 #[cfg(test)]
 thread_local! {
     pub(crate) static EVAL_COUNTS: std::cell::RefCell<EvalCounts> = Default::default();
+}
+
+fn isolated_modifier_apply(blend: &Blend<'_>, object: &Object) -> bool {
+    let old = object.old;
+    let Some(raw) = blend.get(old) else { return false };
+    let Some(mesh) = blend.get(object.data) else { return false };
+    if raw.ptr("constraints.first") != 0 || raw.ptr("adt") != 0
+        || mesh.ptr("adt") != 0 || mesh.ptr("id.lib") != 0
+        || !eval::evaluated_geometry_cache::object_local(blend, object)
+    {
+        return false;
+    }
+    // Only collection/view-layer membership may refer to the object and
+    // only its own Object record may refer to the mesh. Constraint targets,
+    // driver variables and vertex parents are real dependency edges.
+    let ty = |block: ba_blend::codec::PointerBlock| {
+        blend.dna().structure(block.meta.sdna).map(|s| s.name.as_str())
+    };
+    blend.pointer_blocks(old).all(|block| {
+        block.owner == old || matches!(ty(block), Some("Base" | "CollectionObject"))
+    }) && blend.pointer_blocks(object.data).all(|block| {
+        block.owner == object.data || block.owner == old && block.meta.code == *b"OB\0\0"
+    })
 }
 
 fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {
@@ -5140,6 +5449,13 @@ impl PolygonFrame {
         }
     }
 
+    pub(crate) fn has_finite_transform(&self, object: u64) -> bool {
+        self.inputs.worlds.get(&object).is_some_and(|world| {
+            let det = world.determinant();
+            world.is_finite() && det.is_finite() && det != 0.0
+        })
+    }
+
     pub(crate) fn mesh(
         &self, object: u64, warnings: &mut Vec<String>, slots: Option<&mut Vec<u64>>, cache: &EvalCache,
         prefetch: bool,
@@ -5227,7 +5543,10 @@ fn evaluate_polygon_mesh_at(
     let inputs = PolygonInputs::new(blend, dir, objects, frame, warnings, None);
     let owner = inputs.objects.iter().find(|o| o.old == object_old).context("missing object")?;
     let result = inputs.mesh(blend, dir, owner, warnings, shapes, output_slots, None, || {});
-    result.inspect_err(|error| warnings.push(format!("{error:#}"))).map(Arc::unwrap_or_clone)
+    result.inspect_err(|error| warnings.push(format!("{error:#}"))).map(|mut mesh| {
+        eval::complete_cage(&mut mesh);
+        Arc::unwrap_or_clone(mesh)
+    })
 }
 
 impl PolygonInputs {
@@ -5338,9 +5657,7 @@ impl PolygonInputs {
         {
             return Ok(cage);
         }
-        let mut cage = cage.context("the modifiers leave no polygon mesh")?;
-        eval::complete_cage(&mut cage);
-        Ok(cage)
+        cage.context("the modifiers leave no polygon mesh")
     }
 }
 

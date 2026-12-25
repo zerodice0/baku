@@ -403,6 +403,24 @@ pub(super) fn run_edit(
     let mut done = false;
     let mut boundary_changed = false;
     for o in edit_objects(e, targets)? {
+        if name == "separate" && mode == 4
+            && super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])? == "SELECTED"
+            && e.mesh_separate_face_flat(o)?
+        {
+            done = true;
+            continue;
+        }
+        if name == "bevel" {
+            let mut local_warnings = Vec::new();
+            if e.mesh_bevel_patch_flat(o, |e, flags| {
+                edit_kernel_with_ids(e, o, name, k, || e.mesh_collection_len(o, "edges"),
+                    flags, &[], &mut local_warnings)
+            })? {
+                warnings.extend(local_warnings);
+                done = true;
+                continue;
+            }
+        }
         let mut mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
         match name {
@@ -615,7 +633,7 @@ pub(super) fn run_edit(
                     }
                     after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "bevel" {
-                    after.reconcile(&output, 1);
+                    after.reconcile_rebuilt_vertices(&output);
                 } else if op["op"] == "spin" {
                     let count = state.domain_ids(0).count();
                     let steps = op["steps"].as_f64().unwrap_or(12.) as usize;
@@ -658,6 +676,8 @@ pub(super) fn run_edit(
                         *v = 1;
                     }
                     after.reconcile(&output, mode | 4);
+                } else if mode == 1 && (winding_only || op["op"] == "merge_by_distance" || op["op"] == "triangulate") {
+                    after.reconcile_rebuilt_vertices(&output);
                 } else {
                     after.reconcile(&output, mode);
                 }
@@ -738,11 +758,19 @@ pub(super) fn run_local_edit(
         if op == "mesh.delete" && e.mesh_delete_selected_face_flat(object)? {
             return Ok(Some("FINISHED"));
         }
+        // After the first write, batch same-script repeats in one cage.
+        if op != "mesh.delete" && !run.flat_face_edited && let Some(done) = e.mesh_edit_face_region_flat(object, |e, face| {
+            edit_kernel_with_ids(e, object, &op[5..], k, || e.mesh_collection_len(object, "edges"),
+                [Vec::new(), Vec::new(), vec![face]], &[], &mut Vec::new())
+        })? {
+            run.flat_face_edited |= done;
+            return Ok(Some(if done { "FINISHED" } else { "CANCELLED" }));
+        }
         run.edit_cage = e.mesh_edit_cage(object)?.map(|cage| (object, cage));
     }
     let Some((_, cage)) = &mut run.edit_cage else { return Ok(None); };
     let Some(face) = cage.face() else { return Ok(Some("CANCELLED")); };
-    let Some(kernel) = edit_kernel_with_ids(e, object, &op[5..], k, cage.mesh(),
+    let Some(kernel) = edit_kernel_with_ids(e, object, &op[5..], k, || Ok(cage.mesh().edges.len()),
         [Vec::new(), Vec::new(), vec![face]], &[], &mut Vec::new())? else {
         return Ok(Some("CANCELLED"));
     };
@@ -758,12 +786,12 @@ fn edit_kernel(
     state: &EditSelection,
     warnings: &mut Vec<String>,
 ) -> Rna<Option<Value>> {
-    edit_kernel_with_ids(e, o, name, k, mesh,
+    edit_kernel_with_ids(e, o, name, k, || Ok(mesh.edges.len()),
         [0, 1, 2].map(|d| state.domain_ids(d).collect()), &state.history, warnings)
 }
 
 fn edit_kernel_with_ids(
-    e: &NativeEngine, o: Handle, name: &str, k: &Map<String, Value>, mesh: &Mesh,
+    e: &NativeEngine, o: Handle, name: &str, k: &Map<String, Value>, edge_count: impl FnOnce() -> Rna<usize>,
     [v, edges, f]: [Vec<usize>; 3], history: &[[usize; 2]], warnings: &mut Vec<String>,
 ) -> Rna<Option<Value>> {
     let mut domain = "faces";
@@ -1023,7 +1051,7 @@ fn edit_kernel_with_ids(
                 .or_else(|| k.get("edge_index"))
                 .ok_or_else(|| ShimError::value("headless loop cut requires edge_index"))?;
             let i = index(edge, "edge_index")?;
-            if i >= mesh.edges.len() {
+            if i >= edge_count()? {
                 return Err(ShimError::range("edge_index out of range"));
             }
             if nested
@@ -1301,14 +1329,10 @@ fn separate_object(
     let retained = parts.next().unwrap();
     let history = selection.capture_history(&mesh, true);
     for [v, ed, f] in parts {
-        let new = e.object_copy_linked(o)?;
-        let newdata = e.copy_id(data)?;
-        e.set_i32(new, "mode", 0)?;
-        e.set_ptr(new, "data", Some(newdata))?;
         let part = mesh.extract_geometry(&v, &ed, &f);
         let mut state = EditSelection::from_mesh(&part);
         state.flags.iter_mut().for_each(|flags| flags.fill(1));
-        e.mesh_write_edit_geometry(new, part, &state, false)?;
+        e.mesh_write_separated_part(o, data, part, &state)?;
     }
     let [v, ed, f] = retained;
     let retained = mesh.retain_geometry(&v, &ed, &f);

@@ -118,33 +118,10 @@ pub(super) fn decode_checked(
             }))
         }
         "ArrayModifierData" => {
-            if !(matches!(v.int("fit_type"), 0..=2)
-                && v.ptr("start_cap") == 0
-                && v.ptr("end_cap") == 0
-                && v.floats::<2>("uv_offset") == [0.; 2]
-                && flags & 2 == 0
-                && v.int("offset_type") & !7 == 0)
-            {
-                return Err(
-                    "ArrayModifierData option (caps, uv_offset, merge_first_last, or non-leading fit) is unsupported"
-                        .to_string(),
-                );
-            }
-            let offset_type = v.int("offset_type");
-            let offset = |bit, field| {
-                if offset_type & bit != 0 {
-                    Vec3::from(v.floats::<3>(field))
-                } else {
-                    Vec3::ZERO
-                }
-            };
-            let constant = offset(1, "offset");
-            let relative = offset(2, "scale");
-            let offset_ptr = if offset_type & 4 != 0 {
-                v.ptr("offset_ob")
-            } else {
-                0
-            };
+            let (constant, relative, offset_ptr) = array_offsets(v).ok_or_else(|| {
+                "ArrayModifierData option (caps, uv_offset, merge_first_last, or non-leading fit) is unsupported"
+                    .to_string()
+            })?;
             let object = if offset_ptr != 0 {
                 let owner_world = file.object_world(owner.old).ok_or_else(|| {
                     "ArrayModifierData owner transform is unavailable".to_string()
@@ -200,10 +177,7 @@ pub(super) fn decode_checked(
             }))
         }
         "MirrorModifierData" => {
-            if !(v.floats::<2>("uv_offset") == [0.; 2]
-                && v.floats::<2>("uv_offset_copy") == [0.; 2]
-                && flags & (6 | (7 << 8) | (1 << 14)) == 0)
-            {
+            if !mirror_options_supported(v) {
                 return Err(
                     "MirrorModifierData option (bisect or uv_offset) is unsupported".to_string(),
                 );
@@ -271,19 +245,8 @@ pub(super) fn decode_checked(
             ))
         }
         "DisplaceModifierData" => {
-            if !(v.int("texmapping") == 0
-                && v.int("space") == 0
-                && v.string("defgrp_name").is_empty())
-            {
-                return Err("DisplaceModifierData option is unsupported".to_string());
-            }
-            let direction = match v.int("direction") {
-                0 => Direction::X,
-                1 => Direction::Y,
-                2 => Direction::Z,
-                3 => Direction::Normal,
-                _ => return Err("DisplaceModifierData option is unsupported".to_string()),
-            };
+            let direction = local_displace_direction(v)
+                .ok_or_else(|| "DisplaceModifierData option is unsupported".to_string())?;
             let texture = if v.ptr("texture") == 0 {
                 Texture::Height {
                     size: [1, 1],
@@ -305,6 +268,98 @@ pub(super) fn decode_checked(
         }
         _ => Err(format!("{ty} is unsupported")),
     }
+}
+
+fn array_offsets(raw: ba_blend::Value<'_>) -> Option<(Vec3, Vec3, u64)> {
+    let mode = raw.int("offset_type");
+    if !matches!(raw.int("fit_type"), 0..=2) || raw.ptr("start_cap") != 0
+        || raw.ptr("end_cap") != 0 || raw.floats::<2>("uv_offset") != [0.; 2]
+        || raw.int("flags") & 2 != 0 || mode & !7 != 0
+    {
+        return None;
+    }
+    let offset = |bit, field| {
+        if mode & bit != 0 { Vec3::from(raw.floats::<3>(field)) } else { Vec3::ZERO }
+    };
+    Some((offset(1, "offset"), offset(2, "scale"), if mode & 4 != 0 { raw.ptr("offset_ob") } else { 0 }))
+}
+
+fn mirror_options_supported(raw: ba_blend::Value<'_>) -> bool {
+    raw.floats::<2>("uv_offset") == [0.; 2] && raw.floats::<2>("uv_offset_copy") == [0.; 2]
+        && raw.int("flag") & (6 | (7 << 8) | (1 << 14)) == 0
+}
+
+/// The subset of modifier settings with a direct, independent column plan.
+pub(crate) enum DirectModifier {
+    Displace(Option<Vec3>),
+    Array(Array),
+    Mirror(Mat4),
+}
+
+pub(crate) fn direct_modifier(raw: ba_blend::Value<'_>) -> Option<DirectModifier> {
+    match raw.ty() {
+        "DisplaceModifierData" => constant_axis_displace(raw).map(DirectModifier::Displace),
+        "ArrayModifierData" if raw.int("fit_type") == 0 && raw.int("flags") & 1 == 0 => {
+            let (constant, relative, offset) = array_offsets(raw)?;
+            if offset != 0 || raw.field("count").is_none() {
+                return None;
+            }
+            let count = raw.int("count").clamp(0, u32::MAX as i64) as u32;
+            Some(DirectModifier::Array(Array { count, constant, relative, object: Mat4::IDENTITY, merge: None }))
+        }
+        "MirrorModifierData" if raw.ptr("mirror_ob") == 0 && mirror_options_supported(raw) => {
+            let flags = raw.int("flag");
+            if flags & 128 == 0 {
+                return None;
+            }
+            let axes = (flags >> 3) & 7;
+            let axis = match axes {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                _ => return None,
+            };
+            mirror_axis_matrix(Mat4::IDENTITY, Mat4::IDENTITY, axis).map(DirectModifier::Mirror)
+        }
+        _ => None,
+    }
+}
+
+fn local_displace_direction(raw: ba_blend::Value<'_>) -> Option<Direction> {
+    if raw.int("texmapping") != 0 || raw.int("space") != 0 || !raw.string("defgrp_name").is_empty() {
+        return None;
+    }
+    Some(match raw.int("direction") {
+        0 => Direction::X,
+        1 => Direction::Y,
+        2 => Direction::Z,
+        3 => Direction::Normal,
+        _ => return None,
+    })
+}
+
+// `Some(None)` denotes the evaluator's zero-strength pass-through, including
+// unchanged sign bits. A local, textureless axis operation needs no cage data.
+fn constant_axis_displace(raw: ba_blend::Value<'_>) -> Option<Option<Vec3>> {
+    if raw.ptr("texture") != 0 {
+        return None;
+    }
+    let axis = match local_displace_direction(raw)? {
+        Direction::X => glam::Vec3::X,
+        Direction::Y => glam::Vec3::Y,
+        Direction::Z => glam::Vec3::Z,
+        Direction::Normal => return None,
+    };
+    let strength = raw.float("strength");
+    let midlevel = raw.float("midlevel");
+    if !strength.is_finite() || !midlevel.is_finite() {
+        return None;
+    }
+    if strength == 0. {
+        return Some(None);
+    }
+    let shift = axis * (strength * (1. - midlevel));
+    shift.is_finite().then_some(Some(shift))
 }
 
 // Only local-space procedural inputs with a matching scalar field are

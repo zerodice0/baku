@@ -13,24 +13,77 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
         return Ok(());
     }
     ensure!(mesh.corner_edges.is_empty(), "incomplete corner edge domain");
-    reconstruct(&mesh.corner_verts, &mesh.face_offsets, &mut mesh.edges, &mut mesh.corner_edges)
+    reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut mesh.edges, &mut mesh.corner_edges)
+}
+
+fn edge_key(a: i32, b: i32) -> u64 {
+    (u64::from(a.min(b) as u32) << 32) | u64::from(a.max(b) as u32)
+}
+
+fn edge_indices(edges: &[[i32; 2]], estimate: usize) -> FxHashMap<u64, i32> {
+    let mut indices = FxHashMap::with_capacity_and_hasher(edges.len().max(estimate), Default::default());
+    indices.extend(edges.iter().enumerate().map(|(i, &[a, b])| (edge_key(a, b), i as i32)));
+    indices
 }
 
 fn reconstruct(
-    corners: &[i32], offsets: &[i32], edges: &mut Vec<[i32; 2]>, corner_edges: &mut Vec<i32>,
+    points: usize, corners: &[i32], offsets: &[i32], edges: &mut Vec<[i32; 2]>, corner_edges: &mut Vec<i32>,
 ) -> Result<()> {
-    let key = |a: i32, b: i32| (u64::from(a.min(b) as u32) << 32) | u64::from(a.max(b) as u32);
-    let mut indices = FxHashMap::with_capacity_and_hasher(
-        edges.len().max(corners.len() / 2),
-        Default::default(),
-    );
-    indices.extend(edges.iter().enumerate().map(|(i, &[a, b])| (key(a, b), i as i32)));
+    let estimate = corners.len() / 2;
+    let dense = points <= corners.len().saturating_add(edges.len().saturating_mul(2))
+        && edges.len().saturating_add(corners.len()) < i32::MAX as usize
+        && corners.iter().all(|&v| (v as usize) < points)
+        && edges.iter().flatten().all(|&v| (v as usize) < points);
+    let mut indices = (!dense).then(|| edge_indices(edges, estimate));
+    let mut heads = if dense { vec![0i32; points] } else { Vec::new() };
+    let mut next = Vec::new();
+    if dense {
+        // Small adjacency lists are cheaper than a hash lookup on every loop.
+        // Visit the last authored duplicate first, like insertion into the map.
+        next.reserve(edges.len().max(estimate));
+        for (i, &[a, b]) in edges.iter().enumerate() {
+            let head = &mut heads[a.min(b) as usize];
+            next.push(*head);
+            *head = i as i32 + 1;
+        }
+    }
     corner_edges.reserve_exact(corners.len());
     for pair in offsets.windows(2) {
         let face = &corners[pair[0] as usize..pair[1] as usize];
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
             ensure!(a != b, "collapsed polygon edge");
-            let id = indices.entry(key(a, b)).or_insert_with(|| {
+            if indices.is_none() {
+                let (lo, hi) = (a.min(b) as usize, a.max(b));
+                let mut link = heads[lo];
+                for _ in 0..8 {
+                    if link == 0 {
+                        break;
+                    }
+                    let id = (link - 1) as usize;
+                    let [u, v] = edges[id];
+                    if u.max(v) == hi {
+                        break;
+                    }
+                    link = next[id];
+                }
+                if link == 0 {
+                    let id = edges.len() as i32;
+                    next.push(heads[lo]);
+                    heads[lo] = id + 1;
+                    edges.push([a, b]);
+                    corner_edges.push(id);
+                    continue;
+                }
+                let [u, v] = edges[(link - 1) as usize];
+                if u.max(v) == hi {
+                    corner_edges.push(link - 1);
+                    continue;
+                }
+                // One unusually connected vertex should not make subsequent
+                // queries unbounded. Keep the edge order already emitted.
+                indices = Some(edge_indices(edges, estimate));
+            }
+            let id = indices.as_mut().unwrap().entry(edge_key(a, b)).or_insert_with(|| {
                 let index = edges.len() as i32;
                 edges.push([a, b]);
                 index
@@ -47,12 +100,13 @@ struct EdgeKey {
     existing: Vec<[i32; 2]>,
 }
 
-struct CageEdges {
-    edges: Vec<[i32; 2]>,
-    corners: Vec<i32>,
+pub struct CageEdgeColumns {
+    pub edges: Vec<[i32; 2]>,
+    pub corners: Vec<i32>,
 }
 
-static CAGE_EDGES: SharedPlans<EdgeKey, Option<Arc<CageEdges>>> = SharedPlans::new(8 << 20, 16);
+const CAGE_EDGE_CACHE_BYTES: usize = 8 << 20;
+static CAGE_EDGES: SharedPlans<EdgeKey, Option<Arc<CageEdgeColumns>>> = SharedPlans::new(CAGE_EDGE_CACHE_BYTES, 16);
 
 /// Only callers that read the edge domain need to reconstruct missing edges.
 /// The authored edge order, including loose edges, is part of the plan key.
@@ -60,7 +114,35 @@ pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
     if mesh.corner_edges.len() == mesh.corner_verts.len() || !mesh.corner_edges.is_empty() {
         return edges(mesh);
     }
-    let plan = CAGE_EDGES.get(
+    if let Some(plan) = cached_edge_columns(mesh) {
+        mesh.edges.clone_from(&plan.edges);
+        mesh.corner_edges.clone_from(&plan.corners);
+        Ok(())
+    } else {
+        edges(mesh)
+    }
+}
+
+pub(in crate::blend_bridge) fn cage_edge_columns(mesh: &Mesh) -> Arc<CageEdgeColumns> {
+    cached_edge_columns(mesh).unwrap_or_else(|| {
+        let mut edges = mesh.edges.clone();
+        let mut corners = Vec::new();
+        // As in `complete_cage`, expose the portion reconstructed before a
+        // collapsed edge if the original polygon cage was malformed.
+        let _ = reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut edges, &mut corners);
+        Arc::new(CageEdgeColumns { edges, corners })
+    })
+}
+
+fn cached_edge_columns(mesh: &Mesh) -> Option<Arc<CageEdgeColumns>> {
+    // The key and result both retain a corner column. Do not copy a key
+    // that cannot fit even before accounting for generated edges.
+    let minimum = 2 * size_of_val(mesh.corner_verts.as_slice())
+        + size_of_val(mesh.face_offsets.as_slice()) + 2 * size_of_val(mesh.edges.as_slice());
+    if minimum > CAGE_EDGE_CACHE_BYTES {
+        return None;
+    }
+    CAGE_EDGES.get(
         |key| key.corners == mesh.corner_verts && key.offsets == mesh.face_offsets
             && key.existing == mesh.edges,
         || EdgeKey {
@@ -72,31 +154,25 @@ pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
             let mut new_edges = mesh.edges.clone();
             let mut corner_edges = Vec::with_capacity(mesh.corner_verts.len());
             let result = reconstruct(
-                &mesh.corner_verts, &mesh.face_offsets, &mut new_edges, &mut corner_edges,
+                mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut new_edges, &mut corner_edges,
             );
             if result.is_err() {
                 return (None, usize::MAX);
             }
-            let bytes = size_of::<EdgeKey>() + size_of::<CageEdges>()
+            let bytes = size_of::<EdgeKey>() + size_of::<CageEdgeColumns>()
                 + size_of_val(mesh.corner_verts.as_slice()) + size_of_val(mesh.face_offsets.as_slice())
                 + size_of_val(mesh.edges.as_slice()) + new_edges.capacity() * size_of::<[i32; 2]>()
                 + corner_edges.capacity() * size_of::<i32>();
-            (Some(Arc::new(CageEdges { edges: new_edges, corners: corner_edges })), bytes)
+            (Some(Arc::new(CageEdgeColumns { edges: new_edges, corners: corner_edges })), bytes)
         },
-    );
-    if let Some(plan) = plan {
-        mesh.edges.clone_from(&plan.edges);
-        mesh.corner_edges.clone_from(&plan.corners);
-        Ok(())
-    } else {
-        edges(mesh)
-    }
+    )
 }
 
 #[cfg(test)]
 #[test]
 fn cage_edges_preserves_authored_edge_order_when_reusing_topology() -> Result<()> {
     let src = Mesh {
+        positions: vec![[0.; 3]; 6],
         corner_verts: vec![0, 1, 2, 0, 2, 3],
         face_offsets: vec![0, 3, 6],
         edges: vec![[3, 2], [4, 5], [2, 0]],
@@ -113,6 +189,22 @@ fn cage_edges_preserves_authored_edge_order_when_reusing_topology() -> Result<()
         assert_eq!(&cage.edges[..input.len()], input.as_slice());
         assert_eq!(&cage.edges[input.len()..], &[[0, 1], [1, 2], [3, 0]]);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dense_reconstruction_preserves_edge_order_across_a_high_valence_fan() -> Result<()> {
+    let input = vec![[0, 1], [1, 0], [17, 18]];
+    let corners: Vec<_> = (1..17).flat_map(|v| [0, v, v + 1]).collect();
+    let offsets: Vec<_> = (0..=16).map(|f| 3 * f).collect();
+    let (mut dense_edges, mut sparse_edges) = (input.clone(), input);
+    let (mut dense_corners, mut sparse_corners) = (Vec::new(), Vec::new());
+    reconstruct(19, &corners, &offsets, &mut dense_edges, &mut dense_corners)?;
+    reconstruct(0, &corners, &offsets, &mut sparse_edges, &mut sparse_corners)?;
+    assert_eq!(dense_edges, sparse_edges);
+    assert_eq!(dense_corners, sparse_corners);
+    assert_eq!(dense_corners[0], 1);
     Ok(())
 }
 

@@ -370,6 +370,7 @@ fn mesh_edit_cage_matches_reload_across_script_calls_and_authored_changes() {
     b.result(r#"
 const m = D.meshes.new("Cage");
 m.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [], [[0,1,4,3],[1,2,5,4]]);
+m.attributes.new("Region provenance", "FLOAT", "FACE");
 const o = D.objects.new("Cage", m);
 C.scene.collection.objects.link(o);
 for (const item of D.objects) item.select_set(false);

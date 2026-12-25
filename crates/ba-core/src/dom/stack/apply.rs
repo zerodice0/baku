@@ -456,6 +456,29 @@ impl NativeEngine {
         ))
     }
 
+    fn try_apply_prepared_cage(
+        &mut self, object: Handle, modifier: Handle, mesh: Handle, kind: &str, merge_customdata: bool,
+    ) -> Result<bool> {
+        let Some(cage) = self.doc.eval_cache.prepared_apply_cage(
+            self.document(), self.doc.file.namespace(), object.old(), modifier.old(),
+        ) else { return Ok(false) };
+        if validate_polygons(&cage, &cage.uvs, false).is_err() {
+            return Ok(false);
+        }
+        let merged;
+        let uvs = if merge_customdata && !deform_only(kind) && !non_geometrical(kind)
+            && cage.uvs.len() == cage.corner_verts.len() && !cage.uvs.is_empty()
+        {
+            let mut copy = cage.uvs.to_vec();
+            merge_uvs(&cage.corner_verts, &mut copy, &mut [], cage.positions.len());
+            merged = copy;
+            &merged
+        } else {
+            &cage.uvs[..]
+        };
+        self.try_write_prepared_modifier(mesh, &cage, uvs)
+    }
+
     /// Bake just this modifier into the original mesh; the remaining stack is untouched.
     pub fn apply_modifier(
         &mut self,
@@ -501,8 +524,33 @@ impl NativeEngine {
                 "Modifier cannot be applied to a mesh with shape keys",
             ));
         }
+        let base = (users <= 1).then(|| self.modifier_apply_base()).flatten();
+        if users <= 1 && key == 0 {
+            let direct = crate::blend_bridge::modifiers::direct_modifier(self.value(modifier)?);
+            if self.transaction(|engine| {
+                let topology_basis = engine.topology_rewrite_basis();
+                let written = if let Some(direct) = &direct {
+                    engine.try_write_direct_modifier(mesh, direct)?
+                } else {
+                    false
+                };
+                if !written && !engine.try_apply_prepared_cage(object, modifier, mesh, kind, merge_customdata)? {
+                    return Ok(false);
+                }
+                let proof = engine.topology_proof(mesh);
+                engine.remove_object_modifier(object, modifier)?;
+                engine.note_modifier_apply(base, object);
+                engine.finish_topology_rewrite(topology_basis, mesh, proof);
+                Ok(true)
+            })? {
+                return Ok(warning);
+            }
+        }
+
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
+            let topology_basis = (users <= 1 && key == 0 && !baked.has_groups)
+                .then(|| engine.topology_rewrite_basis()).flatten();
             let target = if users > 1 {
                 let copy = engine.copy_id(mesh)?;
                 // The generic ID copy preserves external ID references, including Key.
@@ -529,7 +577,10 @@ impl NativeEngine {
             engine.write_modifier_geometry(
                 target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
+            let proof = engine.topology_proof(target);
             engine.remove_object_modifier(object, modifier)?;
+            engine.note_modifier_apply(base, object);
+            engine.finish_topology_rewrite(topology_basis, target, proof);
             Ok(warning)
         })
     }
@@ -686,6 +737,191 @@ mod tests {
             let diff = actual.iter().zip(expected).position(|(a, b)| a != b);
             assert!(actual == expected, "{kind}: flat bake changed the saved file ({} vs {} bytes; first difference {diff:?})", actual.len(), expected.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_modifier_columns_match_general_apply() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for kind in ["DISPLACE", "ARRAY", "MIRROR"] {
+            let mut authored = NativeEngine::from_bytes(&reset)?;
+            let object = authored.find(Kind::Object, "Cube")?;
+            let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            // A quad, a triangle, a fan around one crowded vertex and a pentagon.
+            let mut positions = vec![[0.5, -0., 0.], [1., 0., 0.], [1., 1., 0.5], [0.5, 1., 0.], [0., 1., 0.]];
+            let mut face_offsets = vec![0, 4, 7];
+            let mut corner_verts = vec![0, 1, 2, 3, 0, 3, 4];
+            positions.extend((0..13).map(|i| [2. + i as f32, (i % 2) as f32, 0.]));
+            for i in 0..11 {
+                corner_verts.extend([5, 6 + i, 7 + i]);
+                face_offsets.push(corner_verts.len() as i32);
+            }
+            positions.extend([[0., 2., 0.], [1., 2., 0.], [1., 3., 0.], [0.5, 3.5, 0.], [0., 3., 0.]]);
+            corner_verts.extend(18..23);
+            face_offsets.push(corner_verts.len() as i32);
+            let sharp_face = (0..face_offsets.len() - 1).map(|face| face == 0).collect();
+            authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
+                positions, face_offsets, corner_verts, sharp_face, ..Default::default()
+            })?;
+            let modifier = authored.add_object_modifier(object, kind, Some("Direct"))?;
+            match kind {
+                "DISPLACE" => authored.set_json(modifier, "direction", json!("Z"))?,
+                "ARRAY" => authored.set_json(modifier, "count", json!(3))?,
+                "MIRROR" => authored.set_json(modifier, "use_mirror_merge", json!(false))?,
+                _ => unreachable!(),
+            };
+            let input = authored.exact_save();
+            let mut expected = NativeEngine::from_bytes(input)?;
+            let mut actual = NativeEngine::from_bytes(input)?;
+            let object = expected.find(Kind::Object, "Cube")?;
+            let modifier = expected.modifiers(object)?[0];
+            let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
+            let baked = bake_flat(&expected, object, modifier, kind, true)?;
+            expected.write_modifier_geometry(
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+            )?;
+            expected.remove_object_modifier(object, modifier)?;
+
+            let object = actual.find(Kind::Object, "Cube")?;
+            let modifier = actual.modifiers(object)?[0];
+            let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
+            let plan = crate::blend_bridge::modifiers::direct_modifier(actual.value(modifier)?).unwrap();
+            assert!(actual.try_write_direct_modifier(mesh, &plan)?, "{kind} did not accept from_pydata");
+            actual.remove_object_modifier(object, modifier)?;
+            assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_cage_columns_match_general_apply_with_uv_and_slots() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for (kind, weld_pair) in [
+            ("ARRAY", false), ("MIRROR", false), ("SOLIDIFY", false), ("SUBSURF", false),
+            ("WELD", false), ("WELD", true),
+        ] {
+            let mut authored = NativeEngine::from_bytes(&reset)?;
+            let object = authored.find(Kind::Object, "Cube")?;
+            let mesh = authored.handle(Key::id(authored.value(object)?.ptr("data")))?;
+            for name in ["Paint A", "Paint B"] {
+                let material = authored.create(Kind::Material, name)?;
+                authored.append_material(mesh, material)?;
+            }
+            authored.mesh_replace_from_pydata(mesh, &MeshGeometry {
+                positions: vec![[0., 0., 0.], [if weld_pair { 0. } else { 1. }, 0., 0.], [2., 0., 0.],
+                    [0., 1., 0.], [1., 1., 0.], [2., 1., 0.]],
+                face_offsets: vec![0, 4, 8],
+                corner_verts: vec![0, 1, 4, 3, 1, 2, 5, 4],
+                uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.],
+                    [1.000001, 0.], [2., 0.], [2., 1.], [1., 1.]],
+                material_indices: vec![0, 1],
+                sharp_face: vec![true, false],
+                ..Default::default()
+            })?;
+            let modifier = authored.add_object_modifier(object, kind, Some("Bake"))?;
+            if kind == "MIRROR" {
+                authored.set_json(modifier, "use_mirror_merge", json!(false))?;
+            }
+            let input = authored.exact_save();
+            let mut expected = NativeEngine::from_bytes(input)?;
+            let mut actual = NativeEngine::from_bytes(input)?;
+            let object = expected.find(Kind::Object, "Cube")?;
+            let modifier = expected.modifiers(object)?[0];
+            let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
+            let baked = bake_flat(&expected, object, modifier, kind, true)?;
+            expected.write_modifier_geometry(
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+            )?;
+            expected.remove_object_modifier(object, modifier)?;
+
+            let object = actual.find(Kind::Object, "Cube")?;
+            let modifier = actual.modifiers(object)?[0];
+            let mesh = actual.handle(Key::id(actual.value(object)?.ptr("data")))?;
+            let mut warnings = Vec::new();
+            assert!(actual.object_polygon_columns(object, true, &mut warnings, None)?.is_some());
+            assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+            let cage = actual.doc.eval_cache.prepared_apply_cage(
+                actual.document(), actual.doc.file.namespace(), object.old(), modifier.old(),
+            ).unwrap_or_else(|| panic!("{kind} did not cache its polygon cage"));
+            assert!(actual.try_apply_prepared_cage(object, modifier, mesh, kind, true)?,
+                "{kind}: rejected cage: edges={}, links={}, loops={}, UVs={}, sharp_edges={}, custom_normals={}",
+                cage.edges.len(), cage.corner_edges.len(), cage.corner_verts.len(), cage.uvs.len(),
+                cage.sharp_edge.len(), cage.custom_normals.is_some());
+            actual.remove_object_modifier(object, modifier)?;
+            assert!(actual.exact_save() == expected.exact_save(), "{kind} changed the saved columns");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_apply_in_mixed_scene_matches_full_evaluation() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes(&reset)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let mesh = engine.handle(Key::id(engine.value(cube)?.ptr("data")))?;
+        let other_mesh = engine.copy_id(mesh)?;
+        for i in 0..5 {
+            let material = engine.create(Kind::Material, &format!("Apply paint {i}"))?;
+            engine.append_material(mesh, material)?;
+        }
+        for i in 0..50 {
+            let other = engine.create_object(&format!("Apply neighbor {i}"), Some(other_mesh))?;
+            engine.set_vec(other, "location", &[i as f32 + 4.0, 0.0, 0.0])?;
+            engine.add_object_modifier(other, "ARRAY", Some("Neighbor copies"))?;
+        }
+        let modifier = engine.add_object_modifier(cube, "DISPLACE", Some("Isolated shift"))?;
+        engine.set_json(modifier, "direction", json!("Z"))?;
+        engine.depsgraph_update()?;
+        let baseline = engine.checkpoint();
+        let (hits, misses) = engine.eval_cache_stats();
+
+        engine.apply_modifier(cube, modifier, false, true)?;
+        engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
+        assert_eq!(engine.eval_cache_stats(), (hits + 1, misses));
+        let (_, full) = crate::dom::eval::lower_blend_rev(
+            engine.document().clone_shared(),
+            &engine.doc.path,
+            Some(engine.doc.file.namespace()),
+            Some(engine.doc.file.document_id()),
+            None,
+            None,
+        )?;
+        assert_eq!(engine.snapshot().root(), full.root());
+        Ok(())
+    }
+
+    #[test]
+    fn modifier_apply_refreshes_scene_with_a_dependent_object() -> Result<()> {
+        let reset = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        let mut engine = NativeEngine::from_bytes(&reset)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let child = engine.create_object("Vertex child", None)?;
+        engine.set_ptr(child, "parent", Some(cube))?;
+        engine.set_json(child, "parent_type", json!("VERTEX"))?;
+        let modifier = engine.add_object_modifier(cube, "DISPLACE", Some("Parent shift"))?;
+        engine.set_json(modifier, "direction", json!("Z"))?;
+        engine.depsgraph_update()?;
+        let baseline = engine.checkpoint();
+        let (hits, misses) = engine.eval_cache_stats();
+
+        engine.apply_modifier(cube, modifier, false, true)?;
+        engine.validate_command_edits(&baseline)?;
+        assert!(engine.has_deferred_eval());
+        assert_eq!(engine.eval_cache_stats(), (hits, misses));
+        engine.flush_deferred_eval()?;
+        assert_eq!(engine.eval_cache_stats(), (hits, misses + 1));
+        let (_, full) = crate::dom::eval::lower_blend_rev(
+            engine.document().clone_shared(),
+            &engine.doc.path,
+            Some(engine.doc.file.namespace()),
+            Some(engine.doc.file.document_id()),
+            None,
+            None,
+        )?;
+        assert_eq!(engine.snapshot().root(), full.root());
         Ok(())
     }
 

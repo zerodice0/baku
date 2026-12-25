@@ -95,8 +95,9 @@ pub(super) fn lower_local_edits(
         super::LocalEditKind::ObjectName => cache.lower_object_names(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
         ),
-        super::LocalEditKind::FirstModifier => cache.lower_first_modifiers(
+        super::LocalEditKind::FirstModifier | super::LocalEditKind::ApplyModifier => cache.lower_modifier_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+            edits.kind == super::LocalEditKind::ApplyModifier,
         ),
         super::LocalEditKind::Material => cache.lower_material_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
@@ -246,7 +247,7 @@ impl NativeEngine {
             return Ok(None);
         };
         if self.has_deferred_eval() && self.doc.lazy.flushed.get().is_none()
-            && !self.can_defer_mesh_row_evaluation()
+            && !self.can_defer_graph_render()
         {
             // The eager reader still diagnoses any invalid, unvalidated edit.
             return Ok(None);
@@ -280,6 +281,45 @@ impl NativeEngine {
     }
 
     pub fn object_polygon_mesh_in(
+        &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
+        slots: Option<&mut Vec<Option<Handle>>>,
+    ) -> Result<Option<PolygonRead>> {
+        let mut result = self.object_polygon_columns(object, evaluated, warnings, slots)?;
+        if let Some(read) = &mut result {
+            blend_bridge::complete_polygon_edges(&mut read.mesh);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn validate_topology_cages(&self, owners: &mut Vec<u64>) -> bool {
+        if owners.is_empty() {
+            return true;
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        let doc = &self.doc;
+        let authored = doc.blend();
+        let dir = doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let action_cache = doc.eval_cache.actions_for_rev(doc.plan_rev);
+        let actions = action_cache.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
+        let Ok(patched) = compute_channel_patches_blend(
+            authored, None, Some(&doc.driver_state), actions,
+        ) else { return false };
+        let programs = patched.is_none().then_some((doc.plan_rev, doc.eval_cache.as_ref()));
+        let file = patched.unwrap_or_else(|| authored.clone_shared()).with_evaluation(authored.evaluation());
+        let frame = blend_bridge::PolygonFrame::new(file, dir, doc.file.namespace(), actions, programs);
+        let mut warnings = Vec::new();
+        owners.iter().all(|&owner| {
+            let Some(raw) = authored.get(owner) else { return false };
+            frame.has_finite_transform(owner)
+                && (raw.int("type") == 0 || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
+                    .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
+                && warnings.is_empty()
+        })
+    }
+
+    /// Read the polygon columns before reconstructing an optional edge domain.
+    pub fn object_polygon_columns(
         &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,
         slots: Option<&mut Vec<Option<Handle>>>,
     ) -> Result<Option<PolygonRead>> {
@@ -1868,9 +1908,9 @@ mod tests {
 
     #[test]
     fn pending_matrix_reads_match_the_published_translation() -> Result<()> {
-        let mut engine = NativeEngine::from_bytes(
-            &ResetSpec { factory: true, ..Default::default() }.encode()?,
-        )?;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        drop(NativeEngine::from_bytes(&bytes)?);
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
         let cube = engine.find(crate::dom::Kind::Object, "Cube")?;
         let checkpoint = engine.checkpoint();
         let observed = engine.defer_edit_no_flush(|engine| {
@@ -2024,7 +2064,8 @@ mod tests {
     #[test]
     fn renamed_unlinked_mesh_copy_retains_geometry_without_lowering_the_scene() -> Result<()> {
         use crate::dom::Kind;
-        let mut engine = patch_eval_scene()?;
+        let initial = patch_eval_scene()?;
+        let mut engine = NativeEngine::from_bytes(initial.exact_save())?;
         let object = engine.find(Kind::Object, "Patch")?;
         let mesh = engine.ptr(object, "data")?.unwrap();
         let expected = engine.mesh_read(mesh)?;
@@ -2407,6 +2448,81 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_mesh_rows_validate_a_local_modifier_without_a_render_graph() -> Result<()> {
+        use crate::dom::Kind;
+        use serde_json::json;
+        let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let modifier = engine.create_modifier(cube, "DISPLACE", "Displace")?;
+        engine.set_json(modifier, "strength", json!(0.25))?;
+        engine.set_json(modifier, "direction", json!("Z"))?;
+        let parent = engine.create_object("Parent", None)?;
+        engine.set_ptr(cube, "parent", Some(parent))?;
+        engine.set_vec(parent, "location", &[1., 2., 3.])?;
+        engine.flush_deferred_eval()?;
+        let first = engine.evaluated_mesh_named("Cube")?;
+        let (_, counts) = count_eval(|| {
+            for i in 0..100 {
+                let before = engine.checkpoint();
+                engine.defer_edit_no_flush(|engine| {
+                    engine.mesh_set_float_row(cube, "vertices", "co", i % 8, &[1., 1., i as f32 / 100.])
+                })?;
+                assert!(engine.can_defer_graph_render(), "edit {i}");
+                let mut warnings = Vec::new();
+                assert_eq!(engine.object_polygon_columns(cube, true, &mut warnings, None)?.unwrap().mesh.positions.len(), 8);
+                assert!(warnings.is_empty());
+                engine.idprop_set(cube, "annotation", json!(i))?;
+                engine.validate_command_edits(&before)?;
+                assert!(engine.has_deferred_eval(), "edit {i}");
+            }
+            Ok(())
+        })?;
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        let actual = engine.evaluated_mesh_named("Cube")?;
+        let expected = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Cube")?;
+        assert_ne!(actual.positions, first.positions);
+        assert_eq!(actual.positions, expected.positions);
+        assert_eq!(actual.normals, expected.normals);
+        assert_eq!(actual.triangles, expected.triangles);
+        assert_eq!(actual.uvs, expected.uvs);
+
+        engine.set_json(modifier, "show_render", json!(false))?;
+        engine.flush_deferred_eval()?;
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| {
+            engine.mesh_set_float_row(cube, "vertices", "co", 0, &[1., 1., 0.5])
+        })?;
+        assert!(!engine.can_defer_graph_render());
+        engine.validate_command_edits(&before)?;
+        assert!(!engine.has_deferred_eval());
+        Ok(())
+    }
+
+    #[test]
+    fn shape_key_rows_validate_the_cage_before_render_consumes_it() -> Result<()> {
+        use crate::dom::Kind;
+        use serde_json::json;
+        let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        engine.shape_key_add(cube, "Basis", false)?;
+        let shape = engine.shape_key_add(cube, "Raise", false)?;
+        let mut points = engine.key_block_points(shape)?;
+        points[0][2] += 0.5;
+        engine.key_block_set_points_flat(shape, points.as_flattened())?;
+        engine.set_json(shape, "value", json!(0.5))?;
+        engine.flush_deferred_eval()?;
+        let before = engine.checkpoint();
+        engine.defer_edit_no_flush(|engine| engine.mesh_set_float_row(cube, "vertices", "co", 0, &[1., 1., 3.]))?;
+        engine.validate_command_edits(&before)?;
+        assert!(engine.has_deferred_eval());
+        let actual = engine.evaluated_mesh_named("Cube")?;
+        let expected = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Cube")?;
+        assert_eq!(actual.positions, expected.positions);
+        assert_eq!(actual.normals, expected.normals);
         Ok(())
     }
 

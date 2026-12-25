@@ -908,6 +908,111 @@ fn mesh_columns_read_and_write_in_place() {
 }
 
 #[test]
+fn topology_local_face_edits_keep_the_render_graph_deferred_across_commands() {
+    let mut bench = Bench::new();
+    bench.result(r#"
+        for (const object of [...D.objects]) D.objects.remove(object);
+        const mesh = D.meshes.new("Grid");
+        const object = D.objects.new("Grid", mesh);
+        mesh.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [],
+                        [[0,1,4,3],[1,2,5,4]]);
+        C.scene.collection.objects.link(object);
+        object.select_set(true);
+        C.view_layer.objects.active = object;
+        C.scene.tool_settings.mesh_select_mode = [false,false,true];
+        for (const column of [mesh.vertices, mesh.edges, mesh.polygons])
+            column.foreach_set("select", new Uint8Array(column.length));
+        mesh.polygons[0].select = true;
+        bpy.ops.object.mode_set({mode:"EDIT"});
+    "#);
+    bench.result(r#"bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}});"#);
+    assert!(bench.engine.has_deferred_eval());
+    bench.result(r#"bpy.ops.mesh.inset({thickness:0.002,use_individual:true});"#);
+    assert!(bench.engine.has_deferred_eval());
+    bench.result(r#"bpy.ops.mesh.separate({type:"SELECTED"});"#);
+    assert!(bench.engine.has_deferred_eval());
+    assert_eq!(bench.result("return D.objects.length;"), json!(2));
+    assert!(bench.engine.has_deferred_eval());
+}
+
+#[test]
+fn topology_from_pydata_on_a_new_linked_mesh_defers_graph_publication() {
+    let mut bench = Bench::new();
+    bench.engine.flush_deferred_eval().unwrap();
+    let before = bench.engine.snapshot().root();
+    bench.result(r#"
+        const mesh = D.meshes.new("New topology");
+        const object = D.objects.new("New topology", mesh);
+        mesh.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+        C.collection.objects.link(object);
+    "#);
+    assert!(bench.engine.has_deferred_eval());
+    assert_eq!(bench.result(r#"return D.objects.get("New topology").data.polygons.length;"#), json!(1));
+    assert!(bench.engine.has_deferred_eval());
+    assert_ne!(bench.engine.snapshot().root(), before);
+}
+
+#[test]
+fn topology_rewrite_matches_eager_render_mesh_and_glb_in_a_mixed_scene() {
+    let setup = r#"
+        const source = D.objects.get("Cube");
+        const parent = D.objects.new("Parent", null);
+        C.collection.objects.link(parent);
+        source.parent = parent;
+        source.data.materials.append(D.materials.new("Surface"));
+        const other = D.objects.new("Other", source.data.copy());
+        C.collection.objects.link(other);
+        other.location.x = 3;
+        other.modifiers.new("Unrelated", "SUBSURF");
+        const dependent = D.objects.new("Dependent", source.data.copy());
+        C.collection.objects.link(dependent);
+        const boolean = dependent.modifiers.new("Cut", "BOOLEAN");
+        boolean.operation = "DIFFERENCE";
+        boolean.object = source;
+    "#;
+    let change = r#"
+        D.objects.get("Cube").data.from_pydata(
+            [[0,0,0],[0.5,0,0],[0,0.5,0],[0,0,0.5]], [], [[0,2,1],[0,1,3],[1,2,3],[2,0,3]]);
+    "#;
+    let readback = r#"
+        const graph = C.evaluated_depsgraph_get();
+        return ["Cube", "Other", "Dependent"].map(name => {
+            const mesh = D.objects.get(name).evaluated_get(graph).to_mesh();
+            const co = new Float32Array(mesh.vertices.length * 3);
+            const loops = new Int32Array(mesh.loops.length);
+            mesh.vertices.foreach_get("co", co);
+            mesh.loops.foreach_get("vertex_index", loops);
+            return [Array.from(new Uint8Array(co.buffer)), Array.from(new Uint8Array(loops.buffer))];
+        });
+    "#;
+    let invalid = "D.objects.get('Cube').data.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,4]]);";
+    let run = |eager| {
+        let mut bench = Bench::new();
+        bench.result(setup);
+        bench.engine.flush_deferred_eval().unwrap();
+        let before = bench.engine.snapshot().root();
+        bench.result(change);
+        assert!(bench.engine.has_deferred_eval());
+        if eager {
+            bench.engine.flush_deferred_eval().unwrap();
+        }
+        let authored = bench.engine.exact_save().to_vec();
+        let error = bench.fails(invalid);
+        assert!(error.message.contains("a face or edge names a vertex outside vertices"));
+        assert_eq!(bench.engine.exact_save(), authored);
+        let mesh = bench.result(readback);
+        let path = bench.scratch.path().join("mixed.glb");
+        let mut files = crate::native_assets_ops::files::DirectFiles;
+        let mut context = crate::native_assets_ops::NativeContext { engine: &mut bench.engine, files: &mut files };
+        crate::native_assets_ops::dispatch(&mut context, "export.glb", &json!({"path": path})).unwrap();
+        let graph = bench.engine.snapshot().root();
+        assert_ne!(before, graph);
+        (error.message, mesh, std::fs::read(path).unwrap(), graph)
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
 fn evaluated_mesh_rows_match_columns_and_isolate_temporary_writes() {
     let mut bench = Bench::new();
     assert_eq!(bench.result(r#"
