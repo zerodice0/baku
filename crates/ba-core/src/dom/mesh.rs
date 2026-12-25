@@ -2633,7 +2633,7 @@ struct MeshSummary {
     has_sharp_face: bool,
 }
 
-fn mesh_summary(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<MeshSummary> {
+fn mesh_summary(me: Value<'_>, schema: &AttrSchema) -> Result<MeshSummary> {
     let inspect = inspect_attrs(me, schema)?;
     Ok(MeshSummary {
         has_uv: inspect
@@ -3471,7 +3471,7 @@ impl NativeEngine {
         let doc = self.document();
         let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
-        mesh_summary(doc, me, &schema)
+        mesh_summary(me, &schema)
     }
 
     /// Read a mesh as a native BMesh, capturing all CustomData/AttributeStorage layers
