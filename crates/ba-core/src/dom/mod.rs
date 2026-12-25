@@ -172,9 +172,17 @@ impl ViewData {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AuthoredBounds {
+    owner: u64,
+    revision: u64,
+    bounds: ([f32; 3], [f32; 3]),
+}
+
 #[derive(Default)]
 pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
+    authored_bounds: Mutex<Option<AuthoredBounds>>,
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
     default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
     action_reads: animation::ActionReads,
@@ -262,6 +270,7 @@ impl DomCache {
         inner.views.clear();
         inner.object_collections.clear();
         drop(inner);
+        self.authored_bounds.lock().unwrap_or_else(|e| e.into_inner()).take();
         *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 

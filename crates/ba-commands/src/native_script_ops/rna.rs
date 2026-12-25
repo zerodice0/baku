@@ -26,18 +26,21 @@ mod particles;
 type Host = Result<HostValue, HostValue>;
 type Rna<T> = Result<T, ShimError>;
 
-/// A failed engine call as the Error the program catches, with the failure's code.
-pub(super) fn thrown(error: &ShimError) -> HostValue {
-    let message = if error.kind == ba_core::dom::RNA_REMOVED && !error.message.starts_with("StructRNA of type ") {
+fn thrown_message(error: &ShimError) -> std::borrow::Cow<'_, str> {
+    if error.kind == ba_core::dom::RNA_REMOVED && !error.message.starts_with("StructRNA of type ") {
         format!(
             "StructRNA has been removed ({}): the data-block was removed or its file replaced",
             error.message
-        )
+        ).into()
     } else {
-        error.message.clone()
-    };
+        error.message.as_str().into()
+    }
+}
+
+/// A failed engine call as the Error the program catches, with the failure's code.
+pub(super) fn thrown(error: &ShimError) -> HostValue {
     HostValue::Error(Box::new(
-        HostError::new(message).with_field("code", error.kind),
+        HostError::new(thrown_message(error).into_owned()).with_field("code", error.kind),
     ))
 }
 
@@ -94,18 +97,72 @@ fn step<T>(name: &str, f: impl FnOnce(&mut Run<'_>) -> Rna<T>) -> Result<T, Host
         if run.cancelled() {
             return Err(HostValue::Interrupt);
         }
-        f(run).map_err(|mut error| {
-            if error.kind == ba_core::dom::RNA_REMOVED
-                && let Some(command) = run.replaced.as_ref().and_then(|v| v["command"].as_str())
-            {
-                error.message.push_str(&format!("; {command} replaced the document, re-read the data-block from bpy.context or bpy.data"));
-            }
-            thrown(&error)
-        })
+        f(run).map_err(|error| thrown(&removed_context(run, error)))
     }) {
         Some(result) => result,
         None => Err(not_serving(name)),
     }
+}
+
+fn removed_context(run: &Run<'_>, mut error: ShimError) -> ShimError {
+    if error.kind == ba_core::dom::RNA_REMOVED
+        && let Some(command) = run.replaced.as_ref().and_then(|v| v["command"].as_str())
+    {
+        error.message.push_str(&format!("; {command} replaced the document, re-read the data-block from bpy.context or bpy.data"));
+    }
+    error
+}
+
+fn step_vm<'a>(
+    cx: &mut HostCtx<'a>,
+    f: impl FnOnce(&mut HostCtx<'a>, &mut Run<'_>) -> Rna<Val<'a>>,
+) -> Result<Val<'a>, Val<'a>> {
+    with_run(|run| {
+        if run.cancelled() {
+            return Err(cx.error("script.run cancelled"));
+        }
+        f(cx, run).map_err(|error| {
+            let error = removed_context(run, error);
+            let thrown = cx.error(&thrown_message(&error));
+            let code = cx.string(error.kind);
+            let _ = cx.set(thrown, "code", code);
+            thrown
+        })
+    }).unwrap_or_else(|| Err(cx.error("D: the session is no longer serving this script")))
+}
+
+fn vm_number(args: &Args<'_>, index: usize) -> Rna<f64> {
+    args.get(index).as_f64()
+        .ok_or_else(|| ShimError::invalid(format!("expected a number as argument {index}")))
+}
+
+fn object_name<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let reference = RnaRef::Record(handle);
+        let value = run.engine.value(handle).map_err(|e| at(run, &reference, "name", e))?;
+        Ok(cx.string(value.id_name()))
+    })
+}
+
+fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let columns = run.engine.object_world_matrix(handle)
+            .map_err(|e| at(run, &RnaRef::Record(handle), "matrix_world", e))?;
+        if args.get(1).as_bool() == Some(true) {
+            return Ok(if columns[0].is_finite() {
+                Val::undefined()
+            } else {
+                cx.array(&columns.map(vm_float))
+            });
+        }
+        let mut bytes = [0; 64];
+        for (dst, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+            *dst = (if value.is_finite() { value } else { 0. }).to_le_bytes();
+        }
+        Ok(cx.new_bytes(&bytes))
+    })
 }
 
 fn number(args: &[HostValue], index: usize) -> Rna<f64> {
@@ -229,6 +286,10 @@ fn wrap(run: &mut Run<'_>, reference: RnaRef) -> HostValue {
 
 fn wrap_record(run: &mut Run<'_>, handle: Handle) -> HostValue {
     HostValue::Number(run.refs.intern(RnaRef::Record(handle)))
+}
+
+fn vm_float<'a>(value: f32) -> Val<'a> {
+    if value.is_finite() { Val::num(f64::from(value)) } else { Val::null() }
 }
 
 fn float_value(value: f32) -> HostValue {
@@ -407,7 +468,7 @@ fn info(args: Vec<HostValue>) -> Host {
         let label = if let RnaRef::Record(h) = &reference {
             let sdna = run.engine.value(*h)?.ty();
             let label = if ty == "Modifier" { sdna.strip_suffix("Data").unwrap_or(sdna) } else { &ty };
-            run.refs.record_names.insert(*h, label.to_owned());
+            run.refs.record_names.insert(*h, label.to_owned().into());
             Some(("label", HostValue::from(label)))
         } else {
             None
@@ -874,26 +935,25 @@ fn item_named(args: Vec<HostValue>) -> Host {
     })
 }
 
-fn items(args: Vec<HostValue>) -> Host {
-    step("D", |run| {
-        let reference = run.refs.get(number(&args, 0)?)?;
+fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let reference = run.refs.get(vm_number(&args, 0)?)?;
         let handles = reference.items(run.engine)?;
-        let object_list = matches!(args.get(1), Some(HostValue::Bool(true)))
+        let object_list = args.get(1).as_bool() == Some(true)
             && (matches!(reference, RnaRef::Ids(Kind::Object))
                 || matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects")));
-        Ok(HostValue::array(
-            handles.into_iter().map(|handle| {
-                let id = run.refs.intern(RnaRef::Record(handle));
-                if object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object") {
-                    run.refs.record_names.entry(handle).or_insert_with(|| "Object".into());
-                    // u32 handles occupy the lower half. Tag a validated object
-                    // so bpy can build it without another metadata call.
-                    HostValue::Number(id + f64::from(u32::MAX) + 1.0)
-                } else {
-                    HostValue::Number(id)
-                }
-            }),
-        ))
+        let values: Vec<_> = handles.into_iter().map(|handle| {
+            let id = run.refs.intern(RnaRef::Record(handle));
+            if object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object") {
+                run.refs.record_names.entry(handle).or_insert(std::borrow::Cow::Borrowed("Object"));
+                // u32 handles occupy the lower half. Tag a validated object
+                // so bpy can build it without another metadata call.
+                Val::num(id + f64::from(u32::MAX) + 1.0)
+            } else {
+                Val::num(id)
+            }
+        }).collect();
+        Ok(cx.array(&values))
     })
 }
 
@@ -2727,6 +2787,9 @@ pub(super) fn functions() -> HostValue {
         ("gget", global_get),
         ("gset", global_set),
         ("Vector", vector),
+        ("obname", object_name),
+        ("obmat", object_matrix_world),
+        ("items", items),
     ];
     let plain: &[(&str, Plain)] = &[
         ("opbegin", operator_begin),
@@ -2752,7 +2815,6 @@ pub(super) fn functions() -> HostValue {
         ("len", len),
         ("at", item_at),
         ("key", item_named),
-        ("items", items),
         ("make", create),
         ("remove", remove),
         ("link", link),

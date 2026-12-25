@@ -27,6 +27,7 @@ pub struct Dna {
     by_name: HashMap<String, usize>,
     by_type: Box<[Option<NonZeroU16>]>,
     fields_by_name: Vec<HashMap<Arc<str>, usize>>,
+    id_name_ranges: Box<[Option<(u16, u16)>]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,7 +200,7 @@ impl Dna {
             }
             index
         }).collect();
-        Ok(Self {
+        let mut dna = Self {
             names,
             types,
             type_sizes,
@@ -207,7 +208,20 @@ impl Dna {
             by_name,
             by_type,
             fields_by_name,
-        })
+            id_name_ranges: Box::default(),
+        };
+        dna.id_name_ranges = (0..dna.structures.len()).map(|sdna| {
+            let (offset, id) = if dna.structures[sdna].name == "ID" {
+                (0, sdna)
+            } else {
+                let inline = dna.field(sdna, "id").filter(|field| !field.pointer)?;
+                (inline.offset, dna.structure_index_for_type(inline.ty)?)
+            };
+            let name = dna.field(id, "name").filter(|field| !field.pointer)?;
+            let start = offset + name.offset;
+            Some((u16::try_from(start).ok()?, u16::try_from(start + name.size).ok()?))
+        }).collect();
+        Ok(dna)
     }
 
     /// Encode the schema back to a canonical little-endian DNA1 payload.
@@ -294,6 +308,11 @@ impl Dna {
         let index = &self.fields_by_name[sdna];
         let field = index.get(name).or_else(|| index.get(vse::member(&structure.name, name)?))?;
         structure.fields.get(*field)
+    }
+
+    pub(crate) fn id_name_range(&self, sdna: usize) -> Option<Range<usize>> {
+        let (start, end) = self.id_name_ranges.get(sdna).copied().flatten()?;
+        Some(usize::from(start)..usize::from(end))
     }
 
     /// Name of type index `ty`, or the empty string when out of range.

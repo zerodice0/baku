@@ -189,13 +189,19 @@ impl<'a> Value<'a> {
         } else {
             v.data
         };
+        Self::c_string(data)
+    }
+    fn c_string(data: &'a [u8]) -> &'a str {
         let len = data.iter().position(|&x| x == 0).unwrap_or(data.len());
         std::str::from_utf8(&data[..len]).unwrap_or_default()
     }
     pub fn id_name(self) -> &'a str {
-        self.string(if self.ty == "ID" { "name" } else { "id.name" })
-            .get(2..)
-            .unwrap_or_default()
+        let name = self.file.dna().id_name_range(usize::from(self.sdna))
+            .filter(|_| !self.pointer)
+            .and_then(|range| self.data.get(range))
+            .map(Self::c_string)
+            .unwrap_or_else(|| self.string(if self.ty == "ID" { "name" } else { "id.name" }));
+        name.get(2..).unwrap_or_default()
     }
     /// Resolve an address in this ID's DATA namespace with its serialized file offset.
     pub fn block(self, old: u64) -> Option<&'a Block> {

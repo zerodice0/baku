@@ -395,6 +395,25 @@ fn writes_reach_the_document_and_live_vectors_write_through() {
 }
 
 #[test]
+fn direct_object_reads_preserve_live_matrices_bounds_and_removal_errors() {
+    let mut bench = Bench::new();
+    let out = bench.result(
+        "const ob = D.objects.get('Cube'), matrix = ob.matrix_world;\
+         const before = ob.bound_box[6];\
+         ob.location.x = 3;\
+         const x = matrix[0][3];\
+         matrix.translation.y = 4;\
+         const y = ob.location.y;\
+         D.objects.remove(ob);\
+         const errors = ['name','bound_box','matrix_world'].map(key => {\
+             try { return ob[key]; } catch (e) { return e.code; }\
+         });\
+         return [before, x, y, errors];",
+    );
+    assert_eq!(out, json!([[1, 1, 1], 3, 4, ["RNA_REMOVED", "RNA_REMOVED", "RNA_REMOVED"]]));
+}
+
+#[test]
 fn a_bad_write_fails_loud_with_its_code_and_changes_nothing() {
     let (_dir, lib) = library();
     for (code, expected) in [

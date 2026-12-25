@@ -1416,7 +1416,20 @@ impl NativeEngine {
         }
         if let Some(data) = ob.follow("data") {
             if data.ty() == "Mesh" {
-                return Ok(self.document().mesh_position_bounds(data.old())?);
+                let file = self.document();
+                let owner = data.old();
+                let Some(revision) = file.id_revision(owner) else {
+                    return Ok(file.mesh_position_bounds(owner)?);
+                };
+                let mut cache = self.doc.cache.authored_bounds.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = *cache
+                    && entry.owner == owner && entry.revision == revision
+                {
+                    return Ok(entry.bounds);
+                }
+                let bounds = file.mesh_position_bounds(owner)?;
+                *cache = Some(super::AuthoredBounds { owner, revision, bounds });
+                return Ok(bounds);
             }
             if let Some(mesh) = crate::blend_bridge::conversion_mesh(
                 self.document(), data.old(), ob.int("type"),
