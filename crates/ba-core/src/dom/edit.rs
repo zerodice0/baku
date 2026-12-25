@@ -122,6 +122,13 @@ impl<'a> Edit<'a> {
         key.value(self.file)
     }
 
+    pub(super) fn read_action(&self, value: Value<'_>) -> Option<Arc<ba_blend::rig::Action>> {
+        match self.cache.as_ref() {
+            Some(cache) => cache.action_reads.get(value),
+            None => ba_blend::rig::action(value).map(Arc::new),
+        }
+    }
+
     fn exists_id(&self, id: u64) -> bool {
         if self.deleted.contains(&Key::id(id)) {
             return false;

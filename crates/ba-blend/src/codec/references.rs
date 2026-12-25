@@ -15,7 +15,9 @@ type Order = (usize, usize, usize);
 
 #[derive(Clone)]
 pub(super) struct References {
-    blocks: OrdMap<(u64, Order), PointerBlock>,
+    // The last component of Order is the raw block start. Keep only the
+    // owner here; the block header already lives in the file directory.
+    blocks: OrdMap<(u64, Order), u64>,
     offsets: Arc<Vec<Vec<usize>>>,
     id_insert_at: usize,
 }
@@ -93,12 +95,11 @@ impl References {
             }
         }
         if changed && !after.is_empty() {
-            let record = PointerBlock { owner, meta: (&block).into(), start: block.start };
             for item in 0..count {
                 for &offset in offsets {
                     let target = read(after, item * size + offset);
                     if target != 0 {
-                        self.blocks.insert((target, order), record);
+                        self.blocks.insert((target, order), owner);
                     }
                 }
             }
@@ -144,11 +145,19 @@ impl References {
         let additions: HashMap<_, _> = delta.added.iter().enumerate().filter_map(|(i, spec)| {
             spec.owner.is_none().then_some((spec.old, OVERLAY_START_BIT | (next + i)))
         }).collect();
+        let mut last_owner = None;
         for (i, spec) in delta.added.iter().enumerate() {
             let start = OVERLAY_START_BIT | (next + i);
             let owner = spec.owner.unwrap_or(spec.old);
-            let anchor = additions.get(&owner).copied().or_else(|| file.global_raw(owner).map(|b| b.start));
-            let Some(anchor) = anchor else { continue };
+            let anchor = match last_owner {
+                Some((id, anchor)) if id == owner => anchor,
+                _ => {
+                    let Some(anchor) = additions.get(&owner).copied()
+                        .or_else(|| file.global_raw(owner).map(|b| b.start)) else { continue };
+                    last_owner = Some((owner, anchor));
+                    anchor
+                }
+            };
             let block = Block { code: spec.code, old: spec.old, sdna: spec.sdna, count: spec.count, len: spec.payload.len(), start };
             self.update(file.header, file.dna(), block, (owner, anchor), &[], &spec.payload);
         }
@@ -190,7 +199,16 @@ impl Blend<'_> {
     pub fn pointer_blocks(&self, target: u64) -> impl Iterator<Item = PointerBlock> + '_ {
         let refs = self.references.get_or_init(|| References::build(self));
         refs.blocks.range((target, (0, 0, 0))..=(target, (usize::MAX, usize::MAX, usize::MAX)))
-            .map(|(_, &block)| block)
+            .map(|(&(_, (_, _, start)), &owner)| {
+                let block = if start & OVERLAY_START_BIT != 0 {
+                    let slot = start & !OVERLAY_START_BIT;
+                    &self.overlay.as_ref().unwrap().added[slot].as_ref().unwrap().block
+                } else {
+                    let blocks = &self.layout.blocks;
+                    &blocks[blocks.binary_search_by_key(&start, |block| block.start).unwrap()]
+                };
+                PointerBlock { owner, meta: block.into(), start }
+            })
     }
 
     /// Read the exact indexed block, including DATA with a reused or zero address.

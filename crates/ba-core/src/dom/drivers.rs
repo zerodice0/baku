@@ -2248,10 +2248,13 @@ impl NativeEngine {
         Ok(None)
     }
 
-    fn active_action(&self, target_key: Key) -> Option<(ba_blend::rig::Action, i32)> {
+    fn active_action(&self, target_key: Key) -> Option<(std::sync::Arc<ba_blend::rig::Action>, i32)> {
         let file = self.document();
         let data = ba_blend::rig::anim_data(target_key.value(file).ok()?)?;
-        let action = file.action(data.action)?;
+        if file.id_block_meta(data.action)?.code != *b"AC\0\0" {
+            return None;
+        }
+        let action = self.doc.cache.action_reads.get(file.get(data.action)?)?;
         Some((action, data.slot_handle))
     }
 
@@ -2292,10 +2295,10 @@ impl NativeEngine {
     /// emitted by `animated_writes`.
     pub fn note_animated_write(&mut self, h: Handle, data_path: &str, index: i32) {
         let file = self.document();
-        if file.ids("AC").next().is_none() {
-            return;
-        }
         if let Some(owner) = file.get(h.owner()) {
+            if !h.key.is_data() && !data_path.starts_with("nodes[") && owner.ptr("adt") == 0 {
+                return;
+            }
             let owner_ty = owner.ty();
             if matches!(owner_ty, "Material" | "World" | "Lamp" | "Tex" | "bNodeTree") {
                 let owner_has_adt = owner.ptr("adt") != 0;
