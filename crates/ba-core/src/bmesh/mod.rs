@@ -12,6 +12,7 @@ mod edit_topology;
 mod planar_dissolve;
 mod region;
 mod selection;
+mod selection_region;
 mod subdivide;
 mod topology;
 pub mod uv;

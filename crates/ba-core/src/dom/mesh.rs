@@ -2677,6 +2677,9 @@ impl NativeEngine {
                 if old.flags[i] != state.flags[i] {
                     e.foreach_set_ints(mesh,col,"select",&state.flags[i])?;
                 }
+                if old.hidden[i] != state.hidden[i] {
+                    e.foreach_set_ints(mesh,col,"hide",&state.hidden[i])?;
+                }
             }
             if old.history != state.history || old.active_face != state.active_face {
                 e.mesh_write_history(mesh,state)?;
