@@ -9,6 +9,12 @@ mod editor_filters;
 pub use editor_filters::KeyFilter;
 #[path = "animation_editor_nla.rs"]
 mod editor_nla;
+#[path = "animation_editor_slots.rs"]
+mod editor_slots;
+#[path = "animation_editor_clipboard.rs"]
+mod editor_clipboard;
+pub(crate) use editor_clipboard::KeyframeClipboard;
+pub use editor_clipboard::{KeyframePaste, KeyframeMerge, KeyframeOffset, KeyframeValueOffset};
 
 pub(crate) const MODIFIER_TYPES: &[(&str, i64, &str, &str)] = &[
     ("GENERATOR", 1, "FMod_Generator", "Generator"),

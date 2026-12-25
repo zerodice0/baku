@@ -55,7 +55,7 @@ pub fn flip_side(name: &str) -> String {
     name.into()
 }
 
-fn pose_path(path: &str) -> Option<(String, &str)> {
+pub(in crate::dom) fn pose_path(path: &str) -> Option<(String, &str)> {
     let rest = path.strip_prefix("pose.bones[")?;
     let mut json = serde_json::Deserializer::from_str(rest).into_iter::<String>();
     let name = json.next()?.ok()?;

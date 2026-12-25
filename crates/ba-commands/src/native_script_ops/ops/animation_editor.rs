@@ -80,6 +80,7 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "anim.channels_ungroup", keys: &[], poll: grouping_editor, run: edit_channels::<false> },
     Op { id: "anim.channels_delete", keys: &[], poll: channels_editor, run: edit_channels::<true> },
     Op { id: "anim.channels_select_all", keys: &["action"], poll: channels_selection, run: select_channels },
+    Op { id: "anim.separate_slots", keys: &[], poll: has_active_action, run: separate_slots },
     Op { id: "anim.previewrange_set", keys: &["xmin", "xmax", "ymin", "ymax", "wait_for_input"], poll: animation_region, run: define_preview_range },
     Op { id: "anim.keyframe_clear_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<true> },
     Op { id: "anim.keyframe_delete_v3d", keys: &["confirm"], poll: area_active, run: clear_or_delete_object_keys::<false> },
@@ -102,7 +103,7 @@ fn editor(e: &NativeEngine, t: &Targets, ty: i64) -> Option<Handle> {
     t.area_space(e).and_then(|(actual, space)| (actual == ty).then_some(space))
 }
 
-fn action_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+pub(super) fn action_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     editor(e, t, SPACE_ACTION).is_some()
 }
 
@@ -131,7 +132,7 @@ fn graph_selected(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     })
 }
 
-fn graph_editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+pub(super) fn graph_editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     let Some(space) = editor(e, t, SPACE_GRAPH) else { return false; };
     // Unsupported filters must still report an explicit refusal on execution.
     editor_curves(e, t, space, SPACE_GRAPH, true).map_or(true, |curves| !curves.is_empty())
@@ -286,6 +287,38 @@ fn select_channels(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _
         }
         Ok(FINISHED)
     })
+}
+
+pub(super) fn clipboard_curves<const GRAPH: bool>(
+    e: &NativeEngine, t: &Targets, paste: bool,
+) -> Rna<(Handle, Vec<Handle>, bool)> {
+    let ty = if GRAPH { SPACE_GRAPH } else { SPACE_ACTION };
+    let space = editor(e, t, ty).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    require_unmapped_time(e, t, space, if paste { "paste" } else { "copy" })?;
+    let mut curves = editor_curve_channels(e, t, space, ty, paste, GRAPH && !paste)?;
+    let mut selection = false;
+    if GRAPH || paste {
+        selection = curves.iter().any(|&curve| e.value(curve).is_ok_and(|v| v.int("flag") & 2 != 0));
+        if selection {
+            curves.retain(|&curve| e.value(curve).is_ok_and(|v| v.int("flag") & 2 != 0));
+        }
+    }
+    Ok((space, curves, selection))
+}
+
+fn active_action(e: &NativeEngine, t: &Targets) -> Option<Handle> {
+    let ad = e.ptr(t.active(e)?, "adt").ok().flatten()?;
+    e.ptr(ad, "action").ok().flatten()
+}
+
+fn has_active_action(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    active_action(e, t).is_some()
+}
+
+fn separate_slots(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let action = active_action(e, t).ok_or_else(|| ShimError::missing("active object action"))?;
+    e.separate_action_slots(action)?;
+    Ok(FINISHED)
 }
 
 fn animdata_fcurves(e: &NativeEngine, ad: Handle, action: Handle) -> Rna<Vec<Handle>> {
