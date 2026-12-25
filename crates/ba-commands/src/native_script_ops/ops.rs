@@ -988,7 +988,6 @@ struct Targets {
     constraint: Option<Handle>,
     active_pose_bone: Option<Handle>,
     light: Option<Handle>,
-    collection: Option<Handle>,
     node_tree: Option<Handle>,
     active_node: Option<Handle>,
     freestyle_module: Option<Handle>,
@@ -1054,7 +1053,6 @@ impl Targets {
         let mut constraint = None;
         let mut active_pose_bone = None;
         let mut light = None;
-        let mut collection = None;
         let mut node_tree = None;
         let mut active_node = None;
         let mut freestyle_module = None;
@@ -1083,7 +1081,6 @@ impl Targets {
                 "active_pose_bone" => active_pose_bone = Some(record(key, value, "bPoseChannel")?),
                 "light" if !value.is_null() => light = Some(record(key, value, "Lamp")?),
                 "light" => light = None,
-                "collection" => collection = Some(record(key, value, "Collection")?),
                 "node_tree" => node_tree = Some(record(key, value, "bNodeTree")?),
                 "active_node" => active_node = Some(record(key, value, "bNode")?),
                 "freestyle_module" => freestyle_module = Some(record(key,value,"FreestyleModuleConfig")?),
@@ -1152,7 +1149,6 @@ impl Targets {
             constraint,
             active_pose_bone,
             light,
-            collection,
             node_tree,
             active_node,
             freestyle_module,

@@ -1224,7 +1224,6 @@ pub struct NativeEngine {
     defer_eval_depth: usize,
     freestyle_clipboard: Option<std::sync::Arc<nested::freestyle::LineSetClipboard>>,
     legacy_curve_row: Option<((Handle,usize,usize),bool)>,
-    uv_clipboard: Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>>,
     editor_clipboard: EditorClipboard,
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
@@ -1372,11 +1371,11 @@ impl NativeEngine {
     }
 
     pub fn uv_copy_islands(&mut self, islands: Vec<crate::bmesh::uv::ClipboardIsland>) {
-        self.uv_clipboard=Some(islands.into());
+        self.editor_clipboard.uv = Some(islands.into());
     }
 
-    pub fn uv_clipboard(&self)->Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>> {
-        self.uv_clipboard.clone()
+    pub fn uv_clipboard(&self) -> Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>> {
+        self.editor_clipboard.uv.clone()
     }
 
     fn from_document(doc: Document) -> Self {
@@ -1398,7 +1397,6 @@ impl NativeEngine {
             defer_eval_depth: 0,
             freestyle_clipboard: None,
             legacy_curve_row: None,
-            uv_clipboard: None,
             editor_clipboard: Default::default(),
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
@@ -1723,7 +1721,6 @@ impl NativeEngine {
             let outer_pending = self.transaction_pending_link.take();
             let freestyle_clipboard = self.freestyle_clipboard.clone();
             let legacy_curve_row = self.legacy_curve_row;
-            let uv_clipboard = self.uv_clipboard.clone();
             let editor_clipboard = self.editor_clipboard.clone();
             self.in_transaction = true;
             self.transaction_base = Some(backup.clone());
@@ -1737,7 +1734,6 @@ impl NativeEngine {
                     if let Err(error) = self.materialize_pending_link() {
                         self.freestyle_clipboard = freestyle_clipboard;
                         self.legacy_curve_row = legacy_curve_row;
-                        self.uv_clipboard = uv_clipboard;
                         self.editor_clipboard = editor_clipboard;
                         self.transaction_pending_link = None;
                         self.transaction_pending_link = outer_pending;
@@ -1757,7 +1753,6 @@ impl NativeEngine {
                             if let Err(error) = self.publish(doc, (*graph).clone()) {
                                 self.freestyle_clipboard = freestyle_clipboard;
                                 self.legacy_curve_row = legacy_curve_row;
-                                self.uv_clipboard = uv_clipboard;
                                 self.editor_clipboard = editor_clipboard;
                                 self.doc = backup;
                                 guard.active = false;
@@ -1772,7 +1767,6 @@ impl NativeEngine {
                 Ok(Err(error)) => {
                     self.freestyle_clipboard = freestyle_clipboard;
                     self.legacy_curve_row = legacy_curve_row;
-                    self.uv_clipboard = uv_clipboard;
                     self.editor_clipboard = editor_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
@@ -1783,7 +1777,6 @@ impl NativeEngine {
                 Err(payload) => {
                     self.freestyle_clipboard = freestyle_clipboard;
                     self.legacy_curve_row = legacy_curve_row;
-                    self.uv_clipboard = uv_clipboard;
                     self.editor_clipboard = editor_clipboard;
                     self.transaction_pending_link = outer_pending;
                     self.doc = backup;
@@ -1815,7 +1808,6 @@ impl NativeEngine {
             defer_eval_depth: 0,
             freestyle_clipboard: self.freestyle_clipboard.clone(),
             legacy_curve_row: self.legacy_curve_row,
-            uv_clipboard: self.uv_clipboard.clone(),
             editor_clipboard: self.editor_clipboard.clone(),
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
@@ -1834,7 +1826,6 @@ impl NativeEngine {
         }
         self.freestyle_clipboard = staged.freestyle_clipboard;
         self.legacy_curve_row = staged.legacy_curve_row;
-        self.uv_clipboard = staged.uv_clipboard;
         self.editor_clipboard = staged.editor_clipboard;
         guard.active = false;
         Ok(result)

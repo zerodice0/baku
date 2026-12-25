@@ -8,6 +8,8 @@ pub(super) struct EditorClipboard {
     pub(super) world: Option<std::sync::Arc<super::animation::bake::WorldClipboard>>,
     pub(super) nodes: Option<std::sync::Arc<super::node_edit::NodeClipboard>>,
     pub(super) objects: Option<std::sync::Arc<IdClipboard>>,
+    pub(super) pose: Option<std::sync::Arc<std::collections::HashMap<String, super::pose::PoseClipboardTransform>>>,
+    pub(super) uv: Option<std::sync::Arc<[crate::bmesh::uv::ClipboardIsland]>>,
 }
 
 struct IdRef {

@@ -339,12 +339,12 @@ impl NativeEngine {
                 rotation,rotation_mode,
             });
         }
-        self.pose_clipboard=Some(std::sync::Arc::new(values));
+        self.editor_clipboard.pose=Some(std::sync::Arc::new(values));
         Ok(())
     }
 
     pub fn pose_clipboard(&self)->Option<&std::collections::HashMap<String,PoseClipboardTransform>> {
-        self.pose_clipboard.as_deref()
+        self.editor_clipboard.pose.as_deref()
     }
 
     pub fn pose_bones(&self, object: Handle) -> Result<Vec<Handle>> {
