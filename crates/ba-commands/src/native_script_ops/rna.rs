@@ -1127,6 +1127,20 @@ fn create(args: Vec<HostValue>) -> Host {
                             (idname, name)
                         }
                     };
+                    // An unregistered type would be saved as an "undefined" node without sockets.
+                    let tree = run.engine.value(*owner)?.string("idname");
+                    if matches!(tree, "ShaderNodeTree" | "CompositorNodeTree" | "GeometryNodeTree" | "TextureNodeTree")
+                        && ba_core::dom::NativeEngine::blender_editor_node(tree, &idname).is_none()
+                    {
+                        let hint = if idname == "CompositorNodeComposite" {
+                            "; use NodeGroupOutput for the compositor's result"
+                        } else {
+                            ""
+                        };
+                        return Err(ShimError::rna_type(format!(
+                            "node type {idname:?} is not registered for {tree}{hint}"
+                        )));
+                    }
                     run.engine.transaction(|engine| {
                         let node = engine.create_node(*owner, &idname, &name)?;
                         populate_default_node_sockets(engine, *owner, node, &idname)?;

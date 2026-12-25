@@ -387,13 +387,13 @@ mod track4 {
 
             let mesh_id = id(0x50);
             let mesh = Mesh {
-                positions: base.to_vec(),
-                indices: vec![[0, 1, 2], [0, 2, 3]],
-                normals: mesh_normals.clone(),
+                positions: base.to_vec().into(),
+                indices: vec![[0, 1, 2], [0, 2, 3]].into(),
+                normals: mesh_normals.clone().into(),
                 corner_normals: false,
-                uv: uv.to_vec(),
-                tri_material: vec![0, 1],
-                tri_flags: vec![1, 1],
+                uv: uv.to_vec().into(),
+                tri_material: vec![0, 1].into(),
+                tri_flags: vec![1, 1].into(),
                 slots: vec![mat_a, mat_b],
                 ..Default::default()
             };

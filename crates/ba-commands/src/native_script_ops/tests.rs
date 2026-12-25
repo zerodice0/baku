@@ -2829,6 +2829,23 @@ fn script_operators_do_what_blender_s_do() {
     );
 }
 
+/// Blender 5.3 refuses these names; a node without sockets would only show up in the render.
+#[test]
+fn nodes_new_refuses_types_the_tree_does_not_register() {
+    let mut bench = Bench::new();
+    let out = bench.result(
+        r#"const m = D.materials.new('M'); m.use_nodes = true;
+        const c = D.node_groups.new('C', 'CompositorNodeTree'), x = D.node_groups.new('T', 'TextureNodeTree');
+        const before = m.node_tree.nodes.length;
+        const refused = [[m.node_tree, 'ShaderNodeTexPointDensity'], [m.node_tree, 'ShaderNodeNope'],
+            [m.node_tree, 'GeometryNodeSetPosition'], [c, 'CompositorNodeComposite'], [x, 'TextureNodeNope']]
+            .map(([tree, id]) => { try { tree.nodes.new(id); return 'made'; } catch (e) { return String(e).includes('not registered'); } });
+        return [refused, m.node_tree.nodes.length - before, m.node_tree.nodes.new('NodeReroute').bl_idname,
+            c.nodes.new('NodeGroupOutput').bl_idname, x.nodes.new('TextureNodeOutput').bl_idname];"#,
+    );
+    assert_eq!(out, json!([[true, true, true, true, true], 0, "NodeReroute", "NodeGroupOutput", "TextureNodeOutput"]));
+}
+
 #[test]
 fn shader_nodes_extra_props_color_ramp_curves_group_and_material_slot_link() {
     let mut bench = Bench::new();
@@ -2849,7 +2866,7 @@ fn shader_nodes_extra_props_color_ramp_curves_group_and_material_slot_link() {
             'ShaderNodeBsdfToon', 'ShaderNodeBsdfHair', 'ShaderNodeBsdfHairPrincipled',
             'ShaderNodeBsdfRayPortal', 'ShaderNodeTexBrick', 'ShaderNodeTexMagic',
             'ShaderNodeTexWhiteNoise', 'ShaderNodeTexGabor', 'ShaderNodeTexIES',
-            'ShaderNodeTexPointDensity', 'ShaderNodeMix', 'ShaderNodeTexVoronoi',
+            'ShaderNodeMix', 'ShaderNodeTexVoronoi',
             'ShaderNodeTexWave', 'ShaderNodeTexGradient', 'ShaderNodeTexSky',
             'ShaderNodeValToRGB', 'ShaderNodeMath', 'ShaderNodeVectorMath',
             'ShaderNodeNormalMap', 'ShaderNodeBump', 'ShaderNodeMapping',
