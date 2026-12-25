@@ -396,6 +396,42 @@ return [geom.map(v=>Array.from(v.co)), Array.from(bm.edges[0].verts, v=>Array.fr
 }
 
 #[test]
+fn bmesh_extrude_region_keeps_originals_until_an_input_edge_touches_an_outside_face() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import bmesh from "bmesh";
+const me = D.meshes.new("Strip and Island");
+me.from_pydata(
+  [[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0],[4,0,0],[5,0,0],[5,1,0],[4,1,0]],
+  [], [[0,1,4,3],[1,2,5,4],[6,7,8,9]]
+);
+return [
+  [[0],0,false,false], [[0],0,false,true], [[0],1,false,false], [[0],2,false,false],
+  [[0],2,true,false], [[0],2,true,true], [[0,2],2,false,false], [[0,1],2,false,false],
+].map(([ids, include, use_keep_orig, skip_input_flip]) => {
+  const bm = bmesh.new();
+  bm.from_mesh(me);
+  const input = ids.map(i => bm.faces[i]);
+  const edges = include === 2 ? [...new Set(input.flatMap(f => Array.from(f.edges)))]
+    : include === 1 ? [input[0].edges[0]] : [];
+  const {geom} = bmesh.ops.extrude_face_region(bm, {geom:[...edges,...input], use_keep_orig, skip_input_flip});
+  const newVerts = geom.filter(e => e.co !== undefined);
+  bmesh.ops.translate(bm, {verts:newVerts, vec:[0,0,1]});
+  const original = ids.map(i => {
+    const signature = Array.from(me.polygons[i].vertices).slice().sort((a,b)=>a-b).join();
+    const face = Array.from(bm.faces).find(f => Array.from(f.verts, v=>v.index).sort((a,b)=>a-b).join() === signature);
+    return face ? Array.from(face.verts, v=>v.index) : null;
+  });
+  return [bm.faces.length, geom.length, original];
+});
+"#);
+    assert_eq!(actual, json!([
+        [8,9,[[0,3,4,1]]], [8,9,[[0,1,4,3]]], [8,9,[[0,3,4,1]]], [7,9,[null]],
+        [8,9,[[0,3,4,1]]], [8,9,[[0,1,4,3]]], [11,18,[null,null]], [11,15,[[0,3,4,1],[1,4,5,2]]],
+    ]));
+}
+
+#[test]
 fn pydata_row_forms_keep_coordinates_edge_order_and_wrapping_indices() {
     let mut b = Bench::new();
     let actual = b.result(r#"

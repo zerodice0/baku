@@ -57,6 +57,12 @@ pub struct Mesh {
 fn key(a: usize, b: usize) -> Edge {
     [a.min(b), a.max(b)]
 }
+
+// BMesh index limits keep each endpoint within 32 bits.
+fn packed_edge([a, b]: Edge) -> u64 {
+    ((a as u64) << 32) | b as u64
+}
+
 impl Face {
     pub fn new(vertices: impl IntoIterator<Item = usize>) -> Self {
         Self {
@@ -184,7 +190,7 @@ impl Mesh {
         let mut edges = FxHashSet::with_capacity_and_hasher(self.edges.len(), Default::default());
         for &[a, b] in &self.edges {
             ensure!(
-                a < n && b < n && a != b && edges.insert(key(a, b)),
+                a < n && b < n && a != b && edges.insert(packed_edge(key(a, b))),
                 "invalid or duplicate edge"
             );
         }
@@ -218,17 +224,17 @@ impl Mesh {
         let mut seen = FxHashSet::with_capacity_and_hasher(self.edges.len(), Default::default());
         self.edges.retain(|&[a, b]| {
             let k = key(a, b);
-            (now.as_ref().is_none_or(|now| !old.contains(&k) || now.contains(&k))) && seen.insert(k)
+            (now.as_ref().is_none_or(|now| !old.contains(&k) || now.contains(&k))) && seen.insert(packed_edge(k))
         });
         for f in &self.faces {
             for (a, b) in f.pairs() {
-                if seen.insert(key(a.vertex, b.vertex)) {
+                if seen.insert(packed_edge(key(a.vertex, b.vertex))) {
                     self.edges.push([a.vertex, b.vertex]);
                 }
             }
         }
         for attr in &mut self.attrs.edge_attrs {
-            attr.values.retain(|k,_| seen.contains(k));
+            attr.values.retain(|&k,_| seen.contains(&packed_edge(k)));
         }
     }
 

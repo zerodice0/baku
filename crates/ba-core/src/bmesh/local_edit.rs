@@ -2,9 +2,6 @@
 //! editing; deletion compacts them in order only when the DOM needs the cage.
 use super::{selection::signature, *};
 
-// BMesh budgets bound vertex and edge indices to 32 bits.
-fn packed([a, b]: Edge) -> u64 { ((a as u64) << 32) | b as u64 }
-
 #[derive(Clone, Copy)]
 struct EdgeInfo {
     index: u32,
@@ -46,11 +43,11 @@ impl EditCage {
         // Only the original boundary can be shared with preexisting faces.
         // Subsequent selected faces use those edges or vertices added here.
         let mut boundary: FxHashMap<_, _> = self.mesh.faces[face].pairs()
-            .map(|(a, b)| (packed(key(a.vertex, b.vertex)), EdgeInfo { index: u32::MAX, faces: 0 }))
+            .map(|(a, b)| (packed_edge(key(a.vertex, b.vertex)), EdgeInfo { index: u32::MAX, faces: 0 }))
             .collect();
         let mut missing = boundary.len();
         for (i, &[a, b]) in self.mesh.edges.iter().enumerate() {
-            if let Some(edge) = boundary.get_mut(&packed(key(a, b))) {
+            if let Some(edge) = boundary.get_mut(&packed_edge(key(a, b))) {
                 edge.index = i as u32;
                 missing -= 1;
                 if missing == 0 { break; }
@@ -59,7 +56,7 @@ impl EditCage {
         if missing != 0 { return false; }
         for face in &self.mesh.faces {
             for (a, b) in face.pairs() {
-                if let Some(edge) = boundary.get_mut(&packed(key(a.vertex, b.vertex))) {
+                if let Some(edge) = boundary.get_mut(&packed_edge(key(a.vertex, b.vertex))) {
                     edge.faces += 1;
                 }
             }
@@ -90,7 +87,7 @@ impl EditCage {
                 signature(&self.mesh, d, i).map(|sig| (d, i, sig))
             }).collect();
             let mut top = Vec::with_capacity(1);
-            self.mesh.offset_region(op, &[face], |e| self.edges[&packed(e)].faces as usize, Some(&mut top))?;
+            self.mesh.offset_region(op, &[face], |e| self.edges[&packed_edge(e)].faces as usize, Some(&mut top), None)?;
             if !self.mesh.positions[vertex_start..].iter().all(|p| p.is_finite())
                 || std::iter::once(face).chain(face_start..self.mesh.faces.len())
                     .any(|i| self.mesh.faces[i].corners.iter().any(|c| !c.uv.is_finite()))
@@ -118,11 +115,11 @@ impl EditCage {
                 bail!("nonfinite position or corner UV");
             }
             for (a,b) in old.pairs() {
-                self.edges.get_mut(&packed(key(a.vertex,b.vertex))).unwrap().faces -= 1;
+                self.edges.get_mut(&packed_edge(key(a.vertex,b.vertex))).unwrap().faces -= 1;
             }
             for i in std::iter::once(face).chain(face_start..self.mesh.faces.len()) {
                 for (a,b) in self.mesh.faces[i].pairs() {
-                    let edge = packed(key(a.vertex,b.vertex));
+                    let edge = packed_edge(key(a.vertex,b.vertex));
                     let row = self.edges.entry(edge).or_insert_with(|| {
                         let index = self.mesh.edges.len() as u32;
                         self.mesh.edges.push([a.vertex,b.vertex]);
@@ -142,7 +139,7 @@ impl EditCage {
                 let j = self.remap(d, i, &sig)?;
                 let selected = match d {
                     0 => boundary.corners.iter().any(|c| c.vertex == j),
-                    1 => boundary.pairs().any(|(a,b)| self.edges[&packed(key(a.vertex,b.vertex))].index as usize == j),
+                    1 => boundary.pairs().any(|(a,b)| self.edges[&packed_edge(key(a.vertex,b.vertex))].index as usize == j),
                     _ => top == j,
                 };
                 (selected && !self.hidden(d, j)).then_some([d,j])
