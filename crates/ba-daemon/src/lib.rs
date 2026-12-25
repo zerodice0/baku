@@ -736,32 +736,58 @@ pub fn serve_with_gpu_mode(
 }
 
 struct Diagnostics {
+    report: Arc<std::sync::Mutex<MemoryReport>>,
+    sampled: Instant,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+struct MemoryReport {
     path: PathBuf,
     pid: u32,
     peak: u64,
-    sampled: Instant,
 }
 
 impl Diagnostics {
     fn new(runtime_root: &Path, session_id: &str) -> Self {
-        let mut state = Self {
+        let mut report = MemoryReport {
             path: ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json")),
             pid: std::process::id(),
             peak: 0,
-            sampled: Instant::now(),
         };
-        state.sample(None);
-        state
-    }
-
-    fn activity(&mut self) {
-        if self.sampled.elapsed() >= Duration::from_secs(1) {
-            self.sample(None);
+        report.write(false);
+        Self {
+            report: Arc::new(std::sync::Mutex::new(report)),
+            sampled: Instant::now(),
+            writer: None,
         }
     }
 
-    fn sample(&mut self, exit: Option<bool>) {
+    fn activity(&mut self) {
+        if self.sampled.elapsed() < Duration::from_secs(1)
+            || self.writer.as_ref().is_some_and(|writer| !writer.is_finished())
+        {
+            return;
+        }
         self.sampled = Instant::now();
+        let report = Arc::clone(&self.report);
+        // The atomic diagnostic receipt includes a flush to disk. An
+        // interactive request queued behind this one must not wait on it.
+        self.writer = thread::Builder::new()
+            .name("ba-daemon-diag".into())
+            .spawn(move || report.lock().unwrap_or_else(|e| e.into_inner()).write(false))
+            .ok();
+    }
+
+    fn finish(self, clean_exit: bool) {
+        if let Some(writer) = self.writer {
+            let _ = writer.join();
+        }
+        self.report.lock().unwrap_or_else(|e| e.into_inner()).write(clean_exit);
+    }
+}
+
+impl MemoryReport {
+    fn write(&mut self, clean_exit: bool) {
         let rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
         self.peak = self.peak.max(rss);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -775,7 +801,7 @@ impl Diagnostics {
                 self.peak = self.peak.max(max * scale);
             }
         }
-        write_daemon_diag(&self.path, self.pid, rss, self.peak, exit.unwrap_or(false));
+        write_daemon_diag(&self.path, self.pid, rss, self.peak, clean_exit);
     }
 }
 
@@ -1008,7 +1034,7 @@ fn serve_in_runtime(
         park_on_idle,
         &mut diagnostics,
     );
-    diagnostics.sample(Some(result.is_ok()));
+    diagnostics.finish(result.is_ok());
 
     drop(permit);
     ba_commands::render_executor::install(None);
