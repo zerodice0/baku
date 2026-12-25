@@ -1290,7 +1290,7 @@ impl NativeEngine {
     /// `materials.append(None)`.
     pub fn append_empty_material_slot(&mut self, handle: Handle) -> Result<()> {
         let kind = self.kind(handle)?;
-        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+        if !matches!(kind, Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::Object) {
             return Err(ShimError::value("expected a mesh, curves, volume or object"));
         }
         self.writable(handle)?;
@@ -1302,7 +1302,7 @@ impl NativeEngine {
         self.check_driven(handle, "material_slots")?;
         let object_id = handle.old();
         self.edit(|edit| match kind {
-            Kind::Mesh | Kind::Curves | Kind::Volume => {
+            Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume => {
                 append_mesh_slot_edit(edit, object_id, 0)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, 0),
