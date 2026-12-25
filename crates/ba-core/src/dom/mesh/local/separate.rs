@@ -92,6 +92,15 @@ impl Split {
             sharp_face: input.sharp.as_ref().map(|p| row::<1>(p, face).map(|r| vec![r[0] != 0])).unwrap_or(Some(Vec::new()))?,
             ..Default::default()
         };
+        // The separated object is selected; the original only keeps an
+        // active face, remapping it by coordinates if it was separated.
+        let mut active_face = usize::try_from(source.mesh.int("act_face")).ok().filter(|&i| i < nf);
+        if active_face == Some(face) {
+            let mut signature = Vec::with_capacity(n);
+            input.signature(face, &mut signature)?;
+            active_face = input.find_signature_face(nf, &signature, |i| i == face)?;
+        }
+        let active_face = active_face.map(|i| i - usize::from(i > face));
         let split_edges = if drop_verts.is_empty() {
             remove_rows(input.edges, 8, &drop_edges)
         } else {
@@ -117,7 +126,7 @@ impl Split {
             }
             Some(out.into())
         };
-        let new_corners = end_columns(input.corners.clone(), &drop_verts)?;
+        let new_corners = end_columns(input.corners, &drop_verts)?;
         let new_corner_edges = end_columns(input.corner_edges, &drop_edges)?;
         let offsets = if nf == 1 { None } else {
             let mut out = Vec::with_capacity(4 * nf);
@@ -128,7 +137,7 @@ impl Split {
             Some(out.into())
         };
         let mut retained = vec![
-            attribute("position", DT_FLOAT3, DOMAIN_POINT, new_verts, remove_rows(input.position.clone(), 12, &drop_verts)),
+            attribute("position", DT_FLOAT3, DOMAIN_POINT, new_verts, remove_rows(input.position, 12, &drop_verts)),
             attribute(".edge_verts", DT_INT32_2D, DOMAIN_EDGE, new_edges, split_edges),
             attribute(".corner_vert", DT_INT32, DOMAIN_CORNER, new_loops, new_corners),
             attribute(".corner_edge", DT_INT32, DOMAIN_CORNER, new_loops, new_corner_edges),
@@ -137,57 +146,6 @@ impl Split {
             if let Some(p) = input.material { retained.push(attribute("material_index", DT_INT32, DOMAIN_FACE, nf - 1, remove_rows(p, 4, &[face as i32]))); }
             if let Some(p) = input.sharp { retained.push(attribute("sharp_face", DT_BOOL, DOMAIN_FACE, nf - 1, remove_rows(p, 1, &[face as i32]))); }
         }
-        // Selection is not part of the geometry extracted by BMesh. The
-        // separated object is fully selected; the original is deselected.
-        let mut active_face = usize::try_from(source.mesh.int("act_face")).ok().filter(|&i| i < nf);
-        if active_face == Some(face) {
-            // History is keyed by coordinate signatures, not topology IDs.
-            // A coincident copy in the retained mesh may take over as active.
-            let mut signature: Vec<_> = selected.positions.iter().map(|p| p.map(f32::to_bits)).collect();
-            signature.sort_unstable();
-            let mut candidate = Vec::with_capacity(n);
-            let position = signature[0];
-            let mut matches = Vec::new();
-            let mut at = 0;
-            for chunk in input.position.chunks() {
-                if chunk.len() % 12 != 0 { return None; }
-                for (i, p) in number_rows::<3>(chunk).enumerate() {
-                    if p.map(|b| b as u32) == position { matches.push((at + i) as i32); }
-                }
-                at += chunk.len() / 12;
-            }
-            let mut candidates = Vec::new();
-            let mut at = 0;
-            for chunk in input.corners.chunks() {
-                for (i, [v]) in number_rows::<1>(chunk).enumerate() {
-                    let loop_id = at + i;
-                    if (start..end).contains(&loop_id) || matches.binary_search(&v).is_err() { continue; }
-                    let mut lo = 0;
-                    let mut hi = nf;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let offset = i32::from_le_bytes(row(&input.offsets, mid + 1)?);
-                        if offset as usize <= loop_id { lo = mid + 1; } else { hi = mid; }
-                    }
-                    if candidates.last() != Some(&lo) { candidates.push(lo); }
-                }
-                at += chunk.len() / 4;
-            }
-            active_face = candidates.into_iter().find(|&i| {
-                let Some(start) = row(&input.offsets, i).map(i32::from_le_bytes) else { return false; };
-                let Some(end) = row(&input.offsets, i + 1).map(i32::from_le_bytes) else { return false; };
-                if end - start != n as i32 { return false; }
-                candidate.clear();
-                for c in start..end {
-                    let Some(v) = row(&input.corners, c as usize).map(i32::from_le_bytes) else { return false; };
-                    let Some(p) = ints::<3, 12>(&input.position, v as usize) else { return false; };
-                    candidate.push(p.map(|b| b as u32));
-                }
-                candidate.sort_unstable();
-                candidate == signature
-            });
-        }
-        let active_face = active_face.map(|i| i - usize::from(i > face));
         Some(Self { selected, retained, counts: [new_verts, new_edges, nf - 1, new_loops], offsets, state: EditSelection { active_face, ..Default::default() } })
     }
 }
@@ -228,7 +186,7 @@ mod tests {
 
             assert!(e.mesh_separate_face_flat(object)?);
             let part = e.find(Kind::Object, "Split.001")?;
-            let fast_pair = [object, part].map(|h| e.mesh_read(h).unwrap());
+            let fast_pair = [object, part].map(|h| column_bytes(&e, h).unwrap());
             let fast_states = [object, part].map(|h| e.mesh_edit_selection(h).unwrap());
             e.restore(&selected)?;
 
@@ -250,14 +208,7 @@ mod tests {
             state.remap_captured_history(&retained, history);
             e.mesh_write_edit_geometry(object, retained, &state, false)?;
             for (i, h) in [object, new_object].into_iter().enumerate() {
-                let baseline = e.mesh_read(h)?;
-                let fast = &fast_pair[i];
-                assert_eq!(fast.positions, baseline.positions);
-                assert_eq!(fast.edges, baseline.edges);
-                assert_eq!(fast.face_offsets, baseline.face_offsets);
-                assert_eq!(fast.corner_verts, baseline.corner_verts);
-                assert_eq!(fast.corner_edges, baseline.corner_edges);
-                assert_eq!(fast.sharp_face, baseline.sharp_face);
+                assert_eq!(fast_pair[i], column_bytes(&e, h)?);
                 assert_eq!(fast_states[i], e.mesh_edit_selection(h)?);
             }
         }

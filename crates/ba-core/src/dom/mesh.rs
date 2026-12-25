@@ -3476,20 +3476,14 @@ mod tests {
                     assert_eq!(face, 0);
                     Ok(Some(op.clone()))
                 })?, Some(true));
-                let fast = engine.mesh_read(object)?;
+                let fast = local::column_bytes(&engine, object)?;
                 let fast_state = engine.mesh_edit_selection(object)?;
                 engine.restore(&checkpoint)?;
 
                 let mut cage = engine.mesh_edit_cage(object)?.unwrap();
                 assert!(cage.apply(&op).unwrap());
                 engine.mesh_commit_edit_cage(object, cage)?;
-                let regular = engine.mesh_read(object)?;
-                assert_eq!(fast.positions, regular.positions, "{op}");
-                assert_eq!(fast.edges, regular.edges, "{op}");
-                assert_eq!(fast.corner_verts, regular.corner_verts, "{op}");
-                assert_eq!(fast.corner_edges, regular.corner_edges, "{op}");
-                assert_eq!(fast.face_offsets, regular.face_offsets, "{op}");
-                assert_eq!(fast.sharp_face, regular.sharp_face, "{op}");
+                assert_eq!(fast, local::column_bytes(&engine, object)?, "{op}");
                 assert_eq!(fast_state, engine.mesh_edit_selection(object)?, "{op}");
                 engine.restore(&checkpoint)?;
             }

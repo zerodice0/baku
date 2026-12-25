@@ -410,6 +410,17 @@ pub(super) fn run_edit(
             done = true;
             continue;
         }
+        if name == "bevel" {
+            let mut local_warnings = Vec::new();
+            if e.mesh_bevel_patch_flat(o, |e, flags| {
+                edit_kernel_with_ids(e, o, name, k, || e.mesh_collection_len(o, "edges"),
+                    flags, &[], &mut local_warnings)
+            })? {
+                warnings.extend(local_warnings);
+                done = true;
+                continue;
+            }
+        }
         let mut mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
         match name {

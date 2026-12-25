@@ -3,7 +3,23 @@
 use super::*;
 use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
 
+mod bevel;
 mod separate;
+
+#[cfg(test)]
+pub(super) fn column_bytes(engine: &NativeEngine, object: Handle) -> Result<Vec<(String, Vec<u8>)>> {
+    let mesh = engine.mesh_target_read(object)?;
+    let value = engine.value(mesh)?;
+    let doc = engine.document();
+    let schema = require_modern_mesh(doc, value)?;
+    let payload = |old| doc.shared_local_payload(mesh.old(), old)
+        .map(|p| p.chunks().flatten().copied().collect()).unwrap_or_default();
+    let mut columns: Vec<_> = inspect_attrs(doc, value, &schema)?.attrs.into_iter()
+        .map(|a| (a.name, payload(a.values_ptr))).collect();
+    columns.push(("poly_offset_indices".into(), payload(value.ptr("poly_offset_indices"))));
+    columns.push(("mselect".into(), payload(value.ptr("mselect"))));
+    Ok(columns)
+}
 
 const COUNT_FIELDS: [[&str; 4]; 2] = [
     ["totvert", "totedge", "totpoly", "totloop"],
@@ -164,6 +180,64 @@ impl FaceInput {
             material: source.optional_attr("material_index", DOMAIN_FACE, 4)?,
             sharp: source.optional_attr("sharp_face", DOMAIN_FACE, 1)?,
         })
+    }
+
+    fn face_at(&self, count: usize, corner: usize) -> Option<usize> {
+        let mut lo = 0;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if i32::from_le_bytes(row(&self.offsets, mid + 1)?) as usize <= corner { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        (lo < count).then_some(lo)
+    }
+
+    fn signature(&self, face: usize, result: &mut Vec<[u32; 3]>) -> Option<()> {
+        let start = i32::from_le_bytes(row(&self.offsets, face)?) as usize;
+        let end = i32::from_le_bytes(row(&self.offsets, face + 1)?) as usize;
+        result.clear();
+        for c in start..end {
+            let v = i32::from_le_bytes(row(&self.corners, c)?) as usize;
+            result.push(ints::<3, 12>(&self.position, v)?.map(|b| b as u32));
+        }
+        result.sort_unstable();
+        Some(())
+    }
+
+    // Look only at faces containing a vertex with the first point of the
+    // signature. A separate full-cage path handles fragmented position rows.
+    fn find_signature_face(
+        &self, count: usize, signature: &[[u32; 3]], ignored: impl Fn(usize) -> bool,
+    ) -> Option<Option<usize>> {
+        let mut vertices = Vec::new();
+        let mut at = 0;
+        for span in self.position.chunks() {
+            if span.len() % 12 != 0 { return None; }
+            for (i, p) in number_rows::<3>(span).enumerate() {
+                if p.map(|b| b as u32) == signature[0] { vertices.push((at + i) as i32); }
+            }
+            at += span.len() / 12;
+        }
+        let mut tested = None;
+        let mut candidate = Vec::with_capacity(signature.len());
+        let mut at = 0;
+        for span in self.corners.chunks() {
+            for (i, [v]) in number_rows::<1>(span).enumerate() {
+                if vertices.binary_search(&v).is_err() { continue; }
+                let face = self.face_at(count, at + i)?;
+                if tested == Some(face) { continue; }
+                tested = Some(face);
+                if ignored(face) { continue; }
+                let start = i32::from_le_bytes(row(&self.offsets, face)?);
+                let end = i32::from_le_bytes(row(&self.offsets, face + 1)?);
+                if end - start != signature.len() as i32 { continue; }
+                self.signature(face, &mut candidate)?;
+                if candidate == signature { return Some(Some(face)); }
+            }
+            at += span.len() / 4;
+        }
+        Some(None)
     }
 }
 
