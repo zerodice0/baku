@@ -161,6 +161,7 @@ impl CollectionData {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ViewData {
     bases: HashMap<u64, Vec<u64>>,
+    selected: HashSet<u64>,
 }
 
 impl ViewData {
@@ -218,6 +219,9 @@ fn scan_view(value: Value<'_>) -> ViewData {
         let object = base.ptr("object");
         if object != 0 {
             data.bases.entry(object).or_default().push(base.old());
+        }
+        if base.int("flag") & 1 != 0 {
+            data.selected.insert(base.old());
         }
     }
     data
@@ -300,6 +304,23 @@ impl DomCache {
         }
     }
 
+    fn invalidate_changed_bases(&self, blend: &Blend<'_>, delta: &ba_blend::BlockDelta) {
+        let mut invalidate = None;
+        for (owner, old, bytes) in &delta.changed_data {
+            let Some(base) = blend.get(*owner).and_then(|id| id.local_get(*old)).filter(|value| value.ty() == "Base") else { continue };
+            if ["flag", "object"].iter().any(|field| base.field(field).is_some_and(|field| {
+                let offset = field.offset() - base.offset();
+                field.bytes() != &bytes[offset..offset + field.bytes().len()]
+            })) {
+                invalidate.get_or_insert_with(HashSet::new).insert(*owner);
+            }
+        }
+        if let Some(owners) = invalidate {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner())
+                .views.retain(|key, _| !owners.contains(&key.owner));
+        }
+    }
+
     fn apply_edit_classified(
         &self,
         ops: &[edit::CacheOp],
@@ -374,14 +395,15 @@ impl DomCache {
                     view_layer,
                     base,
                     object,
+                    selected,
                 } => {
                     handled.insert(*view_layer);
                     if let Some(entry) = inner.views.get_mut(view_layer) {
-                        Arc::make_mut(entry)
-                            .bases
-                            .entry(*object)
-                            .or_default()
-                            .push(*base);
+                        let entry = Arc::make_mut(entry);
+                        entry.bases.entry(*object).or_default().push(*base);
+                        if *selected {
+                            entry.selected.insert(*base);
+                        }
                     }
                 }
                 edit::CacheOp::ViewBaseRemoved {
@@ -392,6 +414,7 @@ impl DomCache {
                     handled.insert(*view_layer);
                     if let Some(entry) = inner.views.get_mut(view_layer) {
                         let bases = Arc::make_mut(entry);
+                        bases.selected.remove(base);
                         if let Some(list) = bases.bases.get_mut(object) {
                             list.retain(|old| old != base);
                             if list.is_empty() {
@@ -460,6 +483,7 @@ struct PendingBindAction {
 enum LocalEditKind {
     Transform,
     ObjectName,
+    ObjectStructure,
     FirstModifier,
     ApplyModifier,
     Material,
@@ -471,6 +495,19 @@ struct LocalEdits {
     kind: LocalEditKind,
     base: u64,
     owners: im::HashSet<u64>,
+    links: im::Vector<(u64, u64, bool)>,
+    /// View-layer base changes as `(layer, object, added)`, in edit order.
+    bases: im::Vector<(u64, u64, bool)>,
+}
+
+impl LocalEditKind {
+    fn merge(self, next: Self) -> Option<Self> {
+        if self == next {
+            return Some(self);
+        }
+        let plain = |kind| matches!(kind, Self::Transform | Self::ObjectName | Self::ObjectStructure);
+        (plain(self) && plain(next)).then_some(Self::ObjectStructure)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1099,6 +1136,8 @@ impl Document {
             Some(LocalEditKind::ObjectName)
         } else if finished.first_modifier_only {
             Some(LocalEditKind::FirstModifier)
+        } else if finished.plain_objects.is_some() {
+            Some(LocalEditKind::ObjectStructure)
         } else if keys().all(|key| {
             // Creation/deletion of the Material ID may change binding lookup;
             // only edits to an existing ID and its owned records qualify.
@@ -1136,6 +1175,7 @@ impl Document {
         });
         self.evaluated = None;
 
+        self.cache.invalidate_changed_bases(self.blend(), &finished.delta);
         if metadata_only {
             self.file = Arc::new(self.file.with_view_delta(finished.delta)?);
         } else if let Some(sidecar) = Arc::get_mut(&mut self.file) {
@@ -1177,11 +1217,30 @@ impl Document {
 
         if let Some(kind) = kind {
             if let Some(base) = base {
-                self.local_edits = Some(LocalEdits { kind, base, owners: im::HashSet::new() });
+                self.local_edits = Some(LocalEdits {
+                    kind, base, owners: im::HashSet::new(), links: im::Vector::new(), bases: im::Vector::new(),
+                });
             }
-            self.local_edits = self.local_edits.take().filter(|edits| edits.kind == kind);
+            self.local_edits = self.local_edits.take().and_then(|mut edits| {
+                edits.kind = edits.kind.merge(kind)?;
+                Some(edits)
+            });
             if let Some(edits) = &mut self.local_edits {
-                edits.owners.extend(keys().map(|key| key.owner));
+                if let Some(owners) = finished.plain_objects {
+                    edits.owners.extend(owners);
+                    edits.links.extend(finished.ops.iter().filter_map(|op| match *op {
+                        edit::CacheOp::CollectionLinkAdded { collection, object, .. } => Some((object, collection.old, true)),
+                        edit::CacheOp::CollectionLinkRemoved { collection, object, .. } => Some((object, collection.old, false)),
+                        _ => None,
+                    }));
+                    edits.bases.extend(finished.ops.iter().filter_map(|op| match *op {
+                        edit::CacheOp::ViewBaseAdded { view_layer, object, .. } => Some((view_layer.old, object, true)),
+                        edit::CacheOp::ViewBaseRemoved { view_layer, object, .. } => Some((view_layer.old, object, false)),
+                        _ => None,
+                    }));
+                } else {
+                    edits.owners.extend(keys().map(|key| key.owner));
+                }
             }
         } else if !metadata_only {
             self.local_edits = None;
@@ -2168,6 +2227,8 @@ impl NativeEngine {
                 kind: LocalEditKind::ApplyModifier,
                 base,
                 owners: [object.old()].into_iter().collect(),
+                links: im::Vector::new(),
+                bases: im::Vector::new(),
             });
         }
     }
@@ -2783,6 +2844,14 @@ impl NativeEngine {
     /// Apply selection bits and the active Base pointer without invalidating
     /// evaluation. These fields don't contribute to the lowered scene.
     fn edit_view_state(&mut self, stage: impl Fn(&mut Edit<'_>) -> Result<()>) -> Result<()> {
+        self.edit_view_state_indexed(stage, None)
+    }
+
+    fn edit_view_state_indexed(
+        &mut self,
+        stage: impl Fn(&mut Edit<'_>) -> Result<()>,
+        selection: Option<(Key, HashSet<u64>)>,
+    ) -> Result<()> {
         if self.has_live_observers() {
             // Keep the authored change notification used by live subscribers.
             return self.edit(stage);
@@ -2800,6 +2869,9 @@ impl NativeEngine {
         let delta = stage_delta(&self.doc.file, self.doc.next_addr, &stage)?;
         if delta.is_empty() {
             return Ok(());
+        }
+        if selection.is_none() {
+            self.doc.cache.invalidate_changed_bases(self.doc.blend(), &delta);
         }
         let update = |doc: &Document, delta| -> Result<_> {
             let authored = Arc::new(doc.file.with_view_delta(delta)?);
@@ -2828,10 +2900,31 @@ impl NativeEngine {
         self.doc.original = None;
         self.doc.doc_generation = fresh;
         self.doc.authored_rev = authored_rev;
+        if let Some((layer, selected)) = selection
+            && let Some(view) = self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).views.get_mut(&layer)
+        {
+            Arc::make_mut(view).selected = selected;
+        }
         if self.in_transaction {
             self.transaction_edits = self.transaction_edits.saturating_add(1);
         }
         Ok(())
+    }
+
+    fn apply_view_selection(&mut self, layer: Handle, changes: &[(Key, bool)], active: u64, selected: HashSet<u64>) -> Result<()> {
+        self.edit_view_state_indexed(|edit| {
+            for &(key, select) in changes {
+                let flag = edit.value(key)?.int("flag");
+                let next = flag & !1 | i64::from(select);
+                if flag != next {
+                    edit.int(key, "flag", next)?;
+                }
+            }
+            if edit.value(layer.key)?.ptr("basact") != active {
+                edit.ptr(layer.key, "basact", active)?;
+            }
+            Ok(())
+        }, Some((layer.key, selected)))
     }
 
     pub fn select(&mut self, selected: &[Handle], active: Option<Handle>) -> Result<()> {
@@ -2843,29 +2936,19 @@ impl NativeEngine {
                 return Err(ShimError::value("expected an object"));
             }
         }
-        self.edit_view_state(|e| {
-            let mut wanted: HashSet<_> = selected.iter().map(|h| h.old()).collect();
-            let mut current = 0;
-            let view = e.value(layer.key)?;
-            for base in view.list("object_bases") {
-                let object = base.ptr("object");
-                if active.is_some_and(|h| h.old() == object) {
-                    current = base.old();
-                }
-                let flag = base.int("flag");
-                let next = flag & !1 | i64::from(wanted.remove(&object));
-                if flag != next {
-                    e.int(Key::data(layer.owner(), base.old()), "flag", next)?;
-                }
-            }
-            if !wanted.is_empty() || (active.is_some() && current == 0) {
-                return Err(ShimError::missing("object outside view layer"));
-            }
-            if view.ptr("basact") != current {
-                e.ptr(layer.key, "basact", current)?;
-            }
-            Ok(())
-        })
+        let view = view_data(Some(&self.doc.cache), layer.key, self.value(layer)?);
+        let missing = || ShimError::missing("object outside view layer");
+        let mut wanted = HashSet::with_capacity(selected.len());
+        for object in selected {
+            wanted.insert(*view.bases_for(object.old()).first().ok_or_else(missing)?);
+        }
+        let active = active.map(|object| view.bases_for(object.old()).last().copied()
+            .ok_or_else(missing)).transpose()?.unwrap_or(0);
+        let changes = view.selected.symmetric_difference(&wanted)
+            .map(|&base| (Key::data(layer.owner(), base), wanted.contains(&base)))
+            .collect::<Vec<_>>();
+        drop(view);
+        self.apply_view_selection(layer, &changes, active, wanted)
     }
 
     pub fn reset(&mut self, spec: ResetSpec) -> Result<()> {

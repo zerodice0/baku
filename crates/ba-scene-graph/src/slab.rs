@@ -578,6 +578,7 @@ impl Scene {
             root: hash,
             slabs: r,
             payload_bytes: 0,
+            entity_edges: None,
         };
         if let Some(base) = base {
             s.prune_and_validate_incremental(base)?;
@@ -588,12 +589,27 @@ impl Scene {
     }
 }
 
+/// Replacement of the `BAORD001` object-order asset in a flat entity patch.
+pub struct OrderSwap {
+    pub remove: Option<Id>,
+    pub put: Option<(Id, Vec<u8>)>,
+}
+
+/// Index updates accompanying a flat entity patch.
+struct Indexed {
+    names: Resources,
+    edges: Arc<validate::EntityEdges>,
+    removed_names: std::collections::HashSet<H>,
+    order: Option<OrderSwap>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     revision: u64,
     root: H,
     slabs: Resources,
     payload_bytes: u64,
+    entity_edges: Option<Arc<validate::EntityEdges>>,
 }
 
 impl Snapshot {
@@ -630,6 +646,7 @@ impl Snapshot {
             root,
             slabs,
             payload_bytes: len,
+            entity_edges: None,
         };
         Validated::new(descriptor, result.slabs().map(Slab::bytes))?;
         Ok(result)
@@ -823,7 +840,7 @@ impl Snapshot {
             payload_bytes <= wire::MAX_BYTES && slabs.slabs.len() <= wire::MAX_ENTRIES,
             "snapshot size",
         )?;
-        Ok(Some(Self { revision: 0, root: root_hash, slabs, payload_bytes }))
+        Ok(Some(Self { revision: 0, root: root_hash, slabs, payload_bytes, entity_edges: None }))
     }
 
     /// Apply a targeted incremental delta to this already-validated snapshot,
@@ -1188,6 +1205,7 @@ impl Snapshot {
             root: hash,
             slabs: r,
             payload_bytes: 0,
+            entity_edges: None,
         };
         next.prune_and_validate_incremental(self)?;
         Ok(next)
@@ -1196,8 +1214,9 @@ impl Snapshot {
     // Only the private builder/editor can discard detached roots. On the
     // receiving side an orphan is always an error.
     fn prune_and_validate(&mut self) -> Result<(), Error> {
-        let live = validate::reachable(self.root, self.slabs())?;
+        let (live, edges) = validate::reachable(self.root, self.slabs())?;
         self.prune(&live);
+        self.entity_edges = edges.map(Arc::new);
         Ok(())
     }
 
@@ -1253,7 +1272,7 @@ impl Snapshot {
                 }
             }
         }
-        let live = validate::reachable_incremental(
+        let (live, edges) = validate::reachable_incremental(
             self.root,
             self.slabs(),
             &base.slabs.slabs,
@@ -1261,6 +1280,7 @@ impl Snapshot {
             &trusted_topo,
         )?;
         self.prune(&live);
+        self.entity_edges = edges.map(Arc::new);
         Ok(())
     }
 
@@ -1280,12 +1300,82 @@ impl Snapshot {
         }
     }
 
+    /// Replace or remove flat entities reusing existing geometry. Each supplied
+    /// name is encoded here, so the only changed references are validated mesh
+    /// IDs and name tables. `order` replaces the object-order asset, which no
+    /// other record refers to. Other edits require the general graph validator.
+    pub fn patch_plain_entities(
+        &self,
+        puts: &[(Entity, String)],
+        removes: &[Id],
+        order: Option<OrderSwap>,
+    ) -> Result<Option<Self>, Error> {
+        use std::collections::HashSet;
+
+        let Some(edges) = &self.entity_edges else { return Ok(None) };
+        let plain = |e: &Entity| {
+            e.parent == [0; 16] && e.override_slots == NULL && e.motion == NULL && e.attrs == NULL
+        };
+        let mut edges = Arc::clone(edges);
+        let index = Arc::make_mut(&mut edges);
+        let mut names_removed = HashSet::new();
+        let mut ids = HashSet::with_capacity(puts.len() + removes.len());
+        let mut names = Resources::default();
+        for id in puts.iter().map(|(e, _)| e.id).chain(removes.iter().copied()) {
+            require(ids.insert(id), "multiple operations on one ID")?;
+            if let Some(old) = self.entity(id) {
+                if !plain(&old) {
+                    return Ok(None);
+                }
+                if old.name != NULL {
+                    let count = index.names.get_mut(&old.name).expect("indexed entity name");
+                    *count -= 1;
+                    if *count == 0 {
+                        index.names.remove(&old.name);
+                        names_removed.insert(old.name);
+                    }
+                }
+            }
+        }
+        let mut ops = Vec::with_capacity(ids.len());
+        for (entity, name) in puts {
+            if !plain(entity) || (entity.geometry != [0; 16] && self.mesh(entity.geometry).is_none()) {
+                return Ok(None);
+            }
+            require(!name.contains('\0'), "NUL in string")?;
+            let mut e = entity.clone();
+            e.name = if name.is_empty() { NULL } else { names.string(name)? };
+            if e.name != NULL {
+                *index.names.entry(e.name).or_insert(0) += 1;
+            }
+            ops.push(SceneOp::Put(Box::new(e)));
+        }
+        for &id in removes {
+            if index.fixed_entities.contains(&id) {
+                return Ok(None);
+            }
+            ops.push(SceneOp::Delete(id));
+        }
+        names_removed.retain(|h| !index.names.contains_key(h) && !index.fixed_names.contains(h));
+        self.apply_entities(0, &ops, Some(Indexed { names, edges, removed_names: names_removed, order }))
+            .map(|(snapshot, _, _)| Some(snapshot))
+    }
+
     pub(crate) fn apply(
         &self,
         revision: u64,
         ops: &[SceneOp],
     ) -> Result<(Self, Vec<H>, usize), Error> {
-        if ops.is_empty() {
+        self.apply_entities(revision, ops, None)
+    }
+
+    fn apply_entities(
+        &self,
+        revision: u64,
+        ops: &[SceneOp],
+        indexed: Option<Indexed>,
+    ) -> Result<(Self, Vec<H>, usize), Error> {
+        if ops.is_empty() && indexed.as_ref().is_none_or(|i| i.order.is_none()) {
             let mut next = self.clone();
             next.revision = revision;
             return Ok((next, vec![], 0));
@@ -1302,9 +1392,40 @@ impl Snapshot {
         // A validated page directory is exactly 256 hash-sized rows.
         let mut pages = self.slabs.get(root.pages).as_chunks::<32>().0.to_vec();
         let mut r = self.slabs.clone();
-        r.slabs.remove(&self.root);
-        r.slabs.remove(&root.pages);
         let mut changed = Vec::new();
+        let mut retired = Vec::new();
+        let mut edges = self.entity_edges.clone();
+        let update_sizes = indexed.is_some();
+        retired.extend([self.root, root.pages]);
+        if let Some(Indexed { names, edges: next_edges, removed_names, order }) = indexed {
+            changed.extend(names.slabs.keys().copied());
+            r.extend_from(names);
+            retired.extend(removed_names);
+            edges = Some(next_edges);
+            if let Some(OrderSwap { remove, put }) = order {
+                let mut assets = decode_directory(self.slabs.get(root.assets))?;
+                retired.push(root.assets);
+                if let Some(id) = remove
+                    && let Some(old) = assets.remove(&id)
+                {
+                    require(self.slabs.get(old).starts_with(b"BAORD001"), "order asset")?;
+                    retired.push(old);
+                }
+                if let Some((id, bytes)) = put {
+                    require(bytes.starts_with(b"BAORD001"), "order asset")?;
+                    let hash = r.raw(1, bytes)?;
+                    changed.push(hash);
+                    assets.insert(id, hash);
+                }
+                let mut table = Vec::with_capacity(assets.len() * 48);
+                for (id, hash) in assets {
+                    id.put(&mut table);
+                    hash.put(&mut table);
+                }
+                root.assets = r.add(11, 1, 1, table)?;
+                changed.push(root.assets);
+            }
+        }
         let mut structural = false;
         for (key, mut edits) in groups {
             edits.sort_unstable_by_key(|(id, _)| *id);
@@ -1324,8 +1445,7 @@ impl Snapshot {
                 let old = Entity::decode(self.slabs.get(previous))?;
                 validate::entity_fields(entity)?;
                 structural |= !same_edges(&old, entity);
-                r.slabs.remove(slot);
-                r.slabs.remove(&previous);
+                retired.extend([*slot, previous]);
                 let hash = r.record(3, *entity)?;
                 let mut updated = rows.to_vec();
                 updated[index][16..].copy_from_slice(&hash);
@@ -1339,13 +1459,11 @@ impl Snapshot {
                 while !c.is_empty() {
                     page.insert(Id::read(&mut c)?, H::read(&mut c)?);
                 }
-                r.slabs.remove(slot);
+                retired.push(*slot);
             }
             for (id, new) in edits {
                 let old = page.remove(&id);
-                if let Some(hash) = old {
-                    r.slabs.remove(&hash);
-                }
+                retired.extend(old);
                 if let Some(e) = new {
                     validate::entity_fields(e)?;
                     let hash = r.record(3, e)?;
@@ -1376,18 +1494,33 @@ impl Snapshot {
         root.pages = r.add(17, 1, 1, pages.into_flattened())?;
         let hash = r.record(1, &root)?;
         changed.extend([root.pages, hash]);
+        changed.sort_unstable();
+        changed.dedup();
+        let mut payload_bytes = self.payload_bytes;
+        for old in retired {
+            if changed.binary_search(&old).is_err()
+                && let Some(slab) = r.slabs.remove(&old)
+                && update_sizes
+            {
+                payload_bytes -= slab.entry.byte_len;
+            }
+        }
+        changed.retain(|h| !self.slabs.slabs.contains_key(h));
+        let bytes = changed.iter().map(|h| r.get(*h).len()).sum::<usize>();
+        if update_sizes {
+            payload_bytes = payload_bytes.checked_add(bytes as u64).ok_or(Error::Size)?;
+            require(payload_bytes <= wire::MAX_BYTES && r.slabs.len() <= wire::MAX_ENTRIES, "snapshot size")?;
+        }
         let mut next = Self {
             revision,
             root: hash,
             slabs: r,
-            payload_bytes: self.payload_bytes,
+            payload_bytes,
+            entity_edges: edges,
         };
-        if structural {
+        if structural && !update_sizes {
             next.prune_and_validate()?;
         }
-        changed.retain(|h| !self.slabs.slabs.contains_key(h));
-        changed.sort_unstable();
-        let bytes = changed.iter().map(|h| next.slabs.get(*h).len()).sum();
         Ok((next, changed, bytes))
     }
 }
@@ -1449,6 +1582,57 @@ mod incremental_tests {
         assert_eq!(a.indices, b.indices);
         assert_eq!(source.positions[0][2].to_bits(), 0x8000_0000);
         assert_eq!(&resources.get(a.positions)[8..12], &[0; 4]);
+    }
+
+    #[test]
+    fn flat_entity_edits_preserve_shared_names_and_check_dependents() {
+        let mut scene = Scene::default();
+        let a = [1; 16];
+        let b = [2; 16];
+        let c = [3; 16];
+        let name = scene.resources.string("shared").unwrap();
+        let mut first = Entity::new(a);
+        first.name = name;
+        let mut child = Entity::new(b);
+        child.parent = a;
+        child.name = name;
+        scene.entities.insert(a, first);
+        scene.entities.insert(b, child);
+        let original = scene.clone().build().unwrap();
+        assert!(original.patch_plain_entities(&[], &[a], None).unwrap().is_none());
+
+        let mut new = Entity::new(c);
+        let order = |ids: &[Id]| {
+            let mut bytes = b"BAORD001".to_vec();
+            (ids.len() as u32).put(&mut bytes);
+            bytes.extend_from_slice(ids.as_flattened());
+            bytes
+        };
+        let added = original.patch_plain_entities(
+            &[(new.clone(), "shared".into())], &[],
+            Some(OrderSwap { remove: None, put: Some(([7; 16], order(&[a, b, c]))) }),
+        ).unwrap().unwrap();
+        scene.assets.0.insert([7; 16], order(&[a, b, c]));
+        new.name = name;
+        scene.entities.insert(c, new.clone());
+        assert_eq!(added.descriptor(), scene.clone().build().unwrap().descriptor());
+
+        scene.entities.remove(&c);
+        scene.assets.0.remove(&[7; 16]);
+        scene.assets.0.insert([8; 16], order(&[a, b]));
+        let removed = added.patch_plain_entities(
+            &[], &[c], Some(OrderSwap { remove: Some([7; 16]), put: Some(([8; 16], order(&[a, b]))) }),
+        ).unwrap().unwrap();
+        assert_eq!(removed.descriptor(), scene.clone().build().unwrap().descriptor());
+        assert!(removed.bytes(name).is_some());
+
+        let mut newer = Entity::new(c);
+        let added = removed.patch_plain_entities(&[(newer.clone(), "unique".into())], &[], None).unwrap().unwrap();
+        newer.name = scene.resources.string("unique").unwrap();
+        assert!(added.bytes(newer.name).is_some());
+        let removed = added.patch_plain_entities(&[], &[c], None).unwrap().unwrap();
+        assert!(removed.bytes(newer.name).is_none());
+        assert_eq!(removed.descriptor(), scene.build().unwrap().descriptor());
     }
 
     #[test]

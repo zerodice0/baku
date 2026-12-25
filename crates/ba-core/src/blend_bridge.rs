@@ -691,29 +691,63 @@ fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
     let mut out = HashSet::new();
     if scene.field("master_collection").is_none() {
         scene.field("base")?;
-        for base in scene.list("base") {
-            out.insert(base.ptr("object"));
-        }
+        out.extend(scene.list("base").map(|base| base.ptr("object")));
     } else {
-        let mut pending = vec![scene.follow("master_collection")?];
-        let mut visited = HashSet::new();
-        while let Some(collection) = pending.pop() {
-            if !visited.insert(collection.old()) {
-                continue;
-            }
-            if collection.ty() != "Collection" {
-                // A library placeholder is not an empty collection.
-                return None;
-            }
-            for link in collection.list("gobject") {
-                out.insert(link.ptr("ob"));
-            }
-            for child in collection.list("children") {
-                pending.push(child.follow("collection")?);
-            }
-        }
+        visit_scene_collections(scene, |object| { out.insert(object); })?;
     }
     (!out.contains(&0)).then_some(out)
+}
+
+/// Object bases of the render view layer in order, with that layer's address.
+fn render_base_order(source: Option<ba_blend::Value<'_>>) -> (Option<u64>, Vec<u64>) {
+    let Some(scene) = source else { return (None, Vec::new()) };
+    let layer = scene.list("view_layers").find(|layer| layer.int("flag") & 1 != 0)
+        .or_else(|| scene.list("view_layers").next());
+    let objects = |base: ba_blend::Value<'_>| (base.ptr("object") != 0).then(|| base.ptr("object"));
+    let mut order = layer.map(|layer| layer.list("object_bases").filter_map(objects).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if order.is_empty() {
+        order.extend(scene.list("base").filter_map(objects));
+    }
+    (layer.map(|layer| layer.old()), order)
+}
+
+fn render_order_asset(order: &[Id]) -> Option<(Id, Vec<u8>)> {
+    let len = u32::try_from(order.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(12 + order.len() * 16);
+    bytes.extend_from_slice(b"BAORD001");
+    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.extend_from_slice(order.as_flattened());
+    let h = graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+    Some((h[..16].try_into().unwrap(), bytes))
+}
+
+fn visit_scene_collections(scene: ba_blend::Value<'_>, mut object: impl FnMut(u64)) -> Option<HashSet<u64>> {
+    let mut pending = vec![scene.follow("master_collection")?];
+    let mut visited = HashSet::new();
+    while let Some(collection) = pending.pop() {
+        if !visited.insert(collection.old()) {
+            continue;
+        }
+        if collection.ty() != "Collection" {
+            // A library placeholder is not an empty collection.
+            return None;
+        }
+        for link in collection.list("gobject") {
+            let old = link.ptr("ob");
+            if old == 0 {
+                return None;
+            }
+            object(old);
+        }
+        for child in collection.list("children") {
+            pending.push(child.follow("collection")?);
+        }
+    }
+    Some(visited)
 }
 
 #[cfg(test)]
@@ -1370,6 +1404,284 @@ impl EvalCache {
         Ok(Some((snapshot, Vec::new(), polygons)))
     }
 
+    pub(crate) fn lower_object_structure(
+        &self,
+        sidecar: &BlendSidecar,
+        dir: &Path,
+        source_stem: Option<&std::ffi::OsStr>,
+        base: u64,
+        plan_rev: u64,
+        owners: &im::HashSet<u64>,
+        links: &im::Vector<(u64, u64, bool)>,
+        bases: &im::Vector<(u64, u64, bool)>,
+    ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None) };
+        let blend = sidecar.blend();
+        if last.authored_rev != Some(base)
+            || last.dir != dir
+            || last.source_stem.as_deref() != source_stem
+            || last.namespace != sidecar.namespace()
+            || last.document_id != sidecar.document_id()
+            || last.evaluation != blend.evaluation()
+            || !last.warnings.is_empty()
+            || !last.external_cache_inputs.is_empty()
+            || !last.axes.is_empty()
+            || last.has_staged_mesh_attributes
+            || (last.frame_bits, last.subframe_bits) != frame_bits(blend)
+        {
+            return Ok(None);
+        }
+        let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else { return Ok(None) };
+        let Some(plain) = &mut plan.plain_objects else { return Ok(None) };
+
+        let mut membership = HashMap::new();
+        for &(old, collection, added) in links {
+            if plain.collections.contains(&collection) {
+                let count = membership.entry(old).or_insert_with(|| plain.links.get(&old).copied().unwrap_or(0));
+                if added {
+                    *count += 1;
+                } else if let Some(n) = count.checked_sub(1) {
+                    *count = n;
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut affected: Vec<_> = owners.iter().copied().collect();
+        let mut seen: HashSet<_> = affected.iter().copied().collect();
+        let mut i = 0;
+        while let Some(&old) = affected.get(i) {
+            if let Some(children) = plain.children.get(&old) {
+                affected.extend(children.iter().copied().filter(|child| seen.insert(*child)));
+            }
+            i += 1;
+        }
+        let mut puts = Vec::new();
+        let mut removes = Vec::new();
+        let mut geometry = HashMap::<Id, isize>::new();
+        let mut transforms = Vec::with_capacity(affected.len());
+        for old in affected {
+            if plain.camera_targets.contains(&old) || plan.geometry_targets.contains(&old) {
+                return Ok(None);
+            }
+            let id = sidecar.object_key(old);
+            let previous_entity = last.base_scene.entities.get(&id);
+            if previous_entity.is_some_and(|entity| entity.parent != [0; 16] || entity.attrs != NULL
+                || entity.motion != NULL || entity.override_slots != NULL)
+            {
+                return Ok(None);
+            }
+            let count = membership.get(&old).or_else(|| plain.links.get(&old)).copied().unwrap_or(0);
+            let next = if let Some(raw) = blend.get(old) {
+                if raw.ty() != "Object" || raw.ptr("id.lib") != 0 || raw.ptr("adt") != 0
+                    || raw.ptr("modifiers.first") != 0 || raw.ptr("constraints.first") != 0
+                    || raw.int("partype") & 15 != 0 || raw.ptr("instance_collection") != 0
+                {
+                    return Ok(None);
+                }
+                let Some(object) = blend.object(old) else { return Ok(None) };
+                let geometry = match object.ty {
+                    ObjectType::Mesh if !object.material_slots.iter().any(|slot| slot.linked_to_object)
+                        && blend.get(object.data).is_some_and(|data| data.ty() == "Mesh" && data.ptr("id.lib") == 0
+                            && data.ptr("key") == 0) => key(last.namespace, b"ME", object.data),
+                    ObjectType::Empty => [0; 16],
+                    _ => return Ok(None),
+                };
+                let Some(world) = blend.object_world(old) else { return Ok(None) };
+                transforms.push((old, Some((object.parent, (count != 0).then(|| Mat4::from_cols_array_2d(&world))))));
+                if count == 0 {
+                    None
+                } else {
+                    if geometry != [0; 16] && !last.meshes.contains_key(&geometry) {
+                        return Ok(None);
+                    }
+                    let mut entity = Entity::new(id);
+                    entity.geometry = geometry;
+                    set_object_transform(&mut entity, &object);
+                    Some((entity, object.name))
+                }
+            } else {
+                membership.insert(old, 0);
+                transforms.push((old, None));
+                None
+            };
+            if let Some(old) = previous_entity {
+                if old.geometry != [0; 16] {
+                    *geometry.entry(old.geometry).or_default() -= 1;
+                }
+                if next.is_none() {
+                    removes.push(id);
+                }
+            }
+            if let Some((entity, name)) = next {
+                if entity.geometry != [0; 16] {
+                    *geometry.entry(entity.geometry).or_default() += 1;
+                }
+                puts.push((entity, name));
+            }
+        }
+        let mut removed_meshes = Vec::new();
+        for (&id, &delta) in &geometry {
+            let Some(users) = plan.geometry_users.get(&id).copied().unwrap_or(0).checked_add_signed(delta)
+            else { return Ok(None) };
+            if users == 0 {
+                removed_meshes.push(id);
+            }
+        }
+        let mut order_edit = None;
+        if blend.evaluation() == ba_blend::scene::InstanceMode::Render
+            && (!links.is_empty() || !bases.is_empty() || !removes.is_empty())
+        {
+            // Replay base changes on the previous order: new bases append,
+            // removed ones drop out. Other objects keep their positions.
+            let Some(layer) = plain.order_layer else { return Ok(None) };
+            let mut dropped: HashSet<Id> = removes.iter().copied().collect();
+            let mut appended = Vec::new();
+            for &(_, old, added) in bases.iter().filter(|event| event.0 == layer) {
+                let id = sidecar.object_key(old);
+                if added {
+                    appended.push(id);
+                } else {
+                    appended.retain(|&other| other != id);
+                    dropped.insert(id);
+                }
+            }
+            let listed: HashSet<Id> = appended.iter().copied().collect();
+            let present: HashSet<Id> = puts.iter().map(|(e, _)| e.id).collect();
+            if puts.iter().any(|(e, _)| !listed.contains(&e.id)
+                && (dropped.contains(&e.id) || !last.base_scene.entities.contains_key(&e.id)))
+            {
+                return Ok(None);
+            }
+            appended.retain(|id| present.contains(id)
+                || (!dropped.contains(id) && (last.base_scene.entities.contains_key(id)
+                    || last.base_scene.lights.contains_key(id))));
+            let previous_order = plain.render_order.and_then(|id| last.base_scene.assets.0.get(&id))
+                .map_or(&[][..], |bytes| bytes[12..].as_chunks::<16>().0);
+            let order: Vec<Id> = previous_order.iter().copied()
+                .filter(|id| !dropped.contains(id))
+                .chain(appended)
+                .collect();
+            let replacement = render_order_asset(&order);
+            if replacement.as_ref().map(|(id, _)| *id) != plain.render_order {
+                order_edit = Some(replacement);
+            }
+        }
+        let swap = || order_edit.as_ref().map(|put| graph::OrderSwap {
+            remove: plain.render_order,
+            put: put.clone(),
+        });
+        let snapshot = if puts.is_empty() && removes.is_empty() && order_edit.is_none() {
+            Arc::clone(previous)
+        } else if removed_meshes.is_empty()
+            && let Some(next) = previous.patch_plain_entities(&puts, &removes, swap())?
+        {
+            Arc::new(next)
+        } else {
+            let mut patch = graph::SnapshotPatch {
+                entities_remove: removes.clone(),
+                meshes_remove: removed_meshes.clone(),
+                ..Default::default()
+            };
+            for (entity, name) in &puts {
+                let mut entity = entity.clone();
+                entity.name = if name.is_empty() { NULL } else { patch.resources.string(name)? };
+                patch.entities_put.push(entity);
+            }
+            if let Some(replacement) = &order_edit {
+                patch.assets_remove.extend(plain.render_order);
+                if let Some((id, bytes)) = replacement {
+                    patch.assets_put.push((*id, bytes.clone()));
+                }
+            }
+            Arc::new(previous.patch_incremental(patch)?)
+        };
+        if let Some(replacement) = order_edit {
+            if let Some(old) = plain.render_order.take() {
+                last.base_scene.assets.0.remove(&old);
+                plan.static_asset_ids.remove(&old);
+            }
+            if let Some((id, bytes)) = replacement {
+                last.base_scene.assets.0.insert(id, bytes);
+                plan.static_asset_ids.insert(id);
+                plain.render_order = Some(id);
+            }
+        }
+        for id in removes {
+            last.base_scene.entities.remove(&id);
+        }
+        for (entity, name) in puts {
+            let mut entity = entity;
+            entity.name = if name.is_empty() { NULL } else { last.base_scene.resources.string(&name)? };
+            last.base_scene.entities.insert(entity.id, entity);
+        }
+        if !removed_meshes.is_empty() {
+            let polygons = Arc::make_mut(&mut last.polygons);
+            for id in removed_meshes {
+                last.meshes.remove(&id);
+                polygons.remove(&id);
+            }
+        }
+        for (id, delta) in geometry {
+            let users = plan.geometry_users.get(&id).copied().unwrap_or(0).checked_add_signed(delta).unwrap();
+            if users == 0 {
+                plan.geometry_users.remove(&id);
+            } else {
+                plan.geometry_users.insert(id, users);
+            }
+        }
+        for (old, count) in membership {
+            if count == 0 {
+                plain.links.remove(&old);
+                if let Some(members) = &mut plan.membership {
+                    members.remove(&old);
+                }
+            } else {
+                plain.links.insert(old, count);
+                if let Some(members) = &mut plan.membership {
+                    members.insert(old);
+                }
+            }
+        }
+        for (old, update) in transforms {
+            let parent = update.as_ref().and_then(|(p, _)| *p);
+            let before = plain.parents.get(&old).copied();
+            if before != parent {
+                if let Some(before) = before {
+                    let children = plain.children.get_mut(&before).expect("indexed parent");
+                    children.remove(&old);
+                    if children.is_empty() {
+                        plain.children.remove(&before);
+                    }
+                    plain.parents.remove(&old);
+                }
+                if let Some(parent) = parent {
+                    plain.parents.insert(old, parent);
+                    plain.children.entry(parent).or_default().insert(old);
+                    plan.isolated_transforms.remove(&parent);
+                }
+            }
+            if let Some((_, Some(world))) = update {
+                plan.static_worlds.insert(old, world);
+            } else {
+                plan.static_worlds.remove(&old);
+            }
+            if update.is_some() && !plain.children.contains_key(&old) {
+                plan.isolated_transforms.insert(old);
+            } else {
+                plan.isolated_transforms.remove(&old);
+            }
+        }
+        last.row_geometry.take();
+        last.non_scene_hash = None;
+        last.authored_rev = Some(plan_rev);
+        last.snapshot = Some(Arc::clone(&snapshot));
+        let polygons = Arc::clone(&last.polygons);
+        guard.hits += 1;
+        Ok(Some((snapshot, Vec::new(), polygons)))
+    }
+
     pub(crate) fn lower_modifier_edits(
         &self,
         sidecar: &BlendSidecar,
@@ -1405,7 +1717,7 @@ impl EvalCache {
         }
         let mut patch = graph::SnapshotPatch::default();
         let mut polygons = Vec::new();
-        let mut switched = HashSet::new();
+        let mut binding_changes = HashMap::<Id, isize>::new();
         let mut cache_updates = Vec::new();
         for &old in owners {
             let Some(object) = blend.object(old).filter(|o| o.ty == ObjectType::Mesh) else {
@@ -1419,12 +1731,19 @@ impl EvalCache {
                 if plan.geometry_targets.contains(&old) || !isolated_modifier_apply(blend, &object) {
                     return Ok(None);
                 }
-            } else if !plan.isolated_transforms.contains(&old)
-                || object.modifiers.len() != 1 || !is_local_subdivision(&object) || !evaluated
-            {
-                return Ok(None);
             }
             let Some(mut entity) = previous.entity(sidecar.object_key(old)) else { continue; };
+            let evaluated_id = key(last.namespace, b"evaluated", old);
+            if !applied {
+                let established = entity.geometry == evaluated_id
+                    && plan.isolated_materials && !plan.geometry_targets.contains(&old)
+                    && blend.get(old).is_some_and(|raw| raw.ptr("adt") == 0 && raw.ptr("constraints.first") == 0);
+                if (!plan.isolated_transforms.contains(&old) && !established)
+                    || object.modifiers.len() != 1 || !is_local_subdivision(&object) || !evaluated
+                {
+                    return Ok(None);
+                }
+            }
             let Some(cached) = last.meshes.get(&entity.geometry) else { return Ok(None); };
             let Ok(mut mesh) = blend.mesh(object.data) else { return Ok(None); };
             if !mesh.colors.is_empty() {
@@ -1451,8 +1770,8 @@ impl EvalCache {
                     return Ok(None);
                 }
                 let polygon = cage.as_deref().and_then(|cage| preview_polygons(cage, &result));
-                let id = key(last.namespace, b"evaluated", old);
-                // A first local subdivision can reuse this binding on a later pose-only edit.
+                let id = evaluated_id;
+                // A local subdivision can reuse this binding on a later pose-only edit.
                 let input = (!applied).then(|| mesh_input_hash(
                     blend, object.data, id, &result.slots, Some(&object),
                     &HashMap::new(), &worlds, &skins, &poses, &last.material_fingerprints,
@@ -1475,21 +1794,34 @@ impl EvalCache {
             if let Some(polygon) = polygon {
                 polygons.push((id, polygon));
             }
-            switched.insert(entity.id);
-            patch.meshes_remove.push(entity.geometry);
-            entity.geometry = id;
+            if entity.geometry != id {
+                *binding_changes.entry(entity.geometry).or_default() -= 1;
+                *binding_changes.entry(id).or_default() += 1;
+                entity.geometry = id;
+                patch.entities_put.push(entity);
+            }
             patch.meshes_put.push((id, mesh));
-            patch.entities_put.push(entity);
         }
-        if patch.entities_put.is_empty() {
+        if patch.meshes_put.is_empty() {
             return Ok(None);
         }
-        let remaining: HashSet<_> = last.base_scene.entities.values()
-            .filter(|entity| !switched.contains(&entity.id)).map(|entity| entity.geometry).collect();
-        patch.meshes_remove.retain(|id| !remaining.contains(id));
+        let mut users = Vec::with_capacity(binding_changes.len());
+        for (id, delta) in binding_changes {
+            let Some(count) = plan.geometry_users.get(&id).copied().unwrap_or(0).checked_add_signed(delta)
+            else { return Ok(None) };
+            users.push((id, count));
+        }
+        patch.meshes_remove.extend(users.iter().filter_map(|&(id, count)| (count == 0).then_some(id)));
         let removed = patch.meshes_remove.clone();
         let changed = patch.entities_put.clone();
         let snapshot = Arc::new(previous.patch_incremental(patch)?);
+        for (id, count) in users {
+            if count == 0 {
+                plan.geometry_users.remove(&id);
+            } else {
+                plan.geometry_users.insert(id, count);
+            }
+        }
         for entity in changed {
             last.base_scene.entities.insert(entity.id, entity);
         }
@@ -1510,7 +1842,10 @@ impl EvalCache {
             last.plan = None;
         } else {
             // A first local subdivision preserves the material and frame proofs.
-            plan.isolated_transforms.retain(|old| !owners.contains(old));
+            plan.plain_objects = None;
+            for owner in owners {
+                plan.isolated_transforms.remove(owner);
+            }
         }
         last.row_geometry.take();
         last.non_scene_hash = None;
@@ -4363,29 +4698,7 @@ fn lower_impl(
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
     surface::shader_hair::stage_attributes(blend,&mut scene,&objects,&|old|key(b"OB",old),&evaluated_hair)?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
-        let mut base_order = Vec::new();
-        if let Some(sc) = source {
-            let vl = sc
-                .list("view_layers")
-                .find(|vl| vl.int("flag") & 1 != 0)
-                .or_else(|| sc.list("view_layers").next());
-            if let Some(vl) = vl {
-                for base in vl.list("object_bases") {
-                    let ob = base.ptr("object");
-                    if ob != 0 {
-                        base_order.push(ob);
-                    }
-                }
-            }
-            if base_order.is_empty() {
-                for base in sc.list("base") {
-                    let ob = base.ptr("object");
-                    if ob != 0 {
-                        base_order.push(ob);
-                    }
-                }
-            }
-        }
+        let (_, mut base_order) = render_base_order(source);
         let mut seen_ob = std::collections::HashSet::new();
         let base_order_set: HashSet<u64> = base_order.iter().copied().collect();
         for o in &objects {
@@ -4413,19 +4726,8 @@ fn lower_impl(
                 }
             }
         }
-        if !ordered_ids.is_empty() && u32::try_from(ordered_ids.len()).is_ok() {
-            let mut bytes = Vec::with_capacity(12 + ordered_ids.len() * 16);
-            bytes.extend_from_slice(b"BAORD001");
-            bytes.extend_from_slice(&(ordered_ids.len() as u32).to_le_bytes());
-            for id in &ordered_ids {
-                bytes.extend_from_slice(id);
-            }
-            let h = graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-            scene
-                .assets
-                .0
-                .entry(h[..16].try_into().unwrap())
-                .or_insert(bytes);
+        if let Some((id, bytes)) = render_order_asset(&ordered_ids) {
+            scene.assets.0.entry(id).or_insert(bytes);
         }
     }
     polygons.retain(|id, _| used_meshes.contains(id));

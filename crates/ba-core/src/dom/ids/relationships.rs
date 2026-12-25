@@ -98,9 +98,11 @@ pub(super) fn update_scene_bases(
                     continue;
                 }
                 for &base in bases.bases_for(old) {
-                    edit.ptr(Key::data(layer.owner, base), "object", new)?;
+                    let key = Key::data(layer.owner, base);
+                    let selected = edit.value(key)?.int("flag") & 1 != 0;
+                    edit.ptr(key, "object", new)?;
                     edit.note_view_base_removed(layer, base, old);
-                    edit.note_view_base_added(layer, base, new);
+                    edit.note_view_base_added(layer, base, new, selected);
                 }
             }
         }
