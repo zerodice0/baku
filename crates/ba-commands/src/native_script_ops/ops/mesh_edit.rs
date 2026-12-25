@@ -284,14 +284,14 @@ pub(super) const OPS: &[Op] = &[
     },
 ];
 
-fn edit_poll(e: &NativeEngine, targets: &Targets, mode: &str) -> bool {
+pub(super) fn edit_poll(e: &NativeEngine, targets: &Targets, mode: &str) -> bool {
     mode == "EDIT"
         && targets
             .active(e)
             .is_some_and(|o| e.value(o).is_ok_and(|v| v.int("type") == 1))
 }
 
-fn edit_objects(e: &NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
+pub(super) fn edit_objects(e: &NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
     let active = t
         .active(e)
         .ok_or_else(|| ShimError::missing("active edit mesh"))?;
